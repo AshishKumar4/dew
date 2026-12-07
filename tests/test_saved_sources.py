@@ -848,6 +848,27 @@ def test_a_removed_loops_own_modules_leave_its_adapter_and_its_other_targets_sta
         _unlooped(loaded.adapt(LoRA(rank=2, modules=("early_exit_gate",)), key=0))
 
 
+def test_a_fresh_run_adapting_a_looped_decoders_exit_gate_trains_its_factors(tmp_path):
+    """A fresh language model's run training LoRA on a looped decoder's exit gate, a one-feature kernel
+    ([emb, 1]), beside a projection, draws the gate's factors at the shapes its adapted module declares
+    (`lora_A` [emb, rank], `lora_B` [rank, 1]) and trains them, its base frozen (row 15728: the draw read
+    the kernel as all input, `lora_A` [emb, 1, rank], and the run was refused at its first draw)."""
+    from dew.nn.backbones.decoder_stack import Loop
+    from dew.nn.backbones.looping import EXIT_ENTROPY
+    from dew.objectives.lm.objective import LMObjective
+
+    gated = ModelConfig(functools.partial(CausalTransformer, emb_features=16, num_layers=1, num_heads=2,
+                                          dtype="float32", loop=Loop(2, exit_gate=True, step_norm=False)))
+    # The exit objective, which trains the gate, stated: a fresh model's loop is its own, not the run's.
+    objective = ObjectiveConfig(functools.partial(LMObjective, exit_entropy=EXIT_ENTROPY))
+    state, _ = trained(dataclasses.replace(lm(tmp_path, drawn=False), model=gated, objective=objective),
+                       tmp_path, "gated", lora=LoRA(rank=2, modules=("q_proj", "early_exit_gate")))
+    assert FROZEN in state.variables
+    gate = state.variables["params"]["early_exit_gate"]
+    assert (np.shape(gate["lora_A"]), np.shape(gate["lora_B"])) == ((16, 2), (2, 1))
+    assert np.any(np.asarray(gate["lora_B"]) != 0)
+
+
 def test_a_decision_run_whose_backbone_loops_starts_the_next_with_or_without_its_loop_and_refuses_its_export(
         tmp_path, monkeypatch):
     """A decision run whose backbone runs a loop no family's layout holds (an implicit loop over its whole

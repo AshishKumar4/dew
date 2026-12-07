@@ -1490,14 +1490,20 @@ def _factors(name: str, layout: WeightLayout, variables: Variables, rank: int) -
     out, inner = layout.shape
     transpose = layout.transpose or tuple(range(len(kernel_shape)))
     stored = tuple(kernel_shape[axis] for axis in transpose)
-    split = next((k for k in range(len(stored) + 1)
-                  if math.prod(stored[:k]) == out and math.prod(stored[k:]) == inner), None)
-    contracted = len(stored) - (split or 0)
-    if (split is None or sorted(transpose[split:]) != list(range(contracted))
-            or sorted(transpose[:split]) != list(range(contracted, len(stored)))):
+
+    def splits(k: int) -> bool:
+        # The stored axes before `k` the output's, the rest the input's, which lead the kernel. Each side
+        # holds an axis: an empty side's product is 1 too, so a one-feature kernel (an exit gate's
+        # [emb, 1]) would otherwise read as all input (row 15728).
+        return (math.prod(stored[:k]) == out and math.prod(stored[k:]) == inner
+                and sorted(transpose[k:]) == list(range(len(stored) - k))
+                and sorted(transpose[:k]) == list(range(len(stored) - k, len(stored))))
+    split = next((k for k in range(1, len(stored)) if splits(k)), None)
+    if split is None:
         raise ValueError(
             f"{name} stores [out, in] {layout.shape} from a kernel of {kernel_shape} "
             f"transposed {transpose}, whose input axes do not lead the kernel")
+    contracted = len(stored) - split
     module = layout.paths[0][:-1]
     prefix = name.removesuffix(".weight")
     a, b = FACTORS
