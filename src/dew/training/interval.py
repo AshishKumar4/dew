@@ -218,6 +218,8 @@ class _Watch:
 
     def __init__(self) -> None:
         self.through = -1
+        # The latest step handed to the thread (`Interval.watched_step`), which a log's take snapshots.
+        self.handed = -1
         self.turned = threading.Condition()
 
 
@@ -356,6 +358,7 @@ class Interval:
         the watching thread waits on it (`watching`)."""
         self.watched.append((step, loss))
         if self.watching is not None:
+            self.watch.handed = step
             self.watching(step, loss)
 
     def retired(self, step: int) -> tuple[float, dict[int, float]]:
@@ -504,7 +507,8 @@ class Interval:
                 self.watched_step(step, loss)
         # Its earlier steps the loop has not seen done, which its read waits on before its own (`Taken.read`).
         unseen = tuple((at, value) for at, value in self.watched if at < step) if self.tallies else ()
-        taken = Taken(step, self, dataclasses.replace(self), reading, done, tuple(self.tallies), unseen)
+        taken = Taken(step, self, dataclasses.replace(self), reading, done, tuple(self.tallies), unseen,
+                      self.watch.handed if self.watching is not None else -1)
         self.tallies = []
         if self.tokens_counted and book is not None:
             self.logged_tokens = book.tokens if self.logged_tokens is None else added_tokens(
@@ -682,6 +686,10 @@ class Taken(NamedTuple):
     """Its earlier steps the loop had not seen done as it took the log, each by its loss, where an update
     pools several: its read waits on each still running first, in order, which notes when it finished
     (`observed`)."""
+    watched: int = -1
+    """The latest of its steps handed to the watching thread as it took the log (`Interval.watched_step`): its
+    read waits for the thread to note it before it ends its interval, whatever the loop saw done since, so
+    no finish the thread saw is noted after the interval ended (row 15857)."""
 
     def observed(self) -> dict[int, float]:
         """When each of its steps the loop had not seen done finished (`unseen`), read where it was still
@@ -706,9 +714,9 @@ class Taken(NamedTuple):
         interval's seconds since `since`, the previous log's `done` (the interval's own start for the first),
         its `done`, and where an update pools several steps the last of its steps that committed one, where
         the loop saw that step done (`closed`)."""
-        # Every earlier step it holds noted by the watching thread first, so none finished unseen.
-        for at, _ in self.unseen:
-            self.interval.awaited(at)
+        # Every step handed to the watching thread through its take noted first, so none finished unseen and
+        # the earliest finish of each is noted before its interval ends.
+        self.interval.awaited(self.watched)
         noted = self.observed()
         read = on_host(self.reading, self.step)
         # Its step was done when the read returned at the latest, or where the loop first saw it done as it

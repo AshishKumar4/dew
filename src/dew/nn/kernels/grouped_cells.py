@@ -119,13 +119,9 @@ NORMED_08B = ((1024, 4096 + 512 + 512), (1024, 2 * 3584))
 query (doubled by its output gate), key and value, and the MLP's norm before gate and up, `[in, out]`."""
 
 NORMED_4B_8B = ((2560, 8192 + 1024 + 1024), (2560, 2 * 9216), (4096, 4096 + 1024 + 1024), (4096, 2 * 14336))
-"""Qwen3.5-4B's and Llama-3.1-8B's normed projections M-EM-67 timed (`M_EM_67`): each's joined query (the
-4B's doubled by its output gate), key and value, and its gate and up, `[in, out]`."""
+"""Qwen3.5-4B's and Llama-3.1-8B's normed projections a GH200's receipts timed (`GH200_NORMED`): each's
+joined query (the 4B's doubled by its output gate), key and value, and its gate and up, `[in, out]`."""
 
-M_EM_67 = ("M-EM-67-gh200 (a GH200, main 27bc19ccba3, rounds.py's two arms interleaved 5 rounds, fresh "
-           "caches an arm, 2 x 2048 and 4 x 3072 rows of bf16, a training step's forward and backward): the "
-           "norm in the template's prologue against the fused norm kernel then XLA's dot, 0.562x to 0.624x "
-           "at every projection, ranges apart; an A100 1.041x to 1.100x, so no A100 cell")
 M_EM_65 = ("M-EM-65-a100 and M-EM-65-gh200 (an A100 and a GH200, main 99c7334e2, rounds.py's two arms "
            "interleaved 5 rounds, CUPTI medians, 4 x 3072 rows of bf16, a training step's forward and "
            "backward): the norm in the template's prologue against the fused norm kernel then XLA's dot, "
@@ -383,6 +379,9 @@ M_EM_2 = ("M-EM-2 (A100-SXM4-40GB at 1095 MHz, base/kernels 59b96a9b4c2, 400 rol
           "1.193, down 1.090; Mixtral up 0.795, down 1.090; GPT-OSS-20B up 1.244); M-FS-30-a100 (main "
           "45131ca01): Qwen3-30B-A3B down 1.025, up 1.181, GPT-OSS-20B up 1.138")
 """The A100's grouped forward, which CUTLASS's launches hold (row 5623)."""
+CUTLASS_FORWARD = {'sm80': M_EM_2}
+"""The generations whose grouped forward CUTLASS's launches hold, each with its receipt
+(`grouped_matmul._declared`)."""
 
 FOUR_B_TIMED = Timed(frozenset(FOUR_B), 24576, 24576)
 """The rows M-EM-36, M-EM-52, em35d and the B200 grid timed the 4B's projections at (`FOUR_B_CELLS`): 24,576
@@ -390,10 +389,10 @@ tokens each, no other count, so the cells hold there alone and a product over ot
 route (kernel-templates.md §1: a cell over its timed rows; row 13167's audit: 24,576 to 49,152 claimed,
 32,768 never timed; M-EM-54's 49,152 a whole step's, not each product's)."""
 
-NORMED = ((Timed(frozenset(NORMED_08B), 12288, 12288), M_EM_65, ('sm80', 'sm90')),
-          (Timed(frozenset(NORMED_4B_8B), 4096, 12288), M_EM_67, ('sm90',)))
-"""The normed projections' receipts: what they timed, the receipt, the generations they ran on, each a
-formed product's forward and kernel gradient the template's (M-EM-65, M-EM-67)."""
+NORMED = ((Timed(frozenset(NORMED_08B), 12288, 12288), M_EM_65, ('sm80',)),)
+"""The normed projections' receipts the template won: what they timed, the receipt, the generations they ran
+on, each a formed product's forward and kernel gradient the template's. The GH200's, re-timed at today's
+cuBLAS, are `GH200_NORMED`'s."""
 
 CONVERTED = (('convert_element_type', (('acc',),), 'bfloat16'), ('outputs', (('eqn', 0),)))
 """An epilogue M-AL-7 timed (`Timed.epilogue`, `hooks.consumer_form`): the fp32 sums converted to bf16, that
@@ -463,8 +462,9 @@ writes their output (`MEASURED`)."""
 
 def timings() -> tuple[Timing, ...]:
     """Every product a receipt timed (`Timing`): the 4B's (`FOUR_B_CELLS`), a TPU v5e's (`V5E_TIMED`), the
-    normed projections' (`NORMED`), the epilogued ones' (`EPILOGUED`, `EPILOGUED_GH200`) and each scoreboard's
-    (`SCOREBOARDS`), the one source `MEASURED` and `grouped_matmul.DECLARED` both read."""
+    normed projections' (`NORMED`, `GH200_NORMED`), the epilogued ones' (`EPILOGUED`, `EPILOGUED_GH200`)
+    and each scoreboard's (`SCOREBOARDS`), the one source `MEASURED` and `grouped_matmul.DECLARED` both
+    read."""
     return (*(Timing(generation, made, matrix, FOUR_B_TIMED._replace(stored=STORED[made]), winner, evidence)
               for (generation, made, matrix), (winner, evidence) in FOUR_B_CELLS.items()),
             *(Timing('sm90', made, matrix, Timed(frozenset({matrix}), rows, rows, stored=STORED[made]),
@@ -479,6 +479,10 @@ def timings() -> tuple[Timing, ...]:
             *(Timing(generation, made, matrix, timed, TEMPLATE, evidence, formed=True)
               for timed, evidence, generations in NORMED for generation in generations
               for made in (Made.FORWARD, Made.KERNEL_GRADIENT) for matrix in sorted(timed.matrices)),
+            *(Timing('sm90', made, matrix, timed, REFERENCE, GH200_EVIDENCE, formed=True,
+                     reference=GH200_BUILD)
+              for timed in GH200_NORMED for made in (Made.FORWARD, Made.KERNEL_GRADIENT)
+              for matrix in sorted(timed.matrices)),
             *(Timing('sm90', Made.FORWARD, matrix, timed, TEMPLATE, M_AL_7, epilogued=True)
               for timed in EPILOGUED for matrix in sorted(timed.matrices)),
             *(Timing('sm90', Made.FORWARD, matrix,
@@ -575,6 +579,12 @@ GH200_BUILD = Reference("0.12.2.post9", 120902)
 """The build `GH200_DENSE`'s receipts ran: jaxlib 0.12.2.post9, its CUDA plugin's cuBLAS 12.9.2."""
 GH200_EVIDENCE = ("GH200 receipts timing the template against XLA's dot at `GH200_BUILD`, its cuBLAS "
                   "autotuned in the same session, at the cell's rows")
+GH200_NORMED = (Timed(frozenset(NORMED_08B), 12288, 12288), Timed(frozenset(NORMED_4B_8B), 4096, 4096),
+                Timed(frozenset(NORMED_4B_8B), 12288, 12288))
+"""The GH200's normed projections re-timed at `GH200_BUILD` (`GH200_EVIDENCE`), each at the rows timed alone
+(an older build gave the template these cells): the norm in the template's prologue ran behind the norm then
+XLA's dot at every one, each a formed product's forward and kernel gradient XLA's, the norm apart, until the
+template's walk wins them back (row 15790)."""
 GH200_DENSE: dict[Made, dict[tuple[int, int], tuple[int, ...]]] = {
     Made.FORWARD: {
         (2560, 9216): (4096, 8192, 12288, 24576), (9216, 2560): (8192, 12288), (2560, 8192): (12288,),
@@ -636,6 +646,16 @@ def stale(build: Reference) -> tuple[Timing | Together, ...]:
     these receipts and a kind left unmeasured would take the template whole."""
     return tuple(receipt for receipt in (*timings(), *TOGETHER)
                  if receipt.generation.startswith("sm") and receipt.reference != build)
+
+
+def unstamped() -> tuple[tuple[str, str, str], ...]:
+    """The GPU cells the other GEMM products' receipts declare, none stamped with the build it ran, so stale
+    at every build as `stale`'s unrecorded ones are: each `(generation, product, cell)`, an NVFP4 product's
+    (`NVFP4_CELLS`), a blockwise FP8 one's (`BLOCKWISE_CELLS`) and a grouped forward on CUTLASS
+    (`CUTLASS_FORWARD`)."""
+    return (*((generation, "nvfp4", rows.value) for generation, rows in NVFP4_CELLS),
+            *((generation, "blockwise fp8", repr(product)) for generation, product in BLOCKWISE_CELLS),
+            *((generation, "grouped forward", "on CUTLASS") for generation in CUTLASS_FORWARD))
 
 
 class PackedRows(enum.Enum):

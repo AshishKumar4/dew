@@ -142,8 +142,8 @@ def test_a_stopping_loop_runs_under_a_capture_of_every_method():
 def test_a_row_exit_over_cross_attention_stops_its_passes_over_every_row():
     """A loop exiting by row over cross-attending layers, its call's context `[B, C, D]` and lengths `[B]`
     holding its rows but not its tokens: scoring under its threshold stops its passes over every row,
-    compacting none (`looping._token_aligned`), its logits on par with its passes unrolled under a capture of
-    every method, which stops none (check 1 against them in float64)."""
+    compacting none (`loop_stopping.compactable`), its logits on par with its passes unrolled under a capture
+    of every method, which stops none (check 1 against them in float64)."""
     model = CausalTransformer(**{**TINY_DECODER, "vocab_size": 64, "num_layers": 4, "dtype": "float32",
                                  "cross_attention": CrossAttention(layer_ids=(1, 2), context_length=6,
                                                                    context_features=24),

@@ -16,16 +16,19 @@ from dew.nn.precision import float32_einsum
 
 
 def softmax_weights(logits, peak, total, *, keys_first: bool = False,
-                    how: algebra.Recompute = algebra.PLAIN, accurate: bool = False):
+                    how: algebra.Recompute = algebra.PLAIN, accurate: bool = False,
+                    inverted: bool = False):
     """A backward tile's unnormalized and normalized attention weights (`softmax_cotangents`'s first half):
     depends on `logits`, `peak`, and `total` alone, so `S`'s softmax can run while `dP = dO Vᵀ` is in
-    flight (`attention_mosaic_fused._overlapped_fused_step`, row 5272)."""
+    flight (`attention_mosaic_fused._overlapped_fused_step`, row 5272). When `inverted` is True, `peak` is
+    already sanitized (`gradient.safe_peak` in the fast form) and `total` is already `1 / where(total == 0,
+    1, total)`, hoisted out of query-walked inner loops."""
     def per_query(x):
         return x[None, :] if keys_first else x[:, None]
 
-    e = gradient.below(logits, per_query(peak if accurate else gradient.safe_peak(peak)), how,
+    e = gradient.below(logits, per_query(peak if accurate or inverted else gradient.safe_peak(peak)), how,
                        safe=not accurate)
-    over = per_query(1.0 / jnp.where(total == 0, 1.0, total))
+    over = per_query(total if inverted else 1.0 / jnp.where(total == 0, 1.0, total))
     return e, e * over
 
 
@@ -46,7 +49,7 @@ def softmax_from_weights(weights, products, anchor, delta, seen=None, at_anchor=
 
 def softmax_cotangents(logits, products, peak, total, anchor, delta, keep=None, seen=None, at_anchor=None,
                        *, keys_first: bool = False, how: algebra.Recompute = algebra.PLAIN,
-                       accurate: bool = False):
+                       accurate: bool = False, inverted: bool = False):
     """A backward tile's softmax algebra (theme A's tile declaration, `derived_cotangents`): each query's
     unnormalized weights `e = exp(s - m)` from its `logits` (the hooked, scaled logits the template forms,
     natural, -inf where unseen) at its maximum `peak` (at least the least finite where it saw nothing), those
@@ -62,10 +65,11 @@ def softmax_cotangents(logits, products, peak, total, anchor, delta, keep=None, 
     def per_query(x):
         return x[None, :] if keys_first else x[:, None]
 
-    e, weights = softmax_weights(logits, peak, total, keys_first=keys_first, how=how, accurate=accurate)
+    e, weights = softmax_weights(logits, peak, total, keys_first=keys_first, how=how, accurate=accurate,
+                                 inverted=inverted)
     if not accurate and keep is None and at_anchor is None:
         return e, weights, softmax_from_weights(weights, products, anchor, delta, seen, keys_first=keys_first)
-    over = per_query(1.0 / jnp.where(total == 0, 1.0, total))
+    over = per_query(total if inverted else 1.0 / jnp.where(total == 0, 1.0, total))
     # The dropped products rounded once before any centre reads them (`gradient.dropped_products`), as the
     # mainloop's dropout centre takes them: where kept products agree its D is exactly their product.
     dropped = gradient.dropped_products(products, keep)
@@ -95,7 +99,7 @@ def softmax_cotangents(logits, products, peak, total, anchor, delta, keep=None, 
 
 @functools.cache
 def derived_cotangents(keys_first: bool, dropped: bool, masked: bool, how: algebra.Recompute = algebra.PLAIN,
-                       accurate: bool = False, anchored: bool = False) -> Derived:
+                       accurate: bool = False, anchored: bool = False, inverted: bool = False) -> Derived:
     """The backward tile's derived softmax algebra (`softmax_cotangents`' forms, the fast class): each
     mainloop's backward launch forms its
     tile's products and logits and takes its weights and score cotangents from these forms, its mask an
@@ -106,17 +110,19 @@ def derived_cotangents(keys_first: bool, dropped: bool, masked: bool, how: algeb
     axes = {"logits": tile, "products": tile, "peak": ("rows",), "total": ("rows",), "anchor": ("rows",),
             "delta": ("rows",), **({"keep": tile} if dropped else {}), **({"seen": tile} if masked else {}),
             **({"at_anchor": tile} if accurate or anchored else {})}
-    declared = functools.partial(softmax_cotangents, keys_first=keys_first, how=how, accurate=accurate)
+    declared = functools.partial(softmax_cotangents, keys_first=keys_first, how=how, accurate=accurate,
+                                 inverted=inverted)
     return walks.derive(derive.Reduction(declared, axes, walked="keys", exponent="e"), accurate=accurate,
                          saturation=SATURATION)
 
 @functools.cache
 def derived_weights(keys_first: bool, how: algebra.Recompute = algebra.PLAIN,
-                    accurate: bool = False) -> Derived:
+                    accurate: bool = False, inverted: bool = False) -> Derived:
     """Derived form of `softmax_weights` (`derived_cotangents`'s first half, row 5272)."""
     tile = ("keys", "rows") if keys_first else ("rows", "keys")
     axes = {"logits": tile, "peak": ("rows",), "total": ("rows",)}
-    declared = functools.partial(softmax_weights, keys_first=keys_first, how=how, accurate=accurate)
+    declared = functools.partial(softmax_weights, keys_first=keys_first, how=how, accurate=accurate,
+                                 inverted=inverted)
     return walks.derive(derive.Reduction(declared, axes, walked="keys", exponent="e"), accurate=accurate,
                          saturation=SATURATION)
 
