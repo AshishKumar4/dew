@@ -16,7 +16,7 @@ before it (`templates/attention.py`'s `gradients`). """
 import dataclasses
 import functools
 from collections.abc import Callable
-from typing import TYPE_CHECKING, Literal, overload
+from typing import TYPE_CHECKING, Literal, NamedTuple, overload
 
 import jax
 import jax.numpy as jnp
@@ -42,6 +42,7 @@ from dew.nn.kernels.templates.attention import (
     floating_params,
     on_gpu,
     output_hooked_rows,
+    output_split,
     prescaled,
     prologued,
     prologues_taken,
@@ -254,17 +255,28 @@ def _attending(config: _Config, query: jax.Array, key: jax.Array, value: jax.Arr
     return _forward(*config.narrowed(query, key, value), spans, hooks, config, residuals=False)
 
 
+class _OutputResiduals(NamedTuple):
+    """Compact residuals for a differentiated forward taking `Kept.OUTPUT` (`_attend_forward`): the output
+    and its rows' maxima and denominators, from which `_attend_backward` rebuilds `output_split` and the
+    absent-anchor sentinel without saving a wide copy or constant broadcasts."""
+
+    out: jax.Array
+    peak: jax.Array
+    total: jax.Array
+
+
 def _attend_forward(config: _Config, query: jax.Array, key: jax.Array, value: jax.Array, spans: KeySpans,
-                    hooks: Hooks) -> tuple[jax.Array, Residuals]:
+                    hooks: Hooks) -> tuple[jax.Array, Residuals | _OutputResiduals]:
     """The forward of a differentiated call, which keeps the residuals its backward reads, named
     (`Residual.ATTENTION_KEPT`) so a remat policy saving them skips this forward's replay in the backward:
-    `H (4 Dv + 24)` bytes a token, its split sums fp32 beside six 4-byte row values (its peaks, totals and
-    anchors and the `Split`'s three); and its output, which an output hook taken
-    past the call reads in its own backward (`attend`'s `output_hooked_rows`, a gated layer's gate), `H Dv`
-    of its dtype's (fp32 where a hook takes it, `_Config.out_dtype`)."""
-    out, peak, total, anchors, split = _forward(*config.narrowed(query, key, value), spans, hooks, config,
-                                                residuals=True)
-    return checkpoint_name((out, (peak, total, anchors, split)), Residual.ATTENTION_KEPT)
+    `(out, peak, total)` when the mainloop keeps output residuals (`Kept.OUTPUT`, rebuilding `output_split`
+    in the backward without storing a wide copy or constant broadcasts), else `(out, (peak, total, anchors,
+    split))`."""
+    out, saved = _forward_residuals(*config.narrowed(query, key, value), spans, hooks, config)
+    if isinstance(saved, _OutputResiduals):
+        out, peak, total = checkpoint_name((out, saved.peak, saved.total), Residual.ATTENTION_KEPT)
+        return out, _OutputResiduals(out, peak, total)
+    return checkpoint_name((out, saved), Residual.ATTENTION_KEPT)
 
 
 @overload
@@ -395,15 +407,31 @@ def holds_prologue(query: jax.Array, key: jax.Array, value: jax.Array, spans: Ke
     return True
 
 
-@tuning.one_call
-def _forward(query: jax.Array, key: jax.Array, value: jax.Array, spans: KeySpans, hooks: Hooks,
-             config: _Config, *, residuals: bool):
-    """The forward on its mainloop (`_mainloop`), its output in `config.out_dtype` where it names one (an
-    output hook's input, `attend`): a training forward keeping its output for the backward's D
-    where the call takes that (`takes_output_residuals`), the Mosaic and the Pallas-Triton one alike,
-    whichever mainloop runs the backward (the residuals are every mainloop's, `output_split`)."""
+@overload
+def _run_forward(query: jax.Array, key: jax.Array, value: jax.Array, spans: KeySpans, hooks: Hooks,
+                 config: _Config, kept: Kept, binding, decodes, mainloop: str, *,
+                 residuals: Literal[False]) -> jax.Array:
+    ...
+
+
+@overload
+def _run_forward(query: jax.Array, key: jax.Array, value: jax.Array, spans: KeySpans, hooks: Hooks,
+                 config: _Config, kept: Kept, binding, decodes, mainloop: str, *,
+                 residuals: Literal[True]) -> tuple[jax.Array, *Residuals]:
+    ...
+
+
+@overload
+def _run_forward(query: jax.Array, key: jax.Array, value: jax.Array, spans: KeySpans, hooks: Hooks,
+                 config: _Config, kept: Kept, binding, decodes, mainloop: str, *,
+                 residuals: bool) -> jax.Array | tuple[jax.Array, *Residuals]:
+    ...
+
+
+def _run_forward(query: jax.Array, key: jax.Array, value: jax.Array, spans: KeySpans, hooks: Hooks,
+                 config: _Config, kept: Kept, binding, decodes, mainloop: str, *, residuals: bool):
+    """Run the forward pass on the selected `mainloop`."""
     form = {"scale": config.scale, "natural": config.natural}
-    kept, binding, decodes, mainloop = _planned(query, key, value, spans, hooks, config, residuals=residuals)
     if mainloop == 'mosaic':
         if decodes():
             from dew.nn.kernels.templates import attention_decode
@@ -422,6 +450,31 @@ def _forward(query: jax.Array, key: jax.Array, value: jax.Array, spans: KeySpans
                                  out_dtype=config.out_dtype, **form)
 
 
+@tuning.one_call
+def _forward(query: jax.Array, key: jax.Array, value: jax.Array, spans: KeySpans, hooks: Hooks,
+             config: _Config, *, residuals: bool):
+    """The forward on its mainloop (`_mainloop`), its output in `config.out_dtype` where it names one (an
+    output hook's input, `attend`): a training forward keeping its output for the backward's D
+    where the call takes that (`takes_output_residuals`), the Mosaic and the Pallas-Triton one alike,
+    whichever mainloop runs the backward (the residuals are every mainloop's, `output_split`)."""
+    kept, binding, decodes, mainloop = _planned(query, key, value, spans, hooks, config, residuals=residuals)
+    return _run_forward(query, key, value, spans, hooks, config, kept, binding, decodes, mainloop,
+                        residuals=residuals)
+
+
+@tuning.one_call
+def _forward_residuals(query: jax.Array, key: jax.Array, value: jax.Array, spans: KeySpans, hooks: Hooks,
+                       config: _Config) -> tuple[jax.Array, Residuals | _OutputResiduals]:
+    """Differentiated forward returning `_OutputResiduals(out, peak, total)` when the chosen non-portable
+    mainloop runs `Kept.OUTPUT`, else the full `(peak, total, anchors, split)` residuals."""
+    kept, binding, decodes, mainloop = _planned(query, key, value, spans, hooks, config, residuals=True)
+    out, peak, total, anchors, split = _run_forward(
+        query, key, value, spans, hooks, config, kept, binding, decodes, mainloop, residuals=True)
+    if kept is Kept.OUTPUT and mainloop != 'portable':
+        return out, _OutputResiduals(out, peak, total)
+    return out, (peak, total, anchors, split)
+
+
 def rounded(query: jax.Array, key: jax.Array, value: jax.Array, spans: KeySpans, hooks: Hooks) -> jax.Array:
     """A quantized call's forward (`Hooks.rounds`) at a logit scale of 1 on its mainloop (`_forward`): the
     anchored training walk's output, its residuals let go; its backward is its quantization's own
@@ -430,15 +483,19 @@ def rounded(query: jax.Array, key: jax.Array, value: jax.Array, spans: KeySpans,
     return _forward(query, key, value, spans, hooks, config, residuals=True)[0]
 
 
-def _attend_backward(config: _Config, saved: Residuals, operands: tuple, dout: jax.Array,
+def _attend_backward(config: _Config, saved: Residuals | _OutputResiduals, operands: tuple, dout: jax.Array,
                      live: tuple) -> tuple:
     """The cotangents of the query, key, value, spans and hooks, from the residuals, each in its primal's
     tangent dtype (`float0` along non-floating leaves)."""
     query, key, value, spans, hooks = operands
     narrow_query, narrow_key, narrow_value = config.narrowed(query, key, value)
     query_only = live == (0,)
+    residuals: Residuals = (
+        (saved.peak, saved.total, jnp.full(saved.peak.shape, -1, jnp.int32), output_split(saved.out))
+        if isinstance(saved, _OutputResiduals) else saved)
+
     def backward(cotangent):
-        return _backward(narrow_query, narrow_key, narrow_value, spans, hooks, cotangent, residuals=saved,
+        return _backward(narrow_query, narrow_key, narrow_value, spans, hooks, cotangent, residuals=residuals,
                          scale=config.scale, natural=config.natural, accurate=config.accurate,
                          rounded=config.operand_dtypes is None, query_only=query_only, interpret=False)
 

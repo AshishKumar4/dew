@@ -135,13 +135,13 @@ def _out_types(query, value, value_width: int | None, out_dtype, *, parts: int, 
     rows_out = queries * splits
     # Its rows' maxima, which the fold's guard reads; a plain launch that `flags` its rows states their
     # rewalk and their block's beside them (`_Flags`).
-    status_type = outputs.output(jnp.float32, 3 if flags else 1, batch, heads, rows_out)
+    status_type = outputs.output(jnp.float32, batch, 3 if flags else 1, heads, rows_out)
     if peaks:
         # Its rows' maxima and anchor keys.
         return (outputs.output(jnp.float32, batch, heads, queries),
                 outputs.output(jnp.int32, batch, heads, queries))
     if training:
-        return (status_type, outputs.output(jnp.float32, 5, batch, heads, queries),
+        return (status_type, outputs.output(jnp.float32, batch, 5, heads, queries),
                 outputs.output(jnp.int32, batch, heads, queries),
                 outputs.output(jnp.float32, batch, heads, queries, columns))
     out_shape = ((batch, rows_out, heads * columns) if heads_flat
@@ -149,7 +149,7 @@ def _out_types(query, value, value_width: int | None, out_dtype, *, parts: int, 
                  else (batch, rows_out, heads, columns))
     out_type = (status_type, outputs.output(out_dtype, *out_shape))
     if finishes:
-        out_type += (outputs.output(jnp.float32, 2, batch, heads, rows_out),)
+        out_type += (outputs.output(jnp.float32, batch, 2, heads, rows_out),)
     if certified:
         # The certify form's state after each of its `certified` key tiles (`certified_walk`).
         out_type += (outputs.output(jnp.float32, 2, batch, heads, certified, rows_out),
@@ -426,7 +426,7 @@ class _Flags(NamedTuple):
 
     @classmethod
     def stated(cls, status: jax.Array, granule: int) -> "_Flags":
-        return cls(status[1], status[2], granule)
+        return cls(status[:, 1], status[:, 2], granule)
 
 
 def _inference_walk(query: jax.Array, key: jax.Array, value: jax.Array, spans: KeySpans, hooks: Hooks, *,
@@ -575,7 +575,7 @@ def _plain_launches(walk: _InferenceWalk, q: jax.Array, form: algebra.Forward, a
         return (out, *finished), None, _Flags.stated(status, at.block_q)
     # Its rows' maxima a slice at a time, `[B, H, S, Qp]`, as `algebra.walked_launches` reads a launch's
     # (its last axis a slice's queries, which the guard's own rows and padding are positions along).
-    maxima = status[0]
+    maxima = status[:, 0]
     return (out, *finished), maxima.reshape(*maxima.shape[:2], splits, -1) if splits > 1 else maxima, None
 
 
@@ -599,13 +599,13 @@ def _walked_outputs(walked: tuple, *, queries: int, heads: int, width: int, rows
     out, *rows_of = walked
     out = head_unlayout(family, out, heads)
     if splits > 1:
-        stacked = rows_of[0]
+        stacked = jnp.swapaxes(rows_of[0], 0, 1)
         return SplitOutput(out.reshape(out.shape[0], splits, -1, *out.shape[2:]),
                            stacked.reshape(*stacked.shape[:3], splits, -1))
     out = out[:, :queries, :, :width]
     if not rows:
         return out
-    maximum, total = (array[:, :, :queries] for array in rows_of[0])
+    maximum, total = rows_of[0][:, 0, :, :queries], rows_of[0][:, 1, :, :queries]
     return out, maximum, total, jnp.full(maximum.shape, -1, jnp.int32), output_split(out)
 
 
@@ -713,14 +713,15 @@ def _training_walk(query: jax.Array, key: jax.Array, value: jax.Array, spans: Ke
         if form.headroom and len(launched) > 1:
             # Each block's rows scale by its own columns' values: its split sums and rows' weights taken to
             # the largest of the blocks' shifts, a power of two on each.
-            shift = functools.reduce(jnp.maximum, [block[1][4] for block in launched])
-            others = jnp.concatenate([power2(block[3], (block[1][4] - shift)[..., None],
+            shift = functools.reduce(jnp.maximum, [block[1][:, 4] for block in launched])
+            others = jnp.concatenate([power2(block[3], (block[1][:, 4] - shift)[..., None],
                                              reach=TWO_FACTOR_REACH) for block in launched], axis=-1)
-            rows = rows.at[2:4].set(power2(rows[2:4], (rows[4] - shift)[None], reach=TWO_FACTOR_REACH))
-            rows = rows.at[4].set(shift)
+            rows = rows.at[:, 2:4].set(power2(rows[:, 2:4], (rows[:, 4] - shift)[:, None],
+                                              reach=TWO_FACTOR_REACH))
+            rows = rows.at[:, 4].set(shift)
         else:
             others = jnp.concatenate([block[3] for block in launched], axis=-1)
-        split = Split(others, rows[2], rows[3], rows[4])
+        split = Split(others, rows[:, 2], rows[:, 3], rows[:, 4])
         # Each row's anchor's value row (`[B, H, Qp, Dv]`): its key head's at its key, gathered.
         batch, kv_heads, keys_count = v.shape[0], v.shape[2], v.shape[1]
         kv_of = jnp.arange(q.shape[2]) // (q.shape[2] // kv_heads)
@@ -734,14 +735,14 @@ def _training_walk(query: jax.Array, key: jax.Array, value: jax.Array, spans: Ke
         # The joined sums over the denominator at their rows' scale (`algebra.split_residuals`), a dropping
         # call's over the rest of its multiplier too, in the one division (`algebra.dropped_total`), stored as
         # the finish stores it (`algebra.settled_store`), in XLA.
-        total = rows[1] if not form.headroom else power2(rows[1], -split.shift, reach=TWO_FACTOR_REACH)
+        total = rows[:, 1] if not form.headroom else power2(rows[:, 1], -split.shift, reach=TWO_FACTOR_REACH)
         dropped, divisor = algebra.dropped_total(form, acc, total)
         out = algebra.output_of(dropped, divisor, guarded=form.guarded or hooks.initial is not None,
                                 held=form.largest)
         stored = dataclasses.replace(form, narrowed=algebra.narrowed_of(out_dtype), registered=False)
         out = algebra.settled_store(stored, out, dropped, divisor, hooked=hooks.output.fn is not None)
         out = _output_hooked(jnp.swapaxes(out, 1, 2), hooks, hooked)
-        return (out.astype(out_dtype), rows[0], rows[1], anchors, split), status[0], None
+        return (out.astype(out_dtype), rows[:, 0], rows[:, 1], anchors, split), status[:, 0], None
 
     def finished(walked):
         out, maximum, total, anchors, split = walked
@@ -964,7 +965,8 @@ class _Block(NamedTuple):
         SASS: the offset's STL.64 before the walk, its LDL.64 at the store)."""
         if ref is None:
             return None
-        return tuple(ref.at[place, *self.state] for place in range(ref.shape[0]))
+        row, head, queries = self.state
+        return tuple(ref.at[row, place, head, queries] for place in range(ref.shape[1]))
 
     def inference(self, family: mosaic.Family, written: tuple, finishes: bool, *, heads: int) -> tuple:
         """Its status, output and (where the launch `finishes` them) finished rows' views in an inference
@@ -972,7 +974,7 @@ class _Block(NamedTuple):
         status_ref, out_ref, *finished = written
         row, head, at = self.state
         out_rows = head_slice(family, row, head, at, out_ref.dtype, width=ref_width(out_ref, heads))
-        rows = tuple(finished[0].at[place, *self.state] for place in range(2)) if finishes else None
+        rows = tuple(finished[0].at[row, place, head, at] for place in range(2)) if finishes else None
         return self.status(status_ref), out_ref.at[out_rows], rows
 
     def certified(self, written: tuple) -> tuple:
@@ -1535,7 +1537,8 @@ def _written_views(family: mosaic.Family, block: _Block, written: tuple, stages:
     the columns, `columns_at`) and finished rows and a certified launch's certificate."""
     if training:
         status_ref, rows_ref, keys_ref, others_ref = written
-        residuals = _Residuals(tuple(rows_ref.at[place, *block.state] for place in range(5)),
+        row, head, queries = block.state
+        residuals = _Residuals(tuple(rows_ref.at[row, place, head, queries] for place in range(5)),
                                keys_ref.at[block.state], others_ref.at[block.state],
                                stages[0] if stages else None)
         return _Written(block.status(status_ref), None, None, residuals, None)
