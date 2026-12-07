@@ -53,8 +53,7 @@ def derived(layouts: tuple, *, rows: int, depth: int | None, width: int, dtype, 
     (`hooks.ColumnLocal`: its side tiles and outputs a chunk's beside the ring); `operands(tile)`, the
     launch's operands' bytes and decoded forms its tiles are priced by (`_tile_cost`), else `dtype`'s;
     `walked_rows`, the rows its launch walks where fewer than `rows` (`linear_ce`'s), which its band reads;
-    `walk(tile)`, the seconds the launch's own walk takes at a tile (a dense call's, `pricing.SplitWalk`),
-    which then ranks its tiles and their schedule (`_scheduled`) in place of their reads a FLOP.
+    `walk(tile)`, a dense call's walk's seconds (`pricing.SplitWalk`), ranks a ping-pong family's tiles alone.
 
     - Layout: at each shape and step, the first layout whose planner holds it (`resources.placed`): a
       producer's where its consumers' registers hold the tile, else one whose first consumer issues the
@@ -111,6 +110,7 @@ def derived(layouts: tuple, *, rows: int, depth: int | None, width: int, dtype, 
         return None  # no step the call's depth takes, so no tile (a 64-deep NVFP4 product on tcgen05's 256)
 
     padded = grouped and not dense
+    walk = walk if any(layout.takes_pingpong for layout in layouts) else None  # mma.sync's: row 15790
     price_of = functools.cache(functools.partial(  # each tile priced once (`_best_width`, `_scheduled`)
         _tile_cost, family=family, target=target, dtype=dtype, rows=rows, width=width, padded=padded,
         operands=operands, walk=walk))

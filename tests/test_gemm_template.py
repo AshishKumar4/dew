@@ -944,6 +944,21 @@ def test_a_step_is_priced_at_the_longer_of_its_products_and_its_shared_traffic()
     assert walk.output * pair.block_m * 2 * pair.block_n == 9216 * 2560
 
 
+@pytest.mark.parametrize("width", [4096 * 7, 4096 * 6])
+def test_an_a100s_deep_input_gradient_keeps_its_balanced_tile(width):
+    """An A100's mma.sync input gradient of a gate and up projection (8,192 rows, 4,096 wide, 24,576 and
+    28,672 deep) derives its balanced 128 x 128 tile by reads a FLOP, not 192 x 64 by its walk's price (row
+    15790: the walk ranks the tiles of a family that takes a ping-pong schedule alone)."""
+    target = generation.gpu_target("NVIDIA A100-SXM4-40GB")
+    spec = functools.partial(jax.ShapeDtypeStruct, dtype=jnp.bfloat16)
+    launch, groups = grouped_matmul.MosaicGmm(), jax.ShapeDtypeStruct((1,), jnp.int32)
+    with generation.assumed(target):
+        call = launch.bind(spec((8192, width)), spec((1, 4096, width)), groups, interpret=False,
+                           out_dtype="bfloat16", trans_rhs=True, dense=True)
+        tile = launch.derived(call, target)
+    assert tile is not None and (tile.block_m, tile.block_n) == (128, 128), tile
+
+
 @pytest.mark.parametrize(("rows", "depth", "width", "alternating", "balanced"), [
     (8192, 512, 4096, True, False), (8192, 8192, 4096, False, False), (2048, 8192, 2560, False, True)])
 def test_a_hoppers_dense_product_derives_the_schedule_its_walk_prices_least(rows, depth, width, alternating,
