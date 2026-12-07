@@ -800,3 +800,51 @@ def test_mma_sync_grouped_gemm_suppresses_ragged_rows_via_bounded():
             assert not rec.get("error"), rec
             assert rec["kernels"], rec
             assert all(k.get("spilled") == 0 for k in rec["kernels"]), rec
+
+
+def test_an_amperes_transposed_walk_prefetches_where_its_panels_hold_in_l2():
+    """Ampere's `CpAsync` reads a step's first fragments under the step before's last product on a
+    transposed matrix (an input gradient) and on a dense kernel gradient only where the tile's operand
+    panels over the walk's depth take at most half an L2 partition (`pricing.prefetch_held`): an A100's input
+    gradients to 10,240 deep ran faster with it and those from 24,576 deep slower, its kernel gradients at
+    8192 rows faster (row 14427); its forward prefetches at any depth, each with its +16 registers at 32-deep
+    steps (row 5271), and an interpreted kernel gradient none."""
+    from dew.nn.kernels.templates.gemm import pricing
+
+    launch, gradient = grouped_matmul.MosaicGmm(), grouped_matmul.MosaicTgmm()
+    bf16 = functools.partial(jax.ShapeDtypeStruct, dtype=jnp.bfloat16)
+    one = jax.ShapeDtypeStruct((1,), jnp.int32)
+    with generation.assumed("sm80"):
+        target = generation.gpu_target()
+        tile = tiling.Tiles(128, 128, 32, 3, 1, warpgroups=1, family="mma.sync")
+        family = pricing.family_of(tile, jnp.bfloat16, target)
+        assert pricing.prefetch_held(tile, 10240, jnp.bfloat16, target)
+        assert not pricing.prefetch_held(tile, 24576, jnp.bfloat16, target)
+
+        def regs(depth, *, transposed):
+            ba = launch.bind(bf16((1024, depth)), bf16((1, 1024, depth) if transposed else (1, depth, 1024)),
+                             one, out_dtype="bfloat16", trans_rhs=transposed, interpret=False, dense=True)
+            return pricing.prefetch_registers(family, tile, ba=ba, target=target)
+
+        assert (regs(10240, transposed=False), regs(24576, transposed=False)) == (16, 16)
+        assert (regs(10240, transposed=True), regs(24576, transposed=True)) == (16, 0)
+
+        def kernel_gradient(*, interpret):
+            return gradient.bind(bf16((8192, 4096)), bf16((8192, 1024)), one, out_dtype="bfloat16",
+                                 interpret=interpret, dense=True)
+
+        def input_gradient(*, interpret):
+            return launch.bind(bf16((1024, 10240)), bf16((1, 1024, 10240)), one, out_dtype="bfloat16",
+                               trans_rhs=True, interpret=interpret, dense=True)
+
+        compiled, interpreted = kernel_gradient(interpret=False), kernel_gradient(interpret=True)
+        assert pricing.tgmm_prefetch_registers(family, tile, ba=compiled, target=target) == 16
+        assert pricing.tgmm_prefetch_registers(family, tile, ba=interpreted, target=target) == 0
+        # The launches' own register counts hold them (a compiled call's beyond an interpreted one's).
+        assert (gradient.registers(compiled, tile, target)
+                == gradient.registers(interpreted, tile, target) + 16)
+        assert (launch.registers(input_gradient(interpret=False), tile, target)
+                == launch.registers(input_gradient(interpret=True), tile, target) + 16)
+        # A split kernel gradient's runs (`mosaic_gpu._tgmm_split`) walk whole steps no dense call states.
+        split = dataclasses.replace(tile, splits=2)
+        assert pricing.tgmm_prefetch_registers(family, split, ba=compiled, target=target) == 0

@@ -121,6 +121,7 @@ from dew.nn.kernels.templates.gemm.pricing import (
     family_of,
     fixes_up,
     gmm_walk,
+    prefetch_held,
     row_grid,
     tail_workspace,
     tgmm_walk,
@@ -417,18 +418,17 @@ def _gmm_mainloop(lhs, rhs, table, shape: tuple, *, tiles: Tiles, transpose_rhs:
                   beside: "Beside | None" = None, beside_matrices: tuple = (), when=None, into=None,
                   chained=None, chained_operands: tuple = (), flagged: bool = False,
                   packed_format: str | None = None, forms: tuple = (), rows: int | None = None) -> tuple:
-    """Dew: `gmm` on its instruction family's bundle (`family_of`): `tiles.warpgroups` consumer roles, each
-    its share of the rows by all the columns, one MMA a step (two: CUTLASS's cooperative split, 2-7% faster
-    the family owning the operands' streams, their staging and the stores (`mosaic.Family.persist`). Each
-    consumer's prologue rewrites its share of the rows' slot, its epilogue takes its share of each side tile.
-    `lhs` is padded; `table` is `tile_groups`' at the pair's rows (`gmm`). At `tiles.cluster` 2 a pair of
-    multiprocessors runs two row tiles of one group, loading its matrix block once (`Family.streams`'
-    multicast), both walking each pair's steps; products spanning the pair take its blocks (`_gmm_views`). A
-    `paired` matrix streams beside the first, its blocks times the same rows' (or `joined` rows') into a
-    second accumulator. With a balanced `tail` (a dense product's), the tiles past the whole waves share their
-    steps over the programs, the program walking a tile's first step adding its partials and storing it
-    (`tail.Tail`, `mosaic.Family.fixed_up`), once a configuration; `chained` on: `guarded_walk`'s (a replay:
-    no products of the model's)."""
+    """Dew: `gmm` on its family's bundle (`family_of`), owning the operands' streams, their staging and the
+    stores (`mosaic.Family.persist`): `tiles.warpgroups` consumer roles, each its share of the rows by all the
+    columns, one MMA a step (two: CUTLASS's cooperative split). Each consumer's prologue rewrites
+    its share of the rows' slot, its epilogue takes its share of each side tile. `lhs` is padded; `table` is
+    `tile_groups`' at the pair's rows (`gmm`). At `tiles.cluster` 2 a pair of multiprocessors runs two row
+    tiles of one group, loading its matrix block once (`Family.streams`' multicast), both walking each pair's
+    steps; products spanning the pair take its blocks (`_gmm_views`). A `paired` matrix streams beside the
+    first, its blocks times the same rows' (or `joined` rows') into a second accumulator. With a balanced
+    `tail` (a dense product's), the tiles past the whole waves share their steps over the programs, the last
+    program to arrive at a tile adding its partials and storing it (`tail.Tail`, `mosaic.Family.fixed_up`);
+    `chained` on: `guarded_walk`'s (a replay: no products of the model's)."""
     family = family_of(tiles, _products_dtype(lhs, {'matrix': rhs}, packed_rows))
     decode = packed_format or packing.decode_of(lhs.dtype, rhs.dtype)
     (prologue, prologue_axes, epilogue, epilogue_axes), (prologue_operands, epilogue_operands) = hooks, sides
@@ -466,7 +466,8 @@ def _gmm_mainloop(lhs, rhs, table, shape: tuple, *, tiles: Tiles, transpose_rhs:
             _gmm_stepped_at, family=family, tiles=tiles, dtype=lhs.dtype, prologue=(prologue, prologue_axes),
             matrices=matrices, transpose=(transpose_lhs, transpose_rhs), interpret=bool(interpret),
             mx=mx_scales is not None, packed_rows=packed_rows, packed_format=packed_format, dense=dense,
-            chosen=bounded, scaled=(step_scales is not None, scale_per, block_n), exact_sums=exact_sums)
+            chosen=bounded, scaled=(step_scales is not None, scale_per, block_n), exact_sums=exact_sums,
+            held=prefetch_held(tiles, k, lhs.dtype, generation.gpu_target()))
         def scope(side_smems, side_barriers, fixed_smems, fixed_barriers, decoded, *, streams):
             sides = tuple(zip(side_gmems, epilogue_axes, side_smems, side_barriers, strict=True))
             awaits = _SideAwaits(family, sides, early=bool(sides) and tail is None and family.turns == 1)
@@ -568,7 +569,7 @@ def _chained_walked(chained: tuple, tiles: Tiles, dtype, transpose_lhs: bool, de
 def _gmm_stepped_at(wg, tile, *, family: mosaic.Family, tiles: Tiles, dtype, prologue: tuple, matrices: dict,
                     transpose: tuple, interpret: bool, mx: bool, packed_rows: bool, scaled: tuple,
                     exact_sums: bool, dense: bool = False, chosen=None, packed_format: str | None = None,
-                    **refs) -> tuple[Callable, Callable | None]:
+                    held: bool = False, **refs) -> tuple[Callable, Callable | None]:
     """Dew: consumer `wg`'s step of `tile` (`_gmm_step`), idleness, row bound (`_row_bound`), and prefetch."""
     rows = pl.ds(tiles.share_row(wg), tiles.share)
     (hook, hook_axes), (transpose_lhs, transpose_rhs) = prologue, transpose
@@ -585,20 +586,32 @@ def _gmm_stepped_at(wg, tile, *, family: mosaic.Family, tiles: Tiles, dtype, pro
         family, matrices=len(matrices), prologue=hook, scaled=refs.get('decoded') is not None or mx,
         chained=chosen is not None, interpret=interpret,
         transposed=(transpose_lhs or packed_rows, transpose_rhs),
-        summed=exact_sums and not family.sums_in_persist)
-    return step, _gmm_prefetch(step_family, matrices, rows) if prefetching else None
+        summed=exact_sums and not family.sums_in_persist, held=held)
+    return step, _gmm_prefetch(step_family, matrices, rows, transpose_rhs) if prefetching else None
 
 
 def prefetches(family: mosaic.Family, *, matrices: int, prologue, scaled: bool, chained: bool,
-               interpret: bool, transposed: tuple[bool, bool], summed: bool) -> bool:
+               interpret: bool, transposed: tuple[bool, bool], summed: bool, held: bool) -> bool:
     """Dew: whether a `gmm` walk reads a step's first fragments under the previous step's last product
-    (`_gmm_prefetch`, `Transport.prefetches_fragments`): plain, unscaled, unchained, compiled, untransposed
-    (transposed-RHS prefetch regressed A100 deep-K gate_up dX by +32-34% in M-FS-53-a100 & M-NG-2-a100), and
-    tensor-core summed."""
+    (`_gmm_prefetch`, `Transport.prefetches_fragments`): plain, unscaled, unchained, compiled and
+    tensor-core summed, its rows untransposed, and its matrix untransposed or its tile's panels `held` in L2
+    (`pricing.prefetch_held`: an A100's input gradients to 10,240 deep faster with it, those from 24,576
+    deep slower, row 14427)."""
     return (family.prefetches_fragments and matrices == 1 and prologue is None and not scaled and not chained
-            and not interpret and not any(transposed) and not summed)
-# `tgmm` does not prefetch fragments across steps on `mma.sync` (`M-NG-45-a100` 20261123T015937Z: dW
-# geomean 1.019x, 9/13 slower, 4B key +11.6%, confirming `FS-DENSE-AB1`).
+            and not interpret and not transposed[0] and (held or not transposed[1]) and not summed)
+
+
+def tgmm_prefetches(family: mosaic.Family, tiles: Tiles, rows: int, dtype, target, *, dense: bool, prologue,
+                    scaled: bool, exact_sums: bool, interpret: bool) -> bool:
+    """Dew: whether a `tgmm` walk of `rows` reads a step's first fragments under the previous step's last
+    product (`_walked_gradient`'s `prefetch`): a plain step's, its products summed by the tensor cores,
+    unscaled, compiled, with no prologue and a `dense` call's steps whole (its rows filling every step), so
+    a step's staging (`_tgmm_staged`) is the same at every index, and its tile's panels held in L2
+    (`pricing.prefetch_held`): every kernel gradient of an A100's scoreboard faster with it, at cuBLAS's
+    time (row 14427)."""
+    return (family.prefetches_fragments and dense and rows % tiles.block_k == 0 and prologue is None
+            and not scaled and not (exact_sums and not family.sums_in_persist) and not interpret
+            and prefetch_held(tiles, rows, dtype, target))
 
 
 def _gmm_streamed(paired, scales, joined) -> tuple[dict, tuple]:
@@ -1638,14 +1651,14 @@ def _rows_of(slots, matrices: dict, mine_rows, transpose_lhs: bool) -> dict:
             for name, stream in matrices.items()}
 
 
-def _gmm_prefetch(family: mosaic.Family, matrices: dict, rows) -> Callable:
-    """Dew: the walk's prefetch of a plain `_gmm_step`'s slots (`prefetches_fragments`): untransposed rows
-    and matrix only (`prefetches`)."""
+def _gmm_prefetch(family: mosaic.Family, matrices: dict, rows, transpose_rhs: bool) -> Callable:
+    """Dew: the walk's prefetch of a plain `_gmm_step`'s slots (`prefetches_fragments`): its untransposed
+    rows and its matrix in the step's own orientation (`prefetches`)."""
     (name,) = matrices
 
     def prefetch(slots):
         rows_of = _rows_of(slots, matrices, rows, transpose_lhs=False)
-        oriented = _oriented(slots, matrices, transpose_rhs=False)
+        oriented = _oriented(slots, matrices, transpose_rhs=transpose_rhs)
         return family.first_fragments(rows_of[name], oriented[name])
 
     return prefetch
@@ -1963,16 +1976,14 @@ def _tgmm_streamed(operands: tuple, groups: tuple, shape: tuple, *, tiles: Tiles
     """Dew: `tgmm`'s product at a tile `tiles.warpgroups` consumer roles compute, each its share of the depth
     by all the columns, one MMA a step (two cooperative; ping-pong: a tile whole), on its instruction family's
     bundle (`family_of`), its streams running across the persistent loop's tiles where the family streams so
-    (the next tile's first row blocks load while the consumers store this one, which a group's few rows, a
-    tile's few steps, make most of the time). Each consumer reads its depth share of the rows' stage, which it
-    prepares (the prologue, the neighbouring groups' rows zeroed), and the whole cotangent's, a column share
-    of which each zeroes, waiting for the other's where a group boundary falls in the step; an `unstaged`
-    stage (`rows_unstaged`) is read as loaded, prepared by none and met at no boundary. A side operand with
-    rows streams beside the operands; one without is loaded once a tile. One multiprocessor a tile, but where
-    a dense call's last wave is balanced (`tail`): a tile then walked by several programs in turn, each but
-    its first program's leaving its fp32 partial in a workspace and signalling a semaphore, which the first
-    waits on and adds before storing the tile. Interpreted, one program walks every program's tiles in turn
-    (the interpreter runs its programs one after another, each paying its own setup), a balanced tail's
+    (the next tile's first row blocks loading while the consumers store this one). Each consumer reads its
+    depth share of the rows' stage, which it prepares (the prologue, the neighbouring groups' rows zeroed),
+    and the whole cotangent's, a column share of which each zeroes, waiting for the other's where a group
+    boundary falls in the step; an `unstaged` stage (`rows_unstaged`) is read as loaded, prepared by none and
+    met at no boundary. A side operand with rows streams beside the operands; one without is loaded once a
+    tile. One multiprocessor a tile, but where a dense call's last wave is balanced (`tail`): a tile then
+    walked by several programs in turn, each leaving its fp32 partial and the last to arrive adding them
+    before storing the tile. Interpreted, one program walks every program's tiles in turn, a balanced tail's
     programs ordered so no semaphore is needed (`tail.ordered`). `operands` are padded, then each one's gather
     table (or None); `groups` `group_blocks`' (`tgmm`) at `origin`, each group's steps from its first row
     rounded down to it (`boundaries.step_origin`), `shape` its unpadded rows' and output's extents; `dense`,
@@ -1996,8 +2007,9 @@ def _tgmm_streamed(operands: tuple, groups: tuple, shape: tuple, *, tiles: Tiles
                                    prologue_dtypes=_dtypes_of(prologue_operands), out_dtype=out_dtype,
                                    k_major=k_major, step_scaled=step_scales is not None,
                                    whole=stores_whole(m, block_m))
-    unrolled = _gradient_unrolled(family, unstaged=unstaged, exact_sums=exact_sums,
-                                  scaled=step_scales is not None)
+    prefetching = tgmm_prefetches(family, tiles, rows, lhs.dtype, generation.gpu_target(), dense=dense,
+                                  prologue=prologue, scaled=step_scales is not None, exact_sums=exact_sums,
+                                  interpret=bool(interpret))
 
     def body(sizes_gmem, starts_gmem, ends_gmem, blocks_gmem, block_starts_gmem, order_gmem, lhs_gmem,
              rhs_gmem, *refs):
@@ -2041,14 +2053,17 @@ def _tgmm_streamed(operands: tuple, groups: tuple, shape: tuple, *, tiles: Tiles
                     halves=halves)
                 scaling = scales_of.scaling(step_scales is not None, 1, block_n, 0, mine_depth)
                 return _walked_gradient(family, walk, staged_at, allocations.held, exact_sums,
-                                        bool(interpret), scaling, family.summed_window(tiles.block_k))
+                                        bool(interpret), scaling, family.summed_window(tiles.block_k),
+                                        prefetching=prefetching)
 
             finish = functools.partial(_tgmm_finished, family=family, tiles=tiles, m=m, o_gmem=o_gmem,
                                        partials=None if tail is None else (workspace, ready, pairs))
             walks = (walk.slots,) if tail is None else (tail.segments, pairs)
             family.persist(streams, walks, schedule, issue, finish, consumers=consumers,
                            axis="programs", outputs=allocations.outputs, interpret=bool(interpret),
-                           in_flight=family.in_flight, unrolled=unrolled, pingpong=tiles.pingpong,
+                           in_flight=family.in_flight, pingpong=tiles.pingpong,
+                           unrolled=_gradient_unrolled(family, unstaged=unstaged, exact_sums=exact_sums,
+                                                       scaled=step_scales is not None),
                            producer=tiles.producers.of(TGMM), exchanged=allocations.exchanged,
                            chunks=tiles.stated(allocations.outputs, family), whole=allocations.whole,
                            **_summed(family, tiles, exact_sums, allocations.held),
@@ -2334,7 +2349,7 @@ def _staged_halves(family: mosaic.Family, stages: list, group: tuple, mine: tupl
 
 
 def _walked_gradient(family: mosaic.Family, walk, staged, held: tuple, exact_sums: bool, interpret: bool,
-                     scaling=None, window: int = 1):
+                     scaling=None, window: int = 1, prefetching: bool = False):
     """Dew: a streamed kernel gradient tile's steps (`walk`, a tile's of `mosaic.Family.persist`;
     `staged(index, slots)` their operands), summed into an fp32 tile of `shape`: as the tensor cores add, or
     with `exact_sums` each step's product summed apart and added into the running sum by an IEEE add (a
@@ -2368,10 +2383,16 @@ def _walked_gradient(family: mosaic.Family, walk, staged, held: tuple, exact_sum
         running, _ = walk(exact_step, family.zeros(shape), ())
         return running
 
-    def step(index, slots, nothing, accumulators):
+    def step(index, slots, nothing, accumulators, prefetched=None, boundary=None):
         (acc,) = accumulators
         lhs, rhs = staged(index, slots)
+        if boundary is not None:
+            acc, following = family.products_across(acc, lhs, rhs, prefetched, boundary)
+            return (nothing, (acc,)), following
         return nothing, (family.products(acc, lhs, rhs),)
 
-    _, (summed,) = walk(step, None, held)
+    # A prefetching walk (`tgmm_prefetches`) reads its next step's first fragments under this step's last
+    # product, its staging the same at every step.
+    prefetch = {'prefetch': lambda slots: family.first_fragments(*staged(0, slots))} if prefetching else {}
+    _, (summed,) = walk(step, None, held, **prefetch)
     return summed

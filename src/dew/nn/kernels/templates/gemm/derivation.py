@@ -261,16 +261,17 @@ def _held_tile(block_n: int, held_rows: int, *, role: int, steps: list[int], sha
     shared cost model (`_tile_cost`), and whether it stages deep enough to stay busy (those its family loads
     ahead, beside the one consumed and those it keeps in flight); a column-local epilogue's ring short of
     that depth, or one its consumers feed at it on a synchronous issuer, deepened where a smaller staging of
-    its outputs leaves room (`_ring_staged`). A deep walk, whose operand panels (`_beyond_l2`) outgrow what L2
-    keeps for the walks beside it, takes the deepest step whose ring holds the depth the shallowest step's
-    busy ring holds: an A100's 8192 x 51200 -> 5120 input gradient at 128 x 128 ran 1.82x cuBLAS at 32-deep
-    steps, five stages, and 1.12x at 64-deep, two (M-NG-117)."""
+    its outputs leaves room (`_ring_staged`). A deep walk, whose operand panels outgrow what L2 keeps for the
+    walks beside it (`pricing.panel_share` past one), takes the deepest step whose ring holds the depth the
+    shallowest step's busy ring holds: an A100's deep input gradient at 128 x 128 ran far faster at 64-deep
+    steps, two stages, than at 32-deep, five."""
     family = layouts[0]
     busy = 1 + family.loads_ahead + family.in_flight
     fallback = None
     best: tuple[tuple[float, float], Tiles] | None = None
     for block_m in range(held_rows, 0, -role):
-        deep = _beyond_l2(block_m, block_n, depth, itemsize, target)
+        share = pricing.panel_share(block_m, block_n, depth, itemsize, target)
+        deep = share is not None and share > 1
         for step in steps:
             def launches_of(layout, block_m=block_m, step=step):
                 shape = shaped(layout, block_m, block_n, step)
@@ -308,19 +309,6 @@ def _held_tile(block_n: int, held_rows: int, *, role: int, steps: list[int], sha
     if best is not None:
         return best[1], True
     return fallback, False
-
-
-def _beyond_l2(block_m: int, block_n: int, depth: int | None, itemsize: int, target) -> bool:
-    """Whether a tile's operand panels, its rows' and its columns' blocks over the call's whole `depth`,
-    outgrow one L2 partition of `target` (its L2 over `GpuTarget.l2_partitions`): False where either is
-    unknown. On an A100 a 128 x 128 tile's bf16 panels at 20 MiB (8192 x 40960 -> 5120 input gradient) ran
-    1.105x cuBLAS at 32-deep steps, at 22.5 MiB (46080 deep) 1.682x, its L2 hit 57.7% against 78.9% at
-    64-deep steps, its DRAM bytes 26.8 GB against 9.1 GB (M-NG-117, GEMM-A28/A29/A30); the 64-deep tile's
-    panels pass a partition too and hold to 800 steps, so what the cliff is beyond the partition's bytes is
-    not established (M-NG-118)."""
-    if depth is None or target.l2_bytes is None or target.l2_partitions is None:
-        return False
-    return (block_m + block_n) * depth * itemsize > target.l2_bytes // target.l2_partitions
 
 
 def _ring_staged(tile: Tiles, layout: mosaic.Family, outputs: tuple, *, candidate: Callable,

@@ -229,7 +229,10 @@ class _Mosaic(tiling.TilesTemplate, _GroupedLaunch[tiling.Tiles]):
                                         rhs_transposed=self._matrix_transposed(ba),
                                         lhs_retained=ba.arguments.get('paired') is not None)
         if not self.STAGED_ROWS:
-            plain += pricing.prefetch_registers(family, config, ba=ba)
+            plain += pricing.prefetch_registers(family, config, ba=ba, target=target)
+        elif not merging:
+            # A merging tail's walk is no dense call's stated one, so it prefetches nothing (`tgmm`).
+            plain += pricing.tgmm_prefetch_registers(family, config, ba=ba, target=target)
         plain += pricing.bounded_registers(family, config, dtype, dense=bool(ba.arguments.get('dense')),
                                            staged_rows=self.STAGED_ROWS)
         accumulator = -(-config.share * columns // resources.THREADS)

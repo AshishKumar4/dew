@@ -675,9 +675,38 @@ def granular_tile(family: mosaic.Family, config: "Tiles", dtype, *, target,
     return tensor <= limit and resources.tensor_memory_allocated(tensor) * config.programs <= limit
 
 
-def prefetch_registers(family: mosaic.Family, config: "Tiles", *, ba) -> int:
+def panel_share(block_m: int, block_n: int, depth: int | None, itemsize: int, target) -> float | None:
+    """A tile's operand panels, its rows' and its columns' blocks over the call's whole `depth`, as a share
+    of one L2 partition of `target` (its L2 over `GpuTarget.l2_partitions`); None where either is unknown.
+    On an A100 a 128 x 128 tile's bf16 panels past a whole partition ran its 32-deep steps' walk far slower
+    than its 64-deep one's, its L2 hits falling and its DRAM bytes rising: `derivation.derived` takes the
+    deepest step past one. The 64-deep tile's panels pass a partition too and hold, so what the cliff is
+    beyond the partition's bytes is not established."""
+    if depth is None or target.l2_bytes is None or target.l2_partitions is None:
+        return None
+    return (block_m + block_n) * depth * itemsize / (target.l2_bytes // target.l2_partitions)
+
+
+PREFETCHED_SHARE = 0.5
+"""The most of an L2 partition a tile's panels may take (`panel_share`) for a gradient's walk to read a
+step's first fragments under the step before's last product where an operand is read transposed
+(`mosaic_gpu.prefetches`). On an A100 at 8192 tokens every kernel gradient (a quarter of a partition) and
+the input gradients to 10,240 deep (a quarter) ran faster with the prefetch, those from 24,576 deep (past
+half) slower, the prefetching walk's L2 hits falling and its DRAM bytes rising (row 14427). Why a
+prefetching walk loses its L2 sooner is not established; the share sits between the measured sides."""
+
+
+def prefetch_held(config: "Tiles", depth: int | None, dtype, target) -> bool:
+    """Whether a walk of `config`'s tile over `depth` keeps its panels within `PREFETCHED_SHARE` of an L2
+    partition, so a transposed operand's walk prefetches its fragments (`mosaic_gpu.prefetches`)."""
+    share = panel_share(config.block_m, config.block_n, depth, jnp.dtype(dtype).itemsize, target)
+    return share is not None and share <= PREFETCHED_SHARE
+
+
+def prefetch_registers(family: mosaic.Family, config: "Tiles", *, ba, target) -> int:
     """Extra registers held across a prefetching `mma.sync` step boundary (`products_across`): +16 regs at
-    32-deep steps, or +32 regs at 64-deep steps (rows 5271, 11986)."""
+    32-deep steps, or +32 regs at 64-deep steps (rows 5271, 11986), where a `gmm` walk prefetches
+    (`mosaic_gpu.prefetches`)."""
     from . import mosaic_gpu
 
     if not family.prefetches_fragments:
@@ -689,11 +718,37 @@ def prefetch_registers(family: mosaic.Family, config: "Tiles", *, ba) -> int:
     trans_lhs = (bool(ba.arguments.get('packed_rows')) or bool(ba.arguments.get('trans_lhs'))
                  or config.swapped)
     trans_rhs = bool(ba.arguments.get('trans_rhs')) or config.swapped
+    tokens = ba.arguments['tokens']
     active = mosaic_gpu.prefetches(
         family, matrices=1 + (ba.arguments.get('paired') is not None), prologue=hooks.prologue,
         scaled=scaled, chained=bool(ba.arguments.get('chained')), interpret=interpret,
-        transposed=(trans_lhs, trans_rhs), summed=summed)
-    return (32 if config.block_k > 32 else 16) if active else 0
+        transposed=(trans_lhs, trans_rhs), summed=summed,
+        held=prefetch_held(config, tokens.shape[-1], tokens.dtype, target))
+    return _prefetched_registers(config) if active else 0
+
+
+def tgmm_prefetch_registers(family: mosaic.Family, config: "Tiles", *, ba, target) -> int:
+    """`prefetch_registers` of a `tgmm` walk, where it prefetches (`mosaic_gpu.tgmm_prefetches`): a dense
+    call's, its rows (`ba`'s tokens) filling its steps whole."""
+    from . import mosaic_gpu
+
+    if not family.prefetches_fragments:
+        return 0
+    tokens = ba.arguments['tokens']
+    rows = tokens.shape[0]
+    # A split kernel gradient's runs are whole steps no dense call states (`mosaic_gpu._tgmm_split`), so
+    # its walk prefetches nothing.
+    active = mosaic_gpu.tgmm_prefetches(
+        family, config, rows, tokens.dtype, target,
+        dense=bool(ba.arguments.get('dense')) and config.splits == 1,
+        prologue=ba.arguments['hooks'].prologue, scaled=bool(ba.arguments.get('step_scales')),
+        exact_sums=bool(ba.arguments.get('exact_sums')), interpret=bool(ba.arguments['interpret']))
+    return _prefetched_registers(config) if active else 0
+
+
+def _prefetched_registers(config: "Tiles") -> int:
+    """The registers a prefetching step boundary holds beyond its tile's (`prefetch_registers`)."""
+    return 32 if config.block_k > 32 else 16
 
 
 def bounded_registers(family: mosaic.Family, config: "Tiles", dtype, *, dense: bool,
