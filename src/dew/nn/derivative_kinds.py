@@ -108,6 +108,14 @@ class KernelGlue:
     layout: Callable | None = dataclasses.field(default=None, compare=False)
 
 
+def undeclared[K](kind: K) -> K:
+    """`kind`'s classification alone, every statement of its span's call dropped: a protected span's named
+    operation (`computes`), statement and statics, a launch's statement, statics and layout. What a span is
+    bound with once its body or its operands no longer hold what those state: one whose operands a lifted
+    value leads (`dew.nn.derivatives.marked`), one a wide pullback widened (`dew.nn.widening`)."""
+    return type(kind)() if isinstance(kind, Protected | KernelGlue) else kind
+
+
 @dataclasses.dataclass(frozen=True)
 class Algebra:
     """A derivative written only to restructure algebra, which the pass rewrites freely and the engine

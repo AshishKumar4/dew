@@ -980,9 +980,9 @@ def _portable_pullback(portable: Callable, operands, cotangent, live: tuple[int,
     """`portable`'s pullback at `operands` of its outputs' `cotangent`, the function whose tangent
     `linear_tangent`'s pulled rule takes (a higher order's): the cotangents of the operands' leaves at `live`
     (as the reverse pass's `backward` takes them), every operand's where None; an output no reverse pass
-    reached (None, with `zero_cotangents`) pulled back as zeros of its type (`_unreached_zeros`). `wide` (a
-    bound launch's `wide_orders`, its cotangents live) sums its routes as the launch's first order does
-    (`widening.wide_pullback`), JAX's own VJP else."""
+    reached (None, with `zero_cotangents`) pulled back as zeros of its type, from the outputs the pullback's
+    own vjp traced. `wide` (a bound launch's `wide_orders`, its cotangents live) sums its routes as the
+    launch's first order does (`widening.wide_pullback`), JAX's own VJP else."""
     import jax
 
     from dew.nn import programs, widening
@@ -997,8 +997,8 @@ def _portable_pullback(portable: Callable, operands, cotangent, live: tuple[int,
     def typed(*values):
         return jax.tree.leaves(portable(*fill(values)))
 
-    arrived = _unreached_zeros(cotangent, portable(*operands)) if zero_cotangents else cotangent
-    return tuple(widening.wide_pullback(typed, moving, jax.tree.leaves(arrived)))
+    arrived = jax.tree.leaves(cotangent, is_leaf=lambda each: each is None)
+    return tuple(widening.wide_pullback(typed, moving, arrived))
 
 
 def _unreached_zeros(cotangent, outputs):

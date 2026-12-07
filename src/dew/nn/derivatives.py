@@ -56,6 +56,7 @@ from dew.nn.derivative_kinds import (
     Surrogate,
     TangentKind,
     marked_call_p,
+    undeclared,
 )
 
 if TYPE_CHECKING:
@@ -899,7 +900,7 @@ def marked[Result](kind: Kind, function: Callable[..., Result], *,
             # A launch's layout calls its meaning over the span's own arrays: a span with lifted operands
             # leading them is no call of its meaning, so it is declared as none.
             if isinstance(kind, KernelGlue) and kind.layout is not None:
-                span_kind = dataclasses.replace(kind, declared=None, statics=(), layout=None)
+                span_kind = undeclared(kind)
             lifted = [const for const, is_held in zip(closed.consts, held, strict=True) if is_held]
             closed = closed.replace(
                 constvars=[var for var, is_held in zip(closed.constvars, held, strict=True) if not is_held],

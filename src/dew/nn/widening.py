@@ -17,7 +17,7 @@ from jax._src.interpreters import partial_eval
 from jax._src.lax import parallel as jax_parallel
 from jax.core import ShapedArray
 
-from dew.nn.derivative_kinds import marked_call_p
+from dew.nn.derivative_kinds import marked_call_p, undeclared
 from dew.nn.programs import bodies, bound, called, computed, with_bodies, with_bodies_of
 
 NARROW = (jnp.dtype(jnp.bfloat16), jnp.dtype(jnp.float16))
@@ -69,10 +69,14 @@ def wide_pullback(fn: Callable[..., list], primals: Sequence, cotangents: Sequen
     policy, their routes rounded as the program states them: an equation the widening does not enter (a
     loop's, a custom VJP's backward (`custom_lin`) or a custom rule's primal, a custom batching rule:
     `_typed_bound`) and a collective (`COLLECTIVES`: a psum across devices among them), a typed boundary whose
-    operands, communication and rounding stay its program's, a local sum its value reaches upcasting it."""
-    _, pull = jax.vjp(fn, *primals)
-    closed = jax.make_jaxpr(pull)(list(cotangents))
-    pulled = _widened(closed.jaxpr, closed.consts, list(cotangents), [True] * len(cotangents),
+    operands, communication and rounding stay its program's, a local sum its value reaches upcasting it. An
+    output no reverse pass reached (its cotangent None) pulls back zeros of its type, the output's own as
+    this vjp traced it (its sharding and manual axes)."""
+    outputs, pull = jax.vjp(fn, *primals)
+    arrived = [jnp.zeros_like(output) if cotangent is None else cotangent
+               for cotangent, output in zip(cotangents, outputs, strict=True)]
+    closed = jax.make_jaxpr(pull)(arrived)
+    pulled = _widened(closed.jaxpr, closed.consts, arrived, [True] * len(arrived),
                       [False] * len(closed.jaxpr.outvars), {})
     return [cotangent.astype(primal.dtype) for cotangent, primal in zip(pulled, primals, strict=True)]
 
@@ -107,8 +111,14 @@ pairs."""
 
 WIDENED_CALLS = (jcore.primitives.remat_p, jcore.primitives.jit_p, marked_call_p)
 """The calls whose bodies the widening enters (`_widened_call`), each bound again as the call it was with its
-own parameters: a checkpoint's barrier, a jit's shardings and layouts, and a marked span's kind (a declared
-tangent's rule, which a pass reads by its kind, never by its arithmetic); any other call is bound typed."""
+own parameters: a checkpoint's barrier, a jit's shardings and layouts, and a marked span's classification (a
+declared tangent's rule, which a pass reads by its kind, never by its arithmetic); any other call is bound
+typed."""
+
+NARROWED_BODIES = (*WIDENED_CALLS, jax.lax.cond_p)
+"""The equations whose programs `narrowed_products` narrows within them: the calls the widening keeps
+(`WIDENED_CALLS`) and a branch's; a loop's body, a custom rule's primal and a native kernel's stay as
+written."""
 
 
 def _sums(equation: jcore.JaxprEqn, tangents: Sequence[bool]) -> bool:
@@ -237,8 +247,10 @@ def _widened_call(equation: jcore.JaxprEqn, body: jcore.Jaxpr, given: list, tang
     wide value: bound again as the call it was, with its own parameters, over its body widened (`_widened`),
     so a checkpoint keeps its rematerialization and the barrier its lowering holds where it is
     `differentiated` (`jax.checkpoint` would bind a fresh one without it), a jit its operands' and results'
-    shardings and layouts, and a marked span its kind (its program its `call_jaxpr`, as
-    `dew.nn.derivatives.marked` binds one). A checkpoint's new constants lead its operands, each held too."""
+    shardings and layouts, and a marked span its kind's classification (its program its `call_jaxpr`, as
+    `dew.nn.derivatives.marked` binds one), every statement of its call dropped (`undeclared`): a widened body
+    computes no operation, meaning or layout its types stated. A checkpoint's new constants lead its operands,
+    each held too."""
     def widened(*operands):
         return _widened(body, body.consts, operands, tangents, wanted, memo)
 
@@ -247,7 +259,7 @@ def _widened_call(equation: jcore.JaxprEqn, body: jcore.Jaxpr, given: list, tang
     if equation.primitive is jcore.primitives.jit_p:
         return bound(equation, given, {**params, "jaxpr": closed})
     if equation.primitive is marked_call_p:
-        return bound(equation, given, {**params, "call_jaxpr": closed})
+        return bound(equation, given, {**params, "call_jaxpr": closed, "kind": undeclared(params["kind"])})
     held = params["prevent_cse"]
     held = (True,) * len(closed.consts) + held if isinstance(held, tuple) else held
     return bound(equation, [*closed.consts, *given], {
@@ -321,14 +333,15 @@ def narrowed_products(jaxpr: jcore.Jaxpr) -> jcore.Jaxpr:
     as the value it upcast; one an upcast's value moved to (`LAYOUT`), or one an upcast placed apart from
     its source (its `sharding`), is rounded back where it lies, exactly, its placement kept. A product
     reading any float32 value no upcast made, or stating its algorithm (a `DotAlgorithmPreset` names its
-    inputs' dtypes), is left as it is; `jaxpr` itself where none changes. Each program an equation runs
-    within it is narrowed too (`programs.bodies`: a jit a widened call keeps, a checkpoint's, a span's, a
-    branch's; row 15862), by its own binders: a value its caller upcast is a float32 binder there, read as
-    it is. A native kernel's body, which XLA never sees, stays as written."""
+    inputs' dtypes), is left as it is; `jaxpr` itself where none changes. Each program a call the widening
+    keeps or a branch runs within it is narrowed too (`NARROWED_BODIES`: a jit a widened call keeps, a
+    checkpoint's, a span's, a branch's; row 15862), by its own binders: a value its caller upcast is a
+    float32 binder there, read as it is. A loop's body, a custom rule's primal (whose rule's own programs
+    stay as they are) and a native kernel's body, which XLA never sees, stay as written."""
     exact: dict[jcore.Var, _Upcast] = {}
     equations, changed = [], False
     for equation in jaxpr.eqns:
-        if bodies(equation):
+        if equation.primitive in NARROWED_BODIES:
             params = with_bodies(equation.params, narrowed_products)
             if any(params[key] is not value for key, value in equation.params.items()):
                 equation = with_bodies_of(equation, params)

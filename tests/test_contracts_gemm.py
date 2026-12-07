@@ -1832,10 +1832,11 @@ def test_a_placed_upcast_a_product_reads_narrow_keeps_its_placement():
     np.testing.assert_array_equal(np.asarray(narrow), np.asarray(plain))
 
 
-def test_narrowing_reaches_every_body_xla_sees_and_leaves_a_kernels_as_written():
+def test_narrowing_reaches_the_bodies_the_widening_keeps_and_leaves_a_kernels_and_a_rules_as_written():
     """A product of two bf16 values' upcasts within a jit, a checkpoint and a marked span reads them in bf16
     once narrowed (`widening.narrowed_products`, by each body's own binders: row 15862), its sum float32;
-    within a Pallas kernel, whose body XLA never sees, it reads the float32 upcasts as written."""
+    within a Pallas kernel, whose body XLA never sees, and a custom rule's primal, whose rule is its own, it
+    reads the float32 upcasts as written."""
     from jax.experimental import pallas as pl
     from jax.extend import core as jcore
 
@@ -1849,15 +1850,21 @@ def test_narrowing_reaches_every_body_xla_sees_and_leaves_a_kernels_as_written()
     def kernel(x_ref, w_ref, out_ref):
         out_ref[...] = upcast_product(x_ref[...], w_ref[...])
 
+    ruled = jax.custom_jvp(upcast_product)
+    ruled.defjvp(lambda primals, tangents: (upcast_product(*primals),
+                                            upcast_product(tangents[0], primals[1])
+                                            + upcast_product(primals[0], tangents[1])))
+
     def program(x, w):
         launched = pl.pallas_call(kernel, out_shape=jax.ShapeDtypeStruct((8, 8), jnp.float32),
                                   interpret=True)(x, w)
         return (jax.jit(upcast_product)(x, w), jax.checkpoint(upcast_product)(x, w),
-                marked(Protected(), upcast_product)(x, w), launched)
+                marked(Protected(), upcast_product)(x, w), launched, ruled(x, w))
 
     operand = jnp.ones((8, 8), jnp.bfloat16)
     narrowed = widening.narrowed_products(jax.make_jaxpr(program)(operand, operand).jaxpr)
-    calls = {jcore.primitives.jit_p: "jit", jcore.primitives.remat_p: "checkpoint", marked_call_p: "span"}
+    calls = {jcore.primitives.jit_p: "jit", jcore.primitives.remat_p: "checkpoint", marked_call_p: "span",
+             jcore.primitives.custom_jvp_call_p: "rule"}
     read = {}
     for equation in narrowed.eqns:
         call = "kernel" if programs.opaque(equation) else calls.get(equation.primitive)
@@ -1866,7 +1873,41 @@ def test_narrowing_reaches_every_body_xla_sees_and_leaves_a_kernels_as_written()
                 (*(str(atom.aval.dtype) for atom in inner.invars[:2]), str(inner.outvars[0].aval.dtype))
                 for inner in programs.equations(body) if inner.primitive is jax.lax.dot_general_p)
     narrow, wide = ("bfloat16", "bfloat16", "float32"), ("float32", "float32", "float32")
-    assert read == {"jit": {narrow}, "checkpoint": {narrow}, "span": {narrow}, "kernel": {wide}}, read
+    assert read == {"jit": {narrow}, "checkpoint": {narrow}, "span": {narrow}, "kernel": {wide},
+                    "rule": {wide}}, read
+
+
+def test_a_widened_spans_kind_states_nothing_its_widened_body_does_not_hold():
+    """A launch whose meaning marks its product of a token's row read by two routes as a protected span
+    naming its operation (`Protected.computes`), which JAX differentiates as a call: the wide pullback enters
+    the span's transpose, so the routes' 256 and -255.5 sum to 0.5 where the span bound typed rounded
+    -255.5 to -256, and binds it with its classification alone (`derivative_kinds.undeclared`): its body's
+    cotangent is float32 where the operation it named returned bf16 rows, so it names none. The forward's
+    span, recomputed typed, keeps its name (row 13588's review)."""
+    from dew.nn import programs
+    from dew.nn.derivative_kinds import Protected, marked_call_p
+    from dew.nn.derivatives import marked, portable_formed
+
+    def product(rows, matrix):
+        return jnp.dot(rows.astype(jnp.float32), matrix.astype(jnp.float32))
+
+    def meaning(tokens, matrix):
+        return marked(Protected(computes=product), product)(tokens[jnp.asarray([0, 0])], matrix)
+
+    tokens, matrix = jnp.ones((1, 4), jnp.bfloat16), jnp.eye(4, 3, dtype=jnp.bfloat16)
+    cotangent = jnp.zeros((2, 3), jnp.float32).at[:, 0].set(jnp.asarray([256.0, -255.5]))
+
+    def pulled(tokens):
+        return jax.vjp(lambda tokens: portable_formed(meaning)(tokens, matrix), tokens)[1](cotangent)[0]
+
+    assert float(jax.jit(pulled)(tokens)[0, 0]) == 0.5
+    spans = {(tuple(equation.outvars[0].aval.shape), str(equation.outvars[0].aval.dtype),
+              equation.params["kind"].computes is product)
+             for equation in programs.equations(jax.make_jaxpr(pulled)(tokens).jaxpr)
+             if equation.primitive is marked_call_p and isinstance(equation.params["kind"], Protected)}
+    # The forward's product, its rows' shape by the matrix's columns, named; the transpose's rows' cotangent,
+    # widened to float32, unnamed.
+    assert spans == {((2, 3), "float32", True), ((2, 4), "float32", False)}, spans
 
 
 def test_an_fp8_codes_product_holds_every_order():
