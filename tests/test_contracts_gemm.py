@@ -1681,6 +1681,39 @@ def test_a_launchs_collective_route_stays_typed_beside_a_local_route():
 
 
 @pytest.mark.mesh(devices=2)
+def test_a_launchs_placed_parameter_gradient_is_reduce_scattered():
+    """A launch of `x w` bound by its meaning, its rows split over a data axis as fully sharded data
+    parallelism splits them and its weight split over it as its layout places it, stating that placement
+    (`Realization.placed`): the weight's gradient, a sum over the split rows, leaves its backward
+    reduce-scattered to the weight's placement, never summed whole by an all-reduce and sliced past the
+    gradients' formation tie (row 15877); a placement of another count of parameter leaves is refused."""
+    from jax.sharding import AxisType, NamedSharding, PartitionSpec
+    from sharded import collective_axes
+
+    from dew.nn.derivatives import Realization, Statement, bind
+
+    mesh = jax.make_mesh((2,), ("data",), axis_types=(AxisType.Auto,), devices=jax.devices()[:2])
+    split = NamedSharding(mesh, PartitionSpec("data"))
+
+    def product(x, w):
+        return jnp.dot(x, w, preferred_element_type=jnp.float32)
+
+    def compiled(placed):
+        launched = bind(Statement("test_a_portable_formed_rule_holds_every_order", meaning=product),
+                        Realization(product, launch=True, placed=placed))
+        x = jax.ShapeDtypeStruct((8, 16), jnp.float32, sharding=split)
+        w = jax.ShapeDtypeStruct((16, 4), jnp.float32, sharding=split)
+        with jax.set_mesh(mesh):
+            return jax.jit(lambda x, w: jax.grad(lambda w: launched(x, w).sum())(w),
+                           out_shardings=split).lower(x, w).compile()
+
+    found = {kind for kind, _ in collective_axes(compiled((PartitionSpec("data"),)), mesh, values=True)}
+    assert "reduce-scatter" in found and "all-reduce" not in found, found
+    with pytest.raises(ValueError):
+        compiled((PartitionSpec("data"), None))
+
+
+@pytest.mark.mesh(devices=2)
 def test_a_launchs_widened_jit_keeps_its_shardings():
     """A launch whose meaning holds a jit placing its result replicated over a split operand, reading it twice
     (a sum of routes in its reverse): its widened jit is bound again with its own shardings
