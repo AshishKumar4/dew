@@ -421,7 +421,11 @@ class RematLadder(nn.Module):
 
     @nn.nowrap
     def recompute_record(self) -> JSON:
-        return self.remat
+        """The stack's rung as a checkpoint records it: none at the ladder's foot (False, its class's
+        default), which states no remat, as a decoder's None does (`dew.training.memory.remat_stated`), so a
+        run's own remat (`FitPolicy.remat`) trains it; a rung it restores from none keeps its own
+        (`restored_remat`)."""
+        return None if self.remat is False else self.remat
 
     @nn.nowrap
     def recompute_more(self) -> Self | None:

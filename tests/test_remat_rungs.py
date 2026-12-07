@@ -241,6 +241,30 @@ def _steps_its_gradient(name: str, model, variables, inputs, **apply) -> None:
                     truth_fn=lambda *drawn: _stepped(judged(twin), wide, drawn, **apply))
 
 
+def test_a_diffusion_stack_at_its_ladders_foot_states_no_remat():
+    """A DiT at its class's default remat (False, its ladder's foot) records none, so a run's own remat trains
+    it rather than being refused beside a model stating one (`memory.remat_stated`, `Trainer`'s refusal of
+    two); one stating a rung records it, and a run stating its own beside it is refused (row 15537)."""
+    from dew.diffusion import presets
+    from dew.inputs import Field, InputSpec
+    from dew.nn.backbones.dit import SimpleDiT
+    from dew.objectives.diffusion import DiffusionObjective
+    from dew.training import FitPolicy
+    from dew.training.memory import remat_stated
+    from dew.training.trainer import _refuse_two_remats
+
+    def objective(**fields):
+        model = SimpleDiT(patch_size=4, emb_features=32, num_layers=1, num_heads=2, mlp_ratio=1, **fields)
+        return DiffusionObjective(model, presets.Flow(), InputSpec(Field("image", (8, 8, 3)), {}),
+                                  guidance=None, steps=2)
+
+    default, stated = objective(), objective(remat="dots")
+    assert (remat_stated(default), remat_stated(stated)) == (False, True)
+    _refuse_two_remats(default, FitPolicy(remat="full"))
+    with pytest.raises(ValueError):
+        _refuse_two_remats(stated, FitPolicy(remat="full"))
+
+
 @attending("reference")
 @pytest.mark.shared_setup("models", by=r"[a-z0-9_+]+(?:-[a-z0-9_+]+)*")
 @pytest.mark.parametrize("name", WITNESSED)
