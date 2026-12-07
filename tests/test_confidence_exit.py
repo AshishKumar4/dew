@@ -80,9 +80,10 @@ ARMS = {
                 lambda: JointSchemaHead(32, width=32, routing_layers=1, layers=1, heads=2, feedforward=64)),
 }
 """A request's every question in one row, each read under its labels at its own cue; a joint schema head,
-which pools each question's span; the labels over a loop that drives its own passes; and a joint schema read
-as its row's context, in a pass of the backbone's own its cross-attention reads, the head pooling each
-question's span from that pass."""
+which pools each question's span; the labels over a loop that drives its own passes, each judged by check 1;
+and a joint schema read as its row's context, in a pass of the backbone's own its cross-attention reads, the
+head pooling each question's span from that pass, which a server answers
+(`test_a_served_confidence_exit_answers_a_joint_schema_read_as_its_context`)."""
 
 
 def _objective(arm: str, dtype) -> DecisionObjective:
@@ -160,7 +161,7 @@ def _candidates(least: np.ndarray) -> list[float]:
 
 
 @attending("xla")
-@pytest.mark.parametrize("arm", list(ARMS))
+@pytest.mark.parametrize("arm", ["labels", "joint", "driven"])
 def test_a_confidence_exit_answers_each_row_at_its_first_pass_where_sure_and_its_last_where_not(arm):
     """Scoring under a confidence exit answers each row as the loop's first pass does where every answer of
     that pass is at least the threshold sure, and as its last pass does where not: its logits on par with
