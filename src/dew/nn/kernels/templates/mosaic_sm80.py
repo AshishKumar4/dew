@@ -1643,11 +1643,18 @@ class CpAsync(mosaic.Family[Pipeline, Streams, jax.Array]):
         if shape[1] % self.sliced_columns:
             raise ValueError(f"a staging of {shape[1]} columns holds no whole {self.sliced_columns}-column "
                              "slices of an accumulator")
+        return {"staging": self.added_staging((consumers, *shape)), "meeting": _meeting(consumers, interpret)}
+
+    def added_staging(self, shape: tuple[int, ...]):
+        """`added`'s fp32 staging of `shape` in `ADDED_TILE`s, its fragment stores and its rereads each
+        passing shared memory's banks once, where its rows are whole `ADDED_ROWS` and its columns whole
+        tiles (`_added_layout`); the family's own elsewhere."""
+        if shape[-2] % ADDED_ROWS or shape[-1] % ADDED_TILE[1]:
+            return super().added_staging(shape)
         # Mosaic GPU's transforms are protocol classes, which a type checker takes for no transform
         # (`swizzling.TILING`'s).
         tiled: tuple = (swizzling.TILING(ADDED_TILE),)
-        return {"staging": plgpu.SMEM((consumers, *shape), jnp.float32, transforms=tiled),
-                "meeting": _meeting(consumers, interpret)}
+        return plgpu.SMEM(shape, jnp.float32, transforms=tiled)
 
     def added_across(self, value: jax.Array, view, scratch: dict, wg, consumers: int,
                      interpret: bool) -> None:

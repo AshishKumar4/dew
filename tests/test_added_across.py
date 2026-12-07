@@ -87,3 +87,34 @@ def test_consumers_add_across_no_staging_their_rows_or_accumulators_slices_split
     family = mosaic_sm80.Mma(jnp.dtype(jnp.bfloat16), m_warps=2)
     with pytest.raises(ValueError):
         family.added_across_allocations(staged, 2, interpret=False)
+
+
+def _added(pre, *, interpret):
+    """`pre` plus a tile of ones of its shape on mma.sync's family at two warps of rows, added into it
+    (`CpAsync.added`) through the family's own staging for its adds (`CpAsync.added_staging`, the one the
+    attention launches allocate too)."""
+    family = mosaic_sm80.Mma(jnp.dtype(jnp.bfloat16), m_warps=2)
+
+    def body(pre_ref, out_ref):
+        out_ref[...] = pre_ref[...]
+        value = jnp.ones(pre.shape, jnp.float32)
+        if not interpret:
+            value = plgpu.layout_cast(value, family.layout)
+
+        def adds(smem) -> None:
+            family.added(value, out_ref, bool(interpret), smem=smem)
+
+        swizzling.run_scoped(adds, family.added_staging(pre.shape))
+
+    return plgpu.kernel(body, out_type=jax.ShapeDtypeStruct(pre.shape, jnp.float32), grid=(1,),
+                        grid_names=("sm",), compiler_params=plgpu.CompilerParams(), interpret=interpret)(pre)
+
+
+@INTERPRETS
+def test_a_tiles_adds_through_its_familys_staging_add_each_element_once():
+    """Interpreted: a tile's adds into one already holding values through the sm80 family's own staging for
+    them, every element its value plus one, and the same kernel compiled for an A100."""
+    pre = np.arange(32 * 64, dtype=np.float32).reshape(32, 64)
+    np.testing.assert_array_equal(np.asarray(_added(jnp.asarray(pre), interpret=INTERPRETED)), pre + 1)
+    lowered_for(functools.partial(_added, interpret=False), (jax.ShapeDtypeStruct(pre.shape, jnp.float32),),
+                "sm80").compile()
