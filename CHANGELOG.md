@@ -23,6 +23,18 @@ tools/changelog_releases.json, and a new entry goes under `## Unreleased`.
 
 - GPU lane sizing lists the requested test files across recorded device classes instead of walking every test record.
 
+- Dew's JAX build is 0.12.2.post12. On Linux, x86_64 and aarch64 alike, jaxlib and the CUDA and
+  PJRT plugins are post11's; jaxlib on macOS and Windows stays post7. A `custom_vjp` whose forward
+  rule is retraced for a new pattern of zero cotangents and raises no longer leaves a pullback kept
+  from an earlier pattern raising `Store empty`. A checkpoint name on one result of a multi-result
+  operation is kept, and a name on a call whose body launches a kernel marks that shared body
+  rather than a copy of it, so a model naming a launch's result in every layer lowers the launch
+  once. Mosaic GPU's named barriers take PTX's non-aligned forms, which PTX defines where roles meet
+  a barrier from branches of their own, and a store may opt out of its automatic barriers. Mosaic
+  GPU's max and min reductions take the parallelism budget its sums take and merge their partials
+  pairwise, where layouts with two reductions a thread ran one serial chain. The Pallas GPU
+  interpreter checks a repeated load's or store's transforms once.
+
 - Checkpoints write the arrays Orbax refuses through Orbax's public API and TensorStore, no longer
   through Orbax's private writer. These are a pipeline stage's rows that one host holds alone, and
   local-tier layouts where Orbax would skip a shard. The files keep Orbax's own layout, so Orbax reads
