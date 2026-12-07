@@ -136,7 +136,7 @@ def held_together(*trees) -> tuple:
     or cotangent fused into a wider expression), and, holding several, a transpose returns each's cotangent
     only with the others' formed: the rule's entry and exit (`with_cotangent_arrived`,
     `with_gradients_formed`), its tangents' (`with_tangents_formed`) and a projection's
-    (`dew.nn.kernels.xla_products._projection_formed`, row 15835)."""
+    (`dew.nn.kernels.xla_products.portable_projection`'s schedule, row 15835)."""
     leaves, tree = jax.tree.flatten(trees)
     floating = [index for index, leaf in enumerate(leaves) if _floating(leaf)]
     if not floating:

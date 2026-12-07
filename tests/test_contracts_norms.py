@@ -349,37 +349,40 @@ def test_a_bound_meanings_frozen_leaf_of_an_infinite_partial_leaves_its_moving_t
         np.testing.assert_array_equal(np.asarray(tangent), np.zeros((5,), np.float32))
 
 
-def test_a_live_tangent_with_no_direction_moving_is_its_outputs_symbolic_zeros():
-    """The live-leaf replay (`derivatives.live_tangent`, the binder's and a kernel's portable tangent's):
-    every direction a symbolic zero gives the output's symbolic zeros, typed as each output's tangent, never
-    an instantiated zero, which met the next infinite factor past the rule (`0 (0.5 / 0)`, NaN); the meaning
-    is never differentiated (row 15819: the binder instantiated `zeros_like`)."""
+def test_a_bound_meanings_rule_with_no_direction_moving_returns_its_values_symbolic_zeros():
+    """`dew.nn.derivatives.bind`'s registered tangent rule (`jax.custom_jvp.jvp`, which JAX's own dispatch
+    calls only with a direction moving) handed every direction a symbolic zero, as a transform of the rule
+    may: its tangent is its value's symbolic zero, typed as the value's tangent, never an instantiated zero,
+    which met the next infinite factor past the rule (`0 (0.5 / 0)`, NaN; row 15819: the binder made
+    `zeros_like` where a kernel's portable tangent made symbolic zeros, `derivatives.live_tangent` now
+    both's), and its value the realization's."""
     from jax.custom_derivatives import SymbolicZero
 
-    from dew.nn.derivatives import live_tangent
+    from dew.nn.derivatives import Realization, Statement, bind
 
-    def refused(*operands):
-        del operands
-        raise AssertionError("a tangent with no direction moving differentiated its meaning")
+    def rounded(x, b):
+        return (x * jnp.sqrt(b)).astype(jnp.bfloat16).astype(x.dtype)
 
-    operands = (jnp.ones((3,), jnp.bfloat16), jnp.zeros((2, 3), jnp.float32))
-    output = (jnp.ones((3,), jnp.bfloat16), jnp.ones((), jnp.float32))
-    zeros = tuple(SymbolicZero(jax.typeof(operand).to_tangent_aval()) for operand in operands)
-    found = live_tangent(refused, operands, zeros, output)
-    assert all(isinstance(zero, SymbolicZero) for zero in found), found
-    assert [zero.aval for zero in found] == [jax.typeof(value).to_tangent_aval() for value in output]
+    bound = bind(Statement("test_a_bound_meaning_holds_every_order", meaning=lambda x, b: x * jnp.sqrt(b)),
+                 Realization(rounded))
+    (x,) = normal_draw(3286, (5,))
+    frozen = jnp.zeros((5,), jnp.float32)
+    zeros = tuple(SymbolicZero(jax.typeof(operand).to_tangent_aval()) for operand in (x, frozen))
+    value, tangent = bound.jvp((x, frozen), zeros)
+    np.testing.assert_array_equal(np.asarray(value), np.asarray(rounded(x, frozen)))
+    assert isinstance(tangent, SymbolicZero), tangent
+    assert tangent.aval == jax.typeof(value).to_tangent_aval(), tangent.aval
 
 
 def test_held_together_holds_every_floating_leaf_a_lone_one_too_in_its_own_dtype():
-    """`derivatives.held_together` (the rule's entry and exit, its tangents', a projection's,
-    `xla_products._projection_formed`): a lone floating leaf through one barrier in its own dtype (a bf16
+    """`derivatives.held_together` (the rule's entry and exit, its tangents', a projection's schedule,
+    `xla_products.portable_projection`'s): a lone floating leaf through one barrier in its own dtype (a bf16
     direction kept bf16 before a derivative widens it), several through one barrier together, a symbolic
     zero and an integer leaf as they are, and trees with no floating leaf untouched, no barrier made (row
     15835: the projection's copy of the rule's barrier)."""
     from jax.custom_derivatives import SymbolicZero
 
     from dew.nn.derivatives import held_together
-    from dew.nn.kernels.xla_products import _projection_formed
 
     def barriers(function, *operands):
         closed = jax.make_jaxpr(function)(*operands)
@@ -389,12 +392,13 @@ def test_held_together_holds_every_floating_leaf_a_lone_one_too_in_its_own_dtype
     direction = jnp.ones((4,), jnp.bfloat16)
     sizes = jnp.ones((2,), jnp.int32)
     held = SymbolicZero(jax.typeof(jnp.ones((4, 3), jnp.float32)).to_tangent_aval())
-    # The symbolic zero passes as it is: the program returns the arrays beside it.
-    assert barriers(lambda d, s: _projection_formed(d, held, s)[::2], direction, sizes) == [["bfloat16"]]
+    # The projection's tangents, its kernel's a symbolic zero, which passes as it is: the program returns
+    # the arrays beside it.
+    assert barriers(lambda d, s: held_together(d, held, s)[::2], direction, sizes) == [["bfloat16"]]
     assert barriers(lambda d, k: held_together(d, k), direction, jnp.ones((4, 3), jnp.float32)) == [
         ["bfloat16", "float32"]]
     assert barriers(lambda s: held_together(s), sizes) == []
-    found = _projection_formed(held, sizes)
+    found = held_together(held, sizes)
     assert found[0] is held and found[1] is sizes
 
 
