@@ -2,6 +2,7 @@
 interpreted as a GPU on a CPU (its training step compiled within resources and under remat:
 tests/test_gemm_formed.py), and its selector's call site in `GatedMLP`."""
 
+import dataclasses
 
 import jax
 import jax.numpy as jnp
@@ -604,14 +605,14 @@ def test_grouped_gated_experts_selector_defaults_apart_and_honors_named_and_hand
                 assert not gated_mlp.fuses_grouped(wide_rows, (gate, down), None, hook)
 
 
-def test_a_grouped_mlps_declared_cell_is_its_own_geometry_alone(monkeypatch):
-    """A grouped gated expert MLP keys its own cell (`GatedCase.cell`): its device, dtype, the extents of the
-    tables its launches gather the rows and scatter their output by, whether its gathered rows are scaled,
-    its rows, its expert banks and its rung, its gated product an unclamped SwiGLU. A receipt declaring one
-    runs that call fused by default and no other: not the call gathering where the receipt's read sorted
-    rows, not other rows, not the same tokens routed to more experts each, not its rows scaled (each fused by
-    its own cell, so each is admitted and refused by its key alone), not a clamped or other gated product,
-    not inside a rung the receipt was not measured in."""
+def test_a_grouped_mlps_cell_is_its_own_geometry_alone():
+    """A grouped gated expert MLP keys its own cell (`GatedCase.cell`, the key a receipt declares in
+    `FUSED_CELLS`): its device, dtype, the extents of the tables its launches gather the rows and scatter
+    their output by, whether its gathered rows are scaled, its rows, its expert banks and its rung, its gated
+    product an unclamped SwiGLU. So a receipt for one call is read by no other: not the call gathering where
+    the receipt's read sorted rows, not other rows, not the same tokens routed to more experts each, not its
+    rows scaled, not inside another rung, and never a dense MLP's; a clamped gated product, or one under a
+    default matmul precision, keys no cell."""
     from dew.nn import gated_mlp
     from dew.nn.residuals import recomputing
 
@@ -627,24 +628,22 @@ def test_a_grouped_mlps_declared_cell_is_its_own_geometry_alone(monkeypatch):
              "gathered, top 2, scaled": {"rows": tokens, "gather": slots[2], "scatter": slots[2],
                                          "scaled_rows": True}}
 
-    def fused(rows=sorted_rows, **given):
-        return gated_mlp.fuses_grouped(rows, (gate, down), None, hook, **{"unclamped_swiglu": True, **given})
+    def cell(rows=sorted_rows, **given):
+        return gated_mlp.grouped_case(rows, (gate, down), None, hook,
+                                      **{"unclamped_swiglu": True, **given}).cell[1]
 
-    def declared(rows=sorted_rows, **given):
-        target, cell = gated_mlp.grouped_case(rows, (gate, down), None, hook, unclamped_swiglu=True,
-                                              **given).cell
-        assert cell is not None, given
-        monkeypatch.setitem(gated_mlp.FUSED_CELLS, (target, cell), (gated_mlp.FUSED, "a grouped receipt"))
-
-    # A cell is measured at the products' own precision, so none is read under a default one (the suite's).
-    with jax.default_matmul_precision(None), generation.assumed("sm90"):
-        names = list(calls)
-        assert not any(fused(**calls[name]) for name in names)
-        # Each call's own cell declared in turn: it runs fused, every call not yet declared still apart.
-        for at, name in enumerate(names):
-            declared(**calls[name])
-            assert fused(**calls[name]), name
-            assert not any(fused(**calls[later]) for later in names[at + 1:]), name
-        assert not fused(unclamped_swiglu=False)
-        with recomputing(()):
-            assert not fused()
+    # A dense MLP of the sorted call's rows and one expert's widths.
+    dense = dataclasses.replace(
+        gated_mlp.grouped_case(sorted_rows, (gate, down), None, hook, unclamped_swiglu=True), grouped=False,
+        kernels=tuple(jax.ShapeDtypeStruct(bank.shape[1:], bank.dtype) for bank in (gate, down)))
+    with generation.assumed("sm90"):
+        assert cell() is None, "a default matmul precision (the suite's) keys no cell"
+        # A cell is measured at the products' own precision.
+        with jax.default_matmul_precision(None):
+            cells = {name: cell(**given) for name, given in calls.items()}
+            assert None not in cells.values() and len(set(cells.values())) == len(calls), cells
+            assert cell(**calls["sorted"]) == cells["sorted"]
+            assert cell(unclamped_swiglu=False) is None
+            with recomputing(()):
+                assert cell() not in cells.values()
+            assert dense.cell[1] is not None and dense.cell[1] not in cells.values()
