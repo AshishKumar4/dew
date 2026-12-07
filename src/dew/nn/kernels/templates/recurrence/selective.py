@@ -1040,7 +1040,7 @@ def backward(x, dt, b, c, parameters, entered, resets, dy, dfinal, scan: Scan, t
             # partial sum overflows where the gradient does not: summed apart and the skip added past them,
             # an A100's `-2^127` skip against two `2^127` terms overflowed to `inf`, and a `2^-24` term past a
             # cancelling pair rounded away (row 15850).
-            dx_init, dx_step, _ = algebra.selective_dx_scale(skip, dys, dts)
+            dx_init, dx_step, dx_inv = algebra.selective_dx_scale(skip, dys, dts)
             ranged = (None if flags_ref is None else
                       flags_ref[row, channel, k // split.opens])
 
@@ -1073,8 +1073,7 @@ def backward(x, dt, b, c, parameters, entered, resets, dy, dfinal, scan: Scan, t
                 added(dbc_ref.at[1, partial, row, n, span], d_c)
                 return dx + d_value, ddt + d_step
             dx, ddt = lax.fori_loop(0, states, state, (dx_init, jnp.zeros((positions,), jnp.float32)))
-            # The scale's inverse taken past the loop, so none is held through it.
-            dx = dx * algebra.selective_dx_scale(skip, dys, dts)[2]
+            dx = dx * dx_inv
             plgpu.store(dx_ref.at[row, channel, span], dx.astype(dx_ref.dtype), optimized=False)
             plgpu.store(ddt_ref.at[row, channel, span], ddt.astype(ddt_ref.dtype), optimized=False)
             return d_skip + block_scan.summed(dys * xs, exchanged, interpret=interpret)

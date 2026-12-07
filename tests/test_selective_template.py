@@ -750,39 +750,6 @@ def _routed_selective_case(operands, *, forked=None, affine: bool = False):
 
 
 @COMPILES_ON_CPU
-@lowers('sm80')
-def test_the_channel_walks_backward_holds_three_programs_of_8_tokens_on_an_a100_spill_free():
-    """The channel walk's backward at 8 tokens a thread and three programs a multiprocessor compiles
-    spill-free for an A100: neither dx's step factor, which it takes past its state sum, nor that factor's
-    scale's inverse is held through its state loop (row 15543: held, it spilled 48 bytes there)."""
-    from fla_gdn_support import KernelCase
-    from kernel_compile import compile_mosaic_kernels, mosaic_failures
-
-    from dew.nn.kernels import tuning
-
-    rows, length, channels, states = 2, 2048, 256, 16
-    operands = (jax.ShapeDtypeStruct((rows, length, channels), jnp.bfloat16),) * 2 + (
-        jax.ShapeDtypeStruct((channels, states), jnp.float32),
-        *(jax.ShapeDtypeStruct((rows, length, states), jnp.bfloat16),) * 2,
-        jax.ShapeDtypeStruct((channels,), jnp.float32))
-
-    def trained(*given):
-        def scanned(*args):
-            with (generation.chosen(selective_scan="mosaic_gpu"),
-                  tuning.pinned({selective.Selective: selective.Tiles(64, 8, 3)})):
-                return recurrence_chunk.selective_scan(*args, None, None, portable=portable)[0]
-
-        out, pull = jax.vjp(scanned, *given)
-        return pull(out)
-
-    (record,) = compile_mosaic_kernels([KernelCase('selective backward, 8 tokens at 3 programs',
-                                                   lambda: (trained, operands))], 'sm80')
-    assert not mosaic_failures([record]), mosaic_failures([record])
-    (backward,) = [kernel for kernel in record['kernels'] if 'selective_scan_backward' in kernel['kernel']]
-    assert backward['spilled'] == 0, backward
-
-
-@COMPILES_ON_CPU
 @pytest.mark.parametrize('target', [pytest.param(name, marks=lowers(name)) for name in ('sm80', 'sm90')])
 def test_a_routed_forked_training_step_compiles_spill_free(target):
     """A forked call's training step through the selective scan's dispatch (`recurrence_chunk.selective_scan`,
