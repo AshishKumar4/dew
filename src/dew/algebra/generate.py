@@ -733,6 +733,8 @@ class _TangentCase:
     pulled: tuple
     pulled_cases: Cases
     made: dict
+    boths: dict = dataclasses.field(default_factory=dict, repr=False, compare=False)
+    """Each function `both` made, by the candidate it made it of."""
 
     @classmethod
     def of(cls, qualified: str, form: TangentForm, primals, made: dict) -> _TangentCase:
@@ -805,11 +807,16 @@ class _TangentCase:
         return outgoing
 
     def both(self, found: Callable) -> Callable:
-        """`found` (a candidate of `whole`'s outputs) sliced to its tangents, beside their transpose."""
+        """`found` (a candidate of `whole`'s outputs) sliced to its tangents, beside their transpose: one
+        function for each `found` (`boths`), so the gate holds one reference's values and truth at a draw
+        for every candidate judged against it (`admits`' `fixed`, which a new function each call missed)
+        and compiles it once."""
         from dew.algebra import tangents
 
-        sliced = tangents.sliced(found, self.count)
-        return tangents.with_transpose(sliced, len(self.primals), len(self.values))
+        if (made := self.boths.get(found)) is None:
+            sliced = tangents.sliced(found, self.count)
+            made = self.boths[found] = tangents.with_transpose(sliced, len(self.primals), len(self.values))
+        return made
 
     def standing(self, policy: str, function: Callable):
         """`function` (of the tangents alone) standing in for the site at this case while a form is chosen,
