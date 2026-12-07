@@ -21,6 +21,7 @@ from typing import TYPE_CHECKING, Literal, overload
 import jax
 import jax.numpy as jnp
 import numpy as np
+from jax.ad_checkpoint import checkpoint_name
 from jax.custom_derivatives import zero_from_primal
 
 from dew import _facts
@@ -51,6 +52,7 @@ from dew.nn.kernels.templates.attention import (
 )
 from dew.nn.kernels.templates.hooks import NO_HOOK, Hook, Side
 from dew.nn.precision import configured_precision, float32_einsum, two_product
+from dew.nn.residuals import Residual
 
 if TYPE_CHECKING:
     from dew.nn.kernels.templates import attention_algebra as algebra
@@ -254,10 +256,15 @@ def _attending(config: _Config, query: jax.Array, key: jax.Array, value: jax.Arr
 
 def _attend_forward(config: _Config, query: jax.Array, key: jax.Array, value: jax.Array, spans: KeySpans,
                     hooks: Hooks) -> tuple[jax.Array, Residuals]:
-    """The forward of a differentiated call, which keeps the residuals its backward reads."""
+    """The forward of a differentiated call, which keeps the residuals its backward reads, named
+    (`Residual.ATTENTION_KEPT`) so a remat policy saving them skips this forward's replay in the backward:
+    `H (4 Dv + 24)` bytes a token, its split sums fp32 beside six 4-byte row values (its peaks, totals and
+    anchors and the `Split`'s three); and its output, which an output hook taken
+    past the call reads in its own backward (`attend`'s `output_hooked_rows`, a gated layer's gate), `H Dv`
+    of its dtype's (fp32 where a hook takes it, `_Config.out_dtype`)."""
     out, peak, total, anchors, split = _forward(*config.narrowed(query, key, value), spans, hooks, config,
                                                 residuals=True)
-    return out, (peak, total, anchors, split)
+    return checkpoint_name((out, (peak, total, anchors, split)), Residual.ATTENTION_KEPT)
 
 
 @overload
@@ -528,7 +535,8 @@ def _pulled(operand: jax.Array, mod, params: tuple[Side, ...], cotangent: jax.Ar
 @functools.lru_cache(maxsize=64)
 def _route(config: _Config) -> Callable:
     """A template call for `config`, differentiated at every order through `reference` while primal and
-    first-order reverse mode run the template's mainloops (`generation.linear_tangent`, row 2654)."""
+    first-order reverse mode run the template's mainloops (`generation.linear_tangent`, row 2654); its forward
+    level not nested, so the residuals it names reach an enclosing remat policy (rows 15735, 15751)."""
     def primal(query, key, value, spans, hooks):
         with configured_precision(config.precision):
             return _attending(config, query, key, value, spans, hooks)
@@ -558,7 +566,7 @@ def _route(config: _Config) -> Callable:
 
     return contracted("test_a_fused_attention_kernel_holds_every_order")(
         generation.linear_tangent(forward, backward_rule, portable, kind=KernelGlue(), primal=primal,
-                                  live_cotangents=True))
+                                  live_cotangents=True, nested=False))
 
 
 def _attend(config: _Config, query: jax.Array, key: jax.Array, value: jax.Array, spans: KeySpans,

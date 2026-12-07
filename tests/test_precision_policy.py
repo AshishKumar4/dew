@@ -396,6 +396,43 @@ def test_an_error_free_transform_is_one_protected_span_its_derivative_keeps(name
                            if equation.primitive is marked_call_p]
 
 
+def test_a_marked_calls_top_level_names_reach_an_enclosing_remat_policy():
+    """A value a marked call's span names at its top level (`checkpoint_name`) is named again as the call's
+    output (`dew.nn.derivatives.marked`), so an enclosing checkpoint saving the name keeps exactly it: beside
+    an output that is its own operand (a saving rule's, `_forwarded`) and a known zero tangent, at its place
+    after both, and the gradients under the policy are the plain ones bit for bit; a span naming nothing
+    traces no name outside it."""
+    from jax._src.ad_checkpoint import name_p, saved_residuals
+    from jax.ad_checkpoint import checkpoint_name
+    from jax.core import ShapedArray
+    from jax.custom_derivatives import SymbolicZero
+
+    from dew.nn.derivative_kinds import KernelGlue
+    from dew.nn.derivatives import marked
+
+    x, y = (jnp.asarray(np.random.default_rng(seed).normal(size=size), jnp.float32)
+            for seed, size in ((1, 8), (2, 5)))
+
+    def spanned(x, y):
+        return y, SymbolicZero(jax.typeof(x)), checkpoint_name(jnp.sin(x), "kept")
+
+    named = marked(KernelGlue(), spanned, saving=True)
+    quiet = marked(KernelGlue(), lambda x, y: (y, jnp.sin(x)), saving=True)
+
+    def loss(x, y):
+        operand, _, kept = named(x, y)
+        return jnp.sum(jnp.cos(kept)) * jnp.sum(operand)
+
+    saving = jax.checkpoint(loss, policy=jax.checkpoint_policies.save_only_these_names("kept"))
+    held = [aval.shape for aval, source in saved_residuals(saving, x, y)
+            if isinstance(aval, ShapedArray) and "kept" in source]
+    assert held == [(8,)], held
+    for kept_grad, plain_grad in zip(jax.grad(saving, argnums=(0, 1))(x, y),
+                                     jax.grad(loss, argnums=(0, 1))(x, y), strict=True):
+        np.testing.assert_array_equal(np.asarray(kept_grad), np.asarray(plain_grad))
+    assert not [eqn for eqn in jax.make_jaxpr(quiet)(x, y).jaxpr.eqns if eqn.primitive is name_p]
+
+
 def test_a_transform_given_its_operands_by_name_computes_and_differentiates_as_by_position():
     """An operand passed by name is the span's like one passed by position (`_protected` binds the
     transform's signature), so a compiled program and its derivative take it as an input of the span, not

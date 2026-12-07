@@ -17,7 +17,9 @@ class Residual(enum.StrEnum):
     gate (`gate_proj`) before it scales the context, `attention_output` the
     attention call's result (`scaled_dot_product_attention`'s, local
     attention's), which a remat policy saves rather than replay the kernel
-    (`dew.nn.dit`), `context`
+    (`dew.nn.dit`), `attention_kept` what the attention rule's backward reads of its forward (its
+    residuals' tuple, `dew.nn.kernels.templates.attention_route`), which a rung keeping it spares the
+    forward's replay in the backward, `context`
     a mixer's output before `o_proj`, the attention kernel's or a recurrence's,
     `scan` a recurrence's (an SSM's or a delta rule's) alone, which a backward
     that drops it recomputes by running the scan again, `conv` a
@@ -42,6 +44,7 @@ class Residual(enum.StrEnum):
     O_PROJ = 'o_proj'
     OUTPUT_GATE = 'output_gate'
     ATTENTION_OUTPUT = 'attention_output'
+    ATTENTION_KEPT = 'attention_kept'
     CONTEXT = 'context'
     SCAN = 'scan'
     CONV = 'conv'
