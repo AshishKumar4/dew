@@ -28,7 +28,7 @@ import numpy as np
 from dew.nn.activations import silu
 from dew.nn.derivative_kinds import KernelGlue, Protected
 from dew.nn.derivatives import contracted, with_gradients_formed
-from dew.nn.precision import at_least_fp32, compensated_sum, l2_normed
+from dew.nn.precision import at_least_fp32, broadcast_summed, compensated_sum, l2_normed
 
 from . import generation
 from .generation import INHERENT, Choice
@@ -100,6 +100,20 @@ def preactivation(window, taps, bias):
     for inputs, tap in zip(window[1:], taps[1:], strict=True):
         total = total + inputs * tap
     return total if bias is None else total + bias
+
+
+def spread_taps(taps: jax.Array, leading: tuple[int, ...]) -> list[jax.Array]:
+    """A conv's taps `[C, K]`, each tap's weights `[C]` spread over the rows and tokens of `leading` `[B, S]`
+    through Dew's one broadcast (`precision.broadcast_summed`), oldest first, as `preactivation` reads them,
+    the one rule of a conv's taps in XLA's conv (`xla_conv1d`) and a call over forks'
+    (`dew.nn.linear.entered_conv1d`): on a CPU each weight's gradient sums its products over every token
+    whatever order the tokens lie in a row (in blocks, or in float64 under Dew's wide CPU arithmetic), where
+    JAX's implicit broadcast summed them in each layout's own float32 order, a call over forks' past check
+    1's bound from its documents' own rows over 32 forked rows (row 14324); an accelerator transposes the
+    broadcast as JAX does. A CPU's spread is `precision.spread`'s products, as a bias's is, none of them
+    repeated over an fsdp and tensor mesh."""
+    return [broadcast_summed(taps[:, tap], (*leading, taps.shape[0]), (len(leading),))
+            for tap in range(taps.shape[1])]
 
 
 def conv_bias(bias: jax.Array, leading: tuple[int, ...]) -> jax.Array:
@@ -218,8 +232,8 @@ def xla_conv1d(x, kernel, activation: bool = True, bias=None, *, valid=None, seg
         return jnp.where((before == segments)[..., None], window, 0)
 
     spread_bias = None if bias is None else conv_bias(bias.astype(wide), x.shape[:2])
-    windows = preactivation([read(tap) for tap in range(taps_width)],
-                            [taps[:, tap] for tap in range(taps_width)], spread_bias)
+    windows = preactivation([read(tap) for tap in range(taps_width)], spread_taps(taps, x.shape[:2]),
+                            spread_bias)
     if activation:
         windows = silu(windows)
     if valid is not None:
