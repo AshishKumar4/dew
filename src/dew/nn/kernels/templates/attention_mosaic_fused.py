@@ -186,7 +186,7 @@ def _uses_added_across(family: mosaic.Family, consumers: int, block_q: int,
     staging (`CpAsync.added_across`) instead of `across.summing` plus single-consumer `CpAsync.added`."""
     return (dq_summed(family, consumers) and add_width is not None
             and isinstance(family, mosaic_sm80.CpAsync)
-            and block_q % consumers == 0 and (block_q // consumers) % 16 == 0 and add_width % 8 == 0)
+            and family.adds_across((block_q, add_width), consumers))
 
 
 def fused_staging(family: mosaic.Family, config: BackwardTiles, width: int, dtype, stages: int, *,

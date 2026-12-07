@@ -192,6 +192,23 @@ def _sixteen_step(walk: _Backward, share: int, resident: tuple, exchanged, expon
     return joined, (issued[1], issued[0])
 
 
+def _load_shared_kv(family: mosaic.Family, k_ref, v_ref, k_smem, v_smem, loads, exchange: mosaic.Exchange,
+                    row, k_first, key_head, block_k: int, share: int, consumers: int) -> None:
+    """Load a shared-keys program's key and value tiles into shared memory, each consumer loading its own
+    slice when operands live in registers (published via `exchange`), else consumer 0 issuing one TMA load."""
+    if family.operands_in_registers:
+        own_k = block_k // consumers
+        own = pl.ds(share * own_k, own_k)
+        keys_view = (row, pl.ds(k_first + share * own_k, own_k), key_head)
+        family.loaded(((k_ref.at[keys_view], k_smem.at[own], loads.at[0]),
+                       (v_ref.at[keys_view], v_smem.at[own], loads.at[1])), issued=True)
+        exchange.publish()
+    else:
+        keys_view = (row, pl.ds(k_first, block_k), key_head)
+        family.loaded(((k_ref.at[keys_view], k_smem, loads.at[0]),
+                       (v_ref.at[keys_view], v_smem, loads.at[1])), issued=share == 0)
+
+
 @tuning.lowered_once(("walk",))
 def _coop_launch(query, key, value, dout, peak, total, anchor, delta, key_index, spans: _Spans | None, *,
                  walk: _Backward) -> tuple[jax.Array, jax.Array, jax.Array]:
@@ -236,16 +253,8 @@ def _coop_launch(query, key, value, dout, peak, total, anchor, delta, key_index,
             # Each consumer's columns its own, so each slices its tiles at offsets it holds statically.
             exchange.open()
             own_k = block_k // consumers
-            if family.operands_in_registers:
-                own = pl.ds(share * own_k, own_k)
-                keys_view = (row, pl.ds(k_first + share * own_k, own_k), key_head)
-                family.loaded(((k_ref.at[keys_view], k_smem.at[own], loads.at[0]),
-                               (v_ref.at[keys_view], v_smem.at[own], loads.at[1])), issued=True)
-                exchange.publish()
-            else:
-                keys_view = (row, pl.ds(k_first, block_k), key_head)
-                family.loaded(((k_ref.at[keys_view], k_smem, loads.at[0]),
-                               (v_ref.at[keys_view], v_smem, loads.at[1])), issued=share == 0)
+            _load_shared_kv(family, k_ref, v_ref, k_smem, v_smem, loads, exchange,
+                            row, k_first, key_head, block_k, share, consumers)
             coords_of = functools.partial(_coords, family, spans_of, row, k_first=k_first + share * own_k,
                                           shape=(block_q, own_k), tile_keys=block_k)
             mine = pl.ds(share * columns, columns)

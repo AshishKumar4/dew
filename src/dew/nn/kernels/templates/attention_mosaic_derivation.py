@@ -16,12 +16,14 @@ from dew._facts import Held
 from dew.nn.kernels import generation, targets
 from dew.nn.kernels.templates import assembled, band, cost, emission, mosaic, report, resources, swizzling
 from dew.nn.kernels.templates.attention import Kind
+from dew.nn.kernels.templates.attention_mosaic_fused import dq_summed
 from dew.nn.kernels.templates.attention_mosaic_program import (
     BackwardTiles,
     Tiles,
     _width,
     extents,
     few_rows,
+    fewer_rows,
     most_consumers,
     query_rows,
     stagings,
@@ -382,3 +384,73 @@ def backward_price_work(
             for kernel, launched in found)
 
     return _cache.holding(_BACKWARD_PRICE_WORK, work_key, trace_work, DERIVATIONS_HELD)
+
+
+def derive_backward_rows(family: mosaic.Family, dtype, keys: int, queries: int,
+                         make: Callable[[int, int, int], BackwardTiles],
+                         fits: Callable[[BackwardTiles], bool]) -> BackwardTiles | None:
+    """Derive a backward tile config on `family`, trying the role's rows then each `fewer_rows` step."""
+    for rows in (None, *fewer_rows(family)):
+        if config := _derived(family, dtype, keys, queries, make, fits,
+                              overlapped=False, rows=rows, walks=_query_walk(rows), least_held=_role_rows):
+            return config
+    return None
+
+
+def shared_candidates(family: mosaic.Family, dtype, keys: int, queries: int, stages: int,
+                      fits: Callable[[BackwardTiles], bool]) -> list[BackwardTiles]:
+    """Shared-keys fused backward candidates on a register-operand family whose consumers share keys
+    (`Family.shared_consumers`): at `stages`, plus a wider-tile single-stage candidate when `stages == 2`."""
+    if not (family.operands_in_registers and family.shared_consumers > family.consumers):
+        return []
+
+    def at(depth: int) -> BackwardTiles | None:
+        def sharing(rows: int, walked: int, _consumers: int) -> BackwardTiles:
+            return BackwardTiles(walked, rows, depth, family.shared_consumers, fused=True,
+                                 family=family.name, shared_keys=True)
+
+        return derive_backward_rows(family, dtype, keys, queries, sharing, fits)
+
+    found = [c for c in (at(stages),) if c is not None]
+    if stages == 2 and (wider := at(1)) is not None and (
+            not found or wider.block_q * wider.block_k > found[0].block_q * found[0].block_k):
+        found.append(wider)
+    return found
+
+
+def one_launch(family: mosaic.Family, dtype, keys: int, queries: int, fed: Sequence[mosaic.Family],
+               dkv: dict, *, stages: int, raised: bool,
+               fits: Callable[[BackwardTiles], bool]) -> BackwardTiles | None:
+    """`derived`'s one launch at `stages`: on the fed layout with its consumers (FlashAttention 3's CTA),
+    keys first on the dQ launch's layout, or a key block its consumers share; None where none holds."""
+    derive = functools.partial(_derived, least_held=_role_rows)
+    producer = [family] if fed and raised else []
+    layouts = (*producer, *(layout for layout in fed if layout.name != family.name))
+    for layout in layouts:
+        def fed_fused(rows: int, walked: int, consumers: int, layout=layout) -> BackwardTiles:
+            return BackwardTiles(walked, rows, stages, consumers, fused=True, family=layout.name)
+
+        config = derive(layout, dtype, keys, queries, fed_fused, fits, overlapped=True)
+        if config is not None and config.consumers > 1:
+            return config
+    if dq_summed(family, family.shared_consumers) and family.shared_consumers > family.consumers:
+        def paired(rows: int, walked: int, _consumers: int) -> BackwardTiles:
+            return BackwardTiles(walked, rows, stages, family.shared_consumers, fused=True,
+                                 family=family.name)
+
+        if config := derive_backward_rows(family, dtype, keys, queries, paired, fits):
+            return config
+    for shared in [*({**dkv, "staged_logits": staged} for staged in (False, True) if dkv), {}]:
+        def fused(rows: int, walked: int, consumers: int, shared=shared) -> BackwardTiles:
+            return BackwardTiles(walked, rows, stages, consumers, fused=True, family=family.name, **shared)
+
+        if config := derive_backward_rows(family, dtype, keys, queries, fused, fits):
+            return config
+    for layout in layouts:
+        def sharing(rows: int, walked: int, consumers: int, layout=layout) -> BackwardTiles:
+            return BackwardTiles(walked, rows, stages, consumers, fused=True, family=layout.name,
+                                 shared_keys=True)
+
+        if config := derive(layout, dtype, keys, queries, sharing, fits, overlapped=True):
+            return config
+    return None
