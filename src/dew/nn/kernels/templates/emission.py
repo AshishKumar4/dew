@@ -1100,8 +1100,8 @@ class _Counting:
         (`red.shared::cta`) its value's bytes, shared ones; into device memory what Mosaic GPU's store of it
         emits there (`inline_work.atomic_store_work`: its reductions' L2 requests by their width, its bytes,
         its instructions), its value in the layout its provenance names (`layouts`), stored into its
-        destination's view (`_view`) at each byte offset within a sector its origin may take, the most
-        requests of them where they count apart (a bound). Unpriced where no provenance names the value's
+        destination's view (`_view`) at each byte offset within a sector its origin may take, their
+        envelope where they count apart (`most`: a bound). Unpriced where no provenance names the value's
         layout, the view is no strided slice of its buffer (a gather's), or the store emits what no rule
         counts."""
         params = equation.params
@@ -1125,10 +1125,9 @@ class _Counting:
         except inline_work.Uncounted as error:
             raise Unpriced(f"an atomic update of a {value.str_short()} emits what no rule counts: {error}") \
                 from error
-        # Its origins' counts alike, or the most of them: which origins its programs' starts take, and how
+        # Its origins' counts alike, or their envelope: which origins its programs' starts take, and how
         # often, its residues do not say (a bound).
-        return counts.pop() if len(counts) == 1 else max(each, key=lambda work: (
-            work.global_reductions + work.pair_reductions + work.quad_reductions))
+        return counts.pop() if len(counts) == 1 else most(each)
 
     def residue(self, held) -> tuple[int, int] | None:
         """An index's residues (`congruences`), `held` its atom and the value the count holds of it: the
