@@ -96,7 +96,9 @@ def test_each_result_of_an_op_of_several_is_named_by_its_own_names():
     (`RESULT_NAMES`, by result index): the element read of it is named, its sibling not, where the sort's
     own `checkpoint_name` would name both (row 15751: a kernel's outputs read unnamed at no remat), each of
     its names as written, a comma in one no second name. A call of two results so named, whose body makes
-    them unnamed, names each element read of it by its own, the call's names read before its body's."""
+    them unnamed, names each element read of it by its own, the call's names read before its body's. A cuBLAS
+    call naming its auxiliary result alone leaves its product unnamed, its own name never read for an
+    element its list names none (row 15883)."""
     from live_buffers_support import instruction_ids, read
 
     from dew.training.live_buffers import _value_named
@@ -117,9 +119,14 @@ def test_each_result_of_an_op_of_several_is_named_by_its_own_names():
         'frontend_attributes={checkpoint_result_names="[[\\"first\\"], [\\"second\\"]]"}\n'
         "  first = f32[8]{0} get-tuple-element(called), index=0\n"
         "  second = f32[8]{0} get-tuple-element(called), index=1\n"
-        "  ROOT t = (f32[8]{0}, f32[8]{0}, f32[8]{0}, f32[8]{0}) tuple(keys, values, first, second)\n}\n")
+        "  gemm = (f32[8]{0}, f32[8]{0}, s8[16]{0}) custom-call(k, v), custom_call_target=\"__cublas$gemm\", "
+        'frontend_attributes={checkpoint_name="aux",checkpoint_result_names="[[], [\\"aux\\"], []]"}\n'
+        "  product = f32[8]{0} get-tuple-element(gemm), index=0\n"
+        "  aux = f32[8]{0} get-tuple-element(gemm), index=1\n"
+        "  ROOT t = (f32[8]{0}, f32[8]{0}, f32[8]{0}, f32[8]{0}, f32[8]{0}, f32[8]{0}) "
+        "tuple(keys, values, first, second, product, aux)\n}\n")
     assignment, by_name = read(empty_assignment(), module), instruction_ids(module)
     named = {element: _value_named(by_name[element], assignment.instructions, assignment.computations)[0]
-             for element in ("keys", "values", "first", "second")}
+             for element in ("keys", "values", "first", "second", "product", "aux")}
     assert named == {"keys": (), "values": ("values", "rows,cols"), "first": ("first",),
-                     "second": ("second",)}, named
+                     "second": ("second",), "product": (), "aux": ("aux",)}, named

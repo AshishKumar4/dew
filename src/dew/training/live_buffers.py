@@ -658,13 +658,14 @@ def _names(attribute: str | None) -> tuple[str, ...]:
 
 def _result_name(maker, index: tuple[int, ...]) -> tuple[str, ...]:
     """The checkpoint names `maker`'s output at `index` carries: for one element of its results, that
-    result's own (`RESULT_NAMES`, each a name as written) where it states them, else its own names where
-    they name the output (`_names_output`: a cuBLAS call's workspace never); none for none."""
+    result's own where the instruction lists its results' (`RESULT_NAMES`, each a name as written; none
+    where its entry lists none, never its sibling's), else its own names where they name the output
+    (`_names_output`: a cuBLAS call's workspace never); none for none."""
     attributes = maker.frontend_attributes.map
     listed = attributes.get(RESULT_NAMES)
     if listed and len(index) == 1:
         names = json.loads(listed)
-        if index[0] < len(names) and names[index[0]]:
+        if index[0] < len(names):
             return tuple(names[index[0]])
     return _names(attributes.get("checkpoint_name")) if _names_output(maker, index) else ()
 
