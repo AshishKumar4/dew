@@ -39,21 +39,14 @@ def recorded(name: str) -> dict:
     import functools
 
     import jax
-    import numpy as np
     from log_linear_sites import ruled, sites, truth_rule
+    from matrix_reference import with_truth
     from recorded_references import record_case
-    from reference_error import widened
 
     site = sites()[name]
     answer = answers(site)
     exact = jax.jit(functools.partial(ruled, truth_rule, leaves=site.leaves))
-
-    def evaluate(inputs):
-        with jax.enable_x64(new_val=True):
-            truth = exact(widened(inputs))
-        return answer(inputs), {leaf: np.asarray(value, np.float64) for leaf, value in truth.items()}
-
-    return record_case(name, answer.draw, evaluate, store_inputs=False, summary=True)
+    return record_case(name, answer.draw, with_truth(answer, exact), store_inputs=False, summary=True)
 
 
 def fla_release(python: str) -> tuple[str, str]:

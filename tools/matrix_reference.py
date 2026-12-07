@@ -133,6 +133,21 @@ def mamba_answers(named: dict, starts):
                                        bounded=True))
 
 
+def with_truth(answer, exact):
+    """`record_case`'s `evaluate` of a recording's upstream answer: `answer(inputs)` beside the float64 truth,
+    `exact` (a program of a draw's inputs, its leaves by name) run on the inputs widened under x64."""
+    import jax
+    import numpy as np
+    from reference_error import widened
+
+    def evaluate(inputs):
+        with jax.enable_x64(new_val=True):
+            truth = exact(widened(inputs))
+        return answer(inputs), {leaf: np.asarray(value, np.float64) for leaf, value in truth.items()}
+
+    return evaluate
+
+
 @dataclasses.dataclass(frozen=True)
 class BlockAnswers:
     """`recorded`'s answer through an upstream's block arm (`upstream_support.UpstreamBlocks`) whose draws
