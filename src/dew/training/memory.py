@@ -723,8 +723,12 @@ class MemoryMiss:
     def fits_at(self, split: int) -> bool:
         """Whether the temporaries this miss read leave room at `split` microbatches, held at their share,
         `scaled * self.split / split`."""
-        saved = self.scaled - self.scaled * self.split // split
-        return self.factor * saved >= self.shortfall
+        return self.room_at(split) >= 0
+
+    def room_at(self, split: int) -> int:
+        """The bytes this miss reads as left at `split` microbatches, its temporaries held at their share
+        (`fits_at`), each byte of temporaries `factor` of them; negative where it reads them short."""
+        return self.factor * (self.scaled - self.scaled * self.split // split) - self.shortfall
 
 
 LIMIT_EXIT = "xla_gpu_memory_limit_early_exit_bytes"

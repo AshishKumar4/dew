@@ -1518,7 +1518,9 @@ class Trainer(Generic[Loss, Effects]):
         skip = self.skip_nonfinite or self.dynamic_scale or holds_back((abstract.inner or abstract).opt_state)
         first = Interval.resumed(run.stop_control, last_saved=saved, kept_paths=leaf_paths(checked(abstract)),
                                  skips_nonfinite=skip, window=(self._shape.split or 1) * self.accumulation)
-        return self._compiler.counting(first, host=self.host_master)  # its host steps' misses counted in it
+        live = self._compiler.counting(first, host=self.host_master)  # its host steps' misses counted in it
+        live.watching = functools.partial(run.writer.watch, noted=live.noted)  # `LogWriter.watch`
+        return live
 
     def _closed(self, run: FitRun, primary: BaseException | None,
                 profiler: Profiler | None) -> BaseException | None:

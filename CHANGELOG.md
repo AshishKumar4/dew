@@ -17,6 +17,8 @@ tools/changelog_releases.json, and a new entry goes under `## Unreleased`.
   precision their program states. The derivative's matrix products still read their bf16 or float16
   inputs and accumulate in float32, under `jax.jit` as under `dew.jit`.
 
+- CI executes a GPU dry prepare to establish a missing baseline instead of copying cells from a cached run.
+
 - Test scheduling uses measured pytest work across file recuts and execution-cache policy changes.
 
 - GPU lane sizing lists the requested test files across recorded device classes instead of walking every test record.

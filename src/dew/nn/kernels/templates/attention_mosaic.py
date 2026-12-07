@@ -20,7 +20,6 @@ from dew._devices import deterministic_ops_requested
 from dew.nn.kernels import generation, targets, tuning
 from dew.nn.kernels.selection import Refusal
 from dew.nn.kernels.templates import (
-    assembled,
     attention_algebra as algebra,
     cost,
     emission,
@@ -74,7 +73,10 @@ from dew.nn.kernels.templates.attention_mosaic_derivation import (
     _priced,
     _query_walk,
     _role_rows,
+    backward_price_work,
     cheapest,
+    cheapest_category,
+    ranks,
 )
 from dew.nn.kernels.templates.attention_mosaic_dkv import _dkv_allocations, dq_halves
 from dew.nn.kernels.templates.attention_mosaic_dq import DQ_KERNEL, _dq_allocations
@@ -913,7 +915,7 @@ class MosaicForward(_Mainloop[Tiles]):
         instead took 64 x 32 at two, 3.99 full and 2.21 causal against 64 x 64's 2.09, and at d64 full
         64 x 32 at four, 2.29 against 2.12 (M-NA-124): past two, more programs of smaller tiles take more
         steps."""
-        if len(candidates) <= 1 or not target.multiprocessors or not cost.rates(target, device=False).tensor:
+        if not ranks(candidates, target):
             return candidates[0]
         launch = launch or (lambda config: self._launchable(ba, config, target))
         facts = _priced(target)
@@ -1787,6 +1789,8 @@ class MosaicBackward(_Mainloop[BackwardTiles]):
         return family.product_columns(products) <= (target.tmem_columns or 0)
 
     def legal(self, ba: tokamax.BoundArguments, config: BackwardTiles, target: targets.GpuTarget) -> bool:
+        if config.stages < 1 or (config.dkv_stages is not None and (config.fused or config.dkv_stages < 1)):
+            return False  # A ring of at least one slot, the dK/dV launch's own apart from the one launch's.
         # The one launch adds each tile's dQ under the first pass's D: the fast form's, a call's of equal
         # head widths, its dK/dV program queries first on the dQ launch's layout or keys first on
         # one whose consumers share a key block (`split_queries`), each consumer's share of a slot's queries
@@ -1798,7 +1802,7 @@ class MosaicBackward(_Mainloop[BackwardTiles]):
         # first, each consumer its own keys and its own draw, under the dropping call's D (FlashAttention
         # 2's).
         if self.query_only and (config.fused or config.dkv_family or config.dkv_consumers or config.dkv_blocks
-                                or config.columns != 1 or config.staged_logits):
+                                or config.dkv_stages or config.columns != 1 or config.staged_logits):
             return False
         hooked, dropped = bool(self.score_kinds), ba.arguments["drop"] is not None
         if config.fused and (self.score_mod is not None or ba.arguments["initial"] is not None or dropped
@@ -1820,10 +1824,10 @@ class MosaicBackward(_Mainloop[BackwardTiles]):
         # each load waiting on the release before it (`Ring.load`): a slot an asynchronous product still
         # reads past its step (`Family.in_flight`) or a placed issuer scoring a step ahead
         # (`places_on_role`, tcgen05's) is no slot to load the next step into, its release after the load
-        # it waits on (train 1515's F1).
-        if config.stages < 2 and not all(
-                layout is None or (layout.operands_in_registers and not layout.in_flight
-                                   and not layout.places_on_role) for layout in (dkv_family, dq_named)):
+        # it waits on (train 1515's F1). Each launch's ring its own depth (`dkv_stages`).
+        if any(stages < 2 and not (layout is None or (layout.operands_in_registers and not layout.in_flight
+                                                      and not layout.places_on_role))
+               for stages, layout in ((config.stages, dq_named), (config.dkv.stages, dkv_family))):
             return False
         walked_dkv = placed.walked_launch(dkv_family) == "dkv" if dkv_family.places_on_role else None
         if walked_dkv is False or (walked_dkv and not self._walked_legal(ba, config, dkv_family, config.dkv,
@@ -1954,17 +1958,36 @@ class MosaicBackward(_Mainloop[BackwardTiles]):
         models = [model for _, _, model in self._launch_models(ba, config, target)]
         return (*((model.cap(1), model.moves) for model in models), self.resident(ba, config, target))
 
+    def _offered(self, ba: tokamax.BoundArguments, target: targets.GpuTarget) -> list[BackwardTiles]:
+        """The legal deepened backward schedules `derived` chooses among for `ba` on `target`."""
+        if self._family(ba, target) is None:
+            return []
+        if not self.query_only and (walked := self.walked(ba, target)) is not None:
+            return [self._deepened(ba, walked, target)]
+        return self.candidates(ba, target)
+
+    def _has_config(self, ba: tokamax.BoundArguments, target: targets.GpuTarget) -> bool:
+        """Feasibility check without pricing candidates through `price_config`."""
+        return bool(self._offered(ba, target))
+
     def derived(self, ba: tokamax.BoundArguments, target: targets.GpuTarget) -> BackwardTiles | None:
         """Choose among the admitted backward schedules. A fast full pullback can prefer the one-launch
         atomic dQ vs the two fixed-order launches (M-NA-13-A100, M-ET-74, ET-CROSS-h100). A deterministic
         or accurate pullback needs the latter. A query-only pullback has just the ordinary dQ walk: it
         searches its own tiles and ring depth, never a fused or independently tiled dKV schedule."""
-        if self._family(ba, target) is None:
-            return None
-        if not self.query_only and (walked := self.walked(ba, target)) is not None:
-            return self._deepened(ba, walked, target)
-        candidates = self.candidates(ba, target)
-        return self._cheaper(ba, candidates, target) if candidates else None
+        return self.derived_category(ba, target, lambda config: config)
+
+    def derived_category[K: Hashable](self, ba: tokamax.BoundArguments, target: targets.GpuTarget,
+                                      category: Callable[[BackwardTiles], K]) -> K | None:
+        """The category of the legal schedule `price_config` prices least (a priced whole candidate before
+        any unpriced or spilling one, then the faster, order breaking ties; the first where one alone is
+        legal or `target` holds no rates; `None` when none is legal), without pricing candidates that cannot
+        change the winning category (`cheapest_category`)."""
+        candidates = self._offered(ba, target)
+        if not candidates or not ranks(candidates, target):
+            return category(candidates[0]) if candidates else None
+        facts = _priced(target)
+        return cheapest_category(candidates, lambda config: self.price_config(ba, config, facts), category)
 
     def candidates(self, ba: tokamax.BoundArguments, target: targets.GpuTarget) -> list[BackwardTiles]:
         """The legal one launch and two launches `derived` prices (`_one_launch`, `_two_launches`), each
@@ -1994,27 +2017,22 @@ class MosaicBackward(_Mainloop[BackwardTiles]):
                 self._one_launch(ba, target, family, fed, dkv, stages=stages),
                 self._two_launches(ba, target, family, dkv, stages=stages)) if config is not None]
             if found:
-                return found
+                return found + [held for held in (self._shallower(ba, c, target) for c in found) if held]
         return []
 
-    def _cheaper(self, ba: tokamax.BoundArguments, candidates: list[BackwardTiles],
-                 target: targets.GpuTarget) -> BackwardTiles:
-        """The one launch or the two `candidates` hold whose launches the cost model prices least
-        (`price_config`), a candidate it cannot price whole never the cheaper beside one it can, as
-        `dew.algebra.cost.cheaper` reads it: one whose work the target prices no rate of (`cost.units`'
-        unpriced: a GPU stating no `global_reduction_requests_per_clock` beside the fused launch's dQ adds),
-        or one of whose launches' registers its model holds past their cap (`_launch_models`), whose spills no
-        rate prices (an H100's two launches at 128 x 64 one consumer, model 331 at a budget of 248: its dQ
-        took 248 registers and 696 bytes of stack, refused, where the fused one certified). Part of the
-        launch's derivation, which a start after reads whole from the tuning store (`base._kept_derivation`,
-        row 15490); one whose launches the model cannot count (`price_config`'s None) after every priced one
-        (`cheapest`); the first where one alone is legal or the target holds no rates."""
-        if len(candidates) <= 1 or not target.multiprocessors or not cost.rates(target, device=False).tensor:
-            return candidates[0]
-        facts = _priced(target)
-        # A price is (unpriced, seconds): a candidate priced whole before any that is not, then the faster;
-        # at the generation's facts of the target's size (`_priced`); one it cannot count after both.
-        return cheapest(candidates, lambda config: self.price_config(ba, config, facts))
+    def _shallower(self, ba: tokamax.BoundArguments, config: BackwardTiles,
+                   target: targets.GpuTarget) -> BackwardTiles | None:
+        """The two launches at `config`, the dQ ring shallower where it holds more programs (`dkv_stages`)."""
+        if (config.fused or config.dkv_stages or not bundle_of(config, ba.arguments["query"].dtype,
+                                                                target=target).budgets_registers
+                or not (models := self._launch_models(ba, config, target))):
+            return None
+        for stages in range(config.stages - 1, 0, -1):
+            candidate = dataclasses.replace(config, stages=stages, dkv_stages=config.stages)
+            if (self.takes(ba, candidate, target)
+                    and self._launch_models(ba, candidate, target)[0][2].most > models[0][2].most):
+                return candidate
+        return None
 
     def price_config(self, ba: tokamax.BoundArguments, config: BackwardTiles, target: targets.GpuTarget
                      ) -> tuple[bool, float] | None:
@@ -2038,39 +2056,27 @@ class MosaicBackward(_Mainloop[BackwardTiles]):
         names = ("query", "key", "value", "dout", "start", "end", "query_ids", "key_ids", "score_params",
                  "initial", "residuals", "drop")
         operands = tuple(tuning.shapes(ba.arguments[name]) for name in names)
-        identity = report._identity(self, ba, target)
-
-        hookless = dataclasses.replace(self, **dict.fromkeys(self.HOOKS),
-                                       **({"form": "full"} if self.form == "spans" else {}))
-
-        def priced(*args):
-            return hookless._fwd(*args, interpret=False, config=config)[0]
-
-        priced.__name__ = priced.__qualname__ = (
-            f"priced_{type(self).__name__}_l{report._digest(identity)}_c{report._digest(repr(config))}")
+        hookless = dataclasses.replace(
+            self, **dict.fromkeys(self.HOOKS),
+            score_kinds=(), score_dtypes=(), score_reduces=False,
+            score_slopes=(0, 0), score_reads=(False, False),
+            **({"form": "full"} if self.form == "spans" else {}))
         with generation.assumed(target):
-            with report.launching(self, ba, config):
-                traced = jax.make_jaxpr(priced)(*operands)
-            # Its launches as their emission counted them (`emission.launched_kernels`): None where one is
-            # uncounted or under control flow.
-            if not (found := emission.launched_kernels(traced.jaxpr)):
+            if not (found := backward_price_work(hookless, ba, operands, config, target, DQ_KERNEL)):
                 return None
             budgeted = bundle_of(config, ba.arguments["query"].dtype, target=target).budgets_registers
             launches = self._launch_models(ba, config, target) if budgeted else ()
             unpriced = any(registers > model.cap(1) for _, registers, model in launches)
-            # Each kernel at its launch's residency: the dQ launch's kernels `DQ_KERNEL`'s, the rest the
-            # dK/dV launch's, its model the last; the launch's on a family that budgets no registers; each
-            # where its compile can hold it, else at what it can (`emission.resident_at`, row 14308).
             residency = ({dq: max(1, launches[0 if dq else -1][2].most) for dq in (True, False)}
                          if launches else dict.fromkeys((True, False), self.resident(ba, config, target)))
             rates = [cost.rates(target, device=device) for device in (False, True)]
+            serial = {dq: not bundle_of(config if dq else config.dkv, ba.arguments["query"].dtype,
+                                        target=target).products_overlap for dq in (True, False)}
             latency = cost.step_latency(target, device=False)
             total = 0.0
-            for kernel, launched in found:
-                work = launched.work
-                dq = assembled.kernel_of(kernel.params.get("name") or "")[0].startswith(DQ_KERNEL)
-                total += cost.launch_seconds(work, emission.launch_programs(kernel), target,
-                                             resident=emission.resident_at(kernel, residency[dq], target))
+            for dq, work, programs, held in found:
+                resident = residency[dq] if held is None else max(1, min(residency[dq], held))
+                total += cost.launch_seconds(work, programs, target, resident=resident, serial=serial[dq])
                 unpriced = (unpriced or any(any(cost.units(work, at)[1]) for at in rates)
                             or bool(cost.spanned(work, latency)[1]))
         return unpriced, total
@@ -2316,7 +2322,7 @@ class MosaicBackward(_Mainloop[BackwardTiles]):
         elif self.query_only:
             launches = []
         else:
-            dkv_stages = min(config.stages, padded_q // config.dkv.block_q)
+            dkv_stages = min(config.dkv.stages, padded_q // config.dkv.block_q)
             launches = [(dkv_family, config.dkv, _dkv_allocations(
                 dkv_family, config.dkv, width, value_width, dtype, stages=dkv_stages, columns=config.columns,
                 tiled=any(kind in TILED for kind in self.score_kinds), params=self.score_types), True, True,

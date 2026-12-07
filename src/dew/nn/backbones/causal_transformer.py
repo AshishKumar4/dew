@@ -1107,7 +1107,7 @@ class CausalTransformer(LinearProducts):
                  attention_key_valid=None,
                  right_padded: bool = False, coordinates: Coordinates | None = None,
                  conditioning: Mapping[str, jax.Array] | None = None, progress: Progress | None = None,
-                 routed_experts=None, routed=None, loop_passes=None):
+                 routed_experts=None, routed=None, loop_passes=None, loop_stop=None):
         # The call's token layout, converted once (`token_coordinates`): the trunk and the
         # prediction depths read its coordinates alone. A routing replay (`routed_experts`, `routed`) as
         # `hidden_and_mtp_inputs` reads it.
@@ -1119,7 +1119,8 @@ class CausalTransformer(LinearProducts):
             attention_pairwise_mask=attention_pairwise_mask, attention_key_positions=attention_key_positions,
             attention_key_runs=attention_key_runs, attention_key_valid=attention_key_valid,
             coordinates=coordinates, conditioning=conditioning,
-            progress=progress, routed_experts=routed_experts, routed=routed, loop_passes=loop_passes)
+            progress=progress, routed_experts=routed_experts, routed=routed, loop_passes=loop_passes,
+            loop_stop=loop_stop)
         if self.is_initializing() and self.drafts_blocks:
             decoder_drafts.reach(self, tokens, x.dtype)
         if self.is_initializing() and self.mtp:
@@ -1365,7 +1366,7 @@ class CausalTransformer(LinearProducts):
                               coordinates: Coordinates | None = None,
                               conditioning: Mapping[str, jax.Array] | None = None,
                               whole_blocks: bool = False, progress: Progress | None = None,
-                              loop_passes=None):
+                              loop_passes=None, loop_stop=None):
         """Return the final normalized states and the prediction depths' input.
 
         V4's depth reads the raw residual streams from before the collapse head
@@ -1419,6 +1420,10 @@ class CausalTransformer(LinearProducts):
           how many of its `loop`'s passes a training call runs, from one
           program of `loop.steps` (`looping.run_loop`): a count drawn per
           microbatch. None runs every pass.
+        - `loop_stop` (`looping.RowStop`) stops a scoring call's passes by its
+          own rule, each stopped token's state its stopping pass's exit state
+          (a decision's confidence exit, `DecisionModel.row_stop`); `looped`
+          is handed it as its `stop` where given.
         """
         if decode and coordinates is not None and coordinates.max_segments > 1:
             # A cache keeps a packed row's real tokens alone (`real_slots`): its padding writes no key and
@@ -1441,6 +1446,8 @@ class CausalTransformer(LinearProducts):
             per_layer_input=ple,
             attention_metadata=attention_metadata,
             passes=loop_passes,
+            # A `looped` override that drives its own passes takes a stop only where a call gives one.
+            **({} if loop_stop is None else {"stop": loop_stop}),
         )
         return self._exited(residual)
 
@@ -1506,7 +1513,8 @@ class CausalTransformer(LinearProducts):
     def looped(self, x, **stack):
         """Run the layer stack over `x` once, or as `loop` says (`looping.run_loop`): its block's later
         passes under one scan, so an inference's program holds two passes whatever the loop's count, and a
-        training step's each traced on its own, which stacks no pass's residuals."""
+        training step's each traced on its own, which stacks no pass's residuals. A subclass whose passes
+        move its state by a rule of its own overrides it with `Loop.drive`, handing on the call's `stop`."""
         return run_loop(self, x, **stack)
 
     def exit_states(self, x):

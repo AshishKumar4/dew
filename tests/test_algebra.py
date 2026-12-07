@@ -97,11 +97,19 @@ def filled(*given):
                  else jnp.broadcast_to(jnp.asarray(value, jnp.float32), shape) for shape, value in given)
 
 
-EXTRACTED_IN_A_PROCESS = """import dataclasses, hashlib, json, sys
+EXTRACTED_IN_A_PROCESS = """import dataclasses, hashlib, json, os, sys
 import scipy.optimize
 from egglog import DagCostModel, EGraph, Expr, StringLike, union
 from dew._cache import ALGEBRA
 from dew.algebra import extract
+
+# A function of the extraction's, its code changed (`CHANGED_CODE`'s, `CHANGED_AS` where named): the class or
+# module it is of given it.
+if (changed := os.environ.get("CHANGED_FUNCTION")):
+    import changed_code
+    owner, _, function = changed.rpartition(".")
+    setattr(getattr(extract, owner) if owner else extract, function,
+            getattr(changed_code, os.environ.get("CHANGED_AS", function)))
 
 @dataclasses.dataclass(frozen=True, order=True)
 class Price:
@@ -138,18 +146,67 @@ model = DagCostModel(marginal_cost=lambda _, node: Price(1.0), identity=Price(0.
 limited = (("time_limit", float(sys.argv[1])),) if len(sys.argv) > 1 else ()
 with ALGEBRA(dataclasses.replace(ALGEBRA.value, oracle=(*ALGEBRA.value.oracle, *limited))):
     form, price = extract.extracted(graph, root, model)
-print(json.dumps([programs, str(form), price.value]))
+from dew.algebra import records
+print(json.dumps([programs, str(form), price.value, records.verdicts()]))
 """
 
 
-def _extracted_in_a_process(store, *arguments, seed: str = "1") -> list:
+def _extracted_in_a_process(store, *arguments, **options) -> list:
+    """`EXTRACTED_IN_A_PROCESS` run in a process of its own keeping the derived store at `store`
+    (`_ran_in_a_process`): the digests of the programs it solved, the form it took and its price."""
+    return _ran_in_a_process(store, *arguments, **options)[:3]
+
+
+def _verdicts_in_a_process(store, *arguments, **options) -> dict:
+    """`EXTRACTED_IN_A_PROCESS` run in a process of its own keeping the derived store at `store`
+    (`_ran_in_a_process`): its solves by their verdicts' outcome (`dew.algebra.records.verdicts`)."""
+    return _ran_in_a_process(store, *arguments, **options)[3]
+
+
+def _ran_in_a_process(store, *arguments, seed: str = "1", changed: tuple[str, Path] | None = None,
+                      changed_as: str | None = None) -> list:
     """`EXTRACTED_IN_A_PROCESS` run in a process of its own keeping the derived store at `store`: the digests
-    of the programs it solved, the form it took and its price."""
+    of the programs it solved, the form it took, its price and its solves by their verdicts' outcome. With
+    `changed` (a function's name and the directory `CHANGED_CODE` is written to), that function's code is
+    `CHANGED_CODE`'s (its function `changed_as` where named)."""
+    env = {**os.environ, "PYTHONHASHSEED": seed, "JAX_PLATFORMS": "cpu", "DEW_DERIVED_DIR": str(store)}
+    if changed is not None:
+        function, directory = changed
+        (directory / "changed_code.py").write_text(CHANGED_CODE)
+        env.update(CHANGED_FUNCTION=function,
+                   PYTHONPATH=os.pathsep.join(filter(None, (str(directory), env.get("PYTHONPATH")))))
+        if changed_as is not None:
+            env["CHANGED_AS"] = changed_as
     done = subprocess.run([sys.executable, "-c", EXTRACTED_IN_A_PROCESS, *arguments], capture_output=True,
-                          text=True, check=False, env={**os.environ, "PYTHONHASHSEED": seed,
-                                                       "JAX_PLATFORMS": "cpu", "DEW_DERIVED_DIR": str(store)})
+                          text=True, check=False, env=env)
     assert done.returncode == 0, done.stderr[-3000:]
     return json.loads(done.stdout.strip().splitlines()[-1])
+
+
+CHANGED_CODE = '''from dew.algebra import extract
+
+_solved_before, _least_before = extract._solved, extract._Program._least
+
+
+def _solved(*arguments):
+    """The verdict's writer (`extract._solved`), its code changed and its behaviour not."""
+    return _solved_before(*arguments)
+
+
+def _least(self, objective):
+    """The program's statement (`extract._Program._least`), its code changed and its behaviour not."""
+    return _least_before(self, objective)
+
+
+# The verdict's writer as a sourceless import holds it: its code runs, its source is nowhere to read.
+_unsourced = {}
+exec(compile("def _solved(*arguments):\\n    return _solved_before(*arguments)\\n", "<unsourced>", "exec"),
+     {"_solved_before": _solved_before}, _unsourced)
+_solved_unsourced = _unsourced["_solved"]
+'''
+"""Functions of the extraction's with their code changed (`_extracted_in_a_process`'s `changed`): a lane's
+tree beside main's, each computing what the function it stands for computes, and the verdict's writer with
+no source to read (`_solved_unsourced`)."""
 
 
 def test_an_exact_extraction_is_one_program_and_one_choice_in_every_process(tmp_path):
@@ -174,3 +231,101 @@ def test_an_exact_extractions_verdict_is_read_by_another_process_never_across_it
     assert _extracted_in_a_process(tmp_path / "shared") == [[], form, price]
     assert _extracted_in_a_process(tmp_path / "shared", "1e6")[0] == programs
     assert _extracted_in_a_process(tmp_path / "elsewhere")[0] == programs
+
+
+def test_an_exact_extractions_verdict_is_read_only_by_the_code_that_writes_it(tmp_path):
+    """The oracle's verdict is named by the code that solves and keeps it (`extract._solved`, the store's
+    verdict codec: `stored.verdict_code`) beside its program: a process whose verdict writer's code differs
+    (a lane's tree sharing the store with main's) solves every program again rather than read the verdicts
+    another writer kept, while one whose code only states the program differently (`_Program._least`), the
+    same arrays, reads them and solves none (row 15797)."""
+    programs, form, price = _extracted_in_a_process(tmp_path / "shared")
+    assert programs, "the extraction solved no program"
+    assert _extracted_in_a_process(tmp_path / "shared", changed=("_solved", tmp_path))[0] == programs
+    assert _extracted_in_a_process(tmp_path / "shared", changed=("_Program._least", tmp_path)) == [
+        [], form, price]
+
+
+def test_an_exact_extraction_whose_verdict_code_has_no_source_solves_and_keeps_none(tmp_path):
+    """A process whose verdict writer's source cannot be read (a sourceless import, a checkout whose file is
+    gone: `stored.verdict_code` None) names no verdict: it reads none of the verdicts kept beside it, solving
+    every program, and keeps none, taking the same form at the same price (row 15797's review)."""
+    programs, form, price = _extracted_in_a_process(tmp_path / "shared")
+    kept = sorted((tmp_path / "shared" / "verdicts").iterdir())
+    assert programs and kept, "the extraction solved and kept no program"
+    found = _extracted_in_a_process(tmp_path / "shared", changed=("_solved", tmp_path),
+                                    changed_as="_solved_unsourced")
+    assert found == [programs, form, price]
+    assert sorted((tmp_path / "shared" / "verdicts").iterdir()) == kept
+
+
+def test_an_exact_extractions_solves_are_counted_by_their_verdicts_outcome(tmp_path):
+    """One extraction's integer programs, each solve recorded by its verdict's outcome
+    (`records.verdicts`, a session's receipt's): solved cold over an empty store, held warm over the store
+    it kept, solved again past verdicts the store holds but refuses (their text not their own), and
+    unkeyable where the writer's source is unread; never a solve uncounted (row 15830: a fallback to the
+    solver no receipt told from reuse)."""
+    store = tmp_path / "shared"
+    cold = _verdicts_in_a_process(store)
+    assert set(cold) == {"solved"} and cold["solved"] >= 1, cold
+    assert _verdicts_in_a_process(store) == {"held": cold["solved"]}
+    for kept in (store / "verdicts").iterdir():
+        kept.write_text("not a verdict's own text")
+    assert _verdicts_in_a_process(store) == {"refused": cold["solved"]}
+    unsourced = _verdicts_in_a_process(store, changed=("_solved", tmp_path), changed_as="_solved_unsourced")
+    assert unsourced == {"unkeyable": cold["solved"]}
+
+
+def test_a_verdict_kept_by_another_process_after_a_miss_counts_the_solve_as_cold(tmp_path, monkeypatch):
+    """An integer program whose verdict another process keeps just after this one's read found none
+    (`stored.verdict` missing, then `keep_verdict` from elsewhere): its solve counts as cold (`solved`), the
+    outcome of the one read it made, never `refused`, which a second look at the store, finding the
+    newcomer's file, called it (row 15830's review)."""
+    from scipy.sparse import csr_array
+
+    from dew.algebra import extract, records, stored
+
+    monkeypatch.setenv("DEW_DERIVED_DIR", str(tmp_path))
+
+    def raced(name, width):
+        found = stored.verdict(name, width)
+        stored.keep_verdict(name, 1.0, np.ones(width))
+        return found
+
+    one = np.ones(1)
+    with records.scope():
+        optimum, _ = extract._solved("0" * 40, 1, one, csr_array(np.ones((1, 1))), one, np.asarray([np.inf]),
+                                     one, (np.zeros(1), np.full(1, 2.0)), read=raced)
+        assert records.verdicts() == {"solved": 1}, records.verdicts()
+    assert optimum == 1.0
+
+
+def test_a_reciprocal_chain_past_the_views_degree_is_never_written_dividing_past_it():
+    """A reciprocal squared 16 times (`x^-65536`) read by the factored view (`factored.normalized`, an error
+    search's `normalized` candidate): its quotient's divisors pass the view's degree (`factored.DEGREE`), so
+    it is read as an atom and its form divides at most that often, where it wrote 65,536 nested divisions
+    before any candidate was judged (row 15818)."""
+    from dew.algebra import factored, terms
+
+    def chain(x):
+        made = 1.0 / x
+        for _ in range(16):
+            made = made * made
+        return made
+
+    def divisions(found):
+        seen, count, frontier = set(), 0, list(found)
+        while frontier:
+            term = frontier.pop()
+            if (key := terms.key(term)) in seen:
+                continue
+            seen.add(key)
+            args = terms.args_of(term, terms.Term.binary)
+            count += args is not None and terms.text(args[1]) == "div"
+            frontier.extend(terms.arguments(term))
+        return count
+
+    region = terms.region(jax.make_jaxpr(chain)(jax.ShapeDtypeStruct((4,), jnp.float32)))
+    roots = [root for root in region.outputs if root is not None]
+    found = factored.normalized(region, roots) or roots
+    assert divisions(found) <= factored.DEGREE, divisions(found)

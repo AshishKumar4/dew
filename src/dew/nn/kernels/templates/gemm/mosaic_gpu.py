@@ -341,8 +341,9 @@ def _dense_tail(tiles: Tiles, dtype, extents: tuple, itemsizes: tuple, multiproc
         return balanced
     if not balanced:
         return None
-    return dense_tail(tiles, dtype, extents, itemsizes, generation.gpu_target(), multiprocessors,
-                      stored=stored, dense=True, gradient=gradient, plain=plain)
+    quote = dense_tail(tiles, dtype, extents, itemsizes, generation.gpu_target(), multiprocessors,
+                       stored=stored, dense=True, gradient=gradient, plain=plain)
+    return None if quote is None else quote.tail
 
 
 def split_runs(steps: int, splits: int) -> bool:

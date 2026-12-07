@@ -380,6 +380,15 @@ def selective_cells() -> list[Cell]:
                selective_template.the_unforked_blocked_forward_holds_edge_cases,
                target, mosaic=True, at_run=BITWISE)
           for target in ("sm90", "sm80")),
+        *(Cell(f"the selective template's split scan walks a ragged length's last token natively on an "
+               f"{target}",
+               selective_template.the_split_scan_walks_a_ragged_lengths_last_token,
+               target, mosaic=True, at_run=BITWISE)
+          for target in ("sm90", "sm80")),
+        *(Cell(f"the selective template's channel walk backward holds fp32's range natively on an {target}",
+               selective_template.the_channel_walks_backward_holds_fp32s_range,
+               target, mosaic=True, at_run=BITWISE)
+          for target in ("sm90", "sm80")),
     ]
 
 
@@ -521,12 +530,25 @@ def lightning_cells() -> list[Cell]:
                  native={"launch": "lightning template"})]
 
 
+def log_linear_cells() -> list[Cell]:
+    """Log-linear attention's bf16 fast levels, the default route of a bf16 call that packs no document (fla's
+    chunked arithmetic in XLA, `log_linear._fla_levels`), compiled for the GPU and held to fla-core's own
+    `chunk_log_linear_attn` run on it (`log_linear_sites.fla_block`), the bar its CPU site holds recorded."""
+    from log_linear_sites import the_fast_levels_are_as_exact_as_fla
+
+    return [Cell("log-linear attention's bf16 fast levels are as exact as fla",
+                 functools.partial(the_fast_levels_are_as_exact_as_fla, "fast levels/one sequence",
+                                   live=True),
+                 native={"route": "log-linear fast levels"})]
+
+
 FAMILIES = {"two-role walk": walk_cells,
             **{f"template stability: {site} {product}":
                functools.partial(template_stability_cells, site, product)
                for site, product in dict.fromkeys((name, product) for name, _, product, _ in
                                                   template_stability.CASES)},
             "template stability: Kimi at the floor": kimi_floor_cells, "lightning": lightning_cells,
+            "log-linear fast levels": log_linear_cells,
             "solve on mma.sync": mma_sync_solve_cells,
             "portable": portable_cells, "SSD port": ssd_port_cells, "selective scan": selective_cells,
             **FORKED_FAMILIES, "fp32 template": fp32_template_cells,

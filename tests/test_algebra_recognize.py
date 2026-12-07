@@ -1391,6 +1391,40 @@ def test_a_region_traced_again_under_an_explicit_mesh_keeps_its_operands_shardin
 
 
 @pytest.mark.mesh(devices=2)
+def test_a_recurrences_kernels_are_asked_apart_for_each_placement_of_its_operands():
+    """A recurrence's kernel probes (`recognize._recurrence_kernels`) over operands of one shape and dtype
+    on one Explicit mesh, replicated and split, in either order: each placement's probe traces its call at
+    its own types (`forms.typed`), where a key of shapes and dtypes alone handed the second placement the
+    first's probe, traced at the other's types (row 15820)."""
+    from jax.core import ShapedArray
+    from jax.sharding import AxisType, NamedSharding, PartitionSpec
+
+    from dew.algebra import recognize
+    from dew.algebra.forms import aval
+
+    mesh = jax.make_mesh((2,), ("data",), axis_types=(AxisType.Explicit,), devices=jax.devices()[:2])
+    placements = {"replicated": PartitionSpec(), "split": PartitionSpec(None, "data")}
+    traced = []
+
+    def call(*values):
+        avals = [jax.typeof(value) for value in values]
+        traced.append(tuple(aval.sharding.spec for aval in avals if isinstance(aval, ShapedArray)))
+        return values[0]
+
+    with jax.set_mesh(mesh):
+        operands = {name: jax.make_jaxpr(lambda *values: values)(
+            *(jax.ShapeDtypeStruct((8, 2, 4), jnp.float32, sharding=NamedSharding(mesh, spec))
+              for _ in range(2))).jaxpr.invars for name, spec in placements.items()}
+        for order in (("replicated", "split"), ("split", "replicated")):
+            recognize._RECURRENCE_ROUTES.clear()
+            traced.clear()
+            for name in order:
+                recognize._recurrence_kernels(call, operands[name], (), vjp=False)
+            expected = [tuple(aval(var).sharding.spec for var in operands[name]) for name in order]
+            assert traced == expected and expected[0] != expected[1], (order, traced)
+
+
+@pytest.mark.mesh(devices=2)
 def test_a_norm_over_rows_split_on_an_explicit_axis_is_reported_where_unwritten():
     """A plain program's RMSNorm over rows split on a mesh whose one axis is Explicit (a value's sharding its
     type), through `dew.jit` on an H100, traces: its normal form types each value it erases or lifts by that

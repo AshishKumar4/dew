@@ -332,6 +332,34 @@ def test_a_step_xprofs_table_holds_no_row_of_is_split_from_its_own_kernels(tmp_p
     assert time["mfu_bf16_of_device_time"] is not None, time
 
 
+def test_a_step_xprofs_table_holds_some_ops_of_is_split_with_its_other_ops_kernels(tmp_path):
+    """Where XProf's table holds a row of one op the step's kernels ran and none of another (a step under
+    command buffers in part), the other's time is its kernels', so the split is the step's whole, and what
+    reads the GEMMs whole (their loss, fraction of peak, FP8 share) is unknown: the table's one GEMM is no
+    reading of all of them (row 15831). A table holding every op the kernels name keeps its own reading."""
+    gemm = "%custom-call.1589 = (bf16[1024,3584]{1,0}, s8[4194304]{0}) custom-call()"
+    reported = ("15", "custom-call", "custom-call.1589", gemm, "jit(step)/dot_general", "10", 2000.0, "")
+    traced(tmp_path, [("Stream #14(Compute)", "gemm_kernel", 0, 2, 15, "custom-call.1589"),
+                      ("Stream #14(Compute)", "loop_add", 2, 2.5, 15, "fusion.999")])
+    reports = captured(tmp_path, [reported], 1e6)
+    entry = tmp_path / "entry.json"
+    entry.write_text(json.dumps({"model_flops_per_step": 2.5e11,
+                                 "device": "NVIDIA RTX PRO 6000 Blackwell Server Edition"}))
+    dump = dumped(tmp_path, "module_0015.jit_step.sm_8.0_gpu_after_optimizations.txt", MODULE)
+    time = attributed(tmp_path, dump, "--entry", str(entry))
+    assert time["by_kind_ms"] == {"gemm": 2.0, "unattributed": 0.5}, time
+    assert (time["gemm_fraction_of_peak"], time["gemm_lost_ms"], time["fp8_gemm_flops_per_step"],
+            time["mfu_mixed_of_device_time"]) == (None, None, None, None), time
+    for report in reports.iterdir():
+        report.unlink()
+    reports.rmdir()
+    added = ("15", "loop fusion", "fusion.999", "%fusion.999 = f32[] fusion()", "jit(step)/add", "10", 500.0,
+             "")
+    captured(tmp_path, [reported, added], 1e6)
+    time = attributed(tmp_path, dump, "--entry", str(entry))
+    assert time["gemm_fraction_of_peak"] is not None and time["fp8_gemm_flops_per_step"] is not None, time
+
+
 @pytest.mark.gpu(reason="a profiled case reads its device timeline, which a CPU trace holds none of")
 def test_a_profiled_benchmark_case_writes_the_reports_attribute_step_reads(tmp_path):
     """tools/benchmark_step.py's `--profile-dir` captures the case's steps as a `dew.Profiler` capture with

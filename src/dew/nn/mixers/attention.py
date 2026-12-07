@@ -2294,7 +2294,8 @@ class AttentionMixer(MixerBase):
     kind (`{"name": "attention", "fields": {"nope": true}}`).
     """
 
-    residuals = (*QKV_RESIDUALS, Residual.OUTPUT_GATE, Residual.O_PROJ, Residual.CONTEXT)
+    residuals = (*QKV_RESIDUALS, Residual.OUTPUT_GATE, Residual.O_PROJ, Residual.CONTEXT,
+                 Residual.ATTENTION_KEPT)
     # Each token reads its ancestors' keys and its own (`call_visibility`).
     reads_forks = True
     draws_init_std = True

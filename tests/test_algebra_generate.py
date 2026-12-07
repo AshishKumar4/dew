@@ -75,7 +75,14 @@ def test_one_helper_shares_a_mask_whose_literal_is_typed_by_the_value_it_selects
     apart = body(masked, gate, value)
     alike = body(lambda value, gate: masked(gate, value), value, gate)
     found = _component_sharing.shared({"apart": apart, "alike": alike})
-    assert [name for name in found if name.startswith("shared_component")] == ["shared_component_0"]
+    # One helper, the one callee each form calls.
+    helpers = {name for name in found if name not in ("apart", "alike")}
+    calls = {}
+    for name in ("apart", "alike"):
+        values = [getattr(statement, "value", None) for statement in found[name].statements]
+        calls[name] = {value.callee for value in values
+                       if isinstance(value, printed.Call) and value.callee in found}
+    assert len(helpers) == 1 and calls == {"apart": helpers, "alike": helpers}, (helpers, calls)
     # Each form, emitted calling the helper, computes its mask on values of both signs.
     emitted = printed.loaded_module("\n\n".join(form.render(name) for name, form in found.items()), "shared")
     gate = jnp.asarray([1.0, -2.0, 0.0, 3.0], jnp.float32)
@@ -87,6 +94,30 @@ def test_one_helper_shares_a_mask_whose_literal_is_typed_by_the_value_it_selects
 def exponentials(x):
     """`exp(x)`, a stable form's declaration in miniature."""
     return jnp.exp(x)
+
+
+def test_a_derived_tangents_second_order_is_refused_where_it_overflows_as_written():
+    """The range gate (`generate.in_range`) refuses a derived tangent whose second order overflows as
+    written though its float64 truth is finite: `a * da + barrier(b * db)` at zero primals and directions
+    `[2^64, 2^64]` and `[2^63, -2^64]` (its second direction each rolled along its row) has the second-order
+    term `2^64 * 2^64 - 2^127`, whose product overflows float32 before its sum. A multiply-add contracting
+    the two rounds once to the finite `2^127`; the gate compiles the second order as op-by-op execution
+    rounds it (`_as_written`), so it refuses the tangent as that execution did."""
+    big = 2.0 ** 64
+
+    def tangent(a, b, da, db, value):
+        # Its operands a derived tangent's: its primals, their directions, its forward's value (unread).
+        return a * da + jax.lax.optimization_barrier(b * db)
+
+    operands = (jax.ShapeDtypeStruct((2,), jnp.float32),) * 5
+
+    def draw(seed, operands):
+        return (jnp.zeros(2, jnp.float32), jnp.zeros(2, jnp.float32), jnp.asarray([big, big], jnp.float32),
+                jnp.asarray([big / 2, -big], jnp.float32), jnp.zeros(2, jnp.float32))
+
+    held = generate.in_range(tangent, operands, generate.Cases(operands=(operands,), draw=draw, seeds=1),
+                             truth=tangent, primals=2)
+    assert not held(tangent)
 
 
 @pytest.mark.parametrize(("name", "policy"), FORMS, ids=[f"{name}-{policy}" for name, policy in FORMS])

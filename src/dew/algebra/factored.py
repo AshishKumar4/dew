@@ -29,7 +29,8 @@ MONOMIALS = 64
 """The most monomials a numerator holds: a region whose quotient passes it is read as an atom."""
 
 DEGREE = 8
-"""The highest total degree of a monomial the view holds."""
+"""The highest total degree of a monomial the view holds, and of a quotient's divisors together
+(`_divisors`)."""
 
 type Monomial = tuple[tuple[Hashable, int], ...]
 """Atoms' keys and their powers, sorted by key text."""
@@ -60,6 +61,16 @@ class _Sign:
 def _ordered(keyed) -> tuple:
     """`keyed` pairs (an atom and its power, a monomial and its coefficient) in one order, by their keys."""
     return tuple(sorted(keyed, key=lambda pair: str(pair[0])))
+
+
+def _divisors(powers: Mapping[Hashable, int]) -> tuple[tuple[Hashable, int], ...]:
+    """A quotient's divisors, each by its key with its multiplicity (`powers`), in `_ordered`'s order:
+    `Unbounded` where their total degree passes `DEGREE`, as a monomial's does, so a quotient's written form
+    divides at most that often (16 squarings of `1 / x` wrote 65,536 nested divisions before any candidate
+    was judged, row 15818)."""
+    if sum(powers.values()) > DEGREE:
+        raise Unbounded
+    return _ordered(powers.items())
 
 
 def _constant(value: Fraction) -> dict[Monomial, Fraction]:
@@ -162,18 +173,18 @@ class _View:
     def summed(self, left: Quotient, right: Quotient, scale: Fraction = Fraction(1)) -> Quotient:
         """`left + scale right` over the least common product of their divisors."""
         mine, theirs = dict(left.divisors), dict(right.divisors)
-        common = {name: max(mine.get(name, 0), theirs.get(name, 0)) for name in {*mine, *theirs}}
+        common = _divisors({name: max(mine.get(name, 0), theirs.get(name, 0)) for name in {*mine, *theirs}})
         lifted = self.multiply(left.numerator, self.expanded(
-            [(name, power - mine.get(name, 0)) for name, power in common.items()]))
+            [(name, power - mine.get(name, 0)) for name, power in common]))
         raised = self.multiply(right.numerator, self.expanded(
-            [(name, power - theirs.get(name, 0)) for name, power in common.items()]))
-        return Quotient(self.add(lifted, raised, scale), _ordered(common.items()))
+            [(name, power - theirs.get(name, 0)) for name, power in common]))
+        return Quotient(self.add(lifted, raised, scale), common)
 
     def product(self, left: Quotient, right: Quotient) -> Quotient:
         divisors = dict(left.divisors)
         for name, power in right.divisors:
             divisors[name] = divisors.get(name, 0) + power
-        return Quotient(self.multiply(left.numerator, right.numerator), _ordered(divisors.items()))
+        return Quotient(self.multiply(left.numerator, right.numerator), _divisors(divisors))
 
     def divided(self, numerator: Quotient, divisor: Term, power: int = 1) -> Quotient:
         """`numerator` over `divisor` to `power`: the divisor's own term a divisor where its view is a

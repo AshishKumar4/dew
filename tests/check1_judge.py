@@ -45,10 +45,15 @@ check 2."""
 logger = logging.getLogger(__name__)
 
 
-def _logged(label: str, stage: int, verdict: str, narrow_leaves: list[str], ynn: str | None = None,
-            exact: bool | None = None, look: int | None = None,
+def stages_log() -> str | None:
+    """The stages log's path (STAGES_LOG), read once a judgement, None where no log takes its lines."""
+    return os.environ.get(STAGES_LOG)
+
+
+def _logged(path: str | None, label: str, stage: int, verdict: str, narrow_leaves: list[str],
+            ynn: str | None = None, exact: bool | None = None, look: int | None = None,
             looks: list[tuple[int, list[Finding]]] = ()) -> None:
-    path = os.environ.get(STAGES_LOG)
+    """A judgement's line in the stages log at `path` (`stages_log`), none where None."""
     if path:
         # Each look judged and what it left undecided (`staged_site`'s `looked`): a site's ratio and bound
         # look by look, which says why it stopped where it did.
@@ -107,16 +112,20 @@ def _verdicts(drawn_for, verdict: Verdict, narrow_leaves: list[str], mode: Calla
     draws a judge's pool holds, every rule but the ratio's read over them all; `at`, the looks in place of
     the site's (`_passes_alone`)."""
     overs, unresolveds = [], []
-    looked: list[tuple[int, list[list[Finding]]]] = []
+    # Each look's findings and each reference's exactness are the stages log's alone, read once: kept and
+    # computed only where it takes them (`staged_site`'s `looked`).
+    path = stages_log()
+    looked: list[tuple[int, list[list[Finding]]]] | None = [] if path else None
     found, look, draws = staged_site([drawn_for(index) for index in range(len(verdict.labels))],
                                      verdict.seeds, verdict.labels, verdict.powers,
                                      deferring=verdict.defers_to is not None, evaluated=evaluated, at=at,
                                      looked=looked)
     stage = 2 if look > verdict.seeds else 1
     for index, (named, (over, unresolved)) in enumerate(zip(verdict.labels, found, strict=True)):
-        exact = None if verdict.library and not index else _exact(draws[index].theirs)
-        _logged(named, stage, _verdict(over, unresolved), narrow_leaves, mode(), exact, look,
-                [(at, findings[index]) for at, findings in looked])
+        if looked is not None:
+            exact = None if verdict.library and not index else _exact(draws[index].theirs)
+            _logged(path, named, stage, _verdict(over, unresolved), narrow_leaves, mode(), exact, look,
+                    [(at, findings[index]) for at, findings in looked])
         overs += over
         unresolveds += unresolved
     if overs:
@@ -187,36 +196,42 @@ def _judged_pooled(label: str, verdict: Verdict) -> None:
         # range it read past does (`_hard_past`), a decided failure outranking an undecided pool.
         _verdicts(drawn_for, verdict, _narrow(drawn_for(0)(0, 1)), lambda: refused, evaluated=pieces[-1][1])
     except Inconclusive:
-        _hard_past(label, verdict, drawn_for, pieces[-1][1], past)
+        deferred = _hard_past(label, verdict, drawn_for, pieces[-1][1], past)
         classes = _by_class(label, len(verdict.labels), pieces)
         if len(classes) < 2 or not all(_passes_alone(host, drawn, held, verdict, refused)
                                        for host, (drawn, held) in classes.items()):
             raise
         logger.info("%s: undecided pooled over host classes %s, each passing alone", label, sorted(classes))
-        return
-    _hard_past(label, verdict, drawn_for, pieces[-1][1], past)
+    else:
+        deferred = _hard_past(label, verdict, drawn_for, pieces[-1][1], past)
+    if deferred:
+        # A worst row the pool's own judgement would defer to the site's weighed check, read past it: the
+        # site undecided, as that judgement leaves it, for the judge to weigh (`judged_from_records`, row
+        # 15670).
+        raise Inconclusive(_with_mode(deferred, refused))
 
 
-def _hard_past(label: str, verdict: Verdict, drawn_for, held: int, past: list) -> None:
+def _hard_past(label: str, verdict: Verdict, drawn_for, held: int, past: list) -> list[Finding]:
     """The records a judge's pool read past (`map_judge.pooled`: a range drawn again, a cell's own map task's
     beside its site's later wave's, on another host class perhaps) held to check 1's hard rules beside the
     pool's own draws: every value finite, the worst row within its factor of the reference's, and each row of
     float64 zero within its factor of the reference's residue (`_judgement` over every draw supplied, the
     pool's to `held` and the records past, at the site's tails, `site_tails`), a GateFailure naming each
     leaf a rule fails (rows 15551, train 1634's review: a NaN, a wrong row or a residue on a range read past
-    went unread). The ratio, each seed once, is the pool's own judgement's (`_verdicts`); a row one element
-    rules, which a site defers to its weighed check, is that check's, which reads the pool."""
-    if not past:
-        return
-    found = []
-    for index, (named, power) in enumerate(zip(verdict.labels, verdict.powers, strict=True)):
+    went unread). The ratio, each seed once, is the pool's own judgement's (`_verdicts`); a worst row one
+    degree of freedom rules at a site that defers to its weighed check (`_judgement`'s `deferring`) is
+    returned, left for that check as the pool's own judgement leaves it (row 15670)."""
+    found, deferred = [], []
+    for index, (named, power) in enumerate(zip(verdict.labels, verdict.powers, strict=True) if past else ()):
         every = functools.reduce(_Draws.joined, (payload["draws"][index] for _, _, payload in past),
                                  drawn_for(index)(0, held))
-        over, _ = _judgement(every, named, site_tails(verdict.seeds), ratio_rule=_no_ratio, power=power,
-                             deferring=verdict.defers_to is not None)
+        over, unresolved = _judgement(every, named, site_tails(verdict.seeds), ratio_rule=_no_ratio,
+                                      power=power, deferring=verdict.defers_to is not None)
         found += over
+        deferred += unresolved
     if found:
         raise GateFailure(found)
+    return deferred
 
 
 def _no_ratio(*_, **__) -> None:

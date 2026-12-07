@@ -25,7 +25,7 @@ import functools
 import math
 import operator
 from collections.abc import Callable, Iterator, Mapping, Sequence
-from typing import Any, Self
+from typing import Any, NamedTuple, Self
 
 import jax
 from jax import lax, numpy as jnp
@@ -174,24 +174,37 @@ class Exchange:
     its barriers (`Family.exchange`), `staged` arrived by each consumer once its share is staged, `read`
     once its reads of the block are done. A step `claim`s the block (every consumer's reads of the last
     step's done) only before it stages its share, past its own products, then `publish`es it and reads
-    the whole once every share is staged, then `release`s it; `open` frees the block before the first step."""
+    the whole once every share is staged, then `release`s it; `open` frees the block before the first step.
+    `named`: its barriers named hardware ones (`Family.exchange`'s, a GPU's launch), which have no wait of
+    their own: a claim is the consumers' rendezvous at `read` (one BAR.SYNC; each arrives past its last
+    reads, so its completion is every consumer's reads done) and a publish theirs at `staged`, `open` and
+    `release` nothing, where shared barriers poll a phase in a loop each wait."""
 
     family: "Family"
-    staged: object
-    read: object
+    staged: Any
+    read: Any
     consumers: int
+    named: bool = False
 
     def open(self) -> None:
-        self.family.turn(self.read, self.consumers, wait=False)
+        if not self.named:
+            self.family.turn(self.read, self.consumers, wait=False)
 
     def claim(self) -> None:
-        self.family.turn(self.read, self.consumers, arrive=False)
+        if self.named:
+            plgpu.barrier_arrive_and_wait(self.read)
+        else:
+            self.family.turn(self.read, self.consumers, arrive=False)
 
     def publish(self) -> None:
-        self.family.turn(self.staged, self.consumers)
+        if self.named:
+            plgpu.barrier_arrive_and_wait(self.staged)
+        else:
+            self.family.turn(self.staged, self.consumers)
 
     def release(self) -> None:
-        self.family.turn(self.read, self.consumers, wait=False)
+        if not self.named:
+            self.family.turn(self.read, self.consumers, wait=False)
 
 
 _STAGING: contextvars.ContextVar[bool] = contextvars.ContextVar("staging", default=False)
@@ -834,7 +847,8 @@ class Issuer[Accumulator](abc.ABC):
 
     def held_area(self, consumers: int) -> int | None:
         """The fp32 accumulator elements `consumers` consumers hold where scratch memory rather than registers
-        bounds them (`resources.held_area`: a TPU core's VMEM); None where registers do."""
+        bounds them (`resources.held_area`: a TPU core's VMEM, tcgen05's tensor memory); None where registers
+        do."""
         return None
 
     def value_scratch(self, blocks: dict, outputs: tuple, *, summed: tuple = (), held: tuple = ()) -> tuple:
@@ -2025,6 +2039,16 @@ class Transport[Allocated, Opened](abc.ABC):
         """The scoped allocation two consumers `meet` at: two barriers of `consumers` arrivals each."""
         return plgpu.Barrier(num_arrivals=consumers, num_barriers=2)
 
+    def turn_barriers(self, consumers: int, *, named: bool) -> pallas_core.ScratchShape:
+        """The scoped allocation two consumers take their turns on the tensor cores at (`Turns`): two named
+        hardware barriers of the pair where `named` (`plgpu.CtaBarrier`, numbered by the launch's lowering
+        past every other named barrier it allocates, so no two of a kernel's users share one, within the
+        block's 16), whose turn arrives and waits in one instruction; else `meeting`'s shared ones (an
+        interpreted launch's)."""
+        if named:
+            return plgpu.CtaBarrier(num_arrivals=consumers, num_barriers=2)
+        return self.meeting(consumers)
+
     def meet(self, halves) -> None:
         """The two consumers wait for each other at `halves` (`meeting`'s), two barriers in turn: neither
         arrives at a barrier's next phase before the other has seen its last, however the meets fall (the
@@ -2047,9 +2071,12 @@ class Transport[Allocated, Opened](abc.ABC):
         if consumers > 1 and wait:
             plgpu.barrier_wait(schedule)
 
-    def exchange(self, consumers: int) -> list:
+    def exchange(self, consumers: int, *, named: bool = False) -> list:
         """An exchange's allocations (`Exchange`): its two barriers of `consumers` arrivals each, its staged
-        tiles' and its reads' (`schedule`)."""
+        tiles' and its reads': named hardware ones where `named` (a GPU's launch: `plgpu.CtaBarrier`, which
+        the lowering numbers past every other named barrier of the kernel), else `schedule`'s."""
+        if named:
+            return [plgpu.CtaBarrier(num_arrivals=consumers), plgpu.CtaBarrier(num_arrivals=consumers)]
         return [self.schedule(consumers), self.schedule(consumers)]
 
     def output_staging(self, outputs: tuple, consumers: int, chunks: tuple[int, int] | None = None, *,
@@ -2067,12 +2094,13 @@ class Transport[Allocated, Opened](abc.ABC):
         """What `persist` scopes in shared memory besides its outputs' staging, which a template's
         allocations count (`resources.Scope`): its barriers (with `rewrites`, each rewritten ring's slots'
         publish barriers, by its slot count: `persist`'s `prepared`; with `pingpong`, its consumers' turns,
-        `meeting`'s), and its address words (`resources.Scope.addresses`); none else where its accumulators
-        live in registers, nor where its partials move as its threads' loads and stores (`exchanged`:
-        `RingFamily`'s bulk exchange scopes its barriers)."""
+        named as a GPU's launch allocates them, `turn_barriers`'), and its address words
+        (`resources.Scope.addresses`); none else where its accumulators live in registers, nor where its
+        partials move as its threads' loads and stores (`exchanged`: `RingFamily`'s bulk exchange scopes its
+        barriers)."""
         del rewrites, exchanged
         self.pingponged(pingpong)
-        return ((self.meeting(consumers),) if pingpong else ()), 0
+        return ((self.turn_barriers(consumers, named=True),) if pingpong else ()), 0
 
     def pingponged(self, pingpong: bool) -> None:
         """Refuse `pingpong` on a family that takes none (`takes_pingpong`): a consumer-fed ring's partner
@@ -2140,6 +2168,52 @@ def whole_products(issuer: Issuer, support: Support | None) -> None:
     its products whole (`Issuer.term_tile` None)."""
     if support is not None:
         raise NotImplementedError(f"{type(issuer).__name__} issues its products whole, none of a support")
+
+
+class Turns(NamedTuple):
+    """Two consumers' turns on the tensor cores (FlashAttention 3's warp-scheduler barriers, CUTLASS's
+    ping-pong), at `barriers` (`Family.turn_barriers`'): consumer `consumer` takes its turn at its own
+    barrier, which its arrival and its partner's open (`take`), before it issues its products, and opens its
+    partner's after issuing them (`give`), so the two issue in turn and each one's softmax or epilogue runs
+    under the other's products; a turn it passes takes and gives alike (`passed`). Consumer 1 opens consumer
+    0's first turn (`start`), and the consumer whose turn is next takes it once more past the last (`end`:
+    consumer 0 where the turns came in pairs), so no barrier ends with an arrival pending. `named`: the
+    barriers named hardware ones (a turn one BAR.SYNC, a hand-off one BAR.ARRIVE), where shared ones take a
+    phase load, a fence, an atomic arrival and a polling loop each; else shared ones (`meeting`'s, an
+    interpreted launch's)."""
+
+    family: "Family"
+    barriers: Any
+    consumer: jax.Array | int
+    named: bool
+
+    def _taken(self, at) -> None:
+        if self.named:
+            plgpu.barrier_arrive_and_wait(self.barriers.at[at])
+        else:
+            self.family.turn(self.barriers.at[at], 2)
+
+    def _given(self, at) -> None:
+        if self.named:
+            plgpu.barrier_arrive(self.barriers.at[at])
+        else:
+            self.family.turn(self.barriers.at[at], 2, wait=False)
+
+    def take(self) -> None:
+        self._taken(self.consumer)
+
+    def give(self) -> None:
+        self._given(1 - self.consumer)
+
+    def passed(self) -> None:
+        self.take()
+        self.give()
+
+    def start(self) -> None:
+        pl.when(self.consumer == 1)(lambda: self._given(0))
+
+    def end(self, next_consumer: jax.Array | int = 0) -> None:
+        pl.when(self.consumer == next_consumer)(self.take)
 
 
 class Family[Allocated, Opened, Accumulator](Issuer[Accumulator], Transport[Allocated, Opened]):

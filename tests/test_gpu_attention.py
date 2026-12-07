@@ -79,10 +79,18 @@ FORWARD_MODE_ORDERS = "retained jits traced outside and inside forward mode in t
 again as the mode moves, in each order, which a compile-only prepare's one compile of each program misses."""
 
 
-UNEVEN_WALKS = ("lengths-starts", "cross-causal-lengths-starts", "causal-chunk")
+UNEVEN_WALKS = ("cross-causal-lengths-starts", "causal-chunk")
 """The call forms whose programs in one launch walk very different key-tile counts, none among them: an
 mbarrier phase or a ring slot a producer and its consumers disagree on shows on a GPU alone, whose roles run
-asynchronously, where the interpreter runs them in sequence."""
+asynchronously, where the interpreter runs them in sequence. Key lengths and starts (a row's walk cut short
+and offset, some rows walking none) are cross-causal-lengths-starts' mechanisms beside its own; a chunk's
+walks are causal-chunk's alone."""
+
+ROW_WALK = "lengths-starts"
+"""The call form whose spans are one interval a row (`templates.attention._by_row`, `KeySpans.per_span`: key
+lengths and starts alone, no causality or documents), each program forming its tiles' bounds from its rows'
+positions with no block map (`_Program.reach`): kept for that walk by name, its forward and its backward in
+the default form (row 15804)."""
 
 TRANSCENDENTAL = "softcap"
 """The score hook whose transcendental (tanh) a GPU computes on its approximate instruction (MUFU), which the
@@ -96,7 +104,8 @@ def _dtype(dtype) -> str:
 def mosaic_cells() -> list[Cell]:
     """The Mosaic template's H100 checks, each with its native axes (`Cell.native`: the pass and the
     backward's launch form, the dtype, fold or natural logits) and the GPU-only faults it is kept for by
-    name (`Cell.fault`): a walk uneven across one launch's programs (`UNEVEN_WALKS`), the softcap's
+    name (`Cell.fault`): a walk uneven across one launch's programs (`UNEVEN_WALKS`), spans one interval a
+    row (`ROW_WALK`), the softcap's
     approximate tanh (`TRANSCENDENTAL`), the one-launch backward's red at 475913063 and row 3171's span calls.
     A long sequence's length is native: its D, refinement and denominator are sums its mainloop runs in
     sequence over the key tiles, a ratio that grows with the length. Its causal forward,
@@ -109,7 +118,8 @@ def mosaic_cells() -> list[Cell]:
                   native=lambda call, dtype: {**forward, "dtype": _dtype(dtype), "logits": "natural"}),
         *cells_of(mosaic.the_forward_is_on_par_over_every_call_form_on_an_h100, "sm90",
                   native=lambda form: {**forward, "dtype": "bfloat16", "logits": "fold"},
-                  fault=lambda form: "uneven walks" if form in UNEVEN_WALKS else None),
+                  fault=lambda form: ("uneven walks" if form in UNEVEN_WALKS
+                                      else "row walk" if form == ROW_WALK else None)),
         *cells_of(mosaic.the_forward_is_on_par_at_head_widths_on_an_h100, "sm90",
                   native=lambda width, value_width: {**forward, "dtype": "bfloat16", "logits": "fold"}),
         *cells_of(mosaic.the_forward_is_on_par_under_every_hook_on_an_h100, "sm90",
@@ -124,7 +134,9 @@ def mosaic_cells() -> list[Cell]:
         *cells_of(mosaic.the_backward_is_on_par_over_every_call_form_on_an_h100, "sm90",
                   native=lambda case, form: {"pass": "backward", "launch": form, "dtype": "bfloat16",
                                              "logits": "natural" if form == "accurate" else "fold"},
-                  fault=lambda case, form: "uneven walks" if case in UNEVEN_WALKS else None),
+                  fault=lambda case, form: (
+                      "uneven walks" if case in UNEVEN_WALKS
+                      else "row walk" if case == ROW_WALK and form == "default" else None)),
         *cells_of(mosaic.the_backward_is_on_par_under_every_score_hook_on_an_h100, "sm90",
                   native=lambda hooks, form: {"pass": "backward", "launch": form, "dtype": "bfloat16",
                                               "logits": "natural" if form == "accurate" else "fold"},

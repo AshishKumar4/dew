@@ -15,11 +15,10 @@ from typing import TYPE_CHECKING, Any
 import jax
 from jax import numpy as jnp
 from jax.experimental import pallas as pl
-from jax.experimental.mosaic.gpu import utils as mgpu_utils
 from jax.experimental.pallas import mosaic_gpu as plgpu
 
 from dew.algebra import bits
-from dew.nn.kernels.templates import product as product_formats, resources, swizzling
+from dew.nn.kernels.templates import product as product_formats, swizzling
 
 if TYPE_CHECKING:
     from dew.nn.kernels.templates.cost import Work
@@ -370,7 +369,7 @@ def decoding(decoded: list, tiles, wg, interpret: bool, *,
     if not decoded:
         return None
     if weight_fmt != ROW_CODES and shared_decode(tiles, interpret=interpret):
-        return Decoding(decoded[0], wg, tiles.warpgroups, weight_fmt=weight_fmt)
+        return Decoding(decoded[0], wg, tiles.warpgroups, weight_fmt=weight_fmt, meeting=decoded[1])
     return Decoding(decoded[0].at[wg], 0, 1, weight_fmt=weight_fmt)
 
 def shared_decode(tiles, *, interpret) -> bool:
@@ -413,7 +412,8 @@ def converted(rows, matrix) -> bool:
 class Decoding:
     """Dew: a consumer's decode of a packed matrix's stages (`_gmm_step`'s): its `buffers` (`[stages,
     columns, depth]` bfloat16), and with `consumers` sharing them, its own share of the columns (`wg`'s),
-    after which they meet (`met`). Decodes NVFP4 when `weight_fmt` is None, or a word-packed format
+    after which they meet (`met`, at `meeting`: the named barrier `gmm_allocations` scopes beside the
+    buffers where they are shared). Decodes NVFP4 when `weight_fmt` is None, or a word-packed format
     (`weight_format`: BitNet b1.58 ternary) when set; a stage of 8-bit codes (`CODES`: `gmm`'s FP8 matrix
     beside 16-bit rows, row 8548) it converts exactly (`mosaic.Family.converted`)."""
 
@@ -421,6 +421,7 @@ class Decoding:
     wg: Any
     consumers: int
     weight_fmt: str | None = None
+    meeting: Any = None
 
     @property
     def converts_rows(self) -> bool:
@@ -459,16 +460,10 @@ class Decoding:
         return buffer
     def met(self) -> None:
         """The consumers' meeting once each has decoded and published its share: a named barrier of all
-        their threads (`DECODE_BARRIER`), none where one consumer decodes its own."""
+        of them (`meeting`, the launch's lowering numbering it past every other named barrier the kernel
+        allocates), none where one consumer decodes its own."""
         if self.consumers > 1:
-            threads = self.consumers * resources.THREADS
-            plgpu.inline_mgpu()(lambda ctx: mgpu_utils.inline_ptx(
-                f"bar.sync {DECODE_BARRIER}, {threads};", has_side_effects=True))()
-
-
-DECODE_BARRIER = 15
-"""Dew: the named barrier a packed matrix's consumers meet at (`Decoding.met`): the last of a block's 16,
-past Mosaic GPU's own (0, the block's; 1 on, a warpgroup's)."""
+            plgpu.barrier_arrive_and_wait(self.meeting)
 
 
 def stage_decoded(words, scales, out, interpret: bool, *, layout=None) -> None:

@@ -130,7 +130,7 @@ def test_a_decision_models_exit_logits_run_each_later_pass_over_its_rows_still_l
     logits, passes = jax.jit(lambda values: model.exit_logits(values, batch))(variables)
     whole, sown = jax.jit(lambda values: model.observed_logits(
         values, batch, opened=(EXIT_PASSES, "intermediates")))(variables)
-    (chosen,) = jax.tree.leaves(sown[EXIT_PASSES])
+    (chosen,) = sown[EXIT_PASSES]["chosen"]
     assert np.sum(np.asarray(passes)[:, 0] == 1) == 4
     np.testing.assert_array_equal(np.asarray(logits), np.asarray(whole))
     np.testing.assert_array_equal(np.asarray(passes),

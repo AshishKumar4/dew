@@ -314,6 +314,14 @@ class QuantizedTrace:
     key: Hashable
     policy: Quantization | None
 
+    @property
+    def rounds_stochastically(self) -> bool:
+        """Whether a product it quantizes may round its gradient stochastically, drawing the
+        `stochastic_rounding` stream: any under a provider whose rules Dew does not know, else where the
+        policy's gradients quantize and round so (`Quantization.bwd_stochastic_rounding`)."""
+        policy = self.policy
+        return policy is None or (policy.bwd_qtype is not None and policy.bwd_stochastic_rounding is not None)
+
 
 def _keyed[**Arguments, Result](method: Callable[Arguments, Result],
                                  trace: QuantizedTrace) -> Callable[Arguments, Result]:
@@ -366,8 +374,7 @@ def quantized_products(module: nn.Module, name: str | None = None) -> QuantizedP
     # is its operation's, which no parameter states: a rule that rounds stochastically counts as
     # drawing the stream (a weight-only rule over a convolution's products alone draws none).
     return QuantizedProducts(inputs=not policy.weight_only or policy.bwd_qtype is not None, weights=True,
-                             stochastic=policy.bwd_qtype is not None
-                             and policy.bwd_stochastic_rounding is not None)
+                             stochastic=trace.rounds_stochastically)
 
 
 class LinearProducts(nn.Module):
