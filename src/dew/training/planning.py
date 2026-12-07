@@ -53,7 +53,7 @@ from dew.nn.protocols import (
 )
 from dew.objectives.base import Objective, head_fused_of, head_tile_of
 from dew.objectives.lm.head import HeadedObjective
-from dew.state import TrainState, apart, together
+from dew.state import TrainState, WindowCount, apart, local_count, together
 from dew.telemetry.compiles import Ledger
 from dew.telemetry.instrumentation import compiled_memory, weight_gathers
 from dew.telemetry.profile import Profiler, active_profile
@@ -791,15 +791,21 @@ class Trials:
             current, held = apart(stepped)
             parts = planned.parts(mesh)
 
+            # The window its microbatches pool apart committed as the run commits it, once it fills
+            # (`WindowCount`, the runner's).
+            count = None if planned.commit is None else WindowCount(local_count(stepped.window_size))
+
             def once() -> None:
                 nonlocal current
-                stepped: list = []
+                if count is not None:
+                    count.read(current.accumulation)
                 for part in parts:
                     current, *stepped = planned.executable(current, held, self.batch, part)
-                if planned.commit is not None:
-                    # The window its microbatches pooled apart, committed as the run commits it.
-                    loss, _, finite, *_ = stepped
-                    current, *_ = planned.commit.executable(current, held, loss, finite)
+                    if planned.commit is not None and count is not None and count.filled():
+                        loss, _, finite, *_ = stepped
+                        current, *_ = planned.commit.executable(current, held, loss, finite)
+                if count is not None:
+                    count.returned(current.accumulation)
                 jax.block_until_ready(current)
 
             return profile_of(once, runs)
