@@ -16,14 +16,15 @@ import jax.numpy as jnp
 import numpy as np
 import pytest
 from model_support import TINY_DECODER, attending, model_draw
+from PIL import Image
 from reference_error import as_given, assert_as_exact, dew_path
 from test_decision_packing import LABELS, PACKED, SEVERITY, SPECIALS, TEAM, TOKENIZER, URGENT
 
 from dew.decision import Calibration, Choice, ConfidenceExit, Decide, DecisionObjective, Temperatures
 from dew.decision.head import JointSchemaHead, LabelReadout
 from dew.decision.inputs import DecisionInputs
-from dew.decision.layout import SegmentLayout
-from dew.decision.task import PassTokens
+from dew.decision.layout import Encoded, SegmentLayout
+from dew.decision.task import PassShape, PassTokens
 from dew.inference.scoring import ScoringServer
 from dew.interop.hf_decoders import translate_config
 from dew.nn.backbones.causal_transformer import CausalTransformer
@@ -450,6 +451,23 @@ def test_every_row_a_confidence_exit_stops_clears_its_served_threshold():
     assert stopped, "some row stops"
 
 
+def test_a_servers_passes_alike_in_windows_and_length_are_counted_together():
+    """A server's metrics name a pass shape by its windows and their length (`PassTokens.metrics`): passes
+    alike in those, whatever question and option slots each collated (an image pass's own, `_seen_pass`),
+    count their passes, their tokens and their later passes' windows together, none overwriting another's
+    (row 15802's review)."""
+    row = Encoded(tokens=(1, 2, 3), questions=(), positions=None, slots=None, state_tokens=3, state_kept=3)
+    counted = PassTokens()
+    for options, widths in ((2, [1, 0]), (4, [1, 1])):
+        shape = PassShape(length=4, rows=1, questions=1, options=options)
+        counted.add(shape, 1, [row])
+        counted.looped(shape, np.asarray(widths))
+    named = "served/passes/1x4"
+    assert counted.metrics() == {"served/real_token_share": 6 / 8, f"{named}/real_token_share": 6 / 8,
+                                 f"{named}/passes": 2.0, f"{named}/loop_width/0": 1.0,
+                                 f"{named}/loop_width/1": 3.0}
+
+
 @attending("xla")
 def test_a_multimodal_backbones_rows_stop_through_its_language_model(tmp_path):
     """A released decision task over a multimodal backbone (`MultimodalTransformer`: Qwen 3.8's tiny
@@ -457,7 +475,8 @@ def test_a_multimodal_backbones_rows_stop_through_its_language_model(tmp_path):
     through the wrapper, which hands the stop to the language model: at a threshold every answer meets each
     row answers at its first pass and no later pass runs, at one none meets each answers at the last and
     every later pass runs over the smallest of the batch's halvings holding the request's windows, the
-    windows repeating them to fill the pass left out."""
+    windows repeating them to fill the pass left out; a server's pass of rows holding images records the
+    windows its later passes ran as a text pass does."""
     from dew.nn.multimodal import MultimodalTransformer
 
     fixtures = Path(__file__).with_name("fixtures")
@@ -483,6 +502,23 @@ def test_a_multimodal_backbones_rows_stop_through_its_language_model(tmp_path):
         assert [held.exit_passes.tolist() for held in stopped] == [[passes] * len(held.logits)
                                                                    for held in stopped]
         assert list(counted.widths.values()) == [collections.Counter({width: STEPS - 1})]
+    # A server's pass of rows holding images (`Decide._seen_pass`) records its shape and the windows each
+    # later pass ran, as a text pass does (row 15802: an image pass's were dropped). Under a threshold no
+    # answer meets, every later pass runs over every row of the pass.
+    pictures = [Image.fromarray(array) for array in np.load(fixtures / "hf" / "qwen38-dense-tiny" /
+                                                            "images.npy")][:2]
+    server = ScoringServer(*decide.scoring(confidence_exit=ConfidenceExit(1.0)))
+    futures = [server.submit({"state": "the card was charged twice", "questions": {"team": TEAM.wire()},
+                              "images": [picture]}) for picture in pictures]
+    server.run()
+    responses: list[dict] = [future.result() for future in futures]
+    assert all({answer["exit_pass"] for answer in response["answers"].values()} == {STEPS}
+               for response in responses)
+    metrics = server.metrics()
+    passes = sum(value for name, value in metrics.items() if name.endswith("/passes"))
+    widths = {name.rsplit("/", 1)[1]: value for name, value in metrics.items() if "/loop_width/" in name}
+    assert passes and sum(widths.values()) == (STEPS - 1) * passes
+    assert all(int(width) > 0 for width in widths)
 
 
 @attending("xla")
