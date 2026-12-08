@@ -2380,9 +2380,9 @@ def test_a_walk_ranks_the_qkv_input_gradients_as_a_gh200_ran_them():
     output), priced as the walk prices each launch (`pricing.Walk.priced`, its output's store at its outputs'
     and read operands' bytes an element) at the template's 128 x 256 tile, the joined arm's copies at the
     memory's rate: side by side cheaper than joined where it ran faster (1 x 2048 rows of the 4B's and 8B's
-    widths), dearer where it ran slower (4 x 3072 of the 8B's), as measured (0.613 against 0.744 ms, 0.545
-    against 0.608, 2.877 against 2.694). Priced at its walks alone, the 8B's side by side priced under
-    joined: its chain's fp32 hand-offs, written and read back, were no part of it."""
+    widths), dearer where it ran slower (4 x 3072 of the 8B's), as measured. Priced at its walks alone, the
+    8B's side by side priced under joined: its chain's fp32 hand-offs, written and read back, were no part of
+    it."""
     target = generation.gpu_target("NVIDIA GH200 480GB")
     tile = tiling.Tiles(128, 256, 64, 4, 8, warpgroups=2, cluster=2, family="wgmma")
     step = pricing.step_seconds(tile, target, (2, 2), issued=jnp.bfloat16)

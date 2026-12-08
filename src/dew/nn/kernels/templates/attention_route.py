@@ -147,8 +147,8 @@ def walked_logits(spec: "algebra.Forward", products: jax.Array, seen: jax.Array)
     if spec.base2:
         largest = jax.lax.stop_gradient(jnp.max(logits, axis=-1, keepdims=True))
         # Split by its bits (`bit_split`), whose split overflows no finite product (a multiplier's split took
-        # `-2^124` to `-inf - -inf`, NaN in the loss's row, train 1440's re-review); a product past fp32
-        # its own infinity, no residual taken of it.
+        # `-2^124` to `-inf - -inf`, yielding NaN in the loss row); a product past fp32 keeps its own
+        # infinity, with no residual taken of it.
         high, low = two_product(jnp.where(seen, products, 0), np.float32(spec.factor), bit_split=True)
         shift = jnp.where(jnp.isfinite(largest), largest, 0)
         exponents = jnp.where(jnp.isfinite(high), (high - shift) + low, high - shift)
@@ -164,7 +164,7 @@ def walked_logits(spec: "algebra.Forward", products: jax.Array, seen: jax.Array)
 def _masked_logits(products: jax.Array, seen: jax.Array, factor: float) -> jax.Array:
     """`products` times `factor` where `seen`, -inf elsewhere, as a walk's logits take them: the mask on the
     products, at the infinity the factor takes to -inf, or after the scale under a zero factor
-    (`algebra.unseen_product`; NaN at a scale of 0, +inf at a negative one, train 1455's review)."""
+    (`algebra.unseen_product`; avoids NaN at zero scale and +inf at a negative one)."""
     from dew.nn.kernels.templates import attention_algebra as algebra
 
     unseen = algebra.unseen_product(factor)
@@ -227,11 +227,11 @@ class _Config:
         each at its `operand_dtypes`' values, as the forward reads them (`narrowed`), held in its own dtype
         with the identity's derivative (`derivatives.straight_through`), so a widened copy's cotangent (a
         Banded call's) sums with the others' before its one rounding, as the mainloops' first order hands
-        them back unrounded (row 14236: narrowed, each copy's rounded first, a value's copies' cotangents 1
-        and -1 - 2^-10 read 0, not -2^-10); a key under a prologue narrowed, its prologue at the key's dtype
-        as the forward's (the first order's pullback through it rounds there too, `_pulled`). As they come
-        where no `operand_dtypes` are given. Held unnarrowed, a call's forward-mode derivative read keys `1`
-        and `1 + 2^-10` that its forward reads as one (batch 25's head review)."""
+        them back unrounded (if narrowed first, each copy rounds before summing, so cotangents `1` and
+        `-1 - 2^-10` cancel to `0` instead of `-2^-10`); a key under a prologue is narrowed so its prologue
+        runs at the key's dtype as in the forward (the first-order pullback rounds there too, `_pulled`).
+        Unchanged where no `operand_dtypes` are given. Left unnarrowed, forward-mode differentiation would
+        distinguish keys `1` and `1 + 2^-10` that the forward reads as equal."""
         if self.operand_dtypes is None:
             return key, value
         key_dtype, value_dtype = self.operand_dtypes
@@ -241,18 +241,6 @@ class _Config:
 
         return (key.astype(key_dtype) if hooks.key.fn is not None else held(key, key_dtype),
                 held(value, value_dtype))
-
-
-def _on_mosaic() -> bool:
-    """Whether the Mosaic mainloop runs where calls are chosen for: a GPU's (`on_gpu`) or a TPU core's, its
-    MXU bundle (`mosaic_tpu.MXU`, whose launches the attention programs take through the family's seams)."""
-    return on_gpu() or generation.backend() == 'tpu'
-
-
-def _attending(config: _Config, query: jax.Array, key: jax.Array, value: jax.Array, spans: KeySpans,
-               hooks: Hooks) -> jax.Array:
-    """The forward of a call that is not differentiated, which keeps no training state."""
-    return _forward(*config.narrowed(query, key, value), spans, hooks, config, residuals=False)
 
 
 class _OutputResiduals(NamedTuple):
@@ -294,7 +282,7 @@ def _forward(query: jax.Array, key: jax.Array, value: jax.Array, spans: KeySpans
 @dataclasses.dataclass(frozen=True)
 class _Pass:
     """A pass of the template as its mainloop's selector reads it (`MAINLOOP`): whether it runs on a GPU or
-    where the Mosaic mainloop runs (`_on_mosaic`), and why each mainloop refuses it, asked only of a mainloop
+    on a Mosaic target (CUDA sm80+ or TPU), and why each mainloop refuses it, asked only of a mainloop
     the selector reaches (`selection.select` visits a kernel's requirements up to its first refusal): the
     Mosaic one's (`mosaic()`: `attention_mosaic.forward_declined`, `backward_declined`, then its
     certification) and the Triton one's (`triton()`: `attention_triton.refused`, its fitting, then its
@@ -337,7 +325,8 @@ def _mainloop(mosaic: Callable[[], selection.Refusal | None], spans: KeySpans, h
         return (attention_triton.refused(spans, hooks) or unfitted()
                 or (None if interpret else unfitted(certified=True)))
 
-    case = _Pass(on_gpu() or interpret, _on_mosaic() or interpret, functools.cache(mosaic), triton)
+    on_mosaic = on_gpu() or generation.backend() == 'tpu'
+    case = _Pass(on_gpu() or interpret, on_mosaic or interpret, functools.cache(mosaic), triton)
     return (selection.select if published else selection.decided)(MAINLOOP, case).kernel
 
 
@@ -393,9 +382,8 @@ def holds_prologue(query: jax.Array, key: jax.Array, value: jax.Array, spans: Ke
                    in_key: bool = False) -> bool:
     """Whether a call's forward launches take `hooks`' query prologue where their consumers load the query,
     its primal and its training forward alike (the Mosaic mainloop's, `attention_mosaic._holds_prologue`). A
-    caller takes the prologues before a call whose launches hold none, as its eager program takes them:
-    taken within the route, a Qwen3-8B layer's compiled peak passed its eager one's by its query and keys
-    (M-NA-99)."""
+    caller applies prologues eagerly before a call whose launches hold none, avoiding extra live query and
+    key copies inside the route."""
     if hooks.query.fn is None:
         return False
     config = _Config(None, *run_forms(), None, in_key, _facts.matmul_precision())
@@ -530,8 +518,8 @@ def _by_range(backward: Callable, dout: jax.Array, dtype):
     the power of two that holds its largest entry there (`_lift`), the entries the first part's narrowing
     would flush below `dtype`'s smallest normal the second's, run only where any is (`lax.cond`); each
     part's gradients widened and raised by its power and summed, as the gradients are linear in the
-    cotangent, before the call's own casts. An fp16 call's hook ×2^32 on one column held a 2^-13 entry of
-    another at 0 taken in one part (row 15326), its derivative of 2^20 at inf taken unlifted."""
+    cotangent, before the call's own casts. Without splitting, an fp16 hook scaling one column by `2^32`
+    flushes a `2^-13` entry on another column to zero, and unlifted `2^20` derivatives overflow to inf."""
     lift = _lift(dout, dtype, raise_small=False)
     scaled = shifted(dout, -lift)
     held = jnp.abs(scaled) >= jnp.finfo(dtype).smallest_normal
@@ -592,11 +580,11 @@ def _pulled(operand: jax.Array, mod, params: tuple[Side, ...], cotangent: jax.Ar
 @functools.lru_cache(maxsize=64)
 def _route(config: _Config) -> Callable:
     """A template call for `config`, differentiated at every order through `reference` while primal and
-    first-order reverse mode run the template's mainloops (`generation.linear_tangent`, row 2654); its forward
-    level not nested, so the residuals it names reach an enclosing remat policy (rows 15735, 15751)."""
+    first-order reverse mode run the template's mainloops (`generation.linear_tangent`); its forward level
+    is not nested so the residuals it names reach an enclosing remat policy."""
     def primal(query, key, value, spans, hooks):
         with configured_precision(config.precision):
-            return _attending(config, query, key, value, spans, hooks)
+            return _forward(*config.narrowed(query, key, value), spans, hooks, config, residuals=False)
 
     def forward(query, key, value, spans, hooks):
         with configured_precision(config.precision):

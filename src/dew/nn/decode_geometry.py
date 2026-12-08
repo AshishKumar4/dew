@@ -17,7 +17,7 @@ FOLDED_PAIRS = 16
 def grouped_rows(query: jax.Array, kv_heads: int) -> jax.Array:
     """`query` `[B, T, H, D]` as `[B, T·G, KV, D]` over its `kv_heads` key heads, `G = H // KV`: row `t·G + g`
     query head `k·G + g` of position `t`, so a key head's query heads are rows of its one walk over its keys
-    (a decode step's grouped query, which both decode kernels take, row 4135)."""
+    (a decode step's grouped query, which both decode kernels take)."""
     batch, positions, heads, width = query.shape
     group = heads // kv_heads
     rows = query.reshape(batch, positions, kv_heads, group, width).transpose(0, 1, 3, 2, 4)
@@ -50,17 +50,12 @@ def folded_attention(query, key, value, mask=None):
     shares (key lengths come as the mask they mean, `with_key_lengths`).
 
     XLA's GPU products take each head's keys apart, so jax.nn's attention
-    transposed the whole cache, keys and values, at every decode step where
-    cudnn does not run: a tenth of Qwen3.5-0.8B's decode program at 128
-    rows, its 256-wide heads. Here both products read the keys and values
-    as `[B, S * N, D]`, their own layout, and the cross-head products are
-    thrown away: N times the multiplications, of a step bound by reading
-    the cache. The arithmetic is jax.nn's otherwise (fp32 logits of the
-    operands, the scale after, an fp32 softmax of logits masked to -0.7
-    times the largest fp32, probabilities in the value's dtype). Six layers
-    of Qwen3.5's decode took 1.21 against 2.48 ms at 128 rows and 0.33
-    against 0.47 at 32 on an RTX 4080 (docs/performance.md).
-    """
+    transposes the whole cache on decode steps where cuDNN does not run. Here
+    both products read the keys and values as `[B, S * N, D]` in place, and
+    the cross-head products are discarded: N times the multiplications on a
+    memory-bound step. The arithmetic matches jax.nn otherwise (fp32 logits,
+    post-product scale, fp32 softmax masked to -0.7 * max_f32, probabilities
+    in the value dtype)."""
     batch, positions, heads, width = query.shape
     keys = key.shape[-3]
     wide = at_least_fp32(query.dtype)
@@ -84,10 +79,8 @@ def grouped_query(attend, query, key, value):
     """`attend` over `query` `[B, T, N, D]` with each key head's `N // K` query heads as its query
     positions, `[B, T * N // K, K, D]` over the `K` key heads, and its output back in the query's
     layout: a decode step's lone query, whose heads read the same keys (key lengths alone end a
-    row's), reads its key head's keys once a group. cuDNN otherwise padded the lone query to two
-    positions and ran each query head on its own, 4.7% slower a layer at 64 rows for the same bits
-    (docs/performance.md), and the decode kernel takes as many query heads as key heads
-    (`decode_attention.SUPPORTS`)."""
+    row's), reads its key head's keys once per group, avoiding cuDNN single-query
+    padding and matching the decode kernel's equal-head requirement (`decode_attention.SUPPORTS`)."""
     heads, kv_heads = query.shape[2], key.shape[-2]
     if heads == kv_heads:
         return attend(query, key, value)
