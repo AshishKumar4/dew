@@ -90,9 +90,12 @@ def claimed(labels: dict) -> None:
 
 
 @pytest.mark.mesh(devices=8)
-def test_a_decision_run_that_names_its_groups_resumes_in_them(tmp_path):
-    """A run that names its groups keeps its own, its fresh group claiming the block and the head;
-    resumed from a recipe naming none, it trains on in the groups its record names (row 2391). Its run
+def test_a_run_naming_its_groups_resumes_in_them_at_the_rates_it_names_refused_a_changed_partition(tmp_path):
+    """A run that names its groups keeps its own, its fresh group claiming the block and the head; resumed
+    from a recipe naming none, it trains on in the groups its record names (row 2391). A run resumed naming
+    its groups trains in its own: a group's rate it changes is the rate it resumes at, not its record's;
+    groups whose names or patterns differ from its record's, which partition the optimizer state it resumes,
+    are refused (the train review of row 5246: a resume kept the record's 30x and reported nothing). Its run
     scores no split, whose passes the groups don't read (the next test reads them with a held chain)."""
     from run_kinds import trained
 
@@ -104,33 +107,20 @@ def test_a_decision_run_that_names_its_groups_resumes_in_them(tmp_path):
     claimed(labelled(groups(tmp_path, "named"), named.variables["params"]))
     resumed, _ = trained(run, tmp_path, "named", trainer={**SAVING, "steps": 2})
     assert int(resumed.step) == 2 and groups(tmp_path, "named")[0].learning_rate_multiplier == MULTIPLIER
-
-
-@pytest.mark.mesh(devices=8)
-def test_a_resumed_run_trains_in_the_groups_it_names_refused_a_changed_partition(tmp_path):
-    """A run resumed naming its groups trains in its own: a group's rate it changes is the rate it resumes
-    at, not its record's; groups whose names or patterns differ from its record's, which partition the
-    optimizer state it resumes, are refused (the train review of row 5246: a resume kept the record's 30x
-    and reported nothing)."""
-    from run_kinds import trained
-
-    run = dataclasses.replace(context_run(tmp_path), validation=None)
-    claiming = dataclasses.replace(run, optim=dataclasses.replace(run.optim, param_groups=(FRESH, BASE)))
-    trained(claiming, tmp_path, "named", trainer=SAVING)
     slower = dataclasses.replace(FRESH, learning_rate_multiplier=MULTIPLIER / 4)
     resumed, _ = trained(dataclasses.replace(run, optim=dataclasses.replace(run.optim, param_groups=(
-        slower, BASE))), tmp_path, "named", trainer={**SAVING, "steps": 2})
-    assert int(resumed.step) == 2
+        slower, BASE))), tmp_path, "named", trainer={**SAVING, "steps": 3})
+    assert int(resumed.step) == 3
     assert groups(tmp_path, "named")[0].learning_rate_multiplier == MULTIPLIER / 4
     # The record's own groups named again, as a saved run's config names them, resume as they stand.
     recorded = groups(tmp_path, "named")
     again, _ = trained(dataclasses.replace(run, optim=dataclasses.replace(run.optim, param_groups=recorded)),
-                       tmp_path, "named", trainer={**SAVING, "steps": 3})
-    assert int(again.step) == 3 and groups(tmp_path, "named") == recorded
+                       tmp_path, "named", trainer={**SAVING, "steps": 4})
+    assert int(again.step) == 4 and groups(tmp_path, "named") == recorded
     renamed = ParamGroup("rest", ("*",), decay_norms_and_biases=False)
     with pytest.raises(ValueError):
         trained(dataclasses.replace(run, optim=dataclasses.replace(run.optim, param_groups=(FRESH, renamed))),
-                tmp_path, "named", trainer={**SAVING, "steps": 4})
+                tmp_path, "named", trainer={**SAVING, "steps": 5})
 
 
 @pytest.mark.mesh(devices=8)
