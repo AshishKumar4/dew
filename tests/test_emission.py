@@ -271,6 +271,28 @@ def _waits(body, *scratch, warpgroups: int = 1) -> tuple:
                                                                  "wg").roles)
 
 
+def _indexed(o_ref, tile):
+    del o_ref
+    tile[...] = tile[...] + 1.0
+
+
+def _loaded(o_ref, tile):
+    del o_ref
+    plgpu.store(tile, plgpu.load(tile, ()) + 1.0)
+
+
+@pytest.mark.parametrize("body", [_indexed, _loaded], ids=["indexed", "loaded"])
+def test_a_kernels_reads_and_writes_of_shared_memory_move_their_bytes_through_it(body):
+    """A warpgroup's read of a shared-memory tile into registers and its write of one back (`tile[...]`,
+    `plgpu.load` and `plgpu.store`: an mma.sync operand's fragments as ldmatrix reads them, a relay's stores)
+    each move the tile's bytes through shared memory (`Work.shared_bytes`), as a copy's do. They moved none:
+    an A100 walk of narrow tiles, bound by its fragment reads, priced none of them."""
+    kernel = plgpu.kernel(body, out_type=_ROW, num_threads=1, thread_name="wg",
+                          scratch_types=[plgpu.SMEM(_ROW.shape, _ROW.dtype)])
+    (role,) = emission.emitted(jax.make_jaxpr(kernel)(), 1, "wg").roles
+    assert role.fixed.shared_bytes == 2 * 128 * 4, role.fixed
+
+
 def test_a_cp_async_wait_prices_the_groups_it_drains_and_a_partial_one_none():
     """A wait for every cp.async group (`plgpu.wait_gmem_to_smem(0)`) waits out its one slot's copy whole,
     its bytes; a wait leaving the newest group in flight (`wait_gmem_to_smem(1)`, a prefetching walk's) prices

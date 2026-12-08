@@ -295,6 +295,10 @@ _PRODUCTS = frozenset({gpu.wgmma_ref_p, gpu.tcgen05_mma_p})
 _COPIES = frozenset({gpu.copy_gmem_to_smem_p, gpu.copy_smem_to_gmem_p})
 """Copies between device and shared memory (`_copied`)."""
 
+_ACCESSES = {state.get_p: "read", gpu.load_p: "read", state.swap_p: "written", gpu.store_p: "written"}
+"""A thread's reads of a ref into registers and its writes of one from them, each by the operand it moves: a
+read its output, a write its stored value (`_accessed`)."""
+
 _ALIASES = frozenset({pjit.reshard_p, jax_core.pvary_p, jax_core.reduced_vary_cast_p,
                       lax.optimization_barrier_p})
 """What hands back its operands' own registers, each output its operand's (a type cast along manual mesh axes,
@@ -375,6 +379,22 @@ _EIGHT_BIT = frozenset({jnp.dtype(jnp.float8_e4m3fn), jnp.dtype(jnp.float8_e5m2)
 
 def _bytes(aval) -> int:
     return elements_of(aval) * jnp.dtype(aval.dtype).itemsize
+
+
+def _staged(ref: jax_core.Var) -> bool:
+    """Whether `ref` is a ref in a block's shared memory (a GPU's `plgpu.SMEM`, a scratch's or a ring's)."""
+    aval = ref.aval
+    return isinstance(aval, state_types.AbstractRef) and aval.memory_space == gpu_core.SMEM
+
+
+def _accessed(equation) -> int:
+    """The bytes a read of a ref in shared memory moves into registers, or a write moves out of them
+    (`_ACCESSES`): an mma.sync operand's fragments as ldmatrix reads them, a relay's or an epilogue's
+    stores. A swap's old value, which Mosaic GPU reads only where a later equation does, none of it: its
+    `ref[...] = value` stores alone. A tensor core's reads of its operands are its products' own
+    (`_PRODUCTS`), none of these."""
+    moved = equation.outvars[0] if _ACCESSES[equation.primitive] == "read" else equation.invars[1]
+    return _bytes(moved.aval)
 
 
 def _in_place(equation, dying: set, words: Callable, laid: Mapping) -> int:
@@ -1023,6 +1043,8 @@ class _Counting:
             self.add(Work(device_bytes=copied, shared_bytes=copied))
         elif primitive is gpu.atomic_store_p:
             self.add(self.atomic(equation, values))
+        elif primitive in _ACCESSES and _staged(equation.invars[0]):
+            self.add(Work(shared_bytes=_accessed(equation)))
         elif primitive is lax.dot_general_p:
             # A TPU core's product on its MXU: `2 m n k`, its output's elements over its contracted ones,
             # one pass in its operands' mode. Not `product_mode`'s passes: Mosaic TPU lowers a body's product
