@@ -3,7 +3,8 @@ the construct's arithmetic lands the float the reals' result is where its interm
 merge of finished states at fp32's edges stays within its outputs' hull and finite where its value is, keeps
 what exactly opposite terms leave, and its second derivative is the law's own, jitted and op by op. Its
 accuracy against float64 is held through the gate (check 1: the finished merge's cells of
-tests/test_attention_algebra.py) and every order's finiteness by its contract (tests/test_contracts_algebra.py)."""
+tests/test_attention_algebra.py) and every order's finiteness by its contract
+(tests/test_contracts_algebra.py)."""
 
 import functools
 
