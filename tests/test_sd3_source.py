@@ -16,7 +16,6 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
-import tool_support
 from flax import linen as nn
 from interop_support import extract_fixture
 from model_support import attending
@@ -26,7 +25,6 @@ from dew.interop.diffusion import component_tensors, sd3_fields, translate_sd3_w
 from dew.nn.backbones.sd3 import SD3Transformer
 from dew.nn.inputs import DenoisingCondition
 from dew.nn.kernels import generation
-from dew.sampling import sample
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -82,66 +80,13 @@ FLOW_CASES = ("flow.plain", "flow.shift3", "flow.dynamic", "flow.linear_dynamic"
               "flow.terminal", "flow.karras", "flow.exponential")
 
 
-FLOW_SEEDS = 32
-"""Each flow schedule site's declared check-1 seeds."""
-FLOW_SHAPE = (4, 3, 8)
 FLOW_TOKENS = (256, 4096)
 """The latent token counts a flow seed draws between: SD3's 256 patches at 512 pixels to Flux's 4096 packed
 positions at 1024."""
 
 
-def flow_draw(seed: int) -> tuple[np.ndarray, ...]:
-    """A flow seed's inputs: x_T, the cotangent its last latent is pulled back by, the latent token count
-    a resolution's shift reads (`FLOW_TOKENS`) and the sigmas' origin, 0 the scheduler's own and 1 the
-    `linspace(1, 1/N, N)` a Flux pipeline hands it."""
-    generator = np.random.default_rng([0xF10, seed])
-    return (generator.standard_normal(FLOW_SHAPE).astype(np.float32),
-            generator.standard_normal(FLOW_SHAPE).astype(np.float32),
-            np.int32(generator.integers(FLOW_TOKENS[0], FLOW_TOKENS[1] + 1)), np.int32(generator.integers(2)))
-
-
-def source_flow(config: dict, steps: int, std: float, dtype, x_T, cotangent, tokens, origin):
-    """`FlowMatchEulerDiscreteScheduler` under `config` at `steps` (the unmodified library's at float32, its
-    independent oracle's at float64, tools/float64_schedulers.py), its sigmas set as SD3's pipeline (`mu`
-    alone, from `calculate_shift` at `tokens`, where the file shifts dynamically) or a Flux pipeline
-    (`origin` 1: its linspace beside that mu) sets them, and the recording's Euler walk over the closed-form
-    velocity at `dtype` (tools/scheduler_cases.py's `flow_arguments`, `flow_walk`): the sigmas, the
-    model times, every latent and the last one's VJP. The velocity reads the timestep the scheduler hands
-    its model, as a transformer reads it and as Dew's model reads the model time it is handed."""
-    import torch
-    from diffusers.schedulers.scheduling_flow_match_euler_discrete import FlowMatchEulerDiscreteScheduler
-
-    cases = tool_support.load("scheduler_cases")
-    library = FlowMatchEulerDiscreteScheduler.from_config(config)
-    assert isinstance(library, FlowMatchEulerDiscreteScheduler)  # `from_config`'s stub widens it.
-    scheduler = (tool_support.scheduler_oracles().oracle_of(library) if dtype == torch.float64
-                 else library)
-    arguments = cases.flow_arguments(config, steps, int(tokens), bool(int(origin)))
-    scheduler.set_timesteps(steps, **arguments)
-    with torch.enable_grad():
-        latent = torch.from_numpy(np.asarray(x_T)).to(dtype).requires_grad_()
-        def level(index, time):
-            return torch.as_tensor(time).to(dtype) / 1000.0
-
-        latents = cases.flow_walk(scheduler, latent, level, std=std)
-        pulled = torch.from_numpy(np.asarray(cotangent)).to(dtype)
-        (gradient,) = torch.autograd.grad((latents[-1] * pulled).sum(), latent)
-    return {"sigmas": scheduler.sigmas, "times": scheduler.timesteps,
-            **{f"after {index}": latent.detach() for index, latent in enumerate(latents)}, "grad": gradient}
-
-
-def walk_latents(denoise, solver, x_T, times):
-    """Each interval's latent of `sample`'s walk over `times` from `x_T`, without the closing denoise."""
-    _, latents = sample(denoise, x_T, solver=solver, key=jax.random.PRNGKey(0), times=times,
-                        final_denoise=False, record=lambda x, state, denoised: x)
-    return latents
-
-
 # The tiny pipeline the reference tool saves and walks: two CLIP towers, a T5
 # tower and the transformer, in a real published directory layout.
-PIPELINE_CASES = ("pipeline", "pipeline_no_t5")
-
-
 @pytest.fixture(scope="module")
 def pipeline_record(source):
     return json.loads((source / "sd3_transformer.json").read_text())["pipeline"]

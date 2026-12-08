@@ -119,7 +119,7 @@ from model_support import attending, flat_tree, llada_draw, llada_fields, predic
 from reference_error import ahead_arm, as_given, assert_as_exact, declared_seeds, recording
 
 from dew.interop import Pretrained, PretrainedDecoder
-from dew.interop.hf_decoders import translate_config, translate_weights
+from dew.interop.hf_decoders import translate_config
 from dew.registry import models
 from dew.training import TrainerAdvanced
 
@@ -137,12 +137,7 @@ TINY = ("qwen3-tiny", "gemma3-tiny", "llama-tiny", "mistral-tiny", "qwen2-tiny",
 DEEPSEEK = ("deepseek-v3-tiny", "deepseek-v32-tiny")
 ROUTED = (*DEEPSEEK, "kimi-k2-tiny", "mixtral-tiny", "qwen3-moe-tiny", "mimo-v2-flash-tiny")
 HYBRID = ("nemotron-h-tiny", "nemotron-h-moe-tiny", "nemotron-h-moe-latent-tiny")
-GEMMA4_MOE = FIXTURES / "gemma4-moe-tiny"
 REAL = FIXTURES / "qwen3-0.6b"
-
-
-def scaled_difference(ours, theirs) -> float:
-    return float(np.max(np.abs(ours - theirs)) / np.max(np.abs(theirs)))
 
 
 def fixture_config(name):
@@ -373,39 +368,6 @@ def test_a_plain_rotary_gpt_oss_exports_a_plain_record_that_reloads_to_its_logit
                                   np.asarray(model.apply(variables, ids)))
 
 
-CLASS_DEFAULTED = ("deepseek-v2-tiny", "deepseek-v3-tiny", "gpt-oss-tiny", "mistral-tiny", "mixtral-tiny",
-                   "ministral-tiny", "llama4-tiny", "modernbert-tiny", "qwen2-tiny", "qwen2-moe-tiny",
-                   "qwen3-tiny", "qwen3-moe-tiny", "gemma2-tiny", "gemma3-tiny", "olmo3-tiny", "phi3-tiny",
-                   "glm4-moe-tiny", "muse-glimmer-text-tiny")
-"""Fixtures of families whose transformers config class states their defaults."""
-_IDENTITY = frozenset({"model_type", "architectures", "transformers_version", "dtype", "torch_dtype",
-                       "auto_map", "_name_or_path"})
-
-
-def _class_fills(name):
-    """For each field of the fixture's transformers config class, what the class fills it with where
-    the fixture's config leaves it out, everything else as stated: a fixed default, or one derived
-    from the other fields (a layer pattern from the layer count). Each is a JSON value a file could
-    state."""
-    from huggingface_hub.errors import StrictDataclassClassValidationError
-    from transformers import CONFIG_MAPPING
-
-    config = fixture_config(name)
-    cls = CONFIG_MAPPING[config["model_type"]]
-    stated = {field: value for field, value in config.items() if field not in _IDENTITY}
-    fills = {}
-    for field in cls().to_dict():
-        if field in _IDENTITY or field.startswith("_"):
-            continue
-        try:
-            filled = cls(**{key: value for key, value in stated.items() if key != field}).to_dict().get(field)
-        except (ValueError, StrictDataclassClassValidationError):
-            continue  # the class refuses the config without it: there is no fill to read
-        if json.loads(json.dumps(filled, default=lambda value: None)) == filled:
-            fills[field] = filled
-    return fills
-
-
 def _translated(config):
     """The decoder a config translates to, or the refusal's kind where the translation refuses it or
     finds a field it requires missing."""
@@ -501,11 +463,6 @@ def reference_arms(name: str, directory: Path):
     return transformers_arms(transformers_model(directory), causal_logits)
 
 
-HYBRID_SEEDS = 8
-"""The Nemotron-H exports' declared draws of ids against transformers' logits over the fixture (check 1),
-sized by `seeds_for` paired with the export's logits on the CPU."""
-
-
 def biased_qwen3(rng):
     """The qwen3-tiny shape with the q/k/v/o biases its own config leaves off.
 
@@ -562,21 +519,6 @@ def test_a_biased_qwen3_export_carries_its_biases_into_transformers(tmp_path, rn
 MIXED = ("sliding_attention", "full_attention")
 
 
-def _diffusion_fp32(name):
-    """A tiny diffusion fixture as a model plus variables, mask id stored on
-    the model the way the backbone holds it."""
-    from safetensors.numpy import load_file
-
-    directory = FIXTURES / name
-    config = translate_config(fixture_config(name))
-    assert config["mask_token_id"] == 120
-    model = models.build("causal_transformer", config, dtype="float32")
-    assert model.mask_token_id == 120
-    variables = translate_weights(load_file(str(directory / "model.safetensors")), config)
-    return (model, variables, np.load(directory / "input_ids.npy"),
-            np.load(directory / "logits.npy"), np.load(directory / "logits_f64.npy"))
-
-
 LLADA_MOE = ('llada-moe-tiny', 'llada-moe-v2-tiny', 'llada2-tiny', 'llada21-tiny', 'llada22-tiny')
 
 
@@ -591,22 +533,6 @@ def llada_moe_source(request):
     path = FIXTURES / name / 'released.npz'
     return name, source, llada_draw(0, source.model.vocab_size)['ids'], llada_fields(name, 2, 16), (
         recording(path), declared_seeds(path)[name])
-
-
-def assert_released_logits(name, source, fields, recorded, forward, label):
-    """`forward(ids)` as exact as the release's fp32 forward over its recording's seeds (check 1), both
-    measured from the release run in float64, held through Dew's own float64 forward to the recorded
-    truth's sketch (`indexed_recording`)."""
-    from reference_error import indexed_recording, widened
-
-    stored, seeds = recorded
-    wide_model, wide_variables = source.model.clone(dtype=jnp.float64), widened(source.variables)
-    wide = jax.jit(lambda ids: {'logits': wide_model.apply(wide_variables, ids, **fields)})
-    draw, reference, truth = indexed_recording(
-        stored, name, seeds, inputs_of=lambda seed: llada_draw(seed, source.model.vocab_size),
-        truth_fn=lambda inputs: wide(inputs['ids']))
-    assert_as_exact(lambda index, inputs: {'logits': forward(inputs['ids'])}, reference, draw,
-                    f'{name} {label}', seeds=seeds, truth_fn=truth)
 
 
 def llada22_routes(source, tokens, **fields) -> dict:

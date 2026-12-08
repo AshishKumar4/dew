@@ -1,26 +1,8 @@
 """A torch transformer's parameters in Dew's layout and its gradients back, for the parity tests that
-load a torch reference's weights and compare gradients in its own names: kernels as [in, out], a fused
-qkv projection split per head into Dew's to_q, to_k and to_v, the output projection read per head."""
+load a torch reference's weights and compare gradients in its own names: kernels as [in, out], the output
+projection read per head."""
 
-import jax.numpy as jnp
 import numpy as np
-
-QKV = ("to_q", "to_k", "to_v")
-
-
-def split_qkv(value: np.ndarray, heads: int) -> np.ndarray:
-    """A fused [3 * width, in] qkv weight as Dew's three [in, heads, head] kernels, or its
-    [3 * width] bias as three [heads, head] biases, stacked."""
-    width = value.shape[-1] if value.ndim == 2 else value.shape[0] // 3
-    parts = value.reshape(3, heads, width // heads, *value.shape[1:])
-    return parts.transpose(0, 3, 1, 2) if value.ndim == 2 else parts
-
-
-def join_qkv(parts: list[np.ndarray]) -> np.ndarray:
-    """`split_qkv`'s inverse: three Dew kernels or biases back as the fused torch weight or bias."""
-    if parts[0].ndim == 3:
-        return jnp.stack(parts).transpose(0, 2, 3, 1).reshape(-1, parts[0].shape[0])
-    return jnp.concatenate([part.ravel() for part in parts])
 
 
 def output_heads(value: np.ndarray, heads: int) -> np.ndarray:

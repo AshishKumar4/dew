@@ -87,12 +87,6 @@ COMPILES_ON_CPU = pytest.mark.skipif(
 """A mark placing a resource gate (`kernel_compile.mosaic_failures`) of kernels compiled ahead for
 compile-only GPUs in a CPU process, where its every build's ptxas is installed and each module's PTX is
 printed for it."""
-SUMS_IN_IEEE = pytest.mark.skipif(
-    not _ON_CPU,
-    reason="compares sums bit for bit as a CPU's IEEE fp32 dots give them, which a GPU's tensor cores, "
-           "truncating each add, do not")
-
-
 def pinned(case_generation: str):
     """A matrix case's pin (`pytest.param(case, marks=pinned(...))`): its cell skips unless this device's
     generation (`here`, the node's in a GPU part's prepare) is the case's, `case_generation`."""

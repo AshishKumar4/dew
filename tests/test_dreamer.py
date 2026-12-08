@@ -147,20 +147,6 @@ def pretrained_on(objective, replay):
     return initial, final, jax.device_get(sample(replay, jax.random.key(8)))
 
 
-def dreamer_fit(directory, objective, rollout, steps, **options):
-    """A Dreamer run of `steps` updates over `rollout`, checkpointed every update to `directory`."""
-    from dew.checkpoints import Checkpoints, Keep
-    from dew.config.env import idle
-    from dew.training import Trainer
-
-    data = idle()
-    checkpoints = None if directory is None else Checkpoints(str(directory), keep=Keep(latest=8))
-    trainer = Trainer(objective, options.pop("optimizer", optax.adam(1e-3)), key=jax.random.key(7),
-                      advanced=TrainerAdvanced(rollout=rollout), checkpoints=checkpoints)
-    return trainer.fit(data, steps=steps, log_every=1, checkpoint_every=None if directory is None else 1,
-                       **options)
-
-
 def test_an_equal_objective_built_anew_counts_its_update_from_the_first_ones_trace():
     """An objective built anew, equal to one whose update's work was traced (`traced_update_flops`), as a
     refit or a resume in the same process builds it, reads that count and traces nothing, where one of

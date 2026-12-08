@@ -26,18 +26,6 @@ def outside(raised: pytest.ExceptionInfo[OutsideTable]) -> tuple[int, int]:
     return raised.value.token, raised.value.rows
 
 
-def media_rows(ids, images):
-    """Token rows `ids` whose slots `images` marks (>= 0) read an image of their own."""
-    import jax.numpy as jnp
-
-    from dew.nn.inputs import ModelInputs
-
-    ids, images = jnp.asarray(ids, jnp.int32), jnp.asarray(images, jnp.int32)
-    count = ids.shape[0]
-    pixels = jnp.linspace(-.5, .5, count * 3 * 8 * 8, dtype=jnp.float32).reshape(count, 1, 3, 8, 8)
-    return ModelInputs(ids, {"image_indices": images}, {"pixel_values": pixels})
-
-
 def _refused_in_a_process(token: int) -> None:
     """A token bound checked in a process of its own, as a data worker's would be."""
     from dew.nn.blocks import TokenTable

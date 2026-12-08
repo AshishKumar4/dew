@@ -100,12 +100,6 @@ def recorded_site(path: Path, site: str, inputs_of, truth_fn):
     return (*indexed_recording(recording(path), site, seeds, inputs_of=inputs_of, truth_fn=truth_fn), seeds)
 
 
-def method_run(model, method):
-    """`model`'s `method` as a jitted `(variables, ids)` forward: the form a test unrolls a model's
-    computation by hand in, held against the model's own forward."""
-    return jax.jit(lambda variables, ids: model.apply(variables, ids, method=method))
-
-
 def model_draw(model, shape: tuple[int, ...], vocab: int):
     """Check 1's draw for `model` (tests/reference_error.py): a seed's variables and `shape` tokens below
     `vocab`, the variables initialized compiled."""
@@ -115,16 +109,6 @@ def model_draw(model, shape: tuple[int, ...], vocab: int):
         ids = jax.random.randint(jax.random.fold_in(jax.random.key(1), seed), shape, 0, vocab)
         return init(jax.random.fold_in(jax.random.key(0), seed), ids), ids
     return draw
-
-
-def variables_vjp(apply):
-    """`apply(variables, ids)` and its variables' gradients under a cotangent, compiled: a gradient site's arm
-    over a draw of variables, ids and a cotangent (`with_logit_cotangent`), the ids' own none."""
-    def run(variables, ids, cotangent):
-        out, pull = jax.vjp(lambda held: apply(held, ids), variables)
-        return out, pull(cotangent)[0]
-
-    return jax.jit(run)
 
 
 def draft_taps(model: nn.Module, variables, ids):
@@ -208,29 +192,6 @@ def two_documents(rng: np.random.Generator, rows: int, length: int):
         positions[row, boundary:] = np.arange(length - boundary)
     segments[-1, -3:] = 0
     return coordinates(segments=segments, positions=positions, max_segments=length, right_padded=True, xp=np)
-
-
-def rows_prefill_pause_and_resume(step: Callable, state, alone: Callable, hidden, prefill_valid, schedule):
-    """A cached call's per-row prefill, pause and resume: rows prefilled with unequal real histories
-    (`prefill_valid` over `hidden`'s first tokens, an invalid token overwritten with a value no row may
-    read), then each of `schedule`'s `(index, active)` steps token `index` of the rows `active` marks.
-    `step(state, tokens, valid)` returns the call's outputs and its state after them. Yields each active
-    row's output at its last token beside `alone(history)`, the call over that row's real tokens alone;
-    a paused row's history waits."""
-    width = prefill_valid.shape[1]
-    held = prefill_valid.reshape(prefill_valid.shape + (1,) * (hidden.ndim - 2))
-    actual, state = step(state, jnp.where(held, hidden[:, :width], 50.0), prefill_valid)
-    histories = [hidden[row:row + 1, :width][:, np.asarray(prefill_valid[row])]
-                 for row in range(hidden.shape[0])]
-    for row, history in enumerate(histories):
-        yield actual[row, -1], alone(history)
-    for index, active in schedule:
-        actual, state = step(state, hidden[:, index:index + 1], jnp.asarray(active)[:, None])
-        for row, live in enumerate(active):
-            if live:
-                token = hidden[row:row + 1, index:index + 1]
-                histories[row] = jnp.concatenate([histories[row], token], axis=1)
-                yield actual[row, -1], alone(histories[row])
 
 
 def floating_gradient(call: Callable, variables, cotangent) -> dict:

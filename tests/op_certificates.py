@@ -156,29 +156,10 @@ def truncated(value, fmt: Format) -> np.ndarray:
     return _quantized(value, fmt, 0.0)
 
 
-def exact_add(a, b, fmt: Format) -> np.ndarray:
-    """RN(a + b) in `fmt` for values of a format no wider than fp32."""
-    return rounded(*two_sum(np.asarray(a, np.float64), np.asarray(b, np.float64)), fmt)
-
-
-def exact_mul(a, b, fmt: Format) -> np.ndarray:
-    """RN(a·b) in `fmt`: the product of two fp32 values is exact in float64 (48 bits)."""
-    product = np.asarray(a, np.float64) * np.asarray(b, np.float64)
-    return rounded(product, np.zeros_like(product), fmt)
-
-
 def exact_fma(a, b, c, fmt: Format) -> np.ndarray:
     """RN(a·b + c) in `fmt`, one rounding: the exact product, then TwoSum with c."""
     return rounded(*two_sum(np.asarray(a, np.float64) * np.asarray(b, np.float64), np.asarray(c, np.float64)),
                    fmt)
-
-
-def exact_div(a, b, fmt: Format) -> np.ndarray:
-    """RN(a/b) in `fmt`. A quotient of two p-bit values is never a midpoint at precision p, and
-    float64's correctly rounded quotient has more than 2p + 2 bits, so rounding it again is exact
-    (Figueroa, 1995)."""
-    quotient = np.asarray(a, np.float64) / np.asarray(b, np.float64)
-    return rounded(quotient, np.zeros_like(quotient), fmt)
 
 
 def exact_cast(value, fmt: Format) -> np.ndarray:
@@ -493,25 +474,3 @@ def exp2_rounded(x, fmt: Format) -> np.ndarray:
     return result
 
 
-def rsqrt_rounded(x, fmt: Format) -> np.ndarray:
-    """RN(1/sqrt(x)) in `fmt` for positive values of a format no wider than fp32, exactly: float64's
-    1/sqrt rounds twice, so it is within 2^-51 of the exact value relative to it, and an element whose
-    enclosure straddles a midpoint m of `fmt` is decided by the sign of m²·x - 1 in exact rationals."""
-    x = np.asarray(x, np.float64)
-    estimate = 1 / np.sqrt(x)
-    margin = 2.0 ** -51
-    result, decided = _decided(estimate * (1 - margin), estimate * (1 + margin), fmt)
-    for index in np.flatnonzero(~decided & np.isfinite(estimate) & (x > 0)):
-        value = float(x.flat[index])
-        below = float(exact_cast(estimate.flat[index] * (1 - margin), fmt))
-        above = below + float(_quantum(np.asarray(below), fmt))
-        midpoint = (fractions.Fraction(below) + fractions.Fraction(above)) / 2
-        side = midpoint * midpoint * fractions.Fraction(value) - 1
-        # 1/sqrt(x) > m exactly when m²·x < 1; a tie (m²·x = 1) goes to the even neighbour.
-        if side < 0:
-            result.flat[index] = above
-        elif side > 0:
-            result.flat[index] = below
-        else:
-            result.flat[index] = float(fraction_rounded(midpoint, fmt))
-    return result

@@ -32,17 +32,6 @@ def text(batch=2, tokens=77, features=768):
     return TextContext(jnp.ones((batch, tokens, features), jnp.float32), jnp.ones((batch, tokens)))
 
 
-def small_inputs(rng, res=RES, channels=3):
-    x = jax.random.normal(rng, (2, res, res, channels))
-    temb = jnp.ones((2,))
-    return x, temb, text()
-
-
-VAE_BLOCK_SEEDS = {(32, 32): 8, (32, 64): 8}
-"""Each bf16 residual block's declared draws against Diffusers' Flax block (check 1), sized by `seeds_for`
-paired with Dew's block on the CPU and an A100."""
-
-
 ENCODER_SEEDS = 8
 """The VAE encoder's declared draws, the device's run against the host's (check 1), sized by `seeds_for`
 paired with the device's run on the CPU."""
@@ -242,27 +231,6 @@ UVIT_SEEDS = 8
 it on the CPU and an A100."""
 
 
-def open_the_gates(params, key, scale=0.5):
-    """A DiT at init is adaLN-Zero gated with a zero output head, so its
-    output barely depends on its input: adding 1.0 to a whole frame moves that
-    frame's own prediction by 5e-7. A test of information flow has to open the
-    gates and the head first, and only those. The head follows a LayerNorm,
-    whose output sums to zero over features, so its kernel is set to random
-    values; a constant kernel would cancel to nothing."""
-    def open_(path, value):
-        name = jax.tree_util.keystr(path)
-        if "ada_proj" in name and "kernel" in name:
-            return value + scale
-        if "final_proj" in name and "kernel" in name:
-            return scale * jax.random.normal(key, value.shape, value.dtype)
-        return value
-    return jax.tree_util.tree_map_with_path(open_, params)
-
-
-GROUP_NORM_SEEDS = 32
-"""The group norm's declared seeds for check 1 (`assert_as_exact`), sized by `seeds_for` on armada."""
-
-
 def offset_draw(shape):
     """Check 1's draw for a norm over `shape`: activations a hundred from zero at a spread of one, where
     E[x^2] - E[x]^2 cancels in fp32, a scale and bias about the initial ones, and a cotangent."""
@@ -282,50 +250,13 @@ def normalized(module):
     return with_gradients(apply)
 
 
-OFFSET_GROUP_NORM_SEEDS = 64
-"""The offset group norm's declared seeds for check 1 (`assert_as_exact`), sized by `seeds_for` on armada."""
-
-
 OFFSET_LAYER_NORM_SEEDS = 64
 """The offset layer norm's declared seeds for check 1 (`assert_as_exact`), sized by `seeds_for` on armada
 (cfbb134bf)."""
 
 
-TOWER_NORM_SEEDS = 8
-"""The tower norms' declared seeds for check 1 (`assert_as_exact`)."""
-
 WIDTH = 64
 """The towers' width: RAE's encoders take a head of 64 (`HEAD_WIDTH`)."""
-
-
-def _tower_layout(tower):
-    """`tower`'s tiny layout (`ViTLayout`) of one layer `WIDTH` wide, as its module builds it; None for
-    CLIP's text tower, whose block is `clip_layer`'s own."""
-    from dew.nn.autoencoders.rae import RepresentationEncoder
-    from dew.nn.vision.llama4 import Llama4Vision
-    from dew.nn.vision.qwen35 import Qwen35Vision
-    from dew.nn.vision.siglip import SiglipVision
-
-    sizes = {"hidden_size": WIDTH, "intermediate_size": 2 * WIDTH, "num_heads": 2, "patch_size": 8}
-    return {"clip text": lambda: None,
-            "siglip": lambda: SiglipVision(num_layers=1, image_size=16, **sizes).layout(),
-            "llama4": lambda: Llama4Vision(num_layers=1, image_size=16, **sizes).layout(),
-            "qwen35": lambda: Qwen35Vision(depth=1, num_position_embeddings=4, **sizes).layout(),
-            "rae": lambda: RepresentationEncoder("siglip2", width=WIDTH, layers=1, patch=8,
-                                                 input_size=16).layout()}[tower]()
-
-
-LAYER_NORM_SEEDS = 64
-"""The layer norm's declared seeds for check 1 (`assert_as_exact`), sized by `seeds_for` on armada."""
-
-
-MIXED_ROW_SEEDS = 64
-"""The layer norm's declared seeds for check 1 over bf16 rows of mixed magnitudes, sized by `seeds_for` on
-armada."""
-
-
-SHARDED_LAYER_NORM_SEEDS = 32
-"""The sharded layer norm's declared seeds for check 1, sized by `seeds_for` on armada."""
 
 
 def test_every_production_layer_norm_is_dews_rematerialized_one():

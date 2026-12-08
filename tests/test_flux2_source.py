@@ -155,29 +155,3 @@ def words(*rows) -> list[str]:
     return [" ".join(WORDS[index] for index in row) for row in rows]
 
 
-@pytest.fixture(scope="module")
-def klein_pipelines(source):
-    """The saved [klein] pipeline Diffusers loads in float32, and its float64 twin (each module's
-    `float64_twin`, its scheduler the class's independent float64 oracle, tools/float64_schedulers.py)
-    with the run that widens it: `walk(pipe, torch.float64)` inside `float64`."""
-    import copy
-
-    import torch
-    from diffusers import Flux2KleinPipeline
-
-    from _dew_torch.precision import float64, float64_twin
-
-    def widened_walk(walk, model):
-        with float64():
-            return walk(model, torch.float64)
-    narrow = Flux2KleinPipeline.from_pretrained(source / "pipeline", torch_dtype=torch.float32,
-                                                local_files_only=True)
-    narrow.set_progress_bar_config(disable=True)
-    wide = copy.deepcopy(narrow)
-    for name, component in narrow.components.items():
-        if isinstance(component, torch.nn.Module):
-            setattr(wide, name, float64_twin(component))
-    wide.scheduler = tool_support.scheduler_oracles().oracle_of(narrow.scheduler)
-    return narrow, wide, widened_walk
-
-
