@@ -668,12 +668,12 @@ class MosaicForward(_Mainloop[Tiles]):
 
     def _deferring(self, ba, family: mosaic.Family, config: Tiles, target: targets.GpuTarget) -> Tiles:
         """`config` with its register family's main walk deferring its weighted values a step
-        (`attention_mosaic_deferred`, FlashAttention 3's PV under the next softmax) where its pin names
-        neither and the step's weights carried across it fit the consumers' registers: an H100's derived 64 x
-        128 at width 128 defers, faster than taking turns alone on causal and full calls; its 64 x 256 at
-        width 64 holds two weights tiles and its logits beside its sums, past 240 registers (spilling in
-        ptxas), and does not. A call its spans bound (`KeySpans.form` "spans") or reading values from the
-        key slot (`reads_key_slot`) does not either: a spanned query tile may walk no key tile
+        (`attention_mosaic_forward._deferred_step`, FlashAttention 3's PV under the next softmax) where its
+        pin names neither and the step's weights carried across it fit the consumers' registers: an H100's
+        derived 64 x 128 at width 128 defers, faster than taking turns alone on causal and full calls; its
+        64 x 256 at width 64 holds two weights tiles and its logits beside its sums, past 240 registers
+        (spilling in ptxas), and does not. A call its spans bound (`KeySpans.form` "spans") or reading values
+        from the key slot (`reads_key_slot`) does not either: a spanned query tile may walk no key tile
         (`_defers_beyond_its_walks`), and a borrowed-key walk reads its value slice from the key slot within
         the same step (`_launch_legal`)."""
         if (config.ahead is not None or config.natural_form or scopes_products(family)
@@ -980,7 +980,7 @@ class MosaicForward(_Mainloop[Tiles]):
         programs' rings in flight (`resident * _staged_keys`) meet the multiprocessor's bytes-in-flight target
         (`_in_flight`), minimizing initial ring-fill latency without padding the cache; falls back to the
         largest dividing tile or `config` itself."""
-        in_flight = self._in_flight(ba, config, target)
+        in_flight = self._in_flight(ba, target)
         if in_flight is None:
             return config
         # Restrict to key tiles dividing `self.keys` so the cache is not padded and copied on every step.
@@ -1026,13 +1026,12 @@ class MosaicForward(_Mainloop[Tiles]):
         `config` (`_in_flight / _staged_keys`), capped at `resident`; extra split-KV slices past this cap add
         merge overhead without increasing memory bandwidth."""
         resident = self.resident(ba, config, target)
-        in_flight = self._in_flight(ba, config, target)
+        in_flight = self._in_flight(ba, target)
         if in_flight is None:
             return resident
         return max(1, min(resident, math.ceil(in_flight / self._staged_keys(ba, config, target))))
 
-    def _in_flight(self, ba: tokamax.BoundArguments, config: Tiles, target: targets.GpuTarget
-                   ) -> float | None:
+    def _in_flight(self, ba: tokamax.BoundArguments, target: targets.GpuTarget) -> float | None:
         """The bytes a multiprocessor keeps in flight to stream its share of the device's memory rate for a
         call its memory bounds (`streams`: `GpuTarget.memory_rate` over its multiprocessors, for the part's
         measured `Measured.fixed`); None where the call is not so bound or the part's stream is
@@ -1224,22 +1223,17 @@ class MosaicForward(_Mainloop[Tiles]):
                                           query_width=query_width, tmem_columns=target.tmem_columns)
             if with_query != base:
                 decides, _, regs = self._decides_and_registers(ba, config, target)
-                base_staged = (self._staged_bytes(ba, config, target, products=base, decides=decides)
-                               if target.shared_limit else None)
-                with_staged = (self._staged_bytes(ba, config, target, products=with_query, decides=decides)
-                               if target.shared_limit else None)
                 tmem_limit = target.tmem_columns or 0
-                base_tmem = family.product_columns(base)
-                with_tmem = family.product_columns(with_query)
-                base_joined = placed.correction_roles(family, config.consumers, base_tmem, tmem_limit)
-                with_joined = placed.correction_roles(family, config.consumers, with_tmem, tmem_limit)
-                base_most = resources.register_model(family, config.consumers, regs, shared=base_staged,
-                                                     target=target, tmem=base_tmem,
-                                                     joined=base_joined).most
-                with_most = resources.register_model(family, config.consumers, regs, shared=with_staged,
-                                                     target=target, tmem=with_tmem,
-                                                     joined=with_joined).most
-                if with_most >= base_most:
+
+                def most(products):
+                    staged = (self._staged_bytes(ba, config, target, products=products, decides=decides)
+                              if target.shared_limit else None)
+                    tmem = family.product_columns(products)
+                    joined = placed.correction_roles(family, config.consumers, tmem, tmem_limit)
+                    return resources.register_model(family, config.consumers, regs, shared=staged,
+                                                    target=target, tmem=tmem, joined=joined).most
+
+                if most(with_query) >= most(base):
                     return with_query
         return base
 
@@ -1255,9 +1249,9 @@ class MosaicForward(_Mainloop[Tiles]):
 
     def _defers_beyond_its_walks(self, family: mosaic.Family, config: Tiles) -> bool:
         """Whether `config` defers its register family's weighted values (`Tiles.ahead`,
-        `attention_mosaic_deferred`) on a call its spans bound (`KeySpans.form` "spans"), where a query tile
-        may walk no key tile: a deferring walk issues its last step's product from the drain, unguarded,
-        which on a zero-step walk would read an unloaded value slot (`RingFamily._walked`)."""
+        `attention_mosaic_forward._deferred_step`) on a call its spans bound (`KeySpans.form` "spans"), where
+        a query tile may walk no key tile: a deferring walk issues its last step's product from the drain,
+        unguarded, which on a zero-step walk would read an unloaded value slot (`RingFamily._walked`)."""
         return config.ahead is True and not scopes_products(family) and self.form == "spans"
 
     def _ahead(self, ba: tokamax.BoundArguments, config: Tiles, target: targets.GpuTarget) -> bool:
@@ -1334,8 +1328,7 @@ class MosaicForward(_Mainloop[Tiles]):
                                 prescaled=spec.prescale != 1.0, rewalk_prescaled=taken != 1.0,
                                 out_dtype=self.out_dtype,
                                 has_output_mod=self.output_mod is not None,
-                                output=(None if self.output_mod is None
-                                        else (self.output_mod, self.output_kinds, self.output_dtypes)))
+                                output=self._output_spec())
 
     def refusal(self, ba: tokamax.BoundArguments, family: mosaic.Family) -> Refusal | None:
         query, value = ba.arguments["query"], ba.arguments["value"]
@@ -1746,19 +1739,19 @@ class MosaicBackward(_Mainloop[BackwardTiles]):
             return False
         # A placement takes the launch it is written for (`placed.walked_launch`): keys first the dK/dV
         # launch's, queries first the dQ launch's; the one launch's keys first apart from its config's own.
-        dq_named = found.get(config.family)
+        dq_family = found.get(config.family)
         # A 1-stage ring requires synchronous register products (`operands_in_registers`, not `in_flight`,
         # not `places_on_role`) so each load waits on the prior step's release before overwriting the slot.
         if any(stages < 2 and not (layout is None or (layout.operands_in_registers and not layout.in_flight
                                                       and not layout.places_on_role))
-               for stages, layout in ((config.stages, dq_named), (config.dkv.stages, dkv_family))):
+               for stages, layout in ((config.stages, dq_family), (config.dkv.stages, dkv_family))):
             return False
         walked_dkv = placed.walked_launch(dkv_family) == "dkv" if dkv_family.places_on_role else None
         if walked_dkv is False or (walked_dkv and not self._walked_legal(ba, config, dkv_family, config.dkv,
                                                                           target)):
             return False
-        if dq_named is not None and dq_named.places_on_role and (
-                config.fused or placed.walked_launch(dq_named) != "dq"):
+        if dq_family is not None and dq_family.places_on_role and (
+                config.fused or placed.walked_launch(dq_family) != "dq"):
             return False
         # Producer-streamed TILE parameters stage one key block (`_dkv_allocations`), limiting holders to 1.
         if (not config.fused and streams_operands(dkv_family) and Kind.TILE in self.score_kinds
@@ -1773,7 +1766,6 @@ class MosaicBackward(_Mainloop[BackwardTiles]):
             row_unit = backward_family(dkv_family, config.dkv).transposed_rows
             if config.block_q % row_unit or config.block_k % row_unit:
                 return False
-        dq_family = found.get(config.family)
         if not config.fused and dq_family is not None and split_queries(dq_family):
             return False
         if (not config.fused and dq_family is not None and dq_family.places_on_role
@@ -1786,7 +1778,6 @@ class MosaicBackward(_Mainloop[BackwardTiles]):
                          and (config.block_q // config.dkv.consumers) % dkv_family.rows == 0))
                 or (config.staged_logits and not keys_first)):
             return False
-        dtype = ba.arguments["query"].dtype
         # Fused fp16 stages two scaled parts per operand (`_sixteen_step`, queries-first or shared-keys).
         sixteen = jnp.dtype(dtype) == jnp.dtype(jnp.float16) and not config.queries_first
         if ((config.fused and (not fuses(self.accurate, hooked) or sixteen))

@@ -201,17 +201,9 @@ def forward_registers(family: mosaic.Family, tiles: Tiles, value_width: int, dty
             phases.append([logits, weights, weights, bits, bits, *drop_tiles])
     kept = residuals and family.keeps_sums(value_width)
     if scopes_products(family):
-        phases = [[*phases[0], logits], *phases[1:]]
-        if kept:
-            if scaled:
-                phases.append([sums, weights])
-            if scaled or jnp.dtype(dtype) == jnp.dtype(jnp.float16):
-                phases.append([sums] * 2)
-        elif parts > 1 and not scaled:
-            phases[0] += [sums] * 2
-        phases.append([sums])
-        if merged:
-            phases.append([sums] * 2)
+        phases = _scoped_phases(phases, logits, weights, sums, kept=kept, rescaled=scaled,
+                                parted=parts > 1 and not scaled,
+                                added=scaled or jnp.dtype(dtype) == jnp.dtype(jnp.float16), merged=merged)
     depth = value_width if width is None else width
     products = _products(
         family, dtype,
@@ -238,6 +230,26 @@ def forward_registers(family: mosaic.Family, tiles: Tiles, value_width: int, dty
         return walked
     # Packed-spans reach loads two 64-bit bound addresses per position held in the query tile.
     return max(walked, family.scalar_registers() + 4 * min(positions, block_q // per_span + 1))
+
+
+def _scoped_phases(phases: list[list[tuple]], logits: tuple, weights: tuple, sums: tuple, *, kept: bool,
+                   rescaled: bool, parted: bool, added: bool, merged: bool) -> list[list[tuple]]:
+    """A forward's `phases` on a family that scopes its products in tensor memory (`scopes_products`): logits
+    read back from TMEM and converted (`Tcgen05ChunksIssuer.taken`, `summed`), both live in the first phase
+    while later phases hold the converted tile alone; sums kept in TMEM (`kept`: `Issuer.keeps_sums`) enter
+    registers only on finish, rescaling (`rescaled_products`), or part accumulation (`added_into`);
+    register-carried fp32 `parted` walks hold fresh part accumulators beside the step; an initial-state
+    `merged` phase holds both sums during `algebra.merge`."""
+    phases = [[*phases[0], logits], *phases[1:]]
+    if kept:
+        if rescaled:
+            phases.append([sums, weights])
+        if added:
+            phases.append([sums] * 2)
+    elif parted:
+        phases[0] += [sums] * 2
+    phases.append([sums])
+    return [*phases, [sums] * 2] if merged else phases
 
 
 def peaks_registers(family: mosaic.Family, tiles: Tiles, dtype, *, params: tuple, width: int) -> int:

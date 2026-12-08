@@ -422,8 +422,7 @@ def test_a_kept_anchor_below_fp16s_least_subnormal_keeps_its_term():
     1 - 2^-14 under a draw dropping the first key and keeping the second, the row's anchor: its weight e^-18
     is below fp16's least subnormal, its term times the multiplier 2^14 is not, so the output is about
     8.18, on par with the reference (check 1) on both walks of each mainloop (`WALKS`), where the training
-    walk's split sums rounded the anchor's own weight to fp16 before the multiplier took it, 0 (the base
-    review of 70c1aa096, F2; row 9506)."""
+    walk's split sums rounded the anchor's own weight to fp16 before the multiplier took it, 0 (row 9506)."""
     spans, hooks, operands = _anchor_below_least_subnormal()
     arms = {f"{mainloop}-{'training' if training else 'inference'}":
             _walked(spans, hooks, training, mainloop, scale=1.0)

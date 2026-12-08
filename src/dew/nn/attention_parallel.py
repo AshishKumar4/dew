@@ -94,7 +94,7 @@ CROSS_GATHERED = ("a cross call's queries hold no slots among its keys, which th
 ALIGNED_GATHERED = ("a cross call's documents align each query to its document's last keys, a place the "
                     "gather's slots, the striped indices, do not hold unless the call gives its own")
 """Why the gather takes no `CrossDocuments` without the call's own `query_slots` (`visibility_refused`): equal
-lengths need not be one sequence's (review of #4052)."""
+lengths need not belong to one sequence."""
 
 
 def visibility_refused(query, key, shards: int, visibility: dict | None = None) -> str | None:
@@ -133,9 +133,8 @@ def check_rows(rows: int, ids: dict) -> None:
     """Refuse each of a split call's row-scoped `ids` (visibility ids and key lengths, by name) at its
     batched rank (`BATCHED_RANKS`) whose leading length is neither one nor the batch's `rows`: replicated
     whole beside the exchange's split rows, or folded into a mask before it, each shard would read
-    another's (a `[2, Q, R, 2]` runs beside four rows, the review of #4035; two rows' documents or lengths
-    beside four, of #4053). Once, before any fold or exchange: `dew.nn.attention._sequence_sharded` and
-    `sequence_parallel_attention`."""
+    another's (e.g. `[2, Q, R, 2]` runs or two rows' documents or lengths beside four). Once, before any fold
+    or exchange: `dew.nn.attention._sequence_sharded` and `sequence_parallel_attention`."""
     for name, held in ids.items():
         for leaf in jax.tree.leaves(held):
             if jnp.ndim(leaf) == BATCHED_RANKS.get(name, 2) and leaf.shape[0] not in (1, rows):
@@ -469,9 +468,6 @@ def gathered_keys_attention(kernel, query, key, value, shards: int, *, causal,
     key, value = split_with_queries(key, value, tensor_shards(query))
 
     reordered = causal or sliding_window is not None or mask is not None or bool(visibility)
-    causal_kept, window_kept = causal, sliding_window
-    if visibility:
-        causal, sliding_window = False, None
     if reordered:
         def rows_in_order(x: jax.Array | None) -> jax.Array | None:
             # A broadcast query row has the same value in either order.
@@ -485,8 +481,7 @@ def gathered_keys_attention(kernel, query, key, value, shards: int, *, causal,
         if sinks is not None and sinks.ndim == 3:
             # Each query's own sinks `[B, Q, H]` in the striped queries' order.
             sinks = stripe(sinks, shards)
-        structural = structural_mask(
-            stripe(jnp.arange(q_len), shards, axis=0), kv_len, causal, sliding_window)
+        structural = None if visibility else structural_mask(positions, kv_len, causal, sliding_window)
         if structural is not None:
             mask = structural if mask is None else jnp.logical_and(mask, structural)
     else:
@@ -538,7 +533,7 @@ def gathered_keys_attention(kernel, query, key, value, shards: int, *, causal,
             arguments.update(dropout_rate=dropout_rate, dropout_places=template.DropPlaces(
                 rows, heads, queries))
         if visibility:
-            return kernel(query, key, value, causal=causal_kept, sliding_window=window_kept, **arguments)
+            return kernel(query, key, value, causal=causal, sliding_window=sliding_window, **arguments)
         return kernel(query, key, value, causal=False, sliding_window=None, **arguments)
 
     attended = manual_map(

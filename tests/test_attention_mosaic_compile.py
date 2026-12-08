@@ -90,7 +90,7 @@ def _takes(generation_name: str, accurate: bool, hooks: str) -> bool:
 COMPILED_HOOKS = [hooks for hooks in BACKWARD_HOOKS if hooks not in ("none", "resumed")]
 """The score hooks whose launches the gates compile: every one but a resumed partial, an initial state as
 sinks are (`template.sinks`: a numerator of zeros), which a launch reads as arrays whatever their values, so
-its every kernel is the sinks' (the same module hash at each gate cell, 2026-11-12)."""
+its every kernel is the sinks' (the same module hash at each gate cell)."""
 
 
 FORWARD_HOOKS = [hooks for hooks in COMPILED_HOOKS if hooks != "custom-vjp"]
@@ -1588,7 +1588,7 @@ def test_a_wide_output_hooked_training_forward_derives_whole_width_spill_free_on
 @COMPILES_ON_CPU
 @pytest.mark.usefixtures("without_deterministic_ops")
 def test_a_wide_or_hooked_forward_uses_the_rare_epilogue_spill_free_on_an_h100():
-    """Chunked (`write_chunks`, 256-wide) and output-hooked register epilogues take `rarely_settled`'s
+    """Chunked (`write_chunks`, 256-wide) and output-hooked register epilogues take `_rarely_settled`'s
     row-reciprocal multiply on the common path instead of element-wise divisions (so 64 x 256 emits one
     reciprocal per row rather than 16,384 divisions), and both plain and sigmoid-gated 256-wide H100 forwards
     compile spill-free across every judged build."""

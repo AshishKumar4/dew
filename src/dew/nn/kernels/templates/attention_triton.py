@@ -296,25 +296,15 @@ def _forward_kernel(*refs, spec: algebra.Forward, score_kinds: tuple[Kind, ...],
 
     resumed = (initial_refs[0][...], initial_refs[1][...], initial_refs[2][...]) if initial else None
     training = residuals is Kept.SPLIT
-
-    def walk(form: algebra.Forward):
-        # The walk in `form`: the call's, or the fold's rewalk's.
-        return program.walk(form, lo, hi, functools.partial(keys_at, form), rows, resumed, block_q,
-                            value_ref.shape[-1], training=training)
-
     output_params = tuple(_tile_param(ref, kind, head)
                           for ref, kind in zip(output_refs, output_kinds, strict=True))
-
-    def finished(form: algebra.Forward, carry):
-        # A walk's outputs in `form` (`program.finished`): the normalized output, its maximum and
-        # denominator, and a training walk's (`Kept.SPLIT`) anchors and split sums.
-        return program.finished(form, carry, rows=rows, resumed=resumed, training=training,
-                                output_mod=output_mod, output_params=output_params)
-
-    walked = walk(spec)
+    walked = program.walk(spec, lo, hi, functools.partial(keys_at, spec), rows, resumed, block_q,
+                          value_ref.shape[-1], training=training)
     if maxima_ref is not None:
         maxima_ref[...] = (walked if isinstance(walked, algebra.Partial) else walked[0]).m
-    out, m, denominator, *kept = finished(spec, walked)
+    out, m, denominator, *kept = program.finished(spec, walked, rows=rows, resumed=resumed,
+                                                  training=training, output_mod=output_mod,
+                                                  output_params=output_params)
     out_ref[...] = out.astype(out_ref.dtype)
     if residuals is not Kept.NONE:
         residual_refs[0][...] = m
@@ -400,9 +390,7 @@ class TritonForward(AttentionLaunch, Template[Tiles]):
 
         # The query taken by its scale's power of two before its products (`prescale`).
         query, scale, power = prescaled(query, self.scale)
-        batch, queries, heads, width = query.shape
-        keys, kv_heads, value_width = key.shape[1], key.shape[2], value.shape[-1]
-        group = heads // kv_heads
+        batch, queries, heads, width, keys, value_width, group = _geometry(query, key, value)
         block_q, block_k = config.block_q, config.block_k
         ids = query_ids is not None
         initial = m0 is not None
@@ -428,9 +416,10 @@ class TritonForward(AttentionLaunch, Template[Tiles]):
                             *zip(output_params, self.output_kinds, strict=True)]:
             in_specs.append(_param_spec(kind, param, block_q, keys))
             arrays.append(param)
+        per_row = pl.BlockSpec((None, None, block_q), lambda i, b, h: (b, h, i))
+        per_value = pl.BlockSpec((None, None, block_q, value_width), lambda i, b, h: (b, h, i, 0))
         if initial:
-            in_specs += [pl.BlockSpec((None, None, block_q), lambda i, b, h: (b, h, i))] * 2
-            in_specs.append(pl.BlockSpec((None, None, block_q, value_width), lambda i, b, h: (b, h, i, 0)))
+            in_specs += [per_row, per_row, per_value]
             arrays += [m0, total0, acc0]
         # Its outputs as its query's and value's axes (`outputs.Output`).
         rows, positions, heads_of = (outputs.axis(query, index) for index in range(3))
@@ -438,7 +427,6 @@ class TritonForward(AttentionLaunch, Template[Tiles]):
         stored = query.dtype if self.out_dtype is None else jnp.dtype(self.out_dtype)
         out_shape = [outputs.output(stored, rows, positions, heads_of, columns)]
         out_specs = [pl.BlockSpec((None, block_q, None, value_width), lambda i, b, h: (b, i, h, 0))]
-        per_row = pl.BlockSpec((None, None, block_q), lambda i, b, h: (b, h, i))
         if residuals is not Kept.NONE:
             out_shape += [outputs.output(jnp.float32, rows, heads_of, positions)] * 2
             out_specs += [per_row, per_row]
@@ -446,7 +434,6 @@ class TritonForward(AttentionLaunch, Template[Tiles]):
             out_shape += [outputs.output(jnp.int32, rows, heads_of, positions),
                           outputs.output(jnp.float32, rows, heads_of, positions, columns),
                           *[outputs.output(jnp.float32, rows, heads_of, positions)] * 3]
-            per_value = pl.BlockSpec((None, None, block_q, value_width), lambda i, b, h: (b, h, i, 0))
             out_specs += [per_row, per_value, per_row, per_row, per_row]
         # A call's own key count, none included; an op built without one counts its launch's keys. A scaled
         # walk scales its rows' sums where they can pass fp32's largest (`algebra.Forward.headroom`,

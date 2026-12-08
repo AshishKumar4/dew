@@ -20,7 +20,7 @@ def forget_prefix(forget_logits: jax.Array, segment_ids: jax.Array | None = None
     sequence of `forget_logits` `[B, S, H]` in fp32 at least (fp64 for fp64 gates), compensated and each
     packed document's own, restarting at its first token where `segment_ids` `[B, S]` mark documents
     (`scan.compensated`): summed across a row, an earlier document's gates of -2^30 rounded every later
-    prefix to theirs, the later documents' `G_i - G_j` to 0 (row 7609's arithmetic, train 1009's F1)."""
+    prefix to theirs, the later documents' `G_i - G_j` to 0 (row 7609's arithmetic)."""
     wide = forget_logits.astype(jnp.promote_types(forget_logits.dtype, jnp.float32))
     gates = -softplus(-wide)
     restarts = None if segment_ids is None else jnp.broadcast_to(

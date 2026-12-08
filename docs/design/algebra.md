@@ -1270,7 +1270,7 @@ a derived form replaces a hand-written one only where it states the walk, passes
   maximum). A compensated walk's running sums are the mainloop's own additions over the derived forms
   (`Derived.step`'s `stepped`, the mainloop's one step over each sum's parts, `Accumulated` and `Added`). The
   attention template runs these forms: its step, its merge and its output are the derived ones
-  (`attention_algebra.plain_step`, `merge` and `finish`, through `plain_step`, `_derived_merge` and
+  (`attention_algebra.plain_step`, `merge` and `finish`, through `plain_step`, `merge` and
   `_derived_output`), compensated, scaled and dropping walks among them. One hand branch remains: a
   normalized state's output, whose sums are its output already. The guard's shifted sums follow, its
   control flow the template's. Error-aware

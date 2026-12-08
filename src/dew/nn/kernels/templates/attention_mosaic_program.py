@@ -471,13 +471,8 @@ class _Issuing(NamedTuple):
 def issued_into(family: mosaic.Family, acc, parts, rhs, interpret: bool, *,
                 shape: tuple[int, int] | None = None):
     """`acc`, or a fresh fp32 accumulator of `shape` where None, with each of `parts`' products with `rhs`, a
-    tile in shared memory, issued into it in place (`operands.Issuer`'s carried accumulator), each part's left
-    operand in registers and formed as it is taken (`algebra.formed_parts`); an fp16 part's (`product.Scaled`)
-    its own accumulator, restored by its row's power of two (`algebra.restored`) and added in."""
-    issuer = operands.Issuer(_Issuing(family, interpret), {"part": 1}, restored=algebra.restored)
-    right = operands.Parts((rhs,), rhs.dtype)
-    products = (("part", part, right) for part in parts)
-    return issuer.summed(products, shape) if acc is None else issuer.summed(products, into=acc)
+    tile in shared memory, issued into it in place (`issued_pairs`)."""
+    return issued_pairs(family, acc, ((part, rhs) for part in parts), interpret, shape=shape)
 
 
 def issued_pairs(family: mosaic.Family, acc, pairs: Iterable, interpret: bool, *,
@@ -550,13 +545,12 @@ def launch_scope(family: mosaic.Family, allocations: tuple, reducing_warpgroups:
     if after_walk.uses_over_rings(family, after_walks, over_rings=over_rings):
         added, rest, _ = after_walk.over_rings_plan(streams, after_walks)
         held, walks = family.lifetimes(rest)
-        return resources.Scope(program=(scoped, *family.product_held(products), *scratch, *added, *held),
-                               walks=walks, after=(), reduces=reduces,
-                               reducing_warpgroups=reducing_warpgroups,
-                               addresses=family.product_addresses(products))
-    held, walks = family.lifetimes(streams)
-    tiles = tuple((tile.shape, tile.dtype) for tile in after_walks)
-    return resources.Scope(program=(scoped, *family.product_held(products), *scratch, *held),
+        tiles = ()
+    else:
+        added = ()
+        held, walks = family.lifetimes(streams)
+        tiles = tuple((tile.shape, tile.dtype) for tile in after_walks)
+    return resources.Scope(program=(scoped, *family.product_held(products), *scratch, *added, *held),
                            walks=walks, after=tiles, reduces=reduces,
                            reducing_warpgroups=reducing_warpgroups,
                            addresses=family.product_addresses(products))
@@ -1285,10 +1279,10 @@ def _band_param(family: mosaic.Family, ref, origins, row, head, first, k_first, 
     column, inside = band.band_column(origin, k_first, keys, ref.shape[-2 if keys_first else -1])
     if slot is not None:
         tile = family.tile_of(slot.at[pl.ds(at[0], queries), pl.ds(at[1], keys)])
-        return mosaic.selected(inside, tile, jnp.zeros(tile.shape, tile.dtype))
-    places = {"batch": row, "heads": head, "queries": pl.ds(first, queries), "band": pl.ds(column, keys)}
-    laid = Kind.BAND[:2] + Kind.BAND[2:][::-1] if keys_first else Kind.BAND
-    tile = family.tile_of(ref.at[axes.placed(laid, places)])
+    else:
+        places = {"batch": row, "heads": head, "queries": pl.ds(first, queries), "band": pl.ds(column, keys)}
+        laid = Kind.BAND[:2] + Kind.BAND[2:][::-1] if keys_first else Kind.BAND
+        tile = family.tile_of(ref.at[axes.placed(laid, places)])
     # Zeros past the band, selected (a splat predicate's, `mosaic.selected`), not scaled: a clamped column's
     # -inf bias times zero is NaN.
     return mosaic.selected(inside, tile, jnp.zeros(tile.shape, tile.dtype))
@@ -1564,11 +1558,11 @@ def _spans_of(spec: algebra.Forward, call: PaddedCall, block_q: int, block_k: in
         # Each interval a position's packed rows (`KeySpans.per_span`): its programs read them by position
         # and form their tiles' bounds themselves (`_Program.reach`, `_Program.bounds`), no block map in XLA.
         return _Spans(call.start, call.end, None, None, None, None, None, None)
-    blocks = block_map(KeySpans(call.start, call.end, call.query_ids, call.key_ids, call.key_rows),
-                       block_q, block_k)
+    key_spans = KeySpans(call.start, call.end, call.query_ids, call.key_ids, call.key_rows)
+    blocks = block_map(key_spans, block_q, block_k)
     start, end = (jnp.moveaxis(bound, 2, 1) if bound.ndim == 3 else bound for bound in (call.start, call.end))
-    walk = (indexed_walk(KeySpans(call.start, call.end, call.query_ids, call.key_ids, call.key_rows), pair,
-                         block_k) if pair is not None and call.start.ndim == 3 else (None, None, None))
+    walk = (indexed_walk(key_spans, pair, block_k) if pair is not None and call.start.ndim == 3
+            else (None, None, None))
     return _Spans(start, end, blocks.lo, blocks.hi, blocks.full_lo, blocks.full_hi,
                   blocks.q_lo if readers else None, blocks.q_hi if readers else None,
                   call.query_ids, call.key_ids, blocks.query_doc, blocks.key_doc, *walk)
@@ -1604,7 +1598,8 @@ class _Program[T: (Tiles, BackwardTiles)]:
     training: bool = False
     """Whether this launch is a training/backward walk, its padding rows seeing no unmasked interior tile."""
     deferred: bool = False
-    """Whether its walk defers each step's weighted values to the next step (`attention_mosaic_deferred`)."""
+    """Whether its walk defers each step's weighted values to the next step
+    (`attention_mosaic_forward._deferred_step`)."""
     block_plan: "BlockPlan | None" = None
     """A forward launch's one plan of its output hook and value columns (`forward_block_plan`), built where
     its kernel is (`attention_mosaic_launch._launched`), which its epilogue reads."""
