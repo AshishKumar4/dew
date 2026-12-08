@@ -43,7 +43,11 @@ def _denominator(w: jax.Array, kept: jax.Array, present: jax.Array) -> jax.Array
     # Broadcasting one weight across the reduction still counts it only once in a direct call.
     if w.shape[-1] != kept.shape[-1]:
         kept, = _observed(jnp.any(present, axis=-1, keepdims=True), w)
-    count = jnp.sum(kept, axis=-1)
+    return _nonzero(jnp.sum(kept, axis=-1))
+
+
+def _nonzero(count: jax.Array) -> jax.Array:
+    """`count` where it is positive, else one: a row of no weight's denominator, its sums zero."""
     return jnp.where(count > 0, count, jnp.ones_like(count))
 
 
@@ -59,7 +63,7 @@ def _variance(x, w, mean, denominator):
 def _weighted_moments_with_total(x: jax.Array, w: jax.Array) -> tuple[jax.Array, jax.Array, jax.Array]:
     """Weighted `(mean, variance, total_weight)` of `x` along its last axis under nonnegative `w`."""
     n = jnp.sum(w, axis=-1)
-    safe_n = jnp.where(n > 0, n, jnp.ones_like(n))
+    safe_n = _nonzero(n)
     mean = _mean(x, w, safe_n)
     return mean, _variance(x, w, mean, safe_n), n
 
@@ -95,8 +99,7 @@ def weighted_moments(x: jax.Array, w: jax.Array) -> tuple[jax.Array, jax.Array]:
 def masked_moments(x: jax.Array, mask: jax.Array) -> tuple[jax.Array, jax.Array]:
     """Masked unweighted `(mean, variance)` of `x` along its last axis over boolean `mask`, zero where
     every entry is masked out."""
-    n = jnp.sum(mask.astype(x.dtype), axis=-1)
-    safe_n = jnp.where(n > 0, n, jnp.ones_like(n))
+    safe_n = _nonzero(jnp.sum(mask.astype(x.dtype), axis=-1))
     mean = jnp.sum(jnp.where(mask, x, jnp.zeros_like(x)), axis=-1) / safe_n
     # Mask before any nonlinear operation can make its pullback multiply an inactive infinity.
     diff = jnp.where(mask, x - mean[..., None], jnp.zeros_like(x))
@@ -115,7 +118,7 @@ def _weighted_cov_with_total(
 ) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array]:
     """Weighted `(mean_x, mean_y, covariance, total_weight)` of `(x, y)` along their last axis."""
     n = jnp.sum(w, axis=-1)
-    safe_n = jnp.where(n > 0, n, jnp.ones_like(n))
+    safe_n = _nonzero(n)
     mean_x, mean_y = _mean(x, w, safe_n), _mean(y, w, safe_n)
     return mean_x, mean_y, _covariance(x, y, w, mean_x, mean_y, safe_n), n
 
