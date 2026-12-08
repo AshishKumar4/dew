@@ -33,35 +33,44 @@ import test_hf_modernbert as modernbert
 import test_kv_cache as kv_cache
 import test_models as models
 import test_rollout_servers as rollout
-from gpu_flow import BF16_PRODUCTS, Cell, cells_of, run_cells, when
+from gpu_flow import BF16_PRODUCTS, Cell, cells_of, in_parts, parted, run_cells, when
 
 from dew.nn.kernels.generation import bf16_dot_runs
 
 pytestmark = pytest.mark.gpu(reason="each model's own GPU kernels: flash, cuDNN, TF32 products, NCCL")
 
 
-def test_the_models_run_their_gpu_kernels(without_deterministic_ops):
-    """The model cells above whose properties hold under the suite's XLA flags (`gpu_flow.run_cells`), each
-    one's failure kept and all raised together, Dew's own kernels taking their default schedules
-    (`without_deterministic_ops`): XLA parsed the process's flags at its first compile, so taking the flag
-    out of the environment moves Dew's trace-time choice of a fused kernel's schedule, the joint head's flash
-    among them, and none of XLA's own (row 5491). The packed decisions, the NCCL push and the paged decode;
-    the host-precision cells are their own test, each its own task (row 12439: together, a prepare's
-    compiles took 687 s of a train's 667 s bound)."""
-    run_cells([
+MODEL_PARTS = {
+    "a packed window's joint arm": lambda flags: [
         Cell("a packed window decides each row as the row alone: the joint arm",
-             functools.partial(decision_packing.packed_rows_decided_alone, "joint")),
+             functools.partial(decision_packing.packed_rows_decided_alone, "joint"))],
+    "a bf16 joint head on flash": lambda flags: [
         Cell("a bf16 joint head on flash reads each packed row alone",
              functools.partial(decision_packing.a_bf16_joint_head_on_flash_reads_each_packed_row_alone,
-                               without_deterministic_ops)),
+                               flags))],
+    "the paged decode and an NCCL push": lambda flags: [
         Cell("a push whose replica refuses its join aborts its NCCL group",
              rollout.a_push_whose_replica_refuses_its_join_aborts_its_group_rather_than_waiting,
              at_run="a real NCCL group on the GPU, which a prepare's compile-only device opens none of, and "
                     "no check-1 site (row 11788)"),
         Cell("the paged decode kernel decodes on par with the gathered attention, a softcapped model too",
              when(bf16_dot_runs(), BF16_PRODUCTS,
-                  kv_cache.the_paged_decode_kernel_decodes_on_par_with_the_gathered_attention)),
-    ])
+                  kv_cache.the_paged_decode_kernel_decodes_on_par_with_the_gathered_attention))],
+}
+"""The model flow's parts (`in_parts`), each its own task, given the process's deterministic-ops flags: a
+prepare's compile of the flow whole set a train's wall (row 15254)."""
+
+
+@in_parts(MODEL_PARTS)
+def test_the_models_run_their_gpu_kernels(part, without_deterministic_ops):
+    """The model cells above whose properties hold under the suite's XLA flags (`gpu_flow.run_cells`), each
+    one's failure kept and all raised together, Dew's own kernels taking their default schedules
+    (`without_deterministic_ops`): XLA parsed the process's flags at its first compile, so taking the flag
+    out of the environment moves Dew's trace-time choice of a fused kernel's schedule, the joint head's flash
+    among them, and none of XLA's own (row 5491). The packed decisions, the NCCL push and the paged decode,
+    a part each (`MODEL_PARTS`); the host-precision cells are their own test, each its own task (row 12439:
+    together, a prepare's compiles took 687 s of a train's 667 s bound)."""
+    run_cells(MODEL_PARTS[part](without_deterministic_ops))
 
 
 def test_the_models_keep_their_hosts_precision_on_the_gpu(without_deterministic_ops):
@@ -99,20 +108,28 @@ def test_the_models_run_their_gpu_kernels_as_a_users_process_does():
     ])
 
 
+ROUTER_PARTS = 2
+"""The router matrix's parts (`in_parts`), each its own task: a prepare's compile of its cells whole set a
+train's wall (row 15254)."""
+
+
 @pytest.mark.generations("sm80", "sm90")
-def test_the_router_matrix_holds_on_this_gpu():
+@in_parts(ROUTER_PARTS)
+def test_the_router_matrix_holds_on_this_gpu(part):
     """The fused router's check-1 matrix run natively (`router_matrix`), each cell of this GPU's generation:
     a decode step's choice and weights and their derivatives on the kernel on par with XLA's router; and its
     derivative contract at every order, its rematerialized ones among them, which the interpreter's ordered
-    callbacks take on no CPU (`contract_support.INTERPRETED_REMAT`). The router's selector gives a GPU's
-    calls the kernel, which only this run checks natively."""
+    callbacks take on no CPU (`contract_support.INTERPRETED_REMAT`), a part of its cells each
+    (`ROUTER_PARTS`). The router's selector gives a GPU's calls the kernel, which only this run checks
+    natively."""
     import test_contracts_gemm as contracts_gemm
 
-    run_cells([*cells_of(kernel_matrix.check("router")),
-               *(Cell(f"the fused router holds every order: {edge}",
-                      functools.partial(contracts_gemm.test_the_fused_router_holds_every_order, edge),
-                      at_run=CONTRACT_AT_RUN)
-                 for edge in contracts_gemm.EDGES)])
+    # New cells go last (`parted`: a cell's part is its place's).
+    run_cells(parted([*cells_of(kernel_matrix.check("router")),
+                      *(Cell(f"the fused router holds every order: {edge}",
+                             functools.partial(contracts_gemm.test_the_fused_router_holds_every_order, edge),
+                             at_run=CONTRACT_AT_RUN)
+                        for edge in contracts_gemm.EDGES)], part, ROUTER_PARTS))
 
 
 CONTRACT_AT_RUN = ("a derivative contract runs its programs at every order and holds them to each other, no "
