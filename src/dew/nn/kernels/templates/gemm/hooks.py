@@ -8,6 +8,7 @@ from typing import NamedTuple, Protocol, runtime_checkable
 
 import jax
 import jax.numpy as jnp
+import numpy as np
 from jax.ad_checkpoint import checkpoint_name
 
 from dew.nn.kernels import generation, targets
@@ -87,19 +88,40 @@ class StatedEpilogue:
         return self.fn(*args)
 
 
+@dataclasses.dataclass(frozen=True)
+class StatedPrologue:
+    """A prologue `fn` stating the program it applies to a loaded tile of rows (`form`, `prologue_form`: read
+    off the stage its owner staged, `fused_gemm`'s producer), which a receipt keys a formed product's cell
+    by (`grouped_cells.Timed.prologues`); a launch calls it as `fn`. A prologue stating none is no formed
+    cell."""
+    fn: Callable
+    form: tuple
+
+    def __call__(self, *args):
+        return self.fn(*args)
+
+
+def given_hook(hook: Callable | None) -> Callable | None:
+    """The hook a launch was given, as it takes it (a prepared hook's source, `tuning.Prepared`): what states
+    its program (`StatedPrologue`) or its consumers (`StatedEpilogue`), `fused_gemm`'s; a hook stating none (a
+    shift, an activation, a hand-written hook) is no formed cell (row 15864), and no hook is traced to read
+    it."""
+    from dew.nn.kernels.tuning import Prepared
+
+    return hook.source if isinstance(hook, Prepared) else hook
+
+
 def consumer_form(jaxpr, sides: int) -> tuple:
     """What a consumer program of `sides` side arrays then the product's accumulator computes (`jaxpr`, as
     `fused_gemm` traces `consumer(values, acc)`): each equation's primitive, its operands (the accumulator,
     a side by its place, dtype and which of the accumulator's extents it spans, a constant by its type, an
-    earlier equation's output by its place, a literal by its value) and its outputs' dtypes, in order, then
-    the values it returns (`('outputs', operands)`: a named residual, `checkpoint_name`'s fp32 product beside
-    its rounding, is an output a launch writes, train 1526's review F1); equations that only lay one
-    operand's entries out again (`programs.rearranges`) passed through to it. `fused_gemm` states the program
-    its calls run in (`programs.flattened`), as the kernel's body runs it."""
-    import jax.extend.core as jcore
-
-    from dew.nn import programs
-
+    earlier equation's output by its place, a literal by its value's key), its parameters
+    (`terms.parameters_key`) and its outputs' dtypes, in order, then the values it returns (`('outputs',
+    operands)`: a named residual, `checkpoint_name`'s fp32 product beside its rounding, is an output a launch
+    writes); equations that only lay one operand's entries out again
+    (`programs.rearranges`) passed through to it. `fused_gemm` states the program its calls run in
+    (`programs.flattened`), as the kernel's body runs it, and a receipt's declared epilogue's the same way
+    (`fused_gemm.stated_epilogue`)."""
     *held, acc = jaxpr.invars
     accumulated = tuple(acc.aval.shape)
     named: dict[object, tuple] = {acc: ('acc',)}
@@ -107,10 +129,36 @@ def consumer_form(jaxpr, sides: int) -> tuple:
         shape = tuple(var.aval.shape)
         named[var] = ('side', place, str(var.aval.dtype),
                       tuple(extent in shape for extent in accumulated), len(shape))
+    return _program_form(jaxpr, named)
+
+
+def prologue_form(jaxpr, axes: tuple) -> tuple:
+    """What a prologue's stage computes from a loaded tile of rows (`jaxpr`: the rows, then a side array a
+    launch axis each of `axes` names, as `fused_gemm._split` stages a producer): `consumer_form`'s record,
+    the rows as `('rows',)` and each side by its place, dtype and the launch axes it follows. Shapes are no
+    part of it, so a call's form is its arithmetic's at any extents."""
+    base, *sides = jaxpr.invars
+    named: dict[object, tuple] = {base: ('rows',)}
+    for place, (var, side_axes) in enumerate(zip(sides, axes, strict=True)):
+        named[var] = ('side', place, str(var.aval.dtype), tuple(side_axes))
+    return _program_form(jaxpr, named)
+
+
+def _program_form(jaxpr, named: dict) -> tuple:
+    """`jaxpr`'s equations and outputs as `consumer_form` records them, its inputs named (`named`)."""
+    import jax.extend.core as jcore
+
+    from dew.algebra import terms
+    from dew.nn import programs
+
     form = []
 
     def operand(var) -> tuple:
-        return ('literal', repr(var.val)) if isinstance(var, jcore.Literal) else named[var]
+        # A literal by its value's structural key (`terms.parameter_key`: its dtype, shape and bits), not
+        # its display.
+        if isinstance(var, jcore.Literal):
+            return 'literal', terms.parameter_key(np.asarray(var.val))
+        return named[var]
 
     for var in jaxpr.constvars:
         named[var] = ('constant', str(var.aval.dtype), tuple(var.aval.shape))
@@ -121,7 +169,10 @@ def consumer_form(jaxpr, sides: int) -> tuple:
             continue
         for at, out in enumerate(eqn.outvars):
             named[out] = ('eqn', len(form), *((at,) if at else ()))
-        form.append((eqn.primitive.name, operands, *(str(out.aval.dtype) for out in eqn.outvars)))
+        # Its parameters as a region keys an equation's (`terms.parameters_key`): a recorded operation one
+        # parameter apart (an integer power's exponent, a reduction's axes) is another form.
+        form.append((eqn.primitive.name, operands, terms.parameters_key(eqn.primitive, eqn.params)[1],
+                     *(str(out.aval.dtype) for out in eqn.outvars)))
     return (*form, ('outputs', tuple(map(operand, jaxpr.outvars))))
 
 

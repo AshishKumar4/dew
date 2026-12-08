@@ -55,7 +55,7 @@ from .grouped_launch import _GroupedLaunch, tgmm_gather, walked_rows
 from .grouped_mosaic import MosaicGmm, MosaicTgmm, _Mosaic
 from .grouped_triton import Gmm, Tgmm
 from .templates import base
-from .templates.gemm.hooks import NO_HOOKS, Hooks, StatedEpilogue
+from .templates.gemm.hooks import NO_HOOKS, Hooks, StatedEpilogue, StatedPrologue, given_hook
 from .templates.product import Product
 from .templates.product_modes import eight
 
@@ -319,24 +319,29 @@ def grouped_case(launches, arguments, options, *, product: Product, whole: bool)
     arithmetic = jnp.dtype(arguments[0].dtype).name
     stored = jnp.dtype(options['out_dtype']).name
 
-    def timed(*, formed: bool = False, epilogue: tuple | None = None) -> Timed | None:
-        """The receipt timing this product's matrix over its rows in its arithmetic and output dtype, formed
-        or not, through an epilogue computing `epilogue` or none, None where none did."""
+    def timed(*, prologue: tuple | None = None, epilogue: tuple | None = None) -> Timed | None:
+        """The receipt timing this product's matrix over its rows in its arithmetic and output dtype, its rows
+        formed by a prologue computing `prologue` or as given, through an epilogue computing `epilogue` or
+        none, None where none did."""
         return None if matrix is None else next(
-            (timed for timed in MEASURED.get((name, made, formed, epilogue is not None), ())
-             if timed.holds(matrix, rows, arithmetic, stored, epilogue)), None)
+            (timed for timed in MEASURED.get((name, made, prologue is not None, epilogue is not None), ())
+             if timed.holds(matrix, rows, arithmetic, stored, epilogue, prologue)), None)
 
     hooks = options['hooks']
-    formed_by = timed(formed=True) if hooks.prologue is not None else None
+    # A left operand a prologue forms as a receipt timed it formed (`Timed.prologues`), as the prologue states
+    # what it computes (`hooks.given_hook`): any other prologue's call its bare product's cell.
+    applied = given_hook(hooks.prologue)
+    formed_by = timed(prologue=applied.form) if isinstance(applied, StatedPrologue) else None
     # Products side by side, paired or chained are one launch's, a cell of their own, keyed by their joined
     # matrix where a receipt timed it (`TOGETHER`), whatever their first matrix's.
     compound = _compound(call)
     together = _together(compound, matrix)
     # An epilogue a receipt timed on one product's rows as given (`EPILOGUED`), as the epilogue states it
-    # (`stated_consumers`), the product's own bf16 arithmetic (not an fp32 product's parts' probe): a formed
-    # call's, a pair's and several products' no cell of theirs.
-    stated = stated_consumers(hooks.epilogue)
-    epilogued_by = (timed(epilogue=stated) if stated is not None and hooks.prologue is None
+    # (`hooks.given_hook`), the product's own bf16 arithmetic (not an fp32 product's parts' probe): a
+    # formed call's, a pair's and several products' no cell of theirs.
+    consumers = given_hook(hooks.epilogue)
+    epilogued_by = (timed(epilogue=consumers.consumers) if isinstance(consumers, StatedEpilogue)
+                    and hooks.prologue is None
                     and compound is None and product.compute == jnp.dtype(jnp.bfloat16) else None)
     if together is not None:
         # Of the arithmetic the receipt timed: its operands' dtype too (base review b68fc2382 F4: an fp16
@@ -359,15 +364,6 @@ def grouped_case(launches, arguments, options, *, product: Product, whole: bool)
     # A pair, matrices side by side or chained products: Mosaic GPU's launch alone takes them
     # (`_mosaic_takes`).
     return GroupedCase(placed, whole, product, call, kind, extents, paired=compound is not None)
-
-
-def stated_consumers(epilogue) -> tuple | None:
-    """The consumers an epilogue states it computes (`hooks.StatedEpilogue`, `fused_gemm`'s, as a launch takes
-    it, `tuning.Prepared`'s source), None where it states none: no hook is traced to read them."""
-    from . import tuning
-
-    source = epilogue.source if isinstance(epilogue, tuning.Prepared) else epilogue
-    return source.consumers if isinstance(source, StatedEpilogue) else None
 
 
 def _compound(call) -> tuple[str, tuple] | None:

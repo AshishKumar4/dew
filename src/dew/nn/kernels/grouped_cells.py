@@ -6,11 +6,14 @@ generation's, not an instruction family's: one family's generations part in spee
 generation it ran on alone, and a generation no receipt timed takes the template (a template replaces
 a reference route at parity)."""
 
+import dataclasses
 import enum
+import functools
 import math
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from typing import NamedTuple
 
+import jax
 import jax.numpy as jnp
 
 from dew.nn.kernels import generation
@@ -82,6 +85,49 @@ gated delta net's gates, which M-EM-36-gh200 and em35d timed at 24,576 tokens, e
 step's 49,152, four rows, held the same cells at parity with cuBLASLt, M-EM-54: 3,418.7 against 3,416.9
 ms)."""
 
+SUMS = ((128, 256), 'float32')
+"""The fp32 sums a declared epilogue's program is stated at (`Epilogue`): a tile's, its rows and columns
+apart, so a side's extents state which of them it spans."""
+
+
+@dataclasses.dataclass(frozen=True)
+class Epilogue:
+    """An epilogue a receipt timed (`Timed.epilogue`), as the program it ran: `consumer(values, acc)` over its
+    `sides` (each `(shape, dtype)`, at `SUMS`' extents) and the product's fp32 sums, keyed by what it computes
+    (`form`) as `fused_gemm` states a live call's epilogue (`fused_gemm.stated_epilogue`,
+    `hooks.consumer_form`): one statement for both, so a call's cell is the arithmetic its receipt timed."""
+
+    consumer: Callable
+    sides: tuple = ()
+
+    @functools.cached_property
+    def form(self) -> tuple:
+        """What the program computes, as a fused call's epilogue states it."""
+        from dew.nn.kernels import fused_gemm
+
+        sides = tuple(jax.ShapeDtypeStruct(shape, dtype) for shape, dtype in self.sides)
+        return _stated(lambda: fused_gemm.stated_epilogue(self.consumer, sides, jax.ShapeDtypeStruct(*SUMS)))
+
+
+@dataclasses.dataclass(frozen=True)
+class Prologue:
+    """A prologue a receipt timed (`Timed.prologues`), as the producer that formed its rows:
+    `producer(values)` over `values` (each `(shape, dtype)`, the rows first), keyed by what its stage computes
+    (`form`) as `fused_gemm` states a live call's prologue (`fused_gemm.stated_prologue`,
+    `hooks.prologue_form`)."""
+
+    producer: Callable
+    values: tuple
+
+    @functools.cached_property
+    def form(self) -> tuple:
+        """What the producer's stage computes, as a fused call's prologue states it."""
+        from dew.nn.kernels import fused_gemm
+
+        values = tuple(jax.ShapeDtypeStruct(shape, dtype) for shape, dtype in self.values)
+        return _stated(lambda: fused_gemm.stated_prologue(self.producer, values))
+
+
 class Timed(NamedTuple):
     """The dense products a kind's receipts timed (`MEASURED`): of these `matrices` `[in, out]`, over `rows`
     from `fewest` to `most` tokens, of operands of `dtype` (the arithmetic it timed: a float32 call's TF32
@@ -97,16 +143,21 @@ class Timed(NamedTuple):
     stored: str | None = None
     """The output's dtype it timed, which a launch's staging and memory read; None where its record states
     none."""
-    epilogue: tuple | None = None
-    """What the epilogue its products' launch ran computed, as the epilogue states it (`hooks.consumer_form`:
-    each consumer's primitive, operands and output dtype); None where it timed none."""
+    epilogue: Epilogue | None = None
+    """The epilogue its products' launch ran (`Epilogue`); None where it timed none."""
+    prologues: frozenset[Prologue] | None = None
+    """The prologues forming its products' rows it holds for (`Prologue`); None where it timed the rows as
+    given."""
 
     def holds(self, matrix: tuple, rows: int, dtype: str = 'bfloat16', stored: str | None = None,
-              epilogue: tuple | None = None) -> bool:
-        """Whether a product of `matrix` over `rows` tokens of `dtype` operands, stored in `stored` through an
-        epilogue computing `epilogue` (where these receipts timed one), is one these receipts timed."""
+              epilogue: tuple | None = None, prologue: tuple | None = None) -> bool:
+        """Whether a product of `matrix` over `rows` tokens of `dtype` operands, its rows formed by a prologue
+        stating `prologue`, stored in `stored` through an epilogue stating `epilogue` (`hooks.consumer_form`,
+        `hooks.prologue_form`, where these receipts timed one), is one these receipts timed."""
         return (matrix in self.matrices and self.fewest <= rows <= self.most and dtype == self.dtype
-                and self.stored in (None, stored) and self.epilogue in (None, epilogue))
+                and self.stored in (None, stored)
+                and (self.epilogue is None or self.epilogue.form == epilogue)
+                and (self.prologues is None or any(each.form == prologue for each in self.prologues)))
 
     @property
     def span(self) -> tuple[int, int]:
@@ -389,22 +440,45 @@ tokens each, no other count, so the cells hold there alone and a product over ot
 route (kernel-templates.md §1: a cell over its timed rows; row 13167's audit: 24,576 to 49,152 claimed,
 32,768 never timed; M-EM-54's 49,152 a whole step's, not each product's)."""
 
-NORMED = ((Timed(frozenset(NORMED_08B), 12288, 12288), M_EM_65, ('sm80',)),)
+def _rms_normed(values):
+    """An RMS norm of bf16 rows by its weight, its statistics in fp32, as the formed receipts' models produce
+    a projection's rows: the portable arithmetic (`precision.rms_statistics`, `rms_weighted`), no norm
+    kernel selected (a receipt's form is no route's)."""
+    from dew.nn.precision import rms_statistics, rms_weighted
+
+    rows, weight = values
+    widened = rows.astype(jnp.float32)
+    return rms_weighted(widened, rms_statistics(widened, 1e-6)[1], weight=weight).astype(jnp.bfloat16)
+
+
+def _stated(state: Callable) -> tuple:
+    """A receipt's hook's form as `state()` traces it under the receipts' own settings, whatever scope first
+    asks for it: the algebra pass's and the run's numerics' defaults (`dew._cache.Passes`,
+    `generation.numerics`), which every fused call's form is stated under where a cell matches it."""
+    from dew import _cache
+    from dew.nn.numerics import Numerics
+
+    with _cache.ALGEBRA(_cache.Passes()), generation.run_precision(Numerics()):
+        return state()
+
+
+NORM_APPLIES = frozenset({Prologue(_rms_normed, (((128, 256), 'bfloat16'), ((256,), weight)))
+                          for weight in ('bfloat16', 'float32')})
+"""An RMS norm's apply in a bf16 product's prologue as the formed receipts timed it (`NORMED`,
+`GH200_NORMED`): the rows widened, times each row's fp32 inverse root, times the norm's weight (bf16 widened,
+or fp32), rounded to bf16 once. A prologue stating another program (a shift, a row's scale beside a depth's
+bias) is no formed cell (row 15869)."""
+
+NORMED = ((Timed(frozenset(NORMED_08B), 12288, 12288, prologues=NORM_APPLIES), M_EM_65, ('sm80',)),)
 """The normed projections' receipts the template won: what they timed, the receipt, the generations they ran
 on, each a formed product's forward and kernel gradient the template's. The GH200's, re-timed at today's
 cuBLAS, are `GH200_NORMED`'s."""
 
-CONVERTED = (('convert_element_type', (('acc',),), 'bfloat16'), ('outputs', (('eqn', 0),)))
-"""An epilogue M-AL-7 timed (`Timed.epilogue`, `hooks.consumer_form`): the fp32 sums converted to bf16, that
-rounding its one output."""
+CONVERTED = Epilogue(lambda values, acc: acc.astype(jnp.bfloat16))
+"""An epilogue a receipt timed (`Timed.epilogue`): the fp32 sums converted to bf16, that rounding its one
+output."""
 
-def _residual(place: int) -> tuple:
-    """A side of the product's own extents in fp32 (`hooks.consumer_form`'s), the `place`th."""
-    return ('side', place, 'float32', (True, True), 2)
-
-
-ADDED = (('add', (('acc',), _residual(0)), 'float32'), ('add', (('eqn', 0), _residual(1)), 'float32'),
-         ('convert_element_type', (('eqn', 1),), 'bfloat16'), ('outputs', (('eqn', 2),)))
+ADDED = Epilogue(lambda values, acc: (acc + values[0] + values[1]).astype(jnp.bfloat16), (SUMS,) * 2)
 """The other (`Timed.epilogue`): two fp32 residuals the product's own extents added to its sums in turn, then
 the convert to bf16, its one output (Qwen3.5-4B's region as the program pass prices it in its fine-tune
 step)."""
@@ -455,6 +529,37 @@ its bare product's route, as every product's whose epilogue no receipt timed (th
 1024 and -> 4096, its 64-, 4096-, 8192- and 9216-deep forwards into 2560 at each count but those listed, its
 24576 x 2560 -> 1024)."""
 
+GELU_TANH = Epilogue(lambda values, acc: jax.nn.gelu(acc, approximate=True).astype(jnp.bfloat16))
+"""GELU's tanh form then the convert to bf16 (`jax.nn.gelu(approximate=True)`): the cube, its scale and the
+sum, tanh, one and the half, its product with the sums, the convert, its one output; the cube's exponent its
+parameter, so a fifth power is another program."""
+
+RELU_SQUARED = Epilogue(lambda values, acc: jnp.square(jnp.maximum(acc, 0.0)).astype(jnp.bfloat16))
+"""ReLU squared then the convert to bf16: the sums' maximum with zero, its square, the convert, its one
+output."""
+
+
+def _logistic(values, acc: jax.Array) -> jax.Array:
+    """Dew's logistic of the sums then the convert to bf16 (`precision.logistic_value`: `1 / (1 + e^-x)` in
+    at least fp32, its exp accurate and its division true), its one output: the arithmetic of Dew's sigmoid
+    gates (`activations.logistic`)."""
+    from dew.nn.precision import logistic_value
+
+    return logistic_value(acc).astype(jnp.bfloat16)
+
+
+LOGISTIC = Epilogue(_logistic)
+"""Dew's logistic before the convert (`_logistic`)."""
+
+FORMS_EVIDENCE = ("GH200 receipts timing the template with its epilogue fused faster than XLA's default dot "
+                  "and its epilogue's fusion at the cell's rows, check 1 passing on 8 seeds")
+EPILOGUED_FORMS_GH200 = tuple((rows, form, (2560, 9216)) for form in (GELU_TANH, RELU_SQUARED, LOGISTIC)
+                              for rows in (12288, 24576, 49152))
+"""Qwen3.5-4B's MLP up with GELU's tanh form, ReLU squared or Dew's logistic before its convert, the template
+with the epilogue fused faster than XLA's default at each count timed (`FORMS_EVIDENCE`, row 15741): each its
+tokens, its epilogue and its matrix `[in, out]`, the template's cell. SiLU alone so timed ran behind XLA's and
+holds none: its product's route."""
+
 Cell = tuple[str, Made, bool, bool]
 """A receipt's cells' generation, what they make, and whether a prologue forms their rows and an epilogue
 writes their output (`MEASURED`)."""
@@ -462,9 +567,9 @@ writes their output (`MEASURED`)."""
 
 def timings() -> tuple[Timing, ...]:
     """Every product a receipt timed (`Timing`): the 4B's (`FOUR_B_CELLS`), a TPU v5e's (`V5E_TIMED`), the
-    normed projections' (`NORMED`, `GH200_NORMED`), the epilogued ones' (`EPILOGUED`, `EPILOGUED_GH200`)
-    and each scoreboard's (`SCOREBOARDS`), the one source `MEASURED` and `grouped_matmul.DECLARED` both
-    read."""
+    normed projections' (`NORMED`, `GH200_NORMED`), the epilogued ones' (`EPILOGUED`, `EPILOGUED_GH200`,
+    `EPILOGUED_FORMS_GH200`) and each scoreboard's (`SCOREBOARDS`), the one source `MEASURED` and
+    `grouped_matmul.DECLARED` both read."""
     return (*(Timing(generation, made, matrix, FOUR_B_TIMED._replace(stored=STORED[made]), winner, evidence)
               for (generation, made, matrix), (winner, evidence) in FOUR_B_CELLS.items()),
             *(Timing('sm90', made, matrix, Timed(frozenset({matrix}), rows, rows, stored=STORED[made]),
@@ -490,6 +595,10 @@ def timings() -> tuple[Timing, ...]:
                      TEMPLATE if ratio <= 1 else REFERENCE,
                      f"{AL_EPILOGUED}: the template {ratio:.3f}x XLA's", epilogued=True)
               for rows, epilogue, matrix, ratio in EPILOGUED_GH200),
+            *(Timing('sm90', Made.FORWARD, matrix,
+                     Timed(frozenset({matrix}), rows, rows, stored='bfloat16', epilogue=epilogue), TEMPLATE,
+                     FORMS_EVIDENCE, epilogued=True)
+              for rows, epilogue, matrix in EPILOGUED_FORMS_GH200),
             *(timing for board in SCOREBOARDS for timing in board.timings()))
 
 
@@ -579,8 +688,9 @@ GH200_BUILD = Reference("0.12.2.post9", 120902)
 """The build `GH200_DENSE`'s receipts ran: jaxlib 0.12.2.post9, its CUDA plugin's cuBLAS 12.9.2."""
 GH200_EVIDENCE = ("GH200 receipts timing the template against XLA's dot at `GH200_BUILD`, its cuBLAS "
                   "autotuned in the same session, at the cell's rows")
-GH200_NORMED = (Timed(frozenset(NORMED_08B), 12288, 12288), Timed(frozenset(NORMED_4B_8B), 4096, 4096),
-                Timed(frozenset(NORMED_4B_8B), 12288, 12288))
+GH200_NORMED = (Timed(frozenset(NORMED_08B), 12288, 12288, prologues=NORM_APPLIES),
+                Timed(frozenset(NORMED_4B_8B), 4096, 4096, prologues=NORM_APPLIES),
+                Timed(frozenset(NORMED_4B_8B), 12288, 12288, prologues=NORM_APPLIES))
 """The GH200's normed projections re-timed at `GH200_BUILD` (`GH200_EVIDENCE`), each at the rows timed alone
 (an older build gave the template these cells): the norm in the template's prologue ran behind the norm then
 XLA's dot at every one, each a formed product's forward and kernel gradient XLA's, the norm apart, until the

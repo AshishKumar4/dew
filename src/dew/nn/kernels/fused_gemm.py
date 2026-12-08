@@ -63,7 +63,13 @@ from dew.nn.kernels.generation import Choice
 from dew.nn.kernels.selection import Kernel, KernelRefused, Op, Refusal, analysed, select
 from dew.nn.kernels.templates import base, cost, emission
 from dew.nn.kernels.templates.gemm import pricing, rows_permuted
-from dew.nn.kernels.templates.gemm.hooks import StatedEpilogue, consumer_form, hook_forms
+from dew.nn.kernels.templates.gemm.hooks import (
+    StatedEpilogue,
+    StatedPrologue,
+    consumer_form,
+    hook_forms,
+    prologue_form,
+)
 from dew.nn.kernels.templates.hooks import NO_HOOK, Hook, Side
 from dew.nn.sharding import computed_from
 
@@ -532,9 +538,39 @@ def _prologue(fusion, gathered: bool = False) -> tuple[jax.Array, dict, Formed |
         return fusion(), {}, None
     base, function, sides, axes, jvp, formed = stage
     # Its stage, from the producer's program the algebra pass rewrote (`_split`), the launch takes as it is
-    # (`tuning.prepared_as`).
-    return base, {'prologue': Hook(tuning.prepared_as(function), tuple(map(Side, sides, axes))),
+    # (`tuning.prepared_as`), stating what it computes (`hooks.prologue_form`), which a receipt keys the
+    # product's formed cell by.
+    stated = StatedPrologue(function, prologue_form(formed.stage, axes))
+    return base, {'prologue': Hook(tuning.prepared_as(stated), tuple(map(Side, sides, axes))),
                   'prologue_jvp': jvp}, formed
+
+
+def stated_epilogue(consumer, values: tuple, acc) -> tuple:
+    """What `consumer(values, acc)` computes as a fused call states its epilogue (`hooks.consumer_form`): its
+    names lifted (`_named`), rewritten and opened (`_rewritten_consumer`), as `_fused` reads a call's, at the
+    shapes and dtypes `values` and `acc` give. The one statement a live call's epilogue and a receipt's
+    declared one (`grouped_cells.Epilogue`) are both keyed by."""
+    named, _ = _named(consumer, values, acc)
+    return consumer_form(_rewritten_consumer(named, values, acc)[2], len(jax.tree.leaves(values)))
+
+
+def stated_prologue(producer, values: tuple) -> tuple:
+    """What `producer(values)` computes as a fused call states the prologue it stages (`hooks.prologue_form`):
+    its stage as `_split` takes it, as `_prologue` reads a call's, at the shapes and dtypes `values` give
+    (traced abstractly, `jax.eval_shape`). The one statement a live call's prologue and a receipt's declared
+    one (`grouped_cells.Prologue`) are both keyed by; a producer the kernels stage none of raises."""
+    leaves, treedef = jax.tree.flatten(values)
+    stated = []
+
+    def staged(*leaves):
+        split = _split(producer, jax.tree.unflatten(treedef, list(leaves)))
+        if isinstance(split, Refusal):
+            raise ValueError(f"{producer} stages no prologue: {split}")
+        _, _, _, axes, _, formed = split
+        stated.append(prologue_form(formed.stage, axes))
+
+    jax.eval_shape(staged, *leaves)
+    return stated[0]
 
 
 def _rewritten_consumer(consumer, values, acc) -> tuple[Callable, Callable, jax_core.Jaxpr]:
