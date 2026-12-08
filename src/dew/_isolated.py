@@ -14,6 +14,7 @@ daemon may not.
 """
 
 import atexit
+import logging
 import os
 import pickle
 import subprocess
@@ -22,6 +23,8 @@ import threading
 from collections.abc import Callable, Iterator, Mapping
 from contextlib import contextmanager, suppress
 from multiprocessing.connection import Connection
+
+_log = logging.getLogger(__name__)
 
 
 class Isolated:
@@ -61,9 +64,10 @@ class Isolated:
             self._process.wait()
 
     @property
-    def running(self) -> bool:
-        """Whether the process still runs: not killed, crashed or ended."""
-        return self._process.poll() is None
+    def status(self) -> int | None:
+        """The process's exit status once it has ended (killed, crashed or returned; a signal's negative
+        number where one killed it), None while it runs."""
+        return self._process.poll()
 
     def call(self, function: Callable, *arguments):
         """`function(*arguments)` in the process, its value: `function` a module-level function, which the
@@ -102,7 +106,8 @@ def reused(name: str, reset: Callable[[], None], reads: tuple[str, ...]) -> Iter
     """A process of this module's (`Isolated`) kept for the session under `name`, held by one use at a time,
     one kept idle: a use takes the idle one where it still runs, started under what a process would start
     under now (`_launched`: `reads` the prefixes of the environment variables its calls' results read as it
-    starts, its threads' counts among them), ends it where not, and else starts one; `reset` (a module-level
+    starts, its threads' counts among them), ends it where not, and else starts one, an idle one found dead
+    (killed, or crashed) reported as a warning naming `name` and its exit status; `reset` (a module-level
     function) is called in it as the use begins, so the use reads it as a fresh process would. A use while
     another holds the process starts its own; given back, a process is kept idle unless one started alike
     is already, and evicts one started otherwise. A use that raises, or whose `reset` raises, ends its
@@ -114,11 +119,18 @@ def reused(name: str, reset: Callable[[], None], reads: tuple[str, ...]) -> Iter
     with _LEASES:
         idle = _IDLE.pop(slot, None)
     process = None
-    if idle is not None and idle[0] == launched and idle[1].running:
-        process = idle[1]
-    elif idle is not None:
-        # Started otherwise, or dead while kept idle: reaped, its pipes closed.
-        idle[1].__exit__(None, None, None)
+    if idle is not None:
+        status = idle[1].status
+        if status is None and idle[0] == launched:
+            process = idle[1]
+        else:
+            if status is not None:
+                # Dead while kept idle (killed, or crashed): no eviction but a start this use pays again,
+                # reported as it is found.
+                _log.warning("the %s process kept idle had exited, status %s: this use starts a fresh one",
+                             name, status)
+            # Dead, or started otherwise (evicted): reaped, its pipes closed.
+            idle[1].__exit__(None, None, None)
     process = Isolated() if process is None else process
     try:
         process.call(reset)

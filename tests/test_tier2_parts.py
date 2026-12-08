@@ -450,7 +450,7 @@ def test_a_reused_twin_computes_bit_for_bit_what_a_fresh_one_does_whatever_ran_i
         alike(outputs(first, ids), "llama")
 
 
-def test_a_reused_process_is_held_by_one_use_and_kept_only_for_what_it_was_started_under(monkeypatch):
+def test_a_reused_process_is_held_by_one_use_and_kept_only_for_what_it_was_started_under(monkeypatch, caplog):
     """A process `dew._isolated.reused` keeps is held by one use at a time, one kept idle: a use while
     another holds it takes a process of its own, the one given back first kept, the other ended; a later use
     takes the kept one again. It is kept for what a process starts under: a use under another of a test's
@@ -459,12 +459,16 @@ def test_a_reused_process_is_held_by_one_use_and_kept_only_for_what_it_was_start
     as a use under the first count again ends that one (row 15805: every launch's process was kept idle
     until the interpreter exited). A kept process that died while idle (killed, or crashed) is reaped and
     replaced by the next use, under what it was started under or another, which its closed pipe fails
-    none of."""
+    none of; each such death is reported once as the next use finds it, naming the use and its exit status,
+    where an eviction is not (row 15918)."""
+    import logging
     import os
     import signal
 
     from dew._isolated import reused
     from dew.interop.verify import _TWIN_READS
+
+    caplog.set_level(logging.WARNING, logger="dew._isolated")
 
     def borrowed(**settings) -> int:
         # The process a use under `settings` holds, by its id.
@@ -504,12 +508,23 @@ def test_a_reused_process_is_held_by_one_use_and_kept_only_for_what_it_was_start
         monkeypatch.setenv("OMP_NUM_THREADS", held)
     again = borrowed()
     assert again not in (inner, changed) and ended(changed)
+
+    def reported() -> list[str]:
+        # The deaths reported since the last read.
+        found = [record.getMessage() for record in caplog.records if record.name == "dew._isolated"]
+        caplog.clear()
+        return found
+
+    assert reported() == []
     # The kept process dead, then a use under what it was started under, then one under another count.
     died(again)
     fresh = borrowed()
     assert fresh != again and ended(again)
+    killed = f"status {-signal.SIGKILL}"
+    assert [("tier2-twin-held" in message, killed in message) for message in reported()] == [(True, True)]
     died(fresh)
     assert borrowed(OMP_NUM_THREADS=threads) != fresh and ended(fresh)
+    assert [("tier2-twin-held" in message, killed in message) for message in reported()] == [(True, True)]
 
 
 def test_a_verification_of_remote_code_is_recorded_under_its_commit(tmp_path):
