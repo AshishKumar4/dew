@@ -85,48 +85,106 @@ def _separate_cases() -> list:
             for feature, continuing, paged in cases]
 
 
+FEEDS = jnp.asarray([True, True, False, False])
+"""The rows a mixed attention call decodes beside its admitted piece: rows 0 and 1."""
+PROMPT_VALID = jnp.asarray([False, False, True, True, True, True])
+"""Row 3's four-token prompt, left-padded to the piece's width as admission pads it."""
+MIXED_WIDER = ("no qk norm", "softcap", "attention scale", "exclusive, no rope")
+MIXED_SEEDS = {feature: 32 if feature in MIXED_WIDER else 8 for feature in FEATURES}
+"""Each attention feature's declared draws of the mixed call against its separate calls (`seeds_for`'s,
+paired, on an AMD host, the most a host asked)."""
+
+
+def mixed_attention_step(model, continuing: bool, paged: bool, *, kept: bool = False):
+    """One mixed call over rows 0 and 1's tokens and row 3's prompt beside a padding piece, from the prompts
+    `prefilled` left: rows 0 and 1's logits, row 3's last and, where the cache holds its keys and values as
+    floats (not paged, not quantized), rows 0, 1 and 3's written; with `kept`, the cache before it and
+    after it."""
+    def run(params, fed, prompt):
+        cache = prefilled(model, params)
+        tokens = jnp.concatenate([jnp.where(FEEDS, fed, 0), jnp.where(PROMPT_VALID, prompt, 0),
+                                  jnp.zeros(WIDTH, jnp.int32)])[None]
+        valid = jnp.concatenate([FEEDS, PROMPT_VALID, jnp.zeros(WIDTH, bool)])[None]
+        picked = jnp.asarray([[0, 1, 2, 3, ROWS + WIDTH - 1, ROWS + 2 * WIDTH - 1]])
+        (_, logits), mixed = model.apply(
+            {**params, "cache": cache}, tokens, picked, coordinates=coordinates(valid.shape, valid=valid),
+            decode=True, mutable=["cache"],
+            admitted=Admitted(slots=jnp.asarray([3, ROWS]), cursors=jnp.asarray([0, 0]),
+                              continuing=continuing,
+                              tables=tables_of(model, params, cache, [3, 0]) if paged else None),
+            method=CausalTransformer.states_and_logits_at)
+        if kept:
+            return cache, mixed["cache"]
+        written = [{name: (layer[name][:2], layer[name][3, :4]) for name in ("cached_key", "cached_value")}
+                   for layer in attention_caches(model, params, mixed["cache"])]
+        return {"decoded": logits[0, :2], "admitted": logits[0, 4],
+                "written": [] if paged or model.kv_cache.quantized else written}
+    return run
+
+
+def separate_attention_steps(model, paged: bool, *, kept: bool = False):
+    """The same as a decode call over the rows and a prefill of row 3's prompt alone, as
+    `mixed_attention_step` reads it; with `kept`, their caches."""
+    def run(params, fed, prompt):
+        cache = prefilled(model, params)
+        decoded, stepped = model.apply({**params, "cache": cache}, jnp.where(FEEDS, fed, 0)[:, None],
+                                       attention_mask=FEEDS[:, None], decode=True, mutable=["cache"])
+        alone, admitted = model.apply({**params, "cache": cache_of(model, params, 1)},
+                                      jnp.where(PROMPT_VALID, prompt, 0)[None],
+                                      attention_mask=PROMPT_VALID[None], decode=True, mutable=["cache"])
+        if kept:
+            return stepped["cache"], admitted["cache"]
+        written = [{name: (decoded_layer[name][:2], alone_layer[name][0, :4])
+                    for name in ("cached_key", "cached_value")}
+                   for decoded_layer, alone_layer in zip(attention_caches(model, params, stepped["cache"]),
+                                                         attention_caches(model, params, admitted["cache"]),
+                                                         strict=True)]
+        return {"decoded": decoded[:2, 0], "admitted": alone[0, -1],
+                "written": [] if paged or model.kv_cache.quantized else written}
+    return run
+
+
+def attention_draw(model):
+    """A draw's weights and tokens: rows 0 and 1's fed tokens (four, the idle rows' unread) and row 3's
+    prompt (six, its padding's unread)."""
+    def draw(seed):
+        rng = np.random.default_rng([0x3A1, seed])
+        return (model.init(jax.random.key(seed), jnp.zeros((1, 4), jnp.int32)),
+                jnp.asarray(rng.integers(1, VOCAB, ROWS), jnp.int32),
+                jnp.asarray(rng.integers(1, VOCAB, WIDTH), jnp.int32))
+    return draw
+
+
+@attending("reference")
 @pytest.mark.parametrize(("continuing", "feature", "paged"), _separate_cases())
 def test_a_mixed_call_decodes_and_prefills_as_the_separate_calls_do(continuing, feature, paged):
     """Rows 0 and 1 decode a token each while row 3 is admitted with a
     four-token prompt (left-padded to the piece's width, as admission pads)
-    and a padding piece rides along: the logits and every cache row match a
-    decode call over the rows and a prefill of row 3 alone, whether the
-    piece reads its row's cache or, starting the row, its own keys, under
-    each attention feature the mixed call takes, over a dense cache or a
-    page pool (row 3 writing through its own pages)."""
-    model = tiny(**featured(feature, **({"page_size": 4, "pages": ROWS * 4} if paged else {})))
-    params = model.init(jax.random.key(0), jnp.zeros((1, 4), jnp.int32))
-    cache = prefilled(model, params)
-    fed = jnp.asarray([7, 9, 0, 0], jnp.int32)
-    feeding = jnp.asarray([True, True, False, False])
-    prompt = jnp.asarray([0, 0, 11, 12, 13, 14], jnp.int32)
-    tokens = jnp.concatenate([fed, prompt, jnp.zeros(WIDTH, jnp.int32)])[None]
-    valid = jnp.concatenate([feeding, prompt > 0, jnp.zeros(WIDTH, bool)])[None]
-    picked = jnp.asarray([[0, 1, 2, 3, ROWS + WIDTH - 1, ROWS + 2 * WIDTH - 1]])
-    (_, logits), mixed = model.apply(
-        {**params, "cache": cache}, tokens, picked, coordinates=coordinates(valid.shape, valid=valid),
-        decode=True, mutable=["cache"],
-        admitted=Admitted(slots=jnp.asarray([3, ROWS]), cursors=jnp.asarray([0, 0]), continuing=continuing,
-                          tables=tables_of(model, params, cache, [3, 0]) if paged else None),
-        method=CausalTransformer.states_and_logits_at)
+    and a padding piece rides along, whether the piece reads its row's cache or, starting the row, its own
+    keys, under each attention feature the mixed call takes, over a dense cache or a page pool (row 3
+    writing through its own pages): rows 0 and 1's logits, row 3's last and the keys and values the call
+    writes for them (a float cache's) are check 1's against a decode call over the rows and a prefill of
+    row 3 alone, the truth those calls in float64; each layer's cursors are theirs exactly, and row 2, which
+    nothing feeds, is as the prompts left it, bit for bit."""
+    from arm_forms import dew_path
+    from model_support import float64_twin
+    from reference_error import assert_as_exact
 
-    decoded, stepped = model.apply({**params, "cache": cache}, fed[:, None], attention_mask=feeding[:, None],
-                                   decode=True, mutable=["cache"])
-    alone, admitted = model.apply({**params, "cache": cache_of(model, params, 1)}, prompt[None],
-                                  attention_mask=(prompt > 0)[None], decode=True, mutable=["cache"])
-    np.testing.assert_allclose(logits[0, :2], decoded[:2, 0], atol=2e-5)
-    np.testing.assert_allclose(logits[0, 4], alone[0, -1], atol=2e-5)
-    layers = zip(*(attention_caches(model, params, held)
-                   for held in (mixed["cache"], stepped["cache"], admitted["cache"], cache)), strict=True)
-    for attention, decoded_layer, alone_layer, before in layers:
+    model = tiny(**featured(feature, **({"page_size": 4, "pages": ROWS * 4} if paged else {})))
+    draw = attention_draw(model)
+    params = draw(0)[0]
+    before, mixed = jax.jit(mixed_attention_step(model, continuing, paged, kept=True))(*draw(0))
+    layers = zip(attention_caches(model, params, mixed), attention_caches(model, params, before), strict=True)
+    for attention, prior in layers:
         np.testing.assert_array_equal(attention["cache_index"], [4, 6, 0, 4])
-        if paged or "quantized" in FEATURES[feature]:
-            continue  # the pool's pages or codes: the logits read them, and `cache_index` is checked
-        for name in ("cached_key", "cached_value"):
-            written = np.asarray(attention[name])
-            np.testing.assert_allclose(written[:2], np.asarray(decoded_layer[name])[:2], atol=2e-6)
-            np.testing.assert_allclose(written[3, :4], np.asarray(alone_layer[name])[0, :4], atol=2e-6)
-            np.testing.assert_array_equal(written[2], before[name][2])
+        if not (paged or model.kv_cache.quantized):
+            for name in ("cached_key", "cached_value"):
+                np.testing.assert_array_equal(attention[name][2], prior[name][2])
+    assert_as_exact(jax.jit(mixed_attention_step(model, continuing, paged)),
+                    dew_path(jax.jit(separate_attention_steps(model, paged))), draw,
+                    f"a mixed call under {feature} against its separate calls",
+                    seeds=MIXED_SEEDS[feature],
+                    truth_fn=separate_attention_steps(float64_twin(model), paged))
 
 
 RECURRENT = {

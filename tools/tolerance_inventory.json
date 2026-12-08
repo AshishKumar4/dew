@@ -62,7 +62,7 @@
    "lane": "Training"
   },
   "tests/test_decoder_export.py": {
-   "comparisons": 9,
+   "comparisons": 6,
    "lane": "Models, Serving & RL"
   },
   "tests/test_decoding_components.py": {
@@ -94,11 +94,11 @@
    "lane": "Accuracy Gate"
   },
   "tests/test_hf_decoder_moe.py": {
-   "comparisons": 6,
+   "comparisons": 5,
    "lane": "Models, Serving & RL"
   },
   "tests/test_hf_decoders.py": {
-   "comparisons": 4,
+   "comparisons": 2,
    "lane": "Models, Serving & RL"
   },
   "tests/test_host_training.py": {
@@ -109,10 +109,6 @@
    "comparisons": 2,
    "lane": "Models, Serving & RL"
   },
-  "tests/test_layer_stack.py": {
-   "comparisons": 11,
-   "lane": "Models, Serving & RL"
-  },
   "tests/test_lora.py": {
    "comparisons": 4,
    "lane": "Models, Serving & RL"
@@ -121,16 +117,8 @@
    "comparisons": 1,
    "lane": "Models, Serving & RL"
   },
-  "tests/test_mesh_axes.py": {
-   "comparisons": 2,
-   "lane": "Models, Serving & RL"
-  },
   "tests/test_mimo_v2.py": {
    "comparisons": 1,
-   "lane": "Models, Serving & RL"
-  },
-  "tests/test_mixed_step.py": {
-   "comparisons": 4,
    "lane": "Models, Serving & RL"
   },
   "tests/test_moe.py": {
