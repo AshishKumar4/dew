@@ -34,7 +34,7 @@ import torch
 from flax import linen as nn
 from interop_support import fixture_arrays
 from jax.sharding import PartitionSpec as P
-from model_support import attending, decode_through, kept_by_slot
+from model_support import attending, decode_through, initialized, kept_by_slot
 from quantized_basis import dequantized_in_own_basis
 from recording import RecordingTracker
 from reference_error import assert_as_exact, widened
@@ -342,7 +342,7 @@ def test_a_decoder_on_the_mla_kind_runs_the_reference_block(name):
     tensors = fixture(name)
     model = mla_model(settings)
     tokens = jnp.zeros((2, 7), jnp.int32)
-    variables = nn.unbox(model.init(jax.random.key(0), tokens))
+    variables = initialized(model, tokens)
     translated = block_variables(tensors)["params"]
     layer = variables["params"]["layers_0"]
     assert jax.tree_util.tree_structure(layer["self_attn"]) == (
@@ -355,7 +355,8 @@ def test_a_decoder_on_the_mla_kind_runs_the_reference_block(name):
         variables, hidden, method=lambda m, x: m.layers[0].self_attn(x))
     standalone = mla_module(settings).apply(block_variables(tensors), hidden)
     assert jnp.array_equal(inside, standalone)
-    logits = model.apply(variables, jnp.arange(14, dtype=jnp.int32).reshape(2, 7))
+    # Its shape alone, traced: run op by op, the forward compiled each of its primitives apart.
+    logits = jax.eval_shape(model.apply, variables, jnp.arange(14, dtype=jnp.int32).reshape(2, 7))
     assert logits.shape == (2, 7, 37)
 
 
@@ -449,7 +450,7 @@ def test_the_mla_kind_rotates_by_the_models_rope_scaling(scaling):
     settings = CONFIG["v3"]
     tensors = fixture("mla_v3")
     model = mla_model(settings, rope_scaling=scaling)
-    variables = nn.unbox(model.init(jax.random.key(0), jnp.zeros((2, 7), jnp.int32)))
+    variables = initialized(model, jnp.zeros((2, 7), jnp.int32))
     layer = variables["params"]["layers_0"]
     variables = {**variables, "params": {
         **variables["params"], "layers_0": {**layer, "self_attn": block_variables(tensors)["params"]}}}

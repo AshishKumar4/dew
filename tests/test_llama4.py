@@ -54,9 +54,12 @@ TUNED_LENGTH = 12
 def drawn_layer(module, stream: int):
     """A draw for a layer's check: `seed`'s two rows of `TUNED_LENGTH` hidden states from stream
     `stream`, and the layer's own weights initialized at `seed`."""
+    # One compiled initializer: run op by op, it compiled each primitive apart.
+    init = jax.jit(module.init)
+
     def draw(seed):
         rows = np.random.default_rng([stream, seed]).standard_normal((2, TUNED_LENGTH, HIDDEN))
-        params = nn.unbox(module.init(jax.random.key(seed), jnp.zeros((1, TUNED_LENGTH, HIDDEN))))
+        params = nn.unbox(init(jax.random.key(seed), jnp.zeros((1, TUNED_LENGTH, HIDDEN))))
         return rows.astype(np.float32), jax.tree.map(np.asarray, params)
     return draw
 

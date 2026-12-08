@@ -382,11 +382,14 @@ def _compiles(fn) -> bool:
 
 
 def _refuse_numpy_arms(draw, *arms) -> None:
-    """Refuse an arm the gate would compile that computes in NumPy on a draw of NumPy inputs: called once as
-    given on them (a window's, for a window loop's arm), an arm returning NumPy arrays is a NumPy reference,
-    compiled computing in JAX, in float32 where its draw is float64; it passes `as_given`. A draw holding no
-    NumPy array runs none: the gate compiles each plain arm (`_compiled`), whose trace refuses a NumPy call on
-    its inputs (a model arm run eagerly here took a minute of a check, ledger 3774)."""
+    """Refuse an arm the gate would compile that computes in NumPy on a draw of NumPy inputs: called once on
+    them as given (a window's, for a window loop's arm), an arm returning NumPy arrays, or handing a JAX value
+    to NumPy, is a NumPy reference, compiled computing in JAX, in float32 where its draw is float64; it passes
+    `as_given`. The call is traced (`jax.eval_shape`): its NumPy computes on the concrete draw as it would
+    run, its JAX is staged and none of it runs (an interpreted kernel's arm run here took a tenth of a check,
+    row 15936). A draw holding no NumPy array calls none: the gate compiles each plain arm (`_compiled`),
+    whose trace refuses a NumPy call on its inputs (a model arm run eagerly here took a minute of a check,
+    ledger 3774)."""
     plain = [fn for fn in dict.fromkeys(arms) if _compiles(fn)]
     drawn = draw(0) if plain else ()
     if not any(isinstance(leaf, np.ndarray | np.generic) for leaf in jax.tree.leaves(drawn)):
@@ -395,8 +398,17 @@ def _refuse_numpy_arms(draw, *arms) -> None:
         inputs = drawn
         if isinstance(fn, _Windowed):
             fn, inputs = fn.fn, jax.tree.map(lambda leaf: leaf[0], drawn)
-        outputs = jax.tree.leaves(fn(*inputs))
-        kinds = {type(leaf).__name__ for leaf in outputs if not isinstance(leaf, jax.Array)}
+        kinds: set[str] = set()
+
+        def called(fn=fn, inputs=inputs, kinds=kinds) -> None:
+            # The draw closed over as it is, so NumPy reads its values; a JAX value (a tracer) passes.
+            kinds.update(type(leaf).__name__ for leaf in jax.tree.leaves(fn(*inputs))
+                         if not isinstance(leaf, jax.Array))
+
+        try:
+            jax.eval_shape(called)
+        except jax.errors.TracerArrayConversionError:
+            kinds.add("a JAX value handed to NumPy")
         if kinds:
             raise TypeError(f"{getattr(fn, '__qualname__', repr(fn))} returns {sorted(kinds)}: a NumPy arm, "
                             f"which the gate would compile in JAX; pass it as_given, or return its JAX "

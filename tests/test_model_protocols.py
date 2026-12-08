@@ -117,8 +117,8 @@ def test_a_token_models_reads_and_cache_invariance_match_its_forward(name):
         bf16, bf16_read = loaded(name, "bfloat16"), reads(name, "bfloat16")
         same(bf16_read.logits, bf16.model.apply(bf16.variables, bf16_read.tokens))
     same(model.apply(variables, read.hidden, method="logits_from_hidden"), read.logits)
-    same(model.apply(variables, read.hidden, method="logits_from_hidden")
-         if read.table is None else contracted(read.hidden, read.table, variables), read.logits)
+    if read.table is not None:
+        same(contracted(read.hidden, read.table, variables), read.logits)
 
     cache = (model.apply(variables, ROWS, method="init_cache", mutable=["cache"])[1]["cache"]
              if model.causal else None)

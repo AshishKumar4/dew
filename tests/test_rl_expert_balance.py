@@ -18,6 +18,7 @@ import optax
 import pytest
 from flax import linen as nn
 from flax.traverse_util import flatten_dict, unflatten_dict
+from model_support import initialized
 from moe_support import BALANCED_EXPERTS, BALANCED_VOCAB, balanced_decoder, favour_expert_zero, uniform_gates
 
 from dew import registry
@@ -92,7 +93,7 @@ def routed_by_id():
     direction.
     """
     model = routed(WIDTH, layers=1)
-    variables = nn.unbox(model.init(jax.random.key(0), jnp.zeros((1, WIDTH - 1), jnp.int32)))
+    variables = initialized(model, jnp.zeros((1, WIDTH - 1), jnp.int32))
     width = variables["params"]["embed_tokens"]["embedding"].shape[1]
     embedding = np.zeros((VOCAB, width), np.float32)
     gate = np.zeros((width, EXPERTS), np.float32)

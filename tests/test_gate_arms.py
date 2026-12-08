@@ -369,3 +369,38 @@ def test_an_arm_held_for_a_store_is_traced_once_through_its_check_and_first_comp
     assert not _calls_the_host(function, shapes)
     jax.jit(function).lower(*shapes)
     assert len(traces) == 1
+
+
+def _numpy_arms():
+    """Arms that compute in NumPy on a NumPy draw, each a way an arm does: NumPy's own functions, the draw's
+    own methods (no NumPy named), and a JAX value handed to NumPy."""
+    return {"numpy": lambda x: np.exp(x).sum(axis=0), "methods": lambda x: (x * 2.0).sum(axis=0),
+            "handed": lambda x: np.asarray(jnp.exp(x)).sum(axis=0)}
+
+
+@pytest.mark.parametrize("name", sorted(_numpy_arms()))
+@pytest.mark.parametrize("windowed", [False, True], ids=["one draw", "windows"])
+def test_an_arm_computing_in_numpy_on_a_numpy_draw_is_refused(name, windowed):
+    """An arm the gate would compile that computes in NumPy on its NumPy draw is refused, so no NumPy
+    reference is compiled computing in JAX, a window loop's arm on its first window too."""
+    from arm_forms import _refuse_numpy_arms, over_windows
+
+    arm = _numpy_arms()[name]
+    draw = (lambda seed: (np.ones((2, 3, 4)),)) if windowed else (lambda seed: (np.ones((3, 4)),))
+    with pytest.raises(TypeError):
+        _refuse_numpy_arms(draw, over_windows(arm) if windowed else arm)
+
+
+def test_a_jax_arm_on_a_numpy_draw_is_traced_and_not_run():
+    """A JAX arm on a NumPy draw passes the refusal, which traces its call and runs none of it: its host
+    callback, which any run of it takes, is taken none, and an arm passed as given is not called."""
+    from arm_forms import _refuse_numpy_arms
+
+    ran = []
+
+    def arm(x):
+        jax.debug.callback(lambda: ran.append("arm"))
+        return jnp.exp(x).sum(axis=0)
+
+    _refuse_numpy_arms(lambda seed: (np.ones((3, 4)),), arm, as_given(lambda x: ran.append("given")))
+    assert ran == []

@@ -154,7 +154,7 @@ def wrapper_layout(model: MultimodalTransformer, *,
     from dew.registry import from_record, projectors, towers
 
     wrapper = from_record(MultimodalTransformer, model)
-    layout = hf_decoders.WRAPPER_LAYOUTS.get(wrapper.family)
+    layout = hf_decoders.written_layout(wrapper.family)
     if layout is None:
         return Unwritable(f"no layout writes a {wrapper.family} wrapper")
     if wrapper.audio is not None or wrapper.audio_projection is not None:

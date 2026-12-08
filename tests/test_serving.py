@@ -17,7 +17,7 @@ import pytest
 from arm_arithmetic import float64_held
 from flax import linen as nn
 from map_judge import marked_seeds
-from model_support import Digits, attending, decoder, serving_task as task
+from model_support import Digits, attending, decoder, initialized, serving_task as task
 from reference_error import as_given, assert_as_exact, dew_path
 from serving_support import (
     Served,
@@ -54,6 +54,13 @@ INTERPRETED_BUDGETS = [2, 3, 1, 4, 2]
 ending at its own step."""
 
 
+def workload(draw, budgets=BUDGETS) -> list:
+    """`draw(prompt, budget, key=index)` of each of the workload's prompts (`PROMPTS`) at `budgets`: a lone
+    call's draws, or a server's tickets where `draw` submits."""
+    return [draw(prompt, budget, key=index)
+            for index, (prompt, budget) in enumerate(zip(PROMPTS, budgets, strict=True))]
+
+
 @pytest.mark.mesh(devices=2)
 @pytest.mark.parametrize("stack_scan", ["plain", "scanned"], indirect=True)
 def test_a_server_over_split_rows_takes_its_projections_on_each_devices_rows(stack_scan):
@@ -66,7 +73,7 @@ def test_a_server_over_split_rows_takes_its_projections_on_each_devices_rows(sta
     from dew.nn.kernels import generation
 
     model = decoder().clone(dtype="bfloat16", emb_features=64, max_seq_len=128, num_layers=2)
-    served = TextGeneration(model, nn.unbox(model.init(jax.random.key(0), jnp.ones((1, 2), jnp.int32))),
+    served = TextGeneration(model, initialized(model),
                             RunProcessor(Digits()), sampling=task().sampling)
     with boxed(decoder_axes(model)):
         placed = served.bind(place(served.variables, MeshSpec().build(jax.devices()[:2]),
@@ -74,8 +81,7 @@ def test_a_server_over_split_rows_takes_its_projections_on_each_devices_rows(sta
     with (generation.assumed("sm90", interpreted=True), generation.chosen(grouped_matmul="mosaic"),
           generation.routes() as routes):
         _, tickets = served_alongside(placed, slots=2, admission=2, budgets=INTERPRETED_BUDGETS)
-        alone = [served(prompt, budget, key=index)
-                 for index, (prompt, budget) in enumerate(zip(PROMPTS, INTERPRETED_BUDGETS, strict=True))]
+        alone = workload(served, INTERPRETED_BUDGETS)
     assert any(route.choice is generation.Choice.GROUPED_MATMUL and route.kernel == "mosaic"
                for route in routes), routes
     for ticket, lone in zip(tickets, [*alone, alone[2]], strict=True):
@@ -93,7 +99,7 @@ def test_a_server_decoding_on_one_device_prefills_its_split_rows_through_each_de
     from dew.nn.kernels import generation
 
     model = decoder().clone(dtype="bfloat16", emb_features=64, max_seq_len=128)
-    served = TextGeneration(model, nn.unbox(model.init(jax.random.key(0), jnp.ones((1, 2), jnp.int32))),
+    served = TextGeneration(model, initialized(model),
                             RunProcessor(Digits()), sampling=task().sampling)
     placed = dataclasses.replace(served, variables=jax.device_put(served.variables, jax.devices()[0]))
     prefilling = MeshSpec().build(jax.devices()[1:3])
@@ -180,10 +186,9 @@ def test_a_multimodal_model_serves_over_its_language_models_cache(options):
 
     model = build_model("multimodal_transformer", dtype="float32").with_cache_capacity(128)
     args, fields = tiny_inputs("multimodal_transformer", jax.random.key(0))
-    params = nn.unbox(model.init(jax.random.key(1), *args, **fields))
+    params = initialized(model, *args, key=1, **fields)
     bound = TextGeneration(model, params, RunProcessor(Digits()), sampling=Sampling(temperature=0))
-    alone = [bound(prompt, budget, key=index)
-             for index, (prompt, budget) in enumerate(zip(PROMPTS, BUDGETS, strict=True))]
+    alone = workload(bound)
     _, tickets = served_alongside(bound, **options)
     for ticket, lone, prompt, budget in zip(tickets, [*alone, alone[2]], [*PROMPTS, PROMPTS[2]],
                                             [*BUDGETS, BUDGETS[2]], strict=True):
@@ -235,7 +240,7 @@ def parallel_hybrid_model(vocab_size: int = VOCAB, width: int = 16) -> CausalTra
 def hybrid_task(stack=hybrid_model):
     """A hybrid `stack`'s greedy task (`hybrid_model`'s by default), over drawn weights."""
     model = stack()
-    params = nn.unbox(model.init(jax.random.key(0), jnp.ones((1, 2), jnp.int32)))
+    params = initialized(model)
     return TextGeneration(model, params, RunProcessor(Digits()),
                           sampling=Sampling(temperature=0, eos_token_ids=EOS))
 
@@ -284,14 +289,12 @@ FROM_THE_HOST = {"slots": 1, "cache": PagedKV(page_size=4, pages=6, prefix_cache
     ((Served(12), Served(12), Served(12)), {"admission": 1}, (0, 16), (1, 2), NARROW_HYBRID),
     ((Served(12), Served(12, flipped=(0,)), Served(12)), FROM_THE_HOST, (0, 0, 8), None, NARROW_HYBRID)],
     ids=["by-default", "in-pieces", "every-page", "restores-past-admission", "from-the-host"])
-# Each map task draws every case's seeds it holds: 64 a task took 832 s in train 86a8d6d97's CI, past its
-# 651 s bound (row 12644); 16 a task holds a quarter of that.
-@pytest.mark.check1_shards(seeds=256, per_task=16)
+# Each map task draws every case's seeds it holds and pays its setup and compiles once: a larger task
+# spreads them over more seeds.
+@pytest.mark.check1_shards(seeds=256, per_task=64)
 def test_a_hybrid_stack_reads_a_shared_prefix_with_the_state_its_prompt_left(requests, options, hits, rounds,
                                                                              site):
-    """`assert_reads_a_shared_prefix`'s sites of 256 seeds, which CI draws in map tasks of 64: the default
-    store's took 92 to 108 s in one task with its bundle on armada, its first task of 128 cold 115 s
-    (ledger 3759)."""
+    """`assert_reads_a_shared_prefix`'s sites of 256 seeds, which CI draws in map tasks of 64."""
     assert_reads_a_shared_prefix(requests, options, hits, rounds, site)
 
 
@@ -327,7 +330,7 @@ def test_a_hybrid_stack_keeps_or_loses_a_prefixs_state_to_the_bit_of_a_sized_sit
     site that computes a row again inside a fuller step is no site of this kind."""
     site = NARROW_HYBRID
     model = hybrid_model(vocab_size=site.vocab, width=site.width)
-    task = TextGeneration(model, nn.unbox(model.init(jax.random.key(0), jnp.ones((1, 2), jnp.int32))),
+    task = TextGeneration(model, initialized(model),
                           sampling=Sampling(temperature=0, pad_token_id=0))
     assert_served_to_the_bit(task, requests, f"hybrid shared prefix {hits}",
                              serving={**HYBRID_SHARED, **options}, sized={**HYBRID_SHARED, **sized},
@@ -354,7 +357,7 @@ def assert_reads_a_shared_prefix(requests, options, hits, rounds, site):
     # A vocabulary of 256 at least and eight draws a request, so each request's scores spread enough to
     # measure: at 64, fp32 sums as users' are (ledger 2468) leave the ratio unresolved within 512 seeds.
     model = hybrid_model(vocab_size=site.vocab, width=site.width)
-    task = TextGeneration(model, nn.unbox(model.init(jax.random.key(0), jnp.ones((1, 2), jnp.int32))),
+    task = TextGeneration(model, initialized(model),
                           sampling=Sampling(temperature=0, pad_token_id=0))
     assert_served_as_exact(task, requests, f"hybrid shared prefix {hits}",
                            serving={**HYBRID_SHARED, **options}, hits=hits, rounds=rounds, budget=site.budget,
@@ -372,7 +375,7 @@ def test_a_host_tier_of_more_states_than_pages_reads_each_state_back():
     what it draws alone and scoring it as a full forward does (check 1)."""
     model = hybrid_model(256, delta_net=THIN_DELTA_NET)
     # It draws greedily to its budget alone, no end token, as the check scores every draw.
-    task = TextGeneration(model, nn.unbox(model.init(jax.random.key(0), jnp.ones((1, 2), jnp.int32))),
+    task = TextGeneration(model, initialized(model),
                           sampling=Sampling(temperature=0, pad_token_id=0))
     requests = (Served(9), Served(9, flipped=(0,)), Served(9, flipped=(0, 1)), Served(9, flipped=(0, 2)),
                 Served(9, flipped=(0, 1)), Served(9, flipped=(0,)))
@@ -395,8 +398,7 @@ def served_alongside(bound, slots=4, admission=2, budgets=BUDGETS, **options):
 def served_by(server, budgets=BUDGETS):
     """`served_alongside`'s requests, `PROMPTS` at `budgets`, through `server`; returns the server and the
     tickets."""
-    tickets = [server.submit(prompt, budget, key=index)
-               for index, (prompt, budget) in enumerate(zip(PROMPTS, budgets, strict=True))]
+    tickets = workload(server.submit, budgets)
     server.run()
     tickets.append(server.submit(PROMPTS[2], budgets[2], key=2))
     server.run()
@@ -424,7 +426,7 @@ GREEDY = Sampling(temperature=0, pad_token_id=0)
 
 def measured_task(model: CausalTransformer, sampling: Sampling = GREEDY, **controls) -> TextGeneration:
     """A task over `model`'s drawn weights that stops at its budget alone, greedy unless `sampling` says."""
-    return TextGeneration(model, nn.unbox(model.init(jax.random.key(0), jnp.ones((1, 2), jnp.int32))),
+    return TextGeneration(model, initialized(model),
                           sampling=sampling, **controls)
 
 
@@ -554,8 +556,7 @@ def test_a_server_drafts_speculative_blocks_as_a_lone_call_does(temperature, dec
     bound = TextGeneration(model, params, RunProcessor(Digits()),
                            sampling=Sampling(temperature=temperature, strategy=Speculative(block=3)))
     with contextlib.nullcontext() if keys is None else jax.default_prng_impl(keys):
-        alone = [bound(prompt, budget, key=index)
-                 for index, (prompt, budget) in enumerate(zip(PROMPTS, BUDGETS, strict=True))]
+        alone = workload(bound)
         server = Server.from_task(bound, slots=4, capacity=128, admission=2, decode_steps=decode_steps)
     server, tickets = served_by(server)
     for ticket, lone in zip(tickets, [*alone, alone[2]], strict=True):
@@ -619,9 +620,8 @@ def test_a_server_on_a_mesh_draws_what_each_request_draws_alone(mesh, options):
     def drawn(seed):
         """The lone calls' and the mesh server's rows over the weights `seed` draws."""
         bound = task()
-        bound = bound.bind(nn.unbox(bound.model.init(jax.random.key(seed), jnp.ones((1, 2), jnp.int32))))
-        alone = [bound(prompt, budget, key=index).host()
-                 for index, (prompt, budget) in enumerate(zip(PROMPTS, BUDGETS, strict=True))]
+        bound = bound.bind(initialized(bound.model, key=seed))
+        alone = [generation.host() for generation in workload(bound)]
         with boxed(decoder_axes(bound.model)):
             placed = bound.bind(place(bound.variables, mesh, layout))
         server, tickets = served_alongside(placed, slots=8, admission=8, **options)
@@ -694,8 +694,7 @@ def test_a_speculating_server_on_an_expert_mesh_drafts_what_one_device_drafts(di
     model call, which runs the mixture's dispatch (the exchange in a shard_map), and every request draws
     what its lone call draws on one device, several steps a call."""
     lone, served = speculating_expert_tasks(dispatch)
-    alone = [lone(prompt, budget, key=index)
-             for index, (prompt, budget) in enumerate(zip(PROMPTS, BUDGETS, strict=True))]
+    alone = workload(lone)
     server, tickets = served_alongside(served, slots=8, admission=8, decode_steps=4)
     assert_sharded(served.variables["params"], server.mesh)
     for ticket, row in zip(tickets, [*alone, alone[2]], strict=True):
@@ -709,7 +708,7 @@ def banked_task(sampling: Sampling, *, layers: int = 4, devices: int = 1) -> Tex
     scanned = CausalTransformer(vocab_size=VOCAB, emb_features=16, num_layers=layers, num_heads=2, head_dim=8,
                                 mlp_features=32, max_seq_len=128, dtype="float32",
                                 mixture=Mixture(experts=4, top_k=2))
-    weights = scanned.init(jax.random.key(0), jnp.ones((1, 2), jnp.int32))
+    weights = jax.jit(scanned.init)(jax.random.key(0), jnp.ones((1, 2), jnp.int32))
     mesh = MeshSpec(fsdp=devices).build(jax.devices()[-devices:] if devices > 1 else jax.devices()[:1])
     banked = HeldBanks(weights).place(scanned, mesh=mesh)
     return TextGeneration(scanned, banked, RunProcessor(Digits()), sampling=sampling)
@@ -730,8 +729,7 @@ def test_an_offloaded_cache_serves_what_a_resident_one_serves(paged):
     assert pooled and all(leaf.sharding.memory_kind == "pinned_host" for leaf in pooled)
     generations = []
     for server in (resident, offloaded):
-        tickets = [server.submit(prompt, budget, key=index)
-                   for index, (prompt, budget) in enumerate(zip(PROMPTS, BUDGETS, strict=True))]
+        tickets = workload(server.submit)
         server.run()
         generations.append([ticket.result() for ticket in tickets])
     for mine, theirs in zip(*generations, strict=True):
@@ -750,7 +748,7 @@ def test_a_server_draws_at_its_tasks_progress_and_at_each_version_it_loads():
     from dew.nn.progress import END, Progress
 
     model = decoder().clone(max_seq_len=128).with_dex(DifferentialExtension(((0, (0, 1)),), anneal_steps=10))
-    params = nn.unbox(model.init(jax.random.key(0), jnp.ones((1, 2), jnp.int32)))
+    params = initialized(model)
 
     def at(updates: int | None) -> TextGeneration:
         progress = END if updates is None else Progress(jnp.asarray(updates, jnp.int32))
@@ -796,8 +794,7 @@ def test_a_chunked_server_over_row_groups_shares_pages_below_the_crossover():
 
     sampling = Sampling(temperature=0, eos_token_ids=EOS)
     lone = banked_task(sampling)
-    alone = [lone(prompt, budget, key=index)
-             for index, (prompt, budget) in enumerate(zip(PROMPTS, BUDGETS, strict=True))]
+    alone = workload(lone)
     assert SHARED_PAGES_FROM > 128
     server, tickets = served_alongside(banked_task(sampling, devices=2), cache=PagedKV(shared=True), chunk=16)
     assert server.groups == 2 and isinstance(server.rows, PagedRows)

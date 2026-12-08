@@ -105,10 +105,7 @@ def test_padded_and_unpadded_logits_and_the_greedy_continuation_match_the_refere
             return {'padded_logits': padded[valid], 'logits': model(ids, use_cache=False).logits}
 
         reference, truth = transformers_arms(transformers_model(directory), read)
-        # The ids as JAX arrays, so the gate traces Dew's arm alone: a draw holding NumPy arrays runs each arm
-        # once eagerly (`arm_forms._refuse_numpy_arms`), 953 programs and 19 s of a cold run (row 7820).
-        assert_as_exact(ours, reference, lambda seed: tuple(map(jnp.asarray, draw(seed))), f'{name} logits',
-                        seeds=SEEDS, truth_fn=truth)
+        assert_as_exact(ours, reference, draw, f'{name} logits', seeds=SEEDS, truth_fn=truth)
         (ids,) = draw(0)
         expected = reference(ids)
     for rows, actual in jax.jit(ours)(jnp.asarray(ids)).items():
