@@ -146,17 +146,27 @@ def held_to(portable_arm, draws, starts, label: str, template_arm):
 def test_a_rate_past_float32s_range_scans_as_the_recurrence_interpreted(case):
     """The template's output, final state and every input's gradient at a rate whose `A log2(e)` passes
     float32's range over a ragged chunk (`selective_support.rate_past_the_range`, both vanishing decays and
-    `e^-3` decays at subnormal `dt = 2^-126`) on par from float64 with the recurrence a token at a time
-    (`selective_support.stepwise`, check 1; rows 8491, 8722)."""
-    template = taken_scan(jnp.float32)
+    `e^-3` decays at the least normal `dt = 2^-126`) on par from float64 with the recurrence a token at a
+    time (`selective_support.stepwise`, check 1; rows 8491, 8722). At `dt = 2^-126` every term of `dx` lies
+    within the backward's headroom of fp32's least normal, the fast form's edge (`selective.backward`, row
+    15543), which the accurate forms' portable scan holds (test_mamba's rate past the range): there `dx` is
+    left out of the judged leaves."""
+    template = jax.jit(with_gradients(taken_scan(jnp.float32)))
     exact = jax.jit(with_gradients(stepwise))
-    assert_as_exact(jax.jit(with_gradients(template)), exact,
-                    functools.partial(rate_past_the_range, case),
+
+    def judged(fn):
+        def without_dx(*arguments):
+            out, _, *rest = fn(*arguments)
+            return out, *rest
+
+        return without_dx if case == "a decay of e^-3" else fn
+
+    assert_as_exact(judged(template), judged(exact), functools.partial(rate_past_the_range, case),
                     f"the selective template at a rate past float32's range, {case}", seeds=FEWEST_SEEDS,
-                    truth_fn=exact)
+                    truth_fn=judged(exact))
 
 
-LARGE_INPUTS = ("normal step", "zero step", "skip cancelling", "subnormal skip cancelling", "subnormal step",
+LARGE_INPUTS = ("normal step", "zero step", "skip cancelling", "subnormal skip cancelling",
                 "decaying skip cancelling")
 """The large-input gates' cases (`large_input_gates_keep_dx_finite`), each its draws' own stream."""
 
@@ -164,11 +174,12 @@ LARGE_INPUTS = ("normal step", "zero step", "skip cancelling", "subnormal skip c
 def large_input_gates_keep_dx_finite(case: str, seeds: int):
     """Large `B` across four states on a selector-supported shape (`length=32`, `states=4`) through the
     public `recurrence_chunk.selective_scan` route (`mosaic_gpu`) with normal (`2^-4`), zero (`0.0`),
-    skip-cancelling (`dt = 1`, `D = -2^127`, `A = 0` or `-3`), subnormal skip-cancelling (`dt = 2^-110`,
-    `D = -2^-10`, `B = (2^100, 2^71)`), or subnormal (`dt = 2^-130`, `B = (2^120, 0)`) steps: its output,
-    final state and every input's gradient on par from float64 with an independent range-safe reference
-    over `seeds` draws (check 1; rows 8722, 9072, 9089, base reviews b9f004f74 F7, da734bf54 F3, c486fe8d7
-    F1)."""
+    skip-cancelling (`dt = 1`, `D = -2^127`, `A = 0` or `-3`) or small skip-cancelling (`dt = 2^-110`,
+    `D = -2^-10`, `B = (2^100, 2^71)`) steps: its output, final state and every input's gradient on par from
+    float64 with an independent range-safe reference over `seeds` draws (check 1; rows 8722, 9072, 9089,
+    base reviews b9f004f74 F7, da734bf54 F3, c486fe8d7 F1). A subnormal step's normal terms are held
+    natively (`the_channel_walks_backward_holds_fp32s_range`), where an interpreter flushing subnormal
+    operands takes them as zero (row 15543)."""
     def draw(seed):
         rng = np.random.default_rng([8722, seed, LARGE_INPUTS.index(case)])
         length, channels, states = 32, 128, 4
@@ -191,12 +202,6 @@ def large_input_gates_keep_dx_finite(case: str, seeds: int):
             dt = np.ones((1, length, channels), np.float32)
             skip = np.full((channels,), -(2.0 ** 127) * factor, np.float32)
             b[:, :, :2] = (2.0 ** 127) * factor
-        elif case == "subnormal step":
-            factor = np.float32(rng.uniform(0.5, 1.0))
-            dt = np.full((1, length, channels), 2.0 ** -130, np.float32)
-            skip = np.zeros((channels,), np.float32)
-            b[:, :, 0] = (2.0 ** 120) * factor
-            b[:, :, 1] = 0.0
         else:
             factor = np.float32(rng.uniform(0.5, 1.0))
             dt = np.full((1, length, channels), 2.0 ** -110, np.float32)
@@ -219,7 +224,7 @@ def large_input_gates_keep_dx_finite(case: str, seeds: int):
         with jax.enable_x64(new_val=True):
             out = exact(*jax.tree.map(lambda arr: arr.astype(jnp.float64), operands))
         return jax.tree.map(lambda arr: arr.astype(jnp.float32), out)
-    reference = range_safe if case in ("subnormal skip cancelling", "subnormal step") else exact
+    reference = range_safe if case == "subnormal skip cancelling" else exact
     assert_as_exact(jax.jit(with_gradients(routed)), reference, draw,
                     f"the selective template at large B, {case}", seeds=seeds, truth_fn=exact)
 
@@ -1138,8 +1143,11 @@ def the_channel_walks_backward_holds_fp32s_range() -> None:
     from the skip reached `2^128 = inf` before it cancelled, and (5) a skip of `-1` against terms `1` and
     `2^-24`, `dx = 2^-24`, which the states summed before the skip rounded away (row 15850); (4) a skip of
     `2^127` against states of `2^127` and `-2^127`, `dx = 2^127`, which the skip and the first state summed
-    at no headroom took to `inf` (row 15860); each `dx` its terms' exact sum rounded once (`aligned_sum`).
-    Runs interpreted on CPU and natively in `test_gpu_recurrence.selective_cells`."""
+    at no headroom took to `inf` (row 15860); (6) at fp32 operands a least-normal `B` under a step of
+    `2^126` against a skip of `-1`, `dx = 2^-23`, and (7) a term `2^127 * 2` past fp32's largest against a
+    skip of `-2^127`, `dx = 2^127` (row 15543); each `dx` its terms' exact sum rounded once (`aligned_sum`);
+    and natively (8) a subnormal step's normal term. Runs interpreted on CPU and natively in
+    `test_gpu_recurrence.selective_cells`."""
     def trained(*values):
         def scanned(*operands):
             with generation.chosen(selective_scan="mosaic_gpu"):
@@ -1196,10 +1204,71 @@ def the_channel_walks_backward_holds_fp32s_range() -> None:
         exact = aligned_sum([[jnp.float32(skip), one], *([one, jnp.float32(w), one] for w in written)])
         np.testing.assert_array_equal(np.asarray(dx, np.float64)[:, -1, :], float(exact))
 
+    # (6) fp32 operands: a least-normal `B = (1 + 2^-23) 2^-126` under a step of `2^126` against a skip of
+    # `-1`, `dx = 2^-23`, which a term scaled to the headroom before its step lost to the subnormals.
+    f32 = jnp.float32
+    least = float(np.float32(1 + 2.0 ** -23) * np.float32(2.0 ** -126))
+    dt = jnp.zeros((rows, length, channels), f32).at[:, -1, :].set(2.0 ** 126)
+    b = jnp.zeros((rows, length, states), f32).at[:, -1, 0].set(least)
+    _, dx, *_ = run(jnp.zeros((rows, length, channels), f32), dt, a, b, jnp.ones((rows, length, states), f32),
+                    jnp.full((channels,), -1.0, f32), h0, (dy.astype(f32), dfinal))
+    exact = aligned_sum([[f32(-1.0), f32(1.0)], [f32(1.0), f32(least), f32(2.0 ** 126)]])
+    np.testing.assert_array_equal(np.asarray(dx, np.float64)[:, -1, :], float(exact))
+    # (7) A term past fp32's largest, `g B dt = 2^127 * 2`, against a skip of `-2^127`, `dx = 2^127`, which a
+    # term taken unscaled before the headroom overflowed.
+    dt = jnp.zeros((rows, length, channels), bf16).at[:, -1, :].set(2.0)
+    b = jnp.zeros((rows, length, states), bf16).at[:, -1, 0].set(2.0 ** 127)
+    _, dx, *_ = run(jnp.zeros((rows, length, channels), bf16), dt, a, b, c,
+                    jnp.full((channels,), -(2.0 ** 127), f32), h0, (dy, dfinal))
+    exact = aligned_sum([[f32(-(2.0 ** 127)), f32(1.0)], [f32(1.0), f32(2.0 ** 127), f32(2.0)]])
+    np.testing.assert_array_equal(np.asarray(dx, np.float64)[:, -1, :], float(exact))
+    if INTERPRETED:
+        return
+    # (8) Natively, a subnormal step `2^-130` under `B = 2^120`: its term `g B dt = 2^-10` normal, which an
+    # interpreter that flushes subnormal operands (XLA's CPU) takes as zero.
+    dt = jnp.zeros((rows, length, channels), bf16).at[:, -1, :].set(2.0 ** -130)
+    b = jnp.zeros((rows, length, states), bf16).at[:, -1, 0].set(2.0 ** 120)
+    _, dx, *_ = run(jnp.zeros((rows, length, channels), bf16), dt, a, b, c, d, h0, (dy, dfinal))
+    np.testing.assert_array_equal(np.asarray(dx, np.float64)[:, -1, :], 2.0 ** -10)
+
 
 def test_the_channel_walks_backward_holds_fp32s_range_interpreted():
     """`the_channel_walks_backward_holds_fp32s_range` interpreted on CPU."""
     the_channel_walks_backward_holds_fp32s_range()
+
+
+@COMPILES_ON_CPU
+@lowers('sm80')
+def test_the_channel_walks_backward_holds_three_programs_of_8_tokens_on_an_a100_spill_free():
+    """The channel walk's backward at 8 tokens a thread and three programs a multiprocessor compiles
+    spill-free for an A100: its state loop holds no step vector of dx's own, its terms taking the sum's
+    headroom on the larger of their two factors (row 15543: a subnormal step's lifted step and its inverse
+    held there spilled, and the derivation stepped to 16 tokens at two programs)."""
+    from fla_gdn_support import KernelCase
+    from kernel_compile import compile_mosaic_kernels, mosaic_failures
+
+    from dew.nn.kernels import tuning
+
+    rows, length, channels, states = 2, 2048, 256, 16
+    operands = (jax.ShapeDtypeStruct((rows, length, channels), jnp.bfloat16),) * 2 + (
+        jax.ShapeDtypeStruct((channels, states), jnp.float32),
+        *(jax.ShapeDtypeStruct((rows, length, states), jnp.bfloat16),) * 2,
+        jax.ShapeDtypeStruct((channels,), jnp.float32))
+
+    def trained(*given):
+        def scanned(*args):
+            with (generation.chosen(selective_scan="mosaic_gpu"),
+                  tuning.pinned({selective.Selective: selective.Tiles(64, 8, 3)})):
+                return recurrence_chunk.selective_scan(*args, None, None, portable=portable)[0]
+
+        out, pull = jax.vjp(scanned, *given)
+        return pull(out)
+
+    (record,) = compile_mosaic_kernels([KernelCase('selective backward, 8 tokens at 3 programs',
+                                                   lambda: (trained, operands))], 'sm80')
+    assert not mosaic_failures([record]), mosaic_failures([record])
+    (backward,) = [kernel for kernel in record['kernels'] if 'selective_scan_backward' in kernel['kernel']]
+    assert backward['spilled'] == 0, backward
 
 
 MAMBA_STEP_TEMPORARIES = 18
