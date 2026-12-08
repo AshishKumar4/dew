@@ -168,10 +168,9 @@ def gmm(lhs: jax.Array, rhs: jax.Array, group_sizes: jax.Array, *, tiles: Tiles,
     `lhs[gather[i]]`, read where it lies by the producer (`gathered.Ring`; interpreted, `Ring.parts`); with
     `scatter` (int32 `[rows]`, a permutation), row `i` lands at the outputs' row `scatter[i]`, once
     (`stores.Scattered`): a mixture of experts' sort and its undoing fused into the loads and the stores (row
-    1376), each refused as `_tables_refused` says.
-
-Dew: `prologue(tile, *side_tiles)` transforms each `[block_m, block_k]` tile of `lhs` (a cooperative
-    tile's consumer, half its rows) in its shared memory stage before the warpgroup MMA reads it;
+    1376), each refused as `_tables_refused` says. Dew: `prologue(tile, *side_tiles)` transforms each
+    `[block_m, block_k]` tile of `lhs` (a cooperative tile's consumer, half its rows) in its shared memory
+    stage before the warpgroup MMA reads it;
     `epilogue(acc, *side_tiles)` each fp32 accumulator tile (a cooperative consumer's, half its rows),
     returning one output or a tuple of them (`out_dtypes`). A side operand's dimensions follow the launch
     axes its `*_axes` entry names, 'rows' and 'depth' for the prologue's, 'rows' and 'columns' for the
@@ -232,7 +231,8 @@ Dew: `prologue(tile, *side_tiles)` transforms each `[block_m, block_k]` tile of 
     epilogue_operands = sides_extended(epilogue_operands, epilogue_axes, held)
     can_balance = dense and tiles.splits == 1 and not (beside or packed_format) and paired is scales is None
     tail = _dense_tail(tiles, dtype, (m, n, k), (lhs.dtype.itemsize, rhs.dtype.itemsize), multiprocessors,
-                       balanced=can_balance and balanced, stored=quantized.stored_bytes(dtypes, forms))
+                       balanced=can_balance and balanced, stored=quantized.stored_bytes(dtypes, forms),
+                       plain=prologue is None and not exact_sums)
     walked = row_grid(tiles, fam, m, 0 if dense else g) * -(-n // block_n) * tiles.cluster * tiles.splits
     walk = functools.partial(
         _gmm_mainloop, lhs, rhs, table, (m, n, k, g), tiles=tiles, transpose_rhs=transpose_rhs,
@@ -324,7 +324,8 @@ def _dense_tail(tiles: Tiles, dtype, extents: tuple, itemsizes: tuple, multiproc
     """Dew: a dense `gmm` or `tgmm` (`gradient`) launch's last wave balanced over the programs
     (`pricing.dense_tail`, its `extents` as called), reusing the planner's `Tail` when passed so planner and
     emitter make one decision (row 11945); else `stored` its outputs' bytes an element
-    (`quantized.stored_bytes`), `plain` as `pricing.dense_tail`'s."""
+    (`quantized.stored_bytes`), `plain` as `pricing.dense_tail`'s (a product no prologue forms, its sums the
+    tensor cores', as the planner's `grouped_matmul._Mosaic._tail_plan` states it)."""
     if isinstance(balanced, tail_of.Tail):
         if not fixes_up(tiles, dtype):
             # A ping-pong tile's consumers each finish their own tiles, a tcgen05 accumulator stays in tensor
