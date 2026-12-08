@@ -14,7 +14,7 @@ import numpy as np
 import pytest
 from generation_support import INTERPRETS, generations, runs
 from jax.experimental.pallas import fuser
-from jax.sharding import AbstractDevice, AbstractMesh, AxisType, Mesh
+from jax.sharding import Mesh
 from reference_error import assert_as_exact, with_gradients
 from tuned import each_config
 
@@ -59,34 +59,6 @@ def casted(x, scale):
     return _wide(x) * scale[None, :]
 
 
-def shifted(x, side):
-    """A prologue adding a `[depth, rows]` side operand's transpose."""
-    return (_wide(x) + side.T).astype(x.dtype)
-
-
-def sided(x, side):
-    """A prologue adding a `[rows, depth]` side operand."""
-    return (_wide(x) + side).astype(x.dtype)
-
-
-SIDE_ROWS, SIDE_SIZES = 136, (70, 66)
-SIDE_LAYOUTS = ((sided, ("rows", "depth"), False), (shifted, ("depth", "rows"), True))
-"""A side operand's rows as its first dimension and as its second: each prologue, its operand's axes, and
-whether its operand is the side transposed."""
-
-
-def _side_draw(matrix_dtype):
-    """A side-operand case's draw: rows, two groups' matrices in `matrix_dtype`, a cotangent and a
-    `[rows, depth]` side operand."""
-    def draw(seed):
-        rng = np.random.default_rng(seed)
-        return (jnp.asarray(rng.normal(size=(SIDE_ROWS, 64)), jnp.bfloat16),
-                jnp.asarray(rng.normal(size=(2, 64, 64)) / 8, matrix_dtype),
-                jnp.asarray(rng.normal(size=(SIDE_ROWS, 64)), jnp.bfloat16),
-                jnp.asarray(rng.normal(size=(SIDE_ROWS, 64)), jnp.float32))
-    return draw
-
-
 def _kernel_gradient(h, dy, sizes):
     """Each group's rows transposed times its cotangent rows, summed wide (a dense call's whole rows, its one
     group, where `sizes` is None): the kernel gradient the template stands for."""
@@ -97,19 +69,6 @@ def _kernel_gradient(h, dy, sizes):
     matrices = jnp.zeros((len(sizes), h.shape[1], dy.shape[1]), wide)
     return jax.vjp(lambda m: jax.lax.ragged_dot(h, m, jnp.asarray(sizes), preferred_element_type=wide),
                    matrices)[1](dy)[0]
-
-
-def _side_plain(*, truth: bool = False):
-    """The program a side-operand case's product and kernel gradient stand for: the rows plus the side
-    rounded to bf16, times each group's matrix rounded alike, and transposed times the cotangent, summed
-    wide; as `truth`, on float64 inputs with those roundings alone."""
-    def run(x, w, dy, side):
-        wide = jnp.promote_types(x.dtype, jnp.float32)
-        h = (x.astype(wide) + side.astype(wide)).astype(jnp.bfloat16).astype(wide)
-        matrix = w.astype(jnp.bfloat16).astype(wide)
-        product = jax.lax.ragged_dot(h, matrix, jnp.asarray(SIDE_SIZES), preferred_element_type=wide)
-        return product, _kernel_gradient(h, dy, SIDE_SIZES)
-    return run
 
 
 def reciprocal(x):
@@ -631,25 +590,8 @@ def a_dense_products_exact_sums_survive_one_row_tile():
                         truth_fn=truth)
 
 
-FP8_SHAPES = [(64, 256, 128), (40, 384, 256)]
-"""An FP8 product's decode and serving shapes, rows by depth by columns: a few rows (a decode step's), the
-depth a whole promotion's 128 or more."""
-
-
-def bias_cast(prod, b, r, dtype=jnp.bfloat16):
-    return (prod + b[None, :]).astype(dtype)
-
-
 def silu_residual(prod, b, r, dtype=jnp.bfloat16):
     return (jax.nn.silu(prod * 2) + _wide(r)).astype(dtype)
-
-
-def two_consumers(prod, b, r, dtype=jnp.bfloat16):
-    return prod.astype(dtype), prod + b[None, :]
-
-
-def positional(prod, b, r, dtype=jnp.bfloat16):
-    return (prod + jax.lax.broadcasted_iota(prod.dtype, prod.shape, 1)).astype(dtype)
 
 
 def _moved_columns(columns: int, block: int):
@@ -722,48 +664,6 @@ def rms_norm(x, weight, epsilon=1e-6):
     wide = _wide(x)
     mean_square = jnp.mean(wide * wide, axis=-1, keepdims=True)
     return (wide * jax.lax.rsqrt(mean_square + epsilon) * weight).astype(x.dtype)
-
-
-def _normed_truth(sizes, x, w, weight):
-    """The float64 truth of a normed operand's grouped product."""
-    matrix = w.astype(jnp.bfloat16).astype(x.dtype)
-    return jax.lax.ragged_dot(rms_norm(x, weight), matrix, sizes, preferred_element_type=x.dtype)
-
-
-def dew_rms_norm(x, weight):
-    """Dew's own RMS norm (its XLA body, checkpointed), as a model's block calls it."""
-    from dew.nn.norms import rms_normalized
-    return rms_normalized(x, weight, 1e-6, x.dtype, scale_offset=False, scale_after_cast=False,
-                          fp32_statistics=True, implementation="xla")
-
-
-def relu(x, weight):
-    """A producer with a custom derivative (ReLU's, zero at zero) and a depth weight."""
-    return (jax.nn.relu(_wide(x)) * weight).astype(x.dtype)
-
-
-def _three_gemms(sizes):
-    """A fused producer's product three ways: under `fuser.fuse`, unfused, and its float64 truth."""
-    def fused_product(operand, w):
-        return fused_gemm.fusible_gemm(operand, w, sizes, interpret_on_cpu=True)
-
-    def plain_product(operand, w):
-        return gemm.gemm(operand, w, sizes, out_dtype=jnp.float32)
-
-    def truth_product(operand, w):
-        # The matrix's value rounded as the program rounds it; its gradient not (straight through).
-        matrix = (w + jax.lax.stop_gradient(w.astype(jnp.bfloat16).astype(w.dtype) - w)).astype(operand.dtype)
-        return jax.lax.ragged_dot(operand, matrix, sizes, preferred_element_type=operand.dtype)
-
-    return fused_product, plain_product, truth_product
-
-
-def _on_a_v5e():
-    """An assumed v5e and a mesh of one of its devices, abstract, which Pallas's TPU lowering reads its
-    target from on any host."""
-    device = AbstractDevice(device_kind=generation.gpu_target("v5e").device_kind, num_cores=1, platform="tpu")
-    mesh = AbstractMesh((1,), ("data",), axis_types=(AxisType.Auto,), abstract_device=device)
-    return generation.assumed("v5e"), jax.sharding.use_abstract_mesh(mesh)
 
 
 NARROW_GRADIENT_CASES = ("norm and bias", "gated prologue", "cast prologue", "broadcast axes",
