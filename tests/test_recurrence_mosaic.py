@@ -25,6 +25,7 @@ import jax.numpy as jnp
 import kernel_matrix
 import numpy as np
 import pytest
+from arm_store import ShapedAlike
 from fla_sites import RECORDED, the_template_is_as_exact_as_fla
 from generation_support import COMPILES_ON_CPU, lowers, production_refusals
 from kernel_compile import (
@@ -485,7 +486,9 @@ def the_mosaic_forward_is_as_exact_as_its_reference(case: str, dtype) -> None:
         exact = functools.partial(exact, max_segments=PACKED_DOCUMENTS)
     if exact is not None:
         truth = jax.jit(functools.partial(token_by_token, hooks))
-        drawn = functools.partial(draw, dtype, **geometry(case, dtype, 'accurate'))
+        # Shaped alike (`ShapedAlike`): `draw`'s shapes are its geometry's, a seed drawing values and
+        # permutations alone.
+        drawn = ShapedAlike(functools.partial(draw, dtype, **geometry(case, dtype, 'accurate')))
         assert_as_exact(jax.jit(exact), truth, drawn, f'{label} under the accurate forms', seeds=SEEDS,
                         truth_fn=truth)
     on = on_the_mainloop(hooks, case, dtype)

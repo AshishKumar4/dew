@@ -17,6 +17,7 @@ import numpy as np
 import pytest
 import tiny_models
 from arm_arithmetic import on_float64_device
+from arm_store import ShapedAlike
 from contract_support import ADDS, CANCELLING_LEVELS, FORKED, GIVEN, HELD, normal_float32
 from delta_rule_support import stacked_documents
 from flax import linen as nn
@@ -954,8 +955,10 @@ def the_templates_forked_documents_are_as_exact_as_each_alone(hooks, added: bool
     """The recurrence template over a forked call in 16 bits: its walks take each document's memory up from
     the call's table and keep the finals its documents store (`table.Taking`, `table.Returning`; ledger
     5376), where `added` each document adding its `ADDS` slot (`Chunk.adds`), as its call over each document
-    alone (`assert_forked_on_par`), the same launches' arithmetic."""
-    assert_forked_on_par('mosaic_gpu', hooks, functools.partial(narrowed_draw, hooks),
+    alone (`assert_forked_on_par`), the same launches' arithmetic. Its draws are shaped alike
+    (`ShapedAlike`): `entered_draw`'s shapes are its constants' (`ROWS`, `LENGTH`, `GIVEN`, `DOCUMENTS`), a
+    seed drawing values alone."""
+    assert_forked_on_par('mosaic_gpu', hooks, ShapedAlike(functools.partial(narrowed_draw, hooks)),
                          f'mosaic_gpu {hooks} a forked call\'s documents{" adding a slot" if added else ""}, '
                          'against each alone', seeds=8, alone=True, added=added)
 
