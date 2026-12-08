@@ -1,8 +1,8 @@
 """FlashAttention 3's schedule on an H100's forward: its intra-warpgroup overlap (`Tiles.ahead` on a register
-family, `attention_mosaic_deferred`: each step's weighted values issued under the next step's logits and
-softmax) and its persistent launch (`Tiles.persistent`, `attention_mosaic_launch._persisted`: a program a
-multiprocessor walking its query tiles in turn, by default), on par with the reference interpreted, and its
-launch compiled unserialized and unspilled on a compile-only H100."""
+family, `attention_mosaic_forward._deferred_step`: each step's weighted values issued under the next step's
+logits and softmax) and its persistent launch (`Tiles.persistent`, `attention_mosaic_launch._persisted`: a
+program a multiprocessor walking its query tiles in turn, by default), on par with the reference interpreted,
+and its launch compiled unserialized and unspilled on a compile-only H100."""
 
 import dataclasses
 

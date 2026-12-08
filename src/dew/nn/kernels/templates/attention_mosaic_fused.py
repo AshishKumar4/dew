@@ -300,6 +300,36 @@ def walked_sums(walk: _Backward, streams, views, reach: tuple, streamed: tuple, 
     return dk, dv
 
 
+def stream_blocks(block_q: int, width: int, dtype, streamed: int, *, anchored: bool) -> dict:
+    """Stream block specs for queries, output cotangents, and the first `streamed` per-row statistics."""
+    return {"queries": ((block_q, width), dtype), "douts": ((block_q, width), dtype),
+            **{name: ((block_q,), STATISTICS[name])
+               for name in streamed_statistics_order(streamed, anchored=anchored)}}
+
+
+def refill_names(family: mosaic.Family, stages: int, streamed: int, *, anchored: bool) -> tuple[str, ...]:
+    """Stream names a one-slot CpAsync step releases before dQ so the next step's copies overlap dQ."""
+    if isinstance(family, mosaic_sm80.CpAsync) and stages == 1:
+        return ("queries", "douts", *streamed_statistics_order(streamed, anchored=anchored))
+    return ()
+
+
+def add_dq_strips(k_smem, columns: int, dq_chunk: int, compute: Callable, add_dq: Callable, q_first, *,
+                  whole: pl.Slice | None = None) -> None:
+    """Compute and add a query tile's dQ over `columns` of `k_smem`, in `dq_chunk`-column strips when
+    narrower than `columns`; `whole` slices a consumer's columns out of shared keys
+    (`attention_mosaic_coop._coop_step`), else `k_smem` already holds the consumer's `columns` from column 0
+    (`_fused_step`)."""
+    if dq_chunk < columns:
+        for col in range(0, columns, dq_chunk):
+            span = pl.ds(col, dq_chunk) if whole is None else pl.ds(whole.start + col, dq_chunk)
+            strip = span if whole is not None else (span, columns)
+            add_dq(q_first, compute(k_smem.at[:, span], dq_chunk), strip)
+    else:
+        rhs = k_smem if whole is None else k_smem.at[:, whole]
+        add_dq(q_first, compute(rhs, columns))
+
+
 def _fused_allocations(family: mosaic.Family, config: BackwardTiles, width: int, dtype, stages: int, *,
                        shared: bool, stage_width: int, dq_chunk: int, streamed: int = 0,
                        typed: bool = False, grouped: bool = False, anchored: bool = True, buffers: int = 1,
@@ -371,9 +401,7 @@ def _fused_allocations(family: mosaic.Family, config: BackwardTiles, width: int,
               family.load_barriers(consumers), family.load_barriers(consumers),
               *sum_allocs,
               *(family.exchange(consumers) if shared else ())]
-    blocks = {"queries": ((block_q, width), dtype), "douts": ((block_q, width), dtype),
-              **{name: ((block_q,), STATISTICS[name])
-                 for name in streamed_statistics_order(streamed, anchored=anchored)}}
+    blocks = stream_blocks(block_q, width, dtype, streamed, anchored=anchored)
     if typed:
         after = [family.staged_memory((consumers, block_k, width), dtype)]
     elif held:
@@ -473,14 +501,10 @@ def _fused_step(walk: _Backward, resident: tuple, rows_of, staged, share: DqShar
         dk_acc = family.looped_products(dk_acc, cotangents.transpose((1, 0)), q_slot)
         for name in release_names:
             slots.release(name)
-        if dq_chunk < share.columns:
-            for col in range(0, share.columns, dq_chunk):
-                span = pl.ds(col, dq_chunk)
-                dq_part = family.looped_product(share.tile, share.keys.at[:, span], (tiles.block_q, dq_chunk))
-                add_dq(q_first, dq_part, (span, share.columns))
-        else:
-            dq_part = family.looped_product(share.tile, share.keys, dq_shape)
-            add_dq(q_first, dq_part)
+        add_dq_strips(
+            share.keys, share.columns, dq_chunk,
+            lambda rhs, cols: family.looped_product(share.tile, rhs, (tiles.block_q, cols)),
+            add_dq, q_first)
         return carry, (dk_acc, dv_acc)
     dq, accumulators = dq_and_dkv(walk, (dk_acc, dv_acc), staged.at[0], cotangents,
                                   q_slot, share.keys, do_slot, looped=True, dq_lhs=share.tile)
@@ -506,15 +530,11 @@ def _sixteen_step(walk: _Backward, k_smem, staged, add_dq, dq_chunk: int, releas
     for name in release_names:
         slots.release(name)
     width = k_smem.shape[-1]
-    if dq_chunk < width:
-        for col in range(0, width, dq_chunk):
-            span = pl.ds(col, dq_chunk)
-            dq = _parts_dq(walk, (staged.at[2], staged.at[3]), k_smem.at[:, span],
-                           (tiles.block_q, dq_chunk), exponents[1])
-            add_dq(q_first, dq, (span, width))
-    else:
-        dq = _parts_dq(walk, (staged.at[2], staged.at[3]), k_smem, (tiles.block_q, width), exponents[1])
-        add_dq(q_first, dq)
+    add_dq_strips(
+        k_smem, width, dq_chunk,
+        lambda rhs, cols: _parts_dq(walk, (staged.at[2], staged.at[3]), rhs,
+                                    (tiles.block_q, cols), exponents[1]),
+        add_dq, q_first)
     return tuple(exponents), (issued[1], issued[0])
 
 
@@ -634,9 +654,7 @@ def _fused_launch(query, key, value, dout, peak, total, anchor, delta, key_index
                                           draw=None if drop_of is None else drop_of.draw(row, head))
             adds = _adds_of(walk, dq_ref, held.out, (row, head), index, held.summing,
                             (pl.ds(role * columns, columns), width) if plan.shared else None)
-            release_names = (
-                ("queries", "douts", *streamed_statistics_order(plan.streamed, anchored=anchored))
-                if isinstance(family, mosaic_sm80.CpAsync) and stages == 1 else ())
+            release_names = refill_names(family, stages, plan.streamed, anchored=anchored)
             step = functools.partial(_fused_step, walk, resident, rows_of, held.staged.at[index], share,
                                      coords_of, whole, adds, plan.dq_chunk, release_names)
             shapes = ((block_k, width), (block_k, width))

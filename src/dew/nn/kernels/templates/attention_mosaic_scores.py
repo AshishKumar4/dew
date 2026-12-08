@@ -16,7 +16,12 @@ from jax.extend import core as jax_core
 
 from dew.nn import programs
 from dew.nn.kernels import tuning
-from dew.nn.kernels.templates import attention_algebra as algebra, attention_gradient as gradient, mosaic
+from dew.nn.kernels.templates import (
+    attention_algebra as algebra,
+    attention_gradient as gradient,
+    mosaic,
+    placed,
+)
 from dew.nn.kernels.templates.attention import DQ_GRADS, Draw, Kind, by_power
 from dew.nn.kernels.templates.attention_backward_algebra import (
     derived_cotangents,
@@ -45,6 +50,23 @@ from dew.nn.precision import scalar_power2
 KEY_ROWS = MappingProxyType({Kind.KEY: lambda entries: entries.sum(axis=-1)})
 """`gradient.pulled`'s sums of a dK/dV tile, its keys its rows (`_dkv_step`): a key's over its row; the dK/dV
 program writes no head's or query's gradient (`DKV_GRADS`)."""
+
+PART = 16
+"""The walked-axis slice a compute warpgroup of a placed backward walk takes of a step at once
+(`attention_mosaic_dq._placed_dq_step`, `attention_mosaic_dkv._placed_step`): 32 registers per thread beside
+the row's statistics."""
+
+
+def walk_streams(family: mosaic.Family, blocks: dict, hooked: dict, stages: int, consumers: int,
+                 swizzles: dict, products: tuple) -> dict:
+    """Open `blocks` and `hooked` streams at `stages` slots, holding streams read only by ahead products
+    (`placed.ahead_alone`) in one slot on `places_on_role` families."""
+    once = ({name: blocks.pop(name) for name in placed.ahead_alone(products)}
+            if family.places_on_role else {})
+    streams = family.streams({**blocks, **hooked}, stages, consumers, swizzles=swizzles)
+    if once:
+        streams = {**streams, **family.streams(once, 1, consumers, swizzles=swizzles)}
+    return streams
 
 
 def uses_anchor_key(family: mosaic.Family, dropped: bool) -> bool:

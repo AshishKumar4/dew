@@ -45,6 +45,7 @@ from dew.nn.kernels.templates.attention_mosaic_program import (
     transposed_swizzles,
 )
 from dew.nn.kernels.templates.attention_mosaic_scores import (
+    PART,
     _Backward,
     _query_program,
     _query_tile_loaded,
@@ -53,6 +54,7 @@ from dew.nn.kernels.templates.attention_mosaic_scores import (
     _score_params,
     _scores,
     launch_grid,
+    walk_streams,
 )
 from dew.nn.kernels.templates.hooks import Side
 
@@ -111,13 +113,7 @@ def _dq_allocations(family: mosaic.Family, config: BackwardTiles, width: int, va
     swizzles = {**transposed_swizzles(config, "keys", "values"),
                 **dict.fromkeys(hooked, swizzling.UNSWIZZLED),
                 **(placed.walked_swizzles(QUERIES_FIRST, dtype, block_k) if family.places_on_role else {})}
-    # A walk placed on a role holds a stream its ahead products alone read in one slot
-    # (`placed.ahead_alone`), loaded last of a step's.
-    once = ({name: blocks.pop(name) for name in placed.ahead_alone(QUERIES_FIRST)}
-            if family.places_on_role else {})
-    streams = family.streams({**blocks, **hooked}, stages, consumers, swizzles=swizzles)
-    if once:
-        streams = {**streams, **family.streams(once, 1, consumers, swizzles=swizzles)}
+    streams = walk_streams(family, blocks, hooked, stages, consumers, swizzles, QUERIES_FIRST)
     return scoped, streams, after
 
 
@@ -190,10 +186,6 @@ def _dq_step(walk: _Backward, operands: tuple, stats: tuple, coords_of, params_o
         keyed_acc = family.rescaled_products(keyed_accs[0], functools.partial(algebra.rescale, alpha=factor),
                                              keyed_parts, k_columns, walk.interpret)
     return rows, (dq_acc, keyed_acc)
-
-PART = 16
-"""The keys a compute warpgroup of a placed queries-first walk takes of a step at once (`_placed_dq_step`):
-a thread's query row's scores and their cotangents, 32 registers, beside its row's statistics."""
 
 QUERIES_FIRST = (mosaic.Product("keys", placed.SCORES, "queries", transposed=True, ahead=True),
                  mosaic.Product("values", placed.COTANGENTS, "douts", transposed=True, ahead=True),

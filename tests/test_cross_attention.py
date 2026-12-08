@@ -450,9 +450,8 @@ def test_served_requests_score_their_draws_from_their_own_contexts(options, requ
     of three tokens and a prefix cache, greedily to their budgets, then a repeat of one and the same prompt
     under another context in rounds of their own: each draws what it draws alone, and scores each drawn
     token on par with a full forward over its prompt, its context and the tokens drawn before it (check 1,
-    over its mark's seeds, sized paired by `seeds_for` on armada at main f57250bb2), truth float64's. Each
-    cell's draws run in armada's map tasks of 128: whole, CI's paged cell took 64 to 132 s and its dense one
-    up to 115 s (mains 0ef162e00 to af8a72a90, row 7231)."""
+    over its mark's seeds, sized paired by `seeds_for`), truth float64's. Each cell's draws run in map tasks
+    of 128 to stay within the per-task time budget (row 7231)."""
     requests = [Served(len(prompt), conditioning=functools.partial(drawn_context, index))
                 for index, prompt in enumerate(PROMPTS)]
     # A repeat of the third request in a round of its own, its prefix pages shared under its context, and

@@ -29,7 +29,7 @@ from dew.nn.kernels.templates import (
     resources,
     rings,
 )
-from dew.nn.kernels.templates.attention import Hooks, kept_dtype, kinds_of
+from dew.nn.kernels.templates.attention import Hooks, kinds_of
 from dew.nn.kernels.templates.attention_mosaic_program import (
     BlockPlan,
     Tiles,
@@ -246,28 +246,24 @@ def _entry(program: _Program, layout: fwd._Layout, body: Callable, allocations: 
 
     read = layout.read(refs)
     walks, active = read.walks, read.active
-    if walks is None and active is None:
-        scoped_body()
-    elif walks is None:
-        assert active is not None
-        pl.when(program.family.scalar_of(active) != 0)(scoped_body)
-    else:
+    if walks is not None:
         assert walk_rows is not None, "a masked launch states its walks' granule"
 
-        def walked():
+        def run():
             pl.when(fwd._walked_program(program, walks, program.family.program_index("batch"),
                                         program.family.program_index("heads"), queries, walk_rows))(
                 scoped_body)
+    else:
+        run = scoped_body
+    if active is not None:
+        pl.when(program.family.scalar_of(active) != 0)(run)
+    else:
+        run()
 
-        if active is None:
-            walked()
-        else:
-            pl.when(program.family.scalar_of(active) != 0)(walked)
 
-
-def _program_of(family: mosaic.Family, tiles: Tiles, spec: algebra.Forward, read: fwd._Read, key, steps: int,
+def _program_of(family: mosaic.Family, tiles: Tiles, spec: algebra.Forward, read: fwd._Read, steps: int,
                 value_width: int, dtype, *, splits: int, peaks: bool, parts: int, training: bool,
-                value_columns: int | None = None, tmem_columns: int | None = None,
+                coded: bool, value_columns: int | None = None, tmem_columns: int | None = None,
                 block_plan: BlockPlan | None = None, query_program: tuple | None = None) -> _Program:
     """A launch's program (`_Program`) over its `steps` stored tiles, with ring slots for the logical keys
     this walk can reach (`ring_stages`) and its keys read a step ahead where it issues its logits so
@@ -275,9 +271,8 @@ def _program_of(family: mosaic.Family, tiles: Tiles, spec: algebra.Forward, read
     explicitly pinned (`Tiles.turns`)."""
     stages = fwd.ring_stages(family, tiles, spec.keys)
     ahead = tiles.ahead is not False and fwd.logits_ahead(
-        family, tiles, value_width, dtype, stages=stages, peaks=peaks, parts=parts,
-        coded=fwd._codes_of(key, read.hooked.scales) is not None, scaled=spec.headroom, training=training,
-        tmem_columns=tmem_columns)
+        family, tiles, value_width, dtype, stages=stages, peaks=peaks, parts=parts, coded=coded,
+        scaled=spec.headroom, training=training, tmem_columns=tmem_columns)
     # A register family's PV deferred a step instead, on a walk keeping its weights whole (no drop).
     deferred = ahead and not scopes_products(family) and read.hooked.drop is None
     return _Program(family, tiles, steps, stages, spec.keys, spec.form == "causal", spec.queries, splits,
@@ -285,8 +280,6 @@ def _program_of(family: mosaic.Family, tiles: Tiles, spec: algebra.Forward, read
                     products=declared(ahead and scopes_products(family), peaks=peaks),
                     value_columns=value_columns, training=training, block_plan=block_plan,
                     query_program=query_program, deferred=deferred)
-
-
 
 
 def declared(ahead: bool, *, peaks: bool = False) -> tuple[mosaic.Product, ...]:
@@ -303,7 +296,7 @@ def declared(ahead: bool, *, peaks: bool = False) -> tuple[mosaic.Product, ...]:
 def _launch_body(program: _Program, layout, spec: algebra.Forward, hooks: Hooks, *, heads: int,
                  kv_heads: int, group: int, page: int | None, batch: int, queries: int, kinds: tuple,
                  peaks: bool, training: bool, finishes: bool, certified: bool, interpret: bool,
-                 value_width: int, joined: tuple = (), segmented: bool = False,
+                 value_width: int, turns: bool, joined: tuple = (), segmented: bool = False,
                  persistent: bool = False) -> Callable:
     """`_launched`'s kernel body: its rings opened, each consumer's walk over its query block and the
     producer's loads, the roles scheduled as its family runs them; a `persistent` launch's tiles each in
@@ -322,7 +315,6 @@ def _launch_body(program: _Program, layout, spec: algebra.Forward, hooks: Hooks,
         located = functools.partial(located_at, program)
         # A deferring walk takes no single-barrier turns (which serialize the overlapped products); where
         # pinned it takes them in pairs (`mosaic.Turns`). Another walk's turns sit at the pair's first.
-        turns = not program.deferred and (not program.ahead if tiles.turns is None else tiles.turns)
         paired = fwd.pairs_turns(family, tiles)
         schedule = refs.schedule.at[0] if paired else refs.schedule
         turn = functools.partial(family.turn, schedule, consumers if turns else 1)
@@ -428,9 +420,8 @@ def _launched(query, key, value, read: fwd._Read, *, hooks: Hooks, spec: algebra
     # and its one plan (`forward_block_plan`, read by its epilogue, `_Program.block_plan`) both read.
     out_dtype = query.dtype if out_dtype is None else jnp.dtype(out_dtype)
     hook_width = value_width if total_value_width is None else total_value_width
-    output = (hooks.output.fn, kinds_of(hooks.output.sides),
-              tuple(kept_dtype(side.value.dtype) for side in hooks.output.sides))
-    traced = output_program(*output, (block_q, hook_width))
+    output = fwd._output_spec(hooks)
+    traced = None if output is None else output_program(*output, (block_q, hook_width))
     query_staged = (None if not callable(hooks.query.fn) else staged_prologue_for(
         block_q, width, jnp.dtype(query.dtype), hooks.query.fn, kinds_of(hooks.query.sides),
         tuple(jnp.dtype(ref.dtype).name for ref in read.hooked.query),
@@ -442,9 +433,11 @@ def _launched(query, key, value, read: fwd._Read, *, hooks: Hooks, spec: algebra
     plan = forward_block_plan(hook_width, value_width if value_width < hook_width else None, out_dtype,
                               has_output_mod=hooks.output.fn is not None, training=training, output=output,
                               rows=block_q, program=traced)
-    program = _program_of(family, tiles, spec, read, key, steps, value_width, query.dtype, splits=splits,
-                          peaks=peaks, parts=parts, training=training, value_columns=value_columns,
-                          tmem_columns=tmem_columns, block_plan=plan, query_program=query_staged)
+    codes = fwd._codes_of(key, read.hooked.scales)
+    program = _program_of(family, tiles, spec, read, steps, value_width, query.dtype, splits=splits,
+                          peaks=peaks, parts=parts, training=training, coded=codes is not None,
+                          value_columns=value_columns, tmem_columns=tmem_columns, block_plan=plan,
+                          query_program=query_staged)
     # The output stores through the query's stage where the two are as wide (its rows are read before the
     # store); else it takes a stage of its own beside the query's and the rings (`_forward_allocations`).
     reuse = fwd._stores_through_query(family, width, value_width, query.dtype, out_dtype)
@@ -452,8 +445,8 @@ def _launched(query, key, value, read: fwd._Read, *, hooks: Hooks, spec: algebra
     kinds = tuple(kind for kind, _ in params)
     scoped, rings, after = fwd._forward_allocations(family, tiles, width, value_width, query.dtype, training,
                                          program.stages, peaks=peaks, out_dtype=out_dtype, page=page,
-                                         certified=certified, codes=fwd._codes_of(key, read.hooked.scales),
-                                         parts=parts, interpret=bool(interpret), params=params,
+                                         certified=certified, codes=codes, parts=parts,
+                                         interpret=bool(interpret), params=params,
                                          in_key=value_columns is not None, decides=decides,
                                          deferred=program.deferred)
     heads_flat, heads_first = head_flat(family, out_dtype, value_width), head_first(family, out_dtype,
@@ -465,9 +458,8 @@ def _launched(query, key, value, read: fwd._Read, *, hooks: Hooks, spec: algebra
     # The query loads' and turns' barriers last, a decided walk's verdicts and their barrier after them.
     verdicts = len(family.decided_scratch(tiles.consumers)) if decides else 0
     layout = fwd._Layout(treedef.num_leaves, treedef.unflatten, len(out_type), len(scoped) - 2 - verdicts,
-                     peaks or (reuse and not training),
-                     fwd.relays(family, tiles, peaks=peaks),
-                     fwd._codes_of(key, read.hooked.scales) is not None, bool(after), decides)
+                     peaks or (reuse and not training), fwd.relays(family, tiles, peaks=peaks),
+                     codes is not None, bool(after), decides)
     products = (products if products is not None else
                 fwd.forward_products(family, tiles, value_width, query.dtype, peaks=peaks, parts=parts,
                                  ahead=bool(program.ahead), scaled=spec.headroom, training=training,
@@ -481,13 +473,14 @@ def _launched(query, key, value, read: fwd._Read, *, hooks: Hooks, spec: algebra
                  or (registers is not None
                      and registers + 2 * family.row_registers(block_q, jnp.int32)
                      <= family.registers(consumers)))
-    programs = _persistent_programs(program, read, key, kinds, layout, peaks=peaks, training=training,
+    turns = not program.deferred and (not program.ahead if tiles.turns is None else tiles.turns)
+    programs = _persistent_programs(program, read, kinds, layout, peaks=peaks, training=training,
                                     certified=certified, decides=decides, flags=flags, splits=splits,
-                                    page=page, walk_rows=walk_rows)
+                                    page=page, walk_rows=walk_rows, coded=codes is not None, turns=turns)
     body = _launch_body(program, layout, spec, hooks, heads=heads, kv_heads=kv_heads, group=group, page=page,
                         batch=batch, queries=queries, kinds=kinds, peaks=peaks, training=training,
                         finishes=finishes, certified=certified, interpret=interpret, value_width=value_width,
-                        joined=joined, segmented=segmented, persistent=programs is not None)
+                        turns=turns, joined=joined, segmented=segmented, persistent=programs is not None)
     entry = functools.partial(_entry, program, layout, body, (scoped, rings, after, products),
                               queries=queries, walk_rows=walk_rows)
     grid, grid_names = launch_grid(family, heads, batch, queries // pair * splits, "q_tiles",
@@ -522,9 +515,9 @@ def _launched(query, key, value, read: fwd._Read, *, hooks: Hooks, spec: algebra
                          registers=registers, shared=shared, tmem=tmem, reducing_warpgroups=reduced,
                          reduces=reduces, joined=joined)(query, key, value, *leaves)
 
-def _persistent_programs(program: _Program, read: fwd._Read, key, kinds: tuple, layout, *, peaks: bool,
+def _persistent_programs(program: _Program, read: fwd._Read, kinds: tuple, layout, *, peaks: bool,
                          training: bool, certified: bool, decides: bool, flags: bool, splits: int,
-                         page: int | None, walk_rows: int | None) -> int | None:
+                         page: int | None, walk_rows: int | None, coded: bool, turns: bool) -> int | None:
     """A launch's programs where it runs a program a multiprocessor (`_persisted`): wherever its walk takes it
     (`persists`), unless its pin says not (`Tiles.persistent`); None where its grid is a program a tile."""
     tiles, family = program.tiles, program.family
@@ -533,10 +526,8 @@ def _persistent_programs(program: _Program, read: fwd._Read, key, kinds: tuple, 
         return None
     return multiprocessors if persists(
         program, peaks=peaks, training=training, certified=certified, decides=decides, flags=flags,
-        splits=splits, page=page, into=read.into, walk_rows=walk_rows, spans=read.spans,
-        coded=fwd._codes_of(key, read.hooked.scales) is not None, relayed=layout.relays,
-        riding_keys=bool(riding(family, kinds, "keys")),
-        turns=not program.deferred and (not program.ahead if tiles.turns is None else tiles.turns)) else None
+        splits=splits, page=page, into=read.into, walk_rows=walk_rows, spans=read.spans, coded=coded,
+        relayed=layout.relays, riding_keys=bool(riding(family, kinds, "keys")), turns=turns) else None
 
 
 def _issuer(program: _Program, streams, refs, placed: Callable) -> Callable | None:

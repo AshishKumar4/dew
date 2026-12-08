@@ -364,8 +364,7 @@ def test_key_starts_keep_the_arithmetic_auto_is_asked_for_where_the_decode_kerne
 
 
 TENSOR_SPLIT_SEEDS = {2: 16, 1: FEWEST_SEEDS}
-"""The tensor-split lone query's declared seeds for check 1 by its key heads, sized by `seeds_for` on
-armada's CPUs (2026-11-14, size-da-split at 71ff803fca9)."""
+"""The tensor-split lone query's declared seeds for check 1 by its key heads, sized by `seeds_for`."""
 
 
 @pytest.mark.mesh(devices=2)

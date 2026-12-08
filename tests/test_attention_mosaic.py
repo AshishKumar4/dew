@@ -1393,15 +1393,14 @@ def test_the_backward_is_on_par_under_every_score_hook_interpreted(hooks, genera
 def test_the_backward_is_on_par_under_a_hook_of_one_value_a_draw_interpreted(hooks, form):
     """`test_the_backward_is_on_par_under_every_score_hook_interpreted` under the hooks whose site draws past
     one task (`SHARDED_HOOKS`), its draws sharded across the CPU suite's tasks, eight a task (row 12778: a
-    task of sixteen took 883 s in a loaded train's CI, past its 579 s bound, and 586 s in train CI's run
-    20261125T151058Z)."""
+    task of sixteen exceeded the per-task time bound)."""
     _check_hooked_backward(hooks, form=form, interpret=True)
 
 
 INTERPRETED_FP16_SITES = {"none": ((1, 2, 1), 8), "softcap": ((1, 2, 1), 8), "sinks": ((1, 4, 2), 16)}
 """An fp16 call's interpreted hooked backward's sites: `INTERPRETED_HOOK_SITES`' shapes, their seeds sized
 by `seeds_for` at fp16 (the reference against itself; check 1's spread is fp16's own), each hook alike in
-both forms on both families' walks (armada, 11-11)."""
+both forms on both families' walks."""
 
 
 @INTERPRETS

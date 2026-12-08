@@ -76,22 +76,24 @@ def softmax_cotangents(logits, products, peak, total, anchor, delta, keep=None, 
     # The dropped products rounded once before any centre reads them (`gradient.dropped_products`), as the
     # mainloop's dropout centre takes them: where kept products agree its D is exactly their product.
     dropped = gradient.dropped_products(products, keep)
-    about = dropped - _per_query(anchor, keys_first)
-    if at_anchor is not None:
-        about = jnp.where(at_anchor, 0.0, about)
+    scaled = accurate or at_anchor is not None
+
+    def scored(factor: float | None = None):
+        left = dropped if factor is None else dropped * factor
+        centre = anchor if factor is None else anchor * factor
+        about = left - _per_query(centre, keys_first)
+        if at_anchor is not None:
+            about = jnp.where(at_anchor, 0.0, about)
+        shift = delta if factor is None else delta * factor
+        difference = about - _per_query(shift, keys_first)
+        return e * (difference * over) if scaled else weights * difference
+
     # Fast Mosaic reuses normalized `weights` (FlashAttention's order); anchored/accurate forms scale by
     # `over` after subtracting `delta` so subnormal weights `e / T` do not underflow non-zero cotangents.
-    cotangents = (e * ((about - _per_query(delta, keys_first)) * over) if accurate or at_anchor is not None
-                  else weights * (about - _per_query(delta, keys_first)))
+    cotangents = scored()
     if keep is not None:
         # Guard against fp32 overflow in `(dP - c) - (D - c)` on dropped rows by retrying at 1/4 scale.
-        quarter = 0.25
-        centred = dropped * quarter - _per_query(anchor * quarter, keys_first)
-        if at_anchor is not None:
-            centred = jnp.where(at_anchor, 0.0, centred)
-        quartered = (e * ((centred - _per_query(delta * quarter, keys_first)) * over)
-                     if accurate or at_anchor is not None
-                     else weights * (centred - _per_query(delta * quarter, keys_first)))
+        quartered = scored(0.25)
         cotangents = jnp.where(algebra.finite(cotangents), cotangents, quartered * 4.0)
     return e, weights, gradient.where_seen(seen, cotangents, 0.0)
 

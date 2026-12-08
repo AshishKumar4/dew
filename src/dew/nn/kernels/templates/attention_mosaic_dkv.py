@@ -62,6 +62,7 @@ from dew.nn.kernels.templates.attention_mosaic_program import (
 )
 from dew.nn.kernels.templates.attention_mosaic_scores import (
     KEY_ROWS,
+    PART,
     _Backward,
     _dq_added,
     _query_tile_loaded,
@@ -73,6 +74,7 @@ from dew.nn.kernels.templates.attention_mosaic_scores import (
     _scores,
     _splits_scores,
     launch_grid,
+    walk_streams,
 )
 from dew.nn.kernels.templates.hooks import Side
 
@@ -157,13 +159,7 @@ def _dkv_allocations(family: mosaic.Family, config: BackwardTiles, width: int, v
     hooked = score_streams(family, params, "queries", block_k, block_q)
     swizzles = {**swizzles, **dict.fromkeys(hooked, swizzling.UNSWIZZLED),
                 **(placed.walked_swizzles(KEYS_FIRST, dtype, block_q) if family.places_on_role else {})}
-    # A walk placed on a role holds a stream its ahead products alone read in one slot
-    # (`placed.ahead_alone`), loaded last of a step's.
-    once = ({name: blocks.pop(name) for name in placed.ahead_alone(KEYS_FIRST)}
-            if family.places_on_role else {})
-    streams = family.streams({**blocks, **hooked}, stages, consumers, swizzles=swizzles)
-    if once:
-        streams = {**streams, **family.streams(once, 1, consumers, swizzles=swizzles)}
+    streams = walk_streams(family, blocks, hooked, stages, consumers, swizzles, KEYS_FIRST)
     return scoped, streams, after
 
 
@@ -248,10 +244,6 @@ def _dkv_step(walk: _Backward, resident: tuple, rows_of, coords_of, params_of, s
         key_pieces = [piece for kind, piece in zip(kinds, pieces, strict=True) if kind == Kind.KEY]
         carry = tuple(total + piece for total, piece in zip(carry, key_pieces, strict=True))
     return carry, (dk_acc, dv_acc)
-
-PART = 16
-"""The queries a compute warpgroup of a placed keys-first walk takes of a step at once (`_placed_step`): a
-thread's key row's scores and their cotangents, 32 registers, beside the step's statistics of them."""
 
 def dq_halves(width: int) -> tuple[int, ...]:
     """A fused keys-first walk's dQ's columns as its turns hold them (`placed.DQ`): a 64-row accumulator of

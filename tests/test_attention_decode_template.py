@@ -357,8 +357,8 @@ def test_a_split_launchs_span_is_its_longest_slice(form, queries, keys, consumer
                                                    steps):
     """A split launch (`MosaicForward.splits`, `_Program._sliced`) traced for an H100 at 64 by 64 tiles: its
     work as its costed launch counts it (`_split_work`) spans its longest program's walk
-    (`cost.Stated.longest`), where its programs' mean was 10/3 for ten tiles in three (row 8844; the base
-    review of 31b5fe85b, F2), and issues its consumers' steps as the kernel slices and streams them: its
+    (`cost.Stated.longest`), where its programs' mean was 10/3 for ten tiles in three (row 8844), and issues
+    its consumers' steps as the kernel slices and streams them: its
     walk's tensor products its unsplit launch's by their ratio to its steps
     (`attention_mosaic_program.walks`), and every other unit its body issues (`cost.ISSUED_UNITS`, its
     integer work among them, row 10793) no less than that share, each slice its own epilogue, staging and
@@ -405,8 +405,8 @@ def test_an_fp32_decode_steps_programs_are_its_walks_grid_and_its_step_is_on_par
     """An fp32 decode step of 8 rows of 16 query heads over 8 key heads and 1024 keys on an H100: at an
     explicit tile its planner's programs a slice (`attention_decode.launch_programs`, a row's key head's
     packed query rows each, its parts stacked within their rows) times its slices are its walk's launch
-    grid, 64 a slice, short of the device's 132, where counted with its parts the step filled it on paper
-    (2026-11-26 audit); and the step as it plans itself is on par with the reference path (check 1)."""
+    grid, 64 a slice, short of the device's 132, where counted with its parts the step filled it on paper;
+    and the step as it plans itself is on par with the reference path (check 1)."""
     keys, heads, kv_heads = 1024, 16, 8
     spans = template.spans(1, keys, 8, lengths=jnp.full((8,), keys, jnp.int32))
     query = jnp.zeros((8, 1, heads, 64), jnp.float32)

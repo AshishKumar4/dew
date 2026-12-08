@@ -422,9 +422,9 @@ class SharedCrossAttention:
     Its only new weights are the gates, so what it reads is what the layer's own projections, trained
     for its own sequence, make of the context: over a frozen trunk it learns no read those projections
     do not already make, and a context the trunk must learn to read needs the trunk's adapters (LoRA)
-    training beside it. A toy whose answer is the context's first token (row 2320's diagnosis, armada
-    IGGATE2) stays at the no-context loss under it whatever the rate, where IDEFICS's block
-    (`CrossAttention`), fresh weights of its own, learns the read once they train at their own rate."""
+    training beside it. A toy whose answer is the context's first token (row 2320) stays at the no-context
+    loss under it whatever the rate, where IDEFICS's block (`CrossAttention`), fresh weights of its own,
+    learns the read once they train at their own rate."""
 
     layer_ids: tuple[int, ...]
     context_length: int
@@ -493,9 +493,9 @@ class GatedCrossAttention(nn.Module):
     """
 
     reads_layer: ClassVar[bool] = False
+    """It reads the context with an attention of its own (`CrossBlocks`)."""
     norms: ClassVar[tuple[str, ...]] = (NormSite.INPUT, NormSite.POST_ATTENTION)
     """The norms the block builds by name (`norm`): before its attention, and before its feed-forward."""
-    """It reads the context with an attention of its own (`CrossBlocks`)."""
 
     norm: Callable[..., nn.Module] | None
     feedforward: Callable[..., nn.Module]
@@ -556,19 +556,12 @@ class GatedCrossAttention(nn.Module):
         cached call without its context reads the kept one's (`_held`)."""
         read = read or (lambda held: held)
         x = read(stream)
-        if context is None and self.is_initializing():
-            # Without a context the key and value maps never run, and init would declare none of theirs.
-            context = CrossContext(jnp.zeros((x.shape[0], 1, self.context_features), x.dtype),
-                                   jnp.ones(x.shape[:1], jnp.int32))
-        if context is not None and context.embeddings.shape[-1] != self.context_features:
-            raise ValueError(f"this cross-attention reads {self.context_features}-wide context tokens, "
-                             f"got {context.embeddings.shape[-1]}")
-        if decode:
-            lengths, documents = _held(self, x, context, queries)
-        elif context is None:
+        resolved = _context_state(
+            self, x, context, self.context_features, decode=decode, queries=queries,
+            error="this cross-attention reads {width}-wide context tokens, got {got}")
+        if resolved is None:
             return stream
-        else:
-            lengths, documents = _read(context)
+        context, lengths, documents = resolved
         attention = self.attention()
         nn.share_scope(self, attention)
         # A row without context reads its first slot, so its softmax stays finite: one over no keys
@@ -637,19 +630,13 @@ class SharedGatedCrossAttention(nn.Module):
         attention handed it (`layer`)."""
         read = read or (lambda held: held)
         x = read(stream)
-        if context is None and self.is_initializing():
-            # Without a context the gate never joins a read, and init would declare none.
-            context = CrossContext(jnp.zeros((x.shape[0], 1, x.shape[-1]), x.dtype),
-                                   jnp.ones(x.shape[:1], jnp.int32))
-        if context is not None and context.embeddings.shape[-1] != x.shape[-1]:
-            raise ValueError(f"a layer's own projections read {x.shape[-1]}-wide context tokens, the "
-                             f"decoder's width, got {context.embeddings.shape[-1]}")
-        if decode:
-            lengths, documents = _held(self, x, context, queries)
-        elif context is None:
+        resolved = _context_state(
+            self, x, context, x.shape[-1], decode=decode, queries=queries,
+            error="a layer's own projections read {width}-wide context tokens, the decoder's width, "
+                  "got {got}")
+        if resolved is None:
             return stream
-        else:
-            lengths, documents = _read(context)
+        context, lengths, documents = resolved
         attention = layer.attention
         query, gate = attention.context_query(layer.normed(x))
         embeddings = None if context is None else context.embeddings
@@ -665,6 +652,22 @@ class SharedGatedCrossAttention(nn.Module):
         branch = Dropout(rate=self.dropout_rate)(branch, deterministic=not train)
         return _joined(self, "alpha_cross_attn", stream, branch, _present(stream, documents, lengths),
                        ngpt=self.ngpt, precision=self.precision)
+
+
+def _context_state(module: nn.Module, x: jax.Array, context: CrossContext | None, width: int, *,
+                   decode: bool, queries: jax.Array | None, error: str
+                   ) -> tuple[CrossContext | None, jax.Array, CrossDocuments | None] | None:
+    """Prepare context (synthesizing a dummy context on `init`), validate width, and resolve
+    `(lengths, documents)`; returns None for an uncached call with no context."""
+    if context is None and module.is_initializing():
+        context = CrossContext(jnp.zeros((x.shape[0], 1, width), x.dtype), jnp.ones(x.shape[:1], jnp.int32))
+    if context is not None and context.embeddings.shape[-1] != width:
+        raise ValueError(error.format(width=width, got=context.embeddings.shape[-1]))
+    if decode:
+        return context, *_held(module, x, context, queries)
+    if context is None:
+        return None
+    return context, *_read(context)
 
 
 def _read(context: CrossContext) -> tuple[jax.Array, CrossDocuments | None]:

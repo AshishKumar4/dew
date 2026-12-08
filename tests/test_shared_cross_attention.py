@@ -33,8 +33,7 @@ UNNORMED = MODEL.clone(qk_norm=False)
 SHARED_SEEDS = {"shared fresh": 8, "shared idefics": 8, "shared decode": 8, "shared scan": 8,
                 "alternating scan": 8, "context read mla": 8, "context read kpool": 8,
                 "context read v4": 8, "context read normed after rotation": 8}
-"""Check 1's declared seeds for each site of the file, sized paired by `seeds_for` on armada at
-57359d708 (job IGXSIZE) and, for the IDEFICS read and the alternating scan, at 0268ed035 (IGXSIZE3)."""
+"""Check 1's declared seeds for each site of the file, sized paired by `seeds_for`."""
 
 
 SHARED_UNNORMED = UNNORMED.clone(cross_attention=SHARED)

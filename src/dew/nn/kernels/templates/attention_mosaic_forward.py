@@ -28,6 +28,7 @@ from typing import Any, NamedTuple
 
 import jax
 import jax.numpy as jnp
+import numpy as np
 from jax.experimental import pallas as pl
 
 from dew.nn.float_bits import TWO_FACTOR_REACH
@@ -36,9 +37,8 @@ from dew.nn.kernels.templates import (
     across,
     after_walk,
     attention_algebra as algebra,
-    attention_mosaic_deferred as deferred,
     attention_mosaic_launch as mosaic_launch,
-    attention_settled as settled,
+    bodies,
     mosaic,
     operands,
     outputs,
@@ -374,7 +374,7 @@ def relays(family: mosaic.Family, tiles: Tiles, *, peaks: bool = False) -> bool:
     return not peaks and bool(family.relay_shape(tiles.block_q, tiles.block_k))
 
 
-def _output_spec(hooks: Hooks) -> tuple | None:
+def _output_spec(hooks: Hooks) -> tuple[Callable, tuple[Kind, ...], tuple[str, ...]] | None:
     """`(hook, kinds, dtypes)` for `forward_block_plan`, None when unhooked."""
     if hooks.output.fn is None:
         return None
@@ -676,7 +676,6 @@ def _plain_launches(walk: _InferenceWalk, q: jax.Array, form: algebra.Forward, a
     family, spec, hooks, hooked, k, v = walk.family, walk.spec, walk.hooks, walk.hooked, walk.k, walk.v
     interpret, rows, out_dtype, splits = walk.interpret, walk.rows, walk.out_dtype, walk.splits
     paged, sources, parts = walk.paged, walk.sources, walk.parts
-    walks = None if flags is None else flags
     plan = forward_block_plan(v.shape[-1], at.columns, out_dtype, has_output_mod=hooks.output.fn is not None,
                               training=False, output=_output_spec(hooks), rows=at.block_q)
     split = plan.split
@@ -685,7 +684,7 @@ def _plain_launches(walk: _InferenceWalk, q: jax.Array, form: algebra.Forward, a
     # A scaled launch's keys' magnitudes the call's (`_largest`) but a cache walk's, which its value slots
     # give (a masked or paged walk's, or one over a cache's rows or codes, whose rows its views gather).
     if form.headroom and not walk.masked and paged is None and sources is None and hooked.scales is None:
-        blocks = [(first, values, held._replace(magnitudes=_magnitudes(values, held, parts)))
+        blocks = [(first, values, held._replace(magnitudes=_magnitudes(values, parts)))
                   for first, values, held in blocks]
     # In place, a block of the columns reads them where they lie and writes its own of the whole
     # output's (`_launch`'s `column_width`).
@@ -704,7 +703,7 @@ def _plain_launches(walk: _InferenceWalk, q: jax.Array, form: algebra.Forward, a
                         decides=walk.decides, tmem_columns=walk.tmem_columns,
                         products=block_products,
                         table=paged, sources=sources,
-                        out_dtype=plan.out_dtype, walks=walks,
+                        out_dtype=plan.out_dtype, walks=flags,
                         shared_by=len(blocks),
                         column_width=(values.shape[-1] if into is not None and first is not None
                                       else None), flags=stated and len(blocks) == 1,
@@ -862,7 +861,7 @@ def _training_walk(query: jax.Array, key: jax.Array, value: jax.Array, spans: Ke
         # A training launch per value-column block when blocked (`Tiles.columns`), joining split sums.
         # Scaled launches carry per-key value magnitudes (`_largest`).
         launched = [mosaic_launch._launch(q, k, values, at_spans,
-                            held._replace(magnitudes=_magnitudes(values, held, 1)) if form.headroom else held,
+                            held._replace(magnitudes=_magnitudes(values, 1)) if form.headroom else held,
                             spec=form, hooks=hooks, tiles=at, family=launching, training=True,
                             interpret=interpret, anchors=found, counted=counted, columns=first,
                             registered=registered, tmem_columns=tmem_columns)
@@ -1474,10 +1473,10 @@ def _consumer(program: _Program, spec: algebra.Forward, consumer, q_view, stored
         paired = pingpong if deferring else None
 
         def step(index, slots, carry, accumulators, *, masked: bool | None = None):
-            if deferring:  # FlashAttention 3's PV under the next softmax (`deferred.step`)
-                return deferred.step(program, spec, functools.partial(scored, masked=masked), q, index,
-                                     slots, carry, accumulators, dot=dot, interpret=interpret,
-                                     pingpong=paired)
+            if deferring:  # FlashAttention 3's PV under the next softmax (`_deferred_step`)
+                return _deferred_step(program, spec, functools.partial(scored, masked=masked), q, index,
+                                      slots, carry, accumulators, dot=dot, interpret=interpret,
+                                      pingpong=paired)
             k_first, coords, logits, products = scored(index, slots, masked=masked)
             converted = None if codes is None else codes.values(slots["values"], k_first)
             tile = values(slots, converted)
@@ -1534,15 +1533,67 @@ def _consumer(program: _Program, spec: algebra.Forward, consumer, q_view, stored
                   family=family, first=first)
 
 
+def _deferred_step(program: _Program, spec: algebra.Forward, scored: Callable, q, index, slots, carry,
+                   accumulators, *, dot: Callable, interpret: bool, pingpong=None) -> tuple:
+    """A deferring walk's step (`_Program.deferred`, FlashAttention 3's intra-warpgroup overlap): its logits
+    issued, then the step before's weighted values from carried weights (`carry[-1]`) and `Slots.previous`,
+    its softmax under that product (`Family.product_with`'s `between`), retiring the product before rescaling
+    and carrying the step's weights to the next step (the last step drained by `_inference`). With `pingpong`
+    (`mosaic.Turns`), issues both products in one turn so its partner's softmax overlaps them."""
+    family, tiles = program.family, program.tiles
+    (acc,), weights = accumulators, carry[-1]
+    issued_into = []  # the sums the step before's product was issued into (a value where interpreted)
+
+    def issued():
+        keys = slots["keys"].transpose((1, 0))
+        prev_values = slots.previous("values")
+
+        def deferred():
+            # A value only when interpreted: a scoped walk's accumulator is a ref issued into in place.
+            sums = family.deferred_products(acc, weights, prev_values)
+            if pingpong is not None:
+                pingpong.give()
+            return sums if isinstance(sums, jax.Array) else None
+
+        if pingpong is not None:
+            pingpong.take()
+        sums, logits = family.product_with(q, keys, (tiles.block_q, tiles.block_k), deferred)
+        issued_into.append(acc if sums is None else sums)
+        return logits
+
+    _, coords, logits, products = scored(index, slots, product=issued)
+    taken = []
+
+    def accumulate(sums, scale, parts, value):
+        del value
+        if scale is None:
+            family.settled()
+        else:
+            sums = family.rescaled_products(sums, scale, (), None, interpret)
+        taken.extend(parts)
+        return sums
+
+    unread = algebra.Operand((tiles.block_k, acc.shape[-1]), weights.dtype, lambda: None)
+    keys = algebra.Keys(coords, logits, unread, dot, family.accumulating(
+        mosaic.declared_into(program.products, "sums"), slots, accumulate), products, None)
+    state = algebra.plain_step(spec, algebra.imported((issued_into[0], *carry[:-1])), keys)
+    (weighed,) = taken
+    return (*algebra.exported(state)[1:], weighed), (state.acc,)
+
+
 def _inference(walk, step, start: algebra.Partial, unit, family: mosaic.Family, tile: tuple[int, int],
                value_width: int, deferred_dtype) -> tuple:
-    """A consumer's inference walk (`_walk_of`'s): its sums the accumulator's, a bounding walk's bound
+    """A consumer's inference walk (`_consumer_walk`'s): its sums the accumulator's, a bounding walk's bound
     (`_bound_unit`) beside its rows, its second result; a deferring walk's step before's weights (of
     `deferred_dtype`) beside them, zero at its start, its last step's products its drain's."""
     rows = (*algebra.exported(start)[1:], *(() if unit is None else (jnp.zeros_like(start.total),)),
             *(() if deferred_dtype is None else (family.full(tile, 0.0, deferred_dtype),)))
+
+    def drain(slots, carry, accumulators) -> tuple:
+        return carry, (family.deferred_products(accumulators[0], carry[-1], slots.previous("values")),)
+
     rows, (acc,) = walk(step, rows, ((tile[0], value_width),), initial=(start.acc,),
-                        drain=None if deferred_dtype is None else functools.partial(deferred.drained, family))
+                        drain=None if deferred_dtype is None else drain)
     rows = rows if deferred_dtype is None else rows[:-1]
     held = rows if unit is None else rows[:-1]
     return algebra.imported((acc, *held)), None if unit is None else rows[-1]
@@ -1707,9 +1758,9 @@ def certified_walk(query: jax.Array, key: jax.Array, value: jax.Array, spans: Ke
     batch, padded, heads, _ = q.shape
     value_width, steps = v.shape[-1], k.shape[1] // at.block_k
     rows = (batch, heads, steps, padded)
-    out_shape = ((batch, padded, heads * value_width) if head_flat(family, query.dtype, value_width)
-                 else (batch, heads, padded, value_width) if head_first(family, query.dtype, value_width)
-                 else (batch, padded, heads, value_width))
+    out_shape = _output_shape(batch, padded, heads, value_width,
+                              heads_first=head_first(family, query.dtype, value_width),
+                              heads_flat=head_flat(family, query.dtype, value_width))
     held = (jax.new_ref(launches.filled(out_shape, query.dtype, q, k, v)),
             jax.new_ref(jnp.stack([launches.filled(rows, jnp.float32, q, k, v, fill=-jnp.inf),
                                    launches.filled(rows, jnp.float32, q, k, v)])),
@@ -1723,11 +1774,45 @@ def certified_walk(query: jax.Array, key: jax.Array, value: jax.Array, spans: Ke
     return out[:, :queries, :, :width], rows[..., :queries], sums[:, :, :, :queries, :width]
 
 
+def _settles_rarely(spec: algebra.Forward, state: algebra.Partial, *, initial: bool, hooked: bool) -> bool:
+    """Whether a register epilogue's finish takes `_rarely_settled`: a plain walk's own sums at its own
+    maximum (no scale, no initial state, no drop), either under an output hook (where `settled_store` does
+    not narrow) or unhooked with narrowing settled at the overflow midpoint alone (`Forward.registered`)."""
+    return not (initial or state.scale is not None or spec.dropped != 1.0
+                or (not hooked and spec.narrowed is not None and not spec.registered))
+
+
+def _rarely_settled[T](spec: algebra.Forward, state: algebra.Partial, run: Callable[[Callable], T], *,
+                       held: bool, hooked: bool = False) -> T:
+    """Run `run(resolve)` for a register epilogue's finish (`_settles_rarely`): each row's sums times its
+    total's inverse (`div.full.f32`, bit-identical at a normal total), falling back to `finished()` via one
+    `lax.cond` when any row's total lies outside fp32's normal range or any quotient reaches the hold/narrow
+    bound (or is NaN), or when subnormals flush (`bodies.subnormals`, row 6302)."""
+    def taken(*, flushing: bool) -> T:
+        if flushing:
+            return run(lambda _piece, finished: finished())
+        factor = algebra.inverse(state.total)
+        limits = ((jnp.float32 if held else spec.largest,) if hooked
+                  else (jnp.float32 if held else spec.largest, spec.narrowed))
+        bounds = [float(jnp.finfo(dtype).max) for dtype in limits if dtype is not None]
+        bound = np.float32(min(bounds)) if bounds else np.float32(np.inf)
+        total = jnp.abs(state.total)
+        normal = (total >= np.float32(2.0 ** -126)) & (total <= np.float32(2.0 ** 126))
+        # A row's largest quotient is its largest sum's product with the factor (rounding is monotone), so
+        # quotients form only inside the branch; negating `< bound` routes NaN rows to `finished()`.
+        reaching = ~(jnp.max(jnp.abs(state.acc), axis=-1) * factor < bound)
+        rare = after_walk.rare(jnp.any(((total != 0) & ~normal) | reaching))
+        return run(lambda piece, finished: jax.lax.cond(
+            rare, finished, lambda: piece.acc * algebra.expand(factor, piece.acc)))
+
+    return bodies.subnormals(taken, state.acc.dtype)
+
+
 def _store_chunked_output(program: _Program, spec: algebra.Forward, state: algebra.Partial, out_view,
                           chunk: int, out_stage: Callable, out_params: Callable, *,
                           initial: bool, hooked: bool) -> tuple[jax.Array, jax.Array]:
     """Finish and store `state`'s output a `chunk` of columns at a time so `state.acc` and the finished
-    chunk stay within register budget, using `rarely_settled_chunks` when eligible and replaying the launch's
+    chunk stay within register budget, using `_rarely_settled` when eligible and replaying the launch's
     sliced output hook once per chunk outside the rare branch."""
     family = program.family
     assert program.block_plan is not None
@@ -1752,9 +1837,8 @@ def _store_chunked_output(program: _Program, spec: algebra.Forward, state: algeb
                 family.stage_output(out_chunk, smem.at[:, sl])
 
     def write_chunks(smem):
-        if settled.settles_rarely(spec, state, initial=initial, hooked=hooked):
-            settled.rarely_settled_chunks(
-                spec, state, functools.partial(emit_chunks, smem), held=held, hooked=hooked)
+        if _settles_rarely(spec, state, initial=initial, hooked=hooked):
+            _rarely_settled(spec, state, functools.partial(emit_chunks, smem), held=held, hooked=hooked)
         else:
             emit_chunks(smem, lambda _piece, slow: slow())
 
@@ -1827,10 +1911,10 @@ def _stored_walk(program: _Program, spec: algebra.Forward, state: algebra.Partia
             def slow_quotient(state=state):
                 return algebra.finished_quotient(spec, state, held=held, hooked=hook is not None)
 
-            if settled.settles_rarely(spec, state, initial=initial, hooked=hook is not None):
+            if _settles_rarely(spec, state, initial=initial, hooked=hook is not None):
                 # Its quotient a product an element, finish's checks taken where a row may need them.
-                output = settled.rarely_settled(spec, state, slow_quotient, held=held,
-                                                hooked=hook is not None)
+                output = _rarely_settled(spec, state, lambda resolve: resolve(state, slow_quotient),
+                                         held=held, hooked=hook is not None)
             else:
                 output = slow_quotient()
             if hook is not None:
@@ -1860,26 +1944,6 @@ def _stored_walk(program: _Program, spec: algebra.Forward, state: algebra.Partia
                   smem=residuals.keys_smem)
 
 
-def _walk_of(family: mosaic.Family, streams, lo, hi, counted, *, interpret: bool,
-             products: Sequence[mosaic.Product] = (), segment: Callable | None = None,
-             ahead: tuple[int, int] | None = None) -> Callable:
-    """A consumer's walk of its key tiles `lo` to `hi` over its program's `streams` from the program's
-    `counted`-th step (`Family.walk`, which places its declared `products`), as `walk(step, start, shapes,
-    initial=)` takes it. Where `segment` is given (`_Program.segmented`), delegates masked/unmasked segment
-    construction to it. A walk issuing its logits `ahead` (their tile's shape) runs within its
-    issuer's accumulators of them (`Issuer.ahead_scoped`). A walk `drain`ing its values' products defers
-    each step's to the next (`Family.walk`'s `deferred`, `deferred.step`)."""
-    def walk(step, start, shapes, initial=None, drain=None):
-        segments = ((step, lo, hi),) if segment is None else segment(step, lo, hi)
-
-        def walked():
-            return family.walk(streams, segments, start, shapes, interpret, first=counted, initial=initial,
-                               products=products, deferred=("values",) if drain else (), drain=drain)
-
-        return walked() if ahead is None else family.ahead_scoped(ahead, walked)
-
-    return walk
-
 def _paired_walk(paired: "mosaic.Turns | None", walk: Callable[[], tuple]) -> tuple:
     """`walk()` between a deferring walk's first and last turns where it takes them in pairs (`mosaic.Turns`'s
     `start` and `end`), so every phase of both barriers is whole at its end; `walk()` alone otherwise."""
@@ -1906,28 +1970,27 @@ def _value_reads(program: _Program, family: mosaic.Family, query_dtype, views: d
 def _consumer_walk(program: _Program, family: mosaic.Family, streams, walking, reach: tuple, counted, run, *,
                    interpret: bool) -> Callable:
     """A consumer's inference walk of key tiles `reach`, its whole run unmasked (`run`, `_Program.segmented`):
-    over its program's `streams` (`_walk_of`) or a persistent tile's walk (`walking`)."""
+    over its program's `streams` (`Family.walk`) or a persistent tile's walk (`walking`), issuing logits ahead
+    within `Issuer.ahead_scoped` when `program.ahead` and deferring values when `drain` is given."""
     ahead = (program.tiles.block_q, program.tiles.block_k) if program.ahead else None
-
-    def segment(step, lo, hi):
-        return program.segmented(step, run, lo, hi)
-
     lo, hi = reach
-    if walking is not None:
-        def walk(step, start, shapes, initial=None, drain=None):
-            segments = tuple((lambda index, *a, part=part, **kw: part(lo + index, *a, **kw),
-                              first - lo, last - lo)
-                             for part, first, last in segment(step, lo, hi))
 
-            def walked():
-                return walking(segments, start, shapes, initial=initial, products=program.products,
-                               deferred=("values",) if drain else (), drain=drain)
+    def walk(step, start, shapes, initial=None, drain=None):
+        segments = program.segmented(step, run, lo, hi)
+        deferred = ("values",) if drain else ()
 
-            return walked() if ahead is None else family.ahead_scoped(ahead, walked)
+        def walked():
+            if walking is not None:
+                shifted = tuple((lambda index, *a, part=part, **kw: part(lo + index, *a, **kw),
+                                 first - lo, last - lo) for part, first, last in segments)
+                return walking(shifted, start, shapes, initial=initial, products=program.products,
+                               deferred=deferred, drain=drain)
+            return family.walk(streams, segments, start, shapes, interpret, first=counted, initial=initial,
+                               products=program.products, deferred=deferred, drain=drain)
 
-        return walk
-    return _walk_of(family, streams, lo, hi, counted, interpret=interpret, products=program.products,
-                    ahead=ahead, segment=segment)
+        return walked() if ahead is None else family.ahead_scoped(ahead, walked)
+
+    return walk
 
 
 def _started(program: _Program, spec: algebra.Forward, hooked: _Hooked, rows: tuple, value_width: int, *,
@@ -1979,7 +2042,10 @@ def _accumulated(family: mosaic.Family, interpret: bool, *, product_scale: float
             fresh = issued_into(family, None, parts, value, interpret,
                                 shape=(first.shape[0], value.shape[-1]))
             return family.added_into(acc, fresh * jnp.float32(product_scale), interpret)
-        count = sum(1 for part in parts if _small(part))
+        # Small-weight parts (`algebra.small_parts`) carry a static exponent, whereas fp16 parts carry traced
+        # `product.Scaled` exponents.
+        count = sum(1 for part in parts if isinstance(part, product.Scaled)
+                    and not isinstance(part.exponent, jax.Array))
         if count:
             acc = accumulate(acc, scale, parts[:-count], value)
             if not isinstance(value, operands.Parts):
@@ -2001,12 +2067,6 @@ def _accumulated(family: mosaic.Family, interpret: bool, *, product_scale: float
         return family.rescaled_products(acc, scale, parts, value, interpret)
 
     return accumulate
-
-
-def _small(part) -> bool:
-    """Whether a product's part is a scaled walk's small weights' (`algebra.small_parts`): a scaled part whose
-    power of two is a static number, where an fp16 part's is traced (`product.Scaled`)."""
-    return isinstance(part, product.Scaled) and not isinstance(part.exponent, jax.Array)
 
 
 def _largest(program: _Program, hooked: _Hooked, place: tuple, k_first, slots, converted=None, *,
@@ -2040,7 +2100,7 @@ def _largest(program: _Program, hooked: _Hooked, place: tuple, k_first, slots, c
     return largest
 
 
-def _magnitudes(value: jax.Array, hooked: _Hooked, parts: int) -> jax.Array:
+def _magnitudes(value: jax.Array, parts: int) -> jax.Array:
     """A launch's keys' value magnitudes (`_Hooked.magnitudes`): each key's largest over `value`'s
     columns `[B, K, Hk, Dv]` (an fp32 call's whole, `product.joined`), `[B, Hk, K]` fp32."""
     return jnp.swapaxes(algebra.magnitudes(product.joined(value, parts)), 1, 2)
@@ -2061,16 +2121,13 @@ def _trained(spec: algebra.Forward, family: mosaic.Family, start: algebra.Partia
     state, arg, own, others_total = algebra.anchored(spec, start, known)
     held = () if state.scale is None else tuple(state.scale)
 
-    def dot(lhs, rhs):
-        return family.registers_product(lhs, rhs)
-
     def step(index, slots, carry, accumulators):
         total, own, others_total, *scale = carry
         k_first, coords, logits, products = scored(index, slots)
         accumulate = family.accumulating(mosaic.declared_into(placed, "sums"), slots,
                                          _accumulated(family, interpret,
                                                       product_scale=spec.units / spec.reach))
-        keys = algebra.Keys(coords, logits, values(slots), dot, accumulate, products,
+        keys = algebra.Keys(coords, logits, values(slots), family.registers_product, accumulate, products,
                             largest(k_first, slots) if spec.headroom else None)
         # The sums are the accumulator's, which the step takes the tile into (`Keys.accumulate`).
         walked = algebra.Partial(accumulators[0], state.m, total, algebra.Scale(*scale) if scale else None)
@@ -2120,12 +2177,11 @@ def _peak_consumer(program: _Program, spec: algebra.Forward, consumer, q_view, s
 
     start = algebra.Argmax(family.full((tiles.block_q,), -jnp.inf),
                            family.full((tiles.block_q,), 0, jnp.int32))
-    walked, _ = family.walk_own(
+    arg, _ = family.walk_own(
         streams, views, (lo, hi), streamed, consumer,
         lambda streams, lo, hi, counted: family.walk(streams, ((step, lo, hi),), start, (), interpret,
                                                      first=counted, products=program.products),
         between=lambda: (turn(), turn()))
     pl.when(consumer == 0)(turn)
-    arg = walked
     family.stored((family.as_row(arg.peak),), (stored()[0],), smem=row_smem)
     family.stored((family.as_row(arg.key),), (stored()[1],), smem=keys_smem)

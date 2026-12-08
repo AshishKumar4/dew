@@ -25,14 +25,16 @@ from dew.nn.kernels.templates import (
 )
 from dew.nn.kernels.templates.attention_mosaic_fused import (
     _statistics,
+    add_dq_strips,
     dq_and_dkv,
     fused_reduces,
+    refill_names,
     staged_parts,
+    stream_blocks,
     streamed_statistics,
     walked_sums,
 )
 from dew.nn.kernels.templates.attention_mosaic_program import (
-    STATISTICS,
     BackwardTiles,
     TileWalk,
     _coords,
@@ -42,7 +44,6 @@ from dew.nn.kernels.templates.attention_mosaic_program import (
     modelled,
     reducing,
     stated,
-    streamed_statistics_order,
 )
 from dew.nn.kernels.templates.attention_mosaic_registers import dq_strip_width
 from dew.nn.kernels.templates.attention_mosaic_scores import (
@@ -98,9 +99,7 @@ def _coop_allocations(family: mosaic.Family, config: BackwardTiles, width: int, 
     if streamed is None:
         streamed = streamed_statistics(family, config, width, dtype, stages, reduced=reduced,
                                        allocations_of=_coop_allocations, anchored=False, target=target)
-    blocks = {"queries": ((block_q, width), dtype), "douts": ((block_q, width), dtype),
-              **{name: ((block_q,), STATISTICS[name])
-                 for name in streamed_statistics_order(streamed, anchored=False)}}
+    blocks = stream_blocks(block_q, width, dtype, streamed, anchored=False)
     if buffers > 1:
         joined = tuple(name for name in blocks if name != "douts")
         return scoped, family.streams(blocks, stages, consumers, joined=joined, depths={"douts": 1})
@@ -159,16 +158,10 @@ def _coop_step(walk: _Backward, share: int | jax.Array, resident: tuple, exchang
         dk_acc = family.looped_products(dk_acc, cotangents_ref.transpose((1, 0)), q_slot.at[:, mine])
         for name in refill_names:
             slots.release(name)
-        if dq_chunk < mine.size:
-            for col in range(0, mine.size, dq_chunk):
-                span = pl.ds(mine.start + col, dq_chunk)
-                dq = family.looped_product(cotangents_ref, k_smem.at[:, span],
-                                           (walk.program.tiles.block_q, dq_chunk))
-                add_dq(q_first, dq, span)
-        else:
-            dq = family.looped_product(cotangents_ref, k_smem.at[:, mine],
-                                       (walk.program.tiles.block_q, mine.size))
-            add_dq(q_first, dq)
+        add_dq_strips(
+            k_smem, mine.size, dq_chunk,
+            lambda rhs, cols: family.looped_product(cotangents_ref, rhs, (walk.program.tiles.block_q, cols)),
+            add_dq, q_first, whole=mine)
         accumulators = (dk_acc, dv_acc)
     elif overlap_douts:
         if family.products_overlap and not family.operands_in_registers and not walk.interpret:
@@ -238,14 +231,11 @@ def _sixteen_step(walk: _Backward, share: int | jax.Array, resident: tuple, exch
         for name in released:
             slots.release(name)
     dq_chunk = dq_strip_width(family, mine.size, q_slot.dtype)
-    if dq_chunk < mine.size:
-        for col in range(0, mine.size, dq_chunk):
-            span = pl.ds(mine.start + col, dq_chunk)
-            add_dq(q_first, _parts_dq(walk, (exchanged.at[2], exchanged.at[3]), k_smem.at[:, span],
-                                      (tiles.block_q, dq_chunk), joined[1]), span)
-    else:
-        add_dq(q_first, _parts_dq(walk, (exchanged.at[2], exchanged.at[3]), k_smem.at[:, mine],
-                                  (tiles.block_q, mine.size), joined[1]))
+    add_dq_strips(
+        k_smem, mine.size, dq_chunk,
+        lambda rhs, cols: _parts_dq(walk, (exchanged.at[2], exchanged.at[3]), rhs,
+                                    (tiles.block_q, cols), joined[1]),
+        add_dq, q_first, whole=mine)
     return joined, (issued[1], issued[0])
 
 
@@ -320,17 +310,15 @@ def _coop_launch(query, key, value, dout, peak, total, anchor, delta, key_index,
                 family.added(dq, dq_ref.at[row, pl.ds(q_first, block_q), head, span], walk.interpret,
                              smem=dq_smem)
 
-            refill_names = (
-                ("queries", "douts", *streamed_statistics_order(stats_streamed, anchored=False))
-                if isinstance(family, mosaic_sm80.CpAsync) and stages == 1 else ())
+            release_names = refill_names(family, stages, stats_streamed, anchored=False)
             overlap_douts = out_buffers > 1
             if exponents:
                 step = functools.partial(_sixteen_step, walk, index, (k_smem, v_smem), exchanged,
                                          exponents[0], rows_of, coords_of, whole, add_dq, exchange,
-                                         refill_names, overlap_douts=overlap_douts)
+                                         release_names, overlap_douts=overlap_douts)
             else:
                 step = functools.partial(_coop_step, walk, index, (k_smem, v_smem), exchanged, rows_of,
-                                         coords_of, whole, add_dq, exchange, refill_names,
+                                         coords_of, whole, add_dq, exchange, release_names,
                                          overlap_douts=overlap_douts)
 
             segments = functools.partial(program.segmented, step, run)

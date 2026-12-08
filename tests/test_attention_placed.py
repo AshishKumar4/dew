@@ -415,7 +415,7 @@ def test_a_fused_walks_dq_ring_and_its_reducer_hold_every_property_in_every_inte
     query = jnp.ones((1, tokens, 1, width), jnp.bfloat16)
     key = jnp.ones((1, 128, 1, width), jnp.bfloat16)
     spans = template.spans(tokens, 128, 1, **CALLS[call])
-    with generation.assumed("sm100"), _pinned(ROWS_TILES):
+    with generation.assumed("sm100"), _pinned(attention_mosaic.Tiles(64, 64, 2, 2, family="tcgen05.chunks")):
         _, *residuals = jax.eval_shape(lambda q, k, v: attention_mosaic.forward(
             q, k, v, spans, None, residuals=template.Kept.SPLIT), query, key, key)
 
