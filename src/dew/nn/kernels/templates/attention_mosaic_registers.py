@@ -117,14 +117,11 @@ def _mask_places(family: mosaic.Family, block_q: int, block_k: int) -> list:
 
 
 def _runs_bounds(family: mosaic.Family, block_q: int, runs: int) -> int:
-    """The registers a walk of a call of `runs` key runs a query (`ForwardRegisters.runs`) holds across its
-    key loop past one run's: each further run's start and end rows (`Family.row_registers`), loaded once and
-    kept, its compares formed and counted per tile (`attention_algebra.seen`: one select an entry, no
-    logits tile more a run, FS-6766-MAIN2). An H100's rewalk at 64 x 64, three consumers (FS-6766-REWALK2,
-    main 36cfd3203): 24 loads at six runs, two rows a thread by start and end, 18 of them spilled at its 128
-    registers with the float state they displaced, 8 bytes at three runs; MoBA's three runs certified its
-    forward four times (row 6766)."""
-    return 2 * max(runs - 1, 0) * family.row_registers(block_q, jnp.int32)
+    """The registers a walk of a spans call of `runs` key runs a query (`ForwardRegisters.runs`, 0 when
+    unspanned) holds across its key loop: each run's start and end rows (`Family.row_registers`), loaded once
+    and kept (`_query_bounds`), its compares formed and counted per tile (`attention_algebra.seen`: one
+    select an entry, no logits tile more a run)."""
+    return 2 * runs * family.row_registers(block_q, jnp.int32)
 
 
 def _converted(block_k: int, *widths: int) -> list[list[tuple]]:
@@ -194,7 +191,7 @@ def _step_tiles(family: mosaic.Family, logits: tuple, weights: tuple, value_widt
 def forward_registers(family: mosaic.Family, tiles: Tiles, value_width: int, dtype, residuals: bool, *,
                       natural: bool = False, params: tuple = (), width: int | None = None, parts: int = 1,
                       scaled: bool = False, codes: bool = False, positions: int = 0, per_span: int = 1,
-                      runs: int = 1,
+                      runs: int = 0,
                       merged: bool = False, started: bool = False, dropped: bool = False,
                       weight_parts: int = 1, scaled_products: bool = False,
                       block_plan: BlockPlan | None = None, masked: bool = False, ahead: bool = False) -> int:
@@ -223,12 +220,11 @@ def forward_registers(family: mosaic.Family, tiles: Tiles, value_width: int, dty
     held = (block_q, family.fragment_depth(block_k) * family.lhs_copies, dtype) if sliced else weights
     step = _step_tiles(family, logits, held, value_width, residuals, parts=parts,
                        weight_parts=weight_parts, drop_tiles=drop_tiles) + masks
+    if runs >= 1:
+        # Two-sided spans mask `(k_pos >= start) & (k_pos < end)` holds a byte predicate tile beside logits.
+        step.append((block_q, block_k, jnp.int8))
     if runs == 2:
-        # A conservative charge of a logits tile more for two runs' walk, sized to a measured spill: an H100's
-        # walk at 64 x 128, three consumers, spilled 220 bytes at two traced runs where three and four spilled
-        # none (MoBA's top_k 2, its own chunk and one selected; FS-6766-ATT1, probe dynruns4 at 0461980dd).
-        # The cause is inferred, not read in its SASS: LLVM taking two runs' count back to their or
-        # (`zext a + zext b != 0`), whose select becomes a select a run, each reading the unmasked logits.
+        # Conservative extra logits tile for two-run select chains (`zext a + zext b != 0`).
         step.append(logits)
     # Tiles live beside `natural_exp`'s raised small weights: 16-bit walks keep step/mask tiles live, whereas
     # fp32 parts walks form weight parts after the exponential (`_parted_products`).
@@ -357,9 +353,10 @@ class ForwardRegisters:
     codes: bool = False
     positions: int = 0
     per_span: int = 1
-    runs: int = 1
-    """The key runs a query's visible keys are the union of (`MosaicForward.registered`'s `start`): a walk
-    of more than one holds each further run's bounds across its key loop (`_runs_bounds`)."""
+    runs: int = 0
+    """The key runs a query's visible keys are the union of (`MosaicForward.registered`'s `start`, 0 when
+    unspanned): a spanned walk holds each run's start and end bounds across its key loop (`_runs_bounds`)
+    and a mask predicate tile in its step."""
     merged: bool = False
     started: bool = False
     dropped: bool = False

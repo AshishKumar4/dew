@@ -5,7 +5,7 @@ tier's prepare of a file a unit fits its deadline (row 12671: this sweep alone t
 6,746)."""
 import pytest
 from test_attention_template import CASES
-from test_attention_triton import DTYPE_IDS, PINNED, SCORE_HOOKS, TEMPLATE_FORMS, check_backward
+from test_attention_triton import DTYPE_IDS, PINNED, SCORE_HOOKS, TEMPLATE_FORMS, check_backward_each
 
 from dew.nn.kernels.templates import attention_triton
 
@@ -19,12 +19,11 @@ once: every parameter kind's gradient beside the initial state's) in each other:
 its dtype's alone where the backward's own products are."""
 
 
-@pytest.mark.parametrize("options", TEMPLATE_FORMS.values(), ids=TEMPLATE_FORMS)
 @pytest.mark.parametrize(("hooks", "dtype"), HOOKED_DTYPES,
                          ids=[f"{name}-{DTYPE_IDS[attention_triton.DTYPES.index(dtype)]}"
                               for name, dtype in HOOKED_DTYPES])
-def test_the_backward_is_on_par_under_every_score_hook(hooks, dtype, options):
+def test_the_backward_is_on_par_under_every_score_hook(hooks, dtype):
     """Each score hook over causal packed documents under a window: the gradients of its parameters and
-    of the initial state too, in both forms."""
-    hooks = SCORE_HOOKS[hooks]
-    check_backward(CASES["causal-documents-window"], hooks, dtype, PINNED[0], **options)
+    of the initial state too, in both default and accurate forms sharing one reference per draw."""
+    check_backward_each(CASES["causal-documents-window"], SCORE_HOOKS[hooks], dtype, [(PINNED[0], None)],
+                        forms=TEMPLATE_FORMS)

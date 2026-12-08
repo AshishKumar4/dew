@@ -1724,6 +1724,47 @@ def certified_walk(query: jax.Array, key: jax.Array, value: jax.Array, spans: Ke
     return out[:, :queries, :, :width], rows[..., :queries], sums[:, :, :, :queries, :width]
 
 
+def _store_chunked_output(program: _Program, spec: algebra.Forward, state: algebra.Partial, out_view,
+                          chunk: int, out_stage: Callable, out_params: Callable, *,
+                          initial: bool, hooked: bool) -> tuple[jax.Array, jax.Array]:
+    """Finish and store `state`'s output a `chunk` of columns at a time so `state.acc` and the finished
+    chunk stay within register budget, using `rarely_settled_chunks` when eligible and replaying the launch's
+    sliced output hook once per chunk outside the rare branch."""
+    family = program.family
+    assert program.block_plan is not None
+    sliced = program.block_plan.sliced() if hooked else None
+    width, held = state.acc.shape[-1], program.parts > 1
+    maximum, denominator = algebra.finished_rows(spec, state, initial=initial)
+
+    def emit_chunks(smem, resolve):
+        for col in range(0, width, chunk):
+            sl = pl.ds(col, chunk)
+            piece = state._replace(acc=state.acc[:, col:col + chunk])
+            out_chunk = resolve(
+                piece, lambda piece=piece: algebra.finished_quotient(
+                    spec, piece, held=held, hooked=hooked))
+            if sliced is not None:
+                out_chunk = sliced(out_chunk, *map(kept_value, out_params(piece.acc, col)))
+            if smem is None:
+                out_view[:, sl] = out_chunk.astype(out_view.dtype)
+            elif smem.shape[-1] == chunk:
+                family.stored((out_chunk,), (out_view.at[:, sl],), smem=smem)
+            else:
+                family.stage_output(out_chunk, smem.at[:, sl])
+
+    def write_chunks(smem):
+        if settled.settles_rarely(spec, state, initial=initial, hooked=hooked):
+            settled.rarely_settled_chunks(
+                spec, state, functools.partial(emit_chunks, smem), held=held, hooked=hooked)
+        else:
+            emit_chunks(smem, lambda _piece, slow: slow())
+
+    out_stage(lambda stage: write_chunks(None) if stage is None
+              else write_chunks(stage) if stage.shape[-1] == chunk
+              else family.stored((stores.StagedWriter(write_chunks),), (out_view,), smem=stage))
+    return maximum, denominator
+
+
 def _stored_walk(program: _Program, spec: algebra.Forward, state: algebra.Partial, trained: tuple | None,
                  hooked: _Hooked, place: tuple, *, hooks: Hooks, training: bool, out_stage: Callable,
                  rows: tuple, keep: jax.Array | None = None, interpret: bool = False,
@@ -1771,33 +1812,9 @@ def _stored_walk(program: _Program, spec: algebra.Forward, state: algebra.Partia
         elif program.block_plan is not None and (chunk := program.block_plan.epilogue_chunk(
                 family, state.acc.shape[-1], out_view.dtype, rows=state.acc.shape[0], masked=keep is not None,
                 kept=False)):
-            # The launch's one plan (`_launched`), its hook's program traced there alone.
-            sliced = program.block_plan.sliced()
-            # so `state.acc` and `output` fit without spilling (rows 5272, 10864); the output hook, its
-            # program at the whole tile replayed on each chunk with its parameters' block of the chunk's
-            # columns (`BlockPlan.sliced`: a d256 gated forward held whole in one launch, where its
-            # whole-width finish split it into two launches of 128 columns, each walking every key: 1.51x
-            # unhooked and XLA's gate, M-NA-47).
-            width = state.acc.shape[-1]
-            maximum, denominator = algebra.finished_rows(spec, state, initial=hooked.initial is not None)
-            def write_chunks(smem):
-                for col in range(0, width, chunk):
-                    sl = pl.ds(col, chunk)
-                    piece = state._replace(acc=state.acc[:, col:col + chunk])
-                    out_chunk = algebra.finish(spec, piece, initial=hooked.initial is not None,
-                                               output_mod=None if hooks.output.fn is None else sliced,
-                                               output_params=out_params(piece.acc, col),
-                                               held=program.parts > 1)[0]
-                    if smem is None:
-                        out_view[:, sl] = out_chunk.astype(out_view.dtype)
-                    elif smem.shape[-1] == chunk:
-                        family.stored((out_chunk,), (out_view.at[:, sl],), smem=smem)
-                    else:
-                        family.stage_output(out_chunk, smem.at[:, sl])
-
-            out_stage(lambda stage: write_chunks(None) if stage is None
-                      else write_chunks(stage) if stage.shape[-1] == chunk
-                      else family.stored((stores.StagedWriter(write_chunks),), (out_view,), smem=stage))
+            maximum, denominator = _store_chunked_output(
+                program, spec, state, out_view, chunk, out_stage, out_params,
+                initial=hooked.initial is not None, hooked=hooks.output.fn is not None)
         else:
             # The hook as the launch traced it once (`BlockPlan.whole`), or replayed on a column block.
             hook = hooks.output.fn
@@ -1806,17 +1823,19 @@ def _stored_walk(program: _Program, spec: algebra.Forward, state: algebra.Partia
                         if program.block_plan.pointwise and tuple(state.acc.shape) != program.block_plan.tile
                         else program.block_plan.whole(hook))
             initial, held = hooked.initial is not None, program.parts > 1
+            maximum, denominator = algebra.finished_rows(spec, state, initial=initial)
 
-            def finishing(state=state):
-                return algebra.finish(spec, state, initial=initial, output_mod=hook,
-                                      output_params=out_params(state.acc), held=held)
+            def slow_quotient(state=state):
+                return algebra.finished_quotient(spec, state, held=held, hooked=hook is not None)
 
             if settled.settles_rarely(spec, state, initial=initial, hooked=hook is not None):
-                # Its output a product an element, finish's checks taken where a row may need them.
-                maximum, denominator = algebra.finished_rows(spec, state, initial=initial)
-                output = settled.rarely_settled(spec, state, lambda: finishing()[0], held=held)
+                # Its quotient a product an element, finish's checks taken where a row may need them.
+                output = settled.rarely_settled(spec, state, slow_quotient, held=held,
+                                                hooked=hook is not None)
             else:
-                output, maximum, denominator = finishing()
+                output = slow_quotient()
+            if hook is not None:
+                output = hook(output, *map(kept_value, out_params(state.acc)))
             out_stage(lambda stage: family.stored((_kept_rows(family, keep, output, out_view),), (out_view,),
                                                   smem=stage))
         finished = stored().finished

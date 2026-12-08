@@ -1319,7 +1319,8 @@ class MosaicForward(_Mainloop[Tiles]):
                                 self._scales(table, sources, scales, computed), codes=scales is not None,
                                 positions=math.ceil(query.shape[1] / self.per_span)
                                 if self.form == "spans" and self.per_span > 1 else 0, per_span=self.per_span,
-                                runs=start.shape[-1] if start is not None and start.ndim == 3 else 1,
+                                runs=(start.shape[-1] if start.ndim == 3 else 1)
+                                if self.form == "spans" and start is not None else 0,
                                 merged=initial is not None and residuals is not Kept.SPLIT,
                                 started=initial is not None and residuals is Kept.SPLIT,
                                 dropped=drop is not None,

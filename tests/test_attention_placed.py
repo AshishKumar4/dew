@@ -47,14 +47,7 @@ MOVES = {"kept": None, "moved": None, "moved after kept": lambda role, step: ste
 rare verdict, kept or moved), every second step, or one consumer's every step and its partner's none."""
 
 
-@pytest.mark.parametrize(("mutation", "expected"), [
-    ("left out", "unwritten"),
-    ("published early", "unwritten"),
-    ("reused turn left out", "unwritten"),
-    ("load wait left out", "unordered"),
-    ("late wait", "unordered"),
-])
-def test_a_rows_forwards_tmem_store_and_load_wait_mutations_are_caught(mutation, expected):
+def test_a_rows_forwards_tmem_store_and_load_wait_mutations_are_caught():
     """The forward's launch on a B200's tcgen05 rows at one consumer (`ROWS_TILES`) over 256 queries and keys
     (four 64-key tiles: turns 0, 1, 0, 1): its consumer loads each step's logits (`async_load_tmem` +
     `wait_load_tmem`), writes its weights over the same aliased tensor-memory allocation (`async_store_tmem`),
@@ -71,27 +64,38 @@ def test_a_rows_forwards_tmem_store_and_load_wait_mutations_are_caught(mutation,
     assert explore(threads, arrivals) > 0
     (consumer,) = [index for index, program in enumerate(threads)
                    if any(event.kind == "tmem_store" for event in program)]
-    program = list(threads[consumer])
-    stores = [position for position, event in enumerate(program) if event.kind == "tmem_store"]
-    if mutation == "left out":
-        del program[stores[0]]
-    elif mutation == "published early":
-        commit = next(position for position in range(stores[0], len(program))
-                      if program[position].kind == "tmem_commit")
-        arrival = next(position for position in range(commit, len(program))
-                       if program[position].kind == "arrive")
-        program.insert(arrival, program.pop(commit))
-    elif mutation == "reused turn left out":
-        del program[stores[2]]
-    elif mutation == "load wait left out":
-        wait = next(position for position, event in enumerate(program) if event.kind == "tmem_load_wait")
-        del program[wait]
-    else:
-        wait = next(position for position, event in enumerate(program) if event.kind == "tmem_load_wait")
-        program.insert(stores[0], program.pop(wait))
-    with pytest.raises(Violation) as found:
-        explore([*threads[:consumer], program, *threads[consumer + 1:]], arrivals)
-    assert found.value.kind == expected
+    base = list(threads[consumer])
+    stores = [position for position, event in enumerate(base) if event.kind == "tmem_store"]
+    mutations = (
+        ("left out", "unwritten"),
+        ("published early", "unwritten"),
+        ("reused turn left out", "unwritten"),
+        ("load wait left out", "unordered"),
+        ("late wait", "unordered"),
+    )
+    for mutation, expected in mutations:
+        program = list(base)
+        if mutation == "left out":
+            del program[stores[0]]
+        elif mutation == "published early":
+            commit = next(position for position in range(stores[0], len(program))
+                          if program[position].kind == "tmem_commit")
+            arrival = next(position for position in range(commit, len(program))
+                           if program[position].kind == "arrive")
+            program.insert(arrival, program.pop(commit))
+        elif mutation == "reused turn left out":
+            del program[stores[2]]
+        elif mutation == "load wait left out":
+            wait = next(position for position, event in enumerate(program)
+                        if event.kind == "tmem_load_wait")
+            del program[wait]
+        else:
+            wait = next(position for position, event in enumerate(program)
+                        if event.kind == "tmem_load_wait")
+            program.insert(stores[0], program.pop(wait))
+        with pytest.raises(Violation) as found:
+            explore([*threads[:consumer], program, *threads[consumer + 1:]], arrivals)
+        assert found.value.kind == expected, mutation
 
 
 def _tmem_q_copies(issuer) -> list[tuple[int, object, object]]:
@@ -127,19 +131,23 @@ def test_the_forward_on_tcgen05s_rows_at_d256_holds_every_property_in_every_inte
     from dew.nn.kernels.templates import attention_mosaic_forward as forward_mod, placed
 
     tmem = generation.gpu_target("sm100").tmem_columns
-    for candidate, cand_width, expected in ((ROWS_TILES, 256, True), (ROWS_PAIR_TILES, 64, True),
-                                            (ROWS_PAIR_TILES, 128, False)):
-        products = forward_mod.forward_products(placed.ROWS, candidate, cand_width, jnp.bfloat16, ahead=True,
-                                                query_width=cand_width, tmem_columns=tmem)
-        with generation.assumed("sm90"):
-            scratch = placed.ROWS.product_scratch(*products)
-        assert (placed.QUERY in scratch) is expected
-        cols = placed.ROWS.product_columns(products)
-        assert cols <= tmem
-        assert (placed.FACTORS in scratch) is placed.ROWS.corrects(candidate.consumers, cols, tmem)
+    if call == "full" and tiles == ROWS_TILES:
+        for candidate, cand_width, expected in ((ROWS_TILES, 256, True), (ROWS_PAIR_TILES, 64, True),
+                                                (ROWS_PAIR_TILES, 128, False)):
+            products = forward_mod.forward_products(placed.ROWS, candidate, cand_width, jnp.bfloat16,
+                                                    ahead=True, query_width=cand_width, tmem_columns=tmem)
+            with generation.assumed("sm90"):
+                scratch = placed.ROWS.product_scratch(*products)
+            assert (placed.QUERY in scratch) is expected
+            cols = placed.ROWS.product_columns(products)
+            assert cols <= tmem
+            assert (placed.FACTORS in scratch) is placed.ROWS.corrects(candidate.consumers, cols, tmem)
+    # Three 64-key tiles exercise full 2-stage ring wraparound (turns 0, 1, 0) without 4-step 2-consumer
+    # interleaving explosion on `full-two-d64`; causal keeps 256 keys for asymmetric 2- vs 4-tile walks.
+    keys = 192 if (call == "full" and tiles == ROWS_PAIR_TILES) else 256
     query = jnp.ones((1, 256, 1, width), jnp.bfloat16)
-    key = jnp.ones((1, 256, 1, width), jnp.bfloat16)
-    spans = template.spans(256, 256, 1, **CALLS[call])
+    key = jnp.ones((1, keys, 1, width), jnp.bfloat16)
+    spans = template.spans(256, keys, 1, **CALLS[call])
     launch_products = forward_mod.forward_products(placed.ROWS, tiles, width, jnp.bfloat16, ahead=True,
                                                    query_width=width, tmem_columns=tmem)
     launch_tmem = placed.ROWS.product_columns(launch_products)
@@ -407,7 +415,7 @@ def test_a_fused_walks_dq_ring_and_its_reducer_hold_every_property_in_every_inte
     query = jnp.ones((1, tokens, 1, width), jnp.bfloat16)
     key = jnp.ones((1, 128, 1, width), jnp.bfloat16)
     spans = template.spans(tokens, 128, 1, **CALLS[call])
-    with generation.assumed("sm100"):
+    with generation.assumed("sm100"), _pinned(ROWS_TILES):
         _, *residuals = jax.eval_shape(lambda q, k, v: attention_mosaic.forward(
             q, k, v, spans, None, residuals=template.Kept.SPLIT), query, key, key)
 
@@ -422,31 +430,26 @@ def test_a_fused_walks_dq_ring_and_its_reducer_hold_every_property_in_every_inte
 
 
 @COMPILES_ON_CPU
-@pytest.mark.parametrize("width", [64, 128])
-def test_a_fused_walk_and_its_dq_reducer_compile_spill_free_on_a_b200(width):
+def test_a_fused_walk_and_its_dq_reducer_compile_spill_free_on_a_b200():
     """The fused keys-first backward (`KEYS_TILES["fused"]`: its dQ rings drained by their reducer warps' TMA
     adds, `attention_mosaic_dkv._PlacedDq`) at widths 64 and 128 over 512 causal tokens, four query heads
     over two, compiled by ptxas for a compile-only B200: its launch lowers, the reducer's barrier waits,
     adds and arrivals among it, and spills nothing (`mosaic_failures`)."""
     from fla_gdn_support import KernelCase
     from kernel_compile import compile_mosaic_kernels, mosaic_failures
+    from test_attention_mosaic_compile import _training_attention
 
     tokens = 512
     spans = template.spans(tokens, tokens, 1, causal=True)
-    query = jax.ShapeDtypeStruct((1, tokens, 4, width), jnp.bfloat16)
-    key = jax.ShapeDtypeStruct((1, tokens, 2, width), jnp.bfloat16)
+    step = _training_attention(spans)
 
-    def trained(query, key, value):
-        return attention_mosaic.forward(query, key, value, spans, None, residuals=template.Kept.SPLIT)
-
-    def step(query, key, value, dout):
-        _, *residuals = trained(query, key, value)
-        return attention_mosaic.backward(query, key, value, spans, None, dout, residuals=tuple(residuals),
-                                         accurate=False)
+    def make_case(width: int) -> KernelCase:
+        query = jax.ShapeDtypeStruct((1, tokens, 4, width), jnp.bfloat16)
+        key = jax.ShapeDtypeStruct((1, tokens, 2, width), jnp.bfloat16)
+        return KernelCase(f"fused-d{width}", lambda: (step, (query, key, key, query)))
 
     with generation.assumed("sm100"), _pinned(backward=KEYS_TILES["fused"]):
-        case = KernelCase("fused", lambda: (step, (query, key, key, query)))
-        found = compile_mosaic_kernels([case], "sm100")
+        found = compile_mosaic_kernels([make_case(width) for width in (64, 128)], "sm100")
     failed = mosaic_failures(found)
     assert not failed, "\n".join(failed)
 

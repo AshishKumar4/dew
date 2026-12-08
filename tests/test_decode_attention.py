@@ -96,25 +96,33 @@ def test_the_decode_kernel_reads_each_row_to_its_length_at_every_config(dtype, w
     def draw(seed):
         return dense_operands(dtype, windowed, seed)[:3]
 
-    lengths = dense_operands(dtype, windowed)[3]
-    starts = dense_operands(dtype, windowed)[4] if windowed else jnp.zeros_like(lengths)
-    mask = jnp.asarray(spanned(starts, lengths, draw(0)[1].shape[1]))
-    windowing = (starts,) if windowed else ()
+    sample_q, sample_k, sample_v, lengths, *windowing = dense_operands(dtype, windowed)
+    starts = windowing[0] if windowed else jnp.zeros_like(lengths)
+    mask_np = spanned(starts, lengths, sample_k.shape[1])
+    mask = jnp.asarray(mask_np)
+    configs = tuple((f"split-{splits}", decode_attention.Split(splits)) for splits in CHECKED_SPLITS)
+    arm_keys = tuple(name for name, _ in configs)
 
     def plain(query, key, value):
         with jax.default_matmul_precision("float32"):
             return jax.nn.dot_product_attention(query, key, value, mask=mask, implementation='xla')
 
-    for config in map(decode_attention.Split, CHECKED_SPLITS):
-        def attend(query, key, value, config=config):
+    def attend_all(query, key, value):
+        results = {}
+        for name, config in configs:
             pin = tuning.pinned({decode_launch.DecodeAttention: config})
             with on_the_gpu(), pin, jax.default_matmul_precision("default"):
-                return decode_attention.attend(query, key, value, lengths, *windowing, interpret=not ON_GPU)
+                results[name] = decode_attention.attend(query, key, value, lengths, *windowing,
+                                                        interpret=not ON_GPU)
+        return results
 
-        out = jax.jit(attend)(*draw(0))
-        assert out.shape == jax.eval_shape(plain, *draw(0)).shape and out.dtype == draw(0)[0].dtype
-        assert_as_exact(attend, plain, draw, f"decode kernel, {config}", seeds=DECODE_KERNEL_SEEDS,
-                        terms=True, truth_fn=lambda q, k, v: exact_attention(q, k, v, keep=np.asarray(mask)))
+    expected_shape = jax.eval_shape(plain, sample_q, sample_k, sample_v).shape
+    sample_outs = jax.eval_shape(attend_all, sample_q, sample_k, sample_v)
+    for out in sample_outs.values():
+        assert out.shape == expected_shape and out.dtype == sample_q.dtype
+    assert_as_exact(jax.jit(attend_all), jax.jit(lambda q, k, v: dict.fromkeys(arm_keys, plain(q, k, v))),
+                    draw, "decode kernel, checked splits", seeds=DECODE_KERNEL_SEEDS, terms=True,
+                    truth_fn=lambda q, k, v: dict.fromkeys(arm_keys, exact_attention(q, k, v, keep=mask_np)))
 
 
 SINKS = (0.5, -1.0, 2.0, -3.0)
@@ -422,8 +430,7 @@ def a_decode_steps_value_tangent_is_finite_past_its_raw_products():
     their first entry, width 64: the kernel's logits, its query prescaled before its products
     (`decode_attention`'s `prescaled`), are 2^125 and finite, so the step's tangent along its values alone is
     the mean of the two keys' value tangents, its derivative's reference forming the logits as the kernel
-    does (`attention.range_safe`), where raw products took them to +inf and the tangent to NaN (train 1473's
-    review of 0d5ebab6a3)."""
+    does (`attention.range_safe`), where raw products would overflow to +inf and turn the tangent to NaN."""
     width, keys = 64, decode_attention.BLOCK
     query = jnp.zeros((1, 1, 1, width), jnp.float32).at[..., 0].set(2.0 ** 64)
     key = jnp.zeros((1, keys, 1, width), jnp.float32).at[:, :2, :, 0].set(2.0 ** 64)
@@ -479,10 +486,9 @@ vs 168 regs at split 1), cutting 108 to 36 cells."""
 
 
 @COMPILES_ON_CPU
-@pytest.mark.parametrize(("kernel", "variant", "splits"), COMPILED)
+@pytest.mark.parametrize("kernel", ["dense", "natural", "paged"])
 @pytest.mark.parametrize("target", ["sm80", "sm90", "sm120"])
-def test_the_decode_kernels_compile_on_tritons_compiler_within_each_gpus_block(target, kernel, variant,
-                                                                              splits):
+def test_the_decode_kernels_compile_on_tritons_compiler_within_each_gpus_block(target, kernel):
     """The dense kernel under a decode step's attention, its forward, in bf16 and fp32 at Qwen3.5-0.8B's
     widths (4 query positions over 2 key heads of 256, a 1024-slot cache), and the
     paged kernel at Qwen3-0.6B's (16 query heads over 8 of 128) with pages of 16 and 32 keys over 1024
@@ -490,8 +496,8 @@ def test_the_decode_kernels_compile_on_tritons_compiler_within_each_gpus_block(t
     every GPU here, lowered for each GPU on this CPU and compiled by Triton
     within its block's shared memory; and the dense kernel in the accurate form (`natural`), raw without
     sinks and scaled with them, which the interpreted suite lowers for no GPU. A first filter: the A100
-    runs them; the H100 and the RTX PRO 6000 have this check alone. One kernel at one slice count a case
-    (`COMPILED`)."""
+    runs them; the H100 and the RTX PRO 6000 have this check alone. All variants and slice counts for a
+    `(target, kernel)` batch in one `compile_kernels` call (`COMPILED`)."""
     from fla_gdn_support import KernelCase
     from kernel_compile import compile_kernels, failures
 
@@ -532,10 +538,16 @@ def test_the_decode_kernels_compile_on_tritons_compiler_within_each_gpus_block(t
                                                jax.ShapeDtypeStruct((8, per_row), jnp.int32),
                                                jax.ShapeDtypeStruct((8,), jnp.int32))
 
-    built = {"dense": lambda: dense(jnp.dtype(variant)), "natural": lambda: natural(variant == "sinks"),
-             "paged": lambda: paged(variant)}[kernel]
     op = decode_launch.PagedDecodeAttention if kernel == "paged" else decode_launch.DecodeAttention
-    cases = [KernelCase(f"{kernel}/{variant}/{splits}", lambda: pinned(built, op, splits))]
+    cases = [
+        KernelCase(
+            f"{kernel}/{variant}/{splits}",
+            lambda variant=variant, splits=splits: pinned(
+                {"dense": lambda: dense(jnp.dtype(variant)),
+                 "natural": lambda: natural(variant == "sinks"),
+                 "paged": lambda: paged(variant)}[kernel], op, splits))
+        for item_kernel, variant, splits in COMPILED if item_kernel == kernel
+    ]
     found = compile_kernels(cases, target)
     assert len(found) == len(cases)
     assert not failures(found), "\n".join(failures(found))

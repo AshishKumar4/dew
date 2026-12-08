@@ -9,6 +9,7 @@ tests/test_attention_mosaic_compile.py, whose length passed SLOP009's."""
 import dataclasses
 import os
 import shlex
+import shutil
 from pathlib import Path
 
 import jax
@@ -82,8 +83,8 @@ def test_a_launchs_kernels_are_named_alike_on_every_part_of_one_generation_and_s
     multiprocessors and shared memory), emits the same kernels, and names them alike: a kernel's name
     digests what its emission reads (`report.named`), not the part's name nor its prices, so a step compiled
     ahead on a compile-only H100 (the generation's canonical part) is the program a GH200 runs. The forward's
-    launch held the target whole among its static facts, and a GH200's run named all six of its forward
-    kernels apart from its build's, every program holding them missed (row 8372, M-MC-27-3f)."""
+    launch previously held the target whole among its static facts, so a GH200 named its forward kernels
+    differently from an H100 build and missed every cached program."""
     from dew.nn.kernels.lowered import kernel_calls
 
     tokens, heads, kv_heads, width = 640, 4, 2, 128
@@ -255,8 +256,23 @@ print(json.dumps({"measured": sorted({binary.refused for _, binary in accepted.v
 """
 
 
+@pytest.fixture(scope="module")
+def certified_forward(tmp_path_factory):
+    """One cold sm90 `CERTIFIED_FORWARD` certification into an isolated store, copied per test so warm-reuse
+    and changed-kernel tests share the cold compile without mutating each other's store
+    (`shared_setup("certified_forward")`)."""
+    from process_support import fresh, keeping_picks
+
+    base = tmp_path_factory.mktemp("certified_forward")
+    xla, cache = base / "xla", base / "cache"
+    cold = fresh(CERTIFIED_FORWARD, cache_dir=xla, flags=keeping_picks(),
+                 variables={"XDG_CACHE_HOME": str(cache)})
+    return xla, cache, cold
+
+
 @COMPILES_ON_CPU
-def test_a_launch_is_certified_once_a_machine(tmp_path):
+@pytest.mark.shared_setup("certified_forward")
+def test_a_launch_is_certified_once_a_machine(tmp_path, certified_forward):
     """A launch certified by one process (`report.certified`: compiled alone, its verdict stored with the
     kernel picks) is certified in the next on the same machine by its stored verdict, nothing compiled, the
     same kernels by module: a warm start pays nothing to certify."""
@@ -265,29 +281,38 @@ def test_a_launch_is_certified_once_a_machine(tmp_path):
     def certified(found: list) -> list:
         return sorted((op, sorted(modules.items())) for op, _, modules in found)
 
-    cold = fresh(CERTIFIED_FORWARD, cache_dir=tmp_path, flags=keeping_picks())
-    warm = fresh(CERTIFIED_FORWARD, cache_dir=tmp_path, flags=keeping_picks())
+    base_xla, base_cache, cold = certified_forward
+    xla, cache = tmp_path / "xla", tmp_path / "cache"
+    shutil.copytree(base_xla, xla)
+    if base_cache.exists():
+        shutil.copytree(base_cache, cache)
+    warm = fresh(CERTIFIED_FORWARD, cache_dir=xla, flags=keeping_picks(),
+                 variables={"XDG_CACHE_HOME": str(cache)})
     assert cold and not any(stored for _, stored, _ in cold), cold
     assert all(stored for _, stored, _ in warm), warm
     assert certified(warm) == certified(cold)
 
 
 @COMPILES_ON_CPU
-def test_a_launchs_native_shared_verdict_is_reused_but_a_changed_kernel_is_not(tmp_path):
+@pytest.mark.shared_setup("certified_forward")
+def test_a_launchs_native_shared_verdict_is_reused_but_a_changed_kernel_is_not(tmp_path, certified_forward):
     """Fresh processes read certificates from the shared native cache. A change to the lowered kernel's
     logit scale changes its certification key, even with the same directory."""
-    import shutil
-
     from process_support import REPO_ROOT, fresh, keeping_picks
 
+    base_xla, base_cache, cold = certified_forward
     tree = tmp_path / "src"
     for name in ("dew", "_dew_torch"):
         shutil.copytree(REPO_ROOT / "src" / name, tree / name, ignore=shutil.ignore_patterns("__pycache__"))
+    native, cache = tmp_path / "native", tmp_path / "cache"
+    shutil.copytree(base_xla, native)
+    if base_cache.exists():
+        shutil.copytree(base_cache, cache)
 
     def run() -> list:
-        return fresh(CERTIFIED_FORWARD, cache_dir=tmp_path / "native", flags=keeping_picks(), source=tree)
+        return fresh(CERTIFIED_FORWARD, cache_dir=native, flags=keeping_picks(), source=tree,
+                     variables={"XDG_CACHE_HOME": str(cache)})
 
-    cold = run()
     warm = run()
     assert cold and not any(stored for _, stored, _ in cold), cold
     assert warm and all(stored for _, stored, _ in warm), warm
@@ -381,12 +406,9 @@ def test_a_launch_is_certified_by_its_kernels_verdict_in_a_tree_edited_outside_t
     though Dew's code changed: outside the launch's code (`report.launch_code`: a trainer's), read before it
     traces, nothing lowered; in its op's module, outside its kernels (`report._lowered_verdict_key`), the
     launch lowered, its kernels the same, and their verdict read, compiling none. Keyed by Dew's whole code
-    alone, every commit compiled every launch of a start again (row 8650: 23 of an edited tree's 51 seconds
-    certifying a hybrid decoder's step ahead, FS-8650-SPLIT), and lowered each (row 10743). A launch with a
+    alone, every commit would recompile and re-lower every launch of a start. A launch with a
     hook, which its identity traces at one tile alone, keys on all of Dew's code: an edit anywhere lowers it
     again."""
-    import shutil
-
     from process_support import REPO_ROOT, fresh, keeping_picks
 
     tree = tmp_path / "src"

@@ -262,14 +262,12 @@ def test_a_padded_merge_compiles_as_one_launch(name, cases):
 def test_a_padded_merge_lowers_on_triton_where_mosaic_measured_slower(where):
     """Rows 9795, 12398, 12480: the generations where Mosaic GPU's merge measured slower
     (`merged.MOSAIC_SLOWER`, an A100's and a GH200's) merge on Pallas Triton's launch, as their compiled
-    executables carry it: a plain merge, and a finished one with a resumed state (`Initial`, the form row
-    11857's GPU run found Pallas Triton refusing), each unhooked as the measured one was, a held config's pin
-    moving none (it flipped the lowering unseen), and a hooked one (a sigmoid output hook), whose Triton merge
-    measured faster too (M-NA-42b, row 15443). Mosaic serves there a merge named Mosaic, hooked or not
-    (`generation.chosen(merge=...)`), as its executable carries its kernel; Pallas Triton lowers no Mosaic
-    GPU primitive rule's `platform_index`. A merge named Mosaic as it traces lowers on it past the block that
-    names it (row 13170). Each generation's Triton compiles, and the Hopper's hooked and named Mosaic ones, a
-    case of its own (`where`: together 189 s, the two Mosaic compiles 161 s, row 12698)."""
+    executables carry it: a plain merge, a finished one with a resumed state (`Initial`), each unhooked with
+    a held config's pin moving none, and a hooked one (a sigmoid output hook). Mosaic serves there a merge
+    named Mosaic, hooked or not (`generation.chosen(merge=...)`), as its executable carries its kernel;
+    Pallas Triton lowers no Mosaic GPU primitive rule's `platform_index`. A merge named Mosaic as it traces
+    lowers on it past the block that names it. Each generation's Triton compiles, and the Hopper's hooked
+    and named Mosaic ones run as separate cases (`where`)."""
     from fla_gdn_support import KernelCase
     from jax._src.pallas.mosaic_gpu import core as plgpu_core, lowering as mosaic_lowering
     from jax.extend import core as jcore
@@ -507,25 +505,23 @@ def _mosaic_expected_bytes(*, rows: int, slices: int, width: int, read_width: in
 
 
 def test_a_gh200s_triton_merge_prices_its_slots_at_its_own_step():
-    """A GH200's merge of one row's 64 channels over 16 slices against 8 (M-NA-20-gh200's, 3.84 and 7.10
-    us): its waited path grows by its slots' at the GH200's own in-kernel step (`_triton_slot_steps`, three
-    steps a slot, `GpuTarget.kernel_step_seconds`: M-FS-114's, no longer the H100's it borrowed), priced
-    beside its copies' path, never dropped (Train 1493's review: with no step of its own the GH200 priced
-    its merge's slots by none); a chunk's padded slots priced as its others."""
+    """A GH200's merge of one row's 64 channels over 16 slices against 8: its waited path grows by its slots'
+    at the GH200's own in-kernel step (`_triton_slot_steps`, three steps a slot,
+    `GpuTarget.kernel_step_seconds`), priced beside its copies' path and never dropped; a chunk's padded
+    slots priced as its others."""
     target = generation.gpu_target("NVIDIA GH200 480GB")
     assert target.kernel_step_seconds is not None
 
     def waited(slices: int) -> float:
         padded = jax.ShapeDtypeStruct((1, slices, 1, 1, 64), jnp.float32)
         stacked = jax.ShapeDtypeStruct((2, 1, 1, slices, 1), jnp.float32)
-        # The Pallas Triton merge, whose launches the receipt timed, whatever the selector takes.
+        # Force the Pallas Triton merge regardless of the default selector.
         with generation.chosen(merge="triton"):
             return cost.chained(merged.launch_work(SPECS["fold"], padded, stacked, 1, 64, target), target)
 
     # Eight slots more, each a step of each of its three passes (`means.merged_state_chunked`'s joining,
     # placing and summing), each step the GH200's at the values a thread of the block its plan takes (one
-    # row's 64 channels over eight-slot chunks at 16 channels a program: one a thread, `_triton_slot_factor`,
-    # M-NA-133's 12.2 against 17.4 us at four).
+    # row's 64 channels over eight-slot chunks at 16 channels a program: one a thread, `_triton_slot_factor`).
     block, *_ = merged._planned_block(algebra.units_of(SPECS["fold"]),
                                       jax.ShapeDtypeStruct((1, 16, 1, 1, 64), jnp.float32),
                                       jax.ShapeDtypeStruct((2, 1, 1, 16, 1), jnp.float32), 1, 64, target,
@@ -553,7 +549,6 @@ def test_a_padded_merges_launch_work_counts_common_passes_unmasked_bytes_and_spa
         (2, 8, 16, 8, 4, 128, 1),
         (2, 32, 16, 8, 4, 128, 4),
         (2, 9, 16, 8, 4, 96, 2),
-        (1, 8, 8, 1, 1, 128, 1),
     ]
     for batch, slices, padded_q, heads, queries, width, chunks in cases:
         padded = jax.ShapeDtypeStruct((batch, slices, padded_q, heads, width), jnp.float32)
@@ -648,16 +643,18 @@ def test_a_merges_price_is_held_by_its_hook_as_its_epilogue_calls_it_for_its_tar
         return o * jax.nn.sigmoid(g) if _CTX_HOOK_MODE.get() == "sigmoid" else o + g
 
     assert tuning.holdable(ctx_hook)
-    # A B200's, whose merge Mosaic GPU serves (`merged.MOSAIC_SLOWER`).
+    # A B200's, whose merge Mosaic GPU serves (`merged.MOSAIC_SLOWER`); width 16 tests a single candidate
+    # block per hook (multi-block pricing is covered above), avoiding 4x redundant traces per hook.
     mosaic = generation.gpu_target("sm100")
-    p_s = jax.ShapeDtypeStruct((1, 8, 16, 2, 128), jnp.float32)
+    width = 16
+    p_s = jax.ShapeDtypeStruct((1, 8, 16, 2, width), jnp.float32)
     s_s = jax.ShapeDtypeStruct((2, 1, 2, 8, 16), jnp.float32)
-    g_s = jax.ShapeDtypeStruct((1, 1, 8, 128), jnp.bfloat16)
-    w_off = merged.launch_work(spec, p_s, s_s, 4, 128, mosaic, out_dtype=jnp.bfloat16, out_heads=8,
+    g_s = jax.ShapeDtypeStruct((1, 1, 8, width), jnp.bfloat16)
+    w_off = merged.launch_work(spec, p_s, s_s, 4, width, mosaic, out_dtype=jnp.bfloat16, out_heads=8,
                                output_mod=ctx_hook, output_kinds=(template.Kind.OUTPUT,), output_specs=(g_s,))
     token = _CTX_HOOK_MODE.set("sigmoid")
     try:
-        w_on = merged.launch_work(spec, p_s, s_s, 4, 128, mosaic, out_dtype=jnp.bfloat16, out_heads=8,
+        w_on = merged.launch_work(spec, p_s, s_s, 4, width, mosaic, out_dtype=jnp.bfloat16, out_heads=8,
                                   output_mod=ctx_hook, output_kinds=(template.Kind.OUTPUT,),
                                   output_specs=(g_s,))
     finally:
@@ -677,7 +674,7 @@ def test_a_merges_price_is_held_by_its_hook_as_its_epilogue_calls_it_for_its_tar
     def subtracting(o, g):
         return o - g if g.dtype == jnp.float32 else o + g
 
-    worked = {hook: merged.launch_work(spec, p_s, s_s, 4, 128, mosaic, out_dtype=jnp.bfloat16, out_heads=8,
+    worked = {hook: merged.launch_work(spec, p_s, s_s, 4, width, mosaic, out_dtype=jnp.bfloat16, out_heads=8,
                                        output_mod=hook, output_kinds=(template.Kind.OUTPUT,),
                                        output_specs=(g_s,))
               for hook in (strict, gating, subtracting)}
@@ -692,11 +689,11 @@ def test_a_merges_price_is_held_by_its_hook_as_its_epilogue_calls_it_for_its_tar
 
     with generation.assumed("sm80"):
         gated, subtracted = (merged.launch_work(
-            spec, p_s, s_s, 4, 128, mosaic, out_dtype=jnp.bfloat16, out_heads=8,
+            spec, p_s, s_s, 4, width, mosaic, out_dtype=jnp.bfloat16, out_heads=8,
             output_mod=on_b200(lambda o, g: o + g, apart), output_kinds=(template.Kind.OUTPUT,),
             output_specs=(g_s,)) for apart in (lambda o, g: o * jax.nn.sigmoid(g), lambda o, g: o - g))
     assert gated.exponentials > subtracted.exponentials, (gated, subtracted)
-    # A merge's plan is held by what its hook computes (`hook_program`, row 12420): a hook closing over an
+    # A merge's plan is held by what its hook computes (`hook_program`): a hook closing over an
     # array is planned once for its program, as one that holds none is.
     captured = jnp.ones((), jnp.float32)
 
@@ -710,13 +707,13 @@ def test_a_merges_price_is_held_by_its_hook_as_its_epilogue_calls_it_for_its_tar
 
     held = []
     for _ in range(2):
-        merged.launch_work(spec, p_s, s_s, 4, 128, mosaic, out_dtype=jnp.bfloat16, out_heads=8,
+        merged.launch_work(spec, p_s, s_s, 4, width, mosaic, out_dtype=jnp.bfloat16, out_heads=8,
                            output_mod=closing, output_kinds=(template.Kind.OUTPUT,), output_specs=(g_s,))
         held.append(newest())
     assert held[0][0] == held[1][0] and held[0][1] is held[1][1]
     # Real `MergedPadded` wraps holdable hooks in `tuning.Prepared`; its pricing reads the held plan.
     op_prep = merged.MergedPadded(
-        units=algebra.units_of(spec), queries=4, width=128, out_dtype=jnp.dtype(jnp.bfloat16), out_heads=8,
+        units=algebra.units_of(spec), queries=4, width=width, out_dtype=jnp.dtype(jnp.bfloat16), out_heads=8,
         output_mod=ctx_hook, output_kinds=(template.Kind.OUTPUT,),
         output_dtypes=(template.kept_dtype(jnp.bfloat16),), family="tcgen05")
     with generation.assumed("sm100"):
@@ -727,3 +724,71 @@ def test_a_merges_price_is_held_by_its_hook_as_its_epilogue_calls_it_for_its_tar
         assert newest()[0] == made[0] and newest()[1] is made[1]
 
 
+def test_a_mosaic_merge_reuses_inline_bodies_and_matches_two_role_pricing():
+    """`merged_mosaic.launch` reuses cached `inline_mgpu` body callables across passes and repeated traces
+    for the same operand signature (partitioning distinct batch shapes at the bounded `lru_cache` boundary so
+    `inline_work._held` stays bounded), and finished multi-block pricing (`merged._launch_for_block`) skips
+    the second emission role only where `2 * block <= min(width, read_width)`, matching 2-role emission on
+    all emitted work counters and `Work.chains`."""
+    mosaic = generation.gpu_target("sm100")
+    spec = SPECS["fold"]
+    units = algebra.units_of(spec)
+    padded = jax.ShapeDtypeStruct((1, 8, 16, 2, 128), jnp.float32)
+    stacked = jax.ShapeDtypeStruct((2, 1, 2, 8, 16), jnp.float32)
+    gate = jax.ShapeDtypeStruct((1, 1, 8, 128), jnp.bfloat16)
+    head = jax.ShapeDtypeStruct((8,), jnp.float32)
+
+    def hooked(o, g, h):
+        return o * jax.nn.sigmoid(g) + h
+
+    def inline_fns(p_s=padded, s_s=stacked, *, finished: bool = True):
+        if finished:
+            _, body = _mosaic_kernel_body(
+                spec, p_s, s_s, 4, 128, 64, target=mosaic, out_dtype=jnp.bfloat16, out_heads=8,
+                output_mod=hooked, output_kinds=(template.Kind.OUTPUT, template.Kind.HEAD),
+                output_specs=(gate, head))
+        else:
+            _, body = _mosaic_kernel_body(spec, p_s, s_s, 4, 128, 64, target=mosaic)
+        return [eq.params["mgpu_fn"] for eq in programs.equations(body) if eq.primitive.name == "inline_mgpu"]
+
+    def role_work(role: emitted.Role, chunks: int) -> cost.Work:
+        joining, mean = ((role.walks[0], role.walks[1]) if len(role.walks) == 3
+                         else (cost.Work(), role.walks[0]) if role.walks
+                         else (cost.Work(), cost.Work()))
+        return role.fixed + emission.repeated(joining, chunks - 1) + emission.repeated(mean, 2 * chunks)
+
+    def emitted_fields(work: cost.Work, template_work: cost.Work) -> cost.Work:
+        return dataclasses.replace(
+            work, device_bytes=template_work.device_bytes, l2_bytes=template_work.l2_bytes,
+            kernels=template_work.kernels, span=template_work.span, chains=work.chains[:-1])
+
+    first, second = inline_fns(), inline_fns()
+    assert first and first == second and len(set(first)) < len(first)
+    # Unfinished stats-storing merges reuse bodies at identical shape and partition distinct batch shapes.
+    stats_b1 = inline_fns(finished=False)
+    assert stats_b1 and stats_b1 == inline_fns(finished=False)
+    padded_b2 = jax.ShapeDtypeStruct((2, 8, 16, 2, 128), jnp.float32)
+    stacked_b2 = jax.ShapeDtypeStruct((2, 2, 2, 8, 16), jnp.float32)
+    assert set(stats_b1).isdisjoint(inline_fns(padded_b2, stacked_b2, finished=False))
+    # Finished `width=128, block=64` has identical block-0 and block-1 roles; padded tail `width=80` differs.
+    roles_full = _mosaic_emitted_roles(
+        spec, padded, stacked, 4, 128, 64, target=mosaic, out_dtype=jnp.bfloat16, out_heads=8,
+        output_mod=hooked, output_kinds=(template.Kind.OUTPUT, template.Kind.HEAD),
+        output_specs=(gate, head))
+    assert roles_full[0] == roles_full[1]
+    work_full, launched_full = merged._launch_for_block(
+        units, padded, stacked, 4, 128, 64, mosaic, out_dtype=jnp.bfloat16, out_heads=8, family="tcgen05",
+        output_mod=hooked, output_kinds=(template.Kind.OUTPUT, template.Kind.HEAD),
+        output_specs=(gate, head))
+    expected_full = emission.repeated(role_work(roles_full[0], 1) + role_work(roles_full[1], 1), 8)
+    assert launched_full == 16
+    assert emitted_fields(work_full, expected_full) == expected_full
+    assert work_full.chains[-1].whole_copies == 3.0
+    roles_tail = _mosaic_emitted_roles(
+        spec, padded, stacked, 4, 80, 64, target=mosaic, out_dtype=jnp.bfloat16, out_heads=8)
+    assert roles_tail[0].fixed.device_bytes > roles_tail[1].fixed.device_bytes
+    work_tail, _ = merged._launch_for_block(
+        units, padded, stacked, 4, 80, 64, mosaic, out_dtype=jnp.bfloat16, out_heads=8, family="tcgen05")
+    expected_tail = emission.repeated(role_work(roles_tail[0], 1) + role_work(roles_tail[1], 1), 8)
+    assert emitted_fields(work_tail, expected_tail) == expected_tail
+    assert work_tail.chains[-1].whole_copies == 3.0

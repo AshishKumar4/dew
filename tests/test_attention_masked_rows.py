@@ -24,7 +24,7 @@ import numpy as np
 import pytest
 import tier_wire
 from arm_arithmetic import drawn_on_the_host
-from attention_oracle import attention_on_par, exact_value_and_grads, kept, packed_ids, qkv, value_and_grads
+from attention_oracle import attention_on_par, kept, packed_ids, qkv, value_and_grads
 from reference_error import FEWEST_SEEDS
 
 from dew.nn.attention import scaled_dot_product_attention
@@ -65,12 +65,11 @@ def run(implementation, case, dtype):
     query, key, value = qkv((2, 256, 4, 64), dtype)
     extra = {"max_segments": 4} if implementation == "flash" else {}
     found = value_and_grads(implementation, query, key, value, **structure, **extra)
-    truth = exact_value_and_grads(query, key, value, **structure)
     rows = dead_rows(structure, dead)
     assert rows.any()
     for name, array in zip(("output", "query gradient"), found[:2], strict=True):
         assert not np.any(array[rows]), f"{implementation} {case}: a row seeing no key has a nonzero {name}"
-    return query, key, value, structure, found, truth
+    return query, key, value, structure, found
 
 
 SEEDS = dict.fromkeys(CPU, 8)
@@ -160,13 +159,17 @@ def test_a_template_call_reads_a_row_of_no_mass_as_the_reference_path(masked):
     the dispatch states its spans' exclusion (`KeySpans.excluded`, row 14116): a backward that read an
     unmasked row of no mass as masked, or a masked one as unmasked, differs here."""
     def attended(implementation):
-        def attend(query, key, value, bias):
-            return scaled_dot_product_attention(query, key, value, bias=bias,
-                                                key_value_seq_lengths=HALF if masked else None,
-                                                implementation=implementation)
+        @jax.jit
+        def run_vjp(query, key, value, bias):
+            def attend(q, k, v, b):
+                return scaled_dot_product_attention(q, k, v, bias=b,
+                                                    key_value_seq_lengths=HALF if masked else None,
+                                                    implementation=implementation)
 
-        out, pull = jax.vjp(attend, *_massless_operands())
-        return out, *pull(jnp.ones_like(out))
+            out, pull = jax.vjp(attend, query, key, value, bias)
+            return out, *pull(jnp.ones_like(out))
+
+        return run_vjp(*_massless_operands())
 
     found, expected = attended("template"), attended("reference")
     row = np.asarray(found[0], np.float32)[0, 3, 1]

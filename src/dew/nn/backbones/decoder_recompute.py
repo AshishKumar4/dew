@@ -101,18 +101,24 @@ def marked_residuals(decoder: CausalTransformer) -> frozenset[str]:
     """The `RESIDUALS` this decoder's layers can mark: each layer's mixer kind's
     (`MixerBase.marks`, every name where a kind does not say) and, where a layer, its
     gated cross-attention, a prediction depth or the drafter has a feed-forward, its
-    (`MLP_RESIDUALS`, the dense MLP's and the experts' alike)."""
+    (`MLP_RESIDUALS`, the dense MLP's and the experts' alike); and where its blocks norm each sublayer's
+    input, those norms' outputs (`Residual.NORMED`, `decoder_block.prenormed`)."""
     types = decoder.per_layer_types
     kinds = decoder.layer_kinds(types)
     mixers = [kind.mixer or decoder.mixer for kind in kinds.values()]
     if any(mixer is not None and mixer.marks() is None for mixer in mixers):
         return frozenset(RESIDUALS)
     default = AttentionMixer.residuals or ()
-    feeds = (any(spec.routed or spec.width or spec.cross is not None
-                 for spec in decoder.layer_specs(types, kinds, decoder.layer_mixer))
-             or decoder.num_nextn_predict_layers or decoder.dspark is not None)
+    specs = decoder.layer_specs(types, kinds, decoder.layer_mixer)
+    # A prediction depth's and the drafter's blocks each norm their attention's and feed-forward's inputs.
+    drafts = bool(decoder.num_nextn_predict_layers or decoder.dspark is not None)
+    feeds = any(spec.routed or spec.width or spec.cross is not None for spec in specs) or drafts
     marked = (default if mixer is None else mixer.marks() or () for mixer in mixers)
-    return frozenset(MLP_RESIDUALS if feeds else ()).union(*marked)
+    # A pre-norm runs where a layer norms its attention's input or has a feed-forward of its own.
+    normed = decoder.pre_norms and (drafts or any(spec.attention_norm or spec.routed or spec.width
+                                                  for spec in specs))
+    names = (*((Residual.NORMED,) if normed else ()), *(MLP_RESIDUALS if feeds else ()))
+    return frozenset(names).union(*marked)
 
 
 def restored[D: CausalTransformer](decoder: D, record: JSON) -> D:

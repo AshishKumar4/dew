@@ -1906,26 +1906,26 @@ def finished_rows(spec: Forward, state: Partial, *, initial: bool) -> tuple[jax.
     return m, power2(state.total, state.scale.exponent, reach=TWO_FACTOR_REACH)
 
 
+def finished_quotient(spec: Forward, state: Partial, *,
+                      held: bool = False, hooked: bool = False) -> jax.Array:
+    """The settled fp32 quotient `[bq, Dv]` before any output hook (`finish` without `finished_rows`)."""
+    acc, total = dropped_total(spec, state.acc, state.total)
+    state = state._replace(acc=acc, total=total)
+    bound = jnp.float32 if held else spec.largest
+    out = quotient(lambda acc: _derived_output(spec, state._replace(acc=acc)), state.acc, state.total,
+                   held=bound)
+    return settled_store(spec, out, state.acc, state.total, hooked=hooked, held=bound)
+
+
 def finish(spec: Forward, state: Partial, *, initial: bool, output_mod: Callable | None = None,
            output_params: tuple[jax.Array, ...] = (), normalized: bool = False, held: bool = False
            ) -> tuple[jax.Array, jax.Array, jax.Array]:
-    """The block's output `[bq, Dv]` fp32 (its weighted values over its denominator, zero for a query
-    that saw nothing and started from no state, then the output hook) and its residual rows
-    rows (`finished_rows`); the output is the derived forms' ratio (`_derived_output`), which a scaled walk's
-    rows' scale leaves (both its sums are at it). A `normalized` state's sums are its output already (a
-    merge of finished states, `finished_merged`): zero where it holds no mass. Where its arithmetic flushes
-    a subnormal result (XLA's CPU, `bodies.subnormals`), its ratio is `quotient`'s, held at the values'
-    largest (`Forward.largest`), or at fp32's where `held` (an fp32 call's walk, `quotient`)."""
+    """The block's fp32 output `[bq, Dv]` (`finished_quotient` or normalized `acc`) and residual rows."""
     m, denominator = finished_rows(spec, state, initial=initial)
     if normalized:
         out = jnp.where(expand(means.holding(state.total), state.acc), state.acc, 0.0)
     else:
-        acc, total = dropped_total(spec, state.acc, state.total)
-        state = state._replace(acc=acc, total=total)
-        bound = jnp.float32 if held else spec.largest
-        out = quotient(lambda acc: _derived_output(spec, state._replace(acc=acc)), state.acc, state.total,
-                       held=bound)
-        out = settled_store(spec, out, state.acc, state.total, hooked=output_mod is not None, held=bound)
+        out = finished_quotient(spec, state, held=held, hooked=output_mod is not None)
     if output_mod is not None:
         out = output_mod(out, *map(kept_value, output_params))
     return out, m, denominator

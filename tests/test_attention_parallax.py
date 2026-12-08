@@ -114,7 +114,7 @@ def _second_of(call, second: float, second_key: float):
 
 
 WITNESSES = {
-    # Train 1407's review of the native Parallax (a4e57bf1f), each P0's own.
+    # Native Parallax edge cases: overflow, cancellation, and softmax tails.
     "an overflowing second product's one key": lambda: _second_of(_one_key(0.0, 1.0), 2.0 ** 100, 2.0 ** 40),
     "signed second weights at fp32's ends": lambda: _witness((0.0, 0.0), (2.0 ** 127, -(2.0 ** 127)),
                                                              (8.0, 8.0)),
@@ -129,32 +129,31 @@ WITNESSES = {
     # second at 0.
     "a tile's tail across tiles": lambda: _witness(
         (-128.0,) * 128 + (0.0,) * 128, (2.0 ** 126,) + (0.0,) * 255, (1.0,) + (0.0,) * 255),
-    # Train 1407's review of the moments' walk (0a1a346c2): a centre's low word across an empty tile, a
+    # Moments' walk edge cases: a centre's low word across an empty tile, a
     # value's softmax tail, and values' weights past fp32 under a small cotangent.
     "a centre's low word across an empty tile": lambda: _witness(
         (0.0,) * 129, (2.0 ** 25, 2.0 ** 25 + 4) + (0.0,) * 127, (0.0, 1.0) + (0.0,) * 127, visible=2),
     "a value's softmax tail": lambda: _witness((0.0, -128.0), (0.0, 0.0), (0.0, 2.0 ** 127)),
     "values' weights past fp32 under a small cotangent": lambda: _witness(
         (0.0, 0.0), (0.0, 2.0 ** 40), (0.0, 2.0 ** -100), second=2.0 ** 100),
-    # Its review of 68a95bc01: a tile's share past 1 (128 keys at -128) over values of `2^127`.
+    # A tile's share past 1 (128 keys at -128) over values of `2^127`.
     "a tile's value tail across tiles": lambda: _witness(
         (-128.0,) * 128 + (0.0,), (0.0,) * 129, (2.0 ** 127,) * 128 + (0.0,)),
-    # Its review of aea29e3fb: a cross term decayed by `e^-256` and raised by `2^254` (one live key a tile,
+    # A cross term decayed by `e^-256` and raised by `2^254` (one live key a tile,
     # the first tile's others weighing nothing), and a tail's values' weight under a cotangent of `2^127`.
     "a cross term decayed past fp32": lambda: _witness(
         (-256.0,) + (-10000.0,) * 127 + (0.0,), (2.0 ** 127,) + (0.0,) * 128, (2.0 ** 127,) + (0.0,) * 128),
     "a tail's values' weight under a large cotangent": lambda: _witness((0.0, -128.0), (0.0, 0.0),
                                                                         (0.0, 0.0)),
-    # Its review of 0fafa2dcb: a tail's values' weight past fp32 under a small cotangent.
+    # A tail's values' weight past fp32 under a small cotangent.
     "a tail's values' weight past fp32 under a small cotangent": lambda: _witness(
         (0.0, -81.0), (0.0, 2.0 ** 125), (0.0, 0.0), second=2.0 ** 125),
-    # Train 1444's review of ef337c837: a tail's second product of `2^200` in the centre, `2^200 e^-128`,
+    # A tail's second product of `2^200` in the centre, `2^200 e^-128`,
     # the dominant value's cotangent `(1 + c) / (1 + e^-128)`, about 41335.
     "a tail's second product in the centre": lambda: _witness((0.0, -128.0), (0.0, 2.0 ** 100), (0.0, 0.0),
                                                               second=2.0 ** 100),
 }
-"""Calls whose output float64 holds and fp32 can: each a finding of train 1407's reviews of the native
-Parallax (a4e57bf1f) and of the moments' walk."""
+"""Calls whose output float64 holds and fp32 can: edge witnesses for native Parallax and the moments' walk."""
 
 
 def _centred64(spans):
@@ -186,10 +185,10 @@ def test_a_subnormal_term_decays_and_raises_before_it_rounds():
     """`attention_parallax.exp_scaled` of fp32 subnormals raised back into the normal range: `2^-149` by
     `2^149` is 1 and `3 · 2^-149` by `2^148` is 1.5, their bits read before any multiply (a flushing
     backend's, XLA's CPU, reads a subnormal operand as 0) and every power applied at once, where halving it
-    first rounded `2^-149` to 0 (train 1478's K-F2). The least normal's neighbour below `2^-125`
+    first rounded `2^-149` to 0. The least normal's neighbour below `2^-125`
     (`0x00ffffff`) raised by `2^253` is fp32's largest: halved first it rounds up to `2^-126` on a backend
-    that keeps subnormals, whose `2^254` overflowed (the confirm review of 0e164c5af8), which only such a
-    backend shows (tests/test_gpu_attention.py runs this on a GPU)."""
+    that keeps subnormals, whose `2^254` overflows, which only such a backend shows
+    (tests/test_gpu_attention.py runs this on a GPU)."""
     least = jnp.float32(2.0 ** -149)
     assert float(attention_parallax.exp_scaled(least, jnp.float32(0.0), 149)) == 1.0
     assert float(attention_parallax.exp_scaled(jnp.float32(3 * 2.0 ** -149), jnp.float32(0.0), 148)) == 1.5

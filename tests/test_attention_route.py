@@ -464,6 +464,7 @@ def _terms(case: dict):
     draw `(query, key, value, sinks, dout)` for GPU prepare."""
     queries, keys = geometry(case)
 
+    @jax.jit
     def terms(query, key, value, sinks, dout):
         spans = template.spans(queries, keys, ROWS, **arguments(case))
         keep = template.dense(spans)[:, None]
@@ -684,8 +685,7 @@ def test_the_route_takes_score_hooks_the_initial_state_and_an_output_hook():
                     "the route's output hook", seeds=FEWEST_SEEDS, truth_fn=with_gradients(truth))
 
 
-@pytest.mark.parametrize("form", attention_route.FORMS)
-def test_an_output_hook_reads_the_normalized_output_before_it_narrows(form):
+def test_an_output_hook_reads_the_normalized_output_before_it_narrows():
     """A bfloat16 call's output hook reads the normalized output in fp32 and the output narrows once after
     it, as the template's contract takes it (`reference`): four keys of zero logits over values 1, 1, 1 and
     1 + 2^-7 in one column, whose mean 1 + 2^-9 a bfloat16 reads as 1, under a hook taking that column to
@@ -696,6 +696,7 @@ def test_an_output_hook_reads_the_normalized_output_before_it_narrows(form):
     as the backward's launches take it."""
     shape = (1, 4, 1, 16)
     spans = template.spans(shape[1], shape[1], shape[0], causal=False)
+    forms = tuple(attention_route.FORMS)
 
     def hook(out, gate):
         return out.at[:, 0].set(gate[:, 0] / (out[:, 0] - 1))
@@ -703,11 +704,12 @@ def test_an_output_hook_reads_the_normalized_output_before_it_narrows(form):
     def hooked(gate):
         return template.Hooks(output=Hook(hook, (Side(gate, template.Kind.OUTPUT),)))
 
-    def ours(query, key, value, gate):
-        return attention_route.attend(query, key, value, spans, hooked(gate), accurate=form == "accurate")
-
-    def contract(query, key, value, gate):
-        return template.reference(query, key, value, spans, hooked(gate))
+    arms = {form: with_gradients(lambda query, key, value, gate, acc=form == "accurate":
+                                 attention_route.attend(query, key, value, spans, hooked(gate),
+                                                        accurate=acc))
+            for form in forms}
+    ref = with_gradients(lambda query, key, value, gate:
+                         template.reference(query, key, value, spans, hooked(gate)))
 
     def draw(seed):
         values, signs, powers, cotangent = jax.random.split(jax.random.key(seed), 4)
@@ -718,25 +720,25 @@ def test_an_output_hook_reads_the_normalized_output_before_it_narrows(form):
         return (zeros, zeros, value.at[0, 3, 0, 0].add(2 ** -7), gate,
                 jax.random.normal(cotangent, shape, jnp.bfloat16))
 
-    assert_as_exact(jax.jit(with_gradients(ours)), jax.jit(with_gradients(contract)), draw,
-                    f"an output hook past a {form} bfloat16 call", seeds=FEWEST_SEEDS)
+    assert_as_exact(jax.jit(lambda *xs: {form: fn(*xs) for form, fn in arms.items()}),
+                    jax.jit(lambda *xs: dict.fromkeys(forms, ref(*xs))), draw,
+                    "an output hook past fast and accurate bfloat16 calls", seeds=FEWEST_SEEDS)
 
 
-@pytest.mark.parametrize("form", attention_route.FORMS)
-def test_an_output_hooks_cotangent_past_float16_holds(form):
+def test_an_output_hooks_cotangent_past_float16_holds():
     """A float16 call's output hook whose cotangent passes float16's largest, which the backward's launches
     take it at: 32 keys of zero logits over values of 1 + 2^-10 in one column under a hook of 1 / (o - 1)
     there, a unit cotangent `-2^20` past it, each key's value gradient `-2^15`, finite as the reference's
-    (it read inf, row 15224's second review). Its output and gradients on par with the reference (check 1)."""
+    instead of overflowing to inf. Its output and gradients are on par with the reference (check 1)."""
     shape, keys = (1, 1, 1, 16), 32
     spans = template.spans(shape[1], keys, shape[0], causal=False)
     hooks = template.Hooks(output=Hook(lambda out: out.at[:, 0].set(1 / (out[:, 0] - 1))))
+    forms = tuple(attention_route.FORMS)
 
-    def ours(query, key, value):
-        return attention_route.attend(query, key, value, spans, hooks, accurate=form == "accurate")
-
-    def contract(query, key, value):
-        return template.reference(query, key, value, spans, hooks)
+    arms = {form: with_gradients(lambda query, key, value, acc=form == "accurate":
+                                 attention_route.attend(query, key, value, spans, hooks, accurate=acc))
+            for form in forms}
+    ref = with_gradients(lambda query, key, value: template.reference(query, key, value, spans, hooks))
 
     def draw(seed):
         width = (shape[0], keys, 1, shape[3])
@@ -744,12 +746,12 @@ def test_an_output_hooks_cotangent_past_float16_holds(form):
         return (jnp.zeros(shape, jnp.float16), jnp.zeros(width, jnp.float16), value,
                 jnp.ones(shape, jnp.float16))
 
-    assert_as_exact(jax.jit(with_gradients(ours)), jax.jit(with_gradients(contract)), draw,
-                    f"an output hook's cotangent past a {form} float16 call", seeds=FEWEST_SEEDS)
+    assert_as_exact(jax.jit(lambda *xs: {form: fn(*xs) for form, fn in arms.items()}),
+                    jax.jit(lambda *xs: dict.fromkeys(forms, ref(*xs))), draw,
+                    "an output hook's cotangent past fast and accurate float16 calls", seeds=FEWEST_SEEDS)
 
 
-@pytest.mark.parametrize("form", attention_route.FORMS)
-def test_an_output_hooks_small_cotangents_hold_beside_large_ones(form):
+def test_an_output_hooks_small_cotangents_hold_beside_large_ones():
     """A float16 call's output hook raising one column by 2^32, its cotangent there past float16's largest,
     beside another column's cotangent of 2^-13: the value's gradient in that column `2^-15`, a float16
     subnormal, as the reference's (the whole cotangent taken beneath the large column's power read it 0, row
@@ -757,6 +759,7 @@ def test_an_output_hooks_small_cotangents_hold_beside_large_ones(form):
     shape, keys = (1, 1, 1, 16), 4
     spans = template.spans(shape[1], keys, shape[0], causal=False)
     hooks = template.Hooks(output=Hook(lambda out: out.at[:, 0].multiply(2.0 ** 32)))
+    forms = tuple(attention_route.FORMS)
 
     def value_gradient(call):
         def gradient(query, key, value, cotangent):
@@ -764,8 +767,10 @@ def test_an_output_hooks_small_cotangents_hold_beside_large_ones(form):
             return pull(cotangent)[0][..., 1:]
         return gradient
 
-    def ours(query, key, value, spans, hooks):
-        return attention_route.attend(query, key, value, spans, hooks, accurate=form == "accurate")
+    arms = {form: value_gradient(lambda q, k, v, sp, hk, acc=form == "accurate":
+                                 attention_route.attend(q, k, v, sp, hk, accurate=acc))
+            for form in forms}
+    ref = value_gradient(template.reference)
 
     def draw(seed):
         width = (shape[0], keys, 1, shape[3])
@@ -773,8 +778,9 @@ def test_an_output_hooks_small_cotangents_hold_beside_large_ones(form):
         cotangent = jnp.zeros(shape, jnp.float16).at[0, 0, 0, 0].set(1).at[0, 0, 0, 1].set(2 ** -13)
         return jnp.zeros(shape, jnp.float16), jnp.zeros(width, jnp.float16), value, cotangent
 
-    assert_as_exact(jax.jit(value_gradient(ours)), jax.jit(value_gradient(template.reference)), draw,
-                    f"an output hook's small cotangents beside large ones in a {form} float16 call",
+    assert_as_exact(jax.jit(lambda *xs: {form: fn(*xs) for form, fn in arms.items()}),
+                    jax.jit(lambda *xs: dict.fromkeys(forms, ref(*xs))), draw,
+                    "an output hook's small cotangents beside large ones in fast and accurate float16 calls",
                     seeds=FEWEST_SEEDS)
 
 
@@ -1066,7 +1072,7 @@ def test_an_output_residual_mosaic_call_keeps_only_batch_led_output_and_row_stat
 
     from dew.nn.kernels import generation
     from dew.nn.kernels.templates.outputs import OUTPUT_DIMS
-    from dew.nn.residuals import Residual
+    from dew.nn.residuals import Residual, recomputing
 
     rows, tokens, heads, width = 2, 128, 2, 64
     spans = template.spans(tokens, tokens, rows, causal=True)
@@ -1083,12 +1089,60 @@ def test_an_output_residual_mosaic_call_keeps_only_batch_led_output_and_row_stat
             attended, policy=jax.checkpoint_policies.save_only_these_names(Residual.ATTENTION_KEPT))
         replaying = jax.checkpoint(attended, policy=jax.checkpoint_policies.nothing_saveable)
         given = ("from the argument", "from a constant")
-        held = sorted((aval.shape, aval.dtype) for aval, source in saved_residuals(saving, spec, spec, spec)
-                      if isinstance(aval, ShapedArray) and not source.startswith(given))
         expected = sorted([((rows, tokens, heads, width), jnp.dtype(jnp.bfloat16)),
                            ((rows, heads, tokens), jnp.dtype(jnp.float32)),
                            ((rows, heads, tokens), jnp.dtype(jnp.float32))])
-        assert held == expected, held
+        # Reuse ONE cached jax.checkpoint callable across every replay and retention scope to prove
+        # `dew._cache.REMATTED` keys JAX's trace cache on both replay entry and ATTENTION_KEPT retention.
+        shared_checked = jax.checkpoint(
+            attended, policy=jax.checkpoint_policies.save_only_these_names(Residual.ATTENTION_KEPT))
+
+        def saved_under(recomputed, retained, *, rematted: bool = False):
+            with recomputing(recomputed, retained=retained, rematted=rematted):
+                return sorted(
+                    (aval.shape, aval.dtype)
+                    for aval, source in saved_residuals(shared_checked, spec, spec, spec)
+                    if isinstance(aval, ShapedArray) and not source.startswith(given))
+
+        for recomputed, retained, rematted in (
+                (None, (), False),
+                ((), (), False),
+                ((Residual.DELTA_MEMORY, Residual.LOG_LINEAR_LEVELS), (), False),
+                ((Residual.GATED_PRODUCT,), (), False),
+                ((Residual.ATTENTION_KEPT,), (), False),
+                ((Residual.GATED_PRODUCT,), (Residual.Q_PROJ, Residual.ATTENTION_KEPT), True)):
+            held = saved_under(recomputed, retained, rematted=rematted)
+            assert held == expected, (recomputed, retained, rematted, held)
+        for recomputed, retained in (
+                ((Residual.GATED_PRODUCT,), (Residual.Q_PROJ, Residual.GATE_PROJ)),
+                ((), ())):
+            held = saved_under(recomputed, retained, rematted=True)
+            assert ((rows, heads, tokens, width), jnp.dtype(jnp.float32)) in held, (
+                recomputed, retained, held)
+        # Re-enter ATTENTION_KEPT-retained replay after non-retained replay on the same cached callable:
+        assert saved_under((Residual.GATED_PRODUCT,), (Residual.Q_PROJ, Residual.ATTENTION_KEPT),
+                           rematted=True) == expected
+
+        # Public recompute-only policies run DecoderBlock._forward without nn.remat and must keep compact
+        # _OutputResiduals even when naming GATED_PRODUCT or ATTENTION_KEPT.
+        from dew.nn.backbones.causal_transformer import CausalTransformer
+        from dew.nn.backbones.decoder_block import RematPolicy
+
+        token_spec = jax.ShapeDtypeStruct((rows, tokens), jnp.int32)
+        for recompute_names in ((Residual.GATED_PRODUCT,), (Residual.ATTENTION_KEPT,)):
+            model = CausalTransformer(
+                vocab_size=64, emb_features=heads * width, num_layers=1, num_heads=heads,
+                num_kv_heads=heads, head_dim=width, mlp_features=heads * width * 2,
+                max_seq_len=tokens, dtype="bfloat16", remat=RematPolicy(recompute=recompute_names))
+            variables = jax.eval_shape(model.init, jax.random.key(0), token_spec)
+            checked = jax.checkpoint(
+                lambda params, ids, m=model: m.apply(params, ids, train=True),
+                policy=jax.checkpoint_policies.save_only_these_names(Residual.ATTENTION_KEPT))
+            held = sorted(
+                (aval.shape, aval.dtype)
+                for aval, source in saved_residuals(checked, variables, token_spec)
+                if isinstance(aval, ShapedArray) and not source.startswith(given))
+            assert held == expected, (recompute_names, held)
 
         def launches_of_backward(form):
             traced = jax.make_jaxpr(
@@ -1107,3 +1161,56 @@ def test_an_output_residual_mosaic_call_keeps_only_batch_led_output_and_row_stat
                 declared = json.loads((eqn.ctx.xla_metadata or {})[OUTPUT_DIMS])
                 assert len(declared) == len(eqn.outvars) and all(
                     dims and dims[0] == [[0, 0]] for dims in declared), declared
+
+
+def test_recomputed_attention_does_not_hold_output_live_at_mlp_backward_peak():
+    """Under a save-based remat rung that recomputes attention without retaining `Residual.ATTENTION_KEPT`,
+    a compiled multi-layer gated transformer step keeps recomputed attention outputs off the peak live buffer
+    set instead of hoisting them ahead of MLP backward (row 15878)."""
+    from token_support import token_rows
+
+    from dew.distributed.placement import Layout
+    from dew.nn.backbones.causal_transformer import CausalTransformer
+    from dew.nn.backbones.decoder_block import REMAT_POLICIES
+    from dew.nn.kernels.generation import compile_only_gpus
+    from dew.nn.residuals import Residual
+    from dew.objectives.lm import LMObjective
+    from dew.optim import AdamW, OptimConfig
+    from dew.training import MeshSpec, Trainer, TrainerAdvanced, ahead as ahead_mod
+    from dew.training.live_buffers import peak_live
+
+    model = CausalTransformer(
+        vocab_size=256,
+        emb_features=2560,
+        num_layers=2,
+        num_heads=16,
+        num_kv_heads=4,
+        head_dim=256,
+        mlp_features=9216,
+        max_seq_len=12288,
+        dtype="bfloat16",
+        qk_norm=True,
+        output_gate=True,
+        remat=REMAT_POLICIES["minimal_with_delta_proj_scan_and_conv"],
+    )
+    trainer = Trainer(
+        LMObjective(model, 12288),
+        OptimConfig(optimizer=AdamW(), lr=1e-3).build(None),
+        key=jax.random.key(0),
+        mesh=MeshSpec().build(compile_only_gpus("sm90", 1, 96 * 2**30)),
+        advanced=TrainerAdvanced(layout=Layout(min_shard=2560)),
+        split=2,
+    )
+    batch = token_rows(256, 2, 12289)
+    with ahead_mod._targeted(trainer, batch, what="compile_ahead",
+                             platforms=(frozenset({"gpu"}),)) as targeted:
+        planned = trainer._compiled_plan(
+            targeted.start.abstract, ahead_mod.step_batch(trainer, batch),
+            None, placed=targeted.start.placed_variables)
+    live = peak_live(planned.executable) or ()
+
+    assert any(Residual.GATE_PROJ in b.names for b in live), live
+    offending = [b for b in live
+                 if b.kind != "parameter" and (Residual.ATTENTION_OUTPUT in b.names
+                                               or Residual.CONTEXT in b.names)]
+    assert not offending, offending

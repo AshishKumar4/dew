@@ -1,7 +1,7 @@
 """Terms an attention layer computes from its own input beside its queries, keys and values: a head's
 max-L2 clip (`QKClip`), a query's log-ratio temperature (`log_ratio_scale`), and an input-conditioned
 relative-position bias (`RelativeBias`), each general and each its own field of the attention mixer
-(`dew.nn.mixers.attention.Attention`; theme M71).
+(`dew.nn.mixers.attention.Attention`).
 """
 
 from __future__ import annotations
@@ -40,13 +40,13 @@ class QKClip:
 def clipped(x: jax.Array, threshold: float, eps: float, scale: jax.Array | None = None) -> jax.Array:
     """`x` `[..., D]` times `scale` `[..., D]` where given, its last axis's L2 length clipped to at most
     `threshold` (`QKClip`): `x * min(threshold / (|x| + eps), 1)`, in at least fp32 and returned in `x`'s
-    dtype. A head whose D squares' sum cannot overflow, past which its largest component lies beyond 2^cut
-    (`_bound`), computes the formula as written, its derivatives JAX's of it at every order; a larger one
-    (row 13137: 1e20's square is fp32's infinity) takes its length over a scaled copy (`_giant`). Each
+    dtype. A head whose D squares' sum cannot overflow (largest component within `2^cut`) computes the
+    formula as written, its derivatives JAX's of it at every order; a larger one (e.g. `1e20`, whose square
+    overflows fp32) takes its length over a scaled copy (`_giant`). Each
     branch reads the other's head as zero, so neither's derivative reaches the other's."""
     wide = at_least_fp32(x.dtype)
     x_wide = x.astype(wide) if scale is None else x.astype(wide) * scale.astype(wide)
-    cut = _bound(x_wide)
+    cut = (jnp.finfo(x_wide.dtype).maxexp - x_wide.shape[-1].bit_length()) // 2 - 1
     giant = jax.lax.stop_gradient(jnp.max(jnp.abs(x_wide), axis=-1, keepdims=True) > 2.0 ** cut)
     ordinary = jnp.where(giant, 0, x_wide)
     squared = jnp.sum(jnp.square(ordinary), axis=-1, keepdims=True)
@@ -61,12 +61,6 @@ def clipped(x: jax.Array, threshold: float, eps: float, scale: jax.Array | None 
     factor = jnp.where(giant, reduced, jnp.asarray(1, wide))
     clipped_giant = _giant(jnp.where(giant, x_wide, 0), factor, threshold, eps)
     return jnp.where(giant, clipped_giant, plain).astype(x.dtype)
-
-
-def _bound(x: jax.Array) -> int:
-    """`cut` = (maxexp - bits(D)) // 2 - 1 of `x`'s dtype and width D: the exponent of the largest component
-    whose head's D squares sum within range."""
-    return (jnp.finfo(x.dtype).maxexp - x.shape[-1].bit_length()) // 2 - 1
 
 
 def _scaled(x: jax.Array, factor: jax.Array) -> tuple[jax.Array, jax.Array]:
@@ -96,14 +90,10 @@ def _giant_primal(x: jax.Array, factor: jax.Array, threshold: float, eps: float)
     return jnp.where(gain >= tiny, x * gain, small)
 
 
-def _plain_share(eps: jax.Array, factor: jax.Array, denominator: jax.Array) -> jax.Array:
-    return eps * factor / denominator
-
-
 def _exact_share(eps: jax.Array, factor: jax.Array, denominator: jax.Array) -> jax.Array:
-    # The plain quotient where its scaled epsilon and the quotient are both normal; a subnormal `eps s`,
-    # rounded before its division, the balanced one's (row 13260's review).
-    plain = _plain_share(eps, factor, denominator)
+    # Plain quotient when both `eps * factor` and the quotient stay normal; balanced otherwise so a subnormal
+    # `eps * factor` does not round before dividing.
+    plain = eps * factor / denominator
     return jnp.where(normal(eps * factor) & normal(plain), plain,
                      balanced(eps, (factor,), (denominator,)))
 
@@ -116,7 +106,7 @@ _epsilon_share = contracted("test_a_giant_heads_clip_holds_every_order")(
     surrogate(_exact_share, as_plain(_ranged_share), symbolic_zeros=True))
 """A giant head's epsilon share `eps s / (|y| + eps s)` (`_giant_jvp`): valued range-safe, every operand of
 its balanced quotient held (no derivative is taken of a surrogate's value), differentiated as a ranged
-product (`binades.ranged_product`), its derivative in the length live at every order (rows 13260, 13232)."""
+product (`binades.ranged_product`), keeping its derivative in the length live at every order."""
 
 
 def _giant_jvp(threshold: float, eps: float, primals, tangents):
@@ -128,8 +118,8 @@ def _giant_jvp(threshold: float, eps: float, primals, tangents):
     (no tangent). Its contract: the first derivative finite and exact across the format's range, the head's
     and the seed's at any size (`_giant_map`: the seed over its head's largest binade, which is set back last
     with the gain), but for a component or a product of terms below the normal range relative to the head
-    (`2^-126` of its largest in fp32), which flushes as any norm of a scaled head does (row 13152); every
-    higher order the map's ranged form's (`_giant_ranged`, row 13232)."""
+    (`2^-126` of its largest in fp32), which flushes as any norm of a scaled head does; every
+    higher order uses the map's ranged form (`_giant_ranged`)."""
     from .kernels.generation import linear_map
 
     (x, factor), (tangent, _) = primals, tangents
@@ -140,7 +130,7 @@ def _giant_jvp(threshold: float, eps: float, primals, tangents):
     # Epsilon's relative share `eps s / (|y| + eps s)`: its plain quotient where that is normal, else over
     # the operands' significands (`binades.balanced`: `eps s` alone may be subnormal where the share is not,
     # epsilon 2^-62 beside a head 2^62), differentiated as a ranged product, so its derivative in the length
-    # is live (row 13260).
+    # stays live.
     radial_share = (1 - share) + share * _epsilon_share(jnp.full_like(denominator, eps), factor, denominator)
     residuals = (scaled / jnp.where(length > 0, length, 1), radial_share, ratio,
                  jnp.full_like(denominator, threshold), factor, denominator)
@@ -154,15 +144,14 @@ def _giant_apply(residuals, tangent):
 
 def _giant_value(direction, radial_share, ratio, threshold, factor, denominator, tangent):
     """`_giant_map`'s value: the seed in two parts, each over its own largest binade (`binades.binade_parts`,
-    exact, so its projection `u . dx` and its parts stay in range whatever its size: four seeds `2^127` along
-    four channels of a head, row 13232's (d); `[-7/4, 5/4, 5/4, 5/4] 2^127`'s `dx - u (u . dx)`, its (f); and
-    a seed `2^-30` beside one `2^127` keeps its share, across and along the head), each part's map its part
-    across the head `t_k sum_{j != k} u_j^2 - u_k sum_{j != k} u_j t_j` (`_others`: `1 - u_k^2` taken as the
-    other components' squares, which keep it where `u_k` rounds near one, `[2^62, 2^42, ...]` along its first
-    axis, its (g)) and its part along it weighed by its share, the gain applied and its binade set back at
-    once over the operands' significands (`binades.balanced`): `g` where it is normal, else `threshold s /
-    (|y| + eps s)` as its factors (four channels of `2^127` under 2, a tangent `2^127` across: row 13169). A
-    non-finite seed's own product, IEEE's."""
+    exact, so its projection `u . dx` and its parts stay in range whatever its size: e.g. four seeds `2^127`
+    along four channels of a head, `[-7/4, 5/4, 5/4, 5/4] 2^127`'s `dx - u (u . dx)`, and a seed `2^-30`
+    beside one `2^127` keeping its share across and along the head), each part's map its part across the head
+    `t_k sum_{j != k} u_j^2 - u_k sum_{j != k} u_j t_j` (`_others`: `1 - u_k^2` taken as the other components'
+    squares, which keep precision where `u_k` rounds near one, e.g. `[2^62, 2^42, ...]`) and its part along it
+    weighed by its share, the gain applied and its binade set back at once over the operands' significands
+    (`binades.balanced`): `g` where it is normal, else `threshold s / (|y| + eps s)` as its factors (e.g. four
+    channels of `2^127` under 2 with a `2^127` tangent across). A non-finite seed's own product, IEEE's."""
     others = _others(direction * direction)
     gain = jnp.minimum(ratio, 1)
     whole = normal(gain)
@@ -195,7 +184,7 @@ def _giant_ranged(direction, radial_share, ratio, threshold, factor, denominator
     (`_giant_value`'s, the radial share `c`), the seed one operand (its own part through the identity, the
     other components' squares a group of their own beside it) and every factor apart from its binade, the
     terms landed once, so a derivative of the map in its operands or its seed (a higher order of the clip)
-    forms no term past the range its sum does not reach (row 13232). The gain clipping `threshold s / (|y| +
+    forms no term past the range its sum does not reach. The gain clipping `threshold s / (|y| +
     eps s)` as its factors; at a tie the min's, one, its derivative half the ratio's (JAX's); unclipped the
     seed itself."""
     from .kernels.templates.scaled_contraction import contract
@@ -282,7 +271,7 @@ def relative_logits(states: jax.Array, bank: jax.Array, query_places: jax.Array,
 def _relative_read(states: jax.Array, bank: jax.Array, distance: jax.Array) -> jax.Array:
     """Each query's relative states `states` `[B, Q, H, rank]` against `bank` `[rank, extent]` in at least
     fp32, read at each of its columns' `distance` `[B or 1, Q, C]` (int32) and zero outside `[0, extent)`:
-    `[B, H, Q, C]`, the one projection and lookup `relative_logits` and `relative_band` share (row 13256)."""
+    `[B, H, Q, C]`, the one projection and lookup `relative_logits` and `relative_band` share."""
     extent = bank.shape[-1]
     wide = at_least_fp32(jnp.result_type(states, bank))
     profile = computed_einsum("bqhr,re->bhqe", states, bank, dtype=wide)
@@ -299,7 +288,7 @@ class RelativeTerms:
     states `states` `[B, Q, H, rank]` against `bank` `[rank, extent]`, its queries and keys at their
     indices from the first key (a whole call's own tokens, `query_slots` and `key_slots` their slots):
     its band (`relative_band`) for the template, its writing out (`relative_logits`) for every other
-    route, each formed only where a route reads it (row 13503)."""
+    route, each formed only where a route reads it."""
 
     states: jax.Array
     bank: jax.Array

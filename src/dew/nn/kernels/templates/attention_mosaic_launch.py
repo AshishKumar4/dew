@@ -150,9 +150,8 @@ def _launch(query, key, value, spans: _Spans | None, hooked: _Hooked, *,
     `ForwardRegisters.at`; none where None), its name and its register model one launch's facts. """
     if splits > 1 and (training or peaks or hooked.initial is not None):
         raise ValueError("a split launch walks an inference call, its initial state merged in XLA")
-    # Each launch named apart, so its compile reports and profile rows say which it is; a launch over a block
-    # of the value columns by the block's width, every block's one kernel (the name is a static of its
-    # lowering, `_launched`: named by its first column, a width 256 compiled four, train 505's review).
+    # Each launch named apart so compile reports and profiles distinguish them; a column-blocked launch is
+    # named by its block width (the name is static in `_launched`), so every block shares one compiled kernel.
     kind = "peaks" if peaks else "training" if training else "forward"
     block_width = column_width or value.shape[-1]
     value_columns = None
@@ -167,9 +166,8 @@ def _launch(query, key, value, spans: _Spans | None, hooked: _Hooked, *,
             f"{'' if columns is None else f'_columns{block_width}'}"
             f"{'_certified' if certified else ''}")
     # The hooks' functions and their arrays' shapes and dtypes static, their arrays the programs' operands.
-    # A block of the values' columns its index a scalar the programs read, so every block's launch is one
-    # kernel (`_key_views`): a static index compiled a kernel a block, four at width 256 (the forward's
-    # resource gate's cases 50 to 150 s on a CPU).
+    # A column block passes its block index as a runtime scalar (`_key_views`) rather than a static offset so
+    # every block compiles as one kernel instead of one per block.
     # A value of the keys' columns names its block statically (`_Program.value_columns`), no index read.
     if column_width is not None and value_columns is None:
         assert (columns or 0) % column_width == 0, (columns, column_width)
@@ -273,11 +271,8 @@ def _program_of(family: mosaic.Family, tiles: Tiles, spec: algebra.Forward, read
                 block_plan: BlockPlan | None = None, query_program: tuple | None = None) -> _Program:
     """A launch's program (`_Program`) over its `steps` stored tiles, with ring slots for the logical keys
     this walk can reach (`ring_stages`) and its keys read a step ahead where it issues its logits so
-    (`logits_ahead`). Such a program's consumers take no turns on the tensor cores (FlashAttention 3's
-    ping-pong, one's softmax under the other's products): on a B200's tcgen05 chunks, a simulator's model
-    (row 5368) ran S ahead with turns slower than with neither, unmeasured on a GPU and on no other family.
-    On an H100's wgmma, FlashAttention 3 runs both together; which of the four a Hopper walk takes is the
-    native comparison's to settle (M-NA-83)."""
+    (`logits_ahead`). By default, a walk issuing logits ahead takes no turns on the tensor cores unless
+    explicitly pinned (`Tiles.turns`)."""
     stages = fwd.ring_stages(family, tiles, spec.keys)
     ahead = tiles.ahead is not False and fwd.logits_ahead(
         family, tiles, value_width, dtype, stages=stages, peaks=peaks, parts=parts,
@@ -325,9 +320,8 @@ def _launch_body(program: _Program, layout, spec: algebra.Forward, hooks: Hooks,
                                   batch=batch, parts=parts, queries=queries, kinds=kinds, **given)
 
         located = functools.partial(located_at, program)
-        # A deferring walk takes no turns at one barrier (a turn a step after issuing both products, a meeting
-        # of the two, lost to the overlap alone on a GH200, 1.68 FA3's time against 1.31, M-NA-92); where
-        # pinned it takes them in pairs (`mosaic.Turns`). Another walk's turns at the pair's first.
+        # A deferring walk takes no single-barrier turns (which serialize the overlapped products); where
+        # pinned it takes them in pairs (`mosaic.Turns`). Another walk's turns sit at the pair's first.
         turns = not program.deferred and (not program.ahead if tiles.turns is None else tiles.turns)
         paired = fwd.pairs_turns(family, tiles)
         schedule = refs.schedule.at[0] if paired else refs.schedule
@@ -598,11 +592,8 @@ def _persisted(program: _Program, streams, located: Callable, consumer: Callable
 
     def place(index) -> _Program:
         (index,) = index if isinstance(index, tuple) else (index,)
-        # The tile's index as its warp's lane 0 holds it (`Family.uniform`), so ptxas holds its place and
-        # every address and mask bound a step forms from it in uniform registers, as a program a tile's are
-        # from its grid coordinates: held lane by lane, an H100's d128 causal forward's step took 558
-        # instructions a warp against the per-tile walk's 481 (IMAD 50 against 6, R2UR 36), 4-5% longer
-        # (M-NA-129 at 6494d4441).
+        # Hold the tile index as a warp-uniform scalar (`Family.uniform`) so ptxas keeps the tile coordinates,
+        # addresses, and mask bounds in uniform registers instead of per-lane registers.
         index = program.family.uniform(index)
         rank, rest = lax.div(index, width), lax.rem(index, width)
         tile = count - 1 - rank if program.causal else rank
@@ -665,10 +656,9 @@ def _opened(program: _Program, streams, located: Callable, spans: _Spans | None,
 
 def _placed(program: _Program, located: Callable, spans: _Spans | None, *, queries: int) -> tuple:
     """A role's place: its batch row, head, column block and key views (`located`, `_program_views`), its
-    pair's first query and their streamed range, formed in the role that reads them, its grid coordinates
-    read there (`Family.program_index`'s `fresh`): read before the roles' split, they were live across the
-    producer's register drop (an H100's fp32 decode step's streamed range spilled 16 bytes, et-lowreg-m; a
-    B200's forward at width 256, row 5466)."""
+    pair's first query and their streamed range, formed inside the role that reads them with fresh grid
+    coordinates (`Family.program_index`'s `fresh`) so they are not kept live across the producer's register
+    drop (row 5466)."""
     tiles = program.tiles
     pair = tiles.consumers * tiles.block_q
     row, head, column, views = located(fresh=True)

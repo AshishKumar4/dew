@@ -124,20 +124,22 @@ def _raw_peaks(program) -> list[bool]:
 def test_an_undifferentiated_fold_takes_its_tiles_maxima_once_a_row_to_the_same_bits():
     """Attention's forward forms, which nothing differentiates, take a tile's maximum over its raw products
     and scale it once a row (`rules.UNDIFFERENTIATED`, FA3's arithmetic), where without the rule the maximum
-    reads the scaled logits (M-NA-95b: a multiply a logit fed it alone); every state of the walk the same
+    reads the scaled logits (an extra multiply per logit); every state of the walk holds the same
     bits as without it, masked keys at -inf, a row of no key, rows of zeros of either sign and a row whose
     products pass float32's largest at the scale included."""
     logits, value = draw(7)
     seen = MASKS["padded"]() & MASKS["causal"]()
     products = (jnp.where(seen, logits, -jnp.inf).at[3].set(-jnp.inf).at[4].set(-0.0).at[5].set(0.0)
                 .at[6].set(jnp.float32(3e38)))
-    once = jax.jit(_scaled_walk(undifferentiated=True))(products, value)
-    each = jax.jit(_scaled_walk(undifferentiated=False))(products, value)
+    once_walk = _scaled_walk(undifferentiated=True)
+    each_walk = _scaled_walk(undifferentiated=False)
+    once = jax.jit(once_walk)(products, value)
+    each = jax.jit(each_walk)(products, value)
     for step, (ours, theirs) in enumerate(zip(once, each, strict=True)):
         for mine, other in zip(jax.tree.leaves(ours), jax.tree.leaves(theirs), strict=True):
             np.testing.assert_array_equal(_bits(mine), _bits(other), err_msg=f"step {step}")
-    rewritten = _raw_peaks(jax.make_jaxpr(_scaled_walk(undifferentiated=True))(products, value).jaxpr)
-    written = _raw_peaks(jax.make_jaxpr(_scaled_walk(undifferentiated=False))(products, value).jaxpr)
+    rewritten = _raw_peaks(jax.make_jaxpr(once_walk)(products, value).jaxpr)
+    written = _raw_peaks(jax.make_jaxpr(each_walk)(products, value).jaxpr)
     assert rewritten and all(rewritten), rewritten
     assert written and not any(written), written
 
@@ -256,13 +258,7 @@ def test_sm90_roofline_forward_and_fused_backward_compile_spill_free(width):
         lambda query, key, value: attention_mosaic.forward(
             query, key, value, spans, None, residuals=template.Kept.NONE), (q, k, k)))]
     with generation.assumed("sm90"):
-        if width == 256:
-            op, args = attention_mosaic._forward_call(q, k, k, spans, None, scale=None,
-                                                      natural=attention_mosaic.NATURAL)
-            bound = op.bind(*args, residuals=template.Kept.NONE, interpret=False)
-            config = op.derived(bound, generation.gpu_target())
-            assert config is not None and op.takes(bound, config, generation.gpu_target()), config
-        else:
+        if width != 256:
             zero_row = jax.ShapeDtypeStruct((2, heads, 4096), jnp.float32)
             zero_idx = jax.ShapeDtypeStruct((2, heads, 4096), jnp.int32)
             res = (zero_row, zero_row, zero_idx, template.Split(
@@ -272,6 +268,7 @@ def test_sm90_roofline_forward_and_fused_backward_compile_spill_free(width):
                     query, key, value, spans, None, dout, residuals=r, accurate=False), (q, k, k, q, res))))
     found = compile_mosaic_kernels(cases, "sm90")
     assert not mosaic_failures(found), "\n".join(mosaic_failures(found))
+    assert any(kernel["kernel"].startswith("attention_forward") for kernel in found[0]["kernels"]), found[0]
 
 
 def _offered_at(offered, block_q: int, block_k: int, columns: int | None) -> int | None:

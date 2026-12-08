@@ -6,9 +6,9 @@ operands aliased to its outputs (`output_to_operand_aliasing`). Two zeroed refs 
 and where the route's program gives the call an operand that is a slice (a training forward's stacked rows,
 sliced to the maxima and denominators), XLA's dynamic-slice fusion rewriter wraps the call in a fusion whose
 operands it deduplicates: one parameter for both aliased operands, which copy insertion gives one buffer for
-both outputs, so dK and dV both held dK + dV (an H100's gradients 1.2 and 0.8 times their RMS from XLA's,
-ET-3180-PLAIN-h100). A backward alone in its own program is not wrapped, so the Mosaic backward's own cells
-(called with the residuals as arguments) never saw it. The dK/dV launch's hook gradients
+both outputs, so dK and dV both held dK + dV. A backward alone in its own program is not wrapped, so the
+Mosaic backward's own cells (called with the residuals as arguments) never saw it. The dK/dV launch's hook
+gradients
 (`attention_mosaic_dkv._dkv_launched`) are such refs too: two key parameters, or two tile parameters, of one
 shape were one buffer alike, which the kernel matrix's bias cells hold (tests/attention_matrix.py: two key
 or two tile parameters, the route's training step). The route's training steps through the one launch on an
@@ -94,11 +94,11 @@ def a_routes_one_launch_backward_is_on_par_on_an_h100(name: str, causal: bool) -
 
 WINDOW = 256
 SPANNED = {"fused-64": 64, "fused-128": 128}
-"""Row 3171's call (ET-3171-BAND-h100) by its head width: a packed windowed causal call, three documents and
-padding over 1024 keys (ids from 1: 0 is padding), a window of 256, 8 query heads over 2."""
+"""Spanned call widths: a packed windowed causal call, three documents and padding over 1024 keys (ids from
+1: 0 is padding), a window of 256, 8 query heads over 2."""
 
 def one_launch(width: int, step_operands: tuple) -> TILES:
-    """The one launch on wgmma's fed rings that the backward's derivation gives row 3171's call at `width`
+    """The one launch on wgmma's fed rings that the backward's derivation gives the spanned call at `width`
     on this GPU (`MosaicBackward.derived`'s search over the fed layout,
     `attention_mosaic_derivation._derived`, each config held to this GPU's legality): the config the call's
     backward is pinned to, whichever the derivation takes over that layout here."""

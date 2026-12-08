@@ -70,25 +70,30 @@ def _by_hand(dtype):
     return jax.jit(run)
 
 
-@pytest.mark.parametrize("kernel", ["reference", "template"])
-def test_an_attention_layers_own_terms_are_their_formulas(kernel):
+def test_an_attention_layers_own_terms_are_their_formulas():
     """A layer clipping its heads, tuning its queries' temperature by the log of their places' ratio,
     biasing its logits by its relative states read at each key's distance and weighing each query's own
     sink: its output, on the portable softmax and on the template (its sinks the initial state), on par
     with the formula written here (`_by_hand`, check 1 against it in float64), every parameter drawn off
     its init, the relative bank among them (rows 12933, 12934)."""
     layer = _layer()
+    x_shape = jax.ShapeDtypeStruct((ROWS, LENGTH, FEATURES), jnp.float32)
+    param_shapes = jax.eval_shape(lambda key, x: nn.unbox(layer.init(key, x)), jax.random.key(0), x_shape)
 
     def draw(seed):
         rng = np.random.default_rng([0xA771, seed])
         x = rng.normal(size=(ROWS, LENGTH, FEATURES)).astype(np.float32)
         params = jax.tree.map(lambda leaf: jnp.asarray(rng.normal(scale=0.5, size=leaf.shape), leaf.dtype),
-                              nn.unbox(layer.init(jax.random.key(seed), x)))
+                              param_shapes)
         return params, x
 
-    run = attending(kernel)(jax.jit(layer.apply))
-    assert_as_exact(run, _by_hand(jnp.float32), draw, f"an attention layer's own terms on the {kernel}",
-                    seeds=SEEDS["terms"], truth_fn=_by_hand(jnp.float64))
+    kernels = ("reference", "template")
+    runs = {kernel: attending(kernel)(jax.jit(layer.apply)) for kernel in kernels}
+    ref_fp32, ref_fp64 = _by_hand(jnp.float32), _by_hand(jnp.float64)
+    assert_as_exact(lambda params, x: {kernel: fn(params, x) for kernel, fn in runs.items()},
+                    lambda params, x: dict.fromkeys(kernels, ref_fp32(params, x)), draw,
+                    "an attention layer's own terms on reference and template", seeds=SEEDS["terms"],
+                    truth_fn=lambda params, x: dict.fromkeys(kernels, ref_fp64(params, x)))
 
 
 def test_a_clip_stands_in_for_a_head_norm():
@@ -157,8 +162,8 @@ def test_a_finite_head_whose_squares_overflow_clips_to_the_threshold(head, thres
 def test_a_clipped_heads_small_component_keeps_its_derivative_both_ways():
     """A head `[2^62, 2^-100, 0, ...]` clipped to `2^61` halves: its derivative along its small component
     is the gain, a tangent `2^-100` there going to `2^-101` and a cotangent `2^64` coming back as `2^63`,
-    bit for bit, where a derivative taken in the head's scaled space lost the first and overflowed the
-    second (row 13137's review)."""
+    bit for bit, where a derivative taken in the head's scaled space would lose the first and overflow the
+    second."""
     from dew.nn.attention_terms import clipped
 
     x = np.zeros(8, np.float32)
@@ -220,7 +225,7 @@ def test_a_giant_heads_derivative_moves_its_seed_bit_for_bit_both_ways(width, he
 def test_a_subnormal_gain_keeps_a_normal_small_output():
     """A 32-wide head of sixteen `2^126` and a `2` clipped to 2, its gain subnormal: the sixteen go to
     `1/2` and the `2` to fp32's smallest normal `2^-126`, bit for bit, the quotient `2 / |y|` normal and
-    taken first, where the head over its length first formed a subnormal (row 13137's review)."""
+    taken first, where taking the head over its length first would form a subnormal."""
     from dew.nn.attention_terms import clipped
 
     x, expected = np.zeros(32, np.float32), np.zeros(32, np.float32)
@@ -231,7 +236,7 @@ def test_a_subnormal_gain_keeps_a_normal_small_output():
 def test_a_tiny_epsilons_radial_share_survives_a_giant_head():
     """`[2^62, 0, ...]` clipped to `2^61` with epsilon `2^-62`: a radial seed `2^120` moves the clip along
     the head by `2^-5`, both ways, jitted, where `eps * s` (`2^-129`) flushed before its division by the
-    scaled length and the share was zero (row 13169's review)."""
+    scaled length and the share would flush to zero."""
     from dew.nn.attention_terms import clipped
 
     x, seed = np.zeros(8, np.float32), np.zeros(8, np.float32)
@@ -265,7 +270,7 @@ def test_a_subnormal_scaled_epsilons_share_rounds_once():
     """`[2^62, 0, ...]` clipped to `2^61` with epsilon `(1 + 2^-19) 2^-64`, its scaled epsilon `2^-131 +
     2^-150` subnormal and its share `2^-126` normal: a radial seed `2^120` moves the clip by `2^-7 +
     2^-26`, both ways, jitted, epsilon's low bit kept, where the scaled epsilon rounded before its division
-    lost it on a backend keeping subnormals (row 13260's review)."""
+    would lose it on a backend keeping subnormals."""
     from dew.nn.attention_terms import clipped
 
     x, seed = np.zeros(8, np.float32), np.zeros(8, np.float32)
@@ -367,7 +372,7 @@ def test_a_giant_heads_derivative_in_its_seed_keeps_a_channels_square_below_the_
 def test_an_ordinary_heads_clip_differentiates_as_its_formula():
     """A head whose squares sum in range clips by its formula as written, so JAX differentiates it: at the
     tie `|x| + eps = threshold` (`[1]`, eps 1, threshold 2) its derivative is `min`'s half, `3/4`; clipped
-    (`[1]`, eps 1, threshold 1: `x / (x + 1)`), its second derivative `-1/4` (row 13137's review)."""
+    (`[1]`, eps 1, threshold 1: `x / (x + 1)`), its second derivative `-1/4`."""
     from dew.nn.attention_terms import clipped
 
     def clip(threshold):
@@ -388,8 +393,9 @@ def test_a_relative_bias_reads_its_tokens_slots_whatever_places_its_visibility_c
     layer = _layer()
     rng = np.random.default_rng(0xA772)
     x = jnp.asarray(rng.normal(size=(ROWS, LENGTH, FEATURES)), jnp.float32)
+    param_shapes = jax.eval_shape(lambda key, inp: nn.unbox(layer.init(key, inp)), jax.random.key(0), x)
     params = jax.tree.map(lambda leaf: jnp.asarray(rng.normal(scale=0.5, size=leaf.shape), leaf.dtype),
-                          nn.unbox(layer.init(jax.random.key(0), x)))
+                          param_shapes)
     causal = jnp.broadcast_to(jnp.tril(jnp.ones((LENGTH, LENGTH), bool)), (ROWS, LENGTH, LENGTH))
     places = jnp.broadcast_to(jnp.arange(LENGTH) + 100, (ROWS, LENGTH))
 
@@ -425,11 +431,14 @@ def test_a_layer_scored_at_its_indices_biases_through_a_band_as_it_does_written_
     stated = MixerCall(AttentionMetadata(coordinates=coordinates(
         (1, BANDED), positions=jnp.arange(BANDED)[None])))
 
+    x_shape = jax.ShapeDtypeStruct((1, BANDED, FEATURES), jnp.float32)
+    param_shapes = jax.eval_shape(lambda key, x: nn.unbox(layer.init(key, x)), jax.random.key(0), x_shape)
+
     def draw(seed):
         rng = np.random.default_rng([0xBA4D, seed])
         x = rng.normal(size=(1, BANDED, FEATURES)).astype(np.float32)
         params = jax.tree.map(lambda leaf: jnp.asarray(rng.normal(scale=0.5, size=leaf.shape), leaf.dtype),
-                              nn.unbox(layer.init(jax.random.key(seed), x)))
+                              param_shapes)
         return params, x
 
     def stepped(net, call):
@@ -444,8 +453,7 @@ def test_a_layer_scored_at_its_indices_biases_through_a_band_as_it_does_written_
         return run
 
     def staged(call) -> set:
-        params, x = draw(0)
-        program = jax.make_jaxpr(lambda params, x: layer.apply(params, x, call))(params, x)
+        program = jax.make_jaxpr(lambda params, x: layer.apply(params, x, call))(param_shapes, x_shape)
         return {var.aval.shape for eqn in equations(program.jaxpr) for var in eqn.outvars
                 if isinstance(var.aval, ShapedArray) and jnp.issubdtype(var.aval.dtype, jnp.floating)}
 
@@ -502,14 +510,15 @@ def test_a_relative_band_holds_the_relative_bias_it_writes_out(extent, offset):
     keys = BAND_QUERIES + int(starts.max())
     states = jnp.asarray(rng.integers(-3, 4, (rows, BAND_QUERIES, heads, rank)), jnp.float32)
     bank = jnp.asarray(rng.integers(-3, 4, (rank, extent)), jnp.float32)
-    band = relative_band(states, bank, jnp.asarray(offset, jnp.int32))
+    offsets = jnp.asarray(offset, jnp.int32)
     places = starts[:, None] + np.arange(BAND_QUERIES)[None, :]
-    np.testing.assert_array_equal(np.asarray(band.dense(keys)),
-                                  np.asarray(relative_logits(states, bank, places, np.arange(keys))))
+    dense_band = jax.jit(lambda s, b, o: relative_band(s, b, o).dense(keys))(states, bank, offsets)
+    dense_ref = jax.jit(lambda s, b: relative_logits(s, b, places, jnp.arange(keys)))(states, bank)
+    np.testing.assert_array_equal(np.asarray(dense_band), np.asarray(dense_ref))
     ones = BandBias(jnp.ones((1, 1, BAND_QUERIES, template.band_width(extent)), jnp.float32),
-                    jnp.asarray(offset, jnp.int32), extent)
+                    offsets, extent)
     distance = places[:, :, None] - np.arange(keys)[None, None, :]
-    held = np.broadcast_to(np.asarray(ones.dense(keys))[:, 0], distance.shape)
+    held = np.broadcast_to(np.asarray(jax.jit(lambda b: b.dense(keys))(ones))[:, 0], distance.shape)
     assert (held[(distance >= 0) & (distance < extent)] == 1).all()
 
 

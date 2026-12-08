@@ -878,8 +878,8 @@ TWO_LAUNCH_FAULTS = {
     # A refined D taken and stated a sixty-fourth off, refused at the row whatever the gradients.
     "delta": (lambda records: dict(records, delta=records["delta"] * (1 + 2.0 ** -6) + 2.0 ** -6), "delta"),
     # A `lost` its dK/dV launch never reads (it receives the rounded D alone) widens nothing: dK a sixteenth
-    # off beside a `lost` of a thousand times each row's D refused at dK, where D between `delta` and
-    # `delta + lost` admitted it (train 1394's P1).
+    # off beside a `lost` of a thousand times each row's D is refused at dK rather than admitted between
+    # `delta` and `delta + lost`.
     "lost": (lambda records: dict(records, lost=1e3 * (np.abs(records["delta"]) + 1.0),
                                   dk=records["dk"] * (1 + 2.0 ** -4) + 2.0 ** -4), "dk"),
     "anchor": (_anchored, "anchor"),
@@ -1035,7 +1035,7 @@ def _combine_refused(q, k, v, do, mask, causal: dict, *, lane) -> None:
     # The fast form's first causal row, its one key at its maximum: its forward's denominator exactly 1 and
     # nudged by 2^-13, refused, its online walk charged its one live combine, 8e-6 beyond its sum's own
     # enclosure (its exponent's recomputed rounding, about 8e-5); charged the row's 512 keys' combines, 4e-3
-    # beyond it, it passed (Train 1444's review; FS-62-DENOM3).
+    # beyond it, it would pass.
     assert causal["l"][0, 0, 0] == 1.0
     nudged = causal["l"].copy()
     nudged[0, 0, 0] = 1 + 2.0 ** -13
