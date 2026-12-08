@@ -44,7 +44,7 @@ from dew.nn.kernels.targets import GpuTarget
 from dew.nn.kernels.templates import compiling
 from dew.nn.sharding import Link, Schedule
 from dew.objectives.base import Objective, head_tile_of
-from dew.state import Accumulation, TrainState, apart, occupied, together
+from dew.state import Accumulation, TrainState, WindowCount, apart, occupied, together
 from dew.telemetry.compiles import Compiles, Ledger, Program, Span, owning
 from dew.telemetry.instrumentation import StepFlops, compiled_memory
 from dew.training._candidates import (
@@ -1370,6 +1370,8 @@ class StepCompiler[L, E]:
         whole = self.whole_program()
 
         commit = self._commit_of(planned)
+        # The microbatches its window holds, counted on the host where its commit is apart (row 15740).
+        count = None if commit is None else WindowCount(window)
 
         def run(current, batch, sampled: bool = False):
             # A sampled step summarizes what the run inspects (`Planned.sampled`); every other, the plan's.
@@ -1382,16 +1384,21 @@ class StepCompiler[L, E]:
                 current, donor = laid_out(current, window)
             with stepping.traced_on(mesh):
                 current = held_beside(stepping, candidate, current, window, donor)
+                if count is not None:
+                    count.read(current.accumulation)
                 outputs = []
                 moving, frozen = apart(current)
                 for part, executable in zip(parts, executables, strict=True):
                     moving, *output = communicators.called(
                         executable, functools.partial(executable, moving, frozen, batch, part))
                     outputs.append(tuple(output))
-                if commit is not None and not inspecting:
-                    # The window its microbatches pooled apart, committed once they all have (row 15740): the
-                    # last microbatch's loss and finiteness the step's after its commit, its telemetry the
-                    # commit's beside that microbatch's own statistics (`Committed.own`).
+                    # The window full: a sampled step's program committed it under its own conditional;
+                    # else it commits apart now (row 15740), after the microbatch that filled it, whichever
+                    # microbatch of a step that is (a window resumed at another split): that microbatch's
+                    # loss and finiteness the step's after its commit, its telemetry the commit's beside its
+                    # own statistics (`Committed.own`).
+                    if commit is None or count is None or not count.filled() or inspecting:
+                        continue
                     loss, metrics, finite, accepted, last = outputs[-1]
                     moving, loss, finite, committed = communicators.called(
                         commit, functools.partial(commit, moving, frozen, loss, finite))
@@ -1399,6 +1406,8 @@ class StepCompiler[L, E]:
                         committed, own=last.own, unfinite_layer=last.unfinite_layer))
                 stepped = together(moving, frozen)
                 returned[0] = stepped.window_size
+                if count is not None:
+                    count.returned(stepped.accumulation)
                 # A split step's metrics through its whole, which pools them and reads each as its value.
                 return (stepped, *(whole(outputs) if split > 1 else outputs[0]))
         return run

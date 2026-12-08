@@ -549,18 +549,17 @@ def commits_apart[LossT, EffectsT](stepping: Stepping[LossT, EffectsT], shapes,
                                    shardings: Placement[TrainState], placement, split: int,
                                    sampled: bool = False) -> bool:
     """Whether a step reading its batch in `split` microbatches commits its window in a program of its own
-    (`commit_program`, `Transaction.apart`), which the host calls after the step's last microbatch, so no
-    conditional of the device's chooses the commit on each microbatch's call (row 15740): a step of the
-    transaction's own (no custom step, no DiLoCo), whose window is its step's microbatches alone (one step an
-    update, read in several), pooled by a shared mean, with no loss scale, no optimizer holding its updates
-    back, no skipped step, no bound in examples (whose batches each may close the window, `CLOSES_WINDOW`,
-    and whose commit reads its progress, `Transaction.progress`), no batch its stream ends inside the window
-    at (`CLOSES_WINDOW`) and nothing
-    inspected (a sampled step commits in its own program), lowered for this process's GPUs and none compiled
-    ahead (`dew.training.ahead.whole_steps`: a step compiled ahead, reproduced from one or lowered for other
-    GPUs is its one program)."""
+    (`commit_program`, `Transaction.apart`), which the host calls after the microbatch that fills the window,
+    so no conditional of the device's chooses the commit on each microbatch's call (row 15740): a step of the
+    transaction's own (no custom step, no DiLoCo), whose window holds more than one microbatch (its step's
+    several, or several steps' an update, `accumulation`), pooled by a shared mean, with no loss scale, no
+    optimizer holding its updates back, no skipped step, no bound in examples (whose batches each may close
+    the window, `CLOSES_WINDOW`, and whose commit reads its progress, `Transaction.progress`), no batch its
+    stream ends inside the window at (`CLOSES_WINDOW`) and nothing inspected (a sampled step commits in its
+    own program), lowered for this process's GPUs and none compiled ahead (`dew.training.ahead.whole_steps`: a
+    step compiled ahead, reproduced from one or lowered for other GPUs is its one program)."""
     settings = stepping.settings
-    return (split > 1 and not whole_steps() and settings.accumulation == 1 and settings.step is None
+    return (split * settings.accumulation > 1 and not whole_steps() and settings.step is None
             and settings.diloco is None and stepping.shape.examples is None
             and not settings.dynamic_scale and not settings.skip_nonfinite and not sampled
             and stepping.commit_body is not None and CLOSES_WINDOW not in placement
