@@ -263,8 +263,9 @@ def test_a_refit_lowers_again_the_steps_its_first_fit_let_go_tracing_none(tmp_pa
                                  None)
     with Compiles("step") as compiles:
         again = run_kinds.trained(run, tmp_path, "again")[0]
+    # A compile of the step lowered from its kept trace, and no trace of it.
     kinds = [program.kind for program in compiles.programs]
-    assert "traced" not in kinds and "lowered" in kinds, kinds
+    assert "traced" not in kinds and "compiled" in kinds, kinds
     jax.tree.map(np.testing.assert_array_equal, again.variables, first.variables)
 
 
