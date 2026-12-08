@@ -1637,7 +1637,8 @@ def selective_read(states: list, c: list, skip, value):
     return pairwise_sum([c_n * state for c_n, state in zip(c, states, strict=True)]) + skip * value
 
 
-def selective_adjoint(cotangent, before, decay, written, step, value, b, dy, rate, *, dx_scale=None) -> tuple:
+def selective_adjoint(cotangent, before, decay, written, step, value, b, dy, rate, *, dx_scale=None,
+                      state_scale: float | None = None) -> tuple:
     """One state's gradients of the selective scan through a token, from the cotangent the token's state
     takes `cotangent` (`g_t = C_t dy_t + a_{t+1} g_{t+1}`, its read and what the tokens after pass back),
     the state before it `before` (`h_{t-1}`), its `decay` (`selective_decay`'s), `written` (`dt x B`), and the
@@ -1648,7 +1649,10 @@ def selective_adjoint(cotangent, before, decay, written, step, value, b, dy, rat
     sum holds no scaled step of its own and the term rounds once, as the reference's wherever it stays
     normal: scaled past the product, a `cotangent B` of `2^127` under a step of 2 overflowed where the
     headroom holds it; scaled on `cotangent B`, a least-normal one under a step of `2^126` lost its last bit
-    as a subnormal."""
+    as a subnormal. `state_scale`, where given, is the power of two `before` and `written` come at
+    (`selective.STATE_SCALE`): the step's terms (its write's `cotangent B x` taken there with them), the
+    rate's and C's are at it, each rounding as a subnormal where its scaled product falls below fp32's least
+    normal; dx's and B's take the cotangent as it is, the unscaled walk's."""
     through = cotangent * before * decay
     d_written = cotangent * b
     if dx_scale is None:
@@ -1656,8 +1660,9 @@ def selective_adjoint(cotangent, before, decay, written, step, value, b, dy, rat
     else:
         larger = jnp.abs(d_written) >= jnp.abs(step)
         d_value = (d_written * jnp.where(larger, dx_scale, 1.0)) * (step * jnp.where(larger, 1.0, dx_scale))
-    return (d_value, d_written * value + through * rate, cotangent * step * value,
-            dy * (decay * before + written), through * step)
+    write_term = d_written * value if state_scale is None else d_written * jnp.float32(state_scale) * value
+    return (d_value, write_term + through * rate, cotangent * step * value, dy * (decay * before + written),
+            through * step)
 
 
 def gated_values_back(u_grad, values, beta) -> tuple[jax.Array, jax.Array]:

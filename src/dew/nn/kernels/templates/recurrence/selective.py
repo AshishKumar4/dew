@@ -691,6 +691,22 @@ across the warp, three warpgroup barriers, a shared store and load of the warps'
 them, and the apply to the thread's tokens. The backward runs two a state, forward and reverse."""
 
 
+STATE_SCALE = 2.0 ** -32
+"""The power of two the backward walks its states at (`backward`): each block's entering states, its writes
+and the states its documents enter, scaled as they enter its scans, so a state's step and rate terms
+`g h' A` and `g h' dt`, formed through `g h'` (`algebra.selective_adjoint`'s `through`), are finite where
+the term is and `|A|`, `|dt| >= 2^-16`, and their sums, the step's over its states' terms and the rate's
+over the tokens', of up to `2^16` finite terms, in range in any order they cancel; undone as each gradient
+leaves, the step's and the rate's in the launch, C's in XLA (row 15880: a state of `2^127` under a
+cotangent of 128 overflowed `g h'` before its rate of `2^-7`, and four such terms before four of the
+opposite sign cancelled them, to NaN where the gradient is 0). The cotangents walk unscaled, so dx's, B's,
+the final state's and the given slots' gradients are the unscaled walk's (carried at the scale instead, a
+cotangent decaying back from the last token fell to the subnormals 32 binades early and took the rate's
+gradient over a deep decay past the portable scan's). A state below `2^-94` is subnormal at the scale, and
+a term whose scaled product falls below fp32's least normal rounds as one, the fast form's least-normal
+edge."""
+
+
 def dx_sum_scale(states: int) -> float:
     """The power of two the backward sums dx's `states + 1` terms at (the skip's and each state's), each
     finite: one over the least power of two at or past their count, so no partial sum in any order leaves
@@ -908,7 +924,8 @@ class DocumentsBack:
 
         lax.fori_loop(self.ranges[self.row, k], self.ranges[self.row, k + 1], opened, None)
         mosaic.synced(interpret)
-        entered, lasts = self._vector(0), self._vector(1)
+        # The states its documents enter at `STATE_SCALE`, as the block's own.
+        entered, lasts = self._vector(0) * jnp.float32(STATE_SCALE), self._vector(1)
         index = plgpu.layout_cast(lax.broadcasted_iota(jnp.int32, (size,), 0), self.layout)
         inside = jnp.where(index > 0, firsts, 0.0)
         before = block_scan.linear_scan(a * (1.0 - inside), written + a * entered, entering, self.exchanged,
@@ -1068,19 +1085,21 @@ def backward(x, dt, b, c, parameters, entered, resets, dy, dfinal, scan: Scan, t
             # dx summed from the skip's term, each state's added in turn, at its headroom (`dx_sum_scale`).
             room = jnp.float32(dx_sum_scale(states))
             dx_init = skip * dys * room
-            ranged = (None if flags_ref is None else
-                      flags_ref[row, channel, k // split.opens])
+            # The states walked at `STATE_SCALE`, as each enters a scan.
+            scaled = jnp.float32(STATE_SCALE)
+            ranged = None if flags_ref is None else flags_ref[row, channel, k // split.opens]
 
             def state(n, sums):
-                # Rolled: unrolled, the states spilled 12 KB/thread (scanbwd-ptxas-sm90 at 5de7abaa0).
+                # Rolled: unrolled, every state's token vectors are live at once, past a thread's registers.
                 dx, ddt = sums
                 rate = parameters_ref[n, channel]
                 bs, cs = load(b_ref.at[row, n, span]), load(c_ref.at[row, n, span])
                 a = (algebra.selective_decay(dts, rate, kept) if ranged is None else
                      lax.cond(ranged != 0, lambda: algebra.selective_decay(dts, rate, kept),
                               lambda: _release_decay(dts, rate, kept)))
-                written = dts * xs * bs  # dt x held across the loop spilled 8 tokens to 4 (M-JS-243)
-                entering = entered_ref[row, k, n, channel]
+                # `dt x` formed again each state: held across the loop, it is one more live token vector.
+                written = dts * xs * bs * scaled
+                entering = entered_ref[row, k, n, channel] * scaled
                 read = cs * dys
                 before, after, carried[0, n] = (
                     _block_scans(dts, rate, kept, a, written, read, entering, carried[0, n], exchanged, scan,
@@ -1088,10 +1107,11 @@ def backward(x, dt, b, c, parameters, entered, resets, dy, dfinal, scan: Scan, t
                     if documents is None else
                     documents.scans(k, n, firsts, a, written, read, entering, carried[0, n]))
                 d_value, d_step, d_b, d_c, d_rate = algebra.selective_adjoint(
-                    read + after, before, a, written, dts, xs, bs, dys, rate, dx_scale=room)
+                    read + after, before, a, written, dts, xs, bs, dys, rate, dx_scale=room,
+                    state_scale=STATE_SCALE)
                 # The rate's gradient so far read before the sum's barriers, so no thread reads another's
-                # write of it: read after, an A100's threads added the block's sum twice over (1.6e-2 of
-                # dA from float64 against the rest's 4e-7, mamba1-scan-a100-7d3152837).
+                # write of it: read after them, a thread could read it already updated by another and add
+                # the block's sum twice.
                 so_far = carried[1, n]
                 carried[1, n] = so_far + block_scan.summed(d_rate, exchanged, interpret=interpret)
                 partial = channel % partials
@@ -1101,6 +1121,7 @@ def backward(x, dt, b, c, parameters, entered, resets, dy, dfinal, scan: Scan, t
                 return dx + d_value, ddt + d_step
             dx, ddt = lax.fori_loop(0, states, state, (dx_init, jnp.zeros((positions,), jnp.float32)))
             dx = dx * (1 / room)
+            ddt = ddt * jnp.float32(1 / STATE_SCALE)
             plgpu.store(dx_ref.at[row, channel, span], dx.astype(dx_ref.dtype), optimized=False)
             plgpu.store(ddt_ref.at[row, channel, span], ddt.astype(ddt_ref.dtype), optimized=False)
             return d_skip + block_scan.summed(dys * xs, exchanged, interpret=interpret)
@@ -1113,8 +1134,10 @@ def backward(x, dt, b, c, parameters, entered, resets, dy, dfinal, scan: Scan, t
             for n in range(states):
                 carried[0, n], carried[1, n] = dfinal_ref[row, n, channel], zero
             dd_ref[row, channel] = lax.fori_loop(0, blocks, functools.partial(block, channel=channel), zero)
+            # The rate's gradient summed at `STATE_SCALE`, undone as it leaves.
+            unscaled = jnp.float32(1 / STATE_SCALE)
             for n in range(states):
-                dstate_ref[row, n, channel], da_ref[row, n, channel] = carried[0, n], carried[1, n]
+                dstate_ref[row, n, channel], da_ref[row, n, channel] = carried[0, n], carried[1, n] * unscaled
             return carry
 
         lax.fori_loop(0, turns, turned, None)
@@ -1198,7 +1221,8 @@ def _backward_launched(entry, x, dt, b, c, parameters, entered, resets, dy, dfin
     dbc, *found = pl.run_state(accumulated)((*sums, *(jnp.zeros(t.shape, t.dtype) for t in out_type)))
     dgiven = found[0][:rows * scan.count] if scan.forked else None
     dx, ddt, da, dd, dstate = found[scan.forked:]
-    return dx, ddt, dbc[0].sum(0), dbc[1].sum(0), da, dd, dstate, dgiven
+    # C's gradient formed from the states the launch walks at `STATE_SCALE`.
+    return dx, ddt, dbc[0].sum(0), dbc[1].sum(0) * jnp.float32(1 / STATE_SCALE), da, dd, dstate, dgiven
 
 
 CHUNK = 32
