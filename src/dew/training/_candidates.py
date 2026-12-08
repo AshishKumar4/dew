@@ -35,6 +35,7 @@ from dew.nn.kernels.options import (
     compiler_options,
     held_context,
     held_until_release,
+    host_callbacks,
     known_program_key,
     owned_program,
     program_key,
@@ -189,14 +190,6 @@ until `dew.nn.kernels.options.release` drops them (`_Kept`). A fit's ladder trac
 decoder's layout choice on stand-in H100s, row 8411), so 32 keep two fits' whole, a resumed or refit run's,
 where 4 kept none and each fit traced its ladder again."""
 
-_CANDIDATES: collections.OrderedDict[Hashable, Candidate] = collections.OrderedDict()
-_BY_PROGRAM: dict[Hashable, set[Hashable]] = {}
-"""The keys of the kept steps (`_CANDIDATES`) by their program (`program_key`), read as each is kept, so a
-program let go drops its steps without reading any other's (`forget_program`)."""
-_BY_LOWERING: dict[int, Hashable] = {}
-"""The key of each kept step by its lowering's identity (`forget_unplanned`)."""
-_KEEPING = threading.Lock()
-
 
 class _Traced(NamedTuple):
     """A kept step's trace (`_candidate`'s untuned one) and the routes its dispatches reported as it traced:
@@ -206,9 +199,21 @@ class _Traced(NamedTuple):
     routes: tuple[Route, ...]
 
 
-_TRACES: dict[Hashable, _Traced] = {}
-"""The trace of each kept step (`_CANDIDATES`) whose trace closes over no array (`_bufferless`), by its key:
-what it keeps once its lowering is let go (`_LOWERABLE`)."""
+class _Held(NamedTuple):
+    """A kept step (`_CANDIDATES`): its candidate, and its trace where keeping it keeps no buffer
+    (`_bufferless`), which it keeps once its lowering is let go (`_LOWERABLE`)."""
+
+    candidate: Candidate
+    traced: _Traced | None
+
+
+_CANDIDATES: collections.OrderedDict[Hashable, _Held] = collections.OrderedDict()
+_BY_PROGRAM: dict[Hashable, set[Hashable]] = {}
+"""The keys of the kept steps (`_CANDIDATES`) by their program (`program_key`), read as each is kept, so a
+program let go drops its steps without reading any other's (`forget_program`)."""
+_BY_LOWERING: dict[int, Hashable] = {}
+"""The key of each kept step by its lowering's identity (`forget_unplanned`)."""
+_KEEPING = threading.Lock()
 _LOWERABLE: collections.OrderedDict[Hashable, tuple[Candidate, _Traced]] = collections.OrderedDict()
 """The kept steps whose lowerings were let go (`forget_unplanned`, `forget_program`), the latest
 `KEPT_CANDIDATES`, each its candidate without its program and its trace: a candidate an equal trainer asks for
@@ -217,23 +222,25 @@ arguments' types and no array (`_bufferless`), so no executable, device buffer o
 step's release (row 12131)."""
 
 
-def _bufferless(traced: jax.stages.Traced) -> bool:
-    """Whether `traced` closes over no array: none of the values its trace captured (`closure_convert`'s
-    constants) is a device or host array, so keeping it keeps no buffer."""
-    constants, _ = traced.closure_convert()
-    return not any(isinstance(leaf, jax.Array | np.ndarray) for leaf in jax.tree.leaves(constants))
+def _bufferless(traced: _Traced, lowered: jax.stages.Lowered) -> bool:
+    """Whether keeping `traced`, the trace `lowered` was lowered from, keeps no buffer: none of the values
+    its trace captured (`closure_convert`'s constants) is a device or host array, and its program calls no
+    host callback (`host_callbacks`), whose function may hold an array its trace made (an Optax update's
+    `jax.pure_callback`), which no constant names."""
+    constants, _ = traced.traced.closure_convert()
+    return not host_callbacks(lowered) and not any(isinstance(leaf, jax.Array | np.ndarray)
+                                                   for leaf in jax.tree.leaves(constants))
 
 
 def _kept(key: Hashable, candidate: Candidate, traced: _Traced | None) -> None:
-    """Keep `candidate` under `key` and its indexes, and its trace where it holds no buffer (`_TRACES`),
-    under `_KEEPING`, the oldest past `KEPT_CANDIDATES` let go."""
+    """Keep `candidate` under `key` and its indexes, with its trace where keeping it keeps no buffer
+    (`_bufferless`), under `_KEEPING`, the oldest past `KEPT_CANDIDATES` let go."""
     _dropped(key)
     _LOWERABLE.pop(key, None)
-    _CANDIDATES[key] = candidate
+    lowerable = traced is not None and _bufferless(traced, candidate.lowered)
+    _CANDIDATES[key] = _Held(candidate, traced if lowerable else None)
     _BY_PROGRAM.setdefault(program_key(candidate.lowered), set()).add(key)
     _BY_LOWERING[id(candidate.lowered)] = key
-    if traced is not None and _bufferless(traced.traced):
-        _TRACES[key] = traced
     while len(_CANDIDATES) > KEPT_CANDIDATES:
         _dropped(next(iter(_CANDIDATES)))
 
@@ -242,10 +249,10 @@ def _dropped(key: Hashable, *, lowerable: bool = False) -> None:
     """Let the step kept at `key` go, with its indexes, under `_KEEPING`; nothing where none is kept. Its
     trace stays where `lowerable` (`_LOWERABLE`, the latest `KEPT_CANDIDATES`): a step let go for its
     executables, whose trace holds none."""
-    candidate = _CANDIDATES.pop(key, None)
-    traced = _TRACES.pop(key, None)
-    if candidate is None:
+    held = _CANDIDATES.pop(key, None)
+    if held is None:
         return
+    candidate, traced = held
     program = known_program_key(candidate.lowered)
     keys = _BY_PROGRAM.get(program, set())
     keys.discard(key)
@@ -267,7 +274,6 @@ class _Kept:
             _CANDIDATES.clear()
             _BY_PROGRAM.clear()
             _BY_LOWERING.clear()
-            _TRACES.clear()
             _LOWERABLE.clear()
 
 
@@ -376,7 +382,8 @@ def candidate_for[LossT, EffectsT](stepping: Stepping[LossT, EffectsT], state: T
                 _kept(key, dataclasses.replace(unlowered, program=lowered,
                                                kernels=kernel_report(traced.routes, lowered)), traced)
         with _KEEPING:
-            if (kept := _CANDIDATES.get(key)) is not None:
+            if (held := _CANDIDATES.get(key)) is not None:
+                kept = held.candidate
                 _CANDIDATES.move_to_end(key)
                 # Its links decide as its trace decided them: the key holds their figures (`held_context`).
                 spread_over(kept.spread)

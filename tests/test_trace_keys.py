@@ -259,12 +259,45 @@ def test_a_refit_lowers_again_the_steps_its_first_fit_let_go_tracing_none(tmp_pa
     run = run_kinds.lm(tmp_path, drawn=False)
     first = run_kinds.trained(run, tmp_path, "first")[0]
     # Every step the first fit kept let go of its lowering, as a search lets go of its losing rungs'.
-    _candidates.forget_unplanned([kept.lowered for kept in list(_candidates._CANDIDATES.values())], None)
+    _candidates.forget_unplanned([held.candidate.lowered for held in list(_candidates._CANDIDATES.values())],
+                                 None)
     with Compiles("step") as compiles:
         again = run_kinds.trained(run, tmp_path, "again")[0]
     kinds = [program.kind for program in compiles.programs]
     assert "traced" not in kinds and "lowered" in kinds, kinds
     jax.tree.map(np.testing.assert_array_equal, again.variables, first.variables)
+
+
+@pytest.mark.mesh(devices=4)
+def test_a_step_calling_a_host_callback_keeps_no_trace_past_its_lowering():
+    """A step whose update calls a host callback over an array (an Optax update's `jax.pure_callback`)
+    keeps no trace once its lowering is let go: the callback's function holds the array, which no constant
+    of its trace names (`_candidates._bufferless`), so a refit in the same process traces its step again."""
+    import jax.numpy as jnp
+    import optax
+
+    from dew.data.dataset import Loader
+    from dew.telemetry.compiles import Compiles
+    from dew.training import Trainer, _candidates
+
+    held = np.full(3, 0.5, np.float32)
+
+    def update(updates, state, params=None):
+        scale = jax.pure_callback(lambda: held[:1], jax.ShapeDtypeStruct((1,), jnp.float32))
+        return jax.tree.map(lambda update: -1e-2 * scale[0] * update, updates), state
+
+    optimizer = optax.GradientTransformation(lambda params: optax.EmptyState(), update)
+    rows = {"text": np.random.default_rng(0).integers(0, 8, size=(8, 17)).astype(np.int32)}
+    traced = []
+    for _ in range(2):
+        trainer = Trainer(LMObjective(tiny(max_seq_len=16), 16), optimizer, key=jax.random.key(0))
+        data = Loader(train=lambda partition: iter([rows] * 4), val=None, records=None, batch=8)
+        with Compiles("step") as compiles:
+            trainer.fit(data, steps=1)
+        traced.append(sum(program.kind == "traced" for program in compiles.programs))
+        _candidates.forget_unplanned(
+            [kept.candidate.lowered for kept in list(_candidates._CANDIDATES.values())], None)
+    assert traced[0] > 0 and traced[1] > 0, traced
 
 
 def walk_programs(jaxpr) -> list:
