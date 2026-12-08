@@ -291,7 +291,7 @@ class DepthAttention(nn.Module):
         def attended(values, parameters):
             return read(values, *parameters, norm_eps=self.norm_eps, normalize_values=self.normalize_values,
                         scaled=self.scaled)
-        return bind(Statement("test_a_portable_formed_rule_holds_every_order", meaning=attended),
+        return bind(Statement("test_a_bound_launch_holds_every_order", meaning=attended),
                     Realization(attended, launch=True))(values, parameters)
 
 

@@ -61,7 +61,7 @@ def wide_pullback(fn: Callable, primals: Sequence, cotangent) -> list:
     in its own dtype (every coefficient the forward's own value, each rounding the forward states taken),
     every sum of its cotangents' routes (a row gathered twice, a value two products read) summed in float32
     from routes no rounding reached, and rounded once after it (`_widened`), as a kernel's pullback sums its
-    routes (row 12396; row 15786: Dew's launches' reverse precision policy, `dew.nn.derivatives._launched`);
+    routes (Dew's launches' reverse precision policy, `dew.nn.derivatives._launched`);
     the work no sum reads (a dense product's routes, a checkpoint's forward recomputed within it, a Gemma
     norm's rounded normalized rows among it) as typed. Its residuals are the typed reverse program's alone.
     A marked span is entered as a checkpoint is (`WIDENED_CALLS`): a declared tangent's rule rounds a route's

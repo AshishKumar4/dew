@@ -173,7 +173,7 @@ def stream_rms_normalized(x, branch, scale, epsilon: float, dtype, scale_offset:
     # The weight's gradient, a reduction over every row, through the rule (a launch of its meaning,
     # `derivatives.bind`): XLA otherwise put it off to the step's end, each layer's normalized rows held to it
     # (DeepSeek V4's `q_a_norm`, an fp32 `[rows, 1024]` a layer, row 6027).
-    return bind(Statement("test_a_portable_formed_rule_holds_every_order", meaning=portable),
+    return bind(Statement("test_a_bound_launch_holds_every_order", meaning=portable),
                 Realization(portable, launch=True))(x, branch, scale)
 
 
@@ -198,7 +198,7 @@ def gated_rms_normalized(x, gate, scale, epsilon: float, dtype, activation: str,
     chosen = norm_swiglu.gated_rms_kernel(implementation, x, gate, scale, dtype, activation, axes=axes)
     if chosen == 'pallas':
         return norm_swiglu.gated_rms_norm(x, gate, scale, epsilon, dtype, activation, portable, axes=axes)
-    return bind(Statement("test_a_portable_formed_rule_holds_every_order", meaning=portable),
+    return bind(Statement("test_a_bound_launch_holds_every_order", meaning=portable),
                 Realization(portable, launch=True))(x, gate, scale)
 
 

@@ -627,7 +627,7 @@ GH200_KINDS: dict[Made, str] = dict.fromkeys(
 """The GH200's dense kinds XLA's dot takes whole, each with why (`grouped_matmul._declared`): its
 forwards, input and kernel gradients (an exact kernel gradient's sums keyed apart), the template behind at
 the products `GH200_DENSE` re-timed, its products it won its own cells. A projection
-none of whose products launches the template takes the binder's launch arm (`derivatives.portable_formed`),
+none of whose products launches the template takes the binder's launch arm (`derivatives.bind`'s),
 whose reverse holds only the parameters back until its cotangent arrives (row 15799), so a step of them
 holds no more than gemm's own reverse."""
 
