@@ -137,9 +137,10 @@ def _evaluated(jaxpr: jcore.Jaxpr, consts: Sequence, *values, forms: _Forms | No
         # traced. An equation over a traced value stays traced; the constants its normal form builds beside
         # it (a broadcast divisor) are computed.
         traced = any(isinstance(value, jax_core.Tracer) for value in operands)
-        folded = None if traced or not _admitted(equation.primitive, operands) else _folded(equation, operands)
-        if folded is not None:
-            return folded
+        if not traced and _admitted(equation.primitive, operands):
+            folded = _folded(equation, operands)
+            if folded is not None:
+                return folded
         # A value this host cannot compute (one it cannot read whole, a key) stays an equation.
         with jax.ensure_compile_time_eval() if traced else contextlib.nullcontext():
             return (_unit_round_trip(equation, operands, squeezed)
