@@ -19,6 +19,8 @@ import jax
 import jax.extend.core as jcore
 import jax.numpy as jnp
 import numpy as np
+from jax._src.callback import io_callback_p, pure_callback_p
+from jax._src.debugging import debug_callback_p
 from jax.sharding import AbstractMesh, Mesh, NamedSharding, PartitionSpec as P
 
 from dew import newton_schulz
@@ -35,12 +37,12 @@ from dew.nn.kernels.options import (
     compiler_options,
     held_context,
     held_until_release,
-    host_callbacks,
     known_program_key,
     owned_program,
     program_key,
 )
 from dew.nn.kernels.targets import GpuTarget
+from dew.nn.programs import equations
 from dew.nn.residuals import keeping_gathered
 from dew.nn.sharding import Link, Schedule, spread_axes, spread_over
 from dew.objectives.lm.chunked import head_products
@@ -222,14 +224,22 @@ arguments' types and no array (`_bufferless`), so no executable, device buffer o
 step's release (row 12131)."""
 
 
-def _bufferless(traced: _Traced, lowered: jax.stages.Lowered) -> bool:
-    """Whether keeping `traced`, the trace `lowered` was lowered from, keeps no buffer: none of the values
-    its trace captured (`closure_convert`'s constants) is a device or host array, and its program calls no
-    host callback (`host_callbacks`), whose function may hold an array its trace made (an Optax update's
-    `jax.pure_callback`), which no constant names."""
+_HOST_CALLS = frozenset({pure_callback_p, io_callback_p, debug_callback_p})
+"""JAX's host callback primitives (`jax.pure_callback`'s, `jax.experimental.io_callback`'s,
+`jax.debug.callback`'s): each binds a function, which may hold an array its trace made."""
+
+
+def _bufferless(traced: _Traced) -> bool:
+    """Whether keeping `traced` keeps no buffer: none of the values its trace captured (`closure_convert`'s
+    constants) is a device or host array, and no equation of its program at any depth calls the host
+    (`_HOST_CALLS`), whose function may hold an array no constant names (an Optax update's
+    `jax.pure_callback`), in a branch another platform takes among them (`jax.lax.platform_dependent`),
+    which a lowering for this one holds none of."""
     constants, _ = traced.traced.closure_convert()
-    return not host_callbacks(lowered) and not any(isinstance(leaf, jax.Array | np.ndarray)
-                                                   for leaf in jax.tree.leaves(constants))
+    if any(isinstance(leaf, jax.Array | np.ndarray) for leaf in jax.tree.leaves(constants)):
+        return False
+    return not any(equation.primitive in _HOST_CALLS
+                   for equation in equations(traced.traced.jaxpr.jaxpr))
 
 
 def _kept(key: Hashable, candidate: Candidate, traced: _Traced | None) -> None:
@@ -237,7 +247,7 @@ def _kept(key: Hashable, candidate: Candidate, traced: _Traced | None) -> None:
     (`_bufferless`), under `_KEEPING`, the oldest past `KEPT_CANDIDATES` let go."""
     _dropped(key)
     _LOWERABLE.pop(key, None)
-    lowerable = traced is not None and _bufferless(traced, candidate.lowered)
+    lowerable = traced is not None and _bufferless(traced)
     _CANDIDATES[key] = _Held(candidate, traced if lowerable else None)
     _BY_PROGRAM.setdefault(program_key(candidate.lowered), set()).add(key)
     _BY_LOWERING[id(candidate.lowered)] = key

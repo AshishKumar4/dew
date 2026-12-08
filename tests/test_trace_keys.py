@@ -269,10 +269,13 @@ def test_a_refit_lowers_again_the_steps_its_first_fit_let_go_tracing_none(tmp_pa
 
 
 @pytest.mark.mesh(devices=4)
-def test_a_step_calling_a_host_callback_keeps_no_trace_past_its_lowering():
+@pytest.mark.parametrize("branch", ["taken", "another_platforms"])
+def test_a_step_calling_a_host_callback_keeps_no_trace_past_its_lowering(branch):
     """A step whose update calls a host callback over an array (an Optax update's `jax.pure_callback`)
-    keeps no trace once its lowering is let go: the callback's function holds the array, which no constant
-    of its trace names (`_candidates._bufferless`), so a refit in the same process traces its step again."""
+    keeps no trace once its lowering is let go, where its program calls it here and where only a branch
+    another platform takes does (`jax.lax.platform_dependent`, which this platform's lowering holds none
+    of): the callback's function holds the array, which no constant of its trace names
+    (`_candidates._bufferless`), so a refit in the same process traces its step again."""
     import jax.numpy as jnp
     import optax
 
@@ -282,9 +285,16 @@ def test_a_step_calling_a_host_callback_keeps_no_trace_past_its_lowering():
 
     held = np.full(3, 0.5, np.float32)
 
+    def called(update):
+        return jax.pure_callback(lambda: held[:1], jax.ShapeDtypeStruct((1,), jnp.float32))[0] * update
+
+    def scaled(update):
+        if branch == "taken":
+            return called(update)
+        return jax.lax.platform_dependent(update, cpu=lambda update: 0.5 * update, default=called)
+
     def update(updates, state, params=None):
-        scale = jax.pure_callback(lambda: held[:1], jax.ShapeDtypeStruct((1,), jnp.float32))
-        return jax.tree.map(lambda update: -1e-2 * scale[0] * update, updates), state
+        return jax.tree.map(lambda update: -1e-2 * scaled(update), updates), state
 
     optimizer = optax.GradientTransformation(lambda params: optax.EmptyState(), update)
     rows = {"text": np.random.default_rng(0).integers(0, 8, size=(8, 17)).astype(np.int32)}
