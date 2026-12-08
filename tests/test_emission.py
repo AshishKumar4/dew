@@ -311,6 +311,110 @@ def test_a_cp_async_wait_prices_the_groups_it_drains_and_a_partial_one_none():
     assert _waits(partial, plgpu.SMEM((2, 128), jnp.float32)) == ((),)
 
 
+def _one_slot(body, warpgroups: int = 1) -> tuple:
+    """The paths each warpgroup of a kernel of `body` waits through outside its walks, as an A100 counts them:
+    over a one-slot ring of 16384 floats (its output's size, which a copy refills it from) and two 64 x 64
+    operand tiles."""
+    copied = jax.ShapeDtypeStruct((16384,), jnp.float32)
+    tile = plgpu.SMEM((64, 64), jnp.bfloat16)
+    kernel = plgpu.kernel(body, out_type=copied, num_threads=warpgroups, thread_name="wg",
+                          scratch_types=[plgpu.SMEM(copied.shape, copied.dtype), tile, tile])
+    with generation.assumed("sm80"):
+        return tuple(role.fixed.chains
+                     for role in emission.emitted(jax.make_jaxpr(kernel)(), warpgroups, "wg").roles)
+
+
+def _producted(a, b, products: int):
+    return lax.fori_loop(0, products, lambda _, acc: plgpu.mma(acc, a[...], b[...]),
+                         jnp.zeros((64, 64), jnp.float32))
+
+
+def _refilled(products: int):
+    """A one-slot ring's copy committed, `products` products issued, then the copy waited: a walk's refill
+    issued as its step releases its last stream, before the step's last products (`rings.ReleasedSlots`)."""
+    def body(o_ref, slot, a, b):
+        plgpu.copy_gmem_to_smem(o_ref, slot, None)
+        acc = _producted(a, b, products)
+        plgpu.wait_gmem_to_smem(0)
+        a[...] = acc.astype(a.dtype)
+    return body
+
+
+def test_a_one_slot_copy_waits_out_only_what_it_outlasts_the_work_issued_before_its_wait():
+    """A one-slot ring's cp.async copy runs under the products the warpgroup issues past its commit, so its
+    wait exposes only what its latency outlasts them by (`Chain.exposed`): an A100's 64 KiB copy past one
+    64 x 64 product some of it, past 64 products none; waited at once, its latency whole. Priced whole past
+    any work, an A100 walk refilling its one slot under its step's last products paid each copy's latency
+    every step, where it waited almost none."""
+    ((one,),), ((many,),) = _one_slot(_refilled(1)), _one_slot(_refilled(64))
+    assert one.exposed > 0 and not one.whole_copies, one
+    assert many == Chain(), many
+
+    def waited(o_ref, slot, a, b):
+        del a, b
+        plgpu.copy_gmem_to_smem(o_ref, slot, None)
+        plgpu.wait_gmem_to_smem(0)
+
+    assert _one_slot(waited) == ((Chain(whole_copies=1, whole_copy_bytes=16384 * 4),),)
+
+
+def test_a_walk_refilling_its_one_slot_waits_its_own_last_copy_and_not_its_prologues():
+    """A walk that waits its one slot's copy atop each trip and refills it under a conditional before the
+    trip's products, after a prologue that fills it (a loop of copies alone, as `mosaic_sm80._Walk.prologue`
+    fills a ring over traced trips): each trip's wait reads its own loop's last copy, which ran under those
+    products, and none of the prologue's, which ran under nothing. Read beside its own, the prologue's fills
+    put every trip's wait on a path of copies waited whole: an A100's walk of one stage priced each step a
+    copy's latency."""
+    def body(o_ref, slot, a, b):
+        def filled(_, carry):
+            plgpu.copy_gmem_to_smem(o_ref, slot, None)
+            return carry
+
+        def step(index, acc):
+            plgpu.wait_gmem_to_smem(0)
+
+            # Refilled where a next trip reads it, as a walk refills its slot (`pl.when`).
+            @pl.when(index + 1 < trips + 8)
+            def _():
+                plgpu.copy_gmem_to_smem(o_ref, slot, None)
+
+            return acc + _producted(a, b, 64)
+
+        # Trips the program reads (its warpgroup's index), so each loop is a while loop's, as a walk over
+        # traced trips is.
+        trips = lax.axis_index("wg")
+        lax.fori_loop(0, trips + 2, filled, 0)
+        a[...] = lax.fori_loop(0, trips + 8, step, jnp.zeros((64, 64), jnp.float32)).astype(a.dtype)
+
+    ((*chains,),) = _one_slot(body)
+    assert all(not chain.whole_copies and not chain.exposed for chain in chains), chains
+
+
+def test_one_warpgroups_wait_drains_none_of_anothers_cp_async_groups():
+    """Two warpgroups walking alike, the first refilling a one-slot ring at each trip's end and waiting it
+    atop the next, the second waiting at the same place and committing none: cp.async groups are a thread's
+    own, so the second's wait drains nothing and waits on no copy, where the first waits on its own. Read
+    as one kernel's groups, the second waited on the first's copies."""
+    def body(o_ref, slot, a, b):
+        del a, b
+
+        def step(_, carry):
+            plgpu.wait_gmem_to_smem(0)
+
+            @pl.when(lax.axis_index("wg") == 0)
+            def _():
+                plgpu.copy_gmem_to_smem(o_ref, slot, None)
+
+            return carry
+
+        # Trips the program reads, as a walk over traced trips does: a while loop's.
+        lax.fori_loop(0, lax.axis_index("wg") + 4, step, 0)
+
+    first, second = _one_slot(body, warpgroups=2)
+    assert any(chain.whole_copies or chain.exposed for chain in first), first
+    assert not any(chain.whole_copies or chain.exposed or chain.copies for chain in second), second
+
+
 def test_a_one_slot_block_its_consumers_copy_in_shares_waits_out_each_share_whole():
     """A one-slot block two consumers copy in shares by Dew's own swizzled copies (`gathered.BlockCopies`,
     each share its group) and wait on alone before they meet (`gathered.WaitGroup(0)`), as an A100's walk of

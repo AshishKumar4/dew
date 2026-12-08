@@ -63,9 +63,11 @@ from dew.nn.kernels.templates.cost import (
     by_buffer,
     issued as issue_slots,
     most,
+    rates as unit_rates,
     repeated,
     stored,
     stored_bytes,
+    units as unit_seconds,
 )
 from dew.nn.kernels.templates.emitted import Choice, Emitted, Ending, Role, mean, merged_walk
 from dew.nn.kernels.templates.operation_work import (
@@ -171,13 +173,14 @@ class _Barrier:
     allocated: jax_core.Var
 
 
+@dataclasses.dataclass(frozen=True)
 class _Groups:
     """The cp.async groups a warpgroup has in flight (`plgpu.copy_gmem_to_smem` with no barrier, an sm80
     walk's), which its next `plgpu.wait_gmem_to_smem` drains: what lands on them kept as a barrier's is
-    (`_Counting.landing`), so what a walk's trip leaves in flight its next trip's wait reads (`_Arrivals`)."""
+    (`_Counting.landing`), so what a walk's trip leaves in flight its next trip's wait reads (`_Arrivals`).
+    Its warpgroup's own (`role`, its places): another's wait drains none of them."""
 
-
-_GROUPS = _Groups()
+    role: tuple
 
 
 @dataclasses.dataclass(frozen=True)
@@ -216,28 +219,35 @@ class _Arrivals:
     (`arriving`): its paths, each one no other outlasts (`Work.__add__`). What lands outside a loop's trip
     arrives for none, its wait a round trip as before: a program's one load onto a barrier of one slot held a
     walk's whole path to one stage, and a scan's trips, counted in one count, chained their copies into one
-    arrival (M-FS-65, this head's first form re-read on its own code: a gated delta net's states launch
-    priced at 1.34 of its time, KDA's weighted at 3.69)."""
+    arrival (a gated delta net's states launch and KDA's weighted one priced well past their times)."""
 
     def __init__(self):
-        self.landed: dict[_Barrier | _Groups, tuple[Chain, ...]] = {}
-        self.arrived: dict[_Barrier | _Groups, tuple[Chain, ...]] = {}
+        self.landed: dict[tuple[_Barrier | _Groups, jax_core.Jaxpr | None], tuple[Chain, ...]] = {}
+        self.arrived: dict[tuple[_Barrier | _Groups, jax_core.Jaxpr | None], tuple[Chain, ...]] = {}
 
-    def left(self, landing: Mapping) -> None:
-        """Collect what a loop's trip left unwaited (`landing`)."""
+    def left(self, landing: Mapping, loop: jax_core.Jaxpr | None) -> None:
+        """Collect what a trip of the loop of body `loop` left unwaited (`landing`)."""
         for barrier, chain in landing.items():
             if isinstance(barrier, _Barrier | _Groups):
-                held = Work(chains=self.landed.get(barrier, ()))
-                self.landed[barrier] = (held + Work(chains=(chain,))).chains
+                held = Work(chains=self.landed.get((barrier, loop), ()))
+                self.landed[(barrier, loop)] = (held + Work(chains=(chain,))).chains
 
     def collected(self) -> bool:
         """Take what the count left as what arrives on each barrier; whether anything does."""
         self.arrived = dict(self.landed)
         return bool(self.arrived)
 
-    def arriving(self, barrier) -> tuple[Chain, ...]:
-        """The paths that arrive on `barrier`, none where the count took none."""
-        return self.arrived.get(barrier, ())
+    def arriving(self, barrier, loop: jax_core.Jaxpr | None) -> tuple[Chain, ...]:
+        """The paths that arrive on `barrier` for a wait within a trip of the loop of body `loop`: what that
+        loop's own trips left on it where they left any (its last trip's), else what any loop did (a
+        producer's copies, a prologue's fills before a walk that refills none); none where the count took
+        none. A walk refilling its slot each trip waited a prologue's fills at every trip's wait, each its
+        own copies' or the prologue's in turn: a path through every one of them whole."""
+        own = self.arrived.get((barrier, loop), ()) if loop is not None else ()
+        if own:
+            return own
+        return sum((Work(chains=chains) for (held, _), chains in self.arrived.items() if held == barrier),
+                   Work()).chains
 
 
 @dataclasses.dataclass(frozen=True)
@@ -295,9 +305,8 @@ _PRODUCTS = frozenset({gpu.wgmma_ref_p, gpu.tcgen05_mma_p})
 _COPIES = frozenset({gpu.copy_gmem_to_smem_p, gpu.copy_smem_to_gmem_p})
 """Copies between device and shared memory (`_copied`)."""
 
-_ACCESSES = {state.get_p: "read", gpu.load_p: "read", state.swap_p: "written", gpu.store_p: "written"}
-"""A thread's reads of a ref into registers and its writes of one from them, each by the operand it moves: a
-read its output, a write its stored value (`_accessed`)."""
+_ACCESSES = frozenset({state.get_p, gpu.load_p, state.swap_p, gpu.store_p})
+"""A thread's reads of a ref into registers and its writes of one from them (`_accessed`)."""
 
 _ALIASES = frozenset({pjit.reshard_p, jax_core.pvary_p, jax_core.reduced_vary_cast_p,
                       lax.optimization_barrier_p})
@@ -381,6 +390,17 @@ def _bytes(aval) -> int:
     return elements_of(aval) * jnp.dtype(aval.dtype).itemsize
 
 
+def _joined_groups(held: Chain | None, depth: int, copied: float) -> Chain:
+    """The cp.async groups `held` (none where None) and one more, of `copied` bytes into a ring of `depth`
+    slots, as one wait drains them (`_Counting.grouped`): issued one after another, one copy's latency and
+    their bytes, through the shallower ring; waited whole at one slot."""
+    if held is not None:
+        copied += held.copy_bytes + held.whole_copy_bytes
+        depth = min(depth, held.stages)
+    return (Chain(copies=1, copy_bytes=copied, stages=depth) if depth > 1
+            else Chain(whole_copies=1, whole_copy_bytes=copied))
+
+
 def _staged(ref: jax_core.Var) -> bool:
     """Whether `ref` is a ref in a block's shared memory (a GPU's `plgpu.SMEM`, a scratch's or a ring's)."""
     aval = ref.aval
@@ -388,13 +408,13 @@ def _staged(ref: jax_core.Var) -> bool:
 
 
 def _accessed(equation) -> int:
-    """The bytes a read of a ref in shared memory moves into registers, or a write moves out of them
-    (`_ACCESSES`): an mma.sync operand's fragments as ldmatrix reads them, a relay's or an epilogue's
-    stores. A swap's old value, which Mosaic GPU reads only where a later equation does, none of it: its
-    `ref[...] = value` stores alone. A tensor core's reads of its operands are its products' own
-    (`_PRODUCTS`), none of these."""
-    moved = equation.outvars[0] if _ACCESSES[equation.primitive] == "read" else equation.invars[1]
-    return _bytes(moved.aval)
+    """The bytes a read of a ref in shared memory moves into registers, and a write out of them (`_ACCESSES`:
+    an mma.sync operand's fragments as ldmatrix reads them, a relay's or an epilogue's stores), a swap both
+    where the program reads its old value (`ref[...] = value` drops it). A tensor core's reads of its
+    operands are its products' own (`_PRODUCTS`)."""
+    written = 0 if equation.primitive in (state.get_p, gpu.load_p) else _bytes(equation.invars[1].aval)
+    return written + sum(_bytes(read.aval) for read in equation.outvars
+                         if not isinstance(read, jax_core.DropVar))
 
 
 def _in_place(equation, dying: set, words: Callable, laid: Mapping) -> int:
@@ -653,8 +673,11 @@ class _Counting:
     def __init__(self, places: Mapping[Hashable, int], shared: _Shared, scope: provenance.Layouts, *,
                  loops: int = 0,
                  lanes: int | None = None, hoisted: dict[tuple, Work] | None = None, sites: Sequence = (),
-                 guaranteed: bool = True, issuing: bool | None = None, around: int = 0):
+                 guaranteed: bool = True, issuing: bool | None = None, around: int = 0,
+                 leaving: jax_core.Jaxpr | None = None):
         self.places, self.shared, self.scope = places, shared, scope
+        # The body of the innermost loop it counts a trip of, whose landings its waits read first.
+        self.leaving = leaving
         # The registers a thread holds around the equation being counted: its enclosing bodies' values live
         # at it, its operands among them, held through the bodies it runs (`run`); the most it held at once
         # (`peak`); and how many of the next body's last inputs it allocates (`allocated`, a scope's refs),
@@ -704,6 +727,8 @@ class _Counting:
         # barrier's allocation where the count holds it (`_Barrier`).
         self.issued: list[float] = []
         self.landing: dict[_Barrier | _Groups | jax_core.Var, Chain] = {}
+        # Its work since each one-slot cp.async group in flight was committed, which its copy runs under.
+        self.tails: dict[_Groups, Work] = {}
         # The slots of each barrier its copies landed on, as their transforms name them (`_slot`): a wait on
         # one of them waits for a copy it issued at once, which no stage of the ring hides (row 12369).
         self.slots: dict[_Barrier | jax_core.Var, set[tuple]] = {}
@@ -714,6 +739,15 @@ class _Counting:
             self.loops[-1].work = self.loops[-1].work.then(work)
         else:
             self.fixed = self.fixed.then(work)
+        self.tailed(work)
+
+    def tailed(self, work: Work) -> None:
+        # Issued past each one-slot cp.async group in flight (`tails`): an equation's, a loop's.
+        self.tails = {groups: tail.then(work) for groups, tail in self.tails.items()}
+
+    @property
+    def groups(self) -> _Groups:
+        return _Groups(tuple(sorted(self.places.items(), key=repr)))
 
     def waited(self, equation, values: list) -> None:
         """A wait the warpgroup's path runs through: products drained (`wgmma_wait`, the oldest past the `n`
@@ -749,7 +783,7 @@ class _Counting:
             if landed is not None and waited in self.slots.pop(barrier(0), set()):
                 # Waited on the slot it was just copied into: no turn of the ring between, nothing hidden.
                 landed = landed.whole()
-            arrived = () if landed is not None else self.shared.arrivals.arriving(barrier(0))
+            arrived = () if landed is not None else self.shared.arrivals.arriving(barrier(0), self.leaving)
             self.add(Work(chains=(landed,) if landed is not None else arrived or (Chain(barriers=1),)))
         elif primitive is gpu.wait_gmem_to_smem_p:
             self.drained(equation.params["n"])
@@ -758,12 +792,50 @@ class _Counting:
         """A cp.async group committed (a copy into shared memory with no barrier, or an inlined body's copies
         committed as one, `gathered.BlockCopies`) into a ring of `depth` slots, in flight until a wait drains
         it (`drained`): the groups a wait drains together, issued one after another, wait one copy's latency
-        and their bytes."""
-        if (held := self.landing.get(_GROUPS)) is not None:
-            copied += held.copy_bytes + held.whole_copy_bytes
-            depth = min(depth, held.stages)
-        self.landing[_GROUPS] = (Chain(copies=1, copy_bytes=copied, stages=depth) if depth > 1
-                                 else Chain(whole_copies=1, whole_copy_bytes=copied))
+        and their bytes; a one-slot ring's whole, past what the warpgroup issues before the wait
+        (`exposed`)."""
+        groups = self.groups
+        self.landing[groups] = landed = _joined_groups(self.landing.get(groups), depth, copied)
+        if landed.whole_copies:
+            self.tails[groups] = Work()
+        else:
+            self.tails.pop(groups, None)
+
+    def committed(self, committed: list[tuple[Chain, Work | None]], tails: list[dict] | None,
+                  taken: Callable) -> None:
+        """A conditional's arms' cp.async groups (`committed`: each committing arm's, with its work since its
+        commit) its warpgroup's past it (a walk's refill under `pl.when`), so a wait after it drains them: one
+        arm's with its work past it, several arms' the most bytes through the shallowest ring with none
+        (which arm ran, none tells). Each group in flight before it credited its arms' work only where they
+        are a share's (`_ISSUED`, `tails` each arm's), its walk's expected work (`taken`); where its data
+        decides, none of it, as an arm a copy outlasts may be the one that ran."""
+        groups = self.groups
+        if tails is not None:
+            self.tails = {held: taken([each.get(held, work) for each in tails])
+                          for held, work in self.tails.items()}
+        if committed:
+            self.landing[groups] = landed = _joined_groups(
+                self.landing.get(groups), min(group.stages for group, _ in committed),
+                max(group.copy_bytes + group.whole_copy_bytes for group, _ in committed))
+            tail = committed[0][1] if len(committed) == 1 and landed.whole_copies else None
+            self.tails.pop(groups, None) if tail is None else self.tails.update({groups: tail})
+
+    def exposed(self, groups: _Groups, landed: Chain) -> Chain:
+        """`landed`, the copies of `groups` in flight, waited past the work issued since their commit
+        (`tails`): a one-slot ring's copies run under its products, adds and issue (a walk refilling its one
+        slot as its step releases its last stream, before the step's last products, `rings.ReleasedSlots`),
+        so they wait out only what their latency outlasts that work's tensor and issue seconds by
+        (`Chain.exposed`; one warpgroup's work, which its block's others' adds to). Whole where nothing was
+        issued since, or the part measured no copy's latency; a ring's as they are."""
+        tail, target = self.tails.pop(groups, None), generation.gpu_target()
+        if tail is None or not landed.whole_copies or target.copy_latency is None:
+            return landed
+        ran, (fixed, per_byte) = unit_seconds(tail, unit_rates(target, device=False))[0], target.copy_latency
+        if not (hidden := ran.tensor + ran.issue):
+            return landed
+        latency = landed.whole_copies * fixed + landed.whole_copy_bytes * per_byte
+        return dataclasses.replace(landed, whole_copies=0.0, whole_copy_bytes=0.0,
+                                   exposed=landed.exposed + max(0.0, latency - hidden))
 
     def drained(self, pending: int) -> None:
         """A wait for the thread's cp.async groups but the latest `pending` (`plgpu.wait_gmem_to_smem`, or
@@ -772,10 +844,14 @@ class _Counting:
         trip of its walk left in flight, none where nothing is (a wait closing a walk's scope past its drain).
         Where some stay, none priced and the ledger cleared: one merged landing tells a prefetching walk's
         `pending` newest groups from the rest by nothing (row 4123's walks unpriced as before)."""
-        landed = self.landing.pop(_GROUPS, None)
+        groups = self.groups
+        landed = self.landing.pop(groups, None)
         if pending:
+            self.tails.pop(groups, None)
             return
-        arrived = () if landed is not None else self.shared.arrivals.arriving(_GROUPS)
+        if landed is not None:
+            landed = self.exposed(groups, landed)
+        arrived = () if landed is not None else self.shared.arrivals.arriving(groups, self.leaving)
         if landed is not None or arrived:
             self.add(Work(chains=(landed,) if landed is not None else arrived))
 
@@ -1281,7 +1357,7 @@ class _Counting:
             trial = _Counting(self.places, self.shared, self.scope, loops=len(self.loops) + 1,
                               lanes=self.lanes, hoisted=self.hoisted, sites=self.sites,
                               guaranteed=self.guaranteed,
-                              issuing=self.issuing, around=self.around)
+                              issuing=self.issuing, around=self.around, leaving=body)
             trial.handing = handing
             trial.run(body, inputs, static=static)
             if (control := self.shared.control) is not None:
@@ -1289,13 +1365,15 @@ class _Counting:
                 trial.add(Work(control=control.trip * trial.threads))
             self.peak = max(self.peak, trial.peak)
             if landing:
-                self.shared.arrivals.left(trial.landing)
+                # Its groups' copies in flight past the trip's work after their commit (`exposed`).
+                self.shared.arrivals.left({held: trial.exposed(held, chain) if isinstance(held, _Groups)
+                                           else chain for held, chain in trial.landing.items()}, body)
             return trial
 
         # Its condition's accesses (a condition reading a buffer, `Emitted.touched`), its work none of a
         # trip's counted.
         _Counting(self.places, self.shared, self.scope, lanes=self.lanes, sites=self.sites,
-                  issuing=self.issuing).run(params["cond_jaxpr"],
+                  issuing=self.issuing, leaving=self.leaving).run(params["cond_jaxpr"],
                                             [*held[:params["cond_nconsts"]], *([None] * carry)])
         # A trip whose count read nothing of its place (`ranges.Place.consulted`) is every trip: its count
         # holds the same values and shared state (layouts fixed before the count, a landing kept once), so one
@@ -1309,8 +1387,7 @@ class _Counting:
         corrected = ranged is not None and steady.loops[-1].marks > 0 and not self.loops
         # Each end's trips (`ranges.ENDS`: its first, its last and its one, each at the parities it may
         # take), where a guard read which trip it is: their accesses touch, which no count of its work takes
-        # (a buffer its first trip alone reads: the review of k01-86; its odd last trip alone: Train 1527's
-        # review, K-F3).
+        # (a buffer its first trip alone reads; its odd last trip alone).
         ends = {at: [trip(at, parity, landing=corrected and at != "only")
                      for parity in ranges.parities(at, *ranged[1:3])]
                 for at in ranges.ENDS
@@ -1318,11 +1395,11 @@ class _Counting:
         # Its reads a bound every run makes (`Work.device_reads`): each buffer's least over every trip it may
         # take, its place's and parity's as they decide (one trip may be every place at once); none where it
         # may never run (a loop no walk marks counts its one trip where it stands, which may run none where
-        # its data decides its trips). A walk nested in a trip that read its place reads none (the review of
-        # K01-88: every read of a trip that read its place had counted none).
+        # its data decides its trips). A walk nested in a trip that read its place reads none (every read of
+        # such a trip had counted none).
         # Each trip's reads over the steps it marks (or the tiles it visits), as `ended` divides the steady
-        # trip's by its own, so a trip marking more steps bounds a step at its share (the review of K01-88); a
-        # trip marking none bounds none.
+        # trip's by its own, so a trip marking more steps bounds a step at its share; a trip marking none
+        # bounds none.
         runs = marked or (ranged is not None and ranges.runs(*ranged[1:3]))
         unit = next((name for name in ("marks", "tiles", "streams") if getattr(steady.loops[-1], name)), None)
 
@@ -1346,12 +1423,15 @@ class _Counting:
         uniform = ("at" not in consulted and steady.loops[-1].exact and odd.loops[-1].exact
                    and odd.loops[-1].marks == steady.loops[-1].marks)
         proven = _proven(params, ranged, steady.loops[-1].marks) if uniform else None
+        # Issued past the groups in flight before it, a trip's work at the least (`tailed`; a scan's trips
+        # add theirs as they run).
+        self.tailed(found.work)
         self.ended(found, walks=True, proven=proven)
         if corrected:
             # Each end's trip in place of a steady one's, apart from the work outside its walks: a program's
             # walk of two trips or more takes its first and last trips' (`ends`), one of one its one trip's
             # (`only`), as many as its program walks (`Emitted.ended`), its trips following from its steps by
-            # the steps each trip marks (`Ending.trips`: a drain trip marking none; the review of K01-90);
+            # the steps each trip marks (`Ending.trips`: a drain trip marking none);
             # their paths its work's (`fixed`), as they always were. An end's reads none past every trip's
             # bound: each trip's counted at the least.
             def marks_at(at: str) -> float:
@@ -1395,11 +1475,12 @@ class _Counting:
             counted = _Counting({**self.places, name: warp}, self.shared, self.scope, loops=len(self.loops),
                                 lanes=warp if isinstance(mesh, gpu_core.WarpMesh) else self.lanes,
                                 hoisted=self.hoisted, sites=[*self.sites, (name, warp)],
-                                guaranteed=self.guaranteed, issuing=self.issuing, around=self.around)
+                                guaranteed=self.guaranteed, issuing=self.issuing, around=self.around,
+                                leaving=self.leaving)
             counted.run(inner, barriers)
             self.peak = max(self.peak, counted.peak)
             if self.loops:
-                self.shared.arrivals.left(counted.landing)
+                self.shared.arrivals.left(counted.landing, self.leaving)
             self.fixed = self.fixed + counted.fixed
             self.tiled = self.tiled + counted.tiled
             self.streamed = self.streamed + counted.streamed
@@ -1571,20 +1652,25 @@ class _Counting:
                 # Its selector a value of a trip or a thread: which branch runs varies, so its outputs do.
                 self.returned = None
             return taken
-        trials = []
+        trials, tails, committed = [], self.tails, []
         for arm, branch in enumerate(branches):
             # Inside a loop its arms' hoisted work leaves the loop with every trip's (shared); outside every
             # loop an arm's stays in the arm (its own), under the arms' envelope with the arm's other work.
             # An arm of a share's issue holds whether it issues (the idle arm first).
             trial = _Counting(self.places, self.shared, self.scope, loops=len(self.loops), lanes=self.lanes,
                               hoisted=self.hoisted if self.loops else {}, sites=self.sites, guaranteed=False,
-                              issuing=bool(arm) if index is _ISSUED else self.issuing, around=self.around)
+                              issuing=bool(arm) if index is _ISSUED else self.issuing, around=self.around,
+                              leaving=self.leaving)
+            trial.tails = dict(tails)
             trial.run(branch, operands, static=given[1:])
             self.peak = max(self.peak, trial.peak)
+            if (group := trial.landing.pop(self.groups, None)) is not None:
+                committed.append((group, trial.tails.get(self.groups)))
             if self.loops:
-                self.shared.arrivals.left(trial.landing)
+                self.shared.arrivals.left(trial.landing, self.leaving)
             trials.append(trial)
         taken = most if index is not _ISSUED else functools.partial(_shared, issued=self.shared.issued)
+        self.committed(committed, [trial.tails for trial in trials] if index is _ISSUED else None, taken)
         walked = {len(trial.walks) for trial in trials}
         count = walked.pop() if len(walked) == 1 else 0
         aligned = bool(count) and all(ending.walk is not None for trial in trials for ending in trial.endings)
@@ -1593,8 +1679,8 @@ class _Counting:
         else:
             # Outside every loop the arms' work outside their walks enveloped (`taken`), and their walks' ends
             # each arm's apart beside its own work (`Choice`), priced at its own loops' shares and trips and
-            # combined as the arms are (the reviews of K01-90 and K01-95: one arm's work with another's ends,
-            # two arms' ends added).
+            # combined as the arms are (one arm's work with another's ends, and two arms' ends added, priced
+            # wrong).
             held = [trial.held() for trial in trials]
             self.fixed = self.fixed + taken(held)
             if any(trial.endings for trial in trials):
@@ -1604,8 +1690,8 @@ class _Counting:
                 self.endings.append(Choice(arms, tuple(held),
                                            None if index is not _ISSUED else (1 - issued, issued)))
         # Arms walking as many loops each their walk loop by loop, a segment each where their launch states
-        # its walk's segments (Train 1536's review, F4: two arms of two marked loops each folded to one walk,
-        # which their two segments then refused); else their loops' mean, one walk.
+        # its walk's segments (two arms of two marked loops each folded to one walk, which their two segments
+        # then refused); else their loops' mean, one walk.
         self.ordered &= all(trial.ordered for trial in trials)
         if aligned:
             self.walks.extend(taken([trial.walks[at] for trial in trials]) for at in range(count))
@@ -2016,10 +2102,11 @@ def _count_key(kernel, stated: Stated, forms: Mapping | None, buffers: Mapping) 
     and aliased), its grid, cluster, threads and their axis, its special functions' forms
     (`_effective_forms`),
     the platform, the architecture and the target it counts for (`generation.lowering_platform`,
-    `lowering_capability`, `gpu_target`, `interpreted_target`), whether it interprets, and its launch's
-    statement; None for a kernel no launch named here (a body's structure, which would name every kernel, is
-    an object no fresh trace shares: keyed on it, a delta-scanned plan's 182 counts all missed and took 27 s
-    more) or a statement holding a traced value."""
+    `lowering_capability`, `interpreted_target`'s generation, and `gpu_target` whole: its exposed copies
+    read its rates and latencies, `_Counting.exposed`), whether it interprets, and its launch's statement;
+    None for a kernel no launch named here (a body's structure, which would name every kernel, is an object
+    no fresh trace shares: keyed on it, a delta-scanned plan's counts all missed) or a statement holding a
+    traced value."""
     if kernel.primitive is mpmd.mpmd_map_p:
         (mesh,) = kernel.params["meshes"]
         name, threads = mesh.kernel_name, (mesh.num_threads, mesh.thread_name)
@@ -2034,8 +2121,8 @@ def _count_key(kernel, stated: Stated, forms: Mapping | None, buffers: Mapping) 
             tuple(buffers.items()), _grid(kernel), tuple(_cluster(kernel).items()), threads,
             next((kind for kind, table in _FORMS_BY_KIND.items() if forms is table), None),
             generation.lowering_platform(), generation.lowering_capability(),
-            generation.gpu_target().generation, generation.interpreted_target().generation,
-            launches.interpreting(), stated)
+            generation.gpu_target(), generation.interpreted_target().generation, launches.interpreting(),
+            stated)
 
 
 def _kept(kernel, stated: Stated, key: tuple, forms: Mapping | None, buffers: Mapping) -> "Launched":

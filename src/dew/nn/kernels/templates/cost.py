@@ -109,12 +109,14 @@ class Chain:
     trips (`barriers`), the tile copies it waits on (`copies`, their `copy_bytes`) through a ring of
     `stages`, two or more, whose S - 1 steps ahead hide what of a copy a step outlasts, and those it waits on
     whole (`whole_copies`, their `whole_copy_bytes`: a copy no slot ahead hides, landing on a barrier of its
-    own or waited at once, `emission._Counting.waited`); and `seconds` already priced, paths of launches one
-    after another each priced at its own rings (`path`), whatever events they were. A walk of K such steps
+    own or waited at once, `emission._Counting.waited`), and the seconds it waits on copies past the work
+    they ran under (`exposed`: a one-slot ring's copy issued before its step's last products, priced at the
+    part it is counted for, `emission._Counting.exposed`); and `seconds` already priced, paths of launches
+    one after another each priced at its own rings (`path`), whatever events they were. A walk of K such steps
     counts K times each and keeps its stages. A ring's copies at one stage are refused (`ValueError`): a
     path of them followed by a walk's ring read that ring at one stage (row 14308: a GH200 forward's queries'
-    copy read its walk's 256 copies through its three-stage ring as waited whole, its 64-key tiles priced
-    5.64 ms where they ran 1.66)."""
+    copy read its walk's copies through its three-stage ring as waited whole, its 64-key tiles priced far
+    past their time)."""
 
     span: float = 0.0
     products: float = 0.0
@@ -124,6 +126,7 @@ class Chain:
     copy_bytes: float = 0.0
     whole_copies: float = 0.0
     whole_copy_bytes: float = 0.0
+    exposed: float = 0.0
     seconds: float = 0.0
     stages: int = 1
 
@@ -587,7 +590,7 @@ def chained(work: Work, target: targets.GpuTarget) -> float:
 
     def seconds(chain: Chain) -> float:
         waited = (chain.span * step + chain.products * fixed + chain.columns * per_column
-                  + chain.barriers * barrier
+                  + chain.barriers * barrier + chain.exposed
                   + max(0.0, chain.whole_copies * copied + chain.whole_copy_bytes * per_byte))
         # Seconds already priced (`Chain.seconds`: launches one after another, each at its own rings) wait
         # beside the ring's overlap, none of them hidden by it.
@@ -599,11 +602,11 @@ def chained(work: Work, target: targets.GpuTarget) -> float:
 
 def waited_whole(work: Work, target: targets.GpuTarget) -> float:
     """The seconds the longest of `work`'s paths waits on copies no slot of a ring hides
-    (`Chain.whole_copies`, their bytes) at the part's latencies (`GpuTarget.copy_latency`); 0 where the part
-    measured none."""
+    (`Chain.whole_copies`, their bytes) at the part's latencies (`GpuTarget.copy_latency`), and past the work
+    they ran under (`Chain.exposed`); 0 where the part measured none."""
     copied, per_byte = target.copy_latency or (0.0, 0.0)
-    return max((chain.whole_copies * copied + chain.whole_copy_bytes * per_byte for chain in work.chains),
-               default=0.0)
+    return max((chain.whole_copies * copied + chain.whole_copy_bytes * per_byte + chain.exposed
+                for chain in work.chains), default=0.0)
 
 
 def walked(work: Work, target: targets.GpuTarget) -> float:
