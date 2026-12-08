@@ -216,17 +216,17 @@ def _derived_columns(family: mosaic.Family, width: int, dtype, unit_of_call: int
     where the call's width has one (the objective prices reads, not a narrower staging swizzle's, and an
     A100's 160-wide forward tiles, staged at a 64-byte swizzle, ran slower than its 128-wide ones where the
     reads favoured them); a narrower call (a swapped decode product's few rows) at its column unit; each a
-    whole number of the call's own unit (`unit_of_call`, its side vectors'). `staged`, where the launch's
-    walk ranks the widths (`derived`'s `walk`) of a right operand it stages at any of them whole (`derived`'s
+    whole number of the call's own unit (`unit_of_call`, its side vectors'). `staged`, where the launch's walk
+    ranks the widths (`derived`'s `walk`) of a right operand it stages at any of them whole (`derived`'s
     `narrower`: blocks lying depth-major, each block's swizzle along its depth, which no width narrows; a
-    Hopper kernel gradient's cotangent in parts, `allocations.cotangent_parts`), the widths its family
-    stages at a narrower step besides (`Family.staged_column_unit`): a GH200's input gradient into 2,560
-    columns at 160, two 64 x 160 accumulators a consumer and 256 rows a tile. A width an odd number of the
-    widest swizzle's rows, on a family whose products read registers (`Issuer.operands_in_registers`, its
+    Hopper forward's matrix or kernel gradient's cotangent in parts, `allocations.column_parts`), the widths
+    its family stages at a narrower step besides (`Family.staged_column_unit`): a GH200's input gradient into
+    2,560 columns at 160, two 64 x 160 accumulators a consumer and 256 rows a tile. A width an odd number of
+    the widest swizzle's rows, on a family whose products read registers (`Issuer.operands_in_registers`, its
     blocks staged at the swizzle their width takes), the half swizzle's widths besides: every width the widest
     swizzle divides it by is an odd number of its rows, so a tile two roles tall holds one swizzle's width at
-    most (gpt-oss's 2880, 45 of them: an A100's grouped forward at 64 x 160 ran faster than at 64 x 192 or
-    128 x 96)."""
+    most (gpt-oss's 2880, 45 of them: an A100's grouped forward at 64 x 160 ran faster than at 64 x 192 or 128
+    x 96)."""
     widest = min(width, family.widest_product or width)
     unit = family.column_unit(dtype)
     swizzled = math.lcm(unit, swizzling.SWIZZLE_BYTES // jnp.dtype(dtype).itemsize)

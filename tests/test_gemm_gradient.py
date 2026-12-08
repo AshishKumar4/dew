@@ -63,7 +63,7 @@ def test_a_dense_kernel_gradient_with_a_prologue_lowers_for_an_a100(rows):
 def test_a_hopper_kernel_gradient_wider_than_its_swizzle_stages_its_cotangent_in_parts():
     """A dense kernel gradient on an H100's bundle at 128 x 160 (a cotangent block's rows 320 bytes, no whole
     number of the widest swizzle's 128) stages its cotangent's columns in parts
-    (`allocations.cotangent_parts`: 128 at the widest swizzle, 32 at their own), a product and an
+    (`allocations.column_parts`: 128 at the widest swizzle, 32 at their own), a product and an
     accumulator a part, each stored at its own columns: interpreted over small integers, its two column
     tiles bitwise the product of the rows and the cotangent; and lowered for a GH200, its parts' products
     and stores as its kernel issues them."""
@@ -75,7 +75,7 @@ def test_a_hopper_kernel_gradient_wider_than_its_swizzle_stages_its_cotangent_in
                             out_dtype=jnp.float32, multiprocessors=2, dense=True)
     with generation.assumed("sm90"):
         family = pricing.family_of(tiles, jnp.bfloat16)
-        assert allocations.cotangent_parts(family, 160, jnp.bfloat16) == (128, 32)
+        assert allocations.column_parts(family, 160, jnp.bfloat16) == (128, 32)
         dw = run(x, dy, interpret=grouped_launch.INTERPRETED)
     np.testing.assert_array_equal(np.asarray(dw)[0], np.asarray(x, np.float32).T @ np.asarray(dy, np.float32))
     bf16 = functools.partial(jax.ShapeDtypeStruct, dtype=jnp.bfloat16)
@@ -89,7 +89,7 @@ def test_a_hopper_kernel_gradient_wider_than_its_swizzle_stages_its_cotangent_in
 def test_a_hopper_dense_kernel_gradient_whose_waves_idle_runs_swapped():
     """A GH200's Qwen3.5-4B key kernel gradient (12,288 rows, 2560 x 1024: unswapped 128 x 128 walks 160
     tiles over 132 multiprocessors, its last wave short) derives its swapped tile (`MosaicTgmm._swapped`,
-    `(dy.T x).T`) at a width of its cotangent's parts (`mosaic_tgmm.staged_parts`: nvjet's 128 x 160 over
+    `(dy.T x).T`) at a width of its cotangent's parts (`allocations.parts_staged`: nvjet's 128 x 160 over
     the 1024 x 2560 swapped, one wave), and past that tile refused on the call as bound (a compile's
     refusal, recorded under it) another; a grouped call swaps none, its swapped pin refused, not raised; and
     a swapped tile's launch on an H100's bundle, interpreted over small integers, is the plain kernel
@@ -107,7 +107,7 @@ def test_a_hopper_dense_kernel_gradient_whose_waves_idle_runs_swapped():
         assert tile is not None and tile.swapped, tile
         unswapped = dataclasses.replace(tile, swapped=False)
         family = pricing.family_of(unswapped, jnp.bfloat16, target)
-        assert mosaic_tgmm.staged_parts(family, unswapped, jnp.bfloat16, plain=True) is not None, tile
+        assert allocations.parts_staged(family, unswapped, jnp.bfloat16, plain=True) is not None, tile
         report.refuse_launch(launch, key, tile, {launch.KERNEL})
         stepped = launch.derived(key, target)
         assert stepped is not None and stepped != tile, stepped

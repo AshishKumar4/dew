@@ -169,12 +169,37 @@ class _Mosaic(tiling.TilesTemplate, _GroupedLaunch[tiling.Tiles]):
         return (self._programs(config, target) if self.STAGED_ROWS
                 else self._launched(config, bool(ba.arguments['interpret']), target))
 
+    def _plain(self, ba) -> bool:
+        """Whether the launch's walk is plain (`allocations.parts_staged`: its stages read as loaded, summed
+        by its tensor cores, stored once each, its outputs its products), so its tile stages its streamed
+        block in parts (`_parts`); a launch of a form that takes them states it."""
+        del ba
+        return False
+
+    def _parted(self, ba):
+        """The dtype of the block a plain walk's tile stages in parts (`allocations.parts_staged`): the
+        matrix's."""
+        return ba.arguments['kernel'].dtype
+
+    def _parts(self, ba, config: tiling.Tiles, family: mosaic.Family) -> tuple[int, int] | None:
+        """The column parts the launch at `config` on `family` stages its block in
+        (`allocations.parts_staged`, `_parted`'s) where its walk is plain (`_plain`); None where it stages it
+        whole. Its kernel's and its planner's allocations alike (`_allocations`)."""
+        from .templates.gemm import allocations
+
+        if not self._plain(ba):
+            return None
+        return allocations.parts_staged(family, config, self._parted(ba), plain=True)
+
     def _tail_plan(self, ba, ran, config: tiling.Tiles, target) -> tail_of.Quote | None:
         """The balanced tail of the call as it runs (`ran`, aligned to its tiles) at `config`, quoted, or None
         (`pricing.dense_tail`): its grid and workspace from the aligned extents, a receipt's timed tail (a
-        kernel gradient's) matched on the call's own (`ba`'s: a width of 9,215 is no timed 9,216)."""
+        kernel gradient's) matched on the call's own (`ba`'s: a width of 9,215 is no timed 9,216). None at a
+        tile whose block takes parts (`_parts`), each tile stored once."""
         from .templates.gemm import pricing, quantized, row_tiles
 
+        if self._parts(ba, config, pricing.family_of(config, ran.arguments['tokens'].dtype, target)):
+            return None
         call = ran.arguments
         dense = self._merging_dense(ran)
         dtype = call['tokens'].dtype
@@ -366,10 +391,11 @@ class _Mosaic(tiling.TilesTemplate, _GroupedLaunch[tiling.Tiles]):
         """Whether the matrix's blocks lie transposed, `[width, depth]` (`trans_rhs`)."""
         return bool(ba.arguments.get('trans_rhs'))
 
-    def _stages_narrower(self, ba) -> bool:
-        """Whether the launch stages its right operand's narrower widths whole (`derivation.derived`'s
-        `narrower`): a matrix whose blocks lie depth-major (`_matrix_transposed`), each block's swizzle along
-        its depth."""
+    def _stages_narrower(self, ba, family: mosaic.Family) -> bool:
+        """Whether the launch stages its right operand's narrower widths whole on `family`
+        (`derivation.derived`'s `narrower`): a matrix whose blocks lie depth-major (`_matrix_transposed`),
+        each block's swizzle along its depth."""
+        del family
         return self._matrix_transposed(ba)
 
     def _fp8(self, ba, dtype, family: mosaic.Family) -> bool:
@@ -470,7 +496,8 @@ class _Mosaic(tiling.TilesTemplate, _GroupedLaunch[tiling.Tiles]):
         (`hooks.ColumnLocal`) reading tensor memory a narrower chunk of each tile it holds
         (`pricing.hook_staging`: its accumulators and its side tiles of the tile's shape), where the call
         takes the tile so (`candidate`: a grouped call's rows stored from its group's first take whole
-        128-byte rows, row 14182); then outputs a form reduces a block a chunk (`quantized.formed`)."""
+        128-byte rows, row 14182); then outputs a form reduces a block a chunk (`quantized.formed`); then, a
+        plain walk's, chunks that divide its block's parts (`_parts_staged`)."""
         from .templates.axes import held as held_axes
         from .templates.gemm import pricing, quantized
         from .templates.gemm.hooks import column_local
@@ -483,7 +510,23 @@ class _Mosaic(tiling.TilesTemplate, _GroupedLaunch[tiling.Tiles]):
             if ((staging := pricing.hook_staging(tile, family, held, forms)) is not None
                     and self.candidate(ba, narrowed := dataclasses.replace(tile, staging=staging), target)):
                 tile = narrowed
-        return quantized.formed(tile, hooks.out_forms)
+        return self._parts_staged(ba, quantized.formed(tile, hooks.out_forms), target)
+
+    def _parts_staged(self, ba, tile: tiling.Tiles, target) -> tiling.Tiles:
+        """`tile` staging its outputs in chunks that divide its block's parts (`allocations.parts_staging`)
+        where its walk is plain and its staging chunks them across (`_parts` none at it): its stores then
+        stage each part whole. A swapped tile's judged at the tile unswapped, as its launch runs the swapped
+        call."""
+        from .templates.gemm import allocations, pricing
+
+        if not self._plain(ba):
+            return tile
+        family = pricing.family_of(tile, ba.arguments['tokens'].dtype, target)
+        parts = allocations.column_parts(family, tile.block_n, self._parted(ba))
+        if parts is None or self._parts(ba, tile, family) is not None:
+            return tile
+        chunked = dataclasses.replace(tile, staging=allocations.parts_staging(parts))
+        return chunked if self.candidate(ba, dataclasses.replace(chunked, swapped=False), target) else tile
 
     def _tile(self, ba, target) -> tiling.Tiles | None:
         return self._derived(ba, target)
@@ -679,7 +722,7 @@ class _Mosaic(tiling.TilesTemplate, _GroupedLaunch[tiling.Tiles]):
                                       hooked=(hooks.column_local(ba.arguments['hooks'].epilogue)
                                               and not ba.arguments['hooks'].out_forms),
                                       operands=self._priced_operands(ba) if operands is None else operands,
-                                      walk=quoted, narrower=self._stages_narrower(ba))
+                                      walk=quoted, narrower=self._stages_narrower(ba, tried[0]))
             if tile is not None:
                 return formed(tile)
         return None
@@ -1169,7 +1212,25 @@ class MosaicGmm(_Mosaic):
             paired=ba.arguments.get('paired') is not None, step_scaled=self.STEP_SCALED,
             block_scaled=self.BLOCK_SCALED, gathered=ba.arguments.get('gather') is not None,
             interpret=bool(ba.arguments['interpret']), joined=ba.arguments.get('joined') is not None,
-            whole=self._whole(ba, config, family))
+            whole=self._whole(ba, config, family), parts=self._parts(ba, config, family))
+
+    def _plain(self, ba) -> bool:
+        # One product into one output, its matrix streamed as it lies (`[depth, width]`, its columns minor:
+        # `_matrix_transposed`, an FP8 matrix's transposed) of the rows' dtype, no hook, form, scale, gather,
+        # scatter, side-by-side or chained matrix, summed by its tensor cores (`mosaic_gpu.gmm`'s `plain`, a
+        # split's runs alike): its matrix in parts (`_parts`).
+        call = ba.arguments
+        return (call['hooks'] == NO_HOOKS and not self._matrix_transposed(ba) and not self._scaled
+                and not self.STEP_SCALED and not self.BLOCK_SCALED
+                and call['tokens'].dtype == call['kernel'].dtype and not call.get('exact_sums')
+                and all(call.get(name) is None for name in ('paired', 'joined', 'gather', 'scatter'))
+                and not call.get('beside') and not call.get('chained'))
+
+    def _stages_narrower(self, ba, family: mosaic.Family) -> bool:
+        # A depth-major matrix (`_matrix_transposed`), or a plain walk's in parts on a family taking them.
+        from .templates.gemm import allocations
+
+        return self._matrix_transposed(ba) or (self._plain(ba) and allocations.takes_parts(family))
 
     def _whole(self, ba, config: tiling.Tiles, family: mosaic.Family) -> bool:
         """Whether every store the launch at `config` makes is a whole tile from its window's first row
@@ -1805,7 +1866,7 @@ class MosaicTgmm(_Mosaic):
         return False
 
     def _allocations(self, ba, config: tiling.Tiles, family: mosaic.Family) -> allocations.Allocations:
-        from .templates.gemm import allocations, mosaic_tgmm
+        from .templates.gemm import allocations
 
         return allocations.tgmm_allocations(
             config, family, lhs_dtype=ba.arguments['tokens'].dtype,
@@ -1815,32 +1876,18 @@ class MosaicTgmm(_Mosaic):
             unstaged=self.unstaged(ba), interpret=bool(ba.arguments['interpret']),
             gathered=tuple(table is not None for table in ba.arguments.get('gather') or (None, None)),
             whole=allocations.stores_whole(self._generated_extents(ba)[0], config.block_m),
-            parts=mosaic_tgmm.staged_parts(family, config, ba.arguments['cotangent'].dtype,
-                                           plain=self._plain(ba)))
+            parts=self._parts(ba, config, family))
 
     def _plain(self, ba) -> bool:
-        """Whether the walk is plain (`mosaic_tgmm.staged_parts`): its stages read as loaded (`unstaged`),
-        summed by its tensor cores, unscaled, no cotangents beside, ungathered; its kernel's tiles then take
-        their cotangent in parts (`_parts`), which its planner allocates as its kernel does."""
+        # Its stages read as loaded (`unstaged`), summed by its tensor cores, unscaled, no cotangents beside,
+        # ungathered (`unstaged`'s): its cotangent in parts (`_parts`).
         call = ba.arguments
         return (self.unstaged(ba) and not call.get('exact_sums') and not call.get('beside')
                 and not self._scaled)
 
-    def _parts(self, ba, config: tiling.Tiles, target) -> tuple[int, int] | None:
-        """The column parts the launch at `config` stages its cotangent in (`mosaic_tgmm.staged_parts`) on a
-        plain walk (`_plain`); None where it stages it whole."""
-        from .templates.gemm import mosaic_tgmm, pricing
-
-        family = pricing.family_of(config, ba.arguments['tokens'].dtype, target)
-        return mosaic_tgmm.staged_parts(family, config, ba.arguments['cotangent'].dtype,
-                                        plain=self._plain(ba))
-
-    def _tail_plan(self, ba, ran, config: tiling.Tiles, target) -> tail_of.Quote | None:
-        # A tile whose cotangent takes parts stores each tile once (`mosaic_tgmm.staged_parts` takes none
-        # with a tail): no balanced tail's partials, so its kernel takes the parts its planner allocates.
-        if self._parts(ba, config, target) is not None:
-            return None
-        return super()._tail_plan(ba, ran, config, target)
+    def _parted(self, ba):
+        # Its cotangent, the block whose columns its tile stages (`allocations.parts_staged`).
+        return ba.arguments['cotangent'].dtype
 
     def _steps(self, ba, config: tiling.Tiles, family: mosaic.Family, *, tailed: bool) -> int | None:
         # The steps its kernel states its ring by, by its kernel's own rule and walk (`mosaic_tgmm.tgmm`'s:
@@ -1940,7 +1987,7 @@ class MosaicTgmm(_Mosaic):
         cotangent its rows' operand and its rows the cotangent's, its output transposed after, `_fwd`),
         where its output's tiles fill its waves otherwise: a GH200's key kernel gradient, 2560 x 1024, takes
         nvjet's 128 x 160 over its 1024 x 2560 swapped, one wave of 128 tiles, where unswapped 160 divides no
-        1024 (row 15790). On WGMMA alone, whose cotangent takes parts (`mosaic_tgmm.staged_parts`). None
+        1024 (row 15790). On WGMMA alone, whose cotangent takes parts (`allocations.parts_staged`). None
         where it runs as it is: grouped, hooked, gathered, scaled or exactly summed, cotangents side by side,
         rows-contiguous operands, or a split's runs."""
         from .templates import mosaic_sm90
@@ -2059,23 +2106,12 @@ class MosaicTgmm(_Mosaic):
         return self.bind(*ba.args, **{**ba.kwargs, 'out_dtype': 'float32', 'dense': False,
                                       'whole_steps': bool(ba.arguments.get('dense'))})
 
-    def _stages_narrower(self, ba) -> bool:
-        # A plain dense walk's cotangent in parts (`_parts`): its widths at the family's staged unit whole.
-        return self._plain(ba) and bool(ba.arguments.get('dense'))
+    def _stages_narrower(self, ba, family: mosaic.Family) -> bool:
+        # A plain dense walk's cotangent in parts on a family taking them (`_parts`): its widths at the
+        # family's staged unit whole.
+        from .templates.gemm import allocations
 
-    def _staged(self, ba, tile: tiling.Tiles, target) -> tiling.Tiles:
-        # A tile whose cotangent takes parts at a staging that chunks them (`mosaic_tgmm.chunked`): its
-        # stores then stage each part whole (`_parts`), where its own staging would chunk them across.
-        from .templates.gemm import allocations, mosaic_tgmm, pricing
-
-        tile = super()._staged(ba, tile, target)
-        family = pricing.family_of(tile, ba.arguments['tokens'].dtype, target)
-        parts = allocations.cotangent_parts(family, tile.block_n, ba.arguments['cotangent'].dtype)
-        if parts is None or not self._plain(ba) or self._parts(ba, tile, target) is not None:
-            return tile
-        chunked = dataclasses.replace(tile, staging=mosaic_tgmm.chunked(parts))
-        # A swapped tile's judged at the tile unswapped, as its launch runs the swapped call (`_ran`).
-        return chunked if self.candidate(ba, dataclasses.replace(chunked, swapped=False), target) else tile
+        return self._plain(ba) and bool(ba.arguments.get('dense')) and allocations.takes_parts(family)
 
     def _ran(self, ba, config: tiling.Tiles, target) -> tuple:
         """The call and tile a launch at `config` runs (`_aligned`): a split one's fp32 partials, unsplit; a
