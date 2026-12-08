@@ -341,10 +341,13 @@ def test_decision_measure_reports_actual_batch_geometry_and_refuses_media_or_con
     with pytest.raises(ValueError):
         models.global_batch(bad_media)
 
-    bad_pack = tool.Case("causal_transformer", trunk, dtype="float32", batch_size=8, seq_len=160,
-                         packed_documents=2, decoder_objective="decision", objective={"segments": 3})
-    with pytest.raises(ValueError):
-        models.build_objective(bad_pack)
+    for segments in (3, None):
+        bad_pack = tool.Case(
+            "causal_transformer", trunk, dtype="float32", batch_size=8, seq_len=160,
+            packed_documents=2, decoder_objective="decision", objective={"segments": segments},
+        )
+        with pytest.raises(ValueError):
+            models.build_objective(bad_pack)
 
     overridden = tool.Case(
         "causal_transformer", trunk, dtype="float32", batch_size=8, seq_len=200,

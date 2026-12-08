@@ -194,7 +194,7 @@ def _decision_objective(case: Case, model) -> DecisionObjective:
     if case.head_chunks is not None:
         raise ValueError(f"{case.label} trains a decision objective, which takes no head_chunks")
     keywords: dict[str, Any] = dict(read_arguments(DecisionObjective, case.objective))
-    if case.packed_documents and "segments" in keywords and keywords["segments"] not in (None, case.packed_documents):
+    if case.packed_documents and "segments" in keywords and keywords["segments"] != case.packed_documents:
         raise ValueError(
             f"{case.label} states conflicting packing: packed_documents={case.packed_documents} "
             f"and objective['segments']={keywords['segments']!r}")
