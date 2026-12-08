@@ -9,8 +9,9 @@ differ in error, which depends on every operand form a candidate reads."""
 from __future__ import annotations
 
 import dataclasses
+import itertools
 import logging
-from collections.abc import Callable, Hashable, Iterable, Mapping, Sequence
+from collections.abc import Callable, Hashable, Iterable, Iterator, Mapping, Sequence
 
 import jax
 import jax.numpy as jnp
@@ -75,7 +76,7 @@ def choose(function: Callable, operands: Sequence[jax.ShapeDtypeStruct], *, accu
     against the form as written and every other candidate as exact as it, so a choice is never less
     accurate than any admissible form proposed, and a form that is not (one past the float's range) blocks
     none. With `in_range` (whether a candidate is finite wherever its float64 truth is), a candidate out of
-    range is never proposed, the form as written with it: the first in range in price order is then the
+    range is never eligible, the form as written with it: the first in range in price order is then the
     reference every other is admitted against; none in range is refused, as a rule the engine lacks. With
     `baseline` (a site's former arithmetic, `generate.TangentForm.baseline`), it is the reference in place of
     the form as written, never chosen itself: every candidate admitted against it, none standing admitted.
@@ -145,23 +146,30 @@ def _chosen(written: Candidate, candidates: list[Candidate], *, admits: Callable
             baseline: Callable | None = None) -> Choice:
     """`choose`'s choice among `candidates`, `written` the form as written (`choose`'s `baseline` the
     reference in its place where given)."""
+    proposed_all = tuple(candidates)
+    ordered: Iterator[Candidate] = iter(proposed_all)
     if in_range is not None:
-        proposed_all = tuple(candidates)
-        candidates = [candidate for candidate in candidates if in_range(candidate.function)]
-        if not candidates:
-            raise OutOfRange("no candidate is finite wherever its truth is: the engine holds no rule "
-                             f"reaching a form in range (proposed {[found.name for found in proposed_all]})")
-        if written not in candidates:
-            written = candidates[0]
+        # Each candidate's range judged once, as its turn in price order comes: under the default numerics
+        # none after the one chosen is judged. The form as written is judged first, as the anchor; where it is
+        # out of range the first in range is, put back in front of the rest.
+        as_written, standing_held = written, in_range(written.function)
+        ordered = (candidate for candidate in proposed_all
+                   if (standing_held if candidate is as_written else in_range(candidate.function)))
+        if not standing_held:
+            if (kept := next(ordered, None)) is None:
+                names = [found.name for found in proposed_all]
+                raise OutOfRange("no candidate is finite wherever its truth is: the engine holds no rule "
+                                 f"reaching a form in range (proposed {names})")
+            written, ordered = kept, itertools.chain((kept,), ordered)
     # The anchor every candidate is admitted against: the form as written, which stands admitted itself, or
     # the baseline, a reference alone.
     anchor, standing = (written.function, written) if baseline is None else (baseline, None)
-    passing = (candidate for candidate in candidates
+    passing = (candidate for candidate in ordered
                if candidate is standing or admits(candidate.function, anchor))
     if not accurate:
         # The first in price order admitted: no later candidate judged.
         if (first := next(passing, None)) is not None:
-            return Choice(first, tuple(candidates))
+            return Choice(first, proposed_all)
         raise ValueError("no candidate is as exact as its baseline: the gate admits none")
     # Under the accurate numerics, every candidate as exact as the anchor is a reference too, each admitted
     # against it once: one that is not (a regrouping past the float's range where the form as written is
@@ -171,7 +179,7 @@ def _chosen(written: Candidate, candidates: list[Candidate], *, admits: Callable
     for candidate in admitted:
         if all(admits(candidate.function, reference) for reference in references
                if reference is not candidate.function and (candidate is standing or reference is not anchor)):
-            return Choice(candidate, tuple(candidates))
+            return Choice(candidate, proposed_all)
     raise ValueError("no candidate is as exact as every other: the gate admits none")
 
 
