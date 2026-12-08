@@ -153,7 +153,8 @@ def _emit_transposed(source, store_vec, warp, c_grp, r_blk, row_start, col_start
     words = 16 // itemsize
     n_c = cols // words
     total = (rows // (8 * words)) * n_c
-    mask_lo, mask_hi = c(0xFFFF), c(0xFFFF0000)  # a 16-bit pair's halves (unused at 32 bits)
+    # A 16-bit pair's halves, emitted before the walk as the 16-bit drain emitted them, and at 32 bits none.
+    mask_lo, mask_hi = (c(0xFFFF), c(0xFFFF0000)) if itemsize == 2 else (None, None)
 
     @mgpu_utils.fori(c(-(-total // 4)), ())
     def _turns(turn, carry):
