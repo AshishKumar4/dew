@@ -17,9 +17,16 @@ blind: what was opened then is not known, and no record keeps a key."""
 
 import ctypes
 import os
+import re
 import select
+import stat
 import struct
 import threading
+
+SEALED_FIXTURE = re.compile(
+    r"^tests/fixtures/fetched/(?:[0-9a-f]{64}\.npz|releases/[0-9a-f]{64}\.release)$"
+)
+"""Content-addressed fetched fixture files whose immutable sealed projections live on a read-only mount."""
 
 OPEN, MOVED_TO, CREATE, DELETE_SELF, MOVE_SELF, UNMOUNT, OVERFLOW, IGNORED, ONLYDIR, DIRECTORY = (
     0x20, 0x80, 0x100, 0x400, 0x800, 0x2000, 0x4000, 0x8000, 0x1000000, 0x40000000)
@@ -125,20 +132,25 @@ def stamps(root: str, hidden_inputs: tuple[str, ...]) -> dict[str, tuple[int, in
             continue
         walked.add((held.st_dev, held.st_ino))
         top = directory == root
-        # A task cannot write on a read-only mount (such as a sealed fixture bind mount), where sibling tasks
-        # hardlinking the same immutable CAS inode still advance st_ctime_ns via st_nlink.
-        rdonly = bool(os.fstatvfs(descriptor).f_flag & os.ST_RDONLY)
+        rel_dir = os.path.relpath(directory, root)
+        # Only verified immutable fixture projections (regular, non-writable CAS files under a read-only
+        # tests/fixtures/fetched mount) ignore ctime-only shifts from sibling hardlinks advancing st_nlink.
+        rdonly_fixtures = (rel_dir in ("tests/fixtures/fetched", "tests/fixtures/fetched/releases")
+                           and bool(os.fstatvfs(descriptor).f_flag & os.ST_RDONLY))
         names[:] = [name for name in names if name not in ("__pycache__", "site-packages")
                     and not (top and name.startswith(".") and name not in hidden_inputs)]
         for name in files:
             if top and name.startswith(".") and name not in hidden_inputs:
                 continue
             try:
-                held = os.stat(name, dir_fd=descriptor)
+                lheld = os.lstat(name, dir_fd=descriptor)
+                held = os.stat(name, dir_fd=descriptor) if stat.S_ISLNK(lheld.st_mode) else lheld
             except FileNotFoundError:  # removed since its listing, or a link to nothing: no file
                 continue
-            found[os.path.relpath(os.path.join(directory, name), root)] = (
-                held.st_ino, held.st_size, held.st_mtime_ns, 0 if rdonly else held.st_ctime_ns)
+            rel = os.path.relpath(os.path.join(directory, name), root)
+            sealed = (rdonly_fixtures and SEALED_FIXTURE.fullmatch(rel) is not None
+                      and stat.S_ISREG(lheld.st_mode) and (lheld.st_mode & 0o222) == 0)
+            found[rel] = (held.st_ino, held.st_size, held.st_mtime_ns, 0 if sealed else held.st_ctime_ns)
     return found
 
 

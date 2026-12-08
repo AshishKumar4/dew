@@ -346,19 +346,18 @@ def _parses(function: ast.FunctionDef | ast.AsyncFunctionDef, parameter: str) ->
 
 def _alias_value(node: ast.stmt) -> tuple[str, ast.expr] | None:
     """The name and target of a type alias, in any of the three spellings."""
-    if isinstance(node, ast.TypeAlias) and isinstance(node.name, ast.Name):
-        return node.name.id, node.value
-    if (isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name)
-            and scopes.dotted(node.annotation).rsplit(".", 1)[-1] == "TypeAlias" and node.value):
-        return node.target.id, node.value
-    generic = isinstance(node, ast.Assign) and isinstance(node.value, ast.Subscript) and isinstance(
-        node.value.value, ast.Name | ast.Attribute)
-    if (isinstance(node, ast.Assign) and len(node.targets) == 1
-            and isinstance(node.targets[0], ast.Name)
-            and (isinstance(node.value, ast.BinOp) or generic)
-            and any(scopes.dotted(name).rsplit(".", 1)[-1] in {"Any", "object"}
-                    for name in _outside_calls(node.value))):
-        return node.targets[0].id, node.value
+    if (bound := _aliased(node)) is None:
+        return None
+    name, target = bound
+    if isinstance(node, ast.TypeAlias):
+        return name, target
+    if isinstance(node, ast.AnnAssign):
+        return (name, target) if scopes.dotted(node.annotation).rsplit(".", 1)[-1] == "TypeAlias" else None
+    generic = isinstance(target, ast.Subscript) and isinstance(target.value, ast.Name | ast.Attribute)
+    if ((isinstance(target, ast.BinOp) or generic)
+            and any(scopes.dotted(ref).rsplit(".", 1)[-1] in {"Any", "object"}
+                    for ref in _outside_calls(target))):
+        return name, target
     return None
 
 
@@ -524,15 +523,9 @@ def _union_aliases(tree: ast.Module) -> set[str]:
     """The module's own aliases whose target is a union of several members."""
     aliases = set()
     for node in tree.body:
-        if isinstance(node, ast.TypeAlias) and isinstance(node.name, ast.Name):
-            name, target = node.name.id, node.value
-        elif (isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name) and node.value):
-            name, target = node.target.id, node.value
-        elif (isinstance(node, ast.Assign) and len(node.targets) == 1
-              and isinstance(node.targets[0], ast.Name)):
-            name, target = node.targets[0].id, node.value
-        else:
+        if (bound := _aliased(node)) is None:
             continue
+        name, target = bound
         head = scopes.dotted(target) or scopes.dotted(getattr(target, "value", None))
         if isinstance(target, ast.BinOp) or head.rsplit(".", 1)[-1] in {"Union", "Optional"}:
             aliases.add(name)
@@ -693,7 +686,8 @@ def size(module: Module) -> Iterator[Finding]:
     total = len(module.lines)
     if total > 2500:
         yield Finding(module.relative, total, 1, "SLOP009",
-                      f"{total} lines in one module; split it along its own seams")
+                      f"{total} lines in one module; remove dead or redundant logic first, "
+                      f"then split along its own seams")
     for node in ast.walk(module.tree):
         if not isinstance(node, ast.FunctionDef | ast.AsyncFunctionDef):
             continue

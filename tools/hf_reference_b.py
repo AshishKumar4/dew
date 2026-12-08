@@ -85,11 +85,6 @@ What lands in tests/fixtures/hf:
   configs only. Llama-4-Scout and gemma-4-26B-A4B are gated, so their
   configs come from mirrors and drop the mirror's own marker key.
 
-The gemma4-ple, gemma4-kvshare and gemma4-e2b fixtures predate the
-persistent layer_scalar buffer transformers 5.16.1 saves, so
-add_layer_scalars writes the ones the reference initialises into them; the
-logits are unchanged.
-
 What lands in tests/fixtures/llama4, the block-level references the
 primitive tests read before the family loads:
 
@@ -109,6 +104,7 @@ What lands in tests/fixtures/gemma3n, for tests/test_gemma3n.py:
 
 import json
 import sys
+from collections.abc import Callable, Mapping
 from pathlib import Path
 
 import numpy as np
@@ -539,35 +535,56 @@ def glm_moe_dsa_mtp(config: GlmMoeDsaConfig) -> GlmMTP:
     return GlmMTP(config, GlmMoeDsaRMSNorm, GlmMoeDsaDecoderLayer(extended, layer_idx=depth))
 
 
-def write_glm_mtp(name: str, model, depth: GlmMTP, seed: int = 2026) -> None:
-    """The depth's tensors into the fixture checkpoint, and its reference logits."""
+def _overlay_mtp_checkpoint(directory: Path, depth: torch.nn.Module, prefix: str, experts_prefix: str,
+                            experts: torch.nn.Module, experts_target_prefix: str, *,
+                            rename: Callable[[str], str] = lambda name: name,
+                            extra: Mapping[str, str] | None = None) -> int:
+    """Merge an MTP depth's tensors and unpacked per-expert weights into `model.safetensors`."""
+    tensors = load_file(str(directory / "model.safetensors"))
+    for tensor_name, tensor in depth.state_dict().items():
+        if not tensor_name.startswith(experts_prefix):
+            tensors[prefix + rename(tensor_name)] = tensor.to(torch.float32).numpy()
+    for tensor_name, tensor in expert_tensors(experts).items():
+        tensors[experts_target_prefix + tensor_name] = tensor
+    for target_name, source_name in (extra or {}).items():
+        tensors[prefix + target_name] = tensors[source_name]
+    write_file(tensors, directory / "model.safetensors", {"format": "pt"})
+    return len(tensors)
+
+
+def _write_glm_mtp_depth(name: str, model, depth: torch.nn.Module, *, seed: int, layer_idx: int,
+                         experts_path: str, rename: Callable[[str], str], set_routing_bias: bool = False,
+                         extra: Mapping[str, str] | None = None) -> None:
+    """Scatter weights, record GLM MTP reference logits, and overlay the depth into `model.safetensors`."""
     directory = FIXTURES / name
     depth = depth.eval()
     scatter_weights(depth, seed)
-    # The layer's submodules sit behind a class decorator that hides them
-    # from a checker, so the routed block's parts are fetched by their paths.
-    experts = depth.block.get_submodule("mlp.experts")
-    bias = depth.block.get_buffer("mlp.gate.e_score_correction_bias")
     ids = torch.from_numpy(np.load(directory / "input_ids.npy").astype(np.int64))
     with torch.no_grad():
-        bias.copy_(torch.linspace(-0.4, 0.4, model.config.n_routed_experts))
+        if set_routing_bias:
+            # The layer's submodules sit behind a class decorator that hides them
+            # from a checker, so the routed block's bias buffer is fetched by path.
+            depth.get_buffer("block.mlp.gate.e_score_correction_bias").copy_(
+                torch.linspace(-0.4, 0.4, model.config.n_routed_experts))
         hidden = model.model(input_ids=ids, use_cache=False).last_hidden_state
         logits = depth(model, hidden[:, :-1], ids[:, 1:])
-    prefix = f"model.layers.{model.config.num_hidden_layers}."
-    tensors = load_file(str(directory / "model.safetensors"))
-    for tensor_name, tensor in depth.state_dict().items():
-        if tensor_name.startswith("block.mlp.experts."):
-            continue
-        released = tensor_name.replace("block.", "").replace("shared_head_norm", "shared_head.norm")
-        tensors[prefix + released] = tensor.to(torch.float32).numpy()
-    for tensor_name, tensor in expert_tensors(experts).items():
-        tensors[prefix + tensor_name] = tensor
-    tensors[prefix + "embed_tokens.weight"] = tensors["model.embed_tokens.weight"]
-    tensors[prefix + "shared_head.head.weight"] = tensors["lm_head.weight"]
-    write_file(tensors, directory / "model.safetensors", {"format": "pt"})
+    prefix = f"model.layers.{layer_idx}."
+    count = _overlay_mtp_checkpoint(directory, depth, prefix, f"{experts_path}.",
+                                    depth.get_submodule(experts_path), prefix, rename=rename, extra=extra)
     np.save(directory / "mtp_logits.npy", logits.to(torch.float32).numpy())
-    print(f"{directory}: depth {prefix}* with {len(tensors)} tensors, "
-          f"mtp logits {tuple(logits.shape)}")
+    print(f"{directory}: depth {prefix}* with {count} tensors, mtp logits {tuple(logits.shape)}")
+
+
+def write_glm_mtp(name: str, model, depth: GlmMTP, seed: int = 2026) -> None:
+    """The depth's tensors into the fixture checkpoint, and its reference logits."""
+    _write_glm_mtp_depth(
+        name, model, depth, seed=seed, layer_idx=model.config.num_hidden_layers,
+        experts_path="block.mlp.experts", set_routing_bias=True,
+        rename=lambda key: key.replace("block.", "").replace("shared_head_norm", "shared_head.norm"),
+        extra={
+            "embed_tokens.weight": "model.embed_tokens.weight",
+            "shared_head.head.weight": "lm_head.weight",
+        })
 
 
 # Qwen/Qwen3-Next-80B-A3B-Instruct at revision 9c7f2fbe, scaled to a
@@ -619,20 +636,17 @@ def write_qwen3_next_mtp(name: str, model: Qwen3NextForCausalLM, repo: str,
     directory = FIXTURES / name
     depth = QwenMTP(model.config).eval()
     scatter_weights(depth, seed)
-    tensors = load_file(str(directory / "model.safetensors"))
-    for tensor_name, tensor in depth.state_dict().items():
-        if not tensor_name.startswith("layers.0.mlp.experts."):
-            tensors["mtp." + tensor_name] = tensor.to(torch.float32).numpy()
-    for tensor_name, tensor in expert_tensors(depth.layers[0].get_submodule("mlp.experts")).items():
-        tensors["mtp.layers.0." + tensor_name] = tensor
-    write_file(tensors, directory / "model.safetensors", {"format": "pt"})
+    count = _overlay_mtp_checkpoint(
+        directory, depth, "mtp.", "layers.0.mlp.experts.",
+        depth.layers[0].get_submodule("mlp.experts"), "mtp.layers.0.",
+    )
     config = json.loads((directory / "config.json").read_text())
     config.update(num_nextn_predict_layers=QWEN3_NEXT_TINY["num_nextn_predict_layers"],
                   full_attention_interval=QWEN3_NEXT_TINY["full_attention_interval"])
     write_config(directory, config)
     write_provenance(directory, repo, vllm={"revision": "51da0ca66c8065619c79e35dff97aa99aeaf5644",
                                            "mtp_file": "vllm/model_executor/models/qwen3_next_mtp.py"})
-    print(f"{directory}: mtp.* depth with {len(tensors)} tensors")
+    print(f"{directory}: mtp.* depth with {count} tensors")
 # zai-org/GLM-5.3 at toy width. The release's proportions on a hidden width
 # of 32: intermediate_size twice the width (64), moe_intermediate_size and
 # the query LoRA a third of it (12 each), qk_nope three times qk_rope with
@@ -890,25 +904,11 @@ def write_glm5_next_mtp(name: str, model: Glm5NextTextForCausalLM, depth: Glm5Ne
                         seed: int = GLM5_NEXT_MTP_SEED) -> None:
     """The depth's tensors under the released names beside the fixture's, and
     its logits over the trunk's hidden states."""
-    directory = FIXTURES / name
-    depth = depth.eval()
-    scatter_weights(depth, seed)
-    ids = torch.from_numpy(np.load(directory / "input_ids.npy").astype(np.int64))
-    with torch.no_grad():
-        hidden = model.model(input_ids=ids, use_cache=False).last_hidden_state
-        logits = depth(model, hidden[:, :-1], ids[:, 1:])
-    prefix = f"model.layers.{depth.layer_idx}."
-    tensors = load_file(str(directory / "model.safetensors"))
-    for tensor_name, tensor in depth.state_dict().items():
-        if not tensor_name.startswith("mlp.experts."):
-            released = tensor_name.replace("shared_head_norm", "shared_head.norm")
-            tensors[prefix + released] = tensor.to(torch.float32).numpy()
-    for tensor_name, tensor in expert_tensors(depth.get_submodule("mlp.experts")).items():
-        tensors[prefix + tensor_name] = tensor
-    write_file(tensors, directory / "model.safetensors", {"format": "pt"})
-    np.save(directory / "mtp_logits.npy", logits.to(torch.float32).numpy())
-    print(f"{directory}: depth {prefix}* with {len(tensors)} tensors, "
-          f"mtp logits {tuple(logits.shape)}")
+    _write_glm_mtp_depth(
+        name, model, depth, seed=seed, layer_idx=depth.layer_idx,
+        experts_path="mlp.experts",
+        rename=lambda tensor_name: tensor_name.replace("shared_head_norm", "shared_head.norm"),
+    )
 
 
 def write_glm5_next_config(name: str, repo: str) -> None:
@@ -1101,17 +1101,6 @@ def write_gemma3n_blocks(directory: Path) -> None:
     print(f"{directory}: altup, laurel and sparse mlp blocks, {sorted(arrays)}")
 
 
-def add_layer_scalars(name: str) -> None:
-    """The ones of the reference's layer_scalar buffer into an older fixture."""
-    directory = FIXTURES / name
-    tensors = load_file(str(directory / "model.safetensors"))
-    layers = {int(tensor_name.split(".")[2]) for tensor_name in tensors
-              if tensor_name.startswith("model.layers.")}
-    for index in layers:
-        tensors[f"model.layers.{index}.layer_scalar"] = np.ones((1,), np.float32)
-    write_file(tensors, directory / "model.safetensors", {"format": "pt"})
-
-
 def write_glm4_moe() -> None:
     glm = tiny_glm4_moe()
     write_tiny("glm4-moe-tiny", glm)
@@ -1168,11 +1157,6 @@ def write_kimi_k2() -> None:
     write_kimi_k2_config("kimi-k2-tiny", "moonshotai/Kimi-K2-Instruct")
 
 
-def write_layer_scalars() -> None:
-    for name in ("gemma4-ple", "gemma4-kvshare", "gemma4-e2b"):
-        add_layer_scalars(name)
-
-
 def write_released_configs() -> None:
     write_released_config("gpt-oss-20b", "openai/gpt-oss-20b")
     write_released_config("deepseek-v2-lite", "deepseek-ai/DeepSeek-V2-Lite")
@@ -1198,7 +1182,6 @@ WRITERS = {
     "llama4-tiny": write_llama4,
     "gemma4-moe-tiny": write_gemma4_moe,
     "gemma3n-tiny": write_gemma3n,
-    "layer-scalars": write_layer_scalars,
     "released-configs": write_released_configs,
 }
 """Each fixture's writer, by the fixture it writes, in the order `main` runs them."""

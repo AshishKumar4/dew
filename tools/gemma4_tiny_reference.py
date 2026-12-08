@@ -100,6 +100,7 @@ def main() -> None:
     parser.add_argument("directories", nargs="+", type=Path)
     parser.add_argument("--check", action="store_true", help="compare with the committed files instead")
     arguments = parser.parse_args()
+    differed = False
     for directory in arguments.directories:
         weights, logits = fixture(directory)
         if arguments.check:
@@ -109,6 +110,8 @@ def main() -> None:
                     and np.array_equal(np.load(directory / "input_ids.npy"), IDS)
                     and np.array_equal(np.load(directory / "logits.npy"), logits))
             print(directory.name, "bitwise" if same else "differs")
+            if not same:
+                differed = True
         else:
             save_file(weights, directory / "model.safetensors")
             np.save(directory / "input_ids.npy", IDS)
@@ -118,7 +121,10 @@ def main() -> None:
             meta["transformers"] = transformers.__version__
             (directory / "meta.json").write_text(json.dumps(meta, indent=2) + "\n")
             print(directory.name, logits.shape)
-    if not arguments.check:
+    if arguments.check:
+        if differed:
+            raise SystemExit(1)
+    else:
         record_provenance(arguments.directories)
 
 

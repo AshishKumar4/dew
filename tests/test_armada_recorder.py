@@ -366,9 +366,10 @@ def test_a_file_whose_followed_child_opened_a_checkout_file_to_write_says_so(tmp
 
 
 def test_read_only_mount_hardlink_ctime_bump_does_not_mark_fixture_written(tmp_path, monkeypatch):
-    """Sibling hardlinks into a read-only fixture mount advance st_ctime_ns via st_nlink without
-    modifying the file; watched.changed must ignore ctime-only shifts on ST_RDONLY mounts while
-    still catching ctime-only writes (mtime rollback) on writable directories."""
+    """Sibling hardlinks into a sealed, read-only fetched fixture projection advance st_ctime_ns via
+    st_nlink without modifying the file; watched.changed ignores ctime-only shifts on verified
+    immutable fixture payloads while catching same-size mtime-restored writes on writable files,
+    non-fixture ST_RDONLY mounts, writable-mode fixture files, and fixture symlinks."""
     import os
     import time
     from types import SimpleNamespace
@@ -377,30 +378,61 @@ def test_read_only_mount_hardlink_ctime_bump_does_not_mark_fixture_written(tmp_p
     checkout = tmp_path / "checkout"
     fetched = checkout / "tests/fixtures/fetched"
     fetched.mkdir(parents=True)
+    ro_other = checkout / "tests/ro_view"
+    ro_other.mkdir(parents=True)
     payload = fetched / ("a" * 64 + ".npz")
     payload.write_bytes(b"sealed-fixture")
+    payload.chmod(0o444)
+    unsealed = fetched / ("b" * 64 + ".npz")
+    unsealed.write_bytes(b"writable-mode!")
+    symlink_target = tmp_path / "escaped.npz"
+    symlink_target.write_bytes(b"symlink-escape")
+    symlink_fixture = fetched / ("c" * 64 + ".npz")
+    os.symlink(symlink_target, symlink_fixture)
+    ro_alias = ro_other / "data.txt"
+    ro_alias.write_bytes(b"before")
+    writable_alias = tmp_path / "writable_alias.txt"
+    os.link(ro_alias, writable_alias)
+    unsealed_alias = tmp_path / "unsealed_alias.npz"
+    os.link(unsealed, unsealed_alias)
     writable = checkout / "tests/data.txt"
     writable.write_bytes(b"before")
-    fetched_id = (fetched.stat().st_dev, fetched.stat().st_ino)
+    ro_ids = {
+        (fetched.stat().st_dev, fetched.stat().st_ino),
+        (ro_other.stat().st_dev, ro_other.stat().st_ino),
+    }
     real_fstatvfs = os.fstatvfs
 
     def marked_fstatvfs(fd: int):
         info = real_fstatvfs(fd)
         st = os.fstat(fd)
-        if (st.st_dev, st.st_ino) == fetched_id:
+        if (st.st_dev, st.st_ino) in ro_ids:
             return SimpleNamespace(f_flag=info.f_flag | os.ST_RDONLY)
         return info
 
     monkeypatch.setattr(os, "fstatvfs", marked_fstatvfs)
     before = watched.stamps(str(checkout), ())
     before_payload_ctime = payload.stat().st_ctime_ns
-    before_writable_mtime = writable.stat().st_mtime_ns
+    targets = (writable, writable_alias, unsealed_alias, symlink_target)
+    mtimes = {path: path.stat().st_mtime_ns for path in targets}
     time.sleep(0.02)
     os.link(payload, tmp_path / "sibling-hardlink.npz")
     if payload.stat().st_ctime_ns == before_payload_ctime:
         os.chmod(payload, payload.stat().st_mode)
     assert payload.stat().st_ctime_ns != before_payload_ctime
-    writable.write_bytes(b"after!")
-    os.utime(writable, ns=(before_writable_mtime, before_writable_mtime))
+    # Same-size writes with mtime rolled back: every alias write must be detected via ctime.
+    for path, content in (
+        (writable, b"after!"),
+        (writable_alias, b"after!"),
+        (unsealed_alias, b"WRITABLE-MODE!"),
+        (symlink_target, b"SYMLINK-ESCAPE"),
+    ):
+        path.write_bytes(content)
+        os.utime(path, ns=(mtimes[path], mtimes[path]))
     after = watched.stamps(str(checkout), ())
-    assert watched.changed(before, after) == {"tests/data.txt"}
+    assert watched.changed(before, after) == {
+        "tests/data.txt",
+        "tests/ro_view/data.txt",
+        f"tests/fixtures/fetched/{'b' * 64}.npz",
+        f"tests/fixtures/fetched/{'c' * 64}.npz",
+    }
