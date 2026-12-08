@@ -1,8 +1,7 @@
 """The kernel calls a lowered program makes, read from its StableHLO: each custom call, each kernel launch it
-expands into (Pallas-Triton's and Mosaic GPU's, forward and backward, with the config each states), and how
-many times each runs a call of the program, every loop around it counted. The kernels layer's own reader of
-its launches, which the kernel reports (`templates.report`), the compile gates and the training lowering
-(`dew.training._lowering`) read alike."""
+expands into (Pallas-Triton's and Mosaic GPU's, with the config each states), and how many times each runs
+per program call, every enclosing loop counted. The kernels layer's reader of its launches, read by the kernel
+reports (`templates.report`), the compile gates and the training lowering (`dew.training._lowering`)."""
 
 from __future__ import annotations
 
@@ -41,10 +40,10 @@ class KernelCall:
     'attention', or None for a call nothing sizes), its kernel's `name` (Triton's config names it, a
     Mosaic TPU call's `kernel_name`, a Mosaic GPU call's location, the name-stack entry its `mpmd_map`
     lowers under, its kernel's hash where its location names none; any other call's target), a Pallas
-    kernel's IR as Pallas serialized it (Triton IR, or Mosaic's module bytecode), its `config` (Triton's
-    warps and stages, a Mosaic GPU kernel's hash), the FLOPs its kernel states (its cost estimate), None
-    where it states none, and the digest its kernel's name carries, a Mosaic GPU call's by its location: its
-    kernel's identity within the launch that traced it (`report.named`), None where it carried none."""
+    kernel's IR as Pallas serialized it (Triton IR or Mosaic's module bytecode), its `config` (Triton's
+    warps and stages, a Mosaic GPU kernel's hash), its kernel's stated FLOPs (its cost estimate) or None,
+    and the digest its kernel's name (a Mosaic GPU call's location) carries: its kernel's identity within
+    the launch that traced it (`report.named`), or None."""
 
     kind: str | None
     name: str
@@ -56,9 +55,9 @@ class KernelCall:
     """The model's share of `flops` a Mosaic GPU kernel declares (`instrumentation.MODEL_FLOPS`, its launch's
     `model_flops`), None where it declares none."""
     signature: tuple[tuple[Typed, ...], tuple[Typed, ...]] = ((), ())
-    """The arrays the call reads and those it returns (`typed`), each as its shape and element type, as its
-    program reads them: a device's shard's where the call runs per shard (within a `shard_map`), the whole
-    array's otherwise; what a device's call is, operand for operand and result for result."""
+    """The arrays the call reads and returns (`typed`), each as its shape and element type as its program
+    reads them: a device's shard's where the call runs per shard (within a `shard_map`), the whole array's
+    otherwise; what a device's call is, operand for operand and result for result."""
     bounded: bool = False
     """Whether a Pallas kernel declares the work it states the most its data takes, not its count
     (`instrumentation.BOUNDED`, its launch's `bounded`: a grouped GEMM's)."""
@@ -93,17 +92,14 @@ class CustomCall:
 def _read[T](lowered: jax.stages.Lowered, read: Callable[[ir.Operation], T | None], *,
              unrun: bool = False, every_branch: bool = False) -> list[tuple[T, float]]:
     """What `read` makes of each operation of a lowered program's StableHLO module, each once with the times
-    it runs a call of the program, as `hlo_flops` weighs an executable's computations
-    (`instrumentation.call_weights`): its function's runs from the entry (a nested jit's, a kernel
-    `tuning.lowered_once` lowers once for every layer that calls it), times each loop's around it (`_walked`:
+    it runs a call of the program: its function's runs from the entry times each loop's around it (`_walked`:
     a `stablehlo.while` body its static trip count, a scan of like layers its length); infinite where a loop
     around it states no static count. In the order JAX lowered them: the entry's operations in turn, a
     function's where its first call is (each lowered once, however many calls reach it), so a kernel's
-    compile reports printed as it lowered (Mosaic GPU's resource estimates) come in this order. A function
-    no run reaches (behind a loop of no trips, or no call at all) runs none and is left out, or with
-    `unrun` given at 0 times, as JAX lowers and compiles it all the same. With `every_branch`, each
-    conditional's every branch runs as often as the conditional (a run takes one, which no reading of the
-    program decides): the operations any run may reach, at the times they may run."""
+    compile reports printed as it lowered come in this order. A function no run reaches (behind a loop of no
+    trips, or no call at all) runs none and is left out, or with `unrun` given at 0 times, as JAX lowers and
+    compiles it all the same. With `every_branch`, each conditional's every branch runs as often as the
+    conditional: the operations any run may reach, at the times they may run."""
     module = lowered.compiler_ir(dialect="stablehlo")
     assert module is not None, "a lowered program always has its StableHLO module"
     found: list[tuple[T, float]] = []
@@ -111,8 +107,8 @@ def _read[T](lowered: jax.stages.Lowered, read: Callable[[ir.Operation], T | Non
         functions = {ir.StringAttr(op.attributes["sym_name"]).value: op.operation
                      for op in module.body.operations if op.operation.name == "func.func"}
         assert "main" in functions, "a lowered program's entry is its module's main"
-        # Each function's stated FLOPs, computed once, which its conditionals' branches are ranked by, and
-        # each function's conditionals' largest branches in program order (`_Branches`).
+        # Each function's stated FLOPs (computed once; its conditionals' branches are ranked by them) and
+        # its conditionals' largest branches in program order (`_Branches`).
         branches = _Branches(functions)
         callees: dict[str, dict[str, float]] = {name: {} for name in functions}
         def chosen(name: str) -> Iterator[int] | None:
@@ -149,13 +145,12 @@ def _walked(operation: ir.Operation, times: float, largest: Iterator[int] | None
             ) -> Iterator[tuple[ir.Operation, float]]:
     """`operation`, which runs `times`, and every operation its regions hold, in program order, each with
     the times it runs: a `stablehlo.while`'s condition as often as the loop, its body its trips more
-    (`_trips`), as `hlo_flops` weighs a while's condition and body; of a conditional's branches (a
-    `stablehlo.case`'s or `stablehlo.if`'s regions) the one `largest` gives next (`_Branches.of`, its
-    conditionals' in this order: the branch whose kernels state the most FLOPs) as often as the
-    conditional and every other none, as `hlo_flops` counts a conditional's largest branch: it runs one;
+    (`_trips`); of a conditional's branches (`stablehlo.case`'s or `stablehlo.if`'s regions) the one
+    `largest` gives next (`_Branches.of`, its conditionals' in this order: the branch whose kernels state
+    the most FLOPs) as often as the conditional and every other none (both as `hlo_flops` counts them);
     with no `largest`, every branch as often as the conditional; a conditional whose selector is a constant
     (a `lax.cond` its trace decided, whose arms JAX lowers both) its selected branch alone, whatever
-    `largest` gives; any other region (a reduction's body) as often as its operation."""
+    `largest` gives; any other region as often as its operation."""
     yield operation, times
     ranked = next(largest) if largest is not None and _branched(operation) else None
     chosen = selected if _branched(operation) and (selected := _selected(operation)) is not None else ranked
@@ -246,11 +241,10 @@ class _Branches:
 
 def _trips(loop: ir.Operation) -> float:
     """The trip count of a `stablehlo.while` that counts one integer it carries from a constant start, by a
-    constant positive step, while it is below a constant bound: the loop every `scan` and `fori_loop` with
-    static bounds lowers to, by the rule an executable's loop is read by (`instrumentation.counted_trips`);
-    where that bound is one side of an `and`, at most its trips, a bound as a branch's every side counted is
-    (a loop of at most one trip, `attention_algebra.once`); none where its condition is a constant false (a
-    `while_loop` whose condition its trace decided). Infinite for any other loop."""
+    constant positive step, while below a constant bound (the loop `scan` and `fori_loop` with static bounds
+    lower to), by the rule `instrumentation.counted_trips` reads an executable's loop by; where that bound is
+    one side of an `and`, at most its trips, a bound as a branch's every side is counted; none where its
+    condition is a constant false. Infinite for any other loop."""
     condition, body = (region.blocks[0] for region in loop.regions)
     if _constant(_terminator(condition).operands[0]) == 0:
         return 0.0
@@ -324,9 +318,8 @@ def _read_calls[T](lowered: jax.stages.Lowered, read: Callable[[str, ir.Operatio
 
 
 def read_operations[T](lowered: jax.stages.Lowered, read: Callable[[ir.Operation], T | None]) -> list[T]:
-    """What `read` makes of each operation of a lowered program's StableHLO module, every region's (a
-    reduction's body among them, a function no run reaches too), each once, in the order JAX lowered them
-    (`_read`): the operations it makes something of."""
+    """What `read` makes of each operation it makes something of in a lowered program's StableHLO module,
+    every region's (an unreached function's too), each once, in the order JAX lowered them (`_read`)."""
     return [made for made, _ in _read(lowered, read, unrun=True)]
 
 
@@ -363,7 +356,7 @@ def kernel_calls(lowered: jax.stages.Lowered, *, unrun: bool = False) -> list[Ke
     with the times each runs): each custom call but those that run no matmul
     (`instrumentation.custom_call_kind`), the launches one dispatch expands into, forward and backward,
     which only the lowered program shows (a dispatch's `generation.Route` holds its decision alone); with
-    `unrun`, those no run reaches too, which JAX compiles all the same (the compile gate's evidence)."""
+    `unrun`, also those no run reaches, which JAX compiles all the same."""
     return [call for call, _ in kernel_launches(lowered, unrun=unrun)]
 
 
@@ -376,8 +369,8 @@ def kernel_launches(lowered: jax.stages.Lowered, *, unrun: bool = False) -> list
 
 def reached_calls(lowered: jax.stages.Lowered) -> list[KernelCall]:
     """The kernel calls some run of a lowered program may make (`_read` with `every_branch`): each in a
-    function a call reaches, a conditional's every branch alike (a run takes one, which no reading of the
-    program decides), none behind a loop of no trips, which JAX lowers all the same."""
+    function a call reaches, every branch of a conditional alike (no reading of the program decides which a
+    run takes), none behind a loop of no trips, which JAX still lowers."""
     return [call for call, times in _read_calls(lowered, kernel_call, every_branch=True) if times > 0]
 
 
@@ -449,9 +442,8 @@ def _kernel_name(location: ir.Location) -> tuple[str, str | None] | None:
 def _named(location: ir.Location) -> str | None:
     """The name a location carries, as JAX lowers an equation's (`mlir._source_info_to_location`): a name
     location's own (its name stack), its child's where it is an equation's primitive label (`<primitive>:`,
-    which JAX wraps the name stack in: a short conv's kernels under its marked call read 'marked_call:',
-    jsf-convloc), a call site's callee's (a traceback without a name stack), or a fused location's first part
-    that carries one (a rewrite that merged operations); None where it carries none."""
+    which JAX wraps the name stack in), a call site's callee's, or a fused location's first part that
+    carries one; None where it carries none."""
     if location.typeid == ir.NameLoc.static_typeid:
         named = ir.NameLoc(location)
         if named.name_str.endswith(":") and named.child_loc.typeid == ir.NameLoc.static_typeid:
@@ -502,16 +494,13 @@ def _commit(operation: ir.Operation) -> tuple[ir.Value, ir.Value | None] | None:
 def unsynced_commits(module: bytes) -> list[str]:
     """Each tensor-core commit (`TENSOR_CORE_COMMIT`) in a Mosaic GPU kernel's `module` (`KernelCall.ir`) that
     arrives at a barrier its thread waited at (`BARRIER_WAIT`), which another warp of its warpgroup waits at
-    too, with no warpgroup sync between (`_Walk.syncs`: the block's or the warpgroup's own, typed from the
-    fork's 0.12.0.1.post125): an elected thread commits after its own wait while its warpgroup's other warps
-    may still wait at the phase its arrival completes past (row 5671: a B200's tcgen05 chunk issuer). A warp
-    alone in its role's waits (a warp-specialized issuer's) passes no other warp's. Each warp's path is its
-    own (`_Walk`): a branch on the thread's index takes the warp's case, any other branch every case, the
-    union after; a loop to its fixed point, a for loop left past its last turn where constants make it turn,
-    a while loop past its condition; a region's blocks along their successor edges, a block's arguments what
-    each edge passes; a call through its callee, its barrier arguments its caller's. A barrier is its
-    array in shared memory and its slot (`_barrier`), slots a run's value picks maybe one (`_aliases`). Each
-    finding names its function, warp and barrier (row 12144)."""
+    too, with no warpgroup sync between (`_Walk.syncs`: the block's or the warpgroup's own): an elected
+    thread commits after its own wait while its warpgroup's other warps may still wait at the phase its
+    arrival completes past. A warp alone in its role's waits passes no other warp's. Each warp's path is
+    its own (`_Walk`): a branch on the thread's index takes the warp's case, any other branch every case,
+    the union after; a loop to its fixed point; a call through its callee, its barrier arguments its
+    caller's. A barrier is its array in shared memory and its slot (`_barrier`), slots a run's value
+    picks maybe one (`_aliases`). Each finding names its function, warp and barrier."""
     kernel = mgpu.deserialized(module)
     found: list[str] = []
     with kernel.context:
@@ -658,9 +647,9 @@ class _Walk:
 
     def syncs(self, operation: ir.Operation) -> bool:
         """Whether `operation` syncs every warp of the walk's warpgroup: the block's barrier (`gpu.barrier`,
-        an `nvvm.barrier` of no thread count), or the warpgroup's own (`mgpu_utils.warpgroup_barrier`: its
-        warpgroup's barrier, `mgpu_utils.WARPGROUP_SIZE` threads); a barrier of fewer threads (a warp's) or
-        another warpgroup's syncs none of its other warps."""
+        an `nvvm.barrier` of no thread count) or the warpgroup's own (`mgpu_utils.warpgroup_barrier`,
+        `mgpu_utils.WARPGROUP_SIZE` threads); a barrier of fewer threads (a warp's) or another warpgroup's
+        syncs none of its other warps."""
         if operation.name == "gpu.barrier":
             return True
         if not isinstance(view := operation.opview, nvvm.BarrierOp):
@@ -704,8 +693,8 @@ _COMPARISONS = [lambda a, b: a == b, lambda a, b: a != b, lambda a, b: a < b, la
 
 def _value(value: ir.Value, thread: _Thread | None) -> int | None:
     """`value` where the constants and `thread`'s index and block (`gpu.thread_id`, `gpu.block_dim`) alone
-    make it (a warp's or a warpgroup's index, a role's branch), through integer arithmetic and casts, and a
-    lane shuffle's (`nvvm.shfl.sync`, the first lane's own value); None where anything else enters it."""
+    make it, through integer arithmetic, casts and a lane shuffle (`nvvm.shfl.sync`, the first lane's own
+    value); None where anything else enters it."""
     if (operation := _result_of(value)) is None:
         return None
     name = operation.name
@@ -754,8 +743,8 @@ def _launches(operation: ir.Operation) -> Iterator[gpu.LaunchOp]:
 def _barrier(value: ir.Value, arguments: dict, seen: frozenset = frozenset()
              ) -> tuple[frozenset, int | None]:
     """The barrier a barrier operand addresses: the arrays it may be one of, each the byte offset in the
-    kernel's dynamic shared memory of the view its address is computed from (each step its first operand: a
-    cast, a pointer's arithmetic, a struct's field; a block's or callee's argument each value passed to it,
+    kernel's dynamic shared memory of the view its address is computed from (through a cast's, pointer
+    arithmetic's or struct field's first operand; a block's or callee's argument, each value passed to it,
     `arguments`), else the operand's own text; and its slot in them, the index its address takes
     (`llvm.getelementptr`'s) where constants give it alike on every path, 0 where it takes none, None where
     a run's value does (`_aliases`)."""
@@ -826,10 +815,8 @@ def kernel_bodies(calls: Iterable[KernelCall]) -> dict[str, KernelCall]:
     evidence reads (its module, binary, PTX and register model): two calls of one name and launch whose
     kernels differ (`_kernel`) raise, as each record would hold one kernel's evidence for both.
     Dew names a kernel where it launches it (`named`: the name it is given, its launch's digest beside), so
-    two forms of one launch given one name share it whatever their kernels: a training call's keys-alone
-    re-forming beside its weighted launch, both `recurrence_weighted`, whose certification read the one and
-    missed the other's 8-byte spill, and a Triton attention forward's rewalk beside its plain launch, both
-    `attention_forward`. Each form is named apart where Dew names it; this refuses one that is not."""
+    two forms of one launch given one name share it whatever their kernels; each form must be named apart
+    where Dew names it, and this refuses one that is not."""
     found: dict[str, KernelCall] = {}
     for call in calls:
         name = assembled.launch_name(call.name, call.launch)
@@ -862,12 +849,11 @@ def compiled_alone(lowered: jax.stages.Lowered, options: jax.stages.CompilerOpti
                    wanted: Callable[[KernelCall], bool]) -> dict[str, Alone] | None:
     """Each Pallas-Triton and Mosaic GPU kernel call of `lowered` that `wanted` takes, compiled alone, by its
     kernel's name: the call cloned into a module of its own, every attribute kept but the program's
-    shardings (its operands' aliasing and its side effects among them), its operands the module's parameters
-    and its results the module's, compiled by `lowered`'s own backend for one of its devices (a compile-only
-    device's too) under the program's own compile options (its lowering's and `options`), so its binary is
-    the one the program's compile makes: a kernel's code compiles apart from the program around it. None
-    where a wanted call reads its program's devices (a Mosaic call over collective metadata or replicas),
-    which no module of one device holds."""
+    shardings (operand aliasing and side effects kept), its operands and results the module's parameters
+    and results, compiled by `lowered`'s backend for one of its devices (a compile-only device's too) under
+    the program's compile options (its lowering's and `options`), so its binary is the one the program's
+    compile makes: a kernel's code compiles apart from the program around it. None where a wanted call reads
+    its program's devices, which no module of one device holds."""
     import jaxlib.xla_client as xla_client
     from jax._src import compiler
     from jax._src.interpreters import pxla

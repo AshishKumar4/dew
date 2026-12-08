@@ -1,9 +1,7 @@
 """What every algorithm template shares: a launch whose config fits the device, derived from its facts
-(`Template.derived`), nothing ranked (kernel-templates.md §7), and one call of a template's implementations
-(`Call`), whose eligibility a selector over them reads (`dew.nn.kernels.selection`).
-
-A template's launch declares the config it derives (`derived`) and the shared memory a program stages at
-it (`staged_bytes`). The launch takes that config, the same on every run.
+(`Template.derived`) and the same on every run, nothing ranked (kernel-templates.md §7), with the shared
+memory a program stages at it (`staged_bytes`); and one call of a template's implementations (`Call`),
+whose eligibility a selector over them reads (`dew.nn.kernels.selection`).
 """
 
 import collections
@@ -25,8 +23,7 @@ _log = logging.getLogger(__name__)
 
 DERIVATIONS_HELD = 4096
 """The launches' derived configs a process keeps (`_derived_once`), the least recently read dropped past
-them: a model's distinct launches (each call's shapes and dtypes on its target), 182 for a Qwen3.5-4B decode
-step's trace (FS-WALKELIG)."""
+them: a model's distinct launches (each call's shapes and dtypes on its target)."""
 
 _DERIVED: collections.OrderedDict[Hashable, Held[Hashable]] = collections.OrderedDict()
 """Each launch's derived config by what its derivation reads (`_derived_once`, held through
@@ -37,8 +34,7 @@ SETTINGS = (_facts.matmul_precision, _facts.x64, wide_cpu_arithmetic)
 """The process's settings a derivation reads (`dew._facts`), which its key states (`derivation_contexts`):
 JAX's matmul precision, at which an fp32 attention call's parts sum (the Mosaic mainloop refused above the
 default), and x64, which refuses the GEMM kernels; and the tests' wide CPU arithmetic, which a launch's
-legality and price read (`dew.nn.precision.wide_cpu_arithmetic`): 13 of 78 derivations of the attention
-template's tests, kept by no start where it was unstated (row 15490)."""
+legality and price read (`dew.nn.precision.wide_cpu_arithmetic`)."""
 
 
 def derivation_contexts() -> tuple:
@@ -52,10 +48,8 @@ def _derived_once(derive: Callable) -> Callable:
     """A launch's `derived`, run once for what it reads: the call, the target and the configs its compiles
     refused (`report.derivation_inputs`), and the contexts its forms and costs read (`derivation_contexts`:
     the run's numerics, algebra pass and kernel choices, the settings); held through `_cache.holding`, the
-    latest `DERIVATIONS_HELD`; every eligibility check
-    and planner candidate after reads that once (row 4259: the GEMM's tile, derived at every check, took 36
-    s of a Qwen3.5-4B step's compile_ahead). A start after reads it from the tuning store
-    (`_kept_derivation`)."""
+    latest `DERIVATIONS_HELD`; every later eligibility check and planner candidate reads that once; a start
+    after reads it from the tuning store (`_kept_derivation`)."""
     @functools.wraps(derive)
     def derived(self, ba: tokamax.BoundArguments, target: targets.GpuTarget):
         inputs = report.derivation_inputs(self, ba, target)
@@ -69,10 +63,10 @@ def _derived_once(derive: Callable) -> Callable:
 
 def _kept_derivation(derive: Callable, op, ba: tokamax.BoundArguments, target: targets.GpuTarget,
                      inputs: tuple, contexts: tuple) -> Hashable | None:
-    """`derive`'s config for `ba` on `target`, as a start before derived it where the tuning store holds it
-    for what decides it (`_derivation_key`, `tuning.stored_choice`), else derived and kept there: pricing a
-    template's candidates traces each one's launches, 10 s of a Qwen3.5-9B scoring program's 19 s lowering
-    on every start (row 15392's profile). Derived each start where no key states what decides it."""
+    """`derive`'s config for `ba` on `target`: an earlier start's derivation where the tuning store holds it
+    under what decides it (`_derivation_key`, `tuning.stored_choice`), else derived and kept there, since
+    pricing a template's candidates traces each one's launches. Derived each start where no key states what
+    decides it."""
     key = _derivation_key(derive, op, ba, inputs, contexts)
     if key is None:
         return derive(op, ba, target)
@@ -81,10 +75,9 @@ def _kept_derivation(derive: Callable, op, ba: tokamax.BoundArguments, target: t
     with _facts.recording() as reads:
         config = derive(op, ba, target)
     # Kept only where its key states every fact it read, each answering as the key holds it: its own
-    # launch's refusals as its snapshot (`report.refusals_of`; a refusal another compile recorded meanwhile
-    # stepped it to a config the key does not state, row 15491) and the settings as its contexts
-    # (`SETTINGS`); another fact's answer (another launch's refusals, a wheel's presence) would hold it where
-    # that answer no longer does.
+    # launch's refusals as its snapshot (`report.refusals_of`; a refusal another compile records meanwhile
+    # would step it to a config the key does not state, row 15491) and the settings as its contexts
+    # (`SETTINGS`); another fact's answer would hold it where that answer no longer does.
     keyed: dict[Hashable, Hashable] = {_fact(report.refusals_of, inputs[0]): _facts.stated(inputs[2]),
              **{_fact(setting): _facts.stated(value)
                 for setting, value in zip(SETTINGS, contexts[-len(SETTINGS):], strict=True)}}
@@ -122,11 +115,11 @@ def _derivation_key(derive: Callable, op, ba: tokamax.BoundArguments, inputs: tu
 class Template[Config: Hashable](tuning.KernelOp):
     """A template's launch, its configs all of one `Config` type. It derives its one config (`derived`,
     docs/design/kernel-templates.md §0) from the device's and its family's facts and the call's extents (a
-    vendored kernel's, the one its build holds). `staged_bytes` and
-    `registers` say whether a config fits a block of the device (`legal`, `fitting`), which a pin of any
-    legal config is checked by. An implementation that does not run a call on a target says so in
-    `eligible`. A hook is a plain JAX callable the kernel's body traces (`templates.hooks.Hook`), and the ops
-    beside the launch fuse into it through `jax.experimental.pallas.fuser`: neither is the base's."""
+    vendored kernel's: the one its build holds). `staged_bytes` and `registers` say whether a config fits a
+    block of the device (`legal`, `fitting`), which checks a pin of any legal config. `eligible` says
+    when an implementation does not run a call on a target. A hook is a plain JAX callable the kernel's body
+    traces (`templates.hooks.Hook`), and the ops beside the launch fuse into it through
+    `jax.experimental.pallas.fuser`: neither is the base's."""
 
     name: ClassVar[str] = "template"
     """The implementation's name, as a route reports it and `generation.chosen` may name it."""
@@ -177,25 +170,23 @@ class Template[Config: Hashable](tuning.KernelOp):
 
     def ranks_alone(self, ba: tokamax.BoundArguments, target: targets.GpuTarget) -> bool:
         """Whether the launch's derivation takes its ranking's first legal config for `ba` on `target`
-        (`takes`): where a receipt measured the ranking's first faster than the config its register model
-        proposes (M-FS-15). Else the model proposes (`held`): today's pick, which no receipt has moved. A
-        launch says where it moves."""
+        (`takes`), else the config its register model proposes (`held`); a launch says where it moves."""
         del ba, target
         return False
 
     def takes(self, ba: tokamax.BoundArguments, config: Config, target: targets.GpuTarget) -> bool:
         """Whether the launch's derivation takes `config` for `ba` on `target`: a legal config (`legal`) it
-        proposes (`proposes`). The model proposes and the assembler decides: a config it proposes that spills
-        or whose warpgroup MMAs ptxas serializes is refused by the compile that finds it, and the
-        derivation steps past it (`report.refused`)."""
+        proposes (`proposes`). The model proposes, the assembler decides: a proposed config that spills
+        or whose warpgroup MMAs ptxas serializes is refused by the compile that finds it, and the derivation
+        steps past it (`report.refused`)."""
         return self.legal(ba, config, target) and self.proposes(ba, config, target)
 
     def proposes(self, ba: tokamax.BoundArguments, config: Config, target: targets.GpuTarget, *,
                  held: Callable[[], bool] | None = None) -> bool:
         """Whether the derivation offers `config` for `ba` on `target` to its legality: any config where the
         call ranks alone (`ranks_alone`), else one its register model holds on `target` (`held`, or the
-        launch's own proposal, `held`: evaluated lazily so a rank-only launch computes no register estimate,
-        row 9477; under `target` whatever GPU is in effect, row 12000)."""
+        launch's own proposal), evaluated lazily so a rank-only launch computes no register estimate;
+        `target` is whatever GPU is in effect."""
         if self.ranks_alone(ba, target):
             return True
         with generation.as_target(target):
@@ -223,8 +214,8 @@ class Template[Config: Hashable](tuning.KernelOp):
 
     def held(self, ba: tokamax.BoundArguments, config: Config) -> bool:
         """Whether the launch's register model proposes `config` (`takes`): its threads' modeled registers
-        (`registers`) within `register_budget`; a launch stating none (a TPU's, the XLA program's) proposes
-        any. A proposal, not legality: the assembler's compile decides (`legal`)."""
+        (`registers`) within `register_budget`; a launch stating none proposes any. A proposal, not
+        legality: the assembler's compile decides (`legal`)."""
         return self.within(self.registers(ba, config), config)
 
     def within(self, registers: int | None, config: Config) -> bool:
@@ -260,7 +251,7 @@ class Template[Config: Hashable](tuning.KernelOp):
 
     def unpinnable(self, ba: tokamax.BoundArguments, config: Hashable) -> str:
         """Why `config` is no pin for `ba` (`pinnable`): no config of the launch's type, staging more shared
-        memory than a block of the GPU holds, refused where a compile of this process assembled it
+        memory than a GPU block holds, refused by a compile of this process that assembled it
         (`report.refused`: spilling, or its warpgroup MMAs serialized), or outside what the launch's kernel
         takes (its legality's other rules)."""
         if not self._typed(config):
@@ -277,8 +268,8 @@ class Template[Config: Hashable](tuning.KernelOp):
 
 
     def _get_heuristics_config(self, ba: tokamax.BoundArguments) -> Config:
-        # The config the launch offers now (`remaining`), the one entry its derivation has; a call it offers
-        # none raises `unfitted`'s refusal.
+        # The config the launch offers now, the one entry its derivation has; a call it offers none
+        # raises `unfitted`'s refusal.
         config = self.remaining(ba)
         if config is None:
             raise self.unfitted(ba, self.launch_target())
@@ -292,16 +283,16 @@ class Template[Config: Hashable](tuning.KernelOp):
 
     def exhausted(self, ba: tokamax.BoundArguments) -> report.Exhausted:
         # A call no config fits refuses as fitting does (`unfitted`), naming what it stages; one
-        # certification refused every config of, as any launch's does.
+        # certification refused every config of refuses as any launch's does.
         if report.refusals_at(self, ba, self.launch_target()):
             return super().exhausted(ba)
         return self.unfitted(ba, self.launch_target())
 
     def holds(self, ba: tokamax.BoundArguments) -> bool:
-        """Whether a config of the launch holds the call `ba`, which its implementation's eligibility reads:
-        the call's own taking (`taken`) finds one, a pin, a tuned pick or the derived config certification
-        holds where a device certifies launches (`report.certified`), so a call certification refuses every
-        config of takes another route before its call, its misses in the report."""
+        """Whether a config of the launch holds the call `ba`, read by its implementation's eligibility: the
+        call's own taking (`taken`) finds one, a pin, a tuned pick or the derived config certification holds
+        where a device certifies launches (`report.certified`), so a call certification refuses every config
+        of takes another route before its call, its misses in the report."""
         return self.taken(ba) is not None
 
     def neighbours(self, ba: tokamax.BoundArguments, config: Config) -> Sequence[Config]:

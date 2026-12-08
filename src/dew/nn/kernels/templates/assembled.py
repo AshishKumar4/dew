@@ -1,7 +1,7 @@
 """What a compiled program's kernels assembled to, read from the executable XLA serializes: each Mosaic GPU
 and Pallas-Triton kernel's binary (`binaries`), its registers, stack frame, spills, shared memory and
 ptxas's notes (`Binary`), and the thunks and custom kernels a run launches. A kernel's name carries the
-launch that traced it (`LAUNCH_SUFFIX`, `report.named`), so a binary names its launch and its config.
+launch that traced it (`LAUNCH_SUFFIX`, `report.named`), so a binary names its launch and config.
 Certification and the compile gate read them (`report.certified`, tests/kernel_compile.py)."""
 
 import dataclasses
@@ -60,15 +60,14 @@ MOSAIC_TARGET = b"mosaic_gpu_v2"
 """The custom call target of a Mosaic GPU kernel, which its thunk names (`_kernels`)."""
 SERIALIZED = frozenset({*(f"C751{digit}" for digit in range(6)), "C7519", "C7520"})
 """The codes of ptxas's notes (`AssemblerNote`) of a kernel's warpgroup MMAs serialized, each product waited
-for before the next issues (C7510 to C7515; C7519; C7520, a warpgroup arrive ptxas inserted in a divergent
-path, as a branch on a verdict it holds lane by lane puts one, row 10151): a run refuses a kernel
-so noted as a spilling one (`Binary.refused`), and the compile gate fails it (tests/kernel_compile.py): the
-ranking's sm90 attention backward held its registers and serialized its products (C7512)."""
+for before the next issues (C7520 a warpgroup arrive ptxas inserted in a divergent path, as a branch on a
+verdict held lane by lane puts one, row 10151): a kernel so noted is refused as a spilling one
+(`Binary.refused`) and fails the compile gate (tests/kernel_compile.py)."""
 IGNORED_RAISE = "C7507"
 """ptxas's note of a kernel's setmaxnreg ignored, its warp roles' paths rejoining after the split and its
-threads left at the entry's registers (row 4071): the compile gate fails a derived kernel for it, a template's
-structure that leaves its roles their registers; a run does not refuse it, as a role short of registers there
-spills, which `Binary.refused` reads."""
+threads left at the entry's registers (row 4071): the compile gate fails a derived kernel for it, a fault of
+the template's structure; a run does not refuse it, as a role short of registers spills, which
+`Binary.refused` reads."""
 CUSTOM_KERNEL_THUNK = 36
 """The `ThunkProto` field of a custom kernel's thunk, a Pallas-Triton launch's (`CustomKernelThunkProto`): its
 kernel (3, `CustomKernelProto`), whose loader spec (2) holds its cubin (2, `CudaCubinProto`; 1) and which
@@ -95,19 +94,18 @@ def spilled_bytes(frame: int, spilled: int | None) -> int:
 
 def refuses(spilled: int, codes: Collection[str]) -> bool:
     """Whether a kernel spilling `spilled` bytes (`Binary.spills`), noting `codes` (its record's
-    `assembler_notes`'),
-    is refused for its config: it spills, or its warpgroup MMAs were serialized (`SERIALIZED`).
-    Certification's verdict (`Binary.refused`) and the compile gate's alike."""
+    `assembler_notes`), is refused for its config: it spills, or its warpgroup MMAs were serialized
+    (`SERIALIZED`). Certification's verdict (`Binary.refused`) and the compile gate's alike."""
     return bool(spilled) or bool(SERIALIZED & set(codes))
 
 @dataclasses.dataclass(frozen=True)
 class Binary:
     """A Mosaic GPU or Pallas-Triton kernel's binary as its executable carries it (`binaries`): its name less
-    the launch it carries (`LAUNCH_SUFFIX`) and that launch's digest (`named`), its registers a thread and its
-    stack frame's bytes a thread, which hold its spills and its locals (`REGISTER_COUNT`, `FRAME_SIZE`), the
-    dynamic shared memory its launch asks for (a Mosaic kernel proto's `smem_bytes`, a custom kernel's
-    `shared_memory_bytes`), None where its proto states none, and, read `decoded`, what its machine code
-    breaks of the SASS rules (`sass_findings_of`), None where no disassembler read it."""
+    the launch it carries (`LAUNCH_SUFFIX`) and that launch's digest (`named`), its registers and its stack
+    frame's bytes (spills and locals) a thread (`REGISTER_COUNT`, `FRAME_SIZE`), the dynamic shared memory
+    its launch asks for (a Mosaic kernel proto's `smem_bytes`, a custom kernel's `shared_memory_bytes`), None
+    where its proto states none, and, read `decoded`, the SASS rules its machine code breaks
+    (`sass_findings_of`), None where no disassembler read it."""
     kernel: str
     launch: str | None
     registers: int
@@ -122,9 +120,9 @@ class Binary:
     """What ptxas noted of a loss of performance as it assembled it, in its order (its record's
     `assembler_notes`, a Mosaic GPU kernel's); none where its call states none (a Pallas-Triton kernel's)."""
     spilled_in: tuple[str, ...] | None = ()
-    """The roles whose code its spill stands in where it spills (`spilled_roles`: `PRODUCER`, `CONSUMERS`),
-    read `decoded` or for its `spills` (`binaries`, certification's), none where it spills none; None where
-    it was not read, or no disassembler listed it (`disassembler`)."""
+    """The roles whose code its spill stands in (`spilled_roles`: `PRODUCER`, `CONSUMERS`), read `decoded` or
+    for its `spills` (`binaries`, certification's); empty where it spills none; None where not read or no
+    disassembler listed it (`disassembler`)."""
     threads: int | None = None
     """Its threads a block, as its `.nv.info` states them (`MAX_THREADS`, its PTX's `.maxntid`); None where
     it states none."""
@@ -144,10 +142,10 @@ class Binary:
     (`report.certified`: a Pallas-Triton kernel's, Triton's own figure, which XLA's refusal names); None where
     it compiled."""
     modelled: int | None = None
-    """The registers a consumer thread holds as the model of the launch that traced it stated them
-    (`report.RegisterModel.registers`), read as its launch was certified, so a refusal read back from a stored
-    verdict states it as the certification's own does (`report.Miss.modelled`); None where its launch stated
-    none or no certification read it."""
+    """Registers a consumer thread holds per the model of the launch that traced it
+    (`report.RegisterModel.registers`), read at certification so a refusal read back from a stored verdict
+    states it as the certification's own (`report.Miss.modelled`); None where the launch stated none or no
+    certification read it."""
 
     spills = property(lambda self: spilled_bytes(self.frame, self.spilled))
     """The bytes it spills a thread (`spilled_bytes`)."""
@@ -166,7 +164,7 @@ class Binary:
     def with_model(self, traced: "Callable[[str], Launch | None]") -> "Binary":
         """This binary with the registers its launch's model stated for its kernel (`modelled`), where
         `traced` (`report.traced`) knows the launch, else as its record kept them: certification keeps them
-        in the verdict it stores, so a refusal read back from a warm store states what a cold one's does."""
+        in the verdict it stores, so a refusal read from a warm store states what a cold one's does."""
         stated = None if self.launch is None else traced(self.launch)
         model = None if stated is None else stated.kernels.get(self.kernel)
         return self if model is None else dataclasses.replace(self, modelled=model.registers)
@@ -174,17 +172,16 @@ class Binary:
 
 def binaries(executable: jax.stages.Compiled, *, decoded: bool = False, spills: bool = False) -> list[Binary]:
     """Every Mosaic GPU and Pallas-Triton kernel binary `executable` carries, read from its own serialized
-    form: XLA keeps a Mosaic kernel's cubin in its custom call's state (`MosaicGpuKernelProto`), whether this
+    form: XLA keeps a Mosaic kernel's cubin in its custom call's state (`MosaicGpuKernelProto`) whether this
     compile ran ptxas for it, another thread's program compiled it first (Mosaic compiles a module once a
-    process), or the executable was loaded from the persistent cache, and a Pallas-Triton template
-    launch's in its custom kernel's (`custom_kernel`), its kernel naming its launch: the thunk's own
-    `binary` is its module's, which in a program holding a constant is that constant's module alone, no
-    kernel's code in it. Nothing is read from or written to the process's environment or disk: a compile
-    that set Mosaic's dump settings around itself handed its directory to every other thread's compile and
-    removed it under them ('Directory not empty', row 2790), and the settings turn on every dump Mosaic has
-    (row 2816). `decoded`, each binary's SASS findings too (`sass_findings_of`, the compile gate's), each
-    cubin disassembled from a file of its own; `spills`, each spilling binary's roles its spill stands in
-    (`Binary.spilled_in`, certification's: its ladder steps by them), its cubin disassembled alike."""
+    process) or the executable came from the persistent cache, and a Pallas-Triton template launch's in its
+    custom kernel's (`custom_kernel`), its kernel naming its launch: the thunk's own `binary` is its module's,
+    in a program holding a constant that constant's module alone, no kernel's code in it. Nothing is read
+    from or written to the process's environment or disk: Mosaic's dump settings are process-wide, so a
+    compile setting them hands its directory to every other thread's compile and removes it under them, and
+    they turn on every dump Mosaic has. `decoded`, each binary's SASS findings too (`sass_findings_of`),
+    each cubin disassembled from a file of its own; `spills`, each spilling binary's roles its spill stands
+    in (`Binary.spilled_in`; certification's ladder steps by them), its cubin disassembled alike."""
     return _decode_entries(carried_entries(executable_thunks(executable)), decoded=decoded, spills=spills)
 
 
@@ -198,8 +195,8 @@ def executable_thunks(executable: jax.stages.Compiled) -> list[tuple[str, bytes]
 
 def carried_entries(thunks: list[tuple[str, bytes]]) -> list[tuple[Binary, bytes]]:
     """Every Mosaic GPU and Pallas-Triton kernel binary in `thunks` (`executable_thunks`) undecoded, paired
-    with its raw cubin ELF so a caller can decode the same extracted payloads without re-serializing or
-    re-parsing thunks (`decoded_entry`)."""
+    with its raw cubin ELF, so a caller decodes the same extracted payloads (`decoded_entry`) without
+    re-serializing or re-parsing thunks."""
     found: list[tuple[Binary, bytes]] = []
     for name, proto in thunks:
         kernels, calls = _kernel_entries(proto)
@@ -207,8 +204,7 @@ def carried_entries(thunks: list[tuple[str, bytes]]) -> list[tuple[Binary, bytes
             raise ValueError(
                 f"a thunk names {calls} Mosaic GPU calls but carries {len(kernels)} kernel binaries")
         found.extend(kernels)
-        # XLA's own kernels (its fusions, its Triton GEMMs) carry their cubins too: a template launch's
-        # names its launch (`named`).
+        # XLA's own kernels carry their cubins too: a template launch's names its launch (`named`).
         kernel = custom_kernel(proto) if LAUNCH_SUFFIX.search(name) else None
         if kernel is not None:
             elf, shared = kernel
@@ -253,7 +249,7 @@ def carried(serialized: bytes, decoded: bool = False, spills: bool = False) -> l
 def custom_kernels(executable: jax.stages.Compiled) -> list[tuple[str, bytes, int]]:
     """Every custom kernel `executable` launches, by the name its thunk gives it, with its cubin and the
     shared bytes its launch asks for (`custom_kernel`): a Pallas-Triton call's whatever its name (`binaries`
-    keeps a template launch's), and XLA's own custom kernels, read from its serialized form as `binaries`."""
+    keeps a template launch's), and XLA's own custom kernels, read from its serialized form."""
     runtime = executable.runtime_executable()
     if runtime is None:
         raise ValueError("a compiled program with no runtime executable launches no kernel to read")
@@ -269,12 +265,9 @@ def launched_kernels(executable: jax.stages.Compiled) -> list[tuple[str, int]]:
 
 def _thunk_protos(serialized: bytes) -> list[tuple[str, bytes]]:
     """Each thunk an executable XLA serialized as `serialized` calls (its thunk sequence, read by thunky's
-    reader of the serialized form, which its public `jax_executable_to_mlir` reads from a
-    `jax.stages.Compiled`, where a kernel's compiled alone is a backend's `LoadedExecutable`), by its
-    kernel's name, with its serialized proto."""
-    # Imported where it is read: the lowering cache keys a lowering by the rules it can reach alone (JAX's
-    # build from 0.12.0.1.post122, row 5919), so thunky's discharge rule splits no lowering's key, where its
-    # import at a first reading keyed a warm start's lowerings apart from a cold one's (FS-CERTREG).
+    reader of the serialized form), by its kernel's name, with its serialized proto."""
+    # Imported where it is read: the lowering cache keys a lowering by the rules it can reach alone
+    # (row 5919), so thunky's discharge rule splits no lowering's key.
     from jax._src.thunky import thunky
 
     found: list[tuple[str, bytes]] = []
@@ -371,11 +364,11 @@ def _kernels(message: bytes, decoded: bool = False, spills: bool = False) -> tup
 def binary_of(function: str, elf: bytes, decoded: bool = False, spills: bool = False, *,
             kind: str = "mosaic_gpu", spilled: int | None = None, listing: str | None = None) -> Binary:
     """The `Binary` of the kernel `function` from its cubin `elf` and ptxas's `spilled` bytes: its `.nv.info`
-    attributes' registers, frame and threads (`REGISTER_COUNT`, `FRAME_SIZE`, `MAX_THREADS`; a Mosaic module
-    compiles one kernel function), `decoded` its SASS findings (`sass_findings_of`), and its register
-    reconfiguration (`reconfigured`) and, where it spills, the roles its spill stands in (`spilled_roles`)
-    wherever its one listing is read (`sass_listing`: `decoded`, or `spills` where it spills), or the
-    `listing` given, nvdisasm's of `elf` read before (a compile gate's kept evidence)."""
+    registers, frame and threads (`REGISTER_COUNT`, `FRAME_SIZE`, `MAX_THREADS`; a Mosaic module compiles one
+    kernel function), `decoded` its SASS findings (`sass_findings_of`), and its register reconfiguration
+    (`reconfigured`) and, where it spills, the roles its spill stands in (`spilled_roles`) wherever its one
+    listing is read (`sass_listing`: `decoded`, or `spills` where it spills) or given (`listing`, nvdisasm's
+    of `elf`)."""
     (sections_at,) = struct.unpack_from("<Q", elf, 0x28)
     entry, count, names = struct.unpack_from("<HHH", elf, 0x3A)
     headers = [struct.unpack_from("<IIQQQQIIQQ", elf, sections_at + index * entry) for index in range(count)]

@@ -1,7 +1,7 @@
 """The wgmma instruction family's issue and layout facts (Hopper, sm90; `targets.family` 'wgmma') for the
-templates' Mosaic mainloops, which take every other primitive from the shared toolkit (`mosaic`): a
-warpgroup MMA reads its right operand from shared memory and its left from shared memory or registers,
-accumulates in a warpgroup's registers in the WGMMA layout, and runs asynchronously until waited for."""
+templates' Mosaic mainloops, every other primitive coming from the shared toolkit (`mosaic`): a warpgroup
+MMA reads its right operand from shared memory and its left from shared memory or registers, accumulates
+in a warpgroup's registers in the WGMMA layout, and runs asynchronously until waited for."""
 
 import contextvars
 import functools
@@ -48,10 +48,9 @@ class WgmmaLayout:
     """A WGMMA tile's columns sum across its four warps, each lane's two entries a register."""
 class WgmmaIssuer(WgmmaLayout, mosaic.Issuer):
     """wgmma's issuer and home: a warpgroup's 64 rows, products from shared memory or registers into a
-    warpgroup accumulator in the WGMMA layout, asynchronous until waited for, one step's in flight
-    (CUTLASS's sm90 `K_PIPE_MMAS`). Mosaic GPU's interpreter (jax 0.11.2) takes no register operand to a
-    warpgroup MMA: interpreted, such a product is the sum its instructions would compute
-    (`product.stepped_sum`)."""
+    warpgroup accumulator in the WGMMA layout, asynchronous until waited for, one step's in flight.
+    Mosaic GPU's interpreter (jax 0.11.2) takes no register operand to a warpgroup MMA: interpreted, such
+    a product is the sum its instructions would compute (`product.stepped_sum`)."""
 
     name = "wgmma"
     takes_tf32 = True
@@ -63,30 +62,25 @@ class WgmmaIssuer(WgmmaLayout, mosaic.Issuer):
     products_overlap = True
     in_flight = 1
     retires_register_products = True
-    # Each exactly summed step's products are waited on before their partial's add. On a GH200, 7 interleaved
-    # rounds each (H49, CUPTI), a tensor-bound walk's exact sums ran 1.22x its tensor-core sums' time
-    # (Qwen3-MoE's up forward, 128 x 192 against 128 x 256) and 1.38x (its down kernel gradient, 128 x 128
-    # against 128 x 256). Its walks bound by memory or by their launch ran 0.94-1.05x (row 15359).
+    # Each exactly summed step's products are waited on before their partial's add.
     serial_sums = True
 
     assembled = 26
     """The registers past an MMA's fp32 accumulator a thread's register target holds at least, whatever its
-    program's raises: the assembler's own floor, measured, not a model's choice. ptxas 12.9 (sm_90a) refused
-    a kernel of one m64nNk16 MMA (bf16 operands from shared memory into fp32) every target under N / 2 + 26
-    at N of 16, 32, 64 and 128, its one warpgroup's or under producer and consumer roles raised past it
-    (C7602), and assembled it spill-free there; the values' backward's at 16 wide blocks, 32 registers at 8
-    programs, at 34 (jsf-vback-root, M-JS-63). The CPU gate assembles it at the floor
-    (tests/test_kernel_compile_registers.py), so a ptxas that moves it fails there."""
+    program's raises: the assembler's own floor, not a model's choice. ptxas 12.9 (sm_90a) refuses a
+    kernel of one m64nNk16 MMA (bf16 operands from shared memory into fp32) every target under N / 2 + 26
+    at N of 16, 32, 64 and 128, under one warpgroup or producer and consumer roles raised past it (C7602),
+    and assembles it spill-free there. The CPU gate (tests/test_kernel_compile_registers.py) assembles it
+    at the floor, so a ptxas that moves it fails there."""
 
     def hook_columns(self, columns: int) -> int:
         # Its accumulator in registers, a hook takes a whole `HOOK_COLUMNS` of it at a time: its temporaries
-        # (its side tiles, its outputs) a chunk's, so a hooked epilogue bounds no tile by them (row 1958's
-        # pulled backward at 128 x 64 where 128 x 256's whole-tile hook modelled 400 registers, M-NG-23).
+        # (its side tiles, its outputs) a chunk's, so a hooked epilogue bounds no tile by them.
         return min(columns, mosaic.HOOK_COLUMNS)
 
     def chunks(self, accumulators: tuple, columns: int | None = None):
         # Each chunk's slice stated in the accumulator's layout, which inference keeps for what its hook
-        # broadcasts across it (a row-scaled forward's row vector: unannotated, its search failed).
+        # broadcasts across it; unannotated, its search fails.
         for first, values in super().chunks(accumulators, columns):
             yield first, (values if columns is None else tuple(plgpu.layout_cast(value, self.layout)
                                                                 for value in values))
@@ -116,8 +110,7 @@ class WgmmaIssuer(WgmmaLayout, mosaic.Issuer):
     def ahead_scoped[T](self, shape: tuple[int, int], walk: Callable[[], T]) -> T:
         # One warpgroup accumulator across the role's walk, in registers: a step's logits are read out of it
         # (`taken`) before the next step's are issued into it (`Issuer.scored`), so S_next shares S_cur's
-        # registers and its softmax reads a copy, FlashAttention 3's one S beside its O and P, where a second
-        # accumulator held 64 x 128 fp32 more a thread (a d128 consumer spilled 792 bytes at 240 registers).
+        # registers and its softmax reads a copy (a second accumulator costs 64 x 128 fp32 more a thread).
         # Interpreted, a shared tile.
         interpret = launches.interpreting()  # the launch's (`launches.interpreting`)
         held = plgpu.SMEM(shape, jnp.float32) if interpret else plgpu.WGMMAAccumulatorRef(shape, jnp.float32)
@@ -150,9 +143,9 @@ class WgmmaIssuer(WgmmaLayout, mosaic.Issuer):
         mosaic.predicated(issue)
 
     def taken(self, shape: tuple[int, int], buffer, *, pending: int, first) -> jax.Array:
-        # Read once at most `pending` of the warpgroup's groups are in flight, the ones its walk committed
-        # after it (groups retire in order, so it is done); its walk's first step's product, issued just
-        # now with none after it, waited for whole.
+        # Read once at most `pending` of the warpgroup's groups are in flight, those its walk committed after
+        # it (groups retire in order, so it is done); its walk's first step's product, issued with none after
+        # it, waited for whole.
         del buffer
         acc = _ahead_accumulator(shape)
         if launches.interpreting():
@@ -211,8 +204,8 @@ class WgmmaIssuer(WgmmaLayout, mosaic.Issuer):
 
     def issued_when(self, issuing, acc, issue):
         # The warpgroup's accumulator its MMAs write in place: issued under a branch on `issuing`, its groups
-        # counted either way (`Issuer.settled` waits until at most so many are in flight, which fewer meet); a
-        # value (a running sum's, an interpreted walk's) by the issuer's own branch.
+        # counted either way (`Issuer.settled` waits until at most so many are in flight, which fewer meet);
+        # a value by the issuer's own branch.
         if not (isinstance(acc, state_types.TransformedRef)
                 or isinstance(jax.typeof(acc), state_types.AbstractRef)):
             return super().issued_when(issuing, acc, issue)
@@ -224,14 +217,13 @@ class WgmmaIssuer(WgmmaLayout, mosaic.Issuer):
         return acc
     def read(self, acc, *, first: int = 0, columns: int | None = None, pending: int = 0) -> jax.Array:
         # A scoped warpgroup accumulator read once at most `pending` of the warpgroup's product groups are in
-        # flight (`wgmma_accumulator_load`'s wait), the later ones running on; interpreted, its value.
+        # flight, the later ones running on; interpreted, its value.
         value = acc if isinstance(acc, jax.Array) else plgpu.wgmma_accumulator_load(acc, wait_n=pending)
         return super().read(value, first=first, columns=columns)
 
     def deferred_products(self, acc, lhs: jax.Array, rhs):
         # Issued and committed, not retired: the caller writes `lhs`'s registers again only after a wait
-        # retires it (FlashAttention 3's P, converted again after `warpgroup_wait<0>`), so no instruction
-        # rewrites a wgmma's operand in flight.
+        # retires it, so no instruction rewrites a wgmma's operand in flight.
         if launches.interpreting():  # the launch's (`launches.interpreting`)
             return self.register_products(acc, (lhs,), rhs)
         mosaic.committed()
@@ -244,9 +236,9 @@ class WgmmaIssuer(WgmmaLayout, mosaic.Issuer):
                 part = mosaic.unscaled_part(formed)
                 mosaic.committed()
                 plgpu.wgmma(acc, part, rhs)
-                # Operand A is read from its registers until its group retires, and the next part or the
-                # walk's next step writes them (`retires_register_products`): retired now, the groups
-                # before it with it, as they retire in order.
+                # Operand A is read from its registers until its group retires; the next part or the walk's
+                # next step writes them (`retires_register_products`): retired now, with the groups before
+                # it, as groups retire in order.
                 plgpu.wgmma_wait(0)
             return acc
         for formed in parts:
@@ -329,9 +321,8 @@ class Wgmma(WgmmaIssuer, ring_family.RingFamily):
     (`ring_family.RingFamily`), multicast across a pair of multiprocessors where a cluster shares a ring's
     blocks."""
 
-    # Three consumers beside the producer, 504 of a lane's 512 registers raised (160 each, the producer's 24):
-    # FlashAttention 3's d64 forward's 192-row tile (hopper's tile_size_fwd_sm90, row 1299), the most a
-    # program takes.
+    # Three consumers beside the producer, the most a program takes: 160 registers each and the producer's
+    # 24 raise 504 of a lane's 512; FlashAttention 3's d64 forward's 192-row tile.
     consumers = 3
     cluster = 2  # TMA multicast to a pair, CUTLASS's grouped GEMM's and cuBLASLt's on an H100
     bulk_exchange = True

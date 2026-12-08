@@ -1,9 +1,8 @@
 """The XLA options a program compiles with, and the one place a program over a run's models is compiled
 (`program`).
 
-`dew.nn.kernels.generation` stays free of Dew's imports, since benchmark
-environments load its target table without Dew or JAX; this reads its
-facts with the run's own XLA flags.
+`dew.nn.kernels.generation` stays free of Dew's imports (benchmark environments load its target table
+without Dew or JAX); this reads its facts with the run's own XLA flags.
 """
 
 from __future__ import annotations
@@ -59,12 +58,11 @@ _COMPILED_WITH: contextvars.ContextVar[tuple[Mapping[str, Option], ...]] = conte
 @contextlib.contextmanager
 def compiled_with(options: Mapping[str, Option]) -> Iterator[None]:
     """Every program Dew compiles while this is open adds `options` to its XLA options
-    (`compiler_options`), each but those the run's XLA_FLAGS sets itself: the accuracy gate's seam,
-    through which an arm that runs Dew's own compiled programs (a trainer's step, a task's forward)
-    compiles them as the gate compiles a Dew arm it compiles itself (tests/reference_error.py,
-    `dew_programs`). A program compiled before it opened keeps its own options. The options are the
-    context's (a `ContextVar`): another thread, or a worker not handed this context, compiles
-    without them."""
+    (`compiler_options`), except those the run's XLA_FLAGS sets itself: the accuracy gate's seam
+    (`dew_programs`), so an arm running Dew's own compiled programs compiles them as the gate
+    compiles a Dew arm it compiles itself. A program compiled before it opened keeps its own options.
+    The options are the context's (a `ContextVar`): another thread, or a worker not handed this
+    context, compiles without them."""
     token = _COMPILED_WITH.set((*_COMPILED_WITH.get(), dict(options)))
     try:
         yield
@@ -73,13 +71,12 @@ def compiled_with(options: Mapping[str, Option]) -> Iterator[None]:
 
 
 def compiler_options() -> dict[str, Option]:
-    """The XLA options a program Dew compiles takes beyond its target's (`compiling.targeted`, where a GEMM's
-    backend is chosen from the program's own dots and the device it compiles for), for its
-    `jax.jit(..., compiler_options=)`: those `compiled_with` holds open, each but those the run's
-    XLA_FLAGS sets itself (`run_flag`: Dew's own policy setting there none of them). JAX takes compiler
-    options on a program's outermost jit alone, so a module's own jitted method runs under the options of
-    the program that calls it. It reads no device: a process may form a program's options before it joins
-    its peers (`jax.distributed.initialize`)."""
+    """The XLA options a program Dew compiles takes beyond its target's (`compiling.targeted`), for its
+    `jax.jit(..., compiler_options=)`: those `compiled_with` holds open, save those the run's XLA_FLAGS
+    sets itself (`run_flag`; Dew's own policy sets none of them there). JAX takes compiler options on a
+    program's outermost jit alone, so a module's own jitted method runs under its calling program's
+    options. It reads no device: a process may form a program's options before joining its peers
+    (`jax.distributed.initialize`)."""
     return merged(*({name: value for name, value in opened.items() if run_flag(name) is None}
                      for opened in _COMPILED_WITH.get()))
 
@@ -90,10 +87,8 @@ DISABLED_PASSES = "xla_disable_hlo_passes"
 
 def merged(*options: Mapping[str, Option] | None) -> dict[str, Option]:
     """`options` in order, a later one's value of an option over an earlier one's, but for the passes a
-    program compiles without (`DISABLED_PASSES`), to which each adds its own: a step's
-    (`dew.training.memory.COLLECTIVES`' rematerialization) beside the compile seam's (`compiled_with`: the
-    accuracy gate's fusion), neither dropping the other. The union never re-enables a pass: a later option
-    adds passes to those disabled and removes none."""
+    program compiles without (`DISABLED_PASSES`), to which each adds its own: the union never re-enables a
+    pass, a later option adding passes to those disabled and removing none."""
     found: dict[str, Option] = {}
     for given in options:
         for name, value in (given or {}).items():
@@ -127,8 +122,8 @@ _log = logging.getLogger("dew.kernels")
 
 class Releasing(Protocol):
     """What keeps compiled programs alive for the process, or lowerings whose live modules key JAX's
-    loaded executables of them: a program (`OuterProgram`) or a cache of lowerings (a trainer's kept traced
-    steps, `dew.training._candidates`), which `release` asks to let them go."""
+    loaded executables of them: a program (`OuterProgram`) or a cache of lowerings
+    (`dew.training._candidates`), which `release` asks to let them go."""
 
     def released(self) -> None: ...
 
@@ -155,17 +150,13 @@ _TAKEN: contextvars.ContextVar[Taken | None] = _cache.untraced(
 
 
 def program_key(lowered: jax.stages.Lowered) -> Hashable:
-    """A program as `lowered` holds it, within this process: its text's digest, its arguments' and results'
-    trees as JAX holds them (a node's type the class itself, its data by equality), its arguments' types, the
-    host callbacks it calls and the constants JAX hoisted out of it (`constants`), the objects themselves. Two
-    lowerings of one program agree, whichever devices of one target they were lowered over, and two whose
-    texts agree only as JAX prunes an argument neither reads do not, nor two that call other callbacks from
-    one text (an Optax update's `jax.pure_callback` over another closure), nor two closing over other arrays
-    that one text takes as arguments (an executable of one runs with its own constants); any tree has one, a
-    class made inside a function among its nodes. The key of every match within a process (the executables
-    it holds across trainers, a begun compile's lowering); `program_digest` is the one a file of programs
-    holds. Rendered once a lowering, which holds one program for as long as it lives
-    (`known_program_key`)."""
+    """A program as `lowered` holds it: its text's digest, its arguments' and results' trees as JAX holds them
+    (types by identity, data by equality), its arguments' types, and the host callbacks it calls and
+    constants JAX hoisted (`constants`), the objects themselves. Lowerings of one program over any devices
+    of one target agree; two whose texts agree only as JAX prunes an argument neither reads do not, nor
+    two of one text calling other callbacks or closing over other arrays; any tree has one, a class made
+    inside a function among its nodes. The key of every match within a process (`program_digest` that of
+    a file of programs); rendered once a lowering, which holds one program for life (`known_program_key`)."""
     with _KEYING:
         if (known := _PROGRAM_KEYS.get(lowered)) is not None:
             return known
@@ -189,26 +180,24 @@ _KEYING = threading.Lock()
 
 
 def constants(lowered: jax.stages.Lowered) -> tuple:
-    """The arrays JAX hoisted out of `lowered`'s program as arguments ahead of its own (a closed-over array:
-    `const_args`, docs.jax.dev's internals/constants), the objects its executable runs with: its text takes
-    them by place alone, so two programs of one text may run over other constants."""
+    """The arrays JAX hoisted out of `lowered`'s program as arguments ahead of its own (closed-over arrays:
+    `const_args`), which its executable runs with: its text takes them by place alone, so two programs of one
+    text may run over other constants."""
     return tuple(lowered._lowering.const_args)
 
 
 def host_callbacks(lowered: jax.stages.Lowered) -> tuple:
-    """The host callbacks `lowered` calls (`jax.pure_callback`, `jax.debug.callback`, an `io_callback`), the
-    objects its executable calls, as JAX's own compile reads them from the lowering: its text names each by
-    its place in the program alone, so two programs of one text may call other callbacks. JAX's jit keys
-    them by the function traced, and its persistent cache keeps no program that calls one."""
+    """The host callbacks `lowered`'s executable calls, as JAX's own compile reads them from the lowering:
+    its text names each by its place in the program alone, so programs of one text may call other callbacks.
+    JAX's jit keys them by the function traced; its persistent cache keeps no program that calls one."""
     return tuple(lowered._lowering.compile_args.get("host_callbacks", ()))
 
 
 def _text_digest(lowered: jax.stages.Lowered) -> str:
-    """The digest of `lowered`'s program, rendered once a lowering, which holds one program for as long as
-    it lives: its process-local key (`program_key`) and every fingerprint a file of programs holds it by
-    (`program_digest`, a step handed an executable compiled ahead checked against it once its key was read,
-    row 13555) read the one digest. Its StableHLO module as JAX prints it without debug locations
-    (`Lowered.as_text`), which hold the paths a program was traced from, another on every host that reads a
+    """The digest of `lowered`'s program, rendered once a lowering (which holds one program for as long as
+    it lives): its process-local key (`program_key`) and every fingerprint a file of programs holds it by
+    (`program_digest`) read the one digest. Its StableHLO module as JAX prints it without debug locations
+    (`Lowered.as_text`): those hold the paths a program was traced from, another on every host that reads a
     file of programs (its bytecode holds them)."""
     with _KEYING:
         if (known := _TEXT_DIGESTS.get(lowered)) is not None:
@@ -223,29 +212,23 @@ _TEXT_DIGESTS: weakref.WeakKeyDictionary[jax.stages.Lowered, str] = weakref.Weak
 
 
 def program_digest(lowered: jax.stages.Lowered, options: jax.stages.CompilerOptions | None = None) -> str:
-    """A program as `lowered` holds it, as a file of programs holds it across processes: its text's digest
-    beside its arguments' and results' trees and its arguments' types, as `program_key` holds them within
-    one, and the XLA options it compiles under where it states any (`options`): its fingerprint, the one
-    thing a program handed an executable another process compiled is held to before it runs (`taken`). Two
-    lowerings of one program agree, whichever devices of one target they were lowered over, and two whose
-    texts agree only as JAX prunes an argument neither reads, which their executables take in other trees,
-    do not (a step's commit with its sample's summaries and without). Refused (`dew._stated.Unestablished`)
-    where a tree holds a node no process names (a class made inside a function), or the program calls a host
-    callback (`host_callbacks`), an object of this process its text names by place alone: no file can hold
-    that program, and each reader of a file's programs takes it as one the file holds none of (`taken`), or
-    refuses it, naming why, where it must keep it (a step compiled ahead). The constants JAX hoisted out of
-    it (`constants`), which its text takes by place alone and its serialized executable holds as compiled
-    (`jax.experimental.serialize_executable`), by their content (`_constants_digest`): a file's executable
-    runs over the constants it was compiled with, so a program over others is another."""
+    """A program's fingerprint across processes, what a program handed an executable another process compiled
+    is held to before it runs (`taken`): its text's digest beside its arguments' and results' trees and its
+    arguments' types (as `program_key`), its stated XLA options (`options`), and the constants JAX hoisted
+    out of it by content (`constants`, `_constants_digest`), since its text takes them by place alone and its
+    serialized executable holds them compiled (`jax.experimental.serialize_executable`). Lowerings of one
+    program over any devices of one target agree; two agreeing only as JAX prunes an argument neither reads
+    do not. Refused (`dew._stated.Unestablished`) where a tree holds a node no process names or the program
+    calls a host callback (`host_callbacks`), which its text names by place alone: no file holds it, and each
+    reader takes it as absent (`taken`) or, where it must keep it, refuses it naming why."""
     if called := host_callbacks(lowered):
         raise Unestablished(f"the program calls {len(called)} host callbacks (`jax.pure_callback`, "
                             "`jax.debug.callback`), which no executable serializes, as JAX's persistent "
                             "cache keeps no program that calls one")
     # Its trees node by node, each node's data by value as an identity states it (`dew._stated.stated`), never
-    # as JAX prints them, which holds a node's data by its printed form: a checkified program's error tree
-    # holds a traceback printed by its address, another in every process. A handed executable gives its
-    # results in its own output tree, so a node's data that labels its leaves (a key of no plain form) is
-    # part of the program.
+    # by the printed form JAX holds, which can differ by process (a checkified program's error tree holds a
+    # traceback printed by its address). A handed executable gives its results in its own output tree, so a
+    # node's data that labels its leaves is part of the program.
     types = jax.tree.map(lambda aval: (aval.shape, str(aval.dtype), aval.weak_type), lowered.in_avals)
     trees = json.dumps([_stated.stated(lowered.in_tree, "a program's arguments' tree"),
                         _stated.stated(lowered.out_tree, "a program's results' tree")], sort_keys=True)
@@ -255,8 +238,8 @@ def program_digest(lowered: jax.stages.Lowered, options: jax.stages.CompilerOpti
 
 
 def _constants_digest(lowered: jax.stages.Lowered) -> str:
-    """The digest of the constants JAX hoisted out of `lowered` (`constants`) by their content, each its
-    dtype, shape and values (a key's, its data), read once a lowering. Refused (`dew._stated.Unestablished`)
+    """The digest of the constants JAX hoisted out of `lowered` (`constants`) by content: each its dtype,
+    shape and values (a key's, its data), read once a lowering. Refused (`dew._stated.Unestablished`)
     where one spans devices of other hosts, whose values this process cannot read."""
     with _KEYING:
         if (known := _CONSTANT_DIGESTS.get(lowered)) is not None:
@@ -281,15 +264,15 @@ _CONSTANT_DIGESTS: weakref.WeakKeyDictionary[jax.stages.Lowered, str] = weakref.
 def program_name(lowered: jax.stages.Lowered) -> str:
     """A program's one name where it is counted rather than kept (a step no device run has tuned,
     `dew.training.ahead.CompiledAhead.untuned`): its digest as a file holds it (`stated_digest`), or its
-    text's where its trees state no form (a host step's VJP results)."""
+    text's where its trees state no form."""
     return stated_digest(lowered) or _text_digest(lowered)
 
 
 def stated_digest(lowered: jax.stages.Lowered,
                   options: jax.stages.CompilerOptions | None = None) -> str | None:
-    """`lowered`'s digest under `options` as a file of programs holds it (`program_digest`), None (logged,
-    with the tree) where its trees hold a node no process names: a program no file holds, so one no file's
-    is, which a reader handed a file compiles (`taken`)."""
+    """`lowered`'s digest under `options` as a file of programs holds it (`program_digest`); None (logged,
+    with the tree) where its trees hold a node no process names: a program no file holds, so no file's
+    digest is it, which a reader handed a file compiles (`taken`)."""
     try:
         return program_digest(lowered, options)
     except Unestablished as refusal:
@@ -301,9 +284,8 @@ def taken(lowered: jax.stages.Lowered,
           options: jax.stages.CompilerOptions | None) -> Callable[[], jax.stages.Compiled] | None:
     """The executable a block hands (`taking`) for the program `lowered` is under `options`, by its
     fingerprint (`program_digest`) on the devices it was lowered over (`placed`), or by its fingerprint
-    alone where it was handed so (a step compiled ahead, loaded onto its run's devices); None where the
-    block hands none or holds none for it: a program whose trees no file can hold (`stated_digest`) among
-    them."""
+    alone where handed so (a step compiled ahead, loaded onto its run's devices); None where the block
+    hands or holds none for it: a program whose trees no file can hold (`stated_digest`) among them."""
     if (programs := _TAKEN.get()) is None or (digest := stated_digest(lowered, options)) is None:
         return None
     return programs.get(placed(digest, lowered_devices(lowered))) or programs.get(digest)
@@ -313,8 +295,7 @@ def placed(digest: str, devices: Sequence[int] | None) -> str:
     """A program's fingerprint (`program_digest`) beside the ids of the devices an executable of it runs on,
     in their order: what a kept executable is handed by (`dew.training.ahead.kept`), as it is loaded onto
     those devices alone. The fingerprint holds no device, so one program lowered over another device of one
-    target is another executable (row 13168: two one-device placements of a two-device host ran the kept
-    executable of the first on its device)."""
+    target is another executable."""
     return digest if devices is None else f"{digest}@{','.join(map(str, devices))}"
 
 
@@ -329,12 +310,11 @@ def lowered_devices(lowered: jax.stages.Lowered) -> tuple[int, ...] | None:
 
 @contextlib.contextmanager
 def taking(programs: Taken) -> Iterator[None]:
-    """Within the block, a program compiled through Dew's compile point (`OuterProgram.compiled`) whose
-    fingerprint is one of `programs` (`program_digest` under its options) runs that executable in place of
-    compiling it, its own trace and lowering what proves it the same program: a run handed its start's
-    programs (`dew.training.ahead.AheadOfTime.starts`), or a process handed the programs another kept
-    (`dew.training.ahead.kept`), compiles none of them on its devices. One the block holds none of
-    compiles as without it."""
+    """Within the block, a program compiled through `OuterProgram.compiled` whose fingerprint
+    (`program_digest` under its options) is one of `programs` runs that executable in place of compiling it,
+    its own trace and lowering what proves it the same program: a run handed its start's programs
+    (`dew.training.ahead.AheadOfTime.starts`) or another's kept ones (`dew.training.ahead.kept`) compiles
+    none of them on its devices; one the block holds none of compiles as without it."""
     token = _TAKEN.set({**(_TAKEN.get() or {}), **programs})
     try:
         yield
@@ -354,9 +334,8 @@ _KEEPING: contextvars.ContextVar[tuple[Kept, ...]] = _cache.untraced(
 def keeping(kept: Kept) -> Iterator[None]:
     """Within the block, `kept` hears each executable Dew's compile point compiles (`OuterProgram.compiled`,
     `compiled_together`), with its lowering, on the thread that keeps it: what a save of a process's
-    programs reads (`dew.training.ahead.keeping`). One taken, compiled elsewhere, is not heard. A block
-    within another is heard by both, the outer first (`_heard`): a run's programs kept within a save of its
-    process's are kept by each."""
+    programs reads (`dew.training.ahead.keeping`). One taken, compiled elsewhere, is not heard. In nested
+    blocks each kept hears it, the outer first (`_heard`)."""
     token = _KEEPING.set((*_KEEPING.get(), kept))
     try:
         yield
@@ -373,11 +352,10 @@ def _heard(program: OuterProgram, lowered: jax.stages.Lowered, executable: jax.s
 @dataclasses.dataclass(frozen=True)
 class Compiling:
     """A program's first compile running in a thread of its own (`compiling`): the program, what its call
-    lowered from (`OuterProgram.abstract_of`, None for a plain jit) and its lowering, which the program's
-    compile through Dew's compile point takes where it compiles the same program over the same, lowering
-    nothing again, else where it lowers the same program (`program_key`) (`attempting`), and whether
-    a call has taken its lowering (`taken`): a start that lowered again, its algebra passed twice, says
-    so."""
+    lowered from (`OuterProgram.abstract_of`, None for a plain jit) and its lowering, which Dew's compile
+    point takes where it compiles the same program over the same, lowering nothing again, else where it
+    lowers the same program (`program_key`) (`attempting`); and whether a call has taken its lowering
+    (`taken`), exposing a start that lowered again (its algebra passed twice)."""
 
     program: Callable
     abstract: Hashable | None
@@ -396,23 +374,21 @@ class Compiling:
 @functools.cache
 def pallas_backends_imported() -> None:
     """Import, once a process, every Pallas backend a Dew trace may lower to (`jax.experimental.pallas`'s
-    `mosaic_gpu`, `tpu` and `triton`), before its compile threads trace beside each other (`compiling`'s,
-    `compiling.attempts`' and a block certifying aside): each import adds its effects to JAX's global effect
-    sets, which a thread tracing a `cond` iterates, so a backend one thread imported lazily as another traced
-    raised `RuntimeError: Set changed size during iteration` (jax/_src/effects.py:123; a host step prepared
-    for GPUs, test_host_training, at 9002782fa). Not at import: `import dew.config` reads none of them (row
-    5556)."""
+    `mosaic_gpu`, `tpu` and `triton`), before compile threads (`compiling`'s, `compiling.attempts`' and a
+    block certifying aside) trace beside each other: each import adds its effects to JAX's global effect
+    sets, which a thread tracing a `cond` iterates, so a backend imported lazily as another thread traces
+    raises `RuntimeError: Set changed size during iteration`. Not at import: `import dew.config` reads none
+    of them (row 5556)."""
     importlib.import_module("jax.experimental.pallas.mosaic_gpu")
     importlib.import_module("jax.experimental.pallas.tpu")
     importlib.import_module("jax.experimental.pallas.triton")
 
 
 def compiling(program: OuterProgram, *args, **kwargs) -> Compiling:
-    """`program` over these arguments (arrays or shapes) lowered here and its first compile begun in a
-    daemon thread of its own (`compiling.attempted`: XLA's compile alone, which releases the GIL), so it
-    compiles while this thread runs on: a run's start beside its step's planning, which does not read it.
-    `attempting` takes it; the process's exit waits for it where it still runs, saying so
-    (`dew._coordination.stop_at_exit`), so a run refused or stopped before it takes its start exits once the
+    """`program` lowered here over these arguments (arrays or shapes), its first compile begun in a daemon
+    thread of its own (`compiling.attempted`: XLA's compile alone, which releases the GIL) so it compiles
+    while this thread runs on. `attempting` takes it; the process's exit waits for it where it still runs,
+    saying so (`dew._coordination.stop_at_exit`), so a run refused or stopped before taking it exits once the
     compile ends, never through a compile XLA's exit tears down under it."""
     from dew.nn.kernels.templates import compiling
 
@@ -427,8 +403,7 @@ def compiling(program: OuterProgram, *args, **kwargs) -> Compiling:
     context = contextvars.copy_context()
 
     # Its compile runs inside jaxlib: the process's exit waits for it (`stop_at_exit`), so neither JAX's exit
-    # cleanup nor the C runtime's exit tears XLA down under it (row 6837: 12 of 48 refused runs' exits ended
-    # by a segmentation fault).
+    # cleanup nor the C runtime's exit tears XLA down under it.
     from dew._coordination import stop_at_exit
 
     def said() -> None:
@@ -475,12 +450,12 @@ _COLLECTED: contextvars.ContextVar[dict[str, jax.stages.Compiled] | None] = _cac
 
 def shapes_of(tree):
     """`tree`'s arrays or shapes as their shapes, dtypes, shardings and weak types, as a call over arrays of
-    those shardings lowers (`collecting`): an array no one committed to its devices (a fresh
-    `jax.random.key`) as an unplaced shape, which jit places as it places the array (JAX's `pjit` lowers an
-    uncommitted array's sharding as unspecified); a committed array's or a shape's device-local layout
-    where it is not its devices' default (`_stated_layout`), which jit lowers as the array's own and its
-    dispatcher holds the call to (a program compiled over another layout refuses the array, JAX's
-    `check_array_xla_sharding_layout_match`), the default left unstated as an array's own."""
+    those shardings lowers (`collecting`): an uncommitted array as an unplaced shape, which jit places as it
+    places the array (JAX's `pjit` lowers an uncommitted array's sharding as unspecified); a committed
+    array's or a shape's device-local layout where not its devices' default (`_stated_layout`), which jit
+    lowers as the array's own and its dispatcher holds the call to (a program compiled over another layout
+    refuses the array, JAX's `check_array_xla_sharding_layout_match`), the default left unstated as an
+    array's own."""
     def placed(leaf, layout):
         return leaf.sharding if layout is None else Format(layout, leaf.sharding)
 
@@ -503,8 +478,8 @@ def shapes_of(tree):
 
 def _stated_layout(layout, sharding, shape, dtype):
     """`layout`, a device-local layout of an array of `shape` and `dtype` placed by `sharding`, where it is
-    not those devices' default; None where it is, or none is stated (JAX's own reading,
-    `pxla.is_default_layout`, as its dispatcher takes a default layout as unstated)."""
+    not those devices' default; None where it is or none is stated (`pxla.is_default_layout`'s reading, as
+    JAX's dispatcher takes a default layout as unstated)."""
     if layout is None or pxla.is_default_layout(layout, sharding, jax_core.ShapedArray(shape, dtype)):
         return None
     return layout
@@ -513,10 +488,10 @@ def _stated_layout(layout, sharding, shape, dtype):
 @contextlib.contextmanager
 def collecting() -> Iterator[dict[str, jax.stages.Compiled]]:
     """Within the block, a call of a program through Dew's compile point (`OuterProgram`) compiles it over
-    its arguments, shapes where a caller hands shapes (`jax.ShapeDtypeStruct`), and answers with its
-    results' shapes (`shapes_of`), running nothing: the mapping it yields holds each executable by its
-    program's digest (`program_digest`). A run compiled ahead compiles so the programs it runs on its
-    step's results, the code that runs them called as the run calls it (`dew.training.ahead.started`)."""
+    its arguments (shapes where a caller hands `jax.ShapeDtypeStruct`) and answers with its results' shapes
+    (`shapes_of`), running nothing: the yielded mapping holds each executable by its program's digest
+    (`program_digest`). A run compiled ahead compiles the programs it runs on its step's results by calling
+    the code that runs them as the run calls it (`dew.training.ahead.started`)."""
     collected: dict[str, jax.stages.Compiled] = {}
     token = _COLLECTED.set(collected)
     try:
@@ -532,12 +507,10 @@ _LOWERING: contextvars.ContextVar[tuple[tuple[str, ...], list[tuple[str, jax.sta
 @contextlib.contextmanager
 def lowering(platforms: tuple[str, ...]) -> Iterator[list[tuple[str, jax.stages.Lowered]]]:
     """Within the block, a call of a program through Dew's compile point (`OuterProgram`) traces and lowers
-    it over its arguments, shapes where a caller hands shapes, and answers with its results' shapes, as a
-    call within `collecting` does, compiling and running nothing: one whose arguments sit on an abstract
-    mesh (the devices of a target this host is not, `generation.gpu_mesh`) lowers for `platforms`, any
-    other for its own devices' backend. The list it yields holds each lowering, in the order of the calls,
-    with its program's name (`OuterProgram.called`): a step lowered for another target whose programs are
-    several (a host step's, `TrainerAdvanced(lower_for=)`)."""
+    it over its arguments (shapes where a caller hands shapes) and answers with its results' shapes,
+    compiling and running nothing: one whose arguments sit on an abstract mesh (devices of a target this
+    host is not) lowers for `platforms`, any other for its own devices' backend. The list it yields holds
+    each lowering, in the order of the calls, with its program's name (`OuterProgram.called`)."""
     lowered: list[tuple[str, jax.stages.Lowered]] = []
     token = _LOWERING.set((platforms, lowered))
     try:
@@ -556,9 +529,9 @@ _RUNNING: contextvars.ContextVar[tuple[Around, ...]] = _cache.untraced(
 
 def _ran(program: OuterProgram, executable: jax.stages.Compiled, args: tuple, kwargs: dict
          ) -> contextlib.AbstractContextManager:
-    """The contexts every enclosing `running` block runs `executable`, `program`'s for these arguments,
-    inside, the outermost first, each entered here, at the call, not at the caller's `with`, which leaves
-    them; none outside any."""
+    """The contexts every enclosing `running` block runs `executable` (`program`'s, for these arguments)
+    inside, outermost first: each entered here, at the call, not at the caller's `with`, which leaves them;
+    none outside any."""
     stack = contextlib.ExitStack()
     with stack:
         for around in _RUNNING.get():
@@ -568,14 +541,12 @@ def _ran(program: OuterProgram, executable: jax.stages.Compiled, args: tuple, kw
 
 @contextlib.contextmanager
 def running(around: Around) -> Iterator[None]:
-    """Within the block, each executable a call through Dew's compile point runs over arrays (one its
-    program keeps, one compiled over shapes, one taken, or one compiled at the call) runs inside
-    `around(program, executable, args, kwargs)`, and inside every enclosing block's, the outermost first: an
-    admission that refuses it by raising as it enters (a host run's rollout's, `dew.training.rollout
-    .programs_admitted`), or a profiled trial's record of what it ran (`dew.training.planning.Trials
-    .profiled_programs`); an executable fetched to be called later (`OuterProgram.executable`) as it is
-    handed over. Nothing else of the call changes, and a call within `lowering`, which runs nothing, enters
-    none."""
+    """Within the block, each executable a call through Dew's compile point runs over arrays (one its program
+    keeps, compiled over shapes, taken, or compiled at the call) runs inside
+    `around(program, executable, args, kwargs)`, and inside every enclosing block's, the outermost first; an
+    admission refuses it by raising as it enters, and an executable fetched to be called later
+    (`OuterProgram.executable`) enters as it is handed over. Nothing else of the call changes, and a call
+    within `lowering`, which runs nothing, enters none."""
     token = _RUNNING.set((*_RUNNING.get(), around))
     try:
         yield
@@ -621,17 +592,13 @@ _TOGETHER: contextvars.ContextVar[dict[tuple[int, Hashable], _Lowering] | None] 
 
 @contextlib.contextmanager
 def compiled_together() -> Iterator[None]:
-    """Within the block, a call of a program through Dew's compile point (`OuterProgram`) answers with its
-    results' shapes (`shapes_of`), running nothing, and one whose executable the program keeps none of is
-    traced and lowered on this thread, under its contexts, as the call would be; as the block ends,
-    every lowering is compiled at once (`report.compiled_at_once`: XLA's compiles in threads of their
-    own, a spill's refusal relowered here) and kept by its program under its call's key, so the same
-    call after the block runs it, compiling nothing: a scoring task's programs compiled before its
-    passes (`dew.decision.task.Decide.compile_scoring`). Each call's compile is its program's as `_kept`
-    reserves it, and a call of a key this block already lowered lowers it once; a block waits on no
-    compile it does not own (a key another thread reserved answers its call's traced shapes), and a block
-    within another is the outer one's, so no two blocks wait on each other. A block that raises compiles
-    nothing, and a compile that fails fails every call waiting for it, the program keeping none of them."""
+    """In the block, a call through `OuterProgram` answers its results' shapes (`shapes_of`), running nothing,
+    and one with no kept executable is traced and lowered on this thread under its contexts; as the block
+    ends, every lowering is compiled at once (`report.compiled_at_once`) and kept by its program under its
+    call's key, so the same call later compiles nothing. Each compile is its program's as `_kept` reserves
+    it, each key lowered once per block; a block waits on no compile it does not own (another thread's
+    reserved key answers traced shapes), and a nested block is the outer one's, so no two blocks wait on each
+    other. A block that raises compiles nothing; a failed compile fails every call awaiting it, none kept."""
     from dew.nn.kernels.templates import report
 
     if _TOGETHER.get() is not None:
@@ -665,8 +632,8 @@ class _Kept:
     """An executable a program keeps (`OuterProgram._kept`) with what it was kept by: the facts its trace read
     (`reads`), the refusals it was last found to hold under (`under`, `report.refusal_snapshot`), the compile
     that settled it (`reserved`, `OuterProgram._compiles`), whose bound lets it go, and, compiled within
-    `collecting`, the digest a collection holds it by and its outputs' weak types as its compile's trace gave
-    them. Every compile's future answers with one (`_reserved`), so its facts go wherever it does."""
+    `collecting`, the digest a collection holds it by and its outputs' weak types as its trace gave them.
+    Every compile's future answers with one (`_reserved`), so its facts go wherever it does."""
 
     executable: jax.stages.Compiled
     reads: Facts
@@ -694,11 +661,9 @@ def _holds(reads: Facts, refusals: tuple) -> bool:
     """Whether a program whose trace read `reads` runs a call under `refusals` (a `report.refusal_snapshot`):
     the refusals of each launch it read (`report.refusals_of`) are those `refusals` hold, asked of the
     snapshot itself (`report.reading`), never of the registry a compile adds to as it is judged; and every
-    other fact it read answers now as it did (`_facts.still`). What an executable, a begun compile or a
-    program compiled over shapes of it is taken by: a refusal of another launch none of it (rows 12311,
-    12328: the whole registry keyed every program, so any refusal compiled each again, an evaluation's spill
-    the training step), any other fact that moved compiling it again, as the registry's key did (their
-    review's P0s: judged by the live registry, and by the refusals alone)."""
+    other fact it read answers now as it did (`_facts.still`). Of an executable, a begun compile or a program
+    compiled over shapes of it: a refusal of another launch compiles none of it again; any other fact that
+    moved compiles it again."""
     from dew.nn.kernels.templates import report
 
     refused, others = _apart(reads)
@@ -710,10 +675,10 @@ def _holds(reads: Facts, refusals: tuple) -> bool:
 
 def _holding(kept: Sequence[_Kept], refusals: tuple) -> _Kept | None:
     """The one of `kept`, a key's, that a call under `refusals` (`report.refusal_snapshot`) runs: one found
-    to hold under them whose other facts answer still (`_Kept.others`, none for most programs), else one its
-    trace's facts hold under them (`_holds`), found so from here on; None where none does. A key keeps one a
-    refusal scope its calls ran in, so two scopes in turn compile none again. Asked outside the program's
-    lock, whose fact readers may call the program."""
+    to hold under them whose other facts answer still (`_Kept.others`), else one its trace's facts hold
+    under them (`_holds`), found so from here on; None where none does. A key keeps one a refusal scope its
+    calls ran in, so two scopes in turn compile none again. Asked outside the program's lock, whose fact
+    readers may call the program."""
     for each in kept:
         if each.under == refusals and _facts.still(each.others):
             return each
@@ -742,8 +707,7 @@ def _accepted(kept_from: list[jax.stages.Lowered], lowered: jax.stages.Lowered, 
               refused: tuple, reads: Facts) -> tuple[jax.stages.Wrapped | None, tuple, Facts]:
     """The jit, refusals and facts read of the lowering a compile kept (`kept_from`'s, else `lowered`): a
     relowering's, or None, `refused` and `reads`, those `lowered` traced under and read, where it kept
-    `lowered` (a relowering it discarded, one launching every refused config again, is no program it runs:
-    theme K01-e's review P0)."""
+    `lowered` (a relowering it discarded is no program it runs)."""
     accepted = kept_from[-1] if kept_from else lowered
     return next(((fresh, under, read) for fresh, relowering, under, read in relowered
                  if relowering is accepted), (None, refused, reads))
@@ -754,17 +718,14 @@ _PASSING: contextvars.ContextVar[bool] = contextvars.ContextVar("outer_program_p
 
 
 def release() -> None:
-    """Drop every live program's compiled executables (`OuterProgram.released`), as `jax.clear_caches`
-    drops jit's own, what else keeps a lowering whose live module keys JAX's loaded executable of it
-    (`held_until_release`), and the programs `program` made: XLA:CPU maps each executable's code into the
-    process, and a program keeps up to `OuterProgram.CACHED` of them for as long as it lives, past a cache
-    JAX clears. A process that compiles on and on (a test suite) frees the mappings this way; each program
-    compiles again at its next call. No executable is held past its owner (a plan's step, a fit search's
-    programs until it settles): a later trainer of the process reads its step back from the persistent
-    compilation cache."""
-    # A snapshot taken under the lock, each holder asked outside it: a holder registers under its own lock
-    # (`candidate_for` takes `_HOLDERS_LOCK` within `_KEEPING`), so a release that asked it within ours
-    # would take the two the other way round.
+    """Drop every live program's compiled executables (`OuterProgram.released`), what else keeps a lowering
+    whose live module keys JAX's loaded executable of it (`held_until_release`), and the programs `program`
+    made: XLA:CPU maps each executable's code into the process, and a program keeps up to
+    `OuterProgram.CACHED` of them while it lives, past `jax.clear_caches`. Frees the mappings of a process
+    that compiles on and on; each program compiles again at its next call. No executable is held past its
+    owner: a later trainer of the process reads its step back from the persistent compilation cache."""
+    # Snapshot under the lock, each holder asked outside it: a holder registers under its own lock
+    # (`candidate_for` takes `_HOLDERS_LOCK` within `_KEEPING`), so asking it within ours inverts that order.
     with _HOLDERS_LOCK:
         holders = list(_HOLDERS)
     for holder in holders:
@@ -773,14 +734,13 @@ def release() -> None:
 
 
 class OuterProgram:
-    """`function` jitted (`jax.jit`, under `arguments`), every compile of it read through the kernel
-    templates' reports (`dew.nn.kernels.templates.report.compiled`): where a launch's kernel spills, its
-    config is refused and the function traced afresh, by a new jit of a new callable past JAX's trace
-    cache, and compiled once more, the launch's derivation taking the next config. Called as its jit
-    is, it runs the executable that what jit keys its own on chooses (`key_of`): the static arguments,
-    the others' structure, shapes, dtypes and placements, and the trace context, the `CACHED` latest compiled;
-    `lower` and `trace` are its jit's. Called within another trace (a `jax.grad`, a `jax.vmap`, an
-    enclosing jit), it is its jit, which the enclosing program compiles as its own."""
+    """`function` jitted (`jax.jit`, under `arguments`), every compile read through the kernel templates'
+    reports (`dew.nn.kernels.templates.report.compiled`): where a launch's kernel spills, its config is
+    refused and the function traced afresh (a new jit of a new callable, past JAX's trace cache) and
+    compiled again, the launch's derivation taking the next config. Called as its jit is, it runs the
+    executable `CACHED` latest compiled under what jit keys its own on (`key_of`: static arguments, the
+    others' structure, shapes, dtypes and placements, the trace context); `lower` and `trace` are its
+    jit's. Called within another trace, it is its jit, which the enclosing program compiles as its own."""
 
     CACHED: ClassVar[int] = 4096
     """The compiles a program keeps, in flight or settled, the least recently used let go first, so its cache
@@ -791,10 +751,10 @@ class OuterProgram:
         # Its jits, each by the abstract key of the one call its trace was validated for (`abstract_of`: its
         # shapes, trace context and the refusals it read), the most recent `JITS_HELD` (`_held_jit`).
         self._jits: collections.OrderedDict[Hashable, jax.stages.Wrapped] = collections.OrderedDict()
-        # The facts each program its jits traced read, by the program's jaxpr, the one JAX's trace cache
-        # answers a later trace by the jit with (`_stable_trace`): held once its trace returns, so a trace
+        # Facts each program its jits traced read, by the program's jaxpr, the one JAX's trace cache answers
+        # a later trace by the jit with (`_stable_trace`): held once its trace returns, so a trace
         # answered by a program whose facts are not held (another thread's, between JAX's cache taking it and
-        # its trace returning) is no program a call takes (row 12296's review P0).
+        # its trace returning) is no program a call takes.
         self._programs: weakref.WeakKeyDictionary[jax_core.Jaxpr, Facts] = weakref.WeakKeyDictionary()
         # Its jits within another trace and under an eager transformation, one each (`_held_call`), which
         # every layer calling it shares: one program, lowered once.
@@ -811,12 +771,11 @@ class OuterProgram:
         self._compiles: collections.OrderedDict[tuple[Hashable, tuple], Future[_Kept]] = (
             collections.OrderedDict())
         # What each call's key runs, read without the lock: a call of a signature compiled before costs its
-        # key and a lookup (row 3326), and where a refusal moved the registry since, the refusals its trace
+        # key and a lookup (row 3326) and, where a refusal moved the registry since, the refusals its trace
         # read (`_holding`). A compile within `collecting` is kept by its call's abstract signature too
-        # (`_Shapes`), which a later call over arrays alike in it runs, tracing nothing (`_shaped_for`): a
-        # run's startup compiles a host step's programs over its state's shapes, and its steps run them (a
-        # host step compiled ahead, `dew.training.compiler`). A call whose arrays differ in any of it (a
-        # sharding the shapes did not state) misses and traces; it never runs another program's executable.
+        # (`_Shapes`), which a later call over arrays alike in it runs, tracing nothing (`_shaped_for`); a
+        # call whose arrays differ in any of it (a sharding the shapes did not state) misses and traces,
+        # never running another program's executable.
         self._kept: dict[Hashable, tuple[_Kept, ...]] = {}
         self._collected = False
         self._compiling = threading.Lock()
@@ -840,8 +799,8 @@ class OuterProgram:
     def _held_jit(self, key: Hashable) -> jax.stages.Wrapped | None:
         """The jit whose trace was validated for the call of abstract key `key` (`_validated`), None where
         none was: read, never claimed, so a call at another key traces by a jit of its own and a held jit
-        only ever answers its own call, from JAX's trace cache (theme K01-e's reviews' P0s: a held jit traced
-        at a new shape cached the program another thread's refusal made, for every call it answered)."""
+        only answers its own call, from JAX's trace cache (traced at a new shape it would cache the program
+        another thread's refusal made)."""
         with self._compiling:
             held = self._jits.get(key)
             if held is not None:
@@ -849,10 +808,10 @@ class OuterProgram:
             return held
 
     def _held_key(self, args: tuple, kwargs: dict) -> Hashable | None:
-        """The key a jit is held by for a call of `args` and `kwargs` (`abstract_of`), None for a call within
-        another trace, which holds none: its trace is the enclosing one's, whose key it cannot read (its
-        values tracers, and JAX's concrete mesh refused within it). A refusal is none of it: a trace its
-        cache answers is taken where its program's facts hold (`_programs`)."""
+        """The key a jit is held by for a call of `args` and `kwargs` (`abstract_of`); None for a call within
+        another trace: its trace is the enclosing one's, whose key it cannot read (its values tracers, and
+        JAX's concrete mesh refused within it). A refusal is none of it: a trace its cache answers is taken
+        where its program's facts hold (`_programs`)."""
         if not jax_core.trace_state_clean():
             return None
         return self.abstract_of(args, kwargs)
@@ -876,25 +835,17 @@ class OuterProgram:
     def _traced(self, held: tuple[jax.stages.Wrapped, tuple], args: tuple, kwargs: dict, *, frozen: bool
                 ) -> tuple[jax.stages.Traced, tuple[jax.stages.Wrapped, tuple], jax_core.Jaxpr] | (
                     ReadingRefused):
-        """Its trace of a call by `held`'s jit, its program the algebra pass's (`algebra.rewritten_program`),
-        so its lowering, its trace, its executable and every relowering read one program
-        (docs/design/algebra.md §6.7): the pass reads the trace jit made, which lowers as it is where no
-        rule changes it; a program a rule changes lowers from its rewritten program, never traced again
-        (`program.traced_as`). Its switch is in JAX's trace context, so a held program traces afresh as it
-        changes. A program called within the trace is part of this one, which the pass reads whole
-        (`_nested`). Within a block certifying aside, the launches an outermost program's trace reaches
-        settle before it is lowered, the program traced afresh past a refused config by a jit of its own,
-        past JAX's trace cache (`_jitted`; `report.settled_trace`), so it lowers once; a program traced
-        within another's (a launch's own, as its capture traces it) settles nothing mid-trace. Beside its
-        trace, the jit that made it and the launches refused as it traced (`held`'s or a settle's own
-        retrace's, or the refusals after it where each added is kept or its own and launched nowhere in its
-        program, `report.refusals_held`), and the program its jit traced, before the pass
-        reads it (the one JAX's trace cache
-        answers that jit with again, `_stable_trace`). Each trace reads those refusals alone and its own
-        (`report.reading`), never another thread's recorded as it traces, so the program a jit's trace cache
-        keeps is the one they make; `held`'s, where it is a held jit (`frozen`), none of its own, its cache
-        only ever its key's: where its trace recorded one, the refusal that ended it taking nothing
-        (`report.ReadingRefused`)."""
+        """Its trace of a call by `held`'s jit, its program the algebra pass's (`algebra.rewritten_program`):
+        its trace, lowering, executable and every relowering read one program, lowered as jit traced it or,
+        rule-changed, from its rewritten program, never retraced (`program.traced_as`). Its switch is in JAX's
+        trace context, so a held program traces afresh as it changes; a program it calls is part of it, read
+        whole (`_nested`). Within a block certifying aside, an outermost program's launches settle before it
+        lowers, retraced past a refused config by its own jit, past JAX's trace cache (`report.settled_trace`;
+        `_jitted`), so it lowers once; a nested one settles nothing mid-trace. Beside it, its jit, its refused
+        launches (`report.refusals_held`) and the pre-pass program JAX's cache returns (`_stable_trace`).
+        Each trace reads only those refusals and its own (`report.reading`), never another thread's, so a
+        jit's cache keeps the program they make; a held jit (`frozen`) reads `held`'s, none of its own, its
+        cache only its key's: one its trace records ends it, taking nothing (`report.ReadingRefused`)."""
         from dew.nn.kernels.templates import report
 
         outermost = not _PASSING.get()
@@ -945,27 +896,22 @@ class OuterProgram:
         return jax.jit(_fresh(self._rewriting), **self.arguments)
 
     def _nested(self, whole: bool) -> jax.stages.Wrapped:
-        """A jit of it within another trace, the enclosing program's own options the ones it compiles under,
-        as JAX takes compiler options on the outermost jit alone: as written where the pass reads the
-        enclosing program whole (`_PASSING`; one of these, `_traced`); rewritten as it traces where it does
-        not, so a transformation outside it (`jax.grad` of it within a plain `jax.jit`) reads the pass's
-        program, the templates' derivatives among it (row 3450)."""
+        """A jit of it within another trace, compiling under the enclosing program's options (JAX takes
+        compiler options on the outermost jit alone): as written where the pass reads the enclosing program
+        whole (`_PASSING`; `_traced` one of these); rewritten as it traces where it does not, so a
+        transformation outside it reads the pass's program, templates' derivatives among it (row 3450)."""
         arguments = {name: value for name, value in self.arguments.items() if name != "compiler_options"}
         return jax.jit(_fresh(self.function if whole else self._rewriting), **arguments)
 
     def _held_call(self, mode: Hashable, made: Callable[[], jax.stages.Wrapped], args: tuple, kwargs: dict):
         """A call within another trace or under an eager transformation by the jit it holds for `mode`
-        (`made`'s, `_nested_jits`), so every call alike shares one program, which lowers once however many
-        layers call it. Its trace is taken first, its facts by the program it made (`_programs`): those its
-        trace read where its function ran, recorded into the recordings open there; those a trace JAX's cache
-        answered with read when it was made, read again; and that program is the one the call binds
-        (`_bound`), never its jit's cache looked up again, which a concurrent trace at its signature may have
-        answered otherwise between. A program JAX's cache answers with whose facts are not held (another
-        thread's trace not yet returned) or answer otherwise now (a refusal it read moved, its launches
-        reading the enclosing trace's) answers no call: the call runs a jit of its own, and the held one is
-        let go for the next; a trace that ran is taken as it ran (a fact it read under a context of its own
-        answers otherwise outside it). A trace whose facts were another signature's, or not yet held where a
-        second caller took it, answers no call (row 12296's reviews' P0s)."""
+        (`made`'s, `_nested_jits`), so every call alike shares one program. Its trace is taken first, its
+        facts by the program it made (`_programs`): those it read recorded into the recordings open where its
+        function ran, a cache-answered trace's read again; the call binds that program (`_bound`), never its
+        jit's cache looked up again, which a concurrent trace at its signature may have answered otherwise
+        between. A cached program whose facts are not held, answer otherwise now, or were another signature's
+        (row 12296) answers no call: the call runs a jit of its own, the held one let go. A trace that ran is
+        taken as it ran: a fact it read under a context of its own answers otherwise outside it."""
         with self._compiling:
             held = self._nested_jits.get(mode)
             if held is None:
@@ -989,7 +935,7 @@ class OuterProgram:
     def _bound(self, traced: jax.stages.Traced, args: tuple, kwargs: dict):
         """`traced`'s program called at `args` and `kwargs` in the trace around it, bound as its jit's call
         binds it (`jax._src.pjit`'s: its constants, then its dynamic arguments flattened as its trace took
-        them, a static position counted from the end as jit counts it, its placements and options its own)."""
+        them, a static position counted from the end, its placements and options its own)."""
         from jax._src import pjit as jax_pjit
 
         static = {at + len(args) if at < 0 else at for at in self.numbers}
@@ -1020,15 +966,12 @@ class OuterProgram:
             lowered = traced.lower(lowering_platforms=target)
             lowerings.append((self.called, lowered))
             return _outputs(lowered.out_info, _weak_types(traced))
-        # The launches refused, read once a call: the executable it runs is found holding under one snapshot
-        # (theme K01-e's review P0).
+        # The launches refused, read once a call: the executable it runs is found holding under one snapshot.
         refusals = report.refusal_snapshot()
         if (collected := _COLLECTED.get()) is not None:
             shapes = _Shapes(self.abstract_of(args, kwargs))
-            # Compiled once over these shapes: a pass over shapes again (a host step's next step's, whose
-            # state its first returned; another collection's in this process) takes the one it keeps where
-            # its trace's facts hold (`_holding`), and its collection records it as the compile recorded it
-            # in the first.
+            # Compiled once over these shapes: a later pass over them takes the one kept where its trace's
+            # facts hold (`_holding`), and its collection records it as the compile recorded it in the first.
             kept = _holding(self._kept.get(shapes, ()), refusals)
             if kept is None:
                 executable, digest, weak_types, (_, refused, reads) = self._compiled_digested(*args, **kwargs)
@@ -1044,8 +987,8 @@ class OuterProgram:
             executable = kept.executable
             if kept.digest is not None:
                 collected[kept.digest] = executable
-            # Each result with the weak type its compile's own trace gave it, never a trace again (row 11766:
-            # a trace after a settle's own missed JAX's cache and traced every program twice).
+            # Each result with the weak type its compile's own trace gave it, never a trace again:
+            # a trace after a settle's own misses JAX's cache.
             return _outputs(executable.out_info, kept.weak_types)
         key, dynamic, named = self.key_of(args, kwargs)
         if (together := _TOGETHER.get()) is not None:
@@ -1053,10 +996,10 @@ class OuterProgram:
         return self.invoked(self._resolved(key, args, kwargs, refusals), args, kwargs, *dynamic, **named)
 
     def resolved(self, *args, **kwargs) -> tuple[jax.stages.Compiled, tuple, dict]:
-        """The executable a call with these arguments runs and the operands it runs it on, its dynamic
-        arguments (`key_of`): what an ordinary call takes (`_resolved`), so a caller that runs it on its own
-        (`invoked`; a TPU timer, `dew.telemetry.benchmark`) runs the program a call would, one a compile
-        within `collecting` kept among them (row 14273: fetched by its key alone, it compiled again)."""
+        """The executable a call with these arguments runs and its operands, its dynamic arguments
+        (`key_of`), both what an ordinary call takes (`_resolved`): a caller running it on its own
+        (`invoked`, `dew.telemetry.benchmark`) runs the program a call would, one a compile within
+        `collecting` kept (row 14273: fetched by its key alone, it compiles again)."""
         from dew.nn.kernels.templates import report
 
         refusals = report.refusal_snapshot()
@@ -1140,26 +1083,25 @@ class OuterProgram:
 
     def executable(self, *args, **kwargs) -> jax.stages.Compiled:
         """The executable a call with these arguments runs (`resolved`), compiled at the first: called with
-        the dynamic arguments alone, as a caller that calls it every step does, building no dispatch key,
-        each call within the contexts of the `running` blocks it runs in (`ran`)."""
+        the dynamic arguments alone, building no dispatch key, each call within the contexts of the
+        `running` blocks it runs in (`ran`)."""
         return self.resolved(*args, **kwargs)[0]
 
     def invoked(self, executable: jax.stages.Compiled, args: tuple, kwargs: dict, /, *dynamic, **named):
         """Call `executable`, fetched for these arguments (`executable`), on `dynamic` and `named` inside
-        every enclosing `running` block's contexts, entered here, as a call through the program enters them
-        (row 8480: a rollout's executables fetched once and called each step, `dew.rl.simulator`, `Fetched`,
-        a server's `dispatched`, ran past its admission and a trial's record), its first run taken as run
-        once it completes (`dew.communicators.called`): the one call of a fetched executable."""
+        every enclosing `running` block's contexts, entered here as a call through the program enters them;
+        its first run taken as run once it completes (`dew.communicators.called`): the one call of a fetched
+        executable."""
         with _ran(self, executable, args, kwargs):
             return communicators.called(executable, lambda: executable(*dynamic, **named))
 
     def _reserved(self, key: tuple[Hashable, tuple]) -> tuple[Future[_Kept], bool]:
         """The compile kept under `key` (a call's key and the refusals it began under) and whether this caller
         owns it: a future its owner settles (`_keep`, `_released`), reserved where none is, or where the one
-        settled holds no longer under them (`_holds`: a fact its trace read answering otherwise), let go with
-        the executable it kept; the bound `CACHED` held over everything it keeps (`_bounded`); the map alone
-        held, so calls of other keys compile at once. A settled compile is judged outside the lock, whose fact
-        readers may call the program (its review's P0), and let go where it is still the reservation."""
+        settled no longer holds under them (`_holds`: a fact its trace read answering otherwise), let go with
+        its executable; the bound `CACHED` held over everything it keeps (`_bounded`); the map alone held, so
+        other keys compile at once. A settled compile is judged outside the lock, whose fact readers may call
+        the program, and let go where it is still the reservation."""
         while True:
             with self._compiling:
                 pending = self._compiles.get(key)
@@ -1203,13 +1145,12 @@ class OuterProgram:
     def _lowered_aside(self, args: tuple, kwargs: dict, relowered: Relowered
                        ) -> tuple[jax.stages.Lowered, tuple[bool, ...], tuple, Facts]:
         """The call's program lowered, its launches certified aside while it traces
-        (`report.certifying_aside`), and lowered afresh (`_relowered`) for as long as it launches a refused
-        config (`report.refused_in`), each refused launch's derivation stepping past its config and certifying
-        the next in turn: its own certifications' refusals, or another caller's committed after its trace took
-        the config (row 8603: another thread's drain left this program compiling at it). A relowering that
-        launches a config refused before again (a derivation reading no refusal, a pin's) is its compile's to
-        read (`report.settled`). Beside it, its outputs' weak types and the launches refused as its program
-        traced and the facts it read (its last relowering's, else its trace's)."""
+        (`report.certifying_aside`), and lowered afresh (`_relowered`) while it launches a refused config
+        (`report.refused_in`), each refused launch's derivation stepping past its config to certify the next:
+        its own certifications' refusals or another caller's committed after its trace took the config
+        (row 8603). A relowering launching a refused config again (a derivation reading no refusal, a pin's)
+        is its compile's to read (`report.settled`). Beside it, its outputs' weak types, the launches refused
+        as its program traced and the facts it read (its last relowering's, else its trace's)."""
         from dew.nn.kernels.templates import report
 
         traces: list[tuple[jax.stages.Traced, tuple, Facts]] = []
@@ -1244,8 +1185,8 @@ class OuterProgram:
             if _holds(lowering.reads, key[1]):
                 _facts.replay(lowering.reads)
                 return shapes_of(lowering.lowered.out_info)
-            # A fact its lowering's trace read answers otherwise now (its review's P0): the call lowered
-            # afresh, the lowering the block compiles under its reservation.
+            # A fact its lowering's trace read answers otherwise now: the call lowered afresh, the lowering
+            # the block compiles under its reservation.
             traced, refused, reads = self._snapshot_trace(args, kwargs)
             lowered = traced.lower()
             together[id(self), key] = dataclasses.replace(
@@ -1278,13 +1219,11 @@ class OuterProgram:
                 executable: jax.stages.Compiled, settled: tuple[jax.stages.Wrapped | None, tuple, Facts],
                 args: tuple, kwargs: dict, weak_types: tuple[bool, ...] = ()) -> _Kept:
         """Settle the compile reserved under `reserved` (a call's key and the refusals it began under,
-        `_reserved`) with `executable`, its waiters given it, and keep it under the call's key with the facts
-        its kept program's trace read and the refusals it traced under (`settled`'s, `_accepted`), reserved
-        under them: the reservation's where they are its, else theirs alone, a compile that refused a
-        launch's config relowering past it, which a call after it, of those refusals, runs (row 12165), and
-        no call of the reservation's refusals runs a program traced past others (theme K01-e's review P0).
-        Its jit (`settled`'s, a relowering's) traces under its refusals from here on; the facts its kept
-        program's trace read are read again by every call it answers. What it kept (`_Kept`)."""
+        `_reserved`) with `executable`, its waiters given it; keep it under the call's key with the facts its
+        kept program's trace read and the refusals it traced under (`settled`'s, `_accepted`), reserved under
+        them: the reservation's where they are its, else theirs alone; no call of the reservation's refusals
+        runs a program traced past others. Its jit (`settled`'s, a relowering's) traces under its refusals
+        from here on; every call it answers rereads those facts. What it kept (`_Kept`)."""
         fresh, refused, reads = settled
         if fresh is not None and (held := self._held_key(args, kwargs)) is not None:
             self._validated(held, fresh)
@@ -1304,9 +1243,9 @@ class OuterProgram:
                     self._compiles[accepted] = answered
                     self._kept_under(key, kept)
             self._bounded()
-        # Its waiters, joined on its reservation: given it where it is kept under its refusals, else sent to
-        # look up or compile under their own (`_Resettled`), once it is kept where it is (theme K01-e's
-        # review P0: a waiter given a program traced past refusals its scope holds none of).
+        # Its waiters, joined on its reservation, once it is kept where it is: given it where it is kept
+        # under its refusals, else sent to look up or compile under their own (`_Resettled`), so none is
+        # given a program traced past refusals its scope holds none of.
         if accepted == reserved:
             pending.set_result(kept)
         else:
@@ -1314,10 +1253,10 @@ class OuterProgram:
         return kept
 
     def keeps(self) -> bool:
-        """Whether it keeps an executable a call over arrays runs (one compiled at a call, or taken from a
-        compile over shapes at one): none before its first call and once released (`released`). It says that
-        one is kept, not that it is the one a call over given arguments runs: a caller reads it of a program
-        called over one shape alone (a kept start's, `dew.training.distributed.start_compiling`)."""
+        """Whether it keeps an executable a call over arrays runs: none before its first call and once
+        released (`released`). It says that one is kept, not that it is the one a call over given arguments
+        runs: a caller reads it of a program called over one shape alone (a kept start's,
+        `dew.training.distributed.start_compiling`)."""
         with self._compiling:
             return any(self._kept.values())
 
@@ -1328,8 +1267,8 @@ class OuterProgram:
         from here on. A replacement of other inputs' or outputs' types, placements or layouts, leaf by leaf,
         is refused, as a guided compile is the same program. A collection (`collecting`) holding `executable`
         by its digest keeps it."""
-        # Their leaves: a tree's static data may hold a closure each trace makes anew (a forward's pullback,
-        # `jax.vjp`'s), the same function of another object.
+        # Their leaves: a tree's static data may hold a closure each trace makes anew,
+        # the same function of another object.
         def stated(compiled):
             return {name: jax.tree.leaves(tree) for name, tree in (
                 ("inputs", compiled.in_avals), ("input formats", compiled.input_formats),
@@ -1356,22 +1295,21 @@ class OuterProgram:
     def compiled(self, *args, **kwargs) -> jax.stages.Compiled:
         """The program over these arguments, compiled through the kernel templates' reports, lowered afresh
         where a kernel spills; one a block hands by its fingerprint (`taking`) runs that executable, its
-        lowering what proves it the program: a caller that compiles a call itself (a server choosing its
-        state's layout) is handed it as a call is; the facts its kept program's trace read read again, a
-        compile begun aside (`compiling`) tracing none here."""
+        lowering what proves it the program: a caller that compiles a call itself is handed it as a call is;
+        the facts its kept program's trace read read again, a compile begun aside (`compiling`) tracing
+        none here."""
         executable, _, _, (_, _, reads) = self._compiled_digested(*args, **kwargs)
         _facts.replay(reads)
         return executable
 
     def _compiled_digested(self, *args, **kwargs) -> tuple[jax.stages.Compiled, str | None, tuple[bool, ...],
                                                            tuple[jax.stages.Wrapped | None, tuple, Facts]]:
-        """`compiled`, the digest its collection holds it by where it compiles within `collecting` (None
-        elsewhere, and for a program none can state), and its trace's outputs' weak types: its
-        tracing, lowering and compile one compile's work in JAX's events (`telemetry.compiles.spanning`), the
-        backend its executable targets stated on the span once it is compiled, which a ledger of what a block
-        compiled reads by backend (`dew.training.compiler.HostStartup`); and its kept program's jit, the
-        launches refused as it traced (`_accepted`), which its reservation is kept under (`_settle`), and the
-        facts its trace read."""
+        """`compiled`, the digest its collection holds it by within `collecting` (None elsewhere, and for a
+        program none can state), its trace's outputs' weak types, its kept program's jit, the launches
+        refused as it traced (`_accepted`), which its reservation is kept under (`_settle`), and the facts
+        its trace read: its tracing, lowering and compile one compile's work in JAX's events
+        (`telemetry.compiles.spanning`), the backend its executable targets stated on the span once it is
+        compiled, which `dew.training.compiler.HostStartup` reads by backend."""
         with spanning(self.called) as span:
             executable, digest, weak_types, settled = self._compiled_spanned(span, args, kwargs)
             span.executable = executable
@@ -1411,8 +1349,8 @@ class OuterProgram:
         # The program kept, a relowering's past the trace its refused config is in, or its own.
         settled = _accepted(kept_from, lowered, relowered, refused, reads)
         lowered = kept_from[-1] if kept_from else lowered
-        # A program no file can hold (its trees hold a node no process names: a pullback's closure) is
-        # collected by no digest; a call over arrays alike still runs it (`_Shapes`).
+        # A program no file can hold (its trees hold a node no process names) is collected by no digest;
+        # a call over arrays alike still runs it (`_Shapes`).
         digest = None
         if (collected := _COLLECTED.get()) is not None and (
                 digest := stated_digest(lowered, self.options)) is not None:
@@ -1422,9 +1360,8 @@ class OuterProgram:
 
     def lower(self, *args, **kwargs) -> jax.stages.Lowered:
         """The call's program lowered as its compile lowers it (`_lowered_aside`): its launches certified
-        aside while it traces, on the compile threads, and lowered afresh past a refused config. Traced and
-        lowered alone, each launch certified in turn on the tracing thread: a prepare's lowerings took 64 s
-        of a tiny GPT-OSS's 246 s that way (row 5556, `tests/test_gpu_flows.py` sinks, sinks-probe3)."""
+        aside while it traces, on the compile threads, and lowered afresh past a refused config (traced and
+        lowered alone, each launch would be certified in turn on the tracing thread)."""
         return self._lowered_aside(args, kwargs, [])[0]
 
     def trace(self, *args, **kwargs) -> jax.stages.Traced:
@@ -1441,16 +1378,14 @@ class OuterProgram:
 
     def _stable_trace(self, args: tuple, kwargs: dict, *, fresh: bool
                       ) -> tuple[jax.stages.Traced, tuple, jax.stages.Wrapped, Facts]:
-        """A trace whose launches read one snapshot of the refusals, the jit that made it and the facts it
-        read beside it (a held jit's trace JAX's cache answered, which reads none anew, those of the program
-        it answered with, `_programs`, read again into every open recording, `_facts.replay`; one answered
-        with a program whose facts are not held, or answer otherwise now, traced again by a jit of its own):
-        traced again where another thread refused a launch as it traced, until none did, refusals only adding
-        of finitely many; a settle's retrace's (`_traced`) its own. Its jit the one validated for this call
-        under the snapshot (`_held_jit`), else one of its own, which `fresh` takes always (a relowering's,
-        past JAX's trace cache). A raced trace's routes are withdrawn (`withdrawn`), and a validated jit
-        whose trace read other refusals let go (`_invalidated`); a held jit's trace that records a refusal
-        ends taking nothing (`report.ReadingRefused`), traced again by a jit of its own."""
+        """A trace whose launches read one snapshot of the refusals, its jit and the facts it read (a held
+        jit's trace JAX's cache answered: its program's, `_programs`, replayed into every open recording,
+        `_facts.replay`, if held and answering alike, else retraced by a jit of its own), retraced until no
+        other thread refused a launch as it traced, refusals only adding of finitely many; a settle's
+        retrace's (`_traced`) its own. The jit the one validated for this call under the snapshot
+        (`_held_jit`), else its own, always under `fresh` (past JAX's trace cache). A raced trace's routes
+        are withdrawn (`withdrawn`), a validated jit whose trace read other refusals let go (`_invalidated`);
+        a held jit's trace recording a refusal takes nothing (`report.ReadingRefused`), likewise retraced."""
         from dew.nn.kernels.templates import report
 
         # Past a held jit's trace that refused, a jit of its own each time, so its retrying ends.
@@ -1474,11 +1409,10 @@ class OuterProgram:
                 with self._compiling:
                     reads = self._programs.get(program)
                 if reads is None or not _facts.still(reads):
-                    # JAX's trace cache answered the held jit (a jit of its own traces always) with a
-                    # program whose facts are not held (another thread's trace not yet returned) or answer
-                    # otherwise now: let go, traced by a jit of its own. A trace that ran is taken as it
-                    # ran: a fact it read under a context of its own (a GPU it assumes) answers otherwise
-                    # outside it.
+                    # JAX's trace cache answered the held jit with a program whose facts are not held
+                    # (another thread's trace not yet returned) or answer otherwise now: let go, traced by
+                    # a jit of its own. A trace that ran is taken as it ran: a fact it read under a context
+                    # of its own answers otherwise outside it.
                     if held is not None:
                         self._invalidated(key, held)
                     withdrawn(marks)
@@ -1496,16 +1430,15 @@ class OuterProgram:
             withdrawn(marks)
 
     def key_of(self, args: tuple, kwargs: dict) -> tuple[Hashable, tuple, dict]:
-        """The key of the executables a call runs, and the arguments the executable takes, the static
-        ones dropped. It holds what jit keys on: the trace context, with its abstract mesh, and the
-        concrete mesh in place (`jax.sharding.get_mesh`), so a mesh of the same shape over other devices
-        compiles its own executable. The launches refused are none of it: an executable it keeps holds
-        the refusals of the launches its trace read (`_holding`), so a refusal of another launch leaves it
-        standing (rows 12311, 12328)."""
+        """The key of the executables a call runs, and the arguments the executable takes, static ones
+        dropped. It holds what jit keys on: the trace context, with its abstract mesh, and the concrete
+        mesh in place (`jax.sharding.get_mesh`), so a same-shape mesh over other devices compiles its own
+        executable. Refused launches are not part of it: a kept executable holds the refusals of the launches
+        its trace read (`_holding`), so refusing another launch leaves it standing (rows 12311, 12328)."""
         return self._keyed(args, kwargs, _signature)
 
     def abstract_of(self, args: tuple, kwargs: dict) -> Hashable:
-        """What a call over these arguments lowers from, arrays or their shapes alike: `key_of`'s key with
+        """What a call over these arguments, arrays or their shapes alike, lowers from: `key_of`'s key with
         each array or shape as its shape, dtype, weak type and sharding (`shapes_of`). Two calls of the
         program alike in it lower one program, so a begun compile's lowering serves both (`attempting`)."""
         return self._keyed(args, kwargs, _abstract_signature)[0]
@@ -1538,24 +1471,17 @@ type TraceContext = tuple[tuple, jax.sharding.Mesh, tuple, tuple, tuple, tuple, 
 
 
 def trace_context() -> TraceContext:
-    """What a trace reads of this thread's context beside its function and its arguments' types: the key a
-    trace kept outside the compile point is held by (a step's candidates, `dew.training._candidates`; a
-    fused region's written program, `dew.algebra.fusion`). What JAX keys a trace on (its configuration's
-    traced states, Dew's own run precision among them, its meshes and contexts, and Dew's contexts but those
-    a trace records into, `_cache.RECORDING`), and the concrete mesh in place, read as it stands within a
-    trace too (where `jax.sharding.get_mesh` refuses); what a model reads from the step's own entry, by value
-    (`dew.nn.sharding.trace_context`, the declared axes' table frozen and the stage-local sites, in place of
-    the variables that entry sets anew, `sharding.STATED`); every other context variable set in this context
-    but those no trace reads (`_cache.untraced`, and Python's decimal context); the logical axis rules Flax
-    holds; the environment's variables of Dew's own, each value by its contents (`_facts.stated`); and whether
-    XLA's flags ask for deterministic operations (`_devices.deterministic_ops_requested`), which no `DEW_`
-    variable holds and kernel selection reads where it selects (FlashAttention's and cuDNN's eligibility),
-    not under the trace's target, so a trace kept under one setting would serve the other. The process's
-    facts a trace reads (`_facts.traced_fact`) are no part of it: each is answered where a trace asks
-    it, under the trace's own target, and one read outside a trace may have no answer (a compile-only GPU
-    mesh's devices hold no memory statistics); a caller whose trace reads one names it beside this key (the
-    compiles' refusals, `report.refusal_snapshot`). A value it leaves out costs a trace, never a program
-    traced under other state."""
+    """This thread's context a trace reads beside its function and argument types: the key of a trace kept
+    outside the compile point. What JAX keys a trace on (its configuration's traced states, meshes and
+    contexts, and Dew's contexts but `_cache.RECORDING`, which a trace records into); the concrete mesh in
+    place, read even in a trace, unlike `jax.sharding.get_mesh`; what a model reads from the step's own
+    entry, by value (`dew.nn.sharding.trace_context`, not what the entry sets anew, `sharding.STATED`); every
+    other context variable set but those no trace reads (`_cache.untraced`); Flax's logical axis rules; Dew's
+    environment variables, each by its contents (`_facts.stated`); whether XLA's flags ask for deterministic
+    operations (`_devices.deterministic_ops_requested`), which no `DEW_` variable holds and kernel selection
+    reads outside the trace's target. The process's facts (`_facts.traced_fact`) are no part of it: each is
+    answered under the asking trace's target, maybe none outside one; a caller whose trace reads one names it
+    beside this key. A value it leaves out costs a trace, never a program traced under other state."""
     import decimal
     import os
 
@@ -1566,7 +1492,7 @@ def trace_context() -> TraceContext:
     from dew.nn import sharding
 
     # Read as no trace records into (`_cache.unrecorded`, the one owner of `RECORDING`'s defaults), so the key
-    # holds alike under every receipt around it.
+    # holds alike under any enclosing recording.
     with _cache.unrecorded():
         traced = jax_config.trace_context()
     variables = sorted(((variable, stated(value)) for variable, value in contextvars.copy_context().items()
@@ -1636,8 +1562,8 @@ def _price_context_from(trace: TraceContext, names: tuple[str, ...]) -> PriceCon
     active = dict(scoped)
     assumed = generation.assumption()
     assumed = None if assumed is None else (assumed.generation, assumed.interpreted, assumed.portable)
-    # Of the trace's Dew variables, those Dew reads (`dew._environment.VARIABLES`): a variable no code of
-    # Dew's reads, a probe's or a process's own, changes no price (row 15720).
+    # Of the trace's Dew variables, those Dew reads (`dew._environment.VARIABLES`): a variable no Dew code
+    # reads changes no price (row 15720).
     read = tuple((name, value) for name, value in environ if name in _environment.VARIABLES)
     try:
         states = tuple((name, _price_state(value)) for name, value in zip(names, traced, strict=True))
@@ -1702,13 +1628,13 @@ def _price_device(device) -> tuple:
 
 
 def held_context() -> Hashable:
-    """The key a trace kept outside the compile point is held by, beside what it is of: the state a trace
-    reads of this thread's context (`trace_context`) and the launches the compiles refused, which a
-    template's legality reads as the call traces (`report.refusal_snapshot`, a process's fact a trace reads
-    and a caller names beside the trace's state). A step's candidates (`dew.training._candidates`) and the
-    algebra's held kernel decisions (`fusion.choice_context`, the derivation's context beside it) are each
-    held by it, so a fact added to it reaches both; a launch's derived config is keyed by what its
-    derivation reads (`report.derivation_inputs`, `templates.base`)."""
+    """The key a trace kept outside the compile point is held by: the state a trace reads of this thread's
+    context (`trace_context`) and the launches the compiles refused, which a template's legality reads as
+    the call traces (`report.refusal_snapshot`, a process's fact a caller names beside the trace's state).
+    A step's candidates (`dew.training._candidates`) and the algebra's held kernel decisions
+    (`fusion.choice_context`, the derivation's context beside it) are each held by it, so a fact added to
+    it reaches both; a launch's derived config is keyed by what its derivation reads
+    (`report.derivation_inputs`, `templates.base`)."""
     from dew.nn.kernels.templates import report
 
     return trace_context(), report.refusal_snapshot()
@@ -1736,14 +1662,12 @@ def abstract_signature(tree) -> Hashable:
 
 def _abstract_signature(leaf) -> Hashable:
     """What a lowering reads of an argument (`OuterProgram.abstract_of`): an array's or a shape's shape,
-    dtype and weak type (its abstract value, a key array's among them), its sharding and its device-local
-    layout where it is no default, each as its shape (`shapes_of`), so a call over arrays and one over their
-    shapes share it, an array no one committed to its devices lowering as an unplaced shape does, and a
-    lowering over one layout is never taken for an array of another (the morning audit of 2026-11-16: a
-    begun compile over a default layout taken for a column-major array, which its executable refused);
-    another value's type, shape and dtype. A float0 (a zero tangent's) is its shape alone, a host value or
-    its shape: no device holds one, and JAX hands a program's float0 result back as a host value, which a
-    pass over shapes knows by its shape (a host step's pullback's cotangent, `dew.training.compiler`)."""
+    dtype and weak type (a key array's among them), its sharding and its device-local layout where it is no
+    default, each as its shape (`shapes_of`), so a call over arrays and one over their shapes share it, an
+    uncommitted array lowering as an unplaced shape does, and a lowering over one layout is never taken for
+    an array of another; another value's type, shape and dtype. A float0 (a zero tangent's) is its shape
+    alone, a host value or its shape: no device holds one, and JAX hands a program's float0 result back as
+    a host value, which a pass over shapes knows by its shape."""
     if isinstance(leaf, np.ndarray | jax.ShapeDtypeStruct) and leaf.dtype == jax.dtypes.float0:
         return jax.dtypes.float0, np.shape(leaf)
     if isinstance(leaf, jax.Array | jax.ShapeDtypeStruct):
@@ -1761,16 +1685,13 @@ command buffer before it can replay (`dew.inference.serving_kernel.decode_progra
 
 def program[**P, R](function: Callable[P, R], *, step: Mapping[str, Option] | None = None,
                     **arguments: Unpack[JitArguments]) -> OuterProgram:
-    """`function` jitted with the XLA options a program compiles with (`compiler_options`), and, where it is
-    part of a training step, the step's own beside them (`step`, `dew.training.memory.step_compiler_options`),
-    with the rest of `jax.jit`'s `arguments` (its static arguments, the arguments it donates, its placements,
-    a tree of formats among them), compiled through the kernel templates' reports (`OuterProgram`), which
+    """`function` jitted with the XLA options a program compiles with (`compiler_options`), and, in a
+    training step, the step's own beside them (`step`, `dew.training.memory.step_compiler_options`), with the
+    rest of `jax.jit`'s `arguments`, compiled through the kernel templates' reports (`OuterProgram`), which
     choose each lowering's GEMM backend from its own dots (`compiling.targeted`): one program for each
     function, options and arguments, which every call with the same reuses. Every outer program Dew compiles
-    is one of these, a task's, an autoencoder's, a metric's, a load's, a server's (its steps,
-    `dew.inference.serving_kernel.decode_programs`, their own options as `step`) or a simulator's, but those
-    whose owner keeps them: an objective's (`Objective.program`, for what runs its modules, a rollout over an
-    environment included), and a closure's or a bound method's a run makes (`owned_program`)."""
+    is one of these, but those whose owner keeps them: an objective's (`Objective.program`, for what runs its
+    modules) and a closure's or a bound method's a run makes (`owned_program`)."""
     options = merged(compiler_options(), step)
     return _program(
         function, tuple(sorted(options.items())),
@@ -1782,10 +1703,9 @@ def program[**P, R](function: Callable[P, R], *, step: Mapping[str, Option] | No
 
 
 def _fresh[**P, R](function: Callable[P, R]) -> Callable[P, R]:
-    """`function` as a callable of its own, which JAX's trace cache keys anew (it keys a trace on the function
-    a jit wraps): a jit of it traces afresh where one of `function` would read a trace held from before. Each
-    run of it marked where a call reads its facts (`_read_by`), so a trace run is told from one JAX's cache
-    answered."""
+    """`function` as a callable of its own: JAX keys its trace cache on the function a jit wraps, so a jit
+    of it traces afresh where one of `function` would reuse a held trace. Each run of it marks where a call
+    reads its facts (`_read_by`), so a traced run is told from one JAX's cache answered."""
     @functools.wraps(function)
     def called(*args: P.args, **kwargs: P.kwargs) -> R:
         if (ran := _RAN.get()) is not None:
@@ -1801,8 +1721,8 @@ _RAN: contextvars.ContextVar[list[bool] | None] = _cache.untraced(
 
 def _read_by[R](call: Callable[[], R]) -> tuple[R, Facts | None]:
     """`call()`, a call of a jit of a program's (`_fresh`), and the facts its trace read, recorded as every
-    open recording records them; None where JAX's trace cache answered it, its function run by none, whose
-    caller reads again those its cached trace read (`_facts.replay`)."""
+    open recording records them; None where JAX's trace cache answered it (its function not run), whose
+    caller replays those its cached trace read (`_facts.replay`)."""
     ran: list[bool] = []
     token = _RAN.set(ran)
     try:
@@ -1833,29 +1753,27 @@ def _outputs(out_info, weak_types: tuple[bool, ...]):
 def owned_program[**P, R](function: Callable[P, R], *, step: Mapping[str, Option] | None = None,
                           **arguments: Unpack[JitArguments]) -> OuterProgram:
     """`function` compiled as `program` compiles it, through Dew's compile point, but kept by no cache of
-    Dew's: its caller holds it, and it goes with its caller's last reference. A closure or a bound method
-    a run makes (its placement's, its host phases') takes this one, as `program`'s process-wide cache
-    would keep it and the run it closes over (a trainer, its objective and their arrays) for good."""
+    Dew's: its caller holds it, and it goes with its caller's last reference. A closure or bound method a
+    run makes takes this one, as `program`'s process-wide cache would keep it and the run it closes over
+    for good."""
     return OuterProgram(function, compiler_options=merged(compiler_options(), step), **arguments)
 
 
 def jit[**P, R](function: Callable[P, R], **arguments: Unpack[JitArguments]) -> OuterProgram:
-    """`function` compiled through Dew's compile point, as `jax.jit` compiles it (its static arguments, the
-    arguments it donates, its placements): a plain JAX or Flax program's products, alone or with their
-    elementwise consumers, run the kernel templates where their selectors give them (`dew.algebra.fusion`;
-    `dew.kernels.use` names a choice), under the algebra pass, its gradients' too, whichever order
-    `jax.grad` and it take. Its caller holds the program (`owned_program`)."""
+    """`function` compiled through Dew's compile point, as `jax.jit` compiles it (static arguments, donated
+    arguments, placements): a plain JAX or Flax program's products, alone or with their elementwise
+    consumers, run the kernel templates where their selectors give them (`dew.algebra.fusion`;
+    `dew.kernels.use` names a choice), under the algebra pass, its gradients' too, whichever order `jax.grad`
+    and it take. Its caller holds the program (`owned_program`)."""
     return owned_program(function, **arguments)
 
 
 class Fetched:
     """`program`, of no static argument, as a host loop that calls it every step runs it: the executable of
-    its first call in each trace context it is called in (`OuterProgram.executable`; a reference arm's run
-    with the algebra pass off is another context), which each call after it in that context runs, so none
-    builds the dispatch key a call reads from every argument (`OuterProgram.key_of`, which jit read in C++).
-    A step of the loop keeps the first's shapes, dtypes and placements: its executable refuses other
-    arguments, where the program would compile for them. A server's step, one executable for each size of its
-    admission, runs as this does (`dew.inference.serving_kernel.dispatched`)."""
+    its first call in each trace context it is called in (`OuterProgram.executable`), which each later call
+    in that context runs, so none builds the dispatch key a call reads from every argument
+    (`OuterProgram.key_of`). A step of the loop keeps the first's shapes, dtypes and placements: its
+    executable refuses other arguments, where the program would compile for them."""
 
     def __init__(self, program: OuterProgram):
         if program.numbers or program.names:
@@ -1900,8 +1818,8 @@ def _program[**P, R](function: Callable[P, R], options: tuple[tuple[str, Option]
                      donate_argnames: str | tuple[str, ...] | None = None,
                      in_shardings: _Placed | None = None, out_shardings: _Placed | None = None
                      ) -> OuterProgram:
-    # Each argument `program`'s caller left out is left to jit (an explicit placement of None is a
-    # `_Placed`): jit reads static positions from static names only where it is given no positions.
+    # Arguments `program`'s caller left out are left to jit (an explicit None placement is a `_Placed`):
+    # jit reads static positions from static names only where it is given no positions.
     arguments: JitArguments = {}
     if static_argnums is not None:
         arguments["static_argnums"] = static_argnums

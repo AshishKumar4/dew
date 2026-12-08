@@ -1,45 +1,26 @@
-"""Each Pallas launch's blocks, warps and stages, measured per GPU model and
-shape, and the timing every benchmark in Dew measures with.
+"""Each Pallas launch's blocks, warps and stages, measured per GPU model and shape, and the wall-clock
+timing every benchmark in Dew measures with (`dew.telemetry.benchmark.samples`).
 
-A launch is a `KernelOp`, tokamax's `Op` (tokamax/_src/ops/op.py) for one
-`pallas_call` on primal arrays. It declares its config dataclass, the space it
-measures (`_get_autotuning_configs`), the rule it takes without a measurement
-(`_get_heuristics_config`) and the arguments whose leading axis counts tokens
-(`ROWS`), bucketed to a power of two in its key, as fla keys `triton.autotune`
-on its heads and widths. The kernel's own `custom_vjp`, shard placement and
-remat names stay around it; the op is never differentiated, but where its call
-carries its derivative (`KernelOp.CARRIES_DERIVATIVE`).
+A launch is a `KernelOp`, tokamax's `Op` for one `pallas_call` on primal arrays, declaring its config
+dataclass, space (`_get_autotuning_configs`), heuristic (`_get_heuristics_config`) and the arguments whose
+leading axis counts tokens (`ROWS`), bucketed to a power of two in its key. The kernel's `custom_vjp`, shard
+placement and remat names stay around it; the op is never differentiated except where its call carries its
+derivative (`KernelOp.CARRIES_DERIVATIVE`). Tile choice changes a kernel's reduction order and its error is
+not monotone in tiles, warps or programs, so the space declares only proven configs: each kernel's GPU tests
+hold its float64 gate at every config (`pinned`, tests/tuned.py's `each_config`); one that fails is dropped.
 
-A launch's space, heuristic and measurement are read at its key's shapes
-(`KernelOp.keyed`), so one pick serves every shape the key covers. At trace
-time a launch takes a config pinned for its kernel (`pinned`), else its own
-shapes' heuristic, its derived config (kernel-templates.md §7: the tuner is off by default,
-and users tune nothing). Only within an opt-in tuning run (`tune`, which
-`TrainerAdvanced(tune_kernels=True)` and tools/kernel_picks.py call) does it take the
-pick stored for its own key on its target GPU model (Dew's picks,
-`KernelOp.get_autotuning_cache`) where the space holds it; a pick serves no
-other key. Dew resolves the config itself, so no tokamax policy measures or
-refuses inside a trace.
-
-In a tuning run, `tune` reads a program's launches as its lowering traces
-them (`seen`), and the pool's process 0 decides every distinct
-launch's config, which the others take exactly, so every process compiles the
-same program: its pick, or the heuristic. With `measure`, on a GPU the
-process has to itself (`dew._cache.measures_picks`), every variant of a launch
-without a pick compiles on a thread pool and runs alone, its kernel's device
-time read by CUPTI behind an eviction (`dew.telemetry.benchmark.behind`), and the fastest is kept;
-a win over the derived config is a gap in the derivation, fixed there for
-the whole family, which `gaps` names for maintainers. Picks persist per GPU model, jaxlib and jax beside XLA's
-own (`dew._cache.kernel_picks_path`; Pallas lowers a kernel in jax, which a release moves without jaxlib), in
-Dew's own JSON (`encoded`, `decoded`), which tokamax's public
-API leaves to its callers. Wall-clock timing is
-`dew.telemetry.benchmark.samples`, which every benchmark tool in Dew measures with.
-
-Tile choice changes a kernel's reduction order, and its error is not
-monotone in tiles, warps or programs, so the space is a declaration of
-proven configs: each kernel's GPU tests hold its float64 gate at every config
-of its space (`pinned`, tests/tuned.py's `each_config`), and a config that
-fails leaves the space. The tuner only times what is proven.
+Space, heuristic and measurement are read at the key's shapes (`KernelOp.keyed`), so a pick serves every
+shape its key covers and no other key. At trace time a launch takes its kernel's pinned config (`pinned`),
+else its own shapes' heuristic, its derived config; only within an opt-in tuning run (`tune`) does it take
+its key's pick on its target GPU model (`KernelOp.get_autotuning_cache`), where the space holds it. Dew
+resolves the config itself, so no tokamax policy measures or refuses inside a trace. `tune` reads launches
+as lowering traces them (`seen`); process 0 decides every distinct launch's config and the others take it
+exactly, so every process compiles the same program. With `measure`, on a GPU the process has to itself
+(`dew._cache.measures_picks`), every variant of a launch without a pick compiles on a thread pool and runs
+alone, its device time read by CUPTI behind an eviction (`dew.telemetry.benchmark.behind`); the fastest is
+kept. A win over the derived config is a gap in the derivation, fixed there for the whole family, which
+`gaps` names. Picks persist per GPU model, jaxlib and jax beside XLA's own (`dew._cache.kernel_picks_path`;
+Pallas lowers in jax, which a release moves without jaxlib), in Dew's own JSON (`encoded`, `decoded`).
 """
 
 from __future__ import annotations
@@ -136,9 +117,8 @@ class Unpinnable(ValueError):
 
 
 class Untunable(ValueError):
-    """A tuning run (`tune`'s `measure`) of a step none of whose kernel launches is Dew's (`KernelOp`), the
-    kernels it launches another library's (tokamax's Triton, JAX's Splash attention's Mosaic TPU), which keep
-    their heuristic: the run asked to measure configs and could measure none (rows 2661, 13534)."""
+    """A tuning run (`tune`'s `measure`) of a step none of whose kernel launches is Dew's (`KernelOp`):
+    its kernels are another library's, which keep their heuristic, so it could measure no configs."""
 
     def __init__(self, kernels: tuple[str, ...]):
         named = ", ".join(kernels[:4]) + (", ..." if len(kernels) > 4 else "")
@@ -160,12 +140,12 @@ class Unreadable(ValueError):
 
 @dataclasses.dataclass(frozen=True)
 class Prepared:
-    """A template hook as every launch takes it (`KernelOp.prepared`; docs/design/algebra.md §2's template
-    hooks): its `source`, a function of a tile and its side tiles, and what runs, `run`, its program
-    rewritten by the algebra pass where it is traced, or a form its consumer derived from a program the
-    pass already rewrote (`prepared_as`). Equal, hashed, keyed (`program`, `_held_key`) and stored
-    (`encoded`) as its source, so an op holding it compares, keys and stores as it did. Pickled as its
-    source, rebuilt by the constructor that made it (`__reduce__`): a stored truth holds no closure."""
+    """A template hook as every launch takes it (`KernelOp.prepared`; docs/design/algebra.md §2): its
+    `source`, a function of a tile and its side tiles, and `run`, its program rewritten by the algebra pass
+    where it is traced, or a form its consumer derived from a program the pass already rewrote
+    (`prepared_as`). Equal, hashed, keyed (`program`, `_held_key`) and stored (`encoded`) as its source, so
+    an op holding it compares, keys and stores as one holding the source. Pickled as its source, rebuilt by
+    the constructor that made it (`__reduce__`): a stored truth holds no closure."""
 
     source: Callable
     run: Callable = dataclasses.field(compare=False, repr=False)
@@ -175,16 +155,16 @@ class Prepared:
 
     def __reduce__(self):
         # The pass's closure pickles as no function its module holds: a launch a GPU tier part's prepare held
-        # (`Seen.held`) is its run's (rows 9582 on).
+        # (`Seen.held`) is its run's.
         return (prepared_as if self.run is self.source else prepared, (self.source,))
 
 
 def prepared(hook):
     """`hook` as every template launch takes it, explicit or inferred (`KernelOp.prepared`): rewritten once
-    by the algebra pass where it is traced (`dew.algebra.rewritten`), so a launch given a hook directly runs
-    the form an inferred one does; a prepared hook as it is; None as None. A derivative a caller declares
-    for a hook (a GEMM prologue's `prologue_jvp`) stays the caller's, never prepared: the rewritten form
-    computes the hook's own function (`rewritten`'s contract), which that derivative differentiates."""
+    by the algebra pass where it is traced (`dew.algebra.rewritten`), so a direct hook runs the form an
+    inferred one does; a prepared hook as it is; None as None. A derivative a caller declares for a hook
+    stays the caller's, never prepared: the rewritten form computes the hook's own function, which that
+    derivative differentiates."""
     if hook is None or isinstance(hook, Prepared):
         return hook
     from dew import algebra
@@ -193,20 +173,18 @@ def prepared(hook):
 
 
 def prepared_as(hook: Callable) -> Prepared:
-    """`hook`, a form its consumer derived from a program the algebra pass already rewrote (`fused_gemm`'s
-    tiled stages and their declared derivatives), taken as prepared: a second pass would cost its saturation
-    again and could read through the derivative the form declares."""
+    """`hook`, a form its consumer derived from a program the algebra pass already rewrote, taken as
+    prepared: a second pass would cost its saturation again and could read through the derivative the form
+    declares."""
     return hook if isinstance(hook, Prepared) else Prepared(hook, hook)
 
 
 def encoded(value: object) -> JSON:
-    """`value`, an op's field, a launch's argument or a config, as JSON `decoded` rebuilds equal: a scalar,
-    None or string as itself, a list element by element, and every other kind its `_KINDS` entry writes, by
-    its parts: a shape and dtype, a dtype, bytes (as hex), an enum member, a class and a module-level function
-    (a template's hook) by its module and name, a dataclass, a tuple, a frozenset and a mapping. Anything
-    else, a lambda, a
-    closure or a local function among them, has no JSON form here, and raises: a measured pick for a launch
-    with a hook needs a module-level hook."""
+    """`value` (an op's field, a launch's argument or a config) as JSON `decoded` rebuilds equal: a scalar,
+    None or string as itself, a list element by element, every other kind by the parts its `_KINDS` entry
+    writes: a shape and dtype, a dtype, bytes as hex, an enum member, a class or module-level function by its
+    module and name, a dataclass, a tuple, a frozenset, a mapping. Anything else (a lambda, a closure,
+    a local function) raises: a measured pick for a launch with a hook needs a module-level hook."""
     if value is None or (isinstance(value, (bool, int, float, str)) and not isinstance(value, enum.Enum)):
         return value
     if isinstance(value, list):
@@ -221,10 +199,10 @@ def encoded(value: object) -> JSON:
 
 
 def decoded(value: _records.JSON) -> Rebuilt:
-    """What `encoded` wrote, rebuilt, by the tag its object carries (`_KINDS`). A class it names that this
-    checkout lacks, a dataclass whose stored fields are not this checkout's (but for fields it added with a
-    default, which read as their default), or JSON it did not write raises `Unreadable`; whatever the
-    rebuilt classes raise propagates."""
+    """What `encoded` wrote, rebuilt by the tag its object carries (`_KINDS`). A class it names that this
+    checkout lacks, a dataclass whose stored fields are not this checkout's (fields it added with a default
+    read as their default), or JSON it did not write raises `Unreadable`; whatever the rebuilt classes raise
+    propagates."""
     if isinstance(value, list):
         return [decoded(element) for element in value]
     if not isinstance(value, dict):
@@ -418,8 +396,7 @@ def _launch_json(ba: tokamax.BoundArguments) -> dict[str, JSON]:
 
 def _launch(entry: object) -> tokamax.BoundArguments:
     """The launch `_launch_json` wrote; `Unreadable` where this checkout cannot rebuild it: its op's
-    class or fields, or arguments that are not exactly its kernel's parameters (another checkout's
-    signature of it)."""
+    class or fields, or arguments that are not exactly its kernel's parameters."""
     if not isinstance(entry, dict) or not isinstance(entry.get("arguments"), dict):
         raise Unreadable(f"a stored launch is no mapping of an op and its arguments: {entry!r}")
     arguments = entry["arguments"]
@@ -558,9 +535,9 @@ class _Picks(dict):
 
 _PICKS: dict[tuple[tokamax.Op, str], _Picks] = {}
 _TIMINGS: dict[tuple[tokamax.Op, str], _Picks] = {}
-"""Every timing that ran of each op's launches on each GPU model, by key, as its store holds them or this
-process measured them: what a settlement chooses its picks from (`_timings_of`), kept apart from the picks
-launches read (`_PICKS`), which a settlement replaces with the one its calls take."""
+"""Every timing of each op's launches on each GPU model, by key, as its store holds them or this process
+measured them: what a settlement chooses its picks from (`_timings_of`); kept apart from the picks launches
+read (`_PICKS`), which a settlement replaces with the one its calls take."""
 _LOADED: set[str] = set()
 _LOADING = threading.Lock()
 _READING = contextvars.ContextVar("dew_reading_picks", default=False)
@@ -595,9 +572,9 @@ def _held_key(value, leaves: list, path: frozenset = frozenset()) -> Hashable:
     """`value` as `_TRACED` keys it: a field hook (`FieldHook`) by its class's identity (appended to
     `leaves`) and its fields' keys, or by its own identity where they hold no key (a cycle back to it, an
     array); any other callable by its identity (appended to `leaves`); a tuple's, a list's and a dataclass's
-    parts in turn (a launch's hooks bundle, rebuilt each bind around one retained callable); any other
-    value as it hashes (a static's own contract, as `jax.jit` reads it). `TypeError` for a value no hash
-    holds, a graph that reaches a part of itself (`path`) among them."""
+    parts in turn (a launch's hooks bundle, rebuilt each bind around one retained callable); any other value
+    as it hashes, as `jax.jit` reads a static. `TypeError` for a value no hash holds, a graph that reaches
+    a part of itself (`path`) among them."""
     if isinstance(value, Prepared):
         # Keyed as its source, which a launch's layers share however often their ops prepare it.
         return _held_key(value.source, leaves, path)
@@ -653,15 +630,15 @@ class KernelOp(tokamax.Op):
         return self.TILE_HOOK is not None and getattr(self, self.TILE_HOOK) is not None
 
     CARRIES_DERIVATIVE: ClassVar[bool] = False
-    """Whether a call of the op carries its own derivative, launches its config decides (the recurrence
-    template's fast backward): a gradient's product certifies it as reverse mode runs it (`report.pulled`).
-    Every other op's derivative is its caller's custom VJP, of launches of their own."""
+    """Whether a call of the op carries its own derivative, launches its config decides: a gradient's product
+    certifies it as reverse mode runs it (`report.pulled`). Every other op's derivative is its caller's
+    custom VJP, of launches of their own."""
     revision: int = 1
     pulled: bool = dataclasses.field(default=False, repr=False)
     """Whether the call is a gradient's product of an op that carries its derivative (`moded`): part of its
     picks' identity (a field their JSON stores, `_launch_json`), so a pick timed by the forward alone never
-    answers a gradient's call, nor the reverse, and the tuner times and certifies it as reverse mode runs it
-    (`_measured`, `report.certified`). Out of its repr, which a launch's identity reads (`report._identity`):
+    answers a gradient's call, nor the reverse; the tuner times and certifies it as reverse mode runs it
+    (`_measured`, `report.certified`). Out of the repr a launch's identity reads (`report._identity`), so
     every stored verdict of an op that never pulls keeps its key."""
 
     def moded(self) -> KernelOp:
@@ -688,15 +665,15 @@ class KernelOp(tokamax.Op):
     def prepared(self, name: str, value):
         """The hook field or argument `name`'s `value` as every launch of the op takes it, explicit or
         inferred: a function rewritten once by the algebra pass where it is traced (`prepared`); anything
-        else (None, a key, a bundle of functions no call reaches whole) as it is, a bundle's op preparing
-        its functions in its own override (a GEMM's `Hooks`, `grouped_launch`)."""
+        else as it is, a bundle of functions no call reaches whole being prepared in its op's own override
+        (a GEMM's `Hooks`, `grouped_launch`)."""
         return prepared(value) if callable(value) else value
 
     def __call__(self, *args, **kwargs):
         # One path for every config (row 1866): bound once, the op's own config, a pin or a pick checked
-        # against the call itself (`pinnable`: a template's legality), the heuristic otherwise. The launch's
-        # key, which traces its hooks, is built only where a collector, a pin or a tuning read reads it. A
-        # gradient's call of an op carrying its derivative is its pulled op's (`moded`), keyed and timed so.
+        # against the call (`pinnable`: a template's legality), else the heuristic. The launch's key traces
+        # its hooks, so it is built only where a collector, a pin or a tuning read reads it. A gradient's
+        # call of an op carrying its derivative is its pulled op's (`moded`), keyed and timed so.
         if (moded := self.moded()) is not self:
             return moded(*args, **kwargs)
         return self.run_bound(self.bind(*args, **kwargs))
@@ -717,9 +694,9 @@ class KernelOp(tokamax.Op):
             config = self.completed(ba, config)
             if not self.pinnable(ba, config):
                 raise Unpinnable(type(self).__name__, config, self.unpinnable(ba, config))
-        # The launch runs on its bound arguments, the facts its binding states from its operands (a
-        # template's `bind`: a grouped launch's hooks' dtypes and accumulators) as its key reads them; its
-        # kernels carry it in their names, so a compile's reports name it (`report.launching`).
+        # The launch runs on its bound arguments (the facts a template's `bind` states from its operands, as
+        # its key reads them); its kernels carry it in their names, so a compile's reports name it
+        # (`report.launching`).
         with report.launching(self, ba, config):
             if collected is not None and keyed is not None:
                 # Recorded whole once its config resolves: its key, its config and the launch as its kernels
@@ -795,17 +772,14 @@ class KernelOp(tokamax.Op):
     def _certified(self, ba: tokamax.BoundArguments, config: Hashable, *,
                    offered: Callable[[], Hashable | None] | None = None,
                    decided: Hashable | None = None) -> Hashable | None:
-        """The derived `config`, or, where its kernels spill as the GPU assembles them alone
-        (`report.certified`), each refused (`report.refuse_launch`, so its legality
-        refuses it) and its misses recorded (`report.missed`: stepped where the next was derived),
-        and the next in turn: a rung of it that holds (`_climbed`), else what the launch offers now
-        (`offered`, its derivation's `remaining` unless a caller launches another form of its configs, a
-        decode's streamed tile): the first whose kernels hold, `decided` uncertified where `offered` steps
-        back to that already-decided terminal offer (recorded as stepped), or None where nothing is offered
-        past the refused. An offer of a refused config again (its legality reads no refusal) has it kept, its
-        program's compile left to read it (`report.settled`), and where its derivation offers it so
-        (`keeps`), no program traced or lowered afresh for it (`report.keep_refusal`). A pinned or a tuned
-        pick is a measured choice, not certified here: its program's compile reads it."""
+        """The derived `config`, or, where its kernels, assembled alone, spill (`report.certified`), each
+        refused (`report.refuse_launch`), its misses recorded (`report.missed`: stepped where the next was
+        derived), and the next in turn: a holding rung of it (`_climbed`), else the first holding config
+        `offered` now (by default its derivation's `remaining`); `decided` uncertified (recorded as stepped)
+        where `offered` steps back to that already-decided terminal offer; None where nothing is offered past
+        the refused. A refused config offered again is kept, left to its program's compile (`report.settled`);
+        where its derivation `keeps` it, no program traced or lowered afresh for it (`report.keep_refusal`).
+        A pinned or tuned pick is a measured choice, not certified here: its program's compile reads it."""
         offered = offered or functools.partial(self.remaining, ba)
         seen = set()
         while config not in seen and (spilling := report.certified(self, ba, config)):
@@ -832,9 +806,8 @@ class KernelOp(tokamax.Op):
     def ladder(self, ba: tokamax.BoundArguments, config: Hashable) -> tuple[Hashable, ...]:
         """The configs below a refused `config` whose kernels spill too where both `config`'s and the last's
         do: `config`'s fields at each smaller block its derivation's own walk takes, within `config`'s
-        register cap and residency (ptxas is not monotone across caps, kernel-templates.md), largest first;
-        none unless the launch states them (`_spanned`), as no launch whose ladders were not measured
-        monotone does."""
+        register cap and residency (ptxas is not monotone across caps), largest first; none unless the
+        launch states them (`_spanned`), which only launches with ladders measured monotone do."""
         del ba, config
         return ()
 
@@ -842,13 +815,9 @@ class KernelOp(tokamax.Op):
                  ) -> list[tuple[Hashable, tuple]]:
         """After `config` spilled (`spilling`), its ladder's last rung (`ladder`) certified, and where it
         spills too every rung between refused unasked: inferred from a launch's spilling being monotone in its
-        block within one cap and residency, which every whole ladder certified held (FS-MONOTONE2 at
-        base/kernels d612ccb2d: the attention backward's and training forward's gate cases at blocks 64 to
-        256, sm90's 111 ladders and sm80's 110, 39 of them holding at some blocks and spilling at others, none
-        spilling below a block that held). An all-spilling ladder of n rungs certifies two, not n (row 7938:
-        the accurate backward's dQ 25 to 100 s cold). A wrong inference costs a tile, never a result. Where
-        the last holds or cannot be certified, nothing is inferred and the derivation walks the rungs in turn;
-        the last's refusal returned for its miss (`_certified`'s), the rungs inferred refused for `config`'s
+        block within one cap and residency; a wrong inference costs a tile, never a result. Where the last
+        holds or cannot be certified, nothing is inferred and the derivation walks the rungs in turn; the
+        last's refusal returned for its miss (`_certified`'s), the rungs inferred refused for `config`'s
         kernels."""
         rungs = [rung for rung in self.ladder(ba, config) if rung not in seen]
         if len(rungs) < 2:
@@ -870,24 +839,22 @@ class KernelOp(tokamax.Op):
     def keeps(self, ba: tokamax.BoundArguments, config: Hashable) -> bool:
         """Whether the launch's derivation offers `config` again past its refusal, so no program is traced or
         lowered afresh for it (`report.keep_refusal`): none, unless an op whose derivation reads its operands'
-        shapes alone states it (`offered_again`, `norm_swiglu._Rows`'). A settle asks it after the trace that
-        bound `ba` ended, where a derivation reading its operands' values (a grouped GEMM's group sizes) would
-        read that trace's tracers (test_compile_ahead's: UnexpectedTracerError)."""
+        shapes alone states it (`offered_again`). A settle asks it after the trace that bound `ba` ended,
+        so a derivation reading operand values would read that trace's tracers (UnexpectedTracerError)."""
         return False
 
     def offered_again(self, ba: tokamax.BoundArguments, config: Hashable) -> bool:
         """`keeps` for an op whose derivation reads its operands' shapes alone: no rung above `config`
-        (`rungs`) and no ladder below it (`ladder`) to step to, and what it offers now (`remaining`, its
-        refusals read) `config` itself, as a block no refusal is read for offers it."""
+        (`rungs`) and no ladder below it (`ladder`) to step to, and `remaining` (its refusals read) still
+        offering `config` itself, as a block no refusal is read for offers it."""
         return (next(iter(self.rungs(ba, config)), None) is None and not self.ladder(ba, config)
                 and self.remaining(ba) == config)
 
     def emitted(self, config: Hashable, kernel: str) -> Hashable:
         """What the kernel named `kernel` reads of `config` as it is emitted, its identity's part beside its
-        launch's (`report.named`): the whole config, unless the op states a part of it each kernel reads
-        alone, so that a change to one kernel's part leaves every other kernel the module it was. A stated
-        part that leaves out what its kernel reads would serve a stale kernel; the gate's property holds it
-        (test_recurrence_mosaic's one module a kernel's identity)."""
+        launch's (`report.named`): the whole config unless the op states a part each kernel reads alone, so a
+        change to one kernel's part leaves every other kernel's module unchanged. A stated part omitting what
+        its kernel reads serves a stale kernel; the gate's property holds it (test_recurrence_mosaic)."""
         del kernel
         return config
 
@@ -900,19 +867,12 @@ class KernelOp(tokamax.Op):
 
     def _climbed(self, ba: tokamax.BoundArguments, config: Hashable, spilling: tuple, seen: set
                  ) -> tuple[list[tuple[Hashable, tuple]], Hashable | None]:
-        """`config`'s rungs (`rungs`), its kernels `spilling`, certified one after another until one holds,
-        which `_certified` takes next whatever its launch offers; each rung before it refused, returned with
-        its spilling kernels for its misses (`_certified`'s), beside the rung that held (None where none
-        did). In turn, not in threaded rounds: a rung's certification is mostly its launch's trace and
-        Mosaic GPU lowering, Python that holds the GIL, so a round of N rungs cost N rungs' work however
-        many threads ran it, and every rung past the one that held was spent for nothing (a 4B decision
-        step's start on a GH200 certified 13 rungs of one reverse launch at once, each 15 s traced and 17 s
-        lowered under that contention, M-MC-18 at 54416de4b; row 7287: an sm80 key-bias backward 161.3 s in
-        turn against 189.5 s in four rounds). A rung certification cannot read (`report.certified`'s None:
-        the assembler rejects it, or XLA compiles it nowhere alone) never holds: it is refused for the
-        kernels that spilled at `config`. The assembler reports whether a config holds, never what it would
-        need (its stack frame stays a word or two at every rung short of one that holds), so rungs are
-        asked, not computed."""
+        """`config`'s rungs (`rungs`), its kernels `spilling`, certified in turn until one holds, each taken
+        by `_certified` whatever its launch offers; each rung before it refused, returned with its spilling
+        kernels for its misses (`_certified`'s), beside the rung that held (None where none did). Unthreaded:
+        certification (trace, Mosaic GPU lowering) is GIL-holding Python, so threads add no parallelism.
+        A rung whose `report.certified` is None never holds: refused for the kernels that spilled at `config`.
+        Rungs are asked, not computed: the assembler reports whether a config holds, never what it needs."""
         refused = []
         named = {binary.kernel for binary in spilling}
         for rung in self.rungs(ba, config):
@@ -926,10 +886,10 @@ class KernelOp(tokamax.Op):
 
     def variants(self, ba: tokamax.BoundArguments) -> tuple[Hashable, ...]:
         """The configs an opt-in tuning run (`tune`) times for `ba`: the launch's heuristic alone, or, where
-        it states them, its derived config first and a few legal neighbours of it (the next legal block
-        either side, a stage more or fewer), each proven against the accuracy gate at its tests' shapes
-        (tests/tuned.py). Nothing else is timed, and a tuner's win over the first is a gap in the
-        derivation, fixed there for the whole family."""
+        it states them, its derived config first and a few legal neighbours (next legal block either side, a
+        stage more or fewer), each proven against the accuracy gate at its tests' shapes (tests/tuned.py).
+        Nothing else is timed; a tuner's win over the first is a gap in the derivation, fixed there for the
+        whole family."""
         return (ba.heuristics_config,)
 
     def tuning_config(self, config: Hashable) -> Hashable:
@@ -940,10 +900,10 @@ class KernelOp(tokamax.Op):
         return {self.tuning_config(config) for config in self.variants(ba)}
 
     def pinned(self, ba: tokamax.BoundArguments, *, exact: bool = False) -> Hashable | None:
-        """The pin a block holds for this launch (`pinned`): its launch's (the pin at its key in the store,
-        `_launch_key`: its op whole, a scaled attention forward's apart from its common one), else its
-        kind's, as the launch of `ba` takes it (`completed`); None where none is held. An exact
-        lookup does not inherit a class pin: a rewritten binding resolves its own class default."""
+        """The pin a block holds for this launch: its launch's (the pin at its `_launch_key` in the store:
+        its op whole, a scaled attention forward's apart from its common one), else its kind's, as the
+        launch of `ba` takes it (`completed`); None where none is held. An exact lookup does not inherit
+        a class pin: a rewritten binding resolves its own class default."""
         pins = dict(_cache.KERNEL_PINS.value)
         keyed = any(isinstance(pinned, tuple) for pinned in pins)
         if keyed and (config := pins.get(_launch_key(self.keyed(ba)))) is not None:
@@ -952,15 +912,13 @@ class KernelOp(tokamax.Op):
 
     def pin_refuses(self, ba: tokamax.BoundArguments) -> bool:
         """Whether a pin held for this launch refuses `ba`, where `taken` raises `Unpinnable`: a caller
-        that runs the call's products in another form where it does asks this (`gemm`'s side-by-side and
-        chained launches; row 8694)."""
+        that runs the call's products in another form where it does asks this."""
         pin = self.pinned(ba)
         return pin is not None and not self.pinnable(ba, pin)
 
     def completed(self, ba: tokamax.BoundArguments, config: Hashable) -> Hashable:
         """A pinned or explicit `config` as the launch of `ba` takes it, the parts it leaves to the launch
-        derived once (a Mosaic forward's natural rewalk, `MosaicForward.completed`): itself, where the
-        launch derives nothing beside it."""
+        derived once (`MosaicForward.completed`): itself, where the launch derives nothing beside it."""
         del ba
         return config
 
@@ -976,14 +934,10 @@ class KernelOp(tokamax.Op):
         return f"it is no {self.config_cls.__name__}"
 
     def keyed(self, ba: tokamax.BoundArguments) -> tokamax.BoundArguments:
-        """`ba` as its key reads it, where its space, heuristic and measurement
-        are read: its arrays as their shapes and dtypes, as tokamax keys them,
-        the token-counted ones at their key's shapes, so a pick holds for every
-        shape a key covers, and the op as its picks name it (`_identity`).
-        A launch's GPU model is then read from the context, never from a
-        traced array: asking one for its devices raises an error that walks
-        the whole trace to say where the array came from, which was 111 s of
-        the packed Qwen3.5-0.8B step's 330 s compile on an A100 (ledger 554)."""
+        """`ba` as its key reads it, where its space, heuristic and measurement are read: its arrays
+        as their shapes and dtypes, the token-counted ones at their key's shapes (so a pick holds for
+        every shape a key covers), the op as its picks name it (`_identity`). A launch's GPU model is
+        then read from the context, never from a traced array: asking one for its devices raises an error."""
         def shaped(name: str, value):
             if name in self.ROWS and value is not None:
                 return bucketed(jax.ShapeDtypeStruct(value.shape, value.dtype))
@@ -1011,9 +965,8 @@ class KernelOp(tokamax.Op):
                           for name, spec in key.items()})
 
     def padded(self, ba: tokamax.BoundArguments, config) -> float | None:
-        """The share of the launch's tile grid at `config` outside its operands' extents, the work its
-        tiles' tails compute of nothing (`report.Launch.padded`, row 2772); None where the launch states
-        none, as a launch of no template's."""
+        """The share of the launch's tile grid at `config` outside its operands' extents
+        (`report.Launch.padded`); None where the launch states none, as a launch of no template's."""
         return None
 
     def traced(self, name: str, value: Callable | str | None) -> str | None:
@@ -1023,16 +976,12 @@ class KernelOp(tokamax.Op):
         raise NotImplementedError(f"{type(self).__name__} names hooks {self.HOOKS} but no way to trace them")
 
     def identified(self, name: str, value: Callable | str | None) -> str | None:
-        """The hook field or argument `name`'s value as a launch's identity reads it every launch, tuning or
-        not (`report._identity`: its kernels' names, its refusals): what it computes (`traced`), traced
-        once for each of its callable objects while they live, at this op's layouts and under the trace's
-        configuration (`_TRACED`, `_held_key`: a model's layers share their hooks, and a launch's identity
-        traces none of them again). A key already as it is.
-
-        The invariant: two hooks share an identity only where they lower to one program, the same equations
-        and constants, under one configuration: the identity is the program's own digest (`program`), held
-        for the objects it was traced from, never a description of them (a callable's parts need not say
-        what its call reads)."""
+        """The hook field or argument `name`'s value as a launch's identity (`report._identity`) reads it
+        every launch, tuning or not: what it computes (`traced`), traced once per callable object while it
+        lives, at this op's layouts and under the trace's configuration (`_TRACED`, `_held_key`); a key as is.
+        Two hooks share an identity only where they lower to one program (the same equations and constants)
+        under one configuration: the identity is the program's own digest (`program`), held for the objects it
+        was traced from, never a description of them (a callable's parts need not say what its call reads)."""
         if value is None or isinstance(value, str):
             return self.traced(name, value)
         try:
@@ -1061,8 +1010,7 @@ class KernelOp(tokamax.Op):
 
     def _traced_once(self, name: str, value) -> str | None:
         """`traced`, once a kernel call's making (`one_call`) for each value, this op's layouts and the
-        trace's configuration, the value kept beside its key while the call lasts; each time outside one (a
-        decode step's planning and launch read one trace of a closure hook, train 1472's review)."""
+        trace's configuration, the value kept beside its key while the call lasts; each time outside one."""
         key = ("identified", type(self), name,
                tuple((field.name, getattr(self, field.name)) for field in dataclasses.fields(self)
                      if field.name not in (*self.HOOKS, "config", "vjp")))
@@ -1075,11 +1023,10 @@ class KernelOp(tokamax.Op):
 
     def lowering(self, ba: tokamax.BoundArguments, config) -> tuple[Callable, tuple]:
         """The launch of `ba` at `config` as a resource derivation lowers it (never run), or with `config`
-        None at the config a call of it takes (`__call__`: derived, and where a device certifies launches
-        certified as it traces, `report.certified`, a config whose kernels spill refused and the next taken):
-        a function of the call's arrays, making this launch's kernels alone (its walk where it states one,
-        `certified_walk`), and their abstract values; compiled, not interpreted, where the launch takes
-        `interpret`."""
+        None at the config `__call__` takes (derived; where a device certifies launches as it traces,
+        `report.certified`, a config whose kernels spill refused for the next): a function of the call's
+        arrays making this launch's kernels alone (its walk where it states one, `certified_walk`) and
+        their abstract values; compiled, not interpreted, where the launch takes `interpret`."""
         leaves, treedef = jax.tree.flatten((ba.args, ba.kwargs))
         held = [hasattr(leaf, "shape") and hasattr(leaf, "dtype") for leaf in leaves]
         walk = None if config is None else self.certified_walk(ba, config)
@@ -1092,8 +1039,8 @@ class KernelOp(tokamax.Op):
                 kwargs = {**kwargs, "interpret": False}
             if config is None:
                 return self(*args, **kwargs)
-            # Traced as a call of it is (`__call__`): its kernels carry the launch's digest, and the register
-            # models they state are the launch's (`report.Launch.kernels`).
+            # Traced as a call of it is (`__call__`): its kernels carry the launch's digest and state the
+            # launch's register models (`report.Launch.kernels`).
             with report.launching(self, ba, config):
                 if walk is not None:
                     return walk(args, kwargs)
@@ -1146,29 +1093,20 @@ def lowered_once(static: tuple[str, ...], *, configured: tuple[str, ...] = (), a
                  kernels: Callable[[Callable, Mapping], Collection[str]] | None = None,
                  unless: Callable[[], bool] = lambda: False) -> Callable[[Callable], Callable]:
     """A kernel launch jitted with the arguments its signature names among `static` static: JAX keys its
-    program on them and on its operands' shapes and dtypes, so each configuration is traced and lowered
-    once however many layers, passes and recomputations call it, and no operand is held (a model's layers'
-    identical kernels were each lowered again, row 2440). The launch tracing it keys it too, by its identity
-    (`report.launch_identity`): two launches whose statics meet (a GEMM's 4089 and 4096 rows, padded alike)
-    trace apart, and a spill refuses the launch that compiled it (row 2941). A call whose static
-    arguments reach a function closing over values (`holdable`), or one `unless` names (a plan tracing
-    every call), runs the launch itself: jit's cache would keep the closure, and any array it reaches,
-    alive. Its kernels are of the form all its static arguments state but the `configured` ones, those the
-    template says its launch's config carries (which its kernels' names read through `KernelOp.emitted`)
-    (`report.forming`): a launch whose statics differ outside its config (a forward keeping its inverses or
-    not, a training call's attention forward and a forward alone) traces each kernel of a name apart, and a
-    template that says nothing names every static. The static `at` names carries the config its kernels are
-    emitted at, a level of the launch's (a training call's tiles or its forward's), whose part each kernel's
-    name reads (`report.forming`'s `at`).
-
-    A launch's trace is held under its static arguments, its operands' types, the trace state
-    (`options.trace_context`, as `report.replayed` reads it) and the launch's identity, taken where each fact
-    it read answers as it did (`_cache.holding`; `LAUNCHES_HELD` of them): each call binds it, its kernels
-    named for its launch (`report.renamed`) and their calls carrying it (`_Held.bound`). The `configured`
-    statics are given narrowed to what the kernels the launch builds read of them (`kernels`, each config's
-    `at`): another kernel's residents or a producer's raise leaves a launch given what it was, its trace
-    held (a ladder's rungs traced each of a launch's kernels again). A launch naming a kernel it does not
-    say it builds is refused, as it was given none of its config."""
+    program on them and its operands' shapes and dtypes, so each configuration is traced and lowered once,
+    no operand held. Its trace is held under those, the trace state (`options.trace_context`) and the
+    tracing launch's identity (`report.launch_identity`), taken where each fact it read answers as it did
+    (`_cache.holding`; `LAUNCHES_HELD` of them): launches whose statics meet trace apart, a spill refuses
+    the launch that compiled it, and each call binds the trace, its kernels named for its launch
+    (`report.renamed`), their calls carrying it (`_Held.bound`). A call whose static arguments reach a
+    closure (`holdable`), or one `unless` names, runs the launch itself: jit's cache would keep the closure,
+    and any array it reaches, alive. Its kernels are of the form its statics state but the `configured`
+    ones, those the template says its config carries (read by kernel names through `KernelOp.emitted`;
+    `report.forming`): statics differing outside the config trace each kernel of a name apart, and a
+    template that says nothing names every static. The static `at` names carries the config its kernels
+    are emitted at, a level of the launch's. The `configured` statics are narrowed to what its kernels
+    read of them (`kernels`, each config's `at`): another kernel's residents or a producer's raise leaves
+    a launch given what it was, its trace held; one naming a kernel it does not say it builds is refused."""
     def decorate(launch: Callable) -> Callable:
         signature = inspect.signature(launch)
         names = tuple(name for name in static if name in signature.parameters)
@@ -1217,7 +1155,7 @@ def lowered_once(static: tuple[str, ...], *, configured: tuple[str, ...] = (), a
                     if len(program.jaxpr.in_avals) != len(leaves):
                         # It read a value of the trace around it that is none of its operands, which its
                         # program takes ahead of them: no function of its key, so none is held and each call
-                        # runs the launch itself, as a static that may reach an array does.
+                        # runs the launch itself.
                         return None
                     made.append(_Held(program.jaxpr, (jax.tree.structure(program.out_info),), tuple(named),
                                       metadata))
@@ -1236,13 +1174,12 @@ def lowered_once(static: tuple[str, ...], *, configured: tuple[str, ...] = (), a
 
 
 def holdable(value: Hashable | jax.Array) -> bool:
-    """Whether a cache may hold `value` without holding an array through it: no array, and no function of
-    a closure, bound method or callable object but a dataclass (a hook reading an operand's shape may reach
-    the array its call made), no tracer (a traced ref's among them), no mutable container (a default may
-    hold one, though a static argument is hashable: what it holds may change after it is held) and no value
-    holding itself (a dataclass a field of its own), within a partial's arguments, a function's defaults
-    (keyword-only ones too), a tuple's or frozenset's items, an unchangeable mapping's keys and values
-    (`targets.Frozen`: a GPU target's peaks) or a dataclass's fields alike."""
+    """Whether a cache may hold `value` without holding an array through it: no array, tracer (a traced
+    ref's too), closure, bound method or callable object but a dataclass (a hook reading an operand's shape
+    may reach the array its call made), mutable container (a hashable static argument's default may hold
+    one, which may change after it is held) or value holding itself, within a partial's arguments, a
+    function's defaults (keyword-only too), a tuple's or frozenset's items, an unchangeable mapping's
+    (`targets.Frozen`) keys and values or a dataclass's fields alike."""
     return _holdable(value, set())
 
 
@@ -1258,8 +1195,7 @@ def _holdable(value: Hashable | jax.Array, path: set[int]) -> bool:
         return value.__closure__ is None and _held(
             value, (*(value.__defaults__ or ()), *(value.__kwdefaults__ or {}).values()), path)
     if type(value) is targets.Frozen:
-        # Its own unchangeable copy (a GPU target's peaks, `GpuTarget.__post_init__`, held whole where every
-        # launch of a target is one held trace, row 2102): its keys and values.
+        # Its own unchangeable copy: its keys and values.
         return _held(value, (*value.keys(), *value.values()), path)
     if isinstance(value, (list, set, bytearray, Mapping)):
         # Mutable, or a view of what is (a read-only proxy of its caller's dict): what a cache keyed on it
@@ -1271,8 +1207,7 @@ def _holdable(value: Hashable | jax.Array, path: set[int]) -> bool:
         parts = [getattr(value, field.name, _UNSET) for field in dataclasses.fields(value)]
         # A field left unset (`init=False`, never assigned): no value a cache keys on, the hook run uncached.
         return not any(part is _UNSET for part in parts) and _held(value, parts, path)
-    # Any other callable object (a hook class's instance) may hold an array its call reads, which no check
-    # sees; a class is a value.
+    # Any other callable object may hold an array its call reads, which no check sees; a class is a value.
     return isinstance(value, type) or not callable(value)
 
 
@@ -1291,16 +1226,12 @@ def _held(value: Hashable | jax.Array, parts: Iterable, path: set[int]) -> bool:
 
 
 def program(function: Callable, *arguments: jax.ShapeDtypeStruct) -> str:
-    """What `function` computes, traced at `arguments`, as a key: a digest of its jaxpr's structure (each
-    equation's primitive, operands in binding order, parameters and output types, a nested jaxpr's alike) and
-    of the values of the arrays it closes over, the same in every process, so every process keys a launch
-    alike and takes process 0's config (`_settle`). Never its printed form: JAX's printer took a launch's
-    hooks seconds a step (the class of the algebra pass's printed terms). A captured array that is itself
-    traced (a value of the enclosing computation) is data the compiled launch reads, so it keys by its shape
-    and dtype alone. Traced in no mesh (`programs.meshless`): a launch's function computes a tile at a time,
-    the same under whatever mesh its call traces in, so the launch keys, and names its kernels, alike in its
-    program and in certification's own placement, whose kernels ptxas assembled differently under another
-    name (row 8532)."""
+    """What `function` computes, traced at `arguments`, as a key: a digest of its jaxpr's structure and
+    closed-over arrays' values, so every process keys a launch alike and takes process 0's config (`_settle`).
+    Never its printed form: JAX's printer is too slow for launch hooks. A captured traced array is data the
+    launch reads, so it keys by shape and dtype alone. Traced in no mesh (`programs.meshless`): a launch's
+    function computes tile by tile, alike under any mesh, so a launch keys and names its kernels alike in its
+    program and certification's placement, as ptxas may assemble a kernel differently under another name."""
     # A prepared hook by its source, which its rewritten form computes the same values of (`Prepared`).
     traced = function.source if isinstance(function, Prepared) else function
     # A fresh function, which JAX's tracing cache keys by its identity: it keys a callable by equality, so an
@@ -1312,10 +1243,10 @@ def program(function: Callable, *arguments: jax.ShapeDtypeStruct) -> str:
 
 def _identity(op: tokamax.Op) -> tokamax.Op:
     """`op` as its picks name it: without the config and the vjp a call sets, its hook fields by what they
-    compute, read once for each hook while it lives (`KernelOp.identified`: the same digest a tuning run's
-    picks persist under across checkouts and every launch's identity reads, `report._identity`, a model's
-    shared hooks traced once, row 14185); its `pulled` out of the repr that identity reads, a launch's
-    certification keying its reverse mode itself (`report.certified`)."""
+    compute, read once per hook while it lives so a model's shared hooks trace once (`KernelOp.identified`,
+    row 14185: the digest picks persist under across checkouts and every launch's identity reads,
+    `report._identity`); its `pulled` out of the repr that identity reads, a launch's certification
+    keying its reverse mode itself (`report.certified`)."""
     if not isinstance(op, KernelOp):
         return op.replace(config=None, vjp=None)
     fields = {field.name for field in dataclasses.fields(op)}
@@ -1327,7 +1258,7 @@ class Placement(NamedTuple):
     """Where a launch traced (`Observed.placed`): the context's abstract mesh, whose GPU model keys its picks
     (an abstract GPU's, `Trainer.lower_for`'s), its concrete mesh, whose devices state the GPU's own facts,
     empty where it traced under none, and the device assumed (`generation.assumption`: a GPU's target and
-    its facts, an RTX 4080's 76 multiprocessors where its catalog model states 58), None where none was."""
+    its facts), None where none was."""
 
     abstract: jax.sharding.AbstractMesh
     concrete: jax.sharding.Mesh
@@ -1346,8 +1277,8 @@ class Placement(NamedTuple):
 
 def _mesh_kind(placed: Placement) -> str:
     """The GPU model a launch traced at `placed` keys its picks by, as tokamax reads a launch's cache: its
-    abstract mesh's abstract device's (an abstract GPU's, `Trainer.lower_for`'s), else the default device's;
-    its concrete mesh states the GPU's facts alone (`Placement`)."""
+    abstract mesh's abstract device's, else the default device's; its concrete mesh states the GPU's facts
+    alone (`Placement`)."""
     return (placed.abstract.abstract_device or get_default_device()).device_kind
 
 
@@ -1384,10 +1315,10 @@ def _pick(op: KernelOp, keyed: tokamax.BoundArguments, admission: tuning_evidenc
 @contextlib.contextmanager
 def _placed_in(placed: Placement) -> Iterator[None]:
     """The placement `placed` in effect, whose GPU a launch traced at it was chosen for: its picks read, its
-    space and its derived config taken there (`Observed.placed`), its concrete mesh's devices' and its
-    assumed target's own facts among them (`generation.reassumed`: the target `assumed` held as it traced,
-    whatever the caller assumes), entered from no mesh but its own (`programs.meshless`: the caller's may be
-    of another size, which JAX refuses to swap for it, or a concrete one whose devices
+    space and derived config taken there (`Observed.placed`), its concrete mesh's devices' and assumed
+    target's own facts among them (`generation.reassumed`: the target `assumed` held as it traced, whatever
+    the caller assumes), entered from no mesh but its own (`programs.meshless`: the caller's may be of
+    another size, which JAX refuses to swap for it, or a concrete one whose devices
     `generation.placed_device` would read first), then its abstract mesh (`jax.sharding.use_abstract_mesh`);
     an empty one no mesh at all (a launch traced under none, the default device's)."""
     concrete = None if placed.concrete.empty else placed.concrete
@@ -1402,12 +1333,11 @@ def bucketed(spec: jax.ShapeDtypeStruct) -> jax.ShapeDtypeStruct:
 
 
 def _resource_exhausted(error: Exception) -> bool:
-    """Whether a config failed for a block past the GPU's own resources, the failures a config of a
-    launch's space may meet on a GPU it was not declared for: its shared memory as XLA's compile
-    reports it ("RESOURCE_EXHAUSTED: Shared memory size limit exceeded"), or its registers or threads as
-    the driver refuses the launch (CUDA_ERROR_LAUNCH_OUT_OF_RESOURCES, which XLA passes on as an
-    INTERNAL error naming it). Any other failure, device memory's included, is the kernel's or the
-    tuner's, and propagates."""
+    """Whether a config failed for a block past the GPU's own resources, as a config of a launch's
+    space may fail on a GPU it was not declared for: shared memory, as XLA's compile reports it
+    ("RESOURCE_EXHAUSTED: Shared memory size limit exceeded"), or registers or threads, as the driver
+    refuses the launch (CUDA_ERROR_LAUNCH_OUT_OF_RESOURCES, passed on by XLA as an INTERNAL error naming
+    it). Any other failure, device memory's included, is the kernel's or the tuner's, and propagates."""
     from dew.nn.kernels.templates.report import shared_asked
 
     return shared_asked(error) is not None or "CUDA_ERROR_LAUNCH_OUT_OF_RESOURCES" in str(error)
@@ -1425,12 +1355,10 @@ def materialized(op: KernelOp, ba: tokamax.BoundArguments):
 
 def _candidates(op: KernelOp, ba: tokamax.BoundArguments) -> list[Hashable]:
     """The configs of `ba`'s launch (at its key's shapes) the tuner times (`_measured`): each of the op's
-    space the call takes (`KernelOp.pinnable`: one it refuses, measured, raised `Unpinnable` and ended the
-    run, row 5326, a Triton forward's 128 x 128 tile holding 320 registers a thread) and the GPU's assembler
-    does not refuse alone, as a run's derivation certifies a config (`report.certified`: it spills, or
-    serializes its warpgroup MMAs), each certified in turn, as a ladder's rungs are (`KernelOp._climbed`); a
-    config certification cannot compile alone stays, its own compile the judge. Uncertified, a spilling config
-    was timed, as slow as its spills, and could be chosen."""
+    space the call takes (`KernelOp.pinnable`: one it refuses, measured, raises `Unpinnable`) and the GPU's
+    assembler does not refuse alone, as a derivation certifies a config (`report.certified`: it spills, or
+    serializes its warpgroup MMAs), each certified in turn; a config certification cannot compile alone
+    stays, its own compile the judge. Uncertified, a spilling config is timed and can be chosen."""
     bucket = _live_bucket(op, ba)
     return [config for config in bucket.autotuning_configs if _timeable(op, bucket, config)]
 
@@ -1483,11 +1411,10 @@ def _timeable_at(call: Observed, config: Hashable) -> bool:
 def _measured(op: KernelOp, ba: tokamax.BoundArguments, calls: Sequence[Observed] = ()) -> Timings:
     """Every candidate config of `ba`'s launch its `calls` may time and take (`_measurable`, each read at its
     call's placement, its GPU's facts its own), each compiled on a thread at the first call's placement (its
-    context carried into the thread, `_cache.carried`, where a pool's worker started with none) and timed
-    alone on the device attached: the device time it reads for the launch's own kernels
-    (`dew.telemetry.benchmark.device_time`: CUPTI's on a GPU, a profiler capture's ops on a TPU), each run
-    behind an eviction, so every config starts with its operands out of a GPU's cache
-    (`benchmark.eviction`, none on a TPU). No `calls`: the context's own placement and space."""
+    context carried in, `_cache.carried`: a pool's worker starts with none) and timed alone on the device
+    attached: the device time of the launch's own kernels (`dew.telemetry.benchmark.device_time`), each run
+    behind an eviction so every config starts with its operands out of a GPU's cache (`benchmark.eviction`).
+    No `calls`: the context's own placement and space."""
     from dew.telemetry.benchmark import CuptiHeld, NoKernels, behind, device_time, eviction
 
     arrays, fill = materialized(op, ba)
@@ -1502,10 +1429,8 @@ def _measured(op: KernelOp, ba: tokamax.BoundArguments, calls: Sequence[Observed
             args, kwargs = fill(list(arrays))
             return configured(*args, **kwargs)
 
-        # A pulled op's call timed as reverse mode runs it (`report.reversed_run`), its backward's kernels
-        # read beside its forward's, as certification compiles it: a forward's time alone picked a pulled
-        # call's backward unseen (row 12340, the selective scan's tokens a thread, which its forward reads
-        # none of).
+        # A pulled op's call timed as reverse mode runs it (`report.reversed_run`), as certification compiles
+        # it: backward's kernels beside forward's, since a forward's time alone picks its backward unseen.
         timed = report.reversed_run(run) if op.pulled else run
         if admission is not None:
             timed = replays[config]
@@ -1531,8 +1456,7 @@ def _measured(op: KernelOp, ba: tokamax.BoundArguments, calls: Sequence[Observed
     futures = _candidate_compiles(op, ba, calls, compiled)
     configs = list(futures)
     # The device reads every run, the flush's own first. CUPTI takes one subscriber, a TPU one capture, so
-    # where a profile capture holds it, from the first run or any later one,
-    # the launch keeps its heuristic until a later compile.
+    # where a profile capture holds it on any run, the launch keeps its heuristic until a later compile.
     try:
         with device_time() as device:
             for config, future in futures.items():
@@ -1590,9 +1514,8 @@ def _keyed(timed) -> Keyed:
 
 def _stored_key(ba: tokamax.BoundArguments) -> tuple[tokamax.Op, Hashable]:
     """A stored launch's key (`_launch_key`), hashed as the store's lookups hash it; `Unreadable` where its
-    arguments key as no launch of this checkout's: an operand its kernel's key here refuses (one of another
-    rank, a row operand of none) or a value no key holds (a list where a float was), as another checkout's
-    entry may hold. A fresh launch's key raises its own error (`_keyed`)."""
+    arguments key as no launch of this checkout's: an operand its kernel's key here refuses or a value no key
+    holds, as another checkout's entry may hold. A fresh launch's key raises its own error (`_keyed`)."""
     try:
         key = _launch_key(ba)
         hash(key)
@@ -1617,12 +1540,10 @@ def _kernel_launches(launches: Keyed):
 
 
 def _read(path: str) -> tuple[Keyed, list]:
-    """The launches stored at `path` that this checkout's kernels read (`_keyed`), and the stored entries they
-    do not, as JSON: another checkout's launches (a kernel another branch adds, another branch's config
-    fields, or another signature of a kernel, with an operand more or one fewer), which a write keeps as they
-    are. An entry is read only where its argument names are exactly its kernel's parameters. Each launch is
-    read alone, so one launch this checkout cannot read leaves the others readable. A missing file, or one
-    that is not JSON, holds nothing."""
+    """The launches stored at `path` that this checkout's kernels read (`_keyed`), and, as JSON, the stored
+    entries they do not (another checkout's launches), which a write keeps as they are. An entry is read
+    only where its argument names are exactly its kernel's parameters; each launch is read alone, so one
+    this checkout cannot read leaves the others readable. A missing or non-JSON file holds nothing."""
     ours, foreign = _looked_up(path)
     return {key: launch for key, _, launch in ours}, foreign
 
@@ -1680,14 +1601,13 @@ def _stored_picks(kind: str) -> dict[tuple[tokamax.Op, str], _Picks]:
 
 def _store(device_kind: str, fresh: Mapping[tuple[tokamax.Op, Hashable], tuple[dict[str, JSON], Timings]]
            ) -> None:
-    """Merge the `fresh` launches (each as its entry states it, `_described`, and the timings just measured),
-    by their keys (`_launch_key`), into the stored picks for GPUs of `device_kind`, one writer at a time: a
-    launch's fresh timings merged into those the store holds as it is written, each config measured again
-    replaced, and encoded once, so a writer that measured a narrower space keeps what another stored since it
-    read. Every other entry is kept as it was written: one this checkout does not read (`_read`), and one it
-    reads, whose derived config is the one its timings were measured beside and whose hooks are their traced
-    keys, which no derivation takes (M-FS-106). The file is replaced whole (`write_atomically`), so no reader
-    on the shared filesystem sees a part of it."""
+    """Merge the `fresh` launches (each as its `_described` entry with the timings just measured), keyed by
+    `_launch_key`, into the stored picks for GPUs of `device_kind`, one writer at a time: fresh timings merged
+    into those the store holds when written (each config measured again replaced), encoded once, so a writer
+    that measured a narrower space keeps what another stored since it read. Every other entry is kept as
+    written: one this checkout does not read (`_read`), and one it reads, whose derived config is the one its
+    timings were measured beside and whose hooks are their traced keys, which no derivation takes. The file
+    is replaced whole (`write_atomically`), so no reader on the shared filesystem sees a part of it."""
     path = _cache.kernel_picks_path(device_kind)
     os.makedirs(os.path.dirname(path), exist_ok=True)
     with filelock.FileLock(path + '.lock'):
@@ -1718,10 +1638,9 @@ _KEPT_IN: contextvars.ContextVar[str | None] = _cache.untraced(
 
 @contextlib.contextmanager
 def verdicts_kept_in(directory: str) -> Iterator[None]:
-    """Certification's verdicts and the derived choices kept in `directory` for the block, in place of
-    beside the compilation cache (`_records_dir`): a store of their own, as a host that never certified
-    holds, the compilation cache itself untouched; the block's context's alone (its replays' workers copy
-    it, `report.capture`)."""
+    """Certification's verdicts and the derived choices kept in `directory` for the block instead of beside
+    the compilation cache (`_records_dir`): a store of their own, the compilation cache itself untouched;
+    the block's context's alone (its replays' workers copy it, `report.capture`)."""
     token = _KEPT_IN.set(directory)
     try:
         yield
@@ -1733,18 +1652,13 @@ def _records_dir(target: str) -> str:
     """The directory of the per-key records of kernels assembled for `target` (a generation,
     `report.verdict_target`): certification's verdicts, each by what decides its compile
     (`report._verdict_key`), and the derived choices beside them, among the compilation cache's records for
-    this jaxlib and its plugins (`dew._cache.records_root`), a directory a jax (whose Pallas lowers each
-    kernel) of their own, apart from the GPU models' measured picks (`kernel_picks_path`, which a host may
-    keep on its own disk), or in a directory a block names (`verdicts_kept_in`). An H100's, a GH200's and a
-    compile-only H100's alike (row 6717). Read and written under deterministic ops too, which keep no picks
-    (`dew._cache.keeps_picks`): a verdict is what the assembler said of a compile, the same in every process
-    alike in what its key states, the run's XLA flags among them (row 7308: the cuda lane's warm start
-    certified every launch again).
-
-    A record is written once and never replaced (`dew._files.written_once`), with no lock: the directory sits
-    on the CI fleet's shared mount (DEW_XLA_CACHE_ROOT, a virtiofs share of the fleet's NFS), where a store
-    rewritten whole under one file lock serialized every worker's writer and a reader's load of the
-    replaced file failed (ESTALE, the suite at 165d03f2b)."""
+    this jaxlib and its plugins (`dew._cache.records_root`) in a directory per jax (whose Pallas lowers each
+    kernel), apart from the GPU models' measured picks (`kernel_picks_path`), or in a directory a block names
+    (`verdicts_kept_in`). Read and written under deterministic ops too, which keep no picks
+    (`dew._cache.keeps_picks`): a verdict is the same in every process alike in what its key states, the
+    run's XLA flags among them. A record is written once and never replaced (`dew._files.written_once`), with
+    no lock: on the shared mount (DEW_XLA_CACHE_ROOT, over NFS) a store rewritten whole under one file lock
+    serializes every writer and a reader's load of the replaced file fails (ESTALE)."""
     if (kept := _KEPT_IN.get()) is not None:
         return os.path.join(kept, f"certified {target}")
     name = target.lower().replace(" ", "_").replace("/", "_")
@@ -1784,7 +1698,7 @@ def _write_record(directory: str, kind: str, key: str, key_field: str, value_fie
 def _verdict(directory: str, key: str) -> _records.JSON:
     """The verdict stored for `key` in `directory`: its refusal where one is written, else its acceptance, as
     stored; None where neither is. A later enclosing executable's refusal wins over an earlier standalone
-    success (row 15328) whatever order they arrive in, and over an acceptance this process read before it."""
+    success (row 15328) in either arrival order, and over an acceptance this process already read."""
     with _LOADING:
         held = _VERDICTS.get((directory, key))
     if held is not None and held[0] == REFUSED:
@@ -1930,11 +1844,10 @@ def shapes(value):
 
 
 class Observed(NamedTuple):
-    """One launch traced under `seen`: its op and its arguments as its key reads them (`KernelOp.keyed`), the
-    config it took as it traced (`KernelOp.taken`: a pin, its own key's pick or its heuristic) and the
-    arguments it took it for (its own shapes, which its heuristic reads), its digest as its kernels carry it
-    (`report.launch_digest`), and its placement, whose GPU it was chosen for (`Placement`: a compile-only
-    GPU's, which no launch states once the trace ends)."""
+    """One launch traced under `seen`: its op and arguments as its key reads them (`KernelOp.keyed`), the
+    config it took (`KernelOp.taken`: a pin, its key's pick or its heuristic) and the arguments it took it for
+    (its shapes, which its heuristic reads), its digest (`report.launch_digest`) and its placement, the GPU
+    it was chosen for (`Placement`: a compile-only GPU's, which no launch states once the trace ends)."""
 
     op: KernelOp
     keyed: tokamax.BoundArguments
@@ -1957,9 +1870,9 @@ to make its program (`_cache.untraced`), so no trace kept past the call is keyed
 
 
 def one_call[**P, R](function: Callable[P, R]) -> Callable[P, R]:
-    """`function`, a kernel call's whole making (its route's choice, its config's derivation and pricing,
-    its launch's emission), within which one table holds what `once_a_call` builds: a hook a launch reads
-    traced once across them, where each traced it, nothing of it held past the outermost call."""
+    """`function`, a kernel call's whole making (route choice, config derivation and pricing, launch
+    emission), within which one table holds what `once_a_call` builds: a hook a launch reads traced once
+    across them, nothing of it held past the outermost call."""
     @functools.wraps(function)
     def within(*args: P.args, **kwargs: P.kwargs) -> R:
         outer = _CALL_SCOPED.get()
@@ -1974,12 +1887,10 @@ def one_call[**P, R](function: Callable[P, R]) -> Callable[P, R]:
 
 def once_a_call[R](held, key: tuple, build: Callable[[], R]) -> R:
     """`build()` once a kernel call's making (`one_call`) for the object `held` (a hook, or a prepared
-    hook's source), its `key` and the trace's context (`jax_config.trace_context()`: the assumption and the
-    numerics a kernel is chosen in, as `_TRACED`'s identities are keyed), `held` kept beside its result while
-    the call lasts so its identity names no other object; outside a call `build()` each time. `key`, hashable,
-    holds everything `build` reads besides `held` and the context (the site, the operands' kinds, dtypes and
-    tile): a key missing one replays a build made for another (K-F5: an output hook's program keyed without
-    the context replayed one assumption's trace under another)."""
+    hook's source), its `key` and the trace's context (`jax_config.trace_context()`: the assumption and
+    numerics a kernel is chosen in), `held` kept beside its result while the call lasts so its identity
+    names no other object; outside a call `build()` each time. `key`, hashable, holds everything `build`
+    reads besides `held` and the context: a key missing one replays a build made for another."""
     call = _CALL_SCOPED.get()
     if call is None:
         return build()
@@ -1995,9 +1906,8 @@ class Seen(list[Observed]):
 
     def held(self) -> Seen:
         """These launches as a trace kept past its own keeps them (`dew.algebra.fusion`'s regions, replayed
-        by `noted`): each launch as it is (its arguments keyed, `KernelOp.keyed`) and each config taken with
-        the arguments it was taken for, their arrays as their own shapes and dtypes, so no tracer outlives
-        the trace that made it."""
+        by `noted`): each launch with its arguments keyed (`KernelOp.keyed`), each config with the arguments
+        it was taken for, their arrays as shapes and dtypes, so no tracer outlives the trace that made it."""
         kept = Seen()
         for observed in self:
             shaped = tokamax.BoundArguments(observed.arguments.op, {
@@ -2016,30 +1926,29 @@ class _Seen:
 
 @contextlib.contextmanager
 def seen() -> Iterator[Seen]:
-    """Each kernel launch traced within whose config is read from picks, as it
-    was observed (`Observed`: its op, keyed arguments, the config it took and
-    where), recorded as it traces: a fresh collection each time, so a trace
-    cached before traces again."""
+    """Each kernel launch traced within whose config is read from picks, as `Observed` (its op, keyed
+    arguments, the config it took and where), recorded as it traces: a fresh collection each time, so a
+    trace cached before traces again."""
     collected = _Seen()
     with _cache.KERNEL_SEEN(collected):
         yield collected.found
 
 
 def noted(found: Seen) -> None:
-    """Record `found`, the launches a trace took under `seen` and the configs they took (`Seen.held`), into
-    the collection open in this context, as its launches did as they traced: a trace held and reused
-    (`dew.algebra.fusion`'s regions) records the launches it holds where its program is written. None where
-    no collection is open."""
+    """Record `found`, the launches a trace took under `seen` and their configs (`Seen.held`), into the
+    collection open in this context, as its launches did as they traced: a held, reused trace
+    (`dew.algebra.fusion`'s regions) records the launches it holds where its program is written.
+    None where no collection is open."""
     if (collected := _cache.KERNEL_SEEN.value) is not None:
         collected.found.extend(found)
 
 
 def _on_its_tpu() -> bool:
     """Whether a trace here targets the TPU a measurement here runs on: the default device
-    (`get_default_device`, where `_measured` makes its operands), the process's default backend's own (whose
-    options, eviction and device time a measurement takes, `dew.telemetry.benchmark`) and a TPU, its
-    generation the trace's (`generation.backend`, `generation.device_target`), so a measurement times the
-    launches it traced on the device they target."""
+    (`get_default_device`, where `_measured` makes its operands) is the process's default backend's own
+    (whose options, eviction and device time a measurement takes, `dew.telemetry.benchmark`) and a TPU of
+    the trace's generation (`generation.backend`, `generation.device_target`), so a measurement times
+    its traced launches on the device they target."""
     device = get_default_device()
     return (generation.backend() == device.platform == jax.default_backend() == "tpu"
             and generation.device_target(device).generation == generation.gpu_target().generation)
@@ -2060,20 +1969,15 @@ class Tuned(NamedTuple):
 
 
 def tuned(lower: Callable[[], jax.stages.Lowered], *, measure: bool = False) -> Tuned:
-    """An opt-in tuning run's program (off by default), and what a run of it may launch (its
-    `reach`, its last lowering's, which a caller counting its launches reads rather than lowering it again):
-    what `lower()` lowers with every launch's config settled across the pool. The
-    lowering records its launches as it traces them (`seen`); process 0 takes
-    its stored pick for each, with `measure` measuring and storing one for a
-    launch without where it has its device to itself, and every process takes
-    exactly process 0's configs (`_settle`). Where that changes a config the
-    lowering traced, it lowers again. A launch without a pick takes its heuristic. A measuring run of a step
-    no launch of Dew's a run reaches (`_reached`) whose Triton kernels are another library's measures nothing
-    it asked for, and is refused (`Untunable`). A GPU that runs Dew's Pallas kernels
-    (`generation.triton_runs`) and a TPU core are tuned alike, each timed as its device reads it
-    (`dew.telemetry.benchmark.device_time`), a TPU's where the trace targets the TPU the process runs on
-    (`_on_its_tpu`); anywhere else (a compile-only TPU's trace on another host) the program is lowered as it
-    is."""
+    """An opt-in tuning run's program and what it may launch (`reach`, its last lowering's): what `lower()`
+    lowers with every launch's config settled across the pool. Process 0 takes its stored pick for each
+    launch the lowering records (`seen`), `measure` measuring and storing one for a launch without where it
+    has its device to itself; every process takes exactly process 0's configs (`_settle`), lowering again
+    where that changes a traced config; a launch without a pick takes its heuristic. Measuring a step
+    reaching no launch of Dew's (`_reached`) whose Triton kernels are another library's is refused
+    (`Untunable`). A GPU running Dew's Pallas kernels (`generation.triton_runs`) and a TPU core the trace
+    targets and the process runs on (`_on_its_tpu`) are tuned alike, each timed as its device reads it
+    (`dew.telemetry.benchmark.device_time`); anywhere else the program is lowered as it is."""
     if not (generation.triton_runs() or _on_its_tpu()):
         return Tuned(lower(), None)
     measurer = _measurer(measure) if jax.process_index() == 0 else None
@@ -2107,9 +2011,9 @@ class Reach(NamedTuple):
     """Every reached launch as observed: each call of one launch, at each placement and with its own
     arguments, which its pick must hold for (`_settle`)."""
     foreign: tuple[str, ...]
-    """The kernels a run may reach of a compiler the tuner times (`TUNED_COMPILERS`) that no launch of Dew's
-    traced (no launch's digest on the call, `KernelCall.launched`), each named with its compiler: another
-    library's (tokamax's Triton, JAX's Splash attention on a TPU), outside the tuner."""
+    """Kernels a run may reach of a compiler the tuner times (`TUNED_COMPILERS`) that no Dew launch traced
+    (no launch's digest on the call, `KernelCall.launched`), each named with its compiler: another library's,
+    outside the tuner."""
 
     @property
     def launches(self) -> list[Observed]:
@@ -2120,12 +2024,12 @@ class Reach(NamedTuple):
 
 def reach(found: Seen, lowered: jax.stages.Lowered) -> Reach:
     """The launches of `found` and the foreign kernels a run of `lowered` may make, read in one walk of its
-    reached calls (`lowered.reached_calls`: none behind a loop of no trips or in a conditional's arm its
-    trace decided against): a call carrying a launch's digest is Dew's, one carrying none foreign. A call
-    stating its caller (`KernelCall.caller`: a Mosaic GPU or FFI kernel's) reaches the launch of that digest
-    alone, its mode among it (`report.launch_digest`: a scan's reverse launch is not its forward's, however
-    alike their shapes and config); one naming its launch by its kernel's name alone (a Triton or TPU call's,
-    `report.named`), which states no mode, reaches the launches of its identity and config in either."""
+    reached calls (`lowered.reached_calls`): a call carrying a launch's digest is Dew's, one carrying none
+    foreign. A call stating its caller (`KernelCall.caller`: a Mosaic GPU or FFI kernel's) reaches the
+    launch of that digest alone, its mode among it (`report.launch_digest`: a scan's reverse launch is not
+    its forward's, however alike their shapes and config); one naming its launch by its kernel's name alone
+    (a Triton or TPU call's, `report.named`), which states no mode, reaches the launches of its identity and
+    config in either."""
     from dew.nn.kernels.lowered import reached_calls
 
     called, named, foreign = set(), set(), {}
@@ -2148,15 +2052,11 @@ def reach(found: Seen, lowered: jax.stages.Lowered) -> Reach:
 def _agreed_reach(reached: Reach, agree: Callable[[str, Callable[[], list]], list] = _coordination.agreed_same
                   ) -> None:
     """Refuse, on every process alike (`_coordination.PoolDiffers`, `agree`'s), a reach the pool's processes
-    do not share: each launch as the store names it (`_launch_json`: its op's whole identity and its
-    arguments, in order) with each of its calls, by its own signature (`_call_signature`: a row count its key
-    buckets) and the facts of the placement it traced at (`_placement_facts`): a pick is held to each
-    (`_takes`), so a process calling it otherwise decides otherwise; the GPU models its placements name
-    (`_mesh_kind`) and the foreign kernels. A
-    process's cached picks may lower another arm of a decided conditional than its peers', one reaching a
-    launch the others do not, where the one reaching none would return before the settlement its peers wait
-    at (`_settle`'s agreement); a process failing to state its own (a launch no JSON names) fails every
-    process. Agreed, what follows (`_one_kind`, `Untunable`) raises on every process or none."""
+    do not share: each launch's store name (`_launch_json`) with its call's signature (`_call_signature`) and
+    placement facts (`_placement_facts`) its pick is held to (`_takes`); the GPU models its placements name
+    (`_mesh_kind`); the foreign kernels. A process's cached picks may lower a different arm of a decided
+    conditional: one reaching no launch would skip its peers' `_settle` agreement; a launch no JSON names
+    fails every process. Agreed, what follows (`_one_kind`, `Untunable`) raises on every process or none."""
     def stated() -> list:
         calls = _calls(reached.observed)
 
@@ -2183,8 +2083,8 @@ def _one_kind(placements: Iterable[Placement]) -> str | None:
 
 def _distinct(found: Sequence[Observed]) -> list[Observed]:
     """Each keyed launch of `found` once a GPU model (`_mesh_kind`, its store's), as first traced: a decoder's
-    layers of one shape launch the same kernels at the same keys, which one decision, and one measurement,
-    settles; one launch traced for two models is two, which `_one_kind` refuses."""
+    same-shape layers launch the same kernels at the same keys, which one decision and measurement settle;
+    one launch traced for two models is two, which `_one_kind` refuses."""
     distinct: dict[tuple[str, tokamax.Op, Hashable], Observed] = {}
     for observed in found:
         distinct.setdefault(_distinct_key(observed), observed)
@@ -2200,9 +2100,8 @@ def _distinct_key(observed: Observed) -> tuple[str, tokamax.Op, Hashable]:
 def _calls(found: Sequence[Observed]) -> dict[tuple[str, tokamax.Op, Hashable], dict[tuple[Placement, str],
                                                                                     Observed]]:
     """Each distinct launch's calls (`_distinct_key`), as first traced, one of each placement and call
-    signature (`_call_signature`), by them: a launch of one key called at several (a region of a step making
-    its axes explicit, a target assumed with another's facts, another shape bucketed to its key), whose pick
-    each must take (`_takes`)."""
+    signature (`_call_signature`), by them: a launch of one key called at several, whose pick each must
+    take (`_takes`)."""
     calls: dict[tuple[str, tokamax.Op, Hashable], dict[tuple[Placement, str], Observed]] = {}
     for observed in found:
         key = observed.placed, _call_signature(observed)
@@ -2236,8 +2135,8 @@ def _placement_facts(placed: Placement) -> str:
 
 def _usable(timings: Timings, calls: Sequence[Observed]) -> Timings | None:
     """The fastest of `timings` that ran at a config every one of `calls` takes as its pick (`_takes`),
-    pruned to it; None where none does: a pick one call could not take would fall back to its own derivation
-    there (`KernelOp.taken`), its config another than its peers'."""
+    pruned to it; None where none does: a call that could not take the pick falls back to its own derivation
+    (`KernelOp.taken`), its config then differing from its peers'."""
     ran = timings.prune_errors()
     held = Timings({config: ran[config] for config in _takes(calls, list(ran))
                     if all(call.admission is None or ran[config].metadata.get("program")
@@ -2293,9 +2192,8 @@ def _effective(call: Observed) -> Hashable | None:
 def _timings_of(observed: Observed) -> Timings | None:
     """Every timing that ran of `observed`'s launch on its GPU model (`_TIMINGS`: its store's and this
     process's measurements, whatever pick a settlement installed since), else its cached pick's, whichever
-    its space at its placement holds (`_pick` would read none where its fastest is not), which `_usable`
-    filters by every call; none where tokamax's cache is ignored (`--tokamax_ignore_autotuning_cache`), as
-    a launch's own read takes none."""
+    its space at its placement holds, which `_usable` filters by every call; none where tokamax's cache is
+    ignored (`--tokamax_ignore_autotuning_cache`), as a launch's own read takes none."""
     if tokamax_config.ignore_autotuning_cache.value:
         return None
     kind, (op, key) = _mesh_kind(observed.placed), _launch_key(observed.keyed)
@@ -2321,8 +2219,7 @@ class Measurer(NamedTuple):
 
 def _measurer(measure: bool) -> Measurer | None:
     """This process's measurer (`Measurer`) where `measure` and it has its GPU to itself
-    (`_cache.measures_picks`): its attached GPU's, timing and storing as a run does; None where it measures
-    none."""
+    (`_cache.measures_picks`): its attached GPU's, timing and storing; None where it measures none."""
     if not (measure and _cache.measures_picks()):
         return None
     # The device that runs the timing, its own facts whatever the caller assumes or its mesh names.
@@ -2332,26 +2229,21 @@ def _measurer(measure: bool) -> Measurer | None:
 
 def _chosen_for(placed: Placement, target: targets.GpuTarget) -> bool:
     """Whether a launch traced at `placed` was chosen for `target`: the GPU its placement states
-    (`gpu_target` within it: the device it assumed, its facts its own, else its mesh's or the attached
-    one's) is `target`, its kernels compiled for it, not interpreted. A launch an assumed device chose (an
-    A100's tiles traced on an H100's host, no mesh naming it) is never timed on another GPU, nor its timings
-    stored in that GPU's picks (Train 1478's review)."""
+    (`gpu_target` within it: the device it assumed, else its mesh's or the attached one's) is `target`,
+    its kernels compiled for it, not interpreted. A launch an assumed device chose is never timed on another
+    GPU, nor its timings stored in that GPU's picks."""
     with _placed_in(placed):
         chosen = generation.gpu_target()
     return (placed.assumption is None or not placed.assumption.interpreted) and chosen == target
 
 
 def _settle(found: Sequence[Observed], *, measurer: Measurer | None) -> int:
-    """Take process 0's configs for the keyed launches `found`, each read, checked and stored at its own
-    placement (`Observed.placed`: its mesh and the target assumed as it traced, whose facts its picks are
-    held to) and keyed by its GPU's model (`_one_kind`; a store of another GPU's picks is no pick of theirs),
-    on every process, process 0 measuring a launch without a pick on its `measurer`'s GPU where that is the
-    launch's GPU model (a launch traced for another, a compile-only GPU's, measured on none): its picks, and
-    for a launch it has none for the heuristic, which every process launches there and none stores, so the
-    launch stays unmeasured. Each distinct launch is decided, and measured, once, its pick one every
-    call of it takes (`_usable`, read from every config its store measured that ran; measured, among the
-    configs each may time and take, `_measured`), and the launch lowered again where any call's pick
-    changed (`_effective`). Returns how many still have a call without a pick."""
+    """Take process 0's configs for the keyed launches `found` on every process, each read, checked and
+    stored at its placement (`Observed.placed`: mesh and traced target its picks are held to), keyed by its
+    GPU's model (`_one_kind`; no other GPU's picks are its). Process 0 measures a pickless launch if
+    `measurer`'s GPU is its model; one still pickless takes the heuristic, launched by every process, stored
+    by none. Each distinct launch is decided and measured once; every call of it takes its pick (`_usable` or
+    `_measured`), relowered where it changed (`_effective`). Returns how many still have a pickless call."""
     calls = {key: list(group.values()) for key, group in _calls(found).items()}
     found = _distinct(found)
     kind = _one_kind(observed.placed for observed in found)
@@ -2367,9 +2259,8 @@ def _settle(found: Sequence[Observed], *, measurer: Measurer | None) -> int:
             op, ba = observed.launch
             group = calls[_distinct_key(observed)]
             fastest = None if (held := _timings_of(observed)) is None else _usable(held, group)
-            # Timed only at a call's placement that chose it for the GPU attached, whichever call traced
-            # first: that call first, its placement the one its candidates compile at
-            # (`_candidate_compiles`), every call's legality still read (`_measurable`).
+            # Timed only at the placement of the first-traced call choosing it for the attached GPU, where its
+            # candidates compile (`_candidate_compiles`); every call's legality still read (`_measurable`).
             timing = None if fastest is not None or measuring is None else next(
                 (call for call in group if _chosen_for(call.placed, measuring.target)), None)
             if timing is not None and measuring is not None:
@@ -2380,8 +2271,8 @@ def _settle(found: Sequence[Observed], *, measurer: Measurer | None) -> int:
                                  type(op).__name__, next(iter(measured.values()), None))
                     continue
                 # Merged into those held, each config measured again replaced: this group's space is narrower
-                # than another's whose pick the held timings still give. The store merges what was measured
-                # alone into what it holds as it is written (`_store`), another writer's since kept.
+                # than another's whose pick the held timings still give. `_store` merges only what was
+                # measured into what it holds as written, another writer's since kept.
                 fresh = measured.prune_errors()
                 timings = Timings({**(held.prune_errors() if held is not None else {}), **fresh})
                 identity, key = _launch_key(ba)
@@ -2426,18 +2317,14 @@ def _settle(found: Sequence[Observed], *, measurer: Measurer | None) -> int:
 
 @contextlib.contextmanager
 def pinned(configs: Mapping[type[KernelOp] | tuple[tokamax.Op, Hashable], Hashable]) -> Iterator[None]:
-    """Each launch of a kernel `configs` names, traced within, takes that
-    config where its space at the launch's key holds it, any stored pick
-    or heuristic set aside: for the float64 gate at every config of a space,
-    and for a lab that times one. A launch named as the store keys it (`(op, key)`, `_launch_key` of its
+    """Each launch of a kernel `configs` names, traced within, takes that config where its space at the
+    launch's key holds it, any stored pick or heuristic set aside: for the float64 gate at every config
+    of a space and a lab timing one. A launch named as the store keys it (`(op, key)`, `_launch_key` of its
     keyed arguments: its op whole and its `autotuning_cache_key`) is pinned alone, before any pin of its
-    kind: a config one launch of a kind refuses (a forward's tile its transposed gradient spills, a scaled
-    attention forward's its registers do) is held to the gate at the launch that takes it. An enclosing
-    block's pins of other kinds hold within it too, a kind it pins again taking its own (M-NA-5: a decode's
-    pin of its attention forward dropped a lab's pin of its merged launch)."""
+    kind: a config one launch of a kind refuses is held to the gate at the launch that takes it. An enclosing
+    block's pins of other kinds hold within it too, a kind it pins again taking its own."""
     held = {**dict(_cache.KERNEL_PINS.value), **configs}
-    # In one order whatever order `configs` names them, so equal pins are one trace context (the head
-    # review of row 12169).
+    # In one order whatever order `configs` names them, so equal pins are one trace context.
     with _cache.KERNEL_PINS(tuple(sorted(held.items(), key=lambda pin: _pin_name(pin[0])))):
         yield
 
@@ -2456,10 +2343,8 @@ def pinned_where_taken[Op: KernelOp](op: Op, ba: tokamax.BoundArguments) -> Iter
     """`op` to launch over `ba` within, taking its own config (`op.config`, a measured candidate's) and an
     enclosing pin of its kind (`pinned`) where it can take them (`KernelOp.pinnable`), else its own derived
     config, the pin set aside and every other kind's kept: a launch a configured one makes of another of its
-    kind, whose resources the config was not chosen for (a scaled attention forward,
-    `attention_mosaic.MosaicForward.scaled`). Its own config carried into the scaled op raised `Unpinnable`
-    where a measured run timed the common op's 128 x 128 Triton tile, 320 registers a thread scaled (row
-    5326)."""
+    kind, whose resources the config was not chosen for (`attention_mosaic.MosaicForward.scaled`; its own
+    config there can raise `Unpinnable`)."""
     if op.config is not None and not op.pinnable(ba, op.completed(ba, op.config)):
         op = op.replace(config=None)
     kind = type(op)
