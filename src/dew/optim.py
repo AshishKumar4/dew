@@ -2381,14 +2381,44 @@ class OptimConfig:
         that claims them refused. The one place a run's groups take what it draws fresh, which a `Trainer`
         given this config and a configured run's record (`dew.config.RunConfig.grouped`) both read; a
         config that has taken them (a group leading with their patterns) is as it is."""
-        claims = _claims(modules, leaves)
+        return self._claiming(_claims(modules, leaves))
+
+    def resuming(self, recorded: Sequence[ParamGroup]) -> OptimConfig:
+        """This config as a run resuming its own step trains in it, `recorded` the groups its record holds:
+        its groups claiming what its start drew fresh beside a loaded base as its start claimed it
+        (`claiming`), which a resumed run, restoring what it drew, need not draw again to state (a decision
+        run resumed from its own step's declaration holds its head and the leaves its loop drew). Those
+        claims are the patterns the record's groups hold ahead of a claiming group's own (`ParamGroup.fresh`),
+        each at its place under its name, or else those of the one group its start added for them
+        (`fresh_groups`), ahead of its first catch-all. Its groups as they are where the record holds no such
+        claims, which the resume then refuses as another partition (`dew.config.partitioned`)."""
+        named = self.param_groups
+        claiming = [index for index, group in enumerate(named) if group.fresh]
+        if not claiming:
+            at = next((index for index, group in enumerate(named) if "*" in group.patterns), len(named))
+            added = recorded[at] if len(recorded) == len(named) + 1 else None
+            taken = {group.name for group in named}
+            return self if added is None or added.name in taken else self._claiming(added.patterns)
+        if len(recorded) != len(named):
+            return self
+        claims: set[tuple[str, ...]] = set()
+        for index in claiming:
+            own, held = named[index].patterns, recorded[index]
+            cut = len(held.patterns) - len(own)
+            if held.name != named[index].name or cut <= 0 or held.patterns[cut:] != own:
+                return self
+            claims.add(held.patterns[:cut])
+        return self._claiming(claims.pop()) if len(claims) == 1 else self
+
+    def _claiming(self, claims: tuple[str, ...]) -> OptimConfig:
+        """`claiming` by the patterns that claim what the run draws fresh (`_claims`)."""
         if claims and any(not group.fresh and group.patterns[:len(claims)] == claims
                           for group in self.param_groups):
             return self
         groups = self.fresh_groups() if claims else self.param_groups
         # An ungrouped decay's mask moves into the groups it is now (`fresh_groups`).
         masked = None if claims else self.decay_mask
-        return dataclasses.replace(self, param_groups=groups, decay_mask=masked).with_fresh(modules, leaves)
+        return dataclasses.replace(self, param_groups=groups, decay_mask=masked)._with_claims(claims)
 
     def with_fresh(self, modules: Sequence[str], leaves: Sequence[str] = ()) -> OptimConfig:
         """This config with each group that claims the fresh modules (`ParamGroup.fresh`) matching the
@@ -2397,7 +2427,10 @@ class OptimConfig:
         drew fresh (`Pretrained.with_model`), ahead of its own patterns: the groups a run records and trains
         in, what it drew fresh beside a loaded base (`Objective.fresh_modules`). Refused where such a group
         then matches nothing, in a run that draws nothing fresh."""
-        claimed = _claims(modules, leaves)
+        return self._with_claims(_claims(modules, leaves))
+
+    def _with_claims(self, claimed: tuple[str, ...]) -> OptimConfig:
+        """`with_fresh` by the patterns that claim what the run draws fresh (`_claims`)."""
         groups = []
         for group in self.param_groups:
             if group.fresh:

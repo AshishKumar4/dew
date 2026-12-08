@@ -1763,10 +1763,11 @@ class RunConfig:
         named ones with the fresh group beside them, or none named, the default groups
         (`OptimConfig.fresh_groups`). A resumed run that names no groups trains in those its record names,
         as its optimizer state holds them; where its record names none, in those it takes now. One that
-        names some trains in its own, their rates and a bounded group's interval as it states them. Each
-        is refused where their names, patterns or which of them are bounded are not the record's, which
-        shape the optimizer state it resumes (`partitioned`). Every process agrees on the groups before any
-        records them."""
+        names some trains in its own, their rates and a bounded group's interval as it states them, claiming
+        what its start drew fresh as its record holds it (`OptimConfig.resuming`), so the command that
+        started it resumes it, whatever its resumed objective draws. Each is refused where their names,
+        patterns or which of them are bounded are not the record's, which shape the optimizer state it
+        resumes (`partitioned`). Every process agrees on the groups before any records them."""
         def resolved() -> JSON:
             named = self.optim.param_groups
             checkpoints = self.trainer.checkpoints(name)
@@ -1775,10 +1776,12 @@ class RunConfig:
                 self.trainer.resume) is not None and saved.exists() else None
             # The record's own groups where the run names none, else its own; either claims what the run
             # draws fresh, or is refused where it draws none, as a `Trainer` given the config takes them
-            # (`OptimConfig.claiming`), which then finds them claimed.
+            # (`OptimConfig.claiming`), which then finds them claimed. Its own on a resume claim what its
+            # start drew, as its record holds the claims (`OptimConfig.resuming`).
             chosen = recorded if recorded and not named else named
-            claimed = dataclasses.replace(self.optim, param_groups=chosen).claiming(
-                *objective.fresh_trained())
+            optim = dataclasses.replace(self.optim, param_groups=chosen)
+            claimed = (optim.resuming(recorded) if recorded is not None and named
+                       else optim.claiming(*objective.fresh_trained()))
             if recorded is not None and partitioned(claimed.param_groups) != partitioned(recorded):
                 raise ValueError(f"run {name!r} resumes an optimizer state partitioned by the groups "
                                  f"{partitioned(recorded)} (names, patterns and whether each is bounded), "

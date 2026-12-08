@@ -10,6 +10,7 @@ import pytest
 from model_support import attending
 from test_optim import assert_updates_as
 
+from dew.nn.backbones.decoder_stack import Loop
 from dew.nn.cross_attention import CrossAttention, crossing
 from dew.optim import FRESH_LEARNING_RATE, Adam, OptimConfig, ParamGroup, param_labels
 
@@ -144,4 +145,49 @@ def test_a_run_resumes_its_groups_where_its_record_holds_a_chain_only_its_python
     trained(held, tmp_path, "held", trainer=SAVING)
     assert int(trained(held, tmp_path, "held", trainer={**SAVING, "steps": 2})[0].step) == 2
 
+
+def launched(run, root, name: str, named: tuple[ParamGroup, ...], steps: int):
+    """`run` naming `named` groups, trained under `name` to `steps` as its command line trains it: a launch
+    after the first resumes the step it saved from that step's own declaration (`RunConfig.resumed_own`),
+    so its objective draws nothing fresh beside a loaded base."""
+    from run_kinds import trained
+
+    grouped = dataclasses.replace(run, optim=dataclasses.replace(run.optim, param_groups=named))
+    return trained(grouped, root, name, trainer={**SAVING, "name": name, "steps": steps})[0]
+
+
+@pytest.mark.mesh(devices=8)
+def test_the_command_that_started_a_run_naming_a_fresh_group_resumes_it(tmp_path):
+    """A decision run naming a group that claims what it draws fresh (`ParamGroup.fresh`), launched again
+    as it started, resumes its own step in the groups its record holds: its resumed objective draws nothing
+    fresh, and its groups claim what its start drew as the record holds it (`OptimConfig.resuming`, row
+    15973). Groups of another partition are refused."""
+    run = dataclasses.replace(context_run(tmp_path), validation=None)
+    launched(run, tmp_path, "named", (FRESH, BASE), 1)
+    recorded = groups(tmp_path, "named")
+    assert int(launched(run, tmp_path, "named", (FRESH, BASE), 2).step) == 2
+    assert groups(tmp_path, "named") == recorded
+    renamed = ParamGroup("rest", ("*",), decay_norms_and_biases=False)
+    with pytest.raises(ValueError):
+        launched(run, tmp_path, "named", (FRESH, renamed), 3)
+
+
+@pytest.mark.mesh(devices=8)
+def test_the_command_that_started_a_run_whose_named_glob_holds_its_loops_drawn_leaves_resumes_it(tmp_path):
+    """A decision run whose loop draws its θ beside the loaded backbone (`Pretrained.with_model`) and
+    whose named group claims θ by a pattern of its own trains its fresh head in the group its start added
+    for what it drew (`OptimConfig.fresh_groups`), θ in its own; launched again as it started, it resumes
+    its own step in those groups (row 15973)."""
+    run = dataclasses.replace(context_run(tmp_path), validation=None, context=None, lora=None,
+                              loop=Loop(2, step_norm=False, layers=(1, 3), implicit=True))
+    looping = ParamGroup("fresh", ("*loop_theta",), learning_rate_multiplier=MULTIPLIER,
+                         decay_norms_and_biases=False)
+    started = launched(run, tmp_path, "looped", (looping, BASE), 1)
+    recorded = groups(tmp_path, "looped")
+    labels = labelled(recorded, started.variables["params"])
+    assert {label for path, label in labels.items() if path[-1] == "loop_theta"} == {"fresh"}
+    assert {label for path, label in labels.items() if path[0] == "head"} == {recorded[1].name}
+    assert [group.name for group in recorded] == ["fresh", recorded[1].name, "base"]
+    assert int(launched(run, tmp_path, "looped", (looping, BASE), 2).step) == 2
+    assert groups(tmp_path, "looped") == recorded
 
