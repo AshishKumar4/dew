@@ -4,27 +4,28 @@ fusing is the cheaper.
 
 The compile-time pass (`program._rewritten`) hands each body here after its algebra: the compile point at
 which a plain JAX program gets the template (row 3450). Each matrix product of the body the template takes
-(`Form`: a `dot_general` of rank-2 operands, x @ W, dy @ Wᵀ or a kernel gradient's xᵀ @ dy; a
-`ragged_dot_general` of each group's rows, an MoE's; floating operands, no batch) and the elementwise
-equations that follow it, up to the first equation outside them that reads one of their values, with the
-broadcasts only they read of their captured operands (a bias's), are one region (`_regions`), a product
-alone among them: its inputs the values it reads from before it, its outputs the values read after it. A
-product whose left operand is its rows (x @ W, dy @ Wᵀ, a group's rows) takes as its prologue the elementwise
-equations of the operand's shape that make it, back to a value of another shape or another kind (an RMSNorm's
-row statistic, a reduction, stays outside, a captured input; its normalization, x · inv · scale and its cast,
-the prologue), with the broadcasts only they read: replayed in the region, and removed from the program where
-nothing else reads them (q, k and v projections of one normalized row each replay it, and the row it made
-then goes unread). A
-region is substituted where its launch is the template's, its selector's choice (`grouped_matmul.DECLARED`,
-or a call's, `generation.chosen`), and where it has an epilogue, where the template takes it and its price
-says fused wins (`_takes`): its equations replaced by one nested program of its replay (`_replayed`, written
-where its first reader stood, `_spliced`). Only regions with a prologue or epilogue to fuse go through
+(`Form`: a `dot_general` of rows, x @ W, dy @ Wᵀ or a kernel gradient's xᵀ @ dy; a `ragged_dot_general`
+of each group's rows, an MoE's; floating operands, no batch) and the elementwise equations that follow it,
+up to the first equation outside them that reads one of their values, with the broadcasts only they read of
+their captured operands (a bias's), are one region (`_regions`), a product alone among them: its inputs the
+values it reads from before it, its outputs the values read after it. A product of rows held in several axes
+(a model's `[batch, sequence, features]` projection, as Dew's layers trace them) is its region alone, the
+template's over its rows flattened. A product whose left operand is its rows (x @ W, dy @ Wᵀ, a group's
+rows) takes as its prologue the elementwise equations of the operand's shape that make it, back to a value
+of another shape or another kind (an RMSNorm's row statistic, a reduction, stays outside, a captured input;
+its normalization, x · inv · scale and its cast, the prologue), with the broadcasts only they read: replayed
+in the region, and removed from the program where nothing else reads them (q, k and v projections of one
+normalized row each replay it, and the row it made then goes unread). A region is substituted where its
+launch is the template's, its selector's choice (`grouped_matmul.DECLARED`, or a call's,
+`generation.chosen`), and where it has an epilogue, where the template takes it and its price says fused
+wins (`_takes`): its equations replaced by one nested program of its replay (`_replayed`, written where its
+first reader stood, `_spliced`). Only regions with a prologue or epilogue to fuse go through
 `fused_gemm.fused`, with their product lowered as `fused_gemm.product`; bare products (`gemm.gemm`) and
 kernel gradients (`gemm.gemm_t`, with any consumers after them in XLA) call their replay directly (`_fusing`)
-and skip `fused_gemm.fused`. Every
-other region, and every body with none, is kept as traced: the body itself, so an unchanged body keeps its
-identity (`program._within`'s). A region's decision is held by its structure
-and the context it was weighed in (`_decided`), so every layer of a stack, and every retrace, weighs it once.
+and skip `fused_gemm.fused`. Every other region, and every body with none, is kept as traced: the body
+itself, so an unchanged body keeps its identity (`program._within`'s). A region's decision is held by its
+structure and the context it was weighed in (`_decided`), so every layer of a stack, and every retrace,
+weighs it once.
 A softmax attention, RMSNorm or SwiGLU is written as Dew's call where the e-graph proves the region computes
 it and a kernel of Dew's takes it (`recognize`), through the same splice (`_spliced`): attention first, so a
 product inside it is none of the products' regions, the norms after the products, so an epilogue's norm is
@@ -374,10 +375,6 @@ class Form(NamedTuple):
 FORWARD = Form(transpose_rhs=False, transpose_lhs=False, grouped=False)
 """x @ W: rows by depth times depth by columns."""
 
-DENSE_FORMS = {((1,), (0,)): FORWARD, ((1,), (1,)): FORWARD._replace(transpose_rhs=True),
-               ((0,), (0,)): FORWARD._replace(transpose_lhs=True)}
-"""A rank-2 `dot_general`'s contracted axes, no batch axes, to its form: x @ W, dy @ Wᵀ and xᵀ @ dy."""
-
 GROUPED_FORMS = {RaggedLayout.ROWS: FORWARD._replace(grouped=True),
                  RaggedLayout.ROWS_TRANSPOSED: FORWARD._replace(transpose_rhs=True, grouped=True),
                  RaggedLayout.GROUPS: FORWARD._replace(transpose_lhs=True, grouped=True)}
@@ -390,12 +387,14 @@ PRODUCTS = (jax.lax.dot_general_p, jcore.primitives.ragged_dot_general_p)
 
 
 def product_form(equation: jcore.JaxprEqn) -> Form | None:
-    """`equation`'s form as a product the template takes (`Form`): a `dot_general` of rank-2 operands (x @ W,
-    dy @ Wᵀ, xᵀ @ dy) or a `ragged_dot_general` of rows ragged by group (`GROUPED_FORMS`), each of floating
-    operands, no batch axes; None for any other equation (an integer product is XLA's own,
-    `fused_gemm.product`), and of one dtype: the template casts its right operand to its left's
-    (`gemm.gemm`), so a product of two dtypes stays JAX's, which multiplies each as it is (a float16 of 2^-8
-    by a bfloat16 of 2^16 cast to float16 is infinite)."""
+    """`equation`'s form as a product the template takes (`Form`): a `dot_general` of rows held in one or
+    more leading axes (x @ W and dy @ Wᵀ, the left operand's last axis contracted with a matrix's; xᵀ @ dy,
+    every row axis of both contracted), as a model's `[batch, sequence, features]` projections are traced,
+    or a `ragged_dot_general` of rows ragged by group (`GROUPED_FORMS`), each of floating operands, no batch
+    axes; None for any other equation (an integer product is XLA's own, `fused_gemm.product`), and of one
+    dtype: the template casts its right operand to its left's (`gemm.gemm`), so a product of two dtypes
+    stays JAX's, which multiplies each as it is (a float16 of 2^-8 by a bfloat16 of 2^16 cast to float16 is
+    infinite)."""
     primitive = equation.primitive
     if primitive not in PRODUCTS:
         return None
@@ -404,12 +403,35 @@ def product_form(equation: jcore.JaxprEqn) -> Form | None:
         return None
     if primitive is jax.lax.dot_general_p:
         (left, right), batch = equation.params["dimension_numbers"]
-        if batch != ((), ()) or any(len(_shape(var)) != 2 for var in equation.invars):
+        lhs, rhs = (_shape(var) for var in equation.invars)
+        if batch != ((), ()) or len(lhs) < 2:
             return None
-        return DENSE_FORMS.get((tuple(left), tuple(right)))
+        if len(rhs) == 2 and tuple(left) == (len(lhs) - 1,) and tuple(right) in ((0,), (1,)):
+            return FORWARD._replace(transpose_rhs=tuple(right) == (1,))
+        rows = tuple(range(len(lhs) - 1))
+        if len(rhs) == len(lhs) and tuple(left) == tuple(right) == rows and lhs[:-1] == rhs[:-1]:
+            return FORWARD._replace(transpose_lhs=True)
+        return None
     layout = ragged_layout(len(_shape(equation.invars[0])), len(_shape(equation.invars[1])),
                            equation.params["ragged_dot_dimension_numbers"])
     return None if layout is None else GROUPED_FORMS[layout]
+
+
+def _flattens(equation: jcore.JaxprEqn, form: Form) -> bool:
+    """Whether the rows a product of `form` holds in several axes (`product_form`) merge into one as its
+    operands are laid out (`_product`): no axis of either is empty, a product of no rows or depth having no
+    work to launch, no row axis but the first is placed on a mesh axis, as JAX merges a placed axis into
+    another only as the major one (an Explicit sequence axis beside an unplaced batch in a partly manual
+    map), and none is held reduced or unreduced over a mesh axis, a contract no flattening keeps: each such
+    product stays as written, every placement its own."""
+    if any(0 in _shape(var) for var in equation.invars):
+        return False
+    for var in equation.invars if form.transpose_lhs else equation.invars[:1]:
+        spec = forms.aval(var).sharding.spec
+        if spec.reduced or spec.unreduced or any(
+                entry is not None for entry in spec.partitions[1:len(_shape(var)) - 1]):
+            return False
+    return True
 
 
 def _shape(atom) -> tuple[int, ...]:
@@ -621,14 +643,23 @@ def _regions(index: Index) -> list[Region]:
     """Each product of `jaxpr` (`product_form`), its prologue (`_prologue`) and the elementwise equations
     after it that read its values, each of the product's shape over operands that follow its tiles
     (`_elementwise`), up to the first equation outside them that reads one of their values, with the layout
-    equations of its captured operands that no other equation reads (`CAPTURED`). A prologue's equation
-    nothing outside the region reads is replaced with it (`Region.places`); one something else reads stays in
-    the program too."""
+    equations of its captured operands that no other equation reads (`CAPTURED`); a product of rows held in
+    several axes alone. A prologue's equation nothing outside the region reads is replaced with it
+    (`Region.places`); one something else reads stays in the program too."""
     jaxpr, escaping = index.jaxpr, index.escaping
     found: list[Region] = []
     claimed: set[int] = set()
     for start, equation in enumerate(jaxpr.eqns):
         if (form := product_form(equation)) is None or start in claimed:
+            continue
+        if not form.grouped and len(_shape(equation.invars[0])) > 2:
+            # A product of rows held in several axes (a model's `[batch, sequence, features]`) is the
+            # template's over its rows flattened (`_product`), alone: its neighbours stay as written, XLA's
+            # beside the launch, as no stage of the fuser's reads a value laid back over the rows.
+            (out,) = equation.outvars
+            if _flattens(equation, form) and (index.readers.get(out) or out in escaping):
+                found.append(Region((start,), region_inputs(jaxpr, (start,)), (out,), start + 1, start, form))
+                claimed.add(start)
             continue
         prologue = _prologue(index, start, claimed, form)
         shape = _shape(equation.outvars[0])
@@ -732,9 +763,15 @@ def _product(form: Form, operands: list, precision, out_dtype, fused_gemm, *,
     after it in XLA), whose dense product is its one group's."""
     from dew.nn.kernels import gemm
 
+    lhs, rhs, *sizes = operands
+    if not form.grouped and lhs.ndim > 2:
+        # Rows held in several axes (`product_form`): the product of them flattened, laid back over them.
+        rows, depth = lhs.shape[:-1], lhs.shape[-1]
+        rhs = rhs.reshape(-1, rhs.shape[-1]) if form.transpose_lhs else rhs
+        made = _product(form, [lhs.reshape(-1, depth), rhs], precision, out_dtype, fused_gemm, direct=direct)
+        return made if form.transpose_lhs else made.reshape(*rows, made.shape[-1])
     assumed = generation.assumption()
     interpret_on_cpu = assumed is not None and assumed.interpreted
-    lhs, rhs, *sizes = operands
     if form.transpose_lhs:
         made = gemm.gemm_t(lhs, rhs, sizes[0] if form.grouped else None, out_dtype=out_dtype,
                            precision=precision, interpret_on_cpu=interpret_on_cpu)
