@@ -72,7 +72,7 @@ from dew.nn.kernels.templates.recurrence.table import (
     turn_load_scale,
 )
 from dew.nn.kernels.templates.resources import largest_live_set
-from dew.nn.precision import compensated_sum, issued_total
+from dew.nn.precision import compensated_sum, issued_total, two_product
 
 
 def fast_backward_form(delta: bool, rounded: bool, dtype, *, per_key: bool = False,
@@ -383,10 +383,49 @@ def _key_kept_backward(run, operands: tuple, laid_do, dht, tiles: Tiles, starts,
 
 
 def _grouped_takes(call: Call) -> bool:
-    """Whether the grouped read's Triton kernels (`ssd_grouped`, `mamba_ssd.grouped_read_grads`) take
-    `call`'s physical widths: its keys', values' and chunk's each a power of two, which their tiles load
+    """Whether the grouped read's Triton kernels (`_grouped_read_gradients`' `mamba_ssd.grouped_read_grads`)
+    take `call`'s physical widths: its keys', values' and chunk's each a power of two, which their tiles load
     whole; a padded value head of 80 or 96 keeps the Mosaic read."""
     return all(n & (n - 1) == 0 for n in (call.width, call.value_width, call.chunk))
+
+
+def _grouped_read_gradients(run, dy, leaving):
+    """mamba_ssm's group-major SSD read adjoints on the walk's saved boundaries (`_grouped_takes`): dB and dC
+    in separate grouped programs (`mamba_ssd.grouped_read_grads`), then their shared d(C Bᵀ) products added.
+    The chunks are contiguous (one unpacked sequence); the state planes stay split, no residual joined before
+    its bf16 product; only the scalar dA reads the boundary trace and the compensated natural-log prefix."""
+    from dew.nn.kernels import mamba_ssd
+
+    call = run.call
+    heads, groups = call.heads, call.heads // call.group
+    width, values, length = call.width, call.value_width, call.rows
+
+    def tokens(x, count, columns):
+        return x.reshape(1, length, count, columns)
+
+    def planes(x, shape):
+        return tuple(p[None] for p in x.reshape(shape.parts, call.chunks, heads, width, values))
+
+    entered = planes(run.h, call.memories)
+    future = planes(leaving, call.gradient_memories)
+    q, k = tokens(run.q, groups, width), tokens(run.k, groups, width)
+    x, do = tokens(run.v, heads, values), tokens(dy, heads, values)
+    dt = run.beta[None]
+    hi, lo = run.prefix
+    ln2 = np.float32(np.log(2.))
+    logs, err = two_product(hi, jnp.full_like(hi, ln2), bit_split=True)
+    low = err + (hi * np.float32(np.log(2.) - float(ln2)) + lo * ln2)
+    prefix = (logs[None], low[None])
+    grads = mamba_ssd.grouped_read_grads(x, dt, prefix, k, q, do, entered, future,
+                                         chunk=call.chunk, interpret=call.interpret)
+    dc, db, dcb, prev, after, intra = grads
+    ds = dcb.transpose(0, 1, 3, 2, 4).reshape(length, groups * call.chunk)
+    # The gate prefix derivative across an entire chunk reads just the two leading state planes, like the
+    # memory's own reduction; each key block's partial is left for its existing sum.
+    trace = (entered[0].astype(jnp.float32) * future[0].astype(jnp.float32)).sum(-1)
+    memory = trace.reshape(call.chunks, heads, width // call.block, call.block).transpose(2, 1, 0, 3)
+    return (dc.reshape(length, -1), db.reshape(length, -1), None, prev, after,
+            memory.reshape(-1, heads, call.chunks * call.block), ds, intra.reshape(heads, length))
 
 
 def _read_gradients(run, do, dv, dh, *, grouped):
@@ -394,8 +433,7 @@ def _read_gradients(run, do, dv, dh, *, grouped):
     independent alternatives to the generic separately stored score gradient."""
     call = run.call
     if grouped:
-        from dew.nn.kernels.templates.recurrence.ssd_grouped import read_gradients
-        return read_gradients(run, do, dh)
+        return _grouped_read_gradients(run, do, dh)
     if call.fuse_scores and _query_key_split(call)[0] == call.value_width:
         ds, pairs = None, None
     else:

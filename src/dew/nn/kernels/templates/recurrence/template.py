@@ -49,10 +49,10 @@ def _rate_schedule(ba, training) -> tuple[Literal['both', 'entered'], bool]:
     """A bf16 SSD training call's boundary schedule (`Tiles.rate_boundary`, `Tiles.grouped_read`): its
     entered memories alone in two limbs ('entered'), the rate's gradient reading both of each boundary's
     (`mainloop.Call.gradient_memories`), and its dB/dC read group-major over the state planes in place
-    (`ssd_grouped`, where its kernels take the call's widths, `mainloop_backward._grouped_takes`); every
-    other call both limbs, no grouped read. A property of the call's form, not of a device or a shape: on par
-    with mamba_ssm, every leaf and dA as both limbs', its live bytes under mamba_ssm's own training peak
-    (kernel-templates.md's bar: time and peak against the best existing kernel)."""
+    (`mainloop_backward._grouped_read_gradients`, where its kernels take the call's widths, `_grouped_takes`);
+    every other call both limbs, no grouped read. A property of the call's form, not of a device or a shape:
+    on par with mamba_ssm, every leaf and dA as both limbs', its live bytes under mamba_ssm's own training
+    peak (kernel-templates.md's bar: time and peak against the best existing kernel)."""
     args = ba.arguments
     if (not training or _dtype(ba) != jnp.bfloat16 or args.get('delta', True)
             or not args.get('rounded') or args.get('apart') or args.get('values_gated')
