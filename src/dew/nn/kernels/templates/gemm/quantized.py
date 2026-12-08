@@ -139,11 +139,6 @@ class BlockCodec:
         return self.encode(*arrays)
 
 
-def quantize_epilogue(minifloat: bits.Minifloat):
-    """GEMM epilogue packing fp32 accumulators to `minifloat` codes (`bits.encode_form`, row 8547)."""
-    return BlockCodec(functools.partial(_quantized_epilogue, minifloat), 1)
-
-
 def _nvfp4_quantize_epilogue(acc: jax.Array, tensor_scale: jax.Array) -> tuple[jax.Array, jax.Array]:
     """GEMM epilogue quantizing each 16-column block of fp32 `acc` (`[rows, cols]`, `cols % 16 == 0`) to
     E2M1 nibbles and E4M3 block scales (broadcast over each 16-column block), each code its byte (uint8,
@@ -164,12 +159,6 @@ def _nvfp4_quantize_epilogue(acc: jax.Array, tensor_scale: jax.Array) -> tuple[j
     safe_each = jnp.where(pos, each, jnp.float32(1.0))
     scaled = jnp.where(pos, _divided(_divided(acc, ts), safe_each), jnp.float32(0.0))
     return encode_tile(scaled, bits.E2M1), scale_u32.astype(jnp.uint8)
-
-
-def quantize_nvfp4_epilogue():
-    """GEMM epilogue returning `(e2m1_nibbles, block_scales)` (each its bytes, uint8) for each 16-column
-    block at side operand `tensor_scale` via `bits.encode_form` inline PTX (rows 8547, 12037)."""
-    return BlockCodec(_nvfp4_quantize_epilogue, 16)
 
 
 def _mxfp8_quantize_epilogue(acc: jax.Array) -> tuple[jax.Array, jax.Array]:
@@ -629,7 +618,7 @@ def gemm_quantized(lhs: jax.Array, rhs: jax.Array, group_sizes: jax.Array | None
         ts = jnp.asarray(1.0 if tensor_scale is None else tensor_scale, jnp.float32)
         sides = (() if tensor_scale is None else (Side(jnp.broadcast_to(ts, (lhs.shape[0],)), ('rows',)),))
         out = gemm(lhs, rhs, group_sizes, transpose_rhs=transpose_rhs,
-                   epilogue=Hook(quantize_epilogue(minifloat), sides),
+                   epilogue=Hook(BlockCodec(functools.partial(_quantized_epilogue, minifloat), 1), sides),
                    out_dtype=jnp.uint8, precision=precision, interpret_on_cpu=interpret_on_cpu)
         assert isinstance(out, jax.Array)
         return jax.lax.bitcast_convert_type(out, minifloat_dtype(minifloat)), ts
@@ -652,7 +641,7 @@ def gemm_quantized(lhs: jax.Array, rhs: jax.Array, group_sizes: jax.Array | None
         # The one boundary every given scale passes, as `NvFp4Block.quantized`'s does.
         ts = bits.nvfp4_given_scale(1.0 if tensor_scale is None else tensor_scale)
         out = gemm(lhs, rhs, group_sizes, transpose_rhs=transpose_rhs,
-                   epilogue=Hook(quantize_nvfp4_epilogue(),
+                   epilogue=Hook(BlockCodec(_nvfp4_quantize_epilogue, 16),
                                  (Side(jnp.broadcast_to(ts, (lhs.shape[0],)), ('rows',)),)),
                    out_dtype=jnp.uint8, out_dtypes=(jnp.uint8, jnp.uint8),
                    precision=precision, interpret_on_cpu=interpret_on_cpu)

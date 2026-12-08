@@ -944,14 +944,6 @@ def _rms_backward(x_ref, scale_ref, gate_ref, mean_square_ref, dy_ref, stream_re
                     mask=columns < width)
 
 
-def _scale_sum(partial, correction):
-    """The programs' compensated parts summed over programs as compensated
-    pairs and read as every compensated sum is (`precision.summed_total`, one
-    XLA column reduction): the pair rounded once, or the programs' plain sum
-    where that reaches an infinity, whose residual is inf - inf."""
-    return summed_total((partial, correction), (0,))
-
-
 class _Sized(NamedTuple):
     """An output axis derived from `operands[operand]`'s `axis` at static size `size` (`Dim.sized`)."""
     operand: int
@@ -1185,7 +1177,9 @@ def _rms_backward_call(stream, scale, gate, mean_square, dy, ds, norm: _Norm):
         stored=norm.stored, after_cast=norm.after_cast, inverse_rounded=norm.inverse_rounded,
         activation=norm.activation, interpret=norm.interpret, weight_first=norm.weight_first,
         epilogue=_logical(norm, stream.shape).epilogue)
-    dscale = None if scale is None else _scale_sum(partial, correction)
+    # The programs' compensated parts summed over programs as compensated pairs (`precision.summed_total`):
+    # the pair rounded once, or the plain sum where that reaches an infinity, whose residual is inf - inf.
+    dscale = None if scale is None else summed_total((partial, correction), (0,))
     return dx.reshape(stream.shape), None if gate is None else dgate.reshape(gate.shape), dscale
 
 

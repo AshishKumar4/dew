@@ -107,11 +107,6 @@ class WindowLayout:
         """The 16-bit half of a group's meta (`Bf16Window.meta_halves`) its base is."""
         return 2 * self.base_word
 
-    @property
-    def escape_halves(self) -> tuple[int, ...]:
-        """The 16-bit halves of a group's meta its escapes are, in their slots' order."""
-        return tuple(2 * word + half for word in self.escape_words for half in (0, 1))
-
     def byte_depth(self, group, word, code):
         """The depth the byte plane gives word `word`'s byte `code` (`0..3`) of its `byte_block`-deep
         `group`: each byte's sixteen-depth slice holds the group's words in order, as a stage decode reads
@@ -183,7 +178,9 @@ def _decode_window_lanes(blocks: list[jax.Array], meta: jax.Array, group: int, a
         picked = jnp.sum(jnp.where(which == 2 * layout.meta_words * group + half, halves, 0), axis=1)
         return picked.astype(jnp.uint32)[:, None]
 
-    first, second, third, fourth = (column(half) for half in layout.escape_halves)
+    # The escapes' 16-bit halves of a group's meta, in their slots' order.
+    first, second, third, fourth = (column(2 * word + half) for word in layout.escape_words
+                                    for half in (0, 1))
     base, escapes = column(layout.base_half), (first | (second << 16), third | (fourth << 16))
     lanes = []
     for slice_ in range(packed_depth_slices(layout.group)):

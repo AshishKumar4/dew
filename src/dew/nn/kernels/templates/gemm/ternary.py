@@ -91,9 +91,6 @@ def ternary_weight_product(lhs: jax.Array, weights: TernaryWeights, group_sizes:
     run = functools.partial(gemm._interpreted, product, interpret_on_cpu)
     wide = gemm.interpreted_wide(interpret_on_cpu)
 
-    def run_dot(rows_bf16: jax.Array) -> jax.Array:
-        return run(rows_bf16, *operands)
-
     def factor_of(scale_arr: jax.Array) -> jax.Array:
         return scale_factor(jnp.asarray(scale_arr, jnp.float32), sizes, lhs.shape[0], weights.shape, dense)
 
@@ -105,7 +102,7 @@ def ternary_weight_product(lhs: jax.Array, weights: TernaryWeights, group_sizes:
 
     def ste_value(a: jax.Array, s: jax.Array) -> tuple[jax.Array, jax.Array]:
         x_q, peak_raised, shift = _quantize_activations_peak(a)
-        prod = precision.divided(run_dot(x_q), jnp.float32(127.0))
+        prod = precision.divided(run(x_q, *operands), jnp.float32(127.0))
         # A raised row's output lowered back by its shift, rounded once, past FTZ (`int8_epilogue`).
         factor = jnp.broadcast_to(factor_of(s), prod.shape)
         return int8_epilogue(prod, peak_raised[:, None], factor, shift[:, None]), prod
