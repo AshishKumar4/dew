@@ -270,10 +270,18 @@ class Work:
     """The L2 requests a body's element-wise reductions into global memory make (`red.global`, `atom.global`:
     mma.sync's dQ adds, `atomic_store_p`) where each lane reduces a 32-bit word or less (a scalar, a packed
     pair): a warp instruction's distinct 32-byte sectors its lanes reach (`inline_work._reduced`, read from
-    the code Mosaic GPU emits), at the rate its multiprocessor's requests reach L2's reduction input
-    (`Architecture.global_reduction_requests_per_clock`); their instructions' issue slots are `control`'s,
-    a TMA reduction's bytes `bulk_reductions` (row 14289: a rate in bytes priced a scalar add and a vector
-    one alike)."""
+    the code Mosaic GPU emits), at the rate its multiprocessor's requests reach L2's reduction input where
+    each sector's bytes are reduced whole (`Architecture.whole_reduction_requests_per_clock`, else
+    `global_reduction_requests_per_clock`), those of them filled in part (`partial_reductions`) priced the
+    rest of a half-filled sector's time; their instructions' issue slots are `control`'s, a TMA
+    reduction's bytes `bulk_reductions` (row 14289: a rate in bytes priced a scalar add and a vector one
+    alike)."""
+    partial_reductions: float = 0.0
+    """Of `global_reductions`, the requests whose sector the instruction's lanes fill only in part (an
+    mma.sync accumulator's 4 lanes' pairs, half a sector), each priced at
+    `Architecture.global_reduction_requests_per_clock` with its whole rate's share in `global_reductions`:
+    a subset, so an envelope of branches (`most`) keeps its every arm's requests and the larger arm's
+    partial ones."""
     pair_reductions: float = 0.0
     """The L2 requests of element-wise reductions into global memory whose lanes each reduce two 32-bit
     words (`.v2.f32`, PTX's `.vec_32_bit` adds of fp32 from sm_90; `.v2.bf16x2`), counted as
@@ -374,6 +382,7 @@ class Rates(NamedTuple):
     device: float | None
     l2: float | None
     reductions: float | None
+    partial_reductions: float
     pair_reductions: float | None
     bulk_reductions: float | None
     issue: float | None
@@ -429,6 +438,11 @@ def rates(target: targets.GpuTarget, *, device: bool) -> Rates:
     staged = target.vmem_rate if tpu else rate(None if held is None else held.shared_bytes_per_clock)
     vector = architecture.vector_per_clock
     lanes = vector / 2 if vector is not None and held is not None else vector
+    # Every element-wise reduction's request at a whole sector's rate, one filled in part the rest of the
+    # half-filled rate's time (`Work.partial_reductions`): none past it where the part states no whole rate.
+    half = architecture.global_reduction_requests_per_clock
+    whole = architecture.whole_reduction_requests_per_clock
+    rest = None if half is None or whole is None or whole == half else 1 / (1 / half - 1 / whole)
     issue = math.inf if device or held is None else rate(held.issue_per_clock)
     return Rates(tensor=tensor, tf32=rate(target.tensor_rate("tf32")), eight=eight,
                  cuda=rate(lanes), special=rate(architecture.exponentials_per_clock),
@@ -439,7 +453,7 @@ def rates(target: targets.GpuTarget, *, device: bool) -> Rates:
                  # A part with no measured L2 prices its rereads at none, as every part did before row
                  # 14180, rather than leave every candidate with rereads priced in part (`units`' second).
                  l2=(target.l2_rate or math.inf) if device else math.inf,
-                 reductions=rate(architecture.global_reduction_requests_per_clock),
+                 reductions=rate(whole or half), partial_reductions=rate(rest) or math.inf,
                  pair_reductions=rate(architecture.pair_reduction_requests_per_clock),
                  bulk_reductions=rate(architecture.l2_reduction_bytes_per_clock), issue=issue,
                  fused=rate(vector) if held is None else math.inf)
@@ -483,6 +497,7 @@ def units(work: Work, at: Rates) -> tuple[UnitSeconds, tuple[float, ...]]:
                # Element-wise and TMA reductions both reach L2's reduction input, each at its own rate; four
                # words a lane's requests at none, unmeasured (row 14289).
                "reductions": ((work.global_reductions, at.reductions),
+                              (work.partial_reductions, at.partial_reductions),
                               (work.pair_reductions, at.pair_reductions), (work.quad_reductions, None),
                               (work.bulk_reductions, at.bulk_reductions)),
                "issue": ((issued(work), at.issue),),

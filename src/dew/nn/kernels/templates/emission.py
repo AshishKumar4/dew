@@ -1239,8 +1239,9 @@ class _Counting:
         """An atomic update: into shared memory (`red.shared::cta`) its value's bytes; into device memory what
         Mosaic GPU's store emits (`inline_work.atomic_store_work`: L2 requests by width, bytes, instructions)
         of its value in its provenance's layout (`layouts`) stored to its destination's view (`_view`) at each
-        sector byte offset its origin may take, the most requests (a bound). Unpriced if no provenance names
-        the layout, the view is no strided slice of its buffer, or the store emits what no rule counts."""
+        sector byte offset its origin may take, their envelope where they count apart (`most`: a bound).
+        Unpriced if no provenance names the layout, the view is no strided slice of its buffer, or the store
+        emits what no rule counts."""
         params = equation.params
         ref, transforms, value = params["args_tree"].unflatten([atom.aval for atom in equation.invars])
         if not isinstance(ref, state_types.AbstractRef):
@@ -1262,10 +1263,9 @@ class _Counting:
         except inline_work.Uncounted as error:
             raise Unpriced(f"an atomic update of a {value.str_short()} emits what no rule counts: {error}") \
                 from error
-        # Its origins' counts alike, or the most of them: which origins its programs' starts take, and how
+        # Its origins' counts alike, or their envelope: which origins its programs' starts take, and how
         # often, its residues do not say (a bound).
-        return counts.pop() if len(counts) == 1 else max(each, key=lambda work: (
-            work.global_reductions + work.pair_reductions + work.quad_reductions))
+        return counts.pop() if len(counts) == 1 else most(each)
 
     def residue(self, held) -> tuple[int, int] | None:
         """An index's residues (`congruences`), `held` its atom and the value the count holds of it: the
