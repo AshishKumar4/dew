@@ -837,3 +837,22 @@ def test_inlined_row_copies_into_a_slots_first_rows_hold_their_reads_alone(rows,
     (events,), _ = programs(kernel, jnp.zeros((16, 64), jnp.bfloat16), jnp.zeros((16,), jnp.int32), threads=1)
     assert [event.kind for event in events if event.kind.startswith("cp_")][:2] == ["cp_copy", "cp_commit"]
     assert bool(ring_protocol.cp_async_violations(events)) == refused
+
+
+def test_an_inline_register_form_adds_no_events_to_its_kernels_program():
+    """An inline register form (`inline_forms`: a family's bf16 parts rounded natively, `satfinite_bf16`) is
+    each lane's own registers, so the checker reads its kernel (`programs`) as it reads the same kernel
+    converting portably: the same events. A form's inlined body is a plain function, which the checker refused
+    as a body it read no events of."""
+    from dew.nn.kernels.templates import inline_forms
+
+    def program(form):
+        def body(out_gmem):
+            value = plgpu.layout_cast(jnp.full((64, 64), 3.0, jnp.float32), plgpu.Layout.WGMMA)
+            out_gmem[...] = form(value)
+
+        kernel = plgpu.kernel(body, out_type=jax.ShapeDtypeStruct((64, 64), jnp.bfloat16))
+        return programs(kernel, threads=1)
+
+    assert program(functools.partial(inline_forms.satfinite_bf16, layout=plgpu.Layout.WGMMA)) == program(
+        lambda value: value.astype(jnp.bfloat16))
