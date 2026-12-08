@@ -57,7 +57,7 @@ from dew.nn.kernels.templates.attention_mosaic_scores import (
 def _coop_out_buffers(family: mosaic.Family, config: BackwardTiles, width: int, stages: int) -> int:
     """Output-add staging buffers per consumer in `_coop_allocations`: when a dedicated-producer ring family
     walks `stages >= 2` with chunked fp32 dQ adds, holding `douts` one deep frees a full tile stage for
-    ringed `out_smem` buffers (`RingFamily.added`, row 15735)."""
+    ringed `out_smem` buffers (`RingFamily.added`)."""
     columns = width // config.consumers
     chunk = stores.staged_columns(columns, (jnp.float32,))
     if (isinstance(family, ring_family.RingFamily) and family.bulk_exchange
@@ -270,13 +270,10 @@ def _load_shared_kv(family: mosaic.Family, k_ref, v_ref, k_smem, v_smem, loads, 
 @tuning.lowered_once(("walk",))
 def _coop_launch(query, key, value, dout, peak, total, anchor, delta, key_index, spans: _Spans | None, *,
                  walk: _Backward) -> tuple[jax.Array, jax.Array, jax.Array]:
-    """The fast form's one launch over shared keys (`BackwardTiles.shared_keys`): a program's `block_k` keys
-    of a key head resident, walked by the query tiles that see them, streamed with their output cotangents
-    through one ring its consumers read (`_coop_step`), under the first pass's D and the forward's
-    denominator; each consumer's share of the columns of dQ added a tile at a time, and of dK and dV into
-    its key head's own (`Family.added`, zeros: a key head's query heads add theirs; dK's and dV's zeros one
-    ref of both, `stacked.zeros`, row 3180).
-    Returns dQ `[B, Qp, H, D]`, dK and dV `[B, Kp, KV, D]`, fp32."""
+    """The fast form's shared-keys launch (`BackwardTiles.shared_keys`): one resident key block per program
+    walked by its reading query tiles (`_coop_step`), with each consumer adding its column share of dQ per
+    tile and dK/dV into one shared ref (`stacked.zeros`). Returns fp32 dQ `[B, Qp, H, D]` and dK/dV
+    `[B, Kp, KV, D]`."""
     batch, queries, heads, width = query.shape
     keys_padded, kv_heads = key.shape[1], key.shape[2]
     program, consumers = walk.program, walk.consumers

@@ -159,9 +159,9 @@ def _dq_step(walk: _Backward, operands: tuple, stats: tuple, coords_of, params_o
     def issued(*, masked_step: bool):
         # A tile every query sees whole (`masked_step` False) takes no mask; the row sums and the parts are
         # taken where the mask is read (`gradient.pulled`).
-        # Its places tiles on register-budgeted GPUs (`masked is None`): vector broadcasts took dQ 1.77 to
-        # 2.06 ms under sinks at width 64 (ET-HELD-h100, the config unchanged), its registers no fewer.
-        # Only the segmented TPU walk (`masked is not None`) passes `read` to skip unneeded coordinate tiles.
+        # Its places stay tiled on register-budgeted GPUs (`masked is None`), since scalar vector broadcasts
+        # add latency without lowering register pressure. Only the segmented TPU walk (`masked is not None`)
+        # passes `read` to skip unneeded coordinate tiles.
         coords = (coords_of(k_first) if masked is None
                   else coords_of(k_first, read=walk.places_read(masked=masked_step)))
         exponentials, _, cotangents, slopes, seen = _scores(

@@ -75,9 +75,8 @@ def _band_held(kinds: tuple[Kind, ...], config: Tiles | BackwardTiles) -> bool:
     """Whether every tile `config`'s launches read a band side of (`Kind.BAND`) lies within one of its
     origins' groups and wholly within its band or wholly past it: a program's query rows (its consumers')
     dividing `band.BAND_GROUP`, a tile's origin one scalar (`attention_mosaic_program._param`), and each key
-    tile dividing `band.BAND_ALIGN` (`band.band_column`: a 192-key tile from key 192 straddles an origin of
-    256, and read as past the band dropped keys 256 to 383's biases, head review), the forward's, the dQ
-    launch's and the dK/dV launch's own (`BackwardTiles.dkv`)."""
+    tile dividing `band.BAND_ALIGN` (`band.band_column`), across the forward, dQ, and dK/dV launches
+    (`BackwardTiles.dkv`)."""
     if Kind.BAND not in kinds:
         return True
     tiles = (config, config.dkv) if isinstance(config, BackwardTiles) else (config,)
@@ -87,12 +86,9 @@ def _band_held(kinds: tuple[Kind, ...], config: Tiles | BackwardTiles) -> bool:
 
 def _column_blocks_of(family: mosaic.Family, dtype, value_width: int) -> list[int | None]:
     """The value columns a forward launch walks at once, widest first: the whole (None), then halved while a
-    block stays whole swizzled columns, each block a launch (`Tiles.columns`), for a call no tile holds whole
-    (an fp32 call's parts at width 128 on an H100: 64 x 64 staged 283,744 bytes of its 232,448, one
-    consumer, et-fp32derive). A family that stages its operands swizzled takes a block at the narrowest
-    swizzle its staged dtype has (`swizzling.NARROWEST_SWIZZLE_BYTES`, `swizzling.swizzle_for`'s least: a
-    B200's scaled fp32 forward at width 128 holds 64 x 64 over 16 columns in 224 registers, where 32 spilled
-    176 bytes, et-sneedfp32c); one whose products read registers, its own unit (`Family.column_unit`)."""
+    block stays whole swizzled columns, each block a launch (`Tiles.columns`), for calls no tile holds whole.
+    A family staging operands swizzled steps down to `swizzling.NARROWEST_SWIZZLE_BYTES` at the staged dtype;
+    register-operand families step down to `Family.column_unit`."""
     whole = _width(value_width, family, dtype)
     # An fp32 call's operands stage as their bf16 parts (`MosaicForward.parts`).
     staged = jnp.bfloat16 if jnp.dtype(dtype) == jnp.dtype(jnp.float32) else dtype
@@ -105,9 +101,8 @@ def _planned_stages(family: mosaic.Family, scope_of: Callable[[int], resources.S
                     target: targets.GpuTarget, *, consumers: int, registers: int | None,
                     floor: int, most: int, resident: int) -> int:
     """Deepest ring in `[floor, most]` whose `scope_of(stages)` fits `target`'s share at `resident`
-    programs per SM via `resources.plan` (rows 10948, 10962, 10993), every register fact `target`'s whatever
-    GPU is in effect (an H100's backward deepened with an A100 in effect read the A100's setmaxnreg and
-    raised, row 12800)."""
+    programs per SM via `resources.plan`, with every register fact read under `target` rather than the
+    ambient GPU."""
     if most <= floor or not family.budgets_registers:
         return floor
     with generation.as_target(target):
@@ -164,19 +159,11 @@ def cheapest_category[T, K: Hashable](candidates: Sequence[T], price: Callable[[
 
 
 def _priced(target: targets.GpuTarget) -> targets.GpuTarget:
-    """The facts a derivation's priced choice reads on `target`: its generation's canonical part's
-    (`targets.TARGETS`) at `target`'s size (its multiprocessors and shared memory), as a launch's identity
-    reads it (`report._identity`), so the config a priced choice takes on one part is the one every part of
-    its generation and size takes (row 8372: a GH200's own prices took 64-key tiles where the H100's took 128
-    and named its kernels apart). A build of a stated part (`training.ahead.BuildTarget.device_kind`) prices
-    as one of its generation still: a run of a canonical build reads the part it runs on, and a part's own
-    facts priced there named a GH200's kernels apart from the H100 build it ran (row 13252, reopened).
-    Pricing alone: a launch's other schedule decisions that read a part's live facts
-    (`attention_mosaic_forward.rewalks_in_place`'s bandwidth and launch latency) still may differ. Its L2's
-    read plateau none: a part's own (`Measured.l2_bytes_per_second`), which no other part of its generation
-    reads (kernel-templates.md §6: a part no measurement names states none; Train 1508's F2, a Workstation
-    part priced at the Server Edition's L2). The canonical part's other measured facts it reads still (row
-    14210)."""
+    """The facts a derivation's priced choice reads on `target`: its generation's canonical part
+    (`targets.TARGETS`) at `target`'s size (multiprocessors and shared memory), matching `report._identity`
+    so every part of the same generation and size selects the same priced config. Drops part-specific
+    `l2_bytes_per_second` (kernel-templates.md §6) while keeping canonical measured rates; live schedule
+    choices outside pricing (`rewalks_in_place`) still read `target`'s own facts."""
     canonical = targets.TARGETS.get(target.generation)
     if canonical is None:
         return target
@@ -195,33 +182,16 @@ def _derived[Config: (Tiles, BackwardTiles)](family: mosaic.Family, dtype, held:
                                              least_held: Callable[..., int] = query_rows,
                                              choose: Callable[[list[Config]], Config] | None = None
                                              ) -> Config | None:
-    """A launch's config from its family's facts and the call's extents (design §7): its
-    consumers up to the family's count (`Family.consumers`, at most a launch's `most_consumers`)
-    which runs under its partner's products as the consumers take turns, FlashAttention-3's), else one (a
-    step issuing its products back to back, which turns only make wait); fewer where the `held` rows a
-    consumer accumulates (a forward's queries, a dK/dV launch's keys) fill fewer of the family's units; each
-    consumer's rows the family's unit (`_extents`' least: the rows its products cover, `Family.role_rows`, in
-    whole swizzled rows); the tile it walks the largest of its extents (`walks`: a backward's the family's
-    unit, `extents`, its walked tiles' weights and cotangents feeding products from registers, which at fewer
-    rows than the unit cross warps (fs-backward-specialized: mma.sync at 32-row shares, no relayout lowers);
-    a forward's `walked_extents`, a product's depth in whole swizzled rows) within the `walked` extent (at
-    least `least_walked(rows)`, the walked tile a consumer of `rows` rows takes at least) whose live set a
-    consumer's registers hold and
-    whose two stages the block holds (`fits`), two the ring's busy depth, a slot loading while one is read;
-    where its family's products read operands from registers, a tile its transposed streams staged at the
-    family's own swizzle do not fit fits them staged narrowest (`Tiles.narrow`), a wide stage's bandwidth
-    traded for the larger tile; fewer consumers where no tile of the family's count holds the block (a GPU
-    of a smaller one). Where an `overlapped` step's program runs one consumer on registers its family
-    budgets (no partner whose products a softmax runs under: a family of one, or a family whose products read
-    registers falling back to one, `wide`), its consumer's rows twice the unit too, each warp two of the
-    products' row tiles, FlashAttention 2's 128-row tile on one warpgroup, first among one consumer's tiles,
-    where its first key tile holds, each key tile's loads and fragments read once for twice the queries (an
-    A100 at width 128, 128 x 32 against 64 x 64, ptxas 250 and 189 registers spilling none; width 64, 128 x
-    64 against 64 x 128, two programs a multiprocessor against one, et-a100tile2); then the unit, then
-    fewer rows. `tiles(rows, walked, consumers)` builds the config; `rows` a consumer's where given
-    (a backward's `fewer_rows`), else `least_held`'s for the `held` rows: a forward's least query tile
-    (`query_rows`: the issuer's rows for a decode step's few), a backward's a role's rows (`_role_rows`).
-    None where no tile fits."""
+    """A launch's config from its family's facts and the call's extents (design §7): up to `Family.consumers`
+    (capped by `most_consumers`) when `overlapped`, else one; fewer where `held` rows fill fewer units.
+    Each consumer's rows start at the family's unit (`Family.role_rows`, in whole swizzled rows) and walk
+    the largest legal extent (`walks`: `extents` for backward register-fed tiles, `walked_extents` for
+    forward) within `walked` (at least `least_walked(rows)`) whose registers and stages satisfy `fits`,
+    trying narrow swizzle fallback (`Tiles.narrow`) on register-operand families. Single-consumer register-
+    budgeted `overlapped` launches also consider twice the unit height (FlashAttention-2's 128-row tile)
+    alongside the unit height when `choose` ranks them, before stepping down to fewer rows. `tiles(rows,
+    walked, consumers)` builds each candidate; `rows` fixes the consumer height, else `least_held` chooses
+    it (`query_rows` forward, `_role_rows` backward). Returns None if no tile fits."""
     unit = least_held(family, dtype, held) if rows is None else rows
     most = min(most_consumers(family, tiles(unit, family.rows, 1)), family.consumers) if overlapped else 1
     # Twice the unit a consumer where the program runs one: a family of one consumer, or a family whose
@@ -247,8 +217,7 @@ def _derived[Config: (Tiles, BackwardTiles)](family: mosaic.Family, dtype, held:
                     # 2 consumers' 128 pad none): the call's padding is a copy and its last tile wasted.
                     continue
                 # Each walked tile that fits, at its first staging, priced against the rest where `choose`
-                # prices: a larger tile is not the faster at every call (M-NA-11b-gh200: a T512 training
-                # walk of d128 with sinks at 64 x 128 took 72.80 us, at 64 x 64 47.49, the same residency).
+                # prices: a larger tile is not faster for every call shape.
                 for extent in walks(family, dtype, max(walked, least_walked(grp_rows))):
                     for narrow in stagings(family):
                         config = dataclasses.replace(tiles(grp_rows, extent, consumers), narrow=narrow)
@@ -263,9 +232,9 @@ def _derived[Config: (Tiles, BackwardTiles)](family: mosaic.Family, dtype, held:
 
     # The unit at the counts above one first (FlashAttention 3's consumers); then one consumer's heights:
     # twice the unit where `wide` and the held rows take it, padding them by no more than an eighth beyond
-    # the unit's, then the unit (priced together by `choose` so e.g. 64x64 can beat 128x32 on sm80, row
-    # 6216); then, for a call of fewer rows than a role's, fewer of them a tile at every count, its issuer's
-    # rows at least, where no tile of them all holds.
+    # the unit's, then the unit (priced together by `choose` so smaller tiles can win when cheaper); then, for
+    # a call of fewer rows than a role's, fewer of them a tile at every count, its issuer's rows at least,
+    # where no tile of them all holds.
     top = (held if rows is None and not family.budgets_registers
            else 2 * unit if wide else unit)
     heights = ([] if rows is not None or top <= unit else
@@ -283,19 +252,15 @@ def _derived[Config: (Tiles, BackwardTiles)](family: mosaic.Family, dtype, held:
 
 def _role_rows(family: mosaic.Family, dtype, held: int) -> int:
     """A backward launch's least held tile: a role's rows in whole swizzled rows (`extents`), however few
-    the call's keys. Its two launches transpose its tiles (`backward_family`: dQ's rows its queries, dK/dV's
-    its keys), so a side of fewer rows is both sides' (`fewer_rows`, `_sides`); the issuer's rows a forward
-    takes for a few queries (`query_rows`) gave a 16-token training step's keys 16 rows under 64 queries, and
-    neither launch lowered on mma.sync ("Cannot cast to layout" of the 16 key rows to the 64 a consumer's
-    fragments tile; at 32 tokens the one launch's "cannot relayout", et-detbwd)."""
+    the call's keys. Its two launches transpose tiles (`backward_family`), so a smaller row tile must be
+    shared across both sides (`fewer_rows`, `_query_walk`) rather than shrinking one side independently."""
     return extents(family, dtype, held)[-1]
 
 
 def _least_keys(family: mosaic.Family, rows: int) -> int:
     """The key tile a forward consumer of `rows` rows walks at least: a tile of fewer rows than a role's lays
     its warps along its keys, a whole 16-key product's columns each (`MosaicForward._launch_legal`), so a
-    call of fewer keys pads to them (a 3-query call's 16-row tile over its 3 keys derived only 32-key tiles,
-    each refused)."""
+    call of fewer keys pads to them."""
     return WARPGROUP_WARPS * 16 if rows < family.role_rows else 1
 
 
@@ -303,21 +268,17 @@ def _fewer_hooked(score_mod, family: mosaic.Family) -> bool:
     """Whether a backward of `score_mod` takes fewer rows a consumer than a role's on `family` (`fewer_rows`):
     a call of no score hook, or one whose family reads its products' fragments from registers
     (`Family.operands_in_registers`, mma.sync's), where `_score_logits` places query coordinates in the
-    accumulator's layout so row-indexed hooks (`q_pos[:, :1]`) lower at 32-row tiles too (rows 7279, 7280,
-    7360)."""
+    accumulator's layout so row-indexed hooks (`q_pos[:, :1]`) lower at 32-row tiles too."""
     return score_mod is None or family.operands_in_registers
 
 
-def _sides(rows: int, family: mosaic.Family, dtype, extent: int) -> tuple[int, ...]:
-    """A backward's walked tile of a consumer's `rows` below a role's (`fewer_rows`): whole multiples of them
-    and of its swizzled rows, a launch's walked tile the other's consumer rows (`extents`' bounds)."""
-    return tuple(side for side in walked_extents(family, dtype, extent) if side % rows == 0)
-
-
 def _query_walk(rows: int | None) -> Callable[..., tuple[int, ...]]:
-    """The query blocks a backward walks for a consumer of `rows` rows, largest first: a role's (None)
-    `extents`, fewer rows' (`fewer_rows`) `_sides`; its derivation's walk and its ladder's (`ladder`)."""
-    return extents if rows is None else functools.partial(_sides, rows)
+    """The query blocks a backward walks for a consumer of `rows` rows, largest first: `extents` for a full
+    role (None), else `walked_extents` filtered to multiples of `rows` (`fewer_rows`)."""
+    if rows is None:
+        return extents
+    return lambda family, dtype, extent: tuple(
+        side for side in walked_extents(family, dtype, extent) if side % rows == 0)
 
 
 def _columns_legal(ba: tokamax.BoundArguments, config: BackwardTiles, family: mosaic.Family, dtype) -> bool:
@@ -341,10 +302,8 @@ def _columns_legal(ba: tokamax.BoundArguments, config: BackwardTiles, family: mo
                 and (config.block_k // config.consumers) % narrowest == 0
                 and share % unit(q_width) == 0)
     # A width split among programs adds its dQ once, in no fused launch, each share whole swizzled rows
-    # and, where its family's products read their right operand's columns from a block staged at its
-    # whole width (`Family.operands_in_registers`), whole swizzle tiles of that block: an A100's accurate
-    # dQ under a score hook split 64 columns in two, its keys' 64-column tile sliced at 32, and failed to
-    # lower ("slice size (32) divisible by the tile size (64)", FS-A100CHECK1d, acchook3).
+    # and, where its family reads right-operand columns from a full-width staged block
+    # (`Family.operands_in_registers`), whole swizzle tiles of that block so slicing stays aligned.
     widths = [_width(ba.arguments[name].shape[-1], family, dtype) for name in ("query", "value")]
     units = [unit(width) for width in widths]
     return config.columns == 1 or (not config.fused and all(
@@ -368,7 +327,7 @@ def backward_price_work(
 ) -> tuple[tuple[bool, emission.Work, int, int | None, float], ...] | None:
     """Trace `hookless`'s backward launch at `config` and return `(is_dq, work, programs, held, warps)` per
     emitted kernel, cached across calls sharing the same hookless launch, typed operand signature
-    (`options.abstract_signature`), config, target and derivation contexts (`_cache.holding`, row 15913)."""
+    (`options.abstract_signature`), config, target and derivation contexts (`_cache.holding`)."""
     from dew.nn.kernels.options import abstract_signature
 
     work_key = (hookless, abstract_signature(operands), config, target, derivation_contexts())

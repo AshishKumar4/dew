@@ -1,7 +1,7 @@
 """The attention template's Mosaic GPU forward launch (`attention_mosaic_forward`'s, split by concern): a
 launch's grid and its program's place (`_placed`, `_program_views`), its key views (`_key_views`,
 `_paged_views`), its allocations' layout and entry (`_entry`), its program (`_program_of`, `declared`), its
-kernel body's roles (`_launch_body`: the consumers' walks and the producer's loads, `_per_role`, `_issuer`,
+kernel body's roles (`_launch_body`: the consumers' walks and the producer's loads, `_issuer`,
 `_correction`) and the launch itself (`_launched`, `_launch`), with its stated cost (`_launch_flops`). The
 consumers' walk and its steps are `attention_mosaic_forward`'s."""
 
@@ -235,15 +235,6 @@ def _query_view(family: mosaic.Family, q, row, rows, head, *, batch: int, parts:
                         for part in range(parts))
 
 
-def _parted_views(family: mosaic.Family, views: dict, named: dict, row, kv_head, *, batch: int,
-                  parts: int, kv_heads: int) -> dict:
-    """An fp32 call's stream views (`MosaicForward.parts`): each tile its parts' rows, a copy each from its
-    part's batch rows (`rings.viewed`'s pieces of refs), at the views' own block indices."""
-    return {name: (rings.Pieces(
-        ref.at[head_slice(family, part * batch + row, kv_head, slice(None), ref.dtype,
-                          width=ref_width(ref, kv_heads))]
-        for part in range(parts)), index)
-            for (name, (_, index)), ref in zip(views.items(), named.values(), strict=True)}
 def _entry(program: _Program, layout: fwd._Layout, body: Callable, allocations: tuple, *refs,
            queries: int, walk_rows: int | None) -> None:
     """A forward launch's kernel entry (`_launched`'s): its `body` in its scoped allocations and rings, where
@@ -365,7 +356,7 @@ def _launch_body(program: _Program, layout, spec: algebra.Forward, hooks: Hooks,
                                turn, streamed, block.first, read.spans, read.hooked,
                                (row, head, lax.div(head, group)), hooks=hooks, interpret=interpret)
                 return
-            written = _written_refs(refs.written, read)
+            written = (read.status, *read.into) if read.into is not None else refs.written
             # A block of the columns writes its own of the output's, the whole call's in place.
             column_offset = (pl.multiple_of(column * value_width, value_width)
                              if column is not None and read.into is not None else None)
@@ -406,11 +397,12 @@ def _launch_body(program: _Program, layout, spec: algebra.Forward, hooks: Hooks,
             # Where its consumers decide a second walk, the same steps again once any takes it.
             family.stream(streams, views, *own, again=refs.decided)
 
-        # Each role forms what it reads (`_placed`), one switch's branch (`exclusive`); a family scoping its
-        # products each consumer a branch of its own, its index static, so no selector of it stays live
-        # across the register move (a B200's dropping split forward's natural walk at width 128 spilled 20
-        # bytes, its warpgroup selector and walk bound held across setmaxnreg; none so; row 9526).
-        family.scheduled(consumers, _per_role(family, consumers, consumer), producer, exclusive=True,
+        # Each role forms what it reads (`_placed`) inside its exclusive branch; families scoping products
+        # specialize each consumer at its static index so selectors and walk bounds stay off register moves.
+        run_consumer = (functools.partial(mosaic.per_role, roles=consumers,
+                                          run=lambda role, index: consumer(index))
+                        if scopes_products(family) else consumer)
+        family.scheduled(consumers, run_consumer, producer, exclusive=True,
                          static_consumers=scopes_products(family),
                          issuer=_issuer(program, streams, refs, placed),
                          joined=joined, bodies=_correction(program, placed, value_width, joined))
@@ -429,15 +421,10 @@ def _launched(query, key, value, read: fwd._Read, *, hooks: Hooks, spec: algebra
               registers: int | None = None, value_columns: int | None = None, decides: bool = False,
               tmem_columns: int | None = None, products: tuple | None = None,
               total_value_width: int | None = None, query_trig: bool = False):
-    """`_launch`'s kernel launched on its operands and the arrays its programs read beside them (`read`, the
-    hooks' among them, `_Hooked`), its static `hooks` holding their arrays' shapes and dtypes in their place
-    (its functions a key's, which `tuning.holdable` reads), lowered once for every call of its static facts
-    and its operands' shapes and dtypes (`tuning.lowered_once`); `name` its kernel's (`mosaic.kernel` reports
-    it as the launch tracing it names it) and `registers` its consumer's, which it states with it
-    (`Family.kernel`). Not the target its config is derived for: its emission reads none of it but what the
-    launch's digest keys (`report._identity`'s generation and size), and a part's name and prices in its
-    static facts named its kernels apart on every part of a generation (an H100's build and a GH200's run,
-    row 8372)."""
+    """`_launch`'s kernel lowered once per static facts and operand shapes/dtypes (`tuning.lowered_once`).
+    `hooks` carries ShapeDtypeStructs in place of arrays, `name` identifies the kernel in reports, and
+    `registers` states its consumer register budget (`Family.kernel`). Target names and prices stay out of
+    static facts so devices of the same generation share one lowered kernel."""
     leaves, treedef = jax.tree.flatten(read)
     batch, queries, heads, width, value_width, keys_count, kv_heads = _extents(
         query, key, value, read, page=page, column_width=column_width, parts=parts)
@@ -495,7 +482,7 @@ def _launched(query, key, value, read: fwd._Read, *, hooks: Hooks, spec: algebra
     tmem_limit = (tmem_columns if tmem_columns is not None else generation.gpu_target().tmem_columns) or 0
     joined = placed_mod.correction_roles(family, consumers, tmem, tmem_limit)
     # Segment causal forwards into unmasked + masked loops whenever both segment bodies fit within the
-    # family's register budget (plus loop-boundary coordinates), or unconditionally on TPU (row 11997).
+    # family's register budget (plus loop-boundary coordinates), or unconditionally on TPU.
     segmented = (not family.budgets_registers
                  or (registers is not None
                      and registers + 2 * family.row_registers(block_q, jnp.int32)
@@ -558,14 +545,6 @@ def _persistent_programs(program: _Program, read: fwd._Read, key, kinds: tuple, 
         turns=not program.deferred and (not program.ahead if tiles.turns is None else tiles.turns)) else None
 
 
-def _per_role(family: mosaic.Family, consumers: int, consumer: Callable) -> Callable:
-    """`consumer(index)` as `family`'s roles run it: each consumer built at its static role where its issuer
-    scopes its product scratch, a role's own share (`Issuer.product_scratch`, tcgen05's)."""
-    if not scopes_products(family):
-        return consumer
-    return functools.partial(mosaic.per_role, roles=consumers, run=lambda role, index: consumer(index))
-
-
 def _issuer(program: _Program, streams, refs, placed: Callable) -> Callable | None:
     """The products' role where its family places them on one (`Issuer.places_on_role`): the walk's steps it
     streams (`_placed`), each product issued a step ahead of the consumer that reads it, each consumer's
@@ -591,8 +570,8 @@ def _issuer(program: _Program, streams, refs, placed: Callable) -> Callable | No
 
 def _correction(program: _Program, placed_at: Callable, value_width: int, joined: handoffs.Joined
                 ) -> dict[str, Callable]:
-    """The bodies of the planned `joined` correction roles (row 5368), each `Tcgen05Placed.correcting`, by
-    their names (`Family.scheduled`'s, which refuses a role left without one: row 9785)."""
+    """The bodies of the planned `joined` correction roles, each `Tcgen05Placed.correcting`, keyed by role
+    name (`Family.scheduled` requires a body for every joined role)."""
     family = program.family
     if not joined or not isinstance(family, placed_mod.Tcgen05Placed):
         return {}
@@ -601,15 +580,6 @@ def _correction(program: _Program, placed_at: Callable, value_width: int, joined
         *_, (lo, hi) = placed_at()
         family.correcting(lo, hi, value_width)
     return {role.name: body for role, _ in joined}
-
-
-def _written_refs(written: tuple, read: fwd._Read) -> tuple:
-    """The refs a forward program writes its outputs into (`_Block`'s views read them by place): its
-    launch's outputs, or the plain launch's held in place where it writes `into` them (its status place None,
-    `_Block.status`)."""
-    if read.into is not None:
-        return (read.status, *read.into)
-    return written
 
 
 def _persisted(program: _Program, streams, located: Callable, consumer: Callable, *, heads: int, batch: int,
@@ -715,7 +685,7 @@ def _program_views(program: _Program, refs, read: fwd._Read, *, peaks: bool, kv_
                    fresh: bool = False) -> tuple:
     """A forward program's place and the key views it streams (`_launched`'s): its batch row, the query head
     and column block of the values it walks (the block `read` names), and its key and value views
-    (`_key_views`; a peak walk's keys alone, an fp32 call's its parts', `_parted_views`) beside its score
+    (`_key_views`; a peak walk's keys alone, an fp32 call's parts stacked along batch) beside its score
     hook's parameters' that ride them (`score_views`, of `kinds`: a tile's at the program's query tile); its
     grid coordinates read where they are used where `fresh` (`Family.program_index`)."""
     family, tiles = program.family, program.tiles
@@ -724,11 +694,15 @@ def _program_views(program: _Program, refs, read: fwd._Read, *, peaks: bool, kv_
     column = None if read.block is None else family.scalar_of(read.block)
     named = ({"keys": refs.k} if peaks or program.value_columns is not None
              else {"keys": refs.k, "values": refs.v})
-    views = _key_views(family, named, row, lax.div(head, group), read.sources, read.table, page=page,
+    kv_head = lax.div(head, group)
+    views = _key_views(family, named, row, kv_head, read.sources, read.table, page=page,
                        block_k=tiles.block_k, column_block=column, kv_heads=kv_heads)
     if parts > 1:
-        views = _parted_views(family, views, named, row, lax.div(head, group), batch=batch, parts=parts,
-                              kv_heads=kv_heads)
+        views = {name: (rings.Pieces(
+            ref.at[head_slice(family, part * batch + row, kv_head, slice(None), ref.dtype,
+                              width=ref_width(ref, kv_heads))]
+            for part in range(parts)), index)
+            for (name, (_, index)), ref in zip(views.items(), named.values(), strict=True)}
     if riding(family, kinds, "keys"):
         held = tiles.consumers * tiles.block_q
         tile = program.query_tile(queries // held, fresh=fresh)
