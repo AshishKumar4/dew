@@ -69,24 +69,6 @@ def run(root: Path, steps, data, loop: Loop = LOOP) -> DecisionRunConfig:
                              data=data, validation=None, loop=loop, passes=steps)
 
 
-def test_a_phased_decision_run_resumes_with_its_loops_passes_recomputed(tmp_path):
-    """A run stopped inside its second phase resumes with its loop's passes recomputed in the backward
-    (`Loop.remat`), memory alone, and its θ stated to start elsewhere (`Loop.theta_init`), which the
-    checkpoint's θ replaces (row 15398): the resume takes it and trains on through the phase from the
-    checkpoint's θ, where a change of what the run computes (its phases' passes) it refuses (row 5558)."""
-    data = phased(tmp_path)
-    trained(run(tmp_path, STEPS, data), tmp_path, "stopped", trainer={"steps": 3,
-                                                                      "checkpoint_every": 1})
-    recomputed = run(tmp_path, STEPS, data, dataclasses.replace(LOOP, remat=True, theta_init=0.5))
-    resumed, _ = trained(recomputed, tmp_path, "stopped", trainer={"steps": 4,
-                                                                   "checkpoint_every": 1})
-    assert int(resumed.step) == 4
-    assert not np.any(theta(resumed) == 0.5)
-    with pytest.raises(ValueError):
-        trained(run(tmp_path, (1, 3), data), tmp_path, "stopped", trainer={"steps": 5,
-                                                                           "checkpoint_every": 1})
-
-
 def phased(root: Path):
     return phases(Phase(asked(tickets(root, "first", "billing")), Steps(PHASE)),
                   Phase(asked(tickets(root, "second", "sales"))))
@@ -107,22 +89,8 @@ def theta(state) -> np.ndarray:
     return found
 
 
-def recorded(record, name: str):
-    """The value a run's record (`run.json`'s JSON) holds for its field `name`, wherever it states it."""
-    if isinstance(record, dict):
-        if name in record:
-            return record[name]
-        found = [recorded(value, name) for value in record.values()]
-    elif isinstance(record, list):
-        if len(record) == 2 and record[0] == name:
-            return record[1]
-        found = [recorded(value, name) for value in record]
-    else:
-        return None
-    return next((value for value in found if value is not None), None)
-
-
-def test_a_phased_runs_later_phase_compiles_ahead_as_the_run_lowers_it_at_its_boundary(tmp_path):
+def test_a_phased_decision_run_compiles_its_later_phase_ahead_and_resumes_with_its_loops_passes_recomputed(
+        tmp_path):
     """A run's later phases compile ahead through its record, trained by `dew train` with its target the
     phases after the first (`AheadTarget.phases`, `later_phases`, by the trainer's own key of each phase's
     batch), over its host's GPUs (here a serialized topology of eight compile-only H100s, as many as the run's
@@ -132,7 +100,13 @@ def test_a_phased_runs_later_phase_compiles_ahead_as_the_run_lowers_it_at_its_bo
     run compiling them on the device (row 6046), each said by its program (`CompiledAhead.untuned`). Into a
     file over the host's own topology, which a run takes, the step its resume would take is refused alike, not
     preparable until such a run has tuned it (`compiling.Untuned`): the program the prepare compiled for its
-    phase."""
+    phase.
+
+    The run stopped inside its second phase then resumes with its loop's passes recomputed in the backward
+    (`Loop.remat`), memory alone, and its θ stated to start elsewhere (`Loop.theta_init`), which the
+    checkpoint's θ replaces (row 15398): the resume takes it and trains on through the phase from the
+    checkpoint's θ, where a change of what the run computes (its phases' passes) it refuses (row 5558). One
+    stopped run serves both: its resume's lowering is refused before it trains."""
     from jax.experimental import topologies
 
     from dew.nn.kernels.generation import compile_only_gpus
@@ -172,3 +146,11 @@ def test_a_phased_runs_later_phase_compiles_ahead_as_the_run_lowers_it_at_its_bo
     assert isinstance(refused, compiling.Untuned)
     assert untuned["ahead"] == (program_digest(refused.lowered),)
     assert untuned["ahead"][0] in untuned["prepared"]
+
+    recomputed = run(tmp_path, STEPS, data, dataclasses.replace(LOOP, remat=True, theta_init=0.5))
+    again, _ = trained(recomputed, tmp_path, "stopped", trainer={"steps": 4, "checkpoint_every": 1})
+    assert int(again.step) == 4
+    assert not np.any(theta(again) == 0.5)
+    with pytest.raises(ValueError):
+        trained(run(tmp_path, (1, 3), data), tmp_path, "stopped", trainer={"steps": 5,
+                                                                           "checkpoint_every": 1})
