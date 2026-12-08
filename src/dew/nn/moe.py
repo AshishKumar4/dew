@@ -475,13 +475,15 @@ class Router(nn.Module):
         if self.logit_softcap is not None and not self.logit_softcap > 0:
             raise ValueError(f"logit_softcap is a positive cap on the gate logits, or None for none; got "
                              f"{self.logit_softcap}")
-        if (self.routing_block is None) != (self.block_experts is None):
-            raise ValueError("block routing names its block of tokens and the experts a block may use, "
-                             f"got routing_block={self.routing_block} and block_experts={self.block_experts}")
-        if self.routing_block is not None:
+        if self.routing_block is None or self.block_experts is None:
+            if self.routing_block is not None or self.block_experts is not None:
+                raise ValueError("block routing names its block of tokens and the experts a block may use, "
+                                 f"got routing_block={self.routing_block} and "
+                                 f"block_experts={self.block_experts}")
+        else:
             if self.routing_block < 1:
                 raise ValueError(f"routing_block counts a block's tokens, got {self.routing_block}")
-            if self.block_experts is None or not self.top_k <= self.block_experts <= self.num_experts:
+            if not self.top_k <= self.block_experts <= self.num_experts:
                 raise ValueError(
                     f"block_experts must hold the top_k of {self.top_k} and at most the "
                     f"{self.num_experts} experts, got {self.block_experts}")

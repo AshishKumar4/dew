@@ -459,9 +459,6 @@ class RMSNorm(nn.Module):
                                          self.scale_after_cast, self.fp32_statistics,
                                          implementation=self.implementation, axes=axes,
                                          activation=self.activation)
-        if x.shape[-1] % self.groups:
-            raise ValueError(f"a {x.shape[-1]}-wide norm splits into no {self.groups} equal groups")
-
         def grouped(value):
             return None if value is None else value.reshape(*value.shape[:-1], self.groups, -1)
 

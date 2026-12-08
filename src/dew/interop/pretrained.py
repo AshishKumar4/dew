@@ -1435,7 +1435,7 @@ def pipeline_axes(loaded: PretrainedPipeline) -> dict[tuple[str, ...], tuple[str
 def _wrapper_text_fields(config: Mapping[str, object], record: decoder_parts.WrapperFields,
                          max_seq_len: int | None) -> decoder_parts.DecoderFields:
     """Read the decoder fields a wrapper's text_config states, with the corrections
-    its own family makes to them (`hf_decoders.WRAPPER_LAYOUTS`' `TextCorrection`s).
+    its own family makes to them (`WRAPPER_FAMILIES`' layouts' `TextCorrection`s).
 
     Gemma 3 projects its logits without the causal-LM class's final tanh cap
     and attends its image spans both ways; Gemma 4 does the same on its
@@ -1453,7 +1453,7 @@ def _wrapper_text_fields(config: Mapping[str, object], record: decoder_parts.Wra
         text_fields["final_logit_softcap"] = None
     # What the wrapper adds to its decoder's kinds, which its writer takes back out
     # (`wrappers.uncorrected`): one declaration, both ways.
-    layout = decoders.WRAPPER_LAYOUTS.get(str(family))
+    layout = decoders.written_layout(str(family))
     if layout is not None:
         corrected(layout, text_config, text_fields)
     return text_fields
