@@ -58,7 +58,7 @@ from dew.nn.kernels.templates import (
 )
 from dew.nn.kernels.templates.cost import Stated
 from dew.nn.kernels.templates.product import Support
-from dew.nn.kernels.templates.rings import CLUSTER, Ref, besides, drain, loaded_once, released_once
+from dew.nn.kernels.templates.rings import CLUSTER, Ref, besides, drain, loaded_once, produced, released_once
 from dew.nn.kernels.templates.stores import Output, column_spans, written
 from dew.telemetry.instrumentation import MODEL_FLOPS
 
@@ -1800,7 +1800,7 @@ class Transport[Allocated, Opened](abc.ABC):
                              "differ: each role its launch was sized by runs its own body")
         schedule = self.role_schedule(consumers, floor, joined)
         # The producer and the issuer one unit each, of no index (`handoffs.Schedule.run`'s).
-        units = {"producer": producer, "issuer": issuer}
+        units = {"producer": produced(producer), "issuer": issuer}
         bodies = {"consumer": consumer, **bodies,
                   **{name: lambda index, body=body: body() for name, body in units.items()}}
         return schedule.run(exclusive=exclusive, static="consumer" if static_consumers else None,
