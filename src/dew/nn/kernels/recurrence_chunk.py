@@ -2361,7 +2361,7 @@ def selective_kernel(x, A, B, C) -> str:
 
 
 def selective_scan(x, dt, A, B, C, D, state, starts, *, portable: Callable, loads=None, stores=None,
-                   held: int = 0):
+                   held: int = 0, dt_bias=None):
     """Mamba's selective scan (`dew.nn.mixers.mamba.selective_scan`'s operands, `state` `[B, D, N]` or None)
     on the kernel its selector gives each product (`SELECTIVE`, `_per_product`): the recurrence template's
     scan, interpreted off a GPU (where a call names it), per shard of rows on a mesh (`manual_map`: B and C
@@ -2369,27 +2369,37 @@ def selective_scan(x, dt, A, B, C, D, state, starts, *, portable: Callable, load
     the portable math. A forked call (`loads`, `stores`, `held`, as `Chunk.loads` takes them, `state` `[B,
     S', D, N]` its table's given states) walks each document in place, taking its state up at its first
     token, on either: the template's walk over its table (`selective.Documents`) or the portable math's
-    (`portable`'s `forked`); its final state is the row's last.
+    (`portable`'s `forked`); its final state is the row's last. With `dt_bias` `[D]`, `dt` is the step's
+    pre-activation and the step `algebra.selective_step(dt, dt_bias)` (mamba_ssm's `delta_bias` with
+    `delta_softplus`), which the template's walks form as they read it (`selective.Scan.stepped`: no fp32
+    step in memory, row 15339) and the portable math and a forked walk before their scan.
     """
     forked = None
+    if dt_bias is not None and loads is not None:
+        # A forked walk takes its step formed.
+        dt, dt_bias = algebra.selective_step(dt, dt_bias), None
+    biased = dt_bias is not None
     if loads is not None:
         loads = jnp.asarray(loads, jnp.int32)
         forked = Forked(document_firsts(starts, loads.shape[1]), loads, jnp.asarray(stores, jnp.int32), None,
                         held)
     from .templates.recurrence import selective
 
-    def template(x, dt, A, B, C, D, state, *given):
+    def template(x, dt, A, B, C, D, *rest):
+        bias, (state, *given) = (rest[0], rest[1:]) if biased else (None, rest)
         if forked is not None:
             # A forked call's slots a row's (`Forked.walked`), its starts read into their firsts.
             return selective.SELECTIVE(x, dt, A, B, C, D, state, forked=forked.carrying(*given),
                                        interpret=generation.backend() != 'gpu')
-        return selective.SELECTIVE(x, dt, A, B, C, D, state, *(given or (None,)),
+        return selective.SELECTIVE(x, dt, A, B, C, D, state, *(given or (None,)), dt_bias=bias,
                                    interpret=generation.backend() != 'gpu')
 
-    def run(kernel, x, dt, A, B, C, D, state, *walked):
+    def run(kernel, x, dt, A, B, C, D, *rest):
+        bias, (state, *walked) = (rest[0], rest[1:]) if biased else (None, rest)
         if kernel != 'mosaic_gpu':
             laid = {} if forked is None else {'forked': forked.carrying(*walked)}
-            return portable(x, dt, A, B, C, D, state, starts, **laid)
+            step = dt if bias is None else algebra.selective_step(dt, bias)
+            return portable(x, step, A, B, C, D, state, starts, **laid)
         rows, _ = grouped_heads((*x.shape[:2], 1, x.shape[-1]), 1)
         three = P(rows, None, None)
         if forked is not None:
@@ -2398,10 +2408,13 @@ def selective_scan(x, dt, A, B, C, D, state, starts, *, portable: Callable, load
                      *forked.specs(rows, None))
             return manual_map(template, specs, (three, three))(*operands)
         held = state if state is not None else jnp.zeros((x.shape[0], x.shape[-1], A.shape[-1]), x.dtype)
-        operands = (x, dt, A, B, C, D, held, *([] if starts is None else [starts]))
-        specs = (three, three, P(None, None), three, three, P(None), three, P(rows, None))
+        biases = (bias,) if biased else ()
+        operands = (x, dt, A, B, C, D, *biases, held, *([] if starts is None else [starts]))
+        specs = (three, three, P(None, None), three, three, P(None), *(P(None),) * len(biases), three,
+                 P(rows, None))
         return manual_map(template, specs[:len(operands)], (three, three))(*operands)
 
-    # A and D (operands 2 and 5) are the call's parameters.
+    # A, D and the step's bias (operands 2, 5 and 6) are the call's parameters.
     return _per_product(SELECTIVE.bound(lambda product: selective_kernel(x, A, B, C)), run, x, dt, A, B, C, D,
-                        state, *(() if forked is None else forked.walked), parameters=(2, 5))
+                        *((dt_bias,) if biased else ()), state, *(() if forked is None else forked.walked),
+                        parameters=(2, 5, 6) if biased else (2, 5))
