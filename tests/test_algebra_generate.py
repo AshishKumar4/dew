@@ -54,6 +54,20 @@ def test_the_written_modules_are_what_generation_writes(on_its_platform):
     assert {name for found in made for name in found.declarations} == set(generate.DECLARATIONS)
 
 
+def test_a_compiled_ftz_replay_flushes_each_equation_before_the_next_reads_it():
+    """A candidate as an FTZ target computes it, compiled as the range check runs it (`generate._flushing`
+    under the compile point, the pass off): fp32's least normal halved is subnormal, flushed to zero, so
+    doubled it stays zero, never the least normal again as a compiler fusing the halving into the doubling
+    would leave it."""
+    from dew import algebra
+    from dew.nn.kernels import options
+
+    least = jnp.full((4,), np.finfo(np.float32).tiny, jnp.float32)
+    with algebra.passes(on=False):
+        found = options.owned_program(generate._flushing(lambda x: (x * 0.5) * 2.0))(least)
+    np.testing.assert_array_equal(np.asarray(found), np.zeros(4, np.float32))
+
+
 def test_one_helper_shares_a_mask_whose_literal_is_typed_by_the_value_it_selects():
     """Component sharing (`_component_sharing.shared`) factors one helper of two forms whose operations are
     the same: one whose float literals are written over the dtype of the value it selects (`printed.DtypeOf`

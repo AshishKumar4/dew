@@ -496,13 +496,16 @@ def in_range(function: Callable, operands: tuple[jax.ShapeDtypeStruct, ...], cas
         # overflows before its sum is refused here as there, never contracted into a finite multiply-add.
         second = (None if primals is None else options.owned_program(
             _as_written(functools.partial(_second_order, candidate, primals=primals))))
+        # As an FTZ target computes it, compiled once for every draw as the second order is (op-by-op
+        # dispatch of its every equation and flush took most of the range checks' time at each draw).
+        flushing = options.owned_program(_flushing(candidate))
         for label, drawn in cases.judged():
             for seed in range(cases.seeds):
                 values, along, base, true = drawn_at(label, drawn, seed)
                 if label == LEAST_NORMAL:
                     # As an FTZ target computes it: no normal truth flushed to zero.
                     with algebra.passes(on=False):
-                        mine = _flushing(candidate)(*values)
+                        mine = flushing(*values)
                     if _flushed_away(mine, true):
                         return False
                     continue
@@ -538,14 +541,18 @@ def _as_written(function: Callable) -> Callable:
 
 def _flushing(function: Callable) -> Callable:
     """`function` as an FTZ target computes it: its program's every floating value (an input, each
-    equation's output) with a subnormal flushed to zero, its calls opened (`programs.flattened`)."""
+    equation's output) with a subnormal flushed to zero, its calls opened (`programs.flattened`). Compiled,
+    it computes each equation as op-by-op execution does (`_as_written`): each output held by an
+    optimization barrier before its flush, so the compiler fuses no two operations and contracts no product
+    into a sum."""
     def flushed(value):
         value = jnp.asarray(value)
         if not jnp.issubdtype(value.dtype, jnp.floating):
             return value
         return jnp.where(jnp.abs(value) < jnp.finfo(value.dtype).tiny, jnp.zeros_like(value), value)
 
-    return _by_equation(function, flushed, lambda found: tuple(map(flushed, found)))
+    return _by_equation(function, flushed,
+                        lambda found: tuple(map(flushed, jax.lax.optimization_barrier(found))))
 
 
 def _by_equation(function: Callable, entered: Callable, made: Callable[[tuple], Sequence]) -> Callable:
@@ -726,6 +733,8 @@ class _TangentCase:
     pulled: tuple
     pulled_cases: Cases
     made: dict
+    boths: dict = dataclasses.field(default_factory=dict, repr=False, compare=False)
+    """Each function `both` made, by the candidate it made it of."""
 
     @classmethod
     def of(cls, qualified: str, form: TangentForm, primals, made: dict) -> _TangentCase:
@@ -798,11 +807,16 @@ class _TangentCase:
         return outgoing
 
     def both(self, found: Callable) -> Callable:
-        """`found` (a candidate of `whole`'s outputs) sliced to its tangents, beside their transpose."""
+        """`found` (a candidate of `whole`'s outputs) sliced to its tangents, beside their transpose: one
+        function for each `found` (`boths`), so the gate holds one reference's values and truth at a draw
+        for every candidate judged against it (`admits`' `fixed`, which a new function each call missed)
+        and compiles it once."""
         from dew.algebra import tangents
 
-        sliced = tangents.sliced(found, self.count)
-        return tangents.with_transpose(sliced, len(self.primals), len(self.values))
+        if (made := self.boths.get(found)) is None:
+            sliced = tangents.sliced(found, self.count)
+            made = self.boths[found] = tangents.with_transpose(sliced, len(self.primals), len(self.values))
+        return made
 
     def standing(self, policy: str, function: Callable):
         """`function` (of the tangents alone) standing in for the site at this case while a form is chosen,
