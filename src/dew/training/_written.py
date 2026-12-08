@@ -46,9 +46,11 @@ def saved_checkpoint[L, E](
     training_best: bool = True,
     run: FitRun,
     weights_only: bool = False,
+    provisional: bool = False,
 ) -> float:
     """Write one checkpoint with the interval's mean loss and `run`'s stop control, its stream
-    placing nothing meanwhile (`FitRun.held`), report it and start the next interval.
+    placing nothing meanwhile (`FitRun.held`), report it and start the next interval; `provisional`, one a
+    stream's end past it may still score, held whole until that is settled (`Checkpoints.save`).
 
     Returns the seconds it took, the reading of the interval's loss included: that read waits
     on the device, and the wait is time the steps did not have."""
@@ -66,7 +68,7 @@ def saved_checkpoint[L, E](
         # The run holds the tokenizer its declaration states the files of (`Checkpoints.save`).
         write = functools.partial(checkpoints.save, step, metrics=metadata, ranking=ranking,
                                   weights_only=weights_only, tokenizer=trainer.objective.run_tokenizer(),
-                                  **envelope)
+                                  provisional=provisional, **envelope)
         trainer._report(CheckpointRequested(checkpoints.directory), step, write)
     interval.saved(step, resumable=not weights_only)
     trainer._display.status("")

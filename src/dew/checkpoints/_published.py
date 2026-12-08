@@ -1,0 +1,140 @@
+"""Scores published for a committed step after its save (`Checkpoints.scored`): one JSON file a step
+beside the step directories (`SCORES`), written whole or not at all by process 0 and naming the save it
+scores (`generation`), which every reader merges into that save's record as it reads the run's steps
+(`published_records`), so a step its save left unscored is ranked without its saved state being written
+again or deleted (row 15994). Readers only read; process 0, which writes them, drops those of a save or a
+step no longer kept (`swept`)."""
+
+from __future__ import annotations
+
+import contextlib
+import dataclasses
+import datetime
+import json
+import secrets
+from collections.abc import Iterable, Mapping, Sequence
+from typing import TYPE_CHECKING, Any
+
+import jax
+from etils import epath
+
+from dew._coordination import agreed
+from dew._files import write_atomically
+from dew._records import record
+
+if TYPE_CHECKING:
+    from dew.checkpoints import Checkpoints, Ranking
+
+SCORES = "scores"
+"""The directory beside a run's steps holding each step's published scores, `<step>.json`: its metrics,
+the rankings they give it, the first of them and the save they score (`Checkpoints.scored`)."""
+
+
+@dataclasses.dataclass
+class Retained:
+    """A committed step as Orbax's retention reads it (`preservation.PolicyCheckpointInfo`): its metrics
+    as its record holds them, the scores published for its save among them (`published_records`)."""
+
+    step: int
+    metrics: dict[str, Any] | None
+    time: datetime.datetime
+
+
+def generation() -> str:
+    """A save's own id among every save of its step, which its custom metadata holds (`Checkpoints.save`)
+    and the scores published for it name."""
+    return secrets.token_hex(8)
+
+
+def _path(directory: str, step: int) -> epath.Path:
+    return epath.Path(directory) / SCORES / f"{step}.json"
+
+
+def _read(path: epath.Path) -> Mapping[str, object] | None:
+    """The published scores at `path`, read once; None where there are none, gone since they were listed."""
+    text = None
+    with contextlib.suppress(FileNotFoundError):
+        text = path.read_text()
+    return None if text is None else record(json.loads(text), SCORES)
+
+
+def published_records(checkpoints: Checkpoints, steps: Iterable[int]) -> dict[int, tuple[dict, dict]]:
+    """The metrics and custom metadata of each of `steps` that has committed, as its save recorded them
+    (`Checkpoints._committed`, read where it is not yet), with the scores published for that save merged in
+    (`merged`), as they stand now: read afresh at each call, so a reader open when another checkpointer
+    published them reads them."""
+    root = epath.Path(checkpoints.directory) / SCORES
+    late = {int(path.stem): _read(path) for path in (root.glob("*.json") if root.exists() else ())
+            if path.stem.isdigit()}
+    records = {}
+    for step in steps:
+        unread = step not in checkpoints._committed and step not in checkpoints._staged
+        if unread and checkpoints._complete(step):
+            checkpoints._cache_step(step, checkpoints._open())
+        if step in checkpoints._committed:
+            metrics, custom, _ = checkpoints._committed[step]
+            records[step] = merged(metrics, custom, late.get(step))
+    return records
+
+
+def published_scores(checkpoints: Checkpoints, step: int, metrics: Mapping[str, float],
+                     rankings: Sequence[Ranking]) -> None:
+    """`Checkpoints.scored`: `metrics` with the scores of the `rankings` that score them, their rules
+    held for the run's retention (`Checkpoints._ranked`), naming the committed save they score, written by
+    process 0 once `step`'s save has landed, agreed by every process; then the run's retention decided
+    again with them (`_RankedSteps.roles`, over the steps Orbax last handed it) before any step is cut
+    to it, the step no longer held whole for them (`Checkpoints.save`'s `provisional`). With no
+    `metrics`, the step's provisional hold alone ends, where it is held so."""
+    from dew.checkpoints import _RankedSteps
+
+    if not metrics and checkpoints._provisional != step:
+        return
+    checkpoints._open().wait_until_finished()
+    if metrics:
+        if step not in checkpoints._committed:
+            checkpoints._cache_step(step, checkpoints._open())
+        scores = dict(metrics)
+        rules = checkpoints._ranked(rankings, scores)
+        late = {"metrics": scores, "rankings": rules, "primary": next(iter(rules), None),
+                "save": checkpoints._committed[step][1].get("save")}
+
+        def write() -> None:
+            if jax.process_index() == 0:
+                path = _path(checkpoints.directory, step)
+                path.parent.mkdir(parents=True, exist_ok=True)
+                write_atomically(path, json.dumps(late, sort_keys=True))
+
+        # Written before any process goes on, so each reads the step's record with them from here on.
+        agreed("published scores", write)
+    checkpoints._provisional = None
+    if checkpoints._plan is not None and checkpoints._planned is not None:
+        steps, context = checkpoints._planned
+        checkpoints._plan = checkpoints._plan[0], _RankedSteps(checkpoints).roles(steps, context)
+    checkpoints._metadata = None
+    checkpoints.wait()
+
+
+def swept(checkpoints: Checkpoints, steps: set[int]) -> None:
+    """Drop the published scores of each step the run keeps no longer (`steps`, those it holds), and of
+    a save of a committed step that is not its committed one (`Checkpoints._custom`, cached or not), as
+    process 0 cuts the run's steps (`Checkpoints._project`)."""
+    root = epath.Path(checkpoints.directory) / SCORES
+    for path in root.glob("*.json") if root.exists() else ():
+        step = int(path.stem) if path.stem.isdigit() else None
+        if step in steps:
+            scores = _read(path) if checkpoints._complete(step) else None
+            if scores is None or scores.get("save") == checkpoints._custom(step).get("save"):
+                continue
+        path.unlink(missing_ok=True)
+
+
+def merged(metrics: Mapping[str, float], custom: Mapping[str, object],
+           scores: Mapping[str, object] | None) -> tuple[dict, dict]:
+    """A step's metrics and custom metadata as its save recorded them, with the scores published for that
+    save after it (`scores`; none of another save of its step): their metrics beside its own, their
+    rankings' rules beside its own, and the first of them its primary ranking where its save named none."""
+    if scores is None or custom.get("save") is None or scores.get("save") != custom.get("save"):
+        return dict(metrics), dict(custom)
+    rankings = {**record(custom.get("rankings") or {}, "rankings"), **record(scores["rankings"], "rankings")}
+    return ({**metrics, **record(scores["metrics"], "metrics")},
+            {**custom, "rankings": rankings, "primary": custom.get("primary") or scores.get("primary")})

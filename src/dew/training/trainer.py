@@ -2014,19 +2014,17 @@ class Trainer(Generic[Loss, Effects]):
         run.local_due = plan.falls(plan.local_every, current, counts)
         due = plan.due(current, counts)
         evaluation_due = bool(due) or plan.falls(plan.eval_every, current, counts)
-        # A run's last step, its budget's or the step after which its stream runs out, is scored and saved
-        # once, by `_wind_down`, with every suite: never here before a rarer suite has. Only a step that
-        # evaluates or pauses could save first (a ranked save scores every suite), so only there is the stream
-        # read ahead (`FitRun.ends_here`): no other step's save waits on a batch a stream has yet to make.
+        # A run's last step, read ahead where it evaluates or pauses (`FitRun.ends_here`), saves once.
+        pausing = plan.paused(current, real, interval.consumed)
         ending = plan.finished(current, real, interval.consumed) or (
-            (evaluation_due or plan.paused(current, real, interval.consumed)) and run.ends_here(interval))
-        paused = not ending and plan.paused(current, real, interval.consumed)
-        ranked = bool((plan.validation or plan.best or plan.stop) and run.checkpoint_due)
-        if not ending and (evaluation_due or ranked):
+            (evaluation_due or pausing) and run.ends_here(interval))
+        paused = not ending and pausing
+        scored = (paused or run.checkpoint_due) and plan.scores_at_save(paused=paused)
+        if not ending and (evaluation_due or scored):
             read_taken(self, run)
             with run.outside_window(), run.held(), region("evaluate"):
-                # A checkpoint that ranks the steps reads every suite's score.
-                names = None if ranked else due
+                ranked = plan.saved_suites(paused=paused) if scored else ()
+                names = None if ranked is None else tuple(dict.fromkeys((*due, *ranked)))
                 run.evaluation = self._evaluator().evaluation(
                     plan, state, shardings, self._compiler.links(self.device_mesh), run.training, names,
                     examples=self._consumed(interval))
@@ -2208,8 +2206,7 @@ class Trainer(Generic[Loss, Effects]):
             run.stop_control['stop_reason'] = 'validation plateau'
             self._display.note("Stopped: validation plateau")
             if not final:
-                # The step the plateau stops at is the run's last: `_wind_down` scores every suite there
-                # and saves it (`final`), as it does a budget's last step.
+                # The plateau's step is the run's last, which `_wind_down` scores whole and saves (`final`).
                 return
         candidate = bool(winners) or (run.stopped and checkpoints is not None)
         if (checkpoints is not None and interval.last_saved != current
@@ -2219,10 +2216,13 @@ class Trainer(Generic[Loss, Effects]):
             run.other += saved_checkpoint(
                 self, checkpoints, current, state, position, interval, scores=scores, ranking=ranking,
                 training_best=not plan.validation and not plan.best, run=run,
+                provisional=not final and plan.evaluates,
                 weights_only=not run.checkpoint_due and not run.stopped and not full
                 and not (final and plan.checkpoint_final) and bool(winners)
                 and all(rank.weights_only for rank in winners) and not run.ends_here(interval))
-            run.last_checkpoint = time.perf_counter()
+            run.last_checkpoint, run.saved = time.perf_counter(), (current, frozenset(scores))
+        elif final and checkpoints is not None and run.saved is not None and run.saved[0] == current:
+            checkpoints.scored(current, {k: v for k, v in scores.items() if k not in run.saved[1]}, ranking)
         if run.local_due and checkpoints is not None and run.last_local_saved != current:
             read_taken(self, run)
             run.other += saved_local_checkpoint(self, checkpoints, current, state, position, interval, run)

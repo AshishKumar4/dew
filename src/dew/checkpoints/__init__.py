@@ -109,6 +109,7 @@ from dew.checkpoints._payloads import (
     _refuse_whole_item,
     _StepFacts,
 )
+from dew.checkpoints._published import Retained, generation, published_records, published_scores, swept
 from dew.checkpoints._replicas import Grid, _covered, _from_replicas, _zeros
 from dew.checkpoints._state_trees import (
     TreePath,
@@ -836,6 +837,7 @@ class _RankedSteps(preservation.PreservationPolicy):
             deleting[0].join()
         newest = max((checkpoint.step for checkpoint in checkpoints), default=None)
         self.checkpoints._plan = None if newest is None else (newest, held)
+        self.checkpoints._planned = checkpoints, context
         return [bool(held[checkpoint.step]) for checkpoint in checkpoints]
 
     def roles(self, checkpoints: Sequence[preservation.PolicyCheckpointInfo],
@@ -846,6 +848,10 @@ class _RankedSteps(preservation.PreservationPolicy):
         `Keep.weights_only`, its model; each ranking's best, whole or, ranked `weights_only`, its model;
         and each post-hoc EMA snapshot, its profiles (row 4311)."""
         owner, keep = self.checkpoints, self.checkpoints.keep
+        # Committed steps as their records hold them, the scores published for their saves among them.
+        records = published_records(owner, [checkpoint.step for checkpoint in checkpoints])
+        checkpoints = [Retained(checkpoint.step, records[checkpoint.step][0], checkpoint.time)
+                       if checkpoint.step in records else checkpoint for checkpoint in checkpoints]
         ordered = sorted(checkpoints, key=lambda checkpoint: checkpoint.step)
         roles: dict[int, set[str]] = {checkpoint.step: set() for checkpoint in ordered}
 
@@ -876,7 +882,8 @@ class _RankedSteps(preservation.PreservationPolicy):
                                       n=owner._rank_limits.get(name, 1))
             for checkpoint, kept in zip(scored, best.should_preserve(scored, context=context), strict=True):
                 if kept:
-                    rule = (owner._custom(checkpoint.step).get('rankings') or {}).get(name) or {}
+                    custom = records.get(checkpoint.step, (None, owner._custom(checkpoint.step)))[1]
+                    rule = (custom.get('rankings') or {}).get(name) or {}
                     roles[checkpoint.step].add(MODEL if rule.get('weights_only') else RESUME)
         previous = None
         interval = duration(keep.interval) if isinstance(keep.interval, str) else keep.interval
@@ -896,6 +903,8 @@ class _RankedSteps(preservation.PreservationPolicy):
                     roles[checkpoint.step].add(kept_whole)
             if checkpoint.step in owner._profile_snapshots:
                 roles[checkpoint.step].add(PROFILES)
+            if checkpoint.step == owner._provisional:
+                roles[checkpoint.step].add(RESUME)
         return {step: frozenset().union(*(_NEEDS[role] for role in held)) & owner._roles_held(step)
                 for step, held in roles.items()}
 
@@ -965,6 +974,9 @@ class Checkpoints:
         self._manager = None
         self._local_manager = None
         self._profile_snapshots: set[int] = set()
+        self._provisional: int | None = None
+        self._planned: tuple[Sequence[preservation.PolicyCheckpointInfo],
+                             preservation.PreservationContext] | None = None
         self._metadata: tuple[bool, int, _StepFacts] | None = None
         # The newest local step, the processes holding it and where its arrays lie, where some process
         # lost its copy and recovers it from them (`_local_latest`); None where every process holds it.
@@ -1055,15 +1067,13 @@ class Checkpoints:
         active = set(persistent.all_steps())
         for step in set(self._committed) - active:
             del self._committed[step]
-        retained = []
-        for step in sorted(active):
-            if step not in self._committed:
-                if not self._complete(step):
-                    continue
+        for step in sorted(active - set(self._committed)):
+            if self._complete(step):
                 self._cache_step(step, persistent)
-            # A view of the committed record; `_kept` copies the nested rules callers may change.
-            retained.append(_kept(step, *self._committed[step]))
-        return retained
+        # Each committed record with its save's published scores; `_kept` copies the rules callers change.
+        records = published_records(self, active)
+        return [_kept(step, *records[step], self._committed[step][2])
+                for step in sorted(active) if step in records]
 
     def python_run(self, reasons: Sequence[str]) -> None:
         """Why no record rebuilds the run these checkpoints keep, each part of it a run's record cannot
@@ -1129,12 +1139,7 @@ class Checkpoints:
 
     def _best_step(self, name: str | None) -> int | None:
         retained = self.kept()
-        if name is None:
-            for checkpoint in reversed(retained):
-                custom = self._custom(checkpoint.step)
-                if custom.get('primary'):
-                    name = custom['primary']
-                    break
+        name = name or next((kept.ranked_by for kept in reversed(retained) if kept.ranked_by), None)
         if name is None:
             return None
         key = f'checkpoint/rank/{name}'
@@ -1182,11 +1187,9 @@ class Checkpoints:
             self._manager = ocp.CheckpointManager(
                 self.directory, options=options,
                 item_handlers={name: _handler() for name in (*ROLES, ONE_ITEM)})
-            for step in self._manager.all_steps():
-                if not self._complete(step):
-                    continue
-                self._cache_step(step, self._manager)
-                custom = self._committed[step][1]
+            # Each ranking's limit and direction as the run's steps record them, the scores published for
+            # their saves among them.
+            for step, (_, custom) in published_records(self, self._manager.all_steps()).items():
                 if custom.get('profiles') is not None:
                     self._profile_snapshots.add(step)
                 for name, rule in (custom.get('rankings') or {}).items():
@@ -1399,6 +1402,7 @@ class Checkpoints:
         artifact: JSON = None,
         rollout: Mapping[str, object] | None = None,
         tokenizer: Tokenizer | None = None,
+        provisional: bool = False,
         _laid: _Laid = NOT_LAID,
     ) -> None:
         """Write `state` under `step`, asynchronously, a train state with its rollout's tree of arrays where
@@ -1410,36 +1414,28 @@ class Checkpoints:
         every process, never a value each process holds of its own under one name, which Orbax refuses as
         host-local.
 
-        `state` is a run's `TrainState`, or a mapping of arrays in its place
-        for a state that is not a training run's, such as a simulation's,
-        which has no optimizer, average or loss scale. `boxed` is the axes the
-        model's modules box on their own parameters (`dew.nn.sharding.boxed_axes`),
-        which the state holds unboxed; `variables` places with them. A mapping is
-        written as it is, with `metrics`, `ranking` and `control` as a train state's are,
-        and `restore` reads it back through a mapping template; it takes no
-        data position, share, weights-only split, rung, artifact or training record (`training`, what the
-        objective's loss computes, `Objective.training_record`, which a resume compares). It is
-        written whole at every step, without the store a train state's
-        static collections go to (`FROZEN_STORE`), so large arrays no step
-        changes are better kept out of it.
+        `state` is a run's `TrainState`, or a mapping of arrays in its place for a state that is not a
+        training run's, such as a simulation's, which has no optimizer, average or loss scale. `boxed` is the
+        axes the model's modules box on their own parameters (`dew.nn.sharding.boxed_axes`), which the state
+        holds unboxed; `variables` places with them. A mapping is written as it is, with `metrics`, `ranking`
+        and `control` as a train state's are, and `restore` reads it back through a mapping template; it takes
+        no data position, share, weights-only split, rung, artifact or training record (`training`, what the
+        objective's loss computes, `Objective.training_record`, which a resume compares). It is written whole
+        at every step, without the store a train state's static collections go to (`FROZEN_STORE`), so large
+        arrays no step changes are better kept out of it.
 
-        Sharded arrays go straight to Orbax. Gathering them onto the host
-        first would serialise the whole state through one process and defeat
-        the purpose of an async checkpointer. A stream reports its position as
-        JSON bytes, which tensorstore has no dtype for, so the bytes are stored
-        as uint8 rows, one per process, next to the data `share` that process
-        read. A global position and a share's offset are stored the same way
-        and told apart on restore. A position without its share is refused,
-        since no reader could be matched to it. A failed write surfaces from
-        `wait`, which deliberately does not catch it: a checkpoint that did
-        not land is lost data.
+        Sharded arrays go straight to Orbax. Gathering them onto the host first would serialise the whole
+        state through one process and defeat the purpose of an async checkpointer. A stream reports its
+        position as JSON bytes, which tensorstore has no dtype for, so the bytes are stored as uint8 rows, one
+        per process, next to the data `share` that process read. A global position and a share's offset are
+        stored the same way and told apart on restore. A position without its share is refused, since no
+        reader could be matched to it. A failed write surfaces from `wait`, which deliberately does not catch
+        it: a checkpoint that did not land is lost data.
 
-        A state with arrays in pinned host memory is written before this
-        returns, because the write reads those arrays' own buffers and the
-        next step donates them. Giving Orbax a copy instead would make the
-        next step wait only for the copy, but it would hold a second copy of
-        that state in pinned host memory until the write lands: 12 bytes a
-        parameter for fp32 Adam moments and EMA, 84 GB at 7B parameters, on
+        A state with arrays in pinned host memory is written before this returns, because the write reads
+        those arrays' own buffers and the next step donates them. Giving Orbax a copy instead would make the
+        next step wait only for the copy, but it would hold a second copy of that state in pinned host memory
+        until the write lands: 12 bytes a parameter for fp32 Adam moments and EMA, 84 GB at 7B parameters, on
         hosts that keep the state there because device memory is short.
         """
         mapping = isinstance(state, Mapping)
@@ -1475,11 +1471,12 @@ class Checkpoints:
                                 state_tree),
                   "profiles": profile_metadata, "rankings": rules,
                   "primary": primary or (rankings[0].metric if rankings else None),
-                  "weights_only": weights_only, "frozen": frozen, "tree": mapping}
+                  "weights_only": weights_only, "frozen": frozen, "tree": mapping, "save": generation()}
         # The retention policy reads this step's record without waiting for its metadata to commit;
         # a save Orbax refuses leaves the step's committed record as it was, and one it takes replaces it.
         self._staged[step] = (copy.deepcopy(custom),
                               tuple(name for name in (*ROLES, ONE_ITEM) if name in payloads))
+        held, self._provisional = self._provisional, step if provisional else None
         try:
             with region("checkpoint.submit"):
                 persistent.save(step, args=ocp.args.Composite(**{
@@ -1488,6 +1485,7 @@ class Checkpoints:
                                 metrics=scores, force=True, custom_metadata=custom)
         except BaseException:
             self._staged.pop(step)
+            self._provisional = held
             raise
         self._committed.pop(step, None)
         self._pending = (step, scores)
@@ -1496,6 +1494,11 @@ class Checkpoints:
         if _written_in_place(state_tree):
             with region("checkpoint.write_in_place"):
                 persistent.wait_until_finished()
+
+    def scored(self, step: int, metrics: Mapping[str, float], ranking: Sequence[Ranking] = ()) -> None:
+        """Publish `metrics` and the rankings they give for `step`, a committed step its save recorded without
+        them, beside its saved state, which stays as it was (`_published.published_scores`, row 15994)."""
+        published_scores(self, step, metrics, tuple(ranking))
 
     def _ranked(self, rankings: Sequence[Ranking], scores: dict[str, float]) -> dict[str, dict]:
         """Each of a save's `rankings` that scored it, as its step records it, its score added to the
@@ -1541,6 +1544,7 @@ class Checkpoints:
         doomed: list[epath.Path] = []
         if jax.process_index() == 0 and self._complete(newest):
             steps = set(persistent.all_steps())
+            swept(self, steps)
             for step, needed in roles.items():
                 payloads = self._payloads(step)
                 if not needed or step not in steps or ONE_ITEM in payloads or not self._complete(step):
