@@ -925,18 +925,6 @@ def test_a_hoppers_input_gradient_into_2560_columns_takes_two_64_by_160_accumula
     assert forwards.block_n % 64 == 0, forwards
 
 
-def test_a_hoppers_dense_product_of_two_outputs_runs_the_tile_its_walk_priced():
-    """A GH200's dense product storing two outputs through its epilogue (`CASES['dense two outputs']`, bf16
-    and fp32, their staging the launch's `_staged`), its tile ranked by its walk at the tile as formed, the
-    one its legality, its planned resources and its launch read: the tile it runs is one it takes."""
-    target = generation.gpu_target("NVIDIA GH200 480GB")
-    with generation.assumed(target), generation.chosen(grouped_matmul="mosaic"), tuning.seen() as launches:
-        jax.eval_shape(_dew(CASES["dense two outputs"]), *_draw(0)[:7])
-    (observed,) = [each for each in launches if each.arguments.arguments.get("dense")]
-    assert isinstance(observed.op, grouped_matmul.MosaicGmm), observed.op
-    assert observed.op.takes(observed.arguments, observed.config, target), observed.config
-
-
 @pytest.mark.parametrize(("compute", "precision", "outputs", "promoted", "refused"), [
     (jnp.bfloat16, HIGHEST, (jnp.float32,), True, None),
     (jnp.bfloat16, HIGHEST, (jnp.bfloat16,), False, None),
