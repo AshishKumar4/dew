@@ -497,7 +497,8 @@ def mosaic_linear_ce(x: jax.Array, weight: jax.Array, targets: jax.Array,
                     has_bias=bias is not None, interpret=True)
             return gemm._planned(MOSAIC_LINEAR_CE, MOSAIC_LINEAR_CE.bind(
                 *gemm._abstract(x, weight), jax.ShapeDtypeStruct(targets.shape, jnp.int32),
-                *gemm._abstract(bias), transpose_rhs=transpose_rhs, round_logits=round_logits, interpret=False))
+                *gemm._abstract(bias), transpose_rhs=transpose_rhs, round_logits=round_logits,
+                interpret=False))
 
         case = LinearCECase(launched_whole(x, weight, targets, bias), exact, dtype_ok, plan)
         if selection.select(LINEAR_CE_OP, case).kernel != "mosaic":
