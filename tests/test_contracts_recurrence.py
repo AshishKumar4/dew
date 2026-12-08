@@ -1044,6 +1044,16 @@ def test_the_delta_rule_ports_hold_their_orders(per_key, edge, taken):
         cotangent = normal_draw(draw_stream(2661 + per_key, seed, 3, fixture=2663), value.shape)[0]
         return (query, key, value, g, beta), direction[:5], cotangent
 
+    ported, recurrent = _delta_rule_port_arms()
+    assert_drawn_contract(ported, draw, EDGES[edge], f"the {'kda' if per_key else 'gdn'} port {edge}",
+                          truth_fn=recurrent, plain_fn=recurrent, taking=ORDER_SETS[taken], seeds=SIZED_SEEDS)
+
+
+@functools.cache
+def _delta_rule_port_arms() -> tuple:
+    """`test_the_delta_rule_ports_hold_their_orders`' arms, `(ported, recurrent)`, from a zero memory of two
+    heads 64 wide, each jitted once a process, so the order programs `contract_support` makes once a
+    function (`_mesh_program`) serve every edge and order set, the per-key ports' shapes their own traces."""
     memory = jnp.zeros((1, 2, 64, 64), jnp.float32)
 
     def ported(*operands):
@@ -1053,9 +1063,7 @@ def test_the_delta_rule_ports_hold_their_orders(per_key, edge, taken):
     def recurrent(*operands):
         return plain_delta_rule(*operands, memory.astype(operands[0].dtype), 64 ** -0.5)[0]
 
-    assert_drawn_contract(jax.jit(ported), draw, EDGES[edge],
-                          f"the {'kda' if per_key else 'gdn'} port {edge}", truth_fn=jax.jit(recurrent),
-                          plain_fn=jax.jit(recurrent), taking=ORDER_SETS[taken], seeds=SIZED_SEEDS)
+    return jax.jit(ported), jax.jit(recurrent)
 
 
 @pytest.mark.parametrize("edge", EDGES)
@@ -1112,13 +1120,20 @@ def test_the_ssd_port_holds_its_orders(edge, taken):
     def draw(seed, scale):
         return ssd_draw(2674 + 4096 * seed, scale, heads=1)
 
+    ported, plain = _ssd_port_arms()
+    assert_drawn_contract(ported, draw, EDGES[edge], f"the ssd port {edge}", truth_fn=plain, plain_fn=plain,
+                          taking=ORDER_SETS[taken], seeds=SIZED_SEEDS)
+
+
+@functools.cache
+def _ssd_port_arms() -> tuple:
+    """`test_the_ssd_port_holds_its_orders`' arms, `(ported, plain)`, each jitted once a process, so the order
+    programs `contract_support` makes once a function (`_mesh_program`) serve every edge and order set."""
     def ported(*operands):
         with generation.chosen(ssd="pallas"):
             return chunk_ssd(*operands, chunk_size=64)
 
-    assert_drawn_contract(jax.jit(ported), draw, EDGES[edge], f"the ssd port {edge}",
-                          truth_fn=jax.jit(plain_ssd), plain_fn=jax.jit(plain_ssd),
-                          taking=ORDER_SETS[taken], seeds=SIZED_SEEDS)
+    return jax.jit(ported), jax.jit(plain_ssd)
 
 
 @pytest.mark.parametrize("edge", [edge for edge in EDGES if edge != "near the largest"])
