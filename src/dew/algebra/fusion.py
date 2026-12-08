@@ -53,6 +53,7 @@ from typing import TYPE_CHECKING, NamedTuple
 import jax
 import jax.numpy as jnp
 from jax._src import core as jax_core
+from jax._src.named_sharding import UNSPECIFIED
 from jax.core import ShapedArray
 from jax.extend import core as jcore
 
@@ -186,9 +187,9 @@ def _fewer(index: Index, region: Region, decision: RegionDecision) -> list[Regio
     """`region` with one stage fewer, as its `decision` allows each: without its prologue (its product and
     its epilogue, reading the product's rows as given) where its launch is XLA's for no reason a prologue
     enters (`RegionDecision.launchable`); without its epilogue (its prologue and its product, before the
-    first of its consumers, which read the product's value as the program wrote them) where its launch is
-    the template's or undecided (`RegionDecision.launched`: an epilogue keys no launch's cell). Each where the
-    region has the stage it drops."""
+    first of its consumers, which read the product's value as the program wrote them) where its launch may
+    be the template's without it (`RegionDecision.launched`: an epilogue keys a cell of its own, so a launch
+    XLA's with it may not be without it). Each where the region has the stage it drops."""
     jaxpr = index.jaxpr
     product = region.product
     fewer = []
@@ -426,6 +427,58 @@ def _elementwise(equation: jcore.JaxprEqn, shape: tuple[int, ...]) -> bool:
             and all(_follows(_shape(var), shape) for var in equation.invars))
 
 
+def _entrywise_called(equation: jcore.JaxprEqn, shape: tuple[int, ...]) -> bool:
+    """Whether `equation` calls an entrywise function (`_called_body`) over values of `shape` and operands
+    following its tiles (`_follows`), placed as its caller is (no compute placement or XLA metadata of its
+    own, `_plain`), of no effect, every equation of its body entrywise (`programs.entrywise`) over arrays
+    alone (row 15741: the SiLU's call ended its product's region where GELU's tanh form, traced inline, was
+    its epilogue). A call kept apart past lowering (`Inline.XLA_LATE`) or placed apart is its region's
+    boundary."""
+    body = _called_body(equation)
+    if body is None or equation.effects or not _plain(equation):
+        return False
+    return (all(entrywise(inner.primitive) and not inner.effects and _plain(inner) for inner in body.eqns)
+            and all(isinstance(var.aval, ShapedArray) for var in (*body.invars, *body.outvars))
+            and all(_shape(var) == shape for var in equation.outvars)
+            and all(_follows(_shape(var), shape) for var in equation.invars))
+
+
+def _called_body(equation: jcore.JaxprEqn) -> jcore.Jaxpr | None:
+    """The body of a call an epilogue may open, None for any other equation: a `jit` as JAX jits a function
+    it defines (`jax.nn.silu`), of its default inlining (`Inline.AUTO`, which XLA inlines where it lowers)
+    and no constant, sharding, layout, donation or compiler option of its own; or Dew's one logistic
+    (`forms.dews_logistic`: `activations.logistic`, its span or its declaration), whose declared derivative
+    the launch's consumer keeps as the epilogue's (`fused_gemm._declared`) while its tiles compute the
+    span's body (row 15741: Dew's sigmoid gates' logistic ended its product's region). A span of any other
+    kind is its own boundary: protection is the marker's, never its body's (docs/design/algebra.md)."""
+    params = equation.params
+    if (span := forms.dews_logistic(equation)) is not None:
+        body = span.params["call_jaxpr"]
+        return None if body.constvars else body
+    if equation.primitive is not jcore.primitives.jit_p:
+        return None
+    shardings = (*params["in_shardings"], *params["out_shardings"])
+    layouts = (*params.get("in_layouts", ()), *params.get("out_layouts", ()))
+    if (params.get("inline", jax.Inline.AUTO) is not jax.Inline.AUTO or params["jaxpr"].consts
+            or any(params["donated_invars"]) or params.get("compiler_options_kvs")
+            or any(sharding is not UNSPECIFIED for sharding in shardings)
+            or any(layout is not None for layout in layouts)):
+        return None
+    return params["jaxpr"].jaxpr
+
+
+def _plain(equation: jcore.JaxprEqn) -> bool:
+    """Whether `equation` was traced placed as its caller is: no compute placement (a stream or host
+    annotation JAX wraps it in) and no XLA metadata of its own (`set_xla_metadata`: a no-contraction
+    directive), read from the configs it was traced under (`terms.equation_configs`). A fused consumer binds
+    an opened call's equations without their contexts (`fused_gemm._evaluated`), so a call joins an epilogue
+    only where it and every equation within it is plain."""
+    from dew.algebra.terms import equation_configs
+
+    return (equation_configs(equation.ctx)["compute_on_context_manager"] is None
+            and not equation.ctx.xla_metadata)
+
+
 def _named_value(equation: jcore.JaxprEqn, shape: tuple[int, ...]) -> bool:
     """Whether `equation` is a remat name (`checkpoint_name`) on a value of `shape`: an epilogue's member
     (`_regions`), its name lifted off the launch's consumer as a residual (`fused_gemm._named`)."""
@@ -584,9 +637,11 @@ def _regions(index: Index) -> list[Region]:
             # before its SwiGLU), which the launch's consumer hands out under its name (`fused_gemm._named`,
             # its residual, row 7131), where it ended the region (row 6102). A name on a prologue's value
             # stays its boundary: a producer's stage runs no name. A gated product's region (`_activation`) is
-            # one too, its other projection a captured operand.
+            # one too, its other projection a captured operand. So is a call of entrywise equations alone
+            # (`_entrywise_called`: `jax.nn.silu`, jitted as JAX defines it), which the launch's consumer
+            # opens as its own equations (`fused_gemm._rewritten_consumer`).
             if place in claimed or not (_elementwise(later, shape) or _named_value(later, shape)
-                                        or activation_name(later, shape)):
+                                        or activation_name(later, shape) or _entrywise_called(later, shape)):
                 at = place
                 break
             places.append(place)
@@ -654,9 +709,12 @@ def _replayed(jaxpr: jcore.Jaxpr, region: Region, fused_gemm):
             else:
                 # As written, a manual mesh's casts among them (`pvary`, its axes the program's): on whole
                 # arrays a cast is the program's own, and a kernel's tile reads it as the value it casts (the
-                # Pallas fuser's rule for it).
-                bound = equation.primitive.bind(*operands, **equation.params)
-                made = list(bound) if equation.primitive.multiple_results else [bound]
+                # Pallas fuser's rule for it). Its parameters as its primitive binds them
+                # (`get_bind_params`, as `jax.core.eval_jaxpr` binds: a declared derivative's rule rebuilt
+                # from its programs, Dew's logistic's).
+                primitive = equation.primitive
+                bound = primitive.bind(*operands, **primitive.get_bind_params(equation.params))
+                made = list(bound) if primitive.multiple_results else [bound]
             values.update(zip(equation.outvars, made, strict=True))
         return tuple(values[var] for var in region.outputs)
 
@@ -697,9 +755,10 @@ class RegionDecision(NamedTuple):
     template's without its prologue, so the region without it could be (`fused_program`): unless its launch
     is XLA's for a reason no prologue enters (`_xla_whatever_its_prologue`). A launch XLA's because the
     prologue's resources refused the template, or one no analysis reached (a stage refused first,
-    `fused_gemm.Analysis.refused`), may be. And whether its launch is the template's or undecided
-    (`launched`), so the region without its epilogue could be: an epilogue keys no launch's cell, so a launch
-    the selector gave XLA is XLA's without it too."""
+    `fused_gemm.Analysis.refused`), may be. And whether its launch may be the template's without its
+    epilogue (`launched`), so the region without it could be: the template's or undecided, or XLA's by its
+    selector with an epilogue stated, which keys a cell of its own where a receipt timed it
+    (`grouped_cells.EPILOGUED`: the product's cell without it another); not XLA's by the call's naming it."""
 
     taken: bool
     launchable: bool
@@ -757,7 +816,11 @@ def _takes(index: Index, region: Region) -> RegionDecision:
         return route is not None and route.refusal is None and route.kernel != "xla"
 
     launchable = not _xla_whatever_its_prologue(found.launch)
-    launched = found.launch is None or kernel(found.launch)
+    # A launch XLA's with its epilogue in it may be the template's without it: an epilogue keys a cell of its
+    # own where a receipt timed it (`grouped_cells.EPILOGUED`), the bare product's cell another. An epilogue
+    # the kernel declined keys no cell: a launch decided XLA's beside it is XLA's without it.
+    launched = found.launch is None or kernel(found.launch) or (
+        kernel(found.epilogue) and found.launch.forced is None)
     routes = [found.launch, *([found.prologue] if region.prologue else [])]
     if found.epilogue is None and not region.prologue:
         # No stage to weigh (a bare product, a kernel gradient's): its launch's selector decides alone.
