@@ -123,6 +123,22 @@ def scalar_case_batch(function: Callable, size: int, batched, *operands):
     return chosen, jax.tree.map(lambda _: True, chosen)
 
 
+def interpreted(jaxpr: jcore.Jaxpr, consts: Sequence, values: Sequence,
+                bind: Callable[[jcore.JaxprEqn, list], Sequence] = programs.bound) -> list:
+    """`jaxpr`'s outputs over `values`, as `jax.core.eval_jaxpr` evaluates it, each equation's results as
+    `bind` gives them over its operands' values (`programs.bound`, as JAX binds one, unless given)."""
+    env = dict(zip(jaxpr.constvars, consts, strict=True))
+    env.update(zip(jaxpr.invars, values, strict=True))
+
+    def read(atom):
+        return atom.val if isinstance(atom, jcore.Literal) else env[atom]
+
+    for equation in jaxpr.eqns:
+        made = bind(equation, [read(atom) for atom in equation.invars])
+        env.update(zip(equation.outvars, made, strict=True))
+    return [read(atom) for atom in jaxpr.outvars]
+
+
 def evaluate(closed, env: dict, needed: set) -> None:
     """Each equation an output of which is `needed` and not yet in `env`, evaluated into it in order."""
     def read(atom):
@@ -312,20 +328,13 @@ def softmax_stopped(equation: jcore.JaxprEqn) -> jcore.Jaxpr | None:
             shift = made.invars[0]
         shifts.add(shift)
 
-    def stopped(*values):
-        env = dict(zip(primal.constvars, closed.consts, strict=True))
-        env.update(zip(primal.invars, values, strict=True))
+    def shift_stopped(each: jcore.JaxprEqn, operands: list) -> list:
+        return [jax.lax.stop_gradient(value) if var in shifts else value
+                for var, value in zip(each.outvars, programs.bound(each, operands), strict=True)]
 
-        def read(atom):
-            return atom.val if isinstance(atom, jcore.Literal) else env[atom]
-
-        for each in primal.eqns:
-            made = programs.bound(each, [read(atom) for atom in each.invars])
-            env.update((var, jax.lax.stop_gradient(value) if var in shifts else value)
-                       for var, value in zip(each.outvars, made, strict=True))
-        return [read(atom) for atom in primal.outvars]
-
-    held = _STOPPED[closed] = jax.make_jaxpr(stopped)(*(var.aval for var in primal.invars))
+    held = _STOPPED[closed] = jax.make_jaxpr(
+        lambda *values: interpreted(primal, closed.consts, values, shift_stopped))(
+            *(var.aval for var in primal.invars))
     return held
 
 
@@ -339,11 +348,6 @@ _LAYOUTS = (jax.lax.broadcast_in_dim_p, jax.lax.reshape_p, jax.lax.squeeze_p)
 def evaluated_inline(jaxpr: jcore.Jaxpr, consts, values, *, given=None) -> list:
     """`jaxpr`'s outputs over `values`, each platform choice its default branch's (`inlined`) and each
     placement its operand (`PLACEMENTS`)."""
-    env: dict = {}
-
-    def read(atom):
-        return atom.val if isinstance(atom, jcore.Literal) else env[atom]
-
     proofs = None
 
     def proof(atom):
@@ -355,38 +359,36 @@ def evaluated_inline(jaxpr: jcore.Jaxpr, consts, values, *, given=None) -> list:
                                   deep=True)
         return proofs[0].get(atom), proofs[1].get(atom, terms.NOWHERE)
 
-    def call(body, inputs):
+    def call(body, inputs, operands):
         passed = (None if given is None else
                   dict(zip(body.jaxpr.invars, map(proof, inputs), strict=True))
                   if any(_walk_law(eq) is not None for eq in programs.equations(body.jaxpr)) else {})
-        return evaluated_inline(body.jaxpr, body.consts, [read(atom) for atom in inputs], given=passed)
+        return evaluated_inline(body.jaxpr, body.consts, operands, given=passed)
 
-    env.update(zip(jaxpr.constvars, consts, strict=True))
-    env.update(zip(jaxpr.invars, values, strict=True))
     producers = {out: equation for equation in jaxpr.eqns for out in equation.outvars}
-    for equation in jaxpr.eqns:
+
+    def inline(equation: jcore.JaxprEqn, operands: list) -> Sequence:
         if (default := _platform_default(equation, producers)) is not None:
-            outs = call(default, equation.invars[1:])
-        elif given is not None and (kind := _walk_law(equation)) is not None:
+            return call(default, equation.invars[1:], operands[1:])
+        if given is not None and (kind := _walk_law(equation)) is not None:
             weight = equation.invars[kind.weight]
             if (not isinstance(aval := weight.aval, ShapedArray)
                     or not terms.normal_or_zero(aval.dtype, *proof(weight))):
                 raise Refused("weighted moment walk requires weights proved zero or normal")
-            outs = kind.law(*(read(atom) for atom in equation.invars))
-        elif stated_operation(equation) is not None:
+            return kind.law(*operands)
+        if stated_operation(equation) is not None:
             # A span stating the operation it computes, bound as itself: its values Dew's arithmetic, which
             # the normal form reads as that operation (`normal_form.canonical`).
-            outs = programs.bound(equation, [read(atom) for atom in equation.invars])
-        elif (called := softmax_stopped(equation) or programs.called(equation)) is not None:
+            return programs.bound(equation, operands)
+        if (called := softmax_stopped(equation) or programs.called(equation)) is not None:
             # A call's program (`dew.nn.programs.called`), its constants with it; JAX's softmax's as JAX
             # computed it before its custom derivative (`softmax_stopped`).
-            outs = call(called, equation.invars)
-        elif equation.primitive in PLACEMENTS:
+            return call(called, equation.invars, operands)
+        if equation.primitive in PLACEMENTS:
             # Its values its operands': a tile a walk reads is placed already.
-            outs = [read(atom) for atom in equation.invars]
-        else:
-            outs = programs.bound(equation, [read(atom) for atom in equation.invars])
-        env.update(zip(equation.outvars, outs, strict=True))
-    return [read(atom) for atom in jaxpr.outvars]
+            return operands
+        return programs.bound(equation, operands)
+
+    return interpreted(jaxpr, consts, values, inline)
 
 
