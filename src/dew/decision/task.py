@@ -1257,9 +1257,7 @@ class Decide(SavedRunTask, InItsForm):
         scores, exits, widths = self._forward(held, inputs, media=Images.joined(self.processor, seen),
                                               confidence_exit=confidence_exit)
         if counted is not None:
-            counted.add(shape, len(encoded), encoded)
-            if widths is not None:
-                counted.looped(shape, np.asarray(widths))
+            counted.add(shape, len(encoded), encoded, None if widths is None else np.asarray(widths))
         scores, exits = np.asarray(scores), None if exits is None else np.asarray(exits)
         return [RowScores(scores[index, :len(row.questions)],
                           None if exits is None else exits[index, :len(row.questions)])
@@ -1343,11 +1341,11 @@ class Decide(SavedRunTask, InItsForm):
         (`PassTokens`), the windows the mesh computes among them, and the rows each later pass of a stopping
         loop ran."""
         shape, rows = planned.shape, planned.rows
-        (logits, exits, widths), windows, batch, plan = self._forwarded(planned, variables, counted,
+        (logits, exits, widths), windows, batch, plan = self._forwarded(planned, variables,
                                                                         confidence_exit=confidence_exit)
         logits, exits = plan.host(logits), None if exits is None else plan.host(exits)
-        if counted is not None and widths is not None:
-            counted.looped(shape, np.asarray(widths))
+        if counted is not None:
+            counted.add(shape, plan.count, rows, None if widths is None else np.asarray(widths))
         found: list[RowScores] = [RowScores(np.empty(0))] * len(rows)
         for window, (_, standing) in enumerate(windows):
             owners = np.asarray(batch["question_rows"][window])
@@ -1356,8 +1354,7 @@ class Decide(SavedRunTask, InItsForm):
                 found[index] = RowScores(logits[window, own], None if exits is None else exits[window, own])
         return found
 
-    def _forwarded(self, planned: PlannedPass[Encoded], variables: Variables | None = None,
-                   counted: "PassTokens | None" = None, *,
+    def _forwarded(self, planned: PlannedPass[Encoded], variables: Variables | None = None, *,
                    confidence_exit: ConfidenceExit | None = None
                    ) -> tuple[tuple[jax.Array, jax.Array | None, jax.Array | None],
                               list[tuple[Batch, tuple[int, ...]]], Batch, RowPlan]:
@@ -1394,8 +1391,6 @@ class Decide(SavedRunTask, InItsForm):
         padded = RowPlan(None, len(windows), shape.rows, 0, 1).pad(inputs)
         held = self.variables if variables is None else variables
         plan = RowPlan.over(mesh_of(held), shape.rows)
-        if counted is not None:
-            counted.add(shape, plan.count, rows)
         # The places repeating a window to fill the pass's rows and its mesh's (`RowPlan.pad`), whose rows a
         # stopping loop stops as it stops a sure row: their answers are read by none.
         repeats = None if confidence_exit is None else plan.place(
@@ -1805,8 +1800,8 @@ class PassPlan:
         self.questions = 0
         self.alive = sorted({shape.length for shape in decide.pass_shapes})
         self.placing: dict[int, _Placing] = {}
-        # The plan of the rows `taken` runs now where it cuts them short (`final`), by how many it runs.
-        self.cut: tuple[int, PassPlan] | None = None
+        # Where the pass cuts its rows short (`cutting`), read at the row count it was read at.
+        self.cut: tuple[int, tuple[int, PassPlan] | None] | None = None
 
     def _placed(self, length: int) -> _Placing | None:
         """A fresh placement of the pass's rows at `length`, over its most windows and the pass's
@@ -1858,11 +1853,24 @@ class PassPlan:
         its windows fewer, so a pass splits once and a server's passes stay few: a rest that takes the whole
         pass's count again would only shorten its length, a pass more for each row it left, so it runs
         whole."""
+        cut = self.cutting()
+        return len(self.rows) if cut is None else cut[0]
+
+    def cutting(self) -> "tuple[int, PassPlan] | None":
+        """Where the pass cuts its rows short (`taken`): how many of the first it runs and their own plan,
+        None where it runs them all; read once for the rows it holds, which only an add that takes a row
+        changes."""
+        if self.cut is not None and self.cut[0] == len(self.rows):
+            return self.cut[1]
+        found = self._cutting()
+        self.cut = len(self.rows), found
+        return found
+
+    def _cutting(self) -> "tuple[int, PassPlan] | None":
+        """`cutting` read afresh."""
         rows, decide = self.rows, self.decide
-        # The cut this call takes, none until it does (`final`).
-        self.cut = None
         if not rows or not self.alive:
-            return len(rows)
+            return None
         whole = self.shape()
         windows = self.placing[self.alive[0]].windows
         below = max((shape.rows for shape in decide.pass_shapes
@@ -1870,25 +1878,24 @@ class PassPlan:
         cut = next((index for index, window in enumerate(windows) if below is not None and window >= below),
                    len(rows))
         if cut in (0, len(rows)):
-            return len(rows)
+            return None
         prefix = PassPlan.holding(decide, rows[:cut])
         held, rest = prefix.shape(), PassPlan.holding(decide, rows[cut:]).shape()
         split = held.rows * held.length + rest.rows * rest.length
-        if rest.rows < whole.rows and split < whole.rows * whole.length:
-            self.cut = cut, prefix
-            return cut
-        return len(rows)
+        return (cut, prefix) if rest.rows < whole.rows and split < whole.rows * whole.length else None
 
     def final[RowT](self, rows: Sequence[RowT]) -> PlannedPass[RowT]:
         """The pass a server runs of the rows it took (`taken`, `rows` the first that many it added, as the
         server holds them), placed once (`PlannedPass`): at the plan's shape where it runs them all, else at
-        the shape and in the windows the plan of those rows alone took (`cut`), their prefix's narrower
-        shape among them."""
-        cut = self.cut[0] if self.cut is not None else None
-        if not self.alive or len(rows) not in (len(self.rows), cut):
-            raise ValueError(f"{len(rows)} rows are no pass this plan took ({len(self.rows)} it holds, {cut} "
-                             "it cut them to); a plan says which rows a pass holds (`planned`, `taken`)")
-        plan = self.cut[1] if self.cut is not None and len(rows) == self.cut[0] else self
+        the shape and in the windows the plan of those rows alone took (`cutting`), their prefix's narrower
+        shape among them; asked with or without `taken` before it."""
+        cut = self.cutting()
+        short = None if cut is None else cut[0]
+        if not self.alive or len(rows) not in (len(self.rows), short):
+            raise ValueError(f"{len(rows)} rows are no pass this plan took ({len(self.rows)} it holds, "
+                             f"{short} it cuts them to); a plan says which rows a pass holds "
+                             "(`planned`, `taken`)")
+        plan = cut[1] if cut is not None and len(rows) == cut[0] else self
         return plan.at(rows, plan.shape())
 
     def at[RowT](self, rows: Sequence[RowT], shape: PassShape) -> PlannedPass[RowT]:
@@ -1935,11 +1942,14 @@ def _confident_logits(model: DecisionModel, variables: Variables, inputs: Decisi
 
 class _Passes(NamedTuple):
     """One pass shape's passes so far (`PassTokens`): how many, the windows they computed, the declared
-    ones and those a mesh's devices padded them to (`RowPlan.count`), and their rows' real tokens."""
+    ones and those a mesh's devices padded them to (`RowPlan.count`), their rows' real tokens, and its
+    later passes of a stopping loop by the windows each ran (`widths`, `(windows, passes)` in order: 0
+    where every row had stopped, the shape's padded windows where it compacted none)."""
 
     passes: int = 0
     windows: int = 0
     real: int = 0
+    widths: tuple[tuple[int, int], ...] = ()
 
 
 @dataclass
@@ -1951,32 +1961,36 @@ class PassTokens:
 
     shapes: dict[tuple[int, int], _Passes] = field(default_factory=dict)
     """Each shape's passes by what names it, its windows and their length (`rows`, `length`): an image pass's
-    question and option slots are its own collation's (`Decide._seen_pass`), which no metric names."""
-    widths: dict[tuple[int, int], collections.Counter[int]] = field(default_factory=dict)
-    """Each shape's later passes of a stopping loop by the windows each ran (`looped`): 0 where every row had
-    stopped, the shape's padded windows where it compacted none."""
+    question and option slots are its own collation's (`Decide._seen_pass`), which no metric names. Each a
+    record of its own, replaced whole by a pass once its later passes' widths are on the host (`add`), so a
+    reader on another thread reads every count of a shape at one moment (row 15917)."""
 
-    def add(self, shape: PassShape, windows: int, rows: Sequence[Encoded]) -> None:
-        """Count a pass at `shape` over `rows`, computed in `windows` windows."""
+    def add(self, shape: PassShape, windows: int, rows: Sequence[Encoded], widths: np.ndarray | None = None
+            ) -> None:
+        """Count a pass at `shape` over `rows`, computed in `windows` windows, its loop's later passes by
+        the windows each ran (`widths`, read on the host; None where its loop stopped no rows,
+        `DecisionModel.stopped_logits`)."""
         named = shape.rows, shape.length
         held = self.shapes.get(named, _Passes())
+        looped = collections.Counter(dict(held.widths))
+        looped.update(int(width) for width in (() if widths is None else widths))
         self.shapes[named] = _Passes(held.passes + 1, held.windows + windows,
-                                     held.real + sum(len(row.tokens) for row in rows))
+                                     held.real + sum(len(row.tokens) for row in rows),
+                                     tuple(sorted(looped.items())))
 
-    def looped(self, shape: PassShape, widths: np.ndarray) -> None:
-        """Count a pass at `shape` whose loop stopped its rows (`ConfidenceExit`), each later pass by the
-        windows it ran (`DecisionModel.stopped_logits`)."""
-        named = shape.rows, shape.length
-        counted = collections.Counter(self.widths.get(named, {}))
-        counted.update(int(width) for width in widths)
-        self.widths[named] = counted
+    @property
+    def widths(self) -> dict[tuple[int, int], collections.Counter[int]]:
+        """Each shape's later passes of a stopping loop by the windows each ran, where it ran any."""
+        return {named: collections.Counter(dict(held.widths)) for named, held in dict(self.shapes).items()
+                if held.widths}
 
     def metrics(self) -> dict[str, float]:
         """`served/real_token_share`, of every pass's tokens the share its rows held, and each shape's
         under `served/passes/<rows>x<length>/` beside its passes, and where its loop stopped its rows, its
         later passes by the windows each ran (`loop_width/<windows>`); none before a pass. Read from another
-        thread than the engine's that adds passes, it reads one moment's shapes (a copy taken at once)."""
-        shapes, widths = dict(self.shapes), dict(self.widths)
+        thread than the engine's that adds passes, it reads one moment's shapes (a copy taken at once, each
+        shape's counts one record)."""
+        shapes = dict(self.shapes)
         computed = {(rows, length): held.windows * length for (rows, length), held in shapes.items()}
         if not sum(computed.values()):
             return {}
@@ -1985,8 +1999,7 @@ class PassTokens:
             named = f"served/passes/{rows}x{length}"
             shares.update({f"{named}/real_token_share": held.real / computed[rows, length],
                            f"{named}/passes": float(held.passes)})
-            shares.update({f"{named}/loop_width/{width}": float(count)
-                           for width, count in sorted(widths.get((rows, length), {}).items())})
+            shares.update({f"{named}/loop_width/{width}": float(count) for width, count in held.widths})
         return {"served/real_token_share": sum(held.real for held in shapes.values())
                 / sum(computed.values()), **shares}
 

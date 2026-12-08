@@ -495,14 +495,20 @@ def test_a_servers_passes_alike_in_windows_and_length_are_counted_together():
     """A server's metrics name a pass shape by its windows and their length (`PassTokens.metrics`): passes
     alike in those, whatever question and option slots each collated (an image pass's own, `_seen_pass`),
     count their passes, their tokens and their later passes' windows together, none overwriting another's
-    (row 15802's review)."""
+    (row 15802), each pass counted whole in one record, so a reader on another thread reads every count of
+    a shape at one moment: a snapshot taken between passes holds a pass's later passes' windows with it or
+    neither (row 15917)."""
     row = Encoded(tokens=(1, 2, 3), questions=(), positions=None, slots=None, state_tokens=3, state_kept=3)
     counted = PassTokens()
+    named = "served/passes/1x4"
+    snapshots = []
     for options, widths in ((2, [1, 0]), (4, [1, 1])):
         shape = PassShape(length=4, rows=1, questions=1, options=options)
-        counted.add(shape, 1, [row])
-        counted.looped(shape, np.asarray(widths))
-    named = "served/passes/1x4"
+        counted.add(shape, 1, [row], np.asarray(widths))
+        snapshots.append(counted.metrics())
+    # Each snapshot's later passes' windows those of the passes it counts: two a pass.
+    assert [(held[f"{named}/passes"], sum(value for name, value in held.items() if "/loop_width/" in name))
+            for held in snapshots] == [(1.0, 2.0), (2.0, 4.0)], snapshots
     assert counted.metrics() == {"served/real_token_share": 6 / 8, f"{named}/real_token_share": 6 / 8,
                                  f"{named}/passes": 2.0, f"{named}/loop_width/0": 1.0,
                                  f"{named}/loop_width/1": 3.0}
