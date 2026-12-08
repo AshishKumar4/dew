@@ -874,11 +874,14 @@ FLOWS = {
           for g in RECURRENCE_GENERATIONS),
         *(cell(the_recurrence_witness_holds_a_decay_a_key_dimensions_fast_backward_natively, g, heads)
           for g in RECURRENCE_GENERATIONS for heads in (1, 2))],
+    # The attention template's forward and backward cells a flow each: together a prepare's compile of them
+    # set a train's wall (row 15253).
     "attention": lambda: [
         *(cell(the_attention_templates_states_certify_natively_a_step_at_a_time, g, form)
           for g in GENERATIONS for form in FORMS),
         *(cell(the_attention_witness_refuses_its_faults_natively, g)
-          for g in GENERATIONS),
+          for g in GENERATIONS)],
+    "attention backward": lambda: [
         *(cell(the_attention_backwards_gradients_certify_natively, g, form, "fast")
           for g in GENERATIONS for form in FORMS),
         *(cell(the_attention_backwards_gradients_certify_natively, g, form, "accurate")
