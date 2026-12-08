@@ -5,7 +5,6 @@ from dataclasses import replace
 from pathlib import Path
 
 import jax
-import jax.numpy as jnp
 import numpy as np
 import optax
 import pytest
@@ -99,30 +98,10 @@ def tiny_backbone() -> CausalTransformer:
                              max_seq_len=128)
 
 
-class NativeEncoder(nn.Module):
-    """A Linen encoder as one writes it with no Dew contract in mind: its `__call__` gives its final states
-    `[B, S, features]`, each token's own, and it names no `hidden_states`."""
-
-    @nn.compact
-    def __call__(self, tokens, *, train=False, **fields):
-        return nn.Dense(16)(jnp.tanh(nn.Embed(256, 16)(tokens)))
-
-
 def leaves(tree, *path):
     for name in path:
         tree = tree[name]
     return jax.tree.leaves(tree)
-
-
-def saved_and_reloaded(task, run):
-    """`task`'s decision objective, the task one checkpointed step over EXAMPLES trains, and that task
-    as `Decide.from_run` reads it back from the run directory `run`."""
-    objective = DecisionObjective(task)
-    checkpoints = Checkpoints(str(run), keep=1)
-    state = Trainer(objective, optax.adam(1e-3), key=0, checkpoints=checkpoints).fit(
-        decision_rows(EXAMPLES, 8, objective=objective.data()), steps=1, log_every=100, checkpoint_every=1)
-    checkpoints.wait()
-    return objective, objective.pipeline(state), Decide.from_run(str(run))
 
 
 @attending("xla")

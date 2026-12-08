@@ -12,7 +12,6 @@ sampler runs in test_lm_recipe.
 """
 
 
-
 import jax
 import jax.numpy as jnp
 import numpy as np
@@ -23,7 +22,7 @@ from flax import linen as nn
 from lm_support import token_batch_of
 from model_support import attending
 from recording import RecordingTracker
-from reference_error import as_given, assert_as_exact, over_windows, summed_as_run, widened, windows
+from reference_error import as_given, assert_as_exact, summed_as_run, widened
 
 from dew.batch import TEXT_KEY
 from dew.data.chat import ROLES_KEY, Role
@@ -77,42 +76,6 @@ def cycle_batches(batch=BATCH, seq=SEQ, seed=0):
     while True:
         offsets = rs.randint(0, VOCAB, (batch, 1))
         yield {TEXT_KEY: ((offsets + positions) % VOCAB).astype(np.int32)}
-
-
-def written_losses(model, shift=1):
-    """Each target's cross entropy written from `model`'s own logits of every token but the last, in
-    their dtype: the target `shift` tokens on, its negative log probability. The reference arm of the
-    per-target checks 1, and on the model in float64 their truth."""
-    def losses(params, tokens):
-        logits = model.apply(params, tokens[:, :-1])
-        targets = tokens[:, shift:tokens.shape[1] - 1 + shift]
-        return -jnp.take_along_axis(jax.nn.log_softmax(logits, axis=-1), targets[..., None], axis=-1)[..., 0]
-    return losses
-
-
-def written_cross_entropy(model, counted=None, shift=1):
-    """`written_losses` averaged over the targets `counted(tokens, *given)` keeps (every one where it
-    is None): the reference arm of the loss's check 1, and on the model in float64 its truth."""
-    per_target = written_losses(model, shift)
-
-    def loss(params, tokens, *given):
-        picked = per_target(params, tokens)
-        weights = jnp.ones_like(picked) if counted is None else jnp.broadcast_to(
-            counted(tokens, *given), picked.shape).astype(picked.dtype)
-        return jnp.sum(picked * weights) / jnp.sum(weights)
-    return loss
-
-
-INSTANCES = 64
-"""The independent decoders and batches each draw of a scalar loss's check 1 holds: one a draw, a
-scalar's error is one value a seed, and these sites took 256 to 512 seeds to resolve (`seeds_for`, paired)."""
-
-
-def assert_as_exact_over_instances(dew, reference, draw, label, *, seeds, truth_fn):
-    """Check 1 of a scalar `dew` against `reference` and `truth_fn`, each draw INSTANCES of `draw`'s
-    (`reference_error.windows`), every arm run window by window as one draw's program (`over_windows`)."""
-    assert_as_exact(over_windows(dew), over_windows(reference),
-                    windows(draw, INSTANCES), label, seeds=seeds, truth_fn=over_windows(jax.jit(truth_fn)))
 
 
 # --- the loss --------------------------------------------------------------

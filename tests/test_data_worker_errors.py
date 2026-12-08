@@ -1,7 +1,6 @@
 """Errors from real loading workers and transforms prepared before workers start."""
 
 import dataclasses
-import faulthandler
 import multiprocessing
 import os
 from itertools import islice
@@ -27,15 +26,6 @@ def _chain():
     rows = [{"text": np.arange(5, dtype=np.int32) + index} for index in range(8)]
     rows[-1]["text"][-1] = 205
     return Pipeline(Memory(rows, shard_rows=4)).map(_WorkerRefusal()).batch(4)
-
-
-@pytest.fixture(autouse=True)
-def _bounded_read():
-    faulthandler.dump_traceback_later(60, exit=True)
-    try:
-        yield
-    finally:
-        faulthandler.cancel_dump_traceback_later()
 
 
 @pytest.mark.parametrize("read", ["indexed", "streamed"])

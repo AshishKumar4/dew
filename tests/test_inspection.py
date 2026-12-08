@@ -67,15 +67,6 @@ def summary(values):
     return {"mean": values.mean(), "rms": np.sqrt(np.square(values).mean()), "abs_max": np.abs(values).max()}
 
 
-class Printing(Pulled):
-    """`Pulled`, its loss printed from the step (`jax.debug.print`, a host callback)."""
-
-    def loss(self, variables, batch, step):
-        loss, aux = super().loss(variables, batch, step)
-        jax.debug.print("loss {}", loss)
-        return loss, aux
-
-
 class Block(nn.Module):
     """A residual tanh layer, whose output a run watches by its kind."""
 
@@ -109,19 +100,6 @@ def watched_run(model, inspection):
                            inputs=InputSpec(Field("x", (FEATURES,))))
     return Trainer(objective, optax.sgd(RATE), key=jax.random.key(0),
                    advanced=TrainerAdvanced(inspection=inspection))
-
-
-def outputs_of(run, layers):
-    """Each block's output on the rows, from the run's own start, as the step's forward computes it."""
-    state, _, _ = run.place()
-    def blocks(module, name):
-        return isinstance(module, Block)
-    _, captured = run.objective.model.apply(jax.device_get(state.variables), jnp.asarray(ROWS),
-                                            capture_intermediates=blocks, mutable=["intermediates"])
-    leaves = jax.tree_util.tree_flatten_with_path(captured["intermediates"])[0]
-    found = [np.asarray(leaf) for path, leaf in leaves if "__call__" in jax.tree_util.keystr(path)]
-    # A scanned stack captures its blocks' outputs stacked on a first axis, in one leaf.
-    return list(found[0]) if len(found) == 1 else found[:layers]
 
 
 class Headed(nn.Module):

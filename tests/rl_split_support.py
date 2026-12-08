@@ -1,4 +1,4 @@
-"""Shared helpers for control PPO and Dreamer filled-batch, split-step and mid-window resume tests."""
+"""Shared helpers for control PPO and Dreamer filled-batch and split-step tests."""
 
 import dataclasses
 
@@ -8,11 +8,8 @@ import numpy as np
 import optax
 from recording import bits
 
-from dew.checkpoints import Checkpoints
 from dew.distributed.placement import MeshSpec
-from dew.objectives.base import taken_record
-from dew.state import apart, together
-from dew.training import Trainer, TrainerAdvanced
+from dew.training import Trainer
 
 
 def sequence_learned_bits(state) -> list[np.ndarray]:
@@ -63,67 +60,6 @@ def assert_sequence_filled_invariants(objective, filled, corrupted, repeats, *, 
         assert (int(idle_state.updates), int(idle_state.step), int(idle_state.microstep)) == (0, 1, split)
         assert float(idle_loss) == 0.0
         jax.tree.map(np.testing.assert_array_equal, idle_bits, sequence_learned_bits(initial))
-
-
-def recorded_step_tapes(objective, batch, *, key: int = 7, split: int,
-                        variables=None) -> tuple[object, dict[str, np.ndarray]]:
-    """Run one recorded step at `split` and return `(stepped_state, ordered_tapes_by_example)`."""
-    rows = jax.tree.leaves(batch)[0].shape[0]
-    mesh = MeshSpec().build(jax.devices()[:1])
-    trainer = Trainer(objective, optax.sgd(0.05), key=jax.random.key(key), split=split,
-                      advanced=TrainerAdvanced(record=True), checkpoints=None, tracker=None)
-    trainer.device_mesh = mesh
-    state = trainer.initial_state()
-    if variables is not None:
-        state = state.replace(variables=jax.tree.map(jnp.copy, variables))
-    step = trainer.compile(state, batch)
-    stepped, _, metrics, *_ = step(state, batch)
-    record = jax.device_get(taken_record(metrics)[0])
-    assert record is not None
-    tapes = {}
-    for name, values in record["values"].items():
-        ordered = np.zeros((rows, *values.shape[2:]), values.dtype)
-        for indices, part_values in zip(record["example_index"], values, strict=True):
-            ordered[indices] = part_values
-        tapes[name] = ordered
-    return stepped, tapes
-
-
-def assert_mid_window_resume(objective, batch_a, batch_b, directory: str, *, nudge: bool = False):
-    """Verify a `split=2` step saved after part 0 and restored resumes part 1 with the stored
-    `batch_statistics`, matching an uninterrupted step bit for bit; also return the compiled plan."""
-    mesh = MeshSpec().build(jax.devices()[:1])
-    trainer = Trainer(objective, optax.adam(1e-2), key=jax.random.key(10), split=2,
-                      checkpoints=None, tracker=None)
-    trainer.device_mesh = mesh
-    initial = trainer.initial_state()
-    if nudge:
-        initial = initial.replace(variables={**initial.variables,
-                                             "params": nudged_tree(initial.variables["params"], 29)})
-    planned = trainer._compiled_plan(initial, batch_a, None, None)
-    runner = trainer._compiler.runner(trainer._stepping(), planned, mesh)
-    warmed, *_ = runner(initial, batch_a)
-    expected, *_ = runner(jax.tree.map(jnp.copy, warmed), batch_b)
-    parts = planned.parts(mesh)
-    placed_b = jax.device_put(batch_b, jax.devices()[0])
-    moving, frozen = apart(jax.tree.map(jnp.copy, warmed))
-    moving, *_ = planned.executable(moving, frozen, placed_b, parts[0])
-    mid = together(moving, frozen)
-    saver = Checkpoints(directory)
-    saver.save(1, mid)
-    saver.wait()
-    saver.close()
-    loader = Checkpoints(directory)
-    template = jax.tree.map(
-        lambda leaf: jax.ShapeDtypeStruct(leaf.shape, leaf.dtype, sharding=leaf.sharding), mid)
-    restored, _ = loader.restore(template, 1)
-    loader.close()
-    moving_r, frozen_r = apart(restored)
-    moving_r, *_ = planned.executable(moving_r, frozen_r, placed_b, parts[1])
-    resumed = together(moving_r, frozen_r)
-    for left, right in zip(sequence_learned_bits(resumed), sequence_learned_bits(expected), strict=True):
-        np.testing.assert_array_equal(left, right)
-    return planned, mesh
 
 
 class SplitAndWhole:

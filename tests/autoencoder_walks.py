@@ -116,14 +116,6 @@ def rae_call(coder, walk: str):
     return lambda params, code: ((coder.decode(params, code) + 1) / 2,)
 
 
-def wide_rae(coder):
-    """An RAE computing in float64, its latent statistics the checkpoint's own."""
-    from dew.nn.autoencoders.rae import RAEAutoencoder
-
-    return RAEAutoencoder(model=coder.model.clone(dtype=jnp.float64), params=coder.params,
-                          **coder.record_arguments())
-
-
 def key_biases(names) -> list[str]:
     """The attention key biases among `names` (source tensor names): each shifts every logit of a softmax
     row alike, so its gradient cancels exactly, its truth zero (tools/reference_vjp.py `cancelled_truth`)."""
