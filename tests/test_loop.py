@@ -683,8 +683,12 @@ def test_decoding_a_loop_that_exits_through_each_passs_coda_matches_its_prefill(
     assert cached_layers(cache) == list(range(4 + 2 * 2 + 2 * 1))
 
 
-COUNTED_SEEDS = 8
-"""Check 1's declared seeds for a count of passes given per call against a loop of that many."""
+COUNTED_SEEDS = 16
+"""Check 1's declared seeds for a count of passes given per call against a loop of that many, sized by
+`seeds_for` paired on an AMD host, the most a host asked."""
+COUNTED_TOKENS = (16, 16)
+"""Each draw's rows and their length: 16 of 16, where eight of 16 left a whole stack gated over four passes
+unresolved on AMD hosts; larger draws resolve it, and found the counted loop's exit gate apart (row 15977)."""
 
 COUNTED_CAP = 4
 """The passes the program of a count given per call compiles: its loop's `steps`."""
@@ -757,7 +761,7 @@ def test_a_count_of_passes_given_per_call_runs_as_a_loop_of_that_many(name, coun
     loop = capped.loop
     fixed = capped.clone(loop=dataclasses.replace(loop, steps=count, backprop_steps=(
         None if loop.backprop_steps is None else min(loop.backprop_steps, count))))
-    plain = with_logit_cotangent(drawn(capped, 16, 8), VOCAB, 0x7C0)
+    plain = with_logit_cotangent(drawn(capped, *COUNTED_TOKENS), VOCAB, 0x7C0)
 
     def draw(seed):
         return (*plain(seed), jnp.int32(count))

@@ -1417,9 +1417,13 @@ def _sown_exits(model, leavings, outputs, gated, ran, valid) -> list[tuple[jax.A
     axis, sown into `exits` in pass order as `_Passes.exit_of` sows each: their gate logits (where the loop
     gates its exits, `gate_logit`) and the states the head reads; with `ran` (a count given per call),
     whether each pass ran, sown beside them (`ran`), a skipped pass's exit computed from a zero state. Their
-    `(state, gate logit)` pairs for a threshold's choice (`_exited`)."""
+    `(state, gate logit)` pairs for a threshold's choice (`_exited`). Each pass's gate reads its own states,
+    as a pass the loop calls apart gates its own (`_Passes.once`): one projection over every pass's stacked
+    rows set a pass axis before a batch split over a mesh, and its kernel's gradient, summed over every
+    pass's rows at once, rounded apart from the loop of that many passes past check 1 (row 15977)."""
     read = outputs if gated is None else gated
-    logits = gate_logit(model, read, valid) if model.loop.exit_gate else None
+    logits = ([gate_logit(model, read[index], valid) for index in range(read.shape[0])]
+              if model.loop.exit_gate else None)
     if not model.is_initializing():
         for index in range(read.shape[0]):
             if logits is not None:
