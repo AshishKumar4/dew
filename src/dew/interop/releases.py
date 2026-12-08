@@ -103,8 +103,8 @@ def pooled_destination(destination: str | Path, *, publishes: bool, shared: bool
     one, and its own `destination` where it does not (`shared`); and committed in another as the
     block ends, the staging published and the scratch removed, its removal failing nothing. A process that
     fails making its directory, writing, or committing is heard by the others at that boundary, none left
-    waiting in a round alone (train 1406's review); a block whose writer publishes, a `stage` given none,
-    agrees its own commit, and no round is taken after it (train 1414's review). One lifecycle for every
+    waiting in a round alone; a block whose writer publishes, a `stage` given none,
+    agrees its own commit, and no round is taken after it. One lifecycle for every
     pooled release: a saved run's (`saved_sources.export_run`) and a rollout's weights
     (`inference.rollouts.SafetensorsReload`). A location with a scheme is the publisher's as named, no
     stage made of it."""
@@ -129,9 +129,9 @@ def replaced_entries(written: Entries, held: Entries) -> Replacements:
     """A release's entries grouped with the earlier entries they replace (`swapped`'s `replaces`): the
     shards of its weights of one stem in one folder with every shard of that stem the earlier tree held
     there, however the two shard them, so a resharded release keeps the access its earlier weights allowed
-    (train 1407's review: `model.safetensors` replaced by `model-00001-of-00002.safetensors`); any other
+    (`model.safetensors` replaced by `model-00001-of-00002.safetensors`); any other
     entry, their index among them, with the same entry, as `same_entries` groups it, so an index keeps its
-    own access and its weights theirs (train 1414's review: the two took the access both allowed)."""
+    own access and its weights theirs (the two took the access both allowed)."""
     def stem_of(entries: Entries) -> dict[tuple[Path, str], list[Path]]:
         grouped: dict[tuple[Path, str], list[Path]] = {}
         for entry, kind in entries.items():
@@ -158,8 +158,8 @@ def refused_entries(written: Entries, held: Entries, directory: Path) -> set[Pat
     (`first_shard`), which a save names only where the tree it replaces held no weights of that stem in
     that folder (`save_sharded`), where the tree it replaces now holds such weights: another save
     published them while this one was written, and a reader holding that save's index, or the index of one
-    a third save replaced since, would open this one's shards under the names it reads (train 1411's
-    review; train 1414's review: the third save's)."""
+    a third save replaced since, would open this one's shards under the names it reads (the third
+    save's)."""
     holding = {(entry.parent, stem) for entry, kind in held.items()
                if kind == "file" and (stem := weight_stem(entry.name)) is not None}
     shards = sorted(entry for entry, kind in written.items()

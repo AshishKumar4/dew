@@ -50,6 +50,7 @@ from jax.typing import DTypeLike
 from dew.mesh import SEQUENCE_AXIS, logical_spec, mesh_axes
 
 from . import programs
+from .derivatives import Realization, Statement, bind
 from .flops import conv_flops
 from .precision import at_least_fp32, biased, exact_products
 from .sharding import auto_part, constrained, placed_axes
@@ -236,7 +237,139 @@ def _conv_general_dilated(
         return jax.lax.platform_dependent(
             lhs, rhs, cuda=convolve if dilation[0] == 1 else lambda x, w: dilated(x, w, dilation[0]),
             default=convolve)
+    numbers = jax.lax.conv_dimension_numbers(lhs.shape, rhs.shape, dimension_numbers)
+    # Float32 operands and results alone, the route measured: a 16-bit convolution's partials would round to
+    # its dtype before the tree sums them, where its one convolution sums the whole contraction wide first.
+    # An empty convolution (no channels on either side, or none to read) has no contraction to split.
+    if (feature_group_count == 1 and batch_group_count == 1 and out_sharding is None
+            and lhs.dtype == rhs.dtype == jnp.float32
+            and preferred_element_type in (None, jnp.float32) and lhs.size and rhs.size
+            and max(_channel_blocks(rhs, numbers.rhs_spec[1], numbers.rhs_spec[2:]),
+                    _channel_blocks(rhs, numbers.rhs_spec[0], numbers.rhs_spec[2:])) > 1):
+        return jax.lax.platform_dependent(
+            lhs, rhs, cpu=lambda x, w: _channel_blocked(convolve, x, w, numbers), default=convolve)
     return convolve(lhs, rhs)
+
+
+CHANNEL_BLOCK_TERMS = 64
+"""The terms of a convolution's contraction a CPU sums in one partial (`_channel_blocks`): its channel blocks
+are the power of two that holds each partial nearest this many terms, which on a Zen 3 EPYC held a VAE
+encoder's convolutions' outputs, input gradients and weight gradients at or below torch's error from float64,
+where XLA:CPU's one in-order sum sat past check 1's bound (rows 15316, 15317)."""
+
+
+def _channel_blocks(rhs: jax.Array, channels: int, window: Sequence[int]) -> int:
+    """How many blocks a CPU splits a convolution's `channels` axis of its kernel `rhs` into: the power of two
+    nearest the axis's contraction length (its channels times the `window`'s positions) over
+    `CHANNEL_BLOCK_TERMS`, at least one and at most the largest power of two no greater than the channels (a
+    count the tree sums whole; `_channel_blocked` pads uneven blocks); the input channels' length is the
+    output's contraction, the output channels' the input gradient's."""
+    terms = rhs.shape[channels] * math.prod(rhs.shape[axis] for axis in window)
+    blocks = 2 ** max(0, round(math.log2(max(terms / CHANNEL_BLOCK_TERMS, 1))))
+    return min(blocks, 1 << (rhs.shape[channels].bit_length() - 1))
+
+
+def _tree_summed(count: int, partial: Callable[[jax.Array], jax.Array]) -> jax.Array:
+    """The pairwise tree sum of `partial(block)` over the `count` blocks (a power of two, every block summed),
+    `((0 + 1) + (2 + 3)) + ...`, in one scan whose body is one partial, so a program compiles two partials
+    whatever the count (the first block's, which types the stack, and the body's): the sums still waiting for
+    their right halves stand on a stack as a binary counter carries (level l holding a sum of 2^l blocks),
+    and each block's partial takes, as their right half, the sums of the levels its trailing ones name,
+    lowest first, and waits at the level above them; the whole sum lands on the stack's last level at the
+    last block. The stack is typed as the first block's partial (its shape, its sharding under an explicit
+    mesh, its varying axes in a shard map), its levels above the first zeros no block reads before one writes
+    them."""
+    first = partial(jnp.int32(0))
+    if count == 1:
+        return first
+    levels = count.bit_length() - 1
+    zero = jnp.where(jnp.zeros((), bool), first, 0)
+
+    def step(waiting: jax.Array, block: jax.Array) -> tuple[jax.Array, None]:
+        # The trailing ones of `block`: the lowest clear bit's power of two, less one, counted.
+        ones = jax.lax.population_count((~block & (block + 1)) - 1)
+        value = jax.lax.fori_loop(0, ones, lambda level, value: waiting[level] + value, partial(block))
+        return waiting.at[ones].set(value), None
+
+    waiting, _ = jax.lax.scan(step, jnp.stack([first, *(zero,) * levels]),
+                              jnp.arange(1, count, dtype=jnp.int32))
+    return waiting[levels]
+
+
+def _channel_blocked(convolve: Callable[[jax.Array, jax.Array], jax.Array], x: jax.Array, w: jax.Array,
+                     numbers: jax.lax.ConvDimensionNumbers) -> jax.Array:
+    """`convolve(x, w)` as a CPU sums it accurately: XLA:CPU accumulates a convolution's whole channel
+    contraction in order, which on a Zen 3 EPYC sat past check 1's bound from torch's error from float64 in
+    Diffusers' VAE encoder (rows 15316, 15317). Here the result is the tree sum (`_tree_summed`) of the
+    partial convolutions of the input channels' blocks (`_channel_blocks` of the input channels), each an
+    in-order sum of about `CHANNEL_BLOCK_TERMS` terms. Its reverse mode sums the input gradient alike, the
+    tree sum of each output block's own (`_channel_blocks` of the output channels, the input gradient's
+    contraction), and takes the kernel gradient as the one convolution's, whose contraction (the batch and
+    the positions) the channels do not block. Each sum is one scan over its blocks, so the program compiles
+    two partial convolutions a sum, not one a block. A launch bound to the one convolution as its meaning
+    (`derivatives.bind`: its forward mode and every order above the first the meaning's): a result, or a
+    reverse pass's cotangents, its partials take past float32's range where the one convolution's terms
+    cancel in its own order is the one convolution's, which runs then alone."""
+    inputs, outputs = numbers.rhs_spec[1], numbers.rhs_spec[0]
+    window = numbers.rhs_spec[2:]
+
+    def blocks(count: int, *placed: tuple[jax.Array, int]) -> Callable[[jax.Array], tuple[jax.Array, ...]]:
+        """Each of `placed`'s arrays' `count` equal blocks along its axis, by block index: a channel count
+        `count` does not divide padded with zero channels at its end, which add exact zeros (a padded input
+        channel meets a padded kernel row)."""
+        width = -(-placed[0][0].shape[placed[0][1]] // count)
+        padded = [(jnp.pad(array, [(0, width * count - array.shape[axis]) if index == axis else (0, 0)
+                                   for index in range(array.ndim)]), axis) for array, axis in placed]
+        return lambda block: tuple(jax.lax.dynamic_slice_in_dim(array, block * width, width, axis)
+                                   for array, axis in padded)
+
+    def summed(x: jax.Array, w: jax.Array) -> jax.Array:
+        count = _channel_blocks(w, inputs, window)
+        block = blocks(count, (x, numbers.lhs_spec[1]), (w, inputs))
+        return _tree_summed(count, lambda index: convolve(*block(index)))
+
+    def input_cotangent(x: jax.Array, w: jax.Array, arrived: jax.Array) -> jax.Array:
+        count = _channel_blocks(w, outputs, window)
+        block = blocks(count, (w, outputs), (arrived, numbers.out_spec[1]))
+
+        def partial(index: jax.Array) -> jax.Array:
+            kernel, cotangent = block(index)
+            return jax.vjp(lambda value: convolve(value, kernel), x)[1](cotangent)[0]
+
+        return _tree_summed(count, partial)
+
+    def forward(x: jax.Array, w: jax.Array) -> tuple[jax.Array, tuple[jax.Array]]:
+        # The blocked sum where every entry is finite, saved as the reverse pass's choice too.
+        blocked = summed(x, w)
+        finite = jnp.all(jnp.isfinite(blocked))
+        return jax.lax.cond(finite, lambda: blocked, lambda: convolve(x, w)), (finite,)
+
+    def pulled(saved: tuple[jax.Array], operands: tuple[jax.Array, jax.Array], cotangent,
+               live: tuple[int, ...]) -> tuple[jax.Array, ...]:
+        # The live operands' cotangents: the blocked sums' where the forward kept its own and every one of
+        # them is finite, else the one convolution's, as the forward took it where it fell back.
+        (finite,) = saved
+        (arrived,) = jax.tree.leaves(cotangent)
+        x, w = operands
+        # The live operands alone moving, the others held: no frozen operand's cotangent is formed.
+        moving, fill = programs.holes(operands, [index in live for index in range(len(operands))])
+
+        def whole() -> tuple[jax.Array, ...]:
+            return tuple(jax.vjp(lambda *values: convolve(*fill(values)), *moving)[1](arrived))
+
+        def blocked() -> tuple[jax.Array, ...]:
+            kept = tuple(input_cotangent(x, w, arrived) if index == 0
+                         else jax.vjp(lambda kernel: convolve(x, kernel), w)[1](arrived)[0]
+                         for index in range(len(operands)) if index in live)
+            held = jnp.ones((), bool)
+            for each in kept:
+                held = held & jnp.all(jnp.isfinite(each))
+            return jax.lax.cond(held, lambda: kept, whole)
+
+        return jax.lax.cond(finite, blocked, whole)
+
+    return bind(Statement("test_a_cpu_channel_blocked_convolution_holds_every_order", meaning=convolve),
+                Realization(lambda x, w: forward(x, w)[0], launch=True, pulled=pulled, forward=forward))(x, w)
 
 
 def _placed(inputs: jax.Array, spatial: int, strides: Sequence[int],

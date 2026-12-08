@@ -66,10 +66,9 @@ def aligned_sum(terms: Sequence[Sequence[jax.Array]], axis: int | tuple[int, ...
     Dot2): its error at most `u |s| + gamma_2n^2 sum |products|` (`u` the unit roundoff,
     `gamma_k = k u / (1 - k u)`, `n` the products), and a pooled sum's devices' partials each rounded once
     more; values more than its span below the largest summed on a level of their own (`_leveled`), and
-    those twice past it lost. A solved sampler's step and its derivatives take it: the exact digits ran
-    test_samplers' last shard 916 s against 12 s (UB-6), and its derivatives' 70 to 390 s a shard against
-    11 to 21 s; its products exact, a pullback's target-time tangent that cancels reads -3 2^-24 as the
-    exact digits do (train 1538's F1: each product rounded first read -2^-22)."""
+    those twice past it lost. A solved sampler's step and its derivatives take it, the exact digits running
+    many times slower; its products exact, a pullback's target-time tangent that cancels reads -3 2^-24 as
+    the exact digits do (each product rounded first read -2^-22)."""
     return _aligned_terms(terms, ((axis, None),) * len(terms), tuple(pooled), powers=powers,
                           compensated=compensated)
 
@@ -127,7 +126,7 @@ def _aligned_terms(terms: Sequence[Sequence[jax.Array]], spec: tuple, pooled: tu
     replicated factor's cotangent, `_factor_cotangents`); with `varies` manual axes, the sum made to vary over
     them as well (a split factor's cotangent of terms that do not vary there). Every order differentiates it
     by its declared rule (`_aligned_tangent`), the pooled sum's and the varied one's among them, so a
-    transpose pools exact products before its one rounding (trains 1470 and 1473's reviews: a pooled sum
+    transpose pools exact products before its one rounding (a pooled sum
     taken bare had no tangent; a cast to vary outside the rule transposed to a float `psum` that
     overflowed). `powers` and `compensated` as `aligned_sum` takes them."""
     _, flat, shape, spec, exponents = _laid_out(terms, spec, powers)
@@ -506,8 +505,8 @@ def _leveled(tops: Sequence[jax.Array], count: int, dtype,
     them as `largest` reduces them (over a term's axes, `_partial`; across terms, `_compensated_sum`): each
     level's binade to align to, its largest less `count`'s headroom (`_headroom`), and which of `tops` it
     sums, those within `_span` of the largest and those below within the span of their own largest: summed
-    under the largest, these flush (the least normal beside cancelling products of 2^127, train 1490's
-    P-F1). A value more than twice the span below the largest is lost; a zero is summed on neither."""
+    under the largest, these flush (the least normal beside cancelling products of 2^127). A value more
+    than twice the span below the largest is lost; a zero is summed on neither."""
     span, room = _span(count, dtype), _headroom(count, dtype)
     top = largest(tops)
     near = [(each >= top - span) & (each > _NO_BINADE) for each in tops]
@@ -828,7 +827,7 @@ def _factor_cotangents(shape: tuple[tuple[int, ...], ...], spec: tuple, factors,
     placement. Where its terms vary over manual axes the factor does not (a replicated factor beside split
     ones in a checked `shard_map`), their digits are pooled over those axes before the one rounding
     (`_segmented`'s axes, every device walking the same digits): rounded on each device first, `(1 +
-    2^-23)(1 - 2^-23)` beside `-1` summed to 0, not `-2^-46` (train 1461's review). The pullback of a declared
+    2^-23)(1 - 2^-23)` beside `-1` summed to 0, not `-2^-46`. The pullback of a declared
     rule (`generation.linear_map`'s, `traced_tangent`), its value alone: reverse mode past it takes `apply`'s
     declared derivatives. Each term's power (`exponents`' places among `factors`) scales its cotangent's
     products as it scaled the term's; `compensated` as `aligned_sum` takes it, its value the cotangents'."""
@@ -851,8 +850,8 @@ def _factor_cotangents(shape: tuple[tuple[int, ...], ...], spec: tuple, factors,
                     powers.append(raised)
         # The manual axes its terms vary over and the factor does not, its digits pooled over them; and those
         # the factor varies over that its terms do not, the cotangent of each shard its own (a pooled sum's
-        # transpose, its cotangent replicated beside a replicated weight: train 1470's review), varied
-        # inside the declared rule, so its transpose pools exact products too (train 1473's review).
+        # transpose, its cotangent replicated beside a replicated weight), varied
+        # inside the declared rule, so its transpose pools exact products too.
         held, wanted = varying(terms, [power for power in powers if power is not None]), jax.typeof(
             factor).mat.varying
         pooled, varies = tuple(sorted(held - wanted)), tuple(sorted(wanted - held))

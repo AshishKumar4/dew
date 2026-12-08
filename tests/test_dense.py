@@ -816,3 +816,95 @@ def test_a_biased_bf16_layer_quantizes_its_product(general):
     assert np.abs(served - plain).max() > 0
 
 
+def test_a_cpu_blocks_a_float32_convolutions_contraction_where_its_partials_stay_finite():
+    """On a CPU a float32 convolution's long channel contraction sums in channel blocks
+    (`conv._channel_blocked`, rows 15316, 15317), but a result its partials take past float32's range is the
+    one convolution's: a 1x1 convolution over 128 input channels whose first 64 sum to float32's largest
+    negated and the next to twice its largest gives its largest, where the partials' sum overflows; and so
+    does a reverse pass's: one input channel to 128 outputs, the first 64 weights its largest negated and the
+    next two its largest, its every value finite, takes its input's gradient under a cotangent of ones as the
+    one convolution's, its largest, where the blocked transposes' sum overflows. A 16-bit one sums its whole
+    contraction before it rounds once, as its one convolution does: a bf16 one whose first 64 sum to 257 and
+    the next to -256 gives 1, where partials rounded to bf16 apart give 0. A convolution of no output
+    channels gives its empty result, no blocks to split; and a 9x9 one of three input channels, which its
+    contraction would cut into four blocks, sums in two, its third channel among them."""
+    from dew.nn.conv import _conv_general_dilated
+
+    numbers = ("NHWC", "HWIO", "NHWC")
+    largest = float(jnp.finfo(jnp.float32).max)
+
+    def convolved(dtype, entries: dict[int, float], features: int = 1) -> np.ndarray:
+        taps = jnp.zeros((1, 1, 128, features), dtype)
+        for channel, value in entries.items():
+            taps = taps.at[0, 0, channel, 0].set(value)
+        rows = jnp.ones((1, 1, 1, 128), dtype)
+        return np.asarray(_conv_general_dilated(rows, taps, (1, 1), "VALID", dimension_numbers=numbers),
+                          np.float32)
+
+    assert convolved(jnp.float32, {0: -largest, 64: largest, 65: largest}).tolist() == [[[[largest]]]]
+    assert convolved(jnp.bfloat16, {0: 256.0, 1: 1.0, 64: -256.0}).tolist() == [[[[1.0]]]]
+    assert convolved(jnp.float32, {}, features=0).shape == (1, 1, 1, 0)
+    # Four blocks the contraction asks for, three channels to block: a count of blocks the tree sums whole,
+    # the third channel's ones (a 9x9 window's 81 taps) in its sum.
+    third = jnp.zeros((9, 9, 3, 1), jnp.float32).at[:, :, 2, 0].set(1.0)
+    lit = jnp.zeros((1, 9, 9, 3), jnp.float32).at[..., 2].set(1.0)
+    thirds = _conv_general_dilated(lit, third, (1, 1), "VALID", dimension_numbers=numbers)
+    assert np.asarray(thirds).tolist() == [[[[81.0]]]]
+
+    fanned = jnp.zeros((1, 1, 1, 128), jnp.float32).at[0, 0, 0, 0].set(-largest)
+    fanned = fanned.at[0, 0, 0, 64].set(largest).at[0, 0, 0, 65].set(largest)
+    value, pullback = jax.vjp(
+        lambda rows: _conv_general_dilated(rows, fanned, (1, 1), "VALID", dimension_numbers=numbers),
+        jnp.ones((1, 1, 1, 1), jnp.float32))
+    (gradient,) = pullback(jnp.ones(value.shape, jnp.float32))
+    assert bool(jnp.all(jnp.isfinite(value))) and np.asarray(gradient).tolist() == [[[[largest]]]]
+
+
+@pytest.mark.mesh(devices=2)
+def test_a_cpu_blocked_convolution_runs_in_a_shard_map_over_its_batch():
+    """The blocked route's tree sums (`conv._tree_summed`) carry its partials' own type, varying wherever a
+    shard map's batch axis varies its input, where a stack typed by shape alone was refused beside them: a
+    float32 3x3 convolution blocked both ways (128 channels to 128), and one whose 257 input channels its 32
+    blocks do not divide (its last block padded with zero channels), mapped over two CPU devices' batch rows,
+    give on each shard the one convolution's output and input and kernel cotangents, every sum exact (small
+    integers)."""
+    from jax.sharding import PartitionSpec as P
+
+    from dew.nn.conv import _conv_general_dilated
+
+    numbers = ("NHWC", "HWIO", "NHWC")
+    rng = np.random.default_rng(15316)
+    mesh = jax.make_mesh((2,), ("batch",), devices=jax.devices()[:2])
+
+    def blocked(rows, taps):
+        return _conv_general_dilated(rows, taps, (1, 1), "SAME", dimension_numbers=numbers)
+
+    def plain(rows, taps):
+        return jax.lax.conv_general_dilated(rows, taps, (1, 1), "SAME", dimension_numbers=numbers)
+
+    def pulled(convolve, rows, taps):
+        value, pullback = jax.vjp(convolve, rows, taps)
+        return (value, *pullback(jnp.ones_like(value)))
+
+    def mapped(rows, taps):
+        # The kernel cast to vary with the rows, so each shard's kernel cotangent is its own, not their sum.
+        varying = jax.lax.pcast(taps, ("batch",), to="varying")
+        value, rows_cotangent, taps_cotangent = pulled(blocked, rows, varying)
+        return value, rows_cotangent, taps_cotangent[None]
+
+    for inputs, outputs in ((128, 128), (257, 3)):
+        rows = rng.integers(-2, 3, (2, 5, 5, inputs)).astype(np.float32)
+        taps = rng.integers(-2, 3, (3, 3, inputs, outputs)).astype(np.float32)
+        # Placed as the map's specs read them: the mesh's axis is Explicit, so the map holds its operands'
+        # own placement to its specs.
+        placed = (jax.device_put(rows, jax.sharding.NamedSharding(mesh, P("batch"))),
+                  jax.device_put(taps, jax.sharding.NamedSharding(mesh, P())))
+        ran = [np.asarray(each) for each in jax.jit(jax.shard_map(
+            mapped, mesh=mesh, in_specs=(P("batch"), P()), out_specs=(P("batch"),) * 3))(*placed)]
+        for shard in range(2):
+            mine = (ran[0][shard:shard + 1], ran[1][shard:shard + 1], ran[2][shard])
+            plain_ran = pulled(plain, jnp.asarray(rows[shard:shard + 1]), jnp.asarray(taps))
+            for got, want in zip(mine, plain_ran, strict=True):
+                np.testing.assert_array_equal(got, np.asarray(want))
+
+

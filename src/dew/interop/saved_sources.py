@@ -68,7 +68,7 @@ def export_run(run: SavedRun, destination: str | Path, *, ema: bool | None = Non
                publishes: bool | None = None, staging: bool = False) -> None:
     """`export_admitted` of `run` where `destination` is no store's location, refused by a pool alike first
     (`refused_stores`): the one entry of a saved run's export. `dew export` refuses the destination before
-    it pins the run and writes through `export_admitted` (train 1478's review, P-F3)."""
+    it pins the run and writes through `export_admitted`."""
     refused_stores(destination)
     export_admitted(run, destination, ema=ema, mesh=mesh, layout=layout, publishes=publishes,
                     staging=staging)

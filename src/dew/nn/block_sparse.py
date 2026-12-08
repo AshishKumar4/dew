@@ -306,10 +306,10 @@ def msa_scores(dtype, precision, *, wide_logits: bool = False,
     selected attention in jax.nn's form, `scale_logits`: each logit the fp32 sum of its product, then the
     scale) on the `route` its attention takes (`sparse_selection.indexed_route`): its teacher's
     (`msa_query_kls`), so the indexer trains toward the weights the attention gives (a teacher scaling its
-    query first saw bf16's 0.70703125 where the attention scaled after, 0.70710677, train 1368's F1). On
+    query first saw bf16's 0.70703125 where the attention scaled after, 0.70710677). On
     the template's walk, as that walk weighs them, its policy the template's own
     (`attention_route.softmax_logits`: the fast fold, its rewalk past its reach, or the accurate form's raw
-    differences, over the keys the row weighs, `allowed`; train 1440's review); on any other, as the
+    differences, over the keys the row weighs, `allowed`); on any other, as the
     reference path forms them (`attention.reference_scores`, a logit at a time range-safe), at the call's
     `dtype`, logit width and `score_precision` of its precision, its fp32 sums (a bf16 teacher's 4096 and
     4097 kept apart, audit 2026-11-27 P01)."""
@@ -344,7 +344,7 @@ def msa_query_kls(index_scores: jax.Array, query: jax.Array, key: jax.Array, sel
         # The teacher's mass in its logarithm (`mla.indexer_log_target`), normalized there: a key whose mass
         # is below fp32's least normal keeps it for its product with the branch's gap below (a teacher of
         # logits 0 and -110 against scores 0 and -2^126 weighs the second key's gap 1.44e-10, where its
-        # mass rounded to 0 first weighed it nothing, train 1345's F2).
+        # mass rounded to 0 first weighed it nothing).
         logged = jnp.where(keep, indexer_log_target(query[:, :, group * per:(group + 1) * per],
                                                     jnp.repeat(key[:, :, group:group + 1], per, axis=2), keep,
                                                     scale, dtype=wide, scores=teacher), -jnp.inf)
@@ -370,7 +370,7 @@ def msa_query_kls(index_scores: jax.Array, query: jax.Array, key: jax.Array, sel
         # and score's shares apart where the gap itself does: no group's own KL past fp32's range is rounded
         # before the mean. A weight below fp32's least normal meets them in its quarters instead (`scaled`),
         # so a term its rounded weight would flush keeps its value (a teacher of logits 0 and -110 against
-        # scores 0 and -2^126: 1.44e-10, train 1345's F2).
+        # scores 0 and -2^126: 1.44e-10).
         held = jnp.where(taken, scores, 0)
         gap = peak - held
         tiny = log_target < jnp.log(jnp.finfo(wide).tiny)
@@ -478,7 +478,7 @@ def infllm_selection(query: jax.Array, key: jax.Array, *, block: int, top_k: int
     logits = jnp.where(reach, logits, -jnp.inf)
     # Each window's weight summed over the group's heads, -inf at a window the query does not reach (and in
     # the padding past the last), so a block no reached window covers pools -inf and is no candidate (a
-    # weight of 0 there took a slot where padding added a window no query reached, train 1359's F3), and
+    # weight of 0 there took a slot where padding added a window no query reached), and
     # padding past a row's keys never moves its picks; a reached window of weight 0 stays a candidate.
     reached = reach if reach.ndim == 2 else reach[:, 0]
     weights = jnp.where(reached, jnp.where(reach, jax.nn.softmax(logits, axis=-1), 0.0).sum(axis=2), -jnp.inf)
@@ -662,9 +662,9 @@ class BlockSparseSelfAttention(CausalSelfAttention):
             raise ValueError(f"{self.name}: InfLLM-V2's selection reads a row of one document's tokens, its "
                              "own: no cache or packed documents")
         # A row's real keys: its validity where stated, else its one document's ids, its padding 0 (a
-        # right-padded row of `lm(..., segments=1)`'s, train 1359's F2).
+        # right-padded row of `lm(..., segments=1)`'s).
         # Both where both are stated: a key the validity hides or the ids pad is no real key (a mask hiding
-        # one real token beside padding the ids mark counted the padding, train 1359's review).
+        # one real token beside padding the ids mark counted the padding).
         marks = [jnp.broadcast_to(jnp.asarray(mark, bool), key.shape[:2]) for mark in (
             masking.valid, None if masking.documents is None else jnp.asarray(masking.documents) != 0)
             if mark is not None]
@@ -707,8 +707,7 @@ class BlockSparseSelfAttention(CausalSelfAttention):
                    "scale_logits": True, "range_safe": True}
         prepared = indexed_call(query, key, value, selected, bounds, **options)
         if self.is_initializing() or not self.is_mutable_collection(INDEXER_COLLECTION):
-            # No teacher reads the route: the call decides it at its dispatch alone, never traced ahead
-            # (train 1461's review).
+            # No teacher reads the route: the call decides it at its dispatch alone, never traced ahead.
             return indexed_attention(prepared)
         route = indexed_route(prepared)
         # Its indexer's loss per query, as an objective training an indexer reads it

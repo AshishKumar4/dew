@@ -247,22 +247,24 @@ def _read_typed_rotary_model(view: PartView) -> Mapping[str, object]:
         except ValueError as error:
             raise Ambiguous(f"the {name} layers' rotary record is not one this rotation reads ({error})") \
                 from error
-        kind = dict(_records.record(kinds.get(name) or native_fields(LayerKind)(), name))
-        kind.update(rope_theta=theta, rope_scaling=decoder_parts.nested_ramp(ramp),
-                    partial_rotary_factor=float(factor))
-        kinds[name], bases[name] = kind, theta
+        kinds[name] = {**_kind(kinds, name), 'rope_theta': theta,
+                       'rope_scaling': decoder_parts.nested_ramp(ramp),
+                       'partial_rotary_factor': float(factor)}
+        bases[name] = theta
     return {**fields, 'kinds': kinds, 'rope_theta': bases[types[0]], 'partial_rotary_type': 'default'}
 
 
-def _head_geometry(view: PartView) -> dict[str, int]:
+def _head_geometry(view: PartView, *, gated: bool = False) -> dict[str, int]:
     """A causal attention's heads, key and value heads and head width, read off its query and key
-    projections and its `head_dim`, each a whole number of heads."""
-    width = view.head_dim
+    projections and its `head_dim`, each a whole number of heads; where `gated`, each head's queries
+    beside their gate, the query projection twice as wide."""
+    width, parts = view.head_dim, 2 if gated else 1
     if not view.is_causal:
         raise Ambiguous("the attention is not causal")
-    heads, kv_heads = view.q_proj.out_features // width, view.k_proj.out_features // width
-    if heads * width != view.q_proj.out_features or kv_heads * width != view.k_proj.out_features:
-        raise Ambiguous("the projections hold no whole number of heads")
+    heads, kv_heads = view.q_proj.out_features // (parts * width), view.k_proj.out_features // width
+    if parts * heads * width != view.q_proj.out_features or kv_heads * width != view.k_proj.out_features:
+        beside = ' beside their gates' if gated else ''
+        raise Ambiguous(f"the projections hold no whole number of heads{beside}")
     return {'num_heads': heads, 'num_kv_heads': kv_heads, 'head_dim': width}
 
 
@@ -297,14 +299,17 @@ def _read_query_gated_attention(view: PartView) -> Mapping[str, object]:
     wide, each head's queries beside their gate (`torch.chunk` of the head's two widths), the output
     times the sigmoid of its gate before `o_proj` (modeling_qwen3_5.py:787-821), as Dew's `output_gate`
     computes from its query projection."""
-    width = view.head_dim
-    if not view.is_causal:
-        raise Ambiguous("the attention is not causal")
-    heads, kv_heads = view.q_proj.out_features // (2 * width), view.k_proj.out_features // width
-    if 2 * heads * width != view.q_proj.out_features or kv_heads * width != view.k_proj.out_features:
-        raise Ambiguous("the projections hold no whole number of heads beside their gates")
-    geometry = {'num_heads': heads, 'num_kv_heads': kv_heads, 'head_dim': width}
-    return {**_attention_fields(view, geometry), 'qk_norm': True, 'output_gate': True}
+    return {**_attention_fields(view, _head_geometry(view, gated=True)), 'qk_norm': True, 'output_gate': True}
+
+
+def _causal_conv(view: PartView, conv: torch.nn.Module, channels: int, taps: int, *, biased: bool) -> None:
+    """Refuse a convolution `conv` other than one causal depthwise filter per channel over `taps`,
+    activated by silu (the part's `activation`), its bias refused unless `biased`."""
+    if (view.activation != 'silu' or conv.groups != channels or conv.in_channels != channels
+            or conv.kernel_size != (taps,) or conv.padding != (taps - 1,)
+            or (conv.bias is not None and not biased)):
+        raise Ambiguous(f"the convolution is not one {'' if biased else 'unbiased '}causal depthwise filter "
+                        "per channel activated by silu")
 
 
 def _delta_net_geometry(view: PartView) -> dict[str, int]:
@@ -313,11 +318,7 @@ def _delta_net_geometry(view: PartView) -> dict[str, int]:
     against what its code builds them as."""
     taps, heads = int(view.conv_kernel_size), (int(view.num_k_heads), int(view.num_v_heads))
     widths = (int(view.head_k_dim), int(view.head_v_dim))
-    conv, channels = view.conv1d, 2 * heads[0] * widths[0] + heads[1] * widths[1]
-    if (view.activation != 'silu' or conv.groups != channels or conv.in_channels != channels
-            or conv.kernel_size != (taps,) or conv.padding != (taps - 1,) or conv.bias is not None):
-        raise Ambiguous("the convolution is not one unbiased causal depthwise filter per channel activated "
-                        "by silu")
+    _causal_conv(view, view.conv1d, 2 * heads[0] * widths[0] + heads[1] * widths[1], taps, biased=False)
     if heads[1] % heads[0]:
         raise Ambiguous(f"its {heads[1]} value heads share no whole number of its {heads[0]} key heads")
     return {'linear_num_key_heads': heads[0], 'linear_num_value_heads': heads[1],
@@ -325,11 +326,23 @@ def _delta_net_geometry(view: PartView) -> dict[str, int]:
             'linear_conv_kernel_dim': taps}
 
 
-def _delta_net_fact(view: PartView, geometry: Mapping[str, int], *, fused: bool) -> Mapping[str, object]:
+def _delta_net_fact(view: PartView, *, fused: bool) -> Mapping[str, object]:
     """A gated delta net's per-layer mixer fact (`dew.nn.mixers.gated_delta_net.GatedDeltaNetMixer`): its
-    `geometry`, its gated norm's activation (`output_gate_type`), its norms' epsilon the block's own
-    (`norm_eps`, which Dew's mixer reads), and its out projection, unbiased, back to the width."""
-    values = geometry['linear_num_value_heads'] * geometry['linear_value_head_dim']
+    geometry (`_delta_net_geometry`), its input projections unbiased maps to their channels, four or,
+    `fused`, two (`in_proj_qkvz`, `in_proj_ba`), its gated norm's activation (`output_gate_type`), its
+    norms' epsilon the block's own (`norm_eps`, which Dew's mixer reads), and its out projection, unbiased,
+    back to the width."""
+    geometry = _delta_net_geometry(view)
+    heads = geometry['linear_num_value_heads']
+    keys, values = (geometry['linear_num_key_heads'] * geometry['linear_key_head_dim'],
+                    heads * geometry['linear_value_head_dim'])
+    expected = ({'in_proj_qkvz': 2 * keys + 2 * values, 'in_proj_ba': 2 * heads} if fused
+                else {'in_proj_qkv': 2 * keys + values, 'in_proj_z': values, 'in_proj_b': heads,
+                      'in_proj_a': heads})
+    for name, width in expected.items():
+        projection = getattr(view, name)
+        if projection.out_features != width or projection.bias is not None:
+            raise Ambiguous(f"{name} is not one unbiased map to its {width} channels")
     if view.out_proj.in_features != values or view.out_proj.bias is not None:
         raise Ambiguous("the out projection is not one unbiased map of the value heads")
     return {'norm_eps': float(view.layer_norm_epsilon), _LAYER: {'mixer': {
@@ -342,16 +355,7 @@ def _read_gated_delta_net(view: PartView) -> Mapping[str, object]:
     `in_proj_z` to the gated norm's gate, `in_proj_b` and `in_proj_a` to each value head's write strength
     and decay (with `A_log` and `dt_bias`), the chunked delta rule over l2-normed queries and keys, its
     gated norm and `out_proj` (modeling_qwen3_5.py:504-668); a per-layer fact (`_with_mixers`)."""
-    geometry = _delta_net_geometry(view)
-    keys, values = (geometry['linear_num_key_heads'] * geometry['linear_key_head_dim'],
-                    geometry['linear_num_value_heads'] * geometry['linear_value_head_dim'])
-    heads = geometry['linear_num_value_heads']
-    expected = {'in_proj_qkv': 2 * keys + values, 'in_proj_z': values, 'in_proj_b': heads, 'in_proj_a': heads}
-    for name, width in expected.items():
-        projection = getattr(view, name)
-        if projection.out_features != width or projection.bias is not None:
-            raise Ambiguous(f"{name} is not one unbiased map to its {width} channels")
-    return _delta_net_fact(view, geometry, fused=False)
+    return _delta_net_fact(view, fused=False)
 
 
 def _read_fused_delta_net(view: PartView) -> Mapping[str, object]:
@@ -359,15 +363,7 @@ def _read_fused_delta_net(view: PartView) -> Mapping[str, object]:
     query, key, values and gates together (`in_proj_qkvz`) and its value heads' write strengths and decays
     together (`in_proj_ba`, `fix_query_key_value_ordering`, modeling_qwen3_next.py:580-640), as Dew's
     `fused_in_proj` reads them."""
-    geometry = _delta_net_geometry(view)
-    keys, values = (geometry['linear_num_key_heads'] * geometry['linear_key_head_dim'],
-                    geometry['linear_num_value_heads'] * geometry['linear_value_head_dim'])
-    for name, width in {'in_proj_qkvz': 2 * keys + 2 * values,
-                        'in_proj_ba': 2 * geometry['linear_num_value_heads']}.items():
-        projection = getattr(view, name)
-        if projection.out_features != width or projection.bias is not None:
-            raise Ambiguous(f"{name} is not one unbiased map to its {width} channels")
-    return _delta_net_fact(view, geometry, fused=True)
+    return _delta_net_fact(view, fused=True)
 
 
 def _read_gated_norm(view: PartView) -> Mapping[str, object]:
@@ -386,11 +382,8 @@ def _read_kimi_delta_attention(view: PartView) -> Mapping[str, object]:
     (`g_a_proj`, `g_b_proj`, `o_norm`) and `o_proj` (modeling_kimi_linear.py:316-716 at transformers 5.17);
     a per-layer fact (`_with_mixers`)."""
     heads, width, taps = int(view.num_heads), int(view.head_dim), int(view.conv_kernel_size)
-    channels, conv = heads * width, view.conv1d
-    if (view.activation != 'silu' or conv.groups != 3 * channels or conv.in_channels != 3 * channels
-            or conv.kernel_size != (taps,) or conv.padding != (taps - 1,) or conv.bias is not None):
-        raise Ambiguous("the convolution is not one unbiased causal depthwise filter per channel activated "
-                        "by silu")
+    channels = heads * width
+    _causal_conv(view, view.conv1d, 3 * channels, taps, biased=False)
     forget = view.forget_gate
     shapes = {'q_proj': channels, 'k_proj': channels, 'v_proj': channels, 'b_proj': heads,
               'g_a_proj': width, 'g_b_proj': channels}
@@ -565,11 +558,8 @@ def _read_step_normed_mamba(view: PartView) -> Mapping[str, object]:
     (`dt_layernorm`, `b_layernorm`, `c_layernorm`, read as the block's norms are, `step_norms`), the step
     through `dt_proj` and its bias, the selective scan, its silu gate and `out_proj`; a per-layer fact
     (`_with_mixers`)."""
-    conv, inner = view.conv1d, int(view.intermediate_size)
-    taps = int(view.conv_kernel_size)
-    if (view.activation != 'silu' or conv.groups != inner or conv.in_channels != inner
-            or conv.kernel_size != (taps,) or conv.padding != (taps - 1,)):
-        raise Ambiguous("the convolution is not one causal depthwise filter per channel activated by silu")
+    conv, inner, taps = view.conv1d, int(view.intermediate_size), int(view.conv_kernel_size)
+    _causal_conv(view, conv, inner, taps, biased=True)
     if view.x_proj.bias is not None or view.dt_proj.bias is None:
         raise Ambiguous("the selective projection is biased or the step's projection is not")
     return {_LAYER: {'mixer': {'kind': 'mamba', 'class': 'mamba', 'fields': {
@@ -601,12 +591,10 @@ def _read_sectioned_mamba2(view: PartView) -> Mapping[str, object]:
     multiplier its input takes first is its layer's branch's (`_read_parallel_hybrid_layer`)."""
     heads, head_dim, inner = int(view.num_heads), int(view.head_dim), int(view.intermediate_size)
     groups, state, taps = int(view.n_groups), int(view.ssm_state_size), int(view.conv_kernel_size)
-    conv, width = view.conv1d, inner + 2 * groups * state
+    conv = view.conv1d
     if heads * head_dim != inner:
         raise Ambiguous(f"its {heads} heads of {head_dim} do not tile its {inner} inner channels")
-    if (view.activation != 'silu' or conv.groups != width or conv.in_channels != width
-            or conv.kernel_size != (taps,) or conv.padding != (taps - 1,)):
-        raise Ambiguous("the convolution is not one causal depthwise filter per channel activated by silu")
+    _causal_conv(view, conv, inner + 2 * groups * state, taps, biased=True)
     # Its `mup_vector`, a buffer its model builds from the config's five `ssm_multipliers`, one a
     # section (`compute_mup_vector`), read off that config: an unloaded model's buffers hold no values.
     sections = _records.numbers(list(view.source_config.ssm_multipliers), 'ssm_multipliers')
@@ -674,16 +662,16 @@ def _read_unnormalized_moe(view: PartView) -> Mapping[str, object]:
 
 def _read_scaled_shared_moe(view: PartView) -> Mapping[str, object]:
     """Laguna's MoE: its routed experts' sum times `routed_scaling_factor` beside its shared experts
-    (`_read_shared_moe`), which Dew's router folds into the chosen weights (`Mixture.scaling`)."""
+    (DeepSeek V3's block), which Dew's router folds into the chosen weights (`Mixture.scaling`)."""
     return {_LAYER: {'scaling': float(view.routed_scaling_factor)}}
 
 
-def _read_glm4_attention(view: PartView) -> Mapping[str, object]:
-    """GLM-4's attention: Llama's, its rotary turning adjacent pairs of the heads' rotated channels (its
-    `apply_rotary_pos_emb` repeats each angle over a pair and rotates `(x[2i], x[2i+1])` over the first
-    `rotary_dim` channels, the rest passed through) in the queries' dtype, which Dew's rotation, in at
-    least float32 rounded once, holds within that dtype's rounding; a per-layer fact
-    (`_with_attention_fields`)."""
+def _read_adjacent_pairs_attention(view: PartView) -> Mapping[str, object]:
+    """GLM-4's and ERNIE 4.5's attention: Llama's, its rotary turning adjacent pairs of the heads' rotated
+    channels (its `apply_rotary_pos_emb` repeats each angle over a pair and rotates `(x[2i], x[2i+1])`,
+    GLM-4's over the first `rotary_dim` channels, the rest passed through), GLM-4's in the queries' dtype,
+    which Dew's rotation, in at least float32 rounded once, holds within that dtype's rounding, ERNIE's in
+    float32 rounded once to it; a per-layer fact (`_with_attention_fields`)."""
     return {**_read_attention(view), _LAYER: {'attention': {'rotary_pairs': 'adjacent'}}}
 
 
@@ -703,13 +691,6 @@ def _read_xielu_mlp(view: PartView) -> Mapping[str, object]:
     parameters (`dew.nn.activations.Xielu`, Dew's `mlp='xielu'`)."""
     return {'mlp': 'xielu', 'mlp_features': view.up_proj.out_features,
             'mlp_bias': _biased(view.up_proj, view.down_proj)}
-
-
-def _read_ernie_attention(view: PartView) -> Mapping[str, object]:
-    """ERNIE 4.5's attention: Llama's, its rotary turning adjacent pairs of each head (its
-    `apply_rotary_pos_emb` repeats each angle over a pair and rotates `(x[2i], x[2i+1])`, in float32,
-    rounded once to the queries' dtype); a per-layer fact (`_with_attention_fields`)."""
-    return {**_read_attention(view), _LAYER: {'attention': {'rotary_pairs': 'adjacent'}}}
 
 
 def _read_hunyuan_attention(view: PartView) -> Mapping[str, object]:
@@ -747,12 +728,6 @@ def _read_ernie_router(view: PartView) -> Mapping[str, object]:
     return {_LAYER: {'top_k': int(view.top_k), 'experts': int(view.num_experts), 'norm_topk_prob': True,
                      'score_function': 'softmax', 'bias': True, 'weight_sum_epsilon': 0.0,
                      'weight_sum_min': float(view.norm_min)}}
-
-
-def _read_ernie_moe(view: PartView) -> Mapping[str, object]:
-    """ERNIE 4.5's MoE: its routed experts beside shared ones where `moe_num_shared_experts` (an MLP read
-    as `shared`), summed, rounded to the input's dtype."""
-    return {}
 
 
 def _read_lfm2_moe_router(view: PartView) -> Mapping[str, object]:
@@ -855,15 +830,8 @@ def _latent_attention(view: PartView, *, interleave: bool, rotary: bool = True) 
                 'q_lora_rank': None if rank is None else int(rank), 'kv_lora_rank': int(view.kv_lora_rank),
                 'qk_nope_head_dim': nope, 'qk_rope_head_dim': rope, 'v_head_dim': int(view.v_head_dim),
                 'rope_interleave': interleave, 'mla_use_nope': not rotary,
-                # Llama's RMSNorm's rounding, the latent norms' (`_read_latent_norm`).
+                # Llama's RMSNorm's rounding, the latent norms' (the `latent_norm` part).
                 'latent_scale_after_cast': True, 'latent_scale_offset': False}}}
-
-
-def _read_shared_moe(view: PartView) -> Mapping[str, object]:
-    """A routed block beside always-on shared experts (`shared_experts`, an MLP read as `shared`), the two
-    summed: DeepSeek V3's, and HY-3's, whose float32 sum of two values of the compute dtype rounds as
-    their sum there does (`enable_moe_fp32_combine`), so it reads no field."""
-    return {}
 
 
 def _read_gated_shared_moe(view: PartView) -> Mapping[str, object]:
@@ -892,14 +860,6 @@ def _read_experts(view: PartView) -> Mapping[str, object]:
 
 def _read_rms_norm(view: PartView) -> Mapping[str, object]:
     return {'norm_eps': float(view.variance_epsilon), 'scale_after_cast': True, 'scale_offset': False}
-
-
-def _read_latent_norm(view: PartView) -> Mapping[str, object]:
-    """A latent attention's norm (Llama's RMSNorm, the one class the `latent_norm` role admits): its
-    rounding the latent mixer's own (`_read_latent_attention` states `latent_scale_after_cast` and
-    `latent_scale_offset` as this class computes), whatever the block norms' is (ledger 3114); its
-    epsilon the attention's reader holds to the mixer's own."""
-    return {}
 
 
 def _read_offset_norm(view: PartView) -> Mapping[str, object]:
@@ -944,6 +904,13 @@ def _read_layer_norm(view: PartView) -> Mapping[str, object]:
 
 
 def _read_nothing(view: PartView) -> Mapping[str, object]:
+    """A part whose code states no field of its own, what it computes stated by its children's parts or
+    another's: among them a routed block beside always-on shared experts (`shared_experts`, an MLP read as
+    `shared`), the two summed (DeepSeek V3's; ERNIE 4.5's, rounded to the input's dtype; HY-3's, whose
+    float32 sum of two values of the compute dtype rounds as their sum there does,
+    `enable_moe_fp32_combine`), and a latent attention's norm (Llama's RMSNorm, the one class the
+    `latent_norm` role admits), its rounding the latent mixer's own, which `_latent_attention` states as
+    this class computes whatever the block norms' is (ledger 3114), its epsilon held to the mixer's there."""
     return {}
 
 
@@ -1059,15 +1026,16 @@ KNOWN: tuple[KnownPart, ...] = (
               {**_ATTENTION_CHILDREN, 'query_layernorm': ('norm',), 'key_layernorm': ('norm',)},
               _read_hunyuan_attention, canonical={'query_layernorm': 'q_norm', 'key_layernorm': 'k_norm'}),
     KnownPart('moe', f'{_HUNYUAN}:HunYuanMoEV1Moe',
-              {'gate': ('router',), 'experts': ('experts',), 'shared_mlp': ('shared',)}, _read_shared_moe,
+              {'gate': ('router',), 'experts': ('experts',), 'shared_mlp': ('shared',)}, _read_nothing,
               canonical={'shared_mlp': 'shared_experts'}),
     KnownPart('router', f'{_HUNYUAN}:HunYuanMoEV1Gate', {'wg': ('linear',)}, _read_hunyuan_router,
               canonical={'wg': ''}),
     KnownPart('rotary', f'{_HUNYUAN}:HunYuanMoEV1RotaryEmbedding', {}, _read_alpha_rotary, whole=True),
     KnownPart('model', f'{_ERNIE}:Ernie4_5_MoeModel', _MODEL_CHILDREN, _read_llama_model),
     KnownPart('rotary', f'{_ERNIE}:Ernie4_5_MoeRotaryEmbedding', {}, _read_rotary, whole=True),
-    KnownPart('attention', f'{_ERNIE}:Ernie4_5_MoeAttention', _ATTENTION_CHILDREN, _read_ernie_attention),
-    KnownPart('moe', f'{_ERNIE}:Ernie4_5_MoeSparseMoeBlock', _SHARED_MOE_CHILDREN, _read_ernie_moe),
+    KnownPart('attention', f'{_ERNIE}:Ernie4_5_MoeAttention', _ATTENTION_CHILDREN,
+              _read_adjacent_pairs_attention),
+    KnownPart('moe', f'{_ERNIE}:Ernie4_5_MoeSparseMoeBlock', _SHARED_MOE_CHILDREN, _read_nothing),
     KnownPart('router', f'{_ERNIE}:Ernie4_5_MoeTopKRouter', {'moe_statics': ('statics',)}, _read_ernie_router,
               ('weight',), canonical={'moe_statics': ''}),
     KnownPart('statics', f'{_ERNIE}:Ernie4_5_MoeStatics', {}, _read_nothing, ('e_score_correction_bias',),
@@ -1114,7 +1082,7 @@ KNOWN: tuple[KnownPart, ...] = (
               canonical={'post_self_attn_layernorm': 'post_attention_layernorm',
                          'post_attention_layernorm': 'pre_feedforward_layernorm',
                          'post_mlp_layernorm': 'post_feedforward_layernorm'}),
-    KnownPart('attention', f'{_GLM4}:Glm4Attention', _ATTENTION_CHILDREN, _read_glm4_attention),
+    KnownPart('attention', f'{_GLM4}:Glm4Attention', _ATTENTION_CHILDREN, _read_adjacent_pairs_attention),
     KnownPart('layer', f'{_APERTUS}:ApertusDecoderLayer',
               {'self_attn': ('attention',), 'mlp': ('mlp',), 'attention_layernorm': ('norm',),
                'feedforward_layernorm': ('norm',)}, _read_nothing,
@@ -1265,15 +1233,15 @@ KNOWN: tuple[KnownPart, ...] = (
          _read_nothing),
     KnownPart('moe', f'{_OLMOE}:OlmoeSparseMoeBlock', {'gate': ('router',), 'experts': ('experts',)},
               _read_nothing),
-    KnownPart('moe', f'{_HY_V3}:HYV3MoE', _SHARED_MOE_CHILDREN, _read_shared_moe,
+    KnownPart('moe', f'{_HY_V3}:HYV3MoE', _SHARED_MOE_CHILDREN, _read_nothing,
               state={'e_score_correction_bias': 'gate.e_score_correction_bias'}),
     KnownPart('shared', f'{_LLAMA}:LlamaMLP',
               dict.fromkeys(('gate_proj', 'up_proj', 'down_proj'), ('linear',)), _read_shared_mlp),
     KnownPart('router', f'{_HY_V3}:HYV3TopKRouter', {}, _read_sigmoid_router, ('weight',)),
-    KnownPart('moe', f'{_DEEPSEEK_V3}:DeepseekV3MoE', _SHARED_MOE_CHILDREN, _read_shared_moe),
+    KnownPart('moe', f'{_DEEPSEEK_V3}:DeepseekV3MoE', _SHARED_MOE_CHILDREN, _read_nothing),
     KnownPart('router', f'{_DEEPSEEK_V3}:DeepseekV3TopkRouter', {}, _read_grouped_router,
               ('weight',), state={'e_score_correction_bias': 'e_score_correction_bias'}),
-    KnownPart('latent_norm', f'{_LLAMA}:LlamaRMSNorm', {}, _read_latent_norm, ('weight',)),
+    KnownPart('latent_norm', f'{_LLAMA}:LlamaRMSNorm', {}, _read_nothing, ('weight',)),
     KnownPart('router', f'{_MIXTRAL}:MixtralTopKRouter', {}, lambda view: _read_router(view, normalized=True),
          ('weight',)),
     KnownPart('router', f'{_QWEN3_MOE}:Qwen3MoeTopKRouter', {},
@@ -1622,11 +1590,15 @@ def assemble(model: PreTrainedModel, inventory: Collection[str] | None = None) -
         raise Ambiguous("no part states rope_theta")
     branches = assembler.parallel()
     unrotated = sorted(layer for layer, facts in assembler.layers.items() if facts.get('nope'))
-    fields.update(_without_positions(fields, unrotated))
-    fields.update(_with_mixers(fields, {layer: facts['mixer'] for layer, facts in assembler.layers.items()
-                                        if 'mixer' in facts}))
-    fields.update(_with_attention_fields(fields, {layer: facts['attention'] for layer, facts
-                                                  in assembler.layers.items() if 'attention' in facts}))
+    mixers = {layer: facts['mixer'] for layer, facts in assembler.layers.items() if 'mixer' in facts}
+    attentions = {layer: facts['attention'] for layer, facts in assembler.layers.items()
+                  if 'attention' in facts}
+    if unrotated or mixers or attentions:
+        # One layer table the facts extend in turn: the NoPE kinds, the mixers, then the attentions' fields.
+        _, types, kinds = _laid_out(fields)
+        kinds = _with_mixers(types, _without_positions(types, kinds, unrotated), mixers)
+        fields.update(layer_types=tuple(types),
+                      kinds=_with_attention_fields(count, types, kinds, attentions))
     capacity, context = decoder_parts.context_lengths(
         {'max_position_embeddings': model.config.to_dict().get('max_position_embeddings')})
     fields.update(max_seq_len=capacity, context_length=context)
@@ -1640,32 +1612,40 @@ def assemble(model: PreTrainedModel, inventory: Collection[str] | None = None) -
                     frozenset(assembler.constants), branches, depths)
 
 
-def _with_attention_fields(fields: Mapping[str, object], stated: Mapping[int, object]
-                           ) -> Mapping[str, object]:
-    """The kinds that give each layer's attention the mixer fields its part states (`stated`, by layer):
-    ERNIE 4.5's adjacent rotary pairs, Hunyuan's norm after the rotation. Each layer type whose layers
-    state them takes them into its kind's attention, beside any it holds (a NoPE kind's); every layer of
-    that type must state the same, and a type whose kind mixes otherwise (a convolution) states none."""
-    if not stated:
-        return {}
+def _laid_out(fields: Mapping[str, object]) -> tuple[int, list[str], Mapping[str, object]]:
+    """The decoder's layer count, each layer's type (its `layer_types`, or full attention's) and the kinds
+    of its types, which the per-layer facts below extend."""
     count = _records.integer(fields['num_layers'], 'num_layers')
-    stated_types = fields.get('layer_types')
-    types = (list(_records.strings(stated_types, 'layer_types')) if stated_types
-             else ['full_attention'] * count)
-    kinds = dict(_records.record(fields.get('kinds', {}), 'kinds'))
+    stated = fields.get('layer_types')
+    types = list(_records.strings(stated, 'layer_types')) if stated else ['full_attention'] * count
+    return count, types, _records.record(fields.get('kinds', {}), 'kinds')
+
+
+def _kind(kinds: Mapping[str, object], name: str) -> Mapping[str, object]:
+    """Layer type `name`'s kind as `kinds` holds it, else a plain one."""
+    return _records.record(kinds.get(name) or native_fields(LayerKind)(), name)
+
+
+def _with_attention_fields(count: int, types: list[str], kinds: Mapping[str, object],
+                           stated: Mapping[int, object]) -> Mapping[str, object]:
+    """`kinds`, the layer table's (`_laid_out`), with each layer's attention given the mixer fields its
+    part states (`stated`, by layer): ERNIE 4.5's adjacent rotary pairs, Hunyuan's norm after the
+    rotation. Each layer type whose layers state them takes them into its kind's attention, beside any it
+    holds (a NoPE kind's); every layer of that type must state the same, and a type whose kind mixes
+    otherwise (a convolution) states none."""
+    extended = dict(kinds)
     for name in dict.fromkeys(types[layer] for layer in stated):
         held = [dict(_records.record(stated[layer], 'attention')) if layer in stated else None
                 for layer in range(count) if types[layer] == name]
         if any(mixer != held[0] for mixer in held):
             raise Ambiguous(f"the {name} layers' attentions compute differently")
-        kind = dict(_records.record(kinds[name], name)) if name in kinds else dict(native_fields(LayerKind)())
+        kind = _kind(extended, name)
         mixer = dict(_records.record(kind.get('mixer') or {'class': 'attention', 'fields': {}}, 'mixer'))
         if mixer.get('class') != 'attention':
             raise Ambiguous(f"the {name} layers' mixer is a {mixer.get('class')}, not an attention")
-        kind['mixer'] = {'class': 'attention',
-                         'fields': {**_records.record(mixer.get('fields', {}), 'fields'), **(held[0] or {})}}
-        kinds[name] = kind
-    return {'layer_types': tuple(types), 'kinds': kinds}
+        fields = {**_records.record(mixer.get('fields', {}), 'fields'), **(held[0] or {})}
+        extended[name] = {**kind, 'mixer': {'class': 'attention', 'fields': fields}}
+    return extended
 
 
 def _with_norm_gates(fields: Mapping[str, object], gates: Mapping[int, object], routed: list[int]
@@ -1700,37 +1680,26 @@ def _with_head_counts(fields: Mapping[str, object], heads: Mapping[int, object])
     layers hold another count takes it into its kind; every layer of a type must hold the same."""
     if not heads:
         return {}
-    count = _records.integer(fields['num_layers'], 'num_layers')
+    count, types, laid = _laid_out(fields)
     if set(heads) != set(range(count)):
         raise Ambiguous("some layers' attentions state their heads and others do not")
-    stated_types = fields.get('layer_types')
-    types = (list(_records.strings(stated_types, 'layer_types')) if stated_types
-             else ['full_attention'] * count)
     model = _records.integer(heads[0], 'heads')
-    kinds = dict(_records.record(fields.get('kinds', {}), 'kinds'))
+    kinds = dict(laid)
     for name in dict.fromkeys(types):
         held = {_records.integer(heads[layer], 'heads') for layer in range(count) if types[layer] == name}
         if len(held) != 1:
             raise Ambiguous(f"the {name} layers' attentions hold {sorted(held)} heads")
         if (own := held.pop()) != model:
-            kind = dict(_records.record(kinds.get(name) or native_fields(LayerKind)(), name))
-            kind['num_heads'] = own
-            kinds[name] = kind
+            kinds[name] = {**_kind(kinds, name), 'num_heads': own}
     return {'num_heads': model, 'kinds': kinds, 'layer_types': tuple(types)}
 
 
-def _with_mixers(fields: Mapping[str, object], mixers: Mapping[int, object]) -> Mapping[str, object]:
-    """The layer types and kinds that make each layer of `mixers` (by layer, the kind its mixer's part names,
-    the mixer's class and its fields: LFM2's gated short convolutions, `conv`; Jamba's Mamba mixers,
-    `mamba`) a layer of that kind, its mixer that class, beside the attention layers, which keep their
-    layer type; every layer of a kind must mix alike."""
-    if not mixers:
-        return {}
-    count = _records.integer(fields['num_layers'], 'num_layers')
-    stated_types = fields.get('layer_types')
-    types = (list(_records.strings(stated_types, 'layer_types')) if stated_types
-             else ['full_attention'] * count)
-    kinds = dict(_records.record(fields.get('kinds', {}), 'kinds'))
+def _with_mixers(types: list[str], kinds: Mapping[str, object],
+                 mixers: Mapping[int, object]) -> Mapping[str, object]:
+    """`kinds`, the layer table's (`_laid_out`), with each layer of `mixers` (by layer, the kind its mixer's
+    part names, the mixer's class and its fields: LFM2's gated short convolutions, `conv`; Jamba's Mamba
+    mixers, `mamba`) made a layer of that kind, its mixer that class, its type in `types` that kind's,
+    beside the attention layers, which keep their layer type; every layer of a kind must mix alike."""
     stated: dict[str, dict[str, object]] = {}
     for layer, fact in mixers.items():
         record = dict(_records.record(fact, 'mixer'))
@@ -1738,33 +1707,24 @@ def _with_mixers(fields: Mapping[str, object], mixers: Mapping[int, object]) -> 
         if stated.setdefault(name, record) != record:
             raise Ambiguous(f"the {name} layers mix differently")
         types[layer] = name
-    for name, record in stated.items():
-        kind = dict(native_fields(LayerKind)())
-        kind['mixer'] = record
-        kinds[name] = kind
-    return {'layer_types': tuple(types), 'kinds': kinds}
+    return {**kinds,
+            **{name: {**native_fields(LayerKind)(), 'mixer': record} for name, record in stated.items()}}
 
 
-def _without_positions(fields: Mapping[str, object], layers: list[int]) -> Mapping[str, object]:
-    """The layer types and kinds that make each of `layers` (the ones whose attention rotates nothing,
-    SmolLM3's NoPE layers) a kind of its own beside its layer type's, its attention taking no positions,
-    as Llama 4's NoPE layers do."""
-    if not layers:
-        return {}
-    count = _records.integer(fields['num_layers'], 'num_layers')
-    stated_types = fields.get('layer_types')
-    types = (list(_records.strings(stated_types, 'layer_types')) if stated_types
-             else ['full_attention'] * count)
-    kinds = dict(_records.record(fields.get('kinds', {}), 'kinds'))
+def _without_positions(types: list[str], kinds: Mapping[str, object],
+                       layers: list[int]) -> Mapping[str, object]:
+    """`kinds`, the layer table's (`_laid_out`), with each of `layers` (the ones whose attention rotates
+    nothing, SmolLM3's NoPE layers) made a kind of its own beside its layer type's, its type in `types`
+    that kind's, its attention taking no positions, as Llama 4's NoPE layers do."""
+    extended = dict(kinds)
     for layer in layers:
         stated = types[layer]
         unrotated = f'{stated}_nope'
-        if unrotated not in kinds:
-            kind = dict(_records.record(kinds.get(stated) or native_fields(LayerKind)(), stated))
-            kind['mixer'] = {'class': 'attention', 'fields': {'nope': True}}
-            kinds[unrotated] = kind
+        if unrotated not in extended:
+            extended[unrotated] = {**_kind(extended, stated),
+                                   'mixer': {'class': 'attention', 'fields': {'nope': True}}}
         types[layer] = unrotated
-    return {'layer_types': tuple(types), 'kinds': kinds}
+    return extended
 
 
 def _fused_experts(module: str, view: PartView) -> tuple[decoder_parts.Packed, ...]:

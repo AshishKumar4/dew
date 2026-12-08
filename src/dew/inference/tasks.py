@@ -1472,19 +1472,17 @@ def resident(model: nn.Module, variables: Variables, *, split: bool = False) -> 
     stack scans stacked where its rows lie, as its scan reads it, stacked by stage
     (`layer_names.scanned_store`), its projections packed in those banks alone (`projections.packed_owned`):
     each step reads its runs where they lie, where a scanned run's layers were stacked into its bank at each
-    call (row 14219: 47 concatenates a step at `LM_HYBRID`'s first eight layers). A host store's runs stack
-    on the host, and the devices hold the one copy placed. A borrowed store already on the devices (a jitted
-    init's) keeps every array its caller holds: its runs' banks are the returned store's own, beside the rows
-    they stack, a copy that each scanned step otherwise made and dropped again (row 14305, M-IG-32: 3.26
-    times the step, its concatenates of every run 5.8 ms of each Qwen3-30B-A3B-layer step), no more memory
-    than one such step held, now held as long as the returned store (a task's `placed`); its other leaves
-    are read where they lie. A server reloaded with a caller's layers stacks banks of its own
-    (`Server.reload`), beside a task's that a caller keeps. A store that holds its
-    runs stacked already (a load's, `projections.staged_owned`; a trainer's), a tree split for training
-    (`projections.training_split`) and a store any of whose leaves its layout keeps in host memory
-    (`dew.inference.banks`, a layer fetched as it is read) are read where they lie, never copied, and so is
-    a `split` tree: one its caller handed split for training, which a task holds whole (`_Held`); a call
-    that runs the stack unrolled reads a stacked store's runs cut onto their layers
+    call (row 14219). A host store's runs stack on the host, and the devices hold the one copy placed. A
+    borrowed store already on the devices (a jitted init's) keeps every array its caller holds: its runs'
+    banks are the returned store's own, beside the rows they stack, a copy that each scanned step otherwise
+    made and dropped again (row 14305), no more memory than one such step held, now held as long as the
+    returned store (a task's `placed`); its other leaves are read where they lie. A server reloaded with a
+    caller's layers stacks banks of its own (`Server.reload`), beside a task's that a caller keeps. A store
+    that holds its runs stacked already (a load's, `projections.staged_owned`; a trainer's), a tree split
+    for training (`projections.training_split`) and a store any of whose leaves its layout keeps in host
+    memory (`dew.inference.banks`, a layer fetched as it is read) are read where they lie, never copied, and
+    so is a `split` tree: one its caller handed split for training, which a task holds whole (`_Held`); a
+    call that runs the stack unrolled reads a stacked store's runs cut onto their layers
     (`decoder_stack.off_stages`)."""
     stored = decoding_storage(model, variables)
     if split or training_split(stored) or on_host(stored):
@@ -1511,8 +1509,8 @@ class _Held:
     model and tree (`replace`: `SavedRun.formed`, an episode cohort's policy under its sampling), a task
     handed another model or other weights (`bind`, `quantized`) holding them anew: the model and the tree,
     by identity; whether its caller handed the tree split for training (a trainer's snapshot, its frozen
-    layers the trainer's own arrays), which the task reads whole and places where it lies (train 1536's
-    review, F3); and the device copy its generations and a server's steps read (`placed`), a load's placed
+    layers the trainer's own arrays), which the task reads whole and places where it lies; and the device
+    copy its generations and a server's steps read (`placed`), a load's placed
     as it restores (`_NativeTextTask._restored`), any other placed at the first of them (`resident`), once
     for every copy, which each copy otherwise placed again (a run of a per-layer device store stacked into
     banks of its own)."""

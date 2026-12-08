@@ -1417,6 +1417,30 @@ def test_a_portable_formed_rule_holds_every_order(edge):
                     plain_fn=plain)
 
 
+@pytest.mark.parametrize("edge", EDGES)
+def test_a_cpu_channel_blocked_convolution_holds_every_order(edge):
+    """A float32 convolution whose channel contraction a CPU sums in blocks (`conv._channel_blocked`, rows
+    15316, 15317: a launch bound to the one convolution as its meaning, its reverse mode the blocked sum's,
+    the one convolution's where a partial leaves float32's range): every order, forward and reverse, under a
+    nested jit and a scan, in the input and the kernel, finite wherever float64 is a normal float32 and
+    wherever the one convolution (its float64 run the truth) is, at values near float32's ends."""
+    from dew.nn.conv import _conv_general_dilated
+
+    numbers = ("NHWC", "HWIO", "NHWC")
+    primals = normal_draw(15316, (1, 4, 4, 128), (3, 3, 128, 64), scale=EDGES[edge])
+    direction = normal_draw(15317, (1, 4, 4, 128), (3, 3, 128, 64), scale=EDGES[edge])
+    (cotangent,) = normal_draw(15318, (1, 4, 4, 64))
+
+    def blocked(x, w):
+        return _conv_general_dilated(x, w, (1, 1), "SAME", dimension_numbers=numbers)
+
+    def plain(x, w):
+        return jax.lax.conv_general_dilated(x, w, (1, 1), "SAME", dimension_numbers=numbers)
+
+    assert_contract(blocked, primals, direction, cotangent, f"a CPU channel-blocked convolution {edge}",
+                    plain_fn=plain)
+
+
 def test_a_launch_called_with_a_tree_of_operands_is_declared_with_its_layout():
     """A launch called with a tuple of sides beside its parameter (gemm's prologue and epilogue sides, its
     tables), differentiated: every span declared with its statement (`KernelGlue.layout`) is one a reader

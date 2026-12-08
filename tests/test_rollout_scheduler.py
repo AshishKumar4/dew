@@ -165,7 +165,7 @@ def test_a_server_whose_requests_repeat_prompts_shares_their_pages():
     as a served rollout's group of samples does, pages its cache where a server over pages keeps a prefix
     cache and pages pay (`SHARED_PAGES_FROM`'s crossover, the serving benchmark's to hold), so a group's
     samples of one prompt prefill it once (row 5375); one that names no layout keeps the model's own whole
-    rows, which serve prompts no two of which share faster (M-IG-12); a model whose LongRoPE rebuilds a
+    rows, which serve prompts no two of which share faster; a model whose LongRoPE rebuilds a
     crossing request, one whose loop shares a cache its later passes rewrite, which shares no prompt over
     pages, and one whose max_seq_len holds no row in whole pages keep each row's cache whole."""
     from model_support import serving_task
