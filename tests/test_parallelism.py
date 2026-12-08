@@ -10,14 +10,12 @@ not the ones we meant.
 import dataclasses
 
 import jax
-import jax.numpy as jnp
 import numpy as np
 import optax
 import pytest
 from diffusion_support import DeterministicObjective
 from flax import linen as nn
 
-from dew.objectives.base import Aux, Objective
 from dew.training import Checkpoints, Layout, MeshSpec, Trainer, TrainerAdvanced
 
 # Needs the eight simulated CPU devices conftest configures; the GPU lane skips it.
@@ -81,17 +79,6 @@ class Readouts(nn.Module):
 
         return boxed("readout", (None, "vocab")) + Decoder(name="decoder")(x) + boxed(
             "foreign", ("foreign_a", "foreign_b"))
-
-
-class BoxedReadout(Objective):
-    ema = None
-
-    def fresh_variables(self, key, held):
-        return Readouts().init(key, jnp.ones((1, 16)))
-
-    def loss(self, variables, batch, step):
-        features = batch["image"].reshape(batch["image"].shape[0], -1)[:, :16].astype(jnp.float32) / 255
-        return jnp.sum(Readouts().apply(variables, features) ** 2), Aux({})
 
 
 # --------------------------------------------------------------------------

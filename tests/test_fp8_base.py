@@ -161,10 +161,6 @@ def calls(model, variables, inputs):
     return seen
 
 
-SCANNED_SEEDS = 8
-"""The scanned stack's declared draws, sized by `seeds_for` (on armada)."""
-
-
 def exactly(codes, scales) -> np.ndarray:
     """What FP8 rows `codes` scaled a row by `scales` `[rows, 1]` stand for, in float64: each code times
     its row's scale, unrounded."""

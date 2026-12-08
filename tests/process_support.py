@@ -498,20 +498,14 @@ def dew_train(directory, environment: Mapping[str, str], *arguments: str) -> Non
     assert finished.returncode == 0, f"--- stdout ---\n{finished.stdout}\n--- stderr ---\n{finished.stderr}"
 
 
-def logged_losses(run_directory) -> list[float]:
-    """The training losses a run in `run_directory` logged, in step order (its tracking's scalars,
-    `LocalTracker.scalars`)."""
-    from dew.training import LocalTracker
-
-    reports = LocalTracker(Path(run_directory) / "tracking").scalars()
-    return [values["train/loss"] for _, values in reports if "train/loss" in values]
-
-
 def raised(done: subprocess.CompletedProcess) -> dict[str, list[str]]:
     """The errors the processes of `done` ended with, by type, each with its messages: every traceback's
     closing line (Python's `Type: message` after its frames, a chained error's cause among them), read from
     stdout and stderr with a rank's `[N] ` prefix (`dew launch`'s) taken off; none where no traceback was
-    printed. A refusal's test reads its error here, where its exit status alone a crash would pass."""
+    printed. A line another thread of the process wrote amid a traceback's frames, naming no error (a
+    coordination agent's log of its service gone, as a pool's process 0 that ended first leaves its peers),
+    is passed over, the traceback closing at the line that names one. A refusal's test reads its error here,
+    where its exit status alone a crash would pass."""
     found: dict[str, list[str]] = {}
     within: set[str] = set()
     for raw in (done.stdout + "\n" + done.stderr).splitlines():
@@ -522,9 +516,9 @@ def raised(done: subprocess.CompletedProcess) -> dict[str, list[str]]:
         elif rank in within and line and not line.startswith(" "):
             # The traceback's closing line, past its frames: its error's type, any class's dotted name
             # (`ValueError`, `socket.gaierror`, `grpc._channel._InactiveRpcError`), and its message.
-            within.remove(rank)
             named, _, message = line.partition(": ")
             if re.fullmatch(r"(\w+\.)*\w+", named):
+                within.remove(rank)
                 found.setdefault(named, []).append(message)
     return found
 

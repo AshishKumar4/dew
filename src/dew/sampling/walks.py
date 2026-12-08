@@ -199,11 +199,11 @@ def _stepped(solver: Solver, key: jax.Array | RowKeys, index: jax.Array) -> Call
 
 
 def _rounded_alone[ResultT](step: Callable[..., ResultT], *arguments) -> ResultT:
-    """`step` of `arguments`, each add and multiply it traces rounded alone where the trace marks so (a
-    CPU's, `rounding_alone`): as the sources' eager steps round them, not as XLA's fusion grouping happens
-    to contract them, which another op's lowering anywhere in the program moves (train 1492:
-    kdpm2_ancestral's gradient 1.65x the reference's error, a native pipeline's images 1 ulp apart on 83% of
-    them). The model the step calls is no step arithmetic (`_AsCompiled`)."""
+    """`step` of `arguments`, each add and multiply it traces rounded alone where the trace marks so (a CPU's,
+    `rounding_alone`): as the sources' eager steps round them, not as XLA's fusion grouping happens to
+    contract them, which another op's lowering anywhere in the program moves (a gradient's error past the
+    reference's, a native pipeline's images an ulp apart). The model the step calls is no step arithmetic
+    (`_AsCompiled`)."""
     with rounding_alone():
         return step(*arguments)
 
@@ -211,7 +211,7 @@ def _rounded_alone[ResultT](step: Callable[..., ResultT], *arguments) -> ResultT
 class _AsCompiled:
     """A denoiser a solver's step calls, traced unmarked inside the step's marks (`rounding_as_compiled`),
     as the walk's own call of it traces: a step calling the model (KDPM2's midpoint, Heun's corrector)
-    rounds it as its first call does (review of train 1492's fold). It is the denoiser to every reader:
+    rounds it as its first call does. It is the denoiser to every reader:
     each attribute its own, a call of it or of a method of it made unmarked (a discrete solver's
     `masked`)."""
 

@@ -21,17 +21,17 @@ def _flowed_value(x, coefficient, denoised, dt, sigma_t):
     """x + (dt / sigma_t) (x - coefficient denoised), its rounding held (`_flowed`)."""
     # The source's x + derivative dt, its difference taken at half scale where x or x_0 nears the float's
     # range (their difference past it, the step finite as DDIM's form is, `_euler_step`; a normal value halved
-    # would flush to zero on a device that flushes subnormals, 2^-126 less -2^-126 then 2^-126, not 0: train
-    # 1419's P0), and kept whole: its rounding carried beside it (`two_sum`), so a difference x_0's size
+    # would flush to zero on a device that flushes subnormals, 2^-126 less -2^-126 then 2^-126, not 0),
+    # and kept whole: its rounding carried beside it (`two_sum`), so a difference x_0's size
     # cancels to x's small residual keeps it (1 from -1 + 2^-24, half of which rounds to 1, steps to 2^-25 as
-    # the DDIM form does; train 1389's P0). Each part is scaled by the step's fraction of its level, dt /
+    # the DDIM form does). Each part is scaled by the step's fraction of its level, dt /
     # sigma_t, rounded once, not divided by the level and multiplied by the interval, two roundings of the
     # part's size: from 47/64 to 47/128 the fraction is -1/2 exactly, and 1 less its x_0 of -1 steps to 0, as
-    # DDIM does, not 2^-24 (train 1407's P0); the fraction is at most 1/2 here, so no part passes the float's
+    # DDIM does, not 2^-24; the fraction is at most 1/2 here, so no part passes the float's
     # range.
     # Near the least normal, the other way: scaled up by the mantissa's span, so a difference of two
     # normals, a subnormal, stays normal until the result is formed (2 2^-126 less 2.5 2^-126 halved onto
-    # 2 2^-126 is 2.25 2^-126, not 2 2^-126 with the half-step flushed; train 1419's review). The scaled
+    # 2 2^-126 is 2.25 2^-126, not 2 2^-126 with the half-step flushed). The scaled
     # sum is the step's, by a power of two exactly, divided back once.
     float_format = jnp.finfo(x.dtype)
     magnitude = jnp.maximum(jnp.abs(x), jnp.abs(coefficient * denoised))
@@ -46,19 +46,18 @@ def _flowed_value(x, coefficient, denoised, dt, sigma_t):
 
 def _flowed(x, coefficient, denoised, dt, sigma_t):
     """A near Euler update (a rectified flow's, a variance-exploding walk's high steps), x + (D / sigma_t) dt
-    of its operands' difference D = x - c x_0, its value compensated (`_flowed_value`) and its derivatives
-    the update's at every order (`straight_through`): a map linear in x and x_0 at the level's c, dt and
-    sigma_t (`linear_map`), each of its tangents formed in the source's own order, D over the level and then
-    the interval, so no fraction dt / sigma_t is formed nor its tangent (a target level's tangent of 2^115 at
-    sigma_t 2^-16 is a fraction's of 2^131, where the update's is 2^115; train 1461's P0), each tangent in
-    range wherever the source's is. D is formed whole where it is in range (x_0's tangent of 2^-125 from 1 to
-    1/2 steps x by 2^-126, where halving D first flushes each half; train 1452's P0), at half scale taken
-    twice where it is not (tangents 2^127 and -2^127), never weighed apart (2 2^127 less 2 2^127; train
-    1430's P0); it pulls a cotangent back as each operand's weight, which forms no difference, summed as its
-    operand broadcast (`sharding.summed_like`: a replicated prediction's beside a split sample's, train
-    1461's P0). Where the operands' tangents' difference itself passes the range (x' = 2^127 under x_0' =
-    -2^127), the source's x + ((x - x_0) / sigma_t) dt forms it too, so no order of the update is held finite
-    there (row 5426's ruling, tests/contract_support.py's `assert_contract`; train 1452's F3b)."""
+    of its operands' difference D = x - c x_0, its value compensated (`_flowed_value`) and its derivatives the
+    update's at every order (`straight_through`): a map linear in x and x_0 at the level's c, dt and sigma_t
+    (`linear_map`), each of its tangents formed in the source's own order, D over the level and then the
+    interval, so no fraction dt / sigma_t is formed nor its tangent (a target level's tangent of 2^115 at
+    sigma_t 2^-16 is a fraction's of 2^131, where the update's is 2^115), each tangent in range wherever the
+    source's is. D is formed whole where it is in range (x_0's tangent of 2^-125 from 1 to 1/2 steps x by
+    2^-126, where halving D first flushes each half), at half scale taken twice where it is not (tangents
+    2^127 and -2^127), never weighed apart (2 2^127 less 2 2^127); it pulls a cotangent back as each operand's
+    weight, which forms no difference, summed as its operand broadcast (`sharding.summed_like`: a replicated
+    prediction's beside a split sample's). Where the operands' tangents' difference itself passes the range
+    (x' = 2^127 under x_0' = -2^127), the source's x + ((x - x_0) / sigma_t) dt forms it too, so no order of
+    the update is held finite there (row 5426, tests/contract_support.py's `assert_contract`)."""
     level = (coefficient, dt, sigma_t, lax.stop_gradient(x), lax.stop_gradient(denoised))
     applied = linear_map(_flowed_applied, _flowed_pulled, level, (x, denoised))
     return straight_through(applied, lax.stop_gradient(_flowed_value(x, coefficient, denoised, dt, sigma_t)))
@@ -78,7 +77,7 @@ def _flowed_applied(level, moving):
 def _flowed_pulled(level, cotangent):
     coefficient, dt, sigma_t, x, denoised = level
     # The transpose's own order, the interval first (a cotangent of 2^127 over sigma 1/2 passes the range,
-    # under the interval -1/8 first it does not; train 1461's review).
+    # under the interval -1/8 first it does not).
     moved = divided(cotangent * dt, sigma_t)
     return summed_like(cotangent + moved, x), summed_like(-(coefficient * moved), denoised)
 
@@ -95,7 +94,7 @@ def _euler_step(x, denoised, source, target, *, flow: bool = False):
     (alpha_t, sigma_t), (alpha_s, sigma_s) = source, target
     dt = sigma_s - sigma_t
     # A rectified flow's (alpha = 1 - sigma) is one exactly: its secant would divide two rounded
-    # cross-products, 1 - 2^-24 from 47/64 to 47/128 (train 1407's P0). Elsewhere equal levels make the
+    # cross-products, 1 - 2^-24 from 47/64 to 47/128. Elsewhere equal levels make the
     # numerator 0 too, any finite coefficient scaled by the zero interval, divided as IEEE divides
     # (`divided`): inside a walk's scan XLA takes the interval as a constant and multiplies by its rounded
     # reciprocal.
@@ -241,9 +240,9 @@ class Heun:
             between = lesser + 0.5 * (jnp.maximum(dx_0, dx_1) - lesser)
             slope = jnp.where((dt == 0) & ~jnp.isfinite(summed), between, summed)
             # A step of no length is x itself, its tangent in the levels its two slopes' mean, each read where
-            # it was (a guidance whose state moves between them, APG's momentum, reads two; review): a slope
-            # past the range adds none there, where its product with the zero interval was NaN (train 1474's
-            # P0: x 0 under a clean prediction of 2^127 at sigma 1/2, a slope of -2^128).
+            # it was (a guidance whose state moves between them, APG's momentum, reads two): a slope past
+            # the range adds none there, where its product with the zero interval would be NaN (x 0 under a
+            # clean prediction of 2^127 at sigma 1/2, a slope of -2^128).
             held = jnp.where(jnp.isfinite(slope) | (dt != 0), slope, 0.0)
             return jnp.where(sigma_s > 0, x + held * dt, x_euler)
 
