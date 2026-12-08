@@ -247,16 +247,28 @@ class FitPlan:
     @property
     def evaluates_midway(self) -> bool:
         """Whether an evaluation can run before the end's: on a cadence shorter than the run, or to
-        rank a checkpoint written before its end."""
-        def before_end(every: Cadence | str | datetime.timedelta) -> bool:
-            if isinstance(every, Counted):
-                length = {"tokens": self.tokens, "examples": self.dataset.examples}[every.clock]
-                return length is None or every.every < length
-            return bool(every) and (self.steps is None or not isinstance(every, int) or every < self.steps)
+        rank a checkpoint written before its end (`midway_suites`, `scores_at_save`)."""
+        return self._before_end(self.eval_every) or self.midway_suites() != () or (
+            self.scores_at_save(paused=False) and self._before_end(self.checkpoint_every))
 
-        cadences = (self.eval_every, *(suite.every for suite in self.suites.values()))
-        return any(map(before_end, cadences)) or bool(
-            (self.validation or self.best or self.stop) and before_end(self.checkpoint_every))
+    def midway_suites(self) -> tuple[str, ...] | None:
+        """The suites an evaluation before the end's can score, which `Evaluator.warm` warms (row 15995):
+        each whose cadence falls before the end, and those a checkpoint its cadence writes before the end
+        scores (`saved_suites`); every suite (None) where those are. A pause ends the fit, which scores
+        there as at its end."""
+        saving = self.scores_at_save(paused=False) and self._before_end(self.checkpoint_every)
+        saved = self.saved_suites(paused=False) if saving else ()
+        if saved is None:
+            return None
+        return tuple(name for name, suite in self.suites.items()
+                     if name in saved or self._before_end(suite.every))
+
+    def _before_end(self, every: Cadence | str | datetime.timedelta | None) -> bool:
+        """Whether the cadence `every` falls before the run's end."""
+        if isinstance(every, Counted):
+            length = {"tokens": self.tokens, "examples": self.dataset.examples}[every.clock]
+            return length is None or every.every < length
+        return bool(every) and (self.steps is None or not isinstance(every, int) or every < self.steps)
 
     @staticmethod
     def falls(every: Cadence | str | datetime.timedelta, step: int,
@@ -359,6 +371,33 @@ class FitPlan:
         `counts` says (`falls`)."""
         return tuple(name for name, suite in self.suites.items() if self.falls(suite.every, step, counts))
 
+    def scores_at_save(self, *, paused: bool) -> bool:
+        """Whether a checkpoint written between evaluations is scored, whatever suites it scores
+        (`saved_suites`; rows 15980, 15993): a cadence save's where a `best` or a `stop` ranks the run's
+        steps, by a suite or by a training scalar the step's evaluation carries, so a recovery save of a run
+        that ranks by neither waits on no evaluation; a deliberate pause's wherever the run validates too,
+        whether or not this fit restores its best, as a resume of it may."""
+        return bool(self.best or self.stop or (paused and self.validation))
+
+    def saved_suites(self, *, paused: bool) -> tuple[str, ...] | None:
+        """The suites a checkpoint written between evaluations scores where it is scored (`scores_at_save`):
+        what its policies read, never every suite where they name some: its `best`'s splits, or with none,
+        in a run that restores its best or at a pause, its first suite, whose loss ranks the run's steps
+        (`rankings`), and its `stop`'s split; a summary named among them by the splits it weighs
+        (`Summary.weights`); none for a training scalar, which the step's evaluation carries. Every suite
+        (None) where a `best` scores the fit's scores in code (`Best.score`), which names none."""
+        if any(selection.score is not None for selection in self.best):
+            return None
+        summaries = {summary.name: summary for summary in self.summaries}
+        first = not self.best and bool(self.validation) and (paused or self.restore_best)
+        named: set[str] = {next(iter(self.suites))} if first else set()
+        for selection in (*self.best, *(() if self.stop is None else (self.stop,))):
+            if selection.split == Summary.SPLIT:
+                named.update(score.rpartition("/")[0] for score in summaries[str(selection.metric)].weights)
+            elif selection.split is not None:
+                named.add(selection.split)
+        return tuple(name for name in self.suites if name in named)
+
 
 
 _FULL: list[int] = []
@@ -460,6 +499,10 @@ class FitRun:
     (`dew.training._written.read_taken`)."""
     scored: frozenset[str] = frozenset()
     """The suites `evaluation` scored at its step, which a run whose stream ends there scores once."""
+    saved: tuple[int, frozenset[str]] | None = None
+    """The step this fit's latest checkpoint saved between steps and the scores it recorded, which a stream
+    ending past it publishes the rest of at the run's last step (`Checkpoints.scored`, row 15994); None
+    before its first, a resumed step among them."""
     ahead: tuple[Batch | None] | None = None
     """The next batch, or None for the stream's end, read before the step that takes it, where a
     save had to know whether the run ends there (`ends_here`)."""

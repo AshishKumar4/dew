@@ -133,9 +133,10 @@ class EvalSuite:
     """A validation split `fit` scores with its own metrics on its own cadence.
 
     Empty `metrics` scores fit's, and `every` None scores it on fit's
-    `eval_every`. Every suite is also scored at a checkpoint that ranks the
-    run's steps and at the end, so no ranking reads an earlier score. A split
-    scored by its episodes holds an `Episodes` as its `data`.
+    `eval_every`. A suite an explicit `best` or `stop` reads is also scored
+    at every checkpoint, and every suite at the end, so no ranking reads an
+    earlier score (`FitPlan.saved_suites`). A split scored by its episodes
+    holds an `Episodes` as its `data`.
     """
 
     data: Split
@@ -1092,8 +1093,8 @@ class Evaluator[L, E]:
     def warm(self, plan: FitPlan, state: TrainState, shardings: Placement[TrainState],
              links: Mapping[str, Link], *, first: bool) -> None:
         """Compile the programs the run's evaluations run beside a step's compile, where any runs
-        between steps (`FitPlan.evaluates_midway`): every suite warms (`Evaluation.run`'s `warm`),
-        its preview included, and nothing is reported.
+        between steps (`FitPlan.evaluates_midway`): each suite one of them can score warms
+        (`FitPlan.midway_suites`, `Evaluation.run`'s `warm`), its preview included, and nothing is reported.
 
         An evaluation's programs compile at their first call, which would otherwise be an
         evaluation's inside the run, its seconds holding the compile (7.5 s at the first of 45
@@ -1104,7 +1105,7 @@ class Evaluator[L, E]:
         split's first batch for its declaration alone (`admit_split`)."""
         if plan.evaluates_midway:
             with region("evaluate"):
-                self.evaluation(plan, state, shardings, links, {}, warm=True)
+                self.evaluation(plan, state, shardings, links, {}, plan.midway_suites(), warm=True)
         elif first:
             for split, suite in plan.suites.items():
                 admit_split(self.objective, suite.data, self.mesh, split, suite.metrics)
@@ -1167,7 +1168,7 @@ class Evaluator[L, E]:
         the step's earlier evaluation of the others recorded (`joined`).
 
         With no suite at all, the evaluation carries the training values a
-        ranking or a stopping rule reads. `warm` warms every suite instead and
+        ranking or a stopping rule reads. `warm` warms those suites instead and
         reports nothing (`warm`)."""
         ranks = self.ranks or plan.best or plan.stop or plan.held_best
         reports = training if ranks and not warm else None
