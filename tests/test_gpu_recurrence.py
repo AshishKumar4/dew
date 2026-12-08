@@ -272,7 +272,7 @@ a fading memory's are past a task, so the CPU interprets each form's forward in 
 
 USERS_PRODUCTS = "the portable math's state products at a user's process's precision"
 """Why the portable backward's cells stay on the GPU, every one: in a user's A100 process its state products,
-stating no precision, ran in TF32, 1823 times the fp32 recurrence's distance from float64, which the
+stating no precision, ran in TF32, far past the fp32 recurrence's distance from float64, which the
 interpreter, exact, and the suite's process, at 'highest', never show."""
 
 RACES = "a race or an asynchronous order the interpreter's one schedule cannot show"
@@ -432,9 +432,9 @@ def port_training_cells() -> list[Cell]:
     return [*gdn_port_cells(), *kda_port_cells(), *fla_port_cells()]
 
 TURNED_TAKEN = ("sm90", "sm100")
-"""The generations whose template takes a turned state's forked training (jsf-turnroute at main 079c0949c:
-an sm80's refuses it at its backward's eligibility, `template.Mosaic.trains`, under either precision; an
-sm90's and an sm100's take it)."""
+"""The generations whose template takes a turned state's forked training (an sm80's refuses it at its
+backward's eligibility, `template.Mosaic.trains`, under either precision; an sm90's and an sm100's take
+it)."""
 
 
 def forked_cells(hooks) -> list[Cell]:
@@ -455,8 +455,8 @@ def fp32_template_cells() -> list[Cell]:
     read; TF32 by default) and its exponentials are ex2.approx's, which the interpreter computes
     exactly."""
     return [
-        # The fp32 forward each instruction family takes at a GPU's widths (an sm80's, an sm90's, an sm100's;
-        # jsf-fp32-taken), its training an sm90's alone.
+        # The fp32 forward each instruction family takes at a GPU's widths (an sm80's, an sm90's, an sm100's),
+        # its training an sm90's alone.
         Cell("the template's fp32 forward at the default precision is as exact as fla's: one sequence",
              functools.partial(forward.the_mosaic_forward_is_as_exact_as_its_reference, "one sequence",
                                jnp.float32), fault=NATIVE_ROUNDING),
@@ -555,15 +555,14 @@ FAMILIES = {"two-role walk": walk_cells,
             "port training: gdn": gdn_port_cells, "port training: kda": kda_port_cells,
             "port against fla": fla_port_cells, "decode": decode_cells}
 """The recurrence cells by family, each family a test of its own: the planner times and packs each, and one
-family's failure hides no other's (a single flow of every family ran past a GPU job's 50 minutes). The
-template's stability a family a form and product: every form's in one held 10 GiB and 1431 s of an sm90
-tier's dry prepare, past its container's memory (train 1269); a form's forward and gradient together up to
-706 s (the gated delta net's, scratch jsf-drytime-3 at eb9189cfc), two such in a prepare group 1,650 s (row
-12429). Port training (GDN, KDA, fla-port) and decode run as separate families so `conftest.release()` frees
-compiled executables and device memory between layers (row 14212). The Mosaic mainloop's forward and
+family's failure hides no other's (a single flow of every family ran past a GPU job's time limit). The
+template's stability a family a form and product: every form's in one held an sm90 tier's dry prepare past its
+container's memory; a form's forward and gradient together the longest, two such past a prepare group's time
+(row 12429). Port training (GDN, KDA, fla-port) and decode run as separate families so `conftest.release()`
+frees compiled executables and device memory between layers (row 14212). The Mosaic mainloop's forward and
 gradient on a GPU are the model flows' (tests/test_gpu_flows.py: Kimi's delta attention, Qwen3-Next's gated
-delta net, MiniMax's lightning attention), its cases the CPU's, interpreted and through the compile gate
-(row 5461)."""
+delta net, MiniMax's lightning attention), its cases the CPU's, interpreted and through the compile gate (row
+5461)."""
 
 USERS = {"portable", "fp32 template", *FORKED_FAMILIES}
 """The families whose claim is what a user's process computes, run in a process computing as a user's does
@@ -581,9 +580,8 @@ def test_the_recurrences_run_on_this_gpu(family):
     interpreted and through the compile gate), each one's failure kept and all raised together. Every
     compiled program and held trace released after each family (`conftest.release`: JAX's, the float64
     terms walk's and Dew's own programs'): a dry prepare runs a group's families in one process, which kept
-    every one's (a process of four template stability families killed for memory in its fifth, scratch
-    jsf-rss-split3; clearing JAX's caches after each, none, jsf-rss-clear3; train 1274's prepare-sm90, 10
-    GiB; row 12881)."""
+    every one's (a process of four template stability families killed for memory in its fifth; clearing
+    JAX's caches after each, none; row 12881)."""
     import conftest
 
     try:
