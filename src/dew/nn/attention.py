@@ -1090,8 +1090,15 @@ def _weights(logits: jax.Array, *, mask, mask_fill, skipped, sinks, logit_floor,
             mask_fill = -jnp.inf if sinks is not None or excluded else jnp.finfo(dtype).min
         # Cast scalar fills at the promoted dtype before `where` so Python floats emit typed constants
         # rather than an f32-to-bf16 convert (whose non-constant bf16 broadcast aborts LLVM AVX2 codegen
-        # when fused with a widening convert).
-        logits = jnp.where(mask, logits, jnp.asarray(mask_fill, jnp.result_type(logits, mask_fill)))
+        # when fused with a widening convert). Preserve JAX's weak-float fp32 first rounding for finite
+        # Python floats when x64 is off, while leaving array fills on normal promotion.
+        if isinstance(mask_fill, (bool, int, float, np.generic)):
+            promoted = jnp.result_type(logits, mask_fill)
+            if type(mask_fill) is float and not jax.config.jax_enable_x64 and math.isfinite(mask_fill):
+                with np.errstate(over="ignore"):
+                    mask_fill = np.float32(mask_fill)
+            mask_fill = jnp.asarray(mask_fill, promoted)
+        logits = jnp.where(mask, logits, mask_fill)
     if excluded and mask is not None and sinks is None and logit_floor is None and skipped is None:
         # A masked row of no mass, every logit -inf (its keys masked, or a visible one's bias -inf),
         # softmaxed over a dummy row of 0 (finite, its gradient none) and weighed zero after, as the

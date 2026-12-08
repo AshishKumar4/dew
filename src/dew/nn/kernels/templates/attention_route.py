@@ -53,7 +53,7 @@ from dew.nn.kernels.templates.attention import (
 )
 from dew.nn.kernels.templates.hooks import NO_HOOK, Hook, Side
 from dew.nn.precision import configured_precision, float32_einsum, two_product
-from dew.nn.residuals import REMATTED, Residual
+from dew.nn.residuals import REMATTED, RETAINED, Residual
 
 if TYPE_CHECKING:
     from dew.nn.kernels.templates import attention_algebra as algebra
@@ -256,12 +256,11 @@ class _OutputResiduals(NamedTuple):
 
 def _keeps_output_residuals() -> bool:
     """Whether Mosaic attention should keep compact `_OutputResiduals(out, peak, total)` rather than split
-    residuals: True outside an enclosing block checkpoint (`REMATTED` None) or when `Residual.ATTENTION_KEPT`
-    is in the checkpoint's retained names, and False when a block checkpoint replays attention in backward,
-    where deferring `output_split` shrinks recomputed attention below MLP backward's working set and lets XLA
-    hoist recomputed attention ahead of MLP backward (row 15878)."""
-    kept = REMATTED.value
-    return kept is None or Residual.ATTENTION_KEPT in kept
+    residuals: True outside an enclosing block checkpoint (`REMATTED` False) or when `Residual.ATTENTION_KEPT`
+    is in `RETAINED`, and False when a block checkpoint replays attention in backward, where deferring
+    `output_split` shrinks recomputed attention below MLP backward's working set and lets XLA hoist
+    recomputed attention ahead of MLP backward (row 15878)."""
+    return not REMATTED.value or Residual.ATTENTION_KEPT in RETAINED.value
 
 
 @tuning.one_call

@@ -386,13 +386,13 @@ def loads_rewritten(rings: dict, masked: dict, prepared: Callable, counter, sche
 def loaded_once(rings: dict, views: Mapping, counter=0) -> None:
     """A producer's loads of a walk's once streams (`Walk.once`): each its block, which every step reads,
     into its one-deep ring's slot at `counter` (a persistent tile's turn, `loads`; a walk's one, 0), a barrier
-    pair at a time (`stepped_in`: a joined pair's slot freed once, the review of K01-87)."""
+    pair at a time (`stepped_in`: a joined pair's slot freed once)."""
     stepped_in(rings, lambda name, ring: ring.turn(counter), lambda name, ring: ring.viewed(views[name], 0))
 
 
 def released_once(rings: dict, counter) -> None:
     """A walk's once streams' slots at `counter` given back after its last step (`loaded_once`'s), once a
-    barrier pair (`released`: a joined pair's one release barrier arrived at once, the review of K01-87)."""
+    barrier pair (`released`: a joined pair's one release barrier arrived at once)."""
     if rings:
         lead = next(iter(rings.values()))
         released(rings, lead.turn(counter), lead.stages)
@@ -567,11 +567,10 @@ class Ring:
     def load(self, turn: Turn, view, ahead: Ahead | None = None) -> None:
         """The producer's load of `turn`'s step from `view`, once its slot is free (`free`, `copy`): the
         slot's index formed once (`opaque`) for its wait and its copies, as an index each formed apart repeats
-        its arithmetic past the barrier (+16 mov, +8 each of four integer ops and a register at an H100's
-        fused dK/dV, 2.9% of its time, M-ET-87). A view that reads its addresses (`Rows`, `ahead` the next
-        step's) reads them as it copies: an interpreted walk's pieces, each run's entry read where it is
-        copied; a ring reading a step's addresses under the step before's copies is its own
-        (`gathered.Committed`)."""
+        its arithmetic past the barrier (extra moves, integer ops and a register at an H100's fused dK/dV).
+        A view that reads its addresses (`Rows`, `ahead` the next step's) reads them as it copies: an
+        interpreted walk's pieces, each run's entry read where it is copied; a ring reading a step's addresses
+        under the step before's copies is its own (`gathered.Committed`)."""
         del ahead
         slot = opaque(turn.slot)
         self.free(turn, slot)
@@ -723,12 +722,11 @@ def drain(rings: Iterable[Ring], end) -> None:
 def drained(barriers: Sequence, end, stages: int) -> None:
     """The completions of the last `stages` of `end` turns round each of `barriers` (`stages` a ring each), a
     slot's each (`Turn`), which no later turn of the slot waited for: each barrier ends at the phase its
-    waiters saw. A slot's turn is every ring's, waited for under its one guard, so the guards live at once
-    are one, whatever the depth: drained a ring after another, ptxas held each slot's guard from the first
-    ring's wait to the last's, a predicate a slot, and a thread holds seven (P0 to P6), so an eight-stage
-    tcgen05 kernel gradient's two rings spilled 16 bytes of predicates at every raise but 232
-    (FS-TGMM-PRED3). With no depth-bound count left, no resource states predicates: the compile gate's
-    deepest rings hold it (their spilled bytes)."""
+    waiters saw. A slot's turn is shared across rings and waited for under one guard per slot, keeping one
+    predicate live at a time regardless of ring depth: draining one ring after another held each slot's guard
+    across rings, exhausting the per-thread predicate budget on deep multi-ring pipelines and spilling
+    predicates. With no depth-bound count left, no resource states predicates: the compile gate's deepest
+    rings hold it (their spilled bytes)."""
     for back in range(1, stages + 1):
         turn = Turn.of(end - back, stages)
 

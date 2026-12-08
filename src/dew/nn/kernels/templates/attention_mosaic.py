@@ -670,12 +670,12 @@ class MosaicForward(_Mainloop[Tiles]):
         """`config` with its register family's main walk deferring its weighted values a step
         (`attention_mosaic_deferred`, FlashAttention 3's PV under the next softmax) where its pin names
         neither and the step's weights carried across it fit the consumers' registers: an H100's derived 64 x
-        128 at width 128 defers, faster than taking turns alone (M-NA-91: 1.26 and 1.20 FA3's time against
-        1.35 and 1.33, causal and full); its 64 x 256 at width 64 holds two weights tiles and its logits
-        beside its sums, past 240 (ptxas spilled 192 bytes), and does not. A call its spans bound
-        (`KeySpans.form` "spans") or reading values from the key slot (`reads_key_slot`) does not either:
-        a spanned query tile may walk no key tile (`_defers_beyond_its_walks`), and a borrowed-key walk reads
-        its value slice from the key slot within the same step (`_launch_legal`)."""
+        128 at width 128 defers, faster than taking turns alone on causal and full calls; its 64 x 256 at
+        width 64 holds two weights tiles and its logits beside its sums, past 240 registers (spilling in
+        ptxas), and does not. A call its spans bound (`KeySpans.form` "spans") or reading values from the
+        key slot (`reads_key_slot`) does not either: a spanned query tile may walk no key tile
+        (`_defers_beyond_its_walks`), and a borrowed-key walk reads its value slice from the key slot within
+        the same step (`_launch_legal`)."""
         if (config.ahead is not None or config.natural_form or scopes_products(family)
                 or ba.arguments.get("drop") is not None or self.form == "spans"
                 or self.reads_key_slot(family)):

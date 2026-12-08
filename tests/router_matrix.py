@@ -148,9 +148,8 @@ CASES = (
 
 SEEDS = {"sm80-60-8-scored": 64, "sm80-128-2-scored": 128, "sm80-512-8-normalized": 32}
 """Check 1's declared seeds of the cells an A100 sized natively, paired by `seeds_for` under
-DEW_CHECK1_QUALIFY over the GPU tier's own test at main 5c5bce7605 (measurement M-IG-15050): the input
-gradient's ratio, 384 values a draw, resolves there only over these (row 14618); every other cell its
-`FEWEST_SEEDS`."""
+DEW_CHECK1_QUALIFY over the GPU tier's own test: the input gradient's ratio, 384 values a draw, resolves
+there only over these (row 14618); every other cell its `FEWEST_SEEDS`."""
 
 
 @cell("router", covers=lambda case: dict(zip(AXES["router"], case, strict=True)))

@@ -11,7 +11,6 @@ what `fusion.fused_program` takes. `search`: the layer flattened to one body of 
 a region may run across a boundary the pass never crosses, each stated with what crossing it needs
 (`Crossing`: a kernel owning a derivative or a span's kind, or replacing a platform's launch), and the
 variant that saves the most (`Weighed.best`) whatever it crosses; a variant across a boundary never pays.
-A fused epilogue's price cites M-AL-7, which decides whether the template's epilogue is realizable at all.
 No kernel is emitted: one launch for the layer, its generated megakernel, is a later step of the row, after
 its launch-control measurement (row 6107).
 
@@ -145,9 +144,8 @@ class Segment(NamedTuple):
     the template's, or XLA's where its cell refuses it, `refusal` its code), whether the pass takes it
     (`takes`: its own decision, `fusion.decided`), whether fused is the cheaper
     (`cheaper`: `fused_gemm.Analysis.cheaper`), its seconds fused and unfused (None where it has no stage to
-    weigh or the target states no rate), the boundaries it runs across (`crossings`, the flattened layer's:
-    none in a body the pass weighs) and the measurement its price awaits (`cites`: a fused epilogue's
-    realizability, M-AL-7)."""
+    weigh or the target states no rate) and the boundaries it runs across (`crossings`, the flattened layer's:
+    none in a body the pass weighs)."""
 
     places: tuple[int, ...]
     stages: tuple[str, ...]
@@ -161,7 +159,6 @@ class Segment(NamedTuple):
     fused: float | None
     unfused: float | None
     crossings: tuple[Crossing, ...] = ()
-    cites: tuple[str, ...] = ()
 
     @property
     def pays(self) -> bool:
@@ -296,7 +293,7 @@ def _weighed(index, region, crossings: tuple[Crossing, ...]) -> Segment:
     return Segment(tuple(region.replayed), stages, None if launch is None else launch.kernel,
                    None if launch is None or launch.refusal is None else launch.refusal.code,
                    analysis.refused, takes, analysis.cheaper, analysis.fused_seconds,
-                   analysis.unfused_seconds, crossings, ("M-AL-7",) if "epilogue" in stages else ())
+                   analysis.unfused_seconds, crossings)
 
 
 def _epilogue(body: jcore.Jaxpr, region) -> bool:
@@ -327,14 +324,14 @@ def traced(case: Case) -> jcore.Jaxpr:
 def written(case: Case) -> dict:
     """`case`'s plan as JSON (`report`), on the case's generation (`generation.assumed`) at JAX's default
     matmul precision: each product of each body as the pass weighs it, and of the flattened layer, its
-    variants by stage, each with its launch's route, prices, crossings and citations, the pass's choice and
-    what saves the most; and the calls recognition writes."""
+    variants by stage, each with its launch's route, prices and crossings, the pass's choice and what saves
+    the most; and the calls recognition writes."""
     from dew.nn.kernels import generation
     from dew.nn.precision import configured_precision
 
     # At JAX's default matmul precision, as a model's step runs, whatever the process states: a step traced
     # at `highest` takes its products' portable forms, no template's (the test suite's environment planned
-    # no product region, FS-9038-ENV2).
+    # no product region).
     with generation.assumed(case.generation), configured_precision("default", exact=True):
         planned = plan(traced(case))
 
@@ -345,8 +342,7 @@ def written(case: Case) -> dict:
                 "refused": found.refused, "takes": found.takes, "cheaper": found.cheaper,
                 "fused": found.fused, "unfused": found.unfused,
                 "crossings": [{"kind": crossing.kind, "needs": crossing.needs}
-                              for crossing in found.crossings],
-                "cites": list(found.cites)}
+                              for crossing in found.crossings]}
 
     def weighed(found: Weighed) -> dict:
         return {"body": found.body, "product": found.product, "stops": list(found.stops),

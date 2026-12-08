@@ -214,7 +214,7 @@ MERGED_REGISTERS = 64
 """The registers a thread of a merging role holds the partials it reads ahead of combining them in
 (`Family.fixed_up`): as many partials as fit, at least one (an H100's 16-row decode's at 64 columns 10, its
 tile's 8 and its two statistics' 1 each; a GEMM's 128 x 128 fp32 tile 128). One partial read at a time
-waited each read behind the last one's combine, 0.49 us a slice (a 16-row decode's 49, M-DD-12)."""
+waited each read behind the last one's combine."""
 
 
 def merge_spans(summed, held: int, unit: int) -> tuple[int | None, list[tuple[int, int | None]]]:

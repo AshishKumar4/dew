@@ -216,14 +216,6 @@ eight, which the tensor axis splits only in part of the query heads' eight ways.
 
 KEY_HEADS_LEADING_THE_OTHER_WAY = (*QUERY_HEADS_EIGHT_WAYS, ("activation_kv", ("expert", "tensor")),
                                    *DEFAULT_RULES)
-
-
-HEADS_BEFORE_ROWS = (*QUERY_HEADS_EIGHT_WAYS, ("activation_kv", ("tensor", "expert")),
-                     ("activation_batch", "expert"), *DEFAULT_RULES)
-"""Rules under which the heads take the expert axis before the rows can: a query, its keys and its values
-keep every row on each shard, where a `[B, S]` argument alone would split its rows over the expert axis."""
-
-
 """Rules that split eight key heads over the expert and tensor axes, in the other order from the query
 heads."""
 
@@ -1093,7 +1085,7 @@ def test_an_output_residual_mosaic_call_keeps_only_batch_led_output_and_row_stat
                            ((rows, heads, tokens), jnp.dtype(jnp.float32)),
                            ((rows, heads, tokens), jnp.dtype(jnp.float32))])
         # Reuse ONE cached jax.checkpoint callable across every replay and retention scope to prove
-        # `dew._cache.REMATTED` keys JAX's trace cache on both replay entry and ATTENTION_KEPT retention.
+        # `dew._cache.REMATTED` and `RETAINED` key JAX's trace cache on replay entry and retention.
         shared_checked = jax.checkpoint(
             attended, policy=jax.checkpoint_policies.save_only_these_names(Residual.ATTENTION_KEPT))
 

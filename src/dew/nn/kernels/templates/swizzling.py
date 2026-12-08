@@ -95,8 +95,8 @@ class TracedStaging:
     """`staged_address` traced in a kernel's Mosaic GPU MLIR, of a block whose rows are `row_bytes` long
     staged at `swizzle` bytes: the one traced form of the rule, its row's part apart (`anchor`, loop-invariant
     where a loop walks the rows below one) from a row's place below it (`address`), as a drain reads a staged
-    tile row by row (`gathered.row_pieces`, the GEMM's transposed drain; train 1204's review F3: three
-    copies of the rule agreed only because each kept within one tile)."""
+    tile row by row (`gathered.row_pieces`, the GEMM's transposed drain; three copies of the rule agreed only
+    because each kept within one tile)."""
 
     row_bytes: int
     swizzle: int
@@ -312,7 +312,7 @@ def narrowed(source, destination) -> None:
     in `coalesced`'s layout where `source` tiles it, else `copied`'s, each row block rounded to
     `destination`'s dtype in turn: a wider tile stored in its output's dtype holding no narrow copy of the
     whole tile beside it (the recurrence query/key sums' fp32 landing, `mainloop_backward._query_key_landing`,
-    whose whole tile rounded first took Nemotron-H 4B's query_key on an A100 past 255 registers, M-JS-207).
+    whose whole tile rounded first took Nemotron-H 4B's query_key on an A100 past the register limit).
     `copied` and `coalesced` refuse a dtype mismatch as the store does."""
     layout = _copy_layout(source.shape, source.dtype)
     layout = _copied_layout(source) if layout is None else layout

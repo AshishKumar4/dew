@@ -737,13 +737,12 @@ def test_a_load_warp_reading_its_entries_before_their_fills_land_is_caught(mutat
     """The gathered walk as the kernel builds it, every interleaving holding; and built with its load warps'
     entries mutated in the kernel, each read from its lowered bodies' ops (`_lowered`, `_lowered_reads`):
     their wait for their entries' cp.async groups removed, or leaving one group in flight
-    (`cp_async_wait_group(1)`), or the warp not meeting after it (each lane's copy its own till then, base
-    review 760be77fe F4), a step's read may come before the fill it needs lands; their loads reading
-    the other step's half of the entries, or their copies filling it, or their gathers handing the read the
-    other step's parity, a read no fill of its step wrote. The explorer finds each (row 8657; base reviews
-    0991196fb F2 and 9d013a4b9 F1: the checker read the wait, the read and the fill's half from the body's
-    fields, so each mutated kernel passed; head review of 0099a4701 F2: it read the entries from a Held of
-    its own, so a gather handing on another parity passed)."""
+    (`cp_async_wait_group(1)`), or the warp not meeting after it (each lane's copy its own till then), a
+    step's read may come before the fill it needs lands; their loads reading the other step's half of the
+    entries, or their copies filling it, or their gathers handing the read the other step's parity, a read no
+    fill of its step wrote. The explorer finds each (row 8657: previously the checker read the wait, the read
+    and the fill's half from the body's fields, or read entries from its own `Held`, letting mutated kernels
+    pass)."""
     from dew.nn.kernels.templates import gathered
 
     wait = gathered.mgpu_nvvm.cp_async_wait_group
@@ -771,7 +770,7 @@ def test_a_load_warp_reading_entries_no_fill_wrote_is_caught():
     """The gathered walk's programs with a load warp's fill of its next step's entries left out (the fill
     `gathered.Held.copied_ahead` issues after a step's gathers): the next step reads the other parity's
     entries, which no fill wrote, and the explorer refuses it ("unwritten"), where a read was ordered only
-    against writes and passed a parity never filled (base review ae8a242ed F3)."""
+    against writes and passed a parity never filled."""
     threads, arrivals = gathered_walk(1, (3,))
     [at, *_] = [index for index, program in enumerate(threads)
                 if any(event.kind == "fill" for event in program)]
@@ -787,7 +786,7 @@ def test_a_load_warp_reading_entries_no_fill_wrote_is_caught():
 def test_a_tiles_rows_are_read_once_a_tile(stages, tiles):
     """A gathered walk whose rows are the tile's at every step (`rings.Rows.tiled`, a gathered product's):
     each load warp fills its entries at a tile's first step alone and reads them there at every step, no
-    step filling the next's (base review ae8a242ed F6), and every interleaving holds."""
+    step filling the next's, and every interleaving holds."""
     threads, arrivals = gathered_walk(stages, tiles, tiled=True)
     loaders = [program for program in threads if any(event.kind == "copy" for event in program)]
     walked = sum(1 for count in tiles if count)
@@ -801,7 +800,7 @@ def test_a_load_warp_reading_a_stale_steps_entries_is_caught():
     """The gathered walk's programs with a load warp's fill of its third step's entries left out (the fill
     its second step issues, `gathered.Filled`): the third step reads the parity its first step's entries
     still hold, which a fill wrote and its wait ordered, and the explorer refuses it ("unwritten": no fill of
-    that step's), where an untagged read passed a stale step's entries (base review 571a5ee10 F2)."""
+    that step's), where an untagged read passed a stale step's entries."""
     threads, arrivals = gathered_walk(1, (3,))
     [at, *_] = [index for index, program in enumerate(threads)
                 if any(event.kind == "fill" for event in program)]
@@ -816,14 +815,14 @@ def test_a_load_warp_reading_a_stale_steps_entries_is_caught():
 def test_a_load_warps_rings_await_their_entries_before_either_gathers():
     """A walk of two gathered rings (`gathered_walk`'s `streams`): each load warp starts both rings' entries
     (`gathered.Started`), then drains its fills once (`gathered.Drained`, its one `fill_wait`) before either
-    ring's gathers, so neither ring's wait waits on the other's next-step fill issued after its gathers (base
-    reviews 103007773 F4, b68fc2382 F6: each ring's own drain), and every interleaving holds."""
+    ring's gathers, so neither ring's wait waits on the other's next-step fill issued after its gathers
+    (rather than draining each ring separately), and every interleaving holds."""
     threads, arrivals = gathered_walk(1, (2,), streams=2)
     loaders = [program for program in threads if any(event.kind == "copy" for event in program)]
     for program in loaders:
         # The program's steps, each from its first wait for entries after a step's gathers: every step's waits
-        # all before any of its gathers (base review a1ad2b4ca F6: a check of the first step alone passed
-        # steady-state waits in each ring's gathers), the warp's one drain.
+        # all before any of its gathers (a check of the first step alone would miss steady-state waits in each
+        # ring's gathers), the warp's one drain.
         kinds = [event.kind for event in program if event.kind in ("fill_wait", "copy")]
         steps, gathered = [], True
         for kind in kinds:
@@ -853,22 +852,6 @@ def test_a_gathered_load_warp_skipping_its_slots_release_wait_is_caught():
     assert len(mutated[loaders[1]]) < len(program)
     with pytest.raises(Violation):
         explore(mutated, arrivals)
-
-
-GATHERS = {
-    "a row apart": ((2, 2), (([1],),), ("ring", 0), False),
-    "its row": ((2, 2), (([1],),), ("ring", 1), True),
-    "a cell apart": ((2, 2), ((0, [1]),), ("ring", 0, 0), False),
-    "its cell": ((2, 2), ((0, [1]),), ("ring", 0, 1), True),
-    "a picked cell apart": ((2, 2), (([1],), (0, 0)), ("ring", 1, 1), False),
-    "its picked cell": ((2, 2), (([1],), (0, 0)), ("ring", 1, 0), True),
-    "a rank-two pick apart": ((4,), (([[0, 1], [2, 3]],), (1, 0)), ("ring", 1), False),
-    "its rank-two pick": ((4,), (([[0, 1], [2, 3]],), (1, 0)), ("ring", 2), True),
-    "an empty gather": ((2, 2), (([],),), ("ring", 0), False),
-    "an empty pick": ((2, 2), (([1],), ([],)), ("ring", 1), False),
-}
-"""Each gather cell's ref shape, its indexers in turn (a list an array of indices), the location the other
-warpgroup writes, and whether that write shares memory with the gather's read."""
 
 
 @pytest.mark.parametrize("waits", [True, False], ids=["ordered", "unordered"])

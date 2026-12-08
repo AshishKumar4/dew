@@ -66,7 +66,7 @@ def subnormals[T](compute: Callable[..., T], dtype) -> T:
     operand and result, so it keeps them itself: fp32's on XLA's CPU (per primitive, row 4023), within a
     launch's body whether the launch runs in Pallas's interpreter (`launches.interpreting`), outside any
     XLA's CPU's program (`jax.lax.platform_dependent`); a wider dtype's never (a float64 truth's). The one
-    owner of the choice (row 6302's finish, train 866's and 870's reviews)."""
+    owner of the choice (row 6302's finish)."""
     if jnp.dtype(dtype) != jnp.dtype(jnp.float32):
         return compute(flushing=False)
     within = launches.interpreting()

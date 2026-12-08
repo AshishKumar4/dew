@@ -74,7 +74,7 @@ def run(implementation, case, dtype):
 
 SEEDS = dict.fromkeys(CPU, 8)
 """Each CPU implementation's declared draws against the fp32 reference attention (check 1), by its case:
-sized by `seeds_for` paired on armada."""
+sized by `seeds_for`."""
 
 
 @pytest.mark.parametrize("implementation, case", CPU, ids=[f"{i}-{c}" for i, c in CPU])
@@ -177,3 +177,28 @@ def test_a_template_call_reads_a_row_of_no_mass_as_the_reference_path(masked):
     for name, mine, theirs in zip(("output", "query", "key", "value", "bias"), found, expected, strict=True):
         np.testing.assert_array_equal(np.asarray(mine, np.float32), np.asarray(theirs, np.float32),
                                       err_msg=name)
+
+
+def test_reference_attention_mask_fill_preserves_scalar_and_array_promotion():
+    """`reference_attention`'s explicit `mask_fill` matches JAX `jnp.where(mask, logits, mask_fill)` rounding
+    for finite Python floats on float16 (preserving weak-float fp32 first rounding when x64 is off) and keeps
+    array fills on standard JAX dtype promotion."""
+    from dew.nn.attention import reference_attention
+
+    q = jnp.zeros((1, 2, 1, 4), jnp.float16)
+    k = jnp.zeros((1, 2, 1, 4), jnp.float16)
+    v = jnp.asarray([[[[1.0, 0.0, 0.0, 0.0]], [[0.0, 1.0, 0.0, 0.0]]]], jnp.float16)
+    mask = jnp.asarray([[[[True, False], [True, True]]]])
+    # Halfway-plus-epsilon for fp16 that rounds to -1.0 via fp32 when x64 is off vs -1 - 2^-10 directly.
+    fill = -(1.0 + 2.0 ** -11 + 2.0 ** -25)
+
+    def plain(fill_value):
+        logits = jnp.zeros((1, 1, 2, 2), jnp.float16)
+        weights = jax.nn.softmax(jnp.where(mask, logits, fill_value)).astype(jnp.float16)
+        return jnp.einsum("bhqk,bkhd->bqhd", weights, v)
+
+    for fill_value in (fill, jnp.asarray(fill, jnp.float32)):
+        got = jax.jit(lambda fv=fill_value: reference_attention(
+            q, k, v, mask=mask, mask_fill=fv, force_fp32_for_softmax=False))()
+        expected = jax.jit(lambda fv=fill_value: plain(fv))()
+        np.testing.assert_array_equal(np.asarray(got, np.float32), np.asarray(expected, np.float32))

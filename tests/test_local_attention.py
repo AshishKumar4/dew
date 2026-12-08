@@ -19,7 +19,6 @@ from attention_oracle import kept, traced_attention_terms
 from reference_error import FEWEST_SEEDS, assert_as_exact, with_gradients
 
 from dew.nn.attention import scaled_dot_product_attention
-from dew.nn.backbones.causal_transformer import CausalTransformer
 from dew.nn.inputs import counted_places
 from dew.nn.kernels import generation
 from dew.nn.kernels.generation import chosen
@@ -29,7 +28,7 @@ from dew.nn.precision import WIDE_CPU_ARITHMETIC
 SEEDS = {'window': 8, 'chunk': 8, 'packed': 8, 'given places': 8, 'gradients': 8, 'shared split': 8,
          'decode': 8, 'holey chunk': 8, 'diagnostic chunk': 8, 'holey window': 16, 'diagnostic window': 16,
          'prefill window': 16, 'padded split': 8}
-"""Check 1's declared seeds for each site of the file, sized by `seeds_for` (on armada and an A100):
+"""Check 1's declared seeds for each site of the file, sized by `seeds_for`:
 the most any of a site's cases took."""
 
 
@@ -47,24 +46,6 @@ def masked(keep, rows=None):
     def dense(q, k, v):
         return on_rows(scaled_dot_product_attention(q, k, v, implementation="reference", mask=mask), rows)
     return dense
-
-
-def model_of(kind: str, **span):
-    """A two-layer decoder whose first layer is `kind`, the local attention kind over `span`."""
-    return CausalTransformer(
-        vocab_size=64, num_layers=2, emb_features=32, num_heads=4, num_kv_heads=2,
-        max_seq_len=24, layer_types=(kind, "full_attention"), kinds={kind: span})
-
-
-def chunked_model(chunk: int):
-    return model_of("chunked_attention", chunk=chunk)
-
-
-def float64_run(model, **call):
-    """`model` in float64 over widened variables, as a function of a draw: the truth of a site that
-    holds two ways of running it to each other."""
-    wide = model.clone(dtype=jnp.float64)
-    return jax.jit(lambda variables, tokens: wide.apply(variables, tokens, **call))
 
 
 def drawn(length, **shape):

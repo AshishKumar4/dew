@@ -2113,10 +2113,3 @@ def test_a_bf16_call_of_wide_logits_scaled_after_keeps_its_bf16_product():
     assert np.isfinite(np.asarray(out, np.float32)).all()
 
 
-def _fp16_narrowed(query, key, subscripts: str = "bqd,bkd->bqk"):
-    """`subscripts`' product of fp32 operands narrowed to fp16 first, as an `F16_F16_F32` preset's dot takes
-    them on a GPU (XLA's CPU compiler has no float16 dot)."""
-    return jnp.einsum(subscripts, query.astype(jnp.float16).astype(jnp.float32),
-                      key.astype(jnp.float16).astype(jnp.float32), precision=jax.lax.Precision.HIGHEST)
-
-

@@ -132,8 +132,8 @@ RETAINED = _cache.RETAINED
 """Names a checkpoint rung explicitly saves or offloads, including values a fused route may not write."""
 
 REMATTED = _cache.REMATTED
-"""The retained names of an enclosing block checkpoint (`DecoderBlock._rematted`) as a tuple, or None
-outside block replay (`dew._cache.REMATTED`, which JAX keys traces on)."""
+"""Whether an enclosing block checkpoint (`DecoderBlock._rematted`) replays the forward in backward
+(`dew._cache.REMATTED`, which JAX keys traces on alongside `RETAINED`)."""
 
 
 def recurrence_output(x):
@@ -168,7 +168,7 @@ def recomputing(names: tuple[str, ...] | None, *, retained: tuple[str, ...] = ()
     the forward (`rematted`); None restores a trace with no rung."""
     with (RECOMPUTED(new_value=None if names is None else tuple(names)),
           RETAINED(new_value=tuple(retained)),
-          REMATTED(new_value=tuple(retained) if rematted else None)):
+          REMATTED(new_value=bool(rematted))):
         yield
 
 

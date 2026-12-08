@@ -124,21 +124,18 @@ def balanced(tiles: int, steps: int, programs: int, traffic: Traffic, *, handoff
     and columns' blocks once (`_walked`). Balanced, the programs share those steps in contiguous ranges, a
     round of them reading each program's blocks, a block read again within the rounds the L2 holds read
     from it (`_rounds`): programs on tiles of a row or column at nearby steps share their reads, as the
-    ranges' alignment with the tiles leaves them (row 3798: an H100 PCIe balanced Llama 3 8B's output
-    projection's kernel gradient 3% faster, its ranges a tile's half, against Qwen3.5-4B's query-key-value
-    one 6% slower); each tile's partials reach the program adding them through a hand-off
-    (`handoff_steps`, the part's in its steps, row 3613), and those past a tile's first are written and read
-    back through device memory (`partial_bytes` each, `Tail.partials`); and a family whose walk is scoped to
-    its block (`scoped`: mma.sync's, `mosaic.Family.walks_scoped`), launched persistent where its tail
-    balances, its whole waves' blocks drifting out of the L2 (`_drift`, rows 5363, 11945). Each round takes
-    its MMA step, or its missed bytes at the memory's rate where longer.
+    ranges' alignment with the tiles leaves them (row 3798); each tile's partials reach the program adding
+    them through a hand-off (`handoff_steps`, the part's in its steps, row 3613), and those past a tile's
+    first are written and read back through device memory (`partial_bytes` each, `Tail.partials`); and a
+    family whose walk is scoped to its block (`scoped`: mma.sync's, `mosaic.Family.walks_scoped`),
+    launched persistent where its tail balances, its whole waves' blocks drifting out of the L2 (`_drift`,
+    rows 5363, 11945). Each round takes its MMA step, or its missed bytes at the memory's rate where
+    longer.
 
     Its programs share the steps as every program a range (stream-K's), or as a whole number of ranges a
     tile (`_partitions`: each tile's depth split alike, CUTLASS's split-K tail), whichever prices least:
     split alike, the programs on a tile row's or column's tiles walk the same steps together, so each reads
-    the blocks the others read (a GH200's 2048 x 2560 x 8192 tail, 14 tiles over 66 pairs: a quarter of
-    each tile's depth a program reads its blocks from the L2 and leaves 42 partials, where stream-K's 66
-    ranges cross its tiles out of step, a quarter of their rounds the memory's, and leave 64; M-NG-32b)."""
+    the blocks the others read."""
     waves, tail = divmod(tiles, programs)
     if waves == 0 or tail == 0 or steps == 0:
         return None

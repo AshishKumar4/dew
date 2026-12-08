@@ -122,8 +122,8 @@ def test_a_warps_tensor_core_product_counts_its_operations_in_its_mode():
 def test_a_store_its_operand_guards_counts_the_lanes_that_take_it():
     """A store guarded by an operand (`inline_ptx`'s predicate: the first lane's) moves that lane's word
     alone; one guarded by a predicate the block sets itself of a constant moves what that predicate's lanes
-    move (none), its setp an ISETP on every lane it issues on (the review of train 1261, F1), and one of the
-    data is unpriced, its lanes unknown."""
+    move (none), its setp an ISETP on every lane it issues on, and one of the data is unpriced, its lanes
+    unknown."""
     def elected(ctx, ref):
         del ctx, ref
         i32 = ir.IntegerType.get_signless(32)
@@ -167,7 +167,7 @@ def test_a_tickets_elected_and_last_lanes_move_their_words_alone():
     """A ticket's PTX (`across.arrived`'s) guards its atomic by the lane it elects itself (`setp` on an
     operand whose lanes are known: the first thread) and its reset by the last arriver among it: the atomic
     moves one lane's word, the reset at most that lane's, where a block's own predicate once refused it; its
-    two setps and its selp issue on the warpgroup's every lane (the review of train 1261, F1)."""
+    two setps and its selp issue on the warpgroup's every lane."""
     def ticket(ctx, ref):
         del ctx, ref
         i32 = ir.IntegerType.get_signless(32)
@@ -218,9 +218,9 @@ def test_an_atomic_store_of_an_accumulator_makes_eight_requests_a_warp_instructi
     """Mosaic GPU's atomic add of a 64 x 128 accumulator (a wgmma's on sm90, an mma.sync's on sm80) into a
     strided view of its buffer, read from the code the fork emits (`inline_work.atomic_store_work`): each
     warp instruction reaches eight sectors. An sm90 fp32 add moves two adjacent words per lane in
-    `.v2.f32`, filling each sector where the scalar reference (M-NA-66r-gh200) fills half.
-    sm80 fp32 add moves a scalar and a bf16 add moves a pair in 32 bits. Each byte moves once, with one issue
-    slot per lane per instruction (row 14289).
+    `.v2.f32`, filling each sector where the scalar reference fills half. sm80 fp32 add moves a scalar and
+    a bf16 add moves a pair in 32 bits. Each byte moves once, with one issue slot per lane per instruction
+    (row 14289).
     """
     with generation.assumed(name):
         layout = (fragmented_array.WGMMA_LAYOUT if name == "sm90"
@@ -266,8 +266,7 @@ def test_a_launch_contexts_copy_counts_under_its_branch_and_loop():
 def test_a_comparison_reads_its_sides_at_their_width_and_signedness():
     """A thread's index less one compared unsigned with 32 bits' largest (PTX's octal `037777777777`, and
     arith's `ult` against -1) holds on the first lane alone, its -1 being that largest: a store it guards
-    moves one word (its setp an ISETP a lane, the review of train 1261, F1), and a branch on it runs one
-    lane's."""
+    moves one word (its setp an ISETP a lane), and a branch on it runs one lane's."""
     def octal(ctx, ref):
         del ctx, ref
         i32 = ir.IntegerType.get_signless(32)

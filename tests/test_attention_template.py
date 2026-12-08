@@ -204,17 +204,6 @@ def case_keep(case: dict) -> np.ndarray:
 BLOCKS = [(16, 16), (32, 16), (16, 64), (64, 32)]
 
 
-def uniform_documents(ids, block: int) -> np.ndarray:
-    """Each block's document id `[B, N // block]` where every one of its tokens carries that one id,
-    else 0, the padding id, from the call's ids themselves; a block running past them is 0 unless its
-    tokens are all padding too."""
-    ids = np.asarray(ids)
-    padded = np.zeros((ids.shape[0], -(-ids.shape[1] // block) * block), ids.dtype)
-    padded[:, :ids.shape[1]] = ids
-    blocks = padded.reshape(ids.shape[0], -1, block)
-    return np.where((blocks == blocks[..., :1]).all(axis=-1), blocks[..., 0], 0)
-
-
 SEEDS = 8
 """The reference arithmetic's declared draws (check 1), sized by `seeds_for`."""
 
@@ -496,13 +485,6 @@ SLOT_CASES = {
 """Spans over `SLOTS` and the keys each query sees, written out by hand: causality ends a query's keys at its
 slot, a window or a chunk counts from it, a block holding it is read whole past the window, and a padding
 query sees none."""
-
-
-def _state_mean(query, key, value, spans, m, total):
-    """The reference's output beside a valueless state of maximum `m` and mass `total` (`Initial`)."""
-    acc = jnp.zeros((*m.shape, value.shape[-1]), value.dtype)
-    hooks = template.Hooks(initial=template.Initial(m, total, acc, valueless=True))
-    return template.reference(query, key, value, spans, hooks, scale=1.0)
 
 
 @pytest.mark.parametrize(("dtype", "query", "key", "kept"), [

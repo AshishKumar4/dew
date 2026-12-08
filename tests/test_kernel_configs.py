@@ -426,8 +426,8 @@ def _gemm_forms(rows: int, depth: int, width: int, groups: int) -> list:
         ("paired forward", gmm, (x, w, sizes, (), (), w),
          {**forward, "hooks": hooks(out_dtypes=("bfloat16", "bfloat16"))}),
         # Each product summed apart, two running sums beside two steps' products (a paired product into fp32
-        # at a precision above the default: the gathered cells' paired product spilled 324 bytes on a GH200
-        # where the model counted one product's pair, M-EM-19c).
+        # at a precision above the default: the gathered cells' paired product spilled on a GH200 where the
+        # model counted one product's pair).
         ("paired forward exact fp32", gmm, (x, w, sizes, (), (), w),
          {**forward, "out_dtype": "float32", "exact_sums": True,
           "hooks": hooks(out_dtypes=("float32", "float32"))}),
@@ -451,9 +451,9 @@ class GemmCase(NamedTuple):
 def test_an_sm100_swiglu_pairs_model_holds_the_next_chunks_loads_beside_its_hook(form, block_n, held):
     """A paired SwiGLU's hook on sm100 runs on one tensor-memory chunk of both accumulators while the next
     chunk's are loaded (`Tcgen05Issuer.chunks`): its two-chunk tile at one consumer (128 x 128), which spilled
-    28 bytes at its 248 registers under JAX 0.12.1.post4 where its model held 176, is past the registers its
-    model leaves a consumer; its one-chunk tile (128 x 64) and the unhooked pair's two-chunk tile, each of
-    which compiled spill-free there, within them (probe/gemm-pin4e 1cfed0f492, compile-only sm100)."""
+    under JAX 0.12.1.post4 at more registers than its model held, is past the registers its model leaves a
+    consumer; its one-chunk tile (128 x 64) and the unhooked pair's two-chunk tile, each of which compiled
+    spill-free there, within them."""
     (name, launch, args, options), = [call for call in _gemm_forms(*GEMM_SHAPES["qwen3 gate"])
                                       if call[0] == form]
     tile = tiling.Tiles(128, block_n, 64, 3, 1, warpgroups=1, family="tcgen05")
@@ -614,9 +614,9 @@ def test_every_gemm_form_derives_a_tile_at_every_shape(generation_name, shape):
     cases = _gemm_mainloop_cases(generation_name, shape)
     forms, wanted = {case.form for case in cases}, _generation_forms(generation_name)
     # A grouped call's tile stores each group's rows by TMA from a row known only as it runs, so its staged
-    # rows must be whole 128-byte units (row 14182: an RTX PRO 6000 faults otherwise, M-FS-115); a grouped
-    # form whose output rows are none may derive no Mosaic tile, its call routed elsewhere. Every other form,
-    # and every form at an aligned width, derives one.
+    # rows must be whole 128-byte units (row 14182: an RTX PRO 6000 faults otherwise); a grouped form whose
+    # output rows are none may derive no Mosaic tile, its call routed elsewhere. Every other form, and every
+    # form at an aligned width, derives one.
     assert forms <= wanted and wanted - forms <= _grouped_unaligned(generation_name, shape), wanted - forms
 
 
@@ -744,8 +744,8 @@ def _gated(names: tuple[str, ...]) -> list:
     """A test each generation of `names`, holding the forms its gate compiles (`_gate_forms`) but those it
     crosses from others (`CROSSED_FORMS`), marked as `generations` marks it: `(generation, forms)`, stated
     without deriving a tile, so collecting the module derives nothing (row 5492: a derivation of every case
-    at import cost each of the gate's rows ~41 s). One process a generation: each of its tests paid ~35 s of
-    a process's and its gate's start (the gate's parts at cfb82996772: 9 compiles took 51 s, 28 took 82)."""
+    at import was costly for each of the gate's rows). One process a generation: each of its tests paid much
+    of its time in a process's and its gate's start."""
     held = {name: _gate_forms(name) - set(CROSSED_FORMS)
             for param in generations(*names) for name in param.values}
     return [pytest.param(name, tuple(sorted(held[name])), marks=param.marks, id=name)
@@ -857,7 +857,7 @@ def test_a_build_holding_the_first_builds_verdicts_selects_its_program_untraced(
     makes, whose program the first build's lowering digest already named (no build-dependent input but
     its verdicts reaches a derivation: `_judged_alike`'s audit). Where that assembler refuses a kernel the
     first's held, the build traces again and steps: its certifications hold the refusal and its program is
-    another (a 70% cut: the gate traced each case once a build)."""
+    another (the gate traced each case once a build)."""
     run = subprocess.run([sys.executable, "-c", ALIKE_BUILDS], capture_output=True, text=True,
                          env={**os.environ, "PYTHONPATH": os.pathsep.join(sys.path)}, timeout=1500)
     assert run.returncode == 0, run.stderr[-3000:]
@@ -1240,8 +1240,8 @@ def test_a_b200s_gathered_launch_fits_its_derived_resources(name):
 def test_an_h100s_gathered_launch_certifies_its_tile_at_its_first_compile(name):
     """The B200's gathered launches certified on a compile-only H100 as a run takes them: each at its first
     compile, nothing spilling, its producer at setmaxnreg's least, as its warpgroup MMA's consumers hold
-    their accumulators in registers (`producers.started`): at its entry share the producer left them 168,
-    which spilled, the kernel gradient certified at its sixth compile (train 952 F2)."""
+    their accumulators in registers (`producers.started`): at its entry share the producer left them too few,
+    which spilled, and the kernel gradient certified only at a later compile."""
     from dew.nn.kernels.generation import compile_only_gpus
 
     launch, arguments = _gathered_on_a_b200(name)
@@ -1405,10 +1405,10 @@ TPU_STATED["v6e grouped kernel gradient at 512 x 512 x 1024"] = (
     "v6e", "kernel gradient", 2560, 9216, tiling.Tiles(512, 512, 1024, 2, 1, family="mxu"),
     (1000, 3000, 2500, 1692))
 """Qwen3.5-4B's up and down projections at 8192 tokens on a TPU v5e and v6e, forward and kernel gradient, at
-the tile each derives, the down projection's kernel gradient at the 1152 x 1280 x 512 tile it held 33.30 MiB
-at past a v6e's 32 (row 14248), and the up projection's kernel gradient over four groups whose boundaries
-fall within 1024-row steps at 512 x 512 x 1024, whose neighbours' rows its boundary steps zero, 0.48 MiB past
-its statement selected whole (row 14327, probe/gemm-40-v4); a dense case's groups None."""
+the tile each derives, the down projection's kernel gradient at the 1152 x 1280 x 512 tile it held past a
+v6e's 32 (row 14248), and the up projection's kernel gradient over four groups whose boundaries fall within
+1024-row steps at 512 x 512 x 1024, whose neighbours' rows its boundary steps zero, past its statement
+selected whole (row 14327); a dense case's groups None."""
 
 
 @COMPILES_FOR_TPU
@@ -1418,10 +1418,10 @@ def test_a_tpu_gemm_tile_compiles_within_the_vmem_its_derivation_states(case):
     """A TPU GEMM's tile (`TPU_STATED`) states scoped VMEM within its core's and compiles for a compile-only
     TPU with libtpu's scoped VMEM limited to what it states (`staged_bytes`): its accumulators held in VMEM in
     place and its tiles stored with no tile-sized value beside them (`mosaic_tpu.VALUES`). Carried, a v5e's
-    1024 x 1024 x 512 product held 0.5 MiB past what it stated and the v6e's down projection's kernel
-    gradient at 1152 x 1280 x 512 33.30 MiB, now 22.64 (rows 10152, 14248, 14318; probe/gemm-40-v0, v4); its
-    outputs staged once where every store is a whole tile (`allocations.stores_whole`), and a grouped kernel
-    gradient's boundary steps zeroing their neighbours' rows a slab at a time (row 14327)."""
+    1024 x 1024 x 512 product held more than it stated and so did the v6e's down projection's kernel
+    gradient at 1152 x 1280 x 512 (rows 10152, 14248, 14318); its outputs staged once where every store is a
+    whole tile (`allocations.stores_whole`), and a grouped kernel gradient's boundary steps zeroing their
+    neighbours' rows a slab at a time (row 14327)."""
     from jax.sharding import Mesh, make_single_device_sharding
 
     from dew.training.ahead import compile_only_tpus
@@ -1463,9 +1463,9 @@ def test_a_tpu_gemm_tile_compiles_within_the_vmem_its_derivation_states(case):
 def test_each_gemm_tpu_mainloop_compiles_at_its_picks_with_libtpu(tpu):
     """The GEMM template's launches on a TPU core (the MXU's bundle: `MosaicGmm` forward and input gradient,
     `MosaicTgmm`), at the tile each derives from the TPU's facts (its scoped VMEM a measurement's: v5e and
-    v5p 16 MiB, v6e and TPU7x 32 MiB, M-EM-37 and FS-9026-VMEM4/5), compiled by libtpu for a compile-only TPU
-    of each generation Dew states a topology of (`GpuTarget.compile_topology`, a v5p's and a TPU7x's among
-    them, row 9026) on this CPU."""
+    v5p 16 MiB, v6e and TPU7x 32 MiB), compiled by libtpu for a compile-only TPU of each generation Dew
+    states a topology of (`GpuTarget.compile_topology`, a v5p's and a TPU7x's among them, row 9026) on this
+    CPU."""
     from kernel_compile import compile_tpu_kernels
 
     bf16 = functools.partial(jax.ShapeDtypeStruct, dtype=jnp.bfloat16)
@@ -1662,12 +1662,11 @@ def _nvfp4_projected(rows: int, named: str | None):
 @pytest.mark.parametrize(("rows", "named"), [(64, "packed"), (16, None)], ids=["named", "decode-cell"])
 def test_an_amperes_nvfp4_product_compiles_and_runs_its_packed_kernel(rows, named):
     """An NVFP4 projection on a compile-only A100, its packed kernel named, or at a decode step's rows with no
-    kernel named (`grouped_cells.NVFP4_CELLS`' A100 decode cell, receipt W13-a100-4-M-NS-8b-a100: 2.6-3.6x the
-    matrix decoded once a call): its program launches the template's packed product
-    (`kernel_compile.Expected`, its route evidence), which ptxas compiles, its E2M1 codes decoded by their
-    form's traced reading (`BitForm.traced`, row 3733), its E4M3 block scales by integer arithmetic
-    (`bits.scales_decoded`) where their FP8 conversion took sm89's `cvt .e4m3x2` and an A100's ptxas refused
-    the kernel (W8-a100, M-NS-8; row 3621)."""
+    kernel named (`grouped_cells.NVFP4_CELLS`' A100 decode cell, measured faster than the matrix decoded once
+    a call): its program launches the template's packed product (`kernel_compile.Expected`, its route
+    evidence), which ptxas compiles, its E2M1 codes decoded by their form's traced reading (`BitForm.traced`,
+    row 3733), its E4M3 block scales by integer arithmetic (`bits.scales_decoded`) where their FP8 conversion
+    took sm89's `cvt .e4m3x2` and an A100's ptxas refused the kernel (row 3621)."""
     from kernel_compile import Expected, compile_mosaic_kernels, route_failures
 
     expected = Expected(axes=(("data", 1),), specs=(None,), launches=frozenset({"dew_gmm"}))
@@ -1683,10 +1682,9 @@ def test_a_hoppers_nvfp4_decode_tile_bands_its_columns_and_stages_unrestaged(dep
     """Llama-3-8B's NVFP4 projections at a decode step's rows on an H100, the selector's packed launch
     (traced, `tuning.seen`): at 64 rows, which no swap takes (a role's rows), its tile's planar snake bands
     every column tile a wave reaches (its one row tile spanned, `resources.band`: 64 column tiles a band at
-    q/o and down, 128 of up's 224), as the parent of row 5874 did where the balanced band of 8 ran 2x slower
-    (M-FS-89c/d); at 1 and 16 rows, its swapped call's derived tile (`_swapped_tile`: warpgroup MMA's
-    fed ring) keeps its outputs unrestaged, which ran 1.65x slower restaged to four stages at (32, 1)
-    (M-FS-89c/d)."""
+    q/o and down, 128 of up's 224), as the parent of row 5874 did where the balanced band of 8 measured
+    slower; at 1 and 16 rows, its swapped call's derived tile (`_swapped_tile`: warpgroup MMA's fed ring)
+    keeps its outputs unrestaged, which measured slower restaged to four stages at (32, 1)."""
     from dew.nn.kernels import formats
 
     held = formats.NvFp4(jax.ShapeDtypeStruct((width, depth // 8), jnp.uint32),
@@ -1735,9 +1733,8 @@ def test_a_bands_columns_are_its_clusters_and_its_rows_the_walked_ones(generatio
 
 def test_a_hoppers_nvfp4_decode_runs_its_packed_kernel():
     """An NVFP4 projection at a decode step's 16 rows on a compile-only H100, no kernel named
-    (`grouped_cells.NVFP4_CELLS`' H100 decode cell, receipt W7-gh200-8-M-NS-8-h100: 2.4-4.5x the matrix
-    decoded once a call): its program launches the template's packed product (`kernel_compile.Expected`, its
-    route evidence)."""
+    (`grouped_cells.NVFP4_CELLS`' H100 decode cell, measured faster than the matrix decoded once a call):
+    its program launches the template's packed product (`kernel_compile.Expected`, its route evidence)."""
     _assert_launches("sm90", "nvfp4 16 rows", functools.partial(_nvfp4_projected, 16, None), 1, "dew_gmm")
 
 
@@ -2221,9 +2218,9 @@ def test_a_compile_that_ends_as_the_watchdog_reads_its_program_is_never_named(mo
 def test_a_price_is_keyed_by_the_environment_variables_dew_reads_alone(monkeypatch):
     """A fusion price's context (`options.price_context`) holds the environment's variables Dew reads
     (`dew._environment.VARIABLES`) and no other: processes whose environments differ in a probe's variable
-    alone key one price, where the second weighed every region of a 4B step again (row 15720: 35 misses, a
-    fused program's 14.6 s where one of the same variables took 4.1 s); one Dew reads keys its own: a CPU's
-    wide arithmetic, and the releases a family is verified against (`dew._lineage.FILE`, row 15733)."""
+    alone key one price, where the second weighed every region of a 4B step again and measured far slower
+    (row 15720); one Dew reads keys its own: a CPU's wide arithmetic, and the releases a family is verified
+    against (`dew._lineage.FILE`, row 15733)."""
     from dew.nn.kernels import options
 
     monkeypatch.delenv("DEW_PROBE_PROFILE", raising=False)
@@ -2258,7 +2255,7 @@ def test_a_price_traced_held_by_stage_keys_the_stage_local_sites():
     """A fusion price traced over a state held by stage (`sharding.held_by_stage`) is keyed, by the sites its
     trace reads its leaves by (`options.price_context`'s placement): alike for like sites built anew, apart
     for others. Their variable went unstated, every such price unkeyed, so each compile process of a GH200
-    4B step priced each region again, 72 s a process (row 15691)."""
+    4B step priced each region again (row 15691)."""
     from dew.nn import sharding
     from dew.nn.backbones.decoder_stack import DecoderBank, StackView
     from dew.nn.kernels import options
@@ -2297,9 +2294,9 @@ def test_a_derivation_for_a_target_reads_that_targets_refusals():
 @pytest.mark.parametrize("dense", [True, False], ids=["dense", "grouped"])
 def test_a_grouped_calls_walk_takes_every_column_tile_and_a_dense_ones_a_power_of_two(dense):
     """An H100's Mosaic GEMM forward of 4096 rows by 1024 to 768 columns (`MosaicGmm.derived`): a grouped
-    call's (four groups) planar snake walks every column tile a band, each row block read once (row 5666,
-    M-EM-68); a dense call's (`gemm`'s `group_sizes=None`, one group) a power of two of them, as a dense
-    walk's band is (`resources.band`; row 7348: a dense call had taken the grouped band)."""
+    call's (four groups) planar snake walks every column tile a band, each row block read once (row 5666); a
+    dense call's (`gemm`'s `group_sizes=None`, one group) a power of two of them, as a dense walk's band is
+    (`resources.band`; row 7348: a dense call had taken the grouped band)."""
     launch = grouped_matmul.MosaicGmm()
     shaped = functools.partial(jax.ShapeDtypeStruct, dtype=jnp.bfloat16)
     groups = 1 if dense else 4
@@ -2317,7 +2314,7 @@ def test_a_traced_staged_address_is_the_staging_rules_at_every_row_below_its_anc
     """The staged address traced in a kernel's MLIR (`swizzling.TracedStaging`), its anchor at a row and a
     column and each row below it within the anchor's tile, folds to the staging's own address
     (`swizzling.staged_address`) of that row and column, for a block of 256-byte rows at each swizzle: the
-    one traced form a drain reads a staged tile by (train 1204's review F3)."""
+    one traced form a drain reads a staged tile by."""
     from jax._src.interpreters import mlir as jax_mlir
     from jax._src.lib.mlir import passmanager
     from jax.experimental.mosaic.gpu import utils as mgpu_utils
