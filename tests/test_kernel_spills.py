@@ -197,7 +197,7 @@ import jax
 import optax
 from token_support import token_rows
 from dew.nn.backbones.causal_transformer import CausalTransformer
-from dew.nn.kernels.generation import compile_only_gpus
+from dew.nn.kernels.generation import chosen, compile_only_gpus
 from dew.nn.kernels.templates import report
 from dew.nn.mixers.gated_delta_net import GatedDeltaNetMixer
 from dew.objectives.lm import LMObjective
@@ -227,16 +227,19 @@ model = CausalTransformer(vocab_size=64, emb_features=512, num_layers=1, num_hea
 devices = compile_only_gpus(sys.argv[1], 1, 80 * 2**30)
 trainer = Trainer(LMObjective(model, 12288), optax.adam(1e-3), key=jax.random.key(0),
                   mesh=MeshSpec().build(devices))
-compile_ahead(trainer, token_rows(64, 1, 12289))
+# Its dense products, norms, SwiGLU and loss on XLA: the launches it certifies are its recurrence's.
+with chosen(grouped_matmul="xla", rms_norm="xla", swiglu="xla", linear_ce="xla"):
+    compile_ahead(trainer, token_rows(64, 1, 12289))
 print(json.dumps({"events": events, "modules": modules, "kind": devices[0].device_kind,
                   "stored": [certification.stored for certification in report.certifications()],
                   "misses": [[miss.kernel, miss.op, repr(miss.config), miss.stepped]
                              for miss in report.misses()]}))
 """
 """A one-layer decoder of Qwen3.5-4B's gated delta net compiled ahead for a compile-only GPU of the generation
-or the kind argv[1] names (`compile_only_gpus`): each program it lowered by name, each Mosaic GPU kernel
-lowered afresh by its module's text, the kind its device reported, and whether each launch it certified
-read its verdict back from the store (`report.certifications`' `stored`)."""
+or the kind argv[1] names (`compile_only_gpus`), its kernels the recurrence's, the rest on XLA: each
+program it lowered by name, each Mosaic GPU kernel lowered afresh by its module's text, the kind its device
+reported, and whether each launch it certified read its verdict back from the store
+(`report.certifications`' `stored`)."""
 
 
 @COMPILE_ONLY
@@ -251,15 +254,16 @@ def test_a_recurrent_step_is_lowered_once_cold_and_once_warm(tmp_path, target, d
     and the warm one reads the verdicts stored, certifying nothing; the H100's warm start is a GH200's,
     whose verdicts are the compile target's (rows 6717, 7322). Certification that dropped the outputs
     never compiled the output launch, and the program's compile stepped it down a whole-step relowering a
-    rung, again in every process (LF-PROMO3: 8 lowerings of the 4B's step, cold and warm). Each
+    rung, again in every process. Each
     certification's program is named by its launch, direction and config
     (`certified_<op>_l<launch>_c<config>[_reverse]`), so a start's events tell each apart. Each kernel is
     lowered afresh once in the cold process: the step's kernels certification lowered are the lowerings it
     made (a launch's trace held, `tuning.lowered_once`, bound into the step as certification traced it,
-    under the step's own mesh), where the step lowered its kernels again, each a cache miss, 34 of a 4B's 36
-    kernels on a B200 the ones certification had made (FS-CERTSPLIT4: 27 s of its lowering). The H100's
+    under the step's own mesh), where the step lowered its kernels again, each a cache miss. The H100's
     starts are under deterministic ops, which keep no picks but keep the verdicts (row 7308: every warm start
-    under --xla_gpu_deterministic_ops certified every launch again), the B200's under the lane's flags."""
+    under --xla_gpu_deterministic_ops certified every launch again), the B200's under the lane's flags.
+    The recurrence's launches alone (its other kernels on XLA) resolve each: an H100's reverse launch is
+    certified, a B200's refused at its first config and stepped."""
     cache = tmp_path / "cache"
     # The lane's own flags each time, whatever they are, with deterministic ops for the H100.
     flags = f"{keeping_picks()} {DETERMINISTIC_OPS}" if deterministic else keeping_picks()
@@ -274,7 +278,7 @@ def test_a_recurrent_step_is_lowered_once_cold_and_once_warm(tmp_path, target, d
     assert not [name for name in warm if name.startswith("jit(certified_")], warm
     # Each launch certification refused, within the settle that refused it, is recorded once a refused config
     # and stepped: the retry certified it past the rung (`report.settling`), as a B200's reverse launch at its
-    # first was (FS-ASIDE-SM100C).
+    # first is.
     misses = runs[0]["misses"]
     assert all(stepped for *_, stepped in misses), misses
     assert len({tuple(miss) for miss in misses}) == len(misses), misses
