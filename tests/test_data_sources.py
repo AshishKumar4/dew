@@ -174,3 +174,29 @@ def test_an_indexed_source_streams_as_bounded_shards_of_its_records(tmp_path, ki
             np.testing.assert_array_equal(value, records[index][name])
 
 
+
+
+def test_a_plans_windows_are_laid_into_one_set_of_windows():
+    """Documents laid into the windows a plan placed them in (`placed_windows`): each window holds its
+    documents in the order given, its segment ids numbering them from 1, as first-fit packing of each
+    window's documents alone lays them, and every window is a view of one set allocated once for as many
+    windows as the plan fills, not a full pack's set a window (row 15897: a decision pass held one full set
+    of `Pack.bins` windows a window until collation)."""
+    from dew.data.packing import first_fit_windows, placed_windows
+    from dew.data.pipeline import Pack
+
+    pack = Pack(8, bins=16)
+    documents = [{"text": np.arange(1, 1 + size, dtype=np.int32)} for size in (3, 4, 2, 5)]
+    windows = [0, 0, 1, 1]
+    laid = placed_windows(documents, windows, pack)
+    alone = [first_fit_windows([documents[index] for index in (0, 1)], pack),
+             first_fit_windows([documents[index] for index in (2, 3)], pack)]
+    assert [held for _, held in laid] == [(0, 1), (2, 3)]
+    for (window, _), [(own, _)] in zip(laid, alone, strict=True):
+        assert window.keys() == own.keys()
+        for name in window:
+            np.testing.assert_array_equal(window[name], own[name])
+    base = laid[0][0]["text"].base
+    assert base is not None and base.shape[0] == 2 and laid[1][0]["text"].base is base, base
+    with pytest.raises(ValueError):
+        placed_windows(documents, [0, 0, 2, 2], pack)
