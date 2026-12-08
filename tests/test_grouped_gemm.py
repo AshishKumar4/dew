@@ -454,6 +454,25 @@ def test_a_hoppers_gpt_oss_kernel_gradient_takes_a_cooperative_tile_its_depth_le
     np.testing.assert_array_equal(np.asarray(got), exact)
 
 
+def test_an_a100s_two_consumers_take_no_tile_whose_blocks_split_into_no_shares_of_their_copies():
+    """An A100's grouped forward (gpt-oss's up projection: 32768 rows over 32 experts, 2880 deep and wide)
+    takes no two-consumer mma.sync tile whose blocks they split into no shares of their copies
+    (`CpAsync.shares`), which its lowering refuses (`mosaic_sm80._filled`): at 128 x 192 x 32 the 32-deep
+    step's [32, 192] matrix block splits into no two shares of whole 32-row chunks, nor its 192 columns into
+    two of whole 128-byte swizzled rows; pinned there it raised at lowering. At a 64-deep step its [64, 192]
+    block splits into two shares of 32 rows, and the launch takes it."""
+    bf16 = functools.partial(jax.ShapeDtypeStruct, dtype=jnp.bfloat16)
+    launch = grouped_matmul.MosaicGmm()
+    with generation.assumed("sm80"):
+        target = generation.gpu_target()
+        sizes = jax.ShapeDtypeStruct((32,), jnp.int32)
+        bound = launch.bind(bf16((32768, 2880)), bf16((32, 2880, 2880)), sizes, out_dtype="bfloat16",
+                            trans_rhs=False, interpret=False)
+        unshared = tiling.Tiles(128, 192, 32, 5, 1, warpgroups=2, family="mma.sync")
+        assert not launch.candidate(bound, unshared, target)
+        assert launch.candidate(bound, dataclasses.replace(unshared, block_k=64), target)
+
+
 def test_a_paired_products_input_gradient_adds_its_parts_on_the_launch_its_plain_product_takes():
     """A paired product's input gradient (row 2164) adds its first product into the second's epilogue
     (`gemm._added`) where that hook keeps the second on the launch its plain product takes (`_keeps_launch`:

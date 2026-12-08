@@ -109,10 +109,8 @@ def kernel(entry, *, out_type, grid: tuple, grid_names: tuple, warpgroups: int,
     launched = bodies.dependent(entry, interpret, prefetched=prefetched)
     built = launches.kernel(launched, name=name or family, out_type=outputs.structs(out_type), grid=grid,
                             grid_names=grid_names, num_threads=warpgroups, thread_name="wg",
-                            scratch_types=scratch,
-                            compiler_params=compiled,
-                            interpret=bodies.interpreted(interpret),
-                            kernel_name=report.named(name, model=model),
+                            scratch_types=scratch, interpret=bodies.interpreted(interpret),
+                            compiler_params=compiled, kernel_name=report.named(name, model=model),
                             cost_estimate=emission.built_with(cost), **clustered)
     return checked(built if interpret else emission.costed(built, cost), name or family,
                    compiled.min_blocks_per_sm, model_flops, moves=model is None or model.moves,
@@ -944,8 +942,7 @@ class Issuer[Accumulator](abc.ABC):
 
     def product_scratch(self, consumers: int, widths: tuple[int, ...], lefts: tuple = (),
                         ahead: tuple[int, ...] = (), sums: tuple[int, ...] = (),
-                        together: tuple[int, ...] = (),
-                        tmem_limit: int | None = None) -> tuple | dict:
+                        together: tuple[int, ...] = (), tmem_limit: int | None = None) -> tuple | dict:
         """The memory a program's products take where the issuer keeps each product's accumulator itself
         (tcgen05's chunks: tensor memory of each product width in `widths` and a tensor-core barrier, a
         consumer role each), and stages a register left operand of each `(depth, dtype)` in `lefts` where
@@ -2214,6 +2211,10 @@ class Family[Allocated, Opened, Accumulator](Issuer[Accumulator], Transport[Allo
         """The most compute roles a launch may name (`consumers` where its derivation picks its own): a
         cp.async family's two over one collective pipeline (`mosaic_sm80.CpAsync`), more than it derives."""
         return self.consumers
+
+    def shares(self, blocks: Callable[[], dict], consumers: int) -> bool:
+        """Whether `consumers` split each copy of a walk over `blocks()` a share each: any, none copying."""
+        return True
 
     def for_generation(self, generation_name: str) -> "Family":
         """The bundle as a device of `generation_name` runs it (`bundles.groups`, its composition for that
