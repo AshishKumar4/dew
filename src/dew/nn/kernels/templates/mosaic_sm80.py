@@ -840,13 +840,13 @@ class MmaIssuer(mosaic.Issuer[jax.Array]):
         # The accumulators in their own layout, stated: an epilogue's broadcast of a side vector across one
         # takes the accumulator's layout as its result's (`side_tile`'s vectors its reductions), where left to
         # inference it took the vector's ("Tiling rank different than broadcast result rank, (16,) vs
-        # (64, 128)", a scaled forward on sm80, EM-hooks6).
+        # (64, 128)", a scaled forward on sm80).
         yield from super().chunks(tuple(plgpu.layout_cast(acc, self.layout) for acc in accumulators), columns)
 
     def side_tile(self, ref, held_axes: tuple):
         # In the accumulator's layout, or the accumulator's vector layout of
         # the axis it follows. Read back unannotated, Mosaic GPU's layout inference exhausted its search on
-        # every epilogue over a side vector (a scaled and a row-scaled forward on sm80, EM-hooks5).
+        # every epilogue over a side vector (a scaled and a row-scaled forward on sm80).
         if len(ref.shape) > 1:
             return plgpu.load(ref, layout=self.layout, optimized=False)
         return plgpu.load(ref, layout=self.row if held_axes == ('rows',) else self.column, optimized=False)

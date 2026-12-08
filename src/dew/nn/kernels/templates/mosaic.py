@@ -318,8 +318,8 @@ def commits() -> int:
 def sure_commits() -> int:
     """The product groups `commits` counts that every run commits, none under a predicate a run decides
     (`predicated`): a wait leaving as many of them in flight as were committed after a group waits on that
-    group, whichever predicated ones a run commits too, as groups complete in their order (theme K01-e's
-    review P0: a wait counting a predicated group a run skipped read the group before it unfinished)."""
+    group, whichever predicated ones a run commits too, as groups complete in their order (a wait counting a
+    predicated group a run skipped read the group before it unfinished)."""
     return _COMMITTED.get() - _UNSURE.get()
 
 
@@ -829,8 +829,8 @@ class Issuer[Accumulator](abc.ABC):
 
     takes_prologue_tiles: bool = True
     """Whether its kernels lower a prologue over a side operand's tile (a SwiGLU gate's): mma.sync's do not
-    (a kernel gradient's 'layout casts are unsatisfiable', and a forward's 64 x 192 x 32 spilled 24 bytes at
-    its launch's cap where it held none at 168, EM-a1g4), such a call not its launch's."""
+    (a kernel gradient's 'layout casts are unsatisfiable', and a forward's 64 x 192 x 32 spilled at its
+    launch's cap where it held none at a lower one), such a call not its launch's."""
 
     accumulator_rows: int | None = None
     """The rows of a consumer's accumulator its products issue into, where the family fixes them (tcgen05's
@@ -926,8 +926,7 @@ class Issuer[Accumulator](abc.ABC):
         """The registers a consumer thread holds for a vector of `columns` entries of `dtype` in the
         accumulator's column layout (`column`), broadcast over its rows: its share as JAX lays the vector
         out (`resources.vector_registers`), which a register model prices (a hook's, a template's per-row
-        statistics; ptxas held an fp32 column vector's epilogue at 128 and 256 columns at 104 and 200
-        registers against a row vector's 96 and 160, FS-K01-CAUSE-VECTOR)."""
+        statistics; ptxas held an fp32 column vector's epilogue in more registers than a row vector's)."""
         return resources.vector_registers(self.column, columns, dtype)
 
     def row_registers(self, rows: int, dtype) -> int:
@@ -1219,9 +1218,9 @@ class Issuer[Accumulator](abc.ABC):
     sums_in_windows: bool = False
     """Whether an exactly summed walk's partial may span several steps before its add into the running sum
     (`summed_window`): an accumulator carried as a value across a window's steps (mma.sync's: a partial a step
-    cost the A100's fp32 kernel gradients 2.13-2.26x their plain sums on 13 dense shapes, M-FS-4,
-    W13-a100-1), or a turn of tensor memory its epilogue promotes a window at a time (tcgen05's); where not
-    (warpgroup MMA's), each step's partial is added apart."""
+    took the A100's fp32 kernel gradients about twice their plain sums' time on dense shapes), or a turn of
+    tensor memory its epilogue promotes a window at a time (tcgen05's); where not (warpgroup MMA's), each
+    step's partial is added apart."""
 
     def summed_window(self, block_k: int) -> int:
         """The steps of `block_k` depths an exactly summed kernel gradient's partial covers before it is
@@ -1319,7 +1318,7 @@ class Issuer[Accumulator](abc.ABC):
             raise ValueError(f"a choice among products commits one count of groups whichever it issues, not "
                              f"{sorted(groups)}")
         # One case's groups, as sure as the choice's own issue is: those every case commits whatever a
-        # predicate within it decides (theme K01-e's review P0: an inner predicate's groups read as sure).
+        # predicate within it decides (an inner predicate's groups are never read as sure).
         count = max(groups, default=0)
         _COMMITTED.set(before + count)
         _UNSURE.set(unsure + (count if _PREDICATED.get() else count - min(sure, default=0)))
@@ -1480,7 +1479,7 @@ class Issuer[Accumulator](abc.ABC):
         any), so the tile holds half an fp32 tile's registers. A value narrower than the accumulator layout's
         rows is read in four warps of a quarter of its rows each, whose column vector is the accumulator's
         (`swizzling.rows_read`): a 32-wide value is no 64-row tile of an H100's mma.sync, wgmma or tcgen05
-        layout (IG-FINAL3-h100's cast)."""
+        layout."""
         layout = swizzling.rows_read(self.layout, tile.shape[1])
         return plgpu.load(tile.transpose((1, 0)), layout=layout, optimized=False), 0
 
@@ -1625,7 +1624,7 @@ class Transport[Allocated, Opened](abc.ABC):
     copies_vectors: bool = True
     """Whether its copies move a one-dimensional block untiled (TMA's), where cp.async spreads a copy over a
     warpgroup's threads, 128 elements at least ('CP_ASYNC requires the number of elements to be a multiple
-    of 128', R9-gpu-a100): a step reads a side vector it does not copy from global memory instead."""
+    of 128'): a step reads a side vector it does not copy from global memory instead."""
 
     adds_through_shared: bool = True
     """Whether `added` reads its value through its `smem` (TMA's reduction from a staged tile), which is then
@@ -2007,10 +2006,10 @@ class Transport[Allocated, Opened](abc.ABC):
     def loading(self, copies, *, issued: jax.Array | bool = True, axes: tuple | None = None
                 ) -> Callable[[], None]:
         """`loaded`'s copies issued here and awaited where the caller calls what this returns: a tile's side
-        operands issued before its walk and awaited in its epilogue, their latency under its products
-        (M-NG-48d: a GH200's gated down dX spent 65% of its samples awaiting side loads issued after its
-        walk). A family whose copies hold no completion apart from their issue (loads through registers)
-        loads them here, its await nothing."""
+        operands issued before its walk and awaited in its epilogue, their latency under its products (a
+        gated down dX spent most of its time awaiting side loads issued after its walk). A family whose
+        copies hold no completion apart from their issue (loads through registers) loads them here, its
+        await nothing."""
         self.loaded(copies, issued=issued, axes=axes)
         return _nothing
 
@@ -2458,7 +2457,7 @@ class Family[Allocated, Opened, Accumulator](Issuer[Accumulator], Transport[Allo
             pl.when(program == first)(lambda: left(opening, opened))
             last = across.arrived(ready.at[gathered - 1], gathered - first)
             # The first program's partial read back from its slot by any last arriver: selected against its
-            # own value, both stayed live through the merge (267 registers at a 128 x 256 dW tile, EM-probe2).
+            # own value, both stayed live through the merge (past the register limit at a 128 x 256 dW tile).
             pl.when(last == 1)(merged)
 
     def moved_partials(self, summed, partials, opening, opened, first, gathered, store, combine, *,

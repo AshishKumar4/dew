@@ -825,7 +825,7 @@ TARGETS = {target.generation: target for target in (
               # The Hopper Tuning Guide's "Increased L2 Capacity": H100's 50 MB.
               l2_bytes=50 * 2 ** 20,
               # A step whose head takes its gradient in the backward a tile at a time, unfused, compiled for
-              # an H100: Qwen3.5-4B's at 2 x 4096 tokens under 'full' holds every layer's product operands at
+              # an H100: Qwen3.5-4B's at 2 x 4096 tokens under 'full' holds many layers' product operands at
               # its peak and no layer's gradient, its weight gradients run after the backward. For an A100
               # each layer's weight gradient runs in its backward (row 3341, compile-only; an L4's attention
               # kernel compiles for none).
@@ -838,7 +838,7 @@ TARGETS = {target.generation: target for target in (
                        'NVIDIA GH200 480GB': Clocked(step=3.00e-6, kernel_step=153.7e-9,
                                                      product=(20.6e-9, 1.156e-9), barrier=85.0e-9)},
               # tools/device_facts.py on an H100 SXM and a GH200: their streams, launches and hand-offs; the
-              # H200's stream the same line.
+              # H200's stream fit the same way.
               # The H100 PCIe's two rounds of tools/device_facts.py agreed within a few percent, its hand-off
               # the same in both; its launch fit no line (negative slopes).
               measured={'NVIDIA H100 80GB HBM3': Measured(1.87e-6, 3.190e12, launch=1.02e-6, handoff=0.78e-6),
