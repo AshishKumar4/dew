@@ -149,10 +149,7 @@ def test_the_chunked_delta_rule_holds_every_order(packed, edge, taken):
     Packed documents sharing chunks hold the same orders, including forward over reverse through the replay's
     gradient. Reverse over reverse at 2^63 retains the accepted overflow-only difference (ledger
     2470)."""
-    rows, length, heads, width = 1, 37, 2, 8
-    # The documents a constant of the site, its draws' operands about them.
-    marked = jax.random.bernoulli(jax.random.split(jax.random.key(1861), 8)[5], 0.1, (rows, length))
-    starts = marked if packed else None
+    rows, length, heads, width = CHUNKED_DELTA_GEOMETRY
 
     def draw(seed, scale):
         keys = jax.random.split(seeded_key(1861 + 4096 * seed), 8)
@@ -164,6 +161,29 @@ def test_the_chunked_delta_rule_holds_every_order(packed, edge, taken):
                           in enumerate(zip(tangent_keys(keys[6], len(primals), seed), primals, strict=True)))
         return primals, direction, jax.random.normal(keys[7], query.shape)
 
+    rule, recurrence, precedent = _chunked_delta_arms(packed)
+    # One sequence's second jvps sized 16, every other set 8 (`SIZED_SEEDS`).
+    seeds = 2 * SIZED_SEEDS if not packed and taken.startswith("second jvp") else SIZED_SEEDS
+    plain = precedent if edge == "near the largest" else recurrence
+    assert_drawn_contract(rule, draw, DELTA_RULE_EDGES[edge], f"the chunked delta rule {edge}",
+                          truth_fn=recurrence, plain_fn=plain, taking=ORDER_SETS[taken], seeds=seeds)
+
+
+CHUNKED_DELTA_GEOMETRY = (1, 37, 2, 8)
+"""The chunked delta rule's contract cells' rows, tokens, heads and width."""
+
+
+@functools.cache
+def _chunked_delta_arms(packed: bool) -> tuple:
+    """The chunked delta rule's contract arms, `(rule, recurrence, precedent)`, each jitted once a process for
+    its documents (`packed`: a site constant, the starts its draws lay their operands about), so the order
+    programs `contract_support` makes once a function (`_mesh_program`) serve every edge and order set
+    (each order one program: run op by op, an order's eager dispatch compiles thousands of programs of one
+    or two ops, row 4433)."""
+    rows, length, _, width = CHUNKED_DELTA_GEOMETRY
+    marked = jax.random.bernoulli(jax.random.split(jax.random.key(1861), 8)[5], 0.1, (rows, length))
+    starts = marked if packed else None
+
     def rule(query, key, value, g, beta):
         return recurrence_chunk.xla_mainloop(recurrence_chunk.Tiles(16), query, key, value, g[..., 0], beta,
                                              None, starts, scale=width ** -0.5, delta=True,
@@ -172,15 +192,8 @@ def test_the_chunked_delta_rule_holds_every_order(packed, edge, taken):
     def recurrence(query, key, value, g, beta):
         return recurrence_chunk.recurrent_delta_rule(query, key, value, g, beta, starts=starts)[0]
 
-    plain = (functools.partial(precedent_chunked, chunk_size=16, starts=starts) if edge == "near the largest"
-             else recurrence)
-    # Each order one program (`jax.jit`): run op by op, an order's eager dispatch compiles thousands of
-    # programs of one or two ops, most of the case's time near float32's largest (row 4433).
-    # One sequence's second jvps sized 16, every other set 8 (`SIZED_SEEDS`).
-    seeds = 2 * SIZED_SEEDS if not packed and taken.startswith("second jvp") else SIZED_SEEDS
-    assert_drawn_contract(jax.jit(rule), draw, DELTA_RULE_EDGES[edge], f"the chunked delta rule {edge}",
-                          truth_fn=jax.jit(recurrence), plain_fn=jax.jit(plain),
-                          taking=ORDER_SETS[taken], seeds=seeds)
+    return (jax.jit(rule), jax.jit(recurrence),
+            jax.jit(functools.partial(precedent_chunked, chunk_size=16, starts=starts)))
 
 
 def plain_delta_rule(query, key, value, g, beta, state, scale):
@@ -277,16 +290,9 @@ def assert_template_contract(edge: str, taken: str, seeds: int | None = None) ->
                           for along, operand in zip(direction, primals, strict=False))
         return primals, direction, normal_draw(draw_stream(2664, seed, 3, fixture=2665), value.shape)[0]
 
-    def rule(*operands):
-        with generation.chosen(gated_delta_rule="mosaic_gpu"):
-            return recurrence_chunk.chunk_gated_delta_rule(*operands, write_bound=1.0)[0]
-
-    def recurrent(*operands):
-        operands = tuple(x.astype(jnp.promote_types(x.dtype, jnp.float32)) for x in operands)
-        return plain_delta_rule(*operands, jnp.zeros((1, 1, 64, 64), operands[0].dtype), 64 ** -0.5)[0]
-
-    assert_drawn_contract(jax.jit(rule), draw, EDGES[edge], f"the template rule {edge}",
-                          truth_fn=jax.jit(recurrent), plain_fn=jax.jit(recurrent),
+    rule, recurrent = _template_arms()
+    assert_drawn_contract(rule, draw, EDGES[edge], f"the template rule {edge}",
+                          truth_fn=recurrent, plain_fn=recurrent,
                           taking=order_set(taken, INTERPRETED_REMAT, TEMPLATE_ORDER_SETS),
                           without=INTERPRETED_REMAT, seeds=seeds)
 
@@ -364,14 +370,39 @@ def assert_selective_contract(edge: str, taken: tuple[str, ...], seeds: int | No
     the portable scan (`_per_product`, row 2655), fp32 over one block of 128 channels and 16 states from no
     state: each order of `taken` finite wherever float64 is a normal float32 and the portable scan is
     (`dew.nn.mixers.mamba.selective_scan`, in float64 the truth), at inputs and skips scaled to the edge."""
-    from dew.nn.mixers.mamba import selective_scan as portable
-
     def draw(seed, scale):
         x, dt, a, b, c, skip = normal_draw(2977 + 4096 * seed, (1, 64, 128), (1, 64, 128), (128, 16),
                                            (1, 64, 16), (1, 64, 16), (128,))
         primals = (x * scale, jax.nn.softplus(dt - 3.0), -jnp.exp(0.5 * a), b, c, skip)
         drawn = normal_draw(2978 + 4096 * seed, *(operand.shape for operand in primals))
         return primals, (drawn[0] * scale, *drawn[1:]), normal_draw(2979 + 4096 * seed, x.shape)[0]
+
+    scanned, plain = _selective_arms()
+    assert_drawn_contract(scanned, draw, EDGES[edge], f"the selective scan {edge}",
+                          truth_fn=plain, plain_fn=plain,
+                          taking=taken, without=INTERPRETED_REMAT, seeds=seeds)
+
+
+@functools.cache
+def _template_arms() -> tuple:
+    """`assert_template_contract`'s arms, `(rule, recurrent)`, each jitted once a process, so the order
+    programs `contract_support` makes once a function (`_mesh_program`) serve every edge and order set."""
+    def rule(*operands):
+        with generation.chosen(gated_delta_rule="mosaic_gpu"):
+            return recurrence_chunk.chunk_gated_delta_rule(*operands, write_bound=1.0)[0]
+
+    def recurrent(*operands):
+        operands = tuple(x.astype(jnp.promote_types(x.dtype, jnp.float32)) for x in operands)
+        return plain_delta_rule(*operands, jnp.zeros((1, 1, 64, 64), operands[0].dtype), 64 ** -0.5)[0]
+
+    return jax.jit(rule), jax.jit(recurrent)
+
+
+@functools.cache
+def _selective_arms() -> tuple:
+    """`assert_selective_contract`'s arms, `(scanned, plain)`, each jitted once a process, so the order
+    programs `contract_support` makes once a function (`_mesh_program`) serve every edge and order set."""
+    from dew.nn.mixers.mamba import selective_scan as portable
 
     def scanned(*operands):
         with generation.chosen(selective_scan="mosaic_gpu"):
@@ -380,9 +411,7 @@ def assert_selective_contract(edge: str, taken: tuple[str, ...], seeds: int | No
     def plain(*operands):
         return portable(*operands, None, None, chunk_size=32)[0]
 
-    assert_drawn_contract(jax.jit(scanned), draw, EDGES[edge], f"the selective scan {edge}",
-                          truth_fn=jax.jit(plain), plain_fn=jax.jit(plain),
-                          taking=taken, without=INTERPRETED_REMAT, seeds=seeds)
+    return jax.jit(scanned), jax.jit(plain)
 
 
 def ssd_draw(seed: int, scale: float, rows: int = 1, heads: int = 2):
@@ -448,25 +477,33 @@ def test_the_diagonal_scan_holds_its_orders(edge, taken):
         direction = (drawn[0] * scale, drawn[1], drawn[2] * scale)
         return primals, direction, normal_draw(1455 + 4096 * seed, (2, 71, 128))[0]
 
-    def joined(out, final):
-        return jnp.concatenate([out, final[:, None].astype(out.dtype)], axis=1)
+    assert_drawn_contract(_diagonal_kernel, draw, EDGES[edge], f"the diagonal scan {edge}",
+                          truth_fn=_diagonal_plain, plain_fn=_diagonal_plain,
+                          taking=order_set(taken, INTERPRETED_REMAT), without=INTERPRETED_REMAT,
+                          seeds=SIZED_SEEDS)
 
-    def kernel(x, g, state):
-        with (generation.assumed("sm90" if INTERPRETED else None, interpreted=INTERPRETED),
-              generation.chosen(diagonal_scan="mosaic_gpu")):
-            return joined(*diagonal.diagonal_scan(x, g, state))
 
-    def plain(x, g, state):
-        def step(h, token):
-            h = jnp.exp(token[1]) * h + token[0]
-            return h, h
+def _diagonal_joined(out, final):
+    """The diagonal scan's outputs and final state as one array, its last token the state."""
+    return jnp.concatenate([out, final[:, None].astype(out.dtype)], axis=1)
 
-        final, out = jax.lax.scan(step, state, (jnp.moveaxis(x, 1, 0), jnp.moveaxis(g, 1, 0)))
-        return joined(jnp.moveaxis(out, 0, 1), final)
 
-    assert_drawn_contract(kernel, draw, EDGES[edge], f"the diagonal scan {edge}", truth_fn=plain,
-                          plain_fn=plain, taking=order_set(taken, INTERPRETED_REMAT),
-                          without=INTERPRETED_REMAT, seeds=SIZED_SEEDS)
+def _diagonal_kernel(x, g, state):
+    """The diagonal scan on the template's kernels, a module function so the order programs
+    `contract_support` makes once a function (`_mesh_program`) serve every edge and order set."""
+    with (generation.assumed("sm90" if INTERPRETED else None, interpreted=INTERPRETED),
+          generation.chosen(diagonal_scan="mosaic_gpu")):
+        return _diagonal_joined(*diagonal.diagonal_scan(x, g, state))
+
+
+def _diagonal_plain(x, g, state):
+    """The diagonal recurrence a token at a time (`_diagonal_kernel`'s plain arm and truth)."""
+    def step(h, token):
+        h = jnp.exp(token[1]) * h + token[0]
+        return h, h
+
+    final, out = jax.lax.scan(step, state, (jnp.moveaxis(x, 1, 0), jnp.moveaxis(g, 1, 0)))
+    return _diagonal_joined(jnp.moveaxis(out, 0, 1), final)
 
 
 @pytest.mark.parametrize("edge", EDGES_BEYOND)
@@ -549,7 +586,7 @@ def assert_derived_delta_contract(per_key: bool, edge: str, taken: str, seeds: i
     `taken` (`ORDER_SETS`), forward mode among them, finite wherever float64 is a normal float32 and the
     token-by-token scan's are, at `edge`: unit queries, keys and values (check 1 over `seeds` draws) or ones
     whose products near float32's least normal."""
-    tokens, chunk, keys_, values = 24, 8, 4, 6
+    tokens, _, keys_, values = DERIVED_DELTA_GEOMETRY
     def draw(seed, scale):
         draws = jax.random.split(seeded_key(3311 + per_key + 4096 * seed), 7)
         q, k, v = (jax.random.normal(d, (tokens, n)) * scale
@@ -561,6 +598,21 @@ def assert_derived_delta_contract(per_key: bool, edge: str, taken: str, seeds: i
         direction = tuple(jax.random.normal(along, x.shape)
                           for along, x in zip(tangents, primals, strict=True))
         return primals, direction, jax.random.normal(draws[6], (tokens, values))
+    derived, scanned = _derived_delta_arms(per_key)
+    assert_drawn_contract(derived, draw, EDGES[edge], f"the derived delta rule {edge}",
+                          truth_fn=scanned, plain_fn=scanned, taking=ORDER_SETS[taken], seeds=seeds)
+
+
+DERIVED_DELTA_GEOMETRY = (24, 8, 4, 6)
+"""The derived delta rule's contract cells' tokens, chunk, keys and values."""
+
+
+@functools.cache
+def _derived_delta_arms(per_key: bool) -> tuple:
+    """`assert_derived_delta_contract`'s arms, `(derived, scanned)`: its chunk forms derived and each arm
+    jitted once a process for its decay's form, so the order programs `contract_support` makes once a
+    function (`_mesh_program`) serve every edge and order set."""
+    tokens, chunk, keys_, values = DERIVED_DELTA_GEOMETRY
     axes = {"q": ("time", "key"), "k": ("time", "key"), "v": ("time", "value"),
             "g": ("time", "key") if per_key else ("time",), "beta": ("time",)}
     forms = scan.derive_scan(scan.Scan(_gated, _read, axes, walked="time",
@@ -582,9 +634,7 @@ def assert_derived_delta_contract(per_key: bool, edge: str, taken: str, seeds: i
             return h, _read(h, *token)
         return jax.lax.scan(one, jnp.zeros((keys_, values), q.dtype), (q, k, v, g, beta))[1]
 
-    scanned = jax.jit(tokenwise)
-    assert_drawn_contract(jax.jit(derived), draw, EDGES[edge], f"the derived delta rule {edge}",
-                          truth_fn=scanned, plain_fn=scanned, taking=ORDER_SETS[taken], seeds=seeds)
+    return jax.jit(derived), jax.jit(tokenwise)
 
 
 @pytest.mark.parametrize("edge", EDGES)
@@ -684,6 +734,16 @@ def test_a_turned_template_call_holds_every_order(edge, taken):
         direction = normal_draw(draw_stream(7419, seed, 2, fixture=7420), *shapes, (1, 40, 1, 2), scale=scale)
         return ((*operands, turn), direction,
                 normal_draw(draw_stream(7419, seed, 3, fixture=7421), (1, 40, 1, 2), (1, 1, 6, 2)))
+    rule, plainly = _turned_arms()
+    assert_drawn_contract(rule, draw, EDGES[edge], f"a turned template call {edge}",
+                          truth_fn=plainly, plain_fn=plainly, taking=ORDER_SETS[taken], seeds=SIZED_SEEDS)
+
+
+@functools.cache
+def _turned_arms() -> tuple:
+    """`test_a_turned_template_call_holds_every_order`'s arms, `(rule, plainly)`, each jitted once a
+    process, so the order programs `contract_support` makes once a function (`_mesh_program`) serve every
+    edge and order set."""
     ones, decays = jnp.ones((1, 40, 1), jnp.float32), jnp.full((1, 40, 1), -0.05, jnp.float32)
 
     def launch(context, query, key, value, g, beta, state, skip, entry, turning):
@@ -694,9 +754,7 @@ def test_a_turned_template_call_holds_every_order(edge, taken):
         return turned.call(launch, query, key, value, decays, ones, None, None, turn, TURNED_STARTS,
                            scale=1.0, group=1)
 
-    plainly = jax.jit(_turned_plainly)
-    assert_drawn_contract(jax.jit(rule), draw, EDGES[edge], f"a turned template call {edge}",
-                          truth_fn=plainly, plain_fn=plainly, taking=ORDER_SETS[taken], seeds=SIZED_SEEDS)
+    return jax.jit(rule), jax.jit(_turned_plainly)
 
 
 @pytest.mark.parametrize("edge", EDGES)
