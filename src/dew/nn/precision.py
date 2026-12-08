@@ -791,8 +791,12 @@ def float64_summed(product: Callable[..., jax.Array], *operands) -> jax.Array:
     accelerator, a wider product and one whose library states its own backward take the plain product. The
     product's own arithmetic, not a test's: XLA:CPU's float32 order, which varies with a CPU's instruction
     set, left some products' sums past check 1's bound from float64 on some instruction sets
-    (`recurrence_algebra.portable`: the portable math's state and readout products, row 15976)."""
-    return _summed_wide(product, None, *operands)
+    (`recurrence_algebra.portable`: the portable math's state and readout products, row 15976). Float32
+    operands alone (`_float32_products`), as `accumulated`'s wide sum takes them, each contraction traced
+    once (`_wide`)."""
+    if not _float32_products(*operands):
+        return product(*operands, preferred_element_type=None)
+    return _wide(product, None, *operands)
 
 
 def accumulated(product: Callable[..., jax.Array], *operands,
@@ -830,6 +834,12 @@ def accumulated(product: Callable[..., jax.Array], *operands,
         return ragged(product, *operands, preferred_element_type=preferred_element_type, summed_wide=True)
     if not _sums_in_float64(*operands):
         return product(*operands, preferred_element_type=preferred_element_type)
+    return _wide(product, preferred_element_type, *operands)
+
+
+def _wide(product: Callable[..., jax.Array], preferred_element_type, *operands) -> jax.Array:
+    """`_summed_wide` of `product`, a contraction of JAX's traced once for its operands' types
+    (`_traced_once`), any other product traced here: `accumulated`'s and `float64_summed`'s wide sum."""
     if (key := _contraction(product, preferred_element_type)) is not None:
         return _traced_once(key, _summed_wide)(*operands)
     return _summed_wide(product, preferred_element_type, *operands)
