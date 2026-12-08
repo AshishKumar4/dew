@@ -36,7 +36,7 @@ from jax.core import ShapedArray
 from jax.extend import core as jcore
 
 from dew import _cache, parity
-from dew.algebra import _component_sharing, _generated, error, printed, rules
+from dew.algebra import _component_sharing, _generated, error, forms, printed, rules
 from dew.algebra._generated import case_of
 from dew.nn import programs
 from dew.nn.kernels import generation
@@ -563,18 +563,9 @@ def _by_equation(function: Callable, entered: Callable, made: Callable[[tuple], 
         flat, tree = jax.tree.flatten(values)
         closed, shape = jax.make_jaxpr(lambda *leaves: function(*jax.tree.unflatten(tree, leaves)),
                                        return_shape=True)(*flat)
-        body = programs.flattened(closed.jaxpr)[0]
-        held: dict = dict(zip(body.constvars, closed.consts, strict=True))
-        held.update(zip(body.invars, map(entered, flat), strict=True))
-
-        def read(atom):
-            return atom.val if isinstance(atom, jcore.Literal) else held[atom]
-
-        for equation in body.eqns:
-            found = equation.primitive.bind(*map(read, equation.invars), **equation.params)
-            found = tuple(found) if equation.primitive.multiple_results else (found,)
-            held.update(zip(equation.outvars, made(found), strict=True))
-        return jax.tree.unflatten(jax.tree.structure(shape), [read(atom) for atom in body.outvars])
+        outs = forms.interpreted(programs.flattened(closed.jaxpr)[0], closed.consts, list(map(entered, flat)),
+                                 lambda equation, operands: made(tuple(programs.bound(equation, operands))))
+        return jax.tree.unflatten(jax.tree.structure(shape), outs)
 
     return run
 

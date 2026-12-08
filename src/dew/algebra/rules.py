@@ -501,7 +501,7 @@ _NARROW = Drawn(((64, 4096),), dtype=jnp.bfloat16)
 def _stable() -> tuple[RuleFamily, ...]:
     """Stable forms (docs/design/algebra.md §1.5): `exp(x - (m + log t))` as `exp(x - m) / t`, so the
     logarithm of a sum is never rounded into a value as large as the logits (a derived attention backward's
-    mapped dK and dQ came to 1.6-1.7 times the reference's error without it), bounded where the total is at
+    mapped dK and dQ came past the reference's error without it), bounded where the total is at
     least one (`_FOLDED`); `log(1 + x)` as `log1p(x)`
     and `exp(x) - 1` as `expm1(x)`, which keep a small `x`'s digits; `1 - logistic(x)` as `logistic(-x)`,
     which keeps a large `x`'s tail (`s (1 - s)`, a logistic's derivative, rounds to zero from x near 17 in
@@ -628,7 +628,7 @@ def _ranged() -> tuple[RuleFamily, ...]:
 def _moved_scales() -> tuple[RuleFamily, ...]:
     """A scale along a matrix product's contraction moved to its other operand (§1.5's first acceptance
     case: a softmax's normalization before an attention backward's dV product or after it on the cotangent,
-    1.64 times the oracle's error against on par): `(x op s) @ y` as `x @ (y op s)`, `s` broadcast along
+    past the oracle's error against on par): `(x op s) @ y` as `x @ (y op s)`, `s` broadcast along
     `x`'s contracted axis and laid along `y`'s, `op` a product or a quotient, and back; each reorders its
     rounding, and dev time measures which is kept."""
     x, y, s, t = vars_("x y s t", Term)
@@ -826,8 +826,7 @@ def _extrema() -> tuple[RuleFamily, ...]:
     """A positive scalar's scale out of a maximum and a minimum (`UNDIFFERENTIATED`'s): the same element
     wins, with its one rounding, so the values are the same bits (`fl(c x)`'s order is `x`'s for a finite
     `c > 0`; -inf stays -inf, a NaN propagates); the ties a rounding of `c x` forms its derivative would
-    share, which the elements' own derivative does not (commit 144efb77d), so only forms no derivative
-    reads take it."""
+    share, which the elements' own derivative does not, so only forms no derivative reads take it."""
     x, a, t = vars_("x a t", Term)
     axes = var("axes", Vec[i64])
     laid, multiplied, summed = vars_("laid multiplied summed", i64)
@@ -1066,34 +1065,31 @@ def register(rules: Rules) -> None:
         _DEV_PATTERNS[rules.name] = dev_patterns
 
 
-_MEASURED = ("measured M-DC-1 (four diffusion training steps, GH200) and M-DC-3 (six GPU flows' training and "
-             "decode programs, a DPO step, GH200 and A100): within each cell's A/A")
-"""The arms that measured the engine's registered sets (records/measurements.md), with each and without it."""
+_MEASURED = ("measured on four diffusion training steps (GH200) and on six GPU flows' training and decode "
+             "programs and a DPO step (GH200 and A100): within each cell's A/A")
+"""The arms that measured the engine's registered sets, with each and without it."""
 register(Rules.declared("identities", "exact", _identities(), f"docs/design/algebra.md §1; {_MEASURED}",
                         aid=True))
 register(Rules.declared("contracted", "exact", _contracted(),
                         f"docs/design/algebra.md §6.5; the scaled softmax's maximum, ledger 3721; "
                         f"{_MEASURED}", aid=True))
 register(Rules.declared("stable", "bounded", _stable(),
-                        "docs/design/algebra.md §1.5; the log-sum-exp fold, feat/attention-derived "
-                        "12f9398ba; a dev-time set, each form it proposes measured from the float64 truth "
-                        "before it is taken (dew.algebra.error.choose)",
+                        "docs/design/algebra.md §1.5; the log-sum-exp fold; a dev-time set, each form it "
+                        "proposes measured from the float64 truth before it is taken "
+                        "(dew.algebra.error.choose)",
                         dev=True))
 register(Rules.declared("linear", "reorders", _linear(),
-                        "docs/design/algebra.md §1; ledger 1308; measured M-DC-3 (six GPU flows' training "
-                        "and decode programs, GH200 and A100): within each cell's A/A"))
+                        "docs/design/algebra.md §1; ledger 1308; measured on six GPU flows' training and "
+                        "decode programs (GH200 and A100): within each cell's A/A"))
 register(Rules.declared("reuse", "reorders", _reuse(),
-                        "docs/design/algebra.md §1.4; the reuse probe of 2026-11-05 (benchmark_step and the "
-                        "parallelism matrix: 42 to 452 of 423 to 794 divisions a suite share a divisor), "
-                        "each reciprocal guarded by its divisor's floor and bound (row 9035). Measured "
-                        "M-AL-2 (GH200, SimpleDiT-B step, row 9777): check 1 holds and the native program "
-                        "changes, but device time is 1.0007 of without, inside its A/A's 1.0012; dev-only, "
-                        "as it buys no speed",
+                        "docs/design/algebra.md §1.4; a suite's divisions often share a divisor, each "
+                        "reciprocal guarded by its divisor's floor and bound (row 9035). Measured on a GH200 "
+                        "diffusion training step (row 9777): check 1 holds and the native program changes, "
+                        "but its device time stays within its A/A of without; dev-only, as it buys no speed",
                         dev=True))
 register(Rules.declared("joined", "reorders", _joined(),
-                        "docs/design/algebra.md §1; ledger 1308; the rule-set survey of 2026-11-14: it "
-                        "changes no shipped program, and the pass runs 12% slower without it (13,604 "
-                        "passes)"))
+                        "docs/design/algebra.md §1; ledger 1308; a survey of the rule sets: it changes no "
+                        "shipped program, and the pass runs slower without it"))
 
 
 def head_primitives(*, post_ad: bool = False) -> frozenset[str]:
@@ -1201,9 +1197,8 @@ def qualified() -> Mapping[str, Rules]:
 
 UNDIFFERENTIATED = Rules.declared(
     "undifferentiated extrema", "exact", _extrema(),
-    "docs/design/algebra.md §1; M-NA-95b (GH200 causal d128 forward, B2 S8192 32/8: 142.9M FMULs against "
-    "FA3's 72.5M, a multiply a logit feeding only the row's maximum); values bit-identical "
-    "(tests/test_attention_derived.py)")
+    "docs/design/algebra.md §1; a logit that feeds only its row's maximum takes no scaling multiply (FA3 "
+    "scales the maximum once a row); values bit-identical (tests/test_attention_derived.py)")
 """The rewrites a derivation takes where nothing differentiates its forms
 (`derive.Reduction.undifferentiated`: a template's own walk, whose backward is the template's): never the
 program pass's, whose programs JAX may differentiate after it, where an extremum's rounded ties share its

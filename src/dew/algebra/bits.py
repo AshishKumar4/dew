@@ -757,7 +757,7 @@ def scales_decoded(codes: jax.Array) -> jax.Array:
     where inline assembly runs) and the one restore rule (`float_bits.raised_exactly`, the register's owed
     2^120 from its bits: a subnormal scale as its mantissa's integer times 2^-9, never through a flushing
     lane). E4M3's two NaN codes, 0x7F and 0xFF, retain their sign with a quiet NaN payload, as the cast
-    does. The linear fields alone would read them as 480 and -480 (the review of 3580, F1)."""
+    does. The linear fields alone would read them as 480 and -480 (row 3580)."""
     held = codes.astype(jnp.uint32)
     (pattern,) = E4M3_SCALE_FORM.traced(held)
     value = raised_exactly(jax.lax.bitcast_convert_type(pattern, jnp.float32), jnp.int32(120))
@@ -824,7 +824,7 @@ def restored(pattern: jax.Array, dtype=jnp.float32) -> jax.Array:
     default; a float64 truth's float64) by the one restore rule (`float_bits.raised_exactly`, its bits moved
     to a float32's high half, the owed `2^126` from its bits: a code of 0.5 as its mantissa's integer times
     2^-7), formed in float32 and cast once (a narrower format holds neither its fraction field nor its power,
-    row 8660's head review; every finite code's restoring is a normal float32, which a wider one holds
+    row 8660; every finite code's restoring is a normal float32, which a wider one holds
     exactly). The one definition of the decoded value: the portable decode's (`nvfp4_decoded`), the native
     staged decode's, whatever lanes each extracts, and a truth's."""
     held = jax.lax.bitcast_convert_type(pattern << jnp.uint32(16), jnp.float32)
@@ -979,7 +979,7 @@ def packed[Words: (np.ndarray, jax.Array)](codes: Words, minifloat: Minifloat, x
     and ors, unrolled over its places: an elementwise fusion forms whole words a thread (row 14171), the one
     packing of codes into words (`fake_quant`'s held E4M3 codes too)."""
     per = minifloat.codes_per_word
-    # Its words counted, not inferred: an empty leading axis infers none (theme 26's review).
+    # Its words counted, not inferred: an empty leading axis infers none.
     grouped = codes.reshape(*codes.shape[:-1], codes.shape[-1] // per, per)
     natural = functools.reduce(operator.or_, (grouped[..., place].astype(xp.uint32)
                                               << xp.uint32(minifloat.width * place) for place in range(per)))
@@ -1020,7 +1020,7 @@ def _quotient_at(dtype):
     """`nvfp4_coded`'s division of values of `dtype` to fp32: IEEE fp32 division's
     (`correctly_rounded_divide`); at a float64 truth's width, the float32 values' float64 quotient rounded
     once to fp32, each operand widened and the quotient narrowed on their bits (`widened_exactly`,
-    `narrowed_float32`: a subnormal kept, which a flushing convert drops; row 14083's review), the same value
+    `narrowed_float32`: a subnormal kept, which a flushing convert drops; row 14083), the same value
     (a quotient of 24-bit operands rounded to 53 bits, then to 24, rounds as once: 53 >= 2 x 24 + 2)."""
     if dtype == jnp.float32:
         return correctly_rounded_divide
@@ -1059,8 +1059,8 @@ def nvfp4_coded(x: jax.Array, tensor: jax.Array | None = None) -> tuple[jax.Arra
     # Each value over the tensor scale once (row 14083): a block's largest magnitude's quotient is the
     # largest of its quotients' magnitudes, one division keeping their order, a finite value's NaN quotient
     # left out (a zero's 0/0 at a zero scale, every finite one's at a NaN scale); a block of them all zero's
-    # quotient, those scales' NaN; signed as the scale is, the quotient dividing it would give (row 14083's
-    # review), so no block divides apart (train 1468's: one reduction a block). Its words are compared with
+    # quotient, those scales' NaN; signed as the scale is, the quotient dividing it would give (row 14083),
+    # so no block divides apart (one reduction a block). Its words are compared with
     # infinity's alone, never with zero: a compiler reads a magnitude's test for zero as a float's, which a
     # flushing platform (XLA's CPU) passes at a subnormal.
     over = quotient(x, tensor)
@@ -1086,7 +1086,7 @@ def scales_rounded_up(nearest: jax.Array, ratio: jax.Array) -> jax.Array:
     (`encoded`'s, or a kernel epilogue's cvt): stepped up where its value is below the ratio, never past
     448's code, the two compared as words, as non-negative floats order as their bits: a ratio below fp32's
     normals is above zero too, which a flushing comparison (XLA:CPU's) read as zero, leaving its block a
-    scale of zero (row 14083's review). A ratio whose sign is set or which is NaN (a negative, negative-zero
+    scale of zero (row 14083). A ratio whose sign is set or which is NaN (a negative, negative-zero
     or NaN tensor scale's) codes its block's scale e4m3's NaN, 0x7F, which decodes no value. The one
     statement `nvfp4_coded` and the GEMM epilogue (`quantized._nvfp4_quantize_epilogue`) round a block scale
     by, so their stored bytes agree on every ratio."""

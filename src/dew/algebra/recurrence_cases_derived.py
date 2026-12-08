@@ -14,22 +14,21 @@ Rule sets: identities, contracted, stable, linear, reuse, joined.
 egglog 14.0.0.post2; measured on cpu.
 
 Receipts:
-- identities: docs/design/algebra.md §1; measured M-DC-1 (four diffusion training steps, GH200) and M-DC-3
-  (six GPU flows' training and decode programs, a DPO step, GH200 and A100): within each cell's A/A
-- contracted: docs/design/algebra.md §6.5; the scaled softmax's maximum, ledger 3721; measured M-DC-1 (four
-  diffusion training steps, GH200) and M-DC-3 (six GPU flows' training and decode programs, a DPO step, GH200
+- identities: docs/design/algebra.md §1; measured on four diffusion training steps (GH200) and on six GPU
+  flows' training and decode programs and a DPO step (GH200 and A100): within each cell's A/A
+- contracted: docs/design/algebra.md §6.5; the scaled softmax's maximum, ledger 3721; measured on four
+  diffusion training steps (GH200) and on six GPU flows' training and decode programs and a DPO step (GH200
   and A100): within each cell's A/A
-- stable: docs/design/algebra.md §1.5; the log-sum-exp fold, feat/attention-derived 12f9398ba; a dev-time
-  set, each form it proposes measured from the float64 truth before it is taken (dew.algebra.error.choose)
-- linear: docs/design/algebra.md §1; ledger 1308; measured M-DC-3 (six GPU flows' training and decode
-  programs, GH200 and A100): within each cell's A/A
-- reuse: docs/design/algebra.md §1.4; the reuse probe of 2026-11-05 (benchmark_step and the parallelism
-  matrix: 42 to 452 of 423 to 794 divisions a suite share a divisor), each reciprocal guarded by its
-  divisor's floor and bound (row 9035). Measured M-AL-2 (GH200, SimpleDiT-B step, row 9777): check 1 holds
-  and the native program changes, but device time is 1.0007 of without, inside its A/A's 1.0012; dev-only, as
-  it buys no speed
-- joined: docs/design/algebra.md §1; ledger 1308; the rule-set survey of 2026-11-14: it changes no shipped
-  program, and the pass runs 12% slower without it (13,604 passes)
+- stable: docs/design/algebra.md §1.5; the log-sum-exp fold; a dev-time set, each form it proposes measured
+  from the float64 truth before it is taken (dew.algebra.error.choose)
+- linear: docs/design/algebra.md §1; ledger 1308; measured on six GPU flows' training and decode programs
+  (GH200 and A100): within each cell's A/A
+- reuse: docs/design/algebra.md §1.4; a suite's divisions often share a divisor, each reciprocal guarded by
+  its divisor's floor and bound (row 9035). Measured on a GH200 diffusion training step (row 9777): check 1
+  holds and the native program changes, but its device time stays within its A/A of without; dev-only, as it
+  buys no speed
+- joined: docs/design/algebra.md §1; ledger 1308; a survey of the rule sets: it changes no shipped program,
+  and the pass runs slower without it
 """
 
 import jax.numpy as jnp

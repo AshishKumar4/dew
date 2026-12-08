@@ -178,9 +178,9 @@ def dtype_parameter(region: terms.Region, index: int, primitive, params):
 def stated(graph: EGraph, region: terms.Region, *registered) -> dict[Hashable, terms.Term]:
     """The facts `region`'s parameters and literals state, registered in `graph` (`graphed`'s) after any
     caller `registered` actions (so explicit caller declarations and first-wins facts take precedence before
-    region terms are bound, and region facts batch into one call: 200 facts took 98 ms one at a time, 53 at
-    once): each term's shape, which arithmetic computes in its operands' dtype, which broadcasts lay along
-    one axis, which literals are powers of two or one, the primitives a stable rule writes, each term's
+    region terms are bound, and region facts batch into one call, cheaper than one at a time): each term's
+    shape, which arithmetic computes in its operands' dtype, which broadcasts lay along one axis, which
+    literals are powers of two or one, the primitives a stable rule writes, each term's
     number bound (`rules.log2_bound`) and floor away from zero (`rules.log2_floor`, `rules.positive`), the
     conversion back of each value of a narrow float (`rules.narrowed`), the program's reach (`rules.reach`),
     which a reordering's new intermediates are held under (§6.3), and its narrowest float's least normal power
@@ -331,7 +331,7 @@ def _products(region: terms.Region, bound: Callable[[terms.Term], terms.Term]) -
         wanted = params.get("preferred_element_type")
         operands = {left, right}
         # Plain only of one dtype: a product of two makes neither's (`terms.Product.made`), no plain one a
-        # rule may move (base review 3232beb7c).
+        # rule may move.
         if len(operands) == 1 and (wanted is None or operands == {jnp.dtype(wanted)}):
             facts.append(_bind.fact(rules.plain, index))
             if len(extent) == 2 and len(region.shape(args[0])) == len(region.shape(args[1])) == 2:

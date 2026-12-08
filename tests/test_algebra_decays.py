@@ -51,7 +51,7 @@ def test_the_decay_takes_the_same_tangent_forward_as_backward():
     derivatives of the plain decays (`plain_between`) from them in float64 (check 1), each batch row's and
     key dimension's pairing a value of its own (each walks its own decays). The two pairings are not held
     to each other: the forward one sums 64 x 64 products in float32 where the reverse one sums 64, and
-    measured 2.4 times its error for that alone; the tangent itself is on par with each span's own sums
+    errs further for that alone; the tangent itself is on par with each span's own sums
     (`test_the_decays_take_their_tangent_from_each_spans_own_sums`)."""
     rows = 4
 

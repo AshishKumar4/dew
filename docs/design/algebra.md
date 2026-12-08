@@ -67,8 +67,8 @@ traces each surrogate's written bodies, not its pilot's generated functions.
   its variance checked as the map checks it), each traced value typed by the manual axes it varies over, and
   nothing moves across it. No constant reaches its body: JAX stages a map's body, as a checkpoint's, without
   constants, and their replay and lowering pass none, so a form whose program holds one is not spliced
-  (`program._splices`) and an `Algebra` span closing over one is rewritten within its call (row 6578, its
-  review's F1; rows 10692, 10720).
+  (`program._splices`) and an `Algebra` span closing over one is rewritten within its call (rows 6578, 10692,
+  10720).
 - **Marked regions** (§6.10): Dew brackets a span of a computation with a marker primitive whose JVP and
   transpose rules bracket the span's tangent and cotangent too, so a span keeps its marker through autodiff. A
   marker carries its kind as an object, never a name string:
@@ -100,8 +100,8 @@ traces each surrogate's written bodies, not its pilot's generated functions.
   fixed. Nothing moves across a body boundary or a loop carry.
 
 Reassociation would cancel exactly the residual the error-free transforms exist to keep: `compensated_add`'s low
-word, or the compensated sum that holds Mamba's D gradient inside check 1 (a plain sum puts it at 1.60 times the
-reference's error, past the gate's 1.5).
+word, or the compensated sum that holds Mamba's D gradient inside check 1 (a plain sum puts it past the gate's
+bound).
 
 ### 1.3 Custom derivatives and surrogate gradients
 
@@ -124,8 +124,8 @@ custom VJP's and JVP's forward and backward bodies, by the site's declared class
 - **Numerics** (`nn.categorical`'s label, soft-label and divergence tangents, `sampling.flow`'s range-safe KL,
   `nn.precision`'s compensated and correctly rounded functions, the recurrence algebra's decay prefix and readout,
   `exact_gelu`, the grouped projection's widened sums, among them): both bodies
-  are `Protected`. They exist to restructure math for accuracy, often at a cost (the decay prefix costs 4–26% more
-  for 3.6–4.5 times less error), so no compile-time rule undoes them. At dev time the generator searches the
+  are `Protected`. They exist to restructure math for accuracy, often at a cost (the decay prefix costs more time
+  for less error), so no compile-time rule undoes them. At dev time the generator searches the
   alternatives of a body declared as a stable form (`generate.StableForm`; today §1.5's two acceptance cases,
   no Numerics site's) and proposes one only where its sampled error meets the body's own (§1.5).
 - **Surrogate** (`Objective.with_gradients`' rules, node perturbation, the quantized convolution's
@@ -163,7 +163,7 @@ glue is (§6.2), reorderings over its values held by the dominance rule alone (�
     change how its cotangent is shared. A derivation whose forms nothing differentiates (a template's
     own walk, `derive.Reduction.undifferentiated`) of the fast class takes a positive literal scale out of
     it (`rules.UNDIFFERENTIATED`, the same bits): attention's forward takes its raw products' maximum and
-    scales it once a row, as FA3 does (M-NA-95b); an accurate form's scaled tile is formed anyway for the
+    scales it once a row, as FA3 does; an accurate form's scaled tile is formed anyway for the
     comparison that holds its largest weight to one.
     The direct transposed byte product distinguishes the RHS kept axis. It lifts a positive dyadic
     scale only over exact byte casts and full float32 accumulation with at most 256 contracted entries
@@ -180,7 +180,7 @@ glue is (§6.2), reorderings over its values held by the dominance rule alone (�
     written until preservation is known for every lowering; a bfloat16 subnormal is subnormal in float32
     too. A reciprocal square root's form and a magnitude's magnitude remain XLA's simplifier's.
   - **reuse** (`reuse`, `reorders`, row 9035): a value the forward already computed. The set is
-    dev-only: on the GH200's default-route SimpleDiT-B step (M-AL-2, row 9777) it changes the native
+    dev-only: on a GH200 diffusion training step (row 9777) it changes the native
     program and holds check 1, but its device time is within the A/A's spread, so it buys no speed for
     the reordering it costs. An equal term is one e-class and extraction prices a shared
     one once, so a value written twice is read once without a rule. The rules relate a new value to another
@@ -192,9 +192,8 @@ glue is (§6.2), reorderings over its values held by the dominance rule alone (�
     broadcast), `a / sqrt(v)` as `a rsqrt(v)` (merging into any sibling `rsqrt(v)` when present).
     An explicit reuse arm runs at the compile point after AD, not in a transformable primal: otherwise
     sharing can sum two large cotangents before the reciprocal's transpose scales either of them.
-    Over benchmark_step's and the parallelism matrix's step programs (2026-11-05, bodies included) the
-    only pattern of note was a divisor shared by several quotients (42 to 452 of 423 to 794 divisions a
-    suite). A shared or hoisted reciprocal unguarded overflows where `a / y` is finite (a subnormal `y`),
+    Over the shipped step programs (bodies included) the only pattern of note was a divisor shared by
+    several quotients, often in a suite's divisions. A shared or hoisted reciprocal unguarded overflows where `a / y` is finite (a subnormal `y`),
     makes a NaN of a zero `a`, and flushes to zero where a large `y`'s quotient keeps its value, so each rule
     fires only where its divisor is held away from zero (its floor, `rules.log2_floor`: an epsilon's, or
     `_SoftmaxTrack`'s `sum(exp(x - max(x))) >= 1` for finite `x`) and bounded (`log2_bound`: the reciprocal a
@@ -268,12 +267,12 @@ as Herbie weighs error against cost for floating-point expressions:
 - **At compile time no candidate is measured;** admission is by rounding class alone (§1.4).
 - **Stable rewrites** come mostly from dev time: `log(1 + x)` to `log1p(x)`, a KL in log space, a compensated or
   widened sum, `a − b` rearranged where `a` and `b` are near-equal sums. Two equal forms whose choice is decided by
-  error alone, from the derived attention backward (feat/attention-derived 12f9398ba, check 1 against float64):
-  - a scale moved through a contraction: normalizing before the contraction put causal queries-first dV at 1.64
-    times the oracle's error, past 1.5, and the other side passes;
-  - log-sum-exp folding: `exp(s − lse)` rounds `log(total)` into a value as large as the logits (1.6–1.7 times on
-    mapped dK and dQ), while `exp(s − m) / total` is on par. The quotient is the bounded form where the total
-    is at least one, as a softmax's is (it holds its maximum's unit weight); under a smaller total
+  error alone, from the derived attention backward (check 1 against float64):
+  - a scale moved through a contraction: normalizing before the contraction put causal queries-first dV past
+    check 1's bound, and the other side passes;
+  - log-sum-exp folding: `exp(s − lse)` rounds `log(total)` into a value as large as the logits (past check 1's
+    bound on mapped dK and dQ), while `exp(s − m) / total` is on par. The quotient is the bounded form where the
+    total is at least one, as a softmax's is (it holds its maximum's unit weight); under a smaller total
     `exp(s − m)` falls below float32's normal range where the folded exponent does not.
 
   They are the generator's first acceptance cases, declared in `dew.algebra.acceptance` and generated beside it
@@ -476,9 +475,9 @@ All accuracy checks are the [accuracy gate](testing.md)'s, with no tolerance of 
   invariance under what differs, not the rewrite, and runs under the rewrite as the candidate does, so one
   function at one shape is one program; the rewrite is held by the sites whose references are written apart.
   Only a site whose claim is invariance (Dew's model run two ways) may declare its reference so: a declaration
-  anywhere else drops the reference's independence, and the head review checks each declaring site against
-  that. The gate cannot derive it: the same function passed as both arms is the rewrite's own check, its
-  reference unrewritten, and an invariance site's arms are different programs (a packed run and a host loop
+  anywhere else drops the reference's independence, and review checks each declaring site against that. The
+  gate cannot derive it: the same function passed as both arms is the rewrite's own check, its reference
+  unrewritten, and an invariance site's arms are different programs (a packed run and a host loop
   over rows) that call one function inside. The pass prices for the named target's facts (the generation
   the gate's lowering traces for), so a CPU lane checks the form a GPU of that target extracts.
 - **Rewritten backwards:** `rewritten(jax.grad(fn))` under check 1 against `jax.grad(fn)`: a rule that only
@@ -878,7 +877,7 @@ actual capacity still governs which compiler and training plans fit; it is not c
   (`error.mosaic_tpu_fp32_precision`), and the GEMM template's fp32 split count
   (`templates.product.bf16_part_count`). An XLA recurrence state dot still states `Precision.HIGHEST`:
   XLA routes by shape and its CPU elemental emitter took no named algorithm at a `[1, 1]` dot
-  (F64 and BF16x6 alike, M-JS-159).
+  (F64 and BF16x6 alike).
 - Extraction is egglog's `greedy-dag` (`dew.algebra.extract.cheapest`), each shared node priced once; its
   exact counterpart (`extract.extracted`) is the oracle (exact as a mixed integer program is: solved to a
   relative gap of zero within the solver's feasibility tolerance, each price level held at its least within
@@ -932,7 +931,7 @@ actual capacity still governs which compiler and training plans fit; it is not c
     0.11.2.post3). Its HloCostAnalysis of an unoptimized module is refused on a compile-only client ("implemented
     for a PjRt-compatible backend only"). `Lowered.cost_analysis()` and a compile-only
     `Compiled.cost_analysis()` are None. A program's fusion is read only from its optimized module, after a
-    compile of 111 to 401 ms for a small program: a compile a candidate. The restatement over-counts a chain of
+    compile of a small program costing a large fraction of a second: a compile a candidate. The restatement over-counts a chain of
     reductions over one row's values, which XLA makes one kernel, and once it under-counts. The table measures
     rows 1 to 5 on sm80, sm90 and sm100 at 4096 rows of 128, 1024 and 16384 float32 columns, and rows 6 to 8 on
     sm90 at 1024 and 16384. A price that counts such a chain once needs the chosen DAG's reductions, which no
@@ -1014,8 +1013,8 @@ class Saturation:
 - A scan's two derivations stop at the same limits (`Saturation.sized`, `engine.run_within`): the token
   programs' affine form and the chunk's forms each saturate within `growth` times the rows their e-graph holds
   as registered and `depth` times their longest chain. Measured over the shipped scans' declarations (the scan,
-  join, recurrence and Kimi Linear tests' 164 derivations, as this sizing landed): the fullest graph reached 613
-  rows of its 1,536 (40%), the longest run 9 iterations of its 24 (38%), and none stopped. A token program a limit stops before its affine form is refused, the refusal
+  join, recurrence and Kimi Linear tests' derivations, as this sizing landed): the fullest graph and the longest
+  run each reached under half their limit, and none stopped. A token program a limit stops before its affine form is refused, the refusal
   naming the limits; a chunk graph a limit stops is extracted as it stands, each form in it the chunk's own.
 - A region a limit stops keeps the cheapest form found so far (as extraction prices the forms it holds,
   §6.5), and the report says so; one that reaches its
@@ -1307,9 +1306,8 @@ a derived form replaces a hand-written one only where it states the walk, passes
   (`Rules.declared`, from its families' immutable rules): changing a built set's egglog ruleset in place is
   unsupported, as monkeypatching is, and a set registered at run time stores nothing. Each outcome is
   counted in the kernel report (`report.stored`) and a plan's kernel record, the plan's search's own
-  (`report.recording`). A cold attention step's 20
-  forms (9 s of 25 s on armada) read back in a fresh process with the store alone warm, the step 15 s, its
-  program the same.
+  (`report.recording`). A cold attention step's forms, a large part of its cold compile, read back in a
+  fresh process with the store alone warm, the step faster to its first run, its program the same.
 - A declaration's tiles of one class of sizes take one derivation: the class's canonical sizes'
   (`derive._classed`). A class is its region's structure with each extent past one a symbol and what a
   derivation reads of the sizes beside it (`derive._shape_of`): each extent's power of two (`rules.log2_of`),
@@ -1604,7 +1602,7 @@ the written trace and independent truth. Sharing and case selection add no run-t
   primitives, or a changed component's state layout, output tree or placed types. Key by component, target,
   precision policy, operand shapes and dtypes, and only the declared static flags that change its program.
   Unknown cases continue through the current implementation; a named case not generated is a regeneration
-  error. Stage one of the ordinary attention reduction cells from M-ET-85 first: compare two different
+  error. Stage one of the ordinary attention reduction cells first: compare two different
   tilings, an online walk and a merged walk, and all backward outputs with the trace-time and independent
   float64 references. Then run Check 1 and Check 2 at the real launch, and compare latency and memory
   against the existing template on the same device before activating it (§4). The checked-in module,
@@ -1613,13 +1611,12 @@ the written trace and independent truth. Sharing and case selection add no run-t
 - **Production stays written, by measurement.** The generated components run in no production program; they
   are the written math's checked twins, regenerated and held to Check 1 and Check 2 by the dev-time suite.
   On the GH200 the generated components held Check 1 and native Check 2 at their written bodies' host wall
-  (M-AL-5: 62 cases, dispatch-dominated, no device-time claim), and an opt-in seam that ran them where a
-  call's exact case was declared reached, in the portable Mamba selective scan
-  (`dew.nn.mixers.mamba.selective_scan`), one site at a case no declaration held (M-AL-6: its decay's step
-  operand at (2, 64, 1536, 1)), running no generated body: an exact-case table holds only the sizes
+  (dispatch-dominated, no device-time claim), and an opt-in seam that ran them where a call's exact case was
+  declared reached, in the portable Mamba selective scan (`dew.nn.mixers.mamba.selective_scan`), one site at a
+  case no declaration held (its decay's step operand), running no generated body: an exact-case table holds only the sizes
   declared, and a table keyed by pattern would run a body checked at other sizes, for no measured gain. The
   seam was removed (rows 3272, 6109). A template's trace-time derivation at its fixed tiles remains a cold
-  process's first- step cost (9 s of a 26 s cold attention step), which these twins do not remove.
+  process's first-step cost (a large part of a cold attention step's), which these twins do not remove.
 
 - `python -m dew.algebra.generate [--check]` traces every declared case. For a stable form it
   saturates with the dev-time sets, measures error against the declaration at float64 and selects
@@ -1638,7 +1635,7 @@ the written trace and independent truth. Sharing and case selection add no run-t
   (`generate(check=True)`) on every train, so a changed rule, chooser or declaration lands as a reviewed diff of
   generated code, with no step of the lint lane's own.
 - Sampling is seeded and its families fixed, so generation is deterministic on one platform; the module
-  records the platform it was measured on (armada's CPU, the one CI pins).
+  records the platform it was measured on (the CPU CI pins).
 
 ### 6.12 Scaled values and the convex mean
 
@@ -1705,7 +1702,7 @@ the split walk's and the decode's merge), whose every total is a softmax denomin
 `exp(s (x - m)) <= 1` over its keys, at most their count, so a merge's mass is at most a sequence's length,
 far inside the format at any anchor. Outside the domain (two totals of `2^127` at an anchor of `2^31`, whose
 next float 256 past it flushes their mass) the merged total lands infinite, never a finite wrong mass, so a
-run's finiteness checks catch it (`_in_domain`, the base review's F2); a caller whose mass could pass it
+run's finiteness checks catch it (`_in_domain`); a caller whose mass could pass it
 carries an exponent of its own beside the total. A ratio's numerator is in general a sum of products of sums,
 `P = sum_t c_t prod_j S_tj` (`Ratio.products`, each sum a `Summed` over the states or a state at a time), over
 its denominator's sum raised, `D^q`; one sum alone is the law's own forms. Its derivative is a ratio again, over
@@ -1718,8 +1715,8 @@ each term's derivative its product rule's (an exponential's `s f` times its anch
 factor of its own so its powers multiply exactly), each sum formed once and unlanded (`_products_summed`: a
 double float at its power of two, the products multiplied and joined so, `_times`). The work of an ordinary
 product of sums is linear in their states. No quotient, nor a tangent of one, is landed apart from the
-terms it cancels against (a quotient of `2^-156`, landed, lost a derivative of `-2^-66`; the merge P0's base reviews 4
-and 9). Every term of it holds one tangent, so it is linear in them and its transpose is a ratio again
+terms it cancels against (a quotient of `2^-156`, landed, lost a derivative of `-2^-66`). Every term of it
+holds one tangent, so it is linear in them and its transpose is a ratio again
 (`_ratio_jvp`, `_ratio_transpose`), its tangent's sum taken a state at a time, summed over the axes its operand
 is broadcast along and landed once: within that sum where the form sums its terms each over its own extent
 (`Ratio.over`, every other factor one along them), else its quotients' sum, `sum_c N_c / D_c`, each quotient
@@ -1764,7 +1761,7 @@ its place beside larger ones (a least-normal output beside a pair of `+-2^127` t
 each split by one scalar, so each channel keeps its own exponent but rounds each split's product and each
 partial sum, and XLA:CPU flushes its subnormal products; the law keeps every bit it keeps. A power shared by
 a row's channels, or taken from its coefficients alone, would not: at eight and sixteen equal-LSE splits, a
-channel near the least normal beside one near the largest lost 20 to 30% of itself, its terms left subnormal
+channel near the least normal beside one near the largest lost much of itself, its terms left subnormal
 (tests/test_algebra_scaled.py's edge witnesses hold each channel to one rounding, jitted and as written).
 The real terms' sum is the mean, within the outputs' hull, so `S` lies
 within the hull widened by
@@ -1776,13 +1773,13 @@ itself in any order, V4's `t / 3` beside `+-L / 3` kept within `gamma_(K+5)` of 
 own place beneath the pair's, by the band summed apart: `+-2^127 (1 + 2^-23)` beside `3 2^-126` merge to
 `2^-126`, tests/test_algebra_scaled_edges.py's cancelling states); where more errors meet, their plain sum
 rounds, and the others' sum is held within the compensated sum's bound alone (`[2^100, 1, 2^-30, -1, -2^100,
--2^-30]` sums to `-2^-30`, the law's review of row 7980). Terms that cancel without being exactly opposite keep their residual within `B`, as
+-2^-30]` sums to `-2^-30`, row 7980). Terms that cancel without being exactly opposite keep their residual within `B`, as
 any arithmetic that rounds its terms does. Each order of the derivative is exact at its stated inputs (its
 operands, its factors as formed, and the order beneath it as landed) to within `u^2` of its terms before its
 one landing: so within `u |d| + gamma_n u sum |terms| / |W|` of that, plus `u |R| |dW / W|` an order where the
 order beneath it is read as landed (`R`). A landing below the least normal is read as zero where XLA:CPU
 flushes it, op by op: within `K 2^-126` of the bound. tests/test_algebra_scaled.py holds the
-merge's review cases (V1-V8, D1-D13), jitted and op by op, forward and reverse: each finite and within its
+merge's edge cases (V1-V8, D1-D13), jitted and op by op, forward and reverse: each finite and within its
 outputs' hull, and the cases with an exact law (a finished or resumed state past the range, a cancelling
 compensated sum) to it; any drawn merge finite and within its hull. tests/test_algebra_scaled_edges.py holds
 each of the law's operations at its degenerate inputs (zero, minus zero, a subnormal, the least normal, the
@@ -1849,8 +1846,8 @@ about it is an estimate.
   form not proven is never returned, and a checked-in form is proven again by its consumer's tests. That
   proof replaces the sampled checks a real-valued form gets.
 - The fp4 challenge, the evidence for the technique, searched this space in C: its NVFP4 decode into
-  bfloat16 pairs takes 4 LOP3 + 1 SHF + 3 IMAD.SHL against the 7 + 2 before, bit-identical, +0.4% end to end.
-  The search here re-derives it from the decode's declaration (2026-11-05, one armada core): at left shifts of
+  bfloat16 pairs takes 4 LOP3 + 1 SHF + 3 IMAD.SHL against the 7 + 2 before, bit-identical.
+  The search here re-derives it from the decode's declaration: at left shifts of
   up to 31 places it walks every shape of four issues on the busiest pipe and finds none, then returns a form
   of the challenge's price, a rotation by 6, shifts by 2 and 6 and the rotation's by 2 and four masked XORs,
   in 27 seconds (left shifts to 6 places: 2.3 seconds, the test's). No form without a right-moving shift
@@ -1871,10 +1868,10 @@ about it is an estimate.
   `min(x, 1)`, two adds as one IADD3, a select and a mask as one), its constants the minifloat's:
   `encode_form`, proven against `encoded` on every fp32 word by its test, and its E4M3 and E5M2 PTX, inline
   in the quantize epilogue compiled on an H100 and an A100, `encoded` bit for bit (tests/test_gpu_gemm.py's
-  encode cells). Windows of four steps into three found nothing further (2026-11-06, one round within
-  its bounds). Whether its PTX beats the compiler's lowering of `encoded` is its consumer's measurement
+  encode cells). Windows of four steps into three found nothing further (one round within its bounds).
+  Whether its PTX beats the compiler's lowering of `encoded` is its consumer's measurement
   (sm80's FP8 and FP4 epilogue, row 3733).
-- **Decodes searched** (2026-11-06, the tool's `e4m3-decode-*`, `e5m2-decode-*` and `e8m0` references): an FP8
+- **Decodes searched** (the tool's `e4m3-decode-*`, `e5m2-decode-*` and `e8m0` references): an FP8
   word's four codes into two bfloat16 pairs in their natural byte order take 13 steps a register (11 issues on
   the ALU, two IMADs placing two fields in one multiply), from a seed of 15 or 16; the free layout's linear
   form takes 2 a register (the linear search, a shift and a masked XOR), so a consumer of FP8 weights would
@@ -1939,9 +1936,9 @@ Its terms:
   on a GPU is held where a kernel consumes it, the epilogue's packing. PTX fixes the arithmetic, not the
   SASS: ptxas chooses the instructions, which the consumer's compile report shows.
 - The NVFP4 packed GEMM's mainloop decodes at its matrix-operand hook (row 3621) by `traced`, compiled and
-  interpreted (row 3733): the inline PTX ran slower on both GPUs measured, output bits equal (1.138x at 64
-  rows and 1.069x at 4096 of a Llama-3-8B up projection on a GH200, M-FS-88; 1.006-1.037x on an A100,
-  M-EM-17). A compiled epilogue's packing encodes by the PTX (`gemm.quantized.encode_tile`, row 8547).
+  interpreted (row 3733): the inline PTX ran slower on both GPUs measured (a Llama-3-8B up projection on a
+  GH200 and an A100), output bits equal. A compiled epilogue's packing encodes by the PTX
+  (`gemm.quantized.encode_tile`, row 8547).
 - Scope: NVFP4 and MXFP4 on sm90 and sm80; FP8 on sm80, which has no FP8 MMA; FP8 and FP4 packing in the
   epilogue. FP8 on sm90 needs no decode: wgmma multiplies E4M3 and E5M2 from shared memory.
 - A form is taken only where it is bit-identical over its whole domain and timed no slower on the real GEMM.

@@ -31,7 +31,7 @@ def _zero_massed(operands):
 def _on_par(state, apart, way: str, draw, label: str) -> None:
     """`state` held on par with `apart` from float64 (check 1, the gate's `assert_as_exact`, `apart` one of
     Dew's own paths), each run `way` (`_ways`; op by op both as given): two programs, which XLA promises no
-    common bits, held so and not bit for bit (docs/design/testing.md; the merge P0's base review 11, F10).
+    common bits, held so and not bit for bit (docs/design/testing.md).
     Each draw's arms read alike in every draw, so a pair of one value resolves at the fewest seeds."""
     if way == "op by op":
         state, apart = (as_given(_ways(fn, f"{label}, {role}")["op by op"])

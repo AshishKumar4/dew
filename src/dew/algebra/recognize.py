@@ -41,6 +41,7 @@ from dew import _cache
 from dew._facts import Held
 from dew.algebra import SATURATION, engine, forms, fusion, normal_form, rules, terms
 from dew.algebra.forms import aval, meshed, typed
+from dew.nn.float_bits import dtype_lossless_in
 from dew.nn.kernels import generation
 from dew.nn.kernels.generation import Choice
 from dew.nn.programs import (
@@ -311,8 +312,8 @@ def _read_as(equation: jcore.JaxprEqn) -> jcore.Primitive | None:
     derivative whose primal is a single span of the kind the binder binds Dew's logistic in
     (`activations.LOGISTIC_KIND`, `derivatives.bound_kind`), whose rule is no barrier (`BARRIERS`): the call
     written in its place differentiates it alike (`precision.logistic_and_slope`). None for any other
-    equation, one declared with another rule among them: a fused call would drop that rule. Train 1026's
-    review: Dew's silu hid a SwiGLU's sigmoid from its anchor and barred its region."""
+    equation, one declared with another rule among them: a fused call would drop that rule. Read otherwise,
+    Dew's silu hid a SwiGLU's sigmoid from its anchor and barred its region."""
     if (stated := normal_form.stated_primitive(equation)) is not None:
         return stated
     span = forms.dews_logistic(equation)
@@ -1284,7 +1285,7 @@ def _state_source_dtype(index: fusion.Index, var: jcore.Var):
                 break
             cur = src
         elif (eq_.primitive is jax.lax.convert_element_type_p
-              and terms.dtype_lossless_in(src.aval.dtype, current)):
+              and dtype_lossless_in(src.aval.dtype, current)):
             current = src.aval.dtype
             if not isinstance(src, jcore.Var):
                 break
@@ -1334,7 +1335,7 @@ def _fla_layout(common) -> _KernelLayout:
 def _lossless_in_layout(src_dtype, inter_dtype, inter_nmant: int, stored_sub_exp: int) -> bool:
     """Whether every finite value of `src_dtype` is exact in a kernel layout `(inter_dtype, inter_nmant,
     stored_sub_exp)`."""
-    if not terms.dtype_lossless_in(src_dtype, inter_dtype):
+    if not dtype_lossless_in(src_dtype, inter_dtype):
         return False
     src = jnp.finfo(src_dtype)
     return int(src.nmant) <= inter_nmant and int(src.minexp) - int(src.nmant) >= stored_sub_exp

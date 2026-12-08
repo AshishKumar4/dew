@@ -14,11 +14,11 @@ nodes, and of the largest of its nodes' peaks (a span, the longest chain's), plu
 optimum. The chosen DAG is then extracted by egglog itself, every chosen node free and every other priced, so
 its term is the one the program chose.
 
-Greedy stays the default: over the algebra's and the templates' test derivations (324 extractions) the exact
-extraction priced no template's form below greedy's, cheaper only on test declarations (a row's scaling,
-0.02%), and took twice greedy's time (15.8 s against 8.0). It is the oracle instead: under `Passes.checked`,
-which the test suite sets, each template derivation's greedy choice is held to the exact optimum, and a
-declaration greedy prices dearer is extracted exactly (`derive.Reduction.exact`).
+Greedy stays the default: over the algebra's and the templates' test derivations the exact extraction
+priced no template's form below greedy's, cheaper only on test declarations (a row's scaling), and took
+longer than greedy. It is the oracle instead: under `Passes.checked`, which the test suite sets, each
+template derivation's greedy choice is held to the exact optimum, and a declaration greedy prices dearer is
+extracted exactly (`derive.Reduction.exact`).
 """
 
 from __future__ import annotations
@@ -224,8 +224,8 @@ def _cyclic(classes: Mapping[Hashable, Sequence[Node]]) -> dict[Hashable, int]:
     """Each class in a cycle of the graph of classes and their nodes' reads, by its strongly connected
     component (`scipy.sparse.csgraph.connected_components`); a class in no cycle is absent, as no order need
     hold it."""
-    # SciPy's graph and solver modules, read where an exact extraction runs alone (half a second a process's
-    # import, which a greedy extraction, the default, never reads: armada t17).
+    # SciPy's graph and solver modules, read where an exact extraction runs alone (a dear import, which a
+    # greedy extraction, the default, never reads).
     from scipy.sparse import csr_array
     from scipy.sparse.csgraph import connected_components
 

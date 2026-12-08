@@ -452,13 +452,24 @@ MOMENT_SSA = (
 )
 
 
+def _zero_guarded(kept, n, z, c, p) -> tuple:
+    """`kept` where a count `n` is nonzero, else `c`, each way it is written (`where(n > 0, kept, c)`,
+    `where(0 < n, kept, c)`, `where(n != 0, kept, c)`, `where(n == 0, c, kept)`, `where(0 == n, c, kept)`),
+    `z` its zero."""
+    return (n.compare(String("gt"), z, p).select(c, kept),
+            z.compare(String("lt"), n, p).select(c, kept),
+            n.compare(String("ne"), z, p).select(c, kept),
+            n.compare(String("eq"), z, p).select(kept, c),
+            z.compare(String("eq"), n, p).select(kept, c))
+
+
 def _moment_counts(local, walked, zero) -> list:
     """Rules recognizing indicators, counts, first sums, zero-safe denominators, and keepdims lifts."""
     x, z, w, mask, ind, t, n, s, d, c = vars_("x z w mask ind t n s d c", Term)
     layout = var("layout", String)
     p, q, a = vars_("p q a", i64)
     axes = var("axes", Vec[i64])
-    return [
+    found = [
         # Ones and booleans through layouts and casts; 0/1 mask indicators.
         rule(eq(t).to(x.shaped(layout, p)), unit_array(x)).then(unit_array(t)),
         rule(eq(t).to(x.convert(p)), unit_array(x)).then(unit_array(t)),
@@ -480,28 +491,6 @@ def _moment_counts(local, walked, zero) -> list:
         rule(eq(s).to(mask.select(z, x).reduce(String("sum"), axes, p)), boolean(mask), zero(z), local(x),
              local(mask), eq(walked(x)).to(a), eq(walked(mask)).to(a),
              eq(axes).to(Vec[i64](a))).then(masked_first_sum(s, x, mask, a)),
-        # Zero-safe count denominators (`where(n > 0, n, c)`, `where(0 < n, n, c)`, `where(n != 0, n, c)`,
-        # `where(n == 0, c, n)`).
-        rule(eq(d).to(n.compare(String("gt"), z, p).select(c, n)), safe_count(n, n), zero(z)).then(
-            safe_count(d, n)),
-        rule(eq(d).to(n.compare(String("gt"), z, p).select(c, n)), safe_count(n, n), zero(z),
-             positive_guard(c)).then(guarded_count(d, n)),
-        rule(eq(d).to(z.compare(String("lt"), n, p).select(c, n)), safe_count(n, n), zero(z)).then(
-            safe_count(d, n)),
-        rule(eq(d).to(z.compare(String("lt"), n, p).select(c, n)), safe_count(n, n), zero(z),
-             positive_guard(c)).then(guarded_count(d, n)),
-        rule(eq(d).to(n.compare(String("ne"), z, p).select(c, n)), safe_count(n, n), zero(z)).then(
-            safe_count(d, n)),
-        rule(eq(d).to(n.compare(String("ne"), z, p).select(c, n)), safe_count(n, n), zero(z),
-             positive_guard(c)).then(guarded_count(d, n)),
-        rule(eq(d).to(n.compare(String("eq"), z, p).select(n, c)), safe_count(n, n), zero(z)).then(
-            safe_count(d, n)),
-        rule(eq(d).to(n.compare(String("eq"), z, p).select(n, c)), safe_count(n, n), zero(z),
-             positive_guard(c)).then(guarded_count(d, n)),
-        rule(eq(d).to(z.compare(String("eq"), n, p).select(n, c)), safe_count(n, n), zero(z)).then(
-            safe_count(d, n)),
-        rule(eq(d).to(z.compare(String("eq"), n, p).select(n, c)), safe_count(n, n), zero(z),
-             positive_guard(c)).then(guarded_count(d, n)),
         # Keepdims lifts (inserting the walked axis at its exact place before dividing).
         rule(eq(t).to(n.shaped(layout, p)), counts(n, w, a), inserts_axis(p, a)).then(
             count_lifted(t, n, a), safe_count(t, t)),
@@ -522,6 +511,12 @@ def _moment_counts(local, walked, zero) -> list:
         rule(eq(t).to(s.shaped(layout, p)), masked_first_sum(s, x, mask, a), inserts_axis(p, a)).then(
             masked_first_lifted(t, s, x, mask, a)),
     ]
+    # Zero-safe count denominators, each way the guard is written; guarded where its fallback is positive.
+    for guard in _zero_guarded(n, n, z, c, p):
+        found += [rule(eq(d).to(guard), safe_count(n, n), zero(z)).then(safe_count(d, n)),
+                  rule(eq(d).to(guard), safe_count(n, n), zero(z), positive_guard(c)).then(
+                      guarded_count(d, n))]
+    return found
 
 
 def _moment_means(zero) -> list:
@@ -555,18 +550,11 @@ def _moment_means(zero) -> list:
         rule(eq(t).to(mu.shaped(String("broadcast_in_dim"), p)), masked_mean_lifted(mu, s, n, x, mask, a),
              identity_broadcast(p), eq(shape(t)).to(shape(x))).then(masked_mean_lifted(t, s, n, x, mask, a)),
     ]
-    guards = (
-        n.compare(String("gt"), z, p).select(c, mu),
-        z.compare(String("lt"), n, p).select(c, mu),
-        n.compare(String("ne"), z, p).select(c, mu),
-        n.compare(String("eq"), z, p).select(mu, c),
-        z.compare(String("eq"), n, p).select(mu, c),
-    )
     found.extend(
         rule(eq(t).to(guard), mean_fact(mu, s, n, x, ref, a), zero(z), zero(c)).then(
             mean_fact(t, s, n, x, ref, a))
         for mean_fact, ref in ((mean_of, w), (masked_mean_of, mask))
-        for guard in guards)
+        for guard in _zero_guarded(mu, n, z, c, p))
     return found
 
 
@@ -577,52 +565,38 @@ def _moment_centered(summed, zero) -> list:
     p, q, a, sign = vars_("p q a sign", i64)
     axes = var("axes", Vec[i64])
     shape = rules.shape
+
+    def mul(left, right, params):
+        return left.binary(String("mul"), right, params)
+
     found = [
-        rule(eq(dx).to(x.binary(String("sub"), mu, p)), mean_lifted(mu, s, n, x, w, a),
-             eq(shape(dx)).to(shape(x))).then(centered(dx, x, s, n, w, a, i64(1))),
-        rule(eq(dx).to(mu.binary(String("sub"), x, p)), mean_lifted(mu, s, n, x, w, a),
-             eq(shape(dx)).to(shape(x))).then(centered(dx, x, s, n, w, a, i64(-1))),
-        rule(eq(dx).to(x.binary(String("sub"), mu, p)), masked_mean_lifted(mu, s, n, x, mask, a),
-             eq(shape(dx)).to(shape(x))).then(masked_centered(dx, x, s, n, mask, a, i64(1))),
-        rule(eq(dx).to(mu.binary(String("sub"), x, p)), masked_mean_lifted(mu, s, n, x, mask, a),
-             eq(shape(dx)).to(shape(x))).then(masked_centered(dx, x, s, n, mask, a, i64(-1))),
         rule(eq(t).to(mask.select(z, dx)), eq(pair).to(t.unary(String("square"), p)),
              boolean(mask), zero(z), masked_centered(dx, x, sx, n, mask, a, sign)).then(
             masked_weighted_central(pair, sx, sx, n, x, x, mask, z, a, i64(1))),
-        rule(eq(pair).to(dx.unary(String("square"), p)), centered(dx, x, sx, n, w, a, sign)).then(
-            centered_pair(pair, sx, sx, n, x, x, w, a, i64(1))),
-        rule(eq(pair).to(dx.unary(String("integer_pow"), p)), is_square(p),
-             centered(dx, x, sx, n, w, a, sign)).then(centered_pair(pair, sx, sx, n, x, x, w, a, i64(1))),
-        rule(eq(pair).to(dx.unary(String("square"), p)), masked_centered(dx, x, sx, n, mask, a, sign)).then(
-            masked_centered_pair(pair, sx, sx, n, x, x, mask, a, i64(1))),
-        rule(eq(pair).to(dx.unary(String("integer_pow"), p)), is_square(p),
-             masked_centered(dx, x, sx, n, mask, a, sign)).then(
-            masked_centered_pair(pair, sx, sx, n, x, x, mask, a, i64(1))),
     ]
-    for s1 in (1, -1):
-        for s2 in (1, -1):
-            prod_sign = i64(s1 * s2)
-            found += [
-                rule(eq(pair).to(dx.binary(String("mul"), dy, p)),
-                     centered(dx, x, sx, n, w, a, i64(s1)), centered(dy, y, sy, n, w, a, i64(s2))).then(
-                    centered_pair(pair, sx, sy, n, x, y, w, a, prod_sign)),
-                rule(eq(pair).to(dx.binary(String("mul"), dy, p)),
-                     masked_centered(dx, x, sx, n, mask, a, i64(s1)),
-                     masked_centered(dy, y, sy, n, mask, a, i64(s2))).then(
-                    masked_centered_pair(pair, sx, sy, n, x, y, mask, a, prod_sign)),
-                rule(eq(t).to(w.binary(String("mul"), dx, q).binary(String("mul"), dy, p)),
-                     centered(dx, x, sx, n, w, a, i64(s1)), centered(dy, y, sy, n, w, a, i64(s2))).then(
-                    weighted_central(t, sx, sy, n, x, y, w, a, prod_sign)),
-                rule(eq(t).to(dx.binary(String("mul"), w, q).binary(String("mul"), dy, p)),
-                     centered(dx, x, sx, n, w, a, i64(s1)), centered(dy, y, sy, n, w, a, i64(s2))).then(
-                    weighted_central(t, sx, sy, n, x, y, w, a, prod_sign)),
-                rule(eq(t).to(dx.binary(String("mul"), w.binary(String("mul"), dy, q), p)),
-                     centered(dx, x, sx, n, w, a, i64(s1)), centered(dy, y, sy, n, w, a, i64(s2))).then(
-                    weighted_central(t, sx, sy, n, x, y, w, a, prod_sign)),
-                rule(eq(t).to(dx.binary(String("mul"), dy.binary(String("mul"), w, q), p)),
-                     centered(dx, x, sx, n, w, a, i64(s1)), centered(dy, y, sy, n, w, a, i64(s2))).then(
-                    weighted_central(t, sx, sy, n, x, y, w, a, prod_sign)),
-            ]
+    # Each centered fact, weighted and masked alike: `x - mu` and `mu - x` (its sign), its square (`square`
+    # or `x ** 2`), and the product of two.
+    for lifted, centered_fact, pair_fact, ref in ((mean_lifted, centered, centered_pair, w),
+                                                  (masked_mean_lifted, masked_centered, masked_centered_pair,
+                                                   mask)):
+        for difference, sign_of in ((x.binary(String("sub"), mu, p), 1),
+                                    (mu.binary(String("sub"), x, p), -1)):
+            found.append(rule(eq(dx).to(difference), lifted(mu, s, n, x, ref, a), eq(shape(dx)).to(shape(x))
+                              ).then(centered_fact(dx, x, s, n, ref, a, i64(sign_of))))
+        for squared, guard in ((dx.unary(String("square"), p), ()),
+                               (dx.unary(String("integer_pow"), p), (is_square(p),))):
+            found.append(rule(eq(pair).to(squared), *guard, centered_fact(dx, x, sx, n, ref, a, sign)).then(
+                pair_fact(pair, sx, sx, n, x, x, ref, a, i64(1))))
+        found.extend(rule(eq(pair).to(mul(dx, dy, p)), centered_fact(dx, x, sx, n, ref, a, i64(s1)),
+                          centered_fact(dy, y, sy, n, ref, a, i64(s2))).then(
+            pair_fact(pair, sx, sy, n, x, y, ref, a, i64(s1 * s2))) for s1 in (1, -1) for s2 in (1, -1))
+    # A weighted product of two centered differences in each order its multiplications are written.
+    found.extend(rule(eq(t).to(product), centered(dx, x, sx, n, w, a, i64(s1)),
+                      centered(dy, y, sy, n, w, a, i64(s2))).then(
+        weighted_central(t, sx, sy, n, x, y, w, a, i64(s1 * s2)))
+        for s1 in (1, -1) for s2 in (1, -1)
+        for product in (mul(mul(w, dx, q), dy, p), mul(mul(dx, w, q), dy, p), mul(dx, mul(w, dy, q), p),
+                        mul(dx, mul(dy, w, q), p)))
     found += [
         rule(eq(t).to(w.binary(String("mul"), pair, p)),
              centered_pair(pair, sx, sy, n, x, y, w, a, sign)).then(
@@ -778,20 +752,30 @@ def _moment_ops() -> tuple[dict[str, i64], dict[str, tuple]]:
     return ops, binds
 
 
+_LITERALS = (
+    ("zero", zero_of, lambda limits: 0.0),
+    ("one", one_of, lambda limits: 1.0),
+    ("half", half_of, lambda limits: 0.5),
+    ("qmax", quarter_max_of,
+     lambda limits: np.asarray(limits.max, limits.dtype) * np.asarray(0.25, limits.dtype)),
+    ("fmax", max_of, lambda limits: float(limits.max)),
+    ("sqmax", sqrt_max_of, lambda limits: 0.5 * math.sqrt(float(limits.max))),
+    ("rflr", ratio_floor_of, lambda limits: min(math.sqrt(float(limits.tiny)), 0.25 * float(limits.eps))),
+)
+"""Each literal the moment rules read in a reduction's floating dtype, in the order a region holds them
+(`register_moment_resources`): its name, the relation giving its index, and its value from the dtype's
+`finfo` (a quarter of the largest multiplied in the dtype itself, as a quarter rounds there)."""
+
+
 def _moment_ref_consts(ref: Term) -> tuple[dict[str, i64], dict[str, Term], tuple, dict[str, tuple]]:
     """Scalar literal indices, broadcast constants, and binding clauses keyed by count reduction `ref`."""
     to_n = var("to_n", Vec[i64])
-    fill_n, z_n, o_n, h_n, q_n, m_n, sq_n, r_flr = vars_("fill_n z_n o_n h_n q_n m_n sq_n r_flr", i64)
-    lits = {"zero": z_n, "one": o_n, "half": h_n, "qmax": q_n, "fmax": m_n, "sqmax": sq_n, "rflr": r_flr}
+    fill_n = var("fill_n", i64)
+    lits = {name: var(f"{name}_lit", i64) for name, _, _ in _LITERALS}
     consts = {name: Term.literal(idx).shaped(String("broadcast_in_dim"), fill_n)
               for name, idx in lits.items()}
     fill_bind = (eq(to_n).to(rules.shape(ref)), eq(fill_n).to(filled(to_n)))
-    lit_binds = {
-        "zero": (eq(z_n).to(zero_of(ref)),), "one": (eq(o_n).to(one_of(ref)),),
-        "half": (eq(h_n).to(half_of(ref)),), "qmax": (eq(q_n).to(quarter_max_of(ref)),),
-        "fmax": (eq(m_n).to(max_of(ref)),), "sqmax": (eq(sq_n).to(sqrt_max_of(ref)),),
-        "rflr": (eq(r_flr).to(ratio_floor_of(ref)),),
-    }
+    lit_binds = {name: (eq(lits[name]).to(relation(ref)),) for name, relation, _ in _LITERALS}
     return lits, consts, fill_bind, lit_binds
 
 
@@ -1646,59 +1630,45 @@ def moment_decoupled(slot) -> list:
 def register_moment_resources(graph: EGraph, region: terms.Region, reductions: tuple[Term, ...],
                               walked, bound=None) -> None:
     """Register synthetic ops (`comp_gt`, `comp_ge`, `logic_and`, `logic_or`, `min_op`, `abs_op`),
-    per-reduction literals (`zero_of`, `one_of`, `half_of`, `quarter_max_of`, `max_of`, `ratio_floor_of`),
-    and broadcast/reduction layouts (`filled`, `unreduced`, `reduce_min_on`, `reduce_max_on`) in one batch."""
+    per-reduction literals (`_LITERALS`), and broadcast/reduction layouts (`filled`, `unreduced`,
+    `reduce_min_on`, `reduce_max_on`) in one batch, each parameter slot in the order it is first reached."""
     def ref(term: Term) -> Term:
         return term if bound is None else bound.get(terms.key(term), term)
 
     facts: list = []
-    for primitive, params, setter in (
-        (jax.lax.gt_p, {}, comp_gt), (jax.lax.ge_p, {}, comp_ge),
-        (jax.lax.and_p, {}, logic_and), (jax.lax.or_p, {}, logic_or),
-        (jax.lax.min_p, {}, min_op), (jax.lax.abs_p, {}, abs_op),
-    ):
-        region.params.append((primitive, params))
-        facts.append(set_(setter()).to(i64(len(region.params) - 1)))
-    zeros: dict[np.dtype, int] = {}
-    ones: dict[np.dtype, int] = {}
-    halfs: dict[np.dtype, int] = {}
-    qmaxs: dict[np.dtype, int] = {}
-    fmaxs: dict[np.dtype, int] = {}
-    sqmaxs: dict[np.dtype, int] = {}
-    rflrs: dict[np.dtype, int] = {}
     done_fill: set[tuple[int, ...]] = set()
+
+    def registered(function, primitive, params: dict) -> None:
+        """`function` set to the slot of `primitive` bound with `params`, appended to the region's."""
+        region.params.append((primitive, params))
+        facts.append(set_(function).to(i64(len(region.params) - 1)))
+
+    def fill(to: tuple[int, ...]) -> None:
+        """`filled(to)` once a shape, where a reduction or a walked value first reaches it."""
+        if to not in done_fill:
+            done_fill.add(to)
+            registered(filled(Vec[i64](*map(i64, to))), jax.lax.broadcast_in_dim_p,
+                       {"shape": to, "broadcast_dimensions": (), "sharding": None})
+
+    for primitive, setter in ((jax.lax.gt_p, comp_gt), (jax.lax.ge_p, comp_ge), (jax.lax.and_p, logic_and),
+                              (jax.lax.or_p, logic_or), (jax.lax.min_p, min_op), (jax.lax.abs_p, abs_op)):
+        registered(setter(), primitive, {})
+    held: dict[np.dtype, list[int]] = {}
     for reduction in reductions:
         dtype = region.dtypes.get(terms.key(reduction))
         if dtype is not None and jnp.issubdtype(dtype, jnp.floating):
-            if dtype not in zeros:
-                float_info = jnp.finfo(dtype)
-                fmax_val = np.asarray(float_info.max, dtype)
-                qmax_val = fmax_val * np.asarray(0.25, dtype)
-                sqmax_val = np.asarray(0.5 * math.sqrt(float(float_info.max)), dtype)
-                rflr_val = np.asarray(min(math.sqrt(float(float_info.tiny)),
-                                          0.25 * float(float_info.eps)), dtype)
-                for table, value in ((zeros, 0.0), (ones, 1.0), (halfs, 0.5), (qmaxs, qmax_val),
-                                     (fmaxs, fmax_val), (sqmaxs, sqmax_val), (rflrs, rflr_val)):
-                    region.literals.append(np.asarray(value, dtype))
-                    table[dtype] = len(region.literals) - 1
-                    literal = Term.literal(i64(table[dtype]))
+            if dtype not in held:
+                limits, held[dtype] = jnp.finfo(dtype), []
+                for _, _, value in _LITERALS:
+                    region.literals.append(np.asarray(value(limits), dtype))
+                    held[dtype].append(len(region.literals) - 1)
+                    literal = Term.literal(i64(held[dtype][-1]))
                     region.shaped(literal, ())
                     facts.append(set_(rules.shape(literal)).to(Vec[i64]()))
             handle = ref(reduction)
-            facts.extend((set_(zero_of(handle)).to(i64(zeros[dtype])),
-                          set_(one_of(handle)).to(i64(ones[dtype])),
-                          set_(half_of(handle)).to(i64(halfs[dtype])),
-                          set_(quarter_max_of(handle)).to(i64(qmaxs[dtype])),
-                          set_(max_of(handle)).to(i64(fmaxs[dtype])),
-                          set_(sqrt_max_of(handle)).to(i64(sqmaxs[dtype])),
-                          set_(ratio_floor_of(handle)).to(i64(rflrs[dtype]))))
-        to = tuple(region.shape(reduction))
-        if to not in done_fill:
-            done_fill.add(to)
-            region.params.append((jax.lax.broadcast_in_dim_p,
-                                  {"shape": to, "broadcast_dimensions": (), "sharding": None}))
-            facts.append(set_(filled(Vec[i64](*(i64(size) for size in to)))).to(
-                i64(len(region.params) - 1)))
+            facts.extend(set_(relation(handle)).to(i64(index))
+                         for (_, relation, _), index in zip(_LITERALS, held[dtype], strict=True))
+        fill(tuple(region.shape(reduction)))
     done_unreduced: set[tuple[tuple[int, ...], int]] = set()
     done_axes: set[int] = set()
     for term, extent in list(region.shapes):
@@ -1709,23 +1679,16 @@ def register_moment_resources(graph: EGraph, region: terms.Region, reductions: t
         to = tuple(extent)
         if axis not in done_axes:
             done_axes.add(axis)
-            region.params.append((jax.lax.reduce_min_p, {"axes": (axis,), "out_sharding": None}))
-            facts.append(set_(reduce_min_on(Vec[i64](i64(axis)))).to(i64(len(region.params) - 1)))
-            region.params.append((jax.lax.reduce_max_p, {"axes": (axis,), "out_sharding": None}))
-            facts.append(set_(reduce_max_on(Vec[i64](i64(axis)))).to(i64(len(region.params) - 1)))
-        if to not in done_fill:
-            done_fill.add(to)
-            region.params.append((jax.lax.broadcast_in_dim_p,
-                                  {"shape": to, "broadcast_dimensions": (), "sharding": None}))
-            facts.append(set_(filled(Vec[i64](*(i64(size) for size in to)))).to(
-                i64(len(region.params) - 1)))
+            registered(reduce_min_on(Vec[i64](i64(axis))), jax.lax.reduce_min_p,
+                       {"axes": (axis,), "out_sharding": None})
+            registered(reduce_max_on(Vec[i64](i64(axis))), jax.lax.reduce_max_p,
+                       {"axes": (axis,), "out_sharding": None})
+        fill(to)
         if (to, axis) in done_unreduced:
             continue
         done_unreduced.add((to, axis))
-        dims = tuple(p for p in range(len(to)) if p != axis)
-        region.params.append((jax.lax.broadcast_in_dim_p,
-                              {"shape": to, "broadcast_dimensions": dims, "sharding": None}))
-        facts.append(set_(unreduced(Vec[i64](*(i64(size) for size in to)), i64(axis))).to(
-            i64(len(region.params) - 1)))
+        registered(unreduced(Vec[i64](*map(i64, to)), i64(axis)), jax.lax.broadcast_in_dim_p,
+                   {"shape": to, "broadcast_dimensions": tuple(p for p in range(len(to)) if p != axis),
+                    "sharding": None})
     if facts:
         graph.register(*facts)
