@@ -246,6 +246,252 @@ def test_a_refit_on_a_sequence_split_mesh_reads_the_step_its_first_fit_traced():
         axis: link.spread for axis, link in first.items()}
 
 
+@pytest.mark.mesh(devices=8)
+def test_a_refit_lowers_again_the_steps_its_first_fit_let_go_tracing_none(tmp_path):
+    """A fit's steps let go of their lowerings once its plan settles (`forget_unplanned`: a losing rung's
+    executables freed) keep their traces, which close over no array, so a refit in the same process lowers
+    them again and traces no step (`_candidates._LOWERABLE`), its run as the first fit's."""
+    import run_kinds
+
+    from dew.telemetry.compiles import Compiles
+    from dew.training import _candidates
+
+    run = run_kinds.lm(tmp_path, drawn=False)
+    first = run_kinds.trained(run, tmp_path, "first")[0]
+    # Every step the first fit kept let go of its lowering, as a search lets go of its losing rungs'.
+    _candidates.forget_unplanned([held.candidate.lowered for held in list(_candidates._CANDIDATES.values())],
+                                 None)
+    with Compiles("step") as compiles:
+        again = run_kinds.trained(run, tmp_path, "again")[0]
+    # A compile of the step lowered from its kept trace, and no trace of it.
+    kinds = [program.kind for program in compiles.programs]
+    assert "traced" not in kinds and "compiled" in kinds, kinds
+    jax.tree.map(np.testing.assert_array_equal, again.variables, first.variables)
+
+
+def test_a_trace_kept_past_its_steps_release_holds_none_of_its_executables():
+    """A step's trace kept once its lowering is let go (`_candidates._detached`, a refit's to lower again)
+    holds none of the executables compiled from that lowering, its function gone, and lowers to a program
+    computing what the step computed: JAX keeps a lowering, and every executable compiled from it, while the
+    jaxpr it lowered lives (row 12131: the executables a kept lowering held filled a GPU outside XLA's
+    pool)."""
+    import gc
+
+    import jax.numpy as jnp
+    from jax.extend.backend import get_backend
+
+    from dew.training import _candidates
+
+    def held() -> int:
+        gc.collect()
+        return sum("kept_step" in executable.hlo_modules()[0].name
+                   for executable in get_backend().live_executables())
+
+    def traced(x):
+        def kept_step(x):
+            return jnp.sin(x) * 2.0 + 1.0
+
+        return jax.jit(kept_step).trace(x)
+
+    x = jnp.linspace(-3.0, 3.0, 8)
+    step = traced(x)
+    lowered = step.lower()
+    # Compiled with options of its own, as Dew compiles a step (`compiling.targeted`).
+    compiled = lowered.compile({"xla_cpu_enable_fast_math": False})
+    stepped = np.asarray(compiled(x))
+    kept = _candidates._detached(step)
+    del step, lowered, compiled
+    # The executables held counted before the kept trace compiles one of its own.
+    assert (held(), np.array_equal(np.asarray(kept.lower().compile()(x)), stepped)) == (0, True)
+
+
+@pytest.mark.parametrize("branch", ["none", "taken", "another_platforms"])
+def test_a_program_calls_the_host_wherever_a_branch_of_it_does(branch):
+    """A program calls the host (`dew.nn.programs.calls_the_host`, which keeps a step's trace from being
+    kept past its lowering: `_candidates._bufferless`) where it calls a host callback (a
+    `jax.pure_callback` over an array its function holds) here, and where only a branch another platform
+    takes does (`jax.lax.platform_dependent`, which this platform's lowering holds none of); one calling
+    none does not."""
+    import jax.numpy as jnp
+
+    from dew.nn.programs import calls_the_host
+
+    held = np.full(3, 0.5, np.float32)
+
+    def called(update):
+        return jax.pure_callback(lambda: held[:1], jax.ShapeDtypeStruct((1,), jnp.float32))[0] * update
+
+    def scaled(update):
+        if branch == "none":
+            return 0.5 * update
+        if branch == "taken":
+            return called(update)
+        return jax.lax.platform_dependent(update, cpu=lambda update: 0.5 * update, default=called)
+
+    assert calls_the_host(jax.make_jaxpr(scaled)(jnp.ones(3)).jaxpr) == (branch != "none")
+
+
+@pytest.mark.mesh(devices=4)
+def test_a_step_keyed_by_an_optimizer_it_holds_keeps_no_trace_past_its_lowering():
+    """A step keyed by an Optax transformation given built (a tuple, which its key holds strongly: `Held`)
+    keeps no trace once its lowering is let go, so a refit in the same process traces it again: the kept
+    key would keep the transformation, and every array its functions own (its `init`'s, which the step's
+    trace never names), alive past its trainer (`dew.objectives.drawn.owning`)."""
+    import jax.numpy as jnp
+    import optax
+
+    from dew.data.dataset import Loader
+    from dew.telemetry.compiles import Compiles
+    from dew.training import Trainer, _candidates
+
+    owned = jnp.ones(3)
+
+    def init(params):
+        return optax.EmptyState() if owned.shape else None
+
+    def update(updates, state, params=None):
+        return jax.tree.map(lambda update: -1e-2 * update, updates), state
+
+    optimizer = optax.GradientTransformation(init, update)
+    rows = {"text": np.random.default_rng(0).integers(0, 8, size=(8, 17)).astype(np.int32)}
+    traced = []
+    for _ in range(2):
+        trainer = Trainer(LMObjective(tiny(max_seq_len=16), 16), optimizer, key=jax.random.key(0))
+        data = Loader(train=lambda partition: iter([rows] * 4), val=None, records=None, batch=8)
+        with Compiles("step") as compiles:
+            trainer.fit(data, steps=1)
+        traced.append(sum(program.kind == "traced" for program in compiles.programs))
+        _candidates.forget_unplanned(
+            [kept.candidate.lowered for kept in list(_candidates._CANDIDATES.values())], None)
+    assert (traced[0] > 0, traced[1] > 0) == (True, True), traced
+
+
+@pytest.mark.mesh(devices=4)
+def test_a_fresh_state_drawn_for_an_optimizer_it_holds_keeps_none_of_it():
+    """A trainer's fresh state, drawn once for its step key (`drawn_once`), whose key holds an Optax
+    transformation given built (a tuple), is kept in the trainer's own draws (`OwnedDraws`, row 16003):
+    once the trainer goes, nothing the transformation's functions own outlives it, where a draw kept for
+    every trainer of its key held them while kept."""
+    import gc
+    import weakref
+
+    import optax
+
+    from dew.training import Trainer
+
+    class Owned:
+        """What the transformation's `init` owns, which no trace names."""
+
+    class Init:
+        """An Optax `init` owning an object."""
+
+        def __init__(self):
+            self.owned = Owned()
+
+        def __call__(self, params):
+            return optax.EmptyState()
+
+    def update(updates, state, params=None):
+        return updates, state
+
+    init = Init()
+    gone = weakref.ref(init.owned)
+    trainer = Trainer(LMObjective(tiny(max_seq_len=16), 16), optax.GradientTransformation(init, update),
+                      key=jax.random.key(0))
+    trainer.initial_state()
+    del trainer, init
+    gc.collect()
+    assert gone() is None
+
+
+@pytest.mark.mesh(devices=4)
+def test_a_trainer_its_optimizer_holds_goes_with_its_kept_draws():
+    """A trainer whose Optax transformation, given built, holds the trainer (its functions the trainer's
+    own methods) is freed once dropped, its fresh state's draw kept (row 16003): the draw, whose key holds
+    that transformation, is held by the trainer's own draws alone (`OwnedDraws`), where a weak map of its
+    owners' draws kept the trainer alive through its own key."""
+    import gc
+    import weakref
+
+    import optax
+
+    from dew.training import Trainer
+
+    class Bound(Trainer):
+        """A trainer whose transformation's functions are its own methods."""
+
+        def __init__(self):
+            super().__init__(LMObjective(tiny(max_seq_len=16), 16),
+                             optax.GradientTransformation(self.started, self.updated), key=jax.random.key(0))
+
+        def started(self, params):
+            return optax.EmptyState()
+
+        def updated(self, updates, state, params=None):
+            return updates, state
+
+    trainer = Bound()
+    trainer.initial_state()
+    gone = weakref.ref(trainer)
+    del trainer
+    gc.collect()
+    assert gone() is None
+
+
+def _owned_key(index: int):
+    """A draw's key owning what it holds (`owning`): a tuple, which no weak reference takes, and an index."""
+    from dew.objectives.base import Held
+
+    return (Held(_OWNED_TUPLE), index)
+
+
+_OWNED_TUPLE = (np.zeros(1, np.float32),)
+
+
+def _drawn(held, key):
+    return jax.random.normal(key, (2,)) + held
+
+
+def test_an_owner_reading_others_draws_keeps_its_bound():
+    """An owner reading the draws other owners of their keys keep (`OwnedDraws`) holds no more than
+    `KEPT_DRAWS` of them, each taken through the bounded keeping its own draws are (row 16003): its least
+    recently read dropped past the bound."""
+    import jax.numpy as jnp
+
+    from dew.objectives.drawn import KEPT_DRAWS, WHOLE, OwnedDraws, traced_draw
+
+    others, reader = [OwnedDraws() for _ in range(KEPT_DRAWS + 2)], OwnedDraws()
+    for index, other in enumerate(others):
+        traced_draw(_drawn, jnp.zeros(2), jax.random.key(0), WHOLE, _owned_key(index), other)
+    for index in range(len(others)):
+        traced_draw(_drawn, jnp.zeros(2), jax.random.key(0), WHOLE, _owned_key(index), reader)
+    assert len(reader.draws) == KEPT_DRAWS
+
+
+def test_owners_drawing_on_many_threads_at_once_each_keep_their_own_draw():
+    """Owners registering and reading others' draws on many threads at once (`traced_draw`'s `owner`, row
+    16003) each keep their own draw, none refused for another's registering while it reads: a thread
+    switching every microsecond, so a registration lands within another's read where nothing holds them
+    apart."""
+    import sys
+    from concurrent.futures import ThreadPoolExecutor
+
+    import jax.numpy as jnp
+
+    from dew.objectives.drawn import WHOLE, OwnedDraws, traced_draw
+
+    owners = [OwnedDraws() for _ in range(128)]
+    switching = sys.getswitchinterval()
+    sys.setswitchinterval(1e-6)
+    try:
+        with ThreadPoolExecutor(16) as pool:
+            list(pool.map(lambda index: traced_draw(_drawn, jnp.zeros(2), jax.random.key(0), WHOLE,
+                                                    _owned_key(1000 + index), owners[index]), range(128)))
+    finally:
+        sys.setswitchinterval(switching)
+    assert [len(owner.draws) for owner in owners] == [1] * 128
+
+
 def walk_programs(jaxpr) -> list:
     """Every forked walk's program (`recurrence_chunk._walk_once`'s nested `recurrence_walk`) a traced
     program calls, at any depth, as its calls hold them."""

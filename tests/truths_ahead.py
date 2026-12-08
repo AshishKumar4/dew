@@ -634,15 +634,12 @@ def _calls_the_host(fn: Callable, shapes: Sequence) -> bool:
     as it is (`arm_store.Held`), traced no second time."""
     # The arm's holders read where a site prepares (arm_store imports this module).
     from arm_store import Held, Whole
-    from jax._src.callback import io_callback_p, pure_callback_p
-    from jax._src.debugging import debug_callback_p
 
     from dew.nn import programs
 
     closed = (fn.traced if isinstance(fn, Held) else fn.trace(*shapes).jaxpr if isinstance(fn, Whole)
               else jax.make_jaxpr(fn)(*shapes))
-    callbacks = {pure_callback_p, io_callback_p, debug_callback_p}
-    return any(equation.primitive in callbacks for equation in programs.equations(closed.jaxpr))
+    return programs.calls_the_host(closed.jaxpr)
 
 
 def running() -> tuple[CompiledTruths, str] | None:
