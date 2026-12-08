@@ -465,8 +465,7 @@ class Forked:
         split the call's `rows` and value `heads`: the documents' slots and their added slots a row's, the
         entry write's keys and values `[B, D, R, H, .]` and weights `[B, D, H]` (`entry_specs`), and a
         turned call's load rotation `[B, D, H, A]` its rows' and heads'. Each field's own: a field without one
-        raises, so no launch's specs fall out of step with its operands (row 7973: a launch's copy of this
-        order took the load rotation's none)."""
+        raises, so no launch's specs fall out of step with its operands (row 7973)."""
         P = jax.sharding.PartitionSpec
         placed = {'firsts': P(rows, None), 'loads': P(rows, None), 'stores': P(rows, None),
                   'adds': P(rows, None),

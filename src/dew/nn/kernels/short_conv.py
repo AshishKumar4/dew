@@ -129,10 +129,8 @@ def _spread_bias(shape: tuple[int, ...]) -> Callable:
     """A conv's bias spread over the rows and tokens of `shape` `[B, S, C]`, bound by its meaning, the
     broadcast (`derivatives.bind`), its first-order reverse its own: its tokens' cotangents summed in one
     compensated reduction rounded once (`compensated_sum`); forward mode and every higher order the
-    broadcast's. XLA's float32 sum of a
-    conv's bias gradient over its tokens left it 1.6 to 2.4 times as far from float64 as the sum rounded once
-    (armada's CPU and an A100 and a GH200, row 1710), past what a split conv's shards
-    (`linear._shards_summed`) and the kernels' partials add to it."""
+    broadcast's, not XLA's float32 sum over the tokens, which loses the bias gradient the precision a split
+    conv's shards (`linear._shards_summed`) and the kernels' partials keep (row 1710)."""
     def spread(values: jax.Array) -> jax.Array:
         return jnp.broadcast_to(values, shape)
 
@@ -165,9 +163,8 @@ def _backward(x, taps, bias, valid, documents, cotangents, parts, activation: bo
               interpret: bool):
     """Every piece's gradients in one launch (`templates.recurrence.conv.backward`) of one piece, the
     pieces' cotangents joined along the channels: a normalised piece's taken through its norm in fp32 by a
-    launch joining them (`templates.recurrence.conv.through`), else by XLA's concatenation. A launch of
-    several pieces emitted its walk once a piece, Qwen3.5-4B's three pieces' backward slower on a GH200 than
-    one piece's."""
+    launch joining them (`templates.recurrence.conv.through`), else by XLA's concatenation, one walk for
+    all pieces, not one a piece."""
     from .templates.recurrence import conv
 
     if any(head is not None for _, head in parts):

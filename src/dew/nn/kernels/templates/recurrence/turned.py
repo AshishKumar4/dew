@@ -7,8 +7,8 @@ memory is turned back by its document's last angle (`call`). The turns' gradient
 form (`turn_gradient`): a token's turn moves each pair it lies between, `u < t <= s`, and no other, so its
 cotangent sums those pairs' terms alone. Formed as a suffix sum of each token's frame cotangent (the turned
 keys' and queries' gradients against their quarter turns, mamba_ssm's `angle_dt` backward), its terms are
-each a turned key's or query's size and cancel to the template's rounding of those gradients: Mamba-3's
-chunked angle gradient's worst row was 120 times the recurrence's from float64 (row 7419)."""
+each a turned key's or query's size and cancel to the template's rounding of those gradients (row
+7419)."""
 import functools
 from collections.abc import Callable
 
@@ -35,9 +35,8 @@ def _wrapped(angle):
     """A double-float angle `(high, low)` within 5 pi of zero (a sum of two within pi or two pi) less its
     whole turns, within pi of zero: at most two, each turn's parts' product exact (`TWO_PI` times one or
     two), so no residual rests on a product's rounding, which XLA's contraction of a multiply into its
-    neighbouring add moves under jit: Dekker's product of a document's whole count of turns lost its
-    residual so, every frame 9.5e-7 radians off on XLA:CPU (1.2e-13 eager), a forked call's final memory
-    2.2 times the recurrence's error from float64 (row 7419)."""
+    neighbouring add moves under jit, which loses Dekker's product of a document's whole count of turns
+    its residual and every frame its precision (row 7419)."""
     turns = jnp.round(angle[0] * np.float32(1 / (2 * np.pi)))
     return compensated_add(angle, (-turns * TWO_PI[0], -turns * TWO_PI[1]))
 
@@ -120,10 +119,10 @@ def _in_last_frame(local, starts, documents):
     its first token, less its last's) as rotations `(cos, sin)` `[B, T, H, A]`, and the rotation each
     document turns the memory it enters by, minus its own turns: a forked call's documents' `[B, D, H, A]`
     (`documents`' firsts), else the first document's `[B, 1, H, A]`. Read so, a recent write's key turns by
-    nearly nothing and a final memory is its document's last frame's, the recurrence's own: read in frames
-    from a document's first token and turned back, the final memory under a decay keeping a few tokens was
-    9.6 times the recurrence's worst row from float64 (test_recurrence_chunk's long documents); read in a
-    row's last token's, a document read later documents' turns (row 7419)."""
+    nearly nothing and a final memory is its document's last frame's, the recurrence's own, not read in
+    frames from a document's first token and turned back, which loses the final memory under a short-lived
+    decay (test_recurrence_chunk's long documents), nor in a row's last token's, which reads later
+    documents' turns (row 7419)."""
     batch, length = local[0].shape[:2]
     place = jnp.arange(length)
     ends = (jnp.ones((batch, length), bool).at[:, :-1].set(jnp.asarray(starts, bool)[:, 1:])

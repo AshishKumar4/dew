@@ -114,10 +114,7 @@ def ssd_kernel_runs(chunk_size: int, head_dim: int, state_size: int, backend: st
     power-of-two widths so that Mosaic's tiling wastes no lanes, and its blocks
     (including any forked `tables` whole `[P, N]` slices and `rotations` whole
     `[1, N]` slices) within `TPU_PROGRAM_WORDS`: both admission heuristics. A
-    GPU's route is the selector's (`recurrence_chunk.SCAN`). (Historical, for
-    this kernel's one-program form only: as Triton on an RTX 4080 it ran 6x to
-    12x slower than XLA and overflowed shared memory at chunks of 128 and 256,
-    docs/performance.md.)
+    GPU's route is the selector's (`recurrence_chunk.SCAN`).
     """
     if backend != 'tpu' or jnp.dtype(dtype) != jnp.float32:
         return False
@@ -184,7 +181,7 @@ def _mm(lhs, rhs):
     """`lhs @ rhs`, the chunk's fp32 operands multiplied at least as exactly as IEEE fp32
     (`dew.algebra.error.mosaic_tpu_fp32_precision`), where a TPU's Pallas matmul at JAX's default takes one
     bf16 pass, since a chunk's products carry the recurrent state, whose rounding every later chunk reads
-    compounded (template numerics review 2026-10-26 follow-up, P1-1: every Mamba-2 layer's scan on a TPU)."""
+    compounded."""
     from dew.algebra.error import mosaic_tpu_fp32_precision
 
     return jnp.matmul(lhs, rhs, precision=mosaic_tpu_fp32_precision())
@@ -363,8 +360,8 @@ def _chunk_backward(x, b, c, a, state, dy, dnext, *, apart: int = 0,
 
     def rescued():
         # Past fp32's range, the reads and the carry summed at half (exact for all but subnormals) and
-        # doubled after: reads of one sign past 2^128 that the carry brings back in range stay finite (review
-        # of row 15306's fix); a second read walk, behind the tile's branch (row 15321).
+        # doubled after: reads of one sign past 2^128 that the carry brings back in range stay finite (row
+        # 15306); a second read walk, behind the tile's branch (row 15321).
         halved = jnp.float32(0.5)
         half_reads = _mm(dy_f1[last:].T * halved, wc[last:])
         for k in range(last - step, -1, -step):
