@@ -43,9 +43,8 @@ from dew.training import Layout as StepLayout, Trainer, TrainerAdvanced
 
 ROWS, FEATURES, WIDTH, EXPERTS = 2048, 1024, 2048, 8
 """The experts layer's step and paired product (`Experts`, `_paired_step`): its first derived tile, an H100's
-128 x 256 x 64, still spills, and its step compiled ahead needs 336 MB of a device, which a GPU tier's test
-process holds (row 8733: at 4096 x 2048 x 4096 it needed 1.88 GB of a 1.12 GiB pool, and a run handed the
-step on the H100 refused it; FS-8733-SIZES)."""
+128 x 256 x 64, still spills, and its step compiled ahead fits the device a GPU tier's test process holds
+(at 4096 x 2048 x 4096 it needed more than that pool)."""
 
 
 class Experts(nn.Module):
@@ -168,7 +167,7 @@ def test_a_step_whose_launch_spills_is_compiled_ahead_at_its_next_config(tmp_pat
     (`report.misses`) and its plan holding the spill and the refusal, as its telemetry reports them; the
     step it saves
     carries the refusal (`AheadOfTime.refusals`), and another process that starts from it derives past the
-    refused tile, which it never compiles, its plan recording its own refusals alone (train 329's review).
+    refused tile, which it never compiles, its plan recording its own refusals alone.
     The saved plan read back holds every field of each miss (row 6518: a serialization-only refusal's codes
     were dropped). A process handed the step, whatever launches it refused before, lowers it within the
     launch configs the step's compiles refused alone (`dew.training.ahead.handed`): one it refused of
@@ -190,56 +189,59 @@ def test_a_step_whose_launch_spills_is_compiled_ahead_at_its_next_config(tmp_pat
     assert first["missed"][0] not in [refusal["config"] for refusal in again["planned"]["refused"]]
 
 
+def recurrent_ahead(kind: str) -> dict:
+    """A one-layer decoder of Qwen3.5-4B's gated delta net compiled ahead for a compile-only GPU of the
+    generation or the kind `kind` names (`compile_only_gpus`), its kernels the recurrence's and the rest
+    on XLA, in a fresh process (`RECURRENT_AHEAD`): each program it lowered by name, each Mosaic GPU
+    kernel lowered afresh by its module's text, the kind its device reported, whether each launch it
+    certified read its verdict back from the store (`report.certifications`' `stored`), and each config it
+    refused."""
+    import hashlib
+
+    from jax._src.pallas.mosaic_gpu import lowering as pallas_lowering
+    from token_support import token_rows
+
+    from dew.nn.backbones.causal_transformer import CausalTransformer
+    from dew.nn.kernels.generation import chosen, compile_only_gpus
+    from dew.nn.mixers.gated_delta_net import GatedDeltaNetMixer
+    from dew.objectives.lm import LMObjective
+    from dew.training import MeshSpec, Trainer
+    from dew.training.ahead import compile_ahead
+
+    events, modules = [], []
+    jax.monitoring.register_event_duration_secs_listener(
+        lambda event, seconds, *, fun_name=None, **_: events.append(fun_name)
+        if event == "/jax/core/compile/jaxpr_to_mlir_module_duration" else None)
+    afresh = pallas_lowering.lower_unpipelined_jaxpr_to_module
+
+    def lowered_afresh(*args, **kwargs):
+        lowered = afresh(*args, **kwargs)
+        modules.append(hashlib.sha256(str(lowered.module).encode()).hexdigest())
+        return lowered
+
+    pallas_lowering.lower_unpipelined_jaxpr_to_module = lowered_afresh
+    # Qwen3.5-4B's linear attention: 16 key heads and 32 value heads, each 128 wide, over a row of 4,096
+    # tokens (a row of 12,288 certifies the same launches and steps the same config down).
+    model = CausalTransformer(vocab_size=64, emb_features=512, num_layers=1, num_heads=4, head_dim=128,
+                              mlp_features=512, max_seq_len=4096, dtype="bfloat16",
+                              mixer=GatedDeltaNetMixer())
+    devices = compile_only_gpus(kind, 1, 80 * 2**30)
+    trainer = Trainer(LMObjective(model, 4096), optax.adam(1e-3), key=jax.random.key(0),
+                      mesh=MeshSpec().build(devices))
+    # Its dense products, norms, SwiGLU and loss on XLA: the launches it certifies are its recurrence's.
+    with chosen(grouped_matmul="xla", rms_norm="xla", swiglu="xla", linear_ce="xla"):
+        compile_ahead(trainer, token_rows(64, 1, 4097))
+    return {"events": events, "modules": modules, "kind": devices[0].device_kind,
+            "stored": [certification.stored for certification in report.certifications()],
+            "misses": [[miss.kernel, miss.op, repr(miss.config), miss.stepped] for miss in report.misses()]}
+
+
 RECURRENT_AHEAD = """
-import json
-import sys
-import jax
-import optax
-from token_support import token_rows
-from dew.nn.backbones.causal_transformer import CausalTransformer
-from dew.nn.kernels.generation import chosen, compile_only_gpus
-from dew.nn.kernels.templates import report
-from dew.nn.mixers.gated_delta_net import GatedDeltaNetMixer
-from dew.objectives.lm import LMObjective
-from dew.training import MeshSpec, Trainer
-from dew.training.ahead import compile_ahead
-
-# Each program lowered, by name, and each Mosaic GPU kernel Pallas lowered afresh, by its module's text.
-import hashlib
-from jax._src.pallas.mosaic_gpu import lowering as pallas_lowering
-events, modules = [], []
-jax.monitoring.register_event_duration_secs_listener(
-    lambda event, seconds, *, fun_name=None, **_: events.append(fun_name)
-    if event == "/jax/core/compile/jaxpr_to_mlir_module_duration" else None)
-afresh = pallas_lowering.lower_unpipelined_jaxpr_to_module
-
-
-def lowered_afresh(*args, **kwargs):
-    lowered = afresh(*args, **kwargs)
-    modules.append(hashlib.sha256(str(lowered.module).encode()).hexdigest())
-    return lowered
-
-
-pallas_lowering.lower_unpipelined_jaxpr_to_module = lowered_afresh
-# Qwen3.5-4B's linear attention: 16 key heads and 32 value heads, each 128 wide, over a row of 12,288 tokens.
-model = CausalTransformer(vocab_size=64, emb_features=512, num_layers=1, num_heads=4, head_dim=128,
-                          mlp_features=512, max_seq_len=12288, dtype="bfloat16", mixer=GatedDeltaNetMixer())
-devices = compile_only_gpus(sys.argv[1], 1, 80 * 2**30)
-trainer = Trainer(LMObjective(model, 12288), optax.adam(1e-3), key=jax.random.key(0),
-                  mesh=MeshSpec().build(devices))
-# Its dense products, norms, SwiGLU and loss on XLA: the launches it certifies are its recurrence's.
-with chosen(grouped_matmul="xla", rms_norm="xla", swiglu="xla", linear_ce="xla"):
-    compile_ahead(trainer, token_rows(64, 1, 12289))
-print(json.dumps({"events": events, "modules": modules, "kind": devices[0].device_kind,
-                  "stored": [certification.stored for certification in report.certifications()],
-                  "misses": [[miss.kernel, miss.op, repr(miss.config), miss.stepped]
-                             for miss in report.misses()]}))
+import json, sys
+from test_kernel_spills import recurrent_ahead
+print(json.dumps(recurrent_ahead(sys.argv[1])))
 """
-"""A one-layer decoder of Qwen3.5-4B's gated delta net compiled ahead for a compile-only GPU of the generation
-or the kind argv[1] names (`compile_only_gpus`), its kernels the recurrence's, the rest on XLA: each
-program it lowered by name, each Mosaic GPU kernel lowered afresh by its module's text, the kind its device
-reported, and whether each launch it certified read its verdict back from the store
-(`report.certifications`' `stored`)."""
+"""`recurrent_ahead` in a process of its own, for the compile-only GPU argv[1] names."""
 
 
 @COMPILE_ONLY
@@ -450,7 +452,7 @@ def test_a_released_program_drops_its_executables_and_compiles_again():
 def test_a_programs_calls_of_two_shapes_compile_at_once_from_two_threads():
     """Two threads calling one program at two shapes each lower their own executable while the other
     does, as jit's calls do: each tracing waits for the other's, which a call that held the program for
-    its whole compile would never reach (train 329's review: `Decide.compile_scoring`'s threads)."""
+    its whole compile would never reach (`Decide.compile_scoring`'s threads)."""
     import threading
     from concurrent.futures import ThreadPoolExecutor
 
@@ -679,7 +681,7 @@ def test_an_objectives_draw_of_its_variables_selects_no_kernel(kind):
     drawn: within it every selector takes its op's generic program and reports no route
     (`generation.drawing`), so no launch is derived, traced or certified at the draw's shapes (row 11803),
     the parts a decision model's tree lacks among them (row 12029), and an objective's own `init` whole, a
-    PPO critic's and a distillation's feature probe (Train 1205's review F2), and the draw its parameters'
+    PPO critic's and a distillation's feature probe, and the draw its parameters'
     axes read (`Objective.parameter_axes`, row 12090), where its decoder's forward over the drawn variables
     selects and reports its kernels (row 12093)."""
     from dew.nn.kernels.generation import routes
@@ -703,7 +705,7 @@ def test_a_models_abstract_draw_selects_no_kernel():
     `jax.eval_shape`: a source's layout, `layouts.source_layout`, and a loop's new parameters,
     `Pretrained.with_model`) runs its forward over a batch no program runs, within a fresh draw: every
     selector takes its op's generic program, so no launch is derived, traced or certified at the draw's
-    shapes (row 15392: a Qwen3.5-9B's abstract draw certified its launches for an A100, 326 s of a cold
+    shapes (row 15392: a Qwen3.5-9B's abstract draw certified its launches for an A100, much of a cold
     start), where the model's forward over the drawn variables selects its kernels."""
     from dew.interop.drawn import initialized
     from dew.nn.kernels.generation import routes
@@ -830,7 +832,7 @@ def test_a_launch_spilling_at_two_configs_steps_down_alone_and_its_program_compi
     (`report.compiled`) with its launches certified there (`report.certifying`, as a process on an H100
     certifies them on its own): each config is refused as the launch compiles alone before its program
     traces (`report.certified`), and the program compiles whole once, at the config that holds, where a
-    step-down after its compile compiled it whole each step (row 5359: about 18 s of a step-down's 30 on an
+    step-down after its compile compiled it whole each step (row 5359: most of a step-down's time on an
     sm100 step); the program kept spills nothing, as the launch's last step alone did not: a kernel's code
     alone is its code in the program, the fact certification rests on."""
     from dew.nn.kernels.generation import compile_only_gpus
@@ -990,8 +992,8 @@ def test_a_launch_whose_derivation_offers_its_refused_tile_again_traces_its_prog
     offers that tile again past its refusal (`Reoffered`), the refusal is kept (`report.keep_refusal`): its
     function is traced once, never afresh by the settle, the relowering or the compile, and its spill is the
     kept program's one miss, not stepped, no refusal named as not taken (row 5556: a 4B step's SwiGLU
-    backward traced and lowered its step afresh twice or three times a compile, 350 of a cold start's
-    1126 s). Where its derivation steps past it (`Uncounted`), its trace afresh takes the next tile, its miss
+    backward traced and lowered its step afresh repeatedly each compile, a large share of a cold start).
+    Where its derivation steps past it (`Uncounted`), its trace afresh takes the next tile, its miss
     stepped."""
     import logging
 
@@ -1162,10 +1164,10 @@ def test_a_launch_is_certified_on_the_compile_only_gpu_its_trace_is_placed_on(pl
     (`report.certified`), the one a start's compile ahead certifies it on, wherever the process runs. Where a
     host's own GPU of the generation certified it instead, a start compiling ahead on that host certified each
     launch traced outside its certifying block twice, apart (rows 6791, 6824: the GH200's recurrent step
-    certified 5 of its 28 programs twice), and a host of no GPU certified none of them."""
+    certified some of its programs twice), and a host of no GPU certified none of them."""
     # `TwoKernels`, a launch of its own each placement, by its name: certified here, whatever this process
     # certified before, the other placement's case among it (row 10853: run after the file's other tests,
-    # `TwoKernels` was certified already and this saw none; Train 1216: both placements in one process).
+    # `TwoKernels` was certified already and this saw none, as were both placements in one process).
     op = type(f"Placed{'OnMesh' if placed == 'its mesh' else 'ByTarget'}", (TwoKernels,), {})()
     devices, lowered = _paired_step(op)
     before = {id(each) for each in report.certifications()}
@@ -1224,8 +1226,7 @@ def test_a_launchs_rungs_traced_under_a_compile_only_gpus_mesh_are_certified_on_
     """A launch's configs certified in turn (`report.certified`, a ladder's rungs past its first) under a
     compile-only H100's mesh, no device named to certify on: each certified on that mesh's GPU
     (`Certification.device`), which the certifying thread reads, and none on another: never the host's own
-    GPU, nor nothing on a host of none, a config no assembler checked kept (train 909's review F4 of row
-    6791's fix)."""
+    GPU, nor nothing on a host of none, a config no assembler checked kept (row 6791)."""
     from dew.nn.kernels.generation import compile_only_gpus
 
     op = TwoKernels()
@@ -1381,7 +1382,7 @@ def test_the_compile_gate_reads_machine_code_or_fails_a_kernel_it_could_not_read
     """The SASS rules' disassembler comes with the compile gate (nvdisasm, the ci extra's, in every lock the
     suite runs on), and a kernel whose machine code went unread (no disassembler) is no kernel the gate
     passes: its report names the machine code unread, which fails it as an unread register count does (row
-    4071; train 591)."""
+    4071)."""
     import kernel_compile as kc
 
     assert sass.disassembler() is not None
