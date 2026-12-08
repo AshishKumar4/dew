@@ -277,26 +277,41 @@ def _selective_adjoint_draw(seed, operands):
     return cotangent, before, decay, written, step, value, b, dy, rate
 
 
-def _selective_lifted_adjoint(*operands):
-    """`recurrence_algebra.selective_adjoint` with its `dx_step` given, as the backward block calls it."""
-    *ends, dx_step = operands
-    return recurrence_algebra.selective_adjoint(*ends, dx_step=dx_step)
+def _selective_scaled_adjoint(*operands):
+    """`recurrence_algebra.selective_adjoint` with its `dx_scale` given, as the backward block calls it."""
+    *ends, dx_scale = operands
+    return recurrence_algebra.selective_adjoint(*ends, dx_scale=dx_scale)
 
 
-def _selective_lifted_adjoint_truth(cotangent, before, decay, written, step, value, b, dy, rate, dx_step):
+def _selective_scaled_adjoint_truth(cotangent, before, decay, written, step, value, b, dy, rate, dx_scale):
     _, *rest = _selective_adjoint_truth(cotangent, before, decay, written, step, value, b, dy, rate)
-    return (dx_step * (cotangent * b), *rest)
+    return (dx_scale * (cotangent * b) * step, *rest)
 
 
-def _selective_lifted_adjoint_draw(seed, operands):
-    drawn = _selective_adjoint_draw(seed, operands[:-1])
-    step = drawn[4]
-    dx_step = step.copy()
-    if seed % 2:
-        # Subnormal steps lifted by 2^64 (`selective_dx_scale`): dx's factor normal, the others' subnormal.
-        step[2:10] = np.float32(2.0 ** -140) * np.arange(1, 9, dtype=np.float32)
-        dx_step[2:10] = step[2:10] * np.float32(2.0 ** 64)
-    return (*drawn, dx_step)
+DX_SCALES = tuple(np.float32(2.0 ** -bits) for bits in range(1, 6))
+"""The dx headrooms the selective backward sums at (`selective.dx_sum_scale`), of its 1 to 16 states: the
+declared range of the scaled adjoint's and the state turn's `dx_scale`, each drawn over a case's seeds."""
+
+
+def _dx_scale(seed: int) -> np.float32:
+    return DX_SCALES[seed % len(DX_SCALES)]
+
+
+def _subnormal_terms(step) -> None:
+    """`step`'s positions 2 to 13 set where a dx term falls subnormal at the headroom: subnormal steps and the
+    least normal one (the steps a lift raised into the normal range before the headroom took its place)."""
+    step[2:10] = np.float32(2.0 ** -140) * np.arange(1, 9, dtype=np.float32)
+    step[10:14] = np.float32(2.0 ** -126)
+
+
+def _selective_scaled_adjoint_draw(seed, operands):
+    return (*_selective_adjoint_draw(seed, operands[:-1]), _dx_scale(seed))
+
+
+def _selective_scaled_adjoint_subnormal(seed, operands):
+    *drawn, dx_scale = _selective_scaled_adjoint_draw(seed, operands)
+    _subnormal_terms(drawn[4])
+    return (*drawn, dx_scale)
 
 
 def _kda_strict_band(bands):
@@ -367,9 +382,10 @@ SELECTIVE_ADJOINT = declare(__name__, "selective_adjoint", ComponentForm(
         float32_cases(*[((n,),) * 8 + ((),) for n in (128, 256)]), draw=_selective_adjoint_draw)))
 
 
-SELECTIVE_LIFTED_ADJOINT = declare(__name__, "selective_lifted_adjoint", ComponentForm(
-    _selective_lifted_adjoint, _selective_lifted_adjoint_truth, dataclasses.replace(
-        float32_cases(*[((n,),) * 8 + ((), (n,)) for n in (128, 256)]), draw=_selective_lifted_adjoint_draw)))
+SELECTIVE_SCALED_ADJOINT = declare(__name__, "selective_scaled_adjoint", ComponentForm(
+    _selective_scaled_adjoint, _selective_scaled_adjoint_truth, dataclasses.replace(
+        float32_cases(*[((n,),) * 8 + ((), ()) for n in (128, 256)]), draw=_selective_scaled_adjoint_draw,
+        families={"subnormal terms": _selective_scaled_adjoint_subnormal})))
 
 
 KDA_STRICT_BAND = declare(__name__, "kda_strict_band", ComponentForm(
@@ -467,57 +483,54 @@ def _selective_token_draw(seed, operands):
     return *states, *rates, *b, step, value, *kept
 
 
-def _selective_dx_scale_truth(skip, dy, step):
-    base = skip * dy
-    lifted = (jnp.abs(step) < 2.0 ** -100) & (jnp.abs(base) < 2.0 ** 60)
-    scale = jnp.where(lifted, 2.0 ** 64, 1.0)
-    return base * scale, step * scale, 1 / scale
-
-
-def _selective_dx_scale_draw(seed, operands):
-    skip, dy, step = normal_operands(seed, operands)
-    step = np.abs(step)
-    step[1] = 0
-    if seed % 2:
-        # Subnormal and small normal steps the lift raises into the normal range, with `skip dy` small.
-        step[2:10] = np.float32(2.0 ** -140) * np.arange(1, 9, dtype=np.float32)
-        step[10:14] = np.float32(2.0 ** -110)
-        dy[2:6] = 0
-    if seed == 2:
-        # Past the lift's reach: `skip dy` at 2^61, its small steps kept as they are.
-        skip = np.float32(1.5)
-        step[2:6], dy[2:6] = np.float32(2.0 ** -120), np.float32(2.0 ** 61)
-    return skip, dy, step
-
-
-def _selective_state_tangent(dx, ddt, cotangent, before, decay, written, step, value, b, dy, rate, dx_step):
+def _selective_state_tangent(dx, ddt, cotangent, before, decay, written, step, value, b, dy, rate, dx_scale):
     """One state's turn of a backward block's state loop (`selective.backward`'s `state`): its `dx` term,
-    taken at the lifted step (`selective_dx_scale`'s `dx_step`), and its step term, added to the block's
-    running sums."""
+    taken at the sum's headroom (`dx_scale`), and its step term, added to the block's running sums."""
     d_value, d_step, *_ = recurrence_algebra.selective_adjoint(
-        cotangent, before, decay, written, step, value, b, dy, rate, dx_step=dx_step)
+        cotangent, before, decay, written, step, value, b, dy, rate, dx_scale=dx_scale)
     return dx + d_value, ddt + d_step
 
 
 def _selective_state_tangent_truth(dx, ddt, cotangent, before, decay, written, step, value, b, dy, rate,
-                                   dx_step):
-    return (dx + cotangent * b * dx_step,
+                                   dx_scale):
+    return (dx + dx_scale * cotangent * b * step,
             ddt + cotangent * b * value + cotangent * before * decay * rate)
 
 
 def _selective_state_tangent_draw(seed, operands):
     drawn = normal_operands(seed, operands)
-    dx, ddt, cotangent, before, decay, written, step, value, b, dy, rate, dx_step = drawn
+    dx, ddt, cotangent, before, decay, written, step, value, b, dy, rate, _ = drawn
     rng = np.random.default_rng(seed)
     decay = rng.uniform(0, 1, decay.shape).astype(np.float32)
     step, rate = np.abs(step), -np.abs(rate)
     decay[0], step[1] = 0, 0
-    dx_step = step.copy()
-    if seed % 2:
-        # A subnormal step's `dx` term taken at its lift, 2^64 times the step, normal.
-        step[2:10] = np.float32(2.0 ** -140) * np.arange(1, 9, dtype=np.float32)
-        dx_step[2:10] = step[2:10] * np.float32(2.0 ** 64)
-    return dx, ddt, cotangent, before, decay, written, step, value, b, dy, rate, dx_step
+    return dx, ddt, cotangent, before, decay, written, step, value, b, dy, rate, _dx_scale(seed)
+
+
+def _selective_state_tangent_subnormal(seed, operands):
+    drawn = _selective_state_tangent_draw(seed, operands)
+    _subnormal_terms(drawn[6])
+    return drawn
+
+
+def _selective_state_tangent_edge(seed, operands):
+    """A turn whose running dx and term each lie near fp32's largest over the headroom, of one sign; at its
+    first eight positions each `1.5 2^127` unscaled, their sum past fp32's largest unscaled and finite at
+    the headroom (row 15860); at the next eight a term `2^127 * 2` past fp32's largest itself against a
+    running dx of `-1.5 2^127` (row 15543). The value and the state before small, so the step's sum stays in
+    range."""
+    dx, ddt, cotangent, before, decay, written, step, value, b, dy, rate, dx_scale = (
+        _selective_state_tangent_draw(seed, operands))
+    rng = np.random.default_rng([15860, seed])
+    cotangent = np.float32(2.0 ** 126) * rng.uniform(1.0, 2.0, cotangent.shape).astype(np.float32)
+    b = rng.uniform(0.5, 1.0, b.shape).astype(np.float32)
+    step = rng.uniform(0.5, 1.0, step.shape).astype(np.float32)
+    dx = np.float32(2.0 ** 126) * rng.uniform(1.0, 2.0, dx.shape).astype(np.float32)
+    edge = np.float32(1.5 * 2.0 ** 127)
+    cotangent[:8], b[:8], step[:8], dx[:8] = edge, 1, 1, edge
+    cotangent[8:16], b[8:16], step[8:16], dx[8:16] = np.float32(2.0 ** 127), 1, 2, -edge
+    value, before = np.float32(2.0 ** -8) * value, np.float32(2.0 ** -8) * before
+    return dx_scale * dx, ddt, cotangent, before, decay, written, step, value, b, dy, rate, dx_scale
 
 
 SELECTIVE_TOKEN = declare(__name__, "selective_token", ComponentForm(
@@ -527,15 +540,12 @@ SELECTIVE_TOKEN = declare(__name__, "selective_token", ComponentForm(
         draw=_selective_token_draw)))
 
 
-SELECTIVE_DX_SCALE = declare(__name__, "selective_dx_scale", ComponentForm(
-    recurrence_algebra.selective_dx_scale, _selective_dx_scale_truth, dataclasses.replace(
-        float32_cases(((), (64,), (64,)), ((), (128,), (128,))), draw=_selective_dx_scale_draw)))
-
-
 SELECTIVE_STATE_TANGENT = declare(__name__, "selective_state_tangent", ComponentForm(
     _selective_state_tangent, _selective_state_tangent_truth, dataclasses.replace(
-        float32_cases(*[((positions,),) * 10 + ((),) + ((positions,),) for positions in (64, 128)]),
-        draw=_selective_state_tangent_draw)))
+        float32_cases(*[((positions,),) * 10 + ((), ()) for positions in (64, 128)]),
+        draw=_selective_state_tangent_draw,
+        families={"subnormal terms": _selective_state_tangent_subnormal,
+                  "headroom's edge": _selective_state_tangent_edge})))
 
 
 def _skipped_back_truth(out_grad, values, skip):

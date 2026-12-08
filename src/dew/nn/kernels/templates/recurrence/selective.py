@@ -107,10 +107,10 @@ class Scan:
         a port held to its upstream, never asked for a precision its upstream lacks). A forked call has no
         upstream form and is held to the portable scan, whose decay is XLA's expf: its launches compile
         without, so Mosaic GPU lowers each decay to libdevice's expf (`ex2.approx` of a reduced argument, its
-        integer part an exact power of two), where the whole argument's put its fp32 gradients 2.5 to 2.8
-        times the portable scan's distance from float64 on a GH200 and an A100, libdevice's at most 1.04
-        times (M-JS-332). Taken at every call, libdevice's decays cost a step's time for precision mamba_ssm
-        does not have (kernel-templates.md's Mamba1 precision, row 14282)."""
+        integer part an exact power of two), where the whole argument's put its fp32 gradients well past the
+        portable scan's distance from float64 on a GH200 and an A100, libdevice's on par. Taken at every call,
+        libdevice's decays cost a step's time for precision mamba_ssm does not have (kernel-templates.md's
+        Mamba1 precision, row 14282)."""
         return not self.forked
 
     @property
@@ -148,10 +148,9 @@ PARAMETER_ROWS = 8
 STAGED = jnp.dtype(jnp.float32)
 """The dtype the forward stages `B` and `C` in, whatever the call's, XLA widening them once before the
 launch: every thread reads each token's states of both, which in bf16 each of a program's 128 threads widened
-alike, 3.2 of an A100's 10.4 instructions a token and state (scratch jsf9-expsass's SASS: SHF.L 274 and PRMT
-135 a trip of 8 tokens), where fp32 doubles their bytes, a hundredth of `x`'s and `dt`'s: Mamba-2.8B's forward
-0.936x and its training step 0.993x on an A100 (127 -> 135 registers, 91136 -> 99328 shared bytes), 0.875x and
-0.977x on a GH200 (M-JS-335, row 14282)."""
+alike, a large share of an A100's instructions a token and state (its SASS's shifts and byte permutes),
+where fp32 doubles their bytes, a hundredth of `x`'s and `dt`'s: Mamba-2.8B's forward and its training step
+faster on an A100 and a GH200 at a few more registers and shared bytes (row 14282)."""
 
 
 def forward_scratch(states: int, *, rates: bool = False) -> tuple:
@@ -691,10 +690,36 @@ across the warp, three warpgroup barriers, a shared store and load of the warps'
 them, and the apply to the thread's tokens. The backward runs two a state, forward and reverse."""
 
 
+STATE_SCALE = 2.0 ** -32
+"""The power of two the backward walks its states at (`backward`): each block's entering states, its writes
+and the states its documents enter, scaled as they enter its scans, so a state's step and rate terms
+`g h' A` and `g h' dt`, formed through `g h'` (`algebra.selective_adjoint`'s `through`), are finite where
+the term is and `|A|`, `|dt| >= 2^-16`, and their sums, the step's over its states' terms and the rate's
+over the tokens', of up to `2^16` finite terms, in range in any order they cancel; undone as each gradient
+leaves, the step's and the rate's in the launch, C's in XLA (row 15880: a state of `2^127` under a
+cotangent of 128 overflowed `g h'` before its rate of `2^-7`, and four such terms before four of the
+opposite sign cancelled them, to NaN where the gradient is 0). The cotangents walk unscaled, so dx's, B's,
+the final state's and the given slots' gradients are the unscaled walk's (carried at the scale instead, a
+cotangent decaying back from the last token fell to the subnormals 32 binades early and took the rate's
+gradient over a deep decay past the portable scan's). A state below `2^-94` is subnormal at the scale, and
+a term whose scaled product falls below fp32's least normal rounds as one, the fast form's least-normal
+edge."""
+
+
 def dx_sum_scale(states: int) -> float:
     """The power of two the backward sums dx's `states + 1` terms at (the skip's and each state's), each
     finite: one over the least power of two at or past their count, so no partial sum in any order leaves
-    fp32's range, and every term's significand kept (a power of two scales it exactly in range)."""
+    fp32's range, and every term's significand kept where it stays normal (a power of two scales it exactly
+    there). Summed from the skip's term, each state's added in turn, the skip cancels a state's term before a
+    smaller one is added: summed apart and the skip added past them, an A100's `-2^127` skip against two
+    `2^127` terms overflowed to `inf` and a `2^-24` term past a cancelling pair rounded away (row 15850);
+    summed from the skip at no headroom, a `2^127` skip and a `2^127` term reached `inf` before a `-2^127`
+    one cancelled them (row 15860). A state's term takes the headroom on the larger of its factors
+    (`algebra.selective_adjoint`'s `dx_scale`), so the walk holds no step vector of its own: lifting a
+    subnormal step's terms into the normal range held a lifted step and its inverse across the loop, which
+    spilled an A100's backward at 8 tokens and three programs and stepped it to two programs of 16 (row
+    15543). A term within the headroom's binades of fp32's least normal rounds as a subnormal, the fast
+    form's finite imprecision at that edge, which the accurate forms' sums hold (kernel-templates.md §0)."""
     return 2.0 ** -states.bit_length()
 
 
@@ -729,10 +754,9 @@ def backward_plans(target: targets.GpuTarget, *, forked: bool = False) -> list[t
     holds, the dependent steps a token, its own two and its block's scans' `2 * SCAN_STEPS` shared by the
     thread's tokens, across the programs a multiprocessor holds at once, ties to more programs (a family
     whose threads issue their own steps hides their latency by resident warps first, `resources.hidden`).
-    On an H100 the derived 8 tokens at three programs took Mamba-1's bf16 training step at 8x2048x5120 in
-    6.43 ms, 16 at two 6.48, 4 at four 7.48, and fewer programs than the registers hold longer at each (8 at
-    two 8.10, 4 at three 8.53): ptxas filled the registers a cap left it, and the step slowed
-    (sel-sweep-sxm at f3040b154)."""
+    On an H100 the derived 8 tokens at three programs took Mamba-1's bf16 training step at 8x2048x5120
+    fastest, 16 at two close behind, 4 at four further, and fewer programs than the registers hold longer at
+    each: ptxas filled the registers a cap left it, and the step slowed."""
     def steps(fit):
         positions, programs = fit
         return (2 * positions + 2 * SCAN_STEPS) / (positions * programs), -programs
@@ -898,7 +922,8 @@ class DocumentsBack:
 
         lax.fori_loop(self.ranges[self.row, k], self.ranges[self.row, k + 1], opened, None)
         mosaic.synced(interpret)
-        entered, lasts = self._vector(0), self._vector(1)
+        # The states its documents enter at `STATE_SCALE`, as the block's own.
+        entered, lasts = self._vector(0) * jnp.float32(STATE_SCALE), self._vector(1)
         index = plgpu.layout_cast(lax.broadcasted_iota(jnp.int32, (size,), 0), self.layout)
         inside = jnp.where(index > 0, firsts, 0.0)
         before = block_scan.linear_scan(a * (1.0 - inside), written + a * entered, entering, self.exchanged,
@@ -992,8 +1017,7 @@ def _added(ref, value, *, layout, staged, plain: bool) -> None:
     mamba_ssm's, and a declared contract (row 4448). A run asking its reductions ordered
     (`--xla_gpu_deterministic_ops`, `deterministic_ops_requested`) takes the fixed order instead: a program
     owns a buffer and walks the channels it holds in their order, adding plainly, every run's bits the same,
-    at 2.0 to 2.2 times the step on an A100 (rows x channels 1x5120: 2.31 ms atomic, 4.70 owned, 6.17 summed
-    in shared memory; 4x8192: 9.22, 21.1, 25.1; selective-ab-a100 at 8ca2795113)."""
+    at about twice the step on an A100 (summed in shared memory instead, slower still)."""
     if plain:
         held = plgpu.load(ref, layout=layout, optimized=False).astype(jnp.float32)
         plgpu.store(ref, held + value, optimized=False)
@@ -1055,30 +1079,24 @@ def backward(x, dt, b, c, parameters, entered, resets, dy, dfinal, scan: Scan, t
                                  (walked(channel), load(resets_ref.at[row, span])))
 
             skip = parameters_ref[states, channel]
-            # dx summed from the skip's term, each state's term added in turn at its step's scale
-            # (`selective_dx_scale`), so the skip cancels a state's term before a smaller one is added, every
-            # term at the sum's headroom (`dx_sum_scale`), a power of two, so no partial sum of its
-            # `states + 1` finite terms leaves fp32's range in either order they cancel in: summed apart and
-            # the skip added past them, an A100's `-2^127` skip against two `2^127` terms overflowed to `inf`
-            # and a `2^-24` term past a cancelling pair rounded away (row 15850); summed from the skip at no
-            # headroom, a `2^127` skip and a `2^127` term reached `inf` before a `-2^127` one cancelled them
-            # (row 15860).
+            # dx summed from the skip's term, each state's added in turn, at its headroom (`dx_sum_scale`).
             room = jnp.float32(dx_sum_scale(states))
-            dx_init, dx_step, dx_inv = algebra.selective_dx_scale(skip, dys, dts)
-            dx_init, dx_step = dx_init * room, dx_step * room
-            ranged = (None if flags_ref is None else
-                      flags_ref[row, channel, k // split.opens])
+            dx_init = skip * dys * room
+            # The states walked at `STATE_SCALE`, as each enters a scan.
+            scaled = jnp.float32(STATE_SCALE)
+            ranged = None if flags_ref is None else flags_ref[row, channel, k // split.opens]
 
             def state(n, sums):
-                # Rolled: unrolled, the states spilled 12 KB/thread (scanbwd-ptxas-sm90 at 5de7abaa0).
+                # Rolled: unrolled, every state's token vectors are live at once, past a thread's registers.
                 dx, ddt = sums
                 rate = parameters_ref[n, channel]
                 bs, cs = load(b_ref.at[row, n, span]), load(c_ref.at[row, n, span])
                 a = (algebra.selective_decay(dts, rate, kept) if ranged is None else
                      lax.cond(ranged != 0, lambda: algebra.selective_decay(dts, rate, kept),
                               lambda: _release_decay(dts, rate, kept)))
-                written = dts * xs * bs  # dt x held across the loop spilled 8 tokens to 4 (M-JS-243)
-                entering = entered_ref[row, k, n, channel]
+                # `dt x` formed again each state: held across the loop, it is one more live token vector.
+                written = dts * xs * bs * scaled
+                entering = entered_ref[row, k, n, channel] * scaled
                 read = cs * dys
                 before, after, carried[0, n] = (
                     _block_scans(dts, rate, kept, a, written, read, entering, carried[0, n], exchanged, scan,
@@ -1086,10 +1104,11 @@ def backward(x, dt, b, c, parameters, entered, resets, dy, dfinal, scan: Scan, t
                     if documents is None else
                     documents.scans(k, n, firsts, a, written, read, entering, carried[0, n]))
                 d_value, d_step, d_b, d_c, d_rate = algebra.selective_adjoint(
-                    read + after, before, a, written, dts, xs, bs, dys, rate, dx_step=dx_step)
+                    read + after, before, a, written, dts, xs, bs, dys, rate, dx_scale=room,
+                    state_scale=STATE_SCALE)
                 # The rate's gradient so far read before the sum's barriers, so no thread reads another's
-                # write of it: read after, an A100's threads added the block's sum twice over (1.6e-2 of
-                # dA from float64 against the rest's 4e-7, mamba1-scan-a100-7d3152837).
+                # write of it: read after them, a thread could read it already updated by another and add
+                # the block's sum twice.
                 so_far = carried[1, n]
                 carried[1, n] = so_far + block_scan.summed(d_rate, exchanged, interpret=interpret)
                 partial = channel % partials
@@ -1098,9 +1117,8 @@ def backward(x, dt, b, c, parameters, entered, resets, dy, dfinal, scan: Scan, t
                 added(dbc_ref.at[1, partial, row, n, span], d_c)
                 return dx + d_value, ddt + d_step
             dx, ddt = lax.fori_loop(0, states, state, (dx_init, jnp.zeros((positions,), jnp.float32)))
-            # The headroom undone before the step's scale: the step-scaled sum is in range where the gradient
-            # is (`selective_dx_scale` lifts only a step and skip that stay in range).
-            dx = dx * (1 / room) * dx_inv
+            dx = dx * (1 / room)
+            ddt = ddt * jnp.float32(1 / STATE_SCALE)
             plgpu.store(dx_ref.at[row, channel, span], dx.astype(dx_ref.dtype), optimized=False)
             plgpu.store(ddt_ref.at[row, channel, span], ddt.astype(ddt_ref.dtype), optimized=False)
             return d_skip + block_scan.summed(dys * xs, exchanged, interpret=interpret)
@@ -1113,8 +1131,10 @@ def backward(x, dt, b, c, parameters, entered, resets, dy, dfinal, scan: Scan, t
             for n in range(states):
                 carried[0, n], carried[1, n] = dfinal_ref[row, n, channel], zero
             dd_ref[row, channel] = lax.fori_loop(0, blocks, functools.partial(block, channel=channel), zero)
+            # The rate's gradient summed at `STATE_SCALE`, undone as it leaves.
+            unscaled = jnp.float32(1 / STATE_SCALE)
             for n in range(states):
-                dstate_ref[row, n, channel], da_ref[row, n, channel] = carried[0, n], carried[1, n]
+                dstate_ref[row, n, channel], da_ref[row, n, channel] = carried[0, n], carried[1, n] * unscaled
             return carry
 
         lax.fori_loop(0, turns, turned, None)
@@ -1172,8 +1192,8 @@ def _backward_launched(entry, x, dt, b, c, parameters, entered, resets, dy, dfin
                              grid_names=("rows", "channels"),
                              warpgroups=1, interpret=interpret, family=scan.family.name,
                              # The forward's decays (`Scan.approx_math`): ex2.approx.ftz's, without exact
-                             # math's range checks and selects (FSETP, FSEL: 4.4 of an A100's 94 instructions
-                             # a token and state, mamba_ssm's none; M-JS-241), but at a forked call.
+                             # math's range checks and selects (FSETP, FSEL: instructions a token and state
+                             # mamba_ssm's has none of), but at a forked call.
                              compiled=mosaic.compiler_params(approx_math=scan.approx_math,
                                                              resident=scan.resident),
                              name="selective_scan_backward", scratch=scratch)
@@ -1198,7 +1218,8 @@ def _backward_launched(entry, x, dt, b, c, parameters, entered, resets, dy, dfin
     dbc, *found = pl.run_state(accumulated)((*sums, *(jnp.zeros(t.shape, t.dtype) for t in out_type)))
     dgiven = found[0][:rows * scan.count] if scan.forked else None
     dx, ddt, da, dd, dstate = found[scan.forked:]
-    return dx, ddt, dbc[0].sum(0), dbc[1].sum(0), da, dd, dstate, dgiven
+    # C's gradient formed from the states the launch walks at `STATE_SCALE`.
+    return dx, ddt, dbc[0].sum(0), dbc[1].sum(0) * jnp.float32(1 / STATE_SCALE), da, dd, dstate, dgiven
 
 
 CHUNK = 32
@@ -1520,7 +1541,7 @@ class Selective(base.Template[Tiles]):
         fastest plan a compile has not found spilling (`backward_plans`, `report.refused_at`; None where none
         holds): stepped down to half its tokens, an A100's Mamba-1 2.8B training ran 4 tokens at four
         programs, its model's third, where 16 at two, its second, compiles spill-free at 255 registers past 8
-        at three's 48 bytes (jsf-selvariants3 at d7cc40b2712); and the forward's chunk, from
+        at three's spill; and the forward's chunk, from
         `CHUNK` the longest whose ring a block's shared memory holds (`staged_bytes`), up to a warpgroup's
         tokens (a chunk dividing every backward block), dividing the call's tokens padded to `CHUNK`'s (a
         longer chunk walks no more padding), on a family that hides latency by its resident warps as many of
@@ -1555,10 +1576,10 @@ class Selective(base.Template[Tiles]):
     def neighbours(self, ba: tokamax.BoundArguments, config: Tiles) -> list[Tiles]:
         """The configs the opt-in tuner times beside the derived `config` (`variants`, which keeps the legal
         ones): the backward at every other token count a thread's registers hold, each at its own residency
-        (`backward_programs`), and the derived tokens at one program a multiprocessor fewer, as the H100's
-        sweep timed them (8 tokens at three programs 6.43 ms, at two 8.10, 16 at two 6.48, sel-sweep-sxm at
-        f3040b154); and the forward's chunk halved and doubled. An A100 ran 4 tokens at four programs (119
-        registers, occupancy 24.9%), its backward 14.33 ms beside mamba_ssm's 9.91 (M-JS-240, M-JS-241)."""
+        (`backward_programs`), and the derived tokens at one program a multiprocessor fewer, as an H100's
+        sweep timed them (8 tokens at three programs fastest, 16 at two close behind, 8 at two well behind);
+        and the forward's chunk halved and doubled. An A100 ran 4 tokens at four programs at low occupancy,
+        its backward behind mamba_ssm's."""
         facts = self._facts(ba, self.launch_target())
         forked = ba.arguments.get("forked") is not None
         stepped = [Tiles(config.chunk, positions, programs)
