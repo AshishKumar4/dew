@@ -208,7 +208,7 @@ def _tile_scores(walk: _Backward, slots: tuple, resident: tuple, rows: tuple,
     held, values_t = keys.transpose((1, 0)), values.transpose((1, 0))
     # S's products and dP's, issued together (`Issuer.summed_together`).
     score_products = (lambda acc: family.products(acc, q_slot, held),
-                      lambda acc: family.products(acc, do_slot, values_t))
+                      lambda acc: family.products(acc, _read(do_slot), values_t))
     if not family.operands_in_registers:
         rows = tuple(_read(row) for row in rows)
         if not walk.scaled:
@@ -234,7 +234,7 @@ def _tile_scores(walk: _Backward, slots: tuple, resident: tuple, rows: tuple,
                 exps, w, sl, sn = _score_weights(walk, _read(tile_coords), (), s, rows[0], rows[1],
                                                  masked=masked)
             if on_weights is not None and not whole_operands:
-                on_weights(algebra.value_weights(exps, w, do_slot.dtype, walk.dropped))
+                on_weights(algebra.value_weights(exps, w, q_slot.dtype, walk.dropped))
             return w, sl, sn
 
         if walk.scaled or on_weights is not None:
@@ -247,9 +247,9 @@ def _tile_scores(walk: _Backward, slots: tuple, resident: tuple, rows: tuple,
                 s = family.product(q_slot, held, shape)
             weights, slopes, seen = prepare_weights(s)
             if after_weights is not None and not whole_operands:
-                _, dp = family.product_with(do_slot, values_t, shape, after_weights)
+                _, dp = family.product_with(_read(do_slot), values_t, shape, after_weights)
             else:
-                dp = family.product(do_slot, values_t, shape)
+                dp = family.product(_read(do_slot), values_t, shape)
         else:
             # S's weights made as dP runs on (`Issuer.summed_together`'s `then`), in shared-keys steps.
             (weights, slopes, seen), dp = (read() for read in family.summed_together(
@@ -271,7 +271,7 @@ def _tile_scores(walk: _Backward, slots: tuple, resident: tuple, rows: tuple,
     else:
         if walk.scaled:
             s = family.registers_product(by_power(family.left_of(q_slot), walk.spec.prescale), held)
-            dp = family.product(do_slot, values_t, shape)
+            dp = family.product(_read(do_slot), values_t, shape)
         else:
             s, dp = (read() for read in family.summed_together((shape, shape), score_products))
 
@@ -302,7 +302,7 @@ def _tile_scores(walk: _Backward, slots: tuple, resident: tuple, rows: tuple,
     else:
         part = mosaic.unscaled_part(*algebra.cotangent_parts(cotangents * walk.grad_scale, q_slot.dtype,
                                                              accurate=False))
-    return algebra.value_weights(exponentials, weights, do_slot.dtype, walk.dropped), part
+    return algebra.value_weights(exponentials, weights, _read(do_slot).dtype, walk.dropped), part
 
 
 def _score_logits(walk: _Backward, coords: algebra.Coords, params: tuple, s, *, masked: bool):

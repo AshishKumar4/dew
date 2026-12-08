@@ -18,6 +18,7 @@ from dew.nn.kernels.templates import (
     attention_algebra as algebra,
     mosaic,
     mosaic_sm80,
+    ring_family,
     stacked,
     stores,
     swizzling,
@@ -52,6 +53,19 @@ from dew.nn.kernels.templates.attention_mosaic_scores import (
 )
 
 
+def _coop_out_buffers(family: mosaic.Family, config: BackwardTiles, width: int, stages: int) -> int:
+    """Output-add staging buffers per consumer in `_coop_allocations`: when a dedicated-producer ring family
+    walks `stages >= 2` with chunked fp32 dQ adds, holding `douts` one deep frees a full tile stage for
+    ringed `out_smem` buffers (`RingFamily.added`, row 15735)."""
+    columns = width // config.consumers
+    chunk = stores.staged_columns(columns, (jnp.float32,))
+    if (isinstance(family, ring_family.RingFamily) and family.bulk_exchange
+            and not family.operands_in_registers and not family.feeds_itself
+            and stages >= 2 and columns > chunk):
+        return min(3, columns // chunk)
+    return 1
+
+
 def _coop_allocations(family: mosaic.Family, config: BackwardTiles, width: int, dtype, stages: int, *,
                       reduced: int = 0, streamed: int | None = None,
                       target: targets.GpuTarget | None = None) -> tuple[list, dict]:
@@ -67,7 +81,9 @@ def _coop_allocations(family: mosaic.Family, config: BackwardTiles, width: int, 
     consumers, block_q, block_k = config.consumers, config.block_q, config.block_k
     columns = width // consumers
     chunk = stores.staged_columns(columns, (jnp.float32,))
-    out_shape = (consumers, max(block_q, block_k), chunk)
+    buffers = _coop_out_buffers(family, config, width, stages)
+    out_shape = ((consumers, buffers, max(block_q, block_k), chunk) if buffers > 1
+                 else (consumers, max(block_q, block_k), chunk))
     out_stage = family.added_staging(out_shape)
     swizzle = (family.relay_swizzle if family.operands_in_registers
                else swizzling.swizzle_for(dtype, block_k // consumers, block_q, block_k))
@@ -84,6 +100,9 @@ def _coop_allocations(family: mosaic.Family, config: BackwardTiles, width: int, 
     blocks = {"queries": ((block_q, width), dtype), "douts": ((block_q, width), dtype),
               **{name: ((block_q,), STATISTICS[name])
                  for name in streamed_statistics_order(streamed, anchored=False)}}
+    if buffers > 1:
+        joined = tuple(name for name in blocks if name != "douts")
+        return scoped, family.streams(blocks, stages, consumers, joined=joined, depths={"douts": 1})
     # Joined under one barrier pair, as the fused launch's (`_fused_allocations`).
     return scoped, family.streams(blocks, stages, consumers, joined=tuple(blocks))
 
@@ -99,7 +118,8 @@ def _share_scores(walk: _Backward, share: int | jax.Array, resident: tuple, rows
     q_first = index * tiles.block_q
     own = pl.ds(share * keys, keys)
     coords = functools.partial(coords_of, q_first, read=walk.places_read(masked=masked))
-    scores = _tile_scores(walk, (slots["queries"], slots["douts"]), (k_smem.at[own], v_smem.at[own]),
+    scores = _tile_scores(walk, (slots["queries"], functools.partial(slots.__getitem__, "douts")),
+                          (k_smem.at[own], v_smem.at[own]),
                           rows_of(slots, q_first), coords, whole(index), (tiles.block_q, keys),
                           masked=masked, whole_operands=whole_operands)
     return scores, own, pl.ds(share * columns, columns), q_first
@@ -121,9 +141,9 @@ def _coop_step(walk: _Backward, share: int | jax.Array, resident: tuple, exchang
     k_smem = resident[0]
     family = walk.program.family
     dk_acc, dv_acc = accumulators
-    q_slot, do_slot = slots["queries"], slots["douts"]
     (narrowed, part), own, mine, q_first = _share_scores(walk, share, resident, rows_of, coords_of, whole,
                                                          index, slots, masked=masked)
+    q_slot, do_slot = slots["queries"], slots["douts"]
     weights_ref, cotangents_ref = exchanged.at[0], exchanged.at[1]
     exchange.claim()
     with family.staged_together():
@@ -131,7 +151,7 @@ def _coop_step(walk: _Backward, share: int | jax.Array, resident: tuple, exchang
         family.staged(part, cotangents_ref.at[:, own])
     exchange.publish()
     dq_chunk = dq_strip_width(family, mine.size, q_slot.dtype)
-    if dq_chunk < mine.size or release_names:
+    if dq_chunk < mine.size or (release_names and release_names != ("douts",)):
         dv_acc = family.looped_products(dv_acc, weights_ref.transpose((1, 0)), do_slot.at[:, mine])
         dk_acc = family.looped_products(dk_acc, cotangents_ref.transpose((1, 0)), q_slot.at[:, mine])
         for name in release_names:
@@ -147,6 +167,24 @@ def _coop_step(walk: _Backward, share: int | jax.Array, resident: tuple, exchang
                                        (walk.program.tiles.block_q, mine.size))
             add_dq(q_first, dq)
         accumulators = (dk_acc, dv_acc)
+    elif release_names == ("douts",):
+        if family.products_overlap and not family.operands_in_registers and not walk.interpret:
+            family.products(dv_acc, weights_ref.transpose((1, 0)), do_slot.at[:, mine])
+
+            def release_and_dk():
+                family.settled(1)
+                slots.release("douts")
+                family.products(dk_acc, cotangents_ref.transpose((1, 0)), q_slot.at[:, mine])
+
+            _, dq = family.product_with(cotangents_ref, k_smem.at[:, mine],
+                                        (walk.program.tiles.block_q, mine.size), release_and_dk)
+        else:
+            dv_acc = family.products(dv_acc, weights_ref.transpose((1, 0)), do_slot.at[:, mine])
+            slots.release("douts")
+            dk_acc = family.products(dk_acc, cotangents_ref.transpose((1, 0)), q_slot.at[:, mine])
+            dq = family.product(cotangents_ref, k_smem.at[:, mine], (walk.program.tiles.block_q, mine.size))
+            accumulators = (dk_acc, dv_acc)
+        add_dq(q_first, dq)
     else:
         dq, accumulators = dq_and_dkv(walk, (dk_acc, dv_acc), weights_ref, cotangents_ref,
                                       q_slot.at[:, mine], k_smem.at[:, mine], do_slot.at[:, mine])
@@ -168,9 +206,9 @@ def _sixteen_step(walk: _Backward, share: int | jax.Array, resident: tuple, exch
     back by the cotangents' scale (`algebra.running_restored`) before its add."""
     k_smem = resident[0]
     family, tiles, consumers = walk.program.family, walk.program.tiles, walk.consumers
-    q_slot, do_slot = slots["queries"], slots["douts"]
     operands, own, mine, q_first = _share_scores(walk, share, resident, rows_of, coords_of, whole, index,
                                                  slots, masked=masked, whole_operands=True)
+    q_slot, do_slot = slots["queries"], slots["douts"]
     exchange.claim()
     with family.staged_together():
         for operand, left in enumerate(operands):
@@ -190,8 +228,11 @@ def _sixteen_step(walk: _Backward, share: int | jax.Array, resident: tuple, exch
                               (exchanged.at[2 * operand], exchanged.at[2 * operand + 1]))
               for operand, (acc, rhs) in enumerate(((dv_acc, do_slot.at[:, mine]),
                                                     (dk_acc, q_slot.at[:, mine])))]
-    for name in release_names:
-        slots.release(name)
+    if release_names:
+        if not walk.interpret:
+            family.settled(0)
+        for name in release_names:
+            slots.release(name)
     dq_chunk = dq_strip_width(family, mine.size, q_slot.dtype)
     if dq_chunk < mine.size:
         for col in range(0, mine.size, dq_chunk):
@@ -271,8 +312,8 @@ def _coop_launch(query, key, value, dout, peak, total, anchor, delta, key_index,
                                           shape=(block_q, own_k), tile_keys=block_k)
             mine = pl.ds(index * columns, columns)
             smem = out_smem.at[index]
-            dq_smem = smem.at[pl.ds(0, block_q)]
-            dkv_smem = smem.at[pl.ds(0, block_k)]
+            dq_smem = smem.at[:, pl.ds(0, block_q)] if smem.ndim == 3 else smem.at[pl.ds(0, block_q)]
+            dkv_smem = smem.at[:, pl.ds(0, block_k)] if smem.ndim == 3 else smem.at[pl.ds(0, block_k)]
 
             def add_dq(q_first, dq, span=mine):
                 family.added(dq, dq_ref.at[row, pl.ds(q_first, block_q), head, span], walk.interpret,
@@ -280,7 +321,8 @@ def _coop_launch(query, key, value, dout, peak, total, anchor, delta, key_index,
 
             release_names = (
                 ("queries", "douts", *streamed_statistics_order(stats_streamed, anchored=False))
-                if isinstance(family, mosaic_sm80.CpAsync) and stages == 1 else ())
+                if isinstance(family, mosaic_sm80.CpAsync) and stages == 1
+                else ("douts",) if out_buffers > 1 else ())
             if exponents:
                 step = functools.partial(_sixteen_step, walk, index, (k_smem, v_smem), exchanged,
                                          exponents[0], rows_of, coords_of, whole, add_dq, exchange,
@@ -306,6 +348,7 @@ def _coop_launch(query, key, value, dout, peak, total, anchor, delta, key_index,
         family.scheduled(consumers, consumer, producer)
 
     stages = min(program.tiles.stages, q_steps)
+    out_buffers = _coop_out_buffers(family, program.tiles, width, stages)
     # Its dQ the accumulator it adds into in place, the one shape its launch states and its zeros take.
     dq_shape = (batch, queries, heads, width)
     reduced = reducing(family, consumers, walk.reduces, scaled=staged_parts(query.dtype) > 1)

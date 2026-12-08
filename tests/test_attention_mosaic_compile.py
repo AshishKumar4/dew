@@ -1488,6 +1488,46 @@ def test_a_packed_d256_backward_derives_its_one_shared_keys_launch_spill_free_on
 
 
 @COMPILES_ON_CPU
+def test_sm90_shared_keys_backward_rings_dq_buffers_with_shallow_douts():
+    """On an H100 (`Wgmma`, `stages >= 2`) with chunked fp32 dQ adds, `attention_dkv_shared` allocates a
+    single-slot `douts` stream beside the multi-stage `queries` stream so its freed shared memory holds a
+    3-buffer `out_smem` ring (`(2, 3, 64, 32)`) and compiles spill-free across every judged build
+    (row 15735)."""
+    from dew.nn import programs
+
+    tokens, width = 1024, 256
+    spans = template.spans(tokens, tokens, 1, causal=True)
+    query = jax.ShapeDtypeStruct((1, tokens, 16, width), jnp.bfloat16)
+    key = jax.ShapeDtypeStruct((1, tokens, 4, width), jnp.bfloat16)
+    shapes = jax.tree.map(lambda leaf: jax.ShapeDtypeStruct(leaf.shape, leaf.dtype), _residuals(query.shape))
+
+    def backward(query, key, value, dout, residuals):
+        grads = attention_mosaic.backward(query, key, value, spans, None, dout, residuals=residuals,
+                                          accurate=False)
+        return grads.query, grads.key, grads.value
+
+    with generation.assumed("sm90"):
+        traced = jax.make_jaxpr(backward)(query, key, key, query, shapes).jaxpr
+        found = compile_mosaic_kernels(
+            [KernelCase("sm90-d256-coop", lambda: (backward, (query, key, key, query, shapes)))], "sm90")
+    failed = mosaic_failures(found)
+    assert not failed, "\n".join(failed)
+    for run in runs(found):
+        carried = [binary["kernel"] for binary in run.get("binaries", ())]
+        assert "attention_dkv_shared" in carried, (run["build"], carried)
+    smem_shapes = {
+        (tuple(inner.shape), inner.dtype)
+        for eq in programs.equations(traced)
+        if eq.primitive.name == "run_scoped"
+        for var in eq.params["jaxpr"].invars[len(eq.invars):]
+        if (inner := getattr(var.aval, "inner_aval", None)) is not None and hasattr(inner, "shape")
+    }
+    assert ((2, 3, 64, 32), jnp.dtype(jnp.float32)) in smem_shapes, smem_shapes
+    assert ((1, 64, 256), jnp.dtype(jnp.bfloat16)) in smem_shapes, smem_shapes
+    assert ((2, 64, 256), jnp.dtype(jnp.bfloat16)) in smem_shapes, smem_shapes
+
+
+@COMPILES_ON_CPU
 def test_a_causal_d256_shared_keys_backward_compiles_spill_free_at_64x64_on_an_a100():
     """A 256-wide causal bf16 shared-keys backward at 64x64 s1 on an A100 compiles spill-free across every
     judged build: running consumers in one shared walk without `per_role` duplication keeps each
