@@ -300,10 +300,6 @@ def rows_dir(root: Path, name: str, first: int, count: int) -> str:
     return str(directory)
 
 
-def just_index(record, rng):
-    return {"id": np.int32(record["index"])}
-
-
 @pytest.fixture(scope="module")
 def two_splits(tmp_path_factory) -> tuple[str, str]:
     root = tmp_path_factory.mktemp("mixture")
@@ -2244,8 +2240,6 @@ def test_a_finite_mixture_resumed_after_a_member_ends_reads_what_the_uninterrupt
             assert ids(resumed) == expected[step:]
         finally:
             resumed.close()
-
-
 
 
 @dataclasses.dataclass(frozen=True)

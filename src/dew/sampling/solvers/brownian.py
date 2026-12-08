@@ -150,8 +150,8 @@ def _path(state: _Brownian, points, shape, depth: int) -> tuple[tuple[jax.Array,
     position's tangent doubled at each level, overflowed over a narrow interval, and 0 times it read NaN);
     times the derivative of the point's position (`_position`) as a descent to it reads it, the interval's
     width aside (`_within`): so a slope the walk holds where it stands is the derivative a query there reads,
-    at the interval's ends too (train 1534's F4: at its top, the start of a walk from the schedule's first
-    time, the whole slope, twice a query's)."""
+    at the interval's ends too (at its top, where a walk from the schedule's first time starts, the slope
+    once, not twice)."""
     cells = _cells(state, points, shape, depth)
     span = state.high - state.low
     # The cell's width's square root, the bridge's over 2**(depth / 2), each factor a float32's.

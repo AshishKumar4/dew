@@ -152,7 +152,7 @@ class HeadedObjective(Objective[Loss, Effects]):
         read off what the head stores), and for a fused head where the model states neither, or where the
         whole head's columns were a split of them: the whole route gathers its vocabulary group's tokens,
         where the fused route gathers the table and scores the device's own tokens alone. What a fit search
-        prices a head's move from its whole logits by (`dew.training.planning.priced`; train 1406)."""
+        prices a head's move from its whole logits by (`dew.training.planning.priced`)."""
         if product is None:
             return None
         tokens, columns = whole

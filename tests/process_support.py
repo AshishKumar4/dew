@@ -498,15 +498,6 @@ def dew_train(directory, environment: Mapping[str, str], *arguments: str) -> Non
     assert finished.returncode == 0, f"--- stdout ---\n{finished.stdout}\n--- stderr ---\n{finished.stderr}"
 
 
-def logged_losses(run_directory) -> list[float]:
-    """The training losses a run in `run_directory` logged, in step order (its tracking's scalars,
-    `LocalTracker.scalars`)."""
-    from dew.training import LocalTracker
-
-    reports = LocalTracker(Path(run_directory) / "tracking").scalars()
-    return [values["train/loss"] for _, values in reports if "train/loss" in values]
-
-
 def raised(done: subprocess.CompletedProcess) -> dict[str, list[str]]:
     """The errors the processes of `done` ended with, by type, each with its messages: every traceback's
     closing line (Python's `Type: message` after its frames, a chained error's cause among them), read from

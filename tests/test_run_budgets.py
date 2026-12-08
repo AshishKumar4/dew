@@ -207,51 +207,10 @@ class Repeated:
         return tuple({"x": element["x"]} for _ in range(int(element["id"]) % 3 + 1))
 
 
-class Echoed(Pulled):
-    """`Pulled` over the rows its data step makes of each record (`Repeated`)."""
-
-    def data(self):
-
-        return ObjectiveData(train=(Repeated(),))
-
-
 CLOCKED_RECORDS = 18
 """A clocked run's records: their 36 rows fill five batches, two updates of two and a last window of one."""
 CLOCKED_END = PEAK / 4
 """Where a clocked run's rate ends, so its last update moves the weight too."""
-
-
-def clocked_fit(x, accumulation: int, *, directory=None, stop: Pause | None = None, log_every=1,
-                learning_rate=None, examples: int = CLOCKED_RECORDS, rollout=None):
-    """A run bounded to `examples` examples of `x`, read in order as a stream, whose objective makes
-    `id % 3 + 1` rows of each, under `Linear` from PEAK to CLOCKED_END, updating every `accumulation`
-    batches of BATCH rows, through `rollout` where given, checkpointed to `directory` where given: its
-    final state and its tracker."""
-    tracker = RecordingTracker()
-    ids = np.arange(1, CLOCKED_RECORDS + 1, dtype=np.int32)
-    chain = Pipeline(Memory({"x": x, "id": ids})).read("streamed")
-    optim = OptimConfig(optimizer=Adam(), schedule=learning_rate or Linear(peak_value=PEAK,
-                                                                           end_value=CLOCKED_END))
-    trainer = Trainer(Echoed(), optim, key=0, tracker=tracker, accumulation=accumulation,
-                      advanced=TrainerAdvanced(rollout=rollout),
-                      checkpoints=None if directory is None else Checkpoints(str(directory)))
-    return trainer.fit(chain.batch(BATCH), examples=examples, log_every=log_every, stop=stop), tracker
-
-
-class Thinned:
-    """An objective's expansion of each record into `id % 3` copies of its row, none of every third, read
-    after the bound."""
-
-    def flat_map(self, element):
-        return tuple({"x": element["x"]} for _ in range(int(element["id"]) % 3))
-
-
-class Thin(Pulled):
-    """`Pulled` over the rows its data step makes of each record (`Thinned`)."""
-
-    def data(self):
-
-        return ObjectiveData(train=(Thinned(),))
 
 
 def clocked_chain(x) -> Pipeline:

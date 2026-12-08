@@ -12,7 +12,7 @@ from typing import Literal
 import pytest
 
 from dew.data.text import HFTokenizer, least_tokens
-from dew.decision import Choice, Score
+from dew.decision import Choice
 from dew.decision.layout import SegmentLayout, Specials, State
 from dew.decision.slot_source import SlotSource
 
@@ -33,17 +33,6 @@ STATE = "I was charged twice this month, please refund one of them."
 TEAM = Choice("Which team should handle this?", {"billing": "Charges, refunds, invoices",
                                                   "technical": "App or site faults",
                                                   "fraud": "Suspected unauthorised use"})
-URGENCY = Score("How urgent is this?", ["Can wait", "Today", "Blocking the customer now"])
-CHOICE_PROMPT = (
-    "<|im_start|>system\nApply the question to the state. Choose exactly one of the listed options. Respond "
-    "with only its uppercase letter, with no explanation or reasoning.<|im_end|>\n<|im_start|>user\n<state>\n"
-    "I was charged twice this month, please refund one of them.\n</state>\n\nQuestion: Which team should "
-    "handle this?\n\nOptions:\nA. billing: Charges, refunds, invoices\nB. technical: App or site faults\nC. "
-    "fraud: Suspected unauthorised use\n\nAnswer with one letter: A, B, C.<|im_end|>\n<|im_start|>assistant\n"
-    "<think>\n\n</think>\n\n")
-"""The release's own render of a three-option choice (its `_render_prompt`, Qwen3.5's template)."""
-
-
 @pytest.fixture(scope="module")
 def qwen() -> HFTokenizer:
     return HFTokenizer(str(QWEN), local_files_only=True)

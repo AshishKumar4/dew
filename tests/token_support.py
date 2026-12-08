@@ -2,7 +2,6 @@
 
 import dataclasses
 import itertools
-import json
 from collections.abc import Iterable
 from pathlib import Path
 
@@ -76,54 +75,3 @@ def repeated_token_batch(vocabulary: int, rows: int, length: int, seed: int = 0)
     while True:
         yield batch
 
-
-def byte_level_tokenizer(directory: Path):
-    """A byte-level BPE over all 256 bytes, saved in `directory` and read back through
-    transformers: any text has a spelling, and a code point may split across tokens."""
-    from tokenizers import Tokenizer, decoders, models, pre_tokenizers
-    from transformers import PreTrainedTokenizerFast
-    from transformers.convert_slow_tokenizer import bytes_to_unicode
-
-    from dew.data.text import pin_tokenizer
-
-    alphabet = bytes_to_unicode()
-    backend = Tokenizer(models.BPE({alphabet[byte]: byte for byte in range(256)}, [], unk_token=None))
-    backend.pre_tokenizer = pre_tokenizers.ByteLevel(add_prefix_space=False)
-    backend.decoder = decoders.ByteLevel()
-    PreTrainedTokenizerFast(tokenizer_object=backend).save_pretrained(directory)
-    return pin_tokenizer(str(directory)).transformers()
-
-
-def wordpiece_tokenizer(directory: Path):
-    """A BERT-style WordPiece tokenizer over the lowercase letters and their continuations, saved
-    in `directory` and read back through transformers: [CLS] and [SEP] around each encoding, and a
-    decoder that joins a continuation to the word before it and spaces the words."""
-    from string import ascii_lowercase
-
-    from tokenizers import Tokenizer, decoders, models, pre_tokenizers, processors
-    from transformers import PreTrainedTokenizerFast
-
-    from dew.data.text import pin_tokenizer
-
-    specials = ["[PAD]", "[UNK]", "[CLS]", "[SEP]"]
-    pieces = [*specials, *ascii_lowercase, *(f"##{letter}" for letter in ascii_lowercase)]
-    vocabulary = {piece: index for index, piece in enumerate(pieces)}
-    backend = Tokenizer(models.WordPiece(vocabulary, unk_token="[UNK]"))
-    backend.pre_tokenizer = pre_tokenizers.BertPreTokenizer()
-    backend.decoder = decoders.WordPiece()
-    backend.post_processor = processors.BertProcessing(("[SEP]", 3), ("[CLS]", 2))
-    PreTrainedTokenizerFast(tokenizer_object=backend, unk_token="[UNK]", cls_token="[CLS]",
-                            sep_token="[SEP]", pad_token="[PAD]").save_pretrained(directory)
-    return pin_tokenizer(str(directory)).transformers()
-
-
-def export_byte_tokens(root: Path, documents: Iterable[str], *flags: str) -> Path:
-    """`documents` written as records under `root` and exported by `dew data export` as byte tokens,
-    each document ended by its EOS, into `root/tokens`, with the export's further `flags`."""
-    from dew._cli.main import main
-
-    records = root / "documents.jsonl"
-    records.write_text("".join(json.dumps({"text": text}) + "\n" for text in documents))
-    exported = root / "tokens"
-    assert main(["data", "export", str(records), str(exported), "--tokenizer", "byte", *flags]) == 0
-    return exported

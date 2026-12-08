@@ -20,7 +20,7 @@ from rl_support import TinyHead
 
 from dew.data import Loading, Memory, presets
 from dew.data.compile import compile
-from dew.data.preferences import IDS_KEY, pair_windows, window_shape, windows
+from dew.data.preferences import IDS_KEY, window_shape, windows
 from dew.objectives.base import Step
 from dew.objectives.rl import DPOObjective
 from dew.training import TrainerAdvanced
@@ -48,11 +48,6 @@ def pairs(seed=0):
     mask[:, :, :2] = 0
     mask[0, 1, 4:] = 0
     return ids, mask
-
-
-def pair_batch(seed=0):
-    """`pairs(seed)` as the windows a DPO run trains on."""
-    return pair_windows(*pairs(seed))
 
 
 # --- the source ------------------------------------------------------------------
