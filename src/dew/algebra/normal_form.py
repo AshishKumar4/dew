@@ -23,10 +23,10 @@ from jax.extend import core as jcore
 from jax.extend.core import primitives
 
 from dew.algebra import terms
-from dew.algebra.forms import aval, bound, meshed, softmax_stopped, typed
+from dew.algebra.forms import aval, meshed, softmax_stopped, typed
 from dew.nn.derivative_kinds import marked_call_p, stated_operation
 from dew.nn.float_bits import dtype_lossless_in
-from dew.nn.programs import SCALAR_FOLDED, called, entrywise, host_evaluated, live, on_host, own_preset
+from dew.nn.programs import SCALAR_FOLDED, bound, called, entrywise, host_evaluated, live, on_host, own_preset
 
 
 def canonical(closed: jcore.Jaxpr) -> jcore.Jaxpr:
