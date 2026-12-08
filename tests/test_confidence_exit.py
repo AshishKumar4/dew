@@ -117,6 +117,15 @@ def _variables(arm: str, seed: int):
     return jax.tree.unflatten(tree, [moved(leaf, key) for leaf, key in zip(leaves, keys, strict=True)])
 
 
+@functools.cache
+def _held_tasks(arm: str, dtype) -> tuple[Decide, Decide]:
+    """The arm's two tasks in `dtype` (`_tasks`), built once over its first draw's weights, each draw's own
+    weights read by their passes (`Decide._pass`'s `variables`): one program a shape however many draws."""
+    def cast(leaf):
+        return np.asarray(leaf, dtype) if np.issubdtype(np.asarray(leaf).dtype, np.floating) else leaf
+    return _tasks(arm, jax.tree.map(cast, _variables(arm, 0)), dtype)
+
+
 def _tasks(arm: str, variables, dtype=jnp.float32) -> tuple[Decide, Decide]:
     """The arm's task over its looped backbone, and the same weights' task over the loop's first pass."""
     model = _objective(arm, dtype).model
@@ -171,25 +180,26 @@ def test_a_confidence_exit_answers_each_row_at_its_first_pass_where_sure_and_its
     between its rows' least sure answers, the rows of a packed window stopping apart and a pass's windows
     padded by repeats."""
     requests = _requests()
-    rows = [row for laid in _tasks(arm, _variables(arm, 0))[0].rows(requests) for row in laid]
+    rows = [row for laid in _held_tasks(arm, jnp.float32)[0].rows(requests) for row in laid]
     assert len(rows) == len(requests)
 
     def draw(seed):
         # The threshold a draw's input, as an array the gate reads as it reads every input.
         variables = _variables(arm, seed)
-        _, once = _tasks(arm, variables)
-        threshold = _candidates(_least_sure(requests, rows, once._pass(once._planned(rows))))[0]
+        _, once = _held_tasks(arm, jnp.float32)
+        threshold = _candidates(_least_sure(requests, rows, once._pass(once._planned(rows), variables)))[0]
         return variables, np.asarray(threshold, np.float32)
 
     @as_given
     def stopped(variables, threshold):
-        looped, _ = _tasks(arm, variables)
-        return _answered(requests, rows, looped._pass(looped._planned(rows),
+        looped, _ = _held_tasks(arm, jnp.float32)
+        return _answered(requests, rows, looped._pass(looped._planned(rows), variables,
                                                       confidence_exit=ConfidenceExit(float(threshold))))
 
     def gated(variables, threshold, dtype):
-        looped, once = _tasks(arm, variables, dtype)
-        first, last = once._pass(once._planned(rows)), looped._pass(looped._planned(rows))
+        looped, once = _held_tasks(arm, dtype)
+        first = once._pass(once._planned(rows), variables)
+        last = looped._pass(looped._planned(rows), variables)
         sure = _least_sure(requests, rows, first) >= threshold
         return _answered(requests, rows, [alone if held else whole
                                           for alone, whole, held in zip(first, last, sure, strict=True)])
