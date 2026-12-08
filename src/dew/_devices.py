@@ -274,7 +274,7 @@ def unpartition_gpu_pool() -> None:
     all-to-all or a Mosaic kernel's symmetric operand
     (xla/service/gpu/gpu_memory_space_assignment.cc); Dew asks for none of
     them. With it off XLA serves that space from an allocator of its own, and
-    steps ran as fast on an A100 (a DiT and a decoder within 0.5%).
+    steps ran as fast on an A100 (a DiT and a decoder alike).
 
     `import dew` applies it before the process's first JAX computation, as it
     does `keep_roundings`, so a Trainer built without `prepare_process` (a

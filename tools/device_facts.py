@@ -2,7 +2,7 @@
 """A GPU's memory facts as its kernels meet them, measured rather than read off its datasheet (row 3612): the
 device seconds one kernel takes to stream N bytes from cold HBM, against N, and the read's fit `seconds =
 fixed + bytes / plateau` over them (a copy's points kept unfitted: its timed interval ends before its writes
-leave the L2, an RTX PRO 6000's fit a fixed time below zero, M-FS-113); the same read of an array the L2
+leave the L2, an RTX PRO 6000's fit a fixed time below zero); the same read of an array the L2
 holds, warm, and its fit over 4 MiB to half the L2, where a launch's floor no longer
 dominates it (the L2's plateau, the rate a tile's repeated reads meet: rows 12699, 14180); with the least
 kernel's seconds (a launch's floor on the device), and the wall
@@ -13,8 +13,8 @@ of one launch (row 3613's fixed costs of a launch and of the balanced tail's par
 
 Each point reads an array of N bytes once (its sum, `read`) or reads and writes it (`copy`), behind
 the eviction its program runs first (`cold`, `dew.telemetry.benchmark.behind`); CUPTI times the kernel alone,
-the median of `--repeats` after `--warmup`. An H200's read, measured so, ramps from 2.6 TB/s at 16.8 MB to
-4.5 at 805 MB over a 2.5-2.8 us fixed cost, which a peak bandwidth alone prices as free at small transfers.
+the median of `--repeats` after `--warmup`. An H200's read, measured so, ramps up with its size over a fixed
+cost of a few microseconds, which a peak bandwidth alone prices as free at small transfers.
 
 A chain is one program of N tiny kernels, each reading the last's output and held apart from it by an
 optimization barrier (so XLA fuses none), timed whole by the wall clock (`dew.telemetry.benchmark.samples`,
@@ -45,7 +45,7 @@ CHAINS = (1, 2, 4, 8, 16, 32, 64)
 
 L2_FITTED = 4 * 2 ** 20
 """The least warm read the L2's fit reads: below it a launch's floor holds the read (an RTX PRO 6000's
-256 KiB to 2 MiB reads all took 2.2 to 2.7 us, M-FS-113)."""
+reads up to 2 MiB all took about a launch's floor)."""
 
 ROUND_TRIPS = (16, 64, 256, 1024)
 """The rounds each hand-off kernel's two programs make, each one hand-off."""

@@ -811,8 +811,9 @@ def _counted(derive, calls: list, *, reading: str | None = None):
 def test_a_launchs_derived_config_is_read_from_the_store_a_start_before_kept(tmp_path):
     """A template's derivation of a launch's config (`base._kept_derivation`), run once and kept in the tuning
     store by what decides it, is read by a start after, its derivation unrun, the config the same: a
-    Qwen3.5-9B scoring program's pricing took 10 s of its 19 s lowering on every start, an attention census
-    108 s warm where 18.5 s with it (row 15392). Another context (a kernel choice held) derives it again."""
+    Qwen3.5-9B scoring program's pricing took about half its lowering on every start, an attention census
+    several times longer warm than with it (row 15392). Another context (a kernel choice held) derives it
+    again."""
     from dew.nn.kernels.templates import base
 
     op, ba, target, inputs, contexts, derive = _derivation_call()

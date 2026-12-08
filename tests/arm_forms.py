@@ -554,7 +554,7 @@ class _LibraryChecked(_Adapting):
     compile ahead where it holds one (`_Paired.executable`), else its program's (its `lower`, under its
     switches: `Unrewritten`'s, a twin's as written), once a signature; the gate's layers see through it
     (`_layers`), so its pairing is decided as the bare arm's (`_ynn_decided`). Its other attributes are the
-    arm's (row 14096, train 1472's review)."""
+    arm's (row 14096)."""
 
     def __init__(self, fn, mark: tuple[str, str], label: str):
         self.fn, self.mark, self.label, self.executables = fn, mark, label, {}
