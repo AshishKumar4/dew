@@ -109,10 +109,8 @@ def kernel(entry, *, out_type, grid: tuple, grid_names: tuple, warpgroups: int,
     launched = bodies.dependent(entry, interpret, prefetched=prefetched)
     built = launches.kernel(launched, name=name or family, out_type=outputs.structs(out_type), grid=grid,
                             grid_names=grid_names, num_threads=warpgroups, thread_name="wg",
-                            scratch_types=scratch,
-                            compiler_params=compiled,
-                            interpret=bodies.interpreted(interpret),
-                            kernel_name=report.named(name, model=model),
+                            scratch_types=scratch, interpret=bodies.interpreted(interpret),
+                            compiler_params=compiled, kernel_name=report.named(name, model=model),
                             cost_estimate=emission.built_with(cost), **clustered)
     return checked(built if interpret else emission.costed(built, cost), name or family,
                    compiled.min_blocks_per_sm, model_flops, moves=model is None or model.moves,
