@@ -422,7 +422,10 @@ CUTLASS_A100 = ("an A100-SXM4-40GB, role-swapped pairs: the template in aggregat
                 "forward on Qwen3-30B-A3B's, Mixtral's and GPT-OSS-20B's grouped MoE rows, and again when "
                 "re-timed")
 """The A100's grouped forward, which CUTLASS's launches hold (row 5623)."""
-CUTLASS_FORWARD = {'sm80': CUTLASS_A100}
+CUTLASS_A10 = ("an A10, XLA tuned on the GPU: the template behind CUTLASS's grouped forward on "
+               "Qwen3-30B-A3B's down and up and GPT-OSS-20B's up, their outputs bitwise alike")
+"""The A10's grouped forward, which CUTLASS's launches hold (row 15444)."""
+CUTLASS_FORWARD = {'sm80': CUTLASS_A100, 'sm86': CUTLASS_A10}
 """The generations whose grouped forward CUTLASS's launches hold, each with its receipt
 (`grouped_matmul._declared`)."""
 
