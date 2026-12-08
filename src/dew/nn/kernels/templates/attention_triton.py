@@ -155,15 +155,14 @@ def _eligible(ba: tokamax.BoundArguments, target: targets.GpuTarget) -> bool:
 
 def refused(spans: KeySpans, hooks: Hooks | None = None) -> Refusal | None:
     """Why this mainloop takes no call over `spans` under `hooks`, or None: probability dropout
-    (`Hooks.drop`), which it does not draw, the plain-JAX mainloop does (ledger row 1521); and a quantized
-    call's rounding (`Hooks.rounds`). A call's runs, several key intervals a query (`KeySpans`), it walks
-    as their block map's envelope, each entry masked by its runs (`within`), the rows' runs a block's
-    whole (`_run_spec`; row 4862: an fp32 decision fine-tune's runs fell to the plain-JAX mainloop's
-    programs one at a time)."""
+    (`Hooks.drop`), which the plain-JAX mainloop handles instead; and a quantized call's rounding
+    (`Hooks.rounds`). A call's runs, several key intervals a query (`KeySpans`), walk their block map's
+    envelope with each entry masked by its runs (`within`), holding the rows' runs as a block's whole
+    (`_run_spec`)."""
     del spans
     if hooks is not None and hooks.drop is not None:
         return Refusal('dropout', "the Pallas-Triton mainloop takes no probability dropout (the route runs a "
-                       "dropping call on the reference path, ledger row 1521)")
+                       "dropping call on the reference path)")
     if hooks is not None and hooks.rounds is not None:
         return Refusal('rounds', "the Pallas-Triton mainloop walks no maximum before its weights, so rounds "
                        "none (`Hooks.rounds`); the Mosaic and plain-JAX mainloops do")
@@ -497,7 +496,7 @@ class TritonForward(AttentionLaunch, Template[Tiles]):
     def certified_walk(self, ba: tokamax.BoundArguments, config
                        ) -> Callable[[tuple, dict], jax.Array | tuple[jax.Array, ...]] | None:
         """Its common op's walk alone at a call launching both, never `rare()`'s scaled op traced inside the
-        common op's certification (row 11648); none for a call of one op."""
+        common op's certification; none for a call of one op."""
         if len(self.launched_ops(ba.arguments["value"].dtype)) == 1 or not isinstance(config, Tiles):
             return None
 
@@ -564,7 +563,7 @@ class TritonForward(AttentionLaunch, Template[Tiles]):
         walk what the values' sums dropped beside them (`algebra.Partial.low`, fp32 values'), in a
         training walk the anchor's value row, `[block_q, Dv]` (`algebra.training_step`). It proposes: the
         GPU's assembler judges each config it derives (`tuning`'s `_certified`), so an fp32 call's products'
-        operands, which it does not count, step a wide call past its spilling tiles (row 6507)."""
+        operands, which it does not count, step a wide call past its spilling tiles."""
         rows, value = config.block_q, ba.arguments["value"]
         sums = 2 if algebra.compensates(value.dtype) else 1
         words = sums * rows * value.shape[-1] + rows * config.block_k
@@ -632,7 +631,7 @@ def _derived[T: (Tiles, BackwardTiles)](launch: Template[T], ba: tokamax.BoundAr
     pipes rather than tensor cores (an fp32 call's IEEE products, `kernel_dot`), prefer the largest tile
     allowing at least two resident programs per multiprocessor (`_resident`) to hide latency; tensor-core
     launches keep the largest legal tile. A launch where every four-warp tile down to `LEAST` spills falls
-    back to eight warps (row 6507); returns None if neither holds."""
+    back to eight warps; returns None if neither holds."""
     fp32 = _Staged.of(target, ba.arguments["query"].dtype, held).fp32
     for warps in (WARPS, 2 * WARPS):
         legal = [config for rows in (extent for extent in EXTENTS if held % extent == 0)
@@ -765,9 +764,9 @@ def _issued(a: jax.Array, b: jax.Array, *, interpret: bool, accurate: bool = Fal
     it, `a @ b` summed in fp32: a float32 left operand (the forms' weights and cotangents) against a 16-bit
     one narrowed by its parts, each scaled into the other's range and taken back after its product
     (`algebra.cotangent_product`: a cotangent past a 16-bit dtype's largest stays finite), as the hand steps
-    narrowed theirs, the `accurate` form's in its three parts (dK's cotangents in one bf16 part tied two
-    keys' dK the reference keeps 4 ulps apart, row 6302); a dQ walk's accurate form issues its parts
-    itself (`attention_program.accurate_sums`), each of the other's dtype already."""
+    narrowed theirs, the `accurate` form's in its three parts (one bf16 part loses resolution on dK's
+    cotangents); a dQ walk's accurate form issues its parts itself (`attention_program.accurate_sums`), each
+    of the other's dtype already."""
     def dot(x: jax.Array, y: jax.Array) -> jax.Array:
         if not interpret:
             return kernel_dot(x, y, interpret=False)

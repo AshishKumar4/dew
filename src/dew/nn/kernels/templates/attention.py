@@ -122,7 +122,7 @@ class KeySpans:
     default (a score hook that masks a row's every key empties it); where not, a call whose spans hide no
     logical key (the dispatch's call of no mask or of a finite fill, `dew.nn.attention.template_attention`;
     a banded call's copies of its keys, `attention_products.selected`), NaN, as the reference path's jax.nn
-    softmax reads it (`attention_algebra.Forward.massless_nan`, row 14116)."""
+    softmax reads it (`attention_algebra.Forward.massless_nan`)."""
 
     def per_query(self) -> "KeySpans":
         """These spans an interval a query (`per_span` 1)."""
@@ -641,9 +641,8 @@ def _block_map(spans: KeySpans, block_q: int, block_k: int) -> BlockMap:
                     _uniform_doc(spans.key_ids, block_k), block_q, block_k, ranges if runs else None)
 
 
-# A nested program (`dew.nn.nested.nested`): traced once per spans geometry and tile within a staged step, a
-# step's every launch over equal spans reading one map's program (row 6766: 188 traces, 35 s of a
-# block-sparse step's 124 s compile).
+# A nested program (`dew.nn.nested.nested`): traced once per spans geometry and tile within a staged step, so
+# every launch over equal spans shares one compiled map program.
 block_map = nested(_block_map, static_argnames=("block_q", "block_k"))
 
 
@@ -852,8 +851,8 @@ class Capped(FieldHook):
     its static facts serves every layer of one cap (`tuning.lowered_once`), and its call reads its cap
     alone, so one rebuilt each call shares its analysis (`FieldHook`). Of fp32 logits the quotient
     is the logits times the cap's fp32 reciprocal (`reciprocal`), the arithmetic every backend runs alike
-    and its gradient's too: a division by a constant is XLA:CPU's multiply by its reciprocal, not correctly
-    rounded (ledger 1402), and a kernel's division has no correctly rounded form every body lowers. Of any
+    and its gradient's too: a division by a constant is XLA:CPU's multiply by its reciprocal (not correctly
+    rounded), and a kernel's division has no correctly rounded form every body lowers. Of any
     other dtype, or a cap whose fp32 reciprocal is no finite nonzero number (a cap past fp32's range), the
     logits are divided by the cap in their own dtype."""
 
@@ -1459,7 +1458,7 @@ def reference(query: jax.Array, key: jax.Array, value: jax.Array, spans: KeySpan
     carried = jnp.where(jnp.isfinite(m0), jnp.exp(m0 - safe), 0)
     total = total0 * carried + jnp.sum(p, axis=-1)
     # A row of no mass of a call its spans do not exclude (`KeySpans.excluded`) reads NaN, its value and its
-    # derivative, as jax.nn's softmax reads it (`attention_algebra.Forward.massless_nan`, row 14116): its
+    # derivative, as jax.nn's softmax reads it (`attention_algebra.Forward.massless_nan`): its
     # sums over a NaN, which no other row's derivative meets.
     massless = (total == 0) if not spans.excluded and spans.keys > 0 and hooks.initial is None else None
 
@@ -1467,10 +1466,9 @@ def reference(query: jax.Array, key: jax.Array, value: jax.Array, spans: KeySpan
         # The weights narrowed to the values' dtype times the values, a query group's over its key head.
         # Values a caller widened (`rounded_to`), and an fp16 dropping call's, take their weights rounded
         # straight through, held wide, so the weights' and the values' cotangents are the wide product's
-        # (an fp16 dropping call's reached 8 x 2^15 before the small weight that takes it finite, inf in
-        # fp16, row 9506's gradients); where a dropping call's multiplier `bound` can take a weight past
-        # fp16's largest, at each row's power of two, as the kernels' scaled parts hold them
-        # (`attention_algebra.weights_parts`: a kept weight of 1 times a multiplier of 2^16).
+        # (an fp16 dropping call's product can otherwise exceed fp16's largest before scaling back); where a
+        # dropping call's multiplier `bound` can take a weight past fp16's largest, round at each row's
+        # power of two as the kernels' scaled parts hold them (`attention_algebra.weights_parts`).
         def product(grouped, operand):
             return float32_einsum("bhgqk,bkhd->bhgqd", grouped, operand, precision=REFERENCE_PRECISION,
                                   preferred_element_type=wide).reshape(batch, heads, queries, value.shape[-1])
@@ -1546,7 +1544,7 @@ def _narrowed_held(x: jax.Array, dtype) -> jax.Array:
 
 def saturated(x: jax.Array, finite_operands: jax.Array, dtype=None) -> jax.Array:
     """`x` saturated at `dtype`'s (default `x.dtype`'s) largest magnitude where `finite_operands` holds and
-    `|x|` passes it (rows 6882, 9519): one rule shared by `base2_maximum`, `raw_maximum`,
+    `|x|` passes it: one rule shared by `base2_maximum`, `raw_maximum`,
     `attention_algebra.quotient` and `held_mean`. A mean of finite values of `dtype` is within `dtype`'s
     largest, so one past it is its weights' or sums' rounding (narrowed to fp16 for their product, the
     weights round up by as much as 2^-11 of each where the denominator sums them unrounded, the mean of 1001
@@ -1717,11 +1715,9 @@ def kernel_dot(a: jax.Array, b: jax.Array, interpret: bool) -> jax.Array:
     """`a @ b` accumulated in fp32 as a template's Triton kernels issue it: bf16's and fp16's own product;
     for fp32 operands IEEE fp32 products, a contraction of blocks (`blocked`) summed a block at a time, each
     block's one chain, the blocks' sums added in order with each addition's rounding carried (`two_sum`) and
-    the carries added last, a non-finite sum's the plain one (`compensated_total`). One chain over the depth
-    held a GPU's fp32 decode step at 1.91 times the error of the reference path, whose one-query products
-    XLA reduces as a tree (its dot strength reduction), its blocks so 1.12; the template's fp32 gradients
-    1.56 to 1.69 times, so 0.83 to 0.92 (M-ET-75, rows 5414, 5404). Interpreted, the template's CPU
-    product (`interpreted_dot`)."""
+    the carries added last, a non-finite sum's the plain one (`compensated_total`). Blocking keeps fp32
+    decode and gradient products on par with XLA's tree-reduced reference dots instead of drifting along one
+    deep sequential chain. Interpreted, the template's CPU product (`interpreted_dot`)."""
     if interpret:
         return interpreted_dot(a, b)
     from dew.algebra.error import triton_dot
@@ -1735,8 +1731,8 @@ def kernel_dot(a: jax.Array, b: jax.Array, interpret: bool) -> jax.Array:
 
 def kernel_rows(a: jax.Array, b: jax.Array, interpret: bool) -> jax.Array:
     """Each row's `a · b` over the last axis as a Triton kernel forms D and the anchor's `v_c · dO`
-    (`attention_triton._dq_kernel`, rows 9113, 9114, 9610, 9611): `interpreted_rows` when interpreted, else
-    `FP32_BLOCK`-blocked TwoSum compensation matching `kernel_dot` on fp32 operands."""
+    (`attention_triton._dq_kernel`): `interpreted_rows` when interpreted, else `FP32_BLOCK`-blocked TwoSum
+    compensation matching `kernel_dot` on fp32 operands."""
     if interpret:
         return interpreted_rows(a, b)
     if a.dtype != jnp.float32 or b.dtype != jnp.float32 or not blocked(a.shape[-1]):
@@ -2102,7 +2098,7 @@ def value_shift(dout: jax.Array, value: jax.Array, hooks: Hooks) -> jax.Array:
     (`gradients` sums a shared one's parts across rows at their own scales, `raised_sum`). `dout` the
     launch's own cotangent (`launch_cotangent`): a query no key reaches asks for no shift. Within a row and
     head the shift is its keys' and queries' together: a query of small values beside a key at the format's
-    edge is taken beneath it too (row 12452), and a key head's for each of its query heads. Its sum taken at
+    edge is taken beneath it too, and a key head's for each of its query heads. Its sum taken at
     each factor's own largest binade, finite whatever their product."""
     batch, queries, heads, width = dout.shape
     kv_heads = value.shape[2]
@@ -2146,10 +2142,9 @@ def raised_sum(grad: jax.Array, shift: jax.Array, axes: tuple[int, ...], *, most
     shift = jnp.broadcast_to(shift, jnp.broadcast_shapes(shift.shape, (1,) * grad.ndim))
     axes = normalize_axis_tuple(axes, grad.ndim)
     # The sum is elementwise over every other axis: taken a slab of one of them at a time where its digits
-    # would hold more than `most` entries at once (`RAISED_ELEMENTS` where None; row 10694: a tile bias's
-    # gradient over 4 rows of 8 heads' 2048 x 2048 logits asked 5.47 GiB of an A100's 40 at once), along
-    # the kept axis whose divisors give the fewest slabs that fit (every slab of one size; the cap best
-    # effort where no axis's do).
+    # would hold more than `most` entries at once (`RAISED_ELEMENTS` where None, bounding peak scratch
+    # memory for wide tile-bias gradients), along the kept axis whose divisors give the fewest slabs that fit
+    # (every slab of one size; the cap best effort where no axis's do).
     most = RAISED_ELEMENTS if most is None else most
     kept = [axis for axis in range(grad.ndim) if axis not in axes and grad.shape[axis] > 1]
     if not kept or grad.size <= most:
@@ -2245,17 +2240,14 @@ def _initial_gradients(state: Initial, starts: tuple[jax.Array, jax.Array, jax.A
     # takes it; exactly 0 for a query that read only its state, whose output its maximum leaves unmoved.
     # Its weight before any product, as the launch takes it (`attention_gradient.refinement`).
     # Less D's rounded parts: a state that holds nearly all the weight has `starts[2]` and D equal in fp32
-    # where they differ by D's refinement alone (an fp16 call beside a state near fp32's largest, 4,094 of
-    # its maxima's gradients 0 in place of 1e-34, row 6302).
+    # where they differ by D's refinement alone.
     moved = (((starts[2] - delta) - low) - lost) * ((starts[1] * factor) * inverse)
-    # Its denominator's: D over T in one division, as the reference's derivative of its own division
-    # rounds it, not D times T's rounded inverse (row 2466: 1.5 to 1.66 times the reference's error from
-    # float64 at fp32 sums).
+    # Its denominator's: D over T in one division, matching the reference's rounding rather than multiplying
+    # D by T's rounded inverse.
     share = jnp.where(total > 0, delta / jnp.where(total > 0, total, 1.0), 0.0)
     # Its product with the state's factor, below fp32's least normal where the state's denominator is
     # large or its maximum lies far under the walk's, kept on a CPU, which flushes the share, the factor
-    # and their product: the factor as two normal halves `exp(d / 2)` (row 6302, 161 of a resumed
-    # state's denominators' gradients 0).
+    # and their product: split the factor as two normal halves `exp(d / 2)`.
     held = (total > 0) & jnp.isfinite(starts[0])
     half = jnp.where(held, jnp.exp(jnp.minimum(starts[0] - peak, 0.0) * 0.5), 0.0)
 

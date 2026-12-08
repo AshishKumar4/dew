@@ -1,7 +1,7 @@
 """What every launch of the attention template shares as the tuner sees it (`AttentionLaunch`): its hooks
 keyed by what each computes (`hook_program`) and its timing operands' spans whole (`spanned`). The template's
 own vocabulary (`templates.attention`: its spans, hooks, dtypes and arithmetic) defines no launch, so a model
-that reads it loads no launch machinery (row 5556: `import dew.config` loaded tokamax through it)."""
+that reads it loads no launch machinery (preventing `import dew.config` from pulling in tokamax)."""
 
 import math
 from collections.abc import Callable

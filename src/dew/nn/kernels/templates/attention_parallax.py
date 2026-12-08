@@ -50,18 +50,18 @@ product of one weight with one cotangent, value, key or query, is formed range-s
 is kept however far its factors lie apart; within one contraction (`dV = Σ w (1 - τ) g`, `dq`, `dk`, `dr`,
 `dk2`), terms whose magnitudes span more than fp32's range relative to the row's largest (an `e^-160`
 beside 1 under a cotangent of `2^127`) are held to the template's own attention and plain fp32 softmax
-attention, which lose them alike (no exponent tiers; row 14033). The shared dots, `r · k2` and `g · v`, are
+attention, which lose them alike (no exponent tiers). The shared dots, `r · k2` and `g · v`, are
 taken at one power a row over the pairs it sees (`_row_bounds`): its largest visible dot held below `2^125`
 (`HELD`, the headroom threshold), a visible dot more than fp32's range below that largest held to plain
-fp32's parity (row 14033); the row's power taken by its second query before its products, so an entry of
+fp32's parity; the row's power taken by its second query before its products, so an entry of
 `r` more than fp32's range below the row's largest visible dot past `2^125` flushes, as plain fp32's
-product overflows there (row 14033). Each value channel is taken
+product overflows there. Each value channel is taken
 to one power a tile over the keys its queries see (`_channel_powers`), the covariance's one `[Q, K] @
 [K, Dv]` contraction: a row's seen values more than fp32's range below another row's seen value of the same
 channel and key head are held to plain fp32's parity, and so is a row's: two of its live keys' values in
-one channel more than fp32's range apart, `2^127` beside `2^-120` (row 14033;
-rank-one key and channel scaling would still leave two channels of opposite extremes). Every higher
-order differentiates the dense reference (`reference`), whose tails read as the plain formula's (row 14007):
+one channel more than fp32's range apart, `2^127` beside `2^-120`
+(rank-one key and channel scaling would still leave two channels of opposite extremes). Every higher
+order differentiates the dense reference (`reference`), whose tails read as the plain formula's:
 a lifted term meets a tangent or cotangent at its own size, its power taken first (`_shifted`).
 
 It runs in XLA alone, with no Pallas mainloop launch."""
@@ -212,7 +212,7 @@ def _exp_scaled_tangent(primals, tangents):
     direction meets `z / 2` before the powers and a cotangent the powers first, so `2^120 · 2^-120` along
     `2^100` overflows where the reverse of `3 · 2^124` at `2^126 · 2^-124` does not, and a tiny `z`'s joint
     directions at fp32's extremes overflow before they cancel; a declared transpose (`generation.linear_map`)
-    read NaN past the second order of `attend` (row 14203)."""
+    read NaN past the second order of `attend`."""
     z, exponent, power = primals
     along_z, along_exponent, along_power = tangents
     tiny = _tiny(jax.lax.stop_gradient(z))
@@ -245,7 +245,7 @@ def _row_bounds(left: jax.Array, right: jax.Array, spans: KeySpans, tile: int) -
     none): a hidden key bounds nothing (its `2^127` took a visible pair's `2^-100 · 2^100` below fp32's
     least normal). One power a row: a visible pair's dot more than fp32's range below
     the row's largest visible dot past `2^125`, which plain fp32 forms as infinity, is held to plain fp32's
-    parity (row 14033)."""
+    parity."""
     def step(reached, index):
         start = index * tile
         seen = dense(spans, start + jnp.arange(tile))[:, None, None]
@@ -264,8 +264,7 @@ def _tiled(step: Callable, start, count: int):
     carry, first = step(start, 0)
     carry, rest = jax.lax.scan(step, carry, jnp.arange(1, count))
     # Each step's outputs fused into their stacking apart: XLA:CPU's instruction fusion of the first step's
-    # outputs into the concatenation left an int32 sentinel's bits in a float output (a dK of -0 read NaN,
-    # intermittently, row 14101).
+    # outputs into the concatenation otherwise leaves an int32 sentinel's bits in a float output.
     first, rest = jax.lax.optimization_barrier((first, rest))
     return carry, jax.tree.map(lambda one, more: jnp.concatenate([one[None], more]), first, rest)
 
@@ -386,7 +385,7 @@ def _channel_powers(value: jax.Array, mean: jax.Array, reach: jax.Array) -> tupl
     `[B, Hk, G, Q, K]`, each pair's `|w (t̂ - c)|` power, `_NONE` where none; `value` `[B, K, Hk, Dv]`): a
     key's term in a channel `|w (t̂ - c)| |v|` within fp32's span (`_SPAN`) of the channel's largest, a key
     whose every term lies below it bounding nothing (a key at `e^-1000` with a value of `2^127` erases no live
-    `2^-120`; one row's largest beside another's, row 14033); the power those
+    `2^-120`, nor one row's largest beside another's); the power those
     values and the rows' means (`mean` `[B, Hk, G, Q, Dv]`, of a row with a term) lie below (0 for a channel
     of none), as the values take it `[B, 1, Hk, Dv]` and as a row's mean does `[B, Hk, 1, 1, Dv]`."""
     keyed = jnp.moveaxis(jnp.max(reach, axis=(2, 3), initial=_NONE), 1, 2)[..., None]
@@ -442,7 +441,7 @@ product's before the power, so a lifted term keeps its product with a small valu
 do so before the power; a direction along `by` meets the terms at their
 own size (`_shifted_tangent`): equal logits, second products `[1, -1]`, values 0 along `[2^126, -2^126]`
 read the covariance's tangent `2^126`, where `2^60`-lifted terms met `2^125` before their `2^-60` and
-overflowed. Its tails' tangents so read as plain fp32's (row 14007)."""
+overflowed. Its tails' tangents so read as plain fp32's."""
 
 
 def merged(held: Moments, tile: Moments, powers: jax.Array) -> Moments:
@@ -855,7 +854,7 @@ def reference(query: jax.Array, second: jax.Array, key: jax.Array, second_key: j
     its power taken first (`_shifted`), and its `g · v` forms as the plain formula's does, so at a softmax
     tail under a large cotangent (`e^-128` under `2^127`) a derivative reads 0 or overflows where float64's
     is a normal fp32, as the plain fp32 formula's does, every order finite within its contract
-    (`test_parallax_holds_every_order`; row 14007); the walk's first derivative
+    (`test_parallax_holds_every_order`); the walk's first derivative
     (`derivative`) holds them."""
     scale = logit_scale(query.shape[-1], scale)
     keys = max(key.shape[1], 1)

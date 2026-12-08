@@ -268,7 +268,7 @@ def split_delta(others: jax.Array, own: jax.Array, others_total: jax.Array, tota
     multiplier = np.float32(dropped)
     over = jnp.where(normalized_rows(shift), 1.0, inverse(power2(total, -shift)))
     # The state's weight in one division: past 2^126 a total's inverse is subnormal, which flushes to 0,
-    # and the state's share of D about the anchor with it (row 2466).
+    # losing the state's share of D about the anchor.
     state_weight = jnp.where(total > 0, state_total / jnp.where(total > 0, total, 1.0), 0.0)
     cotangent = dout.astype(jnp.float32)
     anchor_value = anchor_value.astype(jnp.float32)
@@ -484,7 +484,7 @@ def dq_finish(sums: DqSums, prior: jax.Array, state_total: jax.Array, peak0: jax
     the keys (`keyed`): a query's dQ cancels across its keys exactly as its cotangents sum to 0, so the D it
     takes must be the one whose cotangents do, not the first pass's; the fast form leaves dQ at the first
     pass's (`dq_issued`). Returns dQ, the refined `D - c` rounded and what its rounding lost (`two_sum`: a
-    refinement below the rounded D's ulp, which an initial state's maximum's gradient reads, row 6302), the
+    refinement below the rounded D's ulp, which an initial state's maximum's gradient reads), the
     denominator, the keys' share of the weights, and the hook gradients; a row the forward read NaN for its
     lack of mass (its `prior` NaN, `algebra.nan_massless`) keeps its NaN denominator, which the dK/dV launch's
     weights take."""
@@ -554,9 +554,8 @@ def refinement(residual: jax.Array, mass: jax.Array, peak0: jax.Array, shares: t
     weight is taken whole before any product, so a state whose sums are near fp32's largest stays finite.
     Returns the refinement and what its sum's rounding lost (`two_sum`), each over the weights' total: where
     the first pass's D is an ulp off the state's term, that term takes the sum's leading bits and the keys'
-    residual falls below its ulp, the part an initial state's maximum's gradient is (`dq_finish`'s `lost`):
-    an fp16 call beside a state near fp32's largest read 0 there in 4 of its first 10 rows where the truth's
-    is about 1e-34, 1.6 times the reference's error once JAX 0.12.1's reference held no outlier (row 6302)."""
+    residual falls below its ulp, which is the part an initial state's maximum's gradient reads
+    (`dq_finish`'s `lost`)."""
     carried = jnp.where(peak0 == -jnp.inf, 0.0, jnp.exp(jnp.minimum(peak0 - peak, 0.0)))
     weight = (shares[0] * carried) * inverse(total)
     whole_residual, below = two_sum(residual, (shares[1] - (anchor + delta)) * weight)
