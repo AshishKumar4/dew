@@ -946,13 +946,13 @@ def _sources(index: fusion.Index, var: jcore.Var, reach: int) -> list[jcore.Var]
     """`var` and the values it is made from by up to `reach` equations of one operand each (a scale by a
     constant, a cast, a layout), farthest first: a value made from the body's constants and literals alone (a
     mask of iotas, a table it closed over, `_constants`) none of them."""
-    chain, current, constants = [var], var, _constants(index)
+    chain, current = [var], var
     for _ in range(reach):
         place = index.producer.get(current)
         if place is None:
             break
         operands = list(dict.fromkeys(atom for atom in index.jaxpr.eqns[place].invars
-                                      if isinstance(atom, jcore.Var) and atom not in constants))
+                                      if isinstance(atom, jcore.Var) and atom not in _constants(index)))
         if len(operands) != 1:
             break
         current = operands[0]

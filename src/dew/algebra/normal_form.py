@@ -595,7 +595,10 @@ def _pushed_transpose(equation: jcore.JaxprEqn, operand, widened: _Made, laid: _
             and jax.typeof(operand).sharding == out.sharding):
         return operand
     # Its inverse permutation, `inv[perm[k]] == k`.
-    inv = tuple(int(axis) for axis in np.argsort(perm))
+    inverse = [0] * len(perm)
+    for place, axis in enumerate(perm):
+        inverse[axis] = place
+    inv = tuple(inverse)
     if not _can_push_transpose(operand, inv, laid, entrywise_of, _Made()):
         return None
     made = _push_transpose(operand, perm, inv, widened, laid, entrywise_of, _Made())
