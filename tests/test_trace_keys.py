@@ -269,6 +269,39 @@ def test_a_refit_lowers_again_the_steps_its_first_fit_let_go_tracing_none(tmp_pa
     jax.tree.map(np.testing.assert_array_equal, again.variables, first.variables)
 
 
+def test_a_trace_kept_past_its_steps_release_holds_none_of_its_executables():
+    """A step's trace kept once its lowering is let go (`_candidates._detached`, a refit's to lower again)
+    holds none of the executables compiled from that lowering, its function gone, and lowers to the same
+    program: JAX keeps a lowering, and every executable compiled from it, while the jaxpr it lowered lives
+    (row 12131: the executables a kept lowering held filled a GPU outside XLA's pool)."""
+    import gc
+
+    import jax.numpy as jnp
+    from jax.extend.backend import get_backend
+
+    from dew.training import _candidates
+
+    def held() -> int:
+        gc.collect()
+        return sum("kept_step" in executable.hlo_modules()[0].name
+                   for executable in get_backend().live_executables())
+
+    def traced(x):
+        def kept_step(x):
+            return jnp.sin(x) * 2.0 + 1.0
+
+        return jax.jit(kept_step).trace(x)
+
+    step = traced(jnp.ones((8,)))
+    lowered = step.lower()
+    program = lowered.as_text()
+    # Compiled with options of its own, as Dew compiles a step (`compiling.targeted`).
+    compiled = lowered.compile({"xla_cpu_enable_fast_math": False})
+    kept = _candidates._detached(step)
+    del step, lowered, compiled
+    assert (held(), kept.lower().as_text() == program) == (0, True)
+
+
 @pytest.mark.mesh(devices=4)
 @pytest.mark.parametrize("branch", ["none", "taken", "another_platforms"])
 def test_a_step_keeps_its_trace_past_its_lowering_unless_it_calls_the_host(branch):

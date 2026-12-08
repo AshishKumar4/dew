@@ -259,8 +259,8 @@ def _kept(key: Hashable, candidate: Candidate, traced: _Traced | None) -> None:
 
 def _dropped(key: Hashable, *, lowerable: bool = False) -> None:
     """Let the step kept at `key` go, with its indexes, under `_KEEPING`; nothing where none is kept. Its
-    trace stays where `lowerable` (`_LOWERABLE`, the latest `KEPT_CANDIDATES`): a step let go for its
-    executables, whose trace holds none."""
+    trace stays where `lowerable` (`_LOWERABLE`, the latest `KEPT_CANDIDATES`), detached from its lowering
+    (`_detached`): a step let go for its executables, whose trace then holds none."""
     held = _CANDIDATES.pop(key, None)
     if held is None:
         return
@@ -272,14 +272,24 @@ def _dropped(key: Hashable, *, lowerable: bool = False) -> None:
         _BY_PROGRAM.pop(program, None)
     _BY_LOWERING.pop(id(candidate.lowered), None)
     if lowerable and traced is not None:
-        _LOWERABLE[key] = (dataclasses.replace(candidate, program=None), traced)
+        _LOWERABLE[key] = (dataclasses.replace(candidate, program=None),
+                           traced._replace(traced=_detached(traced.traced)))
         while len(_LOWERABLE) > KEPT_CANDIDATES:
             _LOWERABLE.popitem(last=False)
 
 
+def _detached(traced: jax.stages.Traced) -> jax.stages.Traced:
+    """`traced` over a jaxpr of its own, equal to its own, which lowers to the same program and holds none of
+    the executables compiled from `traced`'s lowerings: JAX keeps a lowering, and with it every executable
+    compiled from it, for as long as the jaxpr it lowered lives (its lowering cache, `pjit._pjit_lower`, is
+    keyed by the jaxpr object), so a trace kept over that jaxpr would keep them past the step's release."""
+    return jax.stages.Traced(traced._meta_tys_flat, {**traced._params, "jaxpr": traced.jaxpr.replace()},
+                             traced._in_tree, traced.out_tree, traced._consts, traced._fun_sourceinfo)
+
+
 class _Kept:
     """The kept traced steps as the process releases its programs (`options.held_until_release`, registered
-    as the first is kept): each dropped with the executables their lowerings key, and every trace kept."""
+    as the first is kept): each dropped with the executables their lowerings key, its trace too."""
 
     def released(self) -> None:
         with _KEEPING:
