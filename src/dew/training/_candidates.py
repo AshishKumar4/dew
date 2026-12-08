@@ -30,7 +30,7 @@ from dew.distributed.placement import Placement, Validation, allocated_bytes, pl
 from dew.held_updates import holds_back
 from dew.nn.backbones.looping import planned_gathering
 from dew.nn.kernels import tuning
-from dew.nn.kernels.generation import assumed, gpu_mesh
+from dew.nn.kernels.generation import Route, assumed, gpu_mesh
 from dew.nn.kernels.options import (
     compiler_options,
     held_context,
@@ -198,20 +198,52 @@ _BY_LOWERING: dict[int, Hashable] = {}
 _KEEPING = threading.Lock()
 
 
-def _kept(key: Hashable, candidate: Candidate) -> None:
-    """Keep `candidate` under `key` and its indexes, under `_KEEPING`, the oldest past `KEPT_CANDIDATES`
-    let go."""
+class _Traced(NamedTuple):
+    """A kept step's trace (`_candidate`'s untuned one) and the routes its dispatches reported as it traced:
+    what lowers the step again, its routes reported over the new lowering (`kernel_report`)."""
+
+    traced: jax.stages.Traced
+    routes: tuple[Route, ...]
+
+
+_TRACES: dict[Hashable, _Traced] = {}
+"""The trace of each kept step (`_CANDIDATES`) whose trace closes over no array (`_bufferless`), by its key:
+what it keeps once its lowering is let go (`_LOWERABLE`)."""
+_LOWERABLE: collections.OrderedDict[Hashable, tuple[Candidate, _Traced]] = collections.OrderedDict()
+"""The kept steps whose lowerings were let go (`forget_unplanned`, `forget_program`), the latest
+`KEPT_CANDIDATES`, each its candidate without its program and its trace: a candidate an equal trainer asks for
+again lowers it from its trace (`candidate_for`), tracing nothing. A trace holds its program's IR, its
+arguments' types and no array (`_bufferless`), so no executable, device buffer or host array outlives its
+step's release (row 12131)."""
+
+
+def _bufferless(traced: jax.stages.Traced) -> bool:
+    """Whether `traced` closes over no array: none of the values its trace captured (`closure_convert`'s
+    constants) is a device or host array, so keeping it keeps no buffer."""
+    constants, _ = traced.closure_convert()
+    return not any(isinstance(leaf, jax.Array | np.ndarray) for leaf in jax.tree.leaves(constants))
+
+
+def _kept(key: Hashable, candidate: Candidate, traced: _Traced | None) -> None:
+    """Keep `candidate` under `key` and its indexes, and its trace where it holds no buffer (`_TRACES`),
+    under `_KEEPING`, the oldest past `KEPT_CANDIDATES` let go."""
     _dropped(key)
+    _LOWERABLE.pop(key, None)
     _CANDIDATES[key] = candidate
     _BY_PROGRAM.setdefault(program_key(candidate.lowered), set()).add(key)
     _BY_LOWERING[id(candidate.lowered)] = key
+    if traced is not None and _bufferless(traced.traced):
+        _TRACES[key] = traced
     while len(_CANDIDATES) > KEPT_CANDIDATES:
         _dropped(next(iter(_CANDIDATES)))
 
 
-def _dropped(key: Hashable) -> None:
-    """Let the step kept at `key` go, with its indexes, under `_KEEPING`; nothing where none is kept."""
+def _dropped(key: Hashable, *, lowerable: bool = False) -> None:
+    """Let the step kept at `key` go, with its indexes, under `_KEEPING`; nothing where none is kept. Its
+    trace stays where `lowerable` (`_LOWERABLE`, the latest `KEPT_CANDIDATES`): a step let go for its
+    executables, whose trace holds none."""
     candidate = _CANDIDATES.pop(key, None)
+    traced = _TRACES.pop(key, None)
     if candidate is None:
         return
     program = known_program_key(candidate.lowered)
@@ -220,17 +252,23 @@ def _dropped(key: Hashable) -> None:
     if not keys:
         _BY_PROGRAM.pop(program, None)
     _BY_LOWERING.pop(id(candidate.lowered), None)
+    if lowerable and traced is not None:
+        _LOWERABLE[key] = (dataclasses.replace(candidate, program=None), traced)
+        while len(_LOWERABLE) > KEPT_CANDIDATES:
+            _LOWERABLE.popitem(last=False)
 
 
 class _Kept:
     """The kept traced steps as the process releases its programs (`options.held_until_release`, registered
-    as the first is kept): each dropped with the executables their lowerings key."""
+    as the first is kept): each dropped with the executables their lowerings key, and every trace kept."""
 
     def released(self) -> None:
         with _KEEPING:
             _CANDIDATES.clear()
             _BY_PROGRAM.clear()
             _BY_LOWERING.clear()
+            _TRACES.clear()
+            _LOWERABLE.clear()
 
 
 _KEPT = _Kept()
@@ -327,6 +365,17 @@ def candidate_for[LossT, EffectsT](stepping: Stepping[LossT, EffectsT], state: T
         stepping.shape.split, stepping.shape.prefetch, stepping.shape.examples, held_context())
     if key is not None:
         with _KEEPING:
+            lowerable = None if key in _CANDIDATES else _LOWERABLE.pop(key, None)
+        if lowerable is not None:
+            # Let go of its lowering, its trace kept (`_LOWERABLE`): lowered again, its routes reported over
+            # the new lowering, and kept as it was, tracing nothing.
+            unlowered, traced = lowerable
+            lowered = traced.traced.lower(lowering_platforms=platforms)
+            with _KEEPING:
+                held_until_release(_KEPT)
+                _kept(key, dataclasses.replace(unlowered, program=lowered,
+                                               kernels=kernel_report(traced.routes, lowered)), traced)
+        with _KEEPING:
             if (kept := _CANDIDATES.get(key)) is not None:
                 _CANDIDATES.move_to_end(key)
                 # Its links decide as its trace decided them: the key holds their figures (`held_context`).
@@ -336,8 +385,8 @@ def candidate_for[LossT, EffectsT](stepping: Stepping[LossT, EffectsT], state: T
                                            commit=_committed(stepping, kept, placement, replicated,
                                                              split, platforms),
                                            arguments=_arguments(kept, rows, mesh))
-    candidate = _candidate(stepping, shaped, rows, schedule, placement, replicated, split, narrow, mesh=mesh,
-                           platforms=platforms)
+    candidate, traced = _candidate(stepping, shaped, rows, schedule, placement, replicated, split, narrow,
+                                   mesh=mesh, platforms=platforms)
     candidate = dataclasses.replace(candidate, resident=resident, arguments=_arguments(candidate, rows, mesh))
     if key is not None:
         # Kept detached from this trainer: its batch as shapes, its inspection's step none (`_sampled`
@@ -346,7 +395,7 @@ def candidate_for[LossT, EffectsT](stepping: Stepping[LossT, EffectsT], state: T
             # Registered as it is published, under one lock, so no release clears the cache between them.
             held_until_release(_KEPT)
             _kept(key, dataclasses.replace(candidate, micro=_shapes(candidate.micro), sampled=None,
-                                           commit=None, spread=spread_axes()))
+                                           commit=None, spread=spread_axes()), traced)
     return candidate
 
 
@@ -360,13 +409,14 @@ def forget(lowered: jax.stages.Lowered) -> None:
 
 
 def forget_program(target: Hashable) -> None:
-    """Drop every step this process keeps for a trainer built anew (`candidate_for`) whose program is
-    `target` (`program_key`): one whose executable its run's compiler let go
-    (`dew.training.planning.HeldExecutables`), so no kept lowering holds its device code past that bound,
-    or which a guided compile supersedes (`forget`). By the program's own index, no other step read."""
+    """Drop every step this process keeps for a trainer built anew (`candidate_for`) whose program is `target`
+    (`program_key`): one whose executable its run's compiler let go (`dew.training.planning.HeldExecutables`),
+    so no kept lowering holds its device code past that bound, or which a guided compile supersedes
+    (`forget`). By the program's own index, no other step read; each one's trace kept to lower it again
+    (`_LOWERABLE`)."""
     with _KEEPING:
         for key in list(_BY_PROGRAM.get(target, ())):
-            _dropped(key)
+            _dropped(key, lowerable=True)
 
 
 def forget_unplanned(lowerings: Sequence[jax.stages.Lowered],
@@ -374,11 +424,13 @@ def forget_unplanned(lowerings: Sequence[jax.stages.Lowered],
     """Drop every step this process keeps for a trainer built anew (`candidate_for`) whose program is one of
     `lowerings` but `planned`'s (every one, where None), by the lowering itself: a search's losing and
     frontier rungs, whose lowerings key their executables while they live
-    (`dew.training.planning.FitSearch.released_unplanned`)."""
+    (`dew.training.planning.FitSearch.released_unplanned`). Each one's trace is kept to lower it again
+    (`_LOWERABLE`): a later fit in the process that asks for it, a refit or a resume after a refused plan,
+    traces none of them again."""
     with _KEEPING:
         for lowered in lowerings:
             if lowered is not planned and (key := _BY_LOWERING.get(id(lowered))) is not None:
-                _dropped(key)
+                _dropped(key, lowerable=True)
 
 
 def _sampled[LossT, EffectsT](stepping: Stepping[LossT, EffectsT], candidate: Candidate, batch: Batch,
@@ -435,9 +487,10 @@ def _rows_share(given: Batch) -> float:
 def _candidate[LossT, EffectsT](stepping: Stepping[LossT, EffectsT], state: TrainState, batch: Batch,
                                 schedule: Schedule, placement, replicated, split: int, narrow: bool, *,
                                 mesh: Mesh | AbstractMesh | None = None,
-                                platforms: tuple[str, ...] | None = None) -> Candidate:
+                                platforms: tuple[str, ...] | None = None) -> tuple[Candidate, _Traced | None]:
     """The step reading `batch` in `split` microbatches, lowered at the objective's current rung, with what
-    the fit check holds beside it. Each launch takes its derived config, but where the run measures configs
+    the fit check holds beside it, and its trace with the routes it reported (`_Traced`), None where the run
+    tunes its launches. Each launch takes its derived config, but where the run measures configs
     (`tune_kernels`), whose lowering settles them (`tune`). `mesh` and `platforms` lower it for other
     devices, untuned (`lowered_for`)."""
     settings = stepping.settings
@@ -494,6 +547,7 @@ def _candidate[LossT, EffectsT](stepping: Stepping[LossT, EffectsT], state: Trai
         lambda *arguments: noted(lambda: kept_trace(*arguments).lower(lowering_platforms=platforms)),
         *apart(prepared), given, part))
     tuned = settings.tune_kernels and platforms is None
+    traced = None
     if tuned:
         lowered, kernels = tuning.tune(lower, measure=True), lower.report()
     else:
@@ -501,13 +555,14 @@ def _candidate[LossT, EffectsT](stepping: Stepping[LossT, EffectsT], state: Trai
         made, found = routed(lambda: noted(lambda: kept_trace(*apart(prepared), given, part)))
         lowered = made.lower(lowering_platforms=platforms)
         kernels = kernel_report(found, lowered)
+        traced = _Traced(made, tuple(found))
     candidate = Candidate(micro, shapes, copies, shardings, prepared, held, built, lowered, kernels,
                           joined=max(joined, default=0), head_product=products[-1] if products else None,
                           traced=programs[-1] if programs else None, share=_rows_share(given))
     return dataclasses.replace(candidate, sampled=_sampled(stepping, candidate, batch, placement, replicated,
                                                            split, platforms),
                                commit=_committed(stepping, candidate, placement, replicated, split,
-                                                 platforms))
+                                                 platforms)), traced
 
 
 class Prepared(NamedTuple):

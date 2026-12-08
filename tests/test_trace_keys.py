@@ -246,6 +246,27 @@ def test_a_refit_on_a_sequence_split_mesh_reads_the_step_its_first_fit_traced():
         axis: link.spread for axis, link in first.items()}
 
 
+@pytest.mark.mesh(devices=8)
+def test_a_refit_lowers_again_the_steps_its_first_fit_let_go_tracing_none(tmp_path):
+    """A fit's steps let go of their lowerings once its plan settles (`forget_unplanned`: a losing rung's
+    executables freed) keep their traces, which close over no array, so a refit in the same process lowers
+    them again and traces no step (`_candidates._LOWERABLE`), its run as the first fit's."""
+    import run_kinds
+
+    from dew.telemetry.compiles import Compiles
+    from dew.training import _candidates
+
+    run = run_kinds.lm(tmp_path, drawn=False)
+    first = run_kinds.trained(run, tmp_path, "first")[0]
+    # Every step the first fit kept let go of its lowering, as a search lets go of its losing rungs'.
+    _candidates.forget_unplanned([kept.lowered for kept in list(_candidates._CANDIDATES.values())], None)
+    with Compiles("step") as compiles:
+        again = run_kinds.trained(run, tmp_path, "again")[0]
+    kinds = [program.kind for program in compiles.programs]
+    assert "traced" not in kinds and "lowered" in kinds, kinds
+    jax.tree.map(np.testing.assert_array_equal, again.variables, first.variables)
+
+
 def walk_programs(jaxpr) -> list:
     """Every forked walk's program (`recurrence_chunk._walk_once`'s nested `recurrence_walk`) a traced
     program calls, at any depth, as its calls hold them."""
