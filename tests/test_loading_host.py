@@ -150,22 +150,24 @@ def test_automatic_loading_sizes_its_workers_for_the_bytes_a_worker_holds():
 
 
 def slowed(row):
-    """`row` after 2 ms of Python, which a read's workers take off its step."""
-    time.sleep(0.002)
+    """`row` after 6 ms of Python, which a read's workers take off its step."""
+    time.sleep(0.006)
     return row
 
 
 def test_a_fit_reopens_its_automatic_read_in_the_workers_that_keep_up_with_its_timed_step():
     """A read automatic loading sized for a step of no time, a worker for each of a host's four CPUs, each
-    batch of eight records 16 ms of Python and the step far less: a fit reads it in one worker, which its
+    batch of eight records 48 ms of Python and the step far less: a fit reads it in one worker, which its
     steps wait on, until it has timed its step past its compiles, the waits on its batches apart from it and
     every step's log interval begun afresh; then reopens it at its position in as many as keep up with that
     step, ceil(P / step) + 1 of a batch's P seconds, at most the four, and reports so (`ReadTimed`): the
     processes it reads in, one until then, are as many as it reports after, and its parameters are those of
-    the run read in the process, the reopen exact. A step timed with its waits on the read would be the
-    read's 16 ms. The same records read relaxed from a Grain map that states no content identity cannot
-    reopen exactly, so that fit reads in the four workers automatic loading sized from its first step, three
-    more than the reopening read's one, and reports no reopen."""
+    the run read in the process, the reopen exact. A step timed with its waits on the read would be at least
+    the read's own P, each of its batches one worker's; the step timed apart from them is shorter, its
+    compute a few milliseconds on a shared host's slowest CPU against P's 48. The same records read relaxed
+    from a Grain map that states no content identity cannot reopen exactly, so that fit reads in the four
+    workers automatic loading sized from its first step, three more than the reopening read's one, and
+    reports no reopen."""
     import math
 
     import grain.python as pygrain
@@ -201,7 +203,7 @@ def test_a_fit_reopens_its_automatic_read_in_the_workers_that_keep_up_with_its_t
     tracker, opened = RecordingTracker(), processes()
     timed = fitted(automatic, tracker, opened)
     [reopened] = [value for _, value in tracker.artifacts if isinstance(value, ReadTimed)]
-    assert reopened.python_seconds > 0.016 > 2 * reopened.step_seconds, reopened
+    assert reopened.python_seconds > 0.048 and reopened.step_seconds < reopened.python_seconds, reopened
     assert reopened.workers == min(4, math.ceil(reopened.python_seconds / reopened.step_seconds) + 1)
     held = dict(opened.values)
     assert held[20] - held[6] == reopened.workers - 1, held
