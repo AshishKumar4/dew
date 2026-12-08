@@ -121,7 +121,7 @@ custom VJP's and JVP's forward and backward bodies, by the site's declared class
   `nn.precision`'s compensated and correctly rounded functions, the recurrence algebra's decay prefix and readout,
   `exact_gelu`, the grouped projection's widened sums, among them): both bodies
   are `Protected`. They exist to restructure math for accuracy, often at a cost (the decay prefix costs more time
-  for several times less error), so no compile-time rule undoes them. At dev time the generator searches the
+  for less error), so no compile-time rule undoes them. At dev time the generator searches the
   alternatives of a body declared as a stable form (`generate.StableForm`; today §1.5's two acceptance cases,
   no Numerics site's) and proposes one only where its sampled error meets the body's own (§1.5).
 - **Surrogate** (`Objective.with_gradients`' rules, node perturbation, the quantized convolution's

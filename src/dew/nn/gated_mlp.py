@@ -356,12 +356,12 @@ FUSED_CELLS: dict[tuple[str | None, tuple | None], tuple[Kernel[GatedCase], str]
                "faster than apart in forward and training, Check 1 green; row 1958"),
     ("sm90", ("NVIDIA GH200 480GB", jnp.dtype(jnp.bfloat16), (8192, 2560), (2560, 9216), (9216, 2560),
               (), ())): (
-        FUSED, "the 4B's MLP over 8,192 rows in bf16 on a GH200, nothing recomputed: paired gate/up, SwiGLU "
+        FUSED, "the 4B's MLP over 8,192 rows in bf16 on a GH200, nothing retained: paired gate/up, SwiGLU "
                "and plain down on par with apart in forward and training at no larger peak, Check 1 green; "
                "row 1958"),
     ("sm80", ("NVIDIA A100-SXM4-40GB", jnp.dtype(jnp.bfloat16), (8192, 2560), (2560, 9216), (9216, 2560),
               (), ())): (
-        WIDE, "the 4B's MLP over 8,192 rows in bf16 on an A100, nothing recomputed: the wide form, its "
+        WIDE, "the 4B's MLP over 8,192 rows in bf16 on an A100, nothing retained: the wide form, its "
               "derivative products in 16 bits, on par with apart in forward and training at no larger peak, "
               "Check 1 green; row 1958"),
 }
