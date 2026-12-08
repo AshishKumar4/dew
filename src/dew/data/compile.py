@@ -2284,10 +2284,10 @@ def _endless(chain: Pipeline) -> Pipeline:
     end, each other phase repeats at the place the chain's own repeat takes, its share of the chain's stages
     before the batch moved into it; a mixture whose members all read on is read as it is."""
     source = chain.source
-    if _repeats(chain):
-        return chain
     if not isinstance(source, Phases):
         return _repeated_before_batch(chain, unbatched=True)
+    if _repeats(chain):
+        return chain
     source = dataclasses.replace(source, pipelines=tuple(
         _repeated_before_batch(phase, unbatched=False) for phase in source.pipelines))
     at = _until(chain.stages, (BatchStage, TokenBudget))
