@@ -1,8 +1,7 @@
 """What a Mosaic GPU kernel's body says of its values before any count of it: each array's register layout
 as Mosaic GPU's layout inference assigns it (`layouts`), each integer scalar's residues (`congruences`), read
-through its scoped bodies, calls, conditionals and loops by one walk over two kinds of fact (`_propagated`).
-The work counter (`emission`) reads them: an array's lanes (a reduction's, an atomic store's) and a view's
-origin within an L2 sector."""
+through scoped bodies, calls, conditionals and loops by one walk over both kinds of fact (`_propagated`).
+The work counter (`emission`) reads them: an array's lanes and a view's origin within an L2 sector."""
 
 import collections
 import dataclasses
@@ -26,15 +25,14 @@ from dew.nn import programs
 
 
 def layouts(jaxpr, elementwise: frozenset, reductions: frozenset) -> "Layouts":
-    """Each array value of a Mosaic GPU kernel's body (`jaxpr`, its nested bodies' too) whose register layout
-    its provenance names, as Mosaic GPU's layout inference assigns it (row 12889): a warpgroup product's
-    accumulator (WGMMA's, `wgmma_accumulator_deref`; mma.sync's, `mma`'s by its split), a stated layout
-    (`layout_cast`, an inlined body's return types), a load's (`_Layouts.leaf`), an elementwise op's
-    operands' one layout, a reduction's its operand's reduced (`TiledLayout.reduce`), through scoped
-    bodies, calls, a conditional's agreeing arms, a loop's carries its trips keep or, entering with none,
-    yield (`_carried`) and any call's program (`programs.called`). A value of any other provenance is not
-    among them: its layout is inference's choice from its uses, which no rule here reads. Its `elementwise`
-    operations and its `reductions` the counting's (`emission`'s)."""
+    """Each array value of a Mosaic GPU kernel's body (`jaxpr`, nested bodies too) whose register layout its
+    provenance names, as Mosaic GPU's layout inference assigns it: a warpgroup product's accumulator
+    (`wgmma_accumulator_deref`; `mma`'s by its split), a `layout_cast`'s, an inlined body's declared return
+    layouts (`inline_mgpu`), a load's (`_Layouts.leaf`), an elementwise op's operands' one layout, a
+    reduction's its operand's reduced (`TiledLayout.reduce`), through scoped bodies, calls, a conditional's
+    agreeing arms, a loop's carries its trips keep or, entering with none, yield (`_carried`) and any call's
+    program (`programs.called`). Others are absent: inference picks theirs from uses no rule here reads.
+    `elementwise`, `reductions`: the counting's (`emission`'s)."""
     facts = _Layouts(elementwise, reductions, _stated(jaxpr))
     root, _ = facts.body(jaxpr, (None,) * len(jaxpr.invars))
     return root
@@ -43,8 +41,8 @@ def layouts(jaxpr, elementwise: frozenset, reductions: frozenset) -> "Layouts":
 def indexed(jaxpr, elementwise: frozenset) -> frozenset:
     """The arrays of a kernel's body (`jaxpr`, its nested bodies' too) its threads' places and constants alone
     decide: an `iota`'s, a scalar's or a constant's broadcast, and the `elementwise` operations over those and
-    scalars (a causal mask's coordinates and its comparisons with a row's bound), which ptxas holds as each
-    register's constant beside a thread's few lane terms, no array of registers (`liveness.words`)."""
+    scalars, which ptxas holds as each register's constant beside a thread's few lane terms, no array of
+    registers (`liveness.words`)."""
     held: set = set()
     for equation in programs.equations(jaxpr):
         primitive = equation.primitive
@@ -92,10 +90,9 @@ class Layouts(dict):
 
 def congruences(jaxpr) -> dict:
     """Each integer scalar of a kernel's body (`jaxpr`, its nested bodies' too) by the residues it may take,
-    `(offset, step)`: every value it holds is `offset` plus a multiple of `step` (a constant's step 0; a
-    program's row start `program_id * 64` steps by 64), through sums, differences, products and casts, a
-    loop's carries over every trip (a `fori_loop`'s counter steps by 1); a value of any other provenance is
-    not among them. A view's origin within an L2 sector reads its starts' (`emission._view`)."""
+    `(offset, step)`: every value it holds is `offset` plus a multiple of `step`, through sums, differences,
+    products, casts and a loop's carries over every trip; a value of any other provenance is not among them.
+    A view's origin within an L2 sector reads its starts' (`emission._view`)."""
     found: dict = {}
     _propagated(jaxpr, [None] * len(jaxpr.invars), found, _Congruences())
     return found
@@ -213,8 +210,8 @@ class _Congruences(_Facts[tuple[int, int]]):
         if (len(outs) != 1 or getattr(outs[0].aval, "shape", None) != ()
                 or not jnp.issubdtype(outs[0].aval.dtype, jnp.integer)):
             return [None] * len(outs)
-        # An integer of no residue its provenance names is any: 0 plus a multiple of 1 (a program's index, a
-        # quotient), whose product by a constant still steps by it.
+        # An integer of no residue its provenance names is any: 0 plus a multiple of 1, whose product by a
+        # constant still steps by it.
         given = [(0, 1) if fact is None else fact for fact in given]
         if primitive is lax.add_p or primitive is lax.sub_p:
             (a, s), (b, t) = given
@@ -331,8 +328,7 @@ def _nested(equation, given: list, found: MutableMapping, facts: _Facts, hint) -
         return _propagated(inner, given, found, facts)
     if primitive is lax.optimization_barrier_p:
         # Its operands themselves, one for one: the barrier orders, it holds each value as it is (its
-        # lowering's, Mosaic GPU's), so a load's layout reaches the atomic add after it (Train 1536's review,
-        # F5: an sm80 accumulator's sum barriered before its add raised `Unpriced`).
+        # lowering's, Mosaic GPU's), so a load's layout reaches the atomic add after it.
         return list(given)
     return facts.leaf(equation, given, hint)
 
@@ -347,13 +343,11 @@ def unrolled(params: Mapping) -> bool:
 def _looped(trip: Callable[[list, MutableMapping], list], entering: list, found: MutableMapping,
             facts: _Facts, trips: int | None, loop: Hashable) -> list:
     """A loop's carries' facts, `trip` one trip's yields given its carries' and where it notes its values':
-    over `trips` trips one after another where its lowering unrolls it whole, each noted in `found`; else at
-    the carries its trips agree on (`facts.carried`), searched over trips noting into a scratch layer over
-    `found`, then the body noted once at them, so no value of a trial's carries stands. The carries a `loop`
-    (its body and what its constants hold) agrees on from given entering ones are searched once an analysis
-    (`_Facts.converged`): a trip's yields read its carries and constants alone, so a loop nested in another's
-    trips, entered alike each trip of the outer search, is searched again for nothing; and a loop in a scratch
-    layer (another loop's search, `collections.ChainMap`) notes nothing, its layer dropped."""
+    over `trips` trips in turn where its lowering unrolls it whole, each noted in `found`; else at the carries
+    its trips agree on (`facts.carried`), searched noting into a scratch layer over `found`, then the body
+    noted once at them, so no trial's carries' value stands. A `loop`'s (its body and what its constants hold)
+    agreed carries from entering ones are searched once an analysis (`_Facts.converged`): a trip's yields
+    read its carries and constants alone; a loop in a scratch layer notes nothing, its layer dropped."""
     if trips is not None:
         carried = entering
         for _ in range(trips):
@@ -370,12 +364,10 @@ def _looped(trip: Callable[[list, MutableMapping], list], entering: list, found:
 
 def _carried(trip: Callable[[list], list], entering: list) -> list:
     """The layouts a loop's carries hold (`while_p`'s, `scan_p`'s), `trip` a trip's yields of its carries'
-    layouts and `entering` theirs as the loop starts: a carry entering with none its provenance names (a
-    splat's, a zero `broadcast_in_dim`'s, which Mosaic GPU lays out as its trips yield it: an accumulator a
-    walk's products fill), or with a load's default (`_Default`), takes the layout its trip yields, once; a
-    carry its trip yields in another layout than it holds holds none. Each pass adopts or drops a carry's
-    layout, never both twice, so passes stop by twice the carries' count (row 14289: an mma.sync walk's dQ
-    tile, an unrolled scan's carry from zeros, held no layout)."""
+    layouts and `entering` theirs on entry: a carry entering with none its provenance names (splats, zero
+    `broadcast_in_dim`s, which Mosaic GPU lays out as trips yield) or a load's default (`_Default`) takes the
+    layout its trip yields, once; a carry its trip yields in another layout than it holds holds none. Each
+    pass adopts or drops a carry's layout, never both twice, so passes stop by twice the carries' count."""
     carried = list(entering)
     adopted = [layout is not None and not isinstance(layout, _Default) for layout in entering]
     while True:

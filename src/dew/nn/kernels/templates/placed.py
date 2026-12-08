@@ -1,7 +1,7 @@
-"""tcgen05's placed mainloops (row 5368): a walk whose declared products (`mosaic.Product`) a role of their
-own issues, a step ahead of the consumers that read their results and give them their left operands, their
-accumulators in tensor memory (FlashAttention 4's structure), on the toolkit's tcgen05 rings
-(`mosaic_sm100.Tcgen05Rings`): the attention forward's rows (`ROWS`)."""
+"""tcgen05's placed mainloops: a walk whose declared products (`mosaic.Product`) a role of their own issues,
+a step ahead of the consumers that read their results and give them their left operands, their accumulators
+in tensor memory, on the toolkit's tcgen05 rings (`mosaic_sm100.Tcgen05Rings`): the attention forward's rows
+(`ROWS`)."""
 
 import dataclasses
 import functools
@@ -30,11 +30,10 @@ from dew.nn.kernels.templates.mosaic_sm100 import (
 @dataclasses.dataclass(frozen=True)
 class _PlacedSlots:
     """A consumer step's place where its family issues its products on a role of their own
-    (`Tcgen05Placed.walk`): its ordinal `n` in its walk (its signals' turn), the `turn` of its two tiles of
-    logits and weights it reads and writes (a constant: its walk's steps two a trip, a traced turn picks no
-    allocation), whether it is its walk's `first` (a constant: its first step peeled from the rest) and
-    whether `more` follow. It reads no ring slot (the issuing role does, `Tcgen05Placed.issuing`): a slot's
-    release is nothing and its value tile none, whose products the issuer issues."""
+    (`Tcgen05Placed.walk`): its ordinal `n` in its walk (its signals' turn), the constant `turn` of the two
+    tiles of logits and weights it reads and writes (the walk steps two a trip; a traced turn picks no
+    allocation), whether it is the walk's peeled `first` (a constant) and whether `more` follow. It reads no
+    ring slot (`Tcgen05Placed.issuing` does): its slot release is nothing and its value tile none."""
     n: Any
     turn: int
     first: bool
@@ -48,20 +47,15 @@ class _PlacedSlots:
 
 
 class Tcgen05Placed(Tcgen05Rings):
-    """tcgen05's rows (row 5368): a walk on tcgen05's 128-row products issued by a warp of their own
-    (`issuing`) a step ahead of the consumer warpgroup that reads them, a query row a thread in tensor
-    memory's own layout (`TMEM`): FlashAttention 4's structure, a walk's declared products
-    (`mosaic.Product`) placed on the issuing role. Each step the issuer issues the next key tile's logits
-    into one of two accumulators and, once the consumer gives the step's weights (written narrowed into one
-    of two tiles, tcgen05's TS operand), the weighted values onto the sums, which stay in tensor memory
-    across the walk (`accumulated`), rescaled there by the consumer a block of columns at a time; each
-    hand-off a signal of its own (the logits' `scored`, the weights' `weighed`, the sums' `summed`), waited
-    at its turn's phase, no commit of one behind a wait on another's barrier. Its products fill tcgen05's
-    128 lanes, where the chunks' 64-row products fill half (`CHUNKS`). Up to two consumer warpgroups
-    (`consumers`), each a query tile's walk over the program's one key walk, their products issued in turn
-    (`issuing`: FlashAttention 4's two softmax warpgroups, cuDNN's, each one's softmax under the other's
-    products), where tensor memory holds both's accumulators (`product_columns`); its loads the producer
-    warp's and its products the issuer warp's (`roles`)."""
+    """tcgen05's rows: a walk on tcgen05's 128-row products issued by their own warp (`issuing`) a step ahead
+    of the consumer warpgroup, a query row a thread in tensor memory's layout (`TMEM`), declared products
+    (`mosaic.Product`) on the issuing role. Each step the issuer issues the next key tile's logits into one
+    of two accumulators and, once the consumer writes the step's weights narrowed into one of two tiles, the
+    weighted values onto sums kept in tensor memory across the walk (`accumulated`), rescaled there by the
+    consumer; each hand-off its own signal (`scored`, `weighed`, `summed`) waited at its turn's phase, no
+    commit of one behind a wait on another's barrier. Up to two consumer warpgroups (`consumers`), each a
+    query tile's walk over the one key walk, products issued in turn, tensor memory holding both's
+    accumulators (`product_columns`); loads the producer warp's, products the issuer warp's (`roles`)."""
 
     name = "tcgen05.rows"
     places_on_role = True
@@ -124,9 +118,9 @@ class Tcgen05Placed(Tcgen05Rings):
                                   handoffs.Role("issuer", warp=True, weight=0)), floor=producer)
 
     def corrects(self, consumers: int, tmem_columns: int, tmem_limit: int) -> bool:
-        """Whether this launch places its sums' rescales on a dedicated `CORRECTION` warpgroup (rows 5368,
-        9788): derived from the launch's facts (`consumers == 1` and rounded TMEM allocation already capping
-        residency to 1 CTA/SM against `tmem_limit`, so joining `CORRECTION` costs zero residency)."""
+        """Whether this launch places its sums' rescales on a dedicated `CORRECTION` warpgroup: derived from
+        `consumers == 1` and the rounded TMEM allocation already capping residency to 1 CTA/SM against
+        `tmem_limit`, so joining `CORRECTION` costs zero residency."""
         if not (self.rescales_kept and consumers == 1 and 0 < tmem_columns <= tmem_limit):
             return False
         return tmem_limit // resources.tensor_memory_allocated(tmem_columns) <= 1
@@ -140,19 +134,17 @@ class Tcgen05Placed(Tcgen05Rings):
     def product_scratch(self, consumers: int, widths: tuple[int, ...], lefts: tuple = (),
                         ahead: tuple[int, ...] = (), sums: tuple[int, ...] = (),
                         together: tuple[int, ...] = (), tmem_limit: int | None = None) -> dict:
-        # A role's two turns of the one product it issues ahead, each its logits' accumulator (`LOGITS`) and
-        # over it the one left operand it is given (`WEIGHTS`, 16-bit two to a column): a turn's weights are
-        # written once its consumer has read the turn's logits whole into its registers, which they are
-        # formed from, and the turn's next logits issued after the product reading those weights, the tensor
-        # core taking its products in their issue order (FlashAttention 4's P over S, two consumers' turns
-        # and sums within 512 columns at 64 keys and width 128). Its one walk's sums kept across it (`SUMS`),
-        # its query tile in tensor memory where tensor memory holds it beside them (`QUERY`, 16-bit two to a
-        # column, so every key tile's logits product reads Q from tensor memory instead of re-reading shared
-        # memory, row 5368), and its hand-offs: the logits' (`scored`, two turns, the issuer's commit), the
-        # weights' (`weighed`, two, the consumer's threads, their tensor-memory stores ordered before the
-        # products that read them), the sums' (`summed`, two, the commit: a turn's weighted values, the
-        # product that last read the turn's weights, `accumulating`), and the query's (`q_ready`, one turn,
-        # where `QUERY` is held). The products it places are those alone (`placed_products`).
+        # A role's two turns of the product it issues ahead, each its logits' accumulator (`LOGITS`) and
+        # over it its one left operand (`WEIGHTS`, 16-bit two to a column): a turn's weights are written once
+        # its consumer has read the turn's logits whole into its registers, and the turn's next logits issued
+        # after the product reading those weights, the tensor core taking its products in their issue order.
+        # Its walk's sums kept across it (`SUMS`); its query tile in tensor memory where tensor memory holds
+        # it beside them (`QUERY`, 16-bit two to a column), so each key tile's logits product reads Q from
+        # tensor memory, not shared memory. Hand-offs: the logits' (`scored`, two turns, the issuer's commit),
+        # the weights' (`weighed`, two, the consumer's threads, their tensor-memory stores ordered before the
+        # products that read them), the sums' (`summed`, two, the commit of the product that last read the
+        # turn's weights, its weighted values, `accumulating`), and the query's (`q_ready`, one turn, where
+        # `QUERY` is held). The products it places are those alone (`placed_products`).
         del widths, together
         ((logits,), (kept,)) = ahead, sums
         left, *query_left = lefts
@@ -225,11 +217,10 @@ class Tcgen05Placed(Tcgen05Rings):
         # The step's weights given the issuer: written narrowed into their turn's tile once the weighted
         # values that last read it are done (two steps back, `summed` at that turn), the sums taken by the
         # step's factor in place a block of columns at a time where its product adds onto them (`declared`'s
-        # `accumulate`) once the step before's weighted values are done, both published together
-        # (`weighed`); the walk's first step rescales nothing (its sums are the issuer's first product's,
-        # fresh). A step whose factor moves no row (`Taken.moves`, no row's maximum moved) waits on no product
-        # of the step before: its softmax runs under that step's weighted values, where waiting on them
-        # before every step's weights held its chain behind them.
+        # `accumulate`) once the step before's weighted values are done, both published together (`weighed`);
+        # the walk's first step rescales nothing (its sums are the issuer's first product's, fresh). A step
+        # whose factor moves no row (`Taken.moves`, no row's maximum moved) waits on no product of the
+        # step before: its softmax runs under that step's weighted values.
         del inline
         _, weighed, summed = self._signals()
         adds = declared is not None and declared.accumulate
@@ -315,10 +306,10 @@ class Tcgen05Placed(Tcgen05Rings):
         return carry, kept
 
     def correcting(self, lo, hi, value_width: int) -> None:
-        """The correction warpgroup's walk of steps `lo + 1` to `hi` (row 5368): awaits each step's rescale
-        factor from the softmax warpgroup (`factor_ready`), rescales `SUMS` in tensor memory once the
-        previous step's weighted values are done (`summed`) where any row's factor differs from 1, and
-        publishes `weighed` to the issuer. Factor-slot reuse is retired by `summed(n - 2)` on the consumer."""
+        """The correction warpgroup's walk of steps `lo + 1` to `hi`: awaits each step's rescale factor from
+        the softmax warpgroup (`factor_ready`), rescales `SUMS` in tensor memory once the previous step's
+        weighted values are done (`summed`) where any row's factor differs from 1, and publishes `weighed`
+        to the issuer. Factor-slot reuse is retired by `summed(n - 2)` on the consumer."""
         count = hi - lo
         _, weighed, summed = self._signals(0)
         factor_ready, factors = self._correction_signals()
@@ -355,10 +346,9 @@ class Tcgen05Placed(Tcgen05Rings):
         # once for every consumer's logits, fresh into each one's turn's accumulator, then its value slot once
         # for each one's weighted values onto its sums as it gives the step's weights (its logits' turn free
         # then: it read it before giving the step before's weights), but at its walk's first step, whose sums
-        # are its product's alone. Consumers' own steps `reaches` (each a query tile's keys, a causal walk's
-        # longer the later the tile) within the program's `lo` to `hi`: a consumer's products issued at its
-        # own steps alone, at its own turn's parity, two consumers' query tiles of 128 rows over one key
-        # walk in turn (FlashAttention 4's ping-pong of two softmax warpgroups).
+        # are its product's alone. Consumers' own steps `reaches` within the program's `lo` to `hi`: a
+        # consumer's products issued at its own steps alone, at its own turn's parity, two consumers' query
+        # tiles of 128 rows over one key walk in turn.
         scores, weighted = placed_products(products)
         keys, values = streams[scores.right], streams[weighted.right]
         served = range(len(lefts))
@@ -400,8 +390,8 @@ class Tcgen05Placed(Tcgen05Rings):
             keys.release(ring)
 
         def weigh(index, turn: int) -> None:
-            # The value slot awaited after one consumer's weights, as ever, and before many consumers' (each
-            # its own wait at its own step).
+            # The value slot, awaited after a single consumer's weights and before multiple consumers'
+            # (each waits at its own step).
             ring = values.turn(index - first)
             right = None if len(lefts) == 1 else values.acquire(ring)
             for consumer in served:
@@ -427,8 +417,8 @@ class Tcgen05Placed(Tcgen05Rings):
 
     def stored_row(self, vector: jax.Array, smem) -> jax.Array:
         """`vector` `[rows]` in the epilogue's row layout (`STORED.reduce(1)`), relayed through `smem` once
-        so `stored` scales each read-out block in registers instead of writing the whole sums back to tensor
-        memory and reading them again (row 5368)."""
+        so `stored` scales each read-out block in registers rather than round-tripping the sums through
+        tensor memory."""
         smem[...] = vector
         plgpu.commit_smem()
         return plgpu.load(smem, layout=STORED.reduce(1), optimized=False)
@@ -436,9 +426,8 @@ class Tcgen05Placed(Tcgen05Rings):
     def stored(self, parts, views, *, smem, wait: bool = True) -> None:
         # Sums kept past the walk (`mosaic.Kept`), each in turn, read out a swizzle tile of columns at a time
         # in the epilogue's layout (`STORED`), taken by their scale in registers (`stored_row`) into `smem`,
-        # and stored a stage of columns at a time (the whole where `smem` holds them, CUTLASS's sub-tiled
-        # epilogue where it is narrower), avoiding a full TMEM write-back and re-read; every other part as a
-        # register family's.
+        # and stored a stage of columns at a time (the whole where `smem` holds them, sub-tiled where it is
+        # narrower), avoiding a full TMEM write-back and re-read; every other part as a register family's.
         if not any(isinstance(part, mosaic.Kept) for part in parts):
             return super().stored(parts, views, smem=smem, wait=wait)
         dtype, stage = smem.dtype, smem.shape[1]
@@ -486,9 +475,8 @@ def correction_roles(family: mosaic.Family, consumers: int, tmem_columns: int,
 
 def placed_products(products: Sequence[mosaic.Product]) -> tuple[mosaic.Product, mosaic.Product]:
     """The two products of a walk tcgen05's rows place (`Tcgen05Placed.issuing`), FlashAttention 4's: the
-    logits, fresh each step from a tile of the program's and issued a step ahead (`mosaic.Product.ahead`),
-    and the weighted values onto the sums across the walk, their left the weights the consumer gives;
-    a walk declaring any other products raises."""
+    logits, fresh each step from a program tile, issued a step ahead (`mosaic.Product.ahead`); the weighted
+    values onto the sums across the walk, their left the consumer's weights; any other products raise."""
     ahead = [product for product in products if product.ahead]
     given = [product for product in products if product.left is None and not product.ahead]
     if not (len(products) == 2 and len(ahead) == len(given) == 1 and ahead[0].left is not None
@@ -508,12 +496,11 @@ def _rescaled(family: Tcgen05Placed, acc: Accumulator, scale: Callable[[jax.Arra
 
 def issued(score: Callable, weigh: Callable, lo, hi) -> tuple[rings.Loop, ...]:
     """The issuer's walk of steps `lo` to `hi` (`Tcgen05Placed.issuing`) as the loops it runs in turn
-    (`rings.Loop`), each step's next logits `score(index + 1, turn)` before its weighted values
-    `weigh(index, turn)`, each at its turn (a step's place among its two tiles, its parity) a constant: the
-    first step's with its own logits too, then two steps a trip, an odd count's step before its last, and
-    the last's weighted values alone. Each step's weighted values marked (`mosaic.stepped`): a count of its
-    work by emission reads a step a mark, the first step's two logits and the last's none its steady
-    step's (`emitted.Role.step`, the mean of its loops)."""
+    (`rings.Loop`): each step's next logits `score(index + 1, turn)` before its weighted values
+    `weigh(index, turn)`, its turn (its parity among its two tiles) a constant; the first step with its own
+    logits too, then two steps a trip, an odd count's step before its last, the last's weighted values alone.
+    Each step's weighted values marked (`mosaic.stepped`) so a count of work by emission reads a step a mark,
+    the first step's two logits and the last's none read as its steady step's (`emitted.Role.step`)."""
     count = hi - lo
     ((weigh, _, _),) = mosaic.stepped(((weigh, lo, hi),))
 
@@ -553,9 +540,7 @@ ROWS = Tcgen05Placed()
 COMPUTE = 2
 """The compute warpgroups of tcgen05's keys first (`Tcgen05KeysFirst`), taking a walk's steps in turn
 (FlashAttention 3's ping-pong): one warpgroup is a warp on each of a multiprocessor's four schedulers, whose
-latencies no other warp hides, and it waits for each step's products (a B200's dK/dV at Qwen3-8B's 2 x 4096
-under ncu with one: 30.7% of its issue slots busy, its polls of the products' barriers 8% of the kernel's
-stall samples; et4839n)."""
+latencies no other warp hides, and it waits for each step's products."""
 
 TURNS = 2
 """The turns of a walked placement's fresh products (`Tcgen05Walked`), a step's parity: the step its compute
@@ -571,12 +556,11 @@ across the walk (keys first dK and dV, queries first dQ)."""
 
 @dataclasses.dataclass(frozen=True)
 class WalkedProducts:
-    """The products of an attention backward's walk tcgen05 places (`walked_products`), FlashAttention 4's
-    backward's: the scores and their cotangents (`ahead`), fresh each step from the program's resident tiles
-    and issued a step ahead; the products onto sums kept across the walk (`kept`), each its left the
-    narrowed turn of an ahead product its compute warpgroup gives (tcgen05's TS form: keys first dV `+= Pᵀ
-    dO` and dK `+= dSᵀ Q`, queries first dQ `+= dS K`); and a fused keys-first walk's dQ `= dS K`
-    (`fused`), fresh each step, its left staged in shared memory, its right the resident keys."""
+    """The products an attention backward's walk tcgen05 places (`walked_products`), FlashAttention 4's:
+    the scores and their cotangents (`ahead`), fresh each step from resident tiles, issued a step ahead; the
+    products onto sums kept across the walk (`kept`), each its left the narrowed ahead product its compute
+    warpgroup gives (tcgen05's TS form); and a fused keys-first walk's dQ `= dS K` (`fused`), fresh each
+    step, its left staged in shared memory, its right the resident keys."""
 
     ahead: tuple[mosaic.Product, ...]
     kept: tuple[mosaic.Product, ...]
@@ -639,23 +623,21 @@ def walked_swizzles(products: Sequence[mosaic.Product], dtype, walked: int) -> d
 def ahead_alone(products: Sequence[mosaic.Product]) -> tuple[str, ...]:
     """The streams of a walk tcgen05 places (`walked_products`) that its products issued ahead alone read:
     each step's slot given back by their commit, a step before the next step's are issued (`issued`), so one
-    slot holds the stream (keys first the logits' queries, queries first the values: at width 256 a second
-    slot of the keys-first walk's logits passed a B200's block, et-walked-d256)."""
+    slot holds the stream (keys first the logits' queries, queries first the values; at width 256 a second
+    slot of the keys-first walk's logits passes a B200's block)."""
     read = {product.right for product in products if not product.ahead}
     return tuple(dict.fromkeys(product.right for product in products
                                if product.ahead and product.right not in read))
 
 
 class Tcgen05Walked(Tcgen05Placed):
-    """tcgen05's walked placements (row 4839): an attention backward launch's walk on tcgen05's 128-row
-    products, its resident side a row each (keys first a key, queries first a query), issued by a warp of
-    their own (`issuing`), FlashAttention 4's backward's structure. Each step the issuer issues the next
+    """tcgen05's walked placements: an attention backward launch's walk on tcgen05's 128-row products, its
+    resident side a row each, issued by their own warp (`issuing`). Each step the issuer issues the next
     step's scores and their cotangents (`WalkedProducts.ahead`) into the step's turn (`TURNS`) and, once the
-    compute warpgroup whose step it is (`consumers` of them, taking the steps in turn) gives their kept
-    products' lefts (written narrowed over the turn's own columns, FlashAttention 4's `P` over `S`), those
-    products onto the sums that stay in tensor memory across the walk (`kept_sums`, `accumulated`); each
-    stream's slot given back by the commit of the step's last product that reads it. Each hand-off a signal
-    of its own (the scores' `scored`, the given lefts' `formed`, the walk's end `finished`)."""
+    step's compute warpgroup (`consumers`, in turn) gives their kept products' lefts (written narrowed over
+    the turn's own columns), those products onto the sums in tensor memory across the walk (`kept_sums`,
+    `accumulated`); each stream's slot given back by the commit of the step's last product reading it. Each
+    hand-off its own signal (the scores' `scored`, the lefts' `formed`, the walk's end `finished`)."""
 
     rescales_kept = False
     # Its compute warpgroups' count the walked launch's own (`MosaicBackward`), not the forward rows' two.
@@ -765,10 +747,10 @@ class Tcgen05Walked(Tcgen05Placed):
                 reads_ahead: tuple[str, ...] = (), deferred: Sequence[str] = (),
                 drain: Callable | None = None) -> tuple[C, tuple]:
         # A compute warpgroup's steps of the walk's one segment, those whose ordinal is its own among the
-        # `consumers` (its role `mosaic.ROLE`), a trip the steps of `TURNS` in turn that are its (each turn a
-        # constant: a traced turn picks no allocation), each at its ordinal (its signals' turn), past the
-        # walk's end not taken (`rings.taken`), and marked (`mosaic.stepped`); then the issuer's last
-        # products awaited (`finished`), whose sums the epilogue reads, zeros where the walk has no step.
+        # `consumers` (its role `mosaic.ROLE`): a trip over `TURNS` in turn (each turn a constant: a traced
+        # turn picks no allocation), each step at its ordinal (its signals' turn), past the walk's end not
+        # taken (`rings.taken`), and marked (`mosaic.stepped`); then the issuer's last products awaited
+        # (`finished`), whose sums the epilogue reads, zeros where the walk has no step.
         if reads_ahead or deferred or drain is not None:
             raise NotImplementedError(f"{self.name} issues its products on a role: none read early or late")
         del streams, first, in_flight, unrolled, products
@@ -923,9 +905,9 @@ def walked(family: mosaic.Family) -> "Tcgen05Walked":
 
 
 class Tcgen05KeysFirst(Tcgen05Walked):
-    """tcgen05's keys first (row 4839): the attention backward's dK/dV walk placed (`Tcgen05Walked`), a key a
-    row, its steps a tile of queries each, its two compute warpgroups (`COMPUTE`) taking them in turn, dK and
-    dV kept (keys first `Sᵀ = K Qᵀ` and `dPᵀ = V dOᵀ` ahead, dV `+= Pᵀ dO` and dK `+= dSᵀ Q`)."""
+    """tcgen05's keys first: the attention backward's dK/dV walk placed (`Tcgen05Walked`), a key a row,
+    its steps a tile of queries each, its two compute warpgroups (`COMPUTE`) taking them in turn, dK and dV
+    kept (keys first `Sᵀ = K Qᵀ` and `dPᵀ = V dOᵀ` ahead, dV `+= Pᵀ dO` and dK `+= dSᵀ Q`)."""
 
     name = "tcgen05.keys"
     consumers = COMPUTE
@@ -934,10 +916,10 @@ class Tcgen05KeysFirst(Tcgen05Walked):
 
 
 class Tcgen05QueriesFirst(Tcgen05Walked):
-    """tcgen05's queries first (row 4839): the attention backward's dQ walk placed (`Tcgen05Walked`), a query
-    a row, its steps a tile of keys each, one compute warpgroup, whose rows' sums its registers carry across
-    the walk, dQ kept (`S = Q Kᵀ` and `dP = dO Vᵀ` ahead, dQ `+= dS K`): where a fused keys-first walk's
-    resident keys and values and its query streams pass a block's shared memory (width 256)."""
+    """tcgen05's queries first: the attention backward's dQ walk placed (`Tcgen05Walked`), a query a row,
+    each step a tile of keys, one compute warpgroup whose registers carry the rows' sums across the walk,
+    dQ kept (`S = Q Kᵀ` and `dP = dO Vᵀ` ahead, dQ `+= dS K`): where a fused keys-first walk's resident keys
+    and values and its query streams pass a block's shared memory (width 256)."""
 
     name = "tcgen05.queries"
     consumers = 1

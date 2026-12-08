@@ -1,8 +1,8 @@
-"""Rows where a table says (row 1376): a gathered ring (`Ring`), a stream whose rows each lie where a table
-says, a mixture of experts' tokens read in their own order, loaded by the producer warpgroup's cp.async
-copies (Hopper's) or by TMA's four-row gathers (`Committed`, tcgen05's load warp), and a scattered store
-(`scattered_rows`), an output's rows each written where a permutation says, each through `inline_mgpu`'s
-lane-level code (Pallas's warpgroup semantics reach no thread's own copy, address or mbarrier)."""
+"""Rows where a table says: a gathered ring (`Ring`), a stream whose rows each lie where a table says,
+loaded by the producer warpgroup's cp.async copies (Hopper's) or by TMA's four-row gathers (`Committed`,
+tcgen05's load warp), and a scattered store (`scattered_rows`), an output's rows each written where a
+permutation says, each through `inline_mgpu`'s lane-level code (Pallas's warpgroup semantics reach no
+thread's own copy, address or mbarrier)."""
 
 import contextlib
 import dataclasses
@@ -29,12 +29,10 @@ from dew.nn.kernels.templates.mosaic import READ
 @dataclasses.dataclass(frozen=True)
 class Ring(rings.Ring):
     """A `rings.Ring` of rows each read where a table says (`rings.Rows` of one row a run), loaded by the
-    producer warpgroup's cp.async copies: each thread copies its 16-byte pieces of the slot's rows from the
-    rows the table names (`gathered_copies`), tracked at the slot's load barrier, an mbarrier of shared
-    memory (`ring`: Pallas's barriers take no lane-level arrival); the consumers wait on it (`acquire`) and
-    release the slot as any ring's. TMA lands a copy in whole tiles of rows, a row alone only by copies
-    Mosaic's layout inference refuses, and from one thread a row a copy (about 5k clocks a step against 1k
-    of products); CUTLASS's sm90 gather is the producer warps' cp.async too."""
+    producer warpgroup's cp.async copies of each thread's 16-byte pieces from the rows the table names
+    (`gathered_copies`), tracked at the slot's load barrier, a shared-memory mbarrier (`ring`: Pallas's
+    barriers take no lane-level arrival); consumers wait on it (`acquire`), release as any ring's. Not TMA:
+    a lone row needs copies Mosaic's layout inference refuses or one thread's, slower than the products."""
 
     def initialized(self) -> None:
         plgpu.inline_mgpu(arg_types=(plgpu.RefType(),))(Initialized(self.stages))(self.full)
@@ -69,12 +67,11 @@ class Ring(rings.Ring):
 
 
 def ring(block: tuple, dtype, stages: int, *, consumers: int = 1, released_by_products: bool = False) -> dict:
-    """A gathered ring's allocations for `pl.run_scoped`: `stages` slots of `block` in `dtype`, their rows
-    staged at the widest swizzle that fits (`swizzled`), a load mbarrier each in shared memory (`uint64`,
-    `Ring.initialized`) and a release barrier each that `consumers` arrive at, or, `released_by_products`,
-    that the products reading a slot arrive at once by their commit (`Committed`'s: tcgen05's, as
-    `rings.ring`'s), with its two steps' table entries (`Committed.entries`), which its load warps read a
-    step ahead; each in the launch's planned shared memory (`Family.streams`, the planner's scope)."""
+    """A gathered ring's `pl.run_scoped` allocations: `stages` slots of `block` in `dtype`, rows at the widest
+    swizzle that fits (`swizzled`); a load mbarrier each (`uint64`, `Ring.initialized`) and a release barrier
+    each that `consumers` arrive at or, `released_by_products`, that the products reading a slot arrive at
+    once by their commit (`Committed`'s: tcgen05's), with its two steps' table entries (`Committed.entries`),
+    which its load warps read a step ahead; each in the launch's planned shared memory (`Family.streams`)."""
     held = {'smem': swizzling.staged((stages, *block), dtype, swizzled(block, dtype)),
             'full': plgpu.SMEM((stages,), jnp.uint64)}
     if released_by_products:
@@ -84,9 +81,9 @@ def ring(block: tuple, dtype, stages: int, *, consumers: int = 1, released_by_pr
 
 
 def swizzled(block: tuple, dtype) -> int:
-    """The swizzle a gathered ring's slots of `block` stage at: the widest whose row its columns hold
-    whole (`swizzling.swizzle_for`), as layout inference stages an ungathered one: 128 bytes but a narrow
-    block's (a 32-column bf16 cotangent of mma.sync's kernel gradient, 64)."""
+    """The swizzle a gathered ring's slots of `block` stage at: the widest whose row its columns hold whole
+    (`swizzling.swizzle_for`), as layout inference stages an ungathered one: 128 bytes, narrower for a
+    narrow block."""
     return swizzling.swizzle_for(dtype, block[1])
 
 
@@ -94,17 +91,11 @@ def swizzled(block: tuple, dtype) -> int:
 class Committed(Ring):
     """A gathered ring tcgen05's load warps fill and its products give back (`mosaic_sm100.CommittedRing`'s
     release, their commit arriving at the slot's): each step's rows by TMA's four-row gathers (`Gathers`,
-    `cp.async.bulk.tensor.2d...tile::gather4`, sm100's), its 8-row tiles spread over the producer's load
-    warps (`share`, `issued_by`: tile t the warp t mod their count's), each warp's first thread issuing its
-    tiles' and the first warp's alone arriving once at the slot's load mbarrier, expecting every tile's bytes,
-    which the copies complete. A row alone by tiled TMA is a copy of its own (an 8-row tile's slice no
-    swizzled box takes); a gather moves four.
-
-    One thread issuing every gather held an emulated B200's gathered kernel gradient on that thread: each
-    gather4 cost about 17 instructions moving its row indices into uniform registers (R2UR), the step's
-    indices spilled the warp's uniform registers, and the product warp's step ran 2,728 cycles to the rows
-    gathered first's 387 (M-EM-61, em61map). A warp's uniform registers and issue slots are its own, so its
-    share of a step's gathers is its share of that work."""
+    `cp.async.bulk.tensor.2d...tile::gather4`), its 8-row tiles spread over the load warps (`share`,
+    `issued_by`: tile t the warp t mod their count's), each warp's first thread issuing its tiles' and the
+    first warp's alone arriving once at the slot's load mbarrier, expecting every tile's bytes. Gathers stay
+    spread over warps: each gather4 moves its row indices into uniform registers (R2UR), which like issue
+    slots are per warp, so one thread issuing every gather spills them and holds the step on that thread."""
     entries: jax.Ref | None = None
     """Two steps' table entries (`ring`'s, int32 `[2, height]`), a step's at its counter's parity: written by
     the load warps' cp.async copies at the step before (`Gathers`), each warp its own tiles' rows."""
@@ -117,8 +108,7 @@ class Committed(Ring):
     def started(self, turn: rings.Turn, view, ahead: rings.Ahead | None = None) -> None:
         """Where it reads a step's entries ahead (`ahead`), a tile's first step's own fill of them issued
         (`Started`): every ring's before the load warp's one drain (`drained`) and any ring's gathers
-        (`rings.stepped_in`), so no ring's fill waits on another's drain (base reviews 103007773 F4,
-        b68fc2382 F6)."""
+        (`rings.stepped_in`), so no ring's fill waits on another's drain."""
         del turn  # the step's half of the entries is its `ahead`'s (`rings.Ahead.parity`)
         if ahead is None:
             return
@@ -134,8 +124,8 @@ class Committed(Ring):
         """The load warp's one drain of its entries' fills for a step, after every ring's `started` and
         before any gathers (`Drained`), where a step's fills are pending: every step of a ring that reads
         the next step's entries ahead (its last step's fill), a tiled ring's first step of a tile alone
-        (`rings.Rows.tiled`: its other steps fill none, base review b68fc2382 F6). `steps`: each ring's view
-        and its next step's (`rings.Ahead`)."""
+        (`rings.Rows.tiled`: its other steps fill none). `steps`: each ring's view and its next step's
+        (`rings.Ahead`)."""
         pending = [jnp.asarray(not view[1].tiled, jnp.bool_) | (jnp.asarray(ahead.held, jnp.int32) == 0)
                    for view, ahead in steps]
         needed = functools.reduce(jnp.logical_or, pending).astype(jnp.int32)
@@ -163,7 +153,7 @@ class Committed(Ring):
             def _():
                 # The next step's entries read under this step's gathers into the other parity: its view
                 # resolved and its slice formed where the walk has that step (`pl.ds`, the table's own
-                # index type and stride), none past the walk's last (base review ac90e3e16 F1, F2).
+                # index type and stride), none past the walk's last.
                 _, following = ahead.view()
                 next_rows = following.table.at[pl.ds(following.start, height)]
                 plgpu.inline_mgpu(arg_types=(plgpu.RefType(), READ, splat))(Filled(self.share))(
@@ -190,11 +180,11 @@ def splat_value(array):
 
 @dataclasses.dataclass(frozen=True)
 class Initialized:
-    """`Ring.initialized`'s body (`plgpu.inline_mgpu`'s): each of a ring's `stages` load mbarriers (shared
-    `uint64`) initialized to `arrivals` arrivals a phase, by one thread of the block, the block meeting after
-    so none is waited on or arrived at first. One a phase: the producer warpgroup's once its cp.async copies
-    are issued (`gathered_copies`), or the first load warp's expecting every gather's bytes (`Gathers`). The
-    synchronization checker reads each inlined body's fields (tests/ring_protocol.py)."""
+    """`Ring.initialized`'s body (`plgpu.inline_mgpu`'s): a ring's `stages` load mbarriers (shared `uint64`),
+    each initialized to `arrivals` arrivals a phase by one thread of the block, the block meeting after so
+    none is waited on or arrived at first. One a phase: the producer warpgroup's once its cp.async copies are
+    issued (`gathered_copies`), or the first load warp's expecting every gather's bytes (`Gathers`). Fields
+    read by the synchronization checker (tests/ring_protocol.py)."""
 
     stages: int
     arrivals: int = 1
@@ -286,8 +276,7 @@ class _Tiled:
 
     def copied(self, smem_ptr, gmem_ptr) -> None:
         """One piece's cp.async: past L1 (`.cg`) where it is 16 bytes, the only width `.cg` copies; through
-        it (`.ca`) where narrower (a 32-byte swizzle's 32 x 16 bf16 block, 8 bytes a thread), as Mosaic GPU's
-        own copy chooses (`LaunchContext.async_copy`)."""
+        it (`.ca`) where narrower, as Mosaic GPU's own copy chooses (`LaunchContext.async_copy`)."""
         modifier = (mgpu_nvvm.LoadCacheModifierKind.CG if self.width == 16
                     else mgpu_nvvm.LoadCacheModifierKind.CA)
         mgpu_nvvm.cp_async_shared_global(smem_ptr, gmem_ptr, self.width, modifier)
@@ -318,10 +307,8 @@ def block_copies(source, slot, *, swizzle: int) -> None:
     """A warpgroup's cp.async copies of a block: `slot` (`[height, width]`, 8-row tiles at `swizzle` bytes)
     `source`'s rows (`[height, width]` of a wider operand, its rows strided), each thread its 16-byte pieces
     in the tiled copy's layout (`_Tiled`), issued and not awaited, behind no barrier: each thread's address
-    its own base, computed once, plus each piece's constant offset (an immediate of the copy), where the
-    native copy's barrier guarded the slot's reads ahead of every copy (an A100's two-consumer GEMM met at
-    three barriers a step where cuBLAS meets at one, M-NG-104); the walk that refills the slot orders those
-    reads itself (`mosaic_sm80._Walk`)."""
+    its own base, computed once, plus each piece's constant offset (an immediate of the copy); the walk that
+    refills the slot orders the slot's reads ahead of every copy itself (`mosaic_sm80._Walk`)."""
     i64 = mgpu_ir.IntegerType.get_signless(64)
     tiled = _Tiled.of(source, slot, swizzle)
     row_stride, column_stride = tiled.strides
@@ -356,8 +343,7 @@ class BlockCopies:
 class WaitGroup:
     """The thread's cp.async groups but the latest `pending` landed (`plgpu.inline_mgpu`'s body): what
     `plgpu.wait_gmem_to_smem` waits for, without its warpgroup barrier, where the caller's own barrier past it
-    (a walk's meeting of every consumer, `mosaic_sm80._Walk.landed`) orders every thread's copies before any
-    reads them."""
+    (`mosaic_sm80._Walk.landed`) orders every thread's copies before any reads them."""
 
     pending: int
 
@@ -395,30 +381,21 @@ class RowCopies:
 
 @dataclasses.dataclass(frozen=True)
 class Gathers:
-    """`Committed.load`'s body: its copies by one of the producer's load warps (`share`: its index among them
-    and their count): row `r` of `slot` (`[height, width]`, 8-row tiles at `swizzle` bytes) row `rows[r]` of
-    `source` (the tokens, whole: TMA's descriptor is of a kernel argument) from `column`, each of the tiles
-    the warp issues (`tiles`) by two four-row gathers (`LaunchContext.async_copy`'s gather, its indices
-    `TMA_INDICES_4_LAYOUT`: every thread holds them, the warp's first thread issues), the first warp's first
-    thread arriving once at `barrier` expecting every tile's bytes, every warp's (`expects`).
-
-    The other warps' copies may land before that arrival: each completes its bytes on the barrier, its
-    transaction count going below zero (PTX's mbarrier tx-count ranges over -(2^20 - 1) to 2^20 - 1), and the
-    phase completes only once its one pending arrival (the first warp's, with its expected bytes) is made and
-    the count is back at zero. A warp waits for the slot's release before its copies (`Ring.free`), so no
-    copy lands in a phase but its step's: the slot's last phase completed before its consumers released it
-    (tests/test_ring_protocol.py's gathered walk, every order of the warps' copies and the arrival).
-
-    `ahead` (`rings.Ahead`): the step's entries read from `Committed.entries` at its counter's parity, where
-    its start and drain left them (`Started`, `Drained`, every ring's before any ring's gathers: the step
-    before copied them, or, a tile's first step, its own copies did); the next step's copied
-    into the other parity by the warp's lanes' cp.async copies, an entry a lane, after its gathers (`Filled`,
-    the load's next body where the walk has a next step), so their latency
-    lies under this step's issue and the slot's wait (an emulated B200's gathered kernel gradient's load
-    warps waited 805 cycles of their 1,700-1,900 a step for the table's entries, em7x-3). A lane's cp.async
-    copy is visible to it alone once its group is awaited: the warp meets (`bar.warp.sync`) after the wait,
-    before any lane reads another's entry, and before its lanes copy into the parity they read the step
-    before. Each warp's rows are its own tiles' (`tiles`), so no warp reads another's."""
+    """`Committed.load`'s body: one producer load warp's copies (`share`: its index among them, their count):
+    row `r` of `slot` (`[height, width]`, 8-row tiles at `swizzle` bytes) row `rows[r]` of `source` (the
+    tokens, whole: TMA's descriptor is of a kernel argument) from `column`, each of its tiles (`tiles`) by
+    two four-row gathers (`LaunchContext.async_copy`'s gather, indices `TMA_INDICES_4_LAYOUT`: every thread
+    holds them, the warp's first thread issues); the first warp's first thread arrives once at `barrier`
+    expecting every warp's tiles' bytes (`expects`). Other warps' copies may land before it, the tx-count
+    going below zero (PTX's mbarrier tx-count spans ±(2^20 - 1)); the phase completes only once that arrival
+    is made and the count is back at zero. A warp awaits the slot's release (`Ring.free`) before its copies,
+    so no copy lands in a phase but its step's. `ahead` (`rings.Ahead`): the step's entries read from
+    `Committed.entries` at its counter's parity, where `Started` and `Drained` (every ring's before any
+    ring's gathers) left them, copied by the step before or, a tile's first step, by its own; the next step's
+    copied into the other parity after its gathers by cp.async copies, an entry a lane (`Filled`, the load's
+    next body). A lane's cp.async copy is visible to it alone once its group is awaited: the warp meets
+    (`bar.warp.sync`) after the wait, before any lane reads another's entry, and before its lanes copy into
+    the parity they read the step before. Each warp's rows are its own tiles': no warp reads another's."""
 
     swizzle: int
     share: tuple[int, int]
@@ -478,13 +455,11 @@ class Gathers:
 
     def _entries(self, rows, positions: list, held: "Held | None") -> list:
         """The table entries of the warp's tiles (`rows`, a step's table in global memory: tile t's
-        `tile_rows` entries from row t * `tile_rows`), at its lanes' `positions` (`_positions`), in order,
-        each as every lane of the warp holds it uniformly: its lanes load them a warp's width at a time, an
-        entry a lane (from `held`'s shared memory where its await left them, `Held.entry`),
-        and each is read from its lane (`across.lane_value`), which ptxas holds in a uniform register, where
-        a TMA gather reads its indices. Loaded by every thread and read from a register a lane, each
-        gather4's four were moved into uniform registers by R2UR (66% of a load warp's issues at the line
-        that loaded them, the emulated B200's gathered kernel gradient, M-EM-71)."""
+        `tile_rows` entries from row t * `tile_rows`) at its lanes' `positions` (`_positions`), in order,
+        each held uniformly by every lane: loaded a warp's width at a time from `rows` in global memory where
+        `held` is None, else from `held`'s prefetched shared memory (`Held.entry`), each read from its lane
+        (`across.lane_value`), held by ptxas in a uniform register, where a TMA gather reads its indices
+        (loaded by every thread, R2UR moves each gather4's four)."""
         index = mgpu_ir.IndexType.get()
         found = []
         for row, _, lanes in positions:
@@ -518,7 +493,7 @@ def _positions(share: tuple[int, int], tiles: int, tile_rows: int) -> list:
                               mgpu_arith.remui(position, mgpu_utils.c(tile_rows, i32)))
         holds = mgpu_arith.cmpi(mgpu_arith.CmpIPredicate.ult, position, mgpu_utils.c(count, i32))
         # A lane past the warp's rows reads the warp's own first row, which its own fills wrote and its
-        # wait ordered: another warp's row may be under that warp's asynchronous fill (103007773 F2).
+        # wait ordered: another warp's row may be under that warp's asynchronous fill.
         found.append((mgpu_arith.select(holds, row, mgpu_utils.c(warp * tile_rows, i32)), holds,
                       min(mgpu_utils.WARP_SIZE, count - first)))
     return found
@@ -605,8 +580,8 @@ class Filled:
 def filled(entries, table, parity, share: tuple[int, int]) -> None:
     """`table`'s entries of a load warp's (`share`) own tiles of a step's `entries` height (`_positions`, four
     bytes a lane a pass, the rows the lane holds), each at its address by the table's own stride (a column of
-    a wider table's steps over the others: ae8a242ed F1), copied into `entries`' `parity` by the lanes'
-    cp.async copies, committed as one group: the one owner of a fill's geometry (base review a1ad2b4ca F5)."""
+    a wider table's steps over the others), copied into `entries`' `parity` by the lanes' cp.async copies,
+    committed as one group: the one owner of a fill's geometry."""
     i32, i64 = mgpu_ir.IntegerType.get_signless(32), mgpu_ir.IntegerType.get_signless(64)
     height = mgpu_ir.MemRefType(entries.type).shape[1]
     positions = _positions(share, len(warp_tiles(share, height // swizzling.TILE_ROWS)), swizzling.TILE_ROWS)
@@ -681,13 +656,10 @@ def swizzled_pieces(smem, dest, start, first, stored, *, swizzle: int) -> None:
 
 
 def row_pieces(smem, dest, first, stored, placed, *, swizzle: int) -> None:
-    """A staged tile's rows `first` to `first + stored` written to `dest` by the warpgroup's threads: the
-    threads met (the tile staged by all of them), then each of its 16-byte pieces, thread `t` taking pieces
-    `t`, `t + 128`, ... in a loop of its own over the turns (each turn's addresses live within it: unrolled,
-    a 64 x 320 forward's spilled 1440 bytes on an A100), read where the staging put it
-    (`swizzling.staged_address`: plain, or a swizzle's 8-row tiles with each 16-byte piece XORed by its row's
-    place) and written to `dest`'s row `placed(r)` gives with its predicate (None for every stored row), the
-    threads met again before the buffer is written."""
+    """A staged tile's rows `first` to `first + stored` written to `dest` by the warpgroup's threads once met
+    (the tile staged by all): thread `t` loops over 16-byte pieces `t`, `t + 128`, ... (unrolled, the turns'
+    addresses spill), each read at `swizzling.staged_address` and written to the `dest` row and predicate
+    `placed(r)` gives (None for every stored row); the threads meet again before the buffer is written."""
     i32, i64 = mgpu_ir.IntegerType.get_signless(32), mgpu_ir.IntegerType.get_signless(64)
     element = mgpu_ir.MemRefType(smem.type).element_type
     bits = mgpu_utils.bitwidth(element)
