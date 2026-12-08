@@ -653,15 +653,17 @@ def _lifted(equation: jcore.JaxprEqn, operands: list, widened: _Made, laid: _Mad
 
 def _converted(value, dtype, widened: _Made):
     """`value` cast to `dtype`: the value it was widened from where it is an exact widening of a value of
-    `dtype` (`widened`), else the cast, recorded in `widened` where it widens exactly (`dtype_lossless_in`:
-    a narrow float to float32, a float to float64)."""
+    `dtype` (`widened`), else the cast, recorded in `widened` where it widens exactly to another dtype
+    (`dtype_lossless_in`: a narrow float to float32, a float to float64; never a cast within one dtype, which
+    may change no more than its weak typing)."""
     dtype = jnp.dtype(dtype)
     source = widened.get(value)
     if source is not None and jnp.result_type(source) == dtype:
         return source
     with _beside(value):
         cast = jax.lax.convert_element_type(value, dtype)
-    if cast is not value and dtype_lossless_in(jnp.result_type(value), dtype):
+    narrow = jnp.result_type(value)
+    if cast is not value and narrow != dtype and dtype_lossless_in(narrow, dtype):
         widened[cast] = value
     return cast
 

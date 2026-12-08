@@ -759,14 +759,14 @@ _LITERALS = (
     ("zero", zero_of, lambda info: 0.0),
     ("one", one_of, lambda info: 1.0),
     ("half", half_of, lambda info: 0.5),
-    ("qmax", quarter_max_of, lambda info: 0.25 * float(info.max)),
+    ("qmax", quarter_max_of, lambda info: np.asarray(info.max, info.dtype) * np.asarray(0.25, info.dtype)),
     ("fmax", max_of, lambda info: float(info.max)),
     ("sqmax", sqrt_max_of, lambda info: 0.5 * math.sqrt(float(info.max))),
     ("rflr", ratio_floor_of, lambda info: min(math.sqrt(float(info.tiny)), 0.25 * float(info.eps))),
 )
 """Each literal the moment rules read in a reduction's floating dtype, in the order a region holds them
 (`register_moment_resources`): its name, the relation giving its index, and its value from the dtype's
-`finfo`."""
+`finfo` (a quarter of the largest multiplied in the dtype itself, as a quarter rounds there)."""
 
 
 def _moment_ref_consts(ref: Term) -> tuple[dict[str, i64], dict[str, Term], tuple, dict[str, tuple]]:
