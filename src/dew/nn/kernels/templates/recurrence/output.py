@@ -17,6 +17,7 @@ from dew.nn.kernels.templates.operands import Issuer, Parts
 from dew.nn.kernels.templates.recurrence.mainloop import (
     Call,
     Held,
+    Rows,
     Tiles,
     addressed,
     building,
@@ -72,8 +73,8 @@ def _output_streams(call: Call, bv: int) -> tuple[dict, tuple]:
     scores, and each key block's gated queries staged, their queries and prefix read from global memory at the
     first step alone (`_gated_queries`), no stream's slots held for the walk: streamed, the queries' and two
     fp32 prefixes' slots (a compensated prefix's halves) staged Kimi delta attention's output at 147,456 bytes
-    at every value block, past a 99 KB part's block (an sm86's, sm89's and sm120's: its call the port's there,
-    jsf-kda-derive)."""
+    at every value block, past a 99 KB part's block (an sm86's, sm89's and sm120's: its call the port's
+    there)."""
     chunk = call.chunk
     width, held, memories = call.width, call.held, call.entered
     queries = {} if call.per_key else {"queries": ((chunk, width), call.given)}
@@ -122,7 +123,7 @@ def _gated_queries(call: Call, refs: tuple, row, h, scale: float, staged, *, mem
         return tiles[0] if len(tiles) == 1 else product.whole(tiles)
 
     # Every key block's reads issued before any is gated and staged, so their latencies overlap: a block at a
-    # time, each waited on its own, 15% of a GH200's Kimi Linear output launch's samples (M-JS-272).
+    # time, each waited on its own, a large share of a GH200's Kimi Linear output launch's stalls.
     read_blocks = [(read(call.given, q_ref, h // call.group * width + c * call.block),
                     tuple(read(call.gates, ref, h * width + c * call.block) for ref in prefix_refs))
                    for c in range(len(staged))]
@@ -209,7 +210,7 @@ def _output_held(call: Call, bv: int, swizzle: int | None = None, *, normed: Nor
                             *_normed_phases(chunk, bv, normed)))
     # Accurate three-part products each take a fresh accumulator (`Issuer.apart`), the memory's output
     # beside the local product's sums: two stated, an unrounded fp32 write gate's output was admitted where
-    # ptxas serialized its warpgroup MMAs (C7512, sm90; armada output-values-fresh-sums). Two parts issue
+    # ptxas serialized its warpgroup MMAs (C7512, sm90). Two parts issue
     # into one accumulator a product (`Issuer.__call__`), each key block's memory product its own beside
     # the local product's, all in flight at once (`algebra.chunk_output`): two stated, a 192-wide value
     # head's output stated 248 registers where its three accumulators alone held 288 and ptxas serialized
@@ -224,9 +225,9 @@ def _output_held(call: Call, bv: int, swizzle: int | None = None, *, normed: Nor
     # The prologue's high and low prefixes as a row's vectors, read by the first step's scores and by every
     # value block's output (`algebra.chunk_output`'s decay), held across the walk: unstated, a 192-wide value
     # head's output stated 248 registers, its budget, where ptxas took 254 and serialized its warpgroup MMAs
-    # (C7512; the resource gate's training forward, FS-GATEFWD-908471231). An fp32 call's, a column's too,
+    # (C7512; the resource gate's training forward). An fp32 call's, a column's too,
     # across the first step's envelope where products overlap: unstated, Qwen3.5's fp32 forward claimed 2
-    # programs an H100 at 204 registers, whose cap spilled 16 bytes (jsf-owncap).
+    # programs an H100 at 204 registers, whose cap spilled.
     split = family.products_overlap and held.parts > 1
     prefixes = [f32(rows, 4)] * 2 + ([f32(32, rows)] * 2 if split else [])
     # A write gate on the keys' side scales the scores' columns (`chunk_scores`' `column_scale`): its vector
@@ -276,8 +277,8 @@ def _normed_step(normed: Normed, family, out, index, carry, *, steps: int, bv: i
     if steps == 1:
         return sums, wide
     # Each block its own `[chunk, bv]` tile staged as layout inference stages a landing's (`swizzling.staged`
-    # unstated): a product layout's store into a plain tile has no transfer plan on a Hopper (M-JS-324c2's
-    # GH200 lowering).
+    # unstated): a product layout's store into a plain tile has no transfer plan on a Hopper (a GH200's
+    # lowering refused it).
     rows.at[index][...] = read
     return (sums,)
 
@@ -412,7 +413,7 @@ def _output_types(call: Call, bv: int, out_dtype, normed: Normed | None) -> tupl
     """`output_launch`'s outputs' types and its stores' landing tiles: the output `[R, HV * Dv]` in
     `out_dtype`, landed a block of `Call.pair` rows and a value block at a time, and an emitting epilogue's
     rows' totals `[HV, R]` fp32 (`Normed.emits`), landed a block of rows at a time."""
-    out_type = jax.ShapeDtypeStruct((call.rows, call.heads * call.value_width), out_dtype)
+    out_type = Rows(call.rows, call.heads * call.value_width, jnp.dtype(out_dtype))
     landing = {"out": ((call.pair, bv), out_dtype)}
     if normed is None or not normed.emits:
         return out_type, landing
@@ -561,7 +562,7 @@ def output_launch(q, k, h, corrected, prefix: tuple, taken, beta, call: Call, ti
     # launch for the function its program is defined in, here `output_launch`).
     inputs = (q, k if scores is None else scores, h, corrected, *prefixes, taken)
     # The memories charged as it streams them (`Call.entered`): a limbed call's leading limb alone.
-    return launch_kernel(program, call, out_type=out_type, grid=(call.chunks, call.heads),
+    return launch_kernel(program, call, rows=0, out_type=out_type, grid=(call.chunks, call.heads),
                          name="recurrence_output", grid_names=("chunks", "heads"), blocks=walked,
                          once=held_once or None, stages=1,
                          live=chunk_liveness(len(inputs) - 1), steps=steps, model=model,

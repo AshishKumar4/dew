@@ -4,9 +4,9 @@ and the backward's transpose (`algebra.key_diagonal_pairs_back`), each pair its 
 as fla_kda's token-parallel diagonal (chunk_kda_fwd_intra_token_parallel) and its gradient; where the call's
 layer bounds its decays (`anchored.anchoring`), the forward's one anchored product a key block on the tensor
 cores instead, as fla_kda's safe-gate diagonal, each key block its guard failing its pairs each its own decay
-(`anchored.step`): the forward's own pairs took 213 of 789 us of a GH200's Kimi Linear forward (M-JS-276). In
-the walks, an H100's Kimi Linear intra launch took 1982 us against 492 and its pairs' backward 2268 against
-672, each at 248 registers (M-JS-50d, row 5281)."""
+(`anchored.step`): the forward's own pairs were a large share of a GH200's Kimi Linear forward. In the
+walks, an H100's Kimi Linear intra launch and its pairs' backward each held 248 registers and took several
+times their launches apart (row 5281)."""
 
 from __future__ import annotations
 
@@ -67,11 +67,11 @@ def own_staging(call: Call, keys: int) -> tuple:
     (`shifted_keys`): `[2, SUB + C, keys]` fp32, each's block below `SUB` rows a shifted read takes in place
     of the tokens before the chunk (masked); a thread's own reads, which stay in their row's sub-chunk, take
     no pad (`_own_rows`: its pad held an H100's intra_own at three programs a multiprocessor, one under its
-    four, M-JS-145k). Its rows are the block's own width apart: the accumulator's
-    layout reads a plain tile only at strides whole tiles of 16 columns divide (a stride of 24 does not lower,
-    jsf-own-smem). At a 16-column block a warp's rows alternate two runs of banks, two of its four rows a
-    wavefront on one; at 32 or 64 columns every row starts on the same bank, its four rows a wavefront's
-    conflict, which `key_block`'s choice (by registers and residency) does not weigh."""
+    four). Its rows are the block's own width apart: the accumulator's layout reads a plain tile only at
+    strides whole tiles of 16 columns divide (a stride of 24 does not lower). At a 16-column block a warp's
+    rows alternate two runs of banks, two of its four rows a wavefront on one; at 32 or 64 columns every row
+    starts on the same bank, its four rows a wavefront's conflict, which `key_block`'s choice (by registers
+    and residency) does not weigh."""
     return (swizzling.plain((2, algebra.SUB + call.chunk, keys), jnp.float32),)
 
 
@@ -111,8 +111,7 @@ def shifted_keys(call: Call, staged, keys: jax.Array, prefix: tuple):
     offset's reads of them shifted by it (a sub-chunk a group: the pairs a sub-chunk's own), any value where a
     row's source precedes its sub-chunk (masked): stored once in `staged` (`own_staging`) and read at the
     offset's row. Shifted in registers at every offset (`Family.row_shifted`, a lane's two shuffles and a
-    select a register for each), the B200's own pairs ran 350 M warp instructions against fla's whole
-    intra's 532 M (M-JS-118)."""
+    select a register for each), the B200's own pairs ran fewer warp instructions than fla's whole intra."""
     chunk, family = call.chunk, call.family
     width, pad = keys.shape[1], staged.shape[1] - call.chunk
     keyed, decayed = (staged.at[index, pl.ds(pad, chunk), pl.ds(0, width)] for index in range(2))
@@ -152,7 +151,7 @@ def own_bands(queries, staged: tuple, betas, bands, *, products: tuple[str, ...]
     the quad's (`utils.shfl_bfly`), the warpgroup met once when done. fla_kda's token-parallel diagonal
     (chunk_kda_fwd_intra_token_parallel) walks the pairs at or before a token alone; the bands a tile in the
     accumulator's layout took every offset of every row, its shifted reads whole tiles and its sums over a key
-    block's columns a warp's shuffles, 70% of an emulated GH200's intra_own issues (M-JS-145h). The system's
+    block's columns a warp's shuffles, most of an emulated GH200's intra_own issues. The system's
     rows are `reads`' (staged as the keys) where given, each scaled by its write strength."""
     keyed, decayed = staged
     refs = tuple(ref for ref in (queries, keyed, decayed, betas, reads, bands) if ref is not None)
@@ -244,8 +243,8 @@ def _own_span(row_words, staged, bands_ref, short, long, p, columns, leader, one
 
     # The steps a loop, carrying the pair's decay, one for every output, and the next step's words, read a
     # step ahead of the terms that take them: unrolled, ptxas held later steps' reads across earlier ones
-    # and spilled an H100's 80 registers (jsf-gate-steps3); read in the step, each step's adds waited on its
-    # reads, 42% of an emulated GH200's warp time a long scoreboard (M-JS-145k).
+    # and spilled an H100's 80 registers; read in the step, each step's adds waited on its reads, a long
+    # scoreboard stall much of an emulated GH200's warp time.
     state = run
     lower, upper, stride = at(0, sub + 1, 1)
     loop = scf.ForOp(lower, upper, stride, [one] * state + read(const(0)))
@@ -282,8 +281,8 @@ def _own_span(row_words, staged, bands_ref, short, long, p, columns, leader, one
 
 def _leader_added(bands_ref, place: tuple, total, leader) -> None:
     """`total` added to the bands' word at `place` `(output, row, column)` by the quad's `leader` alone, its
-    shared-memory load and store predicated on it, no branch: in a branch, 165k of an H100's intra_own's
-    2.39M issue slots a program were its divergence's (BSSY/BSYNC/BRA, M-JS-272's SASS); the quad's four
+    shared-memory load and store predicated on it, no branch: in a branch, its divergence's instructions
+    (BSSY/BSYNC/BRA) took issue slots in every program of an H100's intra_own; the quad's four
     threads each adding it, a thread's store could precede another's load (independent thread scheduling),
     the total counted twice. `bands_ref` a plain fp32 tile, its rows contiguous."""
     i32, i64 = ir.IntegerType.get_signless(32), ir.IntegerType.get_signless(64)
@@ -318,9 +317,9 @@ def intra_own(q, k, prefix, beta, taken, call: Call, *, scale: float, products: 
     one anchored product a key block (`anchored.step`). It walks each
     chunk's key blocks, the keys, queries and the stored prefix (`intra._prefix`) a block at a time, summing
     each output's blocks and storing them at its last step. In the walk, they held an H100's Kimi Linear
-    intra launch at 248 registers, 1982 us against 492 (M-JS-50d). Written on the walk's sums' diagonal
-    blocks after it, they kept the chunk's system for a solve of its own, which read it again (103 us of a
-    GH200's Kimi Linear forward of 906, M-JS-263's base, against fla's fused inter-solve 142 for both). It
+    intra launch at 248 registers, several times its launches apart. Written on the walk's sums' diagonal
+    blocks after it, they kept the chunk's system for a solve of its own, which read it again where fla's
+    fused inter-solve takes both. It
     issues by the layout whose programs a multiprocessor holds most (`mainloop.widest_layout`): its walk
     waits on its loads, beside a producer a GH200 held five programs, 20 consumer warps (its plan, row
     5260)."""
@@ -407,15 +406,15 @@ def intra_own(q, k, prefix, beta, taken, call: Call, *, scale: float, products: 
     staging, landing = _own_staged(call, keys, products=products, reads=reading, anchors=anchors)
     inputs = (q, k, *((reads,) if reading else ()), *prefix, beta, taken)
     out_type = tuple(forms[name].shape(call.heads * algebra.SUB) for name in products)
-    return launch_kernel(program, call, out_type=out_type, grid=(call.chunks, call.heads),
+    return launch_kernel(program, call, rows=0, out_type=out_type, grid=(call.chunks, call.heads),
                          grid_names=("chunks", "heads"), blocks=blocks, stages=(1, 2),
                          live=chunk_liveness(len(inputs) - 1), steps=steps, model=model,
                          held=_own_held(call, keys, len(products), anchors),
                          staging=staging, landing=landing, name=_named("recurrence_intra_own", products),
                          issues=anchors, reducing=anchors,
                          # A program a tile: persistent (its carry, prologue and read each tile's,
-                         # `mosaic.Walk.persisted`) it took an A100's Kimi forward 398 -> 414 us and a GH200's
-                         # no shorter (M-JS-330).
+                         # `mosaic.Walk.persisted`) it slowed an A100's Kimi forward and shortened no
+                         # GH200's.
                          swizzles={name: resources.widest_swizzle(dtype, keys)
                                    for name, (_, dtype) in blocks.items()})(*inputs)
 
@@ -559,7 +558,7 @@ def _own_staged(call: Call, keys: int, *, products: tuple[str, ...], reads: bool
     the operands' dtype, the rest fp32, and the system's reads where they are its rows (`reads`, staged as
     the keys); where its pairs are anchored products (`anchors`), last, `anchored.forward_staging`; and each
     output's blocks' landing. The system's rows staged too held an
-    A100's intra_own at two programs a multiprocessor (541 us against 481 at three, M-JS-160-a100)."""
+    A100's intra_own at two programs a multiprocessor, slower than at three."""
     outputs, chunk, given = len(products), call.chunk, call.given.dtype
     if not by_thread(call):
         staging = own_staging(call, keys)
@@ -615,8 +614,8 @@ def _own_held(call: Call, block: int, outputs: int = 1, anchors: bool = False) -
     the tokens' own decays and the keys; at an offset the rows, the keys and decays read from their staged
     tile, the pair's decay and the decay following it carried across the offsets, and a term's two products
     (ptxas's least spill-free cap at Kimi Linear's training on sm100, sm90 and sm80 104, 96 and 104 where each
-    offset read the separated prefix and held the row's, jsf-own-smem2; shifted in registers, each offset's
-    sources held across them, 184 on an H100, jsf-ownneed); at the last step one output's bands masked and
+    offset read the separated prefix and held the row's; shifted in registers, each offset's sources held
+    across them, past them on an H100); at the last step one output's bands masked and
     the lanes' index. Where its pairs are anchored products (`anchors`), `anchored.forward_held`'s phases
     beside the exact ones."""
     chunk = call.chunk
@@ -677,7 +676,7 @@ def pairs_back_stored(call: Call, refs: tuple, at: tuple, keys: int, smem, opera
     through = d_keyed * betas[:, None]
     if read is None:
         # The keys' rows and columns one tile: their log decay's terms one product (`k (beta dk' - dk)`), a
-        # register less live than apart (8 bytes of an H100's own pairs' launch spilled, theme/jsf-pkdab).
+        # register less live than apart (apart, an H100's own pairs' launch spilled).
         rows = key
         grads = (d_query + own_query, through + d_key + own_key,
                  *((query * d_query + key * (through - d_key),) if decayed else ()))
@@ -705,21 +704,21 @@ def key_pairs_own(q, k, prefix, beta, d_scores, d_system, taken, factored, memor
     bands (`algebra.own_bands`, taken once from the squares, laid an offset a row `[HV * SUB, R]`: each
     offset's strip a row read as a row's vector) and the keys and the tokens' own decays shifted
     (`shifted_keys`). In `_key_pairs_back`'s walk, they held an H100's Kimi Linear launch at 248
-    registers, 2268 us against 672 (M-JS-50d). The queries' and keys' it finishes: the factored pairs'
+    registers, several times the launch apart. The queries' and keys' it finishes: the factored pairs'
     `factored` (`key_backward._key_pairs_back`'s `(dq, dk)`) and then the memory's `memory`
     (`_key_memory_back`'s) added as it stores them, in `finished_form`'s form (stored once where a key head
     has one value head, nothing summed after); the log decay's and beta's
-    fp32. Added in XLA, the three fp32 parts were read again and rounded apart, 343 us of Kimi Linear's
-    training on an A100 (M-JS-217); added in the factored pairs' launch, its reads cost it 187 of them, a
+    fp32. Added in XLA, the three fp32 parts were read again and rounded apart, a pass of their own in Kimi
+    Linear's training; added in the factored pairs' launch, its reads cost it much of that pass, a
     tensor cores' walk two programs a multiprocessor, where this one holds four and issues no products.
     The log decay's it finishes too, summed back over its chunk: the factored pairs' and the memory's terms
     (`decays`, `[R, HV * Dk]` fp32 each) added to its own, then each column's suffix sums from the chunk's
     last token down, each started at its memory decay's term `ending` `[chunks, HV * Dk]` (the last token's,
     `sum(h dh) exp2(g_last)`), compensated (`scan.suffix_columns`; interpreted, `_suffix_summed`'s).
     In XLA, the terms' sum and the last token's term were a pass over them and the suffix sums a batched
-    fp32 product, 197 and 209 us of Kimi Linear's training on an A100 (M-JS-222). A clamped call's
+    fp32 product, two passes of their own in Kimi Linear's training. A clamped call's
     (`Call.clamped`) its clamp's derivative applied as it is stored, from the call's log decays laid
-    `clamp` `[R, HV * Dk]` (`mainloop.clamped_gradient`): in XLA, a pass over it, 149 us (M-JS-226). Under
+    `clamp` `[R, HV * Dk]` (`mainloop.clamped_gradient`): in XLA, a pass over it of its own. Under
     an erase along reads of their own (`reads` `[R, H * Dk]`), `(dq, dk, dr, dg, dbeta)`: the system's rows
     the reads, their gradient finished beside the keys' from the factored pairs' and the memory's parts
     (`read_grads`, `(dr_f, dr_m)`, `pairs_back_stored`'s `read`)."""
@@ -800,7 +799,7 @@ def key_pairs_own(q, k, prefix, beta, d_scores, d_system, taken, factored, memor
     terms = 2 * 2 * 3 * chunk * algebra.SUB * width
     inputs = (q, k, *((reads,) if reading else ()), *prefix, beta,
               *(algebra.own_bands(d, chunk=chunk) for d in (d_scores, d_system)), taken)
-    return launch_kernel(program, call, out_type=out_type, grid=(call.chunks, call.heads),
+    return launch_kernel(program, call, rows=0, out_type=out_type, grid=(call.chunks, call.heads),
                          grid_names=("chunks", "heads"), blocks=tiles, stages=(1, 2),
                          live=chunk_liveness(len(inputs) - 1), steps=steps, model=terms,
                          held=_key_own_held(call, keys, reads=reading), staging=staging, landing=landing,
@@ -942,15 +941,15 @@ def _suffix_summed(call: Call, suffix: list, start, floor, terms: jax.Array) -> 
 
 
 def _key_own_held(call: Call, keys: int, *, reads: bool = False) -> Held:
-    """`key_pairs_own`'s consumer thread at key block `keys`, as an sm100's lowered peak counts it (row 5298,
-    jsf-sm100-backward): the write gates' terms carried, a row's vector; at an offset's shifted loads the
+    """`key_pairs_own`'s consumer thread at key block `keys`, as an sm100's lowered peak counts it (row
+    5298): the write gates' terms carried, a row's vector; at an offset's shifted loads the
     three gradients carried, the pair's decay and the decay following it, the two shifted reads
     (`shifted_keys`, from their staged tile) and the block's keys and queries kept for the gradients'
     stores, the queries and keys as read, the masks and a row's vector; at its strips' reads seven of those
     tiles, the queries and keys and three row vectors, each strip read from its band's row in shared memory
     (a band `[C, SUB]` and its lanes' mask held where it was taken out of a token's band; ptxas's least
     spill-free cap at Kimi Linear's training 112 on sm100, sm90 and sm80 where each offset read the
-    separated prefix and held it, jsf-own-smem2)."""
+    separated prefix and held it)."""
     chunk = call.chunk
     tile, given = f32(chunk, keys), held_tile(call.given, chunk, keys)
     row = f32(chunk, 4)

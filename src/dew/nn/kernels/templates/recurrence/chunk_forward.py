@@ -295,8 +295,8 @@ def kept_forward(q, k, v, g, beta, h0=None, *, tiles: Tiles, starts=None, firsts
     `A`, and the launches' weighted keys, memories, corrected values, a forked call's stored slots and under
     a decay a key dimension its prefix, `(w, h, corrected, stored, prefix)`, which the port keeps unless a
     remat rung recomputes them (`residuals.RECOMPUTED`), the caller's choice: the prefix, kept as fla_kda
-    keeps its decay's cumulative sum, spares the backward's intra walk its launch, Kimi Linear's 162 us of an
-    A100's 8056 us training (M-JS-212). Where `normed` is given (`forward`'s, a forward without a gradient's:
+    keeps its decay's cumulative sum, spares the backward's intra walk its launch in Kimi Linear's training.
+    Where `normed` is given (`forward`'s, a forward without a gradient's:
     a training call's norm follows its launches, `recurrence_chunk._normed`), the output is the
     epilogue's."""
     assert normed is None or skip is None or not delta, "an epilogue follows a skip the output launch adds"
