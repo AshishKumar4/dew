@@ -4,14 +4,17 @@ rows, their sums meeting before one store; interpreted, lowered for their GPUs, 
 gate (tests/test_gpu_gemm.py)."""
 
 import functools
+from unittest import mock
 
 import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
 from generation_support import INTERPRETS
+from jax._src import config as jax_config
 from jax.experimental import pallas as pl
 from jax.experimental.pallas import mosaic_gpu as plgpu
+from kernel_compile import lowered_for
 from reference_error import ahead_arm
 
 from dew.nn.kernels.templates import across, bundles, swizzling
@@ -114,6 +117,64 @@ def _fed_operands():
 def _fed_expected(p, x):
     product = np.asarray(p, np.float32) @ np.asarray(x, np.float32)
     return product, 2 * product
+
+
+def _fragment_store_passes(row_floats: int, columns: int) -> int:
+    """The passes through shared memory's banks a warp's store of an mma.sync accumulator's fp32 fragments
+    takes into a plain block whose rows are `row_floats` long: an 8-row slab by 8 columns at a time, lane `l`
+    two adjacent floats of row `l // 4` at column `2 (l % 4)`, 64 bits a lane, over a 32-row tile of
+    `columns`."""
+    return sum(swizzling.wavefronts(
+        [swizzling.staged_address(slab + lane // 4, (block + 2 * (lane % 4)) * 4, row_floats * 4,
+                                  swizzling.UNSWIZZLED) for lane in range(32)], 8)
+        for slab in range(0, 32, 8) for block in range(0, columns, 8))
+
+
+@pytest.mark.parametrize("columns", [64, 32, 48, 24, 40])
+def test_a_consumers_part_takes_its_fragment_stores_a_pass_a_phase(columns):
+    """A consumer's fp32 part of a tile (`across.summing`) takes its accumulator's fragment stores at one pass
+    through shared memory's banks a phase whatever its columns: rows of 64 or 32 floats (four of a phase's
+    rows on the same banks) or 48 (two) padded past them, rows of 24 or 40 (already one) kept as they are."""
+    pitch = across.summing((32, columns), 2)["parts"].shape[-1]
+    assert _fragment_store_passes(pitch, columns) == 32 // 8 * columns // 8 * 2
+    assert (pitch == columns) == (_fragment_store_passes(columns, columns) == 32 // 8 * columns // 8 * 2)
+
+
+@pytest.mark.parametrize(("shared", "generation"), [(False, "sm90"), (True, "sm80")],
+                         ids=["wgmma-h100", "mma.sync-a100"])
+def test_consumers_sums_through_padded_parts_compile_for_their_gpu(shared, generation):
+    """Two consumers' fed products, their sums meeting through padded parts (`across.summing`), compile
+    natively for their GPU: warpgroup MMA's on an H100, mma.sync's on an A100."""
+    p, x = (jax.ShapeDtypeStruct(operand.shape, operand.dtype) for operand in _fed_operands())
+    launch = functools.partial(_fed_products, interpret=False, consumers=2, shared=shared)
+    lowered_for(launch, (p, x), generation).compile()
+
+
+def test_a_fed_walks_refills_lower_no_warpgroup_barrier_before_their_copies():
+    """A walk whose loading consumer refills each slot once every consumer has given it back
+    (`fed.Feed.refilled`) lowers its refills' TMA copies with no warpgroup barrier before them: the slot's
+    release, an arrival of every thread of every consumer once its reads are done, already orders each read
+    of it before the copy. Its first fills keep theirs (`Feed.primed`). Lowered for an H100: of the walk's
+    loads, in the order the walk issues them, two rings' `STAGES` first fills each carry the barrier, then
+    each ring's one refill none."""
+    from jax.experimental.mosaic.gpu import dialect_lowering
+
+    asked = dialect_lowering._auto_barrier_for
+    barriered = []
+
+    def recorded(ctx, op):
+        taken = asked(ctx, op)
+        if op.name == "mosaic_gpu.async_load":
+            barriered.append(taken)
+        return taken
+
+    p, x = (jax.ShapeDtypeStruct(operand.shape, operand.dtype) for operand in _fed_operands())
+    # Lowered afresh, not read back from the lowering cache another process kept.
+    with (mock.patch.object(dialect_lowering, "_auto_barrier_for", recorded),
+          jax_config.jax_pallas_lowering_cache_dir(None)):
+        lowered_for(functools.partial(_fed_products, interpret=False), (p, x), "sm90")
+    # In the walk's order: its first fills, the rings' `STAGES` steps each, then its refills.
+    assert barriered == [True] * 2 * STAGES + [False] * 2, barriered
 
 
 @INTERPRETS

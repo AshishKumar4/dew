@@ -254,7 +254,7 @@ def backward_family(family: mosaic.Family, tiles: "BackwardTiles") -> mosaic.Fam
     dK/dV's its keys): by their smaller side where that is fewer rows than a role's (`fewer_rows`), else as
     the family stands (four warps along a role's rows hold whole rows of the accumulators the products then
     read from registers)."""
-    side = min(tiles.block_q, tiles.block_k)
+    side = min(tiles.block_q, tiles.block_k // tiles.consumers if tiles.shared_keys else tiles.block_k)
     return family.specialized(side, side) if side < family.role_rows else family
 """The instruction families this mainloop runs on (`targets.family`), each by its bundle: wgmma's. A
 family without one (mma.sync's, until its thin mainloop) takes another mainloop (`MosaicForward.eligible`,

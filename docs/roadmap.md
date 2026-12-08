@@ -8,7 +8,7 @@ This page groups open public references under theme subjects or, when unthemed, 
 
 ## Kernels and performance
 
-- GEMM cells at parity: the template the default on every NVIDIA cell. [1295, 153, 2109, 5363, 5623, 5634, 5666, 13557, 13562, 13588, 13743, 13751, 15242, 15848, 15869]
+- GEMM cells at parity: the template the default on every NVIDIA cell. [1295, 153, 2109, 5363, 5623, 5634, 5666, 13557, 13588, 13743, 13751, 15242, 15848, 15869]
 - One recurrence algebra, the template for every form and product, and port retirement. [2076, 3426, 3427]
 - Family toolkit: resources derived and checked against ptxas, one planner, one traversal. [2987, 6010, 14179, 14189, 14190, 14210, 14311, 14370, 14493]
 - The kernel challenge's lessons in the templates. [5271]
@@ -21,9 +21,9 @@ This page groups open public references under theme subjects or, when unthemed, 
 - The template beats FA2 and FA3, its resources the model's. [1299, 13509, 15336, 15337, 15338, 5284, 5285, 5293]
 - Inference through the templates. [3424, 2031, 3602, 4044, 4045, 5385]
 - Attention tests to the testing spec's rules and native qualification. [5250, 15147, 15238, 15239, 15243, 15246, 15265, 15276]
-- P1 findings. [5665, 13064, 15155, 15342, 15345, 15667]
+- P1 findings. [5665, 13064, 15342, 15345, 15667]
 - The recurrence suite's wall: every case within CI's group target. [15232, 15233, 15249, 15261]
-- Hand the frameworks what they do well: JAX, Flax, XLA, Optax, Orbax, Grain, cuDNN and cuBLAS. [15444, 15446, 15447, 15448, 15449, 15464]
+- Hand the frameworks what they do well: JAX, Flax, XLA, Optax, Orbax, Grain, cuDNN and cuBLAS. [15444, 15446, 15448, 15449, 15464]
 - Model consumers fused through the template's hooks. [1376, 3422, 3428, 822, 14084]
 - Further attention variants. [1461, 1462, 1465, 1317, 1466]
 - Native TPU GEMM dispatch. [1560]
@@ -54,7 +54,6 @@ This page groups open public references under theme subjects or, when unthemed, 
 
 - Time to first step: the compile path's re-derivations. [5556]
 - P0 findings. [12714]
-- Training & Data's tests on check 1. [15401]
 - 4B Real-Token MFU Breakthrough from Existing Profiles. [11942]
 - Memory Planner Miss-Driven ≤2-Step Search, Fast XLA Sizing & Cold-Compile Elimination. [12465]
 - CI time: every test within 120 seconds. [15125, 15163, 15241, 15252, 15255, 15256, 15268, 15272]

@@ -6,9 +6,11 @@ consumer's passing of steps it reads none of (`passed`), and a step's slots of t
 `WholeSlots`; `Beside` its once streams' beside them). The families and walks that compose them are
 `mosaic`'s."""
 
+import contextlib
+import contextvars
 import dataclasses
 import functools
-from collections.abc import Callable, Iterable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from typing import Any, NamedTuple
 
 import jax
@@ -29,6 +31,37 @@ Ref = state_types.AbstractRef | state_types.TransformedRef
 
 CLUSTER = "cluster"
 """The axis a launch's cluster of programs runs along (`Family.kernel`'s `cluster`)."""
+
+
+_UNREAD: contextvars.ContextVar[bool] = contextvars.ContextVar("unread", default=False)
+"""Whether the ring loads being built fill slots no thread still reads (`unread`): their copies take no
+warpgroup barrier before each (`Ring.copy`)."""
+
+
+@contextlib.contextmanager
+def unread() -> Iterator[None]:
+    """The ring loads built within it fill slots no thread still reads, so their copies skip the warpgroup
+    barrier Pallas's warpgroup semantics put before each (its auto barrier, one BAR.SYNC over the issuing
+    warpgroup's four warps a copy, so every thread's reads of the destination are done). A refill waits for
+    its slot's release (`Ring.free`), at which every thread of every consumer arrives once its own reads are
+    done (a warpgroup's mbarrier arrivals a thread each, under Mosaic GPU's lane lowering, each a release):
+    a loading consumer's refills (`fed.Feed.refilled`) and a producer warpgroup's loads (`produced`), which
+    reads no slot, and whose first fills follow its scope's entry, which every warpgroup meets (a collective
+    `run_scoped`). A loading consumer's first fills keep it (`fed.Feed.primed`): its rings' scope may reuse
+    memory its own threads were reading."""
+    token = _UNREAD.set(True)
+    try:
+        yield
+    finally:
+        _UNREAD.reset(token)
+
+
+def produced(body: Callable[[], None]) -> Callable[[], None]:
+    """`body`, a producer warpgroup's role, its ring loads built `unread`."""
+    def run() -> None:
+        with unread():
+            body()
+    return run
 
 
 class Pieces(tuple):
@@ -334,7 +367,9 @@ def loads_rewritten(rings: dict, masked: dict, prepared: Callable, counter, sche
     consumer's warpgroup MMA took 154 (C7602)."""
     del done
     active, steps, views = scheduled.active, scheduled.steps, scheduled.views
-    lag = max(0, min(ring.stages for ring in rings.values()) - 2)
+    # One depth for every ring: a rewrite of each step's slots takes them at one turn (`step_rewritten`).
+    depths = {name: ring.stages for name, ring in rings.items()}
+    lag = max(0, one_depth(min(depths.values()), depths) - 2)
     walked = jnp.where(active, steps, 0)
 
     def rewrite(index):
@@ -359,7 +394,8 @@ def released_once(rings: dict, counter) -> None:
     """A walk's once streams' slots at `counter` given back after its last step (`loaded_once`'s), once a
     barrier pair (`released`: a joined pair's one release barrier arrived at once, the review of K01-87)."""
     if rings:
-        released(rings, next(iter(rings.values())).turn(counter))
+        lead = next(iter(rings.values()))
+        released(rings, lead.turn(counter), lead.stages)
 
 
 stream_index = derivatives.marked(derivative_kinds.Streamed(), lambda index: index)
@@ -422,6 +458,15 @@ class Turn:
             slot = self.slot + steps
             return Turn(self.counter + steps, slot % stages, self.rotation + slot // stages)
         return Turn.of(self.counter + steps, stages)
+
+    def within(self, rotation: int, stages: int) -> "Turn":
+        """This turn of a walk rotating every `rotation` steps (its deepest ring's slots) as a ring of
+        `stages` slots takes it, `stages` dividing `rotation`: its slot and rotation that ring's own, its slot
+        a constant where this one's is."""
+        if stages == rotation:
+            return self
+        return Turn(self.counter, self.slot % stages,
+                    self.rotation * (rotation // stages) + self.slot // stages)
 
     def back(self, steps: int, stages: int) -> "Turn":
         """The turn `steps` before it (fewer than `stages`), its slot constant where this one's is."""
@@ -547,15 +592,16 @@ class Ring:
             for index, tile in enumerate(view.tiles):
                 pl.when(view.which == index)(functools.partial(self.copy, slot, tile))
             return
+        unsynced = _UNREAD.get()
         if not isinstance(view, Pieces):
             plgpu.copy_gmem_to_smem(view, self.smem.at[slot], self.full.at[slot],
-                                    collective_axes=self.multicast)
+                                    collective_axes=self.multicast, unsafe_no_auto_barrier=unsynced)
             return
         rows = self.block[0] // len(view)
         for index, piece in enumerate(view):
             for source, destination in self.parts(slot, index * rows, piece):
                 plgpu.copy_gmem_to_smem(source, destination, self.full.at[slot],
-                                        collective_axes=self.multicast)
+                                        collective_axes=self.multicast, unsafe_no_auto_barrier=unsynced)
 
     def parts(self, slot, start: int, piece) -> list[tuple]:
         """A piece's copies into `slot`'s rows from `start` (`load`), each a source and its destination, as
@@ -785,6 +831,31 @@ class WholeSlots:
         """Every slot acquired: the step's blocks are its whole."""
 
 
+class ReleasedSlots(WholeSlots):
+    """A one-slot walk's step's slots (`WholeSlots`') whose walk refills them for its next trip once the step
+    has released every stream (`refill`, called at the last release), so the next trip's copies run under
+    the rest of the step's body; a step releasing fewer has them refilled past its body. A released stream's
+    slot is read no more in the step. Each release is the step's own, in the trace the slots were made in:
+    one under a branch or a loop of the step's would count on every path, and a path that skipped it could
+    read its stream's slot past the refill."""
+
+    def __init__(self, refs: dict, refill: Callable[[], None]):
+        super().__init__(refs)
+        self._refill = refill
+        self._trace = jax_core.trace_ctx.trace
+        self._released: set[str] = set()
+
+    def release(self, name: str) -> None:
+        if jax_core.trace_ctx.trace is not self._trace:
+            raise ValueError(f"a one-slot walk's step releases {name!r} under a branch or a loop of its own: "
+                             "its slot's refill would follow paths that read it")
+        if name in self._released:
+            return
+        self._released.add(name)
+        if self._released == set(self._refs):
+            self._refill()
+
+
 class Beside:
     """A step's slots (`Slots`) beside its walk's once streams' (`Walk.once`), by stream name: a once
     stream's the slot every step reads, which the walk gives back, every other the step's own."""
@@ -838,9 +909,11 @@ class Slots:
     would carry out of its trace (an sm120 attention backward's branch did, and its kernel failed to lower,
     row 13106). A read after it acquires again, and a wait again for the same turn returns at once."""
 
-    def __init__(self, rings: dict[str, Ring], turn: Turn, ahead: tuple[str, ...] = (), *, more=False,
-                 first=True, deferred: tuple[str, ...] = (), preceded=False):
-        self._rings, self._turn = rings, turn
+    def __init__(self, rings: dict[str, Ring], turn: Turn, rotation_: int, ahead: tuple[str, ...] = (), *,
+                 more=False, first=True, deferred: tuple[str, ...] = (), preceded=False):
+        # The walk's turn, of a rotation of its deepest ring's slots (`rotation_`, `rotation`'s), each ring's
+        # its own (`turned`): rings of depths the deepest divides, as a walk keeps one stream's deeper.
+        self._rings, self._turn, self._rotation = rings, turn, rotation_
         # The streams whose product a step issues at the next one's start (`previous`): their slot of the
         # step before, read here and given back here where a step of the walk precedes this one
         # (`preceded`), the step's own given back by the next.
@@ -852,6 +925,13 @@ class Slots:
         self._ahead, self.more, self.first = ahead, more, first
         self._trace = jax_core.find_top_trace(())
 
+    def turned(self, name: str, steps: int = 0) -> Turn:
+        """Stream `name`'s ring's turn at the step `steps` after this one (before it where negative)."""
+        turn, rotation_ = self._turn, self._rotation
+        if steps:
+            turn = turn.ahead(steps, rotation_) if steps > 0 else turn.back(-steps, rotation_)
+        return turn.within(rotation_, self._rings[name].stages)
+
     def __getitem__(self, name: str):
         if name in self._ahead:
             raise ValueError(f"{name}'s slot is read a step ahead: the step before read it (`following`), or "
@@ -860,7 +940,8 @@ class Slots:
             return self._held[name]
         ring = self._rings[name]
         awaited = any(other in self._held for other in self._together[name])
-        slot = ring.slot(self._turn) if awaited else ring.acquire(self._turn)
+        turn = self.turned(name)
+        slot = ring.slot(turn) if awaited else ring.acquire(turn)
         if jax_core.find_top_trace(()) is self._trace:
             self._held[name] = slot
         return slot
@@ -875,10 +956,9 @@ class Slots:
         wgmma of the kernel for (C7514)."""
         if name not in self._deferred:
             raise ValueError(f"{name} is not a stream the walk defers its products of")
-        stages = min(ring.stages for ring in self._rings.values())
         if self.preceded is True:
             # A drain's: its own turn past the walk's last step, which no load fills.
-            return self._rings[name].slot(self._turn.back(1, stages))
+            return self._rings[name].slot(self.turned(name, -1))
         if self.preceded is False:
             return self[name]
 
@@ -888,26 +968,25 @@ class Slots:
             self[name]
 
         pl.when(jnp.logical_not(self.preceded))(first)
-        before = self._turn.back(1, stages).slot
-        return self._rings[name].smem.at[opaque(jnp.where(self.preceded, before, self._turn.slot))]
+        before = self.turned(name, -1).slot
+        return self._rings[name].smem.at[opaque(jnp.where(self.preceded, before, self.turned(name).slot))]
 
     def opened(self, name: str):
         """Stream `name`'s own slot where the walk reads it ahead and no step before this one did: the range's
         first step's (`first`), within its branch."""
-        return self._rings[name].acquire(self._turn)
+        return self._rings[name].acquire(self.turned(name))
 
     def own(self, name: str):
         """Stream `name`'s own slot where the walk reads it ahead, past its range's first step: the step
         before waited for it (`following`), so it is read with no wait of its own."""
         if name not in self._ahead:
             raise ValueError(f"{name}'s own slot is read as `slots[{name!r}]`: the walk reads it at its step")
-        return self._rings[name].slot(self._turn)
+        return self._rings[name].slot(self.turned(name))
 
     def following(self, name: str):
         """Stream `name`'s slot at the next step, which this one reads ahead of it where `more` steps follow:
         acquired here, given back by the next step."""
-        stages = min(ring.stages for ring in self._rings.values())
-        return self._rings[name].acquire(self._turn.ahead(1, stages))
+        return self._rings[name].acquire(self.turned(name, 1))
 
     def release(self, name: str) -> None:
         """Stream `name`'s slot given back now, its reads done (acquired first if the step read none, or by
@@ -917,7 +996,7 @@ class Slots:
         self._released.add(name)
         # A joined pair's slots given back once, by its last stream's release.
         if all(other in self._released for other in self._together[name]):
-            self._rings[name].release(self._turn)
+            self._rings[name].release(self.turned(name))
 
     def done(self) -> None:
         """Every slot the step has not given back given back, each acquired: each consumer waits on every load
@@ -925,12 +1004,10 @@ class Slots:
         released. A deferred stream's slot of the step before is given back instead of its own, which the
         step's product issued at the next step reads (`previous`): the walk's first step gives none back,
         and its last's is given back after the walk (`RingFamily._walked`)."""
-        # A walk of no rings (every operand a once stream) defers none.
-        stages = min((ring.stages for ring in self._rings.values()), default=1)
         for name in self._rings:
             if name in self._deferred:
                 self[name]
-                before = self._turn.back(1, stages)
+                before = self.turned(name, -1)
                 pl.when(self.preceded)(lambda name=name, before=before: self._rings[name].release(before))
                 self._released.add(name)
             elif name not in self._released:
@@ -961,12 +1038,32 @@ class Slots:
                 self[name]
 
 
-def released(rings: dict[str, Ring], turn: Turn, given: tuple[str, ...] = ()) -> None:
-    """Every ring's slot of `turn` given back, once a barrier pair (`held_together`): a step's slots its walk
-    held past it (`Slots.held`), but the streams' `given` back by the step itself (those it read ahead)."""
+def released(rings: dict[str, Ring], turn: Turn, rotation_: int, given: tuple[str, ...] = ()) -> None:
+    """Every ring's slot of `turn` (a walk's, of `rotation_` steps: `rotation`) given back, once a barrier
+    pair (`held_together`): a step's slots its walk held past it (`Slots.held`), but the streams' `given`
+    back by the step itself (those it read ahead)."""
     for group in held_together(rings):
         if not any(name in given for name in group):
-            _lead(group).release(turn)
+            _lead(group).release(turn.within(rotation_, _lead(group).stages))
+
+
+def rotation(rings: dict[str, Ring]) -> int:
+    """The steps a walk of `rings` turns over (`Turn`): its deepest ring's slots, which every ring's depth
+    divides, so a ring's slot at a step of a rotation is the same each rotation (`Turn.within`); one where
+    it holds none (a walk of once streams alone)."""
+    depths = {ring.stages for ring in rings.values()}
+    deepest = max(depths, default=1)
+    if any(deepest % depth for depth in depths):
+        raise ValueError(f"a walk's rings hold depths its deepest divides, not {sorted(depths)}")
+    return deepest
+
+
+def one_depth(stages: int, depths: Mapping[str, int] | None) -> int:
+    """`stages`, a family's one depth for every stream (`Family.streams`' `depths`, which a walk of one
+    rotation for all its streams refuses: cp.async's, tcgen05's, a TPU's)."""
+    if depths and set(depths.values()) - {stages}:
+        raise NotImplementedError(f"its walk holds every stream {stages} deep, not {dict(depths)}")
+    return stages
 
 
 class Loop(NamedTuple):

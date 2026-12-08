@@ -57,7 +57,9 @@ from dew.nn.precision import correctly_rounded_divide
 MIN_FUSED_PRESCALE = 2.0 ** -8
 """Smallest power-of-two `prescale` a fast-form fused launch applies ahead of the kernel
 (`prescaled_queries`): covers standard head-width scales (1/8 at d64/d128, 1/16 at d256, down to 1/256)
-while leaving tiny custom scales on the unscaled-dK path."""
+while leaving tiny custom scales on the unscaled-dK path. Because the cutoff bounds the scale and not
+operand exponents, extreme subnormal-borderline queries (such as `2^-126` under `scale = 2^-8`) flush
+before dK restoration in the fast default; `accurate=True` retains the unscaled dK operand."""
 
 
 def _prepared_rows(peak, total, *, accurate: bool):

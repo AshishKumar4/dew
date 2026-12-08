@@ -1168,8 +1168,9 @@ def _fast_backward_compile_case(name: str, q, k, spans, shapes, config=None):
 @COMPILES_ON_CPU
 @pytest.mark.parametrize("gen", ["sm90", "sm80"])
 def test_d128_fused_backward_deepens_its_ring_without_losing_residency(gen):
-    """Row 5272: qwen3-8b d128 fused backward deepens its ring past 2 stages without losing SM residency
-    on both sm90 (`wgmma.fed`) and sm80 (`mma.sync` cp.async) and compiles spill-free."""
+    """Row 5272: qwen3-8b d128 fused backward deepens its ring past 2 stages whenever SMEM holds a 3rd
+    stage without losing SM residency (always true on sm90; on sm80 64 x 32 c2 keeps its coalesced fp32 add
+    staging at 2 stages), and compiles spill-free."""
     from kernel_compile import compile_mosaic_kernels, mosaic_failures
 
     with generation.assumed(gen):
@@ -1187,8 +1188,14 @@ def test_d128_fused_backward_deepens_its_ring_without_losing_residency(gen):
         assert op.takes(ba, cfg, target), (gen, cfg)
         shallow = dataclasses.replace(cfg, stages=2)
         deep = op._deepened(ba, shallow, target)
-        assert deep.stages > shallow.stages, (gen, shallow, deep, cfg)
+        assert op.takes(ba, deep, target), (gen, deep)
         assert op.resident(ba, deep, target) == op.resident(ba, shallow, target)
+        next_stage = dataclasses.replace(shallow, stages=3)
+        if gen == "sm90" or (op.takes(ba, next_stage, target)
+                             and op.resident(ba, next_stage, target) == op.resident(ba, shallow, target)):
+            assert deep.stages >= next_stage.stages, (gen, shallow, deep, cfg)
+        else:
+            assert deep.stages == shallow.stages, (gen, shallow, deep, cfg)
         case = _fast_backward_compile_case(f"{gen}-fused-d128-3stage", q, k, spans, shapes, cfg)
         found = compile_mosaic_kernels([case], gen)
         assert not mosaic_failures(found), "\n".join(mosaic_failures(found))
@@ -1475,6 +1482,74 @@ def test_a_packed_d256_backward_derives_its_one_shared_keys_launch_spill_free_on
     failed = mosaic_failures(found)
     assert not failed, "\n".join(failed)
     # On each build the gate judges (`runs`): its one shared-keys launch, not a split backward.
+    for run in runs(found):
+        carried = [binary["kernel"] for binary in run.get("binaries", ())]
+        assert "attention_dkv_shared" in carried, (run["build"], carried)
+
+
+@COMPILES_ON_CPU
+def test_sm90_shared_keys_backward_rings_dq_buffers_with_shallow_douts():
+    """On an H100 (`Wgmma`, `stages >= 2`) with chunked fp32 dQ adds, `attention_dkv_shared` allocates a
+    single-slot `douts` stream beside the multi-stage `queries` stream so its freed shared memory holds a
+    3-buffer `out_smem` ring (`(2, 3, 64, 32)`) and compiles spill-free across every judged build
+    (row 15735)."""
+    from dew.nn import programs
+
+    tokens, width = 1024, 256
+    spans = template.spans(tokens, tokens, 1, causal=True)
+    query = jax.ShapeDtypeStruct((1, tokens, 16, width), jnp.bfloat16)
+    key = jax.ShapeDtypeStruct((1, tokens, 4, width), jnp.bfloat16)
+    shapes = jax.tree.map(lambda leaf: jax.ShapeDtypeStruct(leaf.shape, leaf.dtype), _residuals(query.shape))
+
+    def backward(query, key, value, dout, residuals):
+        grads = attention_mosaic.backward(query, key, value, spans, None, dout, residuals=residuals,
+                                          accurate=False)
+        return grads.query, grads.key, grads.value
+
+    with generation.assumed("sm90"):
+        traced = jax.make_jaxpr(backward)(query, key, key, query, shapes).jaxpr
+        found = compile_mosaic_kernels(
+            [KernelCase("sm90-d256-coop", lambda: (backward, (query, key, key, query, shapes)))], "sm90")
+    failed = mosaic_failures(found)
+    assert not failed, "\n".join(failed)
+    for run in runs(found):
+        carried = [binary["kernel"] for binary in run.get("binaries", ())]
+        assert "attention_dkv_shared" in carried, (run["build"], carried)
+    smem_shapes = {
+        (tuple(inner.shape), inner.dtype)
+        for eq in programs.equations(traced)
+        if eq.primitive.name == "run_scoped"
+        for var in eq.params["jaxpr"].invars[len(eq.invars):]
+        if (inner := getattr(var.aval, "inner_aval", None)) is not None and hasattr(inner, "shape")
+    }
+    assert ((2, 3, 64, 32), jnp.dtype(jnp.float32)) in smem_shapes, smem_shapes
+    assert ((1, 64, 256), jnp.dtype(jnp.bfloat16)) in smem_shapes, smem_shapes
+    assert ((2, 64, 256), jnp.dtype(jnp.bfloat16)) in smem_shapes, smem_shapes
+
+
+@COMPILES_ON_CPU
+def test_a_causal_d256_shared_keys_backward_compiles_spill_free_at_64x64_on_an_a100():
+    """A 256-wide causal bf16 shared-keys backward at 64x64 s1 on an A100 compiles spill-free across every
+    judged build: running consumers in one shared walk without `per_role` duplication keeps each
+    cross-consumer barrier at one site instead of duplicating whole and masked copies per role (row 15721)."""
+    tokens, width = 1024, 256
+    spans = template.spans(tokens, tokens, 1, causal=True)
+    query = jax.ShapeDtypeStruct((1, tokens, 16, width), jnp.bfloat16)
+    key = jax.ShapeDtypeStruct((1, tokens, 4, width), jnp.bfloat16)
+    shapes = jax.tree.map(lambda leaf: jax.ShapeDtypeStruct(leaf.shape, leaf.dtype), _residuals(query.shape))
+    config = attention_mosaic.BackwardTiles(64, 64, 1, 2, fused=True, shared_keys=True, family="mma.sync")
+
+    def backward(query, key, value, dout, residuals):
+        with _pinned(backward=config):
+            grads = attention_mosaic.backward(query, key, value, spans, None, dout, residuals=residuals,
+                                              accurate=False)
+        return grads.query, grads.key, grads.value
+
+    with generation.assumed("sm80"):
+        found = compile_mosaic_kernels(
+            [KernelCase("causal-64x64s1", lambda: (backward, (query, key, key, query, shapes)))], "sm80")
+    failed = mosaic_failures(found)
+    assert not failed, "\n".join(failed)
     for run in runs(found):
         carried = [binary["kernel"] for binary in run.get("binaries", ())]
         assert "attention_dkv_shared" in carried, (run["build"], carried)

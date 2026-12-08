@@ -60,6 +60,14 @@ class Architecture:
     unmeasured, where the reductions are work at no rate (`dew.algebra.cost.cheaper`: a form adding more of
     them is never cheaper); four words a lane's requests (`Work.quad_reductions`) no part states (row
     14289)."""
+    whole_reduction_requests_per_clock: float | None = None
+    """The L2 requests a multiprocessor's element-wise reductions into global memory make a clock where an
+    instruction's lanes cover each 32-byte sector whole (a warp's 32 consecutive floats of a row, 4 sectors),
+    every element-wise request's rate (`Work.global_reductions`), a sector filled in part taking the rest of
+    the half-filled rate's time (`Work.partial_reductions`, `global_reduction_requests_per_clock`): on an A100
+    measured higher than the half-filled rate, a kernel its coalesced fp32 adds bound through Mosaic GPU's
+    own atomic add, at 1 to 4 warpgroups a program and 1 to 4 programs a multiprocessor. None where
+    unmeasured, every request then at the half-filled rate."""
     pair_reduction_requests_per_clock: float | None = None
     """The L2 requests a multiprocessor's element-wise reductions into global memory make a clock where each
     lane reduces two 32-bit words (`.v2.f32`, `Work.pair_reductions`), fitted to whole kernels as
@@ -149,16 +157,17 @@ _AMPERE = Architecture(('mma.sync',), {'16bit': 2048, 'tf32': 1024},
                        # backwards under ncu (sm__inst_executed a multiprocessor a clock over the warps each
                        # scheduler held), the template's at one warp a scheduler and FA2's at two alike, d64
                        # 6.9 and 6.6, d128 9.1 and 8.0, d256 12.0 and 11.0: their geometric mean, the
-                       # interval growing with the head width's mix. Its resident programs are priced at one
-                       # program's warps, a pricing policy pending M-FS-93 (row 5274), which separates
-                       # residency from issue: two decode walks a multiprocessor ran 1.54x the interval priced
-                       # over both programs' warps, where one program's warps priced right (M-NA-27c-a100:
-                       # B1/K32768/d128 at one program 113.7 us walked, 108.9 priced; at two 140.3, 91.2).
+                       # interval growing with the head width's mix. Another resident program's warps hide
+                       # about a sixth of a program's intervals, where its own would hide them whole: a
+                       # coefficient calibrated on the d256 attention dQ's issue rate at one resident program
+                       # and at two (ncu); two decode walks a multiprocessor likewise ran 1.54x the interval
+                       # priced over both programs' warps (M-NA-27c-a100: B1/K32768/d128 at one program 113.7
+                       # us walked, 108.9 priced; at two 140.3, 91.2).
                        Multiprocessor(resident_threads=2048, resident_blocks=32, register_raises=None,
-                                      issue_interval=8.7, programs_hide_issue=False),
+                                      issue_interval=8.7, resident_issue_share=0.17),
                        vector_per_clock=128, exponentials_per_clock=CUDA_EXPONENTIALS,
                        integer_per_clock=INTEGER_PER_CLOCK, integer_multiply_adds_per_clock=INTEGER_PER_CLOCK,
-                       global_reduction_requests_per_clock=3.0 / 16)
+                       global_reduction_requests_per_clock=3.0 / 16, whole_reduction_requests_per_clock=0.34)
 
 
 _AMPERE_CONSUMER = Architecture(('mma.sync',), {'16bit': 1024, 'tf32': 512},

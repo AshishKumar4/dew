@@ -76,9 +76,16 @@ from dew.nn.kernels.templates.attention_mosaic_derivation import (
     backward_price_work,
     cheapest,
     cheapest_category,
+    one_launch,
     ranks,
+    shared_candidates,
 )
-from dew.nn.kernels.templates.attention_mosaic_dkv import _dkv_allocations, dq_halves
+from dew.nn.kernels.templates.attention_mosaic_dkv import (
+    _dkv_allocations,
+    _dkv_sibling_scope,
+    _dkv_summed_allocations,
+    dq_halves,
+)
 from dew.nn.kernels.templates.attention_mosaic_dq import DQ_KERNEL, _dq_allocations
 from dew.nn.kernels.templates.attention_mosaic_forward import (
     NATURAL_NAME,
@@ -1664,7 +1671,7 @@ def producer_raised(family: mosaic.Family, target: targets.GpuTarget) -> bool:
     even share of the multiprocessor's (`resources.entry_registers`), as a compile that honors the raises
     gives them (`resources.RAISES_HONORED`; FlashAttention 3's 24/240), on `target`'s multiprocessor whatever
     GPU the call is derived under (`generation.as_target`). The fused backward takes such a layout before a
-    fed one (`MosaicBackward._one_launch`)."""
+    fed one (`attention_mosaic_derivation.one_launch`)."""
     warpgroups = family.roles(family.consumers).roles
     if not any(role.weight == 0 and not role.warp for role in warpgroups):
         return False
@@ -1881,8 +1888,9 @@ class MosaicBackward(_Mainloop[BackwardTiles]):
         # launch's alone, queries first over keys each its own, its consumers' dQ summed (`dq_summed`): no
         # other walk of its family is written for them (a shared key block's, `_coop_launch`, loads by one).
         if (family is not None and config.consumers > family.consumers
-                and not (config.queries_first and not config.shared_keys
-                         and dq_summed(family, config.consumers))):
+                and not (config.queries_first
+                         and (dq_summed(family, config.consumers)
+                              or (config.shared_keys and config.consumers <= family.shared_consumers)))):
             return False
         # Deterministic mode takes no one launch: its programs add into dQ (and grouped dK and dV) across
         # programs, whose fixed order would wait on programs an ordinary launch need not hold resident
@@ -2009,9 +2017,17 @@ class MosaicBackward(_Mainloop[BackwardTiles]):
         # The dK/dV launch's consumers a backward's at most (`BACKWARD_CONSUMERS`), whatever its layout's.
         dkv = ({"dkv_family": fed[0].name, "dkv_consumers": min(fed[0].consumers, BACKWARD_CONSUMERS)}
                if fed else {})
+        key = ba.arguments["key"]
+
+        def fits(config: BackwardTiles) -> bool:
+            return self._staged_helps(ba, config, target) and self.takes(ba, config, target)
+
         for stages in (2, 1):
+            shared = shared_candidates(family, query.dtype, key.shape[1], query.shape[1], stages, fits)
             found = [self._deepened(ba, config, target) for config in (
-                self._one_launch(ba, target, family, fed, dkv, stages=stages),
+                one_launch(family, query.dtype, key.shape[1], query.shape[1], fed, dkv, stages=stages,
+                           raised=producer_raised(family, target), fits=fits),
+                *shared,
                 self._two_launches(ba, target, family, dkv, stages=stages)) if config is not None]
             if found:
                 return found + [held for held in (self._shallower(ba, c, target) for c in found) if held]
@@ -2071,9 +2087,10 @@ class MosaicBackward(_Mainloop[BackwardTiles]):
                                         target=target).products_overlap for dq in (True, False)}
             latency = cost.step_latency(target, device=False)
             total = 0.0
-            for dq, work, programs, held in found:
+            for dq, work, programs, held, warps in found:
                 resident = residency[dq] if held is None else max(1, min(residency[dq], held))
-                total += cost.launch_seconds(work, programs, target, resident=resident, serial=serial[dq])
+                total += cost.launch_seconds(work, programs, target, resident=resident,
+                                             warps=warps, serial=serial[dq])
                 unpriced = (unpriced or any(any(cost.units(work, at)[1]) for at in rates)
                             or bool(cost.spanned(work, latency)[1]))
         return unpriced, total
@@ -2163,76 +2180,6 @@ class MosaicBackward(_Mainloop[BackwardTiles]):
         return (self.staged_bytes(ba, unstaged, target) > self.program_shared(unstaged, target)
                 or self.resident(ba, config, target) > self.resident(ba, unstaged, target))
 
-    def _one_launch(self, ba: tokamax.BoundArguments, target: targets.GpuTarget, family: mosaic.Family,
-                    fed: list, dkv: dict, *, stages: int) -> BackwardTiles | None:
-        """`derived`'s one launch at `stages`: on the fed layout with its consumers (FlashAttention 3's CTA),
-        keys first on the dQ launch's layout, or a key block its consumers share; None where none holds."""
-        query, key = ba.arguments["query"], ba.arguments["key"]
-
-        def fits(config: BackwardTiles) -> bool:
-            return self._staged_helps(ba, config, target) and self.takes(ba, config, target)
-        derive = functools.partial(_derived, least_held=_role_rows)
-        # The one launch, legal where the form, the hooks, the widths, the registers and the mode allow
-        # (`legal`), the first that holds (design §7: legality steps down, nothing is ranked). Queries first
-        # on the layout whose consumers feed their rings, each consumer its own keys over the query stream
-        # it feeds (FlashAttention 3's CTA), at the layout's consumers, whom no producer's warpgroup shares
-        # the registers with (ET-FFED3-h100, the fused launch: 2.40 against 2.71 ms causal and 4.32 against
-        # 5.54 full at Qwen3-8B's widths; at width 64, 64 x 64 on two consumers 0.47 ms against 128 x 64 on
-        # one, 0.59): another layout than the dQ launch's, whose own fed layout the next launches name, and
-        # at two consumers or more, one's softmax under the other's products, which one consumer has not.
-        # Before a fed layout, the dQ launch's own where its producer's registers raise its consumers'
-        # (`producer_raised`): an H100's warpgroup MMA at 24/240 (`setmaxnreg`, honoured since post43),
-        # M-NA-8-gh200 20261124T011529Z, the dK/dV launch 1.06 against the fed layout's 1.24 ms at width 64
-        # and 1.86 against 2.18 at 128 (Llama 3.2 1B's, Qwen3-8B's), spill-free; ET-FFED3's choice of the
-        # fed layout predates the raises.
-        producer = [family] if fed and producer_raised(family, target) else []
-        for layout in (*producer, *(layout for layout in fed if layout.name != family.name)):
-            def fed_fused(rows: int, walked: int, consumers: int, layout=layout) -> BackwardTiles:
-                return BackwardTiles(walked, rows, stages, consumers, fused=True, family=layout.name)
-
-            config = derive(layout, query.dtype, key.shape[1], query.shape[1], fed_fused, fits,
-                            overlapped=True)
-            if config is not None and config.consumers > 1:
-                return config
-        # Queries first on the dQ launch's layout at the consumers a launch may name there where they walk
-        # every streamed step paired and its adds are element-wise (`dq_summed`: an A100's collective cp.async
-        # ring, `Family.shared_consumers`), each its own keys, a step's dQ summed between them before one add:
-        # FlashAttention 2's eight warps over a 128-key block (M-NA-9-a100: one consumer's 64-key program ran
-        # 6.25% of the warps FlashAttention 2's did, 2.05 to 2.12 times its dQ adds; row 5272).
-        if dq_summed(family, family.shared_consumers) and family.shared_consumers > family.consumers:
-            def paired(rows: int, walked: int, consumers: int) -> BackwardTiles:
-                del consumers  # the launch names its family's paired consumers
-                return BackwardTiles(walked, rows, stages, family.shared_consumers, fused=True,
-                                     family=family.name)
-
-            if config := derive(family, query.dtype, key.shape[1], query.shape[1], paired, fits,
-                                overlapped=False):
-                return config
-        # Else keys first on the dQ launch's layout, its dK/dV on the fed one where there is one, the logits'
-        # queries a stream of their own, then staged a step, then on the dQ launch's layout alone.
-        for shared in [*({**dkv, "staged_logits": staged} for staged in (False, True) if dkv), {}]:
-            def fused(rows: int, walked: int, consumers: int, shared=shared) -> BackwardTiles:
-                return BackwardTiles(walked, rows, stages, consumers, fused=True, family=family.name,
-                                     **shared)
-
-            for rows in (None, *fewer_rows(family)):
-                if config := derive(family, query.dtype, key.shape[1], query.shape[1], fused, fits,
-                                    overlapped=False, rows=rows, walks=_query_walk(rows)):
-                    return config
-        # Where no consumer's registers hold its own keys' whole dK and dV sums, the consumers share
-        # one key block, each its share of the columns (FlashAttention 3's width 256: ET-COOP1-h100,
-        # 0.68 ms against the two launches' 1.30 at Qwen3-8B's heads 256 wide, causal; where the sums
-        # fit, sharing cost 9% at width 128 and 46% at 64, ET-COOP2-h100).
-        for layout in fed:
-            def sharing(rows: int, walked: int, consumers: int, layout=layout) -> BackwardTiles:
-                return BackwardTiles(walked, rows, stages, consumers, fused=True, family=layout.name,
-                                     shared_keys=True)
-
-            if config := derive(layout, query.dtype, key.shape[1], query.shape[1], sharing, fits,
-                                  overlapped=True):
-                return config
-        return None
-
     def _two_launches(self, ba: tokamax.BoundArguments, target: targets.GpuTarget, family: mosaic.Family,
                       dkv: dict, *, stages: int) -> BackwardTiles | None:
         """`derived`'s two launches at `stages`, the dQ launch then the keys-first dK/dV one; None where none
@@ -2314,28 +2261,32 @@ class MosaicBackward(_Mainloop[BackwardTiles]):
                                        rounded=self.rounded,
                                        anchored=uses_anchor_key(family, ba.arguments["drop"] is not None),
                                        target=target, keys=bounding_keys(self.form, self.keys)).allocations
-            launches = [(family, config, allocs, config.shared_keys or fused_reduces(family, reduced),
-                         False, True)]
+            reduces = (fused_reduces(family, reduced)
+                       if not config.shared_keys or family.operands_in_registers else True)
+            launches = [(family, config, allocs, reduces, False, True, ())]
         elif self.query_only:
             launches = []
         else:
             dkv_stages = min(config.dkv.stages, padded_q // config.dkv.block_q)
+            summed = _dkv_summed_allocations(
+                dkv_family, config.dkv, width, value_width, columns=config.columns,
+                key_grads=sum(kind == Kind.KEY for kind in self.score_kinds))
             launches = [(dkv_family, config.dkv, _dkv_allocations(
                 dkv_family, config.dkv, width, value_width, dtype, stages=dkv_stages, columns=config.columns,
                 tiled=any(kind in TILED for kind in self.score_kinds), params=self.score_types), True, True,
-                         config.fused)]
+                         config.fused, summed)]
         if not config.fused:
             launches.append((family, config, _dq_allocations(family, config, width, value_width, dtype,
                                                              min(config.stages, padded_k // config.block_k),
                                                              params=self.score_types),
-                             True, False, False))
+                             True, False, False, ()))
         # The fused launch's warpgroups reserve fp16's running scale's reduction scratch too, as it launches
         # (`reducing`'s `scaled`: `_fused_launch`'s and `_coop_launch`'s).
         scaled = config.fused and staged_parts(dtype) > 1
         spec = self._spec(query.shape[1], key.shape[1], ids=ba.arguments.get("query_ids") is not None,
                           initial=ba.arguments.get("initial") is not None, config=config)
         start = ba.arguments["start"]
-        return [(layout, tiles.consumers, launch_scope(
+        return [(layout, tiles.consumers, _dkv_sibling_scope(launch_scope(
             layout, allocations, reducing(layout, tiles.consumers, self.score_reduces, scaled=scaled),
             reduces=reduces, values=(None if layout.budgets_registers else (
                 {"queries": ((tiles.block_q, width), dtype), "keys": ((tiles.block_k, width), dtype),
@@ -2348,8 +2299,8 @@ class MosaicBackward(_Mainloop[BackwardTiles]):
                                   score_mod=self.score_mod, score_types=self.score_types,
                                   spec=spec, keys_first=keys_first, fused=is_fused,
                                   runs=(start.shape[-1] if start is not None and start.ndim == 3
-                                        else 1)))))))
-            for layout, tiles, allocations, reduces, keys_first, is_fused in launches]
+                                        else 1)))))), siblings))
+            for layout, tiles, allocations, reduces, keys_first, is_fused, siblings in launches]
 
     def staged_bytes(self, ba: tokamax.BoundArguments, config: BackwardTiles,
                      target: targets.GpuTarget) -> int:

@@ -620,29 +620,52 @@ def test_the_backward_is_on_par_at_head_widths_interpreted(width, value_width):
 
 
 @INTERPRETS
+def test_paired_sm80_fused_backward_strips_wide_dq_across_consumers_interpreted():
+    """Paired two-consumer `mma.sync` fused backward at width 128 strips dQ into two 64-column strips
+    (`dq_strip_width`) and sums/adds each strip across both consumers (`CpAsync.added_across`), matching
+    the float64 reference across signed random inputs on both column strips."""
+    with generation.assumed("sm80"):
+        sm80 = generation.gpu_target()
+    pin = attention_mosaic.BackwardTiles(32, 32, 2, 2, fused=True, family="mma.sync")
+    _check_backward("causal", (1, 96, 2, 1), form=None, interpret=True, width=128, value_width=128,
+                    target=sm80, config=pin)
+
+
+@INTERPRETS
 def test_fast_fused_backward_prescales_ordinary_queries_before_launch():
-    """Fast-form fused backward kernels (`_coop_launch` and `_fused_launch`) prescale bf16 queries ahead of
-    launch for ordinary power-of-two prescales in `[MIN_FUSED_PRESCALE, 1)`, leaving zero bf16 multiplies
-    inside the traced Mosaic GPU kernel body while keeping tiny custom scales on the in-kernel path and
-    staying on par with the float64 reference."""
+    """Fast-form fused backward kernels (`attention_dkv_shared` and `attention_dkv_fused`) prescale bf16
+    queries ahead of launch for ordinary power-of-two prescales in `[MIN_FUSED_PRESCALE, 1)`, leaving zero
+    bf16 multiplies inside the traced Mosaic GPU kernel body while keeping tiny custom scales on the
+    in-kernel path, deriving the Hopper dedicated TMA producer (`wgmma`) on shared-keys d256, staying on par
+    with the float64 reference across separate- and shared-key fused launches (including runtime-masked
+    documents), and preserving extreme subnormal-borderline query dK under `accurate=True`."""
     from reference_error import equations
 
     spans = template.spans(4096, 4096, 1, causal=True)
-    for width, scale, expect_inner_bf16_mul in ((256, None, False), (128, None, False),
-                                                (128, 2.0 ** -16, True)):
+    for width, scale, expect_inner_bf16_mul, expected_name in (
+            (256, None, False, "attention_dkv_shared"),
+            (128, None, False, "attention_dkv_fused"),
+            (128, 2.0 ** -16, True, "attention_dkv_fused")):
         q = jax.ShapeDtypeStruct((1, 4096, 16, width), jnp.bfloat16)
         k = jax.ShapeDtypeStruct((1, 4096, 4, width), jnp.bfloat16)
         row = jax.ShapeDtypeStruct((1, 16, 4096), jnp.float32)
         idx = jax.ShapeDtypeStruct((1, 16, 4096), jnp.int32)
         split = template.Split(jax.ShapeDtypeStruct((1, 16, 4096, width), jnp.float32), row, row, row)
         with generation.assumed("sm90"):
+            if width == 256:
+                op, ba = attention_mosaic.bind_backward(
+                    q, k, k, spans, None, q, residuals=(row, row, idx, split), scale=scale, natural=False,
+                    accurate=False)
+                derived = op.derived(ba, generation.gpu_target())
+                assert derived is not None and derived.shared_keys and derived.family == "wgmma", derived
             jaxpr = jax.make_jaxpr(
                 lambda q, k, v, do, r, s=scale: attention_mosaic.backward(
                     q, k, v, spans, None, do, residuals=r, scale=s, accurate=False))(
                 q, k, k, q, (row, row, idx, split)).jaxpr
         kernels = [eqn for eqn in equations(jaxpr)
                    if eqn.primitive.name in ("pallas_call", "core_map", "mpmd_map")]
-        assert kernels, f"expected a Mosaic GPU kernel for width={width}, scale={scale}"
+        names = [kernel.params.get("name", "") for kernel in kernels]
+        assert any(name.startswith(expected_name) for name in names), (width, scale, names)
         bf16_muls = [
             inner for kernel in kernels for inner in equations(kernel.params)
             if inner.primitive.name == "mul" and inner.outvars[0].aval.dtype == jnp.bfloat16
@@ -652,6 +675,116 @@ def test_fast_fused_backward_prescales_ordinary_queries_before_launch():
         sm90 = generation.gpu_target()
     _check_backward("causal", SHAPES["interpreted"], form="fused", interpret=True, width=64,
                     value_width=64, target=sm90)
+    shared_config = attention_mosaic.BackwardTiles(
+        64, 64, 2, 2, fused=True, shared_keys=True, family="wgmma")
+    doc_spans = template.spans(
+        64, 64, 1, segment_ids=jnp.where(jnp.arange(64) < 32, 0, 1)[None, :])
+    _check_backward("causal", (1, 64, 2, 2), form=None, config=shared_config, interpret=True, width=128,
+                    value_width=128, target=sm90)
+    _check_backward("full", (1, 64, 2, 2), form=None, config=shared_config, interpret=True, width=128,
+                    value_width=128, spans=doc_spans, target=sm90)
+    with generation.assumed("sm80"):
+        sm80 = generation.gpu_target()
+    sm80_shared = attention_mosaic.BackwardTiles(
+        64, 64, 1, 2, fused=True, shared_keys=True, family="mma.sync")
+    _check_backward("causal", (1, 64, 2, 2), form=None, config=sm80_shared, interpret=True, width=256,
+                    value_width=256, target=sm80)
+    # Extreme subnormal-borderline query under scale=2^-8: accurate retains exact normal ±2^-124 dK.
+    edge_spans = template.spans(64, 64, 1, causal=False)
+    edge_q = jnp.zeros((1, 64, 1, 64), jnp.bfloat16).at[0, 0, 0, 0].set(jnp.bfloat16(2.0 ** -126))
+    edge_k = jnp.zeros((1, 64, 1, 64), jnp.bfloat16)
+    signs = jnp.where(jnp.arange(64) % 2 == 0, 1.0, -1.0).astype(jnp.bfloat16)
+    edge_v = jnp.zeros((1, 64, 1, 64), jnp.bfloat16).at[0, :, 0, 0].set(signs)
+    edge_do = jnp.zeros((1, 64, 1, 64), jnp.bfloat16).at[0, 0, 0, 0].set(jnp.bfloat16(2.0 ** 16))
+    with generation.assumed(sm90, interpreted=True):
+        edge_res = attention_mosaic.forward(
+            edge_q, edge_k, edge_v, edge_spans, None, scale=2.0 ** -8, residuals=template.Kept.SPLIT,
+            interpret=True)[1:]
+        edge_grads = attention_mosaic.backward(
+            edge_q, edge_k, edge_v, edge_spans, None, edge_do, residuals=edge_res, scale=2.0 ** -8,
+            accurate=True, interpret=True)
+    expected_dk = jnp.where(jnp.arange(64) % 2 == 0, 2.0 ** -124, -(2.0 ** -124)).astype(jnp.float32)
+    assert jnp.allclose(edge_grads.key[0, :, 0, 0].astype(jnp.float32), expected_dk, rtol=0.0, atol=0.0)
+
+
+@INTERPRETS
+def test_shared_keys_ring_family_with_register_operands_uses_single_tma_issuer():
+    """A ring family with register operands (`MmaFed` on sm120) must keep one TMA issuer (`share == 0`) for
+    shared-keys resident K/V loads rather than splitting two half-tile TMA copies onto one 1-arrival
+    mbarrier, and match the float64 reference interpreted."""
+    from ring_protocol import programs as ring_programs
+
+    with generation.assumed("sm120"):
+        sm120 = generation.gpu_target()
+    sm120_shared = attention_mosaic.BackwardTiles(
+        32, 64, 2, 2, fused=True, shared_keys=True, family="mma.sync.fed")
+    fed_spans = template.spans(128, 128, 1, causal=True)
+    fed_q = jax.ShapeDtypeStruct((1, 128, 4, 128), jnp.bfloat16)
+    fed_k = jax.ShapeDtypeStruct((1, 128, 2, 128), jnp.bfloat16)
+    fed_row = jax.ShapeDtypeStruct((1, 4, 128), jnp.float32)
+    fed_idx = jax.ShapeDtypeStruct((1, 4, 128), jnp.int32)
+    fed_split = template.Split(jax.ShapeDtypeStruct((1, 4, 128, 128), jnp.float32), fed_row, fed_row, fed_row)
+
+    def fed_backward(query, key, dout, res):
+        with generation.assumed("sm120"), _pinned(backward=sm120_shared):
+            return attention_mosaic.backward(query, key, key, fed_spans, None, dout, residuals=res,
+                                             accurate=False, interpret=False)
+
+    fed_threads, _ = ring_programs(fed_backward, fed_q, fed_k, fed_q, (fed_row, fed_row, fed_idx, fed_split),
+                                   threads=2)
+    load_issuers: dict[object, set[int]] = {}
+    for consumer, events in enumerate(fed_threads):
+        for event in events:
+            if event.kind == "load" and event.argument is not None:
+                load_issuers.setdefault(event.argument, set()).add(consumer)
+    assert load_issuers and all(len(roles) == 1 for roles in load_issuers.values()), load_issuers
+    _check_backward("causal", (1, 64, 2, 2), form=None, config=sm120_shared, interpret=True, width=128,
+                    value_width=128, target=sm120)
+
+
+@INTERPRETS
+def test_one_slot_sm80_fused_backward_refills_streams_before_dq_adds():
+    """Row 15721: one-slot CpAsync fused backwards (`attention_dkv_shared` and `attention_dkv_fused`) release
+    their streamed query/cotangent/statistics slots right after dV and dK so the next step's cp.async refill
+    issues before dQ's global atomic adds, and match the float64 reference interpreted (bf16 and fp16)."""
+    from jax._src.pallas.mosaic_gpu import primitives as mgpu_prims
+    from reference_error import equations
+
+    spans = template.spans(256, 256, 1, causal=False)
+    q = jax.ShapeDtypeStruct((1, 256, 4, 256), jnp.bfloat16)
+    k = jax.ShapeDtypeStruct((1, 256, 2, 256), jnp.bfloat16)
+    row = jax.ShapeDtypeStruct((1, 4, 256), jnp.float32)
+    idx = jax.ShapeDtypeStruct((1, 4, 256), jnp.int32)
+    split = template.Split(jax.ShapeDtypeStruct((1, 4, 256, 256), jnp.float32), row, row, row)
+    configs = (
+        attention_mosaic.BackwardTiles(64, 64, 1, 2, fused=True, shared_keys=True, family="mma.sync"),
+        attention_mosaic.BackwardTiles(32, 32, 1, 2, fused=True, family="mma.sync"),
+    )
+    with generation.assumed("sm80"):
+        sm80 = generation.gpu_target()
+        for tiles in configs:
+            with _pinned(backward=tiles):
+                jaxpr = jax.make_jaxpr(
+                    lambda query, key, dout, res: attention_mosaic.backward(
+                        query, key, key, spans, None, dout, residuals=res, accurate=False,
+                        interpret=False))(q, k, q, (row, row, idx, split)).jaxpr
+            loops = [eqn for eqn in equations(jaxpr)
+                     if eqn.primitive in (jax.lax.scan_p, jax.lax.while_p)]
+            checked = 0
+            for loop in loops:
+                sub = [inner.primitive for inner in equations(loop.params)
+                       if inner.primitive in (mgpu_prims.copy_gmem_to_smem_p, mgpu_prims.atomic_store_p)]
+                if mgpu_prims.copy_gmem_to_smem_p in sub and mgpu_prims.atomic_store_p in sub:
+                    last_copy = len(sub) - 1 - sub[::-1].index(mgpu_prims.copy_gmem_to_smem_p)
+                    first_add = sub.index(mgpu_prims.atomic_store_p)
+                    assert last_copy < first_add, (tiles, sub)
+                    checked += 1
+            assert checked > 0, tiles
+    for tiles in configs:
+        _check_backward("causal", (1, 128, 2, 2), form=None, config=tiles, interpret=True, width=256,
+                        value_width=256, target=sm80)
+    _check_backward("causal", (1, 128, 2, 2), form=None, config=configs[0], interpret=True, width=128,
+                    value_width=128, dtype=jnp.float16, target=sm80)
 
 
 DROPPING_FORWARDS = [(call, training, jnp.bfloat16) for call in CALLS

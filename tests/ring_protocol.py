@@ -68,7 +68,7 @@ from jax.experimental.pallas import mosaic_gpu as plgpu
 from jax.extend import core as jcore
 
 from dew.nn import derivative_kinds
-from dew.nn.kernels.templates import across, after_walk, gathered, mosaic
+from dew.nn.kernels.templates import across, after_walk, gathered, inline_forms, mosaic
 from dew.nn.programs import called
 
 THREAD_AXIS = "wg"
@@ -728,6 +728,7 @@ SYNC: dict[str, Callable] = {
     "copy_smem_to_gmem": _store, "commit_group": _store_group, "wait_smem_to_gmem": _store_wait,
     "commit_smem": _commit, "wait_gmem_to_smem": _cp_wait,
     "get": _access("read", 1), "load": _access("read", 1), "swap": _access("write", 2),
+    "store": _access("write", 2),
     "wgmma": _product, "wgmma_ref": _wgmma_product, "wgmma_wait": _product_wait,
 }
 """Each primitive of the toolkit's synchronization and shared memory, as an `Event`."""
@@ -1068,7 +1069,9 @@ INLINED: dict[type, Callable] = {gathered.Initialized: _initialized, gathered.Wa
                                  gathered.RowCopies: _row_copies, gathered.CommitGroup: _commit_group,
                                  gathered.BlockCopies: _block_copies, gathered.WaitGroup: _wait_group,
                                  # One program a warpgroup orders its own threads already.
-                                 mosaic.WarpgroupBarrier: _unsynchronized}
+                                 mosaic.WarpgroupBarrier: _unsynchronized,
+                                 # Each lane's own registers in and out.
+                                 inline_forms.RegisterForm: _unsynchronized}
 """Each inlined body a checked kernel takes (`plgpu.inline_mgpu`'s function, by its type), as the `Event`s
 its fields and its operands state: the arrivals a phase of the barriers a gathered ring initializes, its
 parity waits at a turn's rotation, and its load warps' gathers. A body of no synchronization (a fence, a

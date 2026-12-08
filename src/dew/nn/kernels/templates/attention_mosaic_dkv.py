@@ -23,6 +23,7 @@ from dew.nn.kernels.templates import (
     mosaic_sm100,
     outputs,
     placed,
+    resources,
     rings,
     stacked,
     stores,
@@ -615,6 +616,31 @@ def _shared_views(family: mosaic.Family, outputs, grad_refs, graded: list[Kind],
                  for ref, kind in zip(grad_refs, graded, strict=True) if kind == Kind.KEY]
     return dk_ref.at[row, keys, head], dv_ref.at[row, keys, head], *key_views
 
+def _summed_allocations(family: mosaic.Family, shape: tuple[int, ...], consumers: int) -> tuple:
+    """The output stage and cross-consumer reduction scratch (`across.summing`) scoped for one summed
+    output in `_summed_stored`, shared with resource planning (`_dkv_summed_allocations`)."""
+    return family.staged_memory(shape, jnp.float32), across.summing(shape, consumers)
+
+
+def _dkv_summed_allocations(family: mosaic.Family, config: BackwardTiles, width: int, value_width: int, *,
+                            columns: int = 1, key_grads: int = 0) -> tuple:
+    """Each post-walk scope opened by `_summed_stored` when `split_queries(family)` holds: one per output
+    (`dK`, `dV`, and any `Kind.KEY` gradient), sharing `_summed_allocations` with emission."""
+    if not split_queries(family):
+        return ()
+    block_k = config.block_k
+    shapes = [(block_k, width // columns), (block_k, value_width // columns),
+              *((block_k,) for _ in range(key_grads))]
+    return tuple(_summed_allocations(family, shape, config.consumers) for shape in shapes)
+
+
+def _dkv_sibling_scope(scope: resources.Scope, siblings: tuple) -> resources.Scope:
+    """Budget post-walk `_summed_stored` scopes as sibling maxima of `scope`'s whole walk allocation."""
+    if not siblings:
+        return scope
+    return dataclasses.replace(scope, program=(), walks=((scope.program, *scope.walks), *siblings))
+
+
 def _summed_stored(family: mosaic.Family, sums: tuple, views: tuple, consumers: int) -> None:
     """The sums of the `consumers` sharing a key block (each over its share of the queries) added in a fixed
     order and stored once to their `views` (`across.summed_across`), dK's and dV's and the key gradients'
@@ -631,8 +657,8 @@ def _summed_stored(family: mosaic.Family, sums: tuple, views: tuple, consumers: 
             across.summed_across(value, scratch, lax.axis_index("wg"), consumers,
                                  lambda summed: written(summed, stage))
 
-        swizzling.run_scoped(total, family.staged_memory(value.shape, jnp.float32),
-                             **across.summing(value.shape, consumers), collective_axes="wg")
+        stage, scratch = _summed_allocations(family, value.shape, consumers)
+        swizzling.run_scoped(total, stage, **scratch, collective_axes="wg")
 
 def _dkv_scoped(refs, *, widths: bool, staged: bool, vectors: bool) -> tuple:
     """The dK/dV program's allocations (`_dkv_allocations`) by role: its resident keys and values, dK's output

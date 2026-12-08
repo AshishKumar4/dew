@@ -14,14 +14,26 @@ import tokamax
 from dew import _cache
 from dew._facts import Held
 from dew.nn.kernels import generation, targets
-from dew.nn.kernels.templates import assembled, band, cost, emission, mosaic, report, resources, swizzling
+from dew.nn.kernels.templates import (
+    assembled,
+    band,
+    cost,
+    emission,
+    mosaic,
+    mosaic_sm80,
+    report,
+    resources,
+    swizzling,
+)
 from dew.nn.kernels.templates.attention import Kind
+from dew.nn.kernels.templates.attention_mosaic_fused import dq_summed
 from dew.nn.kernels.templates.attention_mosaic_program import (
     BackwardTiles,
     Tiles,
     _width,
     extents,
     few_rows,
+    fewer_rows,
     most_consumers,
     query_rows,
     stagings,
@@ -312,34 +324,35 @@ def _columns_legal(ba: tokamax.BoundArguments, config: BackwardTiles, family: mo
     """Whether a backward config's consumers and programs split the call's widths as `family` stages them
     (`MosaicBackward.legal`'s last part): a shared key block's consumers each their share of the columns, a
     width split among programs its shares."""
-    if config.shared_keys:
-        # Every consumer's share of the keys whole rows of a swizzle the exchange stages them at
-        # (`swizzling.swizzle_for`), its share of the columns whole swizzled rows
-        # (`attention_mosaic_coop`).
-        share = _width(ba.arguments["query"].shape[-1], family, dtype) // config.consumers
-        narrowest = family.narrowest_columns(dtype)
-        return (config.fused and config.queries_first and config.consumers > 1 and config.columns == 1
-                and (config.block_k // config.consumers) % narrowest == 0
-                and share % family.column_unit(dtype) == 0)
-    # A width split among programs adds its dQ once, in no fused launch, each share whole swizzled rows
-    # and, where its family's products read their right operand's columns from a block staged at its
-    # whole width (`Family.operands_in_registers`), whole swizzle tiles of that block: an A100's accurate
-    # dQ under a score hook split 64 columns in two, its keys' 64-column tile sliced at 32, and failed to
-    # lower ("slice size (32) divisible by the tile size (64)", FS-A100CHECK1d, acchook3).
-    widths = [_width(ba.arguments[name].shape[-1], family, dtype) for name in ("query", "value")]
     def unit(width: int) -> int:
         if not family.operands_in_registers:
             return family.column_unit(dtype)
         tile = swizzling.swizzle_columns(dtype, swizzling.swizzle_for(dtype, width))
         return max(family.column_unit(dtype), tile)
 
+    if config.shared_keys:
+        # Every consumer's share of the keys whole rows of a swizzle the exchange stages them at
+        # (`swizzling.swizzle_for`), its share of the columns whole swizzled rows (and whole swizzle tiles of
+        # the full-width operand on register-operand families, `unit`, `attention_mosaic_coop`).
+        q_width = _width(ba.arguments["query"].shape[-1], family, dtype)
+        share = q_width // config.consumers
+        narrowest = family.narrowest_columns(dtype)
+        return (config.fused and config.queries_first and config.consumers > 1 and config.columns == 1
+                and (config.block_k // config.consumers) % narrowest == 0
+                and share % unit(q_width) == 0)
+    # A width split among programs adds its dQ once, in no fused launch, each share whole swizzled rows
+    # and, where its family's products read their right operand's columns from a block staged at its
+    # whole width (`Family.operands_in_registers`), whole swizzle tiles of that block: an A100's accurate
+    # dQ under a score hook split 64 columns in two, its keys' 64-column tile sliced at 32, and failed to
+    # lower ("slice size (32) divisible by the tile size (64)", FS-A100CHECK1d, acchook3).
+    widths = [_width(ba.arguments[name].shape[-1], family, dtype) for name in ("query", "value")]
     units = [unit(width) for width in widths]
     return config.columns == 1 or (not config.fused and all(
         (width / config.columns) % unit == 0 for width, unit in zip(widths, units, strict=True)))
 
 
 _BACKWARD_PRICE_WORK: collections.OrderedDict[
-    Hashable, Held[tuple[tuple[bool, emission.Work, int, int | None], ...] | None]
+    Hashable, Held[tuple[tuple[bool, emission.Work, int, int | None, float], ...] | None]
 ] = collections.OrderedDict()
 """Hookless backward pricing work keyed by `(hookless_op, operand_specs, config, target, contexts)` so
 paramless score-hook variants reuse the plain backward's traced kernel work."""
@@ -352,17 +365,15 @@ def backward_price_work(
     config: BackwardTiles,
     target: targets.GpuTarget,
     dq_prefix: str,
-) -> tuple[tuple[bool, emission.Work, int, int | None], ...] | None:
-    """Trace `hookless`'s backward launch at `config` and return `(is_dq, work, programs, held)` per
-    emitted kernel, cached across calls sharing the same hookless launch, operand shapes, config, target
-    and derivation contexts (`_cache.holding`)."""
-    leaves, structure = jax.tree.flatten(operands)
-    operand_specs = (structure, tuple((tuple(leaf.shape), str(leaf.dtype))
-                                      if hasattr(leaf, "dtype") and hasattr(leaf, "shape") else leaf
-                                      for leaf in leaves))
-    work_key = (hookless, operand_specs, config, target, derivation_contexts())
+) -> tuple[tuple[bool, emission.Work, int, int | None, float], ...] | None:
+    """Trace `hookless`'s backward launch at `config` and return `(is_dq, work, programs, held, warps)` per
+    emitted kernel, cached across calls sharing the same hookless launch, typed operand signature
+    (`options.abstract_signature`), config, target and derivation contexts (`_cache.holding`, row 15913)."""
+    from dew.nn.kernels.options import abstract_signature
 
-    def trace_work() -> tuple[tuple[bool, emission.Work, int, int | None], ...] | None:
+    work_key = (hookless, abstract_signature(operands), config, target, derivation_contexts())
+
+    def trace_work() -> tuple[tuple[bool, emission.Work, int, int | None, float], ...] | None:
         identity = report._identity(hookless, ba, target)
 
         def priced(*args):
@@ -376,7 +387,78 @@ def backward_price_work(
             return None
         return tuple(
             (assembled.kernel_of(kernel.params.get("name") or "")[0].startswith(dq_prefix),
-             launched.work, emission.launch_programs(kernel), emission.held_of(kernel, target))
+             launched.work, emission.launch_programs(kernel), emission.held_of(kernel, target),
+             launched.warps)
             for kernel, launched in found)
 
     return _cache.holding(_BACKWARD_PRICE_WORK, work_key, trace_work, DERIVATIONS_HELD)
+
+
+def derive_backward_rows(family: mosaic.Family, dtype, keys: int, queries: int,
+                         make: Callable[[int, int, int], BackwardTiles],
+                         fits: Callable[[BackwardTiles], bool]) -> BackwardTiles | None:
+    """Derive a backward tile config on `family`, trying the role's rows then each `fewer_rows` step."""
+    for rows in (None, *fewer_rows(family)):
+        if config := _derived(family, dtype, keys, queries, make, fits,
+                              overlapped=False, rows=rows, walks=_query_walk(rows), least_held=_role_rows):
+            return config
+    return None
+
+
+def shared_candidates(family: mosaic.Family, dtype, keys: int, queries: int, stages: int,
+                      fits: Callable[[BackwardTiles], bool]) -> list[BackwardTiles]:
+    """Shared-keys fused backward candidates on `CpAsync` whose consumers share keys
+    (`Family.shared_consumers`): at `stages`, plus a wider-tile single-stage candidate when `stages == 2`."""
+    if not (isinstance(family, mosaic_sm80.CpAsync) and family.shared_consumers > family.consumers):
+        return []
+
+    def at(depth: int) -> BackwardTiles | None:
+        def sharing(rows: int, walked: int, _consumers: int) -> BackwardTiles:
+            return BackwardTiles(walked, rows, depth, family.shared_consumers, fused=True,
+                                 family=family.name, shared_keys=True)
+
+        return derive_backward_rows(family, dtype, keys, queries, sharing, fits)
+
+    found = [c for c in (at(stages),) if c is not None]
+    if stages == 2 and (wider := at(1)) is not None and (
+            not found or wider.block_q * wider.block_k > found[0].block_q * found[0].block_k):
+        found.append(wider)
+    return found
+
+
+def one_launch(family: mosaic.Family, dtype, keys: int, queries: int, fed: Sequence[mosaic.Family],
+               dkv: dict, *, stages: int, raised: bool,
+               fits: Callable[[BackwardTiles], bool]) -> BackwardTiles | None:
+    """`derived`'s one launch at `stages`: on the fed layout with its consumers (FlashAttention 3's CTA),
+    keys first on the dQ launch's layout, or a key block its consumers share; None where none holds."""
+    derive = functools.partial(_derived, least_held=_role_rows)
+    producer = [family] if fed and raised else []
+    layouts = (*producer, *(layout for layout in fed if layout.name != family.name))
+    for layout in layouts:
+        def fed_fused(rows: int, walked: int, consumers: int, layout=layout) -> BackwardTiles:
+            return BackwardTiles(walked, rows, stages, consumers, fused=True, family=layout.name)
+
+        config = derive(layout, dtype, keys, queries, fed_fused, fits, overlapped=True)
+        if config is not None and config.consumers > 1:
+            return config
+    if dq_summed(family, family.shared_consumers) and family.shared_consumers > family.consumers:
+        def paired(rows: int, walked: int, _consumers: int) -> BackwardTiles:
+            return BackwardTiles(walked, rows, stages, family.shared_consumers, fused=True,
+                                 family=family.name)
+
+        if config := derive_backward_rows(family, dtype, keys, queries, paired, fits):
+            return config
+    for shared in [*({**dkv, "staged_logits": staged} for staged in (False, True) if dkv), {}]:
+        def fused(rows: int, walked: int, consumers: int, shared=shared) -> BackwardTiles:
+            return BackwardTiles(walked, rows, stages, consumers, fused=True, family=family.name, **shared)
+
+        if config := derive_backward_rows(family, dtype, keys, queries, fused, fits):
+            return config
+    for layout in layouts:
+        def sharing(rows: int, walked: int, consumers: int, layout=layout) -> BackwardTiles:
+            return BackwardTiles(walked, rows, stages, consumers, fused=True, family=layout.name,
+                                 shared_keys=True)
+
+        if config := derive(layout, dtype, keys, queries, sharing, fits, overlapped=True):
+            return config
+    return None

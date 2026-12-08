@@ -267,10 +267,18 @@ class Work:
     """The L2 requests a body's element-wise reductions into global memory make (`red.global`, `atom.global`:
     mma.sync's dQ adds, `atomic_store_p`) where each lane reduces a 32-bit word or less (a scalar, a packed
     pair): a warp instruction's distinct 32-byte sectors its lanes reach (`inline_work._reduced`, read from
-    the code Mosaic GPU emits), at the rate its multiprocessor's requests reach L2's reduction input
-    (`Architecture.global_reduction_requests_per_clock`); their instructions' issue slots are `control`'s,
-    a TMA reduction's bytes `bulk_reductions` (row 14289: a rate in bytes priced a scalar add and a vector
-    one alike)."""
+    the code Mosaic GPU emits), at the rate its multiprocessor's requests reach L2's reduction input where
+    each sector's bytes are reduced whole (`Architecture.whole_reduction_requests_per_clock`, else
+    `global_reduction_requests_per_clock`), those of them filled in part (`partial_reductions`) priced the
+    rest of a half-filled sector's time; their instructions' issue slots are `control`'s, a TMA
+    reduction's bytes `bulk_reductions` (row 14289: a rate in bytes priced a scalar add and a vector one
+    alike)."""
+    partial_reductions: float = 0.0
+    """Of `global_reductions`, the requests whose sector the instruction's lanes fill only in part (an
+    mma.sync accumulator's 4 lanes' pairs, half a sector), each priced at
+    `Architecture.global_reduction_requests_per_clock` with its whole rate's share in `global_reductions`:
+    a subset, so an envelope of branches (`most`) keeps its every arm's requests and the larger arm's
+    partial ones."""
     pair_reductions: float = 0.0
     """The L2 requests of element-wise reductions into global memory whose lanes each reduce two 32-bit
     words (`.v2.f32`, PTX's `.vec_32_bit` adds of fp32 from sm_90; `.v2.bf16x2`), counted as
@@ -371,6 +379,7 @@ class Rates(NamedTuple):
     device: float | None
     l2: float | None
     reductions: float | None
+    partial_reductions: float
     pair_reductions: float | None
     bulk_reductions: float | None
     issue: float | None
@@ -426,6 +435,11 @@ def rates(target: targets.GpuTarget, *, device: bool) -> Rates:
     staged = target.vmem_rate if tpu else rate(None if held is None else held.shared_bytes_per_clock)
     vector = architecture.vector_per_clock
     lanes = vector / 2 if vector is not None and held is not None else vector
+    # Every element-wise reduction's request at a whole sector's rate, one filled in part the rest of the
+    # half-filled rate's time (`Work.partial_reductions`): none past it where the part states no whole rate.
+    half = architecture.global_reduction_requests_per_clock
+    whole = architecture.whole_reduction_requests_per_clock
+    rest = None if half is None or whole is None or whole == half else 1 / (1 / half - 1 / whole)
     issue = math.inf if device or held is None else rate(held.issue_per_clock)
     return Rates(tensor=tensor, tf32=rate(target.tensor_rate("tf32")), eight=eight,
                  cuda=rate(lanes), special=rate(architecture.exponentials_per_clock),
@@ -436,7 +450,7 @@ def rates(target: targets.GpuTarget, *, device: bool) -> Rates:
                  # A part with no measured L2 prices its rereads at none, as every part did before row
                  # 14180, rather than leave every candidate with rereads priced in part (`units`' second).
                  l2=(target.l2_rate or math.inf) if device else math.inf,
-                 reductions=rate(architecture.global_reduction_requests_per_clock),
+                 reductions=rate(whole or half), partial_reductions=rate(rest) or math.inf,
                  pair_reductions=rate(architecture.pair_reduction_requests_per_clock),
                  bulk_reductions=rate(architecture.l2_reduction_bytes_per_clock), issue=issue,
                  fused=rate(vector) if held is None else math.inf)
@@ -480,6 +494,7 @@ def units(work: Work, at: Rates) -> tuple[UnitSeconds, tuple[float, ...]]:
                # Element-wise and TMA reductions both reach L2's reduction input, each at its own rate; four
                # words a lane's requests at none, unmeasured (row 14289).
                "reductions": ((work.global_reductions, at.reductions),
+                              (work.partial_reductions, at.partial_reductions),
                               (work.pair_reductions, at.pair_reductions), (work.quad_reductions, None),
                               (work.bulk_reductions, at.bulk_reductions)),
                "issue": ((issued(work), at.issue),),
@@ -685,9 +700,9 @@ def launch_seconds(work: Work, programs: int, target: targets.GpuTarget, *,
     units rather than multiplying its peak by `resident`, while overlapping their dependent paths (rows
     6216, 10809, 10810). Its issue slots take a warp's issue interval (`Multiprocessor.issue_interval`) over
     the warps each scheduler holds, where fewer warps than that interval leave it idle between a warp's
-    instructions (`latency_bound`: rows 5274, 4123): every resident program's warps where the multiprocessor's
-    programs hide each other's intervals (`Multiprocessor.programs_hide_issue`), else one program's. A
-    `serial` launch's issued instructions wait on its products and its products on them, a step at a time,
+    instructions (`latency_bound`: rows 5274, 4123): a program's own warps and each other resident program's
+    at the share its programs' warps hide each other's intervals by (`Multiprocessor.resident_issue_share`).
+    A `serial` launch's issued instructions wait on its products and its products on them, a step at a time,
     so its tensor cores' seconds and its issue slots' add where another launch's take the longer: a GH200
     ran the attention forward at B2 S8192 32/8 d128 causal at 1.930 ms on 64 x 128 tiles of two consumers,
     2.143 on 64 x 64 of two and 2.311 on 64 x 64 of three (M-NA-41d), the order its longer-of price
@@ -708,17 +723,18 @@ def launch_seconds(work: Work, programs: int, target: targets.GpuTarget, *,
     throughput = max(max(on_units), on_units.tensor + on_units.issue if serial else 0.0)
 
     multiprocessor = target.architecture.multiprocessor
-    hiding = multiprocessor is None or multiprocessor.programs_hide_issue
+    share = 1.0 if multiprocessor is None else multiprocessor.resident_issue_share
 
     def resident_wave(held: int) -> float:
         # `held` programs at once on a multiprocessor: their units shared, their warps hiding each other's
-        # issue intervals where its programs' warps do. A serial launch's programs each wait out their own
+        # issue intervals at their share (each program past the first counted at it: past two, a linear
+        # approximation, unmeasured). A serial launch's programs each wait out their own
         # products and their issue in turn, while another's take the units it leaves: held together, each
         # unit's whole share, never less than one program's tensor and issue seconds one after another; a
         # program alone waits out the copies no slot ahead hides too, which another beside it computes
         # through (M-NA-154 on an A100, d256: its dQ launch at two resident programs and one stage 25.5 ms,
         # at one program and two stages 30.8; its dK/dV at one program, one stage 50.9, two 40.1).
-        bound = latency_bound(per_program, at, target, held=(held if hiding else 1) * warps)
+        bound = latency_bound(per_program, at, target, held=(1 + share * (held - 1)) * warps)
         if not turns:
             return held * max(throughput, bound)
         overlapped = held * max(max(on_units), bound)
