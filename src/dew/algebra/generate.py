@@ -401,9 +401,11 @@ def admits(function: Callable, operands: tuple[jax.ShapeDtypeStruct, ...], cases
     from dew.nn.kernels import options
 
     truth = options.owned_program(function if truth is None else truth)
-    # What no candidate changes at a draw, its values, its reference's and its truth's, computed once for
-    # every candidate held against that reference (`error.choose` asks of each in turn).
-    fixed: dict[tuple[Callable, str, int], tuple] = {}
+    # What no candidate changes at a draw: its values and its truth's, computed once whatever reference a
+    # candidate is held against, and each reference's value, once for every candidate held against it
+    # (`error.choose` asks of each in turn).
+    fixed: dict[tuple[str, int], tuple] = {}
+    referenced: dict[tuple[Callable, str, int], object] = {}
     # Each form compiled once, however many forms it is held against or held as the reference of: under
     # the accurate numerics `error.choose` holds each admitted candidate against every other.
     compiled: dict[Callable, Callable] = {}
@@ -419,15 +421,15 @@ def admits(function: Callable, operands: tuple[jax.ShapeDtypeStruct, ...], cases
         # Each form computed as it is: the pass off, as the gate holds it for a reference and the truth.
         def judged(family: str, drawn: Draw) -> Callable[[int], tuple]:
             def draw(seed: int):
-                if (found := fixed.get((reference, family, seed))) is None:
+                if (found := fixed.get((family, seed))) is None:
                     values = drawn(seed, operands)
-                    with algebra.passes(on=False):
-                        other = theirs(*values)
-                        with jax.enable_x64(new_val=True):
-                            true = truth(*map(_widened, values))
-                    found = fixed[reference, family, seed] = (values, other, true)
-                values, other, true = found
+                    with algebra.passes(on=False), jax.enable_x64(new_val=True):
+                        true = truth(*map(_widened, values))
+                    found = fixed[family, seed] = (values, true)
+                values, true = found
                 with algebra.passes(on=False):
+                    if (other := referenced.get((reference, family, seed))) is None:
+                        other = referenced[reference, family, seed] = theirs(*values)
                     mine = ours(*values)
                 return mine, other, true
             return draw
