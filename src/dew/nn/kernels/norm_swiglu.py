@@ -1281,8 +1281,10 @@ def _normed(norm: _Norm, portable, axes, x, gate, scale):
     cotangent in one pass."""
     operands = (x, scale) if gate is None else (x, gate, scale)
 
+    # The rules read whether the norm is gated from their own operands' count, closing over no array (a
+    # closure's arrays key its bound spans, `derivatives.bind`).
     def held(operands):
-        return (operands[0], None, operands[1]) if gate is None else operands
+        return (operands[0], None, operands[1]) if len(operands) == 2 else operands
 
     def forward(*operands):
         x, gate, scale = held(operands)
