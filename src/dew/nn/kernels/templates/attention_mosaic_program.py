@@ -388,7 +388,7 @@ class BackwardTiles:
     step from the call's own in its consumers' shared memory, where a stream of them beside the call's
     passes the block (width 256's)."""
     shared_keys: bool = False
-    """Whether the fused launch's consumers share one key block (`attention_mosaic_coop._coop_launch`):
+    """Whether the fused launch's consumers share one key block (`attention_mosaic_fused._coop_launch`):
     each forms the logits of its share of the keys and holds its share of the head's columns of dK, dV and
     dQ, where a consumer's own keys' whole dK and dV sums pass its registers (width 256's)."""
     narrow: bool = False
@@ -468,11 +468,18 @@ class _Issuing(NamedTuple):
     grouped_terms: bool = False
 
 
+def _summed_issued(family: mosaic.Family, acc, products: Iterable, interpret: bool, *,
+                   shape: tuple[int, int] | None = None):
+    issuer = operands.Issuer(_Issuing(family, interpret), {"part": 1}, restored=algebra.restored)
+    return issuer.summed(products, shape) if acc is None else issuer.summed(products, into=acc)
+
+
 def issued_into(family: mosaic.Family, acc, parts, rhs, interpret: bool, *,
                 shape: tuple[int, int] | None = None):
     """`acc`, or a fresh fp32 accumulator of `shape` where None, with each of `parts`' products with `rhs`, a
-    tile in shared memory, issued into it in place (`issued_pairs`)."""
-    return issued_pairs(family, acc, ((part, rhs) for part in parts), interpret, shape=shape)
+    tile in shared memory, issued into it in place (`operands.Issuer.summed`)."""
+    right = operands.Parts((rhs,), rhs.dtype)
+    return _summed_issued(family, acc, (("part", part, right) for part in parts), interpret, shape=shape)
 
 
 def issued_pairs(family: mosaic.Family, acc, pairs: Iterable, interpret: bool, *,
@@ -482,9 +489,8 @@ def issued_pairs(family: mosaic.Family, acc, pairs: Iterable, interpret: bool, *
     in order, none read before the last (`operands.Issuer.summed`): an fp32 call's parts' products
     (`attention_mosaic_forward._parted_products`), using one accumulator to avoid register copies between
     partial products."""
-    issuer = operands.Issuer(_Issuing(family, interpret), {"part": 1}, restored=algebra.restored)
     products = (("part", lhs, operands.Parts((rhs,), rhs.dtype)) for lhs, rhs in pairs)
-    return issuer.summed(products, shape) if acc is None else issuer.summed(products, into=acc)
+    return _summed_issued(family, acc, products, interpret, shape=shape)
 
 
 def _block(config: BackwardTiles) -> int:
@@ -1380,8 +1386,9 @@ class TileWalk(NamedTuple):
     program's holders reads (`common`: `Family.walk_own` on a layout whose consumers feed their rings, a
     shared dQ's or staged logits' dK/dV walk), a tile its own does not see masked whole; and the consumers
     that take each of its steps together, each its share of the tile (`sharing`: the fused backward's over
-    shared keys, `attention_mosaic_coop`, its consumers each a share of the key block's columns); and the
-    contiguous slices a tile's walk is split into, a program each (`splits`, `_Program._sliced`)."""
+    shared keys, `attention_mosaic_fused._coop_launch`, its consumers each a share of the key block's
+    columns); and the contiguous slices a tile's walk is split into, a program each (`splits`,
+    `_Program._sliced`)."""
 
     extents: tuple[int, int]
     blocks: tuple[int, int]

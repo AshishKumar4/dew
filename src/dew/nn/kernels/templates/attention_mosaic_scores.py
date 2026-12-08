@@ -372,7 +372,7 @@ def _rescaled_parts(walk: _Backward, acc, shift, rhs, refs: tuple, staged: tuple
     `precision.scalar_power2`, a power of two at most 1) before its operand's two fp16 parts' products over
     `rhs` issue into it from their staged `refs`; `staged` the parts each staged into its ref just before its
     product (the fused launch's order, `attention_mosaic_fused._sixteen_step`), none where they are staged
-    already (the cooperative launch's exchange, `attention_mosaic_coop._sixteen_step`)."""
+    already (the cooperative launch's exchange, `attention_mosaic_fused._coop_sixteen_step`)."""
     family = walk.program.family
     acc = family.rescaled_products(acc, lambda value: scalar_power2(value, shift), (), rhs,
                                    walk.interpret)

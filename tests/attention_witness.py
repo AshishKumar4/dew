@@ -1,5 +1,5 @@
 """Check 2's native step witness for the Mosaic attention template's forward (row 2084 (f)): each
-online softmax state its certify launch stores after a key tile (`attention_mosaic_certified.certified`), held
+online softmax state its certify launch stores after a key tile (`attention_mosaic.certified`), held
 inside one plain step's enclosure on the stored state before it and the tile's operands, and the output
 inside the finish's enclosure on the last state.
 
@@ -57,12 +57,7 @@ from interval_certificates import (
 )
 from op_certificates import BFLOAT16, FLOAT32, nearest, stepped
 
-from dew.nn.kernels.templates import (
-    attention as template,
-    attention_algebra as algebra,
-    attention_mosaic,
-    attention_mosaic_certified,
-)
+from dew.nn.kernels.templates import attention as template, attention_algebra as algebra, attention_mosaic
 from dew.nn.kernels.templates.attention import LOG2E
 
 
@@ -188,12 +183,12 @@ def witnessed(query, key, value, kept, records: dict, *, lane: Lane | None = Non
 
 
 def certified(query, key, value, spans, hooks=None):
-    """The interpreted certify launch's tiles and records (`attention_mosaic_certified.certified`) at a
+    """The interpreted certify launch's tiles and records (`attention_mosaic.certified`) at a
     Hopper's tiles, the target an interpreted launch derives its config for (`generation.assumed`)."""
     from dew.nn.kernels import generation
 
     with generation.assumed("sm90"):
-        return attention_mosaic_certified.certified(query, key, value, spans, hooks, interpret=True)
+        return attention_mosaic.certified(query, key, value, spans, hooks, interpret=True)
 
 
 SHAPE = (1, 512, 2, 64)
@@ -289,8 +284,8 @@ def _certified_native(query, key, value, *, form: str, site: str):
     from dew.nn.kernels import generation
 
     def program(q, k, v):
-        tiles, result = attention_mosaic_certified.certified(q, k, v, spans_of(form, q.shape[0]),
-                                                             hooks_of(form))
+        tiles, result = attention_mosaic.certified(q, k, v, spans_of(form, q.shape[0]),
+                                                   hooks_of(form))
         return jnp.asarray(tiles.block_k, jnp.int32), result
 
     shapes = ", ".join(f"{np.dtype(x.dtype).name}{list(np.shape(x))}" for x in (query, key, value))
@@ -300,7 +295,7 @@ def _certified_native(query, key, value, *, form: str, site: str):
 
 
 def launched(query, key, value, form: str, *, interpret: bool, site: str = "witness") -> dict:
-    """The certify launch's own records (`attention_mosaic_certified.certified`) under `form` (`FORMS`), as
+    """The certify launch's own records (`attention_mosaic.certified`) under `form` (`FORMS`), as
     float64, and the key tile it walked (`tile`), each record's tiles that wide."""
     if not interpret:
         block_k, (out, rows, sums) = _certified_native(query, key, value, form=form, site=site)
@@ -416,7 +411,7 @@ def backward_launched(query, key, value, dout, form: str, *, interpret: bool, si
     float64, beside what `backward_witnessed` holds them by: the fast form's from its training forward's
     output residuals (`template.Kept.OUTPUT`: the output, the rows' natural maxima and denominators); the
     accurate form's (two launches, `accurate`) from its anchor's split sums (`template.Kept.SPLIT`) through
-    its certify form (`attention_mosaic_certified.backward_certified`), with the rows of D its launches took
+    its certify form (`attention_mosaic.backward_certified`), with the rows of D its launches took
     (`template.BackwardRows`)."""
     import jax
     import jax.numpy as jnp
@@ -429,7 +424,7 @@ def backward_launched(query, key, value, dout, form: str, *, interpret: bool, si
         # The accurate form's logits natural, as the template's accurate form is (`template.ACCURATE`).
         out, *residuals = attention_mosaic.forward(q, k, v, spans, hooks_of(form), residuals=kept,
                                                    natural=accurate, interpret=interpret)
-        grads, rows, tiles = attention_mosaic_certified.backward_certified(
+        grads, rows, tiles = attention_mosaic.backward_certified(
             q, k, v, spans, hooks_of(form), do, residuals=tuple(residuals), natural=accurate,
             accurate=accurate, interpret=interpret)
         # Whether one launch ran or two (`BackwardTiles.fused`), an output of the program, so a prepared

@@ -675,9 +675,9 @@ def test_an_fp16_backward_in_one_launch_holds_check_1_interpreted(call, form):
     two fp16 parts at each walk's running scale (`algebra.running_parts`), dV's and dK's accumulators taken
     to the new scale as it grows and back at the end, each tile's dQ by its own; every gradient the
     reference's (check 1), under the interpreter: each consumer its own keys, heads 64 wide, or two sharing
-    a key block, each its share's exponents exchanged before its parts (`attention_mosaic_coop`), heads 128
-    wide, where each launch's registers hold fp16's parts. (A dropping fp16 call takes no Mosaic walk at
-    all: its dropping walk takes bf16 operands.)"""
+    a key block, each its share's exponents exchanged before its parts
+    (`attention_mosaic_fused._coop_launch`), heads 128 wide, where each launch's registers hold fp16's parts.
+    (A dropping fp16 call takes no Mosaic walk at all: its dropping walk takes bf16 operands.)"""
     _check_backward(call, SHAPES["interpreted"], form=form, interpret=True, dtype=jnp.float16,
                     width=FORM_WIDTHS.get(form, 64))
 
@@ -1462,8 +1462,8 @@ def test_a_parameter_every_row_shares_takes_each_rows_gradient_interpreted(hooks
                     [("softcap", "fused"), ("softcap", "fused-shared-keys"), ("sinks", "fused")])
 def test_a_hooked_backward_in_one_launch_holds_check_1_interpreted(hooks, form, without_deterministic_ops):
     """The fast form's one launch queries first under a softcap, a score hook of no parameters, each
-    consumer its own keys or its share of a shared key block (`attention_mosaic_coop`), its score
-    cotangents taken back through the cap's slope (`gradient.pulled`) before dQ's and dK's products; or
+    consumer its own keys or its share of a shared key block (`attention_mosaic_fused._coop_launch`), its
+    score cotangents taken back through the cap's slope (`gradient.pulled`) before dQ's and dK's products; or
     under sinks, the softmax's initial state, whose gradient the first pass's D and the keys' share of the
     weights give: every gradient the reference's (check 1) over causal packed documents under a window,
     under the interpreter, heads as wide as the form takes (`FORM_WIDTHS`)."""

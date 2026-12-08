@@ -294,7 +294,7 @@ def _columns_legal(ba: tokamax.BoundArguments, config: BackwardTiles, family: mo
     if config.shared_keys:
         # Every consumer's share of the keys whole rows of a swizzle the exchange stages them at
         # (`swizzling.swizzle_for`), its share of the columns whole swizzled rows (and whole swizzle tiles of
-        # the full-width operand on register-operand families, `unit`, `attention_mosaic_coop`).
+        # the full-width operand on register-operand families, `unit`, `attention_mosaic_fused._coop_launch`).
         q_width = _width(ba.arguments["query"].shape[-1], family, dtype)
         share = q_width // config.consumers
         narrowest = family.narrowest_columns(dtype)
