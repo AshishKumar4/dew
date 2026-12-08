@@ -67,7 +67,7 @@ from dew.algebra import (
     terms,
     windows,
 )
-from dew.algebra.forms import Derived, Refused, aval, environment, evaluate, scalar_case_batch
+from dew.algebra.forms import Derived, Refused, aval, lazily, scalar_case_batch
 from dew.nn import float_bits, sharding
 from dew.nn.derivative_kinds import Protected
 from dew.nn.derivatives import contracted, declared_tangent
@@ -1348,7 +1348,7 @@ def token_terms(parts, token: tuple, states: int = 1) -> tuple[tuple[int, ...], 
     shape = aval(parts.update.jaxpr.invars[0]).shape
     zero = jnp.zeros(shape, aval(parts.update.jaxpr.invars[0]).dtype)
     carried = at_least_fp32(zero.dtype)  # the parts' constants': a float64 run's are float64
-    envs: dict = {}
+    readers: dict = {}
 
     def read(index: int):
         source = parts.atoms[index]
@@ -1356,12 +1356,10 @@ def token_terms(parts, token: tuple, states: int = 1) -> tuple[tuple[int, ...], 
         if isinstance(atom, jcore.Literal):
             literal = jnp.asarray(atom.val)
             return literal if indexer is None else literal[indexer]
-        env = envs.get(id(traced))
-        if env is None:
-            env = envs[id(traced)] = environment(traced, (*(zero,) * states, *token), {})
-        if atom not in env:
-            evaluate(traced, env, read_by(traced.jaxpr, {atom}))
-        value = env[atom] if indexer is None else env[atom][indexer]
+        reader = readers.get(id(traced))
+        if reader is None:
+            reader = readers[id(traced)] = lazily(traced, (*(zero,) * states, *token))
+        value = reader(atom) if indexer is None else reader(atom)[indexer]
         return value if source.narrow_power else value.astype(at_least_fp32(value.dtype))
 
     def along(term, extent: int | None):

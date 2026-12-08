@@ -139,24 +139,26 @@ def interpreted(jaxpr: jcore.Jaxpr, consts: Sequence, values: Sequence,
     return [read(atom) for atom in jaxpr.outvars]
 
 
-def evaluate(closed, env: dict, needed: set) -> None:
-    """Each equation an output of which is `needed` and not yet in `env`, evaluated into it in order."""
+def lazily(closed, values: Sequence) -> Callable[[jcore.Var], object]:
+    """A reader of `closed`'s values over its inputs' `values`: a value's first read evaluates, in order, the
+    equations it reads (`programs.read_by`) that no earlier read evaluated, each bound by `programs.bound`."""
+    env = dict(zip(closed.jaxpr.constvars, closed.consts, strict=True))
+    env.update(zip(closed.jaxpr.invars, values, strict=True))
+
     def read(atom):
         return atom.val if isinstance(atom, jcore.Literal) else env[atom]
 
-    for equation in closed.jaxpr.eqns:
-        done = all(out in env for out in equation.outvars)
-        if done or not any(out in needed for out in equation.outvars):
-            continue
-        env.update(zip(equation.outvars, programs.bound(equation, [read(atom) for atom in equation.invars]),
-                       strict=True))
+    def value(var: jcore.Var):
+        if var not in env:
+            needed = programs.read_by(closed.jaxpr, {var})
+            for equation in closed.jaxpr.eqns:
+                if (any(out in needed for out in equation.outvars)
+                        and not all(out in env for out in equation.outvars)):
+                    made = programs.bound(equation, [read(atom) for atom in equation.invars])
+                    env.update(zip(equation.outvars, made, strict=True))
+        return env[var]
 
-
-def environment(closed, values, known: dict) -> dict:
-    """The values a declaration's equations read: `known` ones (reductions' running values), its inputs and
-    its constants."""
-    return {**dict(zip(closed.jaxpr.invars, values, strict=True)),
-            **dict(zip(closed.jaxpr.constvars, closed.consts, strict=True)), **known}
+    return value
 
 
 def aval(atom) -> ShapedArray:
