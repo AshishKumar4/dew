@@ -655,7 +655,7 @@ def test_a_launchs_candidates_are_read_taken_and_compiled_at_its_placement():
     read there and each candidate asked of there (`KernelOp.pinnable`), against its GPU's facts, so a config
     that GPU's space lacks or refuses is not timed; and each compile runs on a worker of the compile pool at
     it, the placement's target assumed and its mesh in context, where they were read at the caller's
-    context and compiled with none (Train 1444's review)."""
+    context and compiled with none."""
     catalog, own = _rtx_4080_placements()
     [call] = _facted_calls(own)
     _Facted.asked.clear()
@@ -700,8 +700,8 @@ def test_a_launch_whose_hooks_mutable_default_changes_computes_it_as_it_is_then(
     """A hook function of no closure reading a default that may change (a list, or a read-only view of a
     dict its caller keeps), changed after the launch's first call (`tuning.lowered_once`): the second call
     computes with it as it is then, the launch run itself at each call (`holdable` refuses what may change
-    after it is held), where a held trace computed the first call's value (Train 1429's review: a walk
-    admitting a list's values, or a view's, held it)."""
+    after it is held), where a held trace computed the first call's value (a walk admitting a list's
+    values, or a view's, held it)."""
     scales = {0: 2.0} if viewed else [2.0]
     default = MappingProxyType(scales) if viewed else scales
 
@@ -826,8 +826,9 @@ def _counted(derive, calls: list, *, reading: str | None = None):
 def test_a_launchs_derived_config_is_read_from_the_store_a_start_before_kept(tmp_path):
     """A template's derivation of a launch's config (`base._kept_derivation`), run once and kept in the tuning
     store by what decides it, is read by a start after, its derivation unrun, the config the same: a
-    Qwen3.5-9B scoring program's pricing took 10 s of its 19 s lowering on every start, an attention census
-    108 s warm where 18.5 s with it (row 15392). Another context (a kernel choice held) derives it again."""
+    Qwen3.5-9B scoring program's pricing took about half its lowering on every start, an attention census
+    several times longer warm than with it (row 15392). Another context (a kernel choice held) derives it
+    again."""
     from dew.nn.kernels.templates import base
 
     op, ba, target, inputs, contexts, derive = _derivation_call()

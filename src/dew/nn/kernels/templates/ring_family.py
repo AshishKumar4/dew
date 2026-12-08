@@ -76,11 +76,10 @@ def _staged_swizzle(shape: tuple, dtype, consumers: int) -> int | None:
     """A block's swizzle where its rows are wider than the widest swizzle but no whole number of them (160
     bf16 columns: 320 bytes), the widest its columns take, and each of its `consumers`' even share of them,
     where it divides them (`swizzling.swizzle_for`: 32 bytes for 160 among two; a 96-column block two walkers
-    slice 48 each at 32 bytes, where 64 bytes' 32-column tiles took no 48-column slice: train 1544's
-    recurrence mainloop red); inference's own (None) for every block it staged before, a row of whole widest
-    swizzles or one narrower than one. Chosen only where the launch states no block's swizzle (`streams`'
-    `swizzles`): a product's partner a launch stages at its own swizzle may need this one's (the review of
-    K01-97, row 14431)."""
+    slice 48 each at 32 bytes, where 64 bytes' 32-column tiles took no 48-column slice); inference's own
+    (None) for every block it staged before, a row of whole widest swizzles or one narrower than one. Chosen
+    only where the launch states no block's swizzle (`streams`' `swizzles`): a product's partner a launch
+    stages at its own swizzle may need this one's (row 14431)."""
     widest = swizzling.swizzle_columns(dtype, swizzling.SWIZZLE_BYTES)
     columns = shape[-1]
     if columns <= widest or columns % widest == 0:
@@ -141,7 +140,7 @@ class RingFamily[Accumulator](Family[dict, dict[str, Ring], Accumulator]):
 
     def staged_column_unit(self, dtype) -> int:
         # A block whose rows are no whole widest swizzles staged at a narrower one (`streams`): 32 bf16
-        # columns at 64 bytes, so a 160-column block (nvjet's n=2560 forward's 128 x 160, M-NG-88) stages.
+        # columns at 64 bytes, so a 160-column block (nvjet's n=2560 forward's 128 x 160) stages.
         return swizzling.swizzle_columns(dtype, swizzling.SWIZZLE_BYTES // 2)
 
     def depths(self, dtype) -> tuple[int, ...]:
@@ -271,8 +270,7 @@ class RingFamily[Accumulator](Family[dict, dict[str, Ring], Accumulator]):
         than the family's `rewrite_producer`: each step's publish barrier, arrived at once its slots are
         rewritten, is what the consumers wait for in the loads' place, releasing the slots as they would;
         their products read the stage as a plain product's (warpgroup MMA's SS form, where a transform in
-        their registers takes its RS form, which ran an H100's Llama-3-8B qkv at 1.44x its plain product,
-        FS-PRENORM4)."""
+        their registers takes its RS form, which measured slower than its plain product on an H100)."""
         del accumulators, whole  # its consumers' walks carry their own; its stores read no window back
         self.pingponged(pingpong)
         if once is not None and pingpong:
@@ -399,9 +397,9 @@ class RingFamily[Accumulator](Family[dict, dict[str, Ring], Accumulator]):
         inactive tile's none, as a loading consumer primes them where the tile is visited), its `once` slots
         acquired and released (`_tile_once`). Its segments are read against the steps the schedule states
         (`persistent.segmented`'s check where they are known; masked first, a literal count was a value no
-        check reads, Train 1530's review F2); its one step walks its active steps, a traced count, as it
-        compiled before that check (walked at the schedule's literal count, a Hopper's blockwise-scaled FP8
-        product spilled at every tile and found no config: Train 1533's return of K01-89)."""
+        check reads); its one step walks its active steps, a traced count, as it compiled before that check
+        (walked at the schedule's literal count, a Hopper's blockwise-scaled FP8 product spilled at every
+        tile and found no config)."""
         steps, walked = scheduled.steps, jnp.where(scheduled.active, scheduled.steps, 0)
         streams = self._tile_streams(rings, counter, walked, scheduled.views, wg)
 
@@ -606,8 +604,7 @@ class RingFamily[Accumulator](Family[dict, dict[str, Ring], Accumulator]):
         landed and its proxy fenced before it arrives, and the last arriver reading each partial's chunk back
         by TMA, the next one's load in flight while it combines the one before, in the programs' order. A
         thread's registers' loads and stores of a 128 x 256 partial (`ST.E.64`, `LD.E.64`) queued on its
-        load-store unit: a GH200's tail fixup stalled on it 270 of 370 samples, about 30,000 clocks after its
-        walk (M-NG-87-88-90b)."""
+        load-store unit: a GH200's tail fixup stalled on it most of its time, long after its walk."""
         if exchange is None or summed.shape[-1] % EXCHANGED_COLUMNS:
             return None
         smem, barriers, base = exchange

@@ -59,8 +59,7 @@ def multicast(equation, cluster: Mapping[str, int]) -> int:
     `multicast`, or one its leader tracks replicated), each CTA along its `collective_axes` loading its share
     of the block into every one's shared memory, as Mosaic GPU's launch context splits it
     (`LaunchContext._prepare_tma`), along the axes a count's `cluster` holds; 1 for any other copy (a
-    partitioned one's destination each CTA's own part; the review of K01-88: a replicated one is
-    multicast)."""
+    partitioned one's destination each CTA's own part; a replicated one is multicast)."""
     params = equation.params
     if (equation.primitive is not gpu.copy_gmem_to_smem_p
             or isinstance(params.get("leader_tracked"), CopyPartition.PARTITIONED)):

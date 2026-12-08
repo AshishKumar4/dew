@@ -152,8 +152,7 @@ def test_report_binaries_distinguishes_sm100_tmem_mosaic_cubins_from_non_tmem_tr
     cubin (tcgen05's persistent walk, its accumulators in tensor memory), `uses_tmem=False` on an sm100
     Triton cubin that allocates no TMEM (an fp32 row doubled, named as a template launch), and
     `uses_tmem=None` when `decoded=False`; each the least kernel of its kind, where an attention forward
-    and an fp32 decode's four Triton kernels took 122 s (row 12717; the decode alone 66 s, FS-12717-TRITON1;
-    these two 21 s, FS-12717-TMEM3)."""
+    and an fp32 decode's four Triton kernels measured far slower (row 12717)."""
 
     import numpy as np
     from jax.experimental import pallas as pl

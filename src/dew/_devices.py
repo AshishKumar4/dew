@@ -229,9 +229,8 @@ def keep_roundings() -> None:
 # Dew's two departures from XLA's defaults on every platform, each applied by `keep_roundings` only where
 # the run names no value of its own. Fusion must not normalize an unrounded fp32 value where the program
 # produces a bf16 sum. XLA:CPU's YNNPACK route for a single dot (`individual_dot`, which JAX 0.12.1's XLA
-# widened to matrix-vector products) sums 1.79x further from float64 than an fp32 reference does (MDLM's
-# head gradient, train 1533) where XLA's own dot holds Dew's accuracy: that route is out, every other
-# YNNPACK fusion kept.
+# widened to matrix-vector products) sums measurably further from float64 than an fp32 reference does
+# where XLA's own dot holds Dew's accuracy: that route is out, every other YNNPACK fusion kept.
 _POLICY = {
     "xla_allow_excess_precision": "--xla_allow_excess_precision=false",
     "xla_cpu_experimental_ynn_fusion_type": "--xla_cpu_experimental_ynn_fusion_type=-individual_dot",
@@ -283,7 +282,7 @@ def unpartition_gpu_pool() -> None:
     all-to-all or a Mosaic kernel's symmetric operand
     (xla/service/gpu/gpu_memory_space_assignment.cc); Dew asks for none of
     them. With it off XLA serves that space from an allocator of its own, and
-    steps ran as fast on an A100 (a DiT and a decoder within 0.5%).
+    steps ran as fast on an A100 (a DiT and a decoder alike).
 
     `import dew` applies it before the process's first JAX computation, as it
     does `keep_roundings`, so a Trainer built without `prepare_process` (a
@@ -461,9 +460,7 @@ def allocator_limit(memory: int, share: float | None = None) -> int:
     `StatedGpu.share`) else this process's (`pool_share`), as a double truncated
     (`CreateBFCAllocator`, xla/pjrt/gpu/gpu_helpers.cc), the one rule a compile for absent GPUs and the
     GPU's own allocator read alike. The GPU's own rounds it up to 2 MiB besides (`RoundUpGpuMemoryLimit`,
-    there), so a plan held to this limit is held to at most 2 MiB less than the GPU's, and loads there:
-    a GH200 of 101,468,602,368 bytes at Dew's share derives 96,395,172,249 against the 96,395,591,680 it
-    states (M-IG-6, measured)."""
+    there), so a plan held to this limit is held to at most 2 MiB less than the GPU's, and loads there."""
     return int(memory * (pool_share() if share is None else share))
 
 
@@ -511,17 +508,14 @@ def pool_bound(*, cuda: bool) -> float | None:
 def preallocate_gpu_pool() -> None:
     """Hold XLA's pool to 95% of each GPU (`DEW_SHARE`) for a training process, preallocated, unless the
     run named its fraction (`FRACTIONS`): a run that names its preallocation or its allocator alone keeps
-    them and is held to Dew's share, where JAX held a pool that grows to 75% (a GH200's plans were made
-    against 70.88 GiB of its 94.5, M-MC-4); under the platform's allocator, which holds no pool, nothing.
+    them and is held to Dew's share, where JAX held a pool that grows to 75%; under the platform's
+    allocator, which holds no pool, nothing.
 
-    A pool that grows takes a step's temporaries only in a new region from
-    the part of its limit it has not taken (`dew.training.memory.placeable`),
-    so the regions it holds decide what fits: on an H100 SXM, Qwen3.5-0.8B at
-    8 x 3072 found 59.2 GiB left to grow, with 16 GiB held, against 63.4 GiB
-    of temporaries, and recomputed under 'minimal'; with 95% preallocated it
-    ran without, 351 ms a step against 403 (an A100-40 at 4 x 3072, 389
-    against 444 ms; gdn-one-path 99397ff40, runs/parity-*-gdn).
-    JAX's default 75% holds less than that step's 71.8 GiB peak.
+    A pool that grows takes a step's temporaries only in a new region from the part of its limit it has
+    not taken (`dew.training.memory.placeable`), so the regions it holds decide what fits: on an H100 SXM,
+    Qwen3.5-0.8B at 8 x 3072 found less left to grow than its temporaries, and recomputed under 'minimal';
+    with 95% preallocated it ran without, and faster a step. JAX's default 75% holds less than that
+    step's peak.
 
     A training process writes it as it prepares itself (`dew.training.runtime.pooled`:
     `dew.training.prepare_process`, a Trainer's first run), never `import dew`: a process that imports Dew

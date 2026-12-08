@@ -229,13 +229,13 @@ which rewrites (A/B)/C as A/(B*C) and divides by a broadcast through its recipro
 which computes at compile time what the program computes when it runs (and, without the simplifier,
 XLA:CPU's raises SIGFPE on an operation of no elements: an MXFP8 step over an empty group); and a
 reduction's split, which reorders its sum. With them a reference carries the rewrite Dew's arm, compiled by
-the same XLA, carries too, and check 1 holds the two on par wherever both are wrong (a merge of +-2^127 and a
-least normal: 3.6e30 where the truth is 1.2e-38, row 6909). A fusion's one effect on a value, summing a
-product unrounded beside another term (a fused multiply-add: so equal and opposite terms do not cancel), is
-held by its products' barriers (`products_held`), the fusions kept: a twin compiled without them ran every
-operation as a kernel of its own, a delta net's nvfp4 gradient's 1,929 s and past 10 GiB where main's
-reference ran in 42 s (test_joined, train 1099). The GPU's names are its passes', read on the GPU tier; the
-TPU's, the open pipeline's, on the TPU tier."""
+the same XLA, carries too, and check 1 holds the two on par wherever both are wrong (a merge of +-2^127 and
+a least normal, whose cancellation a compiled reduction erased, its output agreeing with a reference as
+wrong, row 6909). A fusion's one effect on a value, summing a product unrounded beside another term (a
+fused multiply-add: so equal and opposite terms do not cancel), is held by its products' barriers
+(`products_held`), the fusions kept: a twin compiled without them ran every operation as a kernel of its
+own, a delta net's nvfp4 gradient's far slower and larger than main's reference (test_joined). The GPU's
+names are its passes', read on the GPU tier; the TPU's, the open pipeline's, on the TPU tier."""
 
 UNFUSED = {"cpu": "fusion,cpu-instruction-fusion",
            "gpu": "fusion,priority-fusion",
@@ -314,7 +314,7 @@ def shared(fn):
     program JAX already traced, lowered and compiled for those shapes, an arm of Dew's or a reference's: a
     site that loops a form or a family over one reference builds the reference again for each label, a closure
     of none of what they change, and each was lowered and read back from the cache again (the attention hook
-    site's map task: 30 of its 40 reference compiles, 39% of the HLO it lowered). What JAX keys a trace on
+    site's map task: most of its reference compiles and much of the HLO it lowered). What JAX keys a trace on
     keeps a program traced under one context from another's (`dew.nn.kernels.options .trace_context`: Dew's
     contexts among JAX's traced states). One whose identity no statement states (`Unestablished`), or of a
     type no identity reads (an arm's wrapper of the gate's), is its own, as is one whose marks (its public

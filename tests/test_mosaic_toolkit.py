@@ -1096,8 +1096,8 @@ def test_mma_sync_products_within_a_row_bound_keep_the_accumulator_past_it(m_war
     """mma.sync's products by a family bounded at a tile's rows (`Issuer.bounded`: a ragged group's last tile)
     issue for the 16-row blocks before the bound alone, a nonzero accumulator, each row its own, kept in the
     rest: two run-time bounds in one trace (-1 keeping every row, 65 issuing all), and a constant one a family
-    carries into one jitted helper at each bound (M-FS-56b; rows 7091, 12108, 12109), interpreted and lowered
-    for an A100 on a CPU; exact on a GPU (`mma_sync_products_within_a_row_bound_on_a_gpu`, a cell of
+    carries into one jitted helper at each bound (rows 7091, 12108, 12109), interpreted and lowered for an
+    A100 on a CPU; exact on a GPU (`mma_sync_products_within_a_row_bound_on_a_gpu`, a cell of
     `test_gpu_gemm`'s toolkit flow)."""
     if here() != "cpu":
         pytest.skip(f"interpreted and lowered on a CPU, not on this {here()}")
@@ -1164,7 +1164,7 @@ def _codes(dtype):
     """Codes of `dtype` and per-row power-of-two scales, so each converted value is exact in bf16: NumPy's."""
     rng = np.random.default_rng(6)
     codes = rng.integers(-8, 8, CODES).astype(dtype)
-    # ldexp is exact where a GPU's exp2 is not (0.12499999 for 2 ** -3 on an A100).
+    # ldexp is exact where a GPU's exp2 is not.
     return codes, np.ldexp(np.ones((CODES[0],), np.float32), rng.integers(-3, 4, (CODES[0],)))
 
 
@@ -1534,7 +1534,7 @@ def test_a_launch_runs_a_flags_branch_and_its_negations_branch_each_alone(semant
     """A launch's `pl.when(flag)` and `pl.when(~flag)` each run where their condition holds and there alone,
     under either lowering semantics: post102's warpgroup lowering negated a boolean through ~int(x), -1 or -2,
     which its conversion to a boolean read as true either way, so a persistent kernel ran its inactive tiles'
-    branch beside every active tile's (train 967, seen only as 8 bytes spilled)."""
+    branch beside every active tile's (seen only as a spill)."""
     def body(out_gmem):
         program = jax.lax.axis_index("program")
 

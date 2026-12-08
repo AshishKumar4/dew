@@ -172,8 +172,8 @@ def attributed(tmp_path, dump, *arguments: str) -> dict:
 
 
 def test_a_nameless_fusion_is_attributed_by_the_ops_it_fuses(tmp_path):
-    """A multi-output fusion carries no op_name of its own (that step's 50 ms of
-    "other"): its part and direction come from the ops fused inside it."""
+    """A multi-output fusion carries no op_name of its own (otherwise counted as "other"): its part
+    and direction come from the ops fused inside it."""
     fusion = ("%input_reduce_fusion.4 = (f32[8,3072]{1,0}, f32[8,3072,1024]{2,1,0}) "
               "fusion(f32[8,3072,1024]{2,1,0} %p0)")
     captured(tmp_path, [("15", "input fusion", "input_reduce_fusion.4", fusion, "", "1", 2000.0, "")],
@@ -234,8 +234,8 @@ UPDATE = "\n".join([
 
 def test_a_fusion_that_reads_optimizer_state_is_the_optimizers(tmp_path):
     """AdamW's update of a leaf is one fusion, named by its root, the parameter narrowed for
-    the next step's compute (that step's 12 ms of "other" on an A100): the moments it reads say it is
-    the optimizer's."""
+    the next step's compute (otherwise counted as "other"): the moments it reads say it is the
+    optimizer's."""
     fusion = ("%loop_convert_fusion.7 = bf16[1024]{0} fusion(f32[1024]{0} %w, f32[1024]{0} %mu, "
               "f32[1024]{0} %bitcast.6)")
     captured(tmp_path, [("3", "loop fusion", "loop_convert_fusion.7", fusion,
