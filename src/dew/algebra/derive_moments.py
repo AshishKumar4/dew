@@ -452,13 +452,24 @@ MOMENT_SSA = (
 )
 
 
+def _zero_guarded(kept, n, z, c, p) -> tuple:
+    """`kept` where a count `n` is nonzero, else `c`, each way it is written (`where(n > 0, kept, c)`,
+    `where(0 < n, kept, c)`, `where(n != 0, kept, c)`, `where(n == 0, c, kept)`, `where(0 == n, c, kept)`),
+    `z` its zero."""
+    return (n.compare(String("gt"), z, p).select(c, kept),
+            z.compare(String("lt"), n, p).select(c, kept),
+            n.compare(String("ne"), z, p).select(c, kept),
+            n.compare(String("eq"), z, p).select(kept, c),
+            z.compare(String("eq"), n, p).select(kept, c))
+
+
 def _moment_counts(local, walked, zero) -> list:
     """Rules recognizing indicators, counts, first sums, zero-safe denominators, and keepdims lifts."""
     x, z, w, mask, ind, t, n, s, d, c = vars_("x z w mask ind t n s d c", Term)
     layout = var("layout", String)
     p, q, a = vars_("p q a", i64)
     axes = var("axes", Vec[i64])
-    return [
+    found = [
         # Ones and booleans through layouts and casts; 0/1 mask indicators.
         rule(eq(t).to(x.shaped(layout, p)), unit_array(x)).then(unit_array(t)),
         rule(eq(t).to(x.convert(p)), unit_array(x)).then(unit_array(t)),
@@ -480,28 +491,6 @@ def _moment_counts(local, walked, zero) -> list:
         rule(eq(s).to(mask.select(z, x).reduce(String("sum"), axes, p)), boolean(mask), zero(z), local(x),
              local(mask), eq(walked(x)).to(a), eq(walked(mask)).to(a),
              eq(axes).to(Vec[i64](a))).then(masked_first_sum(s, x, mask, a)),
-        # Zero-safe count denominators (`where(n > 0, n, c)`, `where(0 < n, n, c)`, `where(n != 0, n, c)`,
-        # `where(n == 0, c, n)`).
-        rule(eq(d).to(n.compare(String("gt"), z, p).select(c, n)), safe_count(n, n), zero(z)).then(
-            safe_count(d, n)),
-        rule(eq(d).to(n.compare(String("gt"), z, p).select(c, n)), safe_count(n, n), zero(z),
-             positive_guard(c)).then(guarded_count(d, n)),
-        rule(eq(d).to(z.compare(String("lt"), n, p).select(c, n)), safe_count(n, n), zero(z)).then(
-            safe_count(d, n)),
-        rule(eq(d).to(z.compare(String("lt"), n, p).select(c, n)), safe_count(n, n), zero(z),
-             positive_guard(c)).then(guarded_count(d, n)),
-        rule(eq(d).to(n.compare(String("ne"), z, p).select(c, n)), safe_count(n, n), zero(z)).then(
-            safe_count(d, n)),
-        rule(eq(d).to(n.compare(String("ne"), z, p).select(c, n)), safe_count(n, n), zero(z),
-             positive_guard(c)).then(guarded_count(d, n)),
-        rule(eq(d).to(n.compare(String("eq"), z, p).select(n, c)), safe_count(n, n), zero(z)).then(
-            safe_count(d, n)),
-        rule(eq(d).to(n.compare(String("eq"), z, p).select(n, c)), safe_count(n, n), zero(z),
-             positive_guard(c)).then(guarded_count(d, n)),
-        rule(eq(d).to(z.compare(String("eq"), n, p).select(n, c)), safe_count(n, n), zero(z)).then(
-            safe_count(d, n)),
-        rule(eq(d).to(z.compare(String("eq"), n, p).select(n, c)), safe_count(n, n), zero(z),
-             positive_guard(c)).then(guarded_count(d, n)),
         # Keepdims lifts (inserting the walked axis at its exact place before dividing).
         rule(eq(t).to(n.shaped(layout, p)), counts(n, w, a), inserts_axis(p, a)).then(
             count_lifted(t, n, a), safe_count(t, t)),
@@ -522,6 +511,12 @@ def _moment_counts(local, walked, zero) -> list:
         rule(eq(t).to(s.shaped(layout, p)), masked_first_sum(s, x, mask, a), inserts_axis(p, a)).then(
             masked_first_lifted(t, s, x, mask, a)),
     ]
+    # Zero-safe count denominators, each way the guard is written; guarded where its fallback is positive.
+    for guard in _zero_guarded(n, n, z, c, p):
+        found += [rule(eq(d).to(guard), safe_count(n, n), zero(z)).then(safe_count(d, n)),
+                  rule(eq(d).to(guard), safe_count(n, n), zero(z), positive_guard(c)).then(
+                      guarded_count(d, n))]
+    return found
 
 
 def _moment_means(zero) -> list:
@@ -555,18 +550,11 @@ def _moment_means(zero) -> list:
         rule(eq(t).to(mu.shaped(String("broadcast_in_dim"), p)), masked_mean_lifted(mu, s, n, x, mask, a),
              identity_broadcast(p), eq(shape(t)).to(shape(x))).then(masked_mean_lifted(t, s, n, x, mask, a)),
     ]
-    guards = (
-        n.compare(String("gt"), z, p).select(c, mu),
-        z.compare(String("lt"), n, p).select(c, mu),
-        n.compare(String("ne"), z, p).select(c, mu),
-        n.compare(String("eq"), z, p).select(mu, c),
-        z.compare(String("eq"), n, p).select(mu, c),
-    )
     found.extend(
         rule(eq(t).to(guard), mean_fact(mu, s, n, x, ref, a), zero(z), zero(c)).then(
             mean_fact(t, s, n, x, ref, a))
         for mean_fact, ref in ((mean_of, w), (masked_mean_of, mask))
-        for guard in guards)
+        for guard in _zero_guarded(mu, n, z, c, p))
     return found
 
 
