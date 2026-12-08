@@ -786,11 +786,12 @@ def widened_reduction(reduction: Callable[..., Sequence[jax.Array]],
 
 def float64_summed(product: Callable[..., jax.Array], *operands) -> jax.Array:
     """`product(*operands)`, a sum of products (a dot, an einsum, a matmul), as `accumulated` takes it under
-    Dew's wide CPU arithmetic in every process: a CPU sums its float32 products in float64 and rounds the sum
-    once, its derivatives the same sums (`_summed_wide`); every accelerator, a wider product and one whose
-    library states its own backward take the plain product. For a product whose float32 sum a CPU must not
-    leave to XLA:CPU's order, whose rounding varies with its instruction set (`recurrence_algebra.portable`:
-    the portable math's state and readout products)."""
+    Dew's wide CPU arithmetic, in every process: a CPU sums its float32 products in float64 and rounds the sum
+    once, its derivatives the same sums (`_summed_wide`), at about twice a CPU product's time; every
+    accelerator, a wider product and one whose library states its own backward take the plain product. The
+    product's own arithmetic, not a test's: XLA:CPU's float32 order, which varies with a CPU's instruction
+    set, left some products' sums past check 1's bound from float64 on some instruction sets
+    (`recurrence_algebra.portable`: the portable math's state and readout products, row 15976)."""
     return _summed_wide(product, None, *operands)
 
 
