@@ -7,7 +7,8 @@ keeps routing as it does until its re-timed receipt replaces it.
     python tools/stale_cells.py
 
 It reports the GPU it ran on (its generation and compute capability), the jaxlib and the cuBLAS it loaded,
-and each flagged cell by its generation, product, matrices, rows and the build it was timed against, a
+and each flagged cell by its generation, product, its own matrix and launch form (`flagged`: a launch of
+products together by its matrices), rows and the build it was timed against, a
 generation's kind-wide receipt (`grouped_cells.BEHIND`, which records no build) and the other GEMM products'
 declared cells (`grouped_cells.unstamped`: NVFP4, blockwise FP8, the A100's grouped forward) among them;
 exit 0 where none of the generation's cells is stale, 1 where some are, and 2 where it cannot judge: no
@@ -19,6 +20,25 @@ import sys
 import jax
 
 from dew.nn.kernels import generation, grouped_cells
+
+
+def flagged(build: grouped_cells.Reference, gpu: str) -> list[tuple]:
+    """`gpu`'s cells stale at `build` (`grouped_cells.stale`), each as the report names it: its product, its
+    launch form and its cell (a timing's own matrix, `Timing.matrix`, beside its receipt's other matrices;
+    a launch of products together's matrices), its rows and the build it was timed against."""
+    cells = []
+    for receipt in grouped_cells.stale(build):
+        if receipt.generation != gpu:
+            continue
+        rows = receipt.timed
+        if isinstance(receipt, grouped_cells.Together):
+            form, cell = "together", tuple(sorted(rows.matrices))
+        else:
+            forms = (("formed", receipt.formed), ("epilogued", receipt.epilogued))
+            form = " ".join(name for name, held in forms if held) or "plain"
+            cell = receipt.matrix
+        cells.append((receipt.made.value, form, cell, (rows.fewest, rows.most), receipt.reference))
+    return cells
 
 
 def main() -> int:
@@ -48,17 +68,16 @@ def main() -> int:
     if not timed and not kind_wide and not others:
         print(f"no receipt times {gpu}'s cells: untested")
         return 2
-    flagged = [receipt for receipt in grouped_cells.stale(build) if receipt.generation == gpu]
-    for receipt in flagged:
-        rows = receipt.timed
-        print(f"stale: {gpu} {receipt.made.value} {sorted(rows.matrices)} at {rows.fewest}-{rows.most} rows, "
-              f"timed against {receipt.reference or 'an unrecorded build'}")
+    cells = flagged(build, gpu)
+    for made, form, cell, (fewest, most), reference in cells:
+        print(f"stale: {gpu} {made} {form} {cell} at {fewest}-{most} rows, "
+              f"timed against {reference or 'an unrecorded build'}")
     if kind_wide:
         print(f"stale: {gpu} every dense kind (forward, input and kernel gradient), timed kind-wide against "
               "an unrecorded build")
     for product, cell in others:
         print(f"stale: {gpu} {product} {cell}, timed against an unrecorded build")
-    stale = len(flagged) + kind_wide + len(others)
+    stale = len(cells) + kind_wide + len(others)
     print(f"{stale} of {gpu}'s {len(timed) + kind_wide + len(others)} cells timed against another build than "
           f"{build}")
     return 1 if stale else 0

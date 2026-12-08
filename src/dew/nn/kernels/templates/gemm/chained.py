@@ -301,8 +301,7 @@ def joined_in_place(pairs: list[tuple[jax.Array, jax.Array]], *, group_sizes=Non
     concatenating base operands, padding only small unaligned trailing adapters to `step` (row 1304)."""
     from jax.custom_derivatives import zero_from_primal
 
-    from dew.nn.derivative_kinds import KernelGlue
-    from dew.nn.derivatives import contracted
+    from dew.nn.derivatives import Realization, Statement, bind
     from dew.nn.kernels import generation, xla_products
     from dew.nn.kernels.templates.gemm import launched_whole
     from dew.nn.precision import at_least_fp32
@@ -380,6 +379,7 @@ def joined_in_place(pairs: list[tuple[jax.Array, jax.Array]], *, group_sizes=Non
         return tuple(leaves[index] for index in live)
 
     flat = (*(operand for pair in pairs for operand in pair), sizes_arg)
-    fn = contracted("test_an_adapted_product_holds_every_reverse_order")(
-        generation.linear_tangent(forward, backward, portable, live_cotangents=True, kind=KernelGlue()))
+    fn = bind(Statement("test_an_adapted_product_holds_every_reverse_order", meaning=portable),
+              Realization(lambda *operands: forward(*operands)[0], launch=True, forward=forward,
+                          pulled=backward))
     return fn(*flat)

@@ -199,6 +199,27 @@ def test_the_stale_cell_report_is_untested_where_no_cublas_version_reads(raised,
     assert report.main() == 2
 
 
+def test_the_stale_cell_report_names_a_timings_own_matrix_and_a_launch_togethers_matrices(monkeypatch):
+    """tools/stale_cells.py's flagged cells (`flagged`) on a GH200 at the build its dense cells were
+    re-timed at, a receipt's cohort of two matrices mixed: its fresh timing (re-timed at the build) is no
+    stale cell, its stale one names its own matrix and launch form, not the cohort's (row 15925), and a launch
+    of products together names its matrices."""
+    from tool_support import load
+
+    report = load("stale_cells")
+    build, made, won = grouped_cells.GH200_BUILD, grouped_cells.Made, grouped_cells.TEMPLATE
+    cohort = grouped_cells.Timed(frozenset({(2560, 9216), (2560, 1024)}), 12288, 12288)
+    fresh = grouped_cells.Timing("sm90", made.FORWARD, (2560, 9216), cohort, won, "receipts", reference=build)
+    stale = grouped_cells.Timing("sm90", made.FORWARD, (2560, 1024), cohort, won, "receipts", epilogued=True)
+    joined = grouped_cells.Timed(frozenset({(2560, 8192), (2560, 1024)}), 2048, 2048)
+    together = grouped_cells.Together("sm90", made.INPUT_GRADIENT, joined, won, "receipts")
+    monkeypatch.setattr(report.grouped_cells, "timings", lambda: (fresh, stale))
+    monkeypatch.setattr(report.grouped_cells, "TOGETHER", (together,))
+    assert report.flagged(build, "sm90") == [
+        ("forward", "epilogued", (2560, 1024), (12288, 12288), None),
+        ("input_gradient", "together", ((2560, 1024), (2560, 8192)), (2048, 2048), None)]
+
+
 def test_the_stale_cell_report_counts_the_other_gemm_products_cells(monkeypatch):
     """tools/stale_cells.py on a GH200 at the build its dense cells were re-timed at, its dense receipts
     aside: the NVFP4 and blockwise FP8 cells its receipts declare, which record no build, are stale (exit 1),
