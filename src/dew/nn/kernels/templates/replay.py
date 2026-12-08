@@ -12,10 +12,10 @@ from dew.nn.kernels.templates import report
 
 def replay_mesh(closed, device) -> jax.sharding.Mesh | None:
     """The mesh a captured launch (`capture`) is replayed on: the one its abstract values are placed on, as
-    the trace's concrete mesh holds it (`jax.set_mesh`) or the run it targets does (`targeting`), else as
-    compile-only GPUs of `device`'s generation hold it (a trace under an abstract mesh alone,
-    `jax.sharding.use_abstract_mesh`), `device` itself for a mesh of one; `device` alone for a launch placed
-    on none (a trace in no mesh). None where its values are placed on meshes of two shapes."""
+    the trace's concrete mesh (`jax.set_mesh`) or its target run (`targeting`) holds it, else as compile-only
+    GPUs of `device`'s generation do (a trace under an abstract mesh alone, `jax.sharding.use_abstract_mesh`),
+    `device` itself for a mesh of one; `device` alone for a launch placed on no mesh. None where its values
+    are placed on meshes of two shapes."""
     from jax._src import mesh as mesh_lib
 
     placed = {tuple(aval.sharding.mesh.shape.items()): aval.sharding.mesh for aval in _avals(closed)
@@ -53,11 +53,11 @@ def _varying(aval) -> tuple[str, ...]:
 def replayed(closed, mesh: jax.sharding.Mesh, reverse: bool, device, name: str
               ) -> tuple[dict, str | None, bool]:
     """A captured launch (`capture`) lowered alone on `mesh` as its program traced it, inside a shard_map of
-    its manual axes where it was traced in one (each operand cast to the axes it varied over, each output
-    summed over its), as a call without a gradient runs it or, `reverse`, as reverse mode does (its forward
-    and its pullback of a unit cotangent), named `name`; its kernels' verdict read back where stored on
-    `device`'s GPU model (`_lowered_verdict_key`), else compiled (`_launch_binaries`). Its kernels, their
-    verdict's key, and whether the verdict was read."""
+    its manual axes if traced in one (each operand cast to the axes it varied over, each output summed over
+    its), as a gradient-free call runs it or, `reverse`, as reverse mode does (forward plus pullback of
+    a unit cotangent), named `name`; its kernels' verdict read where stored on `device`'s GPU model
+    (`_lowered_verdict_key`), else compiled (`_launch_binaries`). Its kernels, their verdict's key, and
+    whether the verdict was read."""
     from jax._src.interpreters import partial_eval as pe
     from jax.extend import core as jax_core
     from jax.sharding import NamedSharding, PartitionSpec
@@ -106,12 +106,10 @@ def replayed(closed, mesh: jax.sharding.Mesh, reverse: bool, device, name: str
     specs = [jax.ShapeDtypeStruct(aval.shape, aval.dtype, sharding=NamedSharding(
         mesh, PartitionSpec() if manual or getattr(aval, "sharding", None) is None else aval.sharding.spec))
         for aval in operands]
-    # Under the trace's own JAX settings, its default device among them, which its capture carried
-    # (`_cache.carried`): a Triton kernel's lowering reads an abstract GPU's architecture off the default
-    # device (`pallas.triton.gpu_info`), and the Mosaic GPU lowering cache keys every setting, so the
-    # program's lowering on the trace's thread reads the replay's kernels back (row 11803: a replay set its
-    # device as the default the trace left unset, and 44 of an every-template decoder's kernels lowered
-    # twice).
+    # Under the trace's own JAX settings, its default device (unset included) among them, carried by its
+    # capture (`_cache.carried`): a Triton kernel's lowering reads an abstract GPU's architecture off the
+    # default device (`pallas.triton.gpu_info`), and the Mosaic GPU lowering cache keys every setting, so
+    # the program's lowering on the trace's thread reads the replay's kernels back.
     with meshless(mesh):
         lowered = owned_program(certified).trace(*specs).lower()
     modules, lowered_key = report._lowered_kernels(lowered)

@@ -77,3 +77,19 @@ def test_a_program_returning_a_token_compiles_at_the_compile_point():
     x = np.arange(4, dtype=np.float32)
     value, _ = program(x)
     np.testing.assert_array_equal(np.asarray(value), x + 1)
+
+
+@pytest.mark.parametrize("major_to_minor", [(0, 1), (1, 0)], ids=["row-major", "column-major"])
+def test_a_pass_over_shapes_returns_each_result_in_the_layout_its_program_states(major_to_minor):
+    """A program's results as a pass over shapes returns them (`options._outputs`: its `out_info` with each
+    trace's weak type) keep the device-local layout the program states for them beside their sharding, so a
+    consumer prepared over them is keyed as a call over its arrays is (`options.abstract_signature`): a
+    result of a layout not its device's default returned as a default-layout shape keyed a consumer prepared
+    over it for another array. Both orders on the current device, at most one of them its default."""
+    from jax.experimental.layout import Format, Layout
+
+    sharding = jax.sharding.make_single_device_sharding(jax.devices()[0])
+    stated = jax.ShapeDtypeStruct((8, 128), np.float32, sharding=Format(Layout(major_to_minor), sharding))
+    returned = options._outputs((stated,), (True,))
+    assert options.abstract_signature(returned) == options.abstract_signature(
+        (stated.update(weak_type=True),)), returned
