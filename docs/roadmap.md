@@ -23,7 +23,7 @@ This page groups open public references under theme subjects or, when unthemed, 
 - Attention tests to the testing spec's rules and native qualification. [5250, 15147, 15238, 15239, 15243, 15246, 15265, 15276]
 - P1 findings. [5665, 13064, 15342, 15345, 15667]
 - The recurrence suite's wall: every case within CI's group target. [15232, 15233, 15249, 15261]
-- Hand the frameworks what they do well: JAX, Flax, XLA, Optax, Orbax, Grain, cuDNN and cuBLAS. [15444, 15446, 15447, 15448, 15449, 15464]
+- Hand the frameworks what they do well: JAX, Flax, XLA, Optax, Orbax, Grain, cuDNN and cuBLAS. [15444, 15446, 15448, 15449, 15464]
 - Model consumers fused through the template's hooks. [1376, 3422, 3428, 822, 14084]
 - Further attention variants. [1461, 1462, 1465, 1317, 1466]
 - Native TPU GEMM dispatch. [1560]
