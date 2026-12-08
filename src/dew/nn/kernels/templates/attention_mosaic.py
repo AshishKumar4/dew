@@ -148,9 +148,10 @@ from dew.nn.kernels.templates.attention_mosaic_registers import (
     BackwardRegisters,
     ForwardRegisters,
     prologue_columns,
-    reduces_through_memory,
+    staged_prologue_for,
 )
 from dew.nn.kernels.templates.attention_mosaic_scores import step_live_tiles, uses_anchor_key
+from dew.nn.kernels.templates.attention_mosaic_trig import holds_prologue, prologue_out_widths
 from dew.nn.kernels.templates.base import Template
 from dew.nn.kernels.templates.hooks import NO_HOOK, TRACED_TILE, Hook, Side
 from dew.nn.precision_values import asks_default_precision
@@ -392,6 +393,7 @@ class MosaicForward(_Mainloop[Tiles]):
     query_widths: tuple[int, ...] = ()
     query_width: int = TRACED_TILE
     query_dtype: str = "float32"
+    query_trig: tuple[tuple[int, int, tuple[int, ...]], ...] = ()
     out_dtype: str | None = None
     """The inference walk's output dtype, the query's where None: fp32 for a split launch's slices, which a
     merge takes (`attention_decode`)."""
@@ -567,6 +569,9 @@ class MosaicForward(_Mainloop[Tiles]):
             scaled=scaled, decides=decides, table=table, sources=sources, scales=scales, config=config)
         return launch(spec, None)
 
+    def _scaled_in_place(self, residuals: Kept, table) -> bool:
+        return residuals is not Kept.SPLIT and self.splits == 1 and table is None and not self.in_key
+
     def _fwd(self, query, key, value, start, end, query_ids, key_ids, score_params, output_params, initial,
              drop=None, table=None, sources=None, scales=None, query_params=(), *, residuals: Kept,
              interpret: bool, config: Tiles, return_residuals: bool = False,
@@ -594,11 +599,15 @@ class MosaicForward(_Mainloop[Tiles]):
                                 amplified=1.0 if drop is None else drop.reach)
         arguments = (query, key, value, start, end, query_ids, key_ids, score_params, output_params, initial,
                      drop, table, sources, scales, query_params)
-        scaled_op = dataclasses.replace(self, scaled=True)
-        scaled_ba = scaled_op.bind(*arguments, residuals=residuals, interpret=interpret)
-        eligible = residuals is not Kept.SPLIT and self.splits == 1 and table is None and not self.in_key
+        eligible = self._scaled_in_place(residuals, table)
+        eager_scaled = not eligible and self.query_mod is not None
+        scaled_op = (dataclasses.replace(self, scaled=True, query_mod=None, query_kinds=(),
+                                         query_dtypes=(), query_widths=(), query_trig=())
+                     if eager_scaled else dataclasses.replace(self, scaled=True))
+        scaled_args = (*arguments[:-1], ()) if eager_scaled else arguments
+        scaled_ba = scaled_op.bind(*scaled_args, residuals=residuals, interpret=interpret)
         return scaled_forward(
-            scaled_op, scaled_ba, arguments, residuals=residuals, interpret=interpret, may=may,
+            scaled_op, scaled_ba, scaled_args, residuals=residuals, interpret=interpret, may=may,
             dispatched=dispatched, family=family, spans=spans, hooks=hooks, scales=scales,
             target=self.launch_target(), in_place_eligible=eligible), None
 
@@ -753,12 +762,14 @@ class MosaicForward(_Mainloop[Tiles]):
         # angles and halves 16 columns of the layout's 32, raised as its launch lowered ("Cannot cast to
         # layout ... (16, 32) ... operand shape (16, 16)", a bf16 decoder's decode step on an H100 and an
         # A100, rows 15358 and 15364).
-        if self.query_mod is not None and any(
-                columns % family.sliced_columns
-                for columns in prologue_columns(self.parts * config.block_q, width, self.query_dtype,
-                                                self.query_mod, self.query_kinds, self.query_dtypes,
-                                                self.query_widths)):
-            return False
+        if self.query_mod is not None:
+            geom = (self.parts * config.block_q, width,
+                    prologue_out_widths(self.query_kinds, self.query_widths))
+            columns = prologue_columns(geom[0], width, self.query_dtype, self.query_mod, self.query_kinds,
+                                       self.query_dtypes, self.query_widths,
+                                       rewrite_trig=geom in self.query_trig)
+            if columns is None or any(col % family.sliced_columns for col in columns):
+                return False
         # wgmma's P·V depth (`block_k`) must be a multiple of V's swizzle tile (`swizzle_for(val_columns)`):
         # 64 for >=64-column V blocks, 32 for 32-column V blocks (row 6508).
         staged = jnp.bfloat16 if self.parts > 1 else query.dtype
@@ -883,7 +894,7 @@ class MosaicForward(_Mainloop[Tiles]):
         hookless = dataclasses.replace(
             self, **dict.fromkeys(self.HOOKS), score_kinds=(), score_dtypes=(), score_reduces=False,
             output_kinds=(), output_dtypes=(), query_kinds=(), query_dtypes=(), query_widths=(),
-            **({"form": "full"} if self.form == "spans" else {}))
+            query_trig=(), **({"form": "full"} if self.form == "spans" else {}))
 
         proxy = dataclasses.replace(config, mode=None) if config.mode is not None else config
 
@@ -1106,6 +1117,12 @@ class MosaicForward(_Mainloop[Tiles]):
         per_key = sum(_width(array.shape[3], family, query.dtype) for array in (query, value)) * itemsize
         return max(1, config.stages - 1) * config.block_k * per_key
 
+    def held(self, ba: tokamax.BoundArguments, config: Tiles, *, decides: bool | None = None,
+             masked: bool = False) -> bool:
+        return (self.within(self.registers(ba, config, decides=decides, masked=masked), config)
+                and (ba.arguments.get("residuals") is not Kept.SPLIT
+                     or self.within(self.registers(ba, config, peaks=True, decides=decides), config)))
+
     def _relaunched(self, ba: tokamax.BoundArguments, config: Tiles, target: targets.GpuTarget, *,
                     priced: bool = True) -> Tiles | None:
         """`config` with its natural rewalk's tiles, a fold's (`Tiles.relaunch`): the largest key tile and the
@@ -1135,10 +1152,8 @@ class MosaicForward(_Mainloop[Tiles]):
         in_place = self.rewalks_in_place(family, config, query, value, target)
         for tiles in relaunches:
             if not (self._launch_legal(ba, tiles, target, decides=decides)
-                    and self.proposes(ba, tiles, target,
-                                      held=lambda tiles=tiles: self.within(
-                                          self.registers(ba, tiles, decides=decides, masked=in_place),
-                                          tiles))):
+                    and self.proposes(ba, tiles, target, held=lambda tiles=tiles: self.held(
+                        ba, tiles, decides=decides, masked=in_place))):
                 continue
             launched = dataclasses.replace(config, relaunch_k=tiles.block_k,
                                            relaunch_consumers=tiles.consumers,
@@ -1385,7 +1400,8 @@ class MosaicForward(_Mainloop[Tiles]):
                                 weight_parts=2 if drop is not None and value.dtype == jnp.float16 else 1,
                                 scaled_products=scaled_drop(computed, drop, initial),
                                 prologue=(None if self.query_mod is None else (
-                                    self.query_mod, self.query_kinds, self.query_dtypes, self.query_widths)),
+                                    self.query_mod, self.query_kinds, self.query_dtypes, self.query_widths,
+                                    self.query_trig)),
                                 prescaled=spec.prescale != 1.0, rewalk_prescaled=taken != 1.0,
                                 out_dtype=self.out_dtype,
                                 has_output_mod=self.output_mod is not None,
@@ -1603,6 +1619,10 @@ def _forward_call(query: jax.Array, key: jax.Array, value: jax.Array, spans: Key
         query, key, value = (product.stacked(x, parts) for x in (query, key, value))
         out_dtype = jnp.float32 if out_dtype is None else out_dtype
         subtracted = True
+    query_kinds = kinds_of(hooks.query.sides)
+    query_dtypes = tuple(jnp.dtype(param.value.dtype).name for param in hooks.query.sides)
+    query_widths = tuple(head_width(param.value.shape[-1]) if param.value.ndim else 0
+                         for param in hooks.query.sides)
     op = MosaicForward(score_mod=hooks.score.fn, output_mod=hooks.output.fn,
                        score_kinds=kinds_of(hooks.score.sides),
                        output_kinds=kinds_of(hooks.output.sides),
@@ -1614,64 +1634,28 @@ def _forward_call(query: jax.Array, key: jax.Array, value: jax.Array, spans: Key
                        out_dtype=None if out_dtype is None else jnp.dtype(out_dtype).name, masked=masked,
                        splits=splits, subtracted=subtracted, per_span=spans.per_span, excluded=spans.excluded,
                        parts=parts, rounds=hooks.rounds, scaled=scaled, bounded=bounded, in_key=in_key,
-                       query_mod=hooks.query.fn,
-                       query_kinds=kinds_of(hooks.query.sides),
-                       query_dtypes=tuple(jnp.dtype(param.value.dtype).name for param in hooks.query.sides),
-                       query_widths=tuple(head_width(param.value.shape[-1]) for param in hooks.query.sides),
-                       query_width=query.shape[3], query_dtype=jnp.dtype(query.dtype).name)
+                       query_mod=hooks.query.fn, query_kinds=query_kinds, query_dtypes=query_dtypes,
+                       query_widths=query_widths, query_width=query.shape[3],
+                       query_dtype=jnp.dtype(query.dtype).name)
     args = (query, key, value, spans.start, spans.end, spans.query_ids, spans.key_ids,
             tuple(param.value for param in hooks.score.sides),
             tuple(param.value for param in hooks.output.sides), hooks.initial, hooks.drop,
             table, sources, scales, tuple(param.value for param in hooks.query.sides))
-    if op.query_mod is not None and not _holds_prologue(op, args, residuals, op.query_mod):
-        taken = dataclasses.replace(hooks, query=NO_HOOK)
-        return _forward_call(prologued(query, hooks.query.fn, hooks.query.sides), key, value, spans, taken,
-                             scale=scale, natural=natural, out_dtype=out_dtype, masked=masked, splits=splits,
-                             table=table, sources=sources, subtracted=subtracted, scales=scales,
-                             scaled=scaled, bounded=bounded, residuals=residuals, in_key=in_key)
+    if op.query_mod is not None:
+        proved = holds_prologue(op, args, residuals, max_position=query.shape[1] + 1023,
+                                sides=hooks.query.sides, target=generation.gpu_target(),
+                                stage=staged_prologue_for,
+                                check_scaled=op._scaled_in_place(residuals, table))
+        if proved is None:
+            taken = dataclasses.replace(hooks, query=NO_HOOK)
+            return _forward_call(prologued(query, hooks.query.fn, hooks.query.sides), key, value, spans,
+                                 taken, scale=scale, natural=natural, out_dtype=out_dtype, masked=masked,
+                                 splits=splits, table=table, sources=sources, subtracted=subtracted,
+                                 scales=scales, scaled=scaled, bounded=bounded, residuals=residuals,
+                                 in_key=in_key)
+        if proved:
+            op = dataclasses.replace(op, query_trig=proved)
     return op, args
-
-
-def _holds_prologue(op: MosaicForward, args: tuple, residuals: Kept, prologue: Callable) -> bool:
-    """Whether a forward launch keeping `residuals` takes its query `prologue` (`MosaicForward.query_mod`)
-    where its consumers load the query, at the config it derives without it: a neighbour joins a kernel that
-    still holds its residency (kernel-templates.md's hooks), never one whose prologue's registers
-    (`ForwardRegisters.prologue`) cost it a consumer or a tile its walk would run (Qwen3's QK-norm and RoPE
-    at width 128 on a B200 priced 236 of a consumer's 240 registers, et-prologue-fits), each config as the
-    launch takes it (`taken`: where a device certifies launches, the assembler's; a prologue computing its
-    angles' sines in the kernel priced within the budget and spilled every config)."""
-    if residuals is Kept.SPLIT or (residuals is Kept.OUTPUT and op.query_width < 128):
-        # A split-sum training forward walks its peaks, its anchored step and their natural rewalks, each
-        # at tiles of its own, which no derivation here prices under the prologue: XLA takes it before. A
-        # training forward of heads under 128 wide too: holding it, an A100's Qwen3-shaped d64 training step
-        # compiled 26 MiB (9.8%) more temp than its eager one, past parity, where d128's held 6.2% less
-        # (M-NA-111).
-        return False
-    if reduces_through_memory(op.query_width, op.query_dtype, prologue, op.query_kinds, op.query_dtypes,
-                              op.query_widths):
-        return False
-    target = generation.gpu_target()
-
-    def holds(op: MosaicForward) -> bool:
-        plain = dataclasses.replace(op, query_mod=None, query_kinds=(), query_dtypes=(), query_widths=())
-        bound, alone = (op.bind(*args, residuals=residuals, interpret=False),
-                        plain.bind(*args[:-1], (), residuals=residuals, interpret=False))
-        held = op.fits(bound, target)
-        if not held or held != plain.fits(alone, target):
-            return False
-        try:
-            # The configs the launches take as certified, a pin's or a tuned pick's among them: one, or the
-            # prologue cost the launch the config it runs without it.
-            return op.taken(bound) == plain.taken(alone)
-        except tuning.Unpinnable:
-            # A pin the common walk takes that this walk's registers refuse (a rare walk's, which its launch
-            # leaves for its own derivation, `_fwd`): its prologue taken before the launch.
-            return False
-
-    # Its scaled op's too where the call may launch it (`MosaicForward._fwd`): the prologue is the call's,
-    # either branch's.
-    rare = op.scaled or op.bounded or op.rounds is not None or not algebra.headroom(args[2].dtype)
-    return holds(op) and (rare or holds(dataclasses.replace(op, scaled=True)))
 
 
 def producer_raised(family: mosaic.Family, target: targets.GpuTarget) -> bool:

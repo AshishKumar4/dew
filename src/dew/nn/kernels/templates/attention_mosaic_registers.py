@@ -3,9 +3,9 @@ forward, peak, prologue, and backward consumer register counts (`forward_registe
 `prologue_registers`, `backward_registers`, `ForwardRegisters`, `BackwardRegisters`) priced against
 `resources.live_registers`."""
 
+import collections
 import dataclasses
-import functools
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from typing import Any
 
 import jax
@@ -30,6 +30,7 @@ from dew.nn.kernels.templates.attention_mosaic_program import (
     dq_shared,
     finishes_whole,
     forward_block_plan,
+    held_hook_program,
     powered_in_kernel,
     query_swizzle,
     scopes_products,
@@ -37,6 +38,12 @@ from dew.nn.kernels.templates.attention_mosaic_program import (
     tile_lifetimes,
     tile_values,
     value_columns,
+)
+from dew.nn.kernels.templates.attention_mosaic_trig import (
+    has_rewritable_trig,
+    has_trig,
+    prologue_out_widths,
+    rewrite_trig as rewrite_trig_program,
 )
 from dew.nn.programs import branches, called, equations, flattened
 
@@ -465,7 +472,8 @@ class ForwardRegisters:
     scaled_products: bool = False
     prologue: tuple | None = None
     """The query prologue its consumers take on their query tiles (`MosaicForward.query_mod`), with its
-    parameters' kinds and dtypes, `(hook, kinds, dtypes)`; None where it has none."""
+    parameters' kinds, dtypes, widths, and proved trig geometries `(hook, kinds, dtypes, widths, query_trig)`;
+    None where it has none."""
     prescaled: bool = False
     rewalk_prescaled: bool = False
     out_dtype: Any = None
@@ -485,7 +493,10 @@ class ForwardRegisters:
         width = _width(self.width, family, self.dtype)
         in_kernel_prescale = self.prescaled or (tiles.natural_form and self.rewalk_prescaled)
         if self.prologue is not None:
-            before = prologue_registers(family, tiles.block_q, width, self.dtype, *self.prologue)
+            hook, kinds, dtypes, widths, query_trig = self.prologue
+            rewrite = (tiles.block_q, width, prologue_out_widths(kinds, widths)) in query_trig
+            before = prologue_registers(family, tiles.block_q, width, self.dtype, hook, kinds, dtypes,
+                                        widths, rewrite_trig=rewrite)
         elif (in_kernel_prescale and powered_in_kernel(family, self.dtype, parts=self.parts)
               and query_swizzle(family) is None):
             before = resources.live_registers(family, [], [(tiles.block_q, width, self.dtype)])
@@ -574,66 +585,77 @@ def _prologue_operands(block_q: int, width: int, dtype, kinds: tuple[Kind, ...],
              for kind, kept, columns in zip(kinds, dtypes, widths, strict=True)])
 
 
-def _prologue_program(block_q: int, width: int, dtype, hook: Callable, kinds: tuple[Kind, ...],
-                      dtypes: tuple[str, ...], widths: tuple[int, ...]):
-    """A query prologue's program on a tile of `block_q` rows, its positions and its parameters
-    (`_prologue_operands`), as a consumer runs it (`_prologued`)."""
-    tile, params = _prologue_operands(block_q, width, dtype, kinds, dtypes, widths)
-    return jax.make_jaxpr(hook)(tile, jax.ShapeDtypeStruct((block_q, 1), jnp.int32), *params)
-
-
-def staged_prologue(hook: Callable, tile: jax.ShapeDtypeStruct, params: list):
+def staged_prologue(hook: Callable, tile: jax.ShapeDtypeStruct, params: Sequence[jax.ShapeDtypeStruct], *,
+                    rewrite_trig: bool = False):
     """A query prologue `hook`'s program as a consumer runs it (`attention_mosaic_forward._prologued`) on a
     query tile of `tile`'s shape and dtype, its rows' positions and `params`: flat (a load where
-    `peak_hook_tiles` prices it), its dead equations dropped (`dce_jaxpr`), every operand kept in its place,
-    and which of its operands it reads (its query, its positions, each parameter)."""
+    `peak_hook_tiles` prices it), with real 16/32-bit trigonometric ops lowered in registers when
+    `rewrite_trig` holds (proved within `TRIG_DOMAIN` at this launch geometry), dead equations dropped
+    (`dce_jaxpr`), every operand kept in its place, and which of its operands it reads (its query, its
+    positions, each parameter)."""
     with jax.disable_jit():
         closed = jax.make_jaxpr(hook)(tile, jax.ShapeDtypeStruct((tile.shape[0], 1), jnp.int32), *params)
     body, _ = partial_eval.dce_jaxpr(closed.jaxpr, used_outputs=True, instantiate=True)
-    _, read = partial_eval.dce_jaxpr(closed.jaxpr, used_outputs=True)
-    return closed.replace(jaxpr=body), tuple(read)
+    staged = closed.replace(jaxpr=body)
+    if rewrite_trig and has_rewritable_trig(body):
+        staged = rewrite_trig_program(staged)
+        body, _ = partial_eval.dce_jaxpr(staged.jaxpr, used_outputs=True, instantiate=True)
+        staged = staged.replace(jaxpr=body)
+    _, read = partial_eval.dce_jaxpr(staged.jaxpr, used_outputs=True)
+    return staged, tuple(read)
+
+
+_STAGED_PROLOGUES: collections.OrderedDict = collections.OrderedDict()
+_STAGED_PROLOGUES_HELD = 64
+
+
+def staged_prologue_for(block_q: int, width: int, dtype, hook: Callable, kinds: tuple[Kind, ...],
+                        dtypes: tuple[str, ...], widths: tuple[int, ...], *, rewrite_trig: bool = False):
+    """Cached `staged_prologue` shared across register pricing, column legality, `approximate`, and
+    `_prologued` emission (`held_hook_program`, never retaining captured arrays or tracers)."""
+    out_widths = prologue_out_widths(kinds, widths)
+    dtype_name = jnp.dtype(dtype).name
+
+    def make():
+        tile, params = _prologue_operands(block_q, width, jnp.dtype(dtype), kinds, dtypes, out_widths)
+        return staged_prologue(hook, tile, params, rewrite_trig=rewrite_trig)
+
+    return held_hook_program(
+        hook, ("staged_prologue", block_q, width, dtype_name, kinds, dtypes, out_widths, rewrite_trig),
+        make, store=_STAGED_PROLOGUES, cap=_STAGED_PROLOGUES_HELD, extract=lambda staged: staged[0])
 
 
 def prologue_registers(family: mosaic.Family, block_q: int, width: int, dtype, hook: Callable,
-                       kinds: tuple[Kind, ...], dtypes: tuple[str, ...], widths: tuple[int, ...]) -> int:
+                       kinds: tuple[Kind, ...], dtypes: tuple[str, ...], widths: tuple[int, ...], *,
+                       rewrite_trig: bool = False) -> int:
     """The registers a consumer's query prologue holds before its walk
     (`attention_mosaic_forward._prologued`): the peak overlapping tiles of `block_q` rows, each at the
     width and dtype of its own value, including the positions and the prologue's parameters, each a tile of
     its own columns (a width's the query's) held from where the prologue first reads it, where the consumer
     loads it (`peak_hook_tiles`' `late`)."""
-    closed = _prologue_program(block_q, width, dtype, hook, kinds, dtypes, widths)
+    closed, _ = staged_prologue_for(block_q, width, dtype, hook, kinds, dtypes, widths,
+                                    rewrite_trig=rewrite_trig)
     late = tuple(range(2, 2 + len(kinds)))
     return resources.live_registers(family, [], peak_hook_tiles(closed.jaxpr, (block_q, None), late=late))
 
 
-@functools.lru_cache(maxsize=32)
 def prologue_columns(block_q: int, width: int, dtype, hook: Callable, kinds: tuple[Kind, ...],
-                     dtypes: tuple[str, ...], widths: tuple[int, ...]) -> frozenset[int]:
+                     dtypes: tuple[str, ...], widths: tuple[int, ...], *,
+                     rewrite_trig: bool = False) -> frozenset[int] | None:
     """The columns of every tile a consumer forms of a query prologue at a query tile of `block_q` rows, its
     program as the consumer runs it (`staged_prologue`, its dead values dropped): its query's, each parameter
     it reads and each value its program makes on the way (a rotation's halves), which the consumer lays out
-    in its family's accumulator layout (`attention_mosaic_forward._prologued`, `Family.tile_of`)."""
-    tile, params = _prologue_operands(block_q, width, dtype, kinds, dtypes, widths)
-    closed, read = staged_prologue(hook, tile, params)
+    in its family's accumulator layout (`attention_mosaic_forward._prologued`, `Family.tile_of`); None when
+    an unrewritten trigonometric primitive survives."""
+    closed, read = staged_prologue_for(block_q, width, dtype, hook, kinds, dtypes, widths,
+                                       rewrite_trig=rewrite_trig)
+    if has_trig(closed.jaxpr):
+        return None
     body = closed.jaxpr
     formed = [*(var for var, taken in zip(body.invars[2:], read[2:], strict=True) if taken),
               *(var for equation in equations(body) for var in equation.outvars)]
     return frozenset({width} | {aval.shape[1] for value in tile_values(formed, (block_q, None))
                                 if isinstance(aval := value.aval, ShapedArray) and aval.shape[1] > 1})
-
-
-TRIGONOMETRIC = (lax.sin_p, lax.cos_p, lax.tan_p)
-"""The operations whose exact lowering reduces a large argument through a local array of each thread
-(libdevice's slow trigonometric range reduction), which no register count holds: an H100's forward under a
-prologue computing its angles' sines spilled about 3,000 bytes at every config its registers admitted."""
-
-
-def reduces_through_memory(width: int, dtype, hook: Callable, kinds: tuple[Kind, ...],
-                           dtypes: tuple[str, ...], widths: tuple[int, ...]) -> bool:
-    """Whether a query prologue computes a trigonometric function (`TRIGONOMETRIC`), which a consumer
-    holding it would spill: a rotation's angles a kernel takes are a table's (`rope.rotation_prologue`)."""
-    closed = _prologue_program(64, width, dtype, hook, kinds, dtypes, widths)
-    return any(equation.primitive in TRIGONOMETRIC for equation in equations(closed.jaxpr))
 
 
 DQ_ROWS = 7

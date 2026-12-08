@@ -720,7 +720,7 @@ def refused(dtype, width: int, value_width: int, hooks: Hooks | None, *, backwar
 
 
 def approximate(hooks: Hooks, tile: tuple[int, int], value_width: int, *, differentiated: bool,
-                query: tuple | None = None, output: jax_core.Jaxpr | None = None) -> bool:
+                query: jax_core.Jaxpr | None = None, output: jax_core.Jaxpr | None = None) -> bool:
     """Whether a launch running `hooks` on `tile` takes the hardware's approximate transcendentals
     (`Family.kernel`'s `approx_math`): only where no hook computes one Mosaic GPU approximates
     (`operation_work.APPROXIMATED`), with `differentiated` the score hook's pullback too. The mainloop's own
@@ -792,28 +792,15 @@ def _off_tile(jaxpr: jax_core.Jaxpr, tile: tuple[int, int]) -> bool:
     return False
 
 
-def _prologue_tile(param: Side, rows: int, width: int) -> tuple[int, ...]:
-    """A query prologue parameter's shape as a consumer's prologue reads it (`attention_mosaic_forward.
-    _prologued`): a head's scalar, a row's entries at their own columns (`Kind.OUTPUT`), else the tile's."""
-    if param.axes == Kind.HEAD:
-        return ()
-    return (rows, param.value.shape[-1]) if param.axes == Kind.OUTPUT else (rows, width)
-
-
 def _hook_jaxprs(hooks: Hooks, tile: tuple[int, int], value_width: int, *,
-                 differentiated: bool = False, query: tuple | None = None,
+                 differentiated: bool = False, query: jax_core.Jaxpr | None = None,
                  output: jax_core.Jaxpr | None = None) -> list[jax_core.Jaxpr]:
     """`hooks` traced as a launch runs them on `tile`, its outputs `value_width` wide: the score hook (and,
     `differentiated`, its pullback along the logits and its floating parameters), the output hook, and the
-    query prologue where the launch takes it on its query tile, `query`'s `(rows, D, dtype)`
-    (`attention_mosaic_forward._prologued`: its parameters as the tile's entries, each in its own dtype)."""
+    staged query prologue (`staged_prologue_for`) where the launch takes one."""
     traced = []
-    if query is not None and callable(hooks.query.fn):
-        rows, width, dtype = query
-        traced.append(jax.make_jaxpr(hooks.query.fn)(
-            jax.ShapeDtypeStruct((rows, width), dtype), jax.ShapeDtypeStruct((rows, 1), jnp.int32),
-            *(jax.ShapeDtypeStruct(_prologue_tile(param, rows, width), param.value.dtype)
-              for param in hooks.query.sides)).jaxpr)
+    if query is not None:
+        traced.append(query.jaxpr)
     # A keyed launch's hook is its fingerprint (`tuning.program`), whose lowering its live call established.
     if callable(hooks.score.fn):
         traced += _score_jaxprs(hooks.score.fn, tuple((param.axes, param.value.dtype)
@@ -1662,6 +1649,9 @@ class _Program[T: (Tiles, BackwardTiles)]:
     block_plan: "BlockPlan | None" = None
     """A forward launch's one plan of its output hook and value columns (`forward_block_plan`), built where
     its kernel is (`attention_mosaic_launch._launched`), which its epilogue reads."""
+    query_program: tuple | None = None
+    """A forward launch's staged query prologue `(program, read)` (`staged_prologue_for`), built once in
+    `attention_mosaic_launch._launched` and shared by `approximate` and `_prologued`."""
     place: tuple | None = None  # a persistent launch's tile's batch row, head and query tile
 
     @property
@@ -2313,36 +2303,44 @@ def output_program(hook: Callable | None, kinds: tuple[Kind, ...], dtypes: tuple
     # its emission take a prepared hook (`tuning.Prepared`) apart, one wrapper each, its dtypes each as it
     # names them. Not the held program's whole key (`fusion.choice_context`): a compile's refusal between
     # the call's pricing and its emission moves its snapshot, and the call's one program would be two.
-    source = hook.source if isinstance(hook, tuning.Prepared) else hook
     named = tuple(jnp.dtype(dtype).name for dtype in dtypes)
-    return tuning.once_a_call(source, ("output_program", kinds, named, tile),
-                              lambda: _held_program(hook, kinds, dtypes, tile))
+    return held_hook_program(hook, ("output_program", kinds, named, tile),
+                             lambda: _traced_output(hook, kinds, dtypes, tile))
 
 
-def _held_program(hook: Callable, kinds: tuple[Kind, ...], dtypes: tuple[str, ...], tile: tuple[int, int]):
-    """`output_program`'s program of `hook` apart from a launch: held by its identity where a cache may hold
-    it, else traced each call."""
+def held_hook_program(hook: Callable, key: tuple, make: Callable, *,
+                      store: collections.OrderedDict | None = None, cap: int | None = None,
+                      extract: Callable | None = None):
+    """Cache a traced hook program within `tuning.one_call` and, where `tuning.holdable(hook)` and it
+    captures no JAX array or tracer (`_captures_array`), across calls by identity and `choice_context`."""
     from dew.algebra import fusion
 
-    if not tuning.holdable(hook):
-        # A closure or callable object may reach an array its caller's trace made: traced here, held by none.
-        return _traced_output(hook, kinds, dtypes, tile)
-    try:
-        identity = _Identity(hook)
-    except TypeError:
-        return _traced_output(hook, kinds, dtypes, tile)
+    source = hook.source if isinstance(hook, tuning.Prepared) else hook
+    cache = _ENTRYWISE if store is None else store
+    limit = ENTRYWISE_HELD if cap is None else cap
 
-    def made():
-        program = _traced_output(hook, kinds, dtypes, tile)
-        if program is not None and _captures_array(program.jaxpr, program.consts):
-            raise _Captured(program)
-        return program
+    def resolve():
+        if not tuning.holdable(hook):
+            # A closure or callable may reach an array its caller's trace made: never held across calls.
+            return make()
+        try:
+            identity = _Identity(hook)
+        except TypeError:
+            return make()
 
-    try:
-        return _cache.holding(_ENTRYWISE, (identity, kinds, dtypes, tile, fusion.choice_context()), made,
-                              ENTRYWISE_HELD)
-    except _Captured as captured:
-        return captured.program
+        def made():
+            built = make()
+            program = built if extract is None else extract(built)
+            if program is not None and _captures_array(program.jaxpr, program.consts):
+                raise _Captured(built)
+            return built
+
+        try:
+            return _cache.holding(cache, (identity, key, fusion.choice_context()), made, limit)
+        except _Captured as captured:
+            return captured.program
+
+    return tuning.once_a_call(source, key, resolve)
 
 
 def _deferred(eqn) -> bool:

@@ -108,7 +108,8 @@ from dew.nn.kernels.templates.attention_mosaic_program import (
     transposed_swizzles,
     value_columns,
 )
-from dew.nn.kernels.templates.attention_mosaic_registers import ForwardRegisters, staged_prologue
+from dew.nn.kernels.templates.attention_mosaic_registers import ForwardRegisters
+from dew.nn.kernels.templates.attention_mosaic_trig import has_trig
 from dew.nn.kernels.templates.axes import whole
 from dew.nn.kernels.templates.hooks import NO_HOOK, Side
 from dew.nn.kernels.templates.rings import Ref
@@ -506,8 +507,13 @@ def scaled_forward(scaled_op, scaled_ba, arguments: tuple, *, residuals: Kept, i
                     lambda: finished(raw))
 
     def rare():
+        # When `scaled_op` drops the query prologue (non-in-place calls such as `Kept.SPLIT`), apply it
+        # eagerly inside the rare branch so the common walk stays fused and `scaled_op` keeps its plain
+        # register budget.
+        call_args = ((prologued(query, hooks.query.fn, hooks.query.sides), *arguments[1:])
+                     if scaled_op.query_mod is None and hooks.query.fn is not None else arguments)
         with tuning.pinned_where_taken(scaled_op, scaled_ba) as taken:
-            return taken(*arguments, residuals=residuals, interpret=interpret)
+            return taken(*call_args, residuals=residuals, interpret=interpret)
 
     def launched():
         spec, launch, finished, in_place, select = dispatched()
@@ -1401,7 +1407,9 @@ def _query_of(program: _Program, spec: algebra.Forward, q_view, q_smem, q_loaded
     if program.parts == 1:
         family.loaded(((q_view, q_smem, q_loaded),))
         if hooks.query.fn is not None:
-            _prologued(family, hooks.query.fn, hooks, hooked.query, place, first, q_smem, spec.prescale)
+            assert program.query_program is not None, "query prologue must be staged before _prologued"
+            _prologued(family, program.query_program, hooks, hooked.query, place, first, q_smem,
+                       spec.prescale)
         elif spec.prescale != 1.0 and powered_in_kernel(
                 family, q_smem.dtype, has_query_mod=hooks.query.fn is not None, parts=program.parts):
             swizzle = query_swizzle(family)
@@ -1416,46 +1424,41 @@ def _query_of(program: _Program, spec: algebra.Forward, q_view, q_smem, q_loaded
     return program.parted(q_smem, block_q)
 
 
-def _prologued(family: mosaic.Family, mod: Callable, hooks: Hooks, refs: tuple, place: tuple, first, q_smem,
+def _prologued(family: mosaic.Family, staged: tuple, hooks: Hooks, refs: tuple, place: tuple, first, q_smem,
                power: float) -> None:
-    """The query block in its stage under the query prologue (`Hooks.query`), once a tile where the
-    consumer loads it: read in its family's tile layout (`Family.tile_of`), taken at its rows' indices
-    `[rows, 1]` with its parameters, each loaded where the hook first reads it (`programs.on_first_read`): a
-    head's scalar and a width's and a query's as the tile's entries, as the hook reads the reference's
-    `[1, D]` and `[rows, 1]` (`attention.prologued`), rounded to its dtype as the reference rounds it, taken
-    by the launch's power of two (`attention.by_power`, exact), written back and made visible to the
-    products that read it (`Family.published`). Mosaic GPU lowers a norm's reduction over the width and a
-    rotation's halves so (sm90 and sm100, a 64 x 256 bf16 tile, et-prologue-lowers)."""
+    """The query block in its stage under the staged query prologue (`Hooks.query`, `_Program.query_program`),
+    once a tile where the consumer loads it: read in its family's tile layout (`Family.tile_of`), taken at
+    its rows' indices `[rows, 1]` with its parameters, each loaded where the hook first reads it
+    (`programs.on_first_read`): a head's scalar and a width's and a query's as the tile's entries, as the
+    hook reads the reference's `[1, D]` and `[rows, 1]` (`attention.prologued`), rounded to its dtype as the
+    reference rounds it, taken by the launch's power of two (`attention.by_power`, exact), written back and
+    made visible to the products that read it (`Family.staged`)."""
     row, head = place[:2]
     rows = q_smem.shape[0]
     tile = family.tile_of(q_smem)
 
-    def param(ref, kind: Kind):
-        # Its shape and its load, a width's and a query's broadcast in the tile's layout (`algebra.across`).
+    def loader(ref, kind: Kind) -> Callable[[], jax.Array]:
+        # Its load, a width's and a query's broadcast in the tile's layout (`algebra.across`).
         if kind is Kind.HEAD:
-            return jax.ShapeDtypeStruct((), ref.dtype), lambda: ref[head]
+            return lambda: ref[head]
         if kind is Kind.WIDTH:
-            return jax.ShapeDtypeStruct(tile.shape, ref.dtype), lambda: algebra.across(
-                family.columns_of(ref.at[head if ref.shape[0] > 1 else 0]), tile)
+            return lambda: algebra.across(family.columns_of(ref.at[head if ref.shape[0] > 1 else 0]), tile)
         if kind is Kind.OUTPUT:
-            return jax.ShapeDtypeStruct((rows, ref.shape[-1]), ref.dtype), lambda: family.tile_of(
+            return lambda: family.tile_of(
                 ref.at[row if ref.shape[0] > 1 else 0, pl.ds(first, rows), head if ref.shape[2] > 1 else 0])
         shared_row, shared_head = shared_place(ref.shape, row, head)
-        return jax.ShapeDtypeStruct(tile.shape, ref.dtype), lambda: algebra.expand(
+        return lambda: algebra.expand(
             family.rows_of(ref.at[shared_row, shared_head, pl.ds(first, rows)]), tile)
 
-    params = [param(ref, kind_of(value)) for ref, value in zip(refs, hooks.query.sides, strict=True)]
-    # Its program staged once (`staged_prologue`), its rows' positions built only where it reads them (an
-    # unread iota left Mosaic GPU no layout to infer, row 15127).
-    program, read = staged_prologue(mod, jax.ShapeDtypeStruct(tile.shape, tile.dtype),
-                                    [shape for shape, _ in params])
+    loads = [loader(ref, kind_of(value)) for ref, value in zip(refs, hooks.query.sides, strict=True)]
+    program, read = staged
+    assert not has_trig(program.jaxpr), "unrewritten trigonometric op reached _prologued"
     reads_positions = read[1]
     positions = ((first + jnp.arange(rows, dtype=jnp.int32))[:, None] if reads_positions
                  else jnp.zeros((rows, 1), jnp.int32))
-    taken = on_first_read(program.jaxpr, program.consts, (tile, positions), [load for _, load in params])[0]
+    taken = on_first_read(program.jaxpr, program.consts, (tile, positions), loads)[0]
     taken = taken.astype(q_smem.dtype)
-    q_smem[...] = taken if power == 1.0 else taken * jnp.asarray(power, q_smem.dtype)
-    family.published()
+    family.staged(taken if power == 1.0 else taken * jnp.asarray(power, q_smem.dtype), q_smem)
 
 
 def _stream_dtype(view: tuple):

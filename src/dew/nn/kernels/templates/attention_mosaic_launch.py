@@ -61,8 +61,9 @@ from dew.nn.kernels.templates.attention_mosaic_program import (
     staged_after,
     stated,
 )
-from dew.nn.kernels.templates.attention_mosaic_registers import ForwardRegisters
+from dew.nn.kernels.templates.attention_mosaic_registers import ForwardRegisters, staged_prologue_for
 from dew.nn.kernels.templates.attention_mosaic_scores import launch_grid
+from dew.nn.kernels.templates.attention_mosaic_trig import prologue_out_widths
 from dew.nn.kernels.templates.cost import estimate
 from dew.nn.kernels.templates.ring_family import RingFamily
 
@@ -178,6 +179,13 @@ def _launch(query, key, value, spans: _Spans | None, hooked: _Hooked, *,
     # call's parts' (`parts`) stays fp32.
     spec = dataclasses.replace(spec, narrowed=None if training or parts > 1
                                else algebra.narrowed_of(out_dtype or query.dtype), registered=True)
+    query_trig = False
+    if (callable(hooks.query.fn) and registered is not None and registered.prologue is not None
+            and registered.prologue[4]):
+        out_widths = prologue_out_widths(
+            kinds_of(hooks.query.sides),
+            tuple(ref.shape[-1] if ref.ndim else 0 for ref in hooked.query))
+        query_trig = (tiles.block_q, query.shape[-1], out_widths) in registered.prologue[4]
     return _launched(query, key, value,
                      fwd._Read(spans, hooked, anchors, None if table is None else table[0],
                            None if walks is None else walks.blocks, sources, block, into, kept=keeping,
@@ -194,7 +202,7 @@ def _launch(query, key, value, spans: _Spans | None, hooked: _Hooked, *,
                      registers=None if registered is None else registered.at(
                          family, tiles, peaks=peaks, columns=column_width, masked=keeping is not None),
                      value_columns=value_columns, decides=decides, tmem_columns=tmem_columns,
-                     products=products, total_value_width=total_value_width)
+                     products=products, total_value_width=total_value_width, query_trig=query_trig)
 
 
 def _extents(query, key, value, read: fwd._Read, *, page: int | None, column_width: int | None, parts: int
@@ -271,7 +279,7 @@ def _entry(program: _Program, layout: fwd._Layout, body: Callable, allocations: 
 def _program_of(family: mosaic.Family, tiles: Tiles, spec: algebra.Forward, read: fwd._Read, key, steps: int,
                 value_width: int, dtype, *, splits: int, peaks: bool, parts: int, training: bool,
                 value_columns: int | None = None, tmem_columns: int | None = None,
-                block_plan: BlockPlan | None = None) -> _Program:
+                block_plan: BlockPlan | None = None, query_program: tuple | None = None) -> _Program:
     """A launch's program (`_Program`) over its `steps` stored tiles, with ring slots for the logical keys
     this walk can reach (`ring_stages`) and its keys read a step ahead where it issues its logits so
     (`logits_ahead`). Such a program's consumers take no turns on the tensor cores (FlashAttention 3's
@@ -289,7 +297,8 @@ def _program_of(family: mosaic.Family, tiles: Tiles, spec: algebra.Forward, read
     return _Program(family, tiles, steps, stages, spec.keys, spec.form == "causal", spec.queries, splits,
                     _per_span(spec, read.spans), parts=parts,
                     products=declared(ahead and scopes_products(family), peaks=peaks),
-                    value_columns=value_columns, training=training, block_plan=block_plan, deferred=deferred)
+                    value_columns=value_columns, training=training, block_plan=block_plan,
+                    query_program=query_program, deferred=deferred)
 
 
 
@@ -411,7 +420,7 @@ def _launch_body(program: _Program, layout, spec: algebra.Forward, hooks: Hooks,
 @tuning.lowered_once(("hooks", "spec", "tiles", "family", "training", "interpret", "peaks", "out_dtype",
                       "counted", "finishes", "name", "splits", "page", "column_width", "shared_by",
                       "certified", "flags", "walk_rows", "parts", "registers", "value_columns", "decides",
-                      "tmem_columns", "products", "total_value_width"))
+                      "tmem_columns", "products", "total_value_width", "query_trig"))
 def _launched(query, key, value, read: fwd._Read, *, hooks: Hooks, spec: algebra.Forward, tiles: Tiles,
               family: mosaic.Family, training: bool, interpret: bool,
               peaks: bool, out_dtype, counted: bool, finishes: bool, name: str, splits: int = 1,
@@ -419,7 +428,7 @@ def _launched(query, key, value, read: fwd._Read, *, hooks: Hooks, spec: algebra
               certified: bool = False, flags: bool = False, walk_rows: int | None = None, parts: int = 1,
               registers: int | None = None, value_columns: int | None = None, decides: bool = False,
               tmem_columns: int | None = None, products: tuple | None = None,
-              total_value_width: int | None = None):
+              total_value_width: int | None = None, query_trig: bool = False):
     """`_launch`'s kernel launched on its operands and the arrays its programs read beside them (`read`, the
     hooks' among them, `_Hooked`), its static `hooks` holding their arrays' shapes and dtypes in their place
     (its functions a key's, which `tuning.holdable` reads), lowered once for every call of its static facts
@@ -436,27 +445,28 @@ def _launched(query, key, value, read: fwd._Read, *, hooks: Hooks, spec: algebra
     block_q, block_k = tiles.block_q, tiles.block_k
     # The launch's output hook traced once at the whole tile (`output_program`), which its approximate math
     # and its one plan (`forward_block_plan`, read by its epilogue, `_Program.block_plan`) both read.
+    out_dtype = query.dtype if out_dtype is None else jnp.dtype(out_dtype)
     hook_width = value_width if total_value_width is None else total_value_width
     output = (hooks.output.fn, kinds_of(hooks.output.sides),
               tuple(kept_dtype(side.value.dtype) for side in hooks.output.sides))
     traced = output_program(*output, (block_q, hook_width))
+    query_staged = (None if not callable(hooks.query.fn) else staged_prologue_for(
+        block_q, width, jnp.dtype(query.dtype), hooks.query.fn, kinds_of(hooks.query.sides),
+        tuple(jnp.dtype(ref.dtype).name for ref in read.hooked.query),
+        tuple(ref.shape[-1] if ref.ndim else 0 for ref in read.hooked.query), rewrite_trig=query_trig))
     spec = dataclasses.replace(spec, approximate=approximate(
-        hooks, (block_q, block_k), value_width, differentiated=False, query=(block_q, width, query.dtype),
-        output=traced))
-    pair = consumers * block_q
-    steps = keys_count // block_k
-    plan = forward_block_plan(hook_width, value_width if value_width < hook_width else None,
-                              query.dtype if out_dtype is None else jnp.dtype(out_dtype),
+        hooks, (block_q, block_k), value_width, differentiated=False,
+        query=None if query_staged is None else query_staged[0], output=traced))
+    pair, steps = consumers * block_q, keys_count // block_k
+    plan = forward_block_plan(hook_width, value_width if value_width < hook_width else None, out_dtype,
                               has_output_mod=hooks.output.fn is not None, training=training, output=output,
                               rows=block_q, program=traced)
     program = _program_of(family, tiles, spec, read, key, steps, value_width, query.dtype, splits=splits,
                           peaks=peaks, parts=parts, training=training, value_columns=value_columns,
-                          tmem_columns=tmem_columns, block_plan=plan)
+                          tmem_columns=tmem_columns, block_plan=plan, query_program=query_staged)
     # The output stores through the query's stage where the two are as wide (its rows are read before the
     # store); else it takes a stage of its own beside the query's and the rings (`_forward_allocations`).
-    out_dtype = query.dtype if out_dtype is None else jnp.dtype(out_dtype)
     reuse = fwd._stores_through_query(family, width, value_width, query.dtype, out_dtype)
-    # A paged call's key tile of several pages loaded as its table reads it (`paged_reads`, `_paged_views`).
     params = param_types(hooks.score.sides)
     kinds = tuple(kind for kind, _ in params)
     scoped, rings, after = fwd._forward_allocations(family, tiles, width, value_width, query.dtype, training,
@@ -465,8 +475,8 @@ def _launched(query, key, value, read: fwd._Read, *, hooks: Hooks, spec: algebra
                                          parts=parts, interpret=bool(interpret), params=params,
                                          in_key=value_columns is not None, decides=decides,
                                          deferred=program.deferred)
-    heads_flat = head_flat(family, out_dtype, value_width)
-    heads_first = head_first(family, out_dtype, value_width)
+    heads_flat, heads_first = head_flat(family, out_dtype, value_width), head_first(family, out_dtype,
+                                                                                    value_width)
     out_type = fwd._out_types(query, value, column_width, out_dtype, parts=parts, splits=splits,
                           peaks=peaks, training=training, finishes=finishes,
                           certified=steps if certified else 0, flags=flags,
@@ -477,7 +487,6 @@ def _launched(query, key, value, read: fwd._Read, *, hooks: Hooks, spec: algebra
                      peaks or (reuse and not training),
                      fwd.relays(family, tiles, peaks=peaks),
                      fwd._codes_of(key, read.hooked.scales) is not None, bool(after), decides)
-
     products = (products if products is not None else
                 fwd.forward_products(family, tiles, value_width, query.dtype, peaks=peaks, parts=parts,
                                  ahead=bool(program.ahead), scaled=spec.headroom, training=training,
