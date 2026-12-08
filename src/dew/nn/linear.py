@@ -1380,7 +1380,7 @@ class GatedDeltaNet(nn.Module):
 
         if not self.fused_in_proj:
             gates = (self.in_proj_b, self.in_proj_a)
-            if joins(gates, Choice.DELTA_GATES):
+            if joins(gates, Choice.DELTA_GATES, x):
                 joined = constrain(joined_dense(x, gates, axis=-1), HEADS)
                 b, a = jnp.moveaxis(checkpoint_name(joined, Residual.DELTA_PROJ), -1, 0)
             else:

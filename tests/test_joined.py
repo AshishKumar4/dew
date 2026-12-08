@@ -123,7 +123,7 @@ def test_joined_projections_whose_biases_round_differently_are_each_its_own_call
         def __call__(self, x):
             projections = [Dense(1, dtype=jnp.bfloat16, name=name) for name in ("gate", "up")]
             apart = jnp.stack([projection(x) for projection in projections], axis=-2)
-            return apart, joined_dense(x, projections, axis=-2), join_case(projections).uniform
+            return apart, joined_dense(x, projections, axis=-2), join_case(projections, x).uniform
 
     x = jnp.ones((1, 2), jnp.bfloat16)
     kernel = jnp.asarray([[1.0], [1 / 256]], jnp.float32)
@@ -133,6 +133,43 @@ def test_joined_projections_whose_biases_round_differently_are_each_its_own_call
     assert (float(apart[0, 0, 0]), float(apart[0, 1, 0])) == (1 + 1 / 128, 1.0)
     np.testing.assert_array_equal(np.asarray(joined, np.float32), np.asarray(apart, np.float32))
     assert not uniform
+
+
+def test_a_float32_products_projections_run_apart_where_16_bit_ones_join():
+    """On a GPU whose gate and up projections join (`joined.JOINED_FASTER`'s sm80), two bf16 projections
+    join and two float32 ones run apart: XLA's GEMM splits a float32 product's sums along its depth as the
+    GEMM's width chooses, so one GEMM of the joined widths sums each column otherwise than its projection's
+    own call (row 15868); so do bf16 projections whose float32 stored biases promote their product to
+    float32 (no dtype stated: flax promotes the input, kernel and bias together), and a float32 pair named to
+    join is handed to its projections apart."""
+    from jax.typing import DTypeLike
+
+    from dew.nn.joined import joins
+    from dew.nn.kernels import generation
+    from dew.nn.kernels.generation import Choice
+
+    class Pair(nn.Module):
+        dtype: DTypeLike | None
+
+        @nn.compact
+        def __call__(self, x):
+            projections = [Dense(4, dtype=self.dtype, param_dtype=jnp.bfloat16, name=name)
+                           for name in ("gate", "up")]
+            for projection in projections:
+                projection(x)
+            return joins(projections, Choice.GATE_UP, x)
+
+    def joined(dtype: DTypeLike | None, bias: DTypeLike = jnp.bfloat16) -> bool:
+        x = jnp.ones((2, 8), jnp.bfloat16 if dtype is None else dtype)
+        params = jax.tree_util.tree_map_with_path(
+            lambda path, leaf: leaf.astype(bias) if getattr(path[-1], "key", None) == "bias" else leaf,
+            Pair(dtype).init(jax.random.key(0), x))
+        with generation.assumed("sm80"):
+            return bool(Pair(dtype).apply(params, x))
+
+    assert (joined(jnp.bfloat16), joined(jnp.float32), joined(None, jnp.float32)) == (True, False, False)
+    with generation.chosen(gate_up="joined"):
+        assert not joined(jnp.float32)
 
 
 @pytest.mark.parametrize("recipe", [
