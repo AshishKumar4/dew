@@ -1454,6 +1454,39 @@ def test_a_training_forward_at_64_by_128_sums_its_weights_spill_free_on_an_h100(
 
 
 @COMPILES_ON_CPU
+def test_a_wide_fp32_output_training_forward_derives_whole_width_spill_free_on_an_h100():
+    """The differentiated public output-hook route (`attention_route.attend(..., Hooks(output=...))`)
+    selects `Kept.SPLIT` whenever its output widens to float32 (`attention_route._planned`), exercising the
+    anchored split-sum staging path (`attention_mosaic_forward._forward_allocations`). On an H100 at width
+    256, chunking that fp32 split-sum stage (`Family.stores_chunks`) keeps shared memory within budget so the
+    training forward derives a single whole-width two-consumer launch (`attention_training`) and compiles
+    spill-free across every judged build."""
+    tokens, width = 4096, 256
+    spans = template.spans(tokens, tokens, 1, causal=True)
+    query = jax.ShapeDtypeStruct((1, tokens, 16, width), jnp.bfloat16)
+    key = jax.ShapeDtypeStruct((1, tokens, 4, width), jnp.bfloat16)
+
+    def forward(query, key, value):
+        return jax.vjp(
+            lambda q, k, v: attention_route.attend(q, k, v, spans, template.Hooks(output=Hook(jnp.tanh))),
+            query, key, value)[0]
+
+    with generation.assumed("sm90"), tuning.seen() as seen:
+        found = compile_mosaic_kernels([KernelCase("training", lambda: (forward, (query, key, key)))], "sm90")
+    failed = mosaic_failures(found)
+    assert not failed, "\n".join(failed)
+    chosen = [(entry.op.out_dtype, entry.config) for entry in seen
+              if isinstance(entry.op, attention_mosaic.MosaicForward)
+              and isinstance(entry.config, attention_mosaic.Tiles) and not entry.op.scaled]
+    assert chosen and all(
+        out_dtype == "float32" and cfg.columns is None and cfg.consumers == 2
+        for out_dtype, cfg in chosen), chosen
+    for run in runs(found):
+        carried = [binary["kernel"] for binary in run.get("binaries", ())]
+        assert "attention_peaks" in carried and "attention_training" in carried, (run["build"], carried)
+
+
+@COMPILES_ON_CPU
 def test_a_packed_d256_backward_derives_its_one_shared_keys_launch_spill_free_on_an_h100():
     """Qwen3.5-4B's training attention backward on an H100 (row 12844): width 256, 16 query heads over 4,
     causal, its 4096 tokens packed as four documents (segment ids), derived and compiled by ptxas for a

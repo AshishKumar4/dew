@@ -115,19 +115,6 @@ def combined_attention_mask(query_length: int, key_length: int, causal: bool,
     return visibility_mask(query_length, key_length, causal, sliding_window, mask=mask)
 
 
-def _check_runs(key_runs, query_length: int) -> None:
-    """Refuse `key_runs` of no form `key_spans` reads: integer `[B, Q, R, 2]`, `[Q, R, 2]` or `[R, 2]`, their
-    queries the call's own `query_length`, so no shape is guessed at as rows and no fraction truncated
-    (row 12701)."""
-    if key_runs is None:
-        return
-    shape = jnp.shape(key_runs)
-    queries = {4: shape[1:2], 3: shape[:1], 2: (query_length,)}.get(len(shape))
-    if shape[-1:] != (2,) or queries != (query_length,) or not jnp.issubdtype(key_runs.dtype, jnp.integer):
-        raise ValueError(f"key_runs of shape {shape} and dtype {key_runs.dtype} is none of the integer "
-                         f"[B, Q, R, 2], [Q, R, 2] or [R, 2] over the call's {query_length} queries")
-
-
 def key_spans(query_length: int, key_length: int, causal: bool, sliding_window: int | None,
               segment_ids=None, key_value_seq_lengths=None, key_value_seq_starts=None, *, block_groups=None,
               image_groups=None, key_valid=None, key_runs=None, places=None, chunk: int | None = None,
@@ -137,8 +124,8 @@ def key_spans(query_length: int, key_length: int, causal: bool, sliding_window: 
     (`chunk_mask`), documents (`CrossDocuments` aligned to their last keys), key lengths and starts, block
     and image groups, and the keys' validity `key_valid` `[B, K]`, and each query's key runs `key_runs`
     `[B, Q, R, 2]`, every row's `[Q, R, 2]` or every query's `[R, 2]`, whose union it may see
-    (`template.spans`'s `runs`), its rows the leading axis of the first form alone (row 12701: a shared
-    form's queries or runs were read as rows). `places` `[B, S]` are a call's own
+    (`template.spans`'s `runs`), its rows taken from the leading axis of the 4-D form alone so a shared
+    form's queries or runs are never misread as rows. `places` `[B, S]` are a call's own
     tokens' places a window or a chunk counts by (`counted_places`), by default their indices, or a pair,
     its queries' `[B, Q]` and its keys' `[B, K]`. `query_slots` `[B, Q]` are the queries' own keys in a
     cache call, -1 for padding (`template.spans`' `slots`). `rows` is the call's batch, by default the
@@ -146,7 +133,13 @@ def key_spans(query_length: int, key_length: int, causal: bool, sliding_window: 
     from .kernels.templates import attention as template
 
     pair = places if isinstance(places, tuple) else (places, places)
-    _check_runs(key_runs, query_length)
+    if key_runs is not None:
+        shape = jnp.shape(key_runs)
+        queries = {4: shape[1:2], 3: shape[:1], 2: (query_length,)}.get(len(shape))
+        bad_dtype = not jnp.issubdtype(key_runs.dtype, jnp.integer)
+        if shape[-1:] != (2,) or queries != (query_length,) or bad_dtype:
+            raise ValueError(f"key_runs of shape {shape} and dtype {key_runs.dtype} is none of the integer "
+                             f"[B, Q, R, 2], [Q, R, 2] or [R, 2] over the call's {query_length} queries")
     if rows is None:
         # The batch the coordinates broadcast to: a row's lengths and starts `[B]`, every other one's
         # leading axis where it has a row axis.
