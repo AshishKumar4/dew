@@ -858,12 +858,15 @@ def test_a_gated_runs_resume_keeps_the_exit_weight_its_record_states(tmp_path):
     """A fresh gated run (`exit_settings`, `LMRunConfig.fresh_gate`) resumed from its record trains with the
     exit objective's weight that record states, none where it states none: a run started before row 15793,
     which trained its gate by nothing and recorded no weight, resumes on a later Dew, where a new run's
-    derived weight would compute otherwise than its checkpoint, refused (row 15793's review); a run started
-    on it records the weight it derived and resumes with it."""
+    derived weight would compute otherwise than its checkpoint, refused (row 15793); a run started on it
+    records the weight it derived among its objective's defaults, stating no more than its caller did, and
+    its config resumed as given reads it there (row 15839); one an earlier Dew recorded among the
+    arguments its run stated resumes with it too (`RunConfig.DERIVED`)."""
     from run_kinds import scalars, trained_record
 
     from dew.config import RunConfig
     from dew.nn.backbones.decoder_stack import Loop
+    from dew.nn.backbones.looping import EXIT_ENTROPY
     from dew.objectives.lm.objective import LMObjective
 
     gated = ModelConfig(functools.partial(CausalTransformer, emb_features=16, num_layers=1, num_heads=2,
@@ -877,7 +880,8 @@ def test_a_gated_runs_resume_keeps_the_exit_weight_its_record_states(tmp_path):
     earlier, later = tmp_path / "runs" / "earlier", tmp_path / "runs" / "later"
     record = RunConfig.load(str(earlier))
     dataclasses.replace(record, objective=record.objective.without_fields("exit_entropy")).save(str(earlier))
-    assert "exit_entropy" in RunConfig.load(str(later)).objective.fields
+    recorded = RunConfig.load(str(later)).objective
+    assert "exit_entropy" not in recorded.fields and recorded.defaults["exit_entropy"] == EXIT_ENTROPY
     for directory in (earlier, later):
         assert max(scalars(trained_record(directory, {"trainer.steps": 2}))) == 2
     # The fresh run's own config resumed as it was given, its trainer naming the run as a command line's
@@ -885,6 +889,15 @@ def test_a_gated_runs_resume_keeps_the_exit_weight_its_record_states(tmp_path):
     named = {"name": "named", "checkpoint_final": True}
     trained(run, tmp_path, "named", trainer=named)
     assert int(trained(run, tmp_path, "named", trainer={**named, "steps": 2})[0].step) == 2
+    # Its record as an earlier Dew wrote it, the derived weight among the arguments the run stated: the config
+    # as given, leaving it unset, reads it there as the default the run trained under, and continues.
+    stated = {"name": "stated", "checkpoint_final": True}
+    trained(run, tmp_path, "stated", trainer=stated)
+    directory = str(tmp_path / "runs" / "stated")
+    record = RunConfig.load(directory)
+    weight = record.objective.defaults["exit_entropy"]
+    dataclasses.replace(record, objective=record.objective.with_fields(exit_entropy=weight)).save(directory)
+    assert int(trained(run, tmp_path, "stated", trainer={**stated, "steps": 2})[0].step) == 2
 
 
 def test_a_run_removing_an_adapted_runs_loop_trains_its_factors_alone(tmp_path, monkeypatch):
