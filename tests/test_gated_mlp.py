@@ -199,9 +199,10 @@ def test_wide_mlp_under_minimal_remat_through_xla_holds_check_1_as_one_program_o
     drawn = _draw(0)
     programs = {}
     for name in ("sm80", "sm90", "sm100"):
+        # As lowered, every constant's value written out, no source location.
         with generation.assumed(name), generation.chosen(grouped_matmul="xla"):
-            programs[name] = (str(jax.make_jaxpr(with_gradients(_wide_rematted))(*drawn)),
-                              str(jax.make_jaxpr(_hvp(_wide_rematted))(*drawn)))
+            programs[name] = tuple(jax.jit(fn).lower(*drawn).as_text(debug_info=False)
+                                   for fn in (with_gradients(_wide_rematted), _hvp(_wide_rematted)))
     assert programs["sm90"] == programs["sm80"] == programs["sm100"]
     with generation.assumed("sm90"), generation.chosen(grouped_matmul="xla"):
         _held_to_check_1(_wide_rematted, "wide swiglu minimal remat checkpoint")
