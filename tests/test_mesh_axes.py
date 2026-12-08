@@ -16,11 +16,9 @@ import optax
 import pytest
 from flax import linen as nn
 from model_support import TINY_DECODER
-from recording import RecordingTracker
 from sharded import assert_sharded
 from token_support import repeated_token_batch, write_token_corpus
 
-from dew.data.dataset import Loader
 from dew.distributed.batches import shard_batch
 from dew.mesh import TENSOR_AXIS
 from dew.nn.sharding import Link, boxed
@@ -162,16 +160,6 @@ class Named(nn.Module):
 
 def token_batches():
     return repeated_token_batch(VOCAB, BATCH, SEQ_LEN + 1)
-
-
-def run_losses(mesh, layout, steps, microbatches=None):
-    tracker = RecordingTracker()
-    trainer = Trainer(LMObjective(tiny(), SEQ_LEN), optax.adam(1e-3), key=jax.random.key(0), mesh=mesh,
-                      advanced=TrainerAdvanced(layout=layout), microbatches=microbatches, tracker=tracker)
-    state = trainer.fit(Loader(train=lambda partition: token_batches(), val=None, records=None, batch=BATCH),
-                        steps=steps, log_every=1)
-    assert_sharded(state.variables["params"], trainer.device_mesh)
-    return [entry["train/loss"] for _, entry in tracker.scalars if "train/loss" in entry]
 
 
 def one_step(spec):
