@@ -2400,8 +2400,10 @@ class OptimConfig:
             at = next((index for index, group in enumerate(named) if "*" in group.patterns), len(named))
             if len(recorded) != len(named) + 1 or not recorded[at].patterns:
                 return self
+            # Added where none of its groups already leads with them (`_claiming`), as its start added it.
             claimed = self._claiming(recorded[at].patterns)
-            return claimed if claimed.param_groups[at] == recorded[at] else self
+            added = len(claimed.param_groups) == len(recorded)
+            return claimed if added and claimed.param_groups[at] == recorded[at] else self
         if len(recorded) != len(named):
             return self
         claims: set[tuple[str, ...]] = set()

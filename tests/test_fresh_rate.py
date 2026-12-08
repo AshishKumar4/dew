@@ -204,6 +204,12 @@ def test_a_relaunch_that_drops_an_explicit_group_of_its_start_is_refused(tmp_pat
     assert int(launched(run, tmp_path, "explicit", (explicit, BASE), 2).step) == 2
     with pytest.raises(ValueError):
         launched(run, tmp_path, "explicit", (BASE,), 3)
+    # A start whose groups name the backbone and then the head, no catch-all, relaunched in one group that
+    # leads with the head: another partition, refused.
+    split = (ParamGroup("backbone", ("backbone/*",)), ParamGroup("head", ("head/*",)))
+    launched(run, tmp_path, "split", split, 1)
+    with pytest.raises(ValueError):
+        launched(run, tmp_path, "split", (ParamGroup("all", ("head/*", "backbone/*")),), 2)
 
 
 def test_a_run_drawing_nothing_fresh_resumes_its_claiming_group_as_its_record_holds_it(tmp_path):
