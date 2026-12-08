@@ -516,6 +516,11 @@ GATHERED = _context(default_value=False)
 routes read it as they trace, so a program traced keeping them is never run where the plan gathers them
 again, nor the other way, a jitted callee's trace among them."""
 
+TIED_AT_LAYER = _context(default_value=False)
+"""Whether the layer tracing had its weights tied by its decoder stack at the layer before's input
+(`dew.nn.sharding.tied_at_layer`), keyed on as `GATHERED` is: a projection mapped per shard reads it as it
+traces, leaving out its own tie, so a program traced under a stack's tie is never run where nothing ties."""
+
 LOOP_GATHERED = _context(default_value=False)
 """Whether the step traced reads a looped decoder's block gathered once by its plan's choice
 (`dew.nn.backbones.looping.planned_gathering`, `Rung.loop_gathered`), keyed on as `GATHERED` is: its loop

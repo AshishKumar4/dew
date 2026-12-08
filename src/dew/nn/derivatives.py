@@ -52,6 +52,7 @@ from dew.nn.derivative_kinds import (
     Algebra,
     KernelGlue,
     Kind,
+    Ordered,
     Protected,
     Surrogate,
     TangentKind,
@@ -1078,12 +1079,22 @@ def _formed_tangent(primals: tuple, tangents: tuple) -> tuple:
 
 
 formed_together = contracted("test_a_module_reading_its_parameters_formed_together_holds_every_order")(
-    declared_tangent(Protected(), _formed_value, _formed_tangent, symbolic_zeros=True))
+    declared_tangent(Ordered(), _formed_value, _formed_tangent, symbolic_zeros=True))
 """`value` and `parameters` as they are, whose reverse mode returns `value`'s cotangent only with the
 `parameters`' cotangents formed (`with_tangents_formed`): identity forward, its reverse mode retaining no
 primal. What reads them computes in any way of its own; the layer below, reading `value`'s cotangent, waits
 on the parameters' (row 11713: a loop pass's bank cotangent summed over the layers above in one
 accumulator, `decoder_stack._scanned_runs`)."""
+
+
+def forms_together(equation: jax_core.JaxprEqn) -> bool:
+    """Whether `equation` is a call `formed_together` binds, its primal a span of its own kind (`Ordered`):
+    each operand returned as it is, its cotangent the result's, the tangents ordered alone, so a reader
+    follows a value through it as through a call of the identity (`dew.training.narrow`: a weight a stack ties
+    at a layer's boundary keeps its one cast past it)."""
+    body = programs.called(equation) if programs.own_derivative(equation.primitive) else None
+    return body is not None and any(
+        inner.primitive is marked_call_p and isinstance(inner.params["kind"], Ordered) for inner in body.eqns)
 
 
 def formed_together_at(operands: tuple, parameters: Collection[int]) -> tuple:

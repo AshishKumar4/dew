@@ -598,6 +598,61 @@ def shard_shapes(operands: Sequence[jax.Array], specs) -> tuple[jax.ShapeDtypeSt
                  for x, spec in zip(operands, specs, strict=True))
 
 
+def spread_apart(spec: jax.sharding.PartitionSpec, mesh, value: jax.Array | None = None) -> bool:
+    """Whether `spec`, the layout's placement of a value (read as it stores it, `stored_on`), holds it over
+    more than one of `mesh`'s devices now: it names an axis of more than one device (a replicated value names
+    none, or only axes of one), over an Explicit axis as `value`'s own type still splits it over that axis
+    (`dew.mesh.spec_axes`: a weight gathered whole under an Explicit mesh, as a loop's passes read their
+    block, `dew.nn.looping.Loop.gathered`, is typed reduced over the axes it was gathered over and splits
+    over none, row 15908), over an Auto axis as the layout places it, which no type carries."""
+    explicit = set(mesh.explicit_axes)
+    held = spec_axes(jax.typeof(value).sharding.spec) if value is not None and explicit else set()
+    return any(mesh.shape[axis] > 1 and (axis not in explicit or axis in held) for axis in spec_axes(spec))
+
+
+def stored_on(mesh):
+    """`mesh` as a layout stores parameters on it, every axis Auto (`Layout.leaf_spec` refuses an Explicit
+    one): where a traced program turned some Explicit (a loop's gathered passes, `explicit_over`), what the
+    layout places a parameter on is read there, and whether it is still held there by its type
+    (`spread_apart`)."""
+    if not mesh.explicit_axes:
+        return mesh
+    return jax.sharding.AbstractMesh(mesh.axis_sizes, mesh.axis_names,
+                                     axis_types=(jax.sharding.AxisType.Auto,) * len(mesh.axis_names))
+
+
+def weights_apart(module) -> bool:
+    """Whether the traced program's layout (`placing`) places any of `module`'s parameters over more than one
+    device (`spread_apart`), each read at the path it is stored at (`stored_path`) on the mesh as it stores
+    them (`stored_on`), as a projection mapped per
+    shard reads its weight (`dew.nn.kernels.projections.shard_placement`): weights a reduce-scatter forms the
+    gradients of, which a decoder stack's boundary binds a layer behind (`tied_at_layer`); none where no
+    layout is traced under, or it replicates them all (an Auto data-parallel mesh's), or they are held
+    gathered (`spread_apart`'s `value`)."""
+    layout = placed_layout()
+    if layout is None or "params" not in module.variables:
+        return False
+    mesh = jax.sharding.get_abstract_mesh()
+    scope = tuple(jax.tree_util.DictKey(name) for name in ("params", *module.scope.path))
+    stored = stored_on(mesh)
+    return any(spread_apart(layout.leaf_spec(stored, stored_path((*scope, *path)), leaf), mesh, leaf)
+               for path, leaf in jax.tree_util.tree_leaves_with_path(module.variables["params"]))
+
+
+@contextlib.contextmanager
+def tied_at_layer() -> Iterator[None]:
+    """Trace a layer whose weights its decoder stack tied at the layer before's input
+    (`dew.nn.backbones.decoder_stack.layer_boundary`): that input's cotangent leaves the layer before only
+    with these weights' reduced gradients formed, so each projection gathering them (`on_shards`) leaves out
+    its own tie, and its gradient's reduce-scatter overlaps the layer before's backward. The boundary ties the
+    layer's own parameters (its scope's): a projection of it gathering a weight held in another scope, which
+    no decoder layer's does (a looped pass reads its own run's again, which its boundary ties), would keep
+    no tie of its own. A JAX user context (`dew._cache.TIED_AT_LAYER`): what a trace reads through it is part
+    of JAX's trace context."""
+    with _cache.TIED_AT_LAYER(new_value=True):
+        yield
+
+
 def on_shards(local: Callable, spec: jax.sharding.PartitionSpec, operands: Sequence[jax.Array | None],
               whole: Collection[int] = (), out_specs=None, gathered: Mapping[int, jax.sharding.PartitionSpec]
               = types.MappingProxyType({}), heads: Mapping[int, int] = types.MappingProxyType({}),
@@ -624,11 +679,13 @@ def on_shards(local: Callable, spec: jax.sharding.PartitionSpec, operands: Seque
     specs = tuple(None if operand is None else placed(index, operand)
                   for index, operand in enumerate(operands))
 
-    if gathered:
+    if gathered and not _cache.TIED_AT_LAYER.value:
         # Tie the row-sharded operands' cotangents to the gathered parameters' reduced gradients outside
         # `manual_map` (row 12898): a barrier inside `local` (`with_gradients_formed`) sits before the map's
         # `psum` / `psum_scatter`, letting XLA combine every layer's unreduced weight gradients into one
-        # collective at the step's end and defer other per-layer reductions past earlier layers.
+        # collective at the step's end and defer other per-layer reductions past earlier layers. A layer its
+        # stack tied a layer early (`tied_at_layer`) is bound there instead, each reduce-scatter one layer
+        # behind its backward rather than before the layer below's (row 15471).
         operands = formed_together_at(tuple(operands), gathered)
 
     def held(*operands):
@@ -1416,6 +1473,12 @@ def scanned_run(path: Suffix, first: int, period: int) -> Iterator[None]:
         yield
     finally:
         _SCANNED_RUNS.reset(token)
+
+
+def within_scanned_run() -> bool:
+    """Whether the trace is inside a decoder's scanned run's body (`scanned_run`): its layers' values are a
+    scan's, carried or saved per iteration."""
+    return bool(_SCANNED_RUNS.get())
 
 
 def stored_path(path) -> tuple:

@@ -56,6 +56,9 @@ from ..sharding import (
     pipeline_stages,
     scanned_run,
     stored_at,
+    tied_at_layer,
+    weights_apart,
+    within_scanned_run,
 )
 from .decoder_block import DecoderBlock, RematPolicy, scanned_remat
 from .layer_names import (
@@ -668,15 +671,64 @@ def _run_module(block: Block, specs: Sequence[LayerSpec], first: int, count: int
                          name=group_name(first, count))
 
 
-def _scanned_runs(runs, groups: Sequence[tuple[int, int]], specs: Sequence[LayerSpec], x, *, fetching: bool,
-                  train: bool, decode: bool, kv_store, per_layer_input, attention_metadata,
-                  remats: Sequence[RematPolicy | None], prior_bank=None):
+def layer_boundary(x: jax.Array, following: nn.Module) -> tuple[jax.Array, Mapping[str, object]]:
+    """`x`, the input of a layer `following` runs next to, and `following`'s parameters, through one tie
+    (`formed_together`: identity forward, so the forward's weight gathers schedule as before, its reverse
+    holding their cotangents together): `x`'s cotangent leaves
+    the layer only with `following`'s parameter gradients formed, so each of their reduce-scatters overlaps
+    this layer's backward and is bound one layer behind it, at most two layers' unreduced gradients live at
+    any depth (row 15471), where each projection's own tie held the layer below until its own reduce-scatter
+    ended (`sharding.on_shards`, row 12898). `following` reads the parameters returned, its projections
+    leaving out their own ties (`sharding.tied_at_layer`); a run no boundary precedes keeps its own (the
+    call's first, `_scanned_runs`). Only a run of one layer is tied: a
+    scanned run's parameters are stacked and read a layer at a time inside its scan's body, so its layers
+    keep their projections' own ties, and no boundary spans one (a run of one layer before or after it keeps
+    its own). The one boundary a stack ties one layer's values to its neighbour's at."""
+    tied, params = formed_together(x, following.variables["params"])
+    return tied, params
+
+
+def tied_runs(groups: Sequence[tuple[int, int]]) -> frozenset[int]:
+    """The runs of `groups` (each its first layer and its count of layers) a training step's stack ties at the
+    boundary before them (`layer_boundary`): a run of one layer after another run of one layer. None before
+    the first (no boundary precedes it: its projections keep their own ties, a lone layer's as every one's
+    outside a stack), and none across a scanned run (a tie before one would hold the next layer's unreduced
+    gradients across the whole run's backward)."""
+    return frozenset(position for position in range(1, len(groups))
+                     if groups[position - 1][1] == 1 and groups[position][1] == 1)
+
+
+def _stepped_tied(step: Callable, held: Mapping[str, object] | None, run: nn.Module, x: jax.Array,
+                  per_layer_input, store) -> tuple[jax.Array, dict[str, jax.Array]]:
+    """`step` of a run of one, its parameters the boundary before it `held` where it tied them
+    (`layer_boundary`), traced as a tied layer (`sharding.tied_at_layer`); as it is where none did."""
+    if held is None:
+        return step(run, x, per_layer_input, store)
+    tied = nn.map_variables(step, "params", trans_in_fn=lambda variables: {**variables, "params": held},
+                            init=False, mutable=False)
+    with tied_at_layer():
+        return tied(run, x, per_layer_input, store)
+
+
+def _scanned_runs(runs, groups: Sequence[tuple[int, int]], specs: Sequence[LayerSpec], x: jax.Array, *,
+                  fetching: bool, train: bool, decode: bool, kv_store, per_layer_input, attention_metadata,
+                  remats: Sequence[RematPolicy | None], prior_bank: jax.Array | None = None) -> jax.Array:
     """`run_stack` without the inference prefetch: each run of one layer
     called as the plain loop calls it, and each longer run under flax's
     scan, a periodic run's (a `PipelineStage` of its period) over its repeats. Training, or a
     forward that keeps intermediates, through host-resident banks scans with
-    the fetch mapped onto each row under remat (`run_stack`)."""
-    for run, (first, count), remat in zip(runs, groups, remats, strict=True):
+    the fetch mapped onto each row under remat (`run_stack`). A training step's run of one ties the input of
+    the run before it to its parameters (`layer_boundary`) and reads them as tied."""
+    # A training step's runs whose weights the layout places apart (`weights_apart`), whose gradients a
+    # reduce-scatter forms: replicated (one device, or an Auto data-parallel mesh's), none moves, and the
+    # projections run as they did (row 15908). Nor inside a scanned run's body (a period's layers each a run
+    # of one): there a tie makes the scan's backward save the tied parameters a layer per iteration, its
+    # temporaries the larger (row 15471's probe).
+    ties = train and not decode and not fetching and prior_bank is None and not within_scanned_run()
+    # The parameters the boundary before this run tied, which it reads in place of its own (`layer_boundary`,
+    # `tied_runs`).
+    tying, tied = tied_runs(groups), None
+    for position, (run, (first, count), remat) in enumerate(zip(runs, groups, remats, strict=True)):
         if prior_bank is not None and not decode:
             # `x`'s cotangent leaves each run only with the bank's formed (`formed_together`): the bank's
             # cotangent summed over the layers above in one accumulator before the layers below run, rather
@@ -692,7 +744,7 @@ def _scanned_runs(runs, groups: Sequence[tuple[int, int]], specs: Sequence[Layer
                 # The layer axis, split into repeats of the period, scans over the repeats.
                 inputs = jax.tree.map(functools.partial(_by_repeat, len(run.specs)), inputs)
 
-        def step(layer, carry, per_layer_input, store, *, bank=prior_bank):
+        def step(layer, carry, per_layer_input, store, *, bank: jax.Array | None = prior_bank):
             # A provider writes its keys and values into the store it is given; inside a lifted
             # transform the writes come back explicitly, as `DecoderBlock.__call__`'s remat returns
             # them, so no tracer of the transform leaks through the dict.
@@ -705,6 +757,7 @@ def _scanned_runs(runs, groups: Sequence[tuple[int, int]], specs: Sequence[Layer
                 name: value for name, value in written.items() if value is not store.get(name)}
             return out, changes
 
+        stepped = step
         if fetching:
             # Scan variables are xs, not closed-over bank slices. Native
             # transposition stacks host cotangent rows instead of adding
@@ -712,10 +765,15 @@ def _scanned_runs(runs, groups: Sequence[tuple[int, int]], specs: Sequence[Layer
             # host operand and refetches only this layer in backward
             # (MaxText layers/decoders.py:544-565).
             # Its policy no rung's: the whole layer recomputed in the backward (`fixed_remat`).
-            step = nn.remat(fixed_remat(nn.map_variables(
+            stepped = nn.remat(fixed_remat(nn.map_variables(
                 step, mapped_collections=True, trans_in_fn=fetched, init=False, mutable=True)))
+        following = runs[position + 1] if position + 1 < len(runs) else None
+        held, tied = tied, None
+        if ties and position + 1 in tying and following is not None and weights_apart(following):
+            x, tied = layer_boundary(x, following)
         if count == 1:
-            x, written = step(run, x, None if inputs is None else inputs.layer(0), store)
+            layer_input = None if inputs is None else inputs.layer(0)
+            x, written = _stepped_tied(stepped, held, run, x, layer_input, store)
             if store is not None:
                 store.update(written)
         elif prior_bank is None and _updates_in_backward(
@@ -729,7 +787,7 @@ def _scanned_runs(runs, groups: Sequence[tuple[int, int]], specs: Sequence[Layer
             # The run's scope is the decoder's own, its iterations' parameters stored at its layers
             # (`scanned_run`).
             with scanned_run(run.path, first, len(run.specs) if periodic else 1):
-                x = _scanned_run(run, x, step, store, inputs, count=count, periodic=periodic,
+                x = _scanned_run(run, x, stepped, store, inputs, count=count, periodic=periodic,
                                  fetching=fetching, train=train, decode=decode, remat=remat)
     return x
 

@@ -97,9 +97,13 @@ def step_bytes(kind: str, layers: int, feature: str = "plain", copies: bool = Tr
     gradients = sum(math.prod(sharding.shard_shape(leaf.shape))
                     * jnp.dtype(paths.get(tuple(key.key for key in path), leaf.dtype)).itemsize
                     for (path, leaf), sharding in zip(leaves, jax.tree.leaves(placement), strict=True))
+    # A decoder layer's weight gradients whole, before their reduce-scatter, in the widest dtype the step
+    # forms them in (its own, float32 masters' where a layer reads a narrow copy of them).
+    layer = variables["params"].get("layers_0", {})
+    unreduced = sum(leaf.size * jnp.dtype(leaf.dtype).itemsize for leaf in jax.tree.leaves(layer))
     return {"live": ahead.live_bytes - ahead.argument_bytes, "temp": ahead.temp_bytes,
             "argument": ahead.argument_bytes, "output": ahead.output_bytes, "alias": ahead.alias_bytes,
-            "saved": saved // devices, "gradients": gradients}
+            "saved": saved // devices, "gradients": gradients, "unreduced": unreduced}
 
 
 SHARDS = 5
@@ -151,7 +155,22 @@ def holds(kind: str, feature: str, copies: bool) -> None:
     (`step_bytes`). Each reverse mode that forms a parameter gradient returns its input's cotangent only with
     it formed (`derivatives.with_gradients_formed`, or its dual for a transposed tangent rule), so XLA puts no
     block's cotangents off past their layer (rows 6027, 6173, 6471); a mixer or a block's parameter whose
-    reverse mode holds more fails here, its temporaries', arguments' and outputs' growth stated beside."""
+    reverse mode holds more fails here, its temporaries', arguments' and outputs' growth stated beside. A
+    decoder's layer boundary binds each layer's weight reduce-scatters one layer behind its backward (row
+    15471), the layer above's unreduced gradients in flight while it runs: two blocks hold that layer of them
+    at no depth they reach, four at every depth past the first two, so their growth allows one layer's
+    unreduced weight gradients whole (`step_bytes`' `unreduced`), which deeper decoders add no more of
+    (`grows_by_depth`)."""
     two, four = (step_bytes(kind, layers, feature, copies) for layers in (2, 4))
     grown = {key: four[key] - two[key] for key in two}
+    assert grown["live"] <= grown["saved"] + grown["gradients"] + four["unreduced"], f"{grown}"
+
+
+def grows_by_depth(kind: str, feature: str, copies: bool) -> None:
+    """`holds` past its in-flight layer (row 15471): from four blocks to six, what a device's buffers hold at
+    the step's peak grows by no more than what the forward saves and the added blocks' gradients, no
+    allowance beside, the reduce-scatters a layer behind holding one layer of unreduced gradients at any
+    depth."""
+    four, six = (step_bytes(kind, layers, feature, copies) for layers in (4, 6))
+    grown = {key: six[key] - four[key] for key in four}
     assert grown["live"] <= grown["saved"] + grown["gradients"], f"{grown}"
