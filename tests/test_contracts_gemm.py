@@ -728,12 +728,16 @@ def test_a_symmetric_gram_and_polynomial_hold_every_order(edge):
     assert_contract(native_poly_32, (sym_bf, p_bf), (d_sym_bf, dp_bf), c_bf,
                     f"symmetric_polynomial native mosaic f32 {edge}",
                     truth_fn=plain_poly, plain_fn=_poly_wide, without=INTERPRETED_REMAT)
-    # Mixed scales, bf16 A = 2^-60 I: c = (0, 0, 2^100) under a cotangent 2^40 I pulls back 2^81 I (the
-    # cotangent scaled by c2 first was 2^140), c = (1, 0, 2^-100) under 2^100 I 2^-59 I (c2 A first, 2^-160).
+    # Mixed scales, each pulled back exactly: at bf16 A = 2^-60 I, c = (0, 0, 2^100) under a cotangent 2^40 I
+    # pulls back 2^81 I (the cotangent scaled by c2 first was 2^140), c = (1, 0, 2^-100) under 2^100 I
+    # 2^-59 I (c2 A first, 2^-160); at A = 2^40 I, c2 = 2^-100 under 2^100 I pulls back 2^41 I (the products
+    # first, 2^140), and at A = 2^-80 I, c2 = 2^100 under 2^-80 I 2^-59 I (the products first, 2^-160).
     eye = np.eye(64, dtype=np.float32)[None]
-    for coeffs, scale, want in (((0.0, 0.0, 2.0 ** 100), 2.0 ** 40, 2.0 ** 81),
-                                ((1.0, 0.0, 2.0 ** -100), 2.0 ** 100, 2.0 ** -59)):
-        _, pull = jax.vjp(native_poly_32, jnp.asarray(2.0 ** -60 * eye, jnp.bfloat16), jnp.asarray(coeffs))
+    for coeffs, matrix, scale, want in (((0.0, 0.0, 2.0 ** 100), 2.0 ** -60, 2.0 ** 40, 2.0 ** 81),
+                                        ((1.0, 0.0, 2.0 ** -100), 2.0 ** -60, 2.0 ** 100, 2.0 ** -59),
+                                        ((0.0, 0.0, 2.0 ** -100), 2.0 ** 40, 2.0 ** 100, 2.0 ** 41),
+                                        ((0.0, 0.0, 2.0 ** 100), 2.0 ** -80, 2.0 ** -80, 2.0 ** -59)):
+        _, pull = jax.vjp(native_poly_32, jnp.asarray(matrix * eye, jnp.bfloat16), jnp.asarray(coeffs))
         np.testing.assert_array_equal(np.asarray(pull(jnp.asarray(scale * eye))[0], np.float32), want * eye)
 
 

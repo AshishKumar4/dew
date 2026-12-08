@@ -234,7 +234,7 @@ def symmetric_gram(x: jax.Array, *, transpose: bool = False, conjugate: bool = T
 def _symmetric_poly_bwd(precision: PrecisionLike, a: jax.Array, coeffs: jax.Array,
                         dy: jax.Array) -> tuple[jax.Array, jax.Array]:
     """The polynomial's pullback at `(a, coeffs)`: the matrix's and the coefficients' cotangents, summed
-    wide, each product formed before its coefficient scales it."""
+    wide, the square's in whichever order keeps its sums normal (`_scaled_square_pullback`)."""
     last, batch = a.ndim - 1, tuple(range(a.ndim - 2))
     wide = at_least_fp32(a.dtype)
     aw, dpw, cw = a.astype(wide), dy.astype(wide), coeffs.astype(wide)
@@ -243,20 +243,40 @@ def _symmetric_poly_bwd(precision: PrecisionLike, a: jax.Array, coeffs: jax.Arra
     dc0 = jnp.sum(jnp.diagonal(dpw, axis1=-2, axis2=-1))
     dc1 = jnp.sum(dpw * aw)
     dc2 = jnp.sum(dpw * sq)
-    at = jnp.swapaxes(aw, -1, -2)
-    da = cw[1] * dpw + cw[2] * (jax.lax.dot_general(dpw, at, dims, precision=precision)
-                                + jax.lax.dot_general(at, dpw, dims, precision=precision))
+    da = cw[1] * dpw + _scaled_square_pullback(cw[2], dpw, aw, dims, precision)
     return da.astype(a.dtype), jnp.stack([dc0, dc1, dc2]).astype(coeffs.dtype)
+
+
+def _scaled_square_pullback(scale: jax.Array, dy: jax.Array, a: jax.Array, dims: tuple,
+                            precision: PrecisionLike) -> jax.Array:
+    """`scale (dy a^T + a^T dy)`, the square's term of the pullback, each entry in the order whose sums are
+    normal: the products formed first and then scaled, which keeps a large scale off the cotangent
+    (`2^100` under a `2^40` cotangent); else, where those sums overflow or fall below the least normal,
+    the products of the cotangent the scale brought into range first (a `2^100` cotangent against a
+    `2^40` matrix scaled by `2^-100`, or `2^-80` against `2^-80` scaled by `2^100`). No one order holds
+    both ends, as `precision.twice_scaled` says of two scales. The comparisons hold no derivative: each
+    higher order is the meaning's (`_launched_polynomial`)."""
+    at = jnp.swapaxes(a, -1, -2)
+
+    def summed(cotangent):
+        return (jax.lax.dot_general(cotangent, at, dims, precision=precision)
+                + jax.lax.dot_general(at, cotangent, dims, precision=precision))
+
+    products = summed(dy)
+    magnitude = jnp.abs(products)
+    normal = (magnitude < np.inf) & (magnitude >= jnp.finfo(products.dtype).tiny)
+    return jnp.where(normal, scale * products, summed(scale * dy))
 
 
 def _launched_polynomial(precision: PrecisionLike, out_dtype, interpret_on_cpu: bool):
     """The native polynomial, its value the SYRK launch's, bound by its meaning, its portable formula over its
     matrix widened (`derivatives.bind`), its launch stating its own first reverse order
     (`_symmetric_poly_bwd`, `Realization.pulled`), every other order XLA's of the meaning: the pullback
-    forms each product before the square's coefficient scales it, exact at both ends of the range, where the
-    meaning's own reverse mode scales first, the cotangent (`c2 (A @ A)`: `c2 = 2^100` under a cotangent of
-    `2^40 I` made `2^140`, the gradient `2^81 I`) or an operand (`(c2 A) @ A`: `c2 A` of a bf16 `2^-60 I` at
-    `c2 = 2^-100` flushed to zero, half of the gradient `2^-59 I` lost)."""
+    orders the square's products and its coefficient by the sums' range (`_scaled_square_pullback`), where
+    the meaning's own reverse mode scales first, the cotangent (`c2 (A @ A)`: `c2 = 2^100` under a
+    cotangent of `2^40 I` made `2^140`, the gradient `2^81 I`) or an operand (`(c2 A) @ A`: `c2 A` of a bf16
+    `2^-60 I` at `c2 = 2^-100` flushed to zero, half of the gradient `2^-59 I` lost). A numerics body
+    (docs/design/algebra.md, custom derivatives): no derived order holds both ends of the range."""
     def value(a, coeffs):
         return _syrk_run(a, coeffs, transpose=False, conjugate=False, precision=precision,
                          out_dtype=out_dtype, interpret_on_cpu=interpret_on_cpu)
