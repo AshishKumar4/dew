@@ -111,7 +111,7 @@ def test_an_output_norms_form_is_mamba2s_gated_norm_over_its_groups(form, heads)
     first or after, the weight wide or the normalized rows rounded first), its group a head or two
     (`OutputNorm.heads`): bit for bit `MambaRMSNormGated` with as many groups (`groups` 4 or 2) in the
     matching form (`gate_after`, `scale_wide`), one arithmetic (`norms.gated_norm_rows`) for the layers' gated
-    norms and the launch's (train 1473's review)."""
+    norms and the launch's."""
     gate_first, rounded = form
     rng = np.random.default_rng(1473)
     out, z = (jnp.asarray(rng.standard_normal((2, 3, 4, 64)), jnp.bfloat16) for _ in range(2))
@@ -127,8 +127,7 @@ def test_an_output_norms_form_is_mamba2s_gated_norm_over_its_groups(form, heads)
 def test_a_norm_form_the_fused_kernel_lacks_is_xlas_alone():
     """A gate-first norm (`OutputNorm.gate_first`, Mamba-2's form) after a chunked call: XLA's, its route
     reported with the form's refusal, and refused where a call names the fused kernel for it
-    (`dew.kernels.use(rms_norm='pallas')`), never run as another kernel's arithmetic (train 1473's head
-    review)."""
+    (`dew.kernels.use(rms_norm='pallas')`), never run as another kernel's arithmetic."""
     from dew import kernels
     from dew.nn.kernels.selection import KernelRefused
 

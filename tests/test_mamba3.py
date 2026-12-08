@@ -39,8 +39,8 @@ RANKS = (1, MIMO)
 RESET_TERMS = False
 """Check 1's terms of rows of float64 zero, none traced: a reset token's turn and decay act on no state, so
 their gradients are exactly zero in the recurrence and in the chunked form alike (`chunk_mamba3` drops them),
-held to the reference's own residue there, zero; tracing the recurrence's float64 terms for them took 244 s
-and 10 GB a packed site (jsf-m3prof1)."""
+held to the reference's own residue there, zero; tracing the recurrence's float64 terms for them cost a
+packed site its task."""
 
 
 def marks(documents):
@@ -162,9 +162,8 @@ def test_a_continuation_is_the_whole_call(rank):
                          ids=["fp32", "float64"])
 def test_a_tokens_turn_at_a_dtypes_edge_stays_its_exact_product(dtype, edge):
     """One token's turn `dt theta` at its dtype's edge: `dt` 2^edge under `theta` zero turns nothing, and
-    the token writes `lambda dt x B = 0.5 [1, 0]` and reads it back, 0.5 (base reviews 9bc4326dd F1,
-    1fe546a10 F1: its angle's exact product, a Veltkamp split multiplying `dt` by `2^(p/2) + 1` first, was
-    inf there, its residual NaN)."""
+    the token writes `lambda dt x B = 0.5 [1, 0]` and reads it back, 0.5 (its angle's exact product, a
+    Veltkamp split multiplying `dt` by `2^(p/2) + 1` first, was inf there, its residual NaN)."""
     with jax.enable_x64(new_val=dtype == jnp.float64):
         x = jnp.full((1, 1, 1, 1, 1), 2.0 ** -edge, dtype)
         dt = jnp.full((1, 1, 1), 2.0 ** edge, dtype)
@@ -180,7 +179,7 @@ def test_turns_past_a_tokens_reach_sum_to_a_finite_state():
     """Four fp32 tokens each turning by `dt theta = 2^126` (`dt` 2^125, `theta` 2), each writing `lambda dt x
     B = 0.5 [1, 0]` under a decay that keeps nothing (`dt A = -2^125`): every output is 0.5 and the state
     the last token leaves is 0.5 [1, 0], as the recurrence's, each turn taken within pi before the frames
-    sum them (base review 7d6f1ffa0 F1: the angles summed whole reached 2^128, and the state NaN)."""
+    sum them (the angles summed whole reached 2^128, and the state NaN)."""
     shape = (1, 4, 1, 1)
     x = jnp.full((*shape, 1), 2.0 ** -125, jnp.float32)
     dt = jnp.full(shape[:3], 2.0 ** 125, jnp.float32)

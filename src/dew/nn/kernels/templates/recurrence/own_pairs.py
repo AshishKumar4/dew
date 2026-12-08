@@ -835,7 +835,7 @@ def own_plans(call: Call, products: tuple[str, ...], reads=None) -> Callable[...
 def own_plan(call: Call, products: tuple[str, ...], reads=None) -> tuple[bool, int]:
     """`intra_own`'s `(anchors, keys)` (`anchored_plan`): fitted with the anchored products' reduction scratch
     it launches with, so a device whose block budget holds no anchored block keeps its pairs each their own
-    decay (train 1337's review, row 13495)."""
+    decay (row 13495)."""
     reading = reads is not None and "system" in products
     return anchored_plan(call, anchored.anchoring(call, reading=reading), own_plans(call, products, reads))
 

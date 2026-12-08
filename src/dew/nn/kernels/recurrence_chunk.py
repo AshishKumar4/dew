@@ -300,7 +300,7 @@ def _prologue_of(hooks: recurrence.Hooks, operands: Chunk, dtype) -> tuple:
     if hooks.l2norm:
         # Normalized in fp32 and rounded once to their own dtype, as fla's in-kernel norm and the layers'
         # conv hand them to a kernel: kept fp32, a bf16 call reached the template as an fp32 one, its final
-        # memory 30 to 41 times fla's distance from float64 in two parts (row 184's GDN cell, acb1301632c).
+        # memory past fla's distance from float64 in two parts (row 184's GDN cell).
         query, key = (l2norm(x.astype(work)).astype(x.dtype) for x in (query, key))
     scale = (key.shape[-1] ** -0.5 if hooks.l2norm else 1.0) if hooks.scale is None else hooks.scale
     # A padded token's gates formed from zeros, its head's rate among them (`log_gates`).
@@ -324,13 +324,13 @@ PADDED = ('query', 'key', 'value',
           *(field.name for field in dataclasses.fields(recurrence.Gated) if field.metadata.get('rows')))
 """The operands a token holds of its own, a padded token's zeroed (`_padded_zero`): its query, key and value
 and every gate's entry a row's (`recurrence.Gated`'s `ROW` fields: the epilogue's gate among them, whose
-infinity met the norm weight's zero cotangent as NaN; a head review)."""
+infinity met the norm weight's zero cotangent as NaN)."""
 
 
 def _padded_zero(given: dict, valid) -> dict:
     """`given` with every token operand (`PADDED`) of a padded token (`valid` `[B, S]` False) zero, before
     any gate is formed or product taken: a padded key of `2^70` overflowed its pair's product, `inf * 0` NaN
-    through the chunk's inverse into the live memory (train 1461's review)."""
+    through the chunk's inverse into the live memory."""
     def kept(x):
         return jnp.where(valid.reshape(*valid.shape, *(1,) * (x.ndim - 2)), x, jnp.zeros((), x.dtype))
 
@@ -505,7 +505,7 @@ def _on_kernels(hooks: recurrence.Hooks, given: dict, laid: tuple, forked, *, er
         # The skip's `D` (operand 5) is the call's parameter.
         return _per_product(kernel_of, run, *operands, *walked, parameters=(5,), decay=3)
     # The norm in the launch where no kernel is named for it: a call naming its gated norm's kernel
-    # (`dew.kernels.use(rms_norm=...)`) runs that kernel after the launches (train 1473's review).
+    # (`dew.kernels.use(rms_norm=...)`) runs that kernel after the launches.
     fuses = (not hooks.skip and given.get('turn') is None and dtype == operand and narrow
              and forced(Choice.RMS_NORM) is None)
     return _normed(hooks, normed, kernel_of, run, product_kernel, operands, walked, given['z'],
@@ -1489,9 +1489,9 @@ def _read_once(value, work) -> tuple[jax.Array, jax.Array]:
     """`value` read once in the working precision `work` and in its own dtype from that one read: where a
     call reads its values twice, its recurrence's kernel and the skip's `D v` (`recurrence.skipped`), their
     gradients sum in `work` and round to the values' dtype once. Each widening a 16-bit value apart, the two
-    rounded apart and added in it: a write gate's value gradient's worst row was 11.6 times the token
-    recurrence's on an A100 and a CPU alike, equal to it read once, its forward bitwise the same (row 5447,
-    M-MC-6-base-a100)."""
+    rounded apart and added in it: a write gate's value gradient's worst row lay past the token
+    recurrence's on an A100 and a CPU alike, equal to it read once, its forward bitwise the same (row
+    5447)."""
     wide = value.astype(work)
     return wide, wide.astype(value.dtype)
 
@@ -1532,7 +1532,7 @@ def _per_product(kernel_of: Callable[..., str], run, *operands, parameters: tupl
     def training(*operands, **held):
         # Selected and certified as reverse mode runs it, its forward and pullback (`launch_report.pulled`),
         # which only a gradient calls, so a trace no gradient reaches (a prefill, a generation) certifies no
-        # training launch (train 934's F4); selected outside it, eligibility certified the forward alone, took
+        # training launch; selected outside it, eligibility certified the forward alone, took
         # the A100's gated delta net for its training, and raised Exhausted inside the step's trace (train
         # 929's F1). The call's numbers and named kernel are its own (`kernel_of`'s, read at the call): a
         # remat's pullback runs here under its caller's precision and choices. A kernel the call names that
@@ -1761,7 +1761,7 @@ def template_bind(query, key, value, g, beta, state=None, starts=None, firsts=No
     call runs; and the operands as each shard holds them (`shard_shapes`, the queries, keys and values
     first), as the ports lay theirs too (`_shard_specs`, `_ssd_ported`), which a declared cell keys on. Bound
     to the whole batch, without its firsts and with the whole fork, every packed or sharded training step
-    certified a launch it never ran beside the one it did (train 942's F2)."""
+    certified a launch it never ran beside the one it did."""
     from .templates.recurrence import template
 
     operands, specs, _, bound = _template_launch(query, key, value, g, beta, state, starts, firsts, skip,
@@ -2014,7 +2014,7 @@ def _rated_scan(hooks: recurrence.Hooks, query, key, value, g, beta, given: dict
     `beta` form (`recurrence.log_gates`), which the port's kernels form themselves. The port and the TPU's
     scan take head and state widths padded with zero columns to powers of two (`_scan_widths`), which change
     no real output or gradient, the outputs cut back: Nemotron-H 4B's 80-wide heads took the portable math,
-    6.89 ms a forward against mamba_ssm's 0.89 (SE-ssd-mamba-h100-0428aad7b). Returns the output in `work`,
+    far behind mamba_ssm's forward. Returns the output in `work`,
     rounded to no narrower than `dtype`, the caller's (unrounded where it asks it wide, Mamba-2's mixer for
     the earlier shards' state it adds), and the memory `[B, Hv, Dk, Dv]`; a forked call (`forked`,
     `Chunk.loads`) walks its documents in place on the portable math and the TPU's scan, each taking its
@@ -2026,8 +2026,8 @@ def _rated_scan(hooks: recurrence.Hooks, query, key, value, g, beta, given: dict
     # The skip the template's own and its gradient's (`chunk_forward.forward`, `_local_back`) as mamba_ssm
     # adds it: in its output launch under the fast forms, else after its launches where it holds no 16-bit
     # values ungated (`mainloop.Call.gated_keys`); the output in the operands' dtype where asked and no
-    # epilogue reads it, else wide: added after, the fp32 output's skip and cast took 0.045 ms of an H100's
-    # forward, 0.094 of its gradient (ssd-rounded-h100-fdab2424c). Decided once, for the call the run makes.
+    # epilogue reads it, else wide: added after, the fp32 output's skip and cast took launches of their own
+    # in an H100's forward and its gradient. Decided once, for the call the run makes.
     operand = jnp.dtype(jnp.result_type(query, key, value))
     fast = fast_rounding(operand)
     narrow = jnp.dtype(dtype) == operand and (hooks.output is None or jnp.dtype(hooks.output.read_in or work)
@@ -2303,8 +2303,8 @@ def _selective():
 
 SELECTIVE_STATES = 16
 """The most states a channel of the template's selective scan carries, each three times in a thread's
-registers (its rates, cotangents and the rates' gradients): its backward at Mamba's 16, 125 registers a
-thread on an H100 (sel-ptxas2-sm90 at e3b43f7d6)."""
+registers (its rates, cotangents and the rates' gradients): its backward at Mamba's 16 held within an
+H100's registers."""
 
 TEMPLATE_DTYPES = (jnp.dtype(jnp.bfloat16), jnp.dtype(jnp.float16), jnp.dtype(jnp.float32))
 """The operand dtypes the selective template takes: its operands' and B's and C's alike."""
@@ -2350,9 +2350,7 @@ every cell, forward and training, severalfold (Mamba 130M and 2.8B at 2k and 8k 
 SELECTIVE: Op[SelectiveCase] = Op(Choice.SELECTIVE_SCAN, (Kernel('mosaic_gpu', SELECTIVE_SUPPORTS),
                                                      Kernel('xla', (), generic=True)))
 """The selective scan's selector: the recurrence template's scan (`templates.recurrence.selective`) where
-it takes the call, else the portable math. On an A100 its training step, B's and C's gradients added
-atomically, took 11.3 ms at 8x2048x5120 and 9.22 at 4x2048x8192 (W3-a100-3-selective-ab-a100-8ca2795113, at
-44bec4713f, whose backward base's is again)."""
+it takes the call, else the portable math."""
 
 
 def selective_kernel(x, A, B, C) -> str:

@@ -77,7 +77,7 @@ class Site(NamedTuple):
     """Whether its recording sizes its seed count paired with the template's own arm (`record_case`'s
     `dew`), as check 1's verdict pairs them: a site whose errors are heavy-tailed across draws alike in both
     arms, where fla compared with itself on other draws resolved no count within 512 seeds (the final
-    memory under decays near zero, fla-unit14-6ac02f3ca, fla-unit15-6ac02f3ca)."""
+    memory under decays near zero)."""
 
     def arrays(self, seed: int) -> dict[str, np.ndarray | jax.Array]:
         """The seed's draw as host arrays, the recording's inputs (keeping tracers during `eval_shape`)."""
@@ -145,7 +145,7 @@ def _mosaic_sites() -> dict[str, Site]:
     sites = {}
     # The interpreted geometry's gradient only where the CPU interprets the case's gradient
     # (`INTERPRETED_GRADIENT`): fla's packed per-key gradient there, which no test reads, resolved no count
-    # within 512 seeds at dbeta (fla-unit09-6ac02f3ca).
+    # within 512 seeds at dbeta.
     interpreted_gradients = {(case, label) for case, label, _ in mosaic.INTERPRETED_GRADIENT}
     for case in mosaic.SHAPES:
         hooks = mosaic.case_hooks(case)

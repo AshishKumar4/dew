@@ -76,7 +76,7 @@ def site_label(kernel: str, shape, dtype, *details: str) -> str:
 
 KERNEL_SEEDS = {"prepare_wy_repr_bwd 1x128x2x2x64x64 float32": 16}
 """The kernel sites' declared seeds for check 1 (`assert_kernel_on_par`) past the fewest, by label: every
-kernel site sized by `seeds_for` on armada's CPUs (2026-11-14, fla-size at 1cc5e78a05e), each the fewest
+kernel site sized by `seeds_for` on armada's CPUs, each the fewest
 (`FEWEST_SEEDS`) but these."""
 
 
@@ -154,7 +154,7 @@ RULE_SEEDS = {"the ported rule float32": 32,
               "a gated delta net on fla against it on xla, float32": 128,
               "a gated delta net on fla against it on xla, bfloat16": 64}
 """The rule sites' declared seeds for check 1 past the fewest, by label: every rule site sized by `seeds_for`
-on armada's CPUs (2026-11-14, fla-size at 4dd1acd05ea and 1cc5e78a05e), each the fewest (`FEWEST_SEEDS`) but
+on armada's CPUs, each the fewest (`FEWEST_SEEDS`) but
 these."""
 
 

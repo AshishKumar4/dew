@@ -170,7 +170,7 @@ ROWS_WITNESSES = (
 keeps: what only two rows show, one site each on mma.sync's and tcgen05's routes, whose interpreted cells are
 tcgen05's only routine check (no native tier runs a B200's). One sequence's fp32 forward under the fast
 forms: programs over rows by heads, a row past the first (its launches' value tiles the GPU's too, which its
-narrowed values would not reach, tmp/Recurrence REC-routes-launches-2-8e15ec8b); its accurate forms' check
+narrowed values would not reach); its accurate forms' check
 (the pass 'accurate') draws the narrowed geometry. A decay a key dimension's packed forward: a packed
 row continuing its entering memory (`draw`'s second row, its first document from token 9)."""
 
@@ -181,9 +181,8 @@ def narrowed(case: str, dtype=None, passed: str | None = None) -> bool:
     (`on_route`, Mosaic GPU's interpreter running the route's bundle, `mainloop.issued`) but at a rows
     witness, which keeps its GPU geometry there (`ROWS_WITNESSES`: its route, case, dtype and pass, so no
     other routed site of its case takes it). A narrowed site's launches run at the configs its GPU
-    geometry's do, their grids alone smaller, on every route (tmp/Recurrence REC-routes-launches-2-8e15ec8b);
-    a routed draw at the GPU's geometry took 5 to 7 times the interpreter's own route's
-    (REC-inv-a-routes-ce0905de)."""
+    geometry's do, their grids alone smaller, on every route; a routed draw at the GPU's geometry
+    interprets its larger grid's every program."""
     if mainloop.family_of() is None:
         return True
     site = {'route': generation.device_generation(), 'case': case,
@@ -202,11 +201,11 @@ def covering(routes: tuple) -> dict[tuple, frozenset]:
     (testing.md: every pair of settings meets once; `kernel_matrix.pairwise`), `SEEDED_SITES` and
     `ROWS_WITNESSES` first, so each case's launches run on every route's bundle in some arithmetic and pass.
     An fp32 call's gradient runs on every route: it trains on the interpreter's route alone and is checked
-    refused on the others (the fast backward's 264 to 328 registers a thread), which no pair may count as
-    covered. The whole cross took 52.3 task-hours of the suite at cd98dda014e, its covering 29.1 (jsf-forks6's
-    draws). Each site is priced by the seeds it draws (`recorded_seeds`), so the pairs a route must meet are
+    refused on the others (its native fast backward refused), which no pair may count as
+    covered. The whole cross repeated pairs its covering holds once. Each site is priced by the seeds it
+    draws (`recorded_seeds`), so the pairs a route must meet are
     met where they cost least: priced alike, the covering put tcgen05's route, whose interpreted gradient
-    took 9 s a draw against the interpreter's own 1 to 2.3 (jsf-sitecost at 6a79aacd569), on two 256-seed
+    interprets each draw more slowly than the interpreter's own route, on two 256-seed
     gradients whose pairs a 128-seed gradient and the forward sites hold."""
     sites = sorted([(case, dtype, 'forward') for case, dtype in FORWARD_SITES]
                    + [site for site in INTERPRETED_GRADIENT if site[1] != 'fp32'])
@@ -416,10 +415,8 @@ def on_the_mainloop(hooks: recurrence.Hooks, case: str, dtype, forms: str = 'fas
 def drawn_forward(case: str, dtype: str) -> Callable:
     """A drawn forward case's test, each case of `INTERPRETED_FORWARD` one:
     `the_mosaic_forward_is_as_exact_as_its_reference` run by the test it decorates, a check-1 site of its own
-    (its `check1_shards` mark). A map task of 128 seeds of the three 256-seed cases took 1045 to 1071 s on
-    main's CI; the 128-seed cases under a decay a key dimension 250 s and past 600 s whole
-    (int-g1-each at 7683420535), a task of 8 seeds of both 117 to 125 s, half of it their compiles
-    (keyed-shards at 7e3a5fb48); on the routes its covering gives it (`COVERED`, `routed`)."""
+    (its `check1_shards` mark): a whole case exceeds a task's budget; on the routes its covering gives it
+    (`COVERED`, `routed`)."""
     assert (case, dtype) in FORWARD_SITES, (case, dtype)
     return routed(lambda: the_mosaic_forward_is_as_exact_as_its_reference(case, DTYPES[dtype]),
                   COVERED[case, dtype, 'forward'])
@@ -431,8 +428,7 @@ def test_the_mosaic_forward_over_one_fp32_sequence_is_as_exact_as_its_reference(
     """`the_mosaic_forward_is_as_exact_as_its_reference` at an fp32 call over one sequence, under either
     forms. On sm80's and sm100's routes the witness of programs over rows by heads, a row past the first, at
     the GPU's geometry (`ROWS_WITNESSES`): four draws a task, an fp32 draw over its three routes (None, sm80,
-    sm100) its two arms interpreted each, 7.5 s a draw and 57 s of compiles a task on an armada probe and 78 s
-    a draw at CI's rate (eight took 623 s, past a train's bound, train de27b8e32's CI, row 7459)."""
+    sm100) its two arms interpreted each: eight draws a task exceeded a task's budget (row 7459)."""
 
 
 @pytest.mark.check1_shards(seeds=256, per_task=6)
@@ -726,10 +722,10 @@ def test_a_turned_call_on_the_template_is_on_par_with_the_portable_math_interpre
     backward trains it (`mainloop_backward.fast_backward_form`). Both arms take the turns' gradient from one
     crossing form (`turned.turn_gradient`), which the recurrence a token at a time holds
     (test_recurrence_chunk's turned states), not this pair (row 7971); packed, four tasks (row 6745); one
-    sequence, two (125 s whole in train 1197's CI, row 11979). The template's packed call bounded as a layer
-    bounds its batch (`max_segments`, its rows' most documents): unbounded it laid a slot a token, each dead
-    one walked by the interpreter (its two first-wave tasks 607 CPU-s in train-20261205T063024Z); the turned
-    form's unbounded layout keeps its witness, test_recurrence_mosaic_gradient's fp32 turned-packed cell."""
+    sequence, two (row 11979). The template's packed call bounded as a layer bounds its batch
+    (`max_segments`, its rows' most documents): unbounded it laid a slot a token, each dead one walked by the
+    interpreter; the turned form's unbounded layout keeps its witness, test_recurrence_mosaic_gradient's fp32
+    turned-packed cell."""
     documents = ((0, 24, 40), (10, 48))
     most = max(len(firsts) + (firsts[0] != 0) for firsts in documents)
 
@@ -754,9 +750,8 @@ HOOK_CELLS = [(hooks, packed) for hooks in TAKEN for packed in (False, True)]
 
 LONG_HOOK_CELLS = {(FORMED[1], True), (FORMED[4], True), (FORMED[5], True)}
 """The hook cells past two minutes interpreted, each a check-1 site of its own in map tasks (`check1_shards`):
-the step write gate's packed documents (128 declared seeds, 384 s whole) and the rated scan's (64, 172 s),
-hooks-accurate at 136c07a5a, and the rated scan's with its output norm (167.6 s in train 630's CI, main
-f424ab7d8)."""
+the step write gate's packed documents (128 declared seeds) and the rated scan's (64), and the rated scan's
+with its output norm."""
 
 
 @pytest.mark.parametrize(('hooks', 'packed'), [cell for cell in HOOK_CELLS if cell not in LONG_HOOK_CELLS])
@@ -774,10 +769,10 @@ def test_a_bf16_gated_delta_nets_training_step_with_its_norm_is_on_par_interpret
     interpreted off a GPU, its reference the portable math there (fla's Triton kernels run on a GPU alone):
     its output, final memory and every operand's gradient on par from float64 (check 1). The chunked op's l2
     norm rounds the normalized queries and keys to the call's own dtype; kept fp32, the call reached the
-    template as an fp32 one, its final memory 30 to 41 times the portable math's distance in two parts
-    (acb1301632c), 29 times fla's on a GH200 (M-JS-9). Over 128 draws, sixteen a map task: declared the
+    template as an fp32 one, its final memory past the portable math's distance in two parts and fla's
+    on a GH200. Over 128 draws, sixteen a map task: declared the
     fewest, its log decay's and bias's gradients resolved no factor over the 40 it staged to on the NumPy
-    draws (row 4815, jsf-npdraw3)."""
+    draws (row 4815)."""
     import recurrence_matrix
 
     recurrence_matrix._on_par("recurrence", ('sm90', 'gated delta net', 'mosaic_gpu', 'bfloat16', 'one'),
@@ -788,8 +783,8 @@ def test_a_bf16_gated_delta_nets_training_step_with_its_norm_is_on_par_interpret
 @pytest.mark.check1_shards(seeds=64, per_task=16)
 def test_the_rated_hook_over_packed_documents_is_as_exact_as_the_recurrence_interpreted(hooks):
     """`every_hook_the_mosaic_mainloop_takes_is_as_exact_as_the_recurrence_token_by_token` at the rated scan,
-    and with its output norm, over packed documents (`LONG_HOOK_CELLS`), sixteen draws a task: 32 took 192 to
-    235 s a task for the two (jsf-slow5 at c8f5a12e7)."""
+    and with its output norm, over packed documents (`LONG_HOOK_CELLS`), sixteen draws a task: 32 ran a
+    task past its bound for the two."""
     every_hook_the_mosaic_mainloop_takes_is_as_exact_as_the_recurrence_token_by_token(hooks, packed=True)
 
 
@@ -974,7 +969,7 @@ def test_a_launch_spilling_at_every_rung_refuses_the_tiles_that_plan_it_alike():
     (`mainloop.Launch.ring`), are refused unasked: their reverse walk plans as it did, so its ladder runs the
     same (`Mosaic._spilled`), and not before each rung from its base was refused. Read at the tiles alone,
     whose raise answers them, a launch that moves registers was never read as spilled, and its tiles at
-    another depth took its whole ladder again (train 929's F4)."""
+    another depth took its whole ladder again."""
     shape = jax.ShapeDtypeStruct
     # Heads 64 wide: at 128 its reverse walk takes a whole 128-token chunk at one program, no rung below it.
     given = shape((2, 256, 4, 64), jnp.bfloat16)
@@ -1159,10 +1154,9 @@ bits (Kimi's keys, 128 wide, past what an fp32 call takes under a decay a key di
 write gate's intermediates in fp32's three parts), and the 192-wide value head's 16-bit training pass alone;
 one row's 16-bit forward at its derived tiles apart from
 each of its variants (`variant`, a test each: an fp32 forward, which every family refuses, has none), and one
-row's training pass at its derived tiles apart from its walks at two roles (`TWO_ROLES`). One test
-compiling them all took 674 seconds on sm90, a group with its variants 132 on sm80, and Kimi Linear's three
-variants 117 on sm80 at 9e65ee222's gate, each about the forward's 89 (armada); the 27B's fp32 training pass
-with its two-role walks 130.2 s on sm90 (train 630's CI, main f424ab7d8)."""
+row's training pass at its derived tiles apart from its walks at two roles (`TWO_ROLES`): one test
+compiling them all exceeded a task's budget, as a group with its variants or the 27B's fp32 training pass
+with its two-role walks alone nearly did."""
 
 
 def _form(name: str, dtype) -> dict:

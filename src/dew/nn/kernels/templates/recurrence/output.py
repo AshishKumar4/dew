@@ -232,16 +232,15 @@ def _output_held(call: Call, bv: int, swizzle: int | None = None, *, normed: Nor
     prefixes = [f32(rows, 4)] * 2 + ([f32(32, rows)] * 2 if split else [])
     # A write gate on the keys' side scales the scores' columns (`chunk_scores`' `column_scale`): its vector
     # across a thread's columns, 16 fragments on a 64-wide tile (the lowered liveness of Nemotron-H 4B's SSD
-    # output, ssd-evidence5 at 97a10a66b; row 2943).
+    # output; row 2943).
     gated = [f32(rows, rows // 2)] if call.gated_keys else []
     parts = held_tile(held, rows, rows) if held.parts > 1 else []
     if family.products_overlap and given.parts > 2:
         # Accurate three-part products (`Issuer.apart`) overlap every term's fresh sum, then the decay and
         # mask apply, then the scores split into parts (`algebra.chunk_scores`), each stage's tiles dead
         # before the next's: one stage at a time. One sum priced accepted an unrounded fp32 write gate whose
-        # output ptxas serialized (C7512); every stage at once stated 384 registers where ptxas held an fp32
-        # rated scan's output at 248 spilling none, least 240 (the six sums alone; armada
-        # recurrence-disjoint-score-proof).
+        # output ptxas serialized (C7512); every stage at once stated past the registers ptxas held an fp32
+        # rated scan's output at spilling none, the six sums alone near them.
         sums = product.accumulators(given.parts, given.parts, grouped=call.grouped_terms)
         stages = ([f32(rows, rows)] * sums + gated, [f32(rows, rows)] * 3 + masks(rows, rows) + gated,
                   [f32(rows, rows)] * 2 + parts + gated)
@@ -508,8 +507,7 @@ def output_launch(q, k, h, corrected, prefix: tuple, taken, beta, call: Call, ti
         once_views = {name: view for name, view in views.items() if name in once}
         views = {name: view for name, view in views.items() if name not in once}
         # A decay a head's prefix a block of rows at a time (`mainloop.prefix_reader`), from global memory:
-        # streamed, four more rings' bookkeeping spilled a value block 64 wide's output (388 bytes on an
-        # H100's, 0a261aae0).
+        # streamed, four more rings' bookkeeping spilled a value block 64 wide's output on an H100.
         prologue = None if call.per_key else functools.partial(prefix_reader(
             call, dict(zip(("gate", "low", "column_gate", "column_low"), prefix_refs, strict=True)), h,
             streamed=False, first=first), None)

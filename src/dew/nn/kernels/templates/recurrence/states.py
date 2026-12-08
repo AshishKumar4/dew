@@ -176,7 +176,7 @@ def _states_held(call: Call, values: Operand, keys: Operand, bv: int) -> Held:
     carried = [f32(call.width, bv)] + [f32(chunk, 4)] * rows
     if call.per_key:
         # The next chunk's last prefix, a key slice's row a limb (`_prefetched_ends`), carried across the
-        # step beside the one it reads (head review of 41be48b1a).
+        # step beside the one it reads.
         carried += [f32(call.block, 4)] * (call.width // call.block * call.prefix_limbs)
     # In turn: the weighted keys against the memory slice, the delta rule's (`algebra.corrected`); the keys
     # read transposed against the corrected values (`algebra.carried`'s 'write').
@@ -208,7 +208,7 @@ def _split_keys(call: Call, tiles: Tiles) -> bool:
     values (the identity inverse of `algebra.weighted`; each program's corrected values the same, its first
     key block's program storing them) or on its keys (`Call.gated_keys`, Mamba-2's SSD) where its tiles split
     them (`Tiles.split_keys`, the derivation's choice: split unconditionally, Nemotron-H 30B's forward ran
-    0.906x on a GH200 but 4B's 1.216x, its grid regrouped 96 to 960 programs, REC-m2-ab6-gh200-7e264358);
+    faster on a GH200 but 4B's slower, its grid regrouped 96 to 960 programs);
     each key block's memory its own, as an ungated write's."""
     return (not call.delta and not call.per_key and call.held == call.given and call.held.parts == 1
             and (not call.gated_keys or tiles.split_keys))

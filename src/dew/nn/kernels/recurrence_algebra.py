@@ -173,13 +173,13 @@ def scanned_prefix(g, stage: Callable[[tuple], Callable[[int], tuple]], *, chunk
     `e` rows above it, `e` doubling), each step's pair staged by `stage(pair)` in shared memory, whose reader
     gives it shifted down `e` rows, zeros above (a padded tile's): the same exact terms as `prefix`'s, summed
     in another association, a difference of two positions as precise as its own range either way. The
-    prefix a launch's own: as its own XLA scan, thirteen launches took 0.30 ms of Kimi Linear's 1.57 ms
-    template forward on an H100 (prefix-probe-h100-9e3be6213, kda-profile-h100-69233abb8). Each step adds the
+    prefix a launch's own: as its own XLA scan, its launches repeated the reads the launch makes anyway and
+    added launches of their own to the template's forward. Each step adds the
     pairs as staged, its own rows read back (`stage(pair)(0)`) beside the shifted ones: a token's rounded
     product `g log2(e)` held in its registers met the first step's TwoSum, where the compiler contracted the
     product into the sum (`fma(g, log2(e), shifted)`), its rounding counted twice beside the Dekker residual
-    that keeps it: the native prefix lay 1.9e-6 from exact where the interpreted one lay 1e-12 (M-MC-9), a
-    key's gated write one bf16 step from the witness's at a tie (M-MC-8)."""
+    that keeps it: the native prefix lost the residual the interpreted one kept, a key's gated write one
+    bf16 step from the witness's at a tie."""
     pair = prefix_terms(g)
     shift = 1
     while shift < chunk:
@@ -274,7 +274,7 @@ def between(later, earlier):
     recurrence's error from float64 (ledger 2098). The fractions' difference stays within two, its exp2 within
     [1/4, 4), for exponents under 2^24, where a fraction's remainder `lo` is at most one: a chunk's prefix
     (its 64 tokens' at most 2^18 each). Truncating the difference into the scale, for any size, cost the
-    template's forward 1% on an H100 and 3% on an A100 (JS-954-57bf6dc05). Every pair's decay whose exponent
+    template's forward time on an H100 and an A100. Every pair's decay whose exponent
     may be either sign, the ports' of their separated prefix and the template's of its halves (`decayed`), and
     the ports' ranges; a decay whose exponent is at most zero is `decay`'s; the template's ranges
     (`range_decay`) and a decay from the prefix's start are `raised`'s."""
@@ -287,8 +287,7 @@ def decay(later, earlier):
     most zero a token, the chunked forms' contract), held below alone: no ceiling a decay never reaches. The
     intra walk's factored pairs and own bands and their gradients' (`key_block_pairs`, `key_diagonal_bands`,
     `key_decayed_pairs_back`, `key_diagonal_pairs_back`), where the exponent's two clips and a zero's select
-    were 5.5k of a compute warp's 28.9k issues in a B200's Kimi Linear intra walk once its prefix was
-    separated (modelled at 191cb7975e4)."""
+    issued on every pair of a B200's Kimi Linear intra walk once its prefix was separated."""
     (whole, fraction), (other, its_fraction) = later, earlier
     return jnp.exp2(fraction - its_fraction) * exact_power2(jnp.maximum(whole - other, -127.0))
 
@@ -874,8 +873,7 @@ def key_diagonal_bands(rows: list, shifted: Callable[[jax.Array], tuple], *, sub
     loses is below normal in the exact term too. Each product's row decayed apart, a thread's own pairs
     issued twice the multiplies, an emulated GH200's intra_own issue-bound. Other operands keep
     the row times the key first, which loses no term in range to the decay (row 7299; a decayed row lost
-    2^-100 against a key of 2^60, base review 6ce025bc7 F1; a decayed key 2^-160 against a row of 2^100,
-    #3703 review)."""
+    2^-100 against a key of 2^60; a decayed key 2^-160 against a row of 2^100)."""
     index, _ = tile_indices(rows[0].shape)
     lane = jax.lax.broadcasted_iota(jnp.int32, (index.shape[0], sub), 1)
     token = jax.lax.broadcasted_iota(jnp.int32, lane.shape, 0)
@@ -1227,7 +1225,7 @@ def key_values_back(value_grads: TileLoad, values: TileLoad, blocks: int, lower:
         emit(j, d_scaled * betas[:, None])
     # The inverse's part summed into one accumulator after (`summed`), each block's gated values formed as
     # its product stages them: an accumulator a block, summed beside each block's own gradient, an A100's
-    # launch spilled 96 bytes a thread (kda-gate6 at 306006c01).
+    # launch spilled.
     d_system = summed([("values_merge", value_grads(j), lambda j=j: Transposed(
         write_gated(values(j).value().astype(jnp.float32), betas).astype(dtype))) for j in range(blocks)],
         shape=(lower.shape[0],) * 2)
@@ -1269,10 +1267,10 @@ def key_memory_block(query: Tile, key: Tile, gates: tuple, last: tuple, sums: tu
     so the part is held no longer, and the write gates' `sum(kg d(kg beta))`, fp32. The last prefix's other
     term, the memory's decay across the chunk (`key_memory_decay`), is the caller's: a key block's memory
     tiles' rows met the keys' columns here, which Mosaic GPU's layout inference ran out of fuel laying
-    (kda-lower5-sm90 at 6e03eb57e). Each sum over the value blocks issued into one accumulator
-    (`key_memory_sums`, `memory_gradients`'): a list of each block's products, their accumulators at once,
-    spilled 744 bytes a thread on an H100 (kda-gate3 at ee3734584). `columns`, where given, sums a tile's
-    columns (the mainloop's, `summed_pairs`'). Under an erase along reads of their own (`read`, the block's
+    on an sm90. Each sum over the value blocks issued into one accumulator (`key_memory_sums`,
+    `memory_gradients`'): a list of each block's products, their accumulators at once, spilled on an H100.
+    `columns`, where given, sums a tile's columns (the mainloop's, `summed_pairs`'). Under an erase along
+    reads of their own (`read`, the block's
     `[C, BK]`: `recurrence.Hooks.erase` 'read', the weights `X (b beta exp2 g)`), the weights' terms are the
     reads': `emit('dk', ...)` the memory's alone and `emit('dr', ...)` the reads' through the weights, the
     system's, the log decay's and the write gates' terms on the reads."""
@@ -1280,8 +1278,8 @@ def key_memory_block(query: Tile, key: Tile, gates: tuple, last: tuple, sums: tu
     to_last = range_decay(tuple(limb[None, :] for limb in last), gates)
     query_sum, key_sum, weight_sum = sums
     # Each sum in turn, the log decay's terms gathered as each one's term is formed, so one sum and its
-    # terms are live at a time: the three sums at once, beside the terms every one fed, spilled 240 bytes a
-    # thread on an H100 (kda-gate5 at db546905d); the weights' first, 232 (kda-gate8 at b1e1fcb9b).
+    # terms are live at a time: the three sums at once, beside the terms every one fed, spilled on an H100,
+    # and so did the weights' first.
     d_query = query_sum() * (decays if memory_scale is None else decays * memory_scale) * scale
     emit("dq", d_query)
     d_decay = query.value().astype(jnp.float32) * d_query if decayed else None
@@ -1317,8 +1315,7 @@ def key_memory_block(query: Tile, key: Tile, gates: tuple, last: tuple, sums: tu
 def _wy_inverse_adjoint(d_system, lower, dtype, issue: Issue, *, right_label: str,
                         left_label: str) -> jax.Array:
     """Strictly lower `-(I + L)^T tril(d_system, -1) (I + L)^T`, casting each factor once before both its
-    diagonal identity and off-diagonal `lower.T` product so bf16 rounding cancels (row 8716, base review
-    b9f004f74 F5)."""
+    diagonal identity and off-diagonal `lower.T` product so bf16 rounding cancels (row 8716)."""
     strict = _lags(d_system.shape) > 0
     d_system = jnp.where(strict, d_system, 0.0).astype(dtype)
     right = (d_system.astype(jnp.float32) + issue(right_label, d_system, lower.T)).astype(dtype)
@@ -1351,10 +1348,9 @@ def key_decayed_pairs_back(d_pairs: list, rows: list, keys: Callable[[int], jax.
     staged as they come), each a tile whose `rows(start, count)` a product takes, so the keys' products'
     depth is a sub-chunk's, not the chunk's of masked rows. A sub-chunk's products are issued together and
     awaited once (`together`, `Issuer.summed_together`'s groups, a reader each): each awaited where it was
-    read, a sub-chunk's three waits stood on its chain as the forward's commits did (23% of a B200's intra
-    walk, an emulated B200's line map at 37ef70629d7). The sub-chunks are a rolled loop, the rows' and keys'
-    gradients carried across it: unrolled, every sub-chunk's tiles at once, an H100's launch spilled 1756
-    bytes a thread (kda-gate3 at ee3734584).
+    read, a sub-chunk's three waits stood on its chain as the forward's commits did. The sub-chunks are a
+    rolled loop, the rows' and keys'
+    gradients carried across it: unrolled, every sub-chunk's tiles at once, an H100's launch spilled.
 
     The factored products take the keys before each sub-chunk alone, as the forward takes them
     (`key_block_pairs`); each sub-chunk's own pairs' gradients are `key_diagonal_pairs_back`'s."""
@@ -1412,7 +1408,7 @@ def key_diagonal_pairs_back(strips: list, own: list, behind: Callable[[jax.Array
     `-2^60` was `-2^160` before its decay, and the call takes the portable math. Its update `sheared` (its
     reads not its keys: no projection, which bounds the tied update's cotangents), the pairs' terms summed
     before their decay where their sum is finite, else each decayed first: cotangents about `2^127` summed
-    to `2^128` where their decay takes them to `2^67` (head review of a84db53d5)."""
+    to `2^128` where their decay takes them to `2^67`."""
     index, _ = tile_indices(d_keys.shape)
 
     def offset(e, carried):
@@ -1453,14 +1449,14 @@ def scores_gradient(queries: TileLoad, keys: TileLoad, columns: int, values: Til
     and `dk += ds^T q` take), and the decay's pair terms `ds (q k^T)` (strictly lower, fp32,
     `summed_pairs`'): the part of fla's dqkwg the memory's products do not take, a launch of its own. Each
     of the two sums over blocks issued into one accumulator (`summed`, the mainloop's: a list of `(name,
-    left, right)`): an accumulator a block, held two at a time, an fp32 call's two parts spilled 32 bytes a
-    thread past 255 on an H100, where one each needed 216 (scores-ablate at a44dfe721). The scores' sum
+    left, right)`): an accumulator a block, held two at a time, an fp32 call's two parts spilled past 255
+    registers on an H100, where one each fit. The scores' sum
     first, ds's after it and then the pairs' decays, so no part of ds is live through the scores' blocks:
-    ds and its decays through them, an A100's launch at keys and values 256 wide spilled 192 bytes a thread
-    where first it needs 224 registers, an H100's at Qwen3.5-27B's widths the same 192 either way
-    (scores-order and scores-first at e43d62899). `column_scale` `[C]`, where given, scales each value
-    token's column in fp32 after the products: the write gate on the keys' side (`chunk_scores`'), mamba_ssm's
-    `dCB = (dout x^T) dt` (`_chunk_scan_bwd_dcb`). A readout `apart` from its token's own writes keeps the
+    ds and its decays through them, an A100's launch at keys and values 256 wide spilled where first it
+    fits, an H100's at Qwen3.5-27B's widths alike either way. `column_scale` `[C]`, where given, scales each
+    value token's column in fp32 after the products: the write gate on the keys' side (`chunk_scores`'),
+    mamba_ssm's `dCB = (dout x^T) dt` (`_chunk_scan_bwd_dcb`). A readout `apart` from its token's own writes
+    keeps the
     pairs of later tokens alone, as `chunk_scores`' (the pairs' terms of a token's own are zero either way:
     within a token no decay). A block of the chunk's pairs (`mainloop.Call.pair`) takes its rows `behind`
     rows past its columns' first, as `chunk_scores`'. Without `paired` no pair terms (a call taking no
@@ -1557,7 +1553,7 @@ def system_gradient(lower, keys: TileLoad, columns: int, values: TileLoad, block
     'inverse_l'), in `dtype`, which `keys_gradient` takes. `X^T dw` and `X^T du` and what
     they give are `keys_gradient`'s and `values_gradient`'s. `dX`'s key and value blocks issued into one
     accumulator (`summed`, the mainloop's): an accumulator a block, an H100's launch at keys and values 256
-    wide spilled 264 bytes a thread (wide-sm90 at 8d1145e66)."""
+    wide spilled."""
     decay = raised(gate, low)
 
     def scaled(load, scale):
@@ -1603,7 +1599,7 @@ def selective_decay(step, rate, kept=None):
     2^126 made `A log2(e)` -inf and a padded token's decay NaN), and a step past it times a small rate its
     decay (`dt = 3 2^126` with `A = -2^-126` is `exp(-3)`, mamba1b's review). Natural `exp`, not `exp2` of
     `dt A log2(e)`, whose rounded argument put a decay the same at every token 2.3 times the recurrence's
-    distance from float64 where `exp2` is exact (JAX 0.12.1.post4's CPU, train 1533); a Mosaic GPU kernel
+    distance from float64 where `exp2` is exact (JAX 0.12.1.post4's CPU); a Mosaic GPU kernel
     compiled with approx_math lowers both to the hardware's `ex2.approx` of `x log2(e)` alike, and one without
     to libdevice's expf (`selective.Scan.approx_math`: a forked call's, row 14282)."""
     decay = jnp.exp(jnp.multiply(step, rate))
@@ -1618,7 +1614,7 @@ def selective_token(states: list, decays: list, written, b: list) -> list:
 
 def pairwise_sum(terms: Sequence, *, combine=operator.add):
     """Sum nonempty `terms` as an adjacent-pair balanced tree with odd-tail carry, shared by
-    `selective_read` and decode (`step.py`, base review da734bf54 F6, row 9080)."""
+    `selective_read` and decode (`step.py`, row 9080)."""
     parts = list(terms)
     while len(parts) > 1:
         paired = [combine(x, y) for x, y in zip(parts[::2], parts[1::2], strict=False)]
@@ -1770,8 +1766,8 @@ def summed_ranges(after, leaving):
     chunk's end and `leaving` from the chunk's start to before it, both cumulative sums. `leaving`'s sum
     before each token takes no token's own term added and taken away: a token's own `leaving` is order one
     where the terms before it are `exp(-30)`'s under steep decays, which the sum rounded away (an H100's decay
-    gradient under decays near zero 140 times the port's distance from float64, whose `leaving` enters its
-    strictly lower pairs, fla `chunk_bwd_dqkwg`; SE-numerics-h100-fd61e11eeb)."""
+    gradient under decays near zero lost the terms the port keeps, whose `leaving` enters its
+    strictly lower pairs, fla `chunk_bwd_dqkwg`)."""
     before = jnp.concatenate((jnp.zeros_like(leaving[..., :1]), jnp.cumsum(leaving[..., :-1], -1)), -1)
     return jnp.flip(jnp.cumsum(jnp.flip(after, -1), -1), -1) + before
 

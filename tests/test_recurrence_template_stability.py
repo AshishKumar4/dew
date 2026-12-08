@@ -390,7 +390,7 @@ def test_kimis_faint_cross_terms_are_as_exact_as_fla_interpreted():
     write gates beside large ones and no decay (fla_sites' `FAINT_CROSS`): its output, final memory and
     every operand's gradient on par with recorded fla-core's from float64 (check 1). A token's own scores
     pair taken out of the log decay's terms after they were summed in fp32 lost the faint cross term
-    beside it (base review 29b07fb60 F1, row 7906), which a cell held bitwise outside the gate (row 8569)."""
+    beside it (row 7906), which a cell held bitwise outside the gate (row 8569)."""
     mosaic = _arms('vector delta', 'the decay bound', 'forward', None)[0]
     the_template_is_as_exact_as_fla(mosaic, FAINT_CROSS, LEAVES,
                                     'the template, Kimi delta attention under faint cross terms')
@@ -448,7 +448,7 @@ def test_a_key_decays_own_pairs_gradient_near_fp32s_range_is_finite_where_the_re
     `(5/8)` on 2, its output's column 0 gradient `3/2`. Token 0's key's channel 0 takes the scores' term and
     the system's, `(18/16) 2^127` and `(15/16) 2^127`, both decayed by `2^-60`: `(33/16) 2^67`. The own pairs'
     transpose summed the two before the decay, `2^128` past fp32's range, the gradient `+inf`
-    (`algebra.key_diagonal_pairs_back`; head review of a84db53d5)."""
+    (`algebra.key_diagonal_pairs_back`)."""
     length, width = 64, 32
     unit = np.eye(width, dtype=np.float32)
     keys = np.zeros((1, length, 1, width), np.float32)
@@ -535,7 +535,7 @@ def _rated_key_gradient(products, query: float, scale: float = 1.0, key_dtype=jn
 
 HALF_ULP = [(0, 12_132_675 * 2. ** -23, 1.), (64, 9 * 2. ** -28, 1.), (128, 9 * 2. ** -28, 1.)]
 """A compensated score `A + 1 ulp` where the one accumulator keeps `A`, against a query of `(177/128) 2^127`
-(row 15301's review of 91d8c2c76)."""
+(row 15301)."""
 
 CANCELLED = [(0, 2. ** 60, 2. ** 60), (64, 2. ** 30, 2. ** 60), (128, -2. ** 60, 2. ** 60),
              (192, -2. ** 30, 2. ** 60)]
@@ -561,7 +561,7 @@ def test_a_mixed_calls_correctly_rounded_score_against_a_query_near_bf16s_larges
     """A rated call of fp32 queries and values and bf16 keys, whose key gradient returns to bf16 after the
     rule: the compensated score `73/64` times the kept query `(7/4) 2^127` lands on bf16's overflow midpoint,
     where the one accumulator's, as float64's product, rounds to bf16's largest; the backward retried, its key
-    gradient bf16's largest (row 15301's review of 40a7891ad)."""
+    gradient bf16's largest (row 15301)."""
     products = [(0, 73 / 64 - 2. ** -23, 1.), (64, 9 * 2. ** -28, 1.), (128, 9 * 2. ** -28, 1.)]
     key_grad = _rated_key_gradient(products, 7 / 4 * 2.0 ** 127, key_dtype=jnp.bfloat16)
     assert key_grad == float(jnp.finfo(jnp.bfloat16).max), key_grad
@@ -571,7 +571,7 @@ def test_an_fp32_calls_correctly_rounded_score_scaled_past_float32s_largest_retr
     """An fp32 rated call's key gradient where its compensated score rounds up and the read's scale
     `10129639 2^104` takes it past fp32's largest, whose stored parts clip it: the backward retried with the
     one accumulator's value sum, its key gradient `4 - 2^-22` as float64's rounds, where the clipped parts
-    gave 11.953125 (row 15301's review of cc91def89)."""
+    gave 11.953125 (row 15301)."""
     products = [(0, 53 / 32, 1.), (64, 9 * 2. ** -28, 1.), (128, 9 * 2. ** -28, 1.)]
     assert _rated_key_gradient(products, 2.0 ** -126, scale=10_129_639 * 2.0 ** 104) == 4 - 2.0 ** -22
 
@@ -584,7 +584,7 @@ def test_an_fp32_calls_value_blocks_summing_near_float32s_largest_stay_finite(pr
     """An fp32 rated call's key gradient where its scores' gradient is a sum of value blocks' products near
     fp32's largest: float64's rounded to fp32, where a compensated sum in fp32's own frame read
     NaN (TwoSum's difference overflowing) or inf (a running total past the largest before a later block's
-    product brought it back; review of 1e59bb2bf)."""
+    product brought it back)."""
     # float64's sum, exact here, rounded once to fp32.
     assert _rated_key_gradient(products, 1.0) == float(np.float32(exact))
 

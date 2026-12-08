@@ -615,7 +615,7 @@ def _tpu_forked_backward(loads_ref, stores_ref, begun_ref, adds_ref, x_ref, b_re
         if dentries is not None:
             entries_grad = dentries
             # Accumulated only where the segment opens its document: a continuation's memory gradient is the
-            # chunk's, never its entry write's (base review 13abb0d6b F1).
+            # chunk's, never its entry write's.
             @pl.when(load >= jnp.int32(0))
             def _():
                 entries_grad[document] = entries_grad[document] + dmemory

@@ -87,9 +87,7 @@ def the_template_carried_across_a_split_is_the_whole_recurrence(hooks):
 
 
 # The template's split interpreted, a form a check-1 site of its own, its draws in one map task: a task's
-# setup and compiles 116 cold CPU-s for the gated delta net and 133 for Kimi delta attention, a draw 27
-# (REC-inv-a-pertask-*-0a991055; at two drawn splits a form, Kimi's took 371 s and the gated delta net's
-# 145, props2 at e9406e7d8).
+# setup and compiles outweigh a draw (at two drawn splits a form, Kimi's ran past a task's bound).
 @pytest.mark.check1_shards(seeds=8, per_task=8)
 def test_the_gated_delta_nets_split_on_the_template_is_its_whole_call_interpreted():
     """`the_template_carried_across_a_split_is_the_whole_recurrence`: the gated delta net's gates and l2

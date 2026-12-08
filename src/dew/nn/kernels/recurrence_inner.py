@@ -30,7 +30,7 @@ x) / (D sigma)`, its first term undivided, which no loss's gradient is; this for
 
 A mini-batch's gradients at once, then its steps: each rated step one exact product rounded once
 (`aligned_sum`), the rate meeting its key and update before they multiply (keys of 2^70 and updates of 2^69
-under a rate of 2^-20 write 2^119: train 1470's review), their composition apart from the entering state
+under a rate of 2^-20 write 2^119), their composition apart from the entering state
 (TTT's a prefix sum, Titans' the affine maps of `(S, M)` the general path composes, `momentum_walk`), each
 carried in common-scaled double-float coordinates through its application to the entering state so
 neither pairwise grouping nor large offsets overflow where the token recurrence stays finite (row 14200)
@@ -199,10 +199,9 @@ def _titans(form: Titans, affine, entering, at):
     gradient = real_gradients(k, v, k @ memory, real, weight, bias, form.epsilon)
     # The write `c theta k u` one exact product of the coefficient, the rate, the key and the gradient,
     # rounded once (`aligned_sum`), its transpose's alike: no partial product leaves the range its value does
-    # not, in either direction (weighed onto the gradient first, one of `3 2^126` overflowed, train 1430's
-    # review; doubled onto a key of 2^127 first, a zero gradient wrote NaN, train 1455's; doubled onto a
-    # cotangent of 2^127 first, the transpose overflowed, a head review; the rate of 2^127 doubled first
-    # overflowed, train 1461's). An absent token writes nothing.
+    # not, in either direction (weighed onto the gradient first, one of `3 2^126` overflowed; doubled onto a
+    # key of 2^127 first, a zero gradient wrote NaN; doubled onto a cotangent of 2^127 first, the transpose
+    # overflowed; the rate of 2^127 doubled first overflowed). An absent token writes nothing.
     live = real[..., None, None]
     write = aligned_sum([[jnp.asarray(form.coefficient, theta.dtype), theta[..., None, None], k[..., :, None],
                           gradient[..., None, :]]])
@@ -849,7 +848,7 @@ _scaled_ratio = contracted("test_a_mini_batched_memorys_prefixes_and_norm_hold_e
 def layer_normed(x, weight, bias, eps: float, live=None):
     """`x`'s LayerNorm over its last axis under the affine `weight` and `bias`, `(x - mean x) / sqrt(var +
     eps) w + b`: its rows less their shift first (`norms.row_shift`, Dew's layer norm's own, which the
-    memory's general path reads: train 1484's review, `[2^24, 2^24 + 2]` normalized unshifted to `[0, 1.15]`
+    memory's general path reads: `[2^24, 2^24 + 2]` normalized unshifted to `[0, 1.15]`
     where it is `[-1, 1] / 1.41` at an epsilon of one), then the scaled quotient `_scaled_ratio` over the
     centered rows, weight and root so neither the forward nor any derivative order overflows or underflows an
     intermediate product where the value stays in range (79g's review, row 14200: `g = 2^110` over centered
@@ -868,7 +867,7 @@ def inner_gradient(k, v, km, weight, bias, eps: float, live=None):
     `k + (LN(km) w + b)` (the residual around its key, as `dew.nn.memory`'s `ResidualMemory`) against the
     value `v`, through the affine LayerNorm's pullback (autodiff's, `layer_normed`). The residual first, as
     the memory computes its output: against `v - k`, a key of 2^100 beside a value of 1 rounded the target and
-    erased the error (a head review). `live` is `layer_normed`'s."""
+    erased the error. `live` is `layer_normed`'s."""
     normed, pullback = jax.vjp(functools.partial(layer_normed, weight=weight, bias=bias, eps=eps, live=live),
                                km)
     (gradient,) = pullback((k + normed) - v)
@@ -879,7 +878,7 @@ def mini_batches(chunk: int, keys, *operands, valid=None):
     """`keys` and each of `operands` `[B, H, T, ...]` as `[N, B, H, chunk, ...]`, their tokens past the last
     whole chunk zero (`inputs.sequence_blocks`), and which tokens are real, `[N, B, H, chunk]`, placed and
     varying as the keys, which write the states (an Explicit mesh's rows; a checked `shard_map`'s axes: a
-    mask of the queries' varied the states where only the queries did, train 1455's review), a token
+    mask of the queries' varied the states where only the queries did), a token
     `valid` (`[B, T]`) marks absent none."""
     def batched(x):
         return jnp.moveaxis(sequence_blocks(jnp.moveaxis(x, 2, 1), chunk, leading=True), 3, 2)
@@ -903,7 +902,7 @@ def read_out(reads, queries, weight, bias, eps: float, real):
     `[B, H, C, D]`) LayerNorm under the inner loss's affine, the memory's residual around its input (Dew's
     `ResidualMemory`, the TTT paper's Sec 2.7), formed in the mini-batch's own step (`memory_chunks`), so a
     run that recomputes its chunks (`CHUNK`) recomputes the norm's intermediates with them and none lives
-    across the sequence (train 1495's review). The affine whole before the residual, as the memory's norm
+    across the sequence. The affine whole before the residual, as the memory's norm
     applies it: `q + (LN w + c)`, where `(q + LN w) + c` lost the query to an affine its bias cancels. A token
     `real` (`[B, H, C]`) marks absent outputs zero, its cotangent reaching no operand: its readout zero before
     the LayerNorm reads it (TTT's kept bias of 2^127 overflowed its variance, NaN through the absent output's
@@ -928,8 +927,8 @@ def placed_alike(affine, *operands):
     (`sharding.explicit_spec`), or the heads of the affine where it alone is split, and the affine with
     those heads, the rest whole, so the walk's products and selects meet one placement and its scans' seeds
     are placed as its steps leave them: a replicated query, or a zero seed, beside batch-split keys, values
-    and rates was refused (train 1409's review and a head review), as were replicated states beside writes
-    a head-split affine placed (train 1430's)."""
+    and rates was refused, as were replicated states beside writes
+    a head-split affine placed."""
     placed = next(filter(None, map(sharding.explicit_spec, operands)), None)
     if placed is not None:
         mesh, rows, heads = placed.mesh, *placed.spec[:2]
@@ -952,11 +951,11 @@ def prepared_operands(query, key, value, weight, bias, gates, state, shapes, sca
     the state-writing keys' rows and heads first (an Explicit mesh's; `placed_alike`), and the states typed as
     every operand writing them varies (a checked `shard_map`'s manual axes), as every step's states are, the
     queries, which read them alone, apart (a state left as it entered, replicated beside queries split, was
-    typed split: train 1455's review); `(q, k, v, affine, gates, states)`, the queries times `scale` where
+    typed split); `(q, k, v, affine, gates, states)`, the queries times `scale` where
     given. A token `valid` (`[B, T]`) marks absent zero in every operand before any product (its scale's among
     them: an absent query of inf times its zero cotangent was NaN in the scale's gradient), and the states
     typed as the mask varies too (one device's tokens absent, the other's live). One preparation for both
-    memories (train 1439's review)."""
+    memories."""
     work = at_least_fp32(jnp.result_type(query, key, value))
     present = None if valid is None else jnp.asarray(valid, bool)
 

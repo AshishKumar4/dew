@@ -133,8 +133,8 @@ def _named(launch: str, products: tuple[str, ...]) -> str:
 
 def _scan_zeroed(call: Call, scanned, keys: int) -> None:
     """`scanned`'s `C` zero rows of each half, below the rows the scan writes (`_intra_prefix`), which its
-    shifts read and nothing writes again: once a program, before its walk. Stored every key block, they took
-    7% of a B200's Kimi Linear intra walk's cycles (an emulated B200's line map at 3fd15d5978b)."""
+    shifts read and nothing writes again: once a program, before its walk. Stored every key block, they
+    repeated stores no read needed in a B200's Kimi Linear intra walk."""
     for half in (0, 1):
         plgpu.store(scanned.at[half, pl.ds(0, call.chunk)], call.family.zeros((call.chunk, keys)),
                     optimized=False)

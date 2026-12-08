@@ -32,8 +32,8 @@ def anchoring(call: Call, *, reading: bool = False) -> bool:
     factors within 2^58 from its middle, its guard holding on all but steep draws), its system's rows its
     keys (no erase along reads), its operands 16-bit, as fla_kda's safe-gate diagonal takes them: an
     fp32 call's queries and keys, its own 24 bits, staged in two bf16 parts lost a score cancelling below
-    them (`(1 + 2^-9 + 2^-20, 1 + 2^-9)` against `(1/2, -1/2)` to zero, its exact `2^-21`, the head
-    review's P0 of 6496f845f), which its pairs each their own decay keep; and its family's products
+    them (`(1 + 2^-9 + 2^-20, 1 + 2^-9)` against `(1/2, -1/2)` to zero, its exact `2^-21`), which its
+    pairs each their own decay keep; and its family's products
     reading shared memory (`anchors_on`)."""
     return (call.per_key and not reading and call.decay_bound is not None
             and jnp.dtype(call.given.dtype).itemsize == 2 and anchors_on(call.family))
@@ -67,7 +67,7 @@ def forward_held(chunk: int, block: int, outputs: int) -> tuple:
     the anchors' halves, the factors, the keys, an output's rows as given and scaled as they are staged) and
     its products' (each output's `[C, C]` sum and the compact blocks taken from it beside what the exact
     path holds across its offsets): sized as its first form's, whose guard held every row and the keys
-    together, green at every target's gate (d93018eb2)."""
+    together, green at every target's gate."""
     tile = f32(chunk, block)
     return [tile] * (outputs + 6), [tile] * (outputs + 5) + [f32(chunk, chunk), f32(chunk, algebra.SUB)]
 

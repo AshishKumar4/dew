@@ -34,7 +34,7 @@ def memory_stored(call: Call, ref, value, i: int, row, column, bv: int, lands: d
     (`memory_landing`) and left in flight after `before()` (`walk_stores`), a store of its own: through one
     tile, a part's copy out waited for every store in flight before the next part was written there
     (`stores.stored`), where the walk's stores overlap the next step's work (the states walk waiting each out
-    took 9.5% of its samples on an H100, SE-sass-h100-be7214123)."""
+    stalled on them on an H100)."""
     memories = call.memories
     views = memories.views(ref, row, call.block, column, bv)
     for piece, view, name in zip(memories.pieces(value), views, memory_tiles(call)[i], strict=True):

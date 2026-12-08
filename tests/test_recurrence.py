@@ -16,7 +16,7 @@ from dew.nn.precision import FP32_SUMS
 ROWS, KEY_HEADS, VALUE_HEADS, KEY_WIDTH, VALUE_WIDTH, TAPS = 3, 2, 4, 128, 128, 4
 """The draws' shape: a model's 128 keys and values a head (Qwen3.5's, Kimi Linear's, Mamba2's state), the
 template step's warpgroup a value column a thread; three rows, the second idle (an interpreted call of 16
-rows took 6.2 s, armada jsf-steptime)."""
+rows interpreted every row)."""
 """A decode token with grouped heads, idle rows and a four-tap history."""
 
 NORMS = (None, norms.OutputNorm(1e-6, 'silu'), norms.OutputNorm(1e-6, 'sigmoid'))

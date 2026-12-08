@@ -220,9 +220,8 @@ def backward_holds(q, k, v, g, beta, h0=None, *, tiles: mainloop.Tiles, family: 
     its block's shared memory (`holds`); where they do not, the rule's gradient is the portable math's.
     Planned on the device's own target off a GPU, an interpreted call's states launch held no program at the
     interpreted target's shared budget (`Launch.resident`). Each plan is the call's cached one (`_planned`):
-    planned afresh at each of a Qwen3.5-4B-width step's 168 traces of its GDN layers, it took 11.37 s of its
-    182.9 s compile_ahead on sm90, its 425 plans 13.34 s (cProfile, armada job 20261105140541-69454bb5 at
-    base/kernels 384436fbe8, row 4260)."""
+    planned afresh at each trace of a step's GDN layers, a compile_ahead made the same plans again at
+    every layer (row 4260)."""
     *shapes, skip, reads = (None if x is None else jax.ShapeDtypeStruct(x.shape, x.dtype)
                             for x in (q, k, v, g, beta, h0, starts, skip, reads))
     both = _planned(tuple(shapes), tiles, family, target, max_segments, delta, backward=True,
@@ -479,8 +478,8 @@ def walk_roles(family: mosaic.Family) -> int:
     """The consumer roles a walk program of `family` takes (`Tiles.walkers`): its consumers beside a producer
     (`Family.warpgroups`), each its own value blocks, else one, where a family without one runs its
     consumers over one pipeline together, whose scoped allocations the walks do not make collective
-    (mma.sync's two consumers, d1a42595a22, failed to lower the walks on an A100: test_lowering and the
-    compile gate red at base 14e38ca857); at most two, a third (wgmma's attention forward's) unmeasured on a
+    (mma.sync's two consumers failed to lower the walks on an A100: test_lowering and the compile gate
+    red); at most two, a third (wgmma's attention forward's) unmeasured on a
     walk."""
     return min(family.consumers, 2) if family.warpgroups(1) > 1 else 1
 
@@ -681,7 +680,7 @@ class Mosaic(base.Template[mainloop.Tiles]):
         launch it spilled so at other tiles plans at `tiles` as it did there but its grid (`_spilled`): the
         same kernel at the same registers, shared memory, ring, roles and residency, which a compile spills
         again along the same ladder. Read at its ladder's last rung, a launch that moves registers was never
-        read as spilled, its base's raise answering it (train 929's F4). Asked a tiles at a time, lightning
+        read as spilled, its base's raise answering it. Asked a tiles at a time, lightning
         attention's reverse walk on an H100 took every rung of its ladder again at each of its tiles' eight
         ring depths, whose ring it does not read, and its training step raised Unfitted after 3,107 s (row
         6816); on an A100 its prefill certified its output walk fifteen times, fourteen spilling 336 bytes at
@@ -1313,13 +1312,13 @@ class Mosaic(base.Template[mainloop.Tiles]):
             return False
         # A readout apart from a group of tokens' writes (`mainloop.Call.apart`) the template forms where
         # every chunk it derives holds whole groups: its chunks are its role's rows times a power of two
-        # (`chunk_of`), so where the group divides the role's rows (a rank of three refused, train 1000's F1).
+        # (`chunk_of`), so where the group divides the role's rows (a rank of three refused).
         if family.role_rows % max(arguments.get("apart", 0), 1):
             return False
         # A training call's launch, selected as reverse mode runs it (`recurrence_chunk._per_product`), holds
         # where its certification takes a config (`holds`), as the call's own certification then reads it
         # back. A forward alone is certified as its call runs it: selected beside a training call's, which a
-        # step runs instead, it asked a compile of a launch no step ran (train 929's F5). A gradient the fast
+        # step runs instead, it asked a compile of a launch no step ran. A gradient the fast
         # backward does not take (`trains`) is the route's backward requirement's to refuse
         # (`recurrence_chunk.TEMPLATE_SUPPORTS`): a certification of its pullback raises in the rule's
         # gradient (`mosaic_rule`).

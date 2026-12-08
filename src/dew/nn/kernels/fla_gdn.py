@@ -98,9 +98,8 @@ def _dot(a, b, *, exact: bool, ieee: bool = False):
     - interpreted (`exact`): the product as the interpreted template issues it (`product.interpreted`):
       an IEEE one summed in float64 and rounded once, every other one as Dew sums an fp32 contraction
       (`precision.accumulated`), its products exact; XLA's CPU dot, which picks its fp32 accumulation by
-      shape, put the stability suite's port arms 1.5 to 2.7 times the portable math's distance from
-      float64 (row 2321), and 1.5 to 2.3 times on the delta rule's and the gated net's sites in a user's
-      process at 4c884d57b89 (jsf-a3-dot)."""
+      shape, put the stability suite's port arms past the portable math's distance from float64 (row
+      2321)."""
     if jnp.dtype(a.dtype) != jnp.dtype(b.dtype):
         raise TypeError(f"Pallas dot operands must have the same dtype, got {a.dtype} and {b.dtype}")
     if exact:

@@ -74,8 +74,7 @@ STEP_SCALARS = 16
 their keys' three staged entries (query, key, decay): each sum's pairwise partials, the token's value,
 write and correction, and its addresses. With them a thread's 80 bound ptxas's least spill-free cap at one
 and two warpgroups over the gated delta net's, Kimi delta attention's, Mamba-2's and the fused step's hooks
-on sm80, sm90 and sm100 (48 to 72 at one, 48 to 80 at two; jsf-stepcaps at base 59b96a9b4c2); uncapped,
-an A100's one-warpgroup step took all 255, two programs a multiprocessor."""
+on sm80, sm90 and sm100."""
 
 
 def step_registers() -> int:
@@ -509,11 +508,10 @@ def _stepped(hooks, state_ref, state_out, value, vectors, write, token: _Token, 
     delta rule its sums over the keys before the update (the decayed query's and key's reads of the state)
     one pass over the state and its update another, which sums the query's read of the write; without it,
     nothing corrected, both reads summed in the update's one pass (two passes put an interpreted step test
-    at 2.2 times its time, jsf-rt3). Each key dimension's vectors are read from `vectors` as each head's
+    at more time, the state read twice). Each key dimension's vectors are read from `vectors` as each head's
     scalars (`_key_entry`) and each sum over the keys a pairwise tree (`_summed_keys`), the program's
     warpgroups each walking a share of the keys, their sums joined (`_Halves`). Every key's entry held at
-    once, a 128-key column spilled 1260 to 1276 bytes a thread (sm80, sm90; the fused step's compile,
-    jsf-r06j)."""
+    once, a 128-key column spilled (sm80, sm90; the fused step's compile)."""
     start, span = halves.keys(state_ref.shape[2])
     layout = token.block.layout
 
@@ -618,8 +616,8 @@ def _tree_added(partials: tuple, index, term) -> tuple:
     sum a level, `index`'s set bits the levels held): the term carried up the held levels, each the earlier
     sum on the left, and left at the first free one; after a power of two's terms the total is the top
     level's, else each set bit's level holds a subtree (`_summed_keys` sums them). XLA's reduction sums
-    pairwise: a thread's running sum of 128 keys' terms put the fused step's output at 1.55 to 1.61 times the
-    XLA form's distance from float64 (jsf-r06h). Each level's choice is the loop index's, laid over the
+    pairwise, and a thread's running sum of 128 keys' terms took on the serial sum's error that pairwise
+    sums avoid. Each level's choice is the loop index's, laid over the
     vectors (`mosaic.laid`)."""
     carry, active, found = term, jnp.ones((), bool), []
     for level, partial in enumerate(partials):

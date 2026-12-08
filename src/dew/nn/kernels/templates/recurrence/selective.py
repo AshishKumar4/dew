@@ -134,11 +134,9 @@ def _down(i):
 
 UNROLLED = 8
 """The tokens a chunk's loop takes a turn: each token's step has too little independent work to hide its
-latencies alone. Forward at chunk 32, 16 states, against mamba_ssm's selective_scan_fn in the same job
-(8x2048x5120, 2x4096x8192): on an H100 80GB HBM3 0.742 and 0.806 ms against 1.311 and 1.054 (rolled 0.784
-and 0.927, JS-selbar2-h100-894dfdf30); on an A100 SXM4 1.389 and 1.998 against 2.970 and 2.132
-(JS-selbar-a100-894dfdf30). 2 and 16 tokens a turn took longer, and the whole chunk longer still
-(JS-selunroll-h100-894dfdf30)."""
+latencies alone. Forward at chunk 32, 16 states, against mamba_ssm's selective_scan_fn (8x2048x5120,
+2x4096x8192): on an H100 and an A100 eight tokens a turn ran ahead of it and of the rolled loop; 2 and 16
+tokens a turn took longer, and the whole chunk longer still."""
 
 
 PARAMETER_ROWS = 8
@@ -682,7 +680,7 @@ BACKWARD_SCALARS = {"addresses": 20, "block scan": 8, "state loop": 12}
 (`resources.CONTROL_REGISTERS`): its refs' 64-bit addresses, the block scan's running pair, lane and warp
 terms, the state loop's scalars (its rate, entering state, carried cotangent, rate gradient so far and
 indices). With the vectors they state ptxas's least spill-free cap on an H100 at 4, 8 and 16 tokens a
-thread, 96, 152 and 232, as 104, 152 and 248 (sel-need at f3040b154)."""
+thread to within a register file's allocation step."""
 
 SCAN_STEPS = 16
 """The dependent steps of one block scan past its tokens' own (`templates.scan.linear_scan`): six shuffles
@@ -1546,9 +1544,8 @@ class Selective(base.Template[Tiles]):
         tokens (a chunk dividing every backward block), dividing the call's tokens padded to `CHUNK`'s (a
         longer chunk walks no more padding), on a family that hides latency by its resident warps as many of
         the forward's programs a multiprocessor as the chunk before it (`_held_enough`): on an H100 Mamba-1's
-        bf16 forward at 8x2048x5120 took 1.21 ms at 16 tokens a chunk, 1.14 at 32 and 1.12 to 1.14 at 64 and
-        128, its training step 6.51, 6.39 to 6.43 and 6.34 to 6.40 (sel-chunk-sxm at 5bf70d36b); on an A100
-        1.32 ms at 32 and 1.91 at 64 (REC-m6-pins-a100-96f2d061)."""
+        bf16 forward and training step at 8x2048x5120 ran fastest at 64 and 128 tokens a chunk, slowest at 16;
+        on an A100 its forward at 32 ran ahead of 64."""
         facts, forked = self._facts(ba, target), ba.arguments.get("forked") is not None
         plans = backward_plans(facts, forked=forked)
         chunk, length = CHUNK, self._length(ba)
@@ -1598,9 +1595,8 @@ class Selective(base.Template[Tiles]):
         channel walk on `target` (`_forward_seconds`, the walk at its derived tiles `walked`). The walk's
         programs are a row's blocks of channels, a token at a time, which underfill a GPU at few rows; the
         split's are a row's every channel, its float2 work the larger, which outweighs a walk that fills the
-        GPU: an A100's Mamba-2.8B forward at B8/T2048 ran 3.56 ms split against 1.32 walked, 1.22x mamba_ssm's
-        2.92 (REC-selective-bisect-a100-8ebff737; split at every row, row 15760), at B1 split 0.34 against
-        0.74 (REC-P0-M1-default-a100-6b9a913b)."""
+        GPU: an A100's Mamba-2.8B forward at B8/T2048 ran slower split than walked (split at every row, row
+        15760), at B1 faster."""
         if not splits(ba.arguments["x"].dtype, target, forked=ba.arguments.get("forked") is not None,
                       training=training):
             return False
@@ -1744,9 +1740,9 @@ class Selective(base.Template[Tiles]):
         """Whether the forward's chunk may double past `chunk`: on a family whose consumers issue their own
         loads and synchronous products (mma.sync, no producer warpgroup), which hide their latency by resident
         warps (`resources.hidden`), only where a multiprocessor holds as many of its programs at twice the
-        chunk (an A100's Mamba-2.8B forward at B8/T2048 took 1.32 ms at 32 tokens, three programs, against
-        1.91 at 64, one); a family with a producer holds its loads in flight in its ring (a GH200's at 64,
-        one program, 1.106 ms against 1.141 at 32, three; REC-m6-chunk-ab-gh200-af4ac72c)."""
+        chunk (an A100's Mamba-2.8B forward at B8/T2048 ran faster at 32 tokens, three programs, than at 64,
+        one); a family with a producer holds its loads in flight in its ring (a GH200's ran faster at 64, one
+        program, than at 32, three)."""
         from dew.nn.kernels.templates import bundles
 
         family = bundles.of(self._facts(ba, target).generation, ba.arguments["x"].dtype)

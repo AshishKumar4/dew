@@ -241,8 +241,8 @@ def kept_backward(q, k, v, g, beta, h0, do, dfinal, *, tiles: Tiles, starts=None
     if call.per_key:
         return _key_kept_backward(run, (q, k, v, g, beta), laid_do, dht, tiles, starts, reads)
     # Without the delta rule the launch forming the values' gradient gates them where their columns are the
-    # call's own: padded, a padded copy's gate took 0.115 ms of Nemotron-H 4B's SSD training on an H100 where
-    # XLA's took 0.119; unpadded, 0.038 against XLA's 0.137 (30B; window-h100-c70aaa8-b8109ee).
+    # call's own: padded, a padded copy's gate saved nothing over XLA's in Nemotron-H 4B's SSD training on
+    # an H100; unpadded (30B), it spared XLA's separate pass over the values.
     gates = not delta and not unit_write and run.value_width == columns
     if call.walks_values:
         local = _local_back(run.q, run.k, laid_do, *run.prefix, run.taken, call, scale=run.scale)
@@ -741,8 +741,8 @@ def _reverse_operands(call: Call) -> tuple[Operand, Operand, Operand]:
 def _coarse_reads(call: Call) -> bool:
     """Whether the reverse walk's read product takes a coarse leading term (`_coarse_read_issue`): a scalar
     decay's bf16 or fp32 call whose memory is held in fp32's three parts, the decayed output gradient read in
-    as many, its queries a bf16 part or fp32's three (an fp32 rated call's initial memory's gradient lay 2.295
-    times the portable math's distance from float64 on an EPYC 7713, 1.227 on a 9684X: train 1614's red)."""
+    as many, its queries a bf16 part or fp32's three (without it, an fp32 rated call's initial memory's
+    gradient lay past the portable math's distance from float64)."""
     return (not call.per_key and call.given.dtype in (jnp.dtype(jnp.bfloat16), jnp.dtype(jnp.float32))
             and call.held.parts > 2)
 
@@ -792,8 +792,8 @@ def _reverse_issuer(call: Call, sliced, chunked, second, *, scale: float) -> alg
     queries (fla's split product, 16 of its significand's bits): one part put the initial memory's gradient 5
     to 7 times the port's distance from float64. Its first part reuses the memory products' tile, each
     consumed before the next stages; an fp32 call's two parts are the memory products' own (a third took the
-    product's parts apart, each its own accumulator: 277 values live at the walk's peak against a 16-bit
-    call's 133, 100 bytes spilled on an H100, back-need at 5cec06bd8). Where the reads take a coarse term
+    product's parts apart, each its own accumulator, more values live at the walk's peak than a 16-bit
+    call's, which spilled on an H100). Where the reads take a coarse term
     (`_coarse_reads`) it stages in `second`, which the reads' three parts leave free."""
     issuer = Issuer(call, {"values_dv": sliced, "weights_dv": chunked,
                            "reads": chunked if len(chunked) > 1 else (*chunked, second)})
@@ -810,8 +810,8 @@ def _compensated_values(issuer: Issuer, name: str, blocks: list) -> jax.Array:
     with its rounding carried (TwoSum, as `templates.attention`'s compensated blocks), the total and its carry
     rounded once and doubled (`precision.compensated_total`). A cancellation among the blocks' products leaves
     no residual the compensated sum's precision does not (rows 15301, 15314); halved, neither the running
-    total nor TwoSum's difference passes fp32's range before a later partial brings it back (review of
-    1e59bb2bf: a finite score near fp32's largest read NaN or inf in fp32's own frame). Within one product the
+    total nor TwoSum's difference passes fp32's range before a later partial brings it back (a finite score
+    near fp32's largest read NaN or inf in fp32's own frame). Within one product the
     tensor core's own order and truncation stand (row 15315)."""
     def part(operand: Parts, index: int) -> Parts:
         return Parts((operand.refs[index],), operand.dtype if len(operand.refs) == 1 else jnp.bfloat16)
@@ -932,7 +932,7 @@ def _reverse_launched(program, call: Call, tiles: Tiles, batch: int, sequences: 
     return launch_kernel(program, call, rows=0, out_type=out_type, grid=(sequences, call.heads,
                                                                  value_width // walked_width),
                          # Two deep where the block holds both, else one: fp32's two parts and 256-wide keys
-                         # took 237920 and 282848 bytes, past an H100's 232448 (fp32-plan-sm90, cdcd620ef).
+                         # took more than an H100's 232448 bytes.
                          grid_names=("sequences", "heads", "blocks"), blocks=blocks, stages=(1, 2),
                          steps=steps, model=2 * (1 + call.walks_values + call.delta) * chunk * width
                          * walked_width * steps,
@@ -965,7 +965,7 @@ def _reverse(q, k, w, do, local, prefix: tuple, dht, sequences, call: Call, tile
     key dimension `memory` is the memories each chunk enters (`call.memories`), and a
     fourth output `[Dv / BV, chunks * HV * Dk]` fp32 each value block's part of the memory decay's gradient
     `sum(h dh)` (`algebra.key_memory_decay`) from the memory's gradient the walk holds, its key rows a tile's
-    (kda-lower5-sm90 at 6e03eb57e: where the keys' columns met them, no layout held). A forked call's `table`
+    (where the keys' columns met them, no layout held on an sm90). A forked call's `table`
     returns its slots' gradients (`Returning`): the gradient of the memory each chunk takes up, an output
     after the rest (`table_returned`'s first; its stored slots' sums no caller reads)."""
     if call.limbed and call.rate_boundary != 'both':
@@ -1268,8 +1268,8 @@ def _query_key_split(call: Call) -> tuple[int, int]:
     vq]`, the queries', keys' and scores' gradient's blocks) fit the block's shared memory
     (`targets.shared_budget`) and their live registers (`_query_key_held`) at the widest block that holds
     them (`_query_key_blocks`), a tile where none does:
-    an fp32 call's two parts at Qwen3.5-27B's widths took 237824 bytes and a 256-wide value row's 215040 on
-    an A100, past its 166912 (fp32-plan-sm90 at cdcd620ef, wide-backward). Halved instead, 192 columns took
+    an fp32 call's two parts at Qwen3.5-27B's widths and a 256-wide value row took more than an A100's
+    block. Halved instead, 192 columns took
     96, a block and a half, and the split's programs read no column past their first block's. Each split's
     bytes are the launch's own (`shared_allocation`, as `launch_kernel` lays it: its streams one deep, its
     landing). Compiled as interpreted: the weights' gradient a split once landed zero natively, `-dw` read
@@ -1315,8 +1315,8 @@ def _query_key_held(call: Call, vq: int, vb: int, *, holds: bool) -> Held:
     (one accumulator over the value blocks), that sum gated, its scores' product, and a block's queries or
     keys in fp32 for the range terms; then `sum(S dS)` (`_memory_sum`): the memories' product and its
     diagonal's mask where products read registers, with a block of each operand, else the memories in fp32.
-    An accumulator a value block, the SSD's spilled 168 bytes a thread on an A100, where one needed 249
-    registers (gateqk at c2808ebbe). Where it `holds` its sums (`_query_key_holds`), a sum's tile read back
+    An accumulator a value block, the SSD's spilled on an A100, where one fit. Where it `holds` its sums
+    (`_query_key_holds`), a sum's tile read back
     beside the gradient it adds (`_summed_into`): unstated, the scalar write's training at 16-wide value
     tiles spilled at 255 registers on an A100 against a lower stated count. Its products step over value
     blocks `vb` wide (`_query_key_blocks`), a block of the chunk's rows' (`Call.pair`)."""
@@ -1701,8 +1701,8 @@ def _score_grads(call: Call) -> Operand:
     value head's, for the delta rule (fla's dqkwg rounds it so); without it the operands', a key head's summed
     over its value heads in fp32 first, as mamba_ssm sums its `dCB` over a group's heads before its products
     round it to bf16 (`_chunk_scan_bwd_dcb`, `_bmm_chunk_bwd`'s `dot_dtype`). Each value head's rounded on
-    its own, even in two bf16 parts, a one-token document's C row, its size 1.3e-6 where the rest sat at 0.1
-    to 0.5, was 0.242 of it from float64 against mamba_ssm's allowed 0.223 (ssd-c-rows-h100-b9d82d9b7)."""
+    its own, even in two bf16 parts, a one-token document's C row, far smaller than the rest, lay past
+    mamba_ssm's allowed distance from float64."""
     held = dataclasses.replace(call.held, rows=call.rows)
     return held if call.delta else dataclasses.replace(call.given, rows=call.rows)
 
@@ -1732,10 +1732,11 @@ def _scores_back_held(call: Call, grads: Operand) -> Held:
     """What `_scores_back`'s consumer thread holds: the scores' gradient fp32 and narrow, the pairs'
     decays, the scores and the pair terms, the masks, and the pairs' sum's product: three fp32 tiles at
     once, the decays taken before the scores' product and each block sum into one accumulator
-    (`algebra.scores_gradient`; an accumulator a block, four, and an H100's need was 232 in a bf16 call, 192
-    in one, back-need-one-32 at 9482e4d26). Where the scores' gradient leaves in parts (an fp32 call's), the
-    remainder each part after the first is formed from (`product.formed`): without it the model stated 232
-    registers where ptxas spilled 32 bytes past 255 on an H100 (back-need2 at 170dd3a22). Stored fp32 (a key
+    (`algebra.scores_gradient`; an accumulator a block, four, raised an H100's need in a bf16 call past
+    one accumulator's). Where the scores' gradient leaves in parts (an fp32 call's), the remainder each part
+    after the
+    first is formed from (`product.formed`): without it the model stated fewer registers than ptxas took
+    past 255 on an H100, which spilled. Stored fp32 (a key
     head's group's terms, `_head_grads`), the fp32 tile is stored as it is, no narrow copy (sm120's 208
     registers to ptxas at Kimi's log-linear level)."""
     chunk, given, held = call.pair, call.given, dataclasses.replace(call.held, rows=call.rows)
@@ -1764,8 +1765,8 @@ def _scores_back(q, k, corrected, do, hi, lo, taken, beta, call: Call, *, scale:
     the decay's gradient from its pair terms (`algebra.scores_gradient`, `algebra.summed_pairs`), fla's
     dqkwg's part the memory's products do not take, a program a chunk and value head; without the delta rule
     a key head's value heads' each fp32, which `_grouped_scores` sums. Persistent: apart from `_query_key`,
-    each launch's tiles a thread's registers hold (one launch spilled 1.5 KB a thread on an H100's, SE
-    bwd-probe at a49c8da50). A program walks its chunk's pairs a block of `Call.pair` rows and columns at a
+    each launch's tiles a thread's registers hold (one launch spilled on an H100). A program walks its
+    chunk's pairs a block of `Call.pair` rows and columns at a
     time, a column block against each row block from its own on, its operands read once: ds a block at a
     time (zero past the diagonal), each block's part of its column's tokens' decay sums its row block's own
     row of the launch's `[blocks, HV, R]`, which XLA sums (held across the row blocks, the sums and each

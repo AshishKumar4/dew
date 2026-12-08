@@ -31,8 +31,8 @@ GPU; `row` mode reads their JSON lines and prints the markdown rows. Each time i
 `--repeats` calls after `--warmup`, in milliseconds, each call's kernels' device time summed on
 either side (JAX's by CUPTI, `dew.telemetry.benchmark.device_time`; torch's by its profiler's CUDA events), so
 no host dispatch enters either: a JAX arm timed by the host's clock around one call carried its dispatch,
-which put the short conv's template at 1.19 times fla's forward where its kernels took 165 us against fla's
-200 to 209 (ncu, A100, LF-PROF-a100). Forward plus backward is one call returning the outputs and their VJP
+which put the short conv's template behind fla's forward where its kernels ran ahead of fla's. Forward
+plus backward is one call returning the outputs and their VJP
 under the cotangents `do` and `dfinal`, as torch's backward runs after its forward.
 
 MFU is the shape's model FLOPs (`flops`: `dew.nn.flops`' recurrent function, the same count for every
@@ -200,9 +200,8 @@ def _levels(length: int) -> int:
 def _grouped_conv(x, taps):
     """The short conv with SiLU by XLA's own depthwise conv (`jax.lax.conv_general_dilated`, a group a
     channel, `K - 1` zeros before the tokens), in fp32, rounded once to `x`'s dtype (row 15445). It is no
-    kernel of Dew's: its forward and gradient took 3.13 ms on Qwen3.5-27B's conv and 7.44 on 9B's against
-    the template's 0.77 and 1.88 on an A100 SXM4, 5.10 and 11.68 against 0.32 and 0.77 on a GH200
-    (REC-m4-conv-a100-f392b203, REC-m4-conv-gh200-f392b203)."""
+    kernel of Dew's: a reference whose general depthwise conv the template's forward and gradient
+    outrun on Qwen3.5-27B's and 9B's convs."""
     import jax
 
     from dew.nn.activations import silu
@@ -606,7 +605,7 @@ def _fla_gated_case(shape: Shape, given: dict, bf16) -> tuple:
 def _kernel_milliseconds(torch, fn, repeats: int) -> float:
     """A call of `fn`'s mean device milliseconds over `repeats` synchronized calls under one capture, their
     CUDA kernels summed as torch's profiler reads them (CUPTI's, as the JAX arms' are), no host dispatch
-    among them: a capture a call lost events (the LF-RECDEV runs)."""
+    among them: a capture a call lost events."""
     from torch.profiler import ProfilerActivity, profile
 
     with profile(activities=[ProfilerActivity.CUDA]) as profiled:

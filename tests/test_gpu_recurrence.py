@@ -265,8 +265,8 @@ def a_layer_choosing_the_fused_step_decodes_on_a_mesh_as_on_one_device(axis: str
 STRESS = "a stress regime a model's draws do not reach"
 """Why a cell keeps its regime on the GPU: the template's and the SSD port's stress inputs,
 where the GPU's own rounding (TF32, `ex2.approx`) meets a regime a flow's ordinary draws never show, every
-one of them. The template's 120 took 1,851 s on an A100 and 1,578 s on a GH200 (the tier at 173b18381);
-interpreted, their gradients' declared draws would take about 22 CPU-hours a run, and a long sequence's and
+one of them. Natively the template's 120 fill a tier part; interpreted, their gradients' declared draws
+would cost the suite many CPU-hours a run, and a long sequence's and
 a fading memory's are past a task, so the CPU interprets each form's forward in its ordinary regimes alone
 (test_recurrence_template_stability's sharded twins)."""
 
@@ -277,7 +277,7 @@ interpreter, exact, and the suite's process, at 'highest', never show."""
 
 RACES = "a race or an asynchronous order the interpreter's one schedule cannot show"
 """Why a repeat-bitwise cell stays on the GPU: the interpreter runs one schedule
-(07cf6603271's register reuse differed run to run on a GH200 while every CPU check passed)."""
+(a build's register reuse differed run to run on a GH200 while every CPU check passed)."""
 
 PACKED_PORT = "the FLA port's packed training, which no flow packs"
 """Why a port's packed training stays on the GPU: no model flow packs documents."""
@@ -614,7 +614,7 @@ def test_the_generated_recurrence_score_tile_holds_on_the_gpu():
     def call(component):
         def scores(products, decays, scales, out, product_tile, decay_tile, column, staged, ready):
             # The family taken where the kernel is traced: a bundle instance has no statement, and an arm
-            # closing over one runs unprepared (M-AL-4's native run compiled all three arms on its GPU).
+            # closing over one runs unprepared (a native run then compiled all three arms on its GPU).
             family = bundles.of("sm90", jnp.bfloat16)
             for source, tile in ((products, product_tile), (decays, decay_tile), (scales, column)):
                 plgpu.copy_gmem_to_smem(source, tile, ready)

@@ -68,10 +68,10 @@ def near_the_largest(case: str, seed: int) -> tuple:
     one state (B and C its unit vector), the cotangents standard normal but where named. An entering state:
     the state entering at -1.9 2^127 and two adjacent tokens at a random place writing 2^127 times uniform
     on [1, 1.9] each, every state finite where the two writes summed from a zero state pass float32's
-    largest (row 8465, base review f8c72a0d6 F1). A faint write after it: those two at tokens 61 and 62 and
+    largest (row 8465). A faint write after it: those two at tokens 61 and 62 and
     a document starting at 63 (`NEAR_THE_LARGEST`), whose token writes 2^-126 times uniform on [1, 2], read
-    there alone with C 2^126: a write halved there was a subnormal, flushed to zero (head review of
-    80a29f74d, P2). A cotangent near the largest: no state entering, inputs 2^-20 times uniform on [-1, 1]
+    there alone with C 2^126: a write halved there was a subnormal, flushed to zero. A cotangent near the
+    largest: no state entering, inputs 2^-20 times uniform on [-1, 1]
     (so every gradient's float64 lies within float32), the output's cotangent 2^116 times uniform on [-1, 1]
     but at two adjacent tokens, 2^127 times uniform on [1, 1.9] each, and the final state's -1.9 2^127 on the
     state read, every state's cotangent finite where the two summed from a zero cotangent pass the largest
@@ -118,7 +118,7 @@ def rate_past_the_range(case: str, seed: int) -> tuple:
     inputs, B and C standard normal, no skip, the cotangents standard normal (row 8491). Vanishing decays:
     steps softplus of standard normals, each decay `exp(dt A)` zero, no state entering. A decay of e^-3:
     every step 2^-126, each decay e^-3, the state entering standard normal, which a clamp of the rate taken
-    to base 2 first would not give (row 8491's head review)."""
+    to base 2 first would not give (row 8491)."""
     # The first case's draws as row 8491 drew them, each later case's a stream of its own.
     index = RATES_PAST_THE_RANGE.index(case)
     rng = np.random.default_rng([8491, seed, index] if index else [8491, seed])
@@ -297,8 +297,8 @@ def second_beside_the_largest(seed: int) -> tuple:
     direction of its writes' cotangent: no writes or state entering, a decay in [1/4, 3/4] at token 0 and
     resets at tokens 1 and 2, cotangents of 2^-2 [-1, 1] at token 1 and 2^127 [1, 1.9] at token 2, the
     direction 2^127 [1, 1.9] at token 0 alone: the decays' gradient of the writes' cotangent along it is a
-    float32, the second token's 2^125 [-1, 1] (the head review of 29231f794: autodiff of a halving's scaling
-    doubled the cotangent of 2^127 past the largest, NaN)."""
+    float32, the second token's 2^125 [-1, 1] (autodiff of a halving's scaling doubled the cotangent of
+    2^127 past the largest, NaN)."""
     rng = np.random.default_rng([8486, 2, seed])
     shape = (1, 3, 64)
     decay = rng.uniform(0.25, 0.75, shape)

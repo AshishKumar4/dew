@@ -449,7 +449,7 @@ def test_documents_entry_writes_of_cancelling_levels_are_exact_on_the_kernel(req
     keys', values' and weights' gradients held by check 1 against each document scanned alone a step at a
     time in float64, rounded once (exact, so the kernel must be: a write summed in some order dropped a level
     at its tie as its negative survived, an ulp here and inf at float32's largest, row 8757; rows 8840,
-    9463; sharded per 2 seeds so each task stays under CI's 120 s target, row 15079). The rated scan's
+    9463; sharded per 2 seeds so each task stays within a task's budget, row 15079). The rated scan's
     selector routes the same call to it on a TPU (test_recurrence_chunk's `LEVELS_ROUTES`)."""
     assert LEVELS_SEEDS == 16, LEVELS_SEEDS
     truth = jax.jit(_entry_arm(documents_one_by_one))
@@ -501,8 +501,8 @@ def test_a_forked_call_through_the_tpu_route_holds_every_order():
     order of it finite wherever float64's is a normal float32 (`assert_contract`), the kernel's own rule
     first-order reverse mode (`ssd._chunk_scan`) and forward mode and every higher order the route's
     portable chunked op's (`recurrence_chunk._per_product`, row 9698). Off a TPU the route is the portable
-    op's at every order, which no routing of the kernel's reaches; its ten orders there took 1906 s on a CPU
-    (each order set a case, 128 to 742 s, jsf-route-orders), past CI's budget."""
+    op's at every order, which no routing of the kernel's reaches; its ten orders there, each a case,
+    exceed a task's budget on a CPU."""
     operands, seeded = levels_documents_draw(0)
     with generation.routes() as found:
         assert_contract(documents_as_selected, operands, operands, seeded, "the route's forked call",
@@ -526,17 +526,16 @@ def test_an_entry_write_at_fp32s_edge_enters_its_document_as_float64_does(key, v
     no decay. Formed in one order, a partial product left fp32's range where the whole
     is in it: keys and values of 2^80 under a weight of 2^-100 wrote inf where the write is 2^60, keys of
     2^-80 under the same weight zero where it is 2^-80, and a value of 2^100 against a memory's gradient of
-    2^56 gave the keys' and the weight's gradients inf (base reviews 200f6ca65, 7047162e7). `cancelled`, the
+    2^56 gave the keys' and the weight's gradients inf. `cancelled`, the
     first row's last document (steps 100 to 189, continued at the chunk's edge 128) reads a cotangent at
     step 127 that cancels the final memory's, so its opening memory's gradient is zero and its entry
     write's is too, while the memory continuing past 128 keeps the final's: its terms formed there and
-    masked after, the weight and value's 2^130 against it, gave its key gradient NaN (base review 13abb0d6b
-    F1). `cancelling terms` gives a second term the first's value and its key negated: each term's write
+    masked after, the weight and value's 2^130 against it, gave its key gradient NaN. `cancelling terms`
+    gives a second term the first's value and its key negated: each term's write
     2^140 and their sum zero, and its gradients' 2^-40 terms cancelling too, where a sum of terms formed
-    one at a time was inf - inf, NaN (base review ead11c83a F1). `cancelling weight cotangents` pairs keys of
+    one at a time was inf - inf, NaN. `cancelling weight cotangents` pairs keys of
     2^100 and -2^100 under values of 2^100: each term's write 2^100, and the weight's gradient a term
-    2^140 apiece that cancel, zero, where each term's rounded apart and summed was inf - inf (row 8666's
-    head review)."""
+    2^140 apiece that cancel, zero, where each term's rounded apart and summed was inf - inf (row 8666)."""
     (x, b, c, a, given, keys, values, weights), (out, last) = documents_draw(0)
     keys, values = (jnp.zeros_like(t).at[:, :, 0].set(2.0 ** e) for t, e in ((keys, key), (values, value)))
     if paired:
@@ -574,8 +573,7 @@ def test_an_entry_writes_gradient_lowers_for_a_tpu():
     """A forked call's gradient with its documents' entry writes (`documents_on_the_kernel`), traced for an
     assumed v5p on its mesh under both default x32 and x64 (row 8807): it lowers on any host to Mosaic
     kernels (`ssd_forward` and `ssd_backward`, row 8741), where the entry write's aligned sums over its 16
-    keys summed each halving with an empty tail, a slice Mosaic refuses, a vector of no rows (base review
-    68c63603f F1)."""
+    keys summed each halving with an empty tail, a slice Mosaic refuses, a vector of no rows."""
     from jax.sharding import AbstractDevice, AbstractMesh, AxisType
 
     from dew.nn.kernels.generation import assumed

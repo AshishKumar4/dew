@@ -507,7 +507,7 @@ class Call:
     token's value times its decay to the chunk's end, rounded before `k^T v`, `chunk_fwd_kernel_h`), not on
     the keys' rows, as mamba_ssm's SSD does (`gated_keys`). The two part at fp32's edge: a key of 2^64 and a
     value of (145/128) 2^64 decayed by exp(-0.1268) write (16385/16384) 2^128 rounded on the key, past
-    fp32's largest, and (255/256) 2^128 on the value (base review 3ee9253c9 F1)."""
+    fp32's largest, and (255/256) 2^128 on the value."""
     apart: int = 0
     """The tokens of a group whose readout reads the state after its update less the group's writes
     (`recurrence.Hooks.reads` 'apart', a token's ranks `Hooks.ranks`, mamba_ssm's Mamba-3, whose caller
@@ -891,8 +891,8 @@ def summing_staging(call: Call) -> tuple:
     staged, none where the family's products read their left operands from registers
     (`Family.operands_in_registers`, `summed_issuer`: `Issuer`'s register operand), the triangle's one part
     (`product.Exact`), and the scratch its columns' sums across warps take (`column_sums`). Staged on an A100,
-    the parts' 24 KB put the scores' backward at keys 256 wide past its block (174080 bytes against 166912,
-    wide-bwd at b3de8f293). A block of the chunk's pairs at a time (`Call.pair`)."""
+    the parts' 24 KB put the scores' backward at keys 256 wide past its block. A block of the chunk's pairs
+    at a time (`Call.pair`)."""
     chunk = call.pair
     exact_parts = product.bf16_part_count(jnp.float32, accurate=True)
     staged = (() if call.family.operands_in_registers
@@ -1176,7 +1176,7 @@ def allocation_scope(family: mosaic.Family, streams: dict, staged: tuple, *, red
     the tiles it scopes `after` its walks (`final_memory_landing`), its unaligned `addresses` (a tensor memory
     allocation's, `Issuer.product_addresses`), and whether it `reduces` across warps:
     Mosaic GPU reserves the reduction scratch for a kernel with any reduction and none without (an A100's
-    solve launch asked for its tiles' 90112 bytes alone, SE-family-a100-0c8018352)."""
+    solve launch, which reduces nothing, asked for its tiles' bytes alone)."""
     program, walks = list(jax.tree.leaves(staged)), []
     for allocated in streams.values():
         held, walked = family.lifetimes(allocated)
@@ -1211,8 +1211,8 @@ def walk_stores(family: mosaic.Family, stores: int):
     """A walk step's `stores` stores, each through its own landing tile and left in flight (`wait=False`):
     `before()` ahead of each waits until at most `stores - 1` of the thread's stores still read their tiles,
     the oldest of them the same tile's in the step before, so a step's stores overlap the next step's work
-    (the states walk waited out each, 9.5% of its samples, SE-sass-h100-be7214123). `sequence_walk` waits
-    them out after its last step."""
+    (waited out each, the states walk stalled on them). `sequence_walk` waits them out after its last
+    step."""
     return lambda: family.store_wait(stores - 1)
 
 
@@ -1253,8 +1253,8 @@ def _laid(call: Call, scope: Callable[[int], resources.Scope], registers: int, t
     family's whose walks do not scope their streams apart, `Family.walks_scoped`), at the plan that hides the
     most latency (`resources.hidden`), so a tile's loads go out under the last tile's work: a launch of
     one-step tiles whose program holds a multiprocessor's registers alone (each launch's 255 registers a
-    thread an H100 holds one of, long-scoreboard stalls 51 to 73% of its time, SE-family-h100-80a38c02d; an
-    A100's launches held one program each, a quarter of the warps fla's held, SE-family-a100-8c5b5b16a);
+    thread an H100 holds one of, waiting on its loads; an A100's launches held one program each, fewer
+    warps than fla's held);
     any other a program a tile at its `stages`, or at the depth `resources.plan` takes between a `(floor,
     most)` pair's; None where no multiprocessor holds it (`_planned_launch`), a persistent launch then a
     program a multiprocessor; planned at setmaxnreg's least producer, its programs launching with `entry`
@@ -1413,7 +1413,7 @@ def launch_kernel(program, call: Call, *, out_type, grid, grid_names, blocks: di
         laid = ({"grid": (programs,), "grid_names": ("programs",)} if persistent
                 else {"grid": grid, "grid_names": grid_names})
         # At its plan's residency (`resources.LaunchPlan.programs`), which its registers fit and its roles
-        # raise to the share of (two query/key programs where one held, FS-WHY3-h100), its registers and its
+        # raise to the share of (two query/key programs where one held), its registers and its
         # producer's stated: its schedule moves registers where its model does (`RegisterModel.moves`), the
         # residency its plan took one fact with the registers its program holds.
         return family.kernel(entry, out_type=_outputs_stated(out_type, arrays, rows, call), **laid,
@@ -1513,10 +1513,9 @@ def widest_layout(call: Call) -> mosaic.Family:
     (`bundles.layouts`), the first whose programs a multiprocessor holds most (`Family.programs`, a consumer
     role's), the call's own where none holds more. The solve's persistent programs walk a chunk at a time on
     their products' latency, one a multiprocessor beside a producer leaving its tensor cores idle: on an H100
-    PCIe the 27B gated delta net's took 0.235 ms on warpgroup MMA's layout without a producer
-    (`mosaic_sm90.FED`, two programs a multiprocessor) against 0.356 beside a producer, Qwen3-Next's 0.156
-    against 0.240, where the states launch's walk took 0.187 beside a producer against 0.202 to 0.243
-    without one (JS-fed5-h100-d82eeb171). The own pairs issue no products and walk their pairs on their
+    the 27B gated delta net's and Qwen3-Next's ran faster on warpgroup MMA's layout without a producer
+    (`mosaic_sm90.FED`, two programs a multiprocessor) than beside one, where the states launch's walk ran
+    faster beside a producer. The own pairs issue no products and walk their pairs on their
     loads' latency: beside a producer a GH200 held five of Kimi Linear's programs, 20 consumer warps, where
     fla's token-parallel diagonal holds 32 (their plans, row 5260). Interpreted, the interpreted target's
     (`issued`)."""
@@ -1530,8 +1529,7 @@ SOLVE_KEPT_REGISTERS = 250
 """The registers a thread of tcgen05's chunked solve keeping its inverse without applying it holds (ptxas
 12.9, its role selector live across its producer's and consumers' common join): split across a producer and
 its consumers at two programs, a B200's 4B training solve spilled it at every rung of its producer's ladder
-(20 bytes at 24/232, 8 at 32/224, 120 at 64/192 with its consumers' own) and held at one program's 250
-spilling none (REC-certdbg-solve-a100, 8f17c2856d). A change to the solve's program measures it again."""
+and held at one program's 250 spilling none. A change to the solve's program measures it again."""
 
 
 def _solve_entry(call: Call, *, keeps: bool, applies: bool) -> int:
@@ -1571,8 +1569,8 @@ def _solved_resources(call: Call, *, keeps: bool, applies: bool, narrow: bool) -
         *([[f32(chunk, chunk)] + [f32(chunk, call.block)] * 2 + held_tile(call.given, chunk, call.block)
            + applied] if applies else [])))
     # The inverse's application stages in the doubling's merge tiles where they are its form (an fp32 call's
-    # bf16 parts, a block a chunk wide), done by then: apart, an fp32 call's launch took 242864 bytes of
-    # shared memory, past an H100's block (SE-family-h100-e0de17766).
+    # bf16 parts, a block a chunk wide), done by then: apart, an fp32 call's launch took more shared memory
+    # than an H100's block.
     merging = _merges(call)
     reused = (held.parts > 1 and merging[0][0].dtype == held.stored and call.block == chunk)
     staging = merging if reused or not applies else (*merging, staging_tiles(held, (chunk, chunk))[0],
@@ -1597,7 +1595,7 @@ def _solved(k, v, hi, lo, beta, taken, call: Call, *, keeps: bool = True, applie
     staged once for every block's product: one launch's tiles and one load of the keys, where two launches
     stored and loaded the inverse between them. Where it `keeps` no inverse (a forward no backward reads,
     `a` None), its store's landing tile goes: an A100's launch then holds two programs a multiprocessor
-    (an inverse's 8 KB past half its shared memory kept it at one, SE-family-a100-0c8018352). Where it
+    (an inverse's tile past half its shared memory kept it at one). Where it
     `applies` none, `(a,)` alone, which `_weighted` applies (`_solves_apart`). Under an erase along reads of
     their own (`reads` `[R, H * Dk]`, `chunk_forward.forward`'s), the system's rows and the weights are the
     reads' (`b k^T`, `w = X (b beta exp2 g)`), streamed beside the keys."""
@@ -1655,7 +1653,7 @@ def _solved(k, v, hi, lo, beta, taken, call: Call, *, keeps: bool = True, applie
                 return stream_tile(slots, name, call.given, columns=pl.ds(c * call.block, call.block))
 
             # The key blocks' products into one accumulator: an accumulator a block, an H100's solve at keys
-            # 256 wide spilled 224 bytes a thread (wide-sm90 at 8d1145e66).
+            # 256 wide spilled.
             product = Issuer(call).summed([("intra", block(rows_of, c), block("keys", c).T)
                                            for c in range(width // call.block)])
             system = algebra.keyed(product, gate, low, betas, *columns)
@@ -1710,8 +1708,8 @@ def _solved(k, v, hi, lo, beta, taken, call: Call, *, keeps: bool = True, applie
 def _solves_apart(call: Call) -> bool:
     """Whether a decay a head's solve leaves its inverse's application to `_weighted`: where the doubling's
     merges take multiple fp32 parts (`_merged`, bf16 parts on wgmma) or fp32 TF32 on `mma.sync`
-    (`Family.operands_in_registers`). Beside the application's tiles the solve spilled on H100
-    (fast32-sm90 at 09bfe984c) and exceeded 99 KB SMEM on consumer mma.sync GPUs (sm86/sm89/sm120, row 8569),
+    (`Family.operands_in_registers`). Beside the application's tiles the solve spilled on H100 and exceeded
+    99 KB SMEM on consumer mma.sync GPUs (sm86/sm89/sm120, row 8569),
     while 1-part TF32 on `tcgen05` (B200) stays fused and spill-free."""
     return _merged(call).parts > 1 or not solve_persistent(call)
 
@@ -1833,9 +1831,8 @@ def _doubling_held(call: Call) -> list:
     measured need: counted two, the 27B's stated registers on sm90 and sm80 fell short of what ptxas
     needed. Two parts (`FAST_PARTS`, one accumulator in
     place, `Issuer`) hold one operand's at a time: both at once stated 264 registers for a ranged bf16 call's
-    solve apart, which ptxas held spill-free at 255 on an H100 and an A100 (fast32e at cdcd620ef); three
-    parts, each product its own accumulator, both (as one, an fp32 call's solve spilled 1588 bytes a thread on
-    an H100, gaps4 at 97e2852bf)."""
+    solve apart, which ptxas held spill-free at 255 on an H100 and an A100; three parts, each product its own
+    accumulator, both (as one, an fp32 call's solve spilled on an H100)."""
     chunk = call.chunk
     merged = _merged(call)
     held = 1 if merged.parts == FAST_PARTS else 2
@@ -1961,8 +1958,8 @@ def _weighted(k, v, a, prefix: tuple, beta, taken, call: Call):
     width, value_width, family = call.width, call.value_width, call.family
     held = dataclasses.replace(call.held, rows=call.rows)
     # Under a decay a key dimension a walk of the key blocks, the block a multiprocessor holds most programs
-    # of (`key_block`): streaming every block at once, the launch held one program at 132 KB on an H100 with
-    # 104 registers' need (kda-kernels2 at bc481d7de).
+    # of (`key_block`): streaming every block at once, the launch held one program on an H100 by its shared
+    # memory alone.
     keyed = (key_block(call, functools.partial(_weighted_held, call),
                        functools.partial(_weighted_staged, call),
                        functools.partial(_weighted_streamed, call)) if call.per_key else call.block)
@@ -2246,8 +2243,7 @@ def sequence_walk(call: Call, memory: Operand, name: str, entering: tuple, walke
                 state, loaded = carry
                 # The memory a chunk takes up from its table before the next chunk's prefix is fetched, so
                 # the fetched vectors live across the step alone: fetched first, they lived across the
-                # table's reads too, and a B200's forked SSD forward spilled 60 bytes, none after (armada
-                # 20261110175554-35d90e35, row 5376).
+                # table's reads too, and a B200's forked SSD forward spilled, none after (row 5376).
                 state = taken_up(n, state)
                 ahead = fetch(jnp.minimum(n + 1, last))
                 state, accumulators = role_step(n, slots, state, accumulators, loaded)

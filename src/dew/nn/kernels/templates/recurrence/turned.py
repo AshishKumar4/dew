@@ -98,7 +98,7 @@ def bound(query, key, value, state, entry, turn, starts, documents) -> tuple:
 
 def _documents_starts(starts, documents, length: int):
     """A call's documents' first tokens: a forked call's documents begin at their first slots (`documents`'
-    `firsts`), whatever `starts` it gave (base review fbb1c2f71 F4: a call giving its firsts alone read as one
+    `firsts`), whatever `starts` it gave (a call giving its firsts alone read as one
     document); another's `starts`."""
     return starts if documents is None else _first_tokens(documents[0], length)
 
@@ -429,7 +429,7 @@ def _walk(step, carry, *xs, reverse: bool = False):
 
 def _rotated_scale(x):
     """Exact power-of-two factor (0.5 where any component exceeds 2^125, else 1.0) and its inverse so a 2-D
-    rotation's <=sqrt(2) growth cannot overflow before a weight enters (base review b9f004f74 F1)."""
+    rotation's <=sqrt(2) growth cannot overflow before a weight enters."""
     limit = np.float32(2.0 ** 125)
     half, one = jnp.asarray(0.5, x.dtype), jnp.asarray(1.0, x.dtype)
     factor = jax.lax.stop_gradient(jnp.where(jnp.max(jnp.abs(x), axis=-1, keepdims=True) > limit, half, one))
@@ -438,7 +438,7 @@ def _rotated_scale(x):
 
 def _reduced_turn(turn, work):
     """Reduce `turn` within pi in at least fp32, preserving wider angle dtypes (e.g. float64 under x64)
-    through prefix sums and trigonometry (base reviews da734bf54 F2, b65e3cab4 F3, d80c85a37 F3)."""
+    through prefix sums and trigonometry."""
     return scan.within_pi(jnp.asarray(turn, jnp.promote_types(at_least_fp32(turn.dtype), work)))
 
 
@@ -446,7 +446,7 @@ def _scaled_einsum(mat, vec, rem):
     """Contract `mat` `[..., K, V]` with `vec` `[..., C, V]` scaled by `rem` `[..., C, 1]`, returning
     `(product, post_scale)`: `rem` enters before contracting where `|vec| * rem <= 2^125`, else stays in
     `post_scale` to apply after the cross product so `2^127 * rem` never overflows before a small paired
-    component absorbs it (base reviews b65e3cab4 F2, 1cf389a60 F1)."""
+    component absorbs it."""
     limit = np.float32(2.0 ** 125)
     one = jnp.asarray(1.0, rem.dtype)
     small = jax.lax.stop_gradient(jnp.max(jnp.abs(vec), axis=-1, keepdims=True) <= limit / rem)
@@ -455,8 +455,8 @@ def _scaled_einsum(mat, vec, rem):
 
 
 def _chunk_frames(g_laid, turn_laid, cut_laid):
-    """Chunk-local log-decay prefix, turn-angle prefix, and closing rotation from laid operands and restarts
-    (base review b9f004f74 F8)."""
+    """Chunk-local log-decay prefix, turn-angle prefix, and closing rotation from laid operands and
+    restarts."""
     log = scan.compensated(g_laid, axis=-1, restarts=cut_laid)
     phi = scan.compensated(turn_laid, axis=-2,
                            restarts=jnp.broadcast_to(cut_laid[..., None], turn_laid.shape))
@@ -465,7 +465,7 @@ def _chunk_frames(g_laid, turn_laid, cut_laid):
 
 def _transfer(state, kept, added, cos_c, sin_c):
     """Rotate a chunk's scaled `(matrix, scale)` by `(cos_c, sin_c)` and add `added`, halving before
-    rotating whenever `kept * matrix` exceeds 2^125 so `sqrt(2)` never overflows (b65e3cab4 F1)."""
+    rotating whenever `kept * matrix` exceeds 2^125 so `sqrt(2)` never overflows."""
     matrix, m_scale = state
     decayed = kept * matrix
     limit, floor = np.float32(2.0 ** 125), np.float32(2.0 ** 124)
@@ -484,7 +484,7 @@ def _transfer(state, kept, added, cos_c, sin_c):
 def _sides(q, k, phi, log, b, reads, writes, scale: float):
     """A chunk's scaled readers and writers with any unabsorbed inverse rotation scale `(readers, rem_q)`
     and `(writers, rem_k)` kept apart: absorb `inv` into the bounded weight when `|weight| <= 0.5` so
-    `|weight * inv| <= 1` and neither side overflows (base reviews da734bf54 F1, b65e3cab4 F2)."""
+    `|weight * inv| <= 1` and neither side overflows."""
     sq, inv_q = _rotated_scale(q)
     sk, inv_k = _rotated_scale(k)
     q_open = scan.rotated(q * sq, *scan.rotation(*phi)).astype(q.dtype)
@@ -605,8 +605,7 @@ def _laid_documents(query, key, value, d_out, g, beta, turn, given, d_final, doc
     opened = jnp.zeros((batch, count, *shape[1:]), work)
     if entry is not None:
         # Each document's entry write, its terms summed aligned (`chunked_launch.entry_write`): formed one at
-        # a time, a rank-two write of 2^80 keys and 2^80 values that cancels was inf - inf (base review
-        # 2354cbaf7 F1).
+        # a time, a rank-two write of 2^80 keys and 2^80 values that cancels was inf - inf.
         key, value, weight = (jnp.asarray(t, work) for t in entry)
         opened = entry_write(jnp.moveaxis(key[..., :turned], 2, 3), jnp.moveaxis(value, 2, 3),
                              weight[..., None, None])

@@ -180,8 +180,8 @@ def large_input_gates_keep_dx_finite(case: str, seeds: int):
     public `recurrence_chunk.selective_scan` route (`mosaic_gpu`) with normal (`2^-4`), zero (`0.0`),
     skip-cancelling (`dt = 1`, `D = -2^127`, `A = 0` or `-3`) or small skip-cancelling (`dt = 2^-110`,
     `D = -2^-10`, `B = (2^100, 2^71)`) steps: its output, final state and every input's gradient on par from
-    float64 with an independent range-safe reference over `seeds` draws (check 1; rows 8722, 9072, 9089,
-    base reviews b9f004f74 F7, da734bf54 F3, c486fe8d7 F1). A subnormal step's normal terms are held
+    float64 with an independent range-safe reference over `seeds` draws (check 1; rows 8722, 9072, 9089).
+    A subnormal step's normal terms are held
     natively (`the_channel_walks_backward_holds_fp32s_range`), where an interpreter flushing subnormal
     operands takes them as zero (row 15543)."""
     def draw(seed):
@@ -243,9 +243,8 @@ def test_large_input_gates_with_normal_or_zero_steps_keep_dx_finite_interpreted(
 def test_a_decaying_skip_cancelling_large_input_keeps_dx_finite_interpreted(request):
     """`large_input_gates_keep_dx_finite` with `A = -3` decaying the skip-cancelling state, over the draws its
     mark declares (`map_judge.marked_seeds`): at 40 its ratio's interval was wider than check 1 resolves on a
-    GH200 and an A100 (pooled 1.283 in [0.758, 2.321], the main tiers at 448d44837 sm90 and 638cc3cb2 a100),
-    at 192 green (M-JS-306 on a GH200; rows 10579, 10701), in map tasks of 48 (whole, a CI task's 126 s past
-    its group's 120, row 13748)."""
+    GH200 and an A100, at 192 green on a GH200 (rows 10579, 10701), in map tasks of 48 (whole, it exceeds
+    a task's budget, row 13748)."""
     large_input_gates_keep_dx_finite("decaying skip cancelling", marked_seeds(request))
 
 
@@ -296,8 +295,8 @@ FORKED = {
 so no device-bound JAX array lives in a GPU check-1 arm's closure across CPU prepare and GPU run (row 15041):
 two rows of three documents from one given state each, laid from chunks' edges."""
 FORKED_SEEDS = {"shared and chained": 8, "a slot a given state": 16}
-"""Each forked call's declared check-1 draws, sized by `seeds_for` (DEW_CHECK1_QUALIFY on armada at
-77138132fd: 8 and 16; the slot's given state at 8 was too few to resolve its interval)."""
+"""Each forked call's declared check-1 draws, sized by `seeds_for` (DEW_CHECK1_QUALIFY: 8 and 16; the
+slot's given state at 8 was too few to resolve its interval)."""
 
 
 def _forked(layout: str) -> Forked:
@@ -648,7 +647,7 @@ def the_layer_is_as_exact_under_the_template(packed: bool, held: str | None, *, 
                     seeds=FEWEST_SEEDS, truth_fn=jax.jit(with_gradients(run(truth, template=False))))
 
 
-# Every draw in one task: its setup and compiles 97 cold CPU-s, a draw 9 (REC-inv-a-pertask-*-0a991055).
+# Every draw in one task: its setup and compiles outweigh its draws.
 @pytest.mark.check1_shards(seeds=8, per_task=8)
 def test_a_mamba_layer_is_as_exact_under_the_template_interpreted():
     """`the_layer_is_as_exact_under_the_template` over one row."""
@@ -845,7 +844,7 @@ def test_a_routed_forked_training_step_compiles_spill_free(target):
     the template named) compiled for an A100 and an H100: its config the template's derived one
     (`Selective.derived`, which steps its backward's tokens down on its compile's refusal), so its backward
     spills nowhere (`mosaic_failures`), where the backward's own plan on an A100, 8 tokens at two programs,
-    spills 8 bytes (row 12905; the head review of fa36a9f8a's routed witness)."""
+    spills (row 12905)."""
     from fla_gdn_support import KernelCase
     from kernel_compile import compile_mosaic_kernels, mosaic_failures
 
@@ -1049,9 +1048,9 @@ def test_a_short_ragged_inference_call_derives_a_config_it_may_take(generation_n
 def test_the_forward_chunk_hides_latency_as_its_family_does(generation_name):
     """The forward's derived chunk on each GPU's facts at Mamba-2.8B's 2,048 tokens: on an A100 (mma.sync,
     latency hidden by resident warps) no shorter chunk holds more of its programs a multiprocessor by their
-    shared memory (at 64 tokens it held one, its forward 1.91 ms against 1.32 at 32's three,
-    REC-m6-pins-a100-96f2d061); on a GH200 (a producer warpgroup, its loads in flight in its ring) the longest
-    chunk its block's ring holds (1.106 ms at 64 against 1.141 at 32, REC-m6-chunk-ab-gh200-af4ac72c)."""
+    shared memory (at 64 tokens it held one, its forward slower than at 32's three); on a GH200 (a producer
+    warpgroup, its loads in flight in its ring) the longest chunk its block's ring holds (64 faster than
+    32)."""
     from dew.nn.kernels.templates import resources
 
     target = generation.gpu_target(generation_name)
