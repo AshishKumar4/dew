@@ -32,7 +32,7 @@ from flax import linen as nn
 
 from .attention_residuals import DepthAttention, depth_read
 from .dense import watched_or_owned
-from .derivatives import portable_formed
+from .derivatives import Realization, Statement, bind
 from .flops import projection_flops
 from .norms import unweighted_rmsnorm
 from .precision import at_least_fp32, computed_dot
@@ -158,9 +158,9 @@ def merged_sites(merges: Sequence[CrossPassMerge], read: jax.Array | tuple[jax.A
         return tuple(merge(each, bank) for each, merge in zip(reads, merges, strict=True))
 
     # The read's and the bank's cotangents leave only with the merges' parameters' gradients formed, their
-    # states recomputed from their operands in the reverse mode (`portable_formed`): XLA otherwise puts the
-    # controllers' low-rank products' and the depth queries' gradients off to the step's end, holding those
-    # states live across layers and an exit-gated loop's unrolled passes (row 11713).
+    # states recomputed from their operands in the reverse mode (a launch of its meaning, `bind`): XLA
+    # otherwise puts the controllers' low-rank products' and the depth queries' gradients off to the step's
+    # end, holding those states live across layers and an exit-gated loop's unrolled passes (row 11713).
     def merged(reads, bank, parameters):
         wide = at_least_fp32(reads[0].dtype)
         queries = jnp.stack([scale.astype(wide) * kernel[:, 0].astype(wide)
@@ -170,7 +170,8 @@ def merged_sites(merges: Sequence[CrossPassMerge], read: jax.Array | tuple[jax.A
         return tuple(_merged(each, mixed[:, :, site], controller, spec, eps)
                      for site, (each, (_, _, *controller)) in enumerate(zip(reads, parameters, strict=True)))
     parameters = tuple((merge.depth.scale, merge.depth.kernel, *merge.controller()) for merge in merges)
-    return portable_formed(merged)(reads, bank, parameters)
+    return bind(Statement("test_a_portable_formed_rule_holds_every_order", meaning=merged),
+                Realization(merged, launch=True))(reads, bank, parameters)
 
 
 def _merged(read: jax.Array, mixed: jax.Array, controller, spec: CrossPass, eps: float) -> jax.Array:

@@ -48,11 +48,11 @@ from dew.algebra import tangents
 from dew.nn.derivative_kinds import Protected
 from dew.nn.derivatives import (
     Realization,
+    Reverse,
     Statement,
     bind,
     bound_span,
     contracted,
-    declared_derivative,
     declared_tangent,
     surrogate,
     with_gradients_formed_at,
@@ -975,7 +975,6 @@ def _summed_wide(product: Callable, preferred_element_type, *operands, counts: i
     platform's choice (`platform_dependent`), the plain product where its result is wider than float32 or
     its library states its derivative; its last `counts` operands multiply nothing (`float64_sum`).
     `traced`, the product's program where its caller traced it (`ragged`'s), else traced here."""
-    from dew.nn.kernels.generation import linear_tangent
 
     narrow = functools.partial(product, preferred_element_type=preferred_element_type)
     traced = jax.make_jaxpr(narrow)(*operands) if traced is None else traced
@@ -1011,9 +1010,8 @@ def _summed_wide(product: Callable, preferred_element_type, *operands, counts: i
             return tuple(transposed(index) for index in live)
 
     # Forward mode differentiates `summed` as it traces, inside its scope; reverse mode runs `pulled`.
-    wide = contracted("test_a_wide_cpu_sum_of_products_holds_every_order")(
-        linear_tangent(lambda *operands: (summed(*operands), ()), pulled, summed, live_cotangents=True,
-                       kind=Protected()))
+    wide = bind(Statement("test_a_wide_cpu_sum_of_products_holds_every_order", meaning=summed),
+                Realization(summed, pulled=pulled))
     return jax.lax.platform_dependent(*operands, cpu=wide, default=narrow)
 
 
@@ -1899,15 +1897,16 @@ def _summed_once_value(values, products):
     return compensated_total((total, carried), total)
 
 
-def _summed_once_tangent(primals, tangents):
-    (values, products), (value_tangents, product_tangents) = primals, tangents
-    terms = [*value_tangents, *(left_tangent * right + left * right_tangent for (left, right), (
-        left_tangent, right_tangent) in zip(products, product_tangents, strict=True))]
-    return _summed_once_value(values, products), sum(terms[1:], terms[0])
+def _summed_once_meaning(values, products):
+    """The sum `_summed_once_value` rounds once, as written: each value, then each product, added in turn."""
+    terms = [*values, *(left * right for left, right in products)]
+    return sum(terms[1:], terms[0])
 
 
-_summed_once = contracted("test_the_precision_seams_hold_every_order")(
-    declared_tangent(Protected(), _summed_once_value, _summed_once_tangent))
+_summed_once = bind(Statement("test_the_precision_seams_hold_every_order", meaning=_summed_once_meaning),
+                    Realization(_summed_once_value, intercepted=False))
+"""The sum of `values` and `products` rounded once (`_summed_once_value`), its derivatives JAX's of the sum
+as written (`_summed_once_meaning`)."""
 
 def _rounded(x: jax.Array, dtype: Dtype) -> jax.Array:
     """The value `x` takes in `dtype`, held in `x`'s own dtype (`rounded_operand`'s value).
@@ -2059,7 +2058,7 @@ def bf16_dot_general(lhs: jax.Array, rhs: jax.Array, dimension_numbers) -> jax.A
     algorithm states the arithmetic: the operands rounded to bf16 (to nearest even), each product
     exact and summed in fp32 to an fp32 result. Backward, the cotangent rounds to bf16 once and each
     operand's gradient is the same product of it and the other operand, held in the operand's dtype;
-    forward mode takes the product's own tangent (`linear_tangent`). The one product Dew runs at
+    forward mode takes the product's own tangent (`bind`'s stated reverse). The one product Dew runs at
     that algorithm: the dot family's (`float32_dot_general`, `float32_einsum`) and a bf16 head's.
 
     Its operands are bf16 arrays multiplied at the default precision, whatever a scope configures
@@ -2071,7 +2070,6 @@ def bf16_dot_general(lhs: jax.Array, rhs: jax.Array, dimension_numbers) -> jax.A
     operands under the algorithm missed too, at the default precision and at the highest. With bf16
     operands and no algorithm every shape was exact (node receipts SF-a100-tie-probe3 and 4). A
     one-token tile of the chunked head and a one-row decode are such dots."""
-    from .kernels.generation import linear_tangent
 
     (lhs_contracting, rhs_contracting), (lhs_batch, rhs_batch) = dimension_numbers
     numbers = ((tuple(lhs_contracting), tuple(rhs_contracting)), (tuple(lhs_batch), tuple(rhs_batch)))
@@ -2096,8 +2094,9 @@ def bf16_dot_general(lhs: jax.Array, rhs: jax.Array, dimension_numbers) -> jax.A
 
         return jax.lax.platform_dependent(lhs, rhs, cpu=widened, default=native)
 
-    def pulled(saved, operands, cotangent):
-        """Each operand's cotangent: the product's transpose to it over the cotangent rounded to bf16. No
+    def pulled(saved, operands, cotangent, live):
+        """The cotangents of the operands at `live`, those a reverse pass differentiates (a frozen
+        operand's never formed): the product's transpose to each over the cotangent rounded to bf16. No
         barrier: which operand is a parameter is its caller's to know, a projection's own reverse mode over
         it tying its kernel's gradient (`projections.dot_general`). A vocabulary head's (`head_product`,
         `head_dot_general`) takes none: XLA forms its table's gradient beside the states' with nothing put
@@ -2120,20 +2119,18 @@ def bf16_dot_general(lhs: jax.Array, rhs: jax.Array, dimension_numbers) -> jax.A
 
             return jax.vjp(along, operands[side])[1](rounded.astype(cotangent.dtype))[0]
 
-        pulled = [transposed(side) for side in (0, 1)]
         # Each operand's cotangent placed as the operand is (a transpose formed against the other operand's
         # own placement lands on it, the confirm review of row 12225's bilateral split).
         # An operand holding a sum still to take keeps the cotangent JAX's rules place (`holds_sum`).
-        return tuple(part if holds_sum(operand) or (placed := explicit_spec(operand)) is None
+        return tuple(part if holds_sum(operands[side]) or (placed := explicit_spec(operands[side])) is None
                      else jax.sharding.reshard(part, placed)
-                     for part, operand in zip(pulled, operands, strict=True))
+                     for side, part in ((side, transposed(side)) for side in live))
 
     def forward(lhs, rhs):
         return typed(lhs, rhs, numbers)
 
-    return contracted("test_a_bf16_dot_holds_every_order")(
-        linear_tangent(lambda lhs, rhs: (forward(lhs, rhs), ()), pulled, forward,
-                       kind=Protected()))(lhs, rhs)
+    return bind(Statement("test_a_bf16_dot_holds_every_order", meaning=forward),
+                Realization(forward, pulled=pulled))(lhs, rhs)
 
 
 def _transposed(cotangent, operands, numbers, side: int, product) -> jax.Array:
@@ -2205,14 +2202,14 @@ def at_precision[Output](precision: jax.lax.PrecisionLike, parameters: tuple[int
             with jax.default_matmul_precision(name):
                 return with_gradients_formed_at(tuple(pullback(cotangent)), parameters)
 
-        # A protected span: the precision it holds is the kernels' own, which no rewrite may change.
-        @contracted("test_a_default_precision_call_holds_every_order_it_takes")
-        @functools.partial(declared_derivative, Protected(), forward=forward, backward=backward)
         def run(*args):
             with jax.default_matmul_precision(name):
                 return fn(*args)
 
-        return run
+        # A protected span: the precision it holds is the kernels' own, which no rewrite may change; its
+        # reverse mode a law of its own, the call's pullback run under that precision.
+        return bind(Statement("test_a_default_precision_call_holds_every_order_it_takes",
+                              law=Reverse(forward, backward)), Realization(run, kind=Protected()))
     return held
 
 
