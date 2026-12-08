@@ -417,7 +417,9 @@ def _check_joint(closed: jcore.Jaxpr, widths: Sequence[int], accurate: bool, *,
                  saturating: bool = True) -> list[bool]:
     """Compare program outputs against declared outputs in canonical form `closed`, falling back to e-graph
     saturation under `rules.admitted(accurate)` only when no candidate matches directly."""
-    written = [_atom_key(atom) for atom in closed.jaxpr.outvars]
+    # Each output as its value: the variable itself, or a literal's value.
+    written = [terms.literal_key(atom) if isinstance(atom, jcore.Literal) else atom
+               for atom in closed.jaxpr.outvars]
     shared, program_at = [], 0
     declared_at = sum(widths)
     for width in widths:
@@ -494,11 +496,6 @@ def _equalities(index: fusion.Index, spans: Sequence[tuple[Candidate, tuple[int,
                         saturating=saturating)
 
 
-def _atom_key(atom) -> Hashable:
-    """An output of a canonical program as its value: the variable itself, or a literal's value."""
-    return terms.literal_key(atom) if isinstance(atom, jcore.Literal) else atom
-
-
 _DECLARATIONS: collections.OrderedDict[Hashable, Held[Callable]] = collections.OrderedDict()
 """Each declaration traced once (`_declaration`), by its call, its choices and its operands' types, the latest
 `fusion.DECISIONS_HELD` held: every norm of a stack weighs the same declaration."""
@@ -540,18 +537,14 @@ def _window(index: fusion.Index, places: Sequence[int], inputs: Sequence[jcore.V
     """The equations at `places` as a function of the body's constants they read, then `inputs`, making
     `outputs`, and those constants' values: its constants passed as its leading arguments, as a program
     closing over them computes them."""
-    held = [var for var in index.consts if _reads(index, places, var)]
+    reading = set(places)
+    held = [var for var in index.consts if index.readers[var] & reading]
     win_debug = (index.jaxpr.debug_info._replace(arg_names=None, result_paths=None)
                  if index.jaxpr.debug_info is not None
                  else jcore.DebugInfo("algebra_recognize", "window", None, None))
     window = jcore.Jaxpr([], [*held, *inputs], list(outputs), [index.jaxpr.eqns[place] for place in places],
                          debug_info=win_debug)
     return jcore.jaxpr_as_fun(jcore.Jaxpr(window, [])), [index.consts[var] for var in held]
-
-
-def _reads(index: fusion.Index, places: Sequence[int], var: jcore.Var) -> bool:
-    """Whether an equation at `places` reads `var`."""
-    return bool(index.readers[var] & set(places))
 
 
 def _forward(index: fusion.Index, var: jcore.Var, reach: int = REACH) -> dict[jcore.Var, int]:
@@ -654,12 +647,6 @@ def _extras(index: fusion.Index, row: jcore.Var | Sequence[jcore.Var], output: j
                     return None
                 frontier.extend(atom for atom in eqns[place].invars if isinstance(atom, jcore.Var))
     return list(extras)
-
-
-def _constant(index: fusion.Index, var: jcore.Var) -> bool:
-    """Whether `var` is made from the body's constants and literals alone (a mask of iotas, a table it
-    closed over): read from the body's constant values, found once a body (`_constants`)."""
-    return var in _constants(index)
 
 
 def _constants(index: fusion.Index) -> frozenset[jcore.Var]:
@@ -957,14 +944,15 @@ def _summed_rows(index: fusion.Index, anchor: jcore.Var) -> list[jcore.Var]:
 
 def _sources(index: fusion.Index, var: jcore.Var, reach: int) -> list[jcore.Var]:
     """`var` and the values it is made from by up to `reach` equations of one operand each (a scale by a
-    constant, a cast, a layout), farthest first."""
-    chain, current = [var], var
+    constant, a cast, a layout), farthest first: a value made from the body's constants and literals alone (a
+    mask of iotas, a table it closed over, `_constants`) none of them."""
+    chain, current, constants = [var], var, _constants(index)
     for _ in range(reach):
         place = index.producer.get(current)
         if place is None:
             break
         operands = list(dict.fromkeys(atom for atom in index.jaxpr.eqns[place].invars
-                                      if isinstance(atom, jcore.Var) and not _constant(index, atom)))
+                                      if isinstance(atom, jcore.Var) and atom not in constants))
         if len(operands) != 1:
             break
         current = operands[0]

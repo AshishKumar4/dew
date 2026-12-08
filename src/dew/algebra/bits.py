@@ -923,7 +923,6 @@ def encoded[Words: (np.ndarray, jax.Array)](x: Words, minifloat: Minifloat, xp=j
     return code | sign << word(minifloat.width - 1)
 
 
-
 def encode_form(minifloat: Minifloat) -> BitForm:
     """`encoded`'s instruction form for `minifloat`, a word to its code: the reference traced into the
     vocabulary and superoptimized (`tools/superoptimize_bits.py`: each window of up to three steps replaced
