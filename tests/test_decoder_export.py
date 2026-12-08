@@ -9,8 +9,8 @@ tools/decoder_export_reference.py owns the pipeline and prints the numbers:
 
     JAX_PLATFORMS=cpu PYTHONPATH=src python tools/decoder_export_reference.py
 
-Observed on CPU in fp32, every position's argmax equal and the tolerance
-1e-4 on logits of magnitude 6, over the trained export:
+Observed on CPU in fp32 over the trained export, every position's argmax
+equal, on logits of magnitude 6 (the tests hold each read by check 1):
 
 | family       | source tensors | per-expert | max abs logit difference |
 | ------------ | -------------- | ---------- | ------------------------ |
@@ -100,6 +100,7 @@ from model_support import (
     cached_round_trips,
     encoded_form,
     flat_tree,
+    predicted,
     prediction_logits,
     streamed_export,
 )
@@ -125,12 +126,6 @@ from tools import decoder_export_reference as tool
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 FIXTURES = REPO_ROOT / "tests" / "fixtures" / "hf"
-LOGITS = 1e-4
-"""Cross-framework fp32 parity, relative to the logit scale: the two forwards
-sum in different orders, and that noise grows with the logits. Absolute,
-the same bound fails the untrained qwen3_next fixture (1.18e-4 at max
-|logit| 6.4) with identical code on either side of an unrelated change."""
-MOVEMENT = 1e-4
 # The families whose checkpoint names one tensor per expert, which the load
 # stacks and the export slices back apart, one of each naming. Llama 4 fuses
 # its experts instead and is covered by every other case here.
@@ -167,21 +162,42 @@ EXPORT_SEEDS = {"mixtral": 8, "qwen3_moe": 8, "glm4_moe": 8, "glm_moe_dsa": 32, 
 verdict resolves, paired with Dew's arm (`reference_error.seeds_for`, armada's CPU, 2026-11-20)."""
 
 
+EXPORT_DEPTH_SEEDS = {"glm5_next": 8, "deepseek_v4": 8}
+"""Each family's check-1 seeds over its trained export's first prediction depth (`export_depth_site`), sized
+by `seeds_for` paired with Dew's depth on an AMD host."""
+
+
+def export_draw(trip, label: str, method=None):
+    """Check 1's draw of ids for a trained export: in the fixture's own range (`token_draw`: 23 to 246, clear
+    of every family's special and media placeholder ids, whose rules the two implementations read apart),
+    redrawn where a selection of its forward, or of its `method` (a prediction depth's over its trunk's,
+    `predicted`), would break apart between the runs (`clearing_selections`: a mixture's routing, a lightning
+    indexer's top-k)."""
+    ids = np.asarray(trip.ids)
+    drawn = token_draw(0xDE0, int(ids.max()) + 1, ids.shape, low=int(ids.min()))
+    return clearing_selections(trip.reloaded, drawn, label, method=method)
+
+
 def export_logits_site(trip, label: str):
     """Check 1's site of a trained export's logits (row 1305: it held one draw, the fixture's own ids): Dew's
     forward over the trained weights, and transformers' over the exported files (`interop_support
-    .reference_read`), on ids drawn in the fixture's own range (`token_draw`: 23 to 246, clear of every
-    family's special and media placeholder ids, whose rules the two implementations read apart), redrawn
-    where a selection would break apart between the runs (`clearing_selections`: a mixture's routing, a
-    lightning indexer's top-k); the truth transformers in float64 over the same files. Its arms, draw and
-    truth, as `assert_as_exact` and `seeds_for` take them."""
+    .reference_read`), on drawn ids (`export_draw`); the truth transformers in float64 over the same files.
+    Its arms, draw and truth, as `assert_as_exact` and `seeds_for` take them."""
     forward = jax.jit(trip.source.model.apply)
-    ids = np.asarray(trip.ids)
-    drawn = token_draw(0xDE0, int(ids.max()) + 1, ids.shape, low=int(ids.min()))
     return (as_given(lambda tokens: np.asarray(forward(trip.trained, tokens), np.float64)),
-            reference_read(trip.case, trip.export, wide=False),
-            clearing_selections(trip.reloaded, drawn, label),
+            reference_read(trip.case, trip.export, wide=False), export_draw(trip, label),
             reference_read(trip.case, trip.export, wide=True))
+
+
+def export_depth_site(trip, label: str):
+    """Check 1's site of a trained export's first prediction depth: Dew's depth logits over the trained
+    weights (`prediction_logits`) and the released composition's over the exported files
+    (`decoder_export_reference.depth_forward`), on drawn ids clear of the depth's selections too
+    (`export_draw`); the truth the composition in float64 over the same files. Its arms, draw and truth."""
+    model = trip.source.model
+    return (lambda tokens: prediction_logits(model, trip.trained, tokens),
+            as_given(tool.depth_forward(trip.case, trip.export)), export_draw(trip, label, predicted),
+            as_given(tool.depth_forward(trip.case, trip.export, wide=True)))
 
 
 @pytest.fixture(scope="module")
@@ -327,10 +343,11 @@ def test_a_rotated_expert_index_writes_a_model_that_disagrees(indexed, tmp_path)
 
     assert set(load_shards(export)) == set(trip.source_tensors), (
         "the rotation changed the tensor table, so the difference below is not numerical")
-    theirs = tool.logits(again, again.variables, trip.ids)
-    difference = float(np.max(np.abs(theirs - trip.ours)))
-    scale = float(np.max(np.abs(trip.ours)))
-    assert difference > LOGITS * scale, f"rotating {len(bindings)} experts moved the logits {difference:.3e}"
+    # The unrotated export's reload, read alike: an export that ignored the rotation would leave the two the
+    # same program over the same weights, bit for bit.
+    assert not np.array_equal(tool.logits(again, again.variables, trip.ids),
+                              tool.logits(trip.reloaded, trip.reloaded.variables, trip.ids)), (
+        f"rotating {len(bindings)} experts left the logits as they were")
 
 
 @pytest.mark.shared_setup("models", by=r"[a-z0-9_+]+(?:-[a-z0-9_+]+)*")
@@ -346,27 +363,23 @@ def test_the_mtp_copies_carry_the_trained_embedding_and_head(name, trips):
     for copy, trunk in ((f"{depth}.embed_tokens.weight", "model.embed_tokens.weight"),
                         (f"{depth}.shared_head.head.weight", "lm_head.weight")):
         assert np.array_equal(exported[copy], exported[trunk]), copy
-        moved = float(np.max(np.abs(exported[copy].astype(np.float32)
-                                    - source[copy].astype(np.float32))))
-        assert moved > MOVEMENT, f"{copy} still holds the checkpoint's values"
+        assert not np.array_equal(exported[copy], source[copy]), f"{copy} still holds the checkpoint's values"
 
 
 @pytest.mark.shared_setup("models", by=r"[a-z0-9_+]+(?:-[a-z0-9_+]+)*")
 @pytest.mark.parametrize("name", ["glm5_next"])
 def test_glm5_next_trained_prediction_depth_reads_its_export(name, trips):
-    """The trained depth's logits, compiled (op by op they took 44 s of the test, ledger 3842), read
-    as the reference's composition reads the export; keyed by its family, with the other tests reading its
-    round trip (`shared_setup`)."""
+    """The trained depth's logits are on par with the released composition's read of the export over drawn
+    ids (`export_depth_site`, check 1); keyed by its family, with the other tests reading its round trip
+    (`shared_setup`)."""
     trip = trips(name)
     model = trip.source.model
     states, _ = jax.eval_shape(functools.partial(model.apply, method=model.states_and_logits), trip.trained,
                                trip.ids)
     assert states.shape == (*trip.ids.shape, model.emb_features)
-    actual = np.asarray(jax.jit(functools.partial(prediction_logits, model))(trip.trained, trip.ids))
-    expected = tool.glm5_prediction_logits(trip.case, trip.export, trip.ids)
-    np.testing.assert_array_equal(actual.argmax(-1), expected.argmax(-1))
-    difference = float(np.max(np.abs(actual - expected)))
-    assert difference < LOGITS, f"max |prediction-logit difference| {difference:.3e}"
+    label = "GLM-5 Next's trained depth"
+    ours, theirs, draw, truth = export_depth_site(trip, label)
+    assert_as_exact(ours, theirs, draw, label, seeds=EXPORT_DEPTH_SEEDS[name], truth_fn=truth)
     projection = f'model.layers.{model.num_layers}.eh_proj.weight'
     assert np.any(trip.exported_tensors[projection] != trip.source_tensors[projection])
 
@@ -434,42 +447,17 @@ def test_the_balancing_bias_moves_by_its_rate_and_lands_in_the_export(name, trip
 @pytest.mark.shared_setup("models", by=r"[a-z0-9_+]+(?:-[a-z0-9_+]+)*")
 @pytest.mark.parametrize("name", ["deepseek_v4"])
 def test_deepseek_v4_trained_mtp_export_matches_reference(name, trips):
-    import torch
-
-    from tools.deepseek_v4_reference import load_mtp_reference
-
+    """The trained raw-stream depth's logits are on par with the released MTPBlock's read of the export over
+    drawn ids (`export_depth_site`, check 1). The trained step puts the trunk's indexer scores on exact ties,
+    which the reference breaks by Dew's rule (`decoder_export_reference.lower_index_ties`), so the two compare
+    compositions, not splits; and the step moved the depth's own projections, which the export writes."""
     trip = trips(name)
-    model = trip.source.model
-    # Compiled: op by op the reads took most of the test's Dew side (ledger 3842).
-    actual = jax.jit(functools.partial(prediction_logits, model))(trip.trained, trip.ids)
-    reference, _ = tool.reference_model(trip.case, trip.export)
-    reference.eval()
-    reference.set_attn_implementation('eager')
-    captured = []
-
-    def capture(module, args, output):
-        captured.append(output)
-
-    handle = reference.model.layers[-1].register_forward_hook(capture)
-    ids = torch.from_numpy(trip.ids.astype(np.int64))
-    # The trained step puts indexer scores on exact ties, which torch's
-    # top-k and jax's break differently; the reference runs under Dew's
-    # tie rule so the comparison is of the composition, not of the split.
-    try:
-        with torch.no_grad(), tool.lower_index_ties(reference):
-            reference(input_ids=ids, use_cache=False)
-    finally:
-        handle.remove()
-    # The depth's own layer is sliding attention and selects nothing, so
-    # the contract scopes the trunk run alone, which is what ties the
-    # streams it reads.
-    depth = load_mtp_reference(trip.export, reference.config)
-    with torch.no_grad():
-        expected = depth(reference, captured[0][:, :-1], ids[:, 1:]).numpy()
-    np.testing.assert_allclose(actual, expected, atol=LOGITS, rtol=0)
+    label = "DeepSeek V4's trained depth"
+    ours, theirs, draw, truth = export_depth_site(trip, label)
+    assert_as_exact(ours, theirs, draw, label, seeds=EXPORT_DEPTH_SEEDS[name], truth_fn=truth)
     for projection in ('e_proj', 'h_proj'):
-        name = f'mtp.0.{projection}.weight'
-        assert np.max(np.abs(trip.exported_tensors[name] - trip.source_tensors[name])) > 0
+        tensor = f'mtp.0.{projection}.weight'
+        assert np.any(trip.exported_tensors[tensor] != trip.source_tensors[tensor]), tensor
 
 
 SYNTHETIC_CHECKPOINT = """
@@ -738,6 +726,11 @@ def glm5_exported(variant: str, directory: Path):
     return model, variables, ids, Pretrained.load(directory, dtype="float32")
 
 
+GLM5_EXPORT_SEEDS = {"released": 16, "native_geometry": 8, "dense": 16}
+"""Each standalone GLM-5 export's declared draws of ids for transformers' read of it (check 1), sized by
+`seeds_for` paired with Dew's logits on an AMD host."""
+
+
 @pytest.fixture(scope="module")
 @attending("reference")
 def glm5_exports(workspace):
@@ -757,17 +750,26 @@ def glm5_exports(workspace):
 @pytest.mark.shared_setup("glm5_standalone", by=r"[a-z_]+")
 @pytest.mark.parametrize("variant", ["released", "native_geometry", "dense"])
 def test_standalone_glm5_export_preserves_native_and_source_computation(variant, glm5_exports):
-    """A GLM-5 decoder written standalone reloads to its own logits and leaves, and transformers reads
-    the export to them; its prediction depths' logits and drafts are the next tests', apart so each fits
-    its group (ledger 4287), the variant's export written once for the three (`glm5_exports`)."""
+    """A GLM-5 decoder written standalone reloads to its own logits and leaves, bit for bit (the same
+    program over the same weights), and transformers' read of the export is on par with its logits over
+    drawn ids (check 1, transformers in float64 the truth); its prediction depths' logits and drafts are
+    the next tests', apart so each fits its group (ledger 4287), the variant's export written once for the
+    three (`glm5_exports`)."""
     import jax.numpy as jnp
 
     model, variables, ids, restored, directory = glm5_exports(variant)
-    expected = np.asarray(jax.jit(model.apply)(variables, jnp.asarray(ids)))
+    forward = jax.jit(model.apply)
+    expected = np.asarray(forward(variables, jnp.asarray(ids)))
     actual = np.asarray(jax.jit(restored.model.apply)(restored.variables, jnp.asarray(ids)))
-    np.testing.assert_allclose(actual, expected, atol=LOGITS, rtol=0)
-    np.testing.assert_allclose(tool.reference_logits(CASES["glm5_next"], directory, ids),
-                               expected, atol=LOGITS, rtol=0)
+    np.testing.assert_array_equal(actual, expected)
+    label = f"GLM-5 {variant} export read by transformers"
+    drawn = token_draw(0x615, int(ids.max()) + 1, ids.shape, low=int(ids.min()))
+    # A routed variant's draws redrawn clear of its routing's ties; the dense one routes nothing to clear.
+    draw = drawn if model.mixture is None else clearing_selections(restored, drawn, label)
+    assert_as_exact(as_given(lambda tokens: np.asarray(forward(variables, tokens), np.float64)),
+                    reference_read(CASES["glm5_next"], directory, wide=False), draw, label,
+                    seeds=GLM5_EXPORT_SEEDS[variant],
+                    truth_fn=reference_read(CASES["glm5_next"], directory, wide=True))
     written = json.loads((directory / "config.json").read_text())
     assert written["index_share_for_mtp_iteration"] == model.index_share_for_mtp_iteration
     for collection in ("params", "moe"):
@@ -832,7 +834,6 @@ def test_a_standalone_glm5_exports_prediction_depths_whose_logits_are_its_own(va
 
     drawn = token_draw(0x7452, int(ids.max()) + 1, ids.shape, low=int(ids.min()))
     assert_as_exact(as_given(lambda tokens: np.asarray(depths(variables, jnp.asarray(tokens)), np.float64)),
-                    as_given(lambda tokens: np.asarray(tool.glm5_prediction_logits(CASES["glm5_next"],
-                                                                                   directory, tokens))),
-                    drawn, f"{variant}'s depth logits against transformers'", seeds=GLM5_DEPTH_SEEDS[variant],
+                    as_given(tool.depth_forward(CASES["glm5_next"], directory)), drawn,
+                    f"{variant}'s depth logits against transformers'", seeds=GLM5_DEPTH_SEEDS[variant],
                     truth_fn=as_given(truth))

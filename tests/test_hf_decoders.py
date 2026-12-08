@@ -6,38 +6,28 @@ produce the same logits. tools/hf_reference.py writes the fixtures under torch
 and transformers (the reference), including two tiny random-weight checkpoints
 whose logits are committed, so the comparison runs in CI without a download.
 
-Tolerances and the differences actually observed, fp32 on CPU:
+What each tiny fixture exercises. A family transformers builds is on par with transformers' own class
+run in the test over drawn ids (check 1, `test_fp32_logits_match_the_reference_implementation`); a
+family it does not build states its tolerance and the difference observed, fp32 on CPU:
 
-- gemma-tiny  : max |logit difference| 4.77e-06, tolerance 1e-4, logits up to
-  7.0; Gemma 1 with hidden_act 'gelu', the erf form.
-- gemma2-tiny : max |logit difference| 4.05e-06, tolerance 1e-4, logits up to
-  10; alternating sliding and full layers, the sandwich norms without q/k
-  norms, and the attention softcap at 5, which moves the logits by 1.45.
-- mistral-tiny: max |logit difference| 6.44e-06, tolerance 1e-4.
-- qwen2-tiny  : max |logit difference| 8.39e-06, tolerance 1e-4, logits up to
-  6.7; biased q/k/v over a bias-free o_proj, with a window from layer 1 on.
-- mixtral-tiny: max |logit difference| 2.32e-06, tolerance 1e-4, logits up
-  to 4.4 in magnitude; the released per-expert w1/w2/w3 tensors stack.
-- qwen3-moe-tiny: max |logit difference| 2.86e-06, tolerance 1e-4, logits up
-  to 4.1; one routed layer of three between two dense ones, with
-  norm_topk_prob off (renormalising moves the logits by 0.38).
-- olmo3-tiny  : max |logit difference| 4.77e-06, tolerance 1e-4, logits up to
-  6.2; the post-norm block, q/k norms over the whole projection and three
-  sliding layers to one full (per-head norms of the same scale miss by 0.1).
-- olmo3-yarn-tiny: max |logit difference| 4.53e-06, tolerance 1e-4, logits
-  up to 5.5; allenai/Olmo-3-1025-7B's rope_scaling record (yarn, factor 8
-  off 8192 pretraining positions, the explicit attention_factor) on the one
-  full-attention layer of its 3:1 pattern, the three sliding layers plain
-  at rope_theta. Plain rope everywhere misses by 0.35, the same YaRN on
+- gemma-tiny  : Gemma 1 with hidden_act 'gelu', the erf form.
+- gemma2-tiny : alternating sliding and full layers, the sandwich norms without q/k norms, and the
+  attention softcap at 5, which moves the logits by 1.45.
+- mistral-tiny: the plain Mistral block.
+- qwen2-tiny  : biased q/k/v over a bias-free o_proj, with a window from layer 1 on.
+- mixtral-tiny: the released per-expert w1/w2/w3 tensors stack.
+- qwen3-moe-tiny: one routed layer of three between two dense ones, with norm_topk_prob off
+  (renormalising moves the logits by 0.38).
+- olmo3-tiny  : the post-norm block, q/k norms over the whole projection and three sliding layers to
+  one full (per-head norms of the same scale miss by 0.1).
+- olmo3-yarn-tiny: allenai/Olmo-3-1025-7B's rope_scaling record (yarn, factor 8 off 8192 pretraining
+  positions, the explicit attention_factor) on the one full-attention layer of its 3:1 pattern, the
+  three sliding layers plain at rope_theta. Plain rope everywhere misses by 0.35, the same YaRN on
   every layer by 1.70, and an attention_factor of 1 by 0.35.
-- llama31-tiny: max |logit difference| 9.89e-06, tolerance 1e-4, logits up to
-  6.4; Llama 3.1's rope_scaling (factor 8 over 64 pretraining positions, so
-  the ramp moves 7 of 8 pairs), and plain rope on the same weights misses
-  by 4.4.
-- qwen3-tiny  : max |logit difference| 8.3e-06, tolerance 1e-4
-- gemma3-tiny : max |logit difference| 3.3e-06, tolerance 1e-4
-- llama-tiny  : max |logit difference| 6.1e-06, tolerance 1e-4 (untied head,
-  biased projections)
+- llama31-tiny: Llama 3.1's rope_scaling (factor 8 over 64 pretraining positions, so the ramp moves 7
+  of 8 pairs), and plain rope on the same weights misses by 4.4.
+- qwen3-tiny, gemma3-tiny: the plain blocks.
+- llama-tiny  : an untied head and biased projections.
 - Qwen3-0.6B  : max |top-32 logit difference| 1.4e-04, mean 1.2e-05, tolerance
   5e-3, and the argmax of all 48 positions equal. The larger residue is 28
   layers of a real checkpoint accumulating fp32 rounding, not a different
@@ -48,12 +38,12 @@ Tolerances and the differences actually observed, fp32 on CPU:
   tiny config with every Gemma 4 gap at once: partial rotary, mixed head
   dims, double-wide MLP, KV sharing, per-layer inputs and the values norm.
   The logit cap is absent because the text path never reads it.
-- deepseek-v3-tiny : max |logit difference| 4.4e-06, tolerance 1e-4. MLA
-  with q and kv LoRA, the released YaRN spelling, a dense layer over a
-  routed one with a shared expert, the group limit and the balancing bias.
-- deepseek-v32-tiny: max |logit difference| 3.6e-06, tolerance 1e-4. The
-  same over the sparse indexer; the dense mixer on the same weights differs
-  from the fixture by 3.8, so the fixture is the sparse model.
+- deepseek-v3-tiny : MLA with q and kv LoRA, the released YaRN spelling, a dense layer over a routed one
+  with a shared expert, the group limit and the balancing bias.
+- deepseek-v32-tiny: the same over the sparse indexer; the dense mixer on the same weights differs from
+  the fixture by 3.8, so the fixture is the sparse model.
+- kimi-k2-tiny, mimo-v2-flash-tiny: their releases' routing and attention at toy width
+  (tools/hf_reference_b.py, tools/hf_reference.py).
 - qwen35-tiny : check 1's against its source over drawn ids under a YaRN
   record (tests/test_hf_family_sources.py). Three gated delta net layers and
   one gated attention layer with a sliced quarter-head rope.
@@ -120,6 +110,7 @@ from flax import linen as nn
 from interop_support import (
     assert_decodes_as_it_scores,
     fixture_ids,
+    reference_read,
     respelled,
     transformers_arms,
     transformers_model,
@@ -128,7 +119,7 @@ from model_support import attending, flat_tree, llada_draw, llada_fields, predic
 from reference_error import ahead_arm, as_given, assert_as_exact, declared_seeds, recording
 
 from dew.interop import Pretrained, PretrainedDecoder
-from dew.interop.hf_decoders import translate_config, translate_weights
+from dew.interop.hf_decoders import translate_config
 from dew.registry import models
 from dew.training import TrainerAdvanced
 
@@ -143,17 +134,10 @@ TINY = ("qwen3-tiny", "gemma3-tiny", "llama-tiny", "mistral-tiny", "qwen2-tiny",
 # A multi-head GPTBigCode's record is GPT-2's, so a weight translation from
 # the record alone reads GPT-2's Conv1D layout; the loader names the source's
 # family, which `test_fp32_logits_match_the_reference_implementation` holds to the reference.
-CLASSIC = ('bloom-tiny', 'gpt-neo-tiny', 'phi-tiny', 'falcon-tiny', 'falcon-mha-tiny', 'gptj-tiny',
-           'phi3-tiny', 'gpt-bigcode-tiny', 'starcoder2-tiny')
 DEEPSEEK = ("deepseek-v3-tiny", "deepseek-v32-tiny")
 ROUTED = (*DEEPSEEK, "kimi-k2-tiny", "mixtral-tiny", "qwen3-moe-tiny", "mimo-v2-flash-tiny")
 HYBRID = ("nemotron-h-tiny", "nemotron-h-moe-tiny", "nemotron-h-moe-latent-tiny")
-GEMMA4_MOE = FIXTURES / "gemma4-moe-tiny"
 REAL = FIXTURES / "qwen3-0.6b"
-
-
-def scaled_difference(ours, theirs) -> float:
-    return float(np.max(np.abs(ours - theirs)) / np.max(np.abs(theirs)))
 
 
 def fixture_config(name):
@@ -384,39 +368,6 @@ def test_a_plain_rotary_gpt_oss_exports_a_plain_record_that_reloads_to_its_logit
                                   np.asarray(model.apply(variables, ids)))
 
 
-CLASS_DEFAULTED = ("deepseek-v2-tiny", "deepseek-v3-tiny", "gpt-oss-tiny", "mistral-tiny", "mixtral-tiny",
-                   "ministral-tiny", "llama4-tiny", "modernbert-tiny", "qwen2-tiny", "qwen2-moe-tiny",
-                   "qwen3-tiny", "qwen3-moe-tiny", "gemma2-tiny", "gemma3-tiny", "olmo3-tiny", "phi3-tiny",
-                   "glm4-moe-tiny", "muse-glimmer-text-tiny")
-"""Fixtures of families whose transformers config class states their defaults."""
-_IDENTITY = frozenset({"model_type", "architectures", "transformers_version", "dtype", "torch_dtype",
-                       "auto_map", "_name_or_path"})
-
-
-def _class_fills(name):
-    """For each field of the fixture's transformers config class, what the class fills it with where
-    the fixture's config leaves it out, everything else as stated: a fixed default, or one derived
-    from the other fields (a layer pattern from the layer count). Each is a JSON value a file could
-    state."""
-    from huggingface_hub.errors import StrictDataclassClassValidationError
-    from transformers import CONFIG_MAPPING
-
-    config = fixture_config(name)
-    cls = CONFIG_MAPPING[config["model_type"]]
-    stated = {field: value for field, value in config.items() if field not in _IDENTITY}
-    fills = {}
-    for field in cls().to_dict():
-        if field in _IDENTITY or field.startswith("_"):
-            continue
-        try:
-            filled = cls(**{key: value for key, value in stated.items() if key != field}).to_dict().get(field)
-        except (ValueError, StrictDataclassClassValidationError):
-            continue  # the class refuses the config without it: there is no fill to read
-        if json.loads(json.dumps(filled, default=lambda value: None)) == filled:
-            fills[field] = filled
-    return fills
-
-
 def _translated(config):
     """The decoder a config translates to, or the refusal's kind where the translation refuses it or
     finds a field it requires missing."""
@@ -443,14 +394,13 @@ def test_a_plain_rope_scaling_clears_the_ramp_rope_parameters_names(tmp_path, na
     alone = _respelled(name, tmp_path / "alone",
                        lambda config: {**config, "rope_parameters": {**plain, "rope_theta": theta}})
     ids = np.load(FIXTURES / name / "input_ids.npy")
-    logits = [np.asarray(model.apply(variables, ids))
-              for model, variables in (fp32_decoder(conflicting), fp32_decoder(alone))]
-    np.testing.assert_array_equal(*logits)
-    reference = np.load(FIXTURES / name / "logits.npy")
-    assert not np.array_equal(logits[0], reference)
-    if name == "llama31-tiny":
-        assert np.max(np.abs(logits[0] - reference)) > 1e-3
-    else:
+    logits = [np.asarray(model.apply(variables, ids)) for model, variables in (
+        fp32_decoder(conflicting), fp32_decoder(alone), fp32_decoder(FIXTURES / name))]
+    np.testing.assert_array_equal(logits[0], logits[1])
+    # The fixture's own ramp through the same loader and program: a respelling read as the ramp computes
+    # its logits bit for bit.
+    assert not np.array_equal(logits[0], logits[2])
+    if name != "llama31-tiny":
         llama3 = {"rope_type": "llama3", "factor": 4.0, "low_freq_factor": 1.0,
                   "high_freq_factor": 4.0, "original_max_position_embeddings": 16}
         # DeepSeek's latent attention takes Llama 3.1's ramp beside YaRN's; GPT-OSS's reads YaRN alone.
@@ -463,7 +413,7 @@ def test_a_plain_rope_scaling_clears_the_ramp_rope_parameters_names(tmp_path, na
 
 
 FP32_SEEDS = 8
-"""The hybrid and classic families' declared draws of ids against transformers' logits (check 1), sized by
+"""Each family's declared draws of ids against transformers' logits (check 1), sized by
 `seeds_for` paired with Dew's logits on the CPU."""
 
 
@@ -481,27 +431,17 @@ FP32_SEEDS = 8
     'phi3-tiny',
 )])
 def test_fp32_logits_match_the_reference_implementation(name):
-    """The parity claim: transformers' logits, our logits, same weights. A hybrid or classic family's
-    are on par with transformers' run in the test from its float64 twin's over drawn ids (check 1),
-    with its argmax on the first draw; every other family's within 1e-4 of the recorded logits, with
-    their argmax."""
+    """The parity claim: transformers' logits, our logits, same weights: on par with transformers' run in
+    the test from its float64 twin's over drawn ids (check 1), with its argmax on the first draw."""
     directory = FIXTURES / name
     model, variables = fp32_decoder(directory)
-    if name in HYBRID + CLASSIC:
-        draw = fixture_ids(directory)
-        theirs, truth = transformers_arms(transformers_model(directory), causal_logits)
-        assert_as_exact(lambda ids: model.apply(variables, ids), theirs, draw, f"{name} logits",
-                        seeds=FP32_SEEDS, truth_fn=truth)
-        (ids,) = draw(0)
-        reference = theirs(ids)
-    else:
-        ids = np.load(directory / "input_ids.npy")
-        reference = np.load(directory / "logits.npy")
+    draw = fixture_ids(directory)
+    theirs, truth = reference_arms(name, directory)
+    assert_as_exact(lambda ids: model.apply(variables, ids), theirs, draw, f"{name} logits",
+                    seeds=FP32_SEEDS, truth_fn=truth)
+    (ids,) = draw(0)
     logits = np.asarray(model.apply(variables, jnp.asarray(ids, jnp.int32)))
-    if name not in HYBRID + CLASSIC:
-        difference = float(np.max(np.abs(logits - reference)))
-        assert difference < 1e-4, f"max |logit difference| {difference:.3e}"
-    assert np.array_equal(np.argmax(logits, axis=-1), np.argmax(reference, axis=-1))
+    assert np.array_equal(np.argmax(logits, axis=-1), np.argmax(theirs(ids), axis=-1))
 
 
 def causal_logits(model, ids):
@@ -509,9 +449,17 @@ def causal_logits(model, ids):
     return model(ids, use_cache=False).logits
 
 
-HYBRID_SEEDS = 8
-"""The Nemotron-H exports' declared draws of ids against transformers' logits over the fixture (check 1),
-sized by `seeds_for` paired with the export's logits on the CPU."""
+def reference_arms(name: str, directory: Path):
+    """Check 1's reference and truth over the tiny checkpoint `name` at `directory`: transformers' class as
+    its config names it, or, where transformers registers no class for its model_type (Kimi K2's), the class
+    its release names, read through that class's tensor conversion
+    (`decoder_export_reference.reference_model`)."""
+    from tools.decoder_export_reference import CASES
+
+    named = [case for case in CASES if case.fixture == name and case.reference_class is not None]
+    if named:
+        return reference_read(named[0], directory, wide=False), reference_read(named[0], directory, wide=True)
+    return transformers_arms(transformers_model(directory), causal_logits)
 
 
 def biased_qwen3(rng):
@@ -570,21 +518,6 @@ def test_a_biased_qwen3_export_carries_its_biases_into_transformers(tmp_path, rn
 MIXED = ("sliding_attention", "full_attention")
 
 
-def _diffusion_fp32(name):
-    """A tiny diffusion fixture as a model plus variables, mask id stored on
-    the model the way the backbone holds it."""
-    from safetensors.numpy import load_file
-
-    directory = FIXTURES / name
-    config = translate_config(fixture_config(name))
-    assert config["mask_token_id"] == 120
-    model = models.build("causal_transformer", config, dtype="float32")
-    assert model.mask_token_id == 120
-    variables = translate_weights(load_file(str(directory / "model.safetensors")), config)
-    return (model, variables, np.load(directory / "input_ids.npy"),
-            np.load(directory / "logits.npy"), np.load(directory / "logits_f64.npy"))
-
-
 LLADA_MOE = ('llada-moe-tiny', 'llada-moe-v2-tiny', 'llada2-tiny', 'llada21-tiny', 'llada22-tiny')
 
 
@@ -599,22 +532,6 @@ def llada_moe_source(request):
     path = FIXTURES / name / 'released.npz'
     return name, source, llada_draw(0, source.model.vocab_size)['ids'], llada_fields(name, 2, 16), (
         recording(path), declared_seeds(path)[name])
-
-
-def assert_released_logits(name, source, fields, recorded, forward, label):
-    """`forward(ids)` as exact as the release's fp32 forward over its recording's seeds (check 1), both
-    measured from the release run in float64, held through Dew's own float64 forward to the recorded
-    truth's sketch (`indexed_recording`)."""
-    from reference_error import indexed_recording, widened
-
-    stored, seeds = recorded
-    wide_model, wide_variables = source.model.clone(dtype=jnp.float64), widened(source.variables)
-    wide = jax.jit(lambda ids: {'logits': wide_model.apply(wide_variables, ids, **fields)})
-    draw, reference, truth = indexed_recording(
-        stored, name, seeds, inputs_of=lambda seed: llada_draw(seed, source.model.vocab_size),
-        truth_fn=lambda inputs: wide(inputs['ids']))
-    assert_as_exact(lambda index, inputs: {'logits': forward(inputs['ids'])}, reference, draw,
-                    f'{name} {label}', seeds=seeds, truth_fn=truth)
 
 
 def llada22_routes(source, tokens, **fields) -> dict:

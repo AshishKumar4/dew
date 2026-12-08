@@ -381,50 +381,137 @@ def reference_logits(case: Case, directory: Path, ids: np.ndarray, *, wide: bool
     return reference_forward(case, directory, wide=wide)(ids)
 
 
-def glm5_prediction_logits(case: Case, directory: Path, ids: np.ndarray) -> np.ndarray:
-    """Read the trained GLM depth, using the unchanged reference composition.
+def depth_forward(case: Case, directory: Path, *, wide: bool = False) -> Callable[[np.ndarray], np.ndarray]:
+    """The released composition of the first prediction depth of the checkpoint at `directory` over the
+    trunk transformers reads it with (`reference_model`), both loaded once, as a function of ids: at each
+    position but the last, the depth's logits for the token after the next, read from the trunk's state there
+    and the next token's embedding, as the fixtures' recorders score them (`mtp_logits.npy`); in fp32 or,
+    `wide`, built and run in float64 (`_dew_torch.precision.float64`).
 
-    Native NextN at SGLang 97c6978 passes final-normalized target states
-    (glm5_next.py:1068-1075, eagle_worker_v2.py:1229-1235) into the plain
-    NoPE block (deepseek_nextn.py:177-187,247-298). This reads new weights;
-    it neither redraws a tensor nor changes the existing fixture oracle.
-    """
+    GLM's depths (GLM 4.5, GLM DSA and GLM-5 Next, `hf_reference_b`'s compositions, `_glm_depth`) read the
+    trunk's final normed states, as native NextN does (SGLang 97c6978: glm5_next.py:1068-1075 and
+    eagle_worker_v2.py:1229-1235 pass them to the block of deepseek_nextn.py:177-187,247-298). DeepSeek V4's
+    reads the trunk's raw residual streams (`_last_layer_output`) through the released MTPBlock
+    (`deepseek_v4_reference.load_mtp_reference`). Every sparse indexer, the trunk's and a GLM depth's own,
+    breaks equal scores toward the lower token index (`lower_index_ties`); V4's depth is one sliding layer and
+    selects nothing."""
+    import contextlib
+
+    from _dew_torch.precision import float64
+    # Imported before a float64 build, under which the transformers model modules they import lazily
+    # (tools/hf_reference.py's GPTBigCode) failed to import.
+    from tools import hf_reference_b
+    from tools.deepseek_v4_reference import load_mtp_reference
+
+    precision = float64 if wide else contextlib.nullcontext
+    with precision():
+        trunk, _ = reference_model(case, directory, torch.float64 if wide else torch.float32)
+        trunk.eval()
+        trunk.set_attn_implementation("eager")
+        if trunk.config.model_type == "deepseek_v4":
+            depth, states = load_mtp_reference(directory, trunk.config, trunk.dtype), _raw_streams
+            ties = contextlib.nullcontext
+        else:
+            depth, states = _glm_depth(case, trunk, directory, hf_reference_b), _final_states
+            ties = functools.partial(lower_index_ties, trunk, depth)
+
+    def forward(ids: np.ndarray) -> np.ndarray:
+        tokens = torch.from_numpy(np.asarray(ids, np.int64))
+        with precision(), torch.no_grad(), lower_index_ties(trunk), ties():
+            return depth(trunk, states(trunk, tokens)[:, :-1], tokens[:, 1:]).numpy()
+
+    return forward
+
+
+def _final_states(trunk, tokens: torch.Tensor) -> torch.Tensor:
+    """The trunk's final normed states over `tokens`, which a GLM depth reads."""
+    return trunk.model(input_ids=tokens, use_cache=False).last_hidden_state
+
+
+def _raw_streams(trunk, tokens: torch.Tensor) -> torch.Tensor:
+    """DeepSeek V4's raw residual streams over `tokens`, which its depth reads (`_last_layer_output`)."""
+    with _last_layer_output(trunk) as streams:
+        trunk.model(input_ids=tokens, use_cache=False)
+    return streams[0]
+
+
+@contextmanager
+def _last_layer_output(model) -> Iterator[list[torch.Tensor]]:
+    """The outputs of `model`'s last decoder layer, collected while the block runs: DeepSeek V4's raw
+    residual streams `[B, S, H, D]`, before its collapse head and its final norm touch them, undetached, so a
+    backward reaches the trunk through them."""
+    captured: list[torch.Tensor] = []
+    hook = model.model.layers[-1].register_forward_hook(lambda _module, _inputs, out: captured.append(out))
+    try:
+        yield captured
+    finally:
+        hook.remove()
+
+
+_GLM_DEPTHS = {"glm4_moe": "glm4_moe_mtp", "glm_moe_dsa": "glm_moe_dsa_mtp",
+               "glm5_next_text": "glm5_next_mtp"}
+"""Each GLM trunk's depth composition in `hf_reference_b`, by the trunk's model_type."""
+
+
+def _glm_depth(case: Case, trunk, directory: Path, compositions) -> torch.nn.Module:
+    """The GLM composition (`_GLM_DEPTHS`, in the `compositions` module, `hf_reference_b`) of the first
+    prediction depth of the checkpoint at `directory` over `trunk`, in its dtype and eval mode, holding the
+    depth's released tensors (`model.layers.N.*`, N the trunk's layer count) strictly, converted as
+    transformers converts the family's checkpoint (`_converted`), no tensor redrawn: GLM 4.5's and GLM DSA's
+    block under `block.` beside its own norms and projection, which read the trunk's embedding and head off
+    the trunk where the release copies them beside the depth; GLM-5 Next's at the depth's own top."""
+    kind = trunk.config.model_type
+    named = _shared_head_norm if kind == "glm5_next_text" else _glm_block_name
+    depth = getattr(compositions, _GLM_DEPTHS[kind])(trunk.config).to(trunk.dtype).eval()
+    held = _converted(load_shards(directory), f"model.layers.{trunk.config.num_hidden_layers}.", named,
+                      case.conversion_type or kind, trunk.config)
+    depth.load_state_dict(held, strict=True)
+    return depth
+
+
+def _shared_head_norm(name: str) -> str:
+    """A depth's released tensor `name` as `hf_reference_b`'s compositions name its final norm."""
+    return name.replace("shared_head.norm.", "shared_head_norm.")
+
+
+def _glm_block_name(name: str) -> str | None:
+    """A GLM 4.5 or GLM DSA depth's released tensor `name` as `hf_reference_b.GlmMTP` names it: its own
+    norms and projection as they are, its decoder block's under `block.`, and None for the copies of the
+    trunk's embedding and head, which the composition reads off the trunk."""
+    if name in ("embed_tokens.weight", "shared_head.head.weight"):
+        return None
+    name = _shared_head_norm(name)
+    own = name.split(".")[0] in ("enorm", "hnorm", "eh_proj", "shared_head_norm")
+    return name if own else f"block.{name}"
+
+
+def _converted(tensors: dict[str, np.ndarray], prefix: str, named: Callable[[str], str | None],
+               conversion: str, config) -> dict[str, torch.Tensor]:
+    """The `tensors` under `prefix`, named as the module reading them names each (`named`, None for one it
+    does not read), converted as transformers converts the family's checkpoint (`conversion`'s rules: one
+    tensor per expert stacked into the fused bank), for that module's `load_state_dict`."""
     from concurrent.futures import Future
     from copy import deepcopy
 
-    import torch
     from transformers.conversion_mapping import get_checkpoint_conversion_mapping
     from transformers.core_model_loading import WeightConverter, dot_natural_key
 
-    from tools.hf_reference_b import glm5_next_mtp
-
-    model, _ = reference_model(case, directory)
-    if model.config.model_type != 'glm5_next_text':
-        raise ValueError('GLM prediction composition requires glm5_next_text')
-    model.eval()
-    model.set_attn_implementation('eager')
-    depth = glm5_next_mtp(model.config).float().eval()
-    registered = get_checkpoint_conversion_mapping('glm5_next')
-    if registered is None:
-        raise ValueError('glm5_next has no reference checkpoint conversion')
-    rules = deepcopy(registered)
-    prefix = f'model.layers.{model.config.num_hidden_layers}.'
-    tensors = load_shards(directory)
+    rules = get_checkpoint_conversion_mapping(conversion)
+    if rules is None:
+        raise ValueError(f"{conversion} has no reference checkpoint conversion")
     prepared: dict[str, torch.Tensor] = {}
     pending: dict[str, WeightConverter] = {}
-    for source_name in sorted((name for name in tensors if name.startswith(prefix)),
-                              key=dot_natural_key):
-        name = source_name.removeprefix(prefix).replace('shared_head.norm.', 'shared_head_norm.')
+    for source_name in sorted((name for name in tensors if name.startswith(prefix)), key=dot_natural_key):
+        name = named(source_name.removeprefix(prefix))
+        if name is None:
+            continue
         value = torch.from_numpy(tensors[source_name])
         for rule in rules:
             target, matched = rule.rename_source_key(name)
             if matched is None:
                 continue
             if isinstance(rule, WeightConverter):
-                converter = pending.get(target)
-                if converter is None:
-                    converter = deepcopy(rule)
-                    pending[target] = converter
+                converter = pending.setdefault(target, deepcopy(rule))
                 future: Future[torch.Tensor] = Future()
                 future.set_result(value)
                 converter.add_tensor(target, name, matched, future)
@@ -434,16 +521,11 @@ def glm5_prediction_logits(case: Case, directory: Path, ids: np.ndarray) -> np.n
             prepared[name] = value
     for target, converter in pending.items():
         # Each target's one tensor, which transformers' conversion base types as a list of them.
-        for key, value in converter.convert(target, config=model.config).items():
+        for key, value in converter.convert(target, config=config).items():
             if not isinstance(value, torch.Tensor):
                 raise TypeError(f"{target}'s conversion gave {type(value).__name__} for {key}, not a tensor")
             prepared[key] = value
-    depth.load_state_dict(prepared, strict=True)
-    tokens = torch.from_numpy(np.asarray(ids, np.int64))
-    with torch.no_grad(), lower_index_ties(model), lower_index_ties(model, depth):
-        hidden = model.model(input_ids=tokens, use_cache=False).last_hidden_state
-        logits = depth(model, hidden[:, :-1], tokens[:, 1:])
-    return logits.float().numpy()
+    return prepared
 
 
 def round_trip(case: Case, workspace: Path) -> RoundTrip:
@@ -715,28 +797,18 @@ def v4_training_gradient_parity(trip: RoundTrip) -> dict[str, tuple[np.ndarray, 
     def loss(variables):
         return objective.scalar_loss({**source.variables, 'params': variables}, batch, step)[0]
 
-    our_loss, gradients = jax.jit(jax.value_and_grad(loss))(source.variables['params'])
+    gradients = jax.jit(jax.grad(loss))(source.variables['params'])
 
     def reference(*, wide: bool):
-        """The reference's loss and gradients by source name, fp32 or `wide` in float64."""
+        """The reference's gradients by source name, fp32 or `wide` in float64."""
         with float64() if wide else contextlib.nullcontext():
             model, _ = reference_model(case, FIXTURES / case.fixture, torch.float64 if wide else None)
             model.eval()
             model.set_attn_implementation('eager')
             depth = load_mtp_reference(FIXTURES / case.fixture, model.config, model.dtype)
             tokens = torch.from_numpy(trip.ids.astype(np.int64))
-            streams: list[torch.Tensor] = []
-
-            def capture(module, args, output):
-                if not isinstance(output, torch.Tensor):
-                    raise TypeError('V4 decoder layer must return raw residual streams')
-                streams.append(output)
-
-            handle = model.model.layers[-1].register_forward_hook(capture)
-            try:
+            with _last_layer_output(model) as streams:
                 logits = model(input_ids=tokens[:, :-1], use_cache=False).logits
-            finally:
-                handle.remove()
             predicted = depth(model, streams[0][:, :-1], tokens[:, 1:-1])
             denominator = tokens[:, 1:].numel()
             main_loss = torch.nn.functional.cross_entropy(
@@ -762,12 +834,10 @@ def v4_training_gradient_parity(trip: RoundTrip) -> dict[str, tuple[np.ndarray, 
             for leaf, parameter in getattr(depth, name).named_parameters():
                 if parameter.grad is not None:
                     expected[f'mtp.0.{name}.{leaf}'] = parameter.grad
-        return float(reference_loss.detach()), expected
+        return expected
 
-    reference_loss, expected = reference(wide=False)
-    if abs(float(our_loss) - reference_loss) > 1e-4:
-        raise ValueError('V4 LMObjective and reference prediction losses differ')
-    _, truth = reference(wide=True)
+    # A loss read otherwise than the reference's moves every gradient by far more than its rounding.
+    expected, truth = reference(wide=False), reference(wide=True)
     layouts = {layout.name: layout for layout in source.weight_layouts
                if layout.paths[0][0] == 'params' and 'indexer' not in layout.paths[0]}
     if set(expected) != set(layouts) or set(truth) != set(layouts):

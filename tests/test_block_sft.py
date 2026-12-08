@@ -208,12 +208,6 @@ def assert_tree_equal(actual, expected):
         np.testing.assert_array_equal(left, np.asarray(right), err_msg=jax.tree_util.keystr(path))
 
 
-def assert_tree_close(actual, expected, tolerance):
-    assert jax.tree.structure(actual) == jax.tree.structure(expected)
-    for left, right in zip(jax.tree.leaves(actual), jax.tree.leaves(expected), strict=True):
-        np.testing.assert_allclose(left, right, atol=tolerance, rtol=0)
-
-
 def dataset(batch):
     rows = next(iter(batch.values())).shape[0]
     records = [{name: value[row] for name, value in batch.items()} for row in range(rows)]
@@ -261,7 +255,7 @@ def test_real_trainer_update_and_checkpoint_resume(source, tmp_path):
                       checkpoints=Checkpoints(str(tmp_path / "run"))).fit(
                           data, steps=2, checkpoint_every=1, log_every=1)
     direct = Trainer(obj, optax.sgd(0.001), key=run_key).fit(data, steps=2, log_every=1)
-    assert_tree_close(resumed.variables, direct.variables, 0)
+    assert_tree_equal(resumed.variables, direct.variables)
     assert int(resumed.updates) == 2
 
 

@@ -82,15 +82,6 @@ def drawn_prompts(salt: int, seed, count: int = 2) -> tuple[str, ...]:
     return tuple(" ".join(rng.choice(PROMPT_WORDS, size=rng.integers(1, 9))) for _ in range(count))
 
 
-def float64_logits(loaded):
-    """The logits of `loaded` (a `Pretrained`) cloned to float64, its weights widened once, as a function
-    of a draw (`drawn_ids`) run where x64 is enabled: a recorded decoder's float64 truth, which its
-    recording's sketch holds."""
-    model = loaded.model.clone(dtype=jnp.float64)
-    variables = widened(loaded.variables)
-    return lambda inputs: {"logits": model.apply(variables, jnp.asarray(inputs["input_ids"]))}
-
-
 def fixture_ids(directory: Path, mask=None, shape=None):
     """Check 1's draw over the tiny checkpoint at `directory`: a seed's ids uniform over its config's
     vocabulary in the shape of its `input_ids.npy` (or `shape`), 0 where `mask` is false (the pad its
@@ -116,35 +107,6 @@ def transformers_model(directory: Path, *, masked: bool = False, dtype: str = "f
     auto = transformers.AutoModelForMaskedLM if masked else transformers.AutoModelForCausalLM
     return auto.from_pretrained(directory, dtype=getattr(torch, dtype), attn_implementation="eager",
                                 experts_implementation="eager", **options).eval()
-
-
-def assert_exported_decoder_follows_transformers(loaded, directory: Path, draw, label: str, run,
-                                                  generating=6):
-    """A decoder `loaded` from the checkpoint at `directory / "source"` against transformers' own class
-    for it: its logits (`run(model, ids)`) on par from the float64 twin over `draw` (check 1, the draw's
-    seeds sized by `seeds_for`), its export at `directory / "export"` reloading in transformers to the
-    same logits bit for bit (both read by the same class on the same attention, so the export's weights
-    and config alone differ), and a greedy continuation of `generating` tokens from the first draw's
-    first four ids drawing the tokens transformers' generate draws, prompt and continuation both."""
-    import torch
-    from reference_error import seeds_for
-
-    from dew.sampling import Sampling, generate
-
-    reference, truth = transformers_arms(transformers_model(directory / "source"), run)
-    seeds = seeds_for(reference, draw, label, truth_fn=truth)
-    assert_as_exact(lambda ids: loaded.model.apply(loaded.variables, ids), reference, draw, label,
-                    seeds=seeds, truth_fn=truth)
-    loaded.save(directory / "export")
-    exported, source = (transformers_model(directory / name) for name in ("export", "source"))
-    ids = torch.as_tensor(np.asarray(draw(0)[0]), dtype=torch.long)
-    with torch.no_grad():
-        np.testing.assert_array_equal(run(exported, ids).numpy(), run(source, ids).numpy())
-        drawn = source.generate(ids[:1, :4], max_new_tokens=generating, min_new_tokens=generating,
-                                do_sample=False)
-    generated = generate(loaded.model, loaded.variables, np.asarray(ids[:1, :4]), generating, key=0,
-                         sampling=Sampling(temperature=0))
-    np.testing.assert_array_equal(np.asarray(generated.tokens), drawn.numpy())
 
 
 def torch_arms(reference, truth, *, widening=None):
@@ -236,18 +198,6 @@ def coder_walk(call, params, layouts):
     return walked
 
 
-def coder_draw(salt: int, operand: tuple[int, ...], outputs: tuple[tuple[int, ...], ...], *, uniform: bool):
-    """Check 1's draw of a coder walk (`coder_walk`): a channel-first operand of shape `operand`, pixels
-    uniform in [-1, 1] where `uniform` else a standard normal code, and a standard normal probe of each of
-    `outputs`' shapes, a stream of its own by `salt`."""
-    def draw(seed):
-        generator = np.random.default_rng([salt, seed])
-        given = (generator.uniform(-1, 1, operand) if uniform else generator.standard_normal(operand))
-        return ({"operand": given.astype(np.float32),
-                 "probes": tuple(generator.standard_normal(shape).astype(np.float32) for shape in outputs)},)
-    return draw
-
-
 def transformers_arms(model, run, *, source=None, twin=None):
     """Check 1's reference and truth over the transformers `model` (`torch_arms`): `run(model, *inputs)` on
     a draw's inputs as torch tensors (integers as int64), by `model` and by the float64 twin
@@ -266,36 +216,6 @@ def transformers_arms(model, run, *, source=None, twin=None):
         twin = float64_twin(model if source is None else source)
     return torch_arms(lambda *inputs: run(model, *map(tensor, inputs)),
                       lambda *inputs: run(twin, *map(tensor, inputs)))
-
-
-def peft_twin(model):
-    """A PEFT model's float64 twin (`_dew_torch.precision.float64_twin`): the same base and adapter
-    built inside `float64` by transformers' and PEFT's own builders, so every value their constructors
-    compute is float64's (the rotary tables' among them), loaded with `model`'s weights, to run inside
-    `float64` (`transformers_arms`' `twin`)."""
-    import copy
-
-    import torch
-    from peft import get_peft_model
-    from transformers import AutoModelForCausalLM
-
-    from _dew_torch.precision import float64_twin
-
-    def build():
-        config = copy.deepcopy(model.get_base_model().config)
-        base = AutoModelForCausalLM.from_config(config, dtype=torch.float64)
-        return get_peft_model(base, copy.deepcopy(model.peft_config["default"]))
-
-    return float64_twin(model, build)
-
-
-def next_token_losses(model, ids):
-    """The torch causal LM `model`'s cross entropy at each next token of `ids` in its logits' precision,
-    the per-token losses `LMObjective.token_scores` returns (a `run` of `transformers_arms`)."""
-    import torch
-
-    logits = model(ids, use_cache=False).logits
-    return torch.nn.functional.cross_entropy(logits[:, :-1].transpose(1, 2), ids[:, 1:], reduction="none")
 
 
 def dew_next_token_loss(model, variables, params, ids):
@@ -355,18 +275,6 @@ def respelled(source: Path, directory: Path, edit) -> Path:
     shutil.copytree(source, directory)
     (directory / "config.json").write_text(json.dumps(edit(json.loads((source / "config.json").read_text()))))
     return directory
-
-
-def without_config_field(source: Path, directory: Path, *path: str) -> Path:
-    """`source`'s checkpoint copied to `directory` with the config field at `path` (a key, nested
-    keys after it) left out, as a config that leaves it to its default writes it (`respelled`)."""
-    def dropped(config):
-        section = config
-        for key in path[:-1]:
-            section = section[key]
-        del section[path[-1]]
-        return config
-    return respelled(source, directory, dropped)
 
 
 def vae_tree(tensors: dict[str, np.ndarray]) -> dict:
@@ -568,38 +476,7 @@ def assert_walk_truths_as_recorded(path: Path, label: str, wide, params, layouts
         assert_truths_as_recorded(recording(path), label, truth)
 
 
-def gemma_features(model_type, config, waveforms):
-    """The float32 `input_features` and boolean `input_features_mask` the
-    checkpoint's own Transformers extractor makes of 16 kHz `waveforms`,
-    with the arguments `Processor` passes it: padded to the longest, 30 s
-    at most, frames a multiple of the encoder's 128."""
-    from transformers import Gemma3nAudioFeatureExtractor, Gemma4AudioFeatureExtractor
-
-    extractor = {"gemma3n_audio": Gemma3nAudioFeatureExtractor,
-                 "gemma4_audio": Gemma4AudioFeatureExtractor}[model_type].from_dict(dict(config))
-    features = extractor([np.asarray(waveform, np.float32) for waveform in waveforms],
-                         padding="longest", max_length=480000, truncation=True,
-                         pad_to_multiple_of=128, return_tensors="np", return_attention_mask=True)
-    return {"input_features": np.asarray(features["input_features"], np.float32),
-            "input_features_mask": np.asarray(features["input_features_mask"], np.bool_)}
-
-
 NVFP4_QDQ = Path(__file__).parent / "fixtures" / "codecs" / "nvfp4_qdq"
-
-
-def stored_codec(directory: Path):
-    """A codec fixture's stored tensors and the codec its config names (`codecs.source_quantization`),
-    every layer's projections stored quantized (each a module's packed weight and scales), and nothing
-    else."""
-    from dew.interop import codecs
-    from dew.interop.safetensors_io import read_weights
-
-    stored = read_weights(directory)
-    codec = codecs.source_quantization(json.loads((directory / "config.json").read_text()))
-    assert codec is not None
-    assert sorted(codec.names(stored)) == sorted({name.rsplit(".", 1)[0] + ".weight" for name in stored
-                                                  if name.rsplit(".", 1)[0].endswith("_proj")})
-    return stored, codec
 
 
 def quantized_checkpoints() -> list[Path]:
@@ -626,19 +503,20 @@ def nvfp4_qdq_case(kind: str) -> tuple[Path, dict[str, np.ndarray]]:
 
 
 def clearing_selections(loaded, draw, label: str, *, stable: bool = True, tries: int = 64,
-                        margin: float | None = None):
+                        margin: float | None = None, method=None):
     """`draw`, for a decoder that selects discontinuously (a mixture's routing, a lightning indexer's
     top-k, Gemma 3n's gaussian top-k), redrawn until its selections clear `margin` (float32 runs'
     `selection_margins.MARGIN` where None), so the narrow runs and the float64 run select alike
-    (`selection_margins.clearing`, at most `tries` draws a seed); `draw` itself otherwise. A selection the
-    compared runs could break a tie of differently clears none where one of them is not `stable` (torch's
-    `topk`, `selection_margins.margin`)."""
+    (`selection_margins.clearing`, at most `tries` draws a seed); `draw` itself otherwise. The selections
+    are its forward's, or those of its `method` of the draw's ids (a prediction depth's over its trunk's,
+    `model_support.predicted`). A selection the compared runs could break a tie of differently clears none
+    where one of them is not `stable` (torch's `topk`, `selection_margins.margin`)."""
     import jax.numpy as jnp
     import selection_margins
 
     if not selection_margins.selects(loaded.model_config):
         return draw
-    captured = selection_margins.capture(loaded.model)
+    captured = selection_margins.capture(loaded.model, method)
     least = selection_margins.MARGIN if margin is None else margin
 
     # A float64 model selects in float64, under x64 (outside it its float64 would be float32).

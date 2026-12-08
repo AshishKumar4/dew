@@ -24,7 +24,14 @@ import numpy as np
 import pytest
 from interop_support import extract_fixture, packed, torch_arms, unpacked
 from model_support import attending
-from reference_error import GateFailure, as_given, assert_as_exact, torch_with_gradients, with_gradients
+from reference_error import (
+    GateFailure,
+    as_given,
+    assert_as_exact,
+    assert_moves,
+    torch_with_gradients,
+    with_gradients,
+)
 
 from dew.interop.diffusion import component_tensors, flux_fields, flux_path, read_transformer
 from dew.nn.backbones.flux import FluxTransformer
@@ -316,6 +323,53 @@ def test_a_trained_flux_step_exports_and_reloads(source, pipeline_record, tmp_pa
                              "trained Flux")
 
 
+GUIDANCE_SEEDS = 8
+"""The guidance sites' declared seeds, sized by `seeds_for` paired."""
+
+
+def guidance_arms(bundle, rows):
+    """`bundle`'s guided call over `rows` and its unconditional branch at each row's own guidance, the plain
+    call that branch must be, and the plain call at the default guidance, each a function of a latent and
+    its rows' times on the training process's clock (a source grid's process reads its times in float32,
+    which no float64 truth widens); a float64 bundle's conditions encoded and held in float64
+    (`float64_held`: the guidance a row's tokens carry in float32 among them), as its truth runs."""
+    from arm_arithmetic import float64_held
+
+    encoder = bundle.inputs.conditions["conditioning"].encoder
+    params = bundle.variables["encoders"]["conditioning"]
+    variables = {"params": bundle.variables["params"]}
+    empty = {"text": "", "negative": True}
+    wide = jax.tree.leaves(variables)[0].dtype == np.float64
+
+    def encoded(records):
+        condition = encoder.encode(params, encoder.tokenize(records))
+        return float64_held(condition) if wide else condition
+
+    with jax.enable_x64(new_val=wide):
+        conditional, unconditional, per_row, default = map(encoded, (
+            rows, [empty], [dict(empty, guidance=row["guidance"]) for row in rows], [empty] * len(rows)))
+        process = bundle.process
+        denoise = process.denoiser(bundle.model, variables, {"conditioning": conditional},
+                                   {"conditioning": unconditional})
+
+    def branch(x, t):
+        return denoise.convert(x, t, denoise.raw_both(x, t)[1])[0]
+
+    def plain(condition):
+        return lambda x, t: process.denoiser(bundle.model, variables, {"conditioning": condition})(x, t)[0]
+
+    return branch, plain(per_row), plain(default)
+
+
+def latent_draw(shape):
+    """A check-1 draw: a latent of `shape` and a time for each of its rows, each seed's own."""
+    def draw(seed):
+        rng = np.random.default_rng([4442, seed])
+        return (rng.standard_normal(shape).astype(np.float32),
+                rng.uniform(0., 1., shape[:1]).astype(np.float32))
+    return draw
+
+
 @attending("xla")
 def test_each_records_guidance_reaches_the_model_and_survives_the_shared_seams(
         source, pipeline_record):
@@ -356,33 +410,25 @@ def test_each_records_guidance_reaches_the_model_and_survives_the_shared_seams(
     mixed = apply(variables, latent, times, given)
     lowered = apply(variables, latent, times, encoder.encode(params, encoder.tokenize(same)))
     # The first row shares its value with the second run and matches exactly;
-    # the second row's own value moves only its own output.
+    # the second row's own value moves only its own output, which the same
+    # program would otherwise repeat to the bit.
     np.testing.assert_array_equal(mixed[0], lowered[0])
-    assert not np.allclose(mixed[1], lowered[1], atol=1e-6)
+    assert not np.array_equal(mixed[1], lowered[1])
 
-    # The unconditional branch of a guided call carries each row's scalar, so
-    # it is the plain call with the empty caption at that row's own guidance.
-    process, _ = loaded.grid(4)
-    empty = {"text": "", "negative": True}
-    denoise = process.denoiser(loaded.model, variables, {"conditioning": given},
-                              {"conditioning": encoder.encode(
-                                  params, encoder.tokenize([empty]))})
-    branch = jax.jit(lambda x, t: denoise.convert(x, t, denoise.raw_both(x, t)[1])[0])(latent, times)
-
-    # One program over its conditioning, an array tree, which each call below runs.
-    plain = jax.jit(lambda conditions, x, t: process.denoiser(loaded.model, variables, conditions)(x, t)[0])
-
-    per_row = encoder.encode(params, encoder.tokenize(
-        [dict(empty, guidance=2.0), dict(empty, guidance=6.0)]))
-    direct = plain({"conditioning": per_row}, latent, times)
-    # The guided call runs one model call over the doubled batch, so its
-    # reductions are not the two-row call's bit for bit; the value that
-    # matters is which guidance each row was walked at, and reading the
-    # default instead of the row's own moves the output by far more.
-    np.testing.assert_allclose(branch, direct, rtol=2e-5, atol=2e-5)
-    default = encoder.encode(params, encoder.tokenize([dict(empty), dict(empty)]))
-    other = plain({"conditioning": default}, latent, times)
-    assert not np.allclose(branch, other, rtol=2e-5, atol=2e-5)
+    # The unconditional branch of a guided call carries each row's scalar, so it is the plain call with the
+    # empty caption at that row's own guidance: on par with it over drawn latents and times (check 1), that
+    # call in float64 the truth. The guided call runs one model call over the doubled batch, so its
+    # reductions are not the two-row call's bit for bit. Reading the default instead of the row's own moves
+    # the plain call beyond rounding (`assert_moves`), so a branch that read it would fail check 1.
+    with jax.enable_x64(new_val=True):
+        wide = Pretrained.load(str(source / "pipeline"), dtype="float64", param_dtype="float64")
+    branch, direct, other = guidance_arms(loaded, rows)
+    _, truth, _ = guidance_arms(wide, rows)
+    draw = latent_draw(latent.shape)
+    assert_as_exact(branch, direct, draw, "a guided call's unconditional branch", seeds=GUIDANCE_SEEDS,
+                    truth_fn=truth)
+    assert_moves(direct, other, draw, "the default guidance in place of each row's", seeds=GUIDANCE_SEEDS,
+                 truth_fn=truth)
 
     # Dropping every caption leaves the guidance in place, so the loss still
     # depends on it.
@@ -402,6 +448,6 @@ def test_each_records_guidance_reaches_the_model_and_survives_the_shared_seams(
     def loss(records) -> float:
         return float(compiled_loss({"image": pixels, **loaded.inputs.tokenize(records)}))
 
-    assert not np.isclose(loss(rows), loss(same), atol=1e-6)
+    assert loss(rows) != loss(same)
 
 

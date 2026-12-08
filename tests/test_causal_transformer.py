@@ -29,14 +29,12 @@ from model_support import (
     decode_with,
     model_draw,
 )
-from reference_error import as_given, assert_as_exact, torch_with_gradients, with_gradients, without_ynn
+from reference_error import as_given, assert_as_exact, without_ynn
 
 from dew.nn.attention import scaled_dot_product_attention
 from dew.nn.backbones.causal_transformer import CausalTransformer
 from dew.nn.kernels.generation import chosen
 from dew.nn.kernels.selection import KernelRefused
-from dew.nn.kernels.templates.attention import dropout_keep, dropout_seed
-from dew.nn.mixers import AttentionMixer
 from dew.nn.precision import FP32_SUMS
 
 VOCAB = 37
@@ -148,17 +146,6 @@ def test_old_decoder_record_keeps_zero_dropout_and_computes_its_export():
                     truth_fn=truth)
 
 
-def flax_with_keep(query, value, mask, rng, rate: float) -> jax.Array:
-    """Flax's attention arithmetic under `dew`'s dropout draw: the weights of `query` against itself under
-    `mask`, times the keep draw `dropout_keep` takes from `rng` (the draw `scaled_dot_product_attention`
-    takes), then the value product. Flax's own dropout is a bernoulli draw of another stream, so the keep
-    is materialized here and the arithmetic around it is flax's."""
-    weights = nn.dot_product_attention_weights(query, query, mask=mask, deterministic=True)
-    keep = dropout_keep(dropout_seed(rng), rate, weights.shape)
-    scale = jnp.asarray(1 / (1 - rate), weights.dtype)
-    return jnp.einsum("...hqk,...khd->...qhd", weights * jnp.where(keep, scale, 0), value)
-
-
 def decoded_against_full(model, prompt: int, label: str, seeds: int, length=SEQ, **shape):
     """Check 1: `model`'s prefill of `prompt` tokens and single-token steps on par with its full passes
     from position `prompt - 1` over drawn variables and tokens, each step's at the width it reads
@@ -247,23 +234,6 @@ def test_a_softcapped_call_is_the_capped_softmax_on_every_path_it_takes(rng):
         scaled_dot_product_attention(*halves, causal=True, softcap=2.0, implementation='cudnn')
 
 
-def bidirectional_reach(rng, implementation, path, kind):
-    """Which positions move when token 6 of a two-layer bidirectional
-    sliding stack changes, through the kernel's window, the validity mask or
-    packed documents (one document, so the reach is the same)."""
-    model = tiny(layer_types=('sliding_attention',) * 2, causal=False, kinds={'sliding_attention': kind})
-    ids = tokens(rng)
-    params = nn.unbox(model.init(rng, ids))
-    inputs = {"plain": {}, "valid": {"attention_mask": jnp.ones(ids.shape, bool)},
-              "packed": {"segment_ids": jnp.ones(ids.shape, jnp.int32),
-                         "positions": jnp.broadcast_to(jnp.arange(SEQ), ids.shape)}}[path]
-    with chosen(attention=implementation):
-        baseline = model.apply(params, ids, **inputs)
-        changed = model.apply(params, ids.at[:, 6].set((ids[:, 6] + 5) % VOCAB), **inputs)
-    moved = jnp.any(baseline != changed, axis=(0, 2))
-    return [int(index) for index in jnp.where(moved)[0]]
-
-
 def hybrid(**overrides):
     """Qwen3.5's stack at toy size: three gated-delta-net layers, one gated
     full-attention layer with a partial rotary."""
@@ -334,80 +304,9 @@ def test_a_layer_forcing_a_kernel_that_does_not_take_its_call_raises_naming_what
     model.apply(params, ids, positions=positions, segment_ids=segment_ids)
 
 
-GATED_SHAPE = (16, 128)
-GATED_SEEDS = 8
-"""The gated product's declared draws (`reference_error.seeds_for` of Torch's product and gradients on
-them)."""
-GATED_ACTIVATIONS = {"swiglu": jax.nn.silu, "geglu": functools.partial(jax.nn.gelu, approximate=True),
-                     "geglu_exact": functools.partial(jax.nn.gelu, approximate=False)}
-"""Each gated activation's float64 truth."""
-
-
-def _expert_gated(activation):
-    """One expert of `ExpertMLP` whose projections hand `gate` and `up` (each summed with `offset`
-    times an eighth of its bf16 ulp, a value the program takes) to its gated product and the product
-    out unchanged: `(gate, up, cotangent)` to the MLP's output and its input's gradient."""
-    from dew.nn.moe import ExpertMLP
-
-    tokens, width = GATED_SHAPE
-    eye, zero = np.eye(width, dtype=np.float32), np.zeros((width, width), np.float32)
-    kernels = {"gate_proj": np.vstack([eye, eye, zero, zero]), "up_proj": np.vstack([zero, zero, eye, eye]),
-               "down_proj": np.hstack([eye, zero, zero, zero])}
-    variables = {"params": {name: {"kernel": jnp.asarray(np.stack([kernel] * 2))}
-                            for name, kernel in kernels.items()}}
-    model = ExpertMLP(2, width, 4 * width, activation=activation, dtype=jnp.bfloat16)
-    weights, indices = jnp.ones((tokens, 1), jnp.float32), jnp.zeros((tokens, 1), jnp.int32)
-
-    def eighth_ulp(values):
-        mantissa, exponent = jnp.frexp(values.astype(jnp.float32))
-        return jnp.where(values != 0, jnp.ldexp(jnp.sign(mantissa), exponent - 11), 0.0)
-
-    def run(gate, up, cotangent, offset):
-        x = jnp.hstack([gate.astype(jnp.float32), offset * eighth_ulp(gate), up.astype(jnp.float32),
-                        offset * eighth_ulp(up)]).astype(jnp.bfloat16)
-        slot_cotangent = jnp.hstack([cotangent] + [jnp.zeros_like(cotangent)] * 3)
-        return with_gradients(lambda x: model.apply(variables, x, weights, indices))(x, slot_cotangent)
-
-    return run
-
-
 def _blocks(dx):
     """The input gradient's four blocks: the gate's twice and the up's twice."""
     return tuple(jnp.split(dx, 4, axis=1))
-
-
-def _torch_gated_gradients(activation, gate, up, cotangent):
-    """Torch's bf16 gated product `act(gate) * up` (transformers' gated MLP, as
-    tools/gated_product_reference.py runs it) and its gradients, in the input gradient's four blocks."""
-    import torch.nn.functional as F
-
-    act = {"swiglu": F.silu, "geglu": functools.partial(F.gelu, approximate="tanh"),
-           "geglu_exact": F.gelu}[activation]
-    # The bf16 inputs held in float32, which holds them exactly, and cast to bf16 inside the product,
-    # whose bf16 output takes the cotangent at bf16.
-    product, d_gate, d_up = torch_with_gradients(lambda gate, up: act(gate.bfloat16()) * up.bfloat16())(
-        *(np.asarray(value, np.float32) for value in (gate, up, cotangent)))
-    product, d_gate, d_up = (jnp.asarray(value, jnp.bfloat16) for value in (product, d_gate, d_up))
-    return product, d_gate, d_gate, d_up, d_up
-
-
-def nope_model(**overrides) -> CausalTransformer:
-    return CausalTransformer(vocab_size=32, emb_features=32, num_layers=1, num_heads=4,
-                             num_kv_heads=2, max_seq_len=16, qk_norm=False,
-                             mixer=AttentionMixer(nope=True), **overrides)
-
-
-def _rotate_half_reference(x, freqs_cos, freqs_sin, scale=None):
-    """`dew.nn.rope`'s rotate-half as it was before its halves rotated in place, and as the HF
-    decoders write it, `x cos + rotate_half(x) sin`, at least fp32."""
-    cos = jnp.concatenate([freqs_cos, freqs_cos], axis=-1)
-    sin = jnp.concatenate([freqs_sin, freqs_sin], axis=-1)
-    cos, sin = (part[:, :, None, :] if part.ndim == 3 else part[None, :, None, :] for part in (cos, sin))
-    wide = x.astype(jnp.promote_types(x.dtype, jnp.float32))
-    wide, passed = wide[..., :cos.shape[-1]], wide[..., cos.shape[-1]:]
-    x1, x2 = jnp.split(wide, 2, axis=-1)
-    out = jnp.concatenate([wide * cos + jnp.concatenate([-x2, x1], axis=-1) * sin, passed], axis=-1)
-    return (out if scale is None else out * scale).astype(x.dtype)
 
 
 def a_bf16_decoder_trains_and_serves_through_its_gpu_kernels():

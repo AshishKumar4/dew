@@ -200,17 +200,22 @@ def train(source: Pretrained, ids: np.ndarray):
     return stepped(objective, ids, RATE)
 
 
-def reference_logits(case: Case, export: Path, ids: np.ndarray,
-                     workspace: Path) -> tuple[np.ndarray, dict[str, list]]:
-    """transformers 5.16.1 over the export, fp32 on the eager path.
+def reference_forward(case: Case, export: Path, workspace: Path, *, wide: bool = False
+                      ) -> tuple[Callable[[np.ndarray], np.ndarray], dict[str, list]]:
+    """transformers 5.16.1 over the export on the eager path, loaded once, as a function of ids: its
+    logits in fp32, or `wide` in float64 (built and run under `_dew_torch.precision.float64`, which widens
+    its float32 pins too); and its loading report.
 
     The all-visible 4-D mask is what makes the causal reference compute the
     bidirectional forward both releases hard-code; a 2-D mask or none would
     have it build the causal one instead.
     """
+    import contextlib
+
     import torch
     from transformers import AutoModelForCausalLM
 
+    from _dew_torch.precision import float64
     from dew.interop.safetensors_io import write_file
 
     config, tensors = case.reference(json.loads((export / "config.json").read_text()),
@@ -219,8 +224,10 @@ def reference_logits(case: Case, export: Path, ids: np.ndarray,
     view.mkdir(parents=True, exist_ok=True)
     config.save_pretrained(str(view))
     write_file(tensors, view / "model.safetensors", {"format": "pt"})
-    loaded = AutoModelForCausalLM.from_pretrained(
-        str(view), dtype=torch.float32, local_files_only=True, output_loading_info=True)
+    dtype, precision = (torch.float64, float64) if wide else (torch.float32, contextlib.nullcontext)
+    with precision():
+        loaded = AutoModelForCausalLM.from_pretrained(
+            str(view), dtype=dtype, local_files_only=True, output_loading_info=True)
     if not isinstance(loaded, tuple) or len(loaded) != 2:
         raise TypeError("output_loading_info must return a model and its loading report")
     model, report = loaded
@@ -228,19 +235,25 @@ def reference_logits(case: Case, export: Path, ids: np.ndarray,
              for category in ("missing_keys", "unexpected_keys", "mismatched_keys", "error_msgs")}
     model.eval()
     model.set_attn_implementation("eager")
-    rows, width = int(ids.shape[0]), int(ids.shape[1])
-    visible = torch.zeros((rows, 1, width, width), dtype=torch.float32)
-    with torch.no_grad():
-        out = model(input_ids=torch.from_numpy(np.asarray(ids, np.int64)),
-                    attention_mask=visible, use_cache=False)
-    return out.logits.to(torch.float32).numpy(), named
+
+    def forward(ids: np.ndarray) -> np.ndarray:
+        rows, width = int(ids.shape[0]), int(ids.shape[1])
+        with precision(), torch.no_grad():
+            out = model(input_ids=torch.from_numpy(np.asarray(ids, np.int64)),
+                        attention_mask=torch.zeros((rows, 1, width, width), dtype=dtype), use_cache=False)
+        if out.logits.dtype != dtype:
+            raise TypeError(f"the reference returned {out.logits.dtype} logits")
+        return out.logits.numpy()
+
+    return forward, named
 
 
 def round_trip(case: Case, workspace: Path) -> RoundTrip:
     """`case` loaded, trained for one step, exported and read back."""
     directory, export = FIXTURES / case.fixture, workspace / case.name
     source, ids, trained, reloaded = trained_export(directory, export, train)
-    theirs, report = reference_logits(case, export, ids, workspace)
+    forward, report = reference_forward(case, export, workspace)
+    theirs = forward(ids)
     return RoundTrip(source=source, trained=trained, export=export, ids=ids,
                      ours=logits(source, trained, ids), reloaded=reloaded, theirs=theirs,
                      source_tensors=load_shards(directory), exported_tensors=load_shards(export),

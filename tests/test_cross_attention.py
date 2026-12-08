@@ -11,7 +11,6 @@ and its run's checkpoint restores them.
 """
 
 import contextlib
-import dataclasses
 import functools
 from pathlib import Path
 
@@ -23,15 +22,7 @@ import pytest
 import torch
 from flax import linen as nn
 from map_judge import marked_seeds
-from model_support import (
-    TINY_DECODER,
-    Digits,
-    assert_forwards_alike,
-    attending,
-    decoder,
-    flat_tree,
-    stepped_outputs,
-)
+from model_support import TINY_DECODER, Digits, assert_forwards_alike, attending, decoder, flat_tree
 from reference_error import as_given, assert_as_exact, torch_with_gradients, with_gradients
 from serving_support import Served, assert_served_as_exact
 
@@ -44,13 +35,7 @@ from dew.interop.pretrained import Pretrained
 from dew.lora import LoRA
 from dew.nn.backbones.causal_transformer import CausalTransformer
 from dew.nn.backbones.decoder_block import decoder_norm
-from dew.nn.cross_attention import (
-    CROSS_LENGTHS,
-    CrossAttention,
-    GatedCrossAttention,
-    SharedCrossAttention,
-    crossing,
-)
+from dew.nn.cross_attention import CrossAttention, GatedCrossAttention, SharedCrossAttention, crossing
 from dew.nn.inputs import CONTEXT, CONTEXT_LENGTHS, CONTEXT_SEGMENTS, CrossContext, ModelInputs
 from dew.nn.mlp import GatedMLP
 from dew.objectives.lm import LMObjective
@@ -207,20 +192,6 @@ def float64(model):
     return model.clone(dtype=jnp.float64)
 
 
-def fresh_against_base(model: CausalTransformer, label: str, seeds: int | None = None):
-    """Check 1: `model` drawn at zero gates, reading a context, on par with the decoder without its
-    blocks from that decoder's float64: the same function in two programs, over `seeds` (this file's
-    `SEEDS[label]` unless given)."""
-    base = dataclasses.replace(model, cross_attention=None)
-
-    def base_logits(model):
-        run = jax.jit(lambda variables, ids: model.apply(variables, ids))
-        return lambda variables, ids, context, lengths: run(_without_blocks(variables), ids)
-
-    assert_as_exact(logits(model), base_logits(base), model_draw(model, gated=False), label,
-                    seeds=SEEDS[label] if seeds is None else seeds, truth_fn=base_logits(float64(base)))
-
-
 def _without_blocks(variables):
     """`variables` with every cross-attention block's leaves left out."""
     def kept(tree, path=()):
@@ -246,35 +217,6 @@ def decoded(model: CausalTransformer):
             steps.append(out[:, -1])
         return jnp.stack(steps, axis=1)
     return run
-
-
-def assert_a_cached_context_decodes_as_the_full_forward(model: CausalTransformer, label: str,
-                                                        seeds: int | None = None):
-    """The context a prefill carries stays in `model`'s cache, its count a row with it, and each later
-    step attends over it without it: the steps' logits on par with the full forwards', each step's at
-    the width it reads (`stepped_outputs`), from the float64 forward (check 1), over `seeds` (this
-    file's `SEEDS["decode"]` unless given)."""
-    def full(model):
-        run = logits(model)
-        return lambda variables, ids, context, lengths: run(variables, ids, context, lengths)[:, PROMPT - 1:]
-
-    run = logits(model)
-
-    def passes(variables, ids, context, lengths):
-        return stepped_outputs(lambda length: run(variables, ids[:, :length], context, lengths),
-                               ids.shape[1], PROMPT)[:, PROMPT - 1:]
-
-    draw = model_draw(model)
-    assert_as_exact(decoded(model), passes, draw, label,
-                    seeds=SEEDS["decode"] if seeds is None else seeds, truth_fn=full(float64(model)))
-    variables, ids, context, lengths = draw(0)
-    _, made = model.apply(variables, B, method=CausalTransformer.init_cache, mutable=["cache"])
-    _, held = model.apply({**variables, **made}, ids[:, :PROMPT], decode=True, mutable=["cache"],
-                          conditioning={CONTEXT: context, CONTEXT_LENGTHS: lengths})
-    kept = [leaf for path, leaf in flat_tree(held["cache"]).items() if path.endswith(CROSS_LENGTHS)]
-    assert model.cross_attention is not None and len(kept) == len(model.cross_attention.layer_ids)
-    for leaf in kept:
-        np.testing.assert_array_equal(np.asarray(leaf), lengths)
 
 
 @pytest.fixture(scope="module")

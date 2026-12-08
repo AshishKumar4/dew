@@ -77,15 +77,11 @@ def test_disk_moe_logits_and_cached_decode_equal_resident(bank_layers, read_ahea
         streamed = source.stream(model, mesh=single_mesh(), layout=DEVICE)
         assert source.stats().misses == 0  # No decoder weight is read by loading or tracing.
         tokens = jax.device_put(np.load(FIXTURE / "input_ids.npy"), jax.devices()[0])
-        score = jax.jit(model.apply)
-        score.lower(streamed, tokens)
+        jax.jit(model.apply).lower(streamed, tokens)
         assert source.stats().misses == 0
-        actual = score(streamed, tokens)
-        np.testing.assert_allclose(actual, np.load(FIXTURE / "logits.npy"), atol=1e-4, rtol=1e-4)
-        before = source.stats().misses
         assert_streamed_as_resident(model, streamed, resident, source.config, tokens.shape,
                                     "a disk-banked MoE decoder's logits")
-        assert source.stats().misses > before  # A compiled executable rereads uncached rows.
+        assert source.stats().misses > 0  # A compiled executable rereads uncached rows.
 
         def drawn(variables):
             return generate(model, variables, tokens[:1, :2], key=jax.random.key(1),

@@ -48,22 +48,6 @@ class TinyHead(nn.Module):
         return OutputTable(self.lm_head.variables["params"]["kernel"], vocab_major=False)
 
 
-class TinyLogits(nn.Module):
-    """`TinyHead`'s map as a model that gives its logits from its tokens
-    alone (`Logits`): no states and no head over them to score."""
-
-    vocab_size: int
-
-    def setup(self):
-        self.policy = TinyHead(self.vocab_size)
-
-    def logits(self, tokens, train: bool = False, **packing):
-        return self.policy(tokens, train=train)
-
-    def __call__(self, tokens, train: bool = False, **packing):
-        return self.logits(tokens, train=train)
-
-
 def token_mean(x, mask):
     """verl's token-mean aggregation, `agg_loss(loss_agg_mode="token-mean")`,
     which is how GRPO reduces these terms: masked values out before the
@@ -88,23 +72,9 @@ def prompt_inputs(records):
     return ModelInputs(tokens, {"attention_mask": jnp.arange(tokens.shape[1])[None, :] >= padding})
 
 
-
-
-
 def completion_length(text: str, record) -> float:
     """A reward of a completion's length, which varies within a group, so every group has an advantage."""
     return float(len(text))
-
-
-class LengthReward:
-    """A reward of a completion's length, as `completion_length`, by a class whose instance at its defaults
-    is called: a plain class, no dataclass, named by its import path."""
-
-    def __init__(self, scale: float = 1.0):
-        self.factor = scale
-
-    def __call__(self, text: str, record) -> float:
-        return self.factor * float(len(text))
 
 
 def recorded_grpo_config(tmp_path, *cli: str, prompt: str = "hi there " * 8, **objective_fields):

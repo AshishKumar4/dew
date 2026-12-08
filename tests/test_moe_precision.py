@@ -18,7 +18,6 @@ import jax.numpy as jnp
 import ml_dtypes
 import numpy as np
 import pytest
-from flax import linen as nn
 from generation_support import interpreted_projection
 from jax.sharding import NamedSharding, PartitionSpec as P
 from reference_error import FEWEST_SEEDS, as_given, assert_as_exact, with_gradients
@@ -26,7 +25,7 @@ from tuned import each_config
 
 from dew.nn.kernels import tuning
 from dew.nn.kernels.generation import chosen as kernel_choices
-from dew.nn.moe import ExpertMLP, expert_projection
+from dew.nn.moe import expert_projection
 from dew.training import MeshSpec
 from tools import grouped_oracle as oracle
 
@@ -38,8 +37,6 @@ pytestmark = pytest.mark.kernel
 MESH_LAYOUTS = tuple(pytest.param(expert, fsdp, marks=pytest.mark.mesh)
                      for expert, fsdp in ((2, 4), (4, 2), (8, 1)))
 LAYOUTS = (pytest.param(1, 1, id='1-1'), *MESH_LAYOUTS)
-# A mesh whose data axis splits the tokens as well as the expert axis.
-DATA_LAYOUT = pytest.param(2, 2, marks=pytest.mark.mesh, id='2-2-data2')
 
 
 def rounded(value, dtype=ml_dtypes.bfloat16) -> np.ndarray:
@@ -58,18 +55,6 @@ def projection_draw(input_dtype, master, rows: int = 24, depth: int = 16, width:
                 jnp.asarray(rng.normal(size=(8, depth, width)), master),
                 jnp.asarray(rng.normal(size=(rows, width)), jnp.float32))
     return draw
-
-
-def projected_products(sizes, cotangent_dtype=ml_dtypes.bfloat16):
-    """A bf16 projection's forward, kernel gradient and input gradient in float64 (check 1's truth): the
-    float64 sums of its operands as the projection rounds them, the cotangent rounded to
-    `cotangent_dtype` (`grouped_oracle`)."""
-    @as_given
-    def truth(x, kernel, dy):
-        qx, qk, qy = rounded(x), rounded(kernel), rounded(dy, cotangent_dtype)
-        forward, input_gradient, kernel_gradient = oracle.products(qx, qk, qy, sizes)
-        return forward, kernel_gradient, input_gradient
-    return truth
 
 
 def shardings(mesh, rows: bool):
@@ -216,54 +201,6 @@ def a_projection_on_the_cpu_of_a_gpu_host_runs_without_the_triton_kernels(implem
 
     assert y.devices() == {cpu}
     np.testing.assert_array_equal(np.asarray(y), np.asarray(project('xla')(*operands)))
-
-
-def placed_experts(mesh, activation, skewed, scale_inputs, limit, implementation='xla'):
-    rng = np.random.default_rng(341)
-    model = ExpertMLP(8, 16, 8, dtype=jnp.bfloat16, activation=activation,
-                      scale_inputs=scale_inputs, swiglu_limit=limit,
-                      implementation=implementation)
-    x = jnp.asarray(rounded(rng.normal(size=(24, 8))), jnp.bfloat16)
-    weights = jnp.asarray(rng.uniform(.1, .9, size=(24, 2)), jnp.float32)
-    choices = (np.tile([0, 1], (24, 1)) if skewed
-               else np.argsort(rng.normal(size=(24, 8)), axis=-1)[:, :2]).astype(np.int32)
-    parameters = nn.unbox(model.init(jax.random.key(19), x, weights, choices))
-    columns = NamedSharding(mesh, P('expert', None, 'fsdp'))
-    specs = {'params': {'gate_proj': {'kernel': columns}, 'up_proj': {'kernel': columns},
-                        'down_proj': {'kernel': NamedSharding(mesh, P('expert', 'fsdp'))}}}
-    tokens = NamedSharding(mesh, P(('expert', 'fsdp')))
-    parameters = jax.device_put(parameters, specs)
-    x, weights, choices = (jax.device_put(value, tokens) for value in (x, weights, jnp.asarray(choices)))
-    return model, parameters, specs, tokens, x, weights, choices
-
-
-PAIRED_CHOICES = np.argsort(np.random.default_rng(3699).normal(size=(24, 8)) - np.arange(8) / 4,
-                            axis=-1)[:, :2].astype(np.int32)
-"""Each of 24 tokens' two experts, the earlier experts more often, so the groups differ in size."""
-
-
-DISPATCH_TANGENT_SEEDS = 8
-"""Check 1's declared seeds for the exchange dispatch's JVP against the global one's, sized by `seeds_for`
-on armada."""
-
-
-def exchange_residue_case():
-    """Sixteen tokens all routed to expert 0, in values whose every product and
-    partial sum is exact in fp32: the kernel gradient is exact before its one
-    rounding. Two cotangent columns cancel to 2^-8, which a bf16 partial sum
-    of 1 + 2^-8 rounds away (it ties to 1). In column 0 the -1 is token 1,
-    which follows token 0 on its device, so a four-way exchange sends it a
-    round later; in column 1 it is token 8, which four devices hold apart
-    from token 0, so their partial sums meet across devices."""
-    rng = np.random.default_rng(29)
-    x = rng.integers(-2, 3, size=(16, 8)) * 2.0**-2
-    x[:, 0] = 1
-    kernel = rng.integers(-8, 9, size=(8, 8, 8)) * 2.0**-4
-    dy = rng.integers(-40, 41, size=(16, 8)) * 2.0**-8
-    dy[:, :2] = 0
-    dy[0, 0], dy[1, 0], dy[2, 0] = 1, -1, 2.0**-8
-    dy[0, 1], dy[2, 1], dy[8, 1] = 1, 2.0**-8, -1
-    return x, kernel, dy
 
 
 @pytest.mark.usefixtures('x64')

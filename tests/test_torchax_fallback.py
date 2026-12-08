@@ -285,21 +285,8 @@ QWEN3_NEXT = {"hidden_size": 64, "num_hidden_layers": 2, "num_attention_heads": 
 and a gated MLP."""
 
 
-QUALIFIED_SEEDS = 64
-"""The qualified source's check-1 seeds."""
-
-
 PACKED_SEEDS = {"cohere": 256, "cohere2": 256}
 """Each model's packed rows' check-1 seeds, sized by `seeds_for` on armada."""
-
-PACKED_MODELS = {
-    "cohere": lambda: transformers.CohereForCausalLM(transformers.CohereConfig(**COHERE)),
-    "cohere2": lambda: transformers.Cohere2ForCausalLM(transformers.Cohere2Config(
-        **COHERE, sliding_window=4, layer_types=["sliding_attention", "full_attention"])),
-}
-"""Unregistered types tier 3 runs on Dew's attention: Cohere's every layer full, Cohere 2's first a
-window of 4 keys, which counts each document's real tokens."""
-
 
 def packed_rows(seed):
     """Two rows of SEQ + 1 token ids: a drawn run of padding first, numbered with the first document but
@@ -338,22 +325,6 @@ def documents_alone(model, ids, segments, valid, cotangent, stored=torch.float32
     value, gradients = torch_with_gradients(loss)(weights, cotangent)
     return {"loss": np.asarray([value], np.float64)} | {
         name: torch.from_numpy(gradient).to(stored).double().numpy() for name, gradient in gradients.items()}
-
-
-DROPPING_SEEDS = 8
-"""The dropping call's check-1 seeds, sized by `seeds_for` on armada."""
-
-
-_SHAPES = """
-import json
-import sys
-import warnings
-import jax
-from dew.interop import Pretrained
-warnings.simplefilter("ignore")
-loaded = Pretrained.load("dew/tiny-cohere", dtype="float32", fallback="torchax", weights=False)
-print(json.dumps(jax.tree.map(lambda leaf: [list(leaf.shape), str(leaf.dtype)], loaded.variables)))
-"""
 
 
 @pytest.mark.parametrize("family", ["llama", "neox"])
@@ -456,34 +427,6 @@ def a_float32_forwards_logits_and_its_output_tables_are_as_exact_as_torchs(tmp_p
 
     assert_as_exact(ours, torch_twice(lambda ids: torch_logits(model, ids).astype(np.float64)), draw,
                     "a float32 torchax model's logits", seeds=TORCHAX_SEEDS, truth_fn=torch_twice(truth))
-
-
-STATES_SEEDS = {"cohere": 8, "cohere runs": 8, "cohere2": 8, "cohere2 keyed": 8}
-"""The final states' declared check-1 seeds, sized by `seeds_for` on armada."""
-
-
-def slotted_rows(seed):
-    """A drawn option-slot row as a decision readout lays it: a prompt every token sees, then options
-    each seeing the prompt and itself causally and no other option, positions restarting after the
-    prompt for each option; its tokens, `[B, S, S]` visibility, `[B, S]` positions and `[B, S]` option slots
-    (0 the prompt's, `DecisionInputs.slots`)."""
-    rng = np.random.default_rng([0x1657, seed])
-    prompt = int(rng.integers(3, 7))
-    lengths = rng.integers(1, 4, 3)
-    group = np.concatenate([np.zeros(prompt, int),
-                            *[np.full(n, option + 1) for option, n in enumerate(lengths)]])
-    length = len(group)
-    positions = np.concatenate([np.arange(prompt), *[prompt + np.arange(n) for n in lengths]])
-    order = np.arange(length)
-    shared = (group[:, None] == group[None, :]) | (group[None, :] == 0)
-    visible = (order[:, None] >= order[None, :]) & shared
-    tokens = rng.integers(0, COHERE_VOCAB, (2, length)).astype(np.int32)
-    rows = (2, length, length)
-    return (tokens, np.broadcast_to(visible, rows).copy(), np.tile(positions, (2, 1)).astype(np.int32),
-            np.tile(group, (2, 1)).astype(np.int32))
-
-
-COHERE_VOCAB = transformers.CohereConfig(**COHERE).vocab_size
 
 
 SLOT_TOKENIZER = Path(__file__).parent / "fixtures" / "hf" / "qwen38-dense-tiny"
@@ -865,10 +808,6 @@ def a_tier_three_source_runs_in_a_process_with_no_cpu_backend(tmp_path):
                     str(tmp_path / "logits.npy")], env={**os.environ, "JAX_PLATFORMS": "cuda"}, check=True)
     logits = np.load(tmp_path / "logits.npy")
     assert logits.shape == (*tokens.shape, LONGCAT["vocab_size"]) and np.isfinite(logits).all()
-
-
-IDENTITY_SEEDS = 8
-"""The identity-only Longcat's declared check-1 seeds, sized by `seeds_for` on armada."""
 
 
 ERNIE = {**TINY, "num_key_value_heads": 2, "moe_num_experts": 4, "moe_k": 2, "moe_intermediate_size": 32,

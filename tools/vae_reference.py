@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
-"""Write the 16-channel VAE fixtures tests/test_vae_16ch.py checks against.
+"""Write the 16-channel VAE fixture tests/test_sd3_run.py runs its SD3-shaped model on.
 
 Everything here runs under torch and diffusers, which dew does not depend on,
-so this is the only place the reference autoencoder is executed. The fixtures
-it writes are what CI compares against.
+so this is the only place the reference autoencoder is executed. CI reads the
+fixture it writes.
 
 Set up the venv once (torch CPU, diffusers, safetensors):
 

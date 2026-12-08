@@ -462,18 +462,3 @@ def assert_served_through_its_cache_as_exact(task: TextGeneration, requests: Seq
     assert_as_exact(served, reference, draw, label, seeds=seeds, followed=followed)
 
 
-
-def admitted_counts(task: TextGeneration, prompt: str, *, steps: int, **options) -> list[int]:
-    """The tokens the rows of a server over `task` with `options` (four slots of 128) hold after each of
-    its first `steps` steps over `prompt` alone, as their counts (`dew.nn.kv_cache.CURSOR`) state them."""
-    from dew.nn.kv_cache import CURSOR
-
-    server = Server.from_task(task, slots=4, capacity=128, **options)
-    server.submit(prompt, 1, key=0)
-    counts = []
-    for _ in range(steps):
-        server.step()
-        counts.append(max(int(np.max(np.asarray(leaf)))
-                          for path, leaf in jax.tree_util.tree_leaves_with_path(server.cache)
-                          if path[-1] == jax.tree_util.DictKey(CURSOR)))
-    return counts

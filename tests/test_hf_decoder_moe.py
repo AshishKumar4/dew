@@ -12,10 +12,10 @@ import numpy as np
 import pytest
 from flax import linen as nn
 from flax.traverse_util import flatten_dict
-from interop_support import fixture_ids, transformers_arms, transformers_model
-from model_support import attending, flat_tree, prediction_logits, unrolled
+from interop_support import clearing_selections, fixture_ids, transformers_arms, transformers_model
+from model_support import attending, flat_tree, predicted, prediction_logits, unrolled
 from one_draw import assert_as_exact_as_the_reference
-from reference_error import assert_as_exact, recording
+from reference_error import as_given, assert_as_exact, assert_moves, recording
 from test_hf_decoders import causal_logits, fixture_config, fp32_decoder
 
 from dew.interop import Pretrained, PretrainedDecoder
@@ -323,41 +323,57 @@ KIMI_K25 = FIXTURES / "kimi-k25-tiny"
 GLM4_MOE = FIXTURES / "glm4-moe-tiny"
 
 
+GLM_DEPTH_SEEDS = {"glm4_moe": 8, "glm_moe_dsa": 8}
+"""Each GLM depth's declared draws of ids for check 1 against the released composition, sized by `seeds_for`
+paired with Dew's depth on an AMD host."""
+
+
 @attending("reference")
 def test_the_glm4_moe_mtp_depth_matches_the_reference_composition():
-    """The checkpoint's model.layers.2.* depth loads as mtp_0 with the
-    trunk's routing and computes what the engines running the released
-    weights compute (tools/hf_reference_b.py Glm4MoeMTP): tolerance 1e-4,
-    observed max |logit difference| 3.2e-06 with identical argmax. Swapping
-    the two norms, the order today's from-scratch code had, disagrees."""
+    """The checkpoint's model.layers.2.* depth loads as mtp_0 with the trunk's routing and is on par with the
+    composition the engines running the released weights compute (`glm_depth_site`). Swapping its two norms,
+    the order today's from-scratch code had, moves its logits beyond rounding (`assert_moves`)."""
+    source, depth_logits, draw, truth = glm_depth_site("glm4_moe", GLM4_MOE, "GLM 4.5's depth",
+                                                       experts=(8, 32, 16))
+    assert "mtp_0" in source.variables["moe"]
 
-    variables, depth, depth_logits = mtp_depth(GLM4_MOE, experts=(8, 32, 16))
-    assert "mtp_0" in variables["moe"]
-
-    swapped = {**variables, "params": {**variables["params"], "mtp_0": {
+    depth = source.variables["params"]["mtp_0"]
+    swapped = {**source.variables, "params": {**source.variables["params"], "mtp_0": {
         **depth, "enorm": depth["hnorm"], "hnorm": depth["enorm"]}}}
-    other = depth_logits(swapped)
-    assert float(np.max(np.abs(other - np.load(GLM4_MOE / "mtp_logits.npy")))) > 1e-2
+    assert_moves(depth_logits(source.variables), depth_logits(swapped), draw,
+                 "GLM 4.5's depth, its norms swapped", seeds=GLM_DEPTH_SEEDS["glm4_moe"], truth_fn=truth)
 
 
-def mtp_depth(directory, *, experts):
-    """A checkpoint's MTP depth, loaded as `mtp_0` with its routed experts' `experts` shape, computing
-    the reference composition's recorded logits over the fixture's ids (mtp_logits.npy): its variables,
-    the depth's parameters and the depth's logits under any variables."""
-    model, variables = fp32_decoder(directory)
-    ids = jnp.asarray(np.load(directory / "input_ids.npy"), jnp.int32)
-    depth = variables["params"]["mtp_0"]
+def released_depth(name: str, *, wide: bool = False):
+    """The released composition of the first prediction depth of `name`'s fixture (its
+    `decoder_export_reference` case, `depth_forward`), in fp32 or, `wide`, in float64, run as given on a
+    draw's ids."""
+    from tools.decoder_export_reference import CASES, depth_forward
+
+    case = next(case for case in CASES if case.name == name)
+    return as_given(depth_forward(case, FIXTURES / case.fixture, wide=wide))
+
+
+def glm_depth_site(name: str, directory: Path, label: str, *, experts):
+    """Check 1 of the first prediction depth of `name`'s checkpoint at `directory`, loaded as `mtp_0` with
+    its routed experts' `experts` shape: Dew's depth logits (`prediction_logits`) on par with the released
+    composition's (`released_depth`) over ids drawn in the fixture's shape, redrawn where a selection, the
+    trunk's or the depth's own, would break apart between the runs (`clearing_selections`), the composition
+    in float64 the truth. The source, Dew's depth logits under any variables, the draw and the truth, for
+    the caller's own checks of them."""
+    source = Pretrained.load(directory, dtype="float32")
+    depth = source.variables["params"]["mtp_0"]
     assert set(depth) == {"enorm", "hnorm", "eh_proj", "block", "final_norm"}
     assert depth["block"]["mlp"]["experts"]["gate_proj"]["kernel"].shape == experts
 
-    def depth_logits(held):
-        return np.asarray(prediction_logits(model, held, ids))
+    def depth_logits(variables):
+        return lambda ids: prediction_logits(source.model, variables, ids)
 
-    logits, reference = depth_logits(variables), np.load(directory / "mtp_logits.npy")
-    difference = float(np.max(np.abs(logits - reference)))
-    assert difference < 1e-4, f"max |mtp logit difference| {difference:.3e}"
-    assert np.array_equal(np.argmax(logits, axis=-1), np.argmax(reference, axis=-1))
-    return variables, depth, depth_logits
+    draw = clearing_selections(source, fixture_ids(directory), label, method=predicted)
+    truth = released_depth(name, wide=True)
+    assert_as_exact(depth_logits(source.variables), released_depth(name), draw, label,
+                    seeds=GLM_DEPTH_SEEDS[name], truth_fn=truth)
+    return source, depth_logits, draw, truth
 
 
 # --------------------------------------------------------------------------
@@ -503,13 +519,10 @@ def test_kimi_k25_reads_raw_images_through_its_releases_own_processor(tmp_path):
 
 @attending("reference")
 def test_the_glm_moe_dsa_mtp_depth_matches_the_reference_composition():
-    """The checkpoint's model.layers.8.* depth loads as mtp_0 with its own
-    indexer and the trunk's routing, and computes what the engines running
-    the released weights compute (tools/hf_reference_b.py GlmMTP over a
-    GlmMoeDsaDecoderLayer): tolerance 1e-4, observed max |logit difference|
-    6.7e-06 with identical argmax."""
-
-    mtp_depth(GLM_MOE_DSA, experts=(8, 32, 12))
+    """The checkpoint's model.layers.8.* depth loads as mtp_0 with its own indexer and the trunk's routing,
+    and is on par with the composition the engines running the released weights compute (`glm_depth_site`:
+    hf_reference_b's GlmMTP over a GlmMoeDsaDecoderLayer)."""
+    glm_depth_site("glm_moe_dsa", GLM_MOE_DSA, "GLM DSA's depth", experts=(8, 32, 12))
 
 
 # --------------------------------------------------------------------------
@@ -520,34 +533,58 @@ def test_the_glm_moe_dsa_mtp_depth_matches_the_reference_composition():
 DEEPSEEK_V4 = FIXTURES / "deepseek-v4-tiny"
 
 
+DEEPSEEK_V4_MTP_SEEDS = 8
+"""The DeepSeek V4 depth's declared draws of ids for check 1 against the released composition, sized by
+`seeds_for` paired with Dew's depth on an AMD host."""
+DEEPSEEK_V4_MTP_IDS = (8, 16)
+"""Each draw's rows of ids and their length: eight of 16, more of each draw's logits than the fixture's two of
+12."""
+
+
 @attending("reference")
 def test_deepseek_v4_mtp_matches_released_raw_stream_composition():
+    """The depth's logits over the trunk's raw streams, and the same depth decoded in windows through its
+    cache, are each on par with the released composition (`decoder_export_reference.depth_forward`) over ids
+    drawn clear of the trunk's and the depth's selections (check 1), its float64 run the truth; the depth
+    refuses the trunk's normed states."""
     source = Pretrained.load(DEEPSEEK_V4, dtype='float32')
     model = source.model
-    ids = np.load(DEEPSEEK_V4 / 'input_ids.npy')
 
     # Each call one program (row 11764: called op by op, each layer's every span compiled its own).
     def called(method, **options):
         return jax.jit(lambda variables, *args: model.apply(variables, *args, method=method, **options))
 
-    hidden, streams = called(model.hidden_and_mtp_inputs)(source.variables, ids)
-    mtp_logits = called(model.mtp_logits)
-    actual = mtp_logits(source.variables, streams, ids)[0]
-    expected = np.load(DEEPSEEK_V4 / 'mtp_logits.npy')
-    np.testing.assert_allclose(actual, expected, atol=1e-4, rtol=0)
-    cache = model.apply(source.variables, ids.shape[0], method=model.init_mtp_cache,
-                        mutable=['cache'])[1]['cache']
+    inputs, mtp_logits = called(model.hidden_and_mtp_inputs), called(model.mtp_logits)
     step = called(model.mtp_step, decode=True, mutable=['cache'])
-    start = 0
-    for size in (3, 1, 5, 2):
-        window = streams[:, start:start + size], ids[:, start + 1:start + size + 1]
-        (logits, prediction), updated = step({**source.variables, 'cache': cache}, *window)
-        np.testing.assert_allclose(logits, expected[:, start:start + size], atol=1e-4, rtol=0)
-        assert prediction.shape == streams[:, start:start + size].shape
-        cache = updated['cache']
-        start += size
+
+    def whole(ids):
+        return prediction_logits(model, source.variables, ids)
+
+    @as_given
+    def windowed(ids):
+        ids = jnp.asarray(ids)
+        streams = inputs(source.variables, ids)[1]
+        cache = model.apply(source.variables, ids.shape[0], method=model.init_mtp_cache,
+                            mutable=['cache'])[1]['cache']
+        start, parts = 0, []
+        for size in (3, 1, 5, ids.shape[1] - 10):
+            window = streams[:, start:start + size], ids[:, start + 1:start + size + 1]
+            (logits, prediction), updated = step({**source.variables, 'cache': cache}, *window)
+            assert prediction.shape == window[0].shape
+            parts.append(np.asarray(logits))
+            cache, start = updated['cache'], start + size
+        return np.concatenate(parts, axis=1)
+
+    reference, truth = released_depth("deepseek_v4"), released_depth("deepseek_v4", wide=True)
+    draw = clearing_selections(source, fixture_ids(DEEPSEEK_V4, shape=DEEPSEEK_V4_MTP_IDS),
+                               "DeepSeek V4's depth", method=predicted)
+    assert_as_exact(whole, reference, draw, "DeepSeek V4's depth", seeds=DEEPSEEK_V4_MTP_SEEDS,
+                    truth_fn=truth)
+    assert_as_exact(windowed, reference, draw, "DeepSeek V4's depth decoded in windows",
+                    seeds=DEEPSEEK_V4_MTP_SEEDS, truth_fn=truth)
+    ids = jnp.asarray(np.load(DEEPSEEK_V4 / 'input_ids.npy'))
     with pytest.raises(ValueError):
-        mtp_logits(source.variables, hidden, ids)
+        mtp_logits(source.variables, inputs(source.variables, ids)[0], ids)
 
 
 # --------------------------------------------------------------------------

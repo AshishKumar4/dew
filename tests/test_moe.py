@@ -24,23 +24,6 @@ import pytest
 
 pytestmark = pytest.mark.kernel
 
-ROUTER_TOLERANCE = 1e-6
-"""A router's gate values against the reference's, at fp32 on CPU: the largest observed
-difference is 1.79e-07, from the gate matmul reading a transposed kernel."""
-OUTPUT_TOLERANCE = 2e-5
-"""An expert block's output against the reference's, at fp32 on CPU: the largest observed
-difference is 7.63e-06 on outputs that reach 34.9, the summation order's spread."""
-
-
-# --------------------------------------------------------------------------
-# Router parity against transformers 5.16.1
-# --------------------------------------------------------------------------
-
-
-# --------------------------------------------------------------------------
-# The aux-loss-free balancing bias
-# --------------------------------------------------------------------------
-
 
 # --------------------------------------------------------------------------
 # The grouped matmul

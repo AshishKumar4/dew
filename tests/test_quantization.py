@@ -12,7 +12,6 @@ import sys
 from collections.abc import Callable
 from importlib import import_module
 from pathlib import Path
-from types import SimpleNamespace
 
 import jax
 import jax.numpy as jnp
@@ -29,14 +28,9 @@ from token_support import token_rows
 from dew.config import ObjectiveConfig
 from dew.distributed.batches import shard_batch
 from dew.distributed.placement import Layout, MeshSpec
-from dew.lora import _low_rank as lora_low_rank, _updated as lora_update
-from dew.nn.attention_residuals import depth_mixed
 from dew.nn.backbones.dit import SimpleDiT
 from dew.nn.backbones.layer_names import stored_layers
-from dew.nn.kv_cache import hadamard, rotated
-from dew.nn.quantizers import nearest_codewords
 from dew.nn.sharding import pipeline_microbatches
-from dew.nn.ssm import diagonal_recurrence
 from dew.objectives.base import Step
 from dew.objectives.diffusion.objective import DiffusionObjective
 from dew.objectives.lm import LMObjective
@@ -95,87 +89,6 @@ def test_quantized_and_plain_calls_of_one_shape_keep_their_own_products_in_one_p
     np.testing.assert_array_equal(np.asarray(model.apply(variables, first)), plain(first))
     np.testing.assert_array_equal(np.asarray(model.apply(variables, then)), plain(then))
     assert not np.array_equal(np.asarray(quantized.apply(variables, then)), plain(then))
-
-
-NOTHING_SEEDS = 8
-"""Check 1's declared seeds for a pattern that matches nothing against the unquantized model, sized by
-`seeds_for` on armada."""
-
-
-CONVOLUTION_SEEDS = 64
-"""The quantized convolutions' declared seeds for check 1 (`assert_as_exact`), sized by `seeds_for`
-on armada."""
-
-
-def ungrouped_reference(qwix, settings: dict, group_width: int):
-    """Qwix's own quantized training of a grouped convolution written ungrouped, as a function of the
-    grouped kernel, the input and its group peaks (`peaks_of`, returned beside it): the kernel
-    block-diagonal, zero across groups, the input divided by the peaks as Dew divides it and the output
-    scaled back. The zeros quantize to zero and every group then peaks at 1, so the two quantize to the
-    same integers. The peaks are an argument, so a derivative holds them fixed, as Dew's does."""
-    from dew.nn.conv import Conv
-
-    features = settings["features"]
-    ungrouped = quantize_with(Conv(**settings), qwix.QtProvider(
-        [qwix.QtRule(module_path=".*", weight_qtype=jnp.int8, act_qtype=jnp.int8)]))
-    # Output channel o reads input channel i as its group's j-th: block[j, o, i].
-    block = (jnp.arange(features)[None, None, :]
-             == (jnp.arange(features)[None, :, None] // group_width) * group_width
-             + jnp.arange(group_width)[:, None, None])
-
-    def peaks_of(x):
-        rows = x.reshape(*x.shape[:-1], features // group_width, group_width)
-        peaks = jnp.max(jnp.abs(rows), axis=(1, 2, 4))
-        return jnp.repeat(peaks, group_width, axis=1)[:, None, None, :]
-
-    def reference(kernel, x, peaks):
-        block_diagonal = jnp.einsum("hwjo,joi->hwio", kernel, block.astype(kernel.dtype))
-        return ungrouped.apply({"params": {"kernel": block_diagonal}}, x / peaks) * peaks
-    return reference, peaks_of
-
-
-QUANTIZED_CONVOLUTION = """
-import sys
-
-import jax
-import jax.numpy as jnp
-import numpy as np
-import qwix
-
-from dew.nn.conv import Conv
-from dew.quantization import Quantization, quantize_with
-
-dtype = sys.argv[1]
-# Without the bias, which the quantization leaves alone and a bf16
-# module adds, and differentiates, in bf16.
-settings = {"features": 128, "kernel_size": (2, 2), "strides": (2, 2), "padding": "VALID", "use_bias": False}
-conv = Conv(**settings, dtype=jnp.bfloat16)
-x = jax.random.normal(jax.random.key(0), (8, 16, 16, 4), jnp.bfloat16)
-variables = jax.tree.map(lambda leaf: leaf.astype(jnp.bfloat16), conv.init(jax.random.key(1), x))
-cotangent = jax.random.normal(jax.random.key(2), (8, 8, 8, 128), jnp.bfloat16)
-qtype = jnp.int8 if dtype == "int8" else jnp.float8_e4m3fn
-reference = quantize_with(Conv(**settings), qwix.QtProvider(
-    [qwix.QtRule(module_path=".*", weight_qtype=qtype, act_qtype=qtype)]))
-
-
-def dew(variables, x):
-    return Quantization(dtype=dtype).apply(conv).apply(variables, x)
-
-
-def qwix_in_float32(variables, x):
-    as_float32 = jax.tree.map(lambda leaf: leaf.astype(jnp.float32), (variables, x))
-    return reference.apply(*as_float32).astype(jnp.bfloat16)
-
-
-def value_and_gradients(function):
-    out, transpose = jax.vjp(jax.jit(function), variables, x)
-    return out, *transpose(cotangent)
-
-
-got, want = value_and_gradients(dew), value_and_gradients(qwix_in_float32)
-assert got[0].dtype == jnp.bfloat16
-jax.tree.map(np.testing.assert_array_equal, got, want)
-"""
 
 
 def test_a_bf16_convolution_under_weight_only_quantization_trains_as_qwix_does():
@@ -832,94 +745,6 @@ class Calls(nn.Module):
         return self.function(*operands)
 
 
-def zone_cases(dtype) -> dict[str, tuple[Callable[..., jax.Array], tuple, dict]]:
-    """Each `UNQUANTIZED` function, its operands in `dtype` and its keywords."""
-    rng = np.random.default_rng(0)
-
-    def normal(*shape):
-        return jnp.asarray(rng.standard_normal(shape), jnp.float32).astype(dtype)
-
-    pole = jnp.exp(jax.lax.complex(-jnp.linspace(0.05, 0.4, 4), jnp.linspace(0.3, 2.0, 4)))
-    # Each row of -1, 0 and 1 sits one step from one codeword and a step and 1/128 across from
-    # another: a gap of 2**-14 in squared distance, which the float scores, sums of multiples of
-    # 2**-14 below 2**7, hold exactly in either dtype, and an int8 product's rounding reorders.
-    whole = np.random.default_rng(1).integers(-1, 2, (64, 32)).astype(np.float32)
-    whole[:, -1] = 0
-    steps = np.eye(32, dtype=np.float32)[np.random.default_rng(2).integers(0, 31, 64)]
-    across = np.eye(32, dtype=np.float32)[-1] / 128
-    rows = jnp.asarray(whole, dtype)
-    codebook = jnp.asarray(np.concatenate([whole + steps, whole - steps + across]), dtype)
-    return {
-        "dew.nn.ssm.diagonal_recurrence": (diagonal_recurrence, (pole, normal(2, 12, 8)), {"chunk": 4}),
-        "dew.nn.attention_residuals.depth_mixed": (
-            depth_mixed, (normal(2, 3, 4, 8), normal(8, 1), normal(2, 3, 4, 8)), {}),
-        "dew.nn.quantizers.nearest_codewords": (nearest_codewords, (rows, codebook), {}),
-        "dew.nn.kv_cache.rotated": (rotated, (normal(2, 4, 8), hadamard(8)), {}),
-        "dew.lora._updated": (lora_update, (normal(8, 6), normal(8, 2), normal(2, 6)), {"scale": 2.0}),
-        "dew.lora._low_rank": (lora_low_rank, (SimpleNamespace(dtype=None, precision=None), normal(3, 8),
-                                               normal(8, 2), normal(2, 6), 2.0, (1,)), {"rowwise": False}),
-    }
-
-
-QUANTIZED_ATTENTION_SEEDS = 24
-"""Check 1's declared seeds for an int8 attention block on the template against the reference path."""
-
-
-@dataclasses.dataclass(frozen=True)
-class _OnKernel:
-    """A module whose init and apply run its attention on `kernel` (`attending`), the selector's where
-    'auto'."""
-
-    module: nn.Module
-    kernel: str
-
-    def init(self, *arguments, **keywords):
-        return self._on(self.module.init)(*arguments, **keywords)
-
-    def apply(self, *arguments, **keywords):
-        return self._on(self.module.apply)(*arguments, **keywords)
-
-    def _on(self, function):
-        return function if self.kernel == "auto" else attending(self.kernel)(function)
-
-
-def _quantized_blocks(quantized: Callable[[nn.Module, str], nn.Module], **context: bool
-                      ) -> Callable[[str], _OnKernel]:
-    """A causal attention block of 4 heads over 2 key heads 32 wide (and `context`'s fields), its attention on
-    the implementation a call names (`_OnKernel`), quantized by `quantized(block, implementation)`."""
-    from dew.nn.mixers import MixerContext
-    from dew.nn.mixers.attention import CausalSelfAttention
-
-    def block(implementation: str) -> _OnKernel:
-        context_ = MixerContext(emb_features=64, num_heads=4, num_kv_heads=2, head_dim=32, max_seq_len=64,
-                                **context)
-        return _OnKernel(quantized(CausalSelfAttention(ctx=context_), implementation), implementation)
-
-    return block
-
-
-def _assert_blocks_on_par(block: Callable[[str], _OnKernel], ours: str, label: str) -> None:
-    """`block(ours)`'s output and gradients, its input's and each projection's (the query's, keys' and
-    values' apart) under a drawn cotangent, on par (check 1) with `block("reference")`'s, the truth that
-    path in float64."""
-    params = block("reference").init(jax.random.key(4), jnp.zeros((2, 32, 64)))
-
-    def arm(implementation: str):
-        def run(params, x, cotangent):
-            out, pullback = jax.vjp(lambda params, x: block(implementation).apply(params, x), params, x)
-            return out, pullback(cotangent)
-
-        return run
-
-    def draw(seed):
-        # The parameters among the draw's inputs, which the truth reads widened as it reads the rest.
-        streams = jax.random.split(jax.random.key(seed))
-        return (params, jax.random.normal(streams[0], (2, 32, 64)) * 2,
-                jax.random.normal(streams[1], (2, 32, 64)))
-
-    assert_as_exact(arm(ours), dew_path(arm("reference")), draw, label, seeds=QUANTIZED_ATTENTION_SEEDS)
-
-
 def _traced(block: nn.Module, chosen: list, target: str) -> list:
     """What a module records into `chosen` as it traces (its init, then its apply) for the GPU generation
     `target`: the kernels its calls chose."""
@@ -1149,78 +974,6 @@ def served_text_flow():
         return served(jnp.asarray(prompt), key=7).host().raw_log_probs
 
     assert_computed_as_on_the_host(run, draw, "an int8 text task's log-probabilities")
-
-
-def image_flow():
-    import tempfile
-
-    with tempfile.TemporaryDirectory() as root:
-        task = flux_source(Path(root))
-    served = task.quantized(Quantization(patterns=FLUX_BLOCKS))
-    held = jax.device_get(served.variables)
-
-    def draw(seed):
-        return (dataclasses.replace(served, variables=placed(held, jnp.float32)).prepare(
-            "a red bird", key=seed, steps=2),)
-
-    def run(dtype, prepared):
-        walked = dataclasses.replace(served, model=served.model.clone(dtype=dtype),
-                                     variables=placed(held, dtype))
-        return walked(placed(prepared, dtype), steps=2, key=1, decode=False).host().latents
-
-    assert_computed_as_on_the_host(run, draw, "an int8 image task's latents")
-
-
-def int8_tower_flow():
-    from dew.diffusion import presets
-    from dew.inputs import Condition, Field, InputSpec
-    from dew.interop.encoders import CLIPText
-    from dew.nn.backbones.dit import SimpleDiT
-    from dew.objectives.diffusion import DiffusionObjective
-
-    encoder = CLIPText.from_pretrained(str(Path(__file__).parent / "fixtures" / "clip" / "tiny"))
-    tower = Quantization(dtype="int8").apply(encoder.transformer)
-    held = jax.device_get(encoder.params)
-    words = ("a", "red", "blue", "green", "bird", "fish", "tree", "small")
-
-    def draw(seed):
-        generator = np.random.default_rng(seed)
-        return (encoder.tokenize([" ".join(generator.choice(words, 4)) for _ in range(2)]),)
-
-    def run(dtype, tokens):
-        encoding = dataclasses.replace(encoder, transformer=tower.clone(dtype=dtype))
-        objective = DiffusionObjective(
-            SimpleDiT(patch_size=4, emb_features=32, num_layers=1, num_heads=2, mlp_ratio=1, dtype=dtype),
-            presets.Flow(), InputSpec(Field("image", (8, 8, 3)), {"textcontext": Condition(encoding)}),
-            guidance=None, steps=2)
-        encode = objective.program("prompt encoding", objective.encode)
-        return encode({"textcontext": placed(held, dtype)}, {"textcontext": tokens})["textcontext"].hidden
-
-    assert_computed_as_on_the_host(run, draw, "an int8 text tower's encoding")
-
-
-def autoguided_image_flow():
-    import tempfile
-
-    from dew.sampling import Autoguidance
-
-    with tempfile.TemporaryDirectory() as root:
-        task = flux_source(Path(root))
-    guide = task.quantized(Quantization(patterns=FLUX_BLOCKS))
-    weaker = {name: tree for name, tree in guide.variables.items() if name not in ("encoders", "autoencoder")}
-    own = jax.device_get(task.variables)
-    held = {**own, "guide": jax.device_get(weaker)}
-
-    def draw(seed):
-        return (dataclasses.replace(task, variables=placed(own, jnp.float32)).prepare("a red bird", key=seed,
-                                                                                      steps=2),)
-
-    def run(dtype, prepared):
-        walked = dataclasses.replace(task, model=task.model.clone(dtype=dtype), variables=placed(held, dtype),
-                                     guidance=Autoguidance(2.0, guide.model.clone(dtype=dtype)))
-        return walked(placed(prepared, dtype), steps=2, key=1, decode=False).host().latents
-
-    assert_computed_as_on_the_host(run, draw, "an int8 guide's latents")
 
 
 @attending("xla")

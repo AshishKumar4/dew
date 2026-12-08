@@ -26,10 +26,9 @@ from model_support import attending
 from reference_error import as_given, assert_as_exact, dew_path, widened
 
 from dew.lora import LoRA
-from dew.nn.attention import scaled_dot_product_attention
 from dew.nn.kernels.generation import device_generation
 from dew.nn.mla import MultiHeadLatentAttention
-from dew.nn.sparse_selection import selection_mask, sparse_latent_attention, top_k_selection
+from dew.nn.sparse_selection import selection_mask, top_k_selection
 from dew.quantization import QUANTIZATION, InputQuantization
 
 HEADS, RANK, NOPE, ROPE, VALUE = 4, 24, 16, 8, 12
@@ -45,43 +44,6 @@ def pieces(length, batch=2, seed=0, rank=RANK, rope=ROPE):
     value_weight = jax.random.normal(keys[5], (rank, HEADS, VALUE)) / np.sqrt(rank)
     scores = jax.random.normal(keys[6], (batch, length, length))
     return q_nope, q_rot, latent, rot, key_weight, value_weight, scores
-
-def expanded_reference(q_nope, q_rot, latent, rot, key_weight, value_weight, mask):
-    """The V3.2 reference's arithmetic: per-head keys and values, masked softmax."""
-    nope = jnp.einsum('btr,rhn->bthn', latent, key_weight)
-    key = jnp.concatenate([nope, jnp.broadcast_to(rot[:, :, None], (*nope.shape[:3], rot.shape[-1]))], -1)
-    value = jnp.einsum('btr,rhv->bthv', latent, value_weight)
-    query = jnp.concatenate([q_nope, q_rot], -1)
-    return scaled_dot_product_attention(query, key, value, implementation="reference",
-                                        mask=mask[:, None])
-
-
-def selection_draw(length, top_k, segments=None, cotangent=False, dtype=jnp.float32, **widths):
-    """Check 1's draw of a selection's inputs: a seed's pieces (`pieces`, at `widths`) in `dtype` and the
-    selection their scores make (`causal_selection`, inside `segments` where given), with `cotangent` a
-    readout of the attention drawn apart from them."""
-    def draw(seed):
-        *operands, scores = pieces(length, seed=seed, **widths)
-        drawn = (*(operand.astype(dtype) for operand in operands), causal_selection(scores, top_k, segments))
-        if not cotangent:
-            return drawn
-        # A host stream of the seed's own, apart from every seed's `pieces` keys.
-        rng = np.random.default_rng([0xC07A, seed])
-        return *drawn, rng.standard_normal((len(drawn[0]), length, HEADS, VALUE)).astype(dtype)
-    return draw
-
-def selection_arms(length, rope=ROPE, **options):
-    """The selection's two arms on a draw's operands and indices (`selection_draw`):
-    `sparse_latent_attention` over the indices, under `options`, and the expanded reference under
-    their mask."""
-    def sparse(*drawn):
-        return sparse_latent_attention(*drawn[:-1], drawn[-1], scale=1 / np.sqrt(NOPE + rope), **options)
-
-    def dense(*drawn):
-        return expanded_reference(*drawn[:-1], selection_mask(drawn[-1], length))
-
-    return sparse, dense
-
 
 SEEDS = {'selection': 8, 'templated selection': 8, 'packed selection': 8, 'sparse layer': 8,
          'dropped-out adapter': 16,

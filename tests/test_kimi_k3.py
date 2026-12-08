@@ -55,8 +55,7 @@ def test_forward_and_cached_decode_match_the_reference_over_left_padding():
 @attending("reference")
 def test_one_sgd_step_updates_the_logits_as_exactly_as_the_reference(source):
     """One all-parameter SGD step at the reference's learning rate (1e-2,
-    which moves the logits by up to 4.2). The loss is within 1e-5 of the
-    reference's (9.5e-7 apart). One run's distance of the updated logits
+    which moves the logits by up to 4.2). One run's distance of the updated logits
     from a float64 step is a draw of a few degrees of freedom (Dew's draws
     here run from 0.54 to 1.98 times the reference's first), so they are
     held over the fixture's 52 residual orders, each moving MXFP4's groups

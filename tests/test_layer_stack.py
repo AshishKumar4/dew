@@ -32,7 +32,6 @@ from reference_error import (
 )
 from rounding_bound import rounding_scale
 from sharded import assert_sharded
-from token_support import token_rows
 
 from dew.distributed.batches import shard_batch
 from dew.inference.banks import HeldBanks
@@ -674,46 +673,6 @@ def token_rows_draw(rows: int, length: int, salt: int):
     """A check-1 draw of `rows` token rows `length` long below `VOCAB`, each seed's its own under `salt`."""
     return lambda seed: (np.random.default_rng([salt, seed]).integers(0, VOCAB, size=(rows, length))
                          .astype(np.int32),)
-
-
-def layer_states(model, variables, ids):
-    """Every layer's output, as a reader of layer states keeps and reads it (`LayerStates`)."""
-    _, kept = model.apply(variables, ids, capture_intermediates=model.capture_layers,
-                          mutable=list(model.layer_collections))
-    return [model.layer_state(kept, index) for index in range(model.num_layers)]
-
-
-def layer_states_on(spec, model, variables, microbatches=None):
-    """`layer_states` on `spec`'s mesh as a function of token rows, the weights and the rows placed as
-    a step places them, with the pipeline's schedule of `microbatches` in context, compiled once
-    (`without_ynn`)."""
-    mesh = spec.build()
-    placed = jax.device_put(variables, Layout(min_shard=TINY_SHARD).shardings(mesh, variables))
-    compiled = without_ynn(lambda tree, rows: layer_states(model, tree, rows))
-
-    @as_given
-    def states(ids):
-        rows = shard_batch(mesh, {"ids": ids})["ids"]
-        with jax.set_mesh(mesh), pipeline_microbatches(microbatches):
-            return [np.asarray(state) for state in compiled(placed, rows)]
-    return states
-
-
-def float64_layer_states(model, variables):
-    """`layer_states` of the model computing in float64 over its weights widened, on the CPU, which
-    every lane keeps for float64, as a function of token rows: the truth."""
-    wide, held = model.clone(dtype=jnp.float64), widened(variables)
-
-    @as_given
-    def states(ids):
-        with jax.enable_x64(new_val=True), jax.default_device(jax.devices("cpu")[0]):
-            return [np.asarray(state) for state in layer_states(wide, held, np.asarray(ids))]
-    return states
-
-
-def token_draw(rows):
-    """Seed `seed`'s `rows` token rows, `SEQ_LEN` long."""
-    return lambda seed: (token_rows(VOCAB, rows, SEQ_LEN, seed=seed)["text"],)
 
 
 PIPELINE_SEEDS = {"exchange": 32, "scanned": 16, "bf16": 8, "stage4": 16, "stage2_sequence2": 8}

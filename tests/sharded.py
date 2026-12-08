@@ -85,15 +85,6 @@ def collective_axes(text: str | bytes | jax.stages.Compiled, mesh: jax.sharding.
     return found
 
 
-def collective_bytes(text: str | jax.stages.Compiled, ops) -> int:
-    """Bytes of the results of every collective among `ops` in compiled HLO `text` (or a compiled
-    executable's module, `collective_axes`), as XLA sizes
-    them (`HloInstruction.buffers`): a measure no combining of collectives into one, or flattening
-    of their operands, changes."""
-    return sum(sum(instruction.buffers) for instruction in hlo_instructions(text).values()
-               if collective(instruction.op) in ops and not instruction.op.endswith("-start"))
-
-
 MOVES = ("all-gather", "all-to-all", "collective-permute")
 """The collectives that move an operand's entries between devices, which a kernel running per shard
 needs none of: a reduction (all-reduce, reduce-scatter) is a gradient's sum, not a move."""

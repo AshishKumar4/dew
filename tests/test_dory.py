@@ -40,7 +40,6 @@ from dew.inference import TextGeneration
 from dew.inference.serving import PagedKV, Server
 from dew.interop import Pretrained, PretrainedDecoder
 from dew.interop.sources import load_shards
-from dew.lora import LoRA
 from dew.nn.backbones.causal_transformer import CausalTransformer
 from dew.nn.backbones.decoder_block import Mixture
 from dew.nn.inputs import ModelInputs
@@ -621,67 +620,6 @@ def train(objective, directory: Path, steps: int):
     return jax.device_get(state.variables)
 
 
-def peft_merged(checkpoint: Path, adapter: Path) -> dict[str, np.ndarray]:
-    """The checkpoint's tensors with the adapter at `adapter` merged in by PEFT itself: its LoRA
-    layers injected by the adapter's own config into a torch module of the checkpoint's linear
-    projections under their checkpoint names, the saved factors loaded as PEFT loads them, and each
-    layer's merge."""
-    import torch
-    from peft import LoraConfig, inject_adapter_in_model, set_peft_model_state_dict
-    from peft.tuners.lora import LoraLayer
-    from safetensors.numpy import load_file
-
-    tensors = load_file(str(checkpoint / 'model.safetensors'))
-    base = torch.nn.Module()
-    for name, value in tensors.items():
-        *path, leaf, kind = name.split('.')
-        if kind != 'weight' or value.ndim != 2 or leaf == 'embeddings':
-            continue
-        parent = base
-        for part in path:
-            if not hasattr(parent, part):
-                parent.add_module(part, torch.nn.Module())
-            parent = getattr(parent, part)
-        linear = torch.nn.Linear(value.shape[1], value.shape[0], bias=False)
-        linear.weight.data = torch.as_tensor(value)
-        parent.add_module(leaf, linear)
-    model = inject_adapter_in_model(LoraConfig.from_pretrained(str(adapter)), base)
-    saved = load_file(str(adapter / 'adapter_model.safetensors'))
-    set_peft_model_state_dict(model, {name.removeprefix('base_model.model.'): torch.as_tensor(value)
-                                      for name, value in saved.items()})
-    merged = dict(tensors)
-    for name, module in model.named_modules():
-        if isinstance(module, LoraLayer) and module.lora_A:
-            module.merge()
-            merged[f'{name}.weight'] = module.base_layer.weight.detach().numpy()
-    targets = {name.removeprefix('base_model.model.').split('.lora_')[0] + '.weight' for name in saved}
-    assert {name for name in merged if merged[name] is not tensors[name]} == targets
-    return merged
-
-
-MERGED_SEEDS = 8
-"""The merged-adapter site's declared draws (`seeds_for`)."""
-PEFT_MERGED_SEEDS = 8
-"""The declared draws of the adapter held to PEFT's own merge, another reference than `MERGED_SEEDS`' and
-sized apart, the reference compared with itself: sized by `seeds_for` on armada's CPUs (2026-11-12,
-eg-sized2 at 0aed05577f7), where each run sized it again."""
-
-
-def every_projections_adapter():
-    """The tiny Dory and a rank-2 adapter on all eight projections of every layer, the attention's output
-    gate (`g_proj`) apart from the feed-forward's `gate_proj`, and the checkpoint's tensors."""
-    from safetensors.numpy import load_file
-
-    loaded = load()
-    return loaded, loaded.adapt(LoRA(rank=2, modules=PROJECTIONS), key=0), load_file(
-        str(TINY / 'model.safetensors'))
-
-
-ADAPTER_SCALE = 0.02
-"""How far a drawn adapter's B factors lie from zero: about where two of `train`'s Adam steps at 1e-2 move
-them, so its projections' sums round as a trained adapter's do."""
-
-
 def keyed(tree, key: jax.Array):
     """A key for each leaf of `tree`, split from `key`, in its structure."""
     leaves, structure = jax.tree.flatten(tree)
@@ -761,14 +699,6 @@ def test_a_joint_decision_head_reads_dorys_vocabulary_rows_and_trains(tmp_path, 
     assert_as_exact(as_given(lambda seed: scored(reloaded, seed)), as_given(lambda seed: scored(live, seed)),
                     lambda seed: (np.int64(seed),), "the saved run's answers", seeds=marked_seeds(request),
                     truth_fn=truth)
-
-
-DORY_FIELDS = ('vocab_size', 'hidden_size', 'num_hidden_layers', 'intermediate_size', 'num_attention_heads',
-               'num_key_value_heads', 'head_dim', 'max_position_embeddings', 'tie_word_embeddings',
-               'hidden_act', 'initializer_range', 'sliding_window', 'ngpt_alpha_init',
-               'attention_output_gate_logit_scale_init', 'mlp_bias', 'attention_bias', 'n_input_layers',
-               'n_recurrent_layers', 'n_output_layers', 'n_recurrent_loops', 'layer_types', 'rope_parameters')
-"""Every field DoryConfig declares (configs/dory.py:14-38)."""
 
 
 @attending("xla")

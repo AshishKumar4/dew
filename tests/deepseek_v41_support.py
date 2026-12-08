@@ -16,12 +16,6 @@ ROOT = Path(__file__).parent / "fixtures" / "hf"
 TINY = ROOT / "deepseek-v41-tiny"
 
 
-def fp32_matmuls():
-    """The reference multiplies in fp32, where a GPU's default is TF32: a module's autouse fixture."""
-    with jax.default_matmul_precision("highest"):
-        yield
-
-
 def source():
     """The tiny loaded at fp32 with the reference attention, its model without quantization, and the
     release's one-seed run (reference.npz): a module's fixture."""

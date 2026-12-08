@@ -242,6 +242,17 @@ STORED = {'quant_method': 'fp8', 'fmt': 'e4m3', 'weight_block_size': [128, 128],
 """The Pro release's quantization_config, its ignored_layers set per source."""
 
 
+def block_scales(weight, runs: int) -> np.ndarray:
+    """The float32 scale DeepGEMM's FP8 cast (`per_block_cast_to_fp8`) gives each 128 x 128 block of each of
+    `runs` equal runs of `weight`'s rows: the block's largest magnitude, at least 1e-4, over 448, rounded
+    once."""
+    def scales(run):
+        return np.asarray([[max(np.abs(run[row:row + 128, column:column + 128]).max(), np.float32(1e-4))
+                            / np.float32(448) for column in range(0, run.shape[1], 128)]
+                           for row in range(0, run.shape[0], 128)], np.float32)
+    return np.concatenate([scales(run) for run in np.split(np.asarray(weight, np.float32), runs)])
+
+
 @attending("reference")
 def test_a_store_dtype_mxfp4_source_loads_its_decoded_weights_and_saves_its_codes_back(tmp_path):
     """The tiny stored as the Pro release stores itself: the fused qkv in FP8
@@ -249,8 +260,8 @@ def test_a_store_dtype_mxfp4_source_loads_its_decoded_weights_and_saves_its_code
     in MXFP4 and o_proj as it is (ignored_layers). It loads to the model its
     decoded weights make, logits bit for bit, and saves back every FP8 and
     E2M1 code and every E8M0 exponent it read; an FP8 block's float32 scale
-    comes back as amax / 448 of the decoded block, within a rounding of the
-    scale it was read with."""
+    comes back as DeepGEMM's cast computes it from the decoded block
+    (`block_scales`), bit for bit."""
     config = json.loads((TINY / 'config.json').read_text())
     tensors = fused(load_file(TINY / 'model.safetensors'), config)
     store = codecs.mxfp4_store(128, config['num_key_value_heads'])
@@ -271,9 +282,12 @@ def test_a_store_dtype_mxfp4_source_loads_its_decoded_weights_and_saves_its_code
     loaded.save(tmp_path / 'saved')
     written = load_shards(tmp_path / 'saved')
     assert sorted(written) == sorted(stored)
+    decoded = store.dequantize(stored)
     for name, tensor in stored.items():
         if name.endswith('_scale_inv'):
-            np.testing.assert_allclose(written[name], tensor, rtol=2 ** -23, atol=0, err_msg=name)
+            weight = name.removesuffix('_scale_inv')
+            runs = config['num_key_value_heads'] if weight.endswith('.self_attn.qkv_proj.weight') else 1
+            np.testing.assert_array_equal(written[name], block_scales(decoded[weight], runs), err_msg=name)
         else:
             assert written[name].dtype == tensor.dtype, name
             np.testing.assert_array_equal(written[name].view(np.uint8), tensor.view(np.uint8), err_msg=name)

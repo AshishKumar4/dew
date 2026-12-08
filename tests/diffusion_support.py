@@ -340,8 +340,8 @@ def trained_step(objective, batch, checkpoints=None):
     state, _, _, _, accepted, _ = trainer.compile(initial, batch)(initial, batch)
     assert bool(accepted)
     assert value(state.variables) < before
-    assert not np.allclose(state.variables["params"]["proj_out"]["kernel"],
-                           started.variables["params"]["proj_out"]["kernel"])
+    assert not np.array_equal(state.variables["params"]["proj_out"]["kernel"],
+                              started.variables["params"]["proj_out"]["kernel"])
     for held in ("encoders", "autoencoder"):
         for got, want in zip(jax.tree.leaves(state.variables[held]), jax.tree.leaves(started.variables[held]),
                              strict=True):

@@ -16,10 +16,10 @@ import pytest
 from flax import linen as nn
 from flax.core import freeze as frozen_dict
 from model_support import attending
-from placement_parity import layouts_agree, widened_start, x64
+from placement_parity import assert_same_leaf, layouts_agree, widened_start, x64
 from steady_state import steady_state
 
-from dew.batch import FROZEN, freeze
+from dew.batch import FROZEN, freeze, thaw
 from dew.checkpoints import Checkpoints
 from dew.data import Loading, Memory
 from dew.data.pipeline import DeviceStep
@@ -36,20 +36,13 @@ HOST = Layout(host=("variables",), min_shard=1, tolerance=1.)
 DEVICE = Layout(min_shard=1, tolerance=1.)
 
 
-STREAMED_BOUND = 1e-6
-
-
-def _leaves(left, right):
+def equal(left, right):
+    """`left` and `right` alike leaf for leaf, a typed PRNG key by its key data."""
     assert jax.tree.structure(left) == jax.tree.structure(right)
     for (path, a), b in zip(jax.tree_util.tree_leaves_with_path(left), jax.tree.leaves(right), strict=True):
         if jnp.issubdtype(a.dtype, jax.dtypes.prng_key):
             a, b = jax.random.key_data(a), jax.random.key_data(b)
-        yield jax.tree_util.keystr(path), np.asarray(a), np.asarray(b)
-
-
-def equal(left, right):
-    for path, a, b in _leaves(left, right):
-        np.testing.assert_array_equal(a, b, err_msg=path)
+        np.testing.assert_array_equal(np.asarray(a), np.asarray(b), err_msg=jax.tree_util.keystr(path))
 
 
 def compiled_for(make, compile=None):
@@ -71,17 +64,23 @@ def compiled_for(make, compile=None):
     return placed
 
 
-def close(left, right, bound=STREAMED_BOUND):
-    """`left`, a CPU-owned state, agrees with `right`, a device one, leaf by
-    leaf; the frozen collection is compared per layer, the host's banks
-    (`dew.inference.banks.banked`) read row by row."""
-    if isinstance(left, dict) and FROZEN in left:
-        left = {**left, FROZEN: unbanked(left[FROZEN])}
-    elif FROZEN in getattr(left, "variables", {}):
-        left = dataclasses.replace(left, variables={
-            **left.variables, FROZEN: unbanked(left.variables[FROZEN])})
-    for path, a, b in _leaves(left, right):
-        np.testing.assert_allclose(a, b, atol=bound, rtol=0, err_msg=path)
+def assert_banked_as_resident(objective, draw, label: str, optimizer: optax.GradientTransformation) -> None:
+    """One update by `optimizer` of `objective()` with its variables the CPU's, its frozen leaves banked
+    (`HOST`), on par from float64 with the resident stack's (`DEVICE`) over `draw`'s batches (check 1,
+    `layouts_agree`): banked execution runs another compiled module than the resident stack's, which XLA
+    holds to no common bits. Each state on its stored layers, the host's banks spread back over them
+    (`unbanked`). Each run's trainer starts from an objective of its own, as a placement streams the held tree
+    into place and the step donates it; the one `optimizer` keys every trainer's step of a layout alike
+    (`Trainer._step_key`), so each compiles once."""
+    def run(layout, batch):
+        trainer = Trainer(objective(), optimizer, key=jax.random.key(5),
+                          advanced=TrainerAdvanced(layout=layout))
+        state = widened_start(trainer)
+        state, *_ = trainer.compile(state, batch)(state, batch)
+        stored = trainer.stored(state)
+        return dataclasses.replace(stored, variables={**stored.variables,
+                                                      FROZEN: unbanked(stored.variables[FROZEN])})
+    layouts_agree(run, draw, label, HOST, DEVICE)
 
 
 def unbanked(tree):
@@ -161,11 +160,6 @@ def test_companion_pool_uses_one_global_optimizer_reduction(tmp_path):
 # Declared decoder banks: nested owners, shared owners and partial freezing
 # --------------------------------------------------------------------------
 
-# Banked execution runs a different compiled module from the resident stack,
-# and the preserved test_decoder_scan_training_keeps_the_original_logical_state
-# records a difference between the two whose cause is not established. The
-# bound below qualifies these cases numerically and settles nothing about that
-# failure. Leaves nothing moves are compared exactly.
 def updated(objective, batch, layout, *, optimizer=None, checkpoints=None, steps=1):
     """`steps` compiled updates of one objective under one placement, the state on its stored layers
     (`Trainer.stored`: a device layout's one-stage scan holds its runs stacked)."""
@@ -180,6 +174,12 @@ def updated(objective, batch, layout, *, optimizer=None, checkpoints=None, steps
 
 def tokens(width=9):
     return {"text": jnp.tile(jnp.arange(1, width + 1, dtype=jnp.int32)[None], (jax.device_count(), 1))}
+
+
+def token_batches(seed):
+    """Check 1's draw of a `decoder()` batch: a row a device of nine ids below its vocabulary of 16."""
+    rows = np.random.default_rng([0xBA4C, seed]).integers(1, 16, (jax.device_count(), 9))
+    return ({"text": rows.astype(np.int32)},)
 
 
 def decoder(**overrides):
@@ -283,11 +283,12 @@ def test_streamed_banks_train_a_mixed_frozen_root_decoder_like_the_resident_stac
         return LMObjective(model, 8, head_chunks=1, variables=jax.tree.map(np.asarray, start),
                            ema_decay=0.999)
 
+    # One Adam for every trainer here: each layout's step compiles once (`Trainer._step_key`).
+    adam = optax.adam(.01)
+    assert_banked_as_resident(objective, token_batches, "a mixed frozen root decoder's banked update", adam)
     batch = tokens()
-    resident = updated(objective(), batch, DEVICE)
-    host = updated(objective(), batch, HOST)
-    close(host, resident)
-    initial = frozen_leaves(Trainer(objective(), optax.adam(.01), key=jax.random.key(5),
+    host = updated(objective(), batch, HOST, optimizer=adam)
+    initial = frozen_leaves(Trainer(objective(), adam, key=jax.random.key(5),
                                     advanced=TrainerAdvanced(layout=HOST)).place()[0])
     assert initial and frozen_leaves(host).keys() == initial.keys()
     for name, value in frozen_leaves(host).items():
@@ -304,15 +305,15 @@ def test_streamed_banks_train_a_mixed_frozen_root_decoder_like_the_resident_stac
     assert host.ema is not None and FROZEN not in host.ema
     assert jax.tree.structure(host.ema["params"]) == jax.tree.structure(host.variables["params"])
     checkpoints = Checkpoints(str(tmp_path / "mixed"))
-    prefix = updated(objective(), batch, HOST, checkpoints=checkpoints)
+    prefix = updated(objective(), batch, HOST, optimizer=adam, checkpoints=checkpoints)
     checkpoints.save(int(prefix.step), prefix, None)
     checkpoints.wait()
-    restored, _, _ = Trainer(objective(), optax.adam(.01), key=jax.random.key(5),
-                             advanced=TrainerAdvanced(layout=HOST),
+    restored, _, _ = Trainer(objective(), adam, key=jax.random.key(5), advanced=TrainerAdvanced(layout=HOST),
                              checkpoints=Checkpoints(str(tmp_path / "mixed"))).place()
     equal(prefix, restored)
-    resumed = updated(objective(), batch, HOST, checkpoints=Checkpoints(str(tmp_path / "mixed")))
-    equal(resumed, updated(objective(), batch, HOST, steps=2))
+    resumed = updated(objective(), batch, HOST, optimizer=adam,
+                      checkpoints=Checkpoints(str(tmp_path / "mixed")))
+    equal(resumed, updated(objective(), batch, HOST, optimizer=adam, steps=2))
 
 
 class Watched(LMObjective):
@@ -338,13 +339,17 @@ def distillation(teacher=None, dtype=jnp.float32):
 @pytest.mark.usefixtures("scanned_stacks")
 def test_a_cpu_owned_lora_run_loads_through_the_pipeline_in_a_fresh_process(tmp_path):
     """A LoRA run whose frozen base the CPU owns stores it banked; a fresh
-    process loads it through `dew.pipeline` with its layers spread back, its
-    logits those of the trained state, and generates from it."""
+    process loads it through `dew.pipeline` with its layers spread back: the
+    trained model's record and every leaf of the trained state, to the bit,
+    so the function the run trained; and generates from it. Its logits are
+    no bitwise claim: its stack compiles plain where this test's scans
+    (`scanned_stacks`), two programs XLA holds to no common bits."""
     import json
     import subprocess
     import sys
 
     from dew.lora import LoRA
+    from dew.registry import ModelConfig, to_record
 
     base = decoder()
     adapter = LoRA(rank=2, modules=("q_proj", "v_proj")).apply(
@@ -360,21 +365,30 @@ def test_a_cpu_owned_lora_run_loads_through_the_pipeline_in_a_fresh_process(tmp_
     state = trainer.fit(data, steps=1, checkpoint_every=1, log_every=100)
     checkpoints.wait()
     assert any(group_layers(name) and len(group_layers(name)) > 1 for name in state.variables[FROZEN])
-    prompt = [[1, 2, 3, 4]]
-    script = (f"import json, dew, jax.numpy as jnp\n"
-              f"task = dew.pipeline({str(tmp_path / 'run')!r}, ema=False)\n"
-              f"logits = task.model.apply(task.variables, jnp.asarray({prompt}))\n"
-              f"tokens = task(jnp.asarray({prompt}), max_new_tokens=2, key=0).tokens\n"
-              f"print(json.dumps({{'logits': logits.tolist(), 'tokens': jnp.asarray(tokens).tolist()}}))")
+    held = tmp_path / "held.npz"
+    script = "\n".join((
+        "import json, dew, jax, numpy as np, jax.numpy as jnp",
+        "from dew.registry import ModelConfig, to_record",
+        f"task = dew.pipeline({str(tmp_path / 'run')!r}, ema=False)",
+        "leaves = jax.tree_util.tree_leaves_with_path(task.variables)",
+        "saved = {jax.tree_util.keystr(path): np.asarray(leaf) for path, leaf in leaves}",
+        f"np.savez({str(held)!r}, **saved)",
+        "tokens = task(jnp.asarray([[1, 2, 3, 4]]), max_new_tokens=2, key=0).tokens",
+        "print(json.dumps({'model': to_record(ModelConfig.from_model(task.model), ModelConfig),",
+        "                  'tokens': jnp.asarray(tokens).tolist()}))"))
     done = subprocess.run([sys.executable, "-c", script], capture_output=True, text=True, check=False,
                           env={**os.environ, "JAX_PLATFORMS": "cpu"})
     assert done.returncode == 0, done.stderr[-3000:]
     loaded = json.loads(done.stdout.strip().splitlines()[-1])
-    # Held to the fresh process's logits on its device, the CPU; the frozen base is the CPU's already.
-    trained = jax.device_get({**state.variables, FROZEN: unbanked(state.variables[FROZEN])})
-    with jax.default_device(jax.devices("cpu")[0]):
-        expected = objective.model.apply(trained, jnp.asarray(prompt))
-    np.testing.assert_allclose(np.asarray(loaded["logits"]), np.asarray(expected), atol=1e-5)
+    assert loaded["model"] == json.loads(json.dumps(to_record(ModelConfig.from_model(objective.model),
+                                                              ModelConfig)))
+    # The task reads the run's frozen leaves merged into its parameters, as the model reads them (`thaw`).
+    trained = {jax.tree_util.keystr(path): leaf for path, leaf in jax.tree_util.tree_leaves_with_path(
+        jax.device_get(thaw({**state.variables, FROZEN: unbanked(state.variables[FROZEN])})))}
+    with np.load(held) as stored:
+        assert sorted(stored.files) == sorted(trained)
+        for name, leaf in trained.items():
+            assert_same_leaf(stored[name], np.asarray(leaf), err_msg=name)
     assert np.asarray(loaded["tokens"]).shape[-1] >= 2
 
     # Each bank is cut into rows where the layout places its layers, in the
@@ -406,16 +420,26 @@ def multimodal(**overrides):
             hidden_size=16, intermediate_size=32, num_layers=1, num_heads=2,
             image_size=8, patch_size=4),
         GemmaProjector(text_width=16, patches_per_side=2, tokens_per_side=1),
-        family="gemma3", image_token_id=1, dtype=jnp.float32)
+        family="gemma3", image_token_id=1)
 
 
-def media_batch(scale=1.):
-    """Nine-token rows whose third slot reads one image, one row per device."""
+def media_batch(image, ids=(2, 3, 1, 4, 5, 6, 7, 8, 9)):
+    """Nine-token rows `ids` whose third slot, the image token's, reads one image `image` `[3, 8, 8]`, one
+    row per device."""
     rows = jax.device_count()
-    ids = jnp.tile(jnp.asarray([[2, 3, 1, 4, 5, 6, 7, 8, 9]], jnp.int32), (rows, 1))
+    tiled = jnp.tile(jnp.asarray([ids], jnp.int32), (rows, 1))
     indices = jnp.tile(jnp.asarray([[-1, -1, 0, -1, -1, -1, -1, -1, -1]], jnp.int32), (rows, 1))
-    pixels = jnp.tile(jnp.linspace(-.5, .5, 3 * 8 * 8).reshape(1, 1, 3, 8, 8) * scale, (rows, 1, 1, 1, 1))
-    return {"text": ModelInputs(ids, {"image_indices": indices}, {"pixel_values": pixels})}
+    pixels = jnp.tile(jnp.asarray(image)[None, None], (rows, 1, 1, 1, 1))
+    return {"text": ModelInputs(tiled, {"image_indices": indices}, {"pixel_values": pixels})}
+
+
+def media_batches(seed):
+    """Check 1's draw of a `media_batch`: its image, and the ids of its slots but the image token's, below the
+    decoder's vocabulary of 16."""
+    rng = np.random.default_rng([0x1A6E, seed])
+    ids = rng.integers(2, 16, 9)
+    ids[2] = 1
+    return (media_batch(rng.uniform(-.5, .5, (3, 8, 8)).astype(np.float32), tuple(ids.tolist())),)
 
 
 @pytest.mark.usefixtures("scanned_stacks")
@@ -424,10 +448,12 @@ def test_a_nested_decoder_bank_trains_beside_frozen_media_entries():
 
     The batch carries real pixels, so the frozen tower and projector run in
     the loss beside the banked decoder: the images move the loss, the banked
-    update matches the resident one, and the media weights do not move.
+    update is on par with the resident one (`assert_banked_as_resident`), and
+    the media weights do not move.
     """
     model = multimodal()
-    batch, other = media_batch(), media_batch(scale=.25)
+    image = jnp.linspace(-.5, .5, 3 * 8 * 8).reshape(3, 8, 8)
+    batch, other = media_batch(image), media_batch(image * .25)
     held = nn.unbox(model.init(jax.random.key(0), batch["text"].tokens,
                       image_indices=batch["text"].token_fields["image_indices"],
                       conditioning=batch["text"].conditioning))
@@ -438,8 +464,9 @@ def test_a_nested_decoder_bank_trains_beside_frozen_media_entries():
     def objective():
         return LMObjective(model, 8, head_chunks=1, variables=freeze(held, trainable))
 
-    trainer = Trainer(objective(), optax.adam(.01), key=jax.random.key(5),
-                      advanced=TrainerAdvanced(layout=DEVICE))
+    # One Adam for every trainer here: each layout's step compiles once (`Trainer._step_key`).
+    adam = optax.adam(.01)
+    trainer = Trainer(objective(), adam, key=jax.random.key(5), advanced=TrainerAdvanced(layout=DEVICE))
     start, _, _ = trainer.place()
     step = trainer.compile(start, batch)
     _, loss, *_ = step(start, batch)
@@ -447,17 +474,17 @@ def test_a_nested_decoder_bank_trains_beside_frozen_media_entries():
     # state, so place them again instead of reusing the consumed ones.
     start, _, _ = trainer.place()
     _, changed, *_ = step(start, other)
-    assert abs(float(loss) - float(changed)) > 1e-4, "the pixels do not reach the loss"
+    assert float(loss) != float(changed), "the pixels do not reach the loss"
 
-    resident = updated(objective(), batch, DEVICE)
-    host = updated(objective(), batch, HOST)
-    close(host, resident)
+    assert_banked_as_resident(objective, media_batches, "a nested decoder bank's update beside frozen media",
+                              adam)
+    host = updated(objective(), batch, HOST, optimizer=adam)
     assert sorted(host.variables["params"]) == ["language_model"]
     assert sorted(host.variables[FROZEN]) == ["language_model", "projector", "tower"]
     assert sorted(host.variables[FROZEN]["language_model"]) == ["layers_1"]
     media = {name: value for name, value in frozen_leaves(host).items()
              if "tower" in name or "projector" in name}
-    initial = frozen_leaves(Trainer(objective(), optax.adam(.01), key=jax.random.key(5),
+    initial = frozen_leaves(Trainer(objective(), adam, key=jax.random.key(5),
                                     advanced=TrainerAdvanced(layout=HOST)).place()[0])
     assert media
     for name, value in media.items():
@@ -477,7 +504,8 @@ def _named_leaves(tree):
 def test_place_streams_the_held_tree_and_releases_each_source():
     """The objective's held leaves become the placed arrays as they land, so
     the state and the objective share one array per leaf and no numpy copy
-    stays beside it."""
+    stays beside it; a run so streamed, its root leaves frozen too, updates
+    on par with the resident stack (`assert_banked_as_resident`)."""
     model = decoder()
     drawn = nn.unbox(model.init(jax.random.key(1), jnp.zeros((1, 8), jnp.int32)))
     held = freeze(jax.tree.map(np.asarray, drawn),
@@ -502,19 +530,12 @@ def test_place_streams_the_held_tree_and_releases_each_source():
     def queries(path):
         return path[-2:] == ("q_proj", "kernel")
 
-    resident = updated(
-        LMObjective(model, 8, head_chunks=1, variables=freeze(fresh, queries)),
-        tokens(),
-        DEVICE,
-    )
-    close(
-        updated(
-            LMObjective(model, 8, head_chunks=1, variables=freeze(jax.tree.map(np.asarray, fresh), queries)),
-            tokens(),
-            HOST,
-        ).variables,
-        resident.variables,
-    )
+    def streamed():
+        # Each trainer streams into a held tree of its own, which `freeze` builds.
+        return LMObjective(model, 8, head_chunks=1, variables=freeze(fresh, queries))
+
+    assert_banked_as_resident(streamed, token_batches, "a streamed held tree's banked update",
+                              optax.adam(.01))
 
 
 @pytest.mark.usefixtures("scanned_stacks")

@@ -28,26 +28,6 @@ def balanced_decoder(max_seq_len: int, *, layers: int = 2, causal: bool = True):
                                       "bias_in_weights": True, "score_function": "softmax"})
 
 
-def by_expert(indices, weights):
-    """One token's slots ordered by expert id, indices and weights together."""
-    order = np.argsort(np.asarray(indices), axis=-1)
-    return (np.take_along_axis(np.asarray(indices), order, axis=-1),
-            np.take_along_axis(np.asarray(weights), order, axis=-1))
-
-
-def router_variables(tensors, bias=False):
-    """The reference gate weight as a `Router` parameter tree.
-
-    torch Linear holds [out, in] and Dew keeps [in, out], the transpose every
-    kernel takes in dew.interop.hf_decoders.
-    """
-    variables = {"params": {"kernel": jnp.asarray(tensors["mlp.gate.weight"].T)}}
-    if bias:
-        variables["moe"] = {"e_score_correction_bias": jnp.asarray(
-            tensors["mlp.gate.e_score_correction_bias"])}
-    return variables
-
-
 def favour_expert_zero(variables, amount):
     """`variables` with expert 0's balancing bias raised in every router, so every token favours it."""
     moe = flatten_dict(variables["moe"])
