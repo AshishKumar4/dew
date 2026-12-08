@@ -8,26 +8,13 @@ import pytest
 from generation_support import node_topology
 from gpu_flow import Cell, run_cells
 
-ran_with = []
-TOO_WIDE = True
-
-
-FORMS = {"p": ("plain", 1.0), "s": ("scaled", 2.0)}
-
-
-@pytest.mark.parametrize("width", [64, pytest.param(128, marks=pytest.mark.skipif(TOO_WIDE, reason="wide"))])
-@pytest.mark.parametrize(("form", "scale"), FORMS.values(), ids=FORMS)
-def gridded(form, scale, width, fixture):
-    """A cell function whose test kept its grid in its own marks."""
-    ran_with.append((form, scale, width, fixture))
-
 
 def test_a_cell_compiling_at_its_run_names_its_arms_compiled_at_run_not_unprepared(tmp_path, monkeypatch):
     """In a GPU tier part's run, a cell its prepare passed by (`Cell.at_run`: a derivative contract's, which
     runs its programs at every order) reaches arms its prepare never compiled: each is named compiled at run
     on its GPU as its prepare declared (`truths_ahead.AT_RUN`), and none unprepared;
     the same arm in a cell its prepare should have reached is named unprepared (row 14626: the fused router's
-    contract cells, at_run, named the router matrix unprepared at main 1ff3268c8)."""
+    contract cells, at_run, named the router matrix unprepared)."""
     import json
 
     import numpy as np
@@ -163,7 +150,7 @@ def test_a_parts_prepare_prepares_the_apg_edges_arms(tmp_path, monkeypatch):
     """In a GPU tier part's prepare (its node an H100), the numerics flow's APG cell
     (`test_guidance.apg_holds_its_projection_at_its_ranges_edges`) prepares each edge's arm in the store: its
     arm closed over the guidance's process, an object no statement holds, and the GH200 prepare named the cell
-    unprepared, "its arm has no statement of what it computes" (DC-numerics-vocab-1-gh200)."""
+    unprepared, "its arm has no statement of what it computes"."""
     import model_flows
     import test_guidance
     import tier_wire

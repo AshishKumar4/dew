@@ -74,9 +74,9 @@ def segmented(step, steps, walked=None) -> tuple:
     """A tile walk's `step` as segments counted from its first step (`PersistentWalk`'s): its own where they
     are segments, else its one step function over `walked` (the steps its walk runs, `steps` where None).
     Its segments take the tile's `steps` in order, each once, as its streams load them (`rings.loads`: a step
-    no segment takes leaves its load unreleased, and the next one's waits for it forever, the review of
-    K01-87): checked where their bounds are known, each segment's where its own are (none ending before it
-    starts: Train 1536's review, F2, `[0, 2), [2, 1), [1, 2)` took steps 1 and 2 twice)."""
+    no segment takes leaves its load unreleased, and the next one's waits for it forever): checked where
+    their bounds are known, each segment's where its own are (none ending before it starts:
+    `[0, 2), [2, 1), [1, 2)` repeats step 1 even though adjacent bounds match)."""
     if not isinstance(step, tuple):
         return ((step, 0, steps if walked is None else walked),)
     bounds = [bound for _, lo, hi in step for bound in (lo, hi)]

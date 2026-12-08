@@ -179,6 +179,9 @@ def mosaic_cells() -> list[Cell]:
           for cell in cells_of(_a_backward_256_wide_of_one_stage_on_par, generation_name,
                                fault=lambda: "row 14113: the backward 256 wide at one stage on a 99 KB "
                                              "block, native")),
+        *cells_of(_a_documents_shared_keys_producer_backward_is_on_par_on_an_h100, "sm90",
+                  fault=lambda: "row 15735: shared-keys dedicated-producer backward with split-score "
+                                "overlap over fully visible and mixed packed-document tiles, native"),
     ]
 
 
@@ -204,6 +207,29 @@ def _a_backward_256_wide_of_one_stage_on_par():
     config, one stage (`MosaicBackward.candidates`), each step's slot loaded once the step before released
     it, on par with the reference path from float64."""
     mosaic._check_backward("causal", (1, 512, 4, 2), width=256, form=None, interpret=False)
+
+
+def _a_documents_shared_keys_producer_backward_is_on_par_on_an_h100():
+    """Row 15735: native float64 check-1 parity for shared-keys dedicated-producer (`wgmma`) backward with
+    split-score overlap over packed causal windowed documents covering both fully visible and mixed tiles."""
+    from attention_matrix import operands
+    from reference_error import assert_as_exact
+
+    from dew.nn.kernels import tuning
+    from dew.nn.kernels.templates import attention_mosaic
+
+    width = 256
+    step, keep = inplace._spanned(width, "template")
+    config = attention_mosaic.BackwardTiles(64, 64, 2, 2, fused=True, family="wgmma", shared_keys=True)
+
+    def ours(*step_operands):
+        with tuning.pinned({attention_mosaic.MosaicBackward: config}):
+            return step(*step_operands)
+
+    assert_as_exact(jax.jit(ours), jax.jit(inplace._spanned(width, "reference")[0]),
+                    operands(width, inplace.HEADS, 2, jnp.bfloat16),
+                    "documents shared-keys producer backward", seeds=inplace.SEEDS,
+                    terms=inplace._terms(keep, output=True))
 
 
 def _flash_inference_forward_is_on_par_on_an_a100():

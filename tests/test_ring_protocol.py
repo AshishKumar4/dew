@@ -97,7 +97,7 @@ def walked(stages: int, consumers: int, tiles: tuple, in_flight: int, unrolled: 
            streams: tuple = ("a",), pingpong: bool = False, empty_active: bool = False, joined: bool = False,
            among: bool = False, once: bool = False, fed: bool = False, split: int | None = None,
            products: bool = False, rewritten: bool = False, ahead: bool = False, fenced: bool = True,
-           deferred: bool = False):
+           deferred: bool = False, depths: tuple = ()):
     """The ring family's persistent walk at the configuration over a ring of each of `streams`, each step
     reading its slot of each, its two consumers taking alternate tiles whole where `pingpong` (each slot
     released by its tile's owner alone), a tile of no steps active where `empty_active` (its turn taken, its
@@ -114,8 +114,9 @@ def walked(stages: int, consumers: int, tiles: tuple, in_flight: int, unrolled: 
     product runs, each write fenced by `plgpu.commit_smem` where `fenced`, its product reading its own
     rows), and where `deferred` a second product, of its first stream's slot and its last stream's slot of
     the step before, issued at the step's start and the last step's drained after the walk
-    (`RingFamily._walked`'s `deferred`, FlashAttention 3's PV): each warpgroup's program and the barriers'
-    arrivals (`ring_protocol.programs`)."""
+    (`RingFamily._walked`'s `deferred`, FlashAttention 3's PV), each stream `depths` names (pairs of a name
+    and its slots) in a ring of its own depth (`Family.streams`' `depths`): each warpgroup's program and the
+    barriers' arrivals (`ring_protocol.programs`)."""
     family = REWRITING if rewritten else mosaic_sm90.FED if fed else mosaic_sm90.WGMMA
     starts = [sum(tiles[:index]) for index in range(len(tiles))]
     names = streams  # the streams' names, not their allocations' keys (a joined pair's one)
@@ -189,7 +190,8 @@ def walked(stages: int, consumers: int, tiles: tuple, in_flight: int, unrolled: 
                               if rewritten else {}))
 
         ringed = family.streams(dict.fromkeys(streams, (BLOCK, jnp.bfloat16)), stages,
-                                1 if pingpong else consumers, joined=streams if joined else ())
+                                1 if pingpong else consumers, joined=streams if joined else (),
+                                depths=dict(depths))
         family.scoped(scope, streams={"walked": ringed,
                                       "once": family.streams({"o": (BLOCK, jnp.bfloat16)}, 1, consumers)}
                       if once else ringed)
@@ -217,6 +219,83 @@ def test_a_ring_its_producer_rewrites_behind_its_loads_holds_every_property_in_e
     assert sum(event.kind == "load" for event in producer) == len(STREAMS) * steps
     assert sum(event.kind == "write" for event in producer) == len(STREAMS) * steps
     assert explore(threads, arrivals) > 0
+
+
+@pytest.mark.parametrize(("chunks", "buffers", "waits"), [(4, 3, 2), (3, 3, 3), (8, 3, 7)],
+                         ids=["4-over-3", "3-over-3", "8-over-3"])
+def test_an_add_waits_only_where_a_store_still_in_flight_may_read_its_buffer(chunks, buffers, waits):
+    """Two adds into device memory one after another through one stage of `buffers` buffers, each `chunks`
+    chunks wide (`RingFamily.added`: a tile's dQ, its staging rewritten by the next tile's): each add waits
+    `waits` times, none where no store in flight could exceed the wait's count (four chunks over three
+    buffers: at its first and fourth), and every interleaving holds every property, no buffer written while
+    a store reads it, the second add's first chunks among them where the first add's last stores still
+    read their buffers (three over three)."""
+    family = mosaic_sm90.WGMMA
+    out = jax.ShapeDtypeStruct((64, 64 * chunks), jnp.float32)
+
+    def body(out_ref, stage):
+        for tile in range(2):
+            family.added(jnp.full(out.shape, tile + 1.0, out.dtype), out_ref, interpret=False, smem=stage)
+        plgpu.wait_smem_to_gmem(0)
+
+    kernel = plgpu.kernel(body, out_type=out, scratch_types=[plgpu.SMEM((buffers, 64, 64), jnp.float32)])
+    threads, arrivals = programs(kernel, threads=1)
+    assert sum(event.kind == "store_wait" for event in threads[0]) == 2 * waits + 1
+    assert explore(threads, arrivals) > 0
+
+
+DEEPER = [{**case, "depths": (("b", shallow),)} for case in ring_protocol.configurations(
+    stages=(2, 3, 4), consumers=(1, 2), tiles=((3,), (2, 0, 3)), in_flight=(0, 1), unrolled=(False, True))
+    for shallow in (1, 2) if case["stages"] % shallow == 0 and case["in_flight"] < shallow < case["stages"]]
+"""Two rings of two depths in one walk: the first `stages` deep, the second as deep as its depth (one, or
+two where the first's slots are four), a divisor of the first's (`rings.rotation`), fewer steps' products in
+flight past a step than the shallower's slots."""
+
+
+def _deeper_id(case: dict) -> str:
+    stepping = 'unrolled' if case['unrolled'] else 'stepped'
+    return (f"stages{case['stages']}-b{case['depths'][0][1]}-consumers{case['consumers']}"
+            f"-tiles{case['tiles']}-inflight{case['in_flight']}-{stepping}")
+
+
+@pytest.mark.parametrize("products", [False, True], ids=["read", "products"])
+@pytest.mark.parametrize("case", DEEPER, ids=[_deeper_id(c) for c in DEEPER])
+def test_a_walk_over_rings_of_two_depths_holds_every_property_in_every_interleaving(case, products):
+    """A walk over two rings, the second shallower (`Family.streams`' `depths`: an attention backward's
+    gradients' cotangents one deep beside its queries two), each consumer reading its slot of each or taking
+    a warpgroup product of them and each ring turned at its own depth (`rings.Turn.within`), its producer
+    loading each at its own: every interleaving explored, each property held (no read before its load lands,
+    no refill before every consumer has read it), the producer loading every step of each."""
+    threads, arrivals = walked(**case, streams=STREAMS, products=products)
+    producer = threads[-1]
+    assert sum(event.kind == "load" for event in producer) == len(STREAMS) * sum(case["tiles"])
+    assert explore(threads, arrivals) > 0
+
+
+HELD_TWO = list(ring_protocol.configurations(
+    stages=(4,), consumers=(1, 2), tiles=((3,), (2, 0, 3)), in_flight=(0,), unrolled=(False, True)))
+"""A walk four deep beside two holding two steps' slots of a stream: one read ahead (the deeper) or deferred
+(the shallower, two deep)."""
+
+
+@pytest.mark.parametrize("form", ["ahead", "deferred"])
+@pytest.mark.parametrize("case", HELD_TWO, ids=[
+    f"consumers{c['consumers']}-tiles{c['tiles']}-{'unrolled' if c['unrolled'] else 'stepped'}"
+    for c in HELD_TWO])
+def test_a_walk_holding_two_steps_of_a_stream_over_rings_of_two_depths_holds_every_property(case, form):
+    """Rings four and two deep in one walk, its consumers rewriting their rows of the deeper's next slot a
+    step ahead (`reads_ahead`) or deferring a product of the shallower's slot of the step before to the next
+    step (`deferred`, FlashAttention 3's PV): every interleaving explored, each property held."""
+    threads, arrivals = walked(**case, streams=STREAMS, depths=(("b", 2),), **{form: True})
+    assert explore(threads, arrivals) > 0
+
+
+def test_a_walk_deferring_a_one_deep_stream_is_refused():
+    """A deferred stream's ring one deep beside a deeper one: the step's slot of it held for the next step's
+    product is the one its producer refills for that step, so the walk is refused as it traces
+    (`RingFamily.walk`) rather than waiting forever."""
+    with pytest.raises(ValueError):
+        walked(2, 1, (3,), 0, unrolled=False, streams=STREAMS, depths=(("b", 1),), deferred=True)
 
 
 def test_a_rewrite_published_before_its_write_is_caught():
@@ -658,13 +737,12 @@ def test_a_load_warp_reading_its_entries_before_their_fills_land_is_caught(mutat
     """The gathered walk as the kernel builds it, every interleaving holding; and built with its load warps'
     entries mutated in the kernel, each read from its lowered bodies' ops (`_lowered`, `_lowered_reads`):
     their wait for their entries' cp.async groups removed, or leaving one group in flight
-    (`cp_async_wait_group(1)`), or the warp not meeting after it (each lane's copy its own till then, base
-    review 760be77fe F4), a step's read may come before the fill it needs lands; their loads reading
-    the other step's half of the entries, or their copies filling it, or their gathers handing the read the
-    other step's parity, a read no fill of its step wrote. The explorer finds each (row 8657; base reviews
-    0991196fb F2 and 9d013a4b9 F1: the checker read the wait, the read and the fill's half from the body's
-    fields, so each mutated kernel passed; head review of 0099a4701 F2: it read the entries from a Held of
-    its own, so a gather handing on another parity passed)."""
+    (`cp_async_wait_group(1)`), or the warp not meeting after it (each lane's copy its own till then), a
+    step's read may come before the fill it needs lands; their loads reading the other step's half of the
+    entries, or their copies filling it, or their gathers handing the read the other step's parity, a read no
+    fill of its step wrote. The explorer finds each (row 8657: previously the checker read the wait, the read
+    and the fill's half from the body's fields, or read entries from its own `Held`, letting mutated kernels
+    pass)."""
     from dew.nn.kernels.templates import gathered
 
     wait = gathered.mgpu_nvvm.cp_async_wait_group
@@ -692,7 +770,7 @@ def test_a_load_warp_reading_entries_no_fill_wrote_is_caught():
     """The gathered walk's programs with a load warp's fill of its next step's entries left out (the fill
     `gathered.Held.copied_ahead` issues after a step's gathers): the next step reads the other parity's
     entries, which no fill wrote, and the explorer refuses it ("unwritten"), where a read was ordered only
-    against writes and passed a parity never filled (base review ae8a242ed F3)."""
+    against writes and passed a parity never filled."""
     threads, arrivals = gathered_walk(1, (3,))
     [at, *_] = [index for index, program in enumerate(threads)
                 if any(event.kind == "fill" for event in program)]
@@ -708,7 +786,7 @@ def test_a_load_warp_reading_entries_no_fill_wrote_is_caught():
 def test_a_tiles_rows_are_read_once_a_tile(stages, tiles):
     """A gathered walk whose rows are the tile's at every step (`rings.Rows.tiled`, a gathered product's):
     each load warp fills its entries at a tile's first step alone and reads them there at every step, no
-    step filling the next's (base review ae8a242ed F6), and every interleaving holds."""
+    step filling the next's, and every interleaving holds."""
     threads, arrivals = gathered_walk(stages, tiles, tiled=True)
     loaders = [program for program in threads if any(event.kind == "copy" for event in program)]
     walked = sum(1 for count in tiles if count)
@@ -722,7 +800,7 @@ def test_a_load_warp_reading_a_stale_steps_entries_is_caught():
     """The gathered walk's programs with a load warp's fill of its third step's entries left out (the fill
     its second step issues, `gathered.Filled`): the third step reads the parity its first step's entries
     still hold, which a fill wrote and its wait ordered, and the explorer refuses it ("unwritten": no fill of
-    that step's), where an untagged read passed a stale step's entries (base review 571a5ee10 F2)."""
+    that step's), where an untagged read passed a stale step's entries."""
     threads, arrivals = gathered_walk(1, (3,))
     [at, *_] = [index for index, program in enumerate(threads)
                 if any(event.kind == "fill" for event in program)]
@@ -737,14 +815,14 @@ def test_a_load_warp_reading_a_stale_steps_entries_is_caught():
 def test_a_load_warps_rings_await_their_entries_before_either_gathers():
     """A walk of two gathered rings (`gathered_walk`'s `streams`): each load warp starts both rings' entries
     (`gathered.Started`), then drains its fills once (`gathered.Drained`, its one `fill_wait`) before either
-    ring's gathers, so neither ring's wait waits on the other's next-step fill issued after its gathers (base
-    reviews 103007773 F4, b68fc2382 F6: each ring's own drain), and every interleaving holds."""
+    ring's gathers, so neither ring's wait waits on the other's next-step fill issued after its gathers
+    (rather than draining each ring separately), and every interleaving holds."""
     threads, arrivals = gathered_walk(1, (2,), streams=2)
     loaders = [program for program in threads if any(event.kind == "copy" for event in program)]
     for program in loaders:
         # The program's steps, each from its first wait for entries after a step's gathers: every step's waits
-        # all before any of its gathers (base review a1ad2b4ca F6: a check of the first step alone passed
-        # steady-state waits in each ring's gathers), the warp's one drain.
+        # all before any of its gathers (a check of the first step alone would miss steady-state waits in each
+        # ring's gathers), the warp's one drain.
         kinds = [event.kind for event in program if event.kind in ("fill_wait", "copy")]
         steps, gathered = [], True
         for kind in kinds:
@@ -774,22 +852,6 @@ def test_a_gathered_load_warp_skipping_its_slots_release_wait_is_caught():
     assert len(mutated[loaders[1]]) < len(program)
     with pytest.raises(Violation):
         explore(mutated, arrivals)
-
-
-GATHERS = {
-    "a row apart": ((2, 2), (([1],),), ("ring", 0), False),
-    "its row": ((2, 2), (([1],),), ("ring", 1), True),
-    "a cell apart": ((2, 2), ((0, [1]),), ("ring", 0, 0), False),
-    "its cell": ((2, 2), ((0, [1]),), ("ring", 0, 1), True),
-    "a picked cell apart": ((2, 2), (([1],), (0, 0)), ("ring", 1, 1), False),
-    "its picked cell": ((2, 2), (([1],), (0, 0)), ("ring", 1, 0), True),
-    "a rank-two pick apart": ((4,), (([[0, 1], [2, 3]],), (1, 0)), ("ring", 1), False),
-    "its rank-two pick": ((4,), (([[0, 1], [2, 3]],), (1, 0)), ("ring", 2), True),
-    "an empty gather": ((2, 2), (([],),), ("ring", 0), False),
-    "an empty pick": ((2, 2), (([1],), ([],)), ("ring", 1), False),
-}
-"""Each gather cell's ref shape, its indexers in turn (a list an array of indices), the location the other
-warpgroup writes, and whether that write shares memory with the gather's read."""
 
 
 @pytest.mark.parametrize("waits", [True, False], ids=["ordered", "unordered"])
@@ -837,3 +899,22 @@ def test_inlined_row_copies_into_a_slots_first_rows_hold_their_reads_alone(rows,
     (events,), _ = programs(kernel, jnp.zeros((16, 64), jnp.bfloat16), jnp.zeros((16,), jnp.int32), threads=1)
     assert [event.kind for event in events if event.kind.startswith("cp_")][:2] == ["cp_copy", "cp_commit"]
     assert bool(ring_protocol.cp_async_violations(events)) == refused
+
+
+def test_an_inline_register_form_adds_no_events_to_its_kernels_program():
+    """An inline register form (`inline_forms`: a family's bf16 parts rounded natively, `satfinite_bf16`) is
+    each lane's own registers, so the checker reads its kernel (`programs`) as it reads the same kernel
+    converting portably: the same events. A form's inlined body is a plain function, which the checker refused
+    as a body it read no events of."""
+    from dew.nn.kernels.templates import inline_forms
+
+    def program(form):
+        def body(out_gmem):
+            value = plgpu.layout_cast(jnp.full((64, 64), 3.0, jnp.float32), plgpu.Layout.WGMMA)
+            out_gmem[...] = form(value)
+
+        kernel = plgpu.kernel(body, out_type=jax.ShapeDtypeStruct((64, 64), jnp.bfloat16))
+        return programs(kernel, threads=1)
+
+    assert program(functools.partial(inline_forms.satfinite_bf16, layout=plgpu.Layout.WGMMA)) == program(
+        lambda value: value.astype(jnp.bfloat16))

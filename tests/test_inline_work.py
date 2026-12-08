@@ -122,8 +122,8 @@ def test_a_warps_tensor_core_product_counts_its_operations_in_its_mode():
 def test_a_store_its_operand_guards_counts_the_lanes_that_take_it():
     """A store guarded by an operand (`inline_ptx`'s predicate: the first lane's) moves that lane's word
     alone; one guarded by a predicate the block sets itself of a constant moves what that predicate's lanes
-    move (none), its setp an ISETP on every lane it issues on (the review of train 1261, F1), and one of the
-    data is unpriced, its lanes unknown."""
+    move (none), its setp an ISETP on every lane it issues on, and one of the data is unpriced, its lanes
+    unknown."""
     def elected(ctx, ref):
         del ctx, ref
         i32 = ir.IntegerType.get_signless(32)
@@ -167,7 +167,7 @@ def test_a_tickets_elected_and_last_lanes_move_their_words_alone():
     """A ticket's PTX (`across.arrived`'s) guards its atomic by the lane it elects itself (`setp` on an
     operand whose lanes are known: the first thread) and its reset by the last arriver among it: the atomic
     moves one lane's word, the reset at most that lane's, where a block's own predicate once refused it; its
-    two setps and its selp issue on the warpgroup's every lane (the review of train 1261, F1)."""
+    two setps and its selp issue on the warpgroup's every lane."""
     def ticket(ctx, ref):
         del ctx, ref
         i32 = ir.IntegerType.get_signless(32)
@@ -183,9 +183,10 @@ def test_a_tickets_elected_and_last_lanes_move_their_words_alone():
             selp.u32 $0, 1, 0, last;
             }""", thread, count, count, result_types=i32, has_side_effects=True)
 
-    # Its atomic one lane's request into one sector, its word sent and returned, an issue of one warp.
+    # Its atomic one lane's request into one sector, filled in part, its word sent and returned, an issue of
+    # one warp.
     assert _counted(ticket) == Work(device_bytes=8 + 4, integer_operations=3 * 128, global_reductions=1,
-                                    control=32)
+                                    partial_reductions=1, control=32)
 
 
 @pytest.mark.parametrize(("origin", "sectors"), [(0, 8), (8, 9)])
@@ -198,15 +199,28 @@ def test_an_atomic_stores_requests_read_its_views_origin_in_a_sector(origin, sec
     assert work == Work(pair_reductions=4 * sectors, device_bytes=256 * 4, control=128)
 
 
+@pytest.mark.parametrize(("origin", "requests", "partial"), [(0, 32, 0), (4, 40, 16)])
+def test_an_atomic_adds_sectors_filled_in_part_count_among_its_requests(origin, requests, partial):
+    """An sm80 fp32 add of 256 floats, a float a lane, a warp's 32 consecutive floats an instruction
+    (WG_STRIDED): from a sector's start each instruction requests 4 sectors, each filled whole, and from a
+    float into one it requests 5, the two at its ends filled in part (`Work.partial_reductions`), which an
+    A100 adds at a lower rate."""
+    with generation.assumed("sm80"):
+        work = inline_work.atomic_store_work(fragmented_array.WGStridedFragLayout((256,), vec_size=1), (256,),
+                                             jnp.float32, (256,), (1,), origin, ADD, optimized=False)
+    assert work == Work(global_reductions=requests, partial_reductions=partial, device_bytes=256 * 4,
+                        control=256)
+
+
 @pytest.mark.parametrize(("name", "dtype", "lane_bytes"), [
     ("sm90", jnp.float32, 8), ("sm80", jnp.float32, 4), ("sm90", jnp.bfloat16, 4)])
 def test_an_atomic_store_of_an_accumulator_makes_eight_requests_a_warp_instruction(name, dtype, lane_bytes):
     """Mosaic GPU's atomic add of a 64 x 128 accumulator (a wgmma's on sm90, an mma.sync's on sm80) into a
     strided view of its buffer, read from the code the fork emits (`inline_work.atomic_store_work`): each
     warp instruction reaches eight sectors. An sm90 fp32 add moves two adjacent words per lane in
-    `.v2.f32`, filling each sector where the scalar reference (M-NA-66r-gh200) fills half.
-    sm80 fp32 add moves a scalar and a bf16 add moves a pair in 32 bits. Each byte moves once, with one issue
-    slot per lane per instruction (row 14289).
+    `.v2.f32`, filling each sector where the scalar reference fills half. sm80 fp32 add moves a scalar and
+    a bf16 add moves a pair in 32 bits. Each byte moves once, with one issue slot per lane per instruction
+    (row 14289).
     """
     with generation.assumed(name):
         layout = (fragmented_array.WGMMA_LAYOUT if name == "sm90"
@@ -216,7 +230,9 @@ def test_an_atomic_store_of_an_accumulator_makes_eight_requests_a_warp_instructi
     moved = 64 * 128 * jnp.dtype(dtype).itemsize
     lane_issues = moved // lane_bytes
     requests = lane_issues // mgpu_utils.WARP_SIZE * 8
-    reductions = {"pair_reductions" if lane_bytes == 8 else "global_reductions": requests}
+    # A 32-bit word a lane fills each of its sectors by half (`Work.partial_reductions`), a pair whole.
+    reductions = ({"pair_reductions": requests} if lane_bytes == 8
+                  else {"global_reductions": requests, "partial_reductions": requests})
     assert work == Work(device_bytes=moved, control=lane_issues, **reductions)
 
 
@@ -250,8 +266,7 @@ def test_a_launch_contexts_copy_counts_under_its_branch_and_loop():
 def test_a_comparison_reads_its_sides_at_their_width_and_signedness():
     """A thread's index less one compared unsigned with 32 bits' largest (PTX's octal `037777777777`, and
     arith's `ult` against -1) holds on the first lane alone, its -1 being that largest: a store it guards
-    moves one word (its setp an ISETP a lane, the review of train 1261, F1), and a branch on it runs one
-    lane's."""
+    moves one word (its setp an ISETP a lane), and a branch on it runs one lane's."""
     def octal(ctx, ref):
         del ctx, ref
         i32 = ir.IntegerType.get_signless(32)

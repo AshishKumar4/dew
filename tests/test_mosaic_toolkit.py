@@ -274,25 +274,20 @@ EXCHANGED_STEPS = 5
 
 
 def _exchanged_steps(*, interpret):
-    """Two consumers exchanging a block a step at a time (`mosaic.Exchange`, named on a GPU: FlashAttention
-    3's P and dS between its MMA warpgroups): each step each claims the block, stages its share, `step * 10 +
-    consumer + 1`, publishes it, reads the whole and releases it; each stores the sum of its reads."""
+    """Two consumers exchanging a block a step at a time at its named barriers (`mosaic.Exchange`:
+    FlashAttention 3's P and dS between its MMA warpgroups): each step each claims the block, stages its
+    share, `step * 10 + consumer + 1`, publishes it and reads the whole; each stores the sum of its reads."""
     from dew.nn.kernels.templates import mosaic_sm90
-
-    family, named = mosaic_sm90.WGMMA, not interpret
 
     def body(out_gmem, staged, read, block, smem):
         consumer = jax.lax.axis_index("wg")
-        exchange = mosaic.Exchange(family, staged, read, 2, named=named)
-        exchange.open()
+        exchange = mosaic.Exchange(staged, read)
 
         def step(index, total):
             exchange.claim()
             block[consumer] = jnp.full((128,), 10 * index + consumer + 1, jnp.float32)
             exchange.publish()
-            total = total + block[0] + block[1]
-            exchange.release()
-            return total
+            return total + block[0] + block[1]
 
         smem[consumer] = jax.lax.fori_loop(0, EXCHANGED_STEPS, step, jnp.zeros((128,), jnp.float32))
         plgpu.commit_smem()
@@ -301,7 +296,7 @@ def _exchanged_steps(*, interpret):
 
     return plgpu.kernel(body, out_type=jax.ShapeDtypeStruct((2, 128), jnp.float32), grid=(1,),
                         grid_names=("sm",), num_threads=2, thread_name="wg",
-                        scratch_types=[*family.exchange(2, named=named), plgpu.SMEM((2, 128), jnp.float32),
+                        scratch_types=[*mosaic_sm90.WGMMA.exchange(2), plgpu.SMEM((2, 128), jnp.float32),
                                        plgpu.SMEM((2, 128), jnp.float32)],
                         compiler_params=mosaic.compiler_params(), interpret=interpret)()
 
@@ -1768,6 +1763,91 @@ def test_a_cp_async_walk_refuses_a_once_stream():
     x, w = _persisted_operands(family.rows)
     with generation.assumed("sm80"), pytest.raises(NotImplementedError):
         _walked_once(x[:family.rows], w, family=family, interpret=INTERPRETED)
+
+
+def _released_walk(x, w, *, interpret: bool, branched: str | None = None):
+    """`x`'s and `w`'s blocks' products, summed over `PERSISTED_STEPS` steps of mma.sync's walk
+    at one slot, each step releasing both its streams past its product (`rings.ReleasedSlots`), then doubling
+    its sums in registers (`jnp.sin` of zero added, a mark no other work of the kernel makes); `branched`, the
+    release of that stream under a branch of its own, the other outside it."""
+    family = mosaic_sm80.Mma(jnp.dtype(jnp.bfloat16))
+    rows, columns = family.rows, w.shape[1]
+    shape = (rows, columns)
+
+    def step(index, slots, carry, accumulators):
+        (acc,) = accumulators
+        acc = family.products(acc, slots['x'], slots['w'])
+        for name in ('x', 'w'):
+            if name == branched:
+                jax.lax.cond(index > 0, functools.partial(slots.release, name), lambda: None)
+            else:
+                slots.release(name)
+        return carry, (acc + acc + jnp.sin(jnp.zeros_like(acc)),)
+
+    def body(x_gmem, w_gmem, o_gmem):
+        def scope(*, streams):
+            def read(carry, sums):
+                del carry
+                for first, (value,) in family.chunks(sums):
+                    o_gmem[:, pl.ds(first, value.shape[1])] = value
+
+            views = {'x': (x_gmem, lambda j: (0, j)), 'w': (w_gmem, lambda j: (j, 0))}
+            family.run(streams, mosaic.Walk(views, step, steps=PERSISTED_STEPS, sums=(shape,), read=read),
+                       interpret)
+
+        family.scoped(scope, streams=family.streams({'x': ((rows, PERSISTED_DEPTH), x.dtype),
+                                                     'w': ((PERSISTED_DEPTH, columns), w.dtype)}, 1, 1))
+
+    out = jax.ShapeDtypeStruct(shape, jnp.float32)
+    return family.kernel(body, out_type=out, grid=(1,), grid_names=("programs",), consumers=1,
+                         interpret=interpret, name="released_walk")(x, w)
+
+
+@INTERPRETS
+def test_a_one_slot_walk_whose_steps_release_every_stream_sums_each_step_once():
+    """Interpreted: mma.sync's one-slot walk refilling its slot for the next step as its step releases its
+    last stream (`_streamed`'s `releases`), under the rest of the step's work: each step's product read before
+    the refill, every step's block once, the sums doubled a step exactly (small integers in fp32)."""
+    family = mosaic_sm80.Mma(jnp.dtype(jnp.bfloat16))
+    x, w = _persisted_operands(family.rows)
+    x = x[:family.rows]
+    with generation.assumed("sm80"), on_the_host():
+        got = np.asarray(_released_walk(x, w, interpret=INTERPRETED))
+    lhs, rhs = np.asarray(x, np.float32), np.asarray(w, np.float32)
+    expected = np.zeros((family.rows, w.shape[1]), np.float32)
+    for index in range(PERSISTED_STEPS):
+        block = slice(index * PERSISTED_DEPTH, (index + 1) * PERSISTED_DEPTH)
+        expected = 2 * (expected + lhs[:, block] @ rhs[block])
+    np.testing.assert_array_equal(got, expected)
+
+
+def test_a_one_slot_walks_next_copies_run_under_the_work_past_its_steps_last_release():
+    """Traced for an A100: mma.sync's one-slot walk whose step releases both its streams past its product
+    issues the next step's copies there, before the step's work past the release (its `sin`), not past its
+    whole body: an A100's attention backward at one slot waited a step's copies out after its dQ (row
+    15721)."""
+    family = mosaic_sm80.Mma(jnp.dtype(jnp.bfloat16))
+    x, w = _persisted_operands(family.rows)
+    x = x[:family.rows]
+    with generation.assumed("sm80"):
+        traced = jax.make_jaxpr(lambda x, w: _released_walk(x, w, interpret=False))(x, w)
+    order = [name for equation in equations(traced.jaxpr)
+             if (name := equation.primitive.name) in ("copy_gmem_to_smem", "sin")]
+    # The prologue's copies of the first step, then each step's refill before its mark.
+    assert order[2:4] == ["copy_gmem_to_smem"] * 2 and "sin" in order[4:], order
+
+
+@INTERPRETS
+@pytest.mark.parametrize("branched", ["x", "w"])
+def test_a_one_slot_walk_refuses_a_release_under_a_branch(branched):
+    """mma.sync's one-slot walk refuses a step releasing a stream under a branch of its own
+    (`rings.ReleasedSlots`), the first released or the last: its refill would follow the paths that skip
+    that release, so one reading the stream past it, or one never releasing it, would read the next trip's
+    block, or the next step a slot no copy filled."""
+    family = mosaic_sm80.Mma(jnp.dtype(jnp.bfloat16))
+    x, w = _persisted_operands(family.rows)
+    with generation.assumed("sm80"), on_the_host(), pytest.raises(ValueError):
+        _released_walk(x[:family.rows], w, interpret=INTERPRETED, branched=branched)
 
 
 def test_a_values_parts_sum_back_to_it_exactly_fp32s_largest_among_them():

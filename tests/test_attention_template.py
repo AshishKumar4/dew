@@ -204,17 +204,6 @@ def case_keep(case: dict) -> np.ndarray:
 BLOCKS = [(16, 16), (32, 16), (16, 64), (64, 32)]
 
 
-def uniform_documents(ids, block: int) -> np.ndarray:
-    """Each block's document id `[B, N // block]` where every one of its tokens carries that one id,
-    else 0, the padding id, from the call's ids themselves; a block running past them is 0 unless its
-    tokens are all padding too."""
-    ids = np.asarray(ids)
-    padded = np.zeros((ids.shape[0], -(-ids.shape[1] // block) * block), ids.dtype)
-    padded[:, :ids.shape[1]] = ids
-    blocks = padded.reshape(ids.shape[0], -1, block)
-    return np.where((blocks == blocks[..., :1]).all(axis=-1), blocks[..., 0], 0)
-
-
 SEEDS = 8
 """The reference arithmetic's declared draws (check 1), sized by `seeds_for`."""
 
@@ -311,6 +300,113 @@ def test_hooks_are_a_pytree_whose_values_a_compiled_call_takes():
     assert np.abs(np.asarray(grads.score.sides[0].value)).sum() > 0
 
 
+def test_a_prologue_launch_keys_distinct_side_widths_apart_within_one_call():
+    """Two launches sharing a query prologue callable at the same head width with different side widths key
+    apart inside `tuning.one_call` (`attention_launch.hook_program` includes the stated side widths in its
+    call-scoped cache key), matching their uncached program keys, while omitted `query_widths` matches
+    explicit full head width."""
+    from dew.nn.kernels import tuning
+    from dew.nn.kernels.templates import attention_mosaic
+
+    def scale_leading(q, pos, table):
+        del pos
+        cols = table.shape[-1]
+        return q.at[:, :cols].multiply(table)
+
+    narrow = attention_mosaic.MosaicForward(
+        query_mod=scale_leading, query_kinds=(template.Kind.OUTPUT,), query_dtypes=("bfloat16",),
+        query_widths=(16,), query_width=64, query_dtype="bfloat16")
+    wide = dataclasses.replace(narrow, query_widths=(32,))
+    full = dataclasses.replace(narrow, query_widths=(64,))
+    implicit = dataclasses.replace(narrow, query_widths=())
+
+    expected_narrow = narrow.traced("query_mod", scale_leading)
+    expected_wide = wide.traced("query_mod", scale_leading)
+    expected_full = full.traced("query_mod", scale_leading)
+    assert len({expected_narrow, expected_wide, expected_full}) == 3
+
+    @tuning.one_call
+    def inside():
+        return (narrow.traced("query_mod", scale_leading),
+                wide.traced("query_mod", scale_leading),
+                full.traced("query_mod", scale_leading),
+                implicit.traced("query_mod", scale_leading))
+
+    got_narrow, got_wide, got_full, got_implicit = inside()
+    assert got_narrow == expected_narrow
+    assert got_wide == expected_wide
+    assert got_full == expected_full
+    assert got_implicit == expected_full
+
+
+def test_attention_products_sum_and_banded_match_exact_dyadic_oracle():
+    """`attention_products.attend` combines products via `SUM` and `Banded` on both the regular route and
+    wide float64 execution, matching exact outputs and gradients across near/far band copies."""
+    from dew.nn.kernels.templates import attention_products as products, attention_route
+
+    spans = template.spans(4, 4, 1)
+    q0 = jnp.broadcast_to(jnp.asarray([1.0, 0.0], jnp.float32), (1, 4, 1, 2))
+    q1 = jnp.broadcast_to(jnp.asarray([0.0, 1.0], jnp.float32), (1, 4, 1, 2))
+    k0 = jnp.broadcast_to(jnp.asarray([0.0, 1.0], jnp.float32), (1, 4, 1, 2))
+    k1 = jnp.broadcast_to(jnp.asarray([1.0, 0.0], jnp.float32), (1, 4, 1, 2))
+    value = jnp.asarray([[[[1.0, 0.0]], [[2.0, 0.0]], [[4.0, 0.0]], [[8.0, 0.0]]]], jnp.float32)
+    cotangent = jnp.ones_like(value)
+
+    def sum_val_and_grads(qs, ks, values):
+        out, pull = jax.vjp(
+            lambda q_pair, k_pair, v: products.attend(
+                q_pair, k_pair, v, spans, products.SUM, scale=1.0, natural=True, accurate=True),
+            qs, ks, values)
+        return out, *pull(cotangent)
+
+    def ref_sum(qs, ks, values):
+        out, pull = jax.vjp(
+            lambda q_pair, k_pair, v: attention_route.attend(
+                jnp.concatenate(q_pair, axis=-1), jnp.concatenate(k_pair, axis=-1), v, spans,
+                scale=1.0, natural=True, accurate=True),
+            qs, ks, values)
+        return out, *pull(cotangent)
+
+    for mine, theirs in zip(
+            jax.tree.leaves(sum_val_and_grads((q0, q1), (k0, k1), value)),
+            jax.tree.leaves(ref_sum((q0, q1), (k0, k1), value)), strict=True):
+        np.testing.assert_array_equal(np.asarray(mine), np.asarray(theirs))
+
+    # Banded((1,)): query 0 sees keys {0, 1} through product 0 and {2, 3} through product 1. All logits are
+    # 0 -> uniform weight 1/4, output mean (1+2+4+8)/4 = 3.75, and d(logit)_{i,j} = (v_j - 3.75) / 4.
+    def banded_run(dtype):
+        qs = (q0.astype(dtype), q1.astype(dtype))
+        ks = (k0.astype(dtype), k1.astype(dtype))
+        values = value.astype(dtype)
+        dout = cotangent.astype(dtype)
+        out, pull = jax.vjp(
+            lambda q_pair, k_pair, v: products.attend(
+                q_pair, k_pair, v, spans, products.Banded((1,)), scale=1.0, natural=True, accurate=True),
+            qs, ks, values)
+        return out, *pull(dout)
+
+    vals = np.asarray([1.0, 2.0, 4.0, 8.0], np.float64)
+    mean = vals.mean()
+    ds = (vals - mean) / 4.0
+    near = np.isin(np.arange(4)[:, None] - np.arange(4)[None, :], (-1, 0, 1))
+    expected_dq0_ch1 = (near * ds[None, :]).sum(axis=1)
+    expected_dq1_ch0 = ((~near) * ds[None, :]).sum(axis=1)
+    expected_dk0_ch0 = (near * ds[None, :]).sum(axis=0)
+    expected_dk1_ch1 = ((~near) * ds[None, :]).sum(axis=0)
+
+    for dtype, x64 in ((jnp.float32, False), (jnp.float64, True)):
+        with jax.enable_x64(new_val=x64):
+            out, (dq0, dq1), (dk0, dk1), dv = banded_run(dtype)
+        out_dtype = np.asarray(out).dtype
+        assert out_dtype == np.dtype(dtype)
+        np.testing.assert_array_equal(np.asarray(out)[0, :, 0, 0], np.full((4,), mean, out_dtype))
+        np.testing.assert_array_equal(np.asarray(dq0)[0, :, 0, 1], expected_dq0_ch1.astype(out_dtype))
+        np.testing.assert_array_equal(np.asarray(dq1)[0, :, 0, 0], expected_dq1_ch0.astype(out_dtype))
+        np.testing.assert_array_equal(np.asarray(dk0)[0, :, 0, 0], expected_dk0_ch0.astype(out_dtype))
+        np.testing.assert_array_equal(np.asarray(dk1)[0, :, 0, 1], expected_dk1_ch1.astype(out_dtype))
+        np.testing.assert_array_equal(np.asarray(dv)[0, :, 0, 0], np.ones((4,), out_dtype))
+
+
 CORE_CASES = {
     "causal": ((3, 3), {"causal": True}, [[1, 0, 0], [1, 1, 0], [1, 1, 1]]),
     "a window of two either side": ((4, 4), {"sliding_window": 2},
@@ -391,13 +487,6 @@ slot, a window or a chunk counts from it, a block holding it is read whole past 
 query sees none."""
 
 
-def _state_mean(query, key, value, spans, m, total):
-    """The reference's output beside a valueless state of maximum `m` and mass `total` (`Initial`)."""
-    acc = jnp.zeros((*m.shape, value.shape[-1]), value.dtype)
-    hooks = template.Hooks(initial=template.Initial(m, total, acc, valueless=True))
-    return template.reference(query, key, value, spans, hooks, scale=1.0)
-
-
 @pytest.mark.parametrize(("dtype", "query", "key", "kept"), [
     (jnp.uint32, 2, 1, True), (jnp.uint32, 1, 2, True), (jnp.uint32, 2, 2, True), (jnp.uint32, 4, 1, False),
     (jnp.uint32, 1, 4, False), (jnp.int8, 127, -2, False), (jnp.int8, -2, 127, False),
@@ -408,3 +497,49 @@ def test_a_two_sided_window_keeps_its_neighbours_and_no_wrapped_distance(dtype, 
     wraps."""
     found = windowed(jnp.asarray(query, dtype), jnp.asarray(key, dtype), 2, causal=False)
     assert bool(found) == kept
+
+
+def test_document_runs_search_unrolled_on_gpu_and_sorted_on_cpu():
+    """Row 15740: `_runs` uses unrolled binary search on GPU (`generation.by_trips`, avoiding CUB
+    sort-pairs and scatter command-buffer splits) while keeping `method='sort'` on CPU, matching an
+    independent document mask across packed, interleaved, asymmetric, and missing-document IDs."""
+    from reference_error import equations
+
+    from dew.nn import programs
+
+    def lowered_sorts(jaxpr, platform: str) -> int:
+        total = 0
+        for eqn in equations(jaxpr, platform=platform):
+            if eqn.primitive is jax.lax.sort_p:
+                total += 1
+            elif (expanded := programs.high_expansion(eqn)) is not None:
+                total += lowered_sorts(expanded, platform)
+        return total
+
+    interleaved = np.asarray([[2, 1, 2, 0, 1, 3, 0, 3], [1, 1, 2, 2, 3, 3, 0, 0]], np.int32)
+    traced = jax.make_jaxpr(lambda segs: template.spans(8, 8, 2, causal=True, segment_ids=segs))(
+        jnp.asarray(interleaved))
+    cuda_sorts = lowered_sorts(traced.jaxpr, "cuda")
+    cpu_sorts = lowered_sorts(traced.jaxpr, "cpu")
+    assert cuda_sorts == 1, cuda_sorts
+    assert cpu_sorts > cuda_sorts, (cuda_sorts, cpu_sorts)
+
+    cross_keys = np.asarray([[1, 1, 2, 2, 3, 3, 0, 0], [1, 2, 2, 4, 4, 4, 0, 0]], np.int32)
+    cross_queries = np.asarray([[2, 9, 1, 0, 3, 2, 5, 1], [4, 0, 3, 1, 2, 9, 4, 0]], np.int32)
+    causal_tri = np.arange(8)[None, None, :] <= np.arange(8)[None, :, None]
+    for segs, q_arr, k_arr, is_causal in (
+            (jnp.asarray(interleaved), interleaved, interleaved, True),
+            (jnp.asarray(interleaved), interleaved, interleaved, False),
+            (CrossDocuments(jnp.asarray(cross_queries), jnp.asarray(cross_keys)),
+             cross_queries, cross_keys, False)):
+        got = template.spans(8, 8, 2, causal=is_causal, segment_ids=segs)
+        same_doc = (q_arr[:, :, None] == k_arr[:, None, :]) & (q_arr[:, :, None] != 0)
+        any_key = same_doc.any(axis=-1)
+        first_k = np.where(any_key, same_doc.argmax(axis=-1), 0)
+        last_k = np.where(any_key, 8 - same_doc[:, :, ::-1].argmax(axis=-1), 0)
+        expected_end = (np.where(any_key, np.minimum(np.arange(8)[None, :] + 1, last_k), 0)
+                        if is_causal else last_k)
+        np.testing.assert_array_equal(np.asarray(got.start), first_k)
+        np.testing.assert_array_equal(np.asarray(got.end), expected_end)
+        expected = same_doc & causal_tri if is_causal else same_doc
+        np.testing.assert_array_equal(np.asarray(template.dense(got)), expected)

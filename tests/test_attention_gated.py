@@ -1,4 +1,4 @@
-"""An output hook fused into the Mosaic forward's epilogue (row 1956, M-NA-47): a pointwise gate over a
+"""An output hook fused into the Mosaic forward's epilogue: a pointwise gate over a
 forward 256 wide finishes a chunk of columns at a time in one launch of every value column, the gate read at
 its own bytes; a hook laid at the whole width keeps the whole-width finish; each on par with the reference
 (check 1)."""
@@ -116,21 +116,19 @@ def _wide(queries: int, width: int):
 
 
 @INTERPRETS
-@pytest.mark.parametrize("hook", ["pointwise", "whole-width", "width-reading", "rows-reading",
-                                  "entrywise-at-its-tile-alone"])
 @pytest.mark.parametrize("device", ["sm90", "sm80"])
-def test_a_wide_gated_launch_is_on_par_with_its_16_bit_gate_interpreted(device, hook):
+def test_a_wide_gated_launch_is_on_par_with_its_16_bit_gate_interpreted(device):
     """A bf16 gate over a forward 256 wide under the interpreter: a pointwise gate in one launch of every
     value column (pinned on an H100, `UNSPLIT`), finished a chunk of columns at a time with the gate's own
     columns (`attention_mosaic_program.forward_block_plan`); a gate its hook lays at the whole width (a
-    reshape
-    to `[-1, 256]`, no chunk's) at the tiles its call derives, the whole width's; one reading its width
-    (`out.shape[-1]`), shape-preserving, in the pinned launch finished whole; the gate read at its own bytes
-    and widened as the hook takes it; on par with the reference (check 1)."""
+    reshape to `[-1, 256]`, no chunk's) at the tiles its call derives, the whole width's; one reading its
+    width (`out.shape[-1]`), shape-preserving, in the pinned launch finished whole; the gate read at its own
+    bytes and widened as the hook takes it; all five hooks on par with the shared reference (check 1)."""
     queries, width = 128, 256
     spans = template.spans(queries, queries, 1, causal=True)
+    hooks = ("pointwise", "whole-width", "width-reading", "rows-reading", "entrywise-at-its-tile-alone")
 
-    def hooked(gate):
+    def hooked(hook: str, gate):
         if hook == "pointwise":
             return _gated(gate)
         if hook == "width-reading":
@@ -147,7 +145,7 @@ def test_a_wide_gated_launch_is_on_par_with_its_16_bit_gate_interpreted(device, 
             return template.Hooks(output=Hook(tiled, (Side(gate, template.Kind.OUTPUT),)))
         if hook == "entrywise-at-its-tile-alone":
             # Entrywise at a launch's own tile, a transpose at another's rows (8, a tile the epilogue's
-            # pricing read alone): priced and walked at the one tile, its config's (train 1362's F6).
+            # pricing reads alone): priced and walked at the one tile, its config's.
             def tiled(out, g):
                 gated = out * jax.nn.sigmoid(g)
                 return gated.T.reshape(gated.shape) if out.shape[0] == 8 else gated
@@ -156,18 +154,22 @@ def test_a_wide_gated_launch_is_on_par_with_its_16_bit_gate_interpreted(device, 
         return template.Hooks(output=Hook(lambda out, g: out * jax.nn.sigmoid(g.reshape((-1, width))),
                                           (Side(gate, template.Kind.OUTPUT),)))
 
-    pins = ({attention_mosaic.MosaicForward: UNSPLIT[device]}
-            if hook != "whole-width" and device in UNSPLIT else {})
-
     def ours(query, key, value, gate):
-        with generation.assumed(device, interpreted=True), tuning.pinned(pins):
-            return attention_mosaic.forward(query, key, value, spans, hooked(gate), interpret=True)
+        results = {}
+        for hook in hooks:
+            pins = ({attention_mosaic.MosaicForward: UNSPLIT[device]}
+                    if hook != "whole-width" and device in UNSPLIT else {})
+            with generation.assumed(device, interpreted=True), tuning.pinned(pins):
+                results[hook] = attention_mosaic.forward(query, key, value, spans, hooked(hook, gate),
+                                                         interpret=True)
+        return results
 
     def reference(query, key, value, gate):
-        return template.reference(query, key, value, spans, hooked(gate))
+        # On the `[128, 256]` output tile handed to `output_hooked`, every hook evaluates `out * sigmoid(g)`.
+        return dict.fromkeys(hooks, template.reference(query, key, value, spans, _gated(gate)))
 
     assert_as_exact(jax.jit(ours), jax.jit(reference), _wide(queries, width),
-                    f"mosaic forward, a {hook} bf16 gate 256 wide", seeds=SEEDS)
+                    f"mosaic forward, five bf16 gates 256 wide on {device}", seeds=SEEDS)
 
 
 SPLIT = {"sm90": attention_mosaic.Tiles(64, 64, 2, 2, family="wgmma", columns=128)}
@@ -191,7 +193,7 @@ def test_an_output_hooks_epilogue_program_is_the_one_its_runs_numerics_trace():
     """An output hook whose program reads the run's numerics (`generation.numerics`), traced for a launch's
     epilogue (`attention_mosaic_program.entrywise_hook`) under the default numerics and then under accurate
     ones: each run's program its own, held by the context it was traced in, where a cache keyed by the hook
-    and tile alone replayed the first under the second (train 1375's F4)."""
+    and tile alone would replay the first under the second."""
     from dew.nn.kernels.generation import run_precision
     from dew.nn.numerics import ACCURATE
 
@@ -220,9 +222,8 @@ def test_an_epilogue_program_holds_no_tracer_of_its_callers_trace(held):
     """An output hook of a keyword default traced in its caller (`def gate(o, *, bias=bias)`, `bias` a value
     of an enclosing jit), or of an ordinary object holding it (`box=_Box(bias)`, which `tuning.holdable`
     holds), its epilogue program traced inside that jit (`entrywise_hook`): no program the epilogue cache
-    holds (`_ENTRYWISE`) closes over a tracer once the trace ends, a hook so captured never held
-    (`tuning.holdable` reads keyword defaults, train 1389's P1; a program capturing a tracer is never held,
-    `attention_mosaic_program.output_program`, train 1427's)."""
+    holds (`_ENTRYWISE`) closes over a tracer once the trace ends: `tuning.holdable` inspects keyword
+    defaults and `attention_mosaic_program.output_program` never caches a program capturing a tracer."""
     tile = (64, 128)
 
     @jax.jit
@@ -258,10 +259,9 @@ def _centred(axis: int = -1):
 def test_a_calls_pricing_and_emission_read_one_program_of_its_hook():
     """A closure hook (none held past its call) in a pinned H100 forward 64 wide at its 64 x 64 tile, traced
     as the forward lowers: its program, which the launch's plan (`forward_block_plan`) and its epilogue
-    (`output_program`) both read, traced once, a tile's call of the hook the program's one trace, where
-    each reading traced its own (train 1461's review; row 14280: the forward's own making, `tuning.one_call`
-    in `attention_mosaic.forward`, not one assembled beside it); outside a call each reading of the program
-    traces its own, holding none of the call's."""
+    (`output_program`) both read, traced once, a tile's call of the hook the program's one trace (sharing
+    `tuning.one_call` in `attention_mosaic.forward`); outside a call each reading of the program traces its
+    own, holding none of the call's."""
     queries, width = 128, 64
     spans = template.spans(queries, queries, 1, causal=True)
     tiles = []

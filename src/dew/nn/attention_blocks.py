@@ -227,17 +227,11 @@ class NormalAttention(nn.Module):
         shape = (self.key_heads, self.dim_head)
         return context_cache(rows, self.cache_length, (shape, shape), dtype)
 
-    def _cached(self, rows: int, dtype, context):
-        """The keys and values a cached call reads (`kept_context`): a call that carries a context
-        computes them from it and keeps them; a call without one reads what the cache keeps, in
-        `dtype`."""
-        return kept_context(self, self.context_spec(rows, dtype), context, self._keys_values)
-
     @nn.compact
     def __call__(self, x, context=None, freqs_cis=None, mask=None, key_value_seq_lengths=None,
                  segment_ids=None, key_segment_ids=None, max_segments=None, *, cached: bool = False,
                  cache_dtype=None, values=None):
-        """`cached` reads and keeps the context's keys and values in the cache (`_cached`), in
+        """`cached` reads and keeps the context's keys and values in the cache (`kept_context`), in
         `cache_dtype` (the module's dtype by default); the context is then None on a step that reads
         the keys and values its prefill kept. `values`, where given, is the values' own input, the keys
         the context's (a self-attention's value site read apart, DeepCrossAttention's); an uncached call's."""
@@ -263,7 +257,7 @@ class NormalAttention(nn.Module):
         query = self._heads(q_name, x, q_norm)
         if cached:
             dtype = cache_dtype or self.dtype or x.dtype
-            key, value = self._cached(x.shape[0], dtype, context)
+            key, value = kept_context(self, self.context_spec(x.shape[0], dtype), context, self._keys_values)
         else:
             key, value = self._keys_values(context, values)
         if freqs_cis is not None:
@@ -303,7 +297,7 @@ class BasicTransformerBlock(nn.Module):
     use_bias: bool = True
     qkv_bias: bool | None = None
     first_attention: Literal["self", "context", "none"] = "self"
-    only_pure_attention:bool = False
+    only_pure_attention: bool = False
     force_fp32_for_softmax: bool = True
     norm: Literal["rms", "layer"] = "rms"
     norm_epsilon: float = 1e-4
@@ -419,8 +413,8 @@ class TransformerBlock(nn.Module):
     dtype: Dtype | None = None
     precision: PrecisionLike = None
     use_projection: bool = False
-    use_self_and_cross:bool = True
-    only_pure_attention:bool = False
+    use_self_and_cross: bool = True
+    only_pure_attention: bool = False
     force_fp32_for_softmax: bool = True
     norm_inputs: bool = True
     explicitly_add_residual: bool = True

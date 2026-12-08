@@ -85,10 +85,9 @@ class _Backward:
     query_only: bool = False
     """No score-side gradients or keys-first walk read the query launch's output rows."""
     overlapped: bool = True
-    """Whether its step may overlap S's weights with dP's product (`_splits_scores`): not where its launch's
-    consumers share dQ (`attention_mosaic_fused.DqShare`), whose S, dP and weights live at once beside the
-    shared tile's exchange spilled 80 bytes at 240 registers, and unsplit none (compile-only H100, width
-    128, 64 x 64, three stages, two consumers)."""
+    """Whether its step may overlap S's weights with dP's product (`_splits_scores`): disabled when consumers
+    share dQ (`attention_mosaic_fused.DqShare`) because keeping S, dP, and weights live beside the shared
+    exchange increases register pressure."""
     inverted: bool = False
     """Whether query-walked launches receive precomputed row statistics (`peak` already safe in the fast form
     and `total` already inverted as `1 / where(total == 0, 1, total)`), hoisted out of the inner tile loop."""
@@ -179,8 +178,8 @@ def _read(value):
 
 def _splits_scores(walk: _Backward) -> bool:
     """Whether a backward tile's scores split into `_score_weights` (`summed_together`'s `then` of `S`) and
-    `_score_cotangents` (rows 11707, 11715): undropped fast-form walks without score-hook parameters on
-    overlapping shared-memory issuers (keeping synchronous issuers on `_scores`)."""
+    `_score_cotangents`: undropped fast-form walks without score-hook parameters on overlapping
+    shared-memory issuers (keeping synchronous issuers on `_scores`)."""
     family = walk.program.family
     return (walk.overlapped and family.products_overlap and not family.operands_in_registers
             and not walk.interpret and not walk.accurate and not walk.dropped and not walk.kinds)
@@ -200,36 +199,43 @@ def _tile_scores(walk: _Backward, slots: tuple, resident: tuple, rows: tuple,
     dropping call's dropped (`algebra.drawn`), and its score cotangents through the hook (`gradient.pulled`),
     one part in the operands' dtype (dK's and dQ's); with `whole_operands` (fp16's, `algebra.running_parts`),
     both fp32: the normalized weights, dropped, and the scaled cotangents. Its bf16 cotangents are narrowed
-    saturating by its family (`Family.formed`, a pair an instruction natively, the same bits as two clamps
-    an entry to bf16's largest before the narrowing, which the shared-keys launch at width 256 took, 32
-    FMNMX a thread a tile, M-NA-67)."""
+    saturating by its family (`Family.formed`, natively a pair per saturating conversion instruction)."""
     family = walk.program.family
     (q_slot, do_slot), (keys, values) = slots, resident
     held, values_t = keys.transpose((1, 0)), values.transpose((1, 0))
     # S's products and dP's, issued together (`Issuer.summed_together`).
     score_products = (lambda acc: family.products(acc, q_slot, held),
-                      lambda acc: family.products(acc, do_slot, values_t))
+                      lambda acc: family.products(acc, _read(do_slot), values_t))
     if not family.operands_in_registers:
         rows = tuple(_read(row) for row in rows)
         if not walk.scaled:
-            # Read ahead of the products; where its queries' power takes them into registers (`scaled`),
-            # after them: the documents' bounds and ids read ahead were held across S's issue beside its
-            # register operand, and a packed d256 backward spilled at a thread's every register (row 12844).
+            # Read ahead of the products; when queries prescale in registers (`scaled`), defer until after
+            # `S` so document bounds/ids do not stay live beside the register query operand.
             coords = _read(coords)
-    if masked is not None and _splits_scores(walk):
+    if _splits_scores(walk):
         # Read ahead of the products, or on a scaled walk bound after S's product (below).
         tile_coords = coords
 
         def prepare_weights(s):
-            exps, w, sl, sn = _score_weights(walk, _read(tile_coords), (), s, rows[0], rows[1],
-                                             masked=masked)
+            if masked is None:
+                exps, w, sl = lax.cond(
+                    whole,
+                    lambda: _score_weights(
+                        walk, _read(tile_coords), (), s, rows[0], rows[1], masked=False)[:3],
+                    lambda: _score_weights(
+                        walk, _read(tile_coords), (), s, rows[0], rows[1], masked=True)[:3],
+                )
+                sn = None
+            else:
+                exps, w, sl, sn = _score_weights(walk, _read(tile_coords), (), s, rows[0], rows[1],
+                                                 masked=masked)
             if on_weights is not None and not whole_operands:
-                on_weights(algebra.value_weights(exps, w, do_slot.dtype, walk.dropped))
+                on_weights(algebra.value_weights(exps, w, q_slot.dtype, walk.dropped))
             return w, sl, sn
 
         if walk.scaled or on_weights is not None:
             # Free S before allocating dP so peak registers hold at the deepest ring while overlapping dV
-            # with dP and `_score_cotangents` via `product_with`, dV's group in flight (rows 5272, 11998).
+            # with dP and `_score_cotangents` via `product_with`.
             if walk.scaled:
                 s = family.registers_product(by_power(family.left_of(q_slot), walk.spec.prescale), held)
                 tile_coords = _read(coords)
@@ -237,9 +243,9 @@ def _tile_scores(walk: _Backward, slots: tuple, resident: tuple, rows: tuple,
                 s = family.product(q_slot, held, shape)
             weights, slopes, seen = prepare_weights(s)
             if after_weights is not None and not whole_operands:
-                _, dp = family.product_with(do_slot, values_t, shape, after_weights)
+                _, dp = family.product_with(_read(do_slot), values_t, shape, after_weights)
             else:
-                dp = family.product(do_slot, values_t, shape)
+                dp = family.product(_read(do_slot), values_t, shape)
         else:
             # S's weights made as dP runs on (`Issuer.summed_together`'s `then`), in shared-keys steps.
             (weights, slopes, seen), dp = (read() for read in family.summed_together(
@@ -247,12 +253,21 @@ def _tile_scores(walk: _Backward, slots: tuple, resident: tuple, rows: tuple,
             if after_weights is not None and not whole_operands:
                 after_weights()
         exponentials = weights
-        cotangents = _score_cotangents(_read(tile_coords), weights, dp, rows[2], rows[3], seen)
-        cotangents = gradient.pulled(cotangents, slopes, seen, ())[0]
+        if masked is None:
+            def pull_cotangents(*, is_masked: bool):
+                coords_now = _read(tile_coords)
+                sn = algebra.seen(walk.spec, coords_now, weights) if is_masked else None
+                return gradient.pulled(_score_cotangents(coords_now, weights, dp, rows[2], rows[3], sn),
+                                       slopes, sn, ())[0]
+            cotangents = lax.cond(whole, functools.partial(pull_cotangents, is_masked=False),
+                                  functools.partial(pull_cotangents, is_masked=True))
+        else:
+            cotangents = _score_cotangents(_read(tile_coords), weights, dp, rows[2], rows[3], seen)
+            cotangents = gradient.pulled(cotangents, slopes, seen, ())[0]
     else:
         if walk.scaled:
             s = family.registers_product(by_power(family.left_of(q_slot), walk.spec.prescale), held)
-            dp = family.product(do_slot, values_t, shape)
+            dp = family.product(_read(do_slot), values_t, shape)
         else:
             s, dp = (read() for read in family.summed_together((shape, shape), score_products))
 
@@ -265,10 +280,8 @@ def _tile_scores(walk: _Backward, slots: tuple, resident: tuple, rows: tuple,
                 exps, w = exps * multiplier, w * multiplier
             return exps, w, gradient.pulled(cot, sl, sn, ())[0]
         if masked is None:
-            # The rows read ahead of the branches: a ring's slot a row reads is held by the step's slots
-            # (`rings.Slots`, its first read's), so one read within a branch leaves the next read the branch's
-            # value, a tracer of a trace that has ended (row 13106: a G4's non-causal training step, its
-            # streamed statistics read in the first branch, failed to lower).
+            # Read rows ahead of `lax.cond`: `rings.Slots` caches its first read, so reading inside one
+            # branch would leak that branch's tracer into the other branch.
             rows = tuple(_read(row) for row in rows)
             exponentials, weights, cotangents = lax.cond(whole, functools.partial(scores, is_masked=False),
                                                          functools.partial(scores, is_masked=True))
@@ -283,14 +296,14 @@ def _tile_scores(walk: _Backward, slots: tuple, resident: tuple, rows: tuple,
     else:
         part = mosaic.unscaled_part(*algebra.cotangent_parts(cotangents * walk.grad_scale, q_slot.dtype,
                                                              accurate=False))
-    return algebra.value_weights(exponentials, weights, do_slot.dtype, walk.dropped), part
+    return algebra.value_weights(exponentials, weights, _read(do_slot).dtype, walk.dropped), part
 
 
 def _score_logits(walk: _Backward, coords: algebra.Coords, params: tuple, s, *, masked: bool):
     """Shared mask and hooked-logits prologue for `_score_weights` and `_scores`."""
     if walk.hooked[0]:
-        # Hold query places in the accumulator's layout (matching `attention_mosaic_forward._step`, row
-        # 5279) so row-indexed hooks (`q_pos[:, :1]`) lower at 32-row tiles on `mma.sync` (row 7360).
+        # Hold query places in the accumulator's layout (matching `attention_mosaic_forward._step`) so
+        # row-indexed hooks (`q_pos[:, :1]`) lower at 32-row tiles on `mma.sync`.
         coords = coords._replace(q_pos=walk.program.family.as_tile(coords.q_pos))
     seen = algebra.seen(walk.spec, coords, s) if masked else None
     how = walk.how
@@ -302,8 +315,8 @@ def _score_logits(walk: _Backward, coords: algebra.Coords, params: tuple, s, *, 
 
 def _score_weights(walk: _Backward, coords: algebra.Coords, params: tuple, s, peak, total, *,
                    masked: bool):
-    """First half of `_scores` (row 11659): mask, hooked logits + slopes, and derived unnormalized and
-    normalized weights from `s`, `peak`, and `total` (runnable while `dP` is in flight)."""
+    """First half of `_scores`: mask, hooked logits + slopes, and derived unnormalized and normalized weights
+    from `s`, `peak`, and `total` (runnable while `dP` is in flight)."""
     logits, slopes, seen = _score_logits(walk, coords, params, s, masked=masked)
     exponentials, weights = derived_weights(
         keys_first=bool(coords.keys_first), how=walk.how, accurate=walk.accurate,
@@ -312,8 +325,8 @@ def _score_weights(walk: _Backward, coords: algebra.Coords, params: tuple, s, pe
 
 
 def _score_cotangents(coords: algebra.Coords, weights, dp, anchor, delta, seen, *, at_anchor=None):
-    """Second half of `_scores` for undropped fast-form walks (row 11659): derived score cotangents from
-    normalized `weights` and `dp`."""
+    """Second half of `_scores` for undropped fast-form walks: derived score cotangents from normalized
+    `weights` and `dp`."""
     tiles = {"weights": weights, "products": dp, "anchor": _read(anchor), "delta": _read(delta)}
     if seen is not None:
         tiles["seen"] = seen
@@ -341,9 +354,8 @@ def _scores(walk: _Backward, coords: algebra.Coords, params: tuple, s, dp, peak,
         cotangents = _score_cotangents(coords, weights, dp, anchor, delta, seen, at_anchor=at_anchor)
         return exponentials, weights, cotangents, slopes, seen
     logits, slopes, seen = _score_logits(walk, coords, params, s, masked=masked)
-    # A dropping anchor's centre can survive where its tile's product rounds to zero before the
-    # multiplier joins it. Take its self-difference as 0, as the accurate form does. The undropped
-    # fast form keeps FlashAttention 3's math (the select took 10.8% of fused dK/dV's instructions).
+    # A dropping anchor's centre can survive where its tile's product rounds to zero before the multiplier
+    # joins it; take its self-difference as 0 as the accurate form does. The undropped fast form omits it.
     at_anchor = coords.k_pos == coords.queries(_read(chosen), coords.k_pos)
     tiles = {"logits": logits, "products": dp, "peak": _read(peak), "total": _read(total),
              "anchor": _read(anchor), "delta": _read(delta), "at_anchor": at_anchor}
@@ -439,20 +451,21 @@ def _query_program(program: _Program, streams, k_ref, v_ref, spans, *, score: tu
 
 
 def _query_tile_loaded(family: mosaic.Family, refs: tuple, smem: tuple, loaded: tuple, place: tuple, first,
-                       index) -> None:
-    """Consumer `index`'s query tile from `first` and its output cotangents, each `(ref, smem)` of `refs`
-    and `smem` loaded whole against its `loaded` barrier at the program's batch row and head (`place`)."""
+                       index, *, issued=True) -> None:
+    """Consumer or holder `index`'s resident tile from `first`, each `(ref, smem)` of `refs` and `smem`
+    loaded whole against its `loaded` barrier at the program's batch row and head (`place`), the copies
+    issued where `issued` (one consumer's when multiple consumers share a tile)."""
     row, head = place
     family.loaded(tuple(
         (ref.at[head_slice(family, row, head, pl.ds(first, stage.shape[1]), ref.dtype,
                            width=stage.shape[-1])],
          stage.at[index], barrier.at[index])
-        for ref, stage, barrier in zip(refs, smem, loaded, strict=True)))
+        for ref, stage, barrier in zip(refs, smem, loaded, strict=True)), issued=issued)
 
 
 def _peak_live_tiles(jaxpr: jax_core.Jaxpr, tile: tuple[int, int]) -> int:
     """Peak live `tile`-shaped arrays across `jaxpr`, recursively counting nested-call transients beyond
-    the inputs already live in the parent frame (`programs.live`, row 11993)."""
+    the inputs already live in the parent frame (`programs.live`)."""
     peak = len(tile_values(jaxpr.outvars, tile))
     for eqn, before, _, during in tile_lifetimes(jaxpr, tile):
         peak = max(peak, len(during))
@@ -464,23 +477,6 @@ def _peak_live_tiles(jaxpr: jax_core.Jaxpr, tile: tuple[int, int]) -> int:
             peak = max(peak, len(before) + _peak_live_tiles(sub, tile) - shared_in)
     return peak
 
-def _score_param_avals(score_types: tuple[tuple[Kind, str], ...],
-                       tile: tuple[int, int]) -> tuple[jax.ShapeDtypeStruct, ...]:
-    """Abstract shapes for a score hook's per-tile parameters matching emitted `_param`, where HEAD is
-    scalar and QUERY/KEY/TILE are broadcast to the whole score tile (row 11963)."""
-    shapes = {Kind.HEAD: ()}
-    return tuple(jax.ShapeDtypeStruct(shapes.get(kind, tile), jnp.dtype(dt)) for kind, dt in score_types)
-
-
-def _visibility_facts(spec: algebra.Forward, block_k: int, *,
-                      runs: int = 1) -> tuple[str, bool, bool, bool, int, bool, bool, bool]:
-    """Canonical hashable visibility and recompute facts matching `algebra.seen`, `_query_bounds`, and
-    `algebra.recompute` (rows 11963, 11988, 11994, 11999)."""
-    ragged_q = algebra.padded_queries(spec) is not None
-    ragged_k = spec.form != "spans" and (spec.keys % block_k != 0 or spec.walked_keys is not None)
-    span_runs = max(1, runs) if spec.form == "spans" else 0
-    return spec.form, spec.ids, ragged_q, ragged_k, span_runs, spec.raw, spec.natural, spec.subtracted
-
 
 def _trace_step_tile_count(*, block_q: int, block_k: int, backward: bool, natural_form: bool,
                            scaled: bool, accurate: bool, dropped: bool, dtype: str,
@@ -490,13 +486,14 @@ def _trace_step_tile_count(*, block_q: int, block_k: int, backward: bool, natura
                            keys_first: bool = False, fused: bool = False) -> int:
     """Trace the emitted step (`_scores` / `algebra.modify` + `peak` + `weights`) at its `(block_q, block_k)`
     geometry, orientation, pullback, `algebra.recompute` mode, and `algebra.seen` visibility (`span_runs`
-    intervals) and return its peak live 2D score tiles (rows 10965, 11652, 11904, 11963, 11988, 11994)."""
+    intervals) and return its peak live 2D score tiles."""
     tile = (block_k, block_q) if keys_first else (block_q, block_k)
     out_dtype = jnp.dtype(dtype)
     s_in, row = jax.ShapeDtypeStruct(tile, jnp.float32), jax.ShapeDtypeStruct((block_q,), jnp.float32)
     chosen_in = jax.ShapeDtypeStruct((block_q,), jnp.int32)
     q_pos, k_pos = jax.ShapeDtypeStruct(tile, jnp.int32), jax.ShapeDtypeStruct(tile, jnp.int32)
-    param_avals = _score_param_avals(score_types, tile)
+    param_avals = tuple(jax.ShapeDtypeStruct(() if kind is Kind.HEAD else tile, jnp.dtype(dt))
+                        for kind, dt in score_types)
     kinds = tuple(kind for kind, _ in score_types)
     has_mask = form != "full" or ids or ragged_q or ragged_k
     spec = algebra.Forward(form, block_k - 1 if ragged_k else block_k, ids=ids, scale=1.0 / 8.0,
@@ -590,15 +587,16 @@ def step_live_tiles(block_q: int, block_k: int, *, spec: algebra.Forward, backwa
                     dropped: bool = False, dtype=jnp.bfloat16, score_mod: Callable | None = None,
                     score_types: tuple = (), keys_first: bool = False, fused: bool = False,
                     runs: int = 1) -> tuple:
-    """Live score tiles in TPU VMEM derived by tracing the emitted step, cached via `tuning._held_key`
-    (rows 10965, 11652, 11904, 11963, 11973, 11988, 11993, 11994, 11999, 12073). Hookless calls are
-    shape-invariant once visibility facts (`ragged_q`, `ragged_k`) are fixed and share one canonical
-    non-square trace `(_TRACE_Q, _TRACE_K)`; hook-bearing calls key and trace at `(block_q, block_k)` so
-    geometry-dependent score hooks reflect their actual tile live set."""
+    """Live score tiles in TPU VMEM derived by tracing the emitted step, cached via `tuning._held_key`.
+    Hookless calls are shape-invariant once visibility facts (`ragged_q`, `ragged_k`) are fixed and share one
+    canonical non-square trace `(_TRACE_Q, _TRACE_K)`; hook-bearing calls trace at `(block_q, block_k)`
+    so geometry-dependent score hooks reflect their actual tile live set."""
     dtype_name = jnp.dtype(dtype).name
     typed_scores = tuple((kind, jnp.dtype(dt).name) for kind, dt in score_types)
-    form, ids, ragged_q, ragged_k, span_runs, raw, natural, subtracted = _visibility_facts(
-        spec, block_k, runs=runs)
+    ragged_q = algebra.padded_queries(spec) is not None
+    ragged_k = spec.form != "spans" and (spec.keys % block_k != 0 or spec.walked_keys is not None)
+    span_runs = max(1, runs) if spec.form == "spans" else 0
+    form, ids, raw, natural, subtracted = spec.form, spec.ids, spec.raw, spec.natural, spec.subtracted
     leaves: list = []
     hook_key = None if score_mod is None else tuning._held_key(score_mod, leaves)
     trace_q, trace_k = (_TRACE_Q, _TRACE_K) if score_mod is None else (block_q, block_k)
@@ -622,3 +620,21 @@ def step_live_tiles(block_q: int, block_k: int, *, spec: algebra.Forward, backwa
         return ((tile, jnp.float32),) * count
     _STEP_TILE_CACHE[cache_key] = (refs, count)
     return ((tile, jnp.float32),) * count
+
+
+CUDA_GRID_Z_MAX = 65_535
+"""Maximum extent of CUDA `gridDim.z`, where Mosaic GPU maps the leading axis of a 3D `grid`."""
+
+
+def launch_grid(family: mosaic.Family, heads: int, batch: int, tiles: int, tile_name: str, *,
+                causal: bool) -> tuple[tuple[int, int, int], tuple[str, str, str]]:
+    """3D grid and axis names for an attention launch: on causal GPU launches (`family.budgets_registers`
+    and `causal`, matching `_Program.query_tile`'s longest-first reversal and `_persisted`'s tile-major
+    order), place `heads` on the trailing axis (CUDA `gridDim.x`, fastest varying) and `tiles` on the
+    leading axis (`gridDim.z`, slowest) when `tiles` and `batch` fit `CUDA_GRID_Z_MAX`. Longest tiles run
+    in wave 0 and shortest in the tail wave, GQA heads sharing a KV head reuse L2 simultaneously, and fused
+    backward dQ atomics spread across heads. Non-causal and block-spans calls keep `tiles` fastest so one
+    head's Q/dO stays warm in L2."""
+    if causal and family.budgets_registers and tiles <= CUDA_GRID_Z_MAX and batch <= CUDA_GRID_Z_MAX:
+        return (tiles, batch, heads), (tile_name, "batch", "heads")
+    return (heads, batch, tiles), ("heads", "batch", tile_name)

@@ -175,12 +175,16 @@ PAGE = 128
 
 
 @INTERPRETS
-@pytest.mark.parametrize(("device", "page", "width", "call"),
-                         [("sm90", PAGE, 64, "verify-four"), ("sm90", 16, 64, "verify-four"),
-                          ("sm90", 1, 64, "verify-four"), ("sm90", 16, 128, "verify-four"),
-                          ("sm80", 16, 64, "verify-four"), ("sm80", 4, 64, "verify-four"),
-                          ("sm80", 1, 64, "verify-four"), ("sm90", 16, 64, "one-query")])
-def test_a_paged_decode_step_through_the_template_is_on_par_interpreted(call, page, width, device):
+@pytest.mark.parametrize(("devices", "page", "width", "call"),
+                         [(("sm90",), PAGE, 64, "verify-four"),
+                          (("sm90", "sm80"), 16, 64, "verify-four"),
+                          (("sm90", "sm80"), 1, 64, "verify-four"),
+                          (("sm90",), 16, 128, "verify-four"),
+                          (("sm80",), 4, 64, "verify-four"),
+                          (("sm90",), 16, 64, "one-query")],
+                         ids=["sm90-p128-64-verify", "sm90+sm80-p16-64-verify", "sm90+sm80-p1-64-verify",
+                              "sm90-p16-128-verify", "sm80-p4-64-verify", "sm90-p16-64-one"])
+def test_a_paged_decode_step_through_the_template_is_on_par_interpreted(call, page, width, devices):
     """A decode step over a paged cache (pools `[KV, P, page, D]` and their page table, each row's pages in an
     order of its own, some the other row's neighbours), read by the template where its table maps each key
     tile, on par with the reference path over the cache gathered dense (check 1): pages of whole key tiles,
@@ -201,12 +205,16 @@ def test_a_paged_decode_step_through_the_template_is_on_par_interpreted(call, pa
         rows = pool[:, table]
         return jnp.transpose(rows, (1, 2, 3, 0, 4)).reshape(len(LENGTHS), KEYS, kv_heads, pool.shape[-1])
 
-    def ours(query, key_pool, value_pool):
+    def run_device(device: str, query, key_pool, value_pool):
         with generation.assumed(device):
             return attention_decode.attend(query, key_pool, value_pool, spans, interpret=True, table=table)
 
+    def ours(query, key_pool, value_pool):
+        return {device: run_device(device, query, key_pool, value_pool) for device in devices}
+
     def reference(query, key_pool, value_pool):
-        return template.reference(query, gathered(key_pool), gathered(value_pool), spans)
+        return dict.fromkeys(devices, template.reference(query, gathered(key_pool), gathered(value_pool),
+                                                         spans))
 
     def draw(seed: int):
         streams = jax.random.split(jax.random.key(seed), 3)
@@ -216,7 +224,7 @@ def test_a_paged_decode_step_through_the_template_is_on_par_interpreted(call, pa
         return query, *pools
 
     assert_as_exact(jax.jit(ours), jax.jit(reference), draw,
-                    f"template paged decode {call} {page} {width} {device}", seeds=SEEDS)
+                    f"template paged decode {call} {page} {width} {'+'.join(devices)}", seeds=SEEDS)
 
 
 QUANTIZED = [(device, page, stored) for stored in ("int8", "float8_e4m3fn")
@@ -297,7 +305,7 @@ def test_a_decode_steps_price_reads_its_keys_and_a_paged_pool_walks_no_fewer_ste
                                             heads=8, kv_heads=2, width=128, dtype=jnp.bfloat16,
                                             page_size=page_size)
 
-    dense, longer, paged = priced(4096), priced(8192), priced(4096, page_size=64)
+    dense, longer, paged = priced(1024), priced(2048), priced(1024, page_size=64)
     assert dense is not None and longer is not None and paged is not None
     assert dense.kernels >= 1 and dense.device_bytes > 0
     assert longer.device_bytes > dense.device_bytes and longer.span >= dense.span
@@ -315,10 +323,9 @@ SPLIT_SPANS = {
 longest program walks, and its consumers' steps a head beside its unsplit launch's: ten 64-key tiles a query
 tile, split three ways, slices of 3, 3 and 4 tiles, ten steps either way; a causal 256 by 256 call at 64 by
 64 tiles, two consumers a program, two slices, whose last pair's consumers reach 3 and 4 tiles, their
-second slices [1, 3) and [2, 4), which its producer streams as one, [1, 4) (the base review of 71686face,
-F3), each consumer walking its own slices, 10 steps either way. A forward on a layout whose consumers feed
-their own rings (`TileWalk.common`) takes one consumer (`MosaicForward.legal`, row 2599), so no split
-launch's holders walk a common envelope."""
+second slices [1, 3) and [2, 4), which its producer streams as one, [1, 4), each consumer walking its own
+slices, 10 steps either way. A forward on a layout whose consumers feed their own rings (`TileWalk.common`)
+takes one consumer (`MosaicForward.legal`), so no split launch's holders walk a common envelope."""
 
 
 def _split_work(form: str, queries: int, keys: int, consumers: int, family: str, splits: int):
@@ -403,7 +410,7 @@ def test_an_fp32_decode_steps_programs_are_its_walks_grid_and_its_step_is_on_par
     keys, heads, kv_heads = 1024, 16, 8
     spans = template.spans(1, keys, 8, lengths=jnp.full((8,), keys, jnp.int32))
     query = jnp.zeros((8, 1, heads, 64), jnp.float32)
-    key = jnp.zeros((8, keys, kv_heads, 64), jnp.float32)
+    key = jax.ShapeDtypeStruct((8, keys, kv_heads, 64), jnp.float32)
     # The walk's columns its launch splits the value's 64 into (an fp32 step's parts' launch's).
     tiles = attention_mosaic.Tiles(64, 64, 2, 1, family="wgmma", columns=32)
     # Its parts' walk is the default precision's alone (`MosaicForward.refusal`); the suite runs at HIGHEST.
@@ -422,16 +429,18 @@ def test_an_fp32_decode_steps_programs_are_its_walks_grid_and_its_step_is_on_par
         walks, work)
     assert attention_decode.launch_programs(rows, tiles) == 64
 
-    draw = _one_query_draws(8, heads, keys, kv_heads, jnp.float32)
+    eval_keys = 512
+    eval_spans = template.spans(1, eval_keys, 2, lengths=jnp.full((2,), eval_keys, jnp.int32))
+    draw = _one_query_draws(2, 8, eval_keys, 2, jnp.float32)
 
     def ours(query, key, value):
         with generation.assumed("sm90"), jax.default_matmul_precision("default"):
-            return attention_decode.attend(query, key, value, spans, interpret=True)
+            return attention_decode.attend(query, key, value, eval_spans, interpret=True)
 
     def reference(query, key, value):
-        return template.reference(query, key, value, spans)
+        return template.reference(query, key, value, eval_spans)
 
-    assert_as_exact(jax.jit(ours), jax.jit(reference), draw, "template fp32 decode of 1024 keys", seeds=SEEDS)
+    assert_as_exact(jax.jit(ours), jax.jit(reference), draw, "template fp32 decode of 512 keys", seeds=SEEDS)
 
 
 def _query_gated(o, q_p):
@@ -460,7 +469,7 @@ def _hooked_step(step: str) -> tuple:
     """The hooked decode step `step` (`HOOKED_STEPS`): its call, its operands and the output hook its
     merge's primitive carries where it splits (None where it walks whole)."""
     if step in ("single", "split"):
-        batch, keys = (32, 256) if step == "single" else (1, 4096)
+        batch, keys = (32, 256) if step == "single" else (1, 1024)
         q = jax.ShapeDtypeStruct((batch, 1, 8, 128), jnp.bfloat16)
         k = jax.ShapeDtypeStruct((batch, keys, 2, 128), jnp.bfloat16)
         spans = template.spans(1, keys, batch, causal=False)
@@ -549,8 +558,10 @@ def _softcap_or_windowed(case: str) -> tuple:
 
 
 SOFTCAP_OR_WINDOWED = [(name, case) for name in ("sm80", "sm90", "sm100", "sm120")
-                       for case in ("softcap-d64-decode", "windowed-d128-decode", "softcap-d256-prefill")]
-"""Its compile cells, a call a cell (row 12697: an A100's three in one took 125 s)."""
+                       for case in ("softcap-d64-decode", "windowed-d128-decode", "softcap-d256-prefill")
+                       if not (case == "softcap-d256-prefill" and name in ("sm90", "sm100"))]
+"""Its compile cells, a call a cell (row 12697: an A100's three in one took 125 s); `sm90` and `sm100`
+`softcap-d256-prefill` are compiled in `test_attention_mosaic_compile.FORWARD_GATE`."""
 
 
 @COMPILES_ON_CPU

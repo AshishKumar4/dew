@@ -77,7 +77,7 @@ def _built_in_capped(score_mod) -> Capped | None:
 def folds(scale: float, prescale: float, *, natural: bool, score_mod) -> bool:
     """Whether a call folds log2(e) into its logits' scale for exp2 (`Forward.base2`), from `scale` and
     `prescale`: factor below 1 in fp32, not `natural`, and either no score hook or a bounded built-in
-    `Capped` softcap (row 4045). One owner, read by `attention_mosaic.MosaicForward` (row 2583)."""
+    `Capped` softcap. One owner, read by `attention_mosaic.MosaicForward`."""
     if natural:
         return False
     if (capped := _built_in_capped(score_mod)) is not None:
@@ -120,13 +120,12 @@ class Forward:
     """Whether the fold (`base2`) takes its exponent as the accurate form's raw one does (`raw`), a difference
     of the raw products scaled after it is taken, `exp2((s - m) * scale * log2(e))`: no logit the reference
     keeps apart ties at the fold's size (`reaches`), so no walk walks again natural, for one more operation
-    an element than the fold's contracted multiply-add, which a memory-bound walk (the decode kernel's,
-    row 1955) does not feel."""
+    an element than the fold's contracted multiply-add, which a memory-bound decode walk does not feel."""
     dropped: float = 1.0
     """A dropping call's multiplier `1 / (1 - rate)` (`Dropout.bound`), 1 where no call drops: its sums hold
-    `units`, each kept weight taken by them exactly before its narrowing (`kept`, `tile_parts`; the whole
-    multiplier rounded a weight apiece, 4/3 to 1.3359 in bf16, row 8652; none flushed fp16's e^-18 at a rate
-    of 1 - 2^-14, the base review of 56a716c95, F1), the rest in the division (`dropped_total`)."""
+    `units`, each kept weight taken by them exactly before its narrowing (`kept`, `tile_parts`; scaling by
+    the full multiplier rounds each weight, while unscaled fp16 weights near `e^-18` flush at high drop
+    rates), the rest in the division (`dropped_total`)."""
     units: float = 1.0
     """What a dropping call's sums hold its kept weights by (`sums_units`); 1 where no call drops."""
     largest: DTypeLike | None = None
@@ -206,7 +205,7 @@ class Forward:
     def massless_nan(self) -> bool:
         """Whether a row of no mass (its every logit -inf) reads NaN, as jax.nn's softmax reads it: a call its
         spans do not exclude (`KeySpans.excluded`: the dispatch's call that hides no key,
-        `reference_attention`'s rows it excludes none of; row 14116), of keys and from no state. An excluded
+        `reference_attention`'s rows it excludes none of), of keys and from no state. An excluded
         call's such row reads zero (`guarded`), a template call's by default, and so does one from a state
         (a sink's), which `attention_kernels.keeps_reference_rows` keeps apart (`nan_massless`)."""
         return not self.excluded and self.keys > 0 and not self.initial
@@ -293,9 +292,9 @@ def finite(x: jax.Array) -> jax.Array:
 def largest_of(value_dtype: DTypeLike, hooks: Hooks) -> DTypeLike | None:
     """`Forward.largest` of a call over values of `value_dtype` under `hooks`: the values' dtype where its
     output is a mean of them, of zeros beside them where it starts from a valueless state (a sink's,
-    `Initial.valueless`; the base review of 545370f65, F2); else None: a dropping call's (its multiplier's),
-    a resumed partial's (whose mean may pass the values' largest), and a quantized call's, whose codes'
-    product is no mean (`Hooks.rounds`: 127 x 1024 held at 65504, of 545370f65, F1)."""
+    `Initial.valueless`); else None: a dropping call's (its multiplier's), a resumed partial's (whose mean
+    may pass the values' largest), and a quantized call's, whose codes' product is no mean
+    (`Hooks.rounds`)."""
     stated = hooks.initial is None or hooks.initial.valueless
     return value_dtype if hooks.drop is None and hooks.rounds is None and stated else None
 
@@ -338,8 +337,8 @@ class Coords(NamedTuple):
     key_start: jax.Array | None = None
     """Where given, `k_pos` as `key_start + key_offsets`: a start each thread holds across a row (its first
     key and the key bits its lane decides) and offsets its registers decide, constants the compiler folds
-    into each compare, so a row's bound takes the start once (`seen`; FA3's causal mask, against a key place
-    formed whole per entry: 36 bit operations a diagonal tile's trip at width 128 on an H100)."""
+    into each compare, so a row's bound takes the start once (`seen`, avoiding per-entry coordinate
+    reconstruction on diagonal tiles)."""
     key_offsets: jax.Array | None = None
     drop_at: tuple[jax.Array, jax.Array] | None = None
     """Where given, the global places its draw takes its queries and keys at (`DropPlaces`: a sequence
@@ -518,7 +517,7 @@ maximum underflows to 0 as -inf's did, onto another such state's is 1 over zero 
 def no_keys(total: jax.Array) -> jax.Array:
     """Whether each row of a state's denominator `total` saw no key: none of its sums, as any key's weight
     at the row's maximum is 1 (a scaled walk's at its row's scale, never to 0; `means.holding` preserves
-    subnormal totals on flushing lanes while non-flushing GPU kernels avoid `stop_gradient`, row 10849)."""
+    subnormal totals on flushing lanes while non-flushing GPU kernels avoid `stop_gradient`)."""
     return bodies.subnormals(lambda *, flushing: ~means.holding(total) if flushing else total == 0,
                              total.dtype)
 
@@ -547,7 +546,7 @@ def merged_massless(state: Partial) -> Partial:
     and its output NaN with it, as a whole walk's finish reads it (`inverse`), before an output hook the
     merge fuses reads the row (kernel-templates.md's Partial: the hooks run once, after the final merge, on
     what it finished). The merge's slices exclude the row, each slice's state kept as its launch wrote it,
-    so the row is read here, once, on the law's path and in each launch alike (row 14204)."""
+    so the row is read here, once, on the law's path and in each launch alike."""
     marked = _massless_marked(state)
     unread = expand(marked.total != marked.total, marked.acc)
     return marked._replace(acc=jnp.where(unread, jnp.nan, marked.acc))
@@ -581,8 +580,8 @@ def walked[C: (Partial, tuple), O](spec: Forward, walk: Callable[[Forward], C],
     """A program's walk and its outputs under the fold's guard: `walk(form)` its walk in `form` (its carry a
     `Partial` or a tuple led by one), `finished(form, carry)` its outputs, a row's along their leading axis.
     Folded, a row whose maximum passes `FOLD_REACH` takes the natural form's walk's outputs (`unfolded`),
-    every other row its fold's, as a masked launch's rows (`walked_launches`; MSA's teacher reads them a row
-    at a time, train 1440's review). Ordinary inputs take the one walk, their bits and cost unchanged but
+    every other row its fold's, as a masked launch's rows (`walked_launches`). Ordinary inputs take the one
+    walk, their bits and cost unchanged but
     for this check. A walk's sums are held at each row's scale where they could pass fp32's largest
     (`SCALED_WALK`), no guard."""
     carry = walk(spec)
@@ -601,10 +600,12 @@ def walked[C: (Partial, tuple), O](spec: Forward, walk: Callable[[Forward], C],
     return jax.lax.cond(jnp.any(rows), rewalked, lambda: finished(spec, carry))
 
 
-def reach_of(maxima: jax.Array, *, unseen: bool) -> jax.Array:
-    """How far a folded walk's row `maxima` reach (`walked`, against `FOLD_REACH`): the largest of their
-    reaches (`reached`)."""
-    return jnp.max(reached(maxima, unseen=unseen))
+def select_row(mask: jax.Array, natural: jax.Array, folded: jax.Array,
+               axes: tuple[int, ...]) -> jax.Array:
+    """Select `natural` where `mask` holds and `folded` elsewhere, placing `mask`'s axes at `axes`."""
+    placed = jnp.transpose(mask, sorted(range(len(axes)), key=axes.__getitem__))
+    dims = dict(zip(axes, mask.shape, strict=True))
+    return jnp.where(placed.reshape([dims.get(i, 1) for i in range(natural.ndim)]), natural, folded)
 
 
 def reached(maxima: jax.Array, *, unseen: bool) -> jax.Array:
@@ -618,7 +619,8 @@ def reached(maxima: jax.Array, *, unseen: bool) -> jax.Array:
     return jnp.where(maxima == -jnp.inf, 0.0, reach) if unseen else reach
 
 
-type Launch[O, F] = Callable[..., tuple[O, jax.Array, None] | tuple[O, None, F]]
+type Launch[O, F] = Callable[
+    ..., tuple[O, jax.Array, None] | tuple[O, None, F] | tuple[O, None, None]]
 """A whole launch of a call in a form (`walked_launches`), `launch(form, live, into=None)`: its outputs and
 each row's running maximum; or, a launch whose programs state their rows' rewalk flags themselves (`F`, its
 mainloop's own), its outputs, no maxima and those flags, which it takes back as `live`; `into` refs holding
@@ -637,9 +639,9 @@ def slice_state(spec: Forward | windows.Units, out: jax.Array, maximum: jax.Arra
     """A finished slice of a row's keys as a state of their merge (`finished_merged`): its output `out`
     normalized (`finish`'s), its maximum (in `spec`'s units, `finished_rows`', raw products where its fold
     keeps them) and its denominator its mass, kept apart: folded into the maximum (`m + log(total)`) it
-    rounded away at a large one (row 4646: at 2^30, fp32's spacing 128, slices of denominators 128 and 64
-    merged half and half). Keep a nonfinite maximum as the merge's empty sentinel. A finite maximum with
-    zero total still holds its own weight derivative (row 7124); negative or NaN totals weigh zero.
+    rounded away at a large one (at `2^30`, fp32's spacing is `128`, collapsing slices of denominators 128
+    and 64). Keep a nonfinite maximum as the merge's empty sentinel. A finite maximum with zero total still
+    holds its own weight derivative; negative or NaN totals weigh zero.
     A row or a launch's block of rows alike."""
     return Partial(out, maximum, jnp.where(total >= 0, total, 0.0))
 
@@ -650,12 +652,11 @@ def initial_state(spec: Forward | windows.Units, initial: Partial, *,
     (`slice_state`): normalized where it holds mass, its maximum in `spec`'s units, saturated where a raw
     fold's passes fp32's largest (`raw_maximum`, as `resumed` takes it: a finite maximum of 1e38 at a scale
     of 1/8 was infinite, and its merge's mass NaN). Where it holds mass the law's reading says
-    (`means.holding`: a subnormal total's too, which a comparison on a lane that flushes it read as none
-    while the law's merge weighed it, an output of 1 merged to 2/3, the merge P0's head review 3). A
-    `normalized` state's output is its `acc` as it is (`Initial.normalized`)."""
+    (`means.holding`: a subnormal total's too, which a comparison on a lane that flushes it reads as none
+    while the law's merge weighs it). A `normalized` state's output is its `acc` as it is
+    (`Initial.normalized`)."""
     held = means.holding(initial.total)
-    # The law's finish (`means.finished`): a division by a broadcast total flushed past 2^126 (a total of
-    # 1.5 x 2^126 left its output 0, train 931's review).
+    # The law's finish (`means.finished`): a direct division by a broadcast total flushes past 2^126.
     laid_held = held if initial.acc.ndim == held.ndim else held[..., None]
     out = jnp.where(laid_held, initial.acc if normalized else means.finished(initial.acc, initial.total), 0.0)
     raw = spec.scale if isinstance(spec, Forward) and spec.raw else raw_scale
@@ -694,7 +695,6 @@ def units_of(spec: Forward | windows.Units) -> windows.Units:
     return windows.Units(scale=spec.scale, compensated=False)
 
 
-
 def finished_merged(spec: Forward | windows.Units, stacked: Partial, axis: int) -> Partial:
     """Finished states over disjoint keys (`slice_state`'s, their outputs normalized, or merges of them)
     stacked on `axis` as one merge of them, the algebra's law of finished means (`dew.algebra.means`, its
@@ -708,8 +708,6 @@ def finished_merged(spec: Forward | windows.Units, stacked: Partial, axis: int) 
     before its mass or tangent is taken, `means.merged_state`)."""
     output, total, anchor = means.merged_state(stacked.acc, stacked.total, stacked.m, units_of(spec), axis)
     return Partial(output, anchor, total)
-
-
 
 
 def finished_merged_chunked(spec: Forward | windows.Units, load: Callable[[jax.Array], tuple],
@@ -735,9 +733,8 @@ def rewalks(spec: Forward, maxima: jax.Array, rows: jax.Array | None = None) -> 
     (`rewalked_form`): those of the call's queries whose maximum passes `FOLD_REACH` (`reached`: a row that
     reads nothing, as a slice's of no keys). A query past a full or causal call's own (`padded_queries`, a
     padded tile's) walks nothing again: it sees no key, which `reached` reads, where every row sees one, as a
-    row whose products all passed fp32 below zero (a GH200's causal forward at 2048 queries over a 2112-row
-    padding rewalked its last tile in the natural form every call, a third of its time, LF-PROF-sm90). A
-    launch's programs state them so of their own rows."""
+    row whose products all passed fp32 below zero, which would otherwise trigger an unnecessary natural
+    rewalk on padded trailing tiles. A launch's programs state them so of their own rows."""
     walked = reached(maxima, unseen=spec.form == "spans") >= FOLD_REACH
     if spec.queries is not None:
         rows = jax.lax.broadcasted_iota(jnp.int32, maxima.shape, maxima.ndim - 1) if rows is None else rows
@@ -758,50 +755,38 @@ def rewalked_form(spec: Forward) -> Forward:
     return unfolded(spec)
 
 
-def walked_launches[O, F](spec: Forward, launch: Launch[O, F], *, in_place: bool = False) -> O:
-    """`walked`'s fold guard over whole launches, for a mainloop whose program walks its keys once (a
-    producer streams them, so no program walks again): `launch(form, live)` runs the call in `form` and
-    returns its outputs and each row's running maximum in the walk's units, `[..., Q]`. Where the fold
-    reaches (`Forward.reaches`) and some row's maximum passes `FOLD_REACH`, the call walks again in the
-    natural form (`unfolded`), decided over the whole call; ordinary inputs take the one plain launch, their
-    cost unchanged but for this check. Every launch's sums are held at each row's scale in its one walk
-    where they could pass fp32's largest (`SCALED_WALK`), no guard.
-
-    `in_place` (a masked walk's, `launch(form, live, into=refs)`, walking its live rows' keys alone) takes one
-    more launch every time, no branch, whose predicate the host would read (row 1978: 0.280 ms wall against
-    0.015 on the device), a launch of empty walks costing its prologue: the rows the fold's reach passes
-    `FOLD_REACH` (`reached`) walked natural into the plain launch's outputs, every other row's bits left (the
-    fold's exponential two instructions an element against the natural form's sixty, ET-FOLDED-h100:
-    Qwen3-8B's decode at 32 rows of 32768 keys, 1.35 ms folded against 2.11, the H100's floor 1.28).
-
-    Elsewhere the rare walk is a loop of at most one trip (`once`), which takes the plain launch's outputs
-    as its carry in their own buffer: a branch's common side copied them into its result every call
-    (ET-MEMCPY-h100: the output and its rows, 45 us of Qwen3-8B's causal forward on an H100)."""
-    plain = launch(spec, None)
+def walked_launches[O, F](spec: Forward, launch: Launch[O, F], *,
+                          select: Callable[[jax.Array, O, O], O], in_place: bool = False,
+                          into: O | None = None, active: jax.Array | None = None) -> O:
+    """`walked`'s fold guard over whole launches, for a mainloop whose program walks its keys once:
+    `launch(form, live)` runs the call in `form` and returns its outputs and row maxima `[..., Q]` (or
+    per-row rewalk flags). Where `Forward.reaches` holds and any row passes `FOLD_REACH`, the call walks
+    again in `unfolded(spec)`, keeping below-reach rows' folded results via `in_place` masking or `select`
+    (row 14087). With `into` and a device `active` predicate (row 15740), Pass 1 writes into `into` when
+    `active != 0` and any reaching Pass 2 rewalks masked in place into `into` under `active` (avoiding a
+    second full output allocation or outer select when inactive, row 15938). Elsewhere the rare walk runs
+    via `once`."""
+    held = None if into is None else jax.tree.map(jax.new_ref, into)
+    plain = launch(spec, None) if held is None else launch(spec, None, into=held, active=active)
     outputs = plain[0]
     if not spec.reaches:
-        return outputs
+        return outputs if held is None else jax.tree.map(jax.freeze, held)
     if in_place:
-        # A launch whose programs state its rows' rewalk flags themselves (`rewalks`) gives them in its
-        # maxima's place: no array operation between the launches (ET-DPROF-h100: the two fusions forming
-        # them took 6.3 us of a batch-1 decode step's 30.7).
         live, form = (plain[2], rewalked_form(spec)) if plain[1] is None else rewalks(spec, plain[1])
-        held = jax.tree.map(jax.new_ref, outputs)
-        launch(form, live, into=held)
-        return jax.tree.map(jax.freeze, held)
+        target = jax.tree.map(jax.new_ref, outputs) if held is None else held
+        launch(form, live, into=target, **({} if held is None else {"active": active}))
+        return jax.tree.map(jax.freeze, target)
+    assert held is None, "a device-active in-place launch that reaches must rewalk in place"
     maxima = plain[1]
     assert maxima is not None, "a launch states its rows' rewalk flags in a masked walk alone"
-    # The call's own rows alone: a padded query's maximum is -inf, a row that reads nothing (`seen`).
-    reach = reach_of(maxima if spec.queries is None else maxima[..., :spec.queries],
-                     unseen=spec.form == "spans")
-    natural = unfolded(spec)
-    return once(reach >= FOLD_REACH, lambda folded: launch(natural, None)[0], outputs)
+    live, natural = rewalks(spec, maxima)
+    return once(jnp.any(live), lambda folded: select(live, launch(natural, None)[0], folded), outputs)
 
 
 def once[C](taken: jax.Array, body: Callable[[C], C], carried: C) -> C:
     """`body(carried)` where `taken`, else `carried`: a loop of at most one trip, whose carry XLA keeps in its
     operand's buffer, the rare side of a branch (`walked_launches`' rare walks) with no copy on the common
-    one, whose identity a branch copies into its result (ET-MEMCPY-h100). Its trips counted from 0 below 1,
+    one, whose identity a branch copies into its result. Its trips counted from 0 below 1,
     beside `taken`, so a step's FLOP count bounds its body as it bounds a branch's (`instrumentation`'s
     counted trips)."""
     def trip(state):
@@ -824,7 +809,7 @@ def natural_exp(x: jax.Array, scale: float = 1.0, offset: jax.Array | None = Non
     (jax-ml/jax 2d3744395). The joined exponent lies within an ulp of the conversion of [-1/2, 1/2] and
     rounds at its own ulp, at most 2^-25 there, a quarter of the weight's ulp: its error about the base-2
     exponential's there, as libdevice's `exp` reduces its argument, where a correction added after it
-    rounded once more (1.55 times the reference's error on an A100's and an H100's edge weights). A state's
+    rounded once more. A state's
     factors take it too (`Forward.power`); the backward's weights keep `jnp.exp`, as the reference does."""
     # Normalize the factor before splitting: at a tiny raw scale its residual would be subnormal.
     factor, exponent = np.frexp(scale * LOG2E)
@@ -839,7 +824,7 @@ def natural_exp(x: jax.Array, scale: float = 1.0, offset: jax.Array | None = Non
     # sees, -inf) stays 0: exact, a small weight's exponent at most -62 and its offset a whole number at most
     # 63, so the sum is nearer zero on the same ulp's grid. It joins past the clip, never the product: a GPU's
     # compile contracts a product's add into one fused multiply-add, whose sum holds the product's rounding,
-    # which the residual `error` then counts again (the recurrence's prefix scan, M-MC-8/9).
+    # which the residual `error` then counts again.
     shift = 0.0 if offset is None else offset
     bounded = jnp.clip(hi, -150.0 - shift, 128.0 - shift)
     if offset is not None:
@@ -864,19 +849,16 @@ def headroom(dtype) -> bool:
 def compensates(dtype) -> bool:
     """Whether a walk over values of `dtype` keeps what its running sums' additions drop
     (`Forward.compensated`): fp32's, whose products round at fp32's own precision, so where a row holds many
-    comparable terms the order of their sum leads the output's error, and a chain of them errs past the
-    reference's, which sums a row as a tree (jax's attention on an A100 and an H100: 1.7 to 2.1 times its
-    error over equal weights, whose products are exact, a tile's chain of 32 keys then the tiles' chain). A
-    16-bit dtype's weights round to it first, as the reference's do, an error beside which the sums' order
-    is nothing."""
+    comparable terms the order of their sum leads the output's error, and a linear chain of sums drifts past
+    the reference's tree reduction. A 16-bit dtype's weights round to it first, as the reference's do, an
+    error beside which the sums' order is nothing."""
     return jnp.dtype(dtype) == jnp.float32
 
 
 CHUNK = 16
 """The keys a compensated walk sums in one chain (`products_of`): the fewest a Triton dot takes, a chain of
-fused multiply-adds, each chunk's product then added with its rounding kept (`kept_in_turn`). Against jax's
-attention on an A100 over 40 seeds of the three equal-weight fp32 families: 1.20, 1.32 and 1.23 times its
-error, where chunks of 8 keys would give 0.82 to 1.01 and the tile's one chain 2.08, 1.67 and 1.86."""
+fused multiply-adds, each chunk's product then added with its rounding kept (`kept_in_turn`), keeping
+equal-weight fp32 error close to a tree reduction rather than a single tile-wide chain."""
 
 
 RAW_SCALES = (2.0 ** -120, 2.0 ** 100)
@@ -1072,7 +1054,7 @@ def seen(spec: Forward, coords: Coords, like: jax.Array) -> jax.Array | None:
         ids = None if coords.ids is None else (coords.queries(coords.ids[0], like),
                                                coords.keys(coords.ids[1], like))
         runs = [within(coords.k_pos, coords.queries(start, like), coords.queries(end, like), ids)
-                for start, end in coords.spans]  # counted, not or-ed: one select an entry (FS-6766-MAIN1)
+                for start, end in coords.spans]  # counted, not or-ed: one select an entry
         visible = runs[0] if len(runs) == 1 else jnp.asarray(sum(r.astype(jnp.int32) for r in runs)) > 0
     elif spec.form == "causal":
         visible = _keys_before(coords, coords.q_pos + 1)
@@ -1142,18 +1124,19 @@ def natural_carried(m: jax.Array, safe: jax.Array, *, raw: bool, scale: float) -
     """The accurate form's rescale `exp(m - safe)` (`carried`; the derived forms' declared rescale,
     `declaration`), its exponent compensated: of raw products (`Forward.raw`) at their `scale`, else of
     scaled logits."""
-    power = functools.partial(natural_exp, scale=scale) if raw else natural_exp
     # TwoSum: m - safe is difference + error exactly; raw, the scale's product with it is split exactly too
     # (TwoProduct over truncated halves, whose products are exact, so a compiler's contraction of any of
     # them into a fused multiply-add changes no bit); exp's derivative is itself.
     difference, error = two_sum(m, -safe)
-    alpha = power(difference)
     if raw:
         product, rounding = two_product(difference, np.float32(scale), bit_split=True)
         alpha = natural_exp(product)
         error = rounding + error * scale
+        fallback = natural_exp(difference, scale=scale)
+    else:
+        alpha = fallback = natural_exp(difference)
     corrected = alpha * (1.0 + error)
-    return jnp.where(finite(corrected), corrected, power(difference))
+    return jnp.where(finite(corrected), corrected, fallback)
 
 
 def weights(spec: Forward, s: jax.Array, m: jax.Array, coords: Coords | None = None) -> jax.Array:
@@ -1305,12 +1288,10 @@ def tile_parts(p: jax.Array, held: "Scaled | None", dtype, multiplier: jax.Array
 def kept_parts(p: jax.Array, multiplier: jax.Array | None, reach: float, dtype) -> Parts:
     """Weights `p` as the parts of their product with values of `dtype`, a dropout draw's (`multiplier`) kept
     keys' alone taken by its `reach` before the narrowing, past the dtype's largest binade at their row's
-    power of two (at a power below, e^-17.34 at 256/129 and e^-28 at 2^17 rounded to 0, the base reviews of
-    4e2eb287e and a648b3279, F1, F3). fp16's take two parts at one scale (`split_parts`), 22 bits, whose
-    products issue into one accumulator: a dropping call's output is no mean of its values, so one rounding
-    of a weight, up to 2^-11 of it, carried it past fp16's largest where the exact output is within it (a
-    weight rounded up to 2, 65526.93 where the float64 output is 65513.82, the base review of 70c1aa096, F1;
-    row 9505)."""
+    power of two (below that power, small weights round to 0 before scaling). fp16's take two parts at one
+    scale (`split_parts`), 22 bits, whose products issue into one accumulator: a dropping call's output is
+    no mean of its values, so one rounding of a weight, up to 2^-11 of it, can carry an output past fp16's
+    largest where the exact output stays within it."""
     if multiplier is None or jnp.dtype(dtype) != jnp.dtype(jnp.float16):
         return (narrow(kept(p, multiplier, reach), dtype),)
     if drops_in_place(dtype, reach):
@@ -1351,17 +1332,15 @@ def chunk_of(spec: Forward) -> int | None:
 
 def finite_magnitude(x: jax.Array) -> jax.Array:
     """`abs(x)` at `x`'s dtype with nonfinite entries replaced by 0: a nonfinite entry bounds nothing
-    (`magnitudes`, `bounded_past`, `bound_initial`, row 8652, row 8813 F5, row 9107)."""
+    (`magnitudes`, `bounded_past`, `bound_initial`)."""
     held = jnp.abs(x)
     return jnp.where(finite(held), held, 0)
 
 
 def magnitudes(value: jax.Array, *, axis: int = -1) -> jax.Array:
     """Each key's values' largest finite magnitude over `axis` (its columns), `[bk]` of a tile's `[bk, Dv]`,
-    fp32 (`weighed_reach`): a value that is no finite number weighs nothing in a row's bound, its column's
-    sums no finite number at any scale, where its magnitude made every column's bound infinite and left the
-    row unscaled (a dropping call over values near fp32's largest, one of a dropped key's infinite: its kept
-    key's sums passed fp32's largest where the output is finite, row 8652)."""
+    fp32 (`weighed_reach`): a nonfinite value weighs nothing in a row's bound, since its column's sums are
+    nonfinite at any scale while an infinite magnitude would leave finite columns unscaled."""
     return jnp.max(finite_magnitude(value), axis=axis).astype(jnp.float32)
 
 
@@ -1393,11 +1372,10 @@ def rescaled(state: Partial, factor: jax.Array, weighed: Callable[[], jax.Array]
         bound = factor * before.bound + term
         return Scale(jnp.maximum(before.exponent, exponent_of(bound)), bound)
     # The bound in the reach's units, its binades added to the exponent, so a bound the reach takes past
-    # fp32's largest takes its exponent still (values of 2^126 at a reach of 2^66 overflowed it and took none,
-    # the range audit of row 8652, #3); held at fp32's largest past it, as finite as a bound need be.
+    # fp32's largest still takes its exponent; held at fp32's largest past it, as finite as a bound need be.
     binades = math.log2(drop.reach)
-    # Static power-of-two host constants via `taken_back` (row 10161): exact on every backend (no `exp2`
-    # approximation) and builds no rank-0 scalar bitcast in Mosaic GPU (row 9810).
+    # Static power-of-two host constants via `taken_back`: exact on every backend (no `exp2` approximation)
+    # and builds no rank-0 scalar bitcast in Mosaic GPU.
     held = taken_back(factor * before.bound, -binades) + term
     bound = jnp.minimum(taken_back(held, binades), np.float32(np.finfo(np.float32).max))
     return Scale(jnp.maximum(before.exponent, exponent_of(held, binades)), bound)
@@ -1503,7 +1481,7 @@ def may_scale(value: jax.Array, *, keys_axis: int, initial: jax.Array | None = N
     row's bound is at most `K * max(|v|)` (bounding the sum over its `K` keys of each key's largest finite
     value magnitude), times a dropping call's largest multiplier (`amplified`), beside its initial sums'
     largest (`resumed`). Reduced in one native-dtype max pass instead of five per-key fp32 fusions so dense
-    decode and compute-bound prefill guards pay one scalar reduction (rows 5272, 5274)."""
+    decode and compute-bound prefill guards pay one scalar reduction."""
     keys = value.shape[keys_axis]
     if value.size == 0:
         bound = jnp.float32(0.0)
@@ -1523,31 +1501,21 @@ BOUND_CUTOFF = np.float32(2.0 ** (HEADROOM - 1 - BOUND_UNIT))
 
 
 def bound_sum(visible: jax.Array, *, axis: int = -1, amplified: float = 1.0) -> jax.Array:
-    """Sum visible key magnitudes `visible` along `axis` at `BOUND_SCALE * amplified` (row 8813 F5)."""
+    """Sum visible key magnitudes `visible` along `axis` at `BOUND_SCALE * amplified`."""
     return jnp.sum(visible * np.float32(BOUND_SCALE * amplified), axis=axis)
 
 
 def bound_initial(bound: jax.Array, initial: jax.Array, *, axis: int | None = -1) -> jax.Array:
     """Add an initial state's finite accumulator magnitude along `axis` (or globally when `axis is None`)
-    into `bound` at `BOUND_SCALE` (row 8813 F5)."""
+    into `bound` at `BOUND_SCALE`."""
     reduced = (jnp.max(finite_magnitude(initial), initial=0) if axis is None
                else jnp.max(finite_magnitude(initial), axis=axis)).astype(jnp.float32)
     return bound + reduced * BOUND_SCALE
 
 
 def bound_exceeds(bound: jax.Array) -> jax.Array:
-    """Whether `bound` crosses `BOUND_CUTOFF`, requiring a scaled walk (row 8813 F5)."""
+    """Whether `bound` crosses `BOUND_CUTOFF`, requiring a scaled walk."""
     return bound >= BOUND_CUTOFF
-
-
-def _bounded_past(largest: jax.Array, *, keys_axis: int, initial: jax.Array | None = None,
-                  amplified: float = 1.0) -> jax.Array:
-    """`bounded_past` over already-filtered fp32 per-key magnitudes `largest` (`may_scale`, row 9107)."""
-    bound = jnp.max(bound_sum(largest, axis=keys_axis), initial=0)
-    bound = bound * np.float32(amplified)
-    if initial is not None:
-        bound = bound_initial(bound, initial, axis=None)
-    return bound_exceeds(bound)
 
 
 def bounded_past(largest: jax.Array, *, keys_axis: int, initial: jax.Array | None = None,
@@ -1555,8 +1523,11 @@ def bounded_past(largest: jax.Array, *, keys_axis: int, initial: jax.Array | Non
     """`may_scale` of a call whose keys' largest value magnitudes `largest` (each key's over its columns,
     its keys along `keys_axis`) are given: a cache's, which states each written key's as it writes it
     (`attention_decode.attend`'s `bounds`), so a call over it reads no value to choose its kernel."""
-    return _bounded_past(finite_magnitude(largest).astype(jnp.float32), keys_axis=keys_axis,
-                         initial=initial, amplified=amplified)
+    filtered = finite_magnitude(largest).astype(jnp.float32)
+    bound = jnp.max(bound_sum(filtered, axis=keys_axis), initial=0) * np.float32(amplified)
+    if initial is not None:
+        bound = bound_initial(bound, initial, axis=None)
+    return bound_exceeds(bound)
 
 
 @dataclasses.dataclass(frozen=True)
@@ -1613,7 +1584,10 @@ def _split_tile(keys: Keys, p: jax.Array, dtype, anchor: Argmax, multiplier: jax
             summed = others.astype(jnp.float32).sum(axis=-1)
             return summed if small is None else summed + taken_back(small.sum(axis=-1), float(-SMALL_SHIFT))
         taken = kept_parts(jnp.where(at_anchor, 0.0, p), jnp.ones_like(p), reach, dtype)
-        return functools.reduce(jnp.add, map(_summed_row, taken)) * np.float32(1 / reach)
+        parts = [taken_back(part.value.astype(jnp.float32).sum(axis=-1), part.exponent)
+                 if isinstance(part, product.Scaled) else part.astype(jnp.float32).sum(axis=-1)
+                 for part in taken]
+        return functools.reduce(jnp.add, parts) * np.float32(1 / reach)
     if multiplier is None or keys.coords.drop is None:
         return (others, *lowered), rest, own_tile, anchor
     apart = jnp.where(at_anchor, 0.0, p)
@@ -1710,9 +1684,8 @@ def anchored_step(spec: Forward, carry: Carry, keys: Keys) -> Carry:
         parts, rest, own_tile, anchor = _split_tile(keys, taken, value.dtype, arg, multiplier, held,
                                                     spec.reach)
         # The tile's fp32 weights' sum and its other keys' narrowed weights' sum taken before its products,
-        # so neither the weights nor their narrowed copies widened back hold registers through them: taken
-        # after, an H100's 64 x 128 training forward at width 128 spilled 12 bytes, 233 registers live at its
-        # peak, 74 of them defined by IMAD.U32's widening (row 14325).
+        # so neither the weights nor their narrowed copies widened back stay live across them and cause
+        # register spills.
         if held is None:
             total, others = state.total + p.sum(axis=-1), others_total + rest()
             accumulate = keys.accumulate
@@ -1771,18 +1744,9 @@ def anchor_split(p: jax.Array, at_anchor: jax.Array, dtype) -> tuple[jax.Array, 
     """A tile's weights `p` (fp32) split at the anchor key (`at_anchor`): the others narrowed to `dtype`, the
     left operand of the product that adds to `B = sum_{j != c} e_j v_j`, and the anchor's own weight `[bq]`
     as it is, fp32, which enters no product, only the output's join (`joined`) and D (`split_delta`), so no
-    narrowing loses it: rounded to fp16, an anchor's e^-18 beside a sink was 0 before a dropping call's
-    multiplier of 2^14 took it, and with it an output of 8.18 (the base review of 70c1aa096, F2; row
-    9506)."""
+    narrowing loses it: rounded to fp16, a tiny anchor weight beside a sink flushes to 0 before a dropping
+    call's multiplier scales it."""
     return (narrow(jnp.where(at_anchor, 0.0, p), dtype), jnp.where(at_anchor, p, 0.0).sum(axis=-1))
-
-
-def _summed_row(part: jax.Array | product.Scaled) -> jax.Array:
-    """A product's part's rows' sums `[bq]`, fp32, a scaled one's taken back by its rows' powers of two
-    (`[bq]`, `weights_parts`)."""
-    if isinstance(part, product.Scaled):
-        return taken_back(part.value.astype(jnp.float32).sum(axis=-1), part.exponent)
-    return part.astype(jnp.float32).sum(axis=-1)
 
 
 def split_term(own: jax.Array, moved: jax.Array, old_value: jax.Array,
@@ -1829,9 +1793,34 @@ def split_output(others: jax.Array, own: jax.Array, anchor_value: jax.Array) -> 
 def merge(spec: Forward, first: Partial, second: Partial) -> Partial:
     """Two states over disjoint keys as one, `first`'s keys before `second`'s: each taken to the larger
     maximum and summed, in that order. Either may hold no key whatever the call (a slice past a row's
-    keys), so `empty` is its identity under every spec. The derived forms' (`_derived_merge`), a scaled
-    state's join of its sums the template's (`_scaled_merge`) over the factors they evaluate."""
-    return _derived_merge(spec, first, second)
+    keys), so `empty` is its identity under every spec. Evaluated by the derived forms (`_stated`'s) over
+    the states' rows whatever their leading axes (`_rows`), joining scaled states via `_scaled_merge`."""
+    # A state's maximum at the forms' floor (`LEAST`): a residual's row of no key gives it back -inf
+    # (`finished_rows`), the forms' arithmetic NaN from it, as `resumed` takes an initial state's.
+    floored = [state._replace(m=jnp.maximum(state.m, LEAST).astype(state.m.dtype))
+               for state in (first, second)]
+    flat, other = _rows(floored[0]), _rows(floored[1])
+    key, shapes = _stated(spec, flat)
+    fields = _slotted(key, shapes)
+    joined: list[Partial] = []
+
+    def own(firsts, seconds, parts):
+        del firsts, seconds
+        factor = dict(zip(fields, parts, strict=True))["total"]
+        assert isinstance(factor, Merged)
+        m = jnp.maximum(flat.m, other.m)
+        joined.append(_scaled_merge(flat, other, m, (factor.first, factor.second)))
+        return tuple(getattr(joined[0], field) if field in ("acc", "total") else None for field in fields)
+
+    scaled = first.scale is not None or second.scale is not None
+    merged = derived_forms(*key).merge(tuple(getattr(flat, field) for field in fields),
+                                       tuple(getattr(other, field) for field in fields), shapes=shapes,
+                                       merged=own if scaled else None)
+    found = Partial(**dict(zip(fields, merged, strict=True)))
+    if joined:
+        found = found._replace(scale=joined[0].scale)
+    leading = first.m.shape
+    return jax.tree.map(lambda part: part.reshape(*leading, *part.shape[1:]), found)
 
 
 def _scaled_merge(first: Partial, second: Partial, m: jax.Array, factors: tuple[jax.Array, jax.Array]
@@ -1859,15 +1848,22 @@ def scale_of(state: Partial) -> Scale:
 
 
 def merged(spec: Forward, stacked: Partial, axis: int) -> Partial:
-    """States over disjoint keys stacked on `axis` (a split launch's slices, `imported`) as one, at once:
-    `merge`'s fold over them, each taken to the largest maximum and summed along `axis`, so a combine of
-    many slices traces one sum, not a merge a slice (a decode step's 32 slices traced 44 thousand
-    operations an attention, which at a deep model's depth compiled for minutes; row 2491). Each
-    state takes one factor to the largest maximum where the fold takes one a merge, so the sums round in
-    another order, no less accurately. A slice of no key (a maximum of -inf) adds nothing. Scaled slices
-    join at their joined scale, as `merge` joins them. Behind the switch, the derived forms'
-    (`_derived_merged`)."""
-    return _derived_merged(spec, stacked, axis)
+    """States over disjoint keys stacked on `axis` (a split launch's slices, `imported`) merged pairwise into
+    one (`merge` over their rows whatever their leading axes), so `n` slices trace about `log2(n)`
+    merges rather than `n - 1`. The derived merge is associative (`tests/test_algebra_laws.py`), so any tree
+    of merges matches the fold. A level of an odd count carries its last slice to the next, an empty slice
+    (maximum `-inf`) adds nothing, and scaled slices join at their joined scale."""
+    def taken(state: Partial, start: int, stop: int, stride: int = 1) -> Partial:
+        return jax.tree.map(lambda part: jax.lax.slice_in_dim(part, start, stop, stride, axis), state)
+
+    while (count := stacked.m.shape[axis]) > 1:
+        pairs = 2 * (count // 2)
+        level = merge(spec, taken(stacked, 0, pairs, 2), taken(stacked, 1, pairs, 2))
+        if count % 2:
+            level = jax.tree.map(lambda merged, last: jnp.concatenate([merged, last], axis), level,
+                                 taken(stacked, pairs, count))
+        stacked = level
+    return jax.tree.map(lambda part: jnp.squeeze(part, axis), stacked)
 
 
 def output_of(acc: jax.Array, denominator: jax.Array, *, guarded: bool, held: DTypeLike | None = None
@@ -1887,16 +1883,16 @@ def quotient(ratio: Callable[[jax.Array], jax.Array], acc: jax.Array, total: jax
              held: DTypeLike | None = None) -> jax.Array:
     """`ratio(acc)`, the weighted values `acc` `[..., Dv]` over their rows' `total` `[...]` as its caller
     divides them; where the arithmetic flushes a subnormal result (`bodies.subnormals`: XLA's CPU, per
-    primitive, row 4023), each element whose quotient may fall below fp32's least normal divided raised to
+    primitive), each element whose quotient may fall below fp32's least normal is divided raised to
     its row's total's binade (`dew.nn.float_bits.raised_exactly`, from its bits) and taken back in the one
-    rounding of the correctly rounded division (`lowered_divide`): a subnormal one kept (row 6302); every
-    other element's bits the plain ratio's. Wider sums (a float64 truth's) keep their subnormals as they
+    rounding of the correctly rounded division (`lowered_divide`), keeping subnormal results while every
+    other element's bits stay the plain ratio's. Wider sums (a float64 truth's) keep their subnormals as they
     are. Where `held` (a dtype: a dropout-free call's values' of no initial state, `Forward.largest`; an fp32
     call's walk's, `MosaicForward.parts`), a quotient of finite sums is a mean of finite values, within
     that dtype's largest, so one past it is its weights' or its sums' rounding, held there by selection: an
-    fp16 weight rounds up by as much as 2^-11 of it where the denominator sums it unrounded, the mean of
-    1001 values of 65504 at 65522, inf in fp16 (row 9519); a scaled row's sums of values at fp32's largest
-    round up an ulp onto 2^127 at a total of 1/2, its quotient 2^128 (row 6842). An infinite value's sum
+    fp16 weight rounds up by as much as 2^-11 of it where the denominator sums it unrounded (pushing a mean
+    of 65504 values past fp16's largest), and a scaled row's sums of values at fp32's largest can round up an
+    ulp onto 2^127 at total 1/2 (quotient 2^128). An infinite value's sum
     stays infinite or NaN, its quotient as it is; a dropping call's or a state's may pass the values'
     largest, as the reference's does."""
     def divided(*, flushing: bool) -> jax.Array:
@@ -1930,26 +1926,26 @@ def finished_rows(spec: Forward, state: Partial, *, initial: bool) -> tuple[jax.
     return m, power2(state.total, state.scale.exponent, reach=TWO_FACTOR_REACH)
 
 
+def finished_quotient(spec: Forward, state: Partial, *,
+                      held: bool = False, hooked: bool = False) -> jax.Array:
+    """The settled fp32 quotient `[bq, Dv]` before any output hook (`finish` without `finished_rows`)."""
+    acc, total = dropped_total(spec, state.acc, state.total)
+    state = state._replace(acc=acc, total=total)
+    bound = jnp.float32 if held else spec.largest
+    out = quotient(lambda acc: _derived_output(spec, state._replace(acc=acc)), state.acc, state.total,
+                   held=bound)
+    return settled_store(spec, out, state.acc, state.total, hooked=hooked, held=bound)
+
+
 def finish(spec: Forward, state: Partial, *, initial: bool, output_mod: Callable | None = None,
            output_params: tuple[jax.Array, ...] = (), normalized: bool = False, held: bool = False
            ) -> tuple[jax.Array, jax.Array, jax.Array]:
-    """The block's output `[bq, Dv]` fp32 (its weighted values over its denominator, zero for a query
-    that saw nothing and started from no state, then the output hook) and its residual rows
-    rows (`finished_rows`); the output is the derived forms' ratio (`_derived_output`), which a scaled walk's
-    rows' scale leaves (both its sums are at it). A `normalized` state's sums are its output already (a
-    merge of finished states, `finished_merged`): zero where it holds no mass. Where its arithmetic flushes
-    a subnormal result (XLA's CPU, `bodies.subnormals`), its ratio is `quotient`'s, held at the values'
-    largest (`Forward.largest`), or at fp32's where `held` (an fp32 call's walk, `quotient`)."""
+    """The block's fp32 output `[bq, Dv]` (`finished_quotient` or normalized `acc`) and residual rows."""
     m, denominator = finished_rows(spec, state, initial=initial)
     if normalized:
         out = jnp.where(expand(means.holding(state.total), state.acc), state.acc, 0.0)
     else:
-        acc, total = dropped_total(spec, state.acc, state.total)
-        state = state._replace(acc=acc, total=total)
-        bound = jnp.float32 if held else spec.largest
-        out = quotient(lambda acc: _derived_output(spec, state._replace(acc=acc)), state.acc, state.total,
-                       held=bound)
-        out = settled_store(spec, out, state.acc, state.total, hooked=output_mod is not None, held=bound)
+        out = finished_quotient(spec, state, held=held, hooked=output_mod is not None)
     if output_mod is not None:
         out = output_mod(out, *map(kept_value, output_params))
     return out, m, denominator
@@ -1957,8 +1953,8 @@ def finish(spec: Forward, state: Partial, *, initial: bool, output_mod: Callable
 
 def dropped_total(spec: Forward, acc: jax.Array, total: jax.Array) -> tuple[jax.Array, jax.Array]:
     """`acc` and `total` with the rest of a dropping call's multiplier (`dropped` over `units`) in the one
-    division (after it, 2.27e38 passed fp32's largest, the base review of a648b3279, F1): the total's, or
-    where that passes fp32's largest (a state's 3 2^126 at a rate of 1/4) the sums'."""
+    division (applying the multiplier after division can overflow fp32's largest): the total's, or where
+    that passes fp32's largest the sums'."""
     if spec.dropped == 1.0:
         return acc, total
     rest = np.float32(spec.units / spec.dropped)
@@ -1975,9 +1971,8 @@ def narrowed_of(dtype: DTypeLike) -> DTypeLike | None:
 def midpoint_settled(out: jax.Array, acc: jax.Array, divisor: jax.Array, dtype: DTypeLike) -> jax.Array:
     """`narrowing_settled` at `dtype`'s overflow midpoint alone (its largest and half an ulp, the one tie
     whose narrowing turns a finite output to inf), at a row's cost, where a whole tile's settle costs
-    registers: a Mosaic forward's epilogue settling its tile per element took an H100's bf16 forward to
-    168 registers and a 328-byte frame, an sm120's 128-wide inference forward 16 bytes spilled. The exact
-    quotient is below the midpoint where `|acc|` is below the midpoint times `divisor`: the row's divisor
+    extra live registers and causes epilogue spills. The exact quotient is below the midpoint where `|acc|`
+    is below the midpoint times `divisor`: the row's divisor
     taken to [1/2, 1) by a power of two from its bits, exactly, the midpoint's product with it formed exact
     once a row (`two_product`'s bit split, its residual normal however small the divisor, its rounded part
     within fp32's range at bf16's midpoint), and `|acc|` taken by the same power, an element's one product,
@@ -2016,7 +2011,7 @@ def settled_store(spec: Forward, out: jax.Array, acc: jax.Array, divisor: jax.Ar
 
 def inverse(total: jax.Array) -> jax.Array:
     """Each query's `1 / total`, zero where it saw nothing (`means.holding` on flushing lanes, `total > 0`
-    in non-flushing GPU kernels where `stop_gradient` does not lower, row 10849), NaN where its total is
+    in non-flushing GPU kernels where `stop_gradient` does not lower), NaN where its total is
     (a row of no mass its spans do not exclude, `nan_massless`)."""
     held = bodies.subnormals(lambda *, flushing: means.holding(total) if flushing else total > 0,
                              total.dtype)
@@ -2042,13 +2037,13 @@ def _scaled(x: jax.Array, rows: bool = False) -> tuple[jax.Array, jax.Array]:
     power a row (its exponents `[rows]`), which a product of the rows (`a @ b`) takes back a row of its own
     (`restored`). A tile's whole largest is its rows' largest reduced again, two reductions of one axis
     each, which Mosaic GPU lowers in every family's accumulator layout where one reduction of both axes
-    does not ("Scalars must be represented by non-vector types", ET-EDGE16D's tile arm; FS-REDUCESCALAR5)."""
+    does not ("Scalars must be represented by non-vector types")."""
     largest = jnp.max(jnp.abs(x), axis=-1)
     top = largest if rows else jnp.max(largest)
     exponent = jnp.where(top > 0, jnp.ceil(jnp.log2(jnp.where(top > 0, top, 1.0))), 0.0)
     # A GPU's approximate log2 flushes a subnormal largest to zero, its exponent -inf: scaled by `power2`'s
-    # reach the part passed fp32's largest and its remainder was inf - inf, NaN (row 4464, an fp16 row whose
-    # keys weigh subnormal beside a state near fp32's largest). Such a part takes no scale.
+    # reach the part would exceed fp32's largest and its remainder become inf - inf (NaN). Such a part takes
+    # no scale.
     exponent = jnp.where(finite(exponent), exponent, 0.0)
     return power2(x, expand(14.0 - exponent, x) if rows else 14.0 - exponent), exponent - 14.0
 
@@ -2074,8 +2069,8 @@ def tile_exponent(x: jax.Array) -> jax.Array:
     where it holds none: `running_parts`' tile's."""
     largest = jnp.max(jnp.max(jnp.abs(x), axis=-1))
     tile = jnp.ceil(jnp.log2(jnp.where(largest > 0, largest, 1.0)))
-    # A GPU's approximate log2 flushes a subnormal largest to zero (`_scaled`, row 4464): such a tile, as an
-    # empty one, moves no exponent.
+    # A GPU's approximate log2 flushes a subnormal largest to zero (`_scaled`): such a tile, as an empty one,
+    # moves no exponent.
     return jnp.where((largest > 0) & finite(tile), tile, -jnp.inf)
 
 
@@ -2101,8 +2096,7 @@ def split_parts(x: jax.Array, dtype=jnp.float16) -> tuple[jax.Array, jax.Array]:
 def running_restored(value: jax.Array, exponent: jax.Array) -> jax.Array:
     """A product of `running_parts`' parts, or an accumulator of them, at the walk's scale taken back:
     `value` times `2^(exponent - 14)` (`scalar_power2`); itself where no tile moved the exponent, every part
-    then zero. No select of a scalar's condition over the tile: Mosaic GPU broadcasts none implicitly
-    (et-fp16lower)."""
+    then zero. No select of a scalar's condition over the tile: Mosaic GPU broadcasts none implicitly."""
     return scalar_power2(value, jnp.where(exponent == -jnp.inf, 0.0, exponent - 14.0))
 
 
@@ -2132,12 +2126,11 @@ def cotangent_parts(cotangents: jax.Array, dtype, *, accurate: bool) -> Parts:
     reference's finite), the stability rule's breach. The accurate form takes them to fp32's accuracy, as the
     reference differentiates (its score cotangents are fp32), so a key's or a query's gradient whose
     cotangents cancel across the other axis loses no more than the reference's fp32 product does, where one
-    16-bit product loses every bit the cancellation exposes (bf16 small weights on large values: dK's worst
-    row 3700x the reference's). A bf16 operand takes three bf16 products, the cotangents split exactly into
-    three bf16 parts (each what the parts before it lost, rounded), 24 bits in all, with no scaling: bf16
-    holds fp32's range, so no part leaves it (measured on the H100: 28% over one product, where a scaled
-    bf16-and-fp16 pair cost 3x). An fp16 one takes two fp16 products at power-of-two scales that keep each
-    part in its range: the cotangents' largest at 2^14, and what their rounding lost likewise, 21 bits."""
+    16-bit product loses bits exposed by cancellation. A bf16 operand takes three bf16 products, the
+    cotangents split exactly into three bf16 parts (each what the parts before it lost, rounded), 24 bits in
+    all, with no scaling: bf16 holds fp32's range, so no part leaves it, avoiding the overhead of dynamic
+    per-part rescaling. An fp16 one takes two fp16 products at power-of-two scales that keep each part in its
+    range: the cotangents' largest at 2^14, and what their rounding lost likewise, 21 bits."""
     return tuple(formed_parts(cotangents, dtype, accurate=accurate))
 
 
@@ -2231,7 +2224,7 @@ def value_parts(weights: jax.Array, dtype) -> Parts:
 
 def softmax_of(logits: jax.Array, values: jax.Array, *, base2: bool, keys_first: bool = False,
                held: bool = False, raw: float | None = None, guarded: bool = True) -> jax.Array:
-    """Attention's math on a template's formed tiles, whole (theme A's declaration, `declaration`): each
+    """Attention's math on a template's formed tiles, whole (`declaration`): each
     query's softmax over its `logits` (scaled, in the exponent's base, -inf at each key it does not see, as
     `modify` forms them; `[rows, keys]`, or `[keys, rows]` where the tile holds its keys first, a decode
     program's `K Qᵀ`), its weights at the values' dtype (the reference's, as `narrow` takes them), summed over
@@ -2263,11 +2256,11 @@ def softmax_of(logits: jax.Array, values: jax.Array, *, base2: bool, keys_first:
 
 def declaration(*, base2: bool, keys_first: bool = False, factor: float | None = None, natural: bool = False,
                 raw: float | None = None, guarded: bool = True):
-    """Attention's forward as theme A's declaration (`dew.algebra.derive.Reduction`): `softmax_of` over the
+    """Attention's forward declaration (`dew.algebra.derive.Reduction`): `softmax_of` over the
     template's formed tiles, walked along the keys, its exponent the base the template folds (`folds`: 2
     where it folds `log2(e)` into its logits), its tile keys first where the mainloop holds it so; over the
     tile's raw products times `factor` where the mainloop gives them (`Keys.products`, `logits_of`), the
-    fast form's maximum raw and scaled once a row (`rules.UNDIFFERENTIATED`, M-NA-95b), each exponent one
+    fast form's maximum raw and scaled once a row (`rules.UNDIFFERENTIATED`), each exponent one
     fused multiply-add. Its forms compute the walk (`plain_step`, `merge`, `finish`), on par with XLA's.
     For the accurate form (`natural`, `Forward.natural`), the derivation evaluates its exponential
     (`natural_exp`) and compensated rescale (`natural_carried`) as written. Over scaled logits it holds
@@ -2400,7 +2393,7 @@ def plain_step(spec: Forward, state: Partial, keys: Keys) -> Partial:
         def step(held: Scaled | None) -> Partial:
             if plain and held_by is not None:
                 # The denominator from the forms' terms before the product so the tile's fp32 weights die
-                # when narrowed (FS-4324-PEAK1); the weighted values' sums the mainloop's accumulators hold.
+                # when narrowed; the weighted values' sums the mainloop's accumulators hold.
                 weighed = added.terms.sum(axis=axis)
                 total = (states[fields.index("total")] * added.factor + weighed if held is None
                          else denominator_after(states[fields.index("total")], added.factor, weighed, held))
@@ -2438,56 +2431,6 @@ def _rows(state: Partial) -> Partial:
     rows."""
     leading = state.m.ndim
     return jax.tree.map(lambda part: part.reshape(-1, *part.shape[leading:]), state)
-
-
-def _derived_merge(spec: Forward, first: Partial, second: Partial) -> Partial:
-    """`merge` by the derived forms (`_stated`'s), over the states' rows whatever their leading axes
-    (`_rows`): a scaled state's sums joined as the template joins them (`_scaled_merge`) over the factors
-    the forms evaluate, through the forms' merge hook."""
-    # A state's maximum at the forms' floor (`LEAST`): a residual's row of no key gives it back -inf
-    # (`finished_rows`), the forms' arithmetic NaN from it, as `resumed` takes an initial state's.
-    floored = [state._replace(m=jnp.maximum(state.m, LEAST).astype(state.m.dtype))
-               for state in (first, second)]
-    flat, other = _rows(floored[0]), _rows(floored[1])
-    key, shapes = _stated(spec, flat)
-    fields = _slotted(key, shapes)
-    joined: list[Partial] = []
-
-    def own(firsts, seconds, parts):
-        del firsts, seconds
-        factor = dict(zip(fields, parts, strict=True))["total"]
-        assert isinstance(factor, Merged)
-        m = jnp.maximum(flat.m, other.m)
-        joined.append(_scaled_merge(flat, other, m, (factor.first, factor.second)))
-        return tuple(getattr(joined[0], field) if field in ("acc", "total") else None for field in fields)
-
-    scaled = first.scale is not None or second.scale is not None
-    merged = derived_forms(*key).merge(tuple(getattr(flat, field) for field in fields),
-                                       tuple(getattr(other, field) for field in fields), shapes=shapes,
-                                       merged=own if scaled else None)
-    found = Partial(**dict(zip(fields, merged, strict=True)))
-    if joined:
-        found = found._replace(scale=joined[0].scale)
-    leading = first.m.shape
-    return jax.tree.map(lambda part: part.reshape(*leading, *part.shape[1:]), found)
-
-
-def _derived_merged(spec: Forward, stacked: Partial, axis: int) -> Partial:
-    """`merged` by the derived forms: the slices merged a pair at a time, a level's pairs at once
-    (`_derived_merge` over their rows whatever their leading axes), so n slices trace about log2(n) merges,
-    not n - 1. The forms' merge is associative (tests/test_algebra_laws.py), so any tree of merges is the
-    fold's. A level of an odd count carries its last slice to the next."""
-    def taken(state: Partial, start: int, stop: int, stride: int = 1) -> Partial:
-        return jax.tree.map(lambda part: jax.lax.slice_in_dim(part, start, stop, stride, axis), state)
-
-    while (count := stacked.m.shape[axis]) > 1:
-        pairs = 2 * (count // 2)
-        level = _derived_merge(spec, taken(stacked, 0, pairs, 2), taken(stacked, 1, pairs, 2))
-        if count % 2:
-            level = jax.tree.map(lambda merged, last: jnp.concatenate([merged, last], axis), level,
-                                 taken(stacked, pairs, count))
-        stacked = level
-    return jax.tree.map(lambda part: jnp.squeeze(part, axis), stacked)
 
 
 def _derived_output(spec: Forward, state: Partial) -> jax.Array:

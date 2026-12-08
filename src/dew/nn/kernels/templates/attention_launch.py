@@ -1,7 +1,7 @@
 """What every launch of the attention template shares as the tuner sees it (`AttentionLaunch`): its hooks
 keyed by what each computes (`hook_program`) and its timing operands' spans whole (`spanned`). The template's
 own vocabulary (`templates.attention`: its spans, hooks, dtypes and arithmetic) defines no launch, so a model
-that reads it loads no launch machinery (row 5556: `import dew.config` loaded tokamax through it)."""
+that reads it loads no launch machinery (preventing `import dew.config` from pulling in tokamax)."""
 
 import math
 from collections.abc import Callable
@@ -30,19 +30,18 @@ def hook_program(name: str, hook, kinds: tuple[Kind, ...], dtypes: tuple[str, ..
     (`SITES`, `hooks.laid`), in its dtype in the kernels (`dtypes`); `differentiated`, a score hook's
     pullback too, so a hook whose derivative is its own rule (`jax.custom_vjp`) keys by that rule (a
     prologue's pullback runs past the kernels, `jax.vjp` of `prologued`). None or a traced key as it is. One
-    trace a kernel call by its arguments and the trace's context (`tuning.once_a_call`; K-F1, K-F5). A
+    trace a kernel call by its arguments and the trace's context (`tuning.once_a_call`). A
     prologue's sides each at its own columns where `widths` states them (`AttentionLaunch.query_widths`)."""
     if hook is None or isinstance(hook, str):
         return hook
+    stated = widths or (width,) * len(kinds)
 
     def traced() -> str | None:
         tile = TRACED_TILE
-        def extents(columns: int) -> dict[str, int]:
-            return {"queries": tile, "keys": tile, "width": columns}
-
-        stated = widths or (width,) * len(kinds)
-        params = [jax.ShapeDtypeStruct(laid(SITES[name], tiled(kind), extents(columns)), dtype)
-                  for kind, dtype, columns in zip(kinds, dtypes, stated, strict=True)]
+        params = [
+            jax.ShapeDtypeStruct(
+                laid(SITES[name], tiled(kind), {"queries": tile, "keys": tile, "width": columns}), dtype)
+            for kind, dtype, columns in zip(kinds, dtypes, stated, strict=True)]
         positions = (jax.ShapeDtypeStruct((tile, 1), jnp.int32), jax.ShapeDtypeStruct((1, tile), jnp.int32))
         square = jax.ShapeDtypeStruct((tile, tile), jnp.float32)
         if name == "output_mod":
@@ -62,8 +61,10 @@ def hook_program(name: str, hook, kinds: tuple[Kind, ...], dtypes: tuple[str, ..
         return tuning.program(pulled, square, *positions, *params)
 
     source = hook.source if isinstance(hook, tuning.Prepared) else hook
-    return tuning.once_a_call(source, ("hook_program", name, kinds, tuple(map(str, dtypes)), differentiated,
-                                       width, str(operand)), traced)
+    return tuning.once_a_call(
+        source,
+        ("hook_program", name, kinds, tuple(map(str, dtypes)), differentiated, width, str(operand), stated),
+        traced)
 
 
 class AttentionLaunch(tuning.KernelOp):

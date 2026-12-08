@@ -16,7 +16,13 @@ from test_attention_mosaic import SEEDS, WGMMA, _device, _pinned
 
 from dew.nn.attention import scaled_dot_product_attention
 from dew.nn.kernels import generation
-from dew.nn.kernels.templates import attention as template, attention_mosaic, attention_mosaic_certified
+from dew.nn.kernels.templates import (
+    attention as template,
+    attention_mosaic,
+    attention_mosaic_certified,
+    attention_mosaic_registers,
+    attention_route,
+)
 from dew.nn.kernels.templates.hooks import NO_HOOK, Hook, Side
 
 ROWS, TOKENS, HEADS, KV_HEADS = 1, 128, 2, 1
@@ -142,9 +148,10 @@ def drawing(dtype, width: int):
 def test_a_prologued_forward_compiles_spill_free_at_its_derived_config(kept, prologue):
     """An attention forward under its query and key prologues (`PROLOGUES`) over causal tokens, at the config
     its derivation gives on a compile-only H100 (Qwen3-8B's 32 heads over 8, 128 wide, 4,096 tokens): every
-    launch compiled by ptxas spilling nothing (`compiled_spill_free`); a B200's cells are
-    tests/test_attention_prologues_b200.py's."""
-    compiled_spill_free("sm90", (4096, 32, 8, 128), kept, prologue)
+    launch compiled by ptxas spilling nothing (`compiled_spill_free`), with the query prologue fused into the
+    kernel for both inference and `Kept.SPLIT` training (including `rotated`'s in-kernel trigonometry); a
+    B200's cells are tests/test_attention_prologues_b200.py's."""
+    compiled_spill_free("sm90", (4096, 32, 8, 128), kept, prologue, fused=True)
 
 
 @COMPILES_ON_CPU
@@ -200,32 +207,37 @@ def qwen3_angles(tokens: int, width: int) -> tuple[jax.Array, jax.Array]:
 
 
 @INTERPRETS
-@pytest.mark.parametrize("training", [template.Kept.NONE, template.Kept.SPLIT], ids=["plain", "training"])
 @pytest.mark.parametrize("width", [64, 128])
-def test_the_mosaic_forward_takes_qwen3s_prologues_where_it_loads_the_query_interpreted(width, training):
+def test_the_mosaic_forward_takes_qwen3s_prologues_where_it_loads_the_query_interpreted(width):
     """The Mosaic forward on wgmma under Qwen3's query and key prologues as its mixer forms them
     (`qwen3_hooks`: the norm's weight, then the angles at their own columns, each loaded where the prologue
-    first reads it), under the interpreter: its output on par with the reference's, which takes them over
-    the whole operands (check 1)."""
+    first reads it), under the interpreter for both plain and training walks: each output on par with the
+    shared reference's, which takes them over the whole operands (check 1)."""
     spans = template.spans(TOKENS, TOKENS, ROWS, causal=True)
     tiles = attention_mosaic.Tiles(64, 64, 2, 2, family=WGMMA)
     target = generation.gpu_target("sm90")
+    walks = (("plain", template.Kept.NONE), ("training", template.Kept.SPLIT))
+    names = tuple(name for name, _ in walks)
+
     def ours(query, key, value, query_weight, key_weight, cos, sin):
         hooked = qwen3_hooks(query_weight[0], key_weight[0], cos, sin, TOKENS, width)
+        results = {}
         with _device(interpret=True, target=target), _pinned(tiles):
-            out = attention_mosaic.forward(query, key, value, spans, hooked, residuals=training,
-                                           interpret=True)
-        return out if training is template.Kept.NONE else out[0]
+            for name, kept in walks:
+                out = attention_mosaic.forward(query, key, value, spans, hooked, residuals=kept,
+                                               interpret=True)
+                results[name] = out if kept is template.Kept.NONE else out[0]
+        return results
 
     def reference(query, key, value, query_weight, key_weight, cos, sin):
         hooked = qwen3_hooks(query_weight[0], key_weight[0], cos, sin, TOKENS, width)
-        return template.reference(query, key, value, spans, hooked)
+        return dict.fromkeys(names, template.reference(query, key, value, spans, hooked))
 
     def draw(seed):
         return (*drawing(jnp.bfloat16, width)(seed)[:5], *qwen3_angles(TOKENS, width))
 
-    assert_as_exact(jax.jit(ours), jax.jit(reference), draw,
-                    f"mosaic {training.name.lower()} forward qwen3 {width}", seeds=SEEDS)
+    assert_as_exact(jax.jit(ours), jax.jit(reference), draw, f"mosaic plain+training forward qwen3 {width}",
+                    seeds=SEEDS)
 
 
 @COMPILES_ON_CPU
@@ -246,16 +258,27 @@ def test_qwen3s_norm_and_rotation_compile_spill_free_at_their_derived_config(kep
         hooked = qwen3_hooks(query_weight, key_weight, cos, sin, tokens, width)
         return attention_mosaic.forward(query, key, value, spans, hooked, residuals=kept)
 
+    specs = tuple(jax.ShapeDtypeStruct(*shape) for shape in shapes)
     with generation.assumed("sm90"):
-        case = KernelCase("qwen3 prologued forward",
-                          lambda: (forward, tuple(jax.ShapeDtypeStruct(*shape) for shape in shapes)))
+        seen: list[attention_mosaic.MosaicForward] = []
+
+        def check(q, k, v, qw, kw, cos, sin):
+            op, _ = attention_mosaic._forward_call(
+                q, k, v, spans, qwen3_hooks(qw, kw, cos, sin, tokens, width),
+                scale=None, natural=attention_mosaic.NATURAL, residuals=kept)
+            seen.append(op)
+            return q
+
+        jax.eval_shape(check, *specs)
+        assert seen[0].query_mod is not None, kept
+        case = KernelCase("qwen3 prologued forward", lambda: (forward, specs))
         found = compile_mosaic_kernels([case], "sm90")
     failed = mosaic_failures(found)
     assert not failed, "\n".join(failed)
 
 
 def compiled_spill_free(generation_name: str, shape: tuple[int, int, int, int], kept: template.Kept,
-                        prologue: str) -> None:
+                        prologue: str, *, fused: bool = False) -> None:
     """The forward under `prologue` at `shape` (tokens, heads, key heads, width; causal) at its derived config
     on a compile-only `generation_name`: every launch compiled by ptxas spilling nothing, the query prologue
     taken in it where it holds it (`mosaic_failures`). A process compiles one GPU's kernels
@@ -276,6 +299,20 @@ def compiled_spill_free(generation_name: str, shape: tuple[int, int, int, int], 
                                         residuals=kept)
 
     with generation.assumed(generation_name):
+        if fused:
+            seen: list[attention_mosaic.MosaicForward] = []
+
+            def check(q, k, v, qw, kw):
+                op, _ = attention_mosaic._forward_call(
+                    q, k, v, spans, hooks(qw, kw, width, PROLOGUES[prologue]),
+                    scale=None, natural=attention_mosaic.NATURAL, residuals=kept)
+                seen.append(op)
+                return q
+
+            jax.eval_shape(check, query, key, key, weight, weight)
+            assert seen[0].query_mod is not None, (generation_name, shape, kept, prologue)
+            if prologue == "rotated":
+                assert seen[0].query_trig, (generation_name, shape, kept, prologue)
         case = KernelCase("prologued forward", lambda: (forward, (query, key, key, weight, weight)))
         found = compile_mosaic_kernels([case], generation_name)
     failed = mosaic_failures(found)
@@ -340,8 +377,7 @@ def angles(width: int, tokens: int = TOKENS) -> tuple[Side, Side]:
     return Side(cos, template.Kind.OUTPUT), Side(sin, template.Kind.OUTPUT)
 
 
-@pytest.mark.parametrize("implementation", ["template", "reference", "xla"])
-def test_a_public_call_takes_its_prologues_alike_on_every_route(implementation):
+def test_a_public_call_takes_its_prologues_alike_on_every_route():
     """`scaled_dot_product_attention` under a query and a key prologue reading a row's angles (`angled`): the
     template's kernels take them, every other route before its call, so each route's output and its
     gradients of the query, key, value and both norms' weights are on par with the prologues written out in
@@ -349,15 +385,22 @@ def test_a_public_call_takes_its_prologues_alike_on_every_route(implementation):
     width = 32
     spans = template.spans(TOKENS, TOKENS, ROWS, causal=True)
     cos, sin = angles(width)
+    routes = ("template", "reference", "xla")
 
-    def ours(query, key, value, query_weight, key_weight):
-        return scaled_dot_product_attention(
-            query, key, value, causal=True, implementation=implementation,
-            query_prologue=Hook(angled, (Side(query_weight, template.Kind.WIDTH), cos, sin)),
-            key_prologue=Hook(angled, (Side(key_weight, template.Kind.WIDTH), cos, sin)))
+    def call_on(implementation: str):
+        return with_gradients(lambda query, key, value, query_weight, key_weight:
+                              scaled_dot_product_attention(
+                                  query, key, value, causal=True, implementation=implementation,
+                                  query_prologue=Hook(angled, (Side(query_weight, template.Kind.WIDTH),
+                                                               cos, sin)),
+                                  key_prologue=Hook(angled, (Side(key_weight, template.Kind.WIDTH),
+                                                             cos, sin))))
 
-    assert_as_exact(jax.jit(with_gradients(ours)), jax.jit(with_gradients(written_reference(spans, width))),
-                    drawing(jnp.float32, width), f"public prologued {implementation}", seeds=SEEDS)
+    arms = {route: call_on(route) for route in routes}
+    ref = with_gradients(written_reference(spans, width))
+    assert_as_exact(jax.jit(lambda *xs: {route: fn(*xs) for route, fn in arms.items()}),
+                    jax.jit(lambda *xs: dict.fromkeys(routes, ref(*xs))),
+                    drawing(jnp.float32, width), "public prologued routes", seeds=SEEDS)
 
 
 @INTERPRETS
@@ -415,3 +458,302 @@ def test_a_public_call_takes_its_output_hook_alike_on_every_route(implementation
 
     assert_as_exact(jax.jit(with_gradients(ours)), jax.jit(with_gradients(written)), draw,
                     f"public gated {implementation}", seeds=SEEDS)
+
+
+def _rotated_shifted(x, positions, weight, freqs):
+    """`rotated` shifted by 100,000 positions so naive single-float pi/2 range reduction loses phase precision
+    while exact-product 4-bit Cody-Waite stays on par with float64."""
+    return rotated(x, positions + np.int32(100_000), weight, freqs)
+
+
+@INTERPRETS
+@pytest.mark.parametrize("accurate", [False, True], ids=["fast", "accurate"])
+def test_the_mosaic_training_step_computes_trigonometric_rotation_in_kernel_interpreted(accurate):
+    """A `Kept.SPLIT` Mosaic training forward and backward at width 128 under `_rotated_shifted` (rows 15337,
+    15338): the forward fuses the trigonometric rotation in registers (`op.query_mod` and `op.query_trig`),
+    and the combined forward output and all five input/weight gradients match the eager reference in both the
+    fast and accurate forms (check 1)."""
+    width = 128
+    spans = template.spans(TOKENS, TOKENS, ROWS, causal=True)
+    target = generation.gpu_target("sm90")
+    q_spec = jax.ShapeDtypeStruct((ROWS, TOKENS, HEADS, width), jnp.bfloat16)
+    k_spec = jax.ShapeDtypeStruct((ROWS, TOKENS, KV_HEADS, width), jnp.bfloat16)
+    w_spec = jax.ShapeDtypeStruct((1, width), jnp.float32)
+    seen: list[attention_mosaic.MosaicForward] = []
+
+    def check(q, k, v, qw, kw):
+        op, _ = attention_mosaic._forward_call(
+            q, k, v, spans, hooks(qw, kw, width, _rotated_shifted), scale=None, natural=accurate,
+            residuals=template.Kept.SPLIT)
+        seen.append(op)
+        return q
+
+    with _device(interpret=True, target=target):
+        jax.eval_shape(check, q_spec, k_spec, k_spec, w_spec, w_spec)
+    assert seen[0].query_mod is not None and seen[0].query_trig
+
+    def ours(query, key, value, query_weight, key_weight, dout):
+        hooked = hooks(query_weight, key_weight, width, _rotated_shifted)
+        with _device(interpret=True, target=target):
+            out, *residuals = attention_mosaic.forward(
+                query, key, value, spans, hooked, natural=accurate, residuals=template.Kept.SPLIT,
+                interpret=True)
+            grads = attention_mosaic.backward(
+                query, key, value, spans, hooked, dout, residuals=tuple(residuals), natural=accurate,
+                accurate=accurate, interpret=True)
+        dq, (dq_weight, _) = attention_route._pulled(query, _rotated_shifted, hooked.query.sides, grads.query)
+        dk, (dk_weight, _) = attention_route._pulled(key, _rotated_shifted, hooked.key.sides, grads.key)
+        return out, dq, dk, grads.value, dq_weight, dk_weight
+
+    def reference(query, key, value, query_weight, key_weight):
+        return template.reference(query, key, value, spans, hooks(query_weight, key_weight, width,
+                                                                  _rotated_shifted))
+
+    assert_as_exact(jax.jit(ours), jax.jit(with_gradients(reference)), drawing(jnp.bfloat16, width),
+                    f"mosaic split trig training {'accurate' if accurate else 'fast'}", seeds=SEEDS)
+
+
+@INTERPRETS
+def test_the_mosaic_forward_preserves_signed_zero_in_trigonometric_prologue_interpreted():
+    """In-kernel trigonometric prologue lowering preserves IEEE-754 `-0.0` on `sin` and `tan`: a hook
+    branching on `signbit(sin(phase))` and `signbit(tan(phase))` with a host `-0.0`/`+0.0` side matches eager
+    attention in the accurate route (check 1)."""
+    width = 128
+    half, quarter = width // 2, width // 4
+    spans = template.spans(TOKENS, TOKENS, ROWS, causal=False)
+    side_vals = np.concatenate([np.full((1, quarter), -0.0, np.float32),
+                                np.full((1, width - quarter), 0.0, np.float32)], axis=-1)
+
+    def signed_zero_trig(x, positions, side):
+        wide = jnp.promote_types(x.dtype, jnp.float32)
+        phase = positions.astype(jnp.float32) * side[:, :half].astype(jnp.float32)
+        s_neg = jnp.signbit(jnp.sin(phase))
+        t_neg = jnp.signbit(jnp.tan(phase))
+        delta = jnp.where(s_neg & t_neg, np.float32(0.5), np.float32(-0.5)).astype(wide)
+        return jnp.concatenate([(x[:, :half].astype(wide) + delta).astype(x.dtype), x[:, half:]], axis=-1)
+
+    hooked = template.Hooks(query=Hook(signed_zero_trig, (Side(side_vals, template.Kind.WIDTH),)))
+    target = generation.gpu_target("sm90")
+    k_pos = jnp.concatenate([jnp.ones((quarter,), jnp.bfloat16), -jnp.ones((quarter,), jnp.bfloat16),
+                             jnp.zeros((half,), jnp.bfloat16)])
+    k_base = jnp.broadcast_to(
+        jnp.where((jnp.arange(TOKENS) % 2 == 0)[:, None], k_pos, -k_pos)[None, :, None, :],
+        (ROWS, TOKENS, KV_HEADS, width))
+    v_sign = jnp.where((jnp.arange(TOKENS) % 2 == 0)[:, None],
+                       jnp.ones((width,), jnp.bfloat16),
+                       -jnp.ones((width,), jnp.bfloat16))[None, :, None, :]
+
+    def draw(seed):
+        q_raw, k_raw, v_raw = drawing(jnp.bfloat16, width)(seed)[:3]
+        q = (np.float32(0.05) * q_raw.astype(jnp.float32)).astype(jnp.bfloat16)
+        k = (k_base.astype(jnp.float32) + np.float32(0.05) * k_raw.astype(jnp.float32)).astype(jnp.bfloat16)
+        v = (v_sign.astype(jnp.float32) + np.float32(0.1) * v_raw.astype(jnp.float32)).astype(jnp.bfloat16)
+        return q, k, v
+
+    q0, k0, v0 = draw(0)
+    with _device(interpret=True, target=target):
+        op, _ = attention_mosaic._forward_call(q0, k0, v0, spans, hooked, scale=None, natural=True)
+        assert op.query_mod is not None and op.query_trig
+
+    def ours(query, key, value):
+        with _device(interpret=True, target=target):
+            return attention_mosaic.forward(query, key, value, spans, hooked, natural=True, interpret=True)
+
+    def reference(query, key, value):
+        return template.reference(query, key, value, spans, hooked)
+
+    assert_as_exact(jax.jit(ours), jax.jit(reference), draw, "mosaic forward signed zero trig", seeds=SEEDS)
+
+
+def test_out_of_range_and_unproved_trigonometric_prologues_stay_eager():
+    """Trigonometric query prologues fuse only when every surviving trig op is real 16/32-bit float statically
+    proved within `TRIG_DOMAIN` from host bounds (row 15338): out-of-range shifts (`1 << 30`, including
+    `1 / sin(angles)`), query-dependent arguments, `lax.iota`, complex64, and float64 operands stay eager."""
+    width = 128
+    spans = template.spans(TOKENS, TOKENS, ROWS, causal=True)
+    q = jnp.ones((ROWS, TOKENS, HEADS, width), jnp.bfloat16)
+    k = jnp.ones((ROWS, TOKENS, KV_HEADS, width), jnp.bfloat16)
+    w = jnp.ones((1, width), jnp.float32)
+
+    def huge_reciprocal_sin(x, positions, weight, freqs):
+        del weight
+        angles = (positions + np.int32(1 << 30)).astype(jnp.float32) * freqs.astype(jnp.float32)
+        return (x.astype(jnp.float32) + 1.0 / jnp.sin(angles)).astype(x.dtype)
+
+    def data_sin(x, positions):
+        del positions
+        return jnp.sin(x.astype(jnp.float32)).astype(x.dtype)
+
+    def iota_sin(x, positions):
+        del positions
+        phase = jax.lax.iota(jnp.float32, x.shape[0])[:, None]
+        return (x.astype(jnp.float32) + jnp.sin(phase)).astype(x.dtype)
+
+    def complex_sin(x, positions):
+        angles = (positions.astype(jnp.float32) + 1j).astype(jnp.complex64)
+        return (x.astype(jnp.float32) + jnp.sin(angles).real).astype(x.dtype)
+
+    def f64_sin(x, positions):
+        return (x.astype(jnp.float32) + jnp.sin(positions.astype(jnp.float64)).astype(jnp.float32)
+                ).astype(x.dtype)
+
+    with generation.assumed("sm90"):
+        for kept in (template.Kept.NONE, template.Kept.SPLIT):
+            op, _ = attention_mosaic._forward_call(
+                q, k, k, spans, hooks(w, w, width, _rotated_shifted), scale=None,
+                natural=attention_mosaic.NATURAL, residuals=kept)
+            assert op.query_mod is not None and op.query_trig, kept
+
+        huge_hooks = hooks(w, w, width, huge_reciprocal_sin)
+        op_huge, args_huge = attention_mosaic._forward_call(
+            q, k, k, spans, huge_hooks, scale=None, natural=attention_mosaic.NATURAL,
+            residuals=template.Kept.NONE)
+        assert op_huge.query_mod is None
+        expected = template.prologued(q, huge_reciprocal_sin, huge_hooks.query.sides)
+        assert bool(jnp.all(jnp.isfinite(args_huge[0])))
+        np.testing.assert_array_equal(np.asarray(args_huge[0]), np.asarray(expected))
+
+        for fn in (data_sin, iota_sin, complex_sin):
+            op, _ = attention_mosaic._forward_call(
+                q, k, k, spans, template.Hooks(query=Hook(fn)), scale=None,
+                natural=attention_mosaic.NATURAL, residuals=template.Kept.NONE)
+            assert op.query_mod is None, fn.__name__
+
+        with jax.enable_x64(new_val=True):
+            op_f64, _ = attention_mosaic._forward_call(
+                q, k, k, spans, template.Hooks(query=Hook(f64_sin)), scale=None,
+                natural=attention_mosaic.NATURAL, residuals=template.Kept.NONE)
+            assert op_f64.query_mod is None
+
+
+def test_trigonometric_prologue_proof_checks_actual_launch_geometry_and_host_bounds():
+    """Trigonometric proof rejects device-resident `jax.Array` sides without host transfer, declines
+    runtime-traced sides without retaining tracers in `_STAGED_PROLOGUES`, and proves every emitted launch
+    geometry rather than a fixed 64-row tile."""
+    from jax.core import Tracer
+
+    width = 128
+    spans = template.spans(TOKENS, TOKENS, ROWS, causal=True)
+    q = jnp.ones((ROWS, TOKENS, HEADS, width), jnp.bfloat16)
+    k = jnp.ones((ROWS, TOKENS, KV_HEADS, width), jnp.bfloat16)
+    w = jnp.ones((1, width), jnp.float32)
+
+    def shape_branching_sin(x, positions, freqs):
+        shift = np.int32(0 if x.shape[0] == 64 else (1 << 30))
+        angles = (positions + shift).astype(jnp.float32) * freqs[:, :width // 2].astype(jnp.float32)
+        return jnp.concatenate([(x[:, :width // 2].astype(jnp.float32) + jnp.sin(angles)).astype(x.dtype),
+                                x[:, width // 2:]], axis=-1)
+
+    branch_hooks = template.Hooks(query=Hook(shape_branching_sin,
+                                             (Side(frequencies(width), template.Kind.WIDTH),)))
+    with generation.assumed("sm90"):
+        dev_hooks = template.Hooks(query=Hook(rotated, (Side(w, template.Kind.WIDTH),
+                                                        Side(jnp.asarray(frequencies(width)),
+                                                             template.Kind.WIDTH))))
+        op_dev, _ = attention_mosaic._forward_call(
+            q, k, k, spans, dev_hooks, scale=None, natural=attention_mosaic.NATURAL,
+            residuals=template.Kept.NONE)
+        assert op_dev.query_mod is None
+
+        op_64, _ = attention_mosaic._forward_call(
+            q, k, k, spans, branch_hooks, scale=None, natural=attention_mosaic.NATURAL,
+            residuals=template.Kept.NONE)
+        assert op_64.query_mod is not None and op_64.query_trig
+
+        traced_ops: list[attention_mosaic.MosaicForward] = []
+
+        class _Box:
+            def __init__(self, value):
+                self.value = value
+
+        @jax.jit
+        def with_traced_freq(freq, bias):
+            box = _Box(bias)
+
+            def closing(x, positions, *, held=box):
+                del positions
+                return (x.astype(jnp.float32) + held.value).astype(x.dtype)
+
+            attention_mosaic_registers.staged_prologue_for(
+                64, width, q.dtype, closing, (), (), (), rewrite_trig=False)
+            h = template.Hooks(query=Hook(rotated, (Side(w, template.Kind.WIDTH),
+                                                    Side(freq, template.Kind.WIDTH))))
+            op, _ = attention_mosaic._forward_call(
+                q, k, k, spans, h, scale=None, natural=attention_mosaic.NATURAL,
+                residuals=template.Kept.NONE)
+            traced_ops.append(op)
+            return freq
+
+        with_traced_freq(jnp.asarray(frequencies(width)), jnp.float32(0.5))
+        assert traced_ops[0].query_mod is None
+
+    q_short = jnp.ones((ROWS, 32, HEADS, width), jnp.bfloat16)
+    k_short = jnp.ones((ROWS, 32, KV_HEADS, width), jnp.bfloat16)
+    spans_short = template.spans(32, 32, ROWS, causal=True)
+    with generation.assumed("sm80"):
+        plain_op, plain_args = attention_mosaic._forward_call(
+            q_short, k_short, k_short, spans_short, None, scale=None, natural=attention_mosaic.NATURAL)
+        plain_cfg = plain_op.taken(plain_op.bind(*plain_args, residuals=template.Kept.NONE, interpret=False))
+        assert isinstance(plain_cfg, attention_mosaic.Tiles) and plain_cfg.block_q != 64
+        op_short, _ = attention_mosaic._forward_call(
+            q_short, k_short, k_short, spans_short, branch_hooks, scale=None,
+            natural=attention_mosaic.NATURAL, residuals=template.Kept.NONE)
+        assert op_short.query_mod is None
+
+    for held in attention_mosaic_registers._STAGED_PROLOGUES.values():
+        program = held[0][0]
+        assert not any(isinstance(const, Tracer) for const in program.consts)
+
+
+@COMPILES_ON_CPU
+def test_short_rotated_forward_compiles_spill_free_on_sm86():
+    """Two-token causal forwards of 32- and 64-wide heads under `rope.rotation_prologue` on a compile-only
+    sm86 GPU (`block_q=16`, `m_warps=1`, `sliced_columns=32`): 32-wide heads decline 16-column prologue
+    fusion before certification (`MosaicForward._launch_legal`) and compile through the public route;
+    64-wide heads admit fused 32-column rotation and stage the query tile through `Family.staged` without
+    an optimized store from split-column accumulator warps (`attention_mosaic_forward._prologued`, row
+    5264)."""
+    from fla_gdn_support import KernelCase
+    from kernel_compile import compile_mosaic_kernels, mosaic_failures
+
+    from dew.nn.rope import rotation_prologue
+
+    tokens = 2
+    spans = template.spans(tokens, tokens, 1, causal=True)
+
+    def make_case(width: int) -> tuple[list[attention_mosaic.MosaicForward], KernelCase]:
+        query = jax.ShapeDtypeStruct((1, tokens, 4, width), jnp.bfloat16)
+        key = jax.ShapeDtypeStruct((1, tokens, 2, width), jnp.bfloat16)
+        angles = jax.ShapeDtypeStruct((tokens, width // 2), jnp.float32)
+        seen: list[attention_mosaic.MosaicForward] = []
+
+        def check(q, k, v, cos, sin):
+            hook = template.Hooks(query=rotation_prologue(cos, sin, width, tokens))
+            op, _ = attention_mosaic._forward_call(
+                q, k, v, spans, hook, scale=None, natural=attention_mosaic.NATURAL,
+                residuals=template.Kept.NONE)
+            seen.append(op)
+            return q
+
+        jax.eval_shape(check, query, key, key, angles, angles)
+
+        def forward(q, k, v, cos, sin):
+            prologue = rotation_prologue(cos, sin, width, tokens)
+            if width == 32:
+                return scaled_dot_product_attention(
+                    q, k, v, causal=True, implementation="template", query_prologue=prologue)
+            return attention_mosaic.forward(
+                q, k, v, spans, template.Hooks(query=prologue), residuals=template.Kept.NONE)
+
+        return seen, KernelCase(
+            f"sm86-short-rot-{width}", lambda: (forward, (query, key, key, angles, angles)))
+
+    with generation.assumed("sm86"):
+        seen32, case32 = make_case(32)
+        seen64, case64 = make_case(64)
+        assert seen32[0].query_mod is None
+        assert seen64[0].query_mod is not None
+        found = compile_mosaic_kernels([case32, case64], "sm86")
+    assert found and all(run["kernels"] for run in found), found
+    failed = mosaic_failures(found)
+    assert not failed, "\n".join(failed)

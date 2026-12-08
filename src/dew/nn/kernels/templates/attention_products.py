@@ -117,32 +117,30 @@ def attend(queries: Sequence[jax.Array], keys: Sequence[jax.Array], value: jax.A
     differ)."""
     if combine == SUM:
         query, key = summed(queries, keys)
-        wide = _wide(query, key, value, hooks=hooks)
-        if wide is not None:
-            return _widely(query, key, value, spans, hooks, scale, wide)
-        return attention_route.attend(query, key, value, spans, hooks, scale=scale, natural=natural,
-                                      accurate=accurate)
-    if not isinstance(combine, Banded):
+        dtypes = None
+    elif isinstance(combine, Banded):
+        # The keys' and the value's copies laid out wide and their gradients handed back unrounded, each
+        # computed in its own dtype (`attention_route.attend`'s `operand_dtypes`), so each sums its copies'
+        # and rounds once; the queries as they come.
+        dtypes = (jnp.result_type(*keys), value.dtype)
+        # Widened, never narrowed, to the call's accumulation before their copies are made: fp32 at least, the
+        # call's widest where it is wide (an fp64 query's call takes fp16 values to fp64), so two copies'
+        # cotangents past fp32 (`±2^129`) sum where the call computes before any rounds; its hook's sides too
+        # where the call is wide (`selected`).
+        widest = _wide(*queries, *keys, value, hooks=hooks) or jnp.dtype(jnp.float32)
+
+        def widened(operand):
+            return operand.astype(jnp.promote_types(operand.dtype, widest))
+
+        query, key, value, spans, hooks = selected(queries, [widened(k) for k in keys], widened(value), spans,
+                                                   combine, hooks, places)
+        scale = queries[0].shape[-1] ** -0.5 if scale is None else scale
+    else:
         raise ValueError(f"a step's products combine by SUM or a Banded selection, not {combine!r}")
-    # The keys' and the value's copies laid out wide and their gradients handed back unrounded, each
-    # computed in its own dtype (`attention_route.attend`'s `operand_dtypes`), so each sums its copies' and
-    # rounds once; the queries as they come.
-    dtypes = (jnp.result_type(*keys), value.dtype)
-    # Widened, never narrowed, to the call's accumulation before their copies are made: fp32 at least, the
-    # call's widest where it is wide (an fp64 query's call takes fp16 values to fp64), so two copies'
-    # cotangents past fp32 (`±2^129`) sum where the call computes before any rounds (train 1461's review);
-    # its hook's sides too where the call is wide (`selected`).
-    widest = _wide(*queries, *keys, value, hooks=hooks) or jnp.dtype(jnp.float32)
-
-    def widened(operand):
-        return operand.astype(jnp.promote_types(operand.dtype, widest))
-
-    query, key, value, spans, hooks = selected(queries, [widened(key) for key in keys], widened(value), spans,
-                                               combine, hooks, places)
-    scale = queries[0].shape[-1] ** -0.5 if scale is None else scale
     wide = _wide(query, key, value, hooks=hooks)
     if wide is not None:
-        return _widely(query, key, value, spans, hooks, scale, wide, rounded_to=dtypes[1])
+        return _widely(query, key, value, spans, hooks, scale, wide,
+                       rounded_to=None if dtypes is None else dtypes[1])
     return attention_route.attend(query, key, value, spans, hooks, scale=scale, natural=natural,
                                   accurate=accurate, operand_dtypes=dtypes)
 
@@ -150,8 +148,7 @@ def attend(queries: Sequence[jax.Array], keys: Sequence[jax.Array], value: jax.A
 def _wide(*operands, hooks: Hooks | None = None) -> jnp.dtype | None:
     """The dtype a call computes in where its operands or its score hook's sides are wider than fp32
     (x64's), their widest, which the template's arithmetic in XLA ops takes (`_widely`): the route's
-    mainloops multiply and sum in fp32, which tied the logits `2^24` and `2^24 + 1` (train 1427's review);
-    None for any other call."""
+    mainloops multiply and sum in fp32, which ties logits `2^24` and `2^24 + 1`; None for any other call."""
     sides = () if hooks is None else [side.value for side in hooks.score.sides]
     floating = [x for x in (*operands, *sides) if jnp.issubdtype(x.dtype, jnp.floating)]
     widest = jnp.dtype(jnp.result_type(*floating)) if floating else None
@@ -163,10 +160,10 @@ def _widely(query, key, value, spans: KeySpans, hooks: Hooks | None, scale: floa
     """A wide call on the template's arithmetic in XLA ops at its dtype `wide` (`_wide`), forward and
     backward (`reference`): its query and key under their prologues at their own dtypes first
     (`prologues_taken`: a prologue sees its operand's dtype), then the query taken to `wide`, so the
-    softmax's dtype is the call's, not the query's alone (an fp32 query over fp64 keys tied the logits
-    `2^24` and `2^24 + 1`); its output in the query's own dtype. Values a Banded call widened for its copies'
+    softmax's dtype is the call's, not the query's alone (an fp32 query over fp64 keys ties logits `2^24`
+    and `2^24 + 1`); its output in the query's own dtype. Values a Banded call widened for its copies'
     gradients weigh at their own dtype, `rounded_to` (the route's `operand_dtypes`): fp16 values under fp64
-    logits `[0, -18]` read 0, where weighed at fp32 they read 1.52e-8 (train 1444's review)."""
+    logits `[0, -18]` read 0, where weighed at fp32 they read 1.52e-8."""
     taken, key, hooks = prologues_taken(query, key, hooks)
     return reference(taken.astype(wide), key, value, spans, hooks, scale=scale,
                      rounded_to=rounded_to).astype(query.dtype)
@@ -227,7 +224,7 @@ def _banded_spans(spans: KeySpans, combine: Banded, places: jax.Array | None) ->
                      within(moved_places(place, bands[p - 1] + 1), after)]
         lo = jnp.concatenate([side[0] for side in sides], axis=-1)
         hi = jnp.concatenate([side[1] for side in sides], axis=-1)
-        copies.append((lo + p * count, hi + p * count, p * count))
+        copies.append((lo + p * count, hi + p * count))
     lo = jnp.concatenate([copy[0] for copy in copies], axis=-1)
     hi = jnp.concatenate([copy[1] for copy in copies], axis=-1)
     # Runs disjoint and in order (`KeySpans`): an empty one held at the end of those before it.
@@ -243,8 +240,8 @@ def _copied_hooks(hooks: Hooks, products: int, count: int, *, wide: jnp.dtype | 
     """`hooks` over the keys' `products` copies (`selected`): its score hook given each key's own index, a
     copy's taken back to its key's (`k % count`), in every mainloop and derivative alike; a KEY or TILE
     parameter once a copy, a dropping call's draw at each copy's keys' own places. Read off the hook's
-    program at one tile, a shape-dependent hook reading its keys' indices at another passed unseen and was
-    read at its copy's index (train 1362's F1)."""
+    program at one tile, a shape-dependent hook reading its keys' indices at another would otherwise pass
+    unseen and read its copy's index."""
     for side in hooks.score.sides:
         if kind_of(side) is Kind.BAND:
             raise ValueError("a band's parameters hold each query's keys about it, which a selected call's "
@@ -254,8 +251,7 @@ def _copied_hooks(hooks: Hooks, products: int, count: int, *, wide: jnp.dtype | 
     # A side along the keys once a copy, at the dtype the kernels compute it in (`kept_value`), so its
     # copies' gradients sum before they round to its own (a 16-bit bias's near and far terms each past its
     # largest, summing to 0); a wide call's at the call's accumulation, `wide` (an fp64 bias of
-    # `-(2^24 + 1)` kept, an fp32 one's copies' cotangents past fp32 summed before they round, train
-    # 1472's review).
+    # `-(2^24 + 1)` kept, an fp32 one's copies' cotangents past fp32 summed before they round).
     def kept(value):
         if wide is not None and jnp.issubdtype(value.dtype, jnp.floating):
             return value.astype(jnp.promote_types(value.dtype, wide))

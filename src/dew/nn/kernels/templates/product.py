@@ -90,12 +90,9 @@ def declared(compute: Dtype, precision: PrecisionLike, *, outputs: tuple = (),
 def promoted(*, above: bool, outputs: tuple) -> bool:
     """Whether a product promotes each depth step's partial apart (`exact_sums`): where an output is fp32,
     whose sums a 16-bit output's one rounding hides, and the product is asked above the default precision
-    (`above`). At the default precision a 16-bit product's fp32 sums are the tensor cores' own, as cuBLAS's
-    are: a dense kernel gradient's tensor-core sums were 0.98-1.00 of XLA's (cuBLAS's) RMS error from
-    float64 at 8192 tokens and at depths of 128 to 2048 on an A100 and an H100 (M-EM-3), where its exact
-    sums, 40 to 60 times closer to float64 than the reference, cost an H100 1.10-2.06x their time (W124) and
-    an A100 the 128 x 128 tile; row 4331's premise (M-NS-1: 1.661x XLA's error at depth 128, 3.88x at 512)
-    did not reproduce. An underfilled wave's split of the contraction (`gemm.pricing.best_splits`)
+    (`above`). At the default precision a 16-bit product's fp32 sums stay in the tensor cores, as cuBLAS's
+    do, matching cuBLAS's accumulation error relative to float64 without the speed and tile-size overhead of
+    `exact_sums` (row 4331). An underfilled wave's split of the contraction (`gemm.pricing.best_splits`)
     shortens each sum as cuBLAS's split-K does. An FP8 product promotes apart whatever its outputs
     (`declared`)."""
     return above and jnp.dtype(jnp.float32) in {jnp.dtype(dtype) for dtype in outputs}

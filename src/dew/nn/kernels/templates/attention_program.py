@@ -161,8 +161,7 @@ def dq_sums(formed: Callable, q: jax.Array, do: jax.Array, m: jax.Array, anchor:
         state, (weights, cotangents) = forms.step(state, tiles, product=dot, outputs=(3, 4),
                                                   stepped=accurate_sums(dot) if accurate else None)
         if not accurate:
-            sums, _ = gradient.dq_rows(sums, weights, cotangents, slopes, seen, kinds=score_kinds,
-                                       summed=summed)
+            sums = gradient.dq_rows(sums, weights, cotangents, slopes, seen, kinds=score_kinds, summed=summed)
             return state, sums
         k_tile = tiles["k"]
         sums, _, issued = gradient.dq_issued(sums, weights, cotangents, slopes, seen, k_tile.dtype, total,

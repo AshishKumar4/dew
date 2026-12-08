@@ -733,10 +733,11 @@ def _reduced(mnemonic: str, places: np.ndarray | None, running: np.ndarray, issu
     L2 requests, a warp's distinct 32-byte sectors (`SECTOR`) its `running` lanes' bytes from `places` reach
     (a lane's place up to a term every lane holds alike, which the count takes as a whole number of sectors:
     a buffer's base, a tile's origin at whole rows), by its width a lane (`Work.global_reductions` where a
-    lane reduces a 32-bit word or less, a scalar's or a packed pair's; `Work.pair_reductions` two words,
-    `.v2`; `Work.quad_reductions` four or more, `.v4`); its lanes' bytes once, an `atom`'s returned too
-    (`Work.device_bytes`); and its issue slots, which no unit's rate prices (`Work.control`). Raises
-    `Uncounted` where no lane's place is read (a register the block sets): its requests are the places'
+    lane reduces a 32-bit word or less, a scalar's or a packed pair's, those of sectors its lanes fill in
+    part `Work.partial_reductions` too; `Work.pair_reductions` two words, `.v2`; `Work.quad_reductions`
+    four or more, `.v4`); its lanes' bytes once, an `atom`'s returned too (`Work.device_bytes`); and its
+    issue slots, which no unit's rate prices (`Work.control`). Raises `Uncounted` where no lane's place
+    is read (a register the block sets): its requests are the places'
     alone. M-NA-66r-gh200's scalar adds of a wgmma accumulator's layout, two lanes' adjacent columns half a
     sector each, made 2.23G sectors of requests for its 35.7 GB, eight a warp's instruction, as this counts
     them, and M-NA-68p-gh200's `.v2.f32` adds eight a warp's instruction, whole sectors (row 14289)."""
@@ -755,12 +756,32 @@ def _reduced(mnemonic: str, places: np.ndarray | None, running: np.ndarray, issu
     held = [warp[taken] for warp, taken in zip(at, lanes, strict=True)]
     first = -int(places[running][0]) % width
     shifts = (0,) if aligned else range(first, first + SECTOR, width)
+    moved = width * float(running.sum()) * (2 if mnemonic.startswith("atom.") else 1)
+    if width <= 4:
+        # A word or less a lane lies in one sector: its requests, and of them the sectors its distinct words
+        # fill in part (`Work.partial_reductions`), the most of each any displacement makes (`cost.most`'s
+        # envelope, a bound).
+        words = [np.unique(starts) for starts in held if starts.size]
+        counts = [_filled(words, shift, width) for shift in shifts]
+        requests, partial = max(total for total, _ in counts), max(part for _, part in counts)
+        return Work(device_bytes=moved, control=issued, global_reductions=float(requests),
+                    partial_reductions=float(partial))
     requests = max(sum(len(np.union1d((starts + shift) // SECTOR, (starts + shift + width - 1) // SECTOR))
                        for starts in held if starts.size)
                    for shift in shifts)
-    moved = width * float(running.sum()) * (2 if mnemonic.startswith("atom.") else 1)
-    field = "global_reductions" if width <= 4 else "pair_reductions" if width <= 8 else "quad_reductions"
+    field = "pair_reductions" if width <= 8 else "quad_reductions"
     return dataclasses.replace(Work(device_bytes=moved, control=issued), **{field: float(requests)})
+
+
+def _filled(words: list, shift: int, width: int) -> tuple[int, int]:
+    """The 32-byte sectors (`SECTOR`) each warp's distinct `words`, `width` bytes each, displaced by `shift`
+    reach, summed over the warps, and how many of them the words fill only in part."""
+    requests = partial = 0
+    for warp in words:
+        _, filled = np.unique((warp + shift) // SECTOR, return_counts=True)
+        requests += filled.size
+        partial += int(np.count_nonzero(filled * width < SECTOR))
+    return requests, partial
 
 
 def _ptx_bytes(mnemonic: str) -> int:

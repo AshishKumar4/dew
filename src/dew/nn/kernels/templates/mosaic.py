@@ -58,7 +58,7 @@ from dew.nn.kernels.templates import (
 )
 from dew.nn.kernels.templates.cost import Stated
 from dew.nn.kernels.templates.product import Support
-from dew.nn.kernels.templates.rings import CLUSTER, Ref, besides, drain, loaded_once, released_once
+from dew.nn.kernels.templates.rings import CLUSTER, Ref, besides, drain, loaded_once, produced, released_once
 from dew.nn.kernels.templates.stores import Output, column_spans, written
 from dew.telemetry.instrumentation import MODEL_FLOPS
 
@@ -170,41 +170,21 @@ def checked(built: Callable, kernel: str, resident: int = 1, model_flops: int | 
 @dataclasses.dataclass(frozen=True)
 class Exchange:
     """A shared-memory block each of a program's consumers stages its share of and every consumer then
-    reads whole, a step at a time (FlashAttention 3's P and dS between its two MMA warpgroups at width 256):
-    its barriers (`Family.exchange`), `staged` arrived by each consumer once its share is staged, `read`
-    once its reads of the block are done. A step `claim`s the block (every consumer's reads of the last
-    step's done) only before it stages its share, past its own products, then `publish`es it and reads
-    the whole once every share is staged, then `release`s it; `open` frees the block before the first step.
-    `named`: its barriers named hardware ones (`Family.exchange`'s, a GPU's launch), which have no wait of
-    their own: a claim is the consumers' rendezvous at `read` (one BAR.SYNC; each arrives past its last
-    reads, so its completion is every consumer's reads done) and a publish theirs at `staged`, `open` and
-    `release` nothing, where shared barriers poll a phase in a loop each wait."""
+    reads whole, a step at a time (FlashAttention 3's P and dS between its two MMA warpgroups at width 256),
+    at its named barriers (`Family.exchange`'s), each a rendezvous of every consumer in one instruction
+    (`barrier.sync`). A step `claim`s the block before it stages its share, past its own products: the
+    consumers meet at `read`, each arriving past its last step's reads, so every consumer's reads of the
+    last step's block are done. It then `publish`es its share, the consumers meeting at `staged`, and reads
+    the whole."""
 
-    family: "Family"
     staged: Any
     read: Any
-    consumers: int
-    named: bool = False
-
-    def open(self) -> None:
-        if not self.named:
-            self.family.turn(self.read, self.consumers, wait=False)
 
     def claim(self) -> None:
-        if self.named:
-            plgpu.barrier_arrive_and_wait(self.read)
-        else:
-            self.family.turn(self.read, self.consumers, arrive=False)
+        plgpu.barrier_arrive_and_wait(self.read)
 
     def publish(self) -> None:
-        if self.named:
-            plgpu.barrier_arrive_and_wait(self.staged)
-        else:
-            self.family.turn(self.staged, self.consumers)
-
-    def release(self) -> None:
-        if not self.named:
-            self.family.turn(self.read, self.consumers, wait=False)
+        plgpu.barrier_arrive_and_wait(self.staged)
 
 
 _STAGING: contextvars.ContextVar[bool] = contextvars.ContextVar("staging", default=False)
@@ -1789,7 +1769,7 @@ class Transport[Allocated, Opened](abc.ABC):
                              "differ: each role its launch was sized by runs its own body")
         schedule = self.role_schedule(consumers, floor, joined)
         # The producer and the issuer one unit each, of no index (`handoffs.Schedule.run`'s).
-        units = {"producer": producer, "issuer": issuer}
+        units = {"producer": produced(producer), "issuer": issuer}
         bodies = {"consumer": consumer, **bodies,
                   **{name: lambda index, body=body: body() for name, body in units.items()}}
         return schedule.run(exclusive=exclusive, static="consumer" if static_consumers else None,
@@ -1807,7 +1787,7 @@ class Transport[Allocated, Opened](abc.ABC):
     def streams(self, blocks: dict, stages: int, consumers: int,
                 multicast: tuple[str, ...] = (), swizzles: dict[str, int] | None = None,
                 copies: dict[str, int] | None = None, gathered: tuple[str, ...] = (),
-                joined: tuple[str, ...] = ()) -> Allocated:
+                joined: tuple[str, ...] = (), depths: dict[str, int] | None = None) -> Allocated:
         """The scoped allocations of a stream of each `blocks[name]` `(shape, dtype)` in `stages` slots read
         by `consumers` (`opened` once scoped), each stream `multicast` names one the programs of a cluster
         share, loaded once between them (`kernel`'s `cluster`), each `swizzles` names staged at its swizzle
@@ -1816,7 +1796,7 @@ class Transport[Allocated, Opened](abc.ABC):
         family that gathers rows alone, `gathers_rows`), and the streams `joined` names one barrier pair
         between them where a family's producer loads them by TMA a step at a time (`rings.joined`: sm90's);
         a family loading otherwise (cp.async's, a TPU's DMAs, tcgen05's rings its products release) holds a
-        pair a stream."""
+        pair a stream; a stream `depths` names in that many slots instead (sm90's, else `rings.one_depth`)."""
 
     @abc.abstractmethod
     def opened(self, allocated: Allocated, views: dict | None = None) -> Opened:
@@ -2034,9 +2014,7 @@ class Transport[Allocated, Opened](abc.ABC):
         past every other named barrier it allocates, so no two of a kernel's users share one, within the
         block's 16), whose turn arrives and waits in one instruction; else `meeting`'s shared ones (an
         interpreted launch's)."""
-        if named:
-            return plgpu.CtaBarrier(num_arrivals=consumers, num_barriers=2)
-        return self.meeting(consumers)
+        return plgpu.CtaBarrier(num_arrivals=consumers, num_barriers=2) if named else self.meeting(consumers)
 
     def meet(self, halves) -> None:
         """The two consumers wait for each other at `halves` (`meeting`'s), two barriers in turn: neither
@@ -2060,13 +2038,12 @@ class Transport[Allocated, Opened](abc.ABC):
         if consumers > 1 and wait:
             plgpu.barrier_wait(schedule)
 
-    def exchange(self, consumers: int, *, named: bool = False) -> list:
-        """An exchange's allocations (`Exchange`): its two barriers of `consumers` arrivals each, its staged
-        tiles' and its reads': named hardware ones where `named` (a GPU's launch: `plgpu.CtaBarrier`, which
-        the lowering numbers past every other named barrier of the kernel), else `schedule`'s."""
-        if named:
-            return [plgpu.CtaBarrier(num_arrivals=consumers), plgpu.CtaBarrier(num_arrivals=consumers)]
-        return [self.schedule(consumers), self.schedule(consumers)]
+    def exchange(self, consumers: int) -> list:
+        """An exchange's allocations (`Exchange`), which its launch scopes and its price counts alike: its
+        staged tiles' and its reads' named hardware barriers of `consumers` arrivals each (`plgpu.CtaBarrier`,
+        no byte of shared memory, which the lowering numbers past every other named barrier of the kernel
+        and the interpreter meets as it does a shared barrier's arrival and wait)."""
+        return [plgpu.CtaBarrier(num_arrivals=consumers), plgpu.CtaBarrier(num_arrivals=consumers)]
 
     def output_staging(self, outputs: tuple, consumers: int, chunks: tuple[int, int] | None = None, *,
                        whole: bool = False) -> list:
@@ -2141,10 +2118,14 @@ class Transport[Allocated, Opened](abc.ABC):
     def added(self, value: jax.Array, view, interpret: bool, *, smem, pending: int = 0) -> None:
         """`value` added into its view (fp32, in global memory) through `smem` (a chunk of its columns at a
         time where `smem` is narrower, `chunked`), atomically against every other role's adds into it;
-        interpreted, a read and a write of the view, atomic against other
-        programs' alone (the interpreter runs a program's roles at once and a grid's programs in turn).
-        `smem` is written once at most `pending` of the program's earlier adds may still be reading theirs
-        (each through a buffer of its own: a caller's slots of a stage in turn), 0 its own add's last."""
+        interpreted, a read and a write of the view, atomic against other programs' alone (the interpreter
+        runs a program's roles at once and a grid's programs in turn). `smem` (`added_staging`'s) is written
+        once at most `pending` of the program's earlier adds may still be reading theirs (each through a
+        buffer of its own: a caller's slots of a stage in turn), 0 its own add's last."""
+
+    def added_staging(self, shape: tuple[int, ...]):
+        """A scoped fp32 staging of `shape` for `added`'s adds into global memory: the family's own."""
+        return self.staged_memory(shape, jnp.float32)
 
     def partials_ready(self, shape: tuple[int, ...], interpret: bool):
         """The semaphores of `shape` a tile's partials are signalled on across programs (`fixed_up`); none

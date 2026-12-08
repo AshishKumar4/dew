@@ -1,8 +1,8 @@
-"""The attention backward's declared algebra (theme A's declarations, docs/design/algebra.md §6.9) and its
-derived forms, which its mainloops compute by: a backward tile's softmax cotangents
-(`softmax_cotangents`, `derived_cotangents`), each mainloop's backward launch's, and the whole backward's
-gradients walked over key or query tiles (`softmax_gradients`, `backward_declaration`, `derived_backward`).
-The template's own forms are `attention_algebra`'s."""
+"""The attention backward's declared algebra (docs/design/algebra.md §6.9) and its derived forms, which its
+mainloops compute by: a backward tile's softmax cotangents (`softmax_cotangents`, `derived_cotangents`),
+each mainloop's backward launch's, and the whole backward's gradients walked over key or query tiles
+(`softmax_gradients`, `backward_declaration`, `derived_backward`). The template's own forms are
+`attention_algebra`'s."""
 
 import functools
 
@@ -15,42 +15,49 @@ from dew.nn.kernels.templates.attention import REFERENCE_PRECISION
 from dew.nn.precision import float32_einsum
 
 
+def _per_query(x, keys_first: bool):
+    return x[None, :] if keys_first else x[:, None]
+
+
+def _softmax_weights(logits, peak, total, *, keys_first: bool = False,
+                     how: algebra.Recompute = algebra.PLAIN, accurate: bool = False,
+                     inverted: bool = False):
+    """Return `(e, weights, over)` for `softmax_weights` and `softmax_cotangents`."""
+    e = gradient.below(logits, _per_query(peak if accurate or inverted else gradient.safe_peak(peak),
+                                          keys_first), how, safe=not accurate)
+    over = _per_query(total if inverted else 1.0 / jnp.where(total == 0, 1.0, total), keys_first)
+    return e, e * over, over
+
+
 def softmax_weights(logits, peak, total, *, keys_first: bool = False,
                     how: algebra.Recompute = algebra.PLAIN, accurate: bool = False,
                     inverted: bool = False):
     """A backward tile's unnormalized and normalized attention weights (`softmax_cotangents`'s first half):
     depends on `logits`, `peak`, and `total` alone, so `S`'s softmax can run while `dP = dO Vᵀ` is in
-    flight (`attention_mosaic_fused._overlapped_fused_step`, row 5272). When `inverted` is True, `peak` is
+    flight (`attention_mosaic_fused._overlapped_fused_step`). When `inverted` is True, `peak` is
     already sanitized (`gradient.safe_peak` in the fast form) and `total` is already `1 / where(total == 0,
     1, total)`, hoisted out of query-walked inner loops."""
-    def per_query(x):
-        return x[None, :] if keys_first else x[:, None]
-
-    e = gradient.below(logits, per_query(peak if accurate or inverted else gradient.safe_peak(peak)), how,
-                       safe=not accurate)
-    over = per_query(total if inverted else 1.0 / jnp.where(total == 0, 1.0, total))
-    return e, e * over
+    e, weights, _ = _softmax_weights(logits, peak, total, keys_first=keys_first, how=how,
+                                     accurate=accurate, inverted=inverted)
+    return e, weights
 
 
 def softmax_from_weights(weights, products, anchor, delta, seen=None, at_anchor=None, *,
                          keys_first: bool = False):
     """Undropped fast-form score cotangents from normalized `weights` and `dP` (`products`)
-    (`softmax_cotangents`'s second half, runnable while `dV = Pᵀ dO` is in flight, row 5272)."""
-    def per_query(x):
-        return x[None, :] if keys_first else x[:, None]
-
-    centred = products - per_query(anchor)
+    (`softmax_cotangents`'s second half, runnable while `dV = Pᵀ dO` is in flight)."""
+    centred = products - _per_query(anchor, keys_first)
     if at_anchor is not None:
         # Only dP_c - c is identically zero. Its score cotangent still includes -p_c * (D - c).
         centred = jnp.where(at_anchor, 0.0, centred)
-    cotangents = weights * (centred - per_query(delta))
+    cotangents = weights * (centred - _per_query(delta, keys_first))
     return gradient.where_seen(seen, cotangents, 0.0)
 
 
 def softmax_cotangents(logits, products, peak, total, anchor, delta, keep=None, seen=None, at_anchor=None,
                        *, keys_first: bool = False, how: algebra.Recompute = algebra.PLAIN,
                        accurate: bool = False, inverted: bool = False):
-    """A backward tile's softmax algebra (theme A's tile declaration, `derived_cotangents`): each query's
+    """A backward tile's softmax algebra (`derived_cotangents`): each query's
     unnormalized weights `e = exp(s - m)` from its `logits` (the hooked, scaled logits the template forms,
     natural, -inf where unseen) at its maximum `peak` (at least the least finite where it saw nothing), those
     weights over its denominator `total` (`T`, 1 where it saw nothing), and its score cotangents
@@ -62,38 +69,29 @@ def softmax_cotangents(logits, products, peak, total, anchor, delta, keep=None, 
     template's own `gradient.below`: raw products' difference scaled after it, an exact largest weight of 1),
     the fast form's maximum safe where a query saw nothing (`gradient.safe_peak`); the `accurate` form's
     maximum taken as given and its anchor key's own `dP - c` exactly 0 where `at_anchor` marks it."""
-    def per_query(x):
-        return x[None, :] if keys_first else x[:, None]
-
-    e, weights = softmax_weights(logits, peak, total, keys_first=keys_first, how=how, accurate=accurate,
-                                 inverted=inverted)
+    e, weights, over = _softmax_weights(logits, peak, total, keys_first=keys_first, how=how,
+                                        accurate=accurate, inverted=inverted)
     if not accurate and keep is None and at_anchor is None:
         return e, weights, softmax_from_weights(weights, products, anchor, delta, seen, keys_first=keys_first)
-    over = per_query(total if inverted else 1.0 / jnp.where(total == 0, 1.0, total))
     # The dropped products rounded once before any centre reads them (`gradient.dropped_products`), as the
     # mainloop's dropout centre takes them: where kept products agree its D is exactly their product.
     dropped = gradient.dropped_products(products, keep)
-    about = dropped - per_query(anchor)
+    about = dropped - _per_query(anchor, keys_first)
     if at_anchor is not None:
         about = jnp.where(at_anchor, 0.0, about)
-    # Each mainloop's hand form's order: Mosaic's fast form takes its cotangents from the weights it forms
-    # anyway (FlashAttention's order, 16 multiplies a tile fewer on the fused dK/dV launch,
-    # ET-CONFLICTS-h100); a form that holds its anchor (portable's and Triton's, the accurate form) scales
-    # each cotangent before the denominator, so a weight below float32's least subnormal (e times 1/T) is no
-    # zero where its cotangent is not (the fp32 small-weight edge, 2.77e7 times the reference's error).
-    cotangents = (e * ((about - per_query(delta)) * over) if accurate or at_anchor is not None
-                  else weights * (about - per_query(delta)))
+    # Fast Mosaic reuses normalized `weights` (FlashAttention's order); anchored/accurate forms scale by
+    # `over` after subtracting `delta` so subnormal weights `e / T` do not underflow non-zero cotangents.
+    cotangents = (e * ((about - _per_query(delta, keys_first)) * over) if accurate or at_anchor is not None
+                  else weights * (about - _per_query(delta, keys_first)))
     if keep is not None:
-        # A dropping row's centred products, each at most twice its largest (`dP - c` and `D - c` of one
-        # range), at a quarter and taken back after their weight, where unscaled they pass fp32's largest:
-        # products of ±5 2^125 about one another overflowed where dQ is 9.2e37 (the base review of
-        # e2b671ce9, F1).
+        # Guard against fp32 overflow in `(dP - c) - (D - c)` on dropped rows by retrying at 1/4 scale.
         quarter = 0.25
-        centred = dropped * quarter - per_query(anchor * quarter)
+        centred = dropped * quarter - _per_query(anchor * quarter, keys_first)
         if at_anchor is not None:
             centred = jnp.where(at_anchor, 0.0, centred)
-        quartered = (e * ((centred - per_query(delta * quarter)) * over) if accurate or at_anchor is not None
-                     else weights * (centred - per_query(delta * quarter)))
+        quartered = (e * ((centred - _per_query(delta * quarter, keys_first)) * over)
+                     if accurate or at_anchor is not None
+                     else weights * (centred - _per_query(delta * quarter, keys_first)))
         cotangents = jnp.where(algebra.finite(cotangents), cotangents, quartered * 4.0)
     return e, weights, gradient.where_seen(seen, cotangents, 0.0)
 
@@ -118,7 +116,7 @@ def derived_cotangents(keys_first: bool, dropped: bool, masked: bool, how: algeb
 @functools.cache
 def derived_weights(keys_first: bool, how: algebra.Recompute = algebra.PLAIN,
                     accurate: bool = False, inverted: bool = False) -> Derived:
-    """Derived form of `softmax_weights` (`derived_cotangents`'s first half, row 5272)."""
+    """Derived form of `softmax_weights` (`derived_cotangents`'s first half)."""
     tile = ("keys", "rows") if keys_first else ("rows", "keys")
     axes = {"logits": tile, "peak": ("rows",), "total": ("rows",)}
     declared = functools.partial(softmax_weights, keys_first=keys_first, how=how, accurate=accurate,
@@ -129,7 +127,7 @@ def derived_weights(keys_first: bool, how: algebra.Recompute = algebra.PLAIN,
 
 @functools.cache
 def derived_from_weights(keys_first: bool, masked: bool, *, anchored: bool = False) -> Derived:
-    """Derived form of `softmax_from_weights` (`derived_cotangents`'s second half, row 5272)."""
+    """Derived form of `softmax_from_weights` (`derived_cotangents`'s second half)."""
     tile = ("keys", "rows") if keys_first else ("rows", "keys")
     axes = {"weights": tile, "products": tile, "anchor": ("rows",), "delta": ("rows",),
             **({"seen": tile} if masked else {}), **({"at_anchor": tile} if anchored else {})}
@@ -140,19 +138,16 @@ def derived_from_weights(keys_first: bool, masked: bool, *, anchored: bool = Fal
 def softmax_gradients(logits, q, k, values, dout, peak, total, anchor, delta, slope=None, seen=None,
                       keep=None, at_anchor=None, *, scale: float, how: algebra.Recompute = algebra.PLAIN,
                       accurate: bool = False, normalized_values: bool = False):
-    """Attention's gradients from its residuals, whole (theme A's backward declaration,
-    `backward_declaration`): each tile's weights and score cotangents (`softmax_cotangents`) with
-    `dP = dO Vᵀ`, the cotangents through the score hook by its `slope` (its derivative, `scored`) where a hook
-    reads the logits, each masked where the tile's queries do not see its keys (`seen`: an empty query's
-    product, or a padded query's hook derivative, need not be finite), and the queries', keys' and values'
-    gradients their products at `scale` (dV from the dropped unnormalized weights against `dO / T`,
-    `value_weights`' order; with `normalized_values`, bf16's, the dropped normalized weights against `dO`
-    as it is, FlashAttention's order, which holds no `dO / T` tile beside the step's: a Pallas-Triton dK/dV
-    walk's shared memory 93,696 bytes against its hand form's 73,728 at width 64 on an sm86, dd-tsm), each
-    product Dew's (`float32_einsum`), the `accurate` form's cotangents where it asks
-    (`softmax_cotangents`). Returns dQ, dK, dV, and each tile's unnormalized weights and score
-    cotangents, which the template's hook parameters and D's refinement read (`gradient.pulled`,
-    `dq_rows`)."""
+    """Attention's gradients from its residuals, whole (`backward_declaration`): each tile's weights and score
+    cotangents (`softmax_cotangents`) with `dP = dO Vᵀ`, the cotangents through the score hook by its `slope`
+    (its derivative, `scored`) where a hook reads the logits, each masked where the tile's queries do not see
+    its keys (`seen`: an empty query's product, or a padded query's hook derivative, need not be finite), and
+    the queries', keys' and values' gradients their products at `scale` (dV from the dropped unnormalized
+    weights against `dO / T`, `value_weights`' order; with `normalized_values`, bf16's, the dropped normalized
+    weights against `dO` as it is, FlashAttention's order, which avoids holding a `dO / T` tile), each product
+    Dew's (`float32_einsum`), the `accurate` form's cotangents where it asks (`softmax_cotangents`). Returns
+    dQ, dK, dV, and each tile's unnormalized weights and score cotangents, which the template's hook
+    parameters and D's refinement read (`gradient.pulled`, `dq_rows`)."""
     products = float32_einsum("qd,kd->qk", dout, values, precision=REFERENCE_PRECISION,
                               preferred_element_type=jnp.float32)
     e, weights, ds = softmax_cotangents(logits, products, peak, total, anchor, delta, keep, seen, at_anchor,
@@ -163,8 +158,7 @@ def softmax_gradients(logits, q, k, values, dout, peak, total, anchor, delta, sl
     scaled = (ds if slope is None else gradient.pulled(ds, (slope,), seen, ())[0]) * scale
     if normalized_values:
         # bf16's normalized weights narrowed, as the reference rounds its probabilities and every tensor-core
-        # mainloop's dV takes them (`algebra.value_weights`): held in fp32, a weight within an ulp of 1 kept
-        # its distance from 1 that the reference's rounds away (row 6302: 130 ulps of dV).
+        # mainloop's dV takes them (`algebra.value_weights`), matching the reference's bf16 rounding near 1.
         held = weights if keep is None else weights * keep
         values_operands = (held.astype(dout.dtype) if dout.dtype == jnp.bfloat16 else held), dout
     else:
@@ -193,7 +187,7 @@ def derived_backward(scale: float, walked: str, hooked: bool = False, dropped: b
 def backward_declaration(*, scale: float, walked: str, hooked: bool = False, dropped: bool = False,
                          how: algebra.Recompute = algebra.PLAIN, accurate: bool = False,
                          anchored: bool = False, normalized_values: bool = False):
-    """Attention's backward as theme A's declaration (`softmax_gradients`), walked over its key tiles
+    """Attention's backward declaration (`softmax_gradients`), walked over its key tiles
     (`walked="keys"`, queries first: dQ the walk's sum, dK and dV each tile's own) or its query tiles
     (`"rows"`, keys first: dK and dV the walk's sums, dQ each tile's own), from the forward's natural
     residual rows and its D and the tile's mask, its hook's slopes an operand where a score hook reads the

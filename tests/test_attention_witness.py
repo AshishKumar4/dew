@@ -9,10 +9,7 @@ the same checks in the native certificates' flow (tests/test_native_certificates
 
 import pytest
 from attention_witness import (
-    BACKWARD_FAULTS,
-    FAULTS,
     FORMS,
-    TWO_LAUNCH_FAULTS,
     assert_backward_faults_refused,
     assert_faults_refused,
     assert_two_launches_held_to_their_own_d,
@@ -26,21 +23,20 @@ def test_each_stored_state_and_the_output_lie_in_their_step_enclosures(form, see
     assert_witnessed(seed, form, interpret=True)
 
 
-@pytest.mark.parametrize("fault", FAULTS)
-def test_each_fault_is_refused_at_its_elements(fault):
-    assert_faults_refused(interpret=True, faults=(fault,))
+def test_each_fault_is_refused_at_its_elements():
+    """Every forward fault refused on the deduplicated interpreted launches (`assert_faults_refused`)."""
+    assert_faults_refused(interpret=True)
 
 
-@pytest.mark.parametrize("fault", [None, *TWO_LAUNCH_FAULTS], ids=["held", *TWO_LAUNCH_FAULTS])
-def test_two_launches_are_held_to_their_own_refined_d(fault, with_deterministic_ops):
-    """Two launches' gradients held to their own schedule, and each fault of them refused, as the fused
-    launch's (its D and denominator) at dK, apart (`attention_witness.TWO_LAUNCH_FAULTS`)."""
-    assert_two_launches_held_to_their_own_d(interpret=True, held=fault is None,
-                                            faults=() if fault is None else (fault,))
+def test_two_launches_are_held_to_their_own_refined_d(with_deterministic_ops):
+    """Two launches' gradients held to their own schedule, and each fault of them refused on that single
+    interpreted launch (`attention_witness.TWO_LAUNCH_FAULTS`)."""
+    assert_two_launches_held_to_their_own_d(interpret=True)
 
 
-@pytest.mark.parametrize("fault", BACKWARD_FAULTS)
-def test_each_backward_fault_is_refused_at_its_elements(fault):
-    assert_backward_faults_refused(interpret=True, faults=(fault,))
+def test_each_backward_fault_is_refused_at_its_elements():
+    """Every backward fault refused on the deduplicated interpreted launches
+    (`assert_backward_faults_refused`)."""
+    assert_backward_faults_refused(interpret=True)
 
 

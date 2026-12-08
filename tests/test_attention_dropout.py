@@ -335,8 +335,8 @@ def _mosaic_gradients(spans, hooks):
 def test_a_mosaic_dropping_backwards_kept_anchor_keeps_its_tiny_product():
     """A bf16 Mosaic call interpreted for an H100 at logits -0.5 and 0, dropout at rate 1 - 2^-53 keeping
     only the anchor, whose value is 2^-126 under a dO of 2^-40. Its product 2^-166 needs the power of 2^53
-    before the contraction (`attention_gradient.split_delta`), or dQ's second coordinate is -6.86e-36
-    instead of +1.13e-35 (the base review of 6a57b66de, F1). In the score cotangents the anchor's
+    before the contraction (`attention_gradient.split_delta`), or dQ's second coordinate has the wrong sign
+    instead of +1.13e-35. In the score cotangents the anchor's
     self-difference is exactly zero even though the tile's unscaled product rounds to zero, or the
     anchor's key gradient has the wrong sign. Both gradients are on par with the reference (check 1)."""
     words = jnp.asarray([3181759654, 0], jnp.uint32)
@@ -372,18 +372,15 @@ def _walked(spans, hooks, training: bool, mainloop: str = "portable", **options)
     return walked
 
 
-@pytest.mark.parametrize("mainloop", WALKS)
-@pytest.mark.parametrize("training", [False, True], ids=["inference", "training"])
 @pytest.mark.parametrize(("weight", "multiplier"), [(0.4999, 3.00085), (0.5002, 2.9998)],
                          ids=["rounded-at-its-reach", "rounded-with-its-multiplier"])
-def test_an_fp16_kept_weight_near_fp16s_largest_keeps_its_output_finite(weight, multiplier, training,
-                                                                        mainloop):
+def test_an_fp16_kept_weight_near_fp16s_largest_keeps_its_output_finite(weight, multiplier):
     """Two fp16 keys at logits 0 and log(`weight`), the first dropped and the second kept at the multiplier
     z, values 0 and fp16's largest: the output z w 65504 / (1 + w), 65513.82 and 65517.09, is below the
     65520 that rounds to inf, finite and on par with the reference (check 1) on both walks of each mainloop
     (`WALKS`), where one fp16
-    rounding of the kept weight put it past: at the multiplier's reach of 4, 4w to 2 (the base review of
-    70c1aa096, F1); with the multiplier, z w to 1.500977 (row 9505). The logit is two fp16 entries of the
+    rounding of the kept weight would push it past (at the multiplier's reach of 4, `4w` rounds to 2; with the
+    multiplier, `z w` rounds to 1.500977). The logit is two fp16 entries of the
     key, their sum in fp32 log(`weight`)."""
     rate = 1.0 - 1.0 / multiplier
     words = first_seed(rate, 2, lambda kept: not bool(kept[0]) and bool(kept[1]))
@@ -395,11 +392,15 @@ def test_an_fp16_kept_weight_near_fp16s_largest_keeps_its_output_finite(weight, 
     value = jnp.zeros((1, 2, 1, 8), jnp.float16).at[0, 1].set(jnp.finfo(jnp.float16).max)
     spans, hooks = template.spans(1, 2, 1), hooked(words, 1, 1, rate)
 
-    walked = _walked(spans, hooks, training, mainloop, scale=1.0)
-    assert_as_exact(walked, lambda query, key, value: template.reference(query, key, value, spans, hooks,
-                                                                         scale=1.0),
-                    lambda seed: (query, key, value), "an fp16 kept weight near fp16's largest",
-                    seeds=FEWEST_SEEDS)
+    arms = {f"{mainloop}-{'training' if training else 'inference'}":
+            _walked(spans, hooks, training, mainloop, scale=1.0)
+            for mainloop in WALKS for training in (False, True)}
+    names = tuple(arms)
+    assert_as_exact(
+        lambda *qkv: {name: fn(*qkv) for name, fn in arms.items()},
+        lambda query, key, value: dict.fromkeys(
+            names, template.reference(query, key, value, spans, hooks, scale=1.0)),
+        lambda seed: (query, key, value), "an fp16 kept weight near fp16's largest", seeds=FEWEST_SEEDS)
 
 
 def _anchor_below_least_subnormal():
@@ -416,9 +417,7 @@ def _anchor_below_least_subnormal():
     return spans, hooks, (query, key, value)
 
 
-@pytest.mark.parametrize("mainloop", WALKS)
-@pytest.mark.parametrize("training", [False, True], ids=["inference", "training"])
-def test_a_kept_anchor_below_fp16s_least_subnormal_keeps_its_term(training, mainloop):
+def test_a_kept_anchor_below_fp16s_least_subnormal_keeps_its_term():
     """One fp16 query over a sink at 18 and two keys at logits -1 and 0, values 0 and 2^15, at a rate of
     1 - 2^-14 under a draw dropping the first key and keeping the second, the row's anchor: its weight e^-18
     is below fp16's least subnormal, its term times the multiplier 2^14 is not, so the output is about
@@ -426,9 +425,14 @@ def test_a_kept_anchor_below_fp16s_least_subnormal_keeps_its_term(training, main
     walk's split sums rounded the anchor's own weight to fp16 before the multiplier took it, 0 (the base
     review of 70c1aa096, F2; row 9506)."""
     spans, hooks, operands = _anchor_below_least_subnormal()
-    walked = _walked(spans, hooks, training, mainloop, scale=1.0)
-    assert_as_exact(walked, lambda query, key, value: template.reference(query, key, value, spans, hooks,
-                                                                         scale=1.0),
-                    lambda seed: operands, "a kept anchor below fp16's least subnormal", seeds=FEWEST_SEEDS)
+    arms = {f"{mainloop}-{'training' if training else 'inference'}":
+            _walked(spans, hooks, training, mainloop, scale=1.0)
+            for mainloop in WALKS for training in (False, True)}
+    names = tuple(arms)
+    assert_as_exact(
+        lambda *qkv: {name: fn(*qkv) for name, fn in arms.items()},
+        lambda query, key, value: dict.fromkeys(
+            names, template.reference(query, key, value, spans, hooks, scale=1.0)),
+        lambda seed: operands, "a kept anchor below fp16's least subnormal", seeds=FEWEST_SEEDS)
 
 
