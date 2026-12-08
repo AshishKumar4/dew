@@ -1,8 +1,9 @@
-"""The Mosaic GPU lowering of a split walk's merge (`merged.merged_padded`, row 9795): one launch on NVIDIA
+"""The Mosaic GPU lowering of a split walk's merge (`merged.merged_padded`): one launch on NVIDIA
 sm80+ GPUs reading the walk's padded slices in place, a program a (batch, query, key head) row and a block
 of its channels, zero shared memory and no warp shuffles. Its loads, stores and output hooks address each
 row's channels by one geometry (`_thread_col`, `_i64_offset`); the law it runs on them is `merged`'s."""
 
+import functools
 from collections.abc import Callable, Sequence
 
 import jax
@@ -31,24 +32,26 @@ def split_extra(extra: Sequence, output_kinds: tuple[Kind, ...]) -> tuple[tuple,
     return tuple(extra[:n_init]), tuple(extra[n_init:])
 
 
-def _tile_layout(tile_block: int):
-    """Thread-local slice axis, column-sharded channel axis (`tile_block >= 64` a power of two): zero SMEM
-    and zero warp shuffles for every reduction and halving tree along axis 0 (row 9795)."""
+@functools.lru_cache(maxsize=64)
+def _tile_layouts(tile_block: int):
+    """2D slice-by-channel layout (`tile_block >= 64` a power of two: zero SMEM and zero warp shuffles along
+    axis 0) and its 1D channel-sharded reduction along the leading slice axis."""
     warps = mgpu_fragments.WARPS_IN_WARPGROUP
     lanes = mgpu_fragments.WARP_SIZE
     if tile_block >= THREADS:
         tiling = mgpu_fragments.Tiling(((1, THREADS), (lanes,), (1,)))
-        return plgpu.Layout.TILED(tiling, warp_dims=(-3,), lane_dims=(-2,), vector_dim=-1)
-    tiling = mgpu_fragments.Tiling(((1, tile_block), (lanes,), (1,)))
-    return plgpu.Layout.TILED(
-        tiling, warp_dims=(mgpu_fragments.Replicated(warps // (tile_block // lanes)), -3),
-        lane_dims=(-2,), vector_dim=-1)
-
-def _tile_1d_layout(tile_layout):
-    """1D channel-sharded layout derived from `_tile_layout(block)` by reducing its leading slice axis."""
-    reduced = tile_layout.to_mgpu().reduce((0,))
-    return plgpu.Layout.TILED(reduced.tiling, warp_dims=reduced.warp_dims,
-                              lane_dims=reduced.lane_dims, vector_dim=reduced.vector_dim)
+        layout = plgpu.Layout.TILED(tiling, warp_dims=(-3,), lane_dims=(-2,), vector_dim=-1)
+    else:
+        tiling = mgpu_fragments.Tiling(((1, tile_block), (lanes,), (1,)))
+        layout = plgpu.Layout.TILED(
+            tiling, warp_dims=(mgpu_fragments.Replicated(warps // (tile_block // lanes)), -3),
+            lane_dims=(-2,), vector_dim=-1)
+    mgpu_layout = layout.to_mgpu()
+    assert isinstance(mgpu_layout, mgpu_fragments.TiledLayout)
+    reduced = mgpu_layout.reduce((0,))
+    layout_1d = plgpu.Layout.TILED(reduced.tiling, warp_dims=reduced.warp_dims,
+                                   lane_dims=reduced.lane_dims, vector_dim=reduced.vector_dim)
+    return layout, layout_1d
 
 def _gmem_ptr(ref):
     """Global-memory address-space-1 pointer to `ref`'s base."""
@@ -101,15 +104,14 @@ def _columns(tile_block: int, block: int, width: int, c_start, stride: int):
         yield ok, mgpu_arith.muli(mgpu_arith.extsi(i64, col), mgpu_utils.c(stride, i64))
 
 
-def _mgpu_load_chunk(padded_ref, stacked_ref, b, q, h, start, c_start, *, chunk: int, block: int,
-                     tile_block: int, slices: int, read_width: int, tile_layout):
-    """Predicated coalesced GMEM load of one `[chunk, tile_block]` output chunk (gated by each column's place
-    in the block and the row's `read_width`, `_columns`, and by `sl < slices`) and its replicated
-    `[chunk, tile_block]` maxima and totals (row 9795): its columns' validity of the block's start and the
-    thread's place, which a kernel's count reads lane by lane (`inline_work`)."""
-    scalar = plgpu.Layout.WG_SPLAT(())
-    out_ty = plgpu.ShapeDtypeStruct((chunk, tile_block), padded_ref.dtype, layout=tile_layout)
-    stat_ty = plgpu.ShapeDtypeStruct((chunk, tile_block), stacked_ref.dtype, layout=tile_layout)
+@functools.lru_cache(maxsize=256)
+def _load_chunk_body(chunk: int, block: int, tile_block: int, slices: int, read_width: int,
+                     p_spec: tuple[tuple[int, ...], str], s_spec: tuple[tuple[int, ...], str]):
+    """Cached `inline_mgpu` body for one `[chunk, tile_block]` slice chunk (gated by each column's place in
+    the block and `read_width` via `_columns`, and by `sl < slices`): partitioned by geometry and
+    operand shapes/dtypes so `inline_work.body_work` hits across passes while evicting with `lru_cache`."""
+    del p_spec, s_spec
+    p_mgpu = _tile_layouts(tile_block)[0].to_mgpu()
 
     def body(ctx, p_ref, s_ref, b_v, q_v, h_v, start_v, c_start_v):
         del ctx
@@ -123,7 +125,6 @@ def _mgpu_load_chunk(padded_ref, stacked_ref, b, q, h, start, c_start, *, chunk:
         p_row = _i64_offset((b_i, q_i, h_i), (p_strides[0], p_strides[2], p_strides[3]))
         p_zero = mgpu_arith.constant(p_elem, 0.0)
         p_vec = mgpu_ir.VectorType.get((1,), p_elem)
-        p_mgpu = tile_layout.to_mgpu()
         p_regs = np.empty(p_mgpu.registers_shape((chunk, tile_block)), dtype=object)
 
         s_elem = mgpu_ir.MemRefType(s_ref.type).element_type
@@ -156,30 +157,22 @@ def _mgpu_load_chunk(padded_ref, stacked_ref, b, q, h, start, c_start, *, chunk:
                 mgpu_fragments.FragmentedArray(_registers=m_regs, _layout=p_mgpu, _is_signed=None),
                 mgpu_fragments.FragmentedArray(_registers=t_regs, _layout=p_mgpu, _is_signed=None))
 
-    return plgpu.inline_mgpu(
-        arg_types=(mosaic.READ, mosaic.READ, *(scalar,) * 5),
-        return_type=(out_ty, stat_ty, stat_ty),
-    )(body)(padded_ref, stacked_ref, b, q, h, start, c_start)
+    return body
 
 
-def _mgpu_load_initial(init_m_ref, init_t_ref, init_acc_ref, b, h, q, c_start, *, block: int,
-                       tile_block: int, width: int, tile_1d):
-    """Predicated GMEM load of one row's `Initial` state (`[tile_block]` acc, replicated m and total)."""
-    scalar = plgpu.Layout.WG_SPLAT(())
-    acc_ty = plgpu.ShapeDtypeStruct((tile_block,), init_acc_ref.dtype, layout=tile_1d)
-    stat_ty = plgpu.ShapeDtypeStruct((tile_block,), init_m_ref.dtype, layout=tile_1d)
+@functools.lru_cache(maxsize=256)
+def _load_initial_body(block: int, tile_block: int, width: int, m_spec: tuple[tuple[int, ...], str],
+                       t_dtype: str, a_spec: tuple[tuple[int, ...], str]):
+    """Cached `inline_mgpu` body loading one row's `Initial` state (`[tile_block]` acc and stats)."""
+    del m_spec, t_dtype, a_spec
+    t1_mgpu = _tile_layouts(tile_block)[1].to_mgpu()
+    reg_shape = t1_mgpu.registers_shape((tile_block,))
 
     def body(ctx, im_ref, it_ref, ia_ref, b_v, h_v, q_v, c_start_v):
         del ctx
-        i32, i64 = mgpu_ir.IntegerType.get_signless(32), mgpu_ir.IntegerType.get_signless(64)
         b_i, h_i, q_i, cs_i = (v.registers.item() for v in (b_v, h_v, q_v, c_start_v))
-        _, tid_col, unique = _thread_col(tile_block)
-        reps = tile_block // unique
-
         s_elem = mgpu_ir.MemRefType(im_ref.type).element_type
         s_vec = mgpu_ir.VectorType.get((1,), s_elem)
-        t1_mgpu = tile_1d.to_mgpu()
-        reg_shape = t1_mgpu.registers_shape((tile_block,))
         im_strides, _ = mgpu_ir.MemRefType(im_ref.type).get_strides_and_offset()
         it_strides, _ = mgpu_ir.MemRefType(it_ref.type).get_strides_and_offset()
         m_val = mgpu_llvm.load(s_elem, mgpu_utils.getelementptr(
@@ -196,14 +189,7 @@ def _mgpu_load_initial(init_m_ref, init_t_ref, init_acc_ref, b, h, q, c_start, *
         a_zero = mgpu_arith.constant(a_elem, 0.0)
         a_vec = mgpu_ir.VectorType.get((1,), a_elem)
         a_regs = np.empty(reg_shape, dtype=object)
-        block_c, width_c = mgpu_utils.c(block, i32), mgpu_utils.c(width, i32)
-        for rep in range(reps):
-            local_col = mgpu_arith.addi(tid_col, mgpu_utils.c(rep * unique, i32))
-            col = mgpu_arith.addi(cs_i, local_col)
-            ok = mgpu_arith.andi(
-                mgpu_arith.cmpi(mgpu_arith.CmpIPredicate.slt, local_col, block_c),
-                mgpu_arith.cmpi(mgpu_arith.CmpIPredicate.slt, col, width_c))
-            col_off = mgpu_arith.muli(mgpu_arith.extsi(i64, col), mgpu_utils.c(a_strides[3], i64))
+        for rep, (ok, col_off) in enumerate(_columns(tile_block, block, width, cs_i, a_strides[3])):
             loaded = _predicated_load(a_base, mgpu_arith.addi(a_row, col_off), ok, a_elem, a_zero)
             a_regs[rep, ...] = mgpu_vector.from_elements(a_vec, [loaded])
 
@@ -211,17 +197,15 @@ def _mgpu_load_initial(init_m_ref, init_t_ref, init_acc_ref, b, h, q, c_start, *
                 mgpu_fragments.FragmentedArray(_registers=m_regs, _layout=t1_mgpu, _is_signed=None),
                 mgpu_fragments.FragmentedArray(_registers=t_regs, _layout=t1_mgpu, _is_signed=None))
 
-    return plgpu.inline_mgpu(
-        arg_types=(mosaic.READ, mosaic.READ, mosaic.READ, *(scalar,) * 4),
-        return_type=(acc_ty, stat_ty, stat_ty),
-    )(body)(init_m_ref, init_t_ref, init_acc_ref, b, h, q, c_start)
+    return body
 
 
-def _mgpu_store_finished(merged_ref, acc, b, out_t, out_h, c_start, *, block: int, tile_block: int,
-                         width: int, acc_layout):
-    """Predicated coalesced GMEM store of one `[block]` slice of finished output (`[tile_block]` or
-    row 0 of `[2, tile_block]`, row 9795)."""
-    scalar = plgpu.Layout.WG_SPLAT(())
+@functools.lru_cache(maxsize=256)
+def _store_finished_body(block: int, tile_block: int, width: int, dest_spec: tuple[tuple[int, ...], str],
+                         rank: int):
+    """Cached `inline_mgpu` body storing one `[block]` slice of output (`[tile_block]` or row 0 of
+    `[2, tile_block]`)."""
+    del dest_spec, rank
 
     def body(ctx, dest_ref, acc_v, b_v, t_v, h_v, c_start_v):
         del ctx
@@ -244,13 +228,14 @@ def _mgpu_store_finished(merged_ref, acc, b, out_t, out_h, c_start, *, block: in
                 mgpu_llvm.store(stored, mgpu_utils.getelementptr(base, [off], elem))
                 mgpu_scf.YieldOp([])
 
-    plgpu.inline_mgpu(
-        arg_types=(plgpu.RefType(), acc_layout, *(scalar,) * 4),
-    )(body)(merged_ref, acc, b, out_t, out_h, c_start)
+    return body
 
-def _mgpu_store_stats(max_ref, tot_ref, maximum, total, b, q, h, *, tile_1d):
-    """Single-thread GMEM store of one row's scalar maximum and total (thread 0; caller gates `c_block`)."""
-    scalar = plgpu.Layout.WG_SPLAT(())
+
+@functools.lru_cache(maxsize=256)
+def _store_stats_body(tile_block: int, stat_spec: tuple[tuple[int, ...], str]):
+    """Cached single-thread `inline_mgpu` body storing one row's scalar maximum and total (thread 0; caller
+    gates `c_block`), bounded per `(tile_block, shape, dtype)` so `inline_work._held` evicts with cache."""
+    del tile_block, stat_spec
 
     def body(ctx, m_ref, t_ref, m_v, t_v, b_v, q_v, h_v):
         del ctx
@@ -273,29 +258,21 @@ def _mgpu_store_stats(max_ref, tot_ref, maximum, total, b, q, h, *, tile_1d):
                 _gmem_ptr(t_ref), [_i64_offset((b_i, q_i, h_i), t_strides)], t_elem))
             mgpu_scf.YieldOp([])
 
-    plgpu.inline_mgpu(
-        arg_types=(plgpu.RefType(), plgpu.RefType(), tile_1d, tile_1d, *(scalar,) * 3),
-    )(body)(max_ref, tot_ref, maximum, total, b, q, h)
+    return body
 
 
-def _mgpu_load_output_param(param_ref, b, out_t, out_h, c_start, *, kind: Kind, block: int,
-                            tile_block: int, width: int, tile_layout):
-    """Predicated coalesced GMEM load of one `output_mod` parameter (`Kind.HEAD` as 0D scalar, `Kind.QUERY`
-    as `[2, 1]` splat, `Kind.OUTPUT` as `[2, tile_block]` `tile_layout` fragment), widening 16-bit floats to
-    fp32 in registers and preserving signedness for integer and Boolean operands (row 5385)."""
-    scalar = plgpu.Layout.WG_SPLAT(())
-    is_float = jnp.issubdtype(param_ref.dtype, jnp.floating)
-    is_bool = param_ref.dtype == jnp.bool_
-    widen = is_float and param_ref.dtype != jnp.float32
-    out_dtype = jnp.dtype(jnp.float32) if is_float else param_ref.dtype
-    is_signed = mgpu_utils.is_signed(out_dtype)
-    is_scalar = kind is not Kind.OUTPUT
-    if kind is Kind.HEAD:
-        out_ty = plgpu.ShapeDtypeStruct((), out_dtype, layout=scalar)
-    elif kind is Kind.QUERY:
-        out_ty = plgpu.ShapeDtypeStruct((2, 1), out_dtype, layout=plgpu.Layout.WG_SPLAT((2, 1)))
-    else:
-        out_ty = plgpu.ShapeDtypeStruct((2, tile_block), out_dtype, layout=tile_layout)
+@functools.lru_cache(maxsize=256)
+def _output_param_body(kind: Kind, block: int, tile_block: int, width: int, param_shape: tuple[int, ...],
+                       dtype_name: str):
+    """Cached `inline_mgpu` body loading one `output_mod` parameter (`_mgpu_load_output_param`)."""
+    del param_shape
+    dtype = jnp.dtype(dtype_name)
+    is_float = jnp.issubdtype(dtype, jnp.floating)
+    is_bool = dtype == jnp.bool_
+    widen = is_float and dtype != jnp.float32
+    is_signed = mgpu_utils.is_signed(jnp.dtype(jnp.float32) if is_float else dtype)
+    t2_mgpu = _tile_layouts(tile_block)[0].to_mgpu() if kind is Kind.OUTPUT else None
+
     def body(ctx, p_ref, b_v, t_v, h_v, c_start_v):
         del ctx
         i1, i32 = (mgpu_ir.IntegerType.get_signless(bits) for bits in (1, 32))
@@ -316,7 +293,7 @@ def _mgpu_load_output_param(param_ref, b, out_t, out_h, c_start, *, kind: Kind, 
                 return mgpu_arith.cmpi(mgpu_arith.CmpIPredicate.ne, raw, zero_elem)
             return raw
 
-        if is_scalar:
+        if t2_mgpu is None:
             if kind is Kind.HEAD:
                 off = _i64_offset((h_i,), strides)
                 splat_shape: tuple[int, ...] = ()
@@ -328,7 +305,6 @@ def _mgpu_load_output_param(param_ref, b, out_t, out_h, c_start, *, kind: Kind, 
             loaded = cast_loaded(mgpu_llvm.load(elem, mgpu_utils.getelementptr(base, [off], elem)))
             return mgpu_fragments.FragmentedArray.splat(loaded, splat_shape, is_signed=is_signed)
         vec = mgpu_ir.VectorType.get((1,), res_elem)
-        t2_mgpu = tile_layout.to_mgpu()
         reg_shape = t2_mgpu.registers_shape((2, tile_block))
         b_idx = mgpu_utils.c(0, i32) if shape[0] == 1 else b_i
         row_off = _i64_offset((b_idx, t_i, h_i), strides[:3])
@@ -339,20 +315,75 @@ def _mgpu_load_output_param(param_ref, b, out_t, out_h, c_start, *, kind: Kind, 
             regs[:, rep, ...] = mgpu_vector.from_elements(vec, [loaded])
         return mgpu_fragments.FragmentedArray(_registers=regs, _layout=t2_mgpu, _is_signed=is_signed)
 
+    return body
+
+
+def _mgpu_load_output_param(param_ref, b, out_t, out_h, c_start, *, kind: Kind, block: int,
+                            tile_block: int, width: int, tile_layout):
+    """Predicated coalesced GMEM load of one `output_mod` parameter (`Kind.HEAD` as 0D scalar, `Kind.QUERY`
+    as `[2, 1]` splat, `Kind.OUTPUT` as `[2, tile_block]` `tile_layout` fragment), widening 16-bit floats to
+    fp32 in registers and preserving signedness for integer and Boolean operands."""
+    scalar = plgpu.Layout.WG_SPLAT(())
+    dtype = jnp.dtype(param_ref.dtype)
+    out_dtype = jnp.dtype(jnp.float32) if jnp.issubdtype(dtype, jnp.floating) else dtype
+    if kind is Kind.HEAD:
+        out_ty = plgpu.ShapeDtypeStruct((), out_dtype, layout=scalar)
+    elif kind is Kind.QUERY:
+        out_ty = plgpu.ShapeDtypeStruct((2, 1), out_dtype, layout=plgpu.Layout.WG_SPLAT((2, 1)))
+    else:
+        out_ty = plgpu.ShapeDtypeStruct((2, tile_block), out_dtype, layout=tile_layout)
+    geom = (block, tile_block, width) if kind is Kind.OUTPUT else (0, 0, 0)
+    body = _output_param_body(kind, *geom, tuple(param_ref.shape), dtype.name)
     return plgpu.inline_mgpu(
-        arg_types=(mosaic.READ, *(scalar,) * 4),
-        return_type=out_ty,
+        arg_types=(mosaic.READ, *(scalar,) * 4), return_type=out_ty,
     )(body)(param_ref, b, out_t, out_h, c_start)
 
 
+def _store_merged(state: algebra.Partial, out_refs: Sequence, param_refs: Sequence, b, q, h, c_block, c_start,
+                  *, out_dtype, out_heads: int | None, heads: int, output_mod: Callable | None,
+                  output_kinds: tuple[Kind, ...], block: int, tile_block: int, width: int,
+                  rows: tuple[int, int, int], stacked_dtype_name: str, tile_layout, tile_1d, scalar,
+                  store_body) -> None:
+    """Store merged output (with optional fused `output_mod` epilogue) or partial sums + `(m, total)`."""
+    if out_dtype is not None:
+        assert out_heads is not None
+        group = out_heads // heads
+        out_t, out_h = lax.div(q, group), h * group + lax.rem(q, group)
+        (merged_ref,) = out_refs
+        acc = plgpu.layout_cast(state.acc, tile_1d)
+        if output_mod is not None:
+            vals = tuple(
+                _mgpu_load_output_param(ref, b, out_t, out_h, c_start, kind=kind, block=block,
+                                        tile_block=tile_block, width=width, tile_layout=tile_layout)
+                for ref, kind in zip(param_refs, output_kinds, strict=True))
+            acc = output_mod(
+                plgpu.layout_cast(lax.broadcast_in_dim(acc, (2, tile_block), (1,)), tile_layout), *vals)
+            store_layout = tile_layout
+        else:
+            store_layout = tile_1d
+        written = plgpu.layout_cast(acc.astype(out_dtype), store_layout)
+        plgpu.inline_mgpu(arg_types=(plgpu.RefType(), store_layout, *(scalar,) * 4))(store_body)(
+            merged_ref, written, b, out_t, out_h, c_start)
+        return
+    merged_ref, maximum_ref, total_ref = out_refs
+    written = plgpu.layout_cast(state.acc, tile_1d)
+    plgpu.inline_mgpu(arg_types=(plgpu.RefType(), tile_1d, *(scalar,) * 4))(store_body)(
+        merged_ref, written, b, q, h, c_start)
+    stats_body = _store_stats_body(tile_block, (rows, stacked_dtype_name))
+    pl.when(c_block == 0)(lambda: plgpu.inline_mgpu(
+        arg_types=(plgpu.RefType(), plgpu.RefType(), tile_1d, tile_1d, *(scalar,) * 3),
+    )(stats_body)(maximum_ref, total_ref, plgpu.layout_cast(state.m, tile_1d),
+                  plgpu.layout_cast(state.total, tile_1d), b, q, h))
+
+
 def launch(padded, stacked, *extra, units: windows.Units, queries: int, width: int, block: int,
-                   raw_scale: float | None = None, out_dtype=None, out_heads: int | None = None,
-                   output_mod: Callable | None = None, output_kinds: tuple[Kind, ...] = (),
-                   family: str = "mma.sync", normalized: bool = False, massless: bool = False):
-    """`_value` as one Mosaic GPU launch on NVIDIA sm80+ GPUs (row 9795): zero SMEM, zero warp shuffles,
+           raw_scale: float | None = None, out_dtype=None, out_heads: int | None = None,
+           output_mod: Callable | None = None, output_kinds: tuple[Kind, ...] = (),
+           family: str = "mma.sync", normalized: bool = False, massless: bool = False):
+    """`_value` as one Mosaic GPU launch on NVIDIA sm80+ GPUs: zero SMEM, zero warp shuffles,
     predicated coalesced GMEM loads/stores over arbitrary `width`/`slices`, executing the exact same
     `algebra.finished_merged_chunked` body as `_launch`, a row of no mass NaN where `massless`
-    (`algebra.merged_massless`), with optional fused `output_mod` epilogue (row 5385)."""
+    (`algebra.merged_massless`), with optional fused `output_mod` epilogue."""
     batch, slices, _, heads, read_width = padded.shape
     init_args, _ = split_extra(extra, output_kinds)
     has_initial = bool(init_args)
@@ -360,11 +391,29 @@ def launch(padded, stacked, *extra, units: windows.Units, queries: int, width: i
     chunk = max(windows.chunk_width(total_slices), 2)
     blocks = (1 << (width - 1).bit_length()) // block
     tile_block = max(block, 64)
-    tile_layout = _tile_layout(tile_block)
-    tile_1d = _tile_1d_layout(tile_layout)
+    tile_layout, tile_1d = _tile_layouts(tile_block)
+    scalar = plgpu.Layout.WG_SPLAT(())
     rows = (batch, queries, heads)
+    if out_dtype is not None:
+        assert out_heads is not None
+        group = out_heads // heads
+        tokens = queries // group
+        out_shape: tuple[jax.ShapeDtypeStruct, ...] = (
+            jax.ShapeDtypeStruct((batch, tokens, out_heads, width), out_dtype),)
+    else:
+        out_shape = (jax.ShapeDtypeStruct((*rows, width), padded.dtype),
+                     jax.ShapeDtypeStruct(rows, stacked.dtype), jax.ShapeDtypeStruct(rows, stacked.dtype))
+    chunk_body = _load_chunk_body(
+        chunk, block, tile_block, slices, min(width, read_width),
+        (tuple(padded.shape), jnp.dtype(padded.dtype).name),
+        (tuple(stacked.shape), jnp.dtype(stacked.dtype).name))
+    store_rank = 2 if out_dtype is not None and output_mod is not None else 1
+    store_body = _store_finished_body(
+        block, tile_block, width, (tuple(out_shape[0].shape), jnp.dtype(out_shape[0].dtype).name),
+        store_rank)
     n_init = len(init_args)
     n_params = len(output_kinds)
+
     def entry(padded_ref, stacked_ref, *rest):
         row = lax.axis_index("row")
         h, bq = lax.rem(row, heads), lax.div(row, heads)
@@ -375,19 +424,28 @@ def launch(padded, stacked, *extra, units: windows.Units, queries: int, width: i
             rest[:n_init], rest[n_init:n_init + n_params], rest[n_init + n_params:])
         if has_initial:
             init_m_ref, init_t_ref, init_acc_ref = init_refs
-            raw_acc, raw_m, raw_t = _mgpu_load_initial(
-                init_m_ref, init_t_ref, init_acc_ref, b, h, q, c_start, block=block, tile_block=tile_block,
-                width=width, tile_1d=tile_1d)
+            init_types = (
+                plgpu.ShapeDtypeStruct((tile_block,), init_acc_ref.dtype, layout=tile_1d),
+                *(plgpu.ShapeDtypeStruct((tile_block,), init_m_ref.dtype, layout=tile_1d),) * 2)
+            init_body = _load_initial_body(
+                block, tile_block, width, (tuple(init_m_ref.shape), jnp.dtype(init_m_ref.dtype).name),
+                jnp.dtype(init_t_ref.dtype).name,
+                (tuple(init_acc_ref.shape), jnp.dtype(init_acc_ref.dtype).name))
+            raw_acc, raw_m, raw_t = plgpu.inline_mgpu(
+                arg_types=(mosaic.READ, mosaic.READ, mosaic.READ, *(scalar,) * 4), return_type=init_types,
+            )(init_body)(init_m_ref, init_t_ref, init_acc_ref, b, h, q, c_start)
             init_state: algebra.Partial | None = algebra.initial_state(
                 units, algebra.Partial(raw_acc, raw_m, raw_t), raw_scale=raw_scale, normalized=normalized)
         else:
             init_state = None
+        chunk_types = (
+            plgpu.ShapeDtypeStruct((chunk, tile_block), padded_ref.dtype, layout=tile_layout),
+            *(plgpu.ShapeDtypeStruct((chunk, tile_block), stacked_ref.dtype, layout=tile_layout),) * 2)
 
         def read(start):
-            out, maximum, total = _mgpu_load_chunk(
-                padded_ref, stacked_ref, b, q, h, start, c_start, chunk=chunk, block=block,
-                tile_block=tile_block, slices=slices, read_width=min(width, read_width),
-                tile_layout=tile_layout)
+            out, maximum, total = plgpu.inline_mgpu(
+                arg_types=(mosaic.READ, mosaic.READ, *(scalar,) * 5), return_type=chunk_types,
+            )(chunk_body)(padded_ref, stacked_ref, b, q, h, start, c_start)
             if init_state is not None:
                 slice_pos = plgpu.layout_cast(
                     start + jax.lax.broadcasted_iota(jnp.int32, (chunk, tile_block), 0), tile_layout)
@@ -408,42 +466,12 @@ def launch(padded, stacked, *extra, units: windows.Units, queries: int, width: i
         state = algebra.finished_merged_chunked(units, load, -(-total_slices // chunk))
         if massless:
             state = algebra.merged_massless(state)
-        if out_dtype is not None:
-            assert out_heads is not None
-            group = out_heads // heads
-            out_t, out_h = lax.div(q, group), h * group + lax.rem(q, group)
-            (merged_ref,) = out_refs
-            acc = plgpu.layout_cast(state.acc, tile_1d)
-            if output_mod is not None:
-                vals = tuple(
-                    _mgpu_load_output_param(ref, b, out_t, out_h, c_start, kind=kind, block=block,
-                                            tile_block=tile_block, width=width, tile_layout=tile_layout)
-                    for ref, kind in zip(param_refs, output_kinds, strict=True))
-                acc = output_mod(
-                    plgpu.layout_cast(lax.broadcast_in_dim(acc, (2, tile_block), (1,)), tile_layout), *vals)
-                store_layout = tile_layout
-            else:
-                store_layout = tile_1d
-            written = plgpu.layout_cast(acc.astype(out_dtype), store_layout)
-            _mgpu_store_finished(merged_ref, written, b, out_t, out_h, c_start, block=block,
-                                 tile_block=tile_block, width=width, acc_layout=store_layout)
-        else:
-            merged_ref, maximum_ref, total_ref = out_refs
-            written = plgpu.layout_cast(state.acc, tile_1d)
-            _mgpu_store_finished(merged_ref, written, b, q, h, c_start, block=block, tile_block=tile_block,
-                                 width=width, acc_layout=tile_1d)
-            pl.when(c_block == 0)(
-                lambda: _mgpu_store_stats(maximum_ref, total_ref, plgpu.layout_cast(state.m, tile_1d),
-                                          plgpu.layout_cast(state.total, tile_1d), b, q, h, tile_1d=tile_1d))
+        _store_merged(state, out_refs, param_refs, b, q, h, c_block, c_start, out_dtype=out_dtype,
+                      out_heads=out_heads, heads=heads, output_mod=output_mod, output_kinds=output_kinds,
+                      block=block, tile_block=tile_block, width=width, rows=rows,
+                      stacked_dtype_name=jnp.dtype(stacked.dtype).name, tile_layout=tile_layout,
+                      tile_1d=tile_1d, scalar=scalar, store_body=store_body)
 
-    if out_dtype is not None:
-        assert out_heads is not None
-        group = out_heads // heads
-        tokens = queries // group
-        out_shape: tuple = (jax.ShapeDtypeStruct((batch, tokens, out_heads, width), out_dtype),)
-    else:
-        out_shape = (jax.ShapeDtypeStruct((*rows, width), padded.dtype),
-                     jax.ShapeDtypeStruct(rows, stacked.dtype), jax.ShapeDtypeStruct(rows, stacked.dtype))
     launched = mosaic.kernel(
         entry, out_type=out_shape, grid=(batch * queries * heads, blocks),
         grid_names=("row", "block"), warpgroups=1, compiled=mosaic.compiler_params(approx_math=False),

@@ -357,3 +357,45 @@ def test_jax_nns_range_safe_form_holds_every_order():
     for edge, scale in EDGES.items():
         assert_drawn_contract(scores, inputs, scale, f"jax.nn's range-safe form {edge}",
                               truth_fn=plain_scores, plain_fn=plain_scores)
+
+    # First- and fixed-direction second-order forward derivatives match jax.nn's sum-before-scale grouping
+    # bit for bit where finite (non-power-of-two scale 1 / sqrt(32)), while an extreme second-order tangent
+    # whose first-order primal was finite still meets the range-safe rule instead of differentiating the raw
+    # arm into -inf.
+    from dew.nn.attention import scored
+
+    def unguarded(query, key):
+        return scored("bqd,bkd->bqk", query, key, precision=None, dtype=query.dtype, scale_logits=True,
+                      safe=False)
+
+    q, k = normal_draw([14102, 0], (1, 8, 32), (1, 8, 32))
+    dq, dk = normal_draw([14102, 1], (1, 8, 32), (1, 8, 32))
+    tq, tk = normal_draw([14102, 2], (1, 8, 32), (1, 8, 32))
+    assert bool(jnp.array_equal(
+        jax.jit(lambda a, b, da, db: jax.jvp(scores, (a, b), (da, db))[1])(q, k, dq, dk),
+        jax.jit(lambda a, b, da, db: jax.jvp(unguarded, (a, b), (da, db))[1])(q, k, dq, dk)))
+    assert bool(jnp.array_equal(
+        jax.jit(lambda a, b, da, db, ta, tb: jax.jvp(
+            lambda x, y: jax.jvp(scores, (x, y), (da, db))[1],
+            (a, b), (ta, tb))[1])(q, k, dq, dk, tq, tk),
+        jax.jit(lambda a, b, da, db, ta, tb: jax.jvp(
+            lambda x, y: jax.jvp(unguarded, (x, y), (da, db))[1],
+            (a, b), (ta, tb))[1])(q, k, dq, dk, tq, tk)))
+    # Reverse over forward through the bilinear surrogate matches the unguarded form on finite draws.
+    (ct,) = normal_draw([14102, 3], (1, 8, 8))
+    grad_safe = jax.jit(jax.grad(
+        lambda a, b: jnp.sum(jax.jvp(scores, (a, b), (dq, dk))[1] * ct), argnums=(0, 1)))(q, k)
+    grad_plain = jax.jit(jax.grad(
+        lambda a, b: jnp.sum(jax.jvp(unguarded, (a, b), (dq, dk))[1] * ct), argnums=(0, 1)))(q, k)
+    assert all(bool(jnp.array_equal(a, b)) for a, b in zip(grad_safe, grad_plain, strict=True))
+    # Extreme second order: finite first-order tangent (-2^125) moved along query 2^127 against key tangent
+    # -4 at width 16 (scale 1/4) gives -2^127 (finite), not -inf.
+    zeros = jnp.zeros((1, 1, 16), jnp.float32)
+    eq = jnp.full((1, 1, 16), 2.0 ** 125, jnp.float32)
+    ek = jnp.ones((1, 1, 16), jnp.float32)
+    edk = jnp.concatenate([jnp.full((1, 1, 1), -4.0, jnp.float32), jnp.zeros((1, 1, 15), jnp.float32)],
+                          axis=-1)
+    etq = jnp.concatenate([jnp.full((1, 1, 1), 2.0 ** 127, jnp.float32), jnp.zeros((1, 1, 15), jnp.float32)],
+                          axis=-1)
+    second = jax.jvp(lambda a, b: jax.jvp(scores, (a, b), (zeros, edk))[1], (eq, ek), (etq, zeros))[1]
+    assert bool(jnp.array_equal(second, jnp.full((1, 1, 1), -(2.0 ** 127), jnp.float32)))
