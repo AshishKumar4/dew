@@ -7,7 +7,6 @@ The last batch is filled out to the batch's rows with repeats that
 
 from __future__ import annotations
 
-
 import jax
 import jax.numpy as jnp
 import numpy as np
