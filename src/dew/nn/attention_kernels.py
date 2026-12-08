@@ -312,10 +312,6 @@ def _flash_widest() -> int:
             else FLASH_MAX_HEAD_DIM)
 
 
-def _on_gpu(case: AttentionCase) -> bool:
-    return generation.backend() == 'gpu'
-
-
 def _flash_installed(case: AttentionCase) -> bool:
     # A step traced for an assumed GPU on a host without the wheel takes the wheel its target
     # installs: what the host lacks refuses the program it is traced into (`unlowered`), not the call.
@@ -335,7 +331,7 @@ _ARITHMETIC = _Need('arithmetic', lambda case: not case.arithmetic,
 _WHOLE_PRODUCTS = _Need('quantized', lambda case: case.quantized is None,
                         "a quantized model's rule owns the call's products, which this kernel forms whole "
                         "inside its launch, past the rule (`AttentionCase.quantized`)", row=INHERENT)
-_ON_GPU = _Need('backend', _on_gpu, "it runs on a GPU", row=INHERENT)
+_ON_GPU = _Need('backend', lambda case: generation.backend() == 'gpu', "it runs on a GPU", row=INHERENT)
 _HEAD_SINKS = _Need('query_sinks', lambda case: not case.query_sinks,
                     "it takes a head's sinks, not a query's own", row=INHERENT)
 """A kernel reading one sink a head (splash's, the decode kernel's), which refuses a call whose every query
@@ -623,27 +619,18 @@ def _dense_fits(case: AttentionCase) -> bool:
     `custom_vjp`); the call's global shapes, a device's share where no sharding splits them (a split call
     fits the more)."""
     memory = generation.device_memory()
-    if memory is None or _dense_bound(case) <= memory:
+    if memory is None or _dense_bound_of(case.rows, case.queries, case.heads, case.keys, case.kv_heads,
+                                         case.head_dim, jnp.dtype(case.dtype).name, case.causal) <= memory:
         return True
     peak = _dense_peak(case)
     return peak is None or peak <= memory
 
 
-def _dense_bound(case: AttentionCase) -> int:
-    """Bytes past any jax.nn's xla attention training step of `case` holds at once: every value its traced
-    step makes, its operands and gradients among them, held together (`_dense_bound_of`). A call within its
-    device's memory by it fits with no compile (a run's step compiles once: a planned run of a small dense
-    model); one past it is judged by the step XLA compiles (`_dense_peak`)."""
-    return _dense_bound_of(case.rows, case.queries, case.heads, case.keys, case.kv_heads, case.head_dim,
-                           jnp.dtype(case.dtype).name, case.causal)
-
-
 @functools.cache
 def _dense_bound_of(rows: int, queries: int, heads: int, keys: int, kv_heads: int, width: int, dtype: str,
                     causal: bool) -> int:
-    """`_dense_bound` of a call of these shapes, traced once a shape (`jax.make_jaxpr`, which compiles
-    nothing)."""
-    import jax
+    """Upper bound in bytes on jax.nn's xla attention training step (every value its traced step makes held
+    at once, traced once a shape via `jax.make_jaxpr`, compiling nothing)."""
     from jax.core import ShapedArray
 
     query = jax.ShapeDtypeStruct((rows, queries, heads, width), dtype)
@@ -658,8 +645,6 @@ def _dense_bound_of(rows: int, queries: int, heads: int, keys: int, kv_heads: in
 def _dense_step(causal: bool):
     """jax.nn's xla attention's training step of a call: its gradients of the query, keys and values given
     the output's cotangent."""
-    import jax
-
     def step(query, key, value, cotangent):
         def attended(*operands):
             with jax.softmax_custom_jvp(new_val=True):
@@ -676,8 +661,6 @@ def _dense_peak(case: AttentionCase) -> int | None:
     them (`_dense_peak_of`): its operands and the output's cotangent, the gradients it returns and the
     temporaries beside them (12 to 13 a score in fp32, its logits, weights and their cotangents); None where
     the backend analyses none."""
-    import jax
-
     found = generation.assumption()
     mesh = jax.sharding.get_abstract_mesh()
     if not mesh.empty:
@@ -703,8 +686,6 @@ def _dense_peak_of(rows: int, queries: int, heads: int, keys: int, kv_heads: int
     prepare's compile ahead judges a call as its device run does): a device's arguments, its outputs past
     those they alias, and its temporaries (`compiled_memory`)."""
     del mesh, assumed
-    import jax
-
     from dew.nn.kernels import options
     from dew.nn.kernels.templates import compiling
     from dew.telemetry.instrumentation import compiled_memory
@@ -1085,7 +1066,7 @@ def _attention_preferred(case: AttentionCase) -> str:
         # fit (`_dense_fits`); else the template, whose temporaries grow with the tokens, not their square:
         # the reference path after xla in the order holds them whole too.
         return 'xla' if _dense_fits(case) else 'template'
-    return {'gpu': 'template', 'tpu': 'tpu'}.get(backend, 'xla')
+    return 'template' if backend == 'gpu' else 'tpu'
 
 
 def unlowered(kernel: str) -> str | None:
@@ -1141,7 +1122,6 @@ differentiated (`dew.nn.attention.forward_differentiable`'s `primal_alone`), whe
 a dense bias's preference names it; 'flash_inference' and 'cudnn_inference' last, FlashAttention or cuDNN
 for a call no derivative is taken of and the template for one differentiated, where a cell declares it
 (`primal_alone`)."""
-
 
 
 def _decode_preferred(case: AttentionCase) -> str:

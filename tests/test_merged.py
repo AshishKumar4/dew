@@ -727,3 +727,71 @@ def test_a_merges_price_is_held_by_its_hook_as_its_epilogue_calls_it_for_its_tar
         assert newest()[0] == made[0] and newest()[1] is made[1]
 
 
+def test_a_mosaic_merge_reuses_inline_bodies_and_matches_two_role_pricing():
+    """`merged_mosaic.launch` reuses cached `inline_mgpu` body callables across passes and repeated traces
+    for the same operand signature (partitioning distinct batch shapes at the bounded `lru_cache` boundary so
+    `inline_work._held` stays bounded), and finished multi-block pricing (`merged._launch_for_block`) skips
+    the second emission role only where `2 * block <= min(width, read_width)`, matching 2-role emission on
+    all emitted work counters and `Work.chains`."""
+    mosaic = generation.gpu_target("sm100")
+    spec = SPECS["fold"]
+    units = algebra.units_of(spec)
+    padded = jax.ShapeDtypeStruct((1, 8, 16, 2, 128), jnp.float32)
+    stacked = jax.ShapeDtypeStruct((2, 1, 2, 8, 16), jnp.float32)
+    gate = jax.ShapeDtypeStruct((1, 1, 8, 128), jnp.bfloat16)
+    head = jax.ShapeDtypeStruct((8,), jnp.float32)
+
+    def hooked(o, g, h):
+        return o * jax.nn.sigmoid(g) + h
+
+    def inline_fns(p_s=padded, s_s=stacked, *, finished: bool = True):
+        if finished:
+            _, body = _mosaic_kernel_body(
+                spec, p_s, s_s, 4, 128, 64, target=mosaic, out_dtype=jnp.bfloat16, out_heads=8,
+                output_mod=hooked, output_kinds=(template.Kind.OUTPUT, template.Kind.HEAD),
+                output_specs=(gate, head))
+        else:
+            _, body = _mosaic_kernel_body(spec, p_s, s_s, 4, 128, 64, target=mosaic)
+        return [eq.params["mgpu_fn"] for eq in programs.equations(body) if eq.primitive.name == "inline_mgpu"]
+
+    def role_work(role: emitted.Role, chunks: int) -> cost.Work:
+        joining, mean = ((role.walks[0], role.walks[1]) if len(role.walks) == 3
+                         else (cost.Work(), role.walks[0]) if role.walks
+                         else (cost.Work(), cost.Work()))
+        return role.fixed + emission.repeated(joining, chunks - 1) + emission.repeated(mean, 2 * chunks)
+
+    def emitted_fields(work: cost.Work, template_work: cost.Work) -> cost.Work:
+        return dataclasses.replace(
+            work, device_bytes=template_work.device_bytes, l2_bytes=template_work.l2_bytes,
+            kernels=template_work.kernels, span=template_work.span, chains=work.chains[:-1])
+
+    first, second = inline_fns(), inline_fns()
+    assert first and first == second and len(set(first)) < len(first)
+    # Unfinished stats-storing merges reuse bodies at identical shape and partition distinct batch shapes.
+    stats_b1 = inline_fns(finished=False)
+    assert stats_b1 and stats_b1 == inline_fns(finished=False)
+    padded_b2 = jax.ShapeDtypeStruct((2, 8, 16, 2, 128), jnp.float32)
+    stacked_b2 = jax.ShapeDtypeStruct((2, 2, 2, 8, 16), jnp.float32)
+    assert set(stats_b1).isdisjoint(inline_fns(padded_b2, stacked_b2, finished=False))
+    # Finished `width=128, block=64` has identical block-0 and block-1 roles; padded tail `width=80` differs.
+    roles_full = _mosaic_emitted_roles(
+        spec, padded, stacked, 4, 128, 64, target=mosaic, out_dtype=jnp.bfloat16, out_heads=8,
+        output_mod=hooked, output_kinds=(template.Kind.OUTPUT, template.Kind.HEAD),
+        output_specs=(gate, head))
+    assert roles_full[0] == roles_full[1]
+    work_full, launched_full = merged._launch_for_block(
+        units, padded, stacked, 4, 128, 64, mosaic, out_dtype=jnp.bfloat16, out_heads=8, family="tcgen05",
+        output_mod=hooked, output_kinds=(template.Kind.OUTPUT, template.Kind.HEAD),
+        output_specs=(gate, head))
+    expected_full = emission.repeated(role_work(roles_full[0], 1) + role_work(roles_full[1], 1), 8)
+    assert launched_full == 16
+    assert emitted_fields(work_full, expected_full) == expected_full
+    assert work_full.chains[-1].whole_copies == 3.0
+    roles_tail = _mosaic_emitted_roles(
+        spec, padded, stacked, 4, 80, 64, target=mosaic, out_dtype=jnp.bfloat16, out_heads=8)
+    assert roles_tail[0].fixed.device_bytes > roles_tail[1].fixed.device_bytes
+    work_tail, _ = merged._launch_for_block(
+        units, padded, stacked, 4, 80, 64, mosaic, out_dtype=jnp.bfloat16, out_heads=8, family="tcgen05")
+    expected_tail = emission.repeated(role_work(roles_tail[0], 1) + role_work(roles_tail[1], 1), 8)
+    assert emitted_fields(work_tail, expected_tail) == expected_tail
+    assert work_tail.chains[-1].whole_copies == 3.0

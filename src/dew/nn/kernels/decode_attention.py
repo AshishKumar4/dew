@@ -105,10 +105,6 @@ def _widths(head_dim: int) -> bool:
     return head_dim & (head_dim - 1) == 0 and 16 <= head_dim <= 256
 
 
-def _power_width(case: "AttentionCase") -> bool:
-    return _widths(case.head_dim)
-
-
 _Need = Requirement["AttentionCase"]
 """A requirement of an `AttentionCase`, the decode selector's case."""
 
@@ -176,7 +172,7 @@ SUPPORTS = (
           lambda case: f"the call's {case.queries} query positions of {case.heads} query heads over "
                        f"{case.kv_heads} key heads are past the {QUERIES} rows a program holds",
           row=INHERENT),
-    _Need('width', _power_width,
+    _Need('width', lambda case: _widths(case.head_dim),
           lambda case: f"the heads are {case.head_dim} wide, not a power of two from 16 to 256",
           row='roadmap: decode kernel widths'),
     _Need('capacity', lambda case: case.keys % BLOCK == 0,

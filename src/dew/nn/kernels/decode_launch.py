@@ -80,70 +80,27 @@ def _attend(query: jax.Array, span: tuple, read, block: int, spec: "algebra.Forw
     return attention_program.plain_walk(spec, first, last, keys_at, start)
 
 
-def _slice(span: tuple, block: int, split, splits: int) -> tuple:
-    """The loop's steps of slice `split` of `splits` over a row's `span` of keys (its first and its
-    length): whole steps of `block` keys, as even as they cut, the last slices empty where the span
-    holds fewer steps than slices. The counts take the span's integer type, as `pl.cdiv` asks of both
-    its operands, which a Python int is not where x64 is on."""
+def _run_slice(spans_ref, query_ref, read, block: int, refs, *, spec: "algebra.Forward", splits: int,
+               interpret: bool, sinks: bool):
+    """Run one decode slice over its even share of `block`-key steps (counts cast to the span's integer type
+    for `pl.cdiv` under x64), carrying `sinks` on slice 0 alone so a merge counts them once, and write the
+    finished output (1 slice) or the slice's exported state (`_combined`)."""
+    from .templates import attention_algebra as algebra
+
+    sinks_ref, out_refs = (refs[0], refs[1:]) if sinks else (None, refs)
+    span = spans_ref[0], spans_ref[1]
     step, slices = (jnp.asarray(count, span[1].dtype) for count in (block, splits))
     first, last = span[0] // step, pl.cdiv(span[1], step)
     per = pl.cdiv(last - first, slices)
-    begin = first + split * per
-    return begin, jnp.minimum(begin + per, last)
-
-
-def _write(out_refs, spec: "algebra.Forward", state: "algebra.Partial"):
-    """The row's output normalized where one slice reads it all, else the slice's state, which
-    `_combined` merges."""
-    from .templates import attention_algebra as algebra
-
+    begin = first + pl.program_id(2) * per
+    steps = begin, jnp.minimum(begin + per, last)
+    sink = None if sinks_ref is None else jnp.where(pl.program_id(2) == 0, sinks_ref[...], -jnp.inf)
+    state = _attend(query_ref[...], span, read, block, spec, steps, interpret, sink)
     if len(out_refs) == 1:
-        out = algebra.finish(spec, state, initial=True)[0]
-        out_refs[0][...] = out.astype(out_refs[0].dtype)
+        out_refs[0][...] = algebra.finish(spec, state, initial=True)[0].astype(out_refs[0].dtype)
     else:
-        # The state's sums, maxima and totals, and its rows' scale on the scaled walk, which the merge reads
-        # (`algebra.merge`).
         for ref, value in zip(out_refs, algebra.exported(state), strict=True):
             ref[...] = value
-
-
-def _first_slice_sink(sinks_ref) -> jax.Array | None:
-    """The block's sinks where this program reads the row's first slice, which alone carries them, so a
-    merge of the slices counts each once (`_combined`); -inf in every other."""
-    if sinks_ref is None:
-        return None
-    return jnp.where(pl.program_id(2) == 0, sinks_ref[...], -jnp.inf)
-
-
-def _kernel(spans_ref, query_ref, key_ref, value_ref, *refs, spec: "algebra.Forward", splits: int,
-            interpret: bool, sinks: bool):
-    sinks_ref, out_refs = (refs[0], refs[1:]) if sinks else (None, refs)
-    block = step_keys(value_ref.dtype, key_ref.shape[-1], key_ref.shape[0])
-
-    def read(step):
-        keys = pl.ds(step * block, block)
-        return key_ref[keys, :], value_ref[keys, :]
-
-    span = spans_ref[0], spans_ref[1]
-    steps = _slice(span, block, pl.program_id(2), splits)
-    _write(out_refs, spec, _attend(query_ref[...], span, read, block, spec, steps, interpret,
-                                   _first_slice_sink(sinks_ref)))
-
-
-def _paged_kernel(spans_ref, table_ref, query_ref, key_ref, value_ref, *refs, pages: int,
-                  spec: "algebra.Forward", splits: int, interpret: bool, sinks: bool):
-    sinks_ref, out_refs = (refs[0], refs[1:]) if sinks else (None, refs)
-    page_size, width = key_ref.shape[-2:]
-
-    def read(step):
-        held = table_ref[pl.ds(step * pages, pages)]
-        return (key_ref[held].reshape(pages * page_size, width),
-                value_ref[held].reshape(pages * page_size, width))
-
-    span = spans_ref[0], spans_ref[1]
-    steps = _slice(span, pages * page_size, pl.program_id(2), splits)
-    _write(out_refs, spec, _attend(query_ref[...], span, read, pages * page_size, spec, steps, interpret,
-                                   _first_slice_sink(sinks_ref)))
 
 
 def _combined(spec: "algebra.Forward", *parts, axis: int):
@@ -250,25 +207,32 @@ class DecodeAttention(tuning.KernelOp):
         summed = pl.BlockSpec((None, None, QUERIES, None, width),
                               lambda row, head, split: (row, split, 0, head, 0))
         reduced = pl.BlockSpec((None, None, QUERIES, None), lambda row, head, split: (row, split, 0, head))
-        def launch(spec: "algebra.Forward", spans: jax.Array, splits: int = splits) -> jax.Array:
-            out_shape, out_specs = _outputs(query.shape, query.dtype, splits, 1, queried, summed, reduced,
-                                            scaled=spec.headroom)
-            out = launches.pallas_call(
-                lambda *refs: _kernel(*refs, spec=spec, splits=splits, interpret=interpret,
-                                      sinks=sinks is not None),
-                grid=(batch, heads, splits),
-                in_specs=[pl.BlockSpec((None, 2), lambda row, head, split: (row, 0)), queried, keyed, keyed,
-                          *sunk],
-                out_specs=out_specs,
-                out_shape=out_shape,
-                compiler_params=plgpu.CompilerParams(num_warps=WARPS, num_stages=2),
-                interpret=interpret,
-                name="decode_attention",
-            )(spans, query, key, value, *([] if sinks is None else [sinks]))
-            return out if splits == 1 else _combined(spec, *out, axis=1).astype(query.dtype)
-
         spec = _spec(scale, power, softcap, natural, value.dtype, sinks is not None, query.dtype)
-        return launch(spec, spans), None
+        out_shape, out_specs = _outputs(query.shape, query.dtype, splits, 1, queried, summed, reduced,
+                                        scaled=spec.headroom)
+
+        def body(spans_ref, query_ref, key_ref, value_ref, *refs):
+            block = step_keys(value_ref.dtype, key_ref.shape[-1], key_ref.shape[0])
+
+            def read(step):
+                keys = pl.ds(step * block, block)
+                return key_ref[keys, :], value_ref[keys, :]
+
+            _run_slice(spans_ref, query_ref, read, block, refs, spec=spec, splits=splits,
+                       interpret=interpret, sinks=sinks is not None)
+
+        out = launches.pallas_call(
+            body,
+            grid=(batch, heads, splits),
+            in_specs=[pl.BlockSpec((None, 2), lambda row, head, split: (row, 0)), queried, keyed, keyed,
+                      *sunk],
+            out_specs=out_specs,
+            out_shape=out_shape,
+            compiler_params=plgpu.CompilerParams(num_warps=WARPS, num_stages=2),
+            interpret=interpret,
+            name="decode_attention",
+        )(spans, query, key, value, *([] if sinks is None else [sinks]))
+        return (out if splits == 1 else _combined(spec, *out, axis=1).astype(query.dtype)), None
 
     def _get_heuristics_config(self, ba) -> Split:
         return _heuristic(*self._launch(ba))
@@ -278,12 +242,13 @@ class DecodeAttention(tuning.KernelOp):
 
     @staticmethod
     def _launch(ba) -> tuple[int, int, int, GpuTarget]:
-        """Its programs a slice at its rows' next power of two (`_rows`), a row's steps of the loop, a step's
+        """Its programs a slice at its rows' next power of two, a row's steps of the loop, a step's
         key-tile bytes, and the GPU target."""
         query, key, value = ba.arguments['query'], ba.arguments['key'], ba.arguments['value']
         step = step_keys(value.dtype, key.shape[-1], key.shape[1])
         step_bytes = step * key.shape[-1] * jnp.dtype(value.dtype).itemsize
-        return _rows(query) * query.shape[2], pl.cdiv(key.shape[1], step), step_bytes, gpu_target()
+        return (pl.next_power_of_2(query.shape[0]) * query.shape[2], pl.cdiv(key.shape[1], step),
+                step_bytes, gpu_target())
 
 
 @dataclasses.dataclass(frozen=True)
@@ -319,26 +284,34 @@ class PagedDecodeAttention(tuning.KernelOp):
         reduced = pl.BlockSpec((None, None, None, QUERIES), lambda row, head, split: (row, head, split, 0))
         sunk = [] if sinks is None else [pl.BlockSpec((None, QUERIES), lambda row, head, split: (head, 0))]
 
-        def launch(spec: "algebra.Forward", spans: jax.Array, splits: int = splits) -> jax.Array:
-            out_shape, out_specs = _outputs(query.shape, query.dtype, splits, 2, queried, summed, reduced,
-                                            scaled=spec.headroom)
-            out = launches.pallas_call(
-                lambda *refs: _paged_kernel(*refs, pages=pages, spec=spec, splits=splits,
-                                            interpret=interpret, sinks=sinks is not None),
-                grid=(rows, kv_heads, splits),
-                in_specs=[pl.BlockSpec((None, 2), lambda row, head, split: (row, 0)),
-                          pl.BlockSpec((None, table.shape[1]), lambda row, head, split: (row, 0)),
-                          queried, pooled, pooled, *sunk],
-                out_specs=out_specs,
-                out_shape=out_shape,
-                compiler_params=plgpu.CompilerParams(num_warps=WARPS, num_stages=2),
-                interpret=interpret,
-                name="paged_decode_attention",
-            )(spans, table, query, key_pages, value_pages, *([] if sinks is None else [sinks]))
-            return out if splits == 1 else _combined(spec, *out, axis=2).astype(query.dtype)
-
         spec = _spec(scale, power, softcap, natural, value_pages.dtype, sinks is not None, query.dtype)
-        return launch(spec, spans), None
+        out_shape, out_specs = _outputs(query.shape, query.dtype, splits, 2, queried, summed, reduced,
+                                        scaled=spec.headroom)
+
+        def body(spans_ref, table_ref, query_ref, key_ref, value_ref, *refs):
+            page_size_r, width_r = key_ref.shape[-2:]
+
+            def read(step):
+                held = table_ref[pl.ds(step * pages, pages)]
+                return (key_ref[held].reshape(pages * page_size_r, width_r),
+                        value_ref[held].reshape(pages * page_size_r, width_r))
+
+            _run_slice(spans_ref, query_ref, read, pages * page_size_r, refs, spec=spec, splits=splits,
+                       interpret=interpret, sinks=sinks is not None)
+
+        out = launches.pallas_call(
+            body,
+            grid=(rows, kv_heads, splits),
+            in_specs=[pl.BlockSpec((None, 2), lambda row, head, split: (row, 0)),
+                      pl.BlockSpec((None, table.shape[1]), lambda row, head, split: (row, 0)),
+                      queried, pooled, pooled, *sunk],
+            out_specs=out_specs,
+            out_shape=out_shape,
+            compiler_params=plgpu.CompilerParams(num_warps=WARPS, num_stages=2),
+            interpret=interpret,
+            name="paged_decode_attention",
+        )(spans, table, query, key_pages, value_pages, *([] if sinks is None else [sinks]))
+        return (out if splits == 1 else _combined(spec, *out, axis=2).astype(query.dtype)), None
 
     def _get_heuristics_config(self, ba) -> Split:
         return _heuristic(*self._launch(ba))
@@ -348,20 +321,14 @@ class PagedDecodeAttention(tuning.KernelOp):
 
     @staticmethod
     def _launch(ba) -> tuple[int, int, int, GpuTarget]:
-        """Its programs a slice at its rows' next power of two (`_rows`), a row's steps of the loop over
-        its table, a step's key-tile bytes, and the GPU target."""
+        """Its programs a slice at its rows' next power of two, a row's steps of the loop over its table, a
+        step's key-tile bytes, and the GPU target."""
         query, pages = ba.arguments['query'], ba.arguments['value_pages']
         pages_per_step = max(step_keys(pages.dtype, query.shape[-1]) // pages.shape[2], 1)
         steps = pl.cdiv(ba.arguments['table'].shape[1], pages_per_step)
         step_bytes = pages_per_step * pages.shape[2] * query.shape[-1] * jnp.dtype(pages.dtype).itemsize
-        return _rows(query) * query.shape[1], steps, step_bytes, gpu_target()
+        return pl.next_power_of_2(query.shape[0]) * query.shape[1], steps, step_bytes, gpu_target()
 
 
 DECODE = DecodeAttention()
 PAGED_DECODE = PagedDecodeAttention()
-
-
-def _rows(query: jax.Array) -> int:
-    """The query's rows at the next power of two, where a launch's slices are read (`_heuristic`), so one
-    count of slices serves every batch up to it."""
-    return pl.next_power_of_2(query.shape[0])
