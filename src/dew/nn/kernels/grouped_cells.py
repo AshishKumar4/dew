@@ -261,8 +261,8 @@ class Scoreboard(NamedTuple):
     def at_parity(self, made: Made, projection: str) -> bool:
         """Whether the template at `projection` making `made` is at parity with XLA's dot: its median over
         XLA's within `generation.PARITY` and its program's temporaries (its workspace among them) no more
-        than XLA's, both measured. Overlapping rounds are no parity of their own: a retime's 25 rounds
-        overlapped at a GH200's Qwen3-32B qkv kernel gradient whose median ran behind XLA's past parity
+        than XLA's, both measured. Overlapping timings do not establish parity: a retime's rounds overlapped
+        at a GH200's Qwen3-32B qkv kernel gradient whose median ran behind XLA's past parity
         (kernel-templates.md §7)."""
         template, reference, (held, theirs) = self.times[made][projection]
         return template[1] <= generation.PARITY * reference[1] and held <= theirs
