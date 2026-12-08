@@ -241,7 +241,7 @@ def _largest(bodies: dict[str, Body], made: dict[str, tuple[Body, list[_Span]]])
     span's next statement (`_Span.extend`'s last), the first width's by its first: two spans' normal forms
     are equal where their forms one statement narrower were and their next statements are, so a group is
     read by its parent's number and one statement, never its whole form again (hashing whole forms at every
-    width and renormalizing every span at every search doubled the generation check's time)."""
+    width and renormalizing every span at every search slowed the generation check)."""
     # Each span's group one statement wide, by its first statement: the widths below refine it.
     firsts: dict[Binding, int] = {}
     candidates = [(firsts.setdefault(span.extend(bodies[span.name].statements, 1), len(firsts)), span)

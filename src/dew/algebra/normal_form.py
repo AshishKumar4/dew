@@ -204,9 +204,9 @@ def _folded(equation: jcore.JaxprEqn, operands: list) -> list | None:
     """A constant equation's outputs (`FOLDED`) as this host computes them (`host_evaluated`), a broadcast
     kept a view of its operand and an entrywise equation over broadcast operands computed over their
     compact forms (`terms.compact`) and broadcast back: a mask laid over a batch's heads holds its plane's
-    bytes once, where computed whole each of a 2,048-key causal mask's equations, and its fill, made the
-    whole batch's (row 6799). The values are the same, entry for entry; only their layout in this host's
-    memory differs."""
+    bytes once, where computed whole each of a causal mask's intermediates, and its fill, was materialized
+    for the whole batch rather than one plane broadcast (row 6799). The values are the same, entry for entry;
+    only their layout in this host's memory differs."""
     primitive = equation.primitive
     if len(equation.outvars) != 1 or any(terms.typed_key(value) for value in operands):
         return host_evaluated(primitive, operands, equation.params)
