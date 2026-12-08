@@ -401,9 +401,10 @@ def _backward_rule(shape: Walk, residuals, cotangents):
     return dk, dv, compensated_sum(dw, (0, 1)), compensated_sum(du, (0, 1)), dstate, None
 
 
-_scan = derivatives.contracted("test_the_wkv4_scan_holds_its_orders")(
-    derivatives.declared_derivative(derivative_kinds.KernelGlue(), _primal, _forward_rule, _backward_rule,
-                                    nondiff_argnums=(6,)))
+_scan = derivatives.bind(
+    derivatives.Statement("test_the_wkv4_scan_holds_its_orders",
+                          law=derivatives.Reverse(_forward_rule, _backward_rule), nondiff_argnums=(6,)),
+    derivatives.Realization(_primal, kind=derivative_kinds.KernelGlue()))
 
 
 def wkv4(w, u, k, v, state, starts, *, family: mosaic.Family, interpret: bool = False):

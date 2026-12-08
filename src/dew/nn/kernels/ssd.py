@@ -114,10 +114,7 @@ def ssd_kernel_runs(chunk_size: int, head_dim: int, state_size: int, backend: st
     power-of-two widths so that Mosaic's tiling wastes no lanes, and its blocks
     (including any forked `tables` whole `[P, N]` slices and `rotations` whole
     `[1, N]` slices) within `TPU_PROGRAM_WORDS`: both admission heuristics. A
-    GPU's route is the selector's (`recurrence_chunk.SCAN`). (Historical, for
-    this kernel's one-program form only: as Triton on an RTX 4080 it ran 6x to
-    12x slower than XLA and overflowed shared memory at chunks of 128 and 256,
-    docs/performance.md.)
+    GPU's route is the selector's (`recurrence_chunk.SCAN`).
     """
     if backend != 'tpu' or jnp.dtype(dtype) != jnp.float32:
         return False
@@ -184,7 +181,7 @@ def _mm(lhs, rhs):
     """`lhs @ rhs`, the chunk's fp32 operands multiplied at least as exactly as IEEE fp32
     (`dew.algebra.error.mosaic_tpu_fp32_precision`), where a TPU's Pallas matmul at JAX's default takes one
     bf16 pass, since a chunk's products carry the recurrent state, whose rounding every later chunk reads
-    compounded (template numerics review 2026-10-26 follow-up, P1-1: every Mamba-2 layer's scan on a TPU)."""
+    compounded."""
     from dew.algebra.error import mosaic_tpu_fp32_precision
 
     return jnp.matmul(lhs, rhs, precision=mosaic_tpu_fp32_precision())
@@ -363,8 +360,8 @@ def _chunk_backward(x, b, c, a, state, dy, dnext, *, apart: int = 0,
 
     def rescued():
         # Past fp32's range, the reads and the carry summed at half (exact for all but subnormals) and
-        # doubled after: reads of one sign past 2^128 that the carry brings back in range stay finite (review
-        # of row 15306's fix); a second read walk, behind the tile's branch (row 15321).
+        # doubled after: reads of one sign past 2^128 that the carry brings back in range stay finite (row
+        # 15306); a second read walk, behind the tile's branch (row 15321).
         halved = jnp.float32(0.5)
         half_reads = _mm(dy_f1[last:].T * halved, wc[last:])
         for k in range(last - step, -1, -step):
@@ -615,7 +612,7 @@ def _tpu_forked_backward(loads_ref, stores_ref, begun_ref, adds_ref, x_ref, b_re
         if dentries is not None:
             entries_grad = dentries
             # Accumulated only where the segment opens its document: a continuation's memory gradient is the
-            # chunk's, never its entry write's (base review 13abb0d6b F1).
+            # chunk's, never its entry write's.
             @pl.when(load >= jnp.int32(0))
             def _():
                 entries_grad[document] = entries_grad[document] + dmemory
@@ -824,28 +821,9 @@ def _backward(x, b, c, a, states, dy, dfinal, chunk_size: int, platform: str, fo
             _heads_first(da.reshape(batch, heads, total)), dstate, *dforked)
 
 
-def _ssd_scan(x, b, c, a, state, forked, chunk_size: int, platform: str,
-              held: int = 0, apart: int = 0) -> tuple[jax.Array, ...]:
-    """Run the chunked SSD scan on the Pallas kernel for `platform`.
-
-    Operands arrive as `xla_chunk_scan` takes them, all fp32: `x`
-    `[B, T, H, P]` already scaled by `dt`, `b` and `c` `[B, T, H, N]` with the
-    groups expanded, `a` `[B, T, H]` the per-step `A dt`, the length whole
-    chunks of `chunk_size`, `state` `[B, H, P, N]` entering the sequence, and
-    `forked` None or a forked call's `(given [B, S', H, P, N] float32, tokens
-    (loads, stores, documents, adds [B, T] int32), entry or None, turning?)`,
-    its documents walked in place, each taking its memory up at its first token
-    with its entry write added (`recurrence_chunk.Chunk.loads`, `held` stored
-    slots). Returns the output `[B, T, H, P]` and the final state, the same pair
-    `xla_chunk_scan` returns.
-    """
-    return tuple(_forward(x, b, c, a, state, chunk_size, platform, keep_entered=False,
-                          forked=_prepare_forked(forked, chunk_size), held=held, apart=apart)[:2])
-
-
 @functools.cache
 def _ssd_rule(chunk_size: int, platform: str, held: int, apart: int = 0):
-    """`_chunk_scan`'s first-order reverse-mode rule (`derivatives.declared_derivative`): its forward and
+    """`_chunk_scan`'s first-order reverse-mode rule (a reverse law, `derivatives.Reverse`): its forward and
     backward the TPU Pallas kernels (`ssd_forward`, `ssd_backward`), taking any forked call's memories and
     materialized entry writes already in kernel layout (`_prepare_forked`). Forward mode and every higher
     order are its route's: the products' wrapper (`recurrence_chunk._per_product`) takes them through the
@@ -873,20 +851,29 @@ def _ssd_rule(chunk_size: int, platform: str, held: int, apart: int = 0):
             dtaken = (dforked[0], no_tokens, dforked[1] if written is not None else None, dturning)
         return dx, db, dc, da, dstate, dtaken
 
-    return derivatives.contracted("test_the_tpu_ssd_scan_holds_its_orders")(
-        derivatives.declared_derivative(derivative_kinds.KernelGlue(), primal, forward, backward))
+    return derivatives.bind(
+        derivatives.Statement("test_the_tpu_ssd_scan_holds_its_orders",
+                              law=derivatives.Reverse(forward, backward)),
+        derivatives.Realization(primal, kind=derivative_kinds.KernelGlue()))
 
 
 def _chunk_scan(x, b, c, a, state, forked, chunk_size: int, platform: str,
                 held: int = 0, *, apart: int = 0) -> tuple[jax.Array, ...]:
     """Run the chunked SSD scan on the Pallas kernel for `platform`, reverse mode its own (`_ssd_rule`), every
-    other order its route's (`recurrence_chunk._ssd_tpu` under `_per_product`)."""
+    other order its route's (`recurrence_chunk._ssd_tpu` under `_per_product`). Operands arrive as
+    `xla_chunk_scan` takes them, all fp32: `x` `[B, T, H, P]` already scaled by `dt`, `b` and `c` `[B, T, H,
+    N]` with the groups expanded, `a` `[B, T, H]` the per-step `A dt`, the length whole chunks of
+    `chunk_size`, `state` `[B, H, P, N]` entering the sequence, and `forked` None or a forked call's `(given
+    [B, S', H, P, N] float32, tokens (loads, stores, documents, adds [B, T] int32), entry or None, turning?)`,
+    its documents walked in place, each taking its memory up at its first token with its entry write added
+    (`recurrence_chunk.Chunk.loads`, `held` stored slots). Returns the output `[B, T, H, P]` and the final
+    state, the same pair `xla_chunk_scan` returns."""
     return _ssd_rule(chunk_size, platform, held, apart)(
         x, b, c, a, state, _prepare_forked(forked, chunk_size))
 
 
 def tpu_documents(state, forked, length: int, chunk_size: int, work, widths: tuple[int, int]):
-    """A forked call's documents as the TPU's Pallas scan walks them in place (`_ssd_scan`'s `forked`):
+    """A forked call's documents as the TPU's Pallas scan walks them in place (`_chunk_scan`'s `forked`):
     `(given [B, S', H, P, N] float32, tokens, entry)` (plus `turning` `(cos, sin [B, D, H, N])` when
     `forked.turning` is given for a turned call, row 7940)."""
     from dew.nn.kernels.chunked_launch import zero_padded

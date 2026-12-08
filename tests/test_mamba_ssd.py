@@ -101,9 +101,8 @@ product, as Falcon-H1's 256."""
 
 
 SEEDS = {128: ["bf16", "whole-chunks"], 256: ["ragged-documents", "wide-state-documents"]}
-"""The port's cases by their recorded seeds, each past or at two minutes in one process: bf16 256 seconds,
-ragged documents 130, wide-state documents 297 (train 270's CI on 66a222273, ledger 2119) and whole chunks
-136 (ssd-shards on 052cc16d8), each seed 0.5 to 2 seconds of the interpreter's. Each runs as armada's map
+"""The port's cases by their recorded seeds, each past a task's budget in one process (bf16, ragged
+documents, wide-state documents and whole chunks; ledger 2119). Each runs as armada's map
 tasks of seeds and their judge (`check1_shards`), every seed drawn and judged as one process would."""
 
 
@@ -114,8 +113,7 @@ def test_the_port_is_as_exact_as_mamba_ssm(case):
 
     The truth is mamba_ssm's minimal torch reference in float64. Each of the case's head counts (`CASES`:
     kernels summing a group's heads take that many a program) runs every declared draw, each draw's truth
-    taken once for all of them. A map task draws 16 seeds of both cases: 79 s, where 24 took 100
-    (ssd-shards2 on 2bd537430, 2.5 s a seed past 39 s of compiles).
+    taken once for all of them. A map task draws 16 seeds of both cases, within a task's budget.
     """
     _port_holds_check_1(case)
 
@@ -140,7 +138,7 @@ def _port_holds_check_1(case):
     if dtype == jnp.float32 and not INTERPRETED:
         # mamba_ssm recorded at IEEE products, which the interpreted port's exact ones meet; natively the port
         # takes mamba_ssm's own default, one TF32 (`fla_gdn._dot`), about 600 times an IEEE product's
-        # error at these cases (row 10860, M-JS-164-gh200), a bar the port does not claim.
+        # error at these cases (row 10860), a bar the port does not claim.
         pytest.skip("an fp32 case holds the port to mamba_ssm's IEEE products, an interpreted run's bar")
     # The truth is Dew's float64 path, which the recorder held to mamba_ssm's float64 oracle at every seed.
     draw, reference, truth = indexed_recording(
@@ -248,18 +246,18 @@ def one_group(arrays: dict, group) -> dict:
 
 
 def the_template_at_nemotron_h_30bs_widths_is_as_exact_natively_as_interpreted_on_an_a100():
-    """The cutover's native check (row 13995; audit 2026-11-27 PT03): an A100's Nemotron-H 30B SSD
-    training moved onto the template, its port cell retired (M-JS-271b-a100), so the template's native
+    """The cutover's native check: an A100's Nemotron-H 30B SSD training moved onto the template, its port
+    cell retired, so the template's native
     launches at the receipt's production widths and geometry (`receipt_shape`: one row of 4096 tokens, 64
     heads of 64, eight groups of 128-wide states, chunks of 128; bf16, no documents), its output, final state
     and every gradient at one group's heads (`one_group`, each draw's its seed's of the eight), on par with
     the same template interpreted at the A100's route on the host over that group alone
     (`generation.assumed("sm80", interpreted=True)` under the CPU's placement: on the GPU an interpreted
-    assumption still issues native launches, `generation.backend` reading the placement; a head review) and
+    assumption still issues native launches, `generation.backend` reading the placement) and
     run as given, outside the gate's GPU programs, from float64 (check 1, Dew's XLA path in float64 the
     truth), over eight draws; the host's lowering, once in its own context, launching no Mosaic GPU kernel.
-    One group interpreted, the eighth of the receipt's heads: the whole call interpreted took 45.6 minutes of
-    an A100's allocation for its 16.1 busy (M-JS-316e-a100, train 1521's review). A GPU cell
+    One group interpreted, the eighth of the receipt's heads: the whole call interpreted on the host holds
+    the cell's GPU allocation idle for as long as the interpreter runs, which one group bounds. A GPU cell
     (tests/test_gpu_recurrence.py, the native arm forcing the template): the interpreter cannot see a native
     compilation's defects."""
     shape, chunk = receipt_shape("nemotron-h-30b-ssd")
@@ -286,7 +284,7 @@ def the_template_at_nemotron_h_30bs_widths_is_as_exact_natively_as_interpreted_o
 
     # The reference runs as it is given (`as_given`), on the host, outside the gate's GPU programs.
     def draw(seed: int):
-        # Each draw's compared group its own, the seed's of the receipt's eight (train 1525's review).
+        # Each draw's compared group its own, the seed's of the receipt's eight.
         return mamba_ssd_draw(seed, shape, jnp.bfloat16, documents=False), np.int32(seed % shape[4])
 
     assert_as_exact(jax.jit(native), as_given(interpreted), draw,
@@ -309,9 +307,8 @@ def test_a_packed_calls_skip_gradient_on_the_template_is_as_exact_as_on_mamba_ss
     template's own walk (`recurrence_chunk._rated_scan`'s `fused`), interpreted at the interpreter's route:
     the skip's gradient on par with the port of mamba_ssm's kernels' (check 1; the portable math's sums it
     exactly). Summed over every laid row, it read the rows of chunks no sequence takes, which the walk never
-    writes: not finite on every draw, natively on an H100 and interpreted (M-JS-63, jsf-ssdfin). Its eight
-    draws (`SKIPPED_SEEDS`) two map tasks: in one, 127 s, past a group's 120, of which its traces, lowerings
-    and compiles took 40 and its draws' interpreted runs the rest (jsf-timing3, row 12096)."""
+    writes: not finite on every draw, natively on an H100 and interpreted. Its eight
+    draws (`SKIPPED_SEEDS`) two map tasks, as one ran past a group's bound (row 12096)."""
     def skip_gradient(kernel):
         def run(arrays):
             with generation.chosen(ssd=kernel):
@@ -346,12 +343,12 @@ def test_the_templates_ssd_training_at_the_4bs_widths_is_as_exact_as_the_ports(r
     """Mamba-2's SSD training at Nemotron-H 4B's widths and chunk (`RATED`) on the recurrence template under
     the run's fast forms, interpreted on an A100's route (mma.sync's bundle at its facts): every output and
     gradient on par with the port of mamba_ssm's kernels' (check 1), the truth the portable math's in
-    float64. Its boundaries at one bf16 limb, the rate's gradient `dA` lay 3.9 times the port's distance from
-    float64 and 2.7 times at twelve heads of a group, 1.74 to 1.96 times natively on an A100 at T1024 to 4096
-    (M-JS-300c), every other leaf on par; in two limbs 0.003 times (`mainloop.Call.limbed`, row 7877). Its
+    float64. Its chunk boundaries at one bf16 limb put the rate's gradient `dA` past the port's distance
+    from float64, interpreted and natively, every other leaf on par; in two limbs (`mainloop.Call.limbed`)
+    it is well within it. Its
     declared draws (`seeds_for` on armada, paired) its mark's, eight as map tasks of four and a judge, the
-    redraw its second stage's tasks where the first leaves a leaf unresolved: in one process the site took
-    144 s, past a group's 120 (train 1520's CI, row 14234)."""
+    redraw its second stage's tasks where the first leaves a leaf unresolved: in one process the site
+    exceeds a task's budget (row 14234)."""
     def on(kernel):
         def run(arrays):
             with generation.chosen(ssd=kernel):
@@ -468,8 +465,8 @@ def test_a_mamba2_layer_on_the_port_matches_it_on_xla(dtype):
     """The layer on the port, packed documents and all, hands the scan its compute dtype: over drawn
     inputs and cotangents, its output and every parameter's and input's gradient on par with the XLA
     scan's, both from the layer's float64 run (check 1). An fp32 layer's interpreted alone: natively the port
-    takes mamba_ssm's own fp32 products, one TF32 (`fla_gdn._dot`), where the XLA scan's are IEEE's, 1929
-    times its distance from float64 on an A100 at main and at every head since (row 11771, M-JS-200), a bar
+    takes mamba_ssm's own fp32 products, one TF32 (`fla_gdn._dot`), where the XLA scan's are IEEE's, far
+    past its distance from float64 on an A100, a bar
     the port does not claim; the GPU tier holds it to mamba_ssm's own instead ([SSD port])."""
     if dtype == jnp.float32 and not INTERPRETED:
         pytest.skip("an fp32 layer's port and XLA scan share IEEE products interpreted alone")

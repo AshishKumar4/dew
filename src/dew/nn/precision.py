@@ -31,7 +31,7 @@ import contextlib
 import contextvars
 import functools
 import math
-from collections.abc import Callable, Hashable, Sequence
+from collections.abc import Callable, Hashable, Iterable, Sequence
 from typing import Protocol, Self, overload
 
 import jax
@@ -113,6 +113,7 @@ __all__ = [
     "fp32_result_dot_general",
     "head_dot_general",
     "head_product",
+    "issued_total",
     "iteration_dtype",
     "l2_squares",
     "l2norm",
@@ -365,10 +366,10 @@ def _blocked_spread(value: jax.Array, sizes: tuple[int, ...], outer_product) -> 
     positions in blocks of `_spread_block(N)` consecutive ones, each block's positions first and then the
     blocks' sums, each an fp32 product sum (`accumulated`): an error of about `(N / B + B)`
     units of float32's roundoff, where one sum of every position, which XLA:CPU accumulates in order, loses
-    about `N` of them (a padded flow's bias, row 4520's review) and a reduction XLA's fusions block their own
+    about `N` of them (a padded flow's bias, row 4520) and a reduction XLA's fusions block their own
     way sums the whole and a shard's otherwise (row 4520). Consecutive positions sum together first, as an
     ordered sum does: terms that cancel where they lie together (a question's options' shares of a bias
-    under its softmax) cancel before any sum reaches another row's (train 700's test_decision_packing). The
+    under its softmax) cancel before any sum reaches another row's (test_decision_packing). The
     positions past `N` the blocks pad are the zeros the transpose of the slice that drops them adds to the
     cotangent."""
     count = math.prod(sizes)
@@ -389,7 +390,7 @@ name. On a GPU a program holding such a dot compiles its GEMMs on cuBLAS
 a run's), whose sum is the one a float32 reference is computed with: XLA's Triton GEMM sums farther from
 float64 (rows 5026/5028/5029). That is the price of 'highest' meeting its reference, a wrong result
 weighed against a slower one: a decode-sized float32 forward is slower on cuBLAS, a training step and a long
-forward are not (M-IG-13's A100 and GH200 measures)."""
+forward are not (on an A100 and a GH200)."""
 
 
 def declares_fp32_products(precision: jax.lax.PrecisionLike) -> bool:
@@ -466,8 +467,7 @@ def power2(x: jax.typing.ArrayLike, k: jax.typing.ArrayLike, reach: float | None
     exponent, else `k`'s half held within the normal exponents, at least half of `-minexp` (float32's 63),
     past `nmant`. So on a backend that keeps subnormals a result below the least normal rounds once, at the
     last factor (the product before it is normal wherever the result rounds to no zero), and so does its
-    pullback, which applies the same factors in reverse before it sums a broadcast operand's cotangent
-    (base review 44e282c4f F1).
+    pullback, which applies the same factors in reverse before it sums a broadcast operand's cotangent.
     Within it, a caller stating its `reach` takes `k`'s two halves, each built as its product takes it, one
     integer tile live, not two (row 2519's register measurements), a subnormal result rounded at each half.
     One stating `k` `integral` too (a floor's, `recurrence_algebra.raised`) in float32 takes them as floats,
@@ -539,12 +539,11 @@ def accurate_exp(x, *, base2: bool = False) -> jax.Array:
     """`e^x` (`2^x` where `base2`) to fp32's rounding in every form, not the run's (`Numerics.forms`): the
     recurrences' decays (a scan's, `A = -exp(A_log)`, the softplus's), where an fp32 default path must meet
     its upstream's bound. The backend's own where it is so (a GPU's and a CPU's default, a GH200's that of
-    `jax.lax.AccuracyMode.HIGHEST` bit for bit, M-JS-135); on a device whose exp is not
+    `jax.lax.AccuracyMode.HIGHEST` bit for bit); on a device whose exp is not
     (`GpuTarget.accurate_exp`, every TPU's) below float64, Dew's own on the vector unit's adds and
-    multiplies (`_exp_value`): a v5e's default fp32 exp is 1.6e-6 from float64 (its exp of a
-    reduced argument alike), which held Mamba-2's layer cell at 5.5 times its CPU float32, and at HIGHEST
-    took the cell's training step 4.5% longer in its scan's decays (11.58 to 12.10 ms, M-JS-138); Dew's own
-    is 2.6e-8 there."""
+    multiplies (`_exp_value`): a TPU's default fp32 exp, of a reduced argument alike, held Mamba-2's layer
+    cell farther from float64 than its CPU float32, and its HIGHEST mode slows the cell's training step in
+    its scan's decays; Dew's own polynomial holds the precision at the default's pace."""
     from dew.nn.kernels.generation import gpu_target
 
     x = jnp.asarray(x)
@@ -886,7 +885,7 @@ def _counts_groups(traced: core.Jaxpr, product: Callable) -> bool:
     """Whether the ragged dot `traced` (`product`'s program) has its group sizes count its rows: its rows'
     ragged axis one it keeps or contracts (JAX's ragged non-contracting and contracting modes), not a batch
     axis (its ragged-batch mode, a batched dot whatever its sizes, which it reads not at all:
-    `jax.lax.ragged_dot_general`; train 1478's review of row 14112: two [2, 1, 1] operands of 2s and 3s
+    `jax.lax.ragged_dot_general`; row 14112: two [2, 1, 1] operands of 2s and 3s
     batched on their ragged axis are two 6s at sizes of no groups, not zeros). Its dimension numbers read
     at any depth of the program (`programs.equations`: a product jitted or wrapped); a product that binds
     no ragged dot is refused."""
@@ -904,8 +903,7 @@ def _no_groups(traced: core.Jaxpr, operands: tuple) -> jax.Array:
     dtype (a float64 one's outside x64 too), weakness and Explicit placement, made where a product of its
     operands would be (`sharding.placed_zeros`: traced, at that placement; eagerly, on its operands' mesh of
     devices or the one device they are committed to), varying as its operands vary. A constant, its derivative
-    zero at every order (row 14112's reviews; train 1490's K-F1: a mesh entered while a jit traced a closure's
-    concrete bank)."""
+    zero at every order (row 14112: a mesh entered while a jit traced a closure's concrete bank)."""
     from dew.nn.sharding import placed_zeros, varying_like
 
     # The one array a ragged dot returns.
@@ -1076,7 +1074,7 @@ def l2_normed(x: jax.Array, dtype, eps: float = L2NORM_EPS) -> jax.Array:
     y <y, t>)` for the unit row `y = x r` and its transpose `r (c - y <y, c>)`: every term at the row's
     own scale, where JAX's derivative of `rsqrt` reads `rsqrt(s) / s`, which flushes to zero at a row of
     length 2^55 and leaves a radial cotangent its `r c` term alone, 2^-55 where the exact gradient is 0
-    (nGPT's join and hidden norm, row 11940's review: their written transposes cancelled it)."""
+    (nGPT's join and hidden norm, row 11940: their written transposes cancelled it)."""
     return _unit_rows(eps, *l2_squares(x)).astype(dtype)
 
 
@@ -1100,7 +1098,7 @@ def _unit_rows_tangent(eps: float, primals, tangents):
     # projected or summed before it is scaled, both forward and in the reverse JAX transposes it into, so a
     # radial tangent or cotangent as large as float32 holds meets a short row's inverse length only as the
     # small part the eps leaves, where either order of one projection scaled one direction's first and
-    # overflowed to inf - inf (the API02 review).
+    # overflowed to inf - inf.
     radial = (inverse * (eps * inverse * inverse)) * jnp.sum(unit * along, axis=-1, keepdims=True)
     return unit, projected(inverse * projected(along)) + unit * radial
 
@@ -1116,7 +1114,7 @@ def _inverse_length_tangent(eps: float, primals, tangents):
     inverse = _inverse_length(eps, wide, squares)
     # dr = -r^3 <x, dx> = -r (r <y, dx>) for the unit row y = x r, read from the row's own tangent: every
     # factor at the row's scale in both directions, where through its squares' tangent (2 <x, dx>, 2^56 at a
-    # row of length 2^55) a second order's reverse met r^3 first and flushed to 0 (2^-166, the API02 review).
+    # row of length 2^55) a second order's reverse met r^3 first and flushed to 0 (2^-166).
     return inverse, -inverse * (inverse * jnp.sum(wide * inverse * along, axis=-1, keepdims=True))
 
 
@@ -1404,8 +1402,8 @@ def rounding_alone():
 @contextlib.contextmanager
 def rounding_as_compiled():
     """Inside a `rounding_alone` block, a block traced as outside any (`uncontracted`), unmarked: code the
-    marked arithmetic calls that is not its own (a model a solver's step calls; review of train 1492's
-    fold). Outside a marked block, nothing changes."""
+    marked arithmetic calls that is not its own (a model a solver's step calls). Outside a marked block,
+    nothing changes."""
     name = no_contract()
     if name is None or not _MARKING.get():
         yield
@@ -1489,8 +1487,8 @@ def two_product(left, right, *, bit_split: bool = False, subtract: bool = False,
     Guidance keeps the multiply split. `bit_split` truncates the significands
     instead (`split_bits`: a float's low half of its bits masked, fp32's 12,
     float64's 27, a 16-bit float's), with no splitter to overflow: the multiply
-    split's `2^(p/2) + 1` overflowed past 2^115 in fp32 and 2^996 in float64
-    (base reviews 9bc4326dd F1, 1fe546a10 F1); near underflow the splits differ.
+    split's `2^(p/2) + 1` overflows past 2^115 in fp32 and 2^996 in float64;
+    near underflow the splits differ.
     `subtract` keeps division's subtractive residual order and its signed zeros.
     Norm interpretation passes `optimization_barrier` as `rounding` to keep each
     product and residual step separate; the other callers allow fusion.
@@ -1552,7 +1550,7 @@ def _two_product(left, right, *, bit_split: bool, subtract: bool,
         # A rounded cut of the top binade's last values carries past the largest float, and two cuts
         # rounded up carry a product in the top binade past it ((2 - 2^-52) 2^511 squared, the head inf):
         # such an operand, and the larger of such a product's, is halved first, its product and residual
-        # doubled back after (each exact, a power of two; train 1018's review F1).
+        # doubled back after (each exact, a power of two).
         top = 2.0 ** (jnp.finfo(dtype).maxexp - 1)
         large = jnp.abs(left * right) >= top
         larger = jnp.abs(left) >= jnp.abs(right)
@@ -1732,7 +1730,7 @@ def summed_total(pair: tuple[jax.Array, jax.Array], axes: Sequence[int]) -> jax.
     (`compensated_total`): the pairs (`summed_pairs`) and the plain sum of their `hi`, the total's inf or
     NaN where it reaches one, carried in one XLA reduction, the input read once. A plain sum beside the
     pairs' reduction read it again: XLA fused it into its consumer, a second pass over Nemotron-H 30B's
-    SSD scores' gradient (`f32[4096, 4096]`, 69 us of an A100's training step, M-JS-204-a100)."""
+    SSD scores' gradient (`f32[4096, 4096]`), a measurable share of an A100's training step."""
     return compensated_total(*_summed(pair, axes, plain=True))
 
 
@@ -1883,11 +1881,11 @@ def summed_once(values: Sequence[jax.Array], products: Sequence[tuple[jax.Array,
 def ordered_two_sum(left: jax.Array, right: jax.Array) -> tuple[jax.Array, jax.Array]:
     """`left + right` rounded and exactly what it dropped, the larger operand first (Dekker's FastTwoSum):
     where the sum is finite, `total - big` never passes the range, where TwoSum's `total - left` may
-    (-3 2^103 + FLT_MAX: train 1407's and 1419's P0s, the residual kept, not dropped as NaN or zero)."""
+    (-3 2^103 + FLT_MAX: the residual kept, not dropped as NaN or zero)."""
     with rounding_alone():
         left, right = uncontracted(left, right)
         if jnp.iscomplexobj(left) or jnp.iscomplexobj(right):
-            # A complex sum's parts each ordered on its own: the modulus orders neither (train 1423's P0).
+            # A complex sum's parts each ordered on its own: the modulus orders neither.
             real, real_dropped = ordered_two_sum(jnp.real(left), jnp.real(right))
             imaginary, imaginary_dropped = ordered_two_sum(jnp.imag(left), jnp.imag(right))
             return jax.lax.complex(real, imaginary), jax.lax.complex(real_dropped, imaginary_dropped)
@@ -1921,6 +1919,30 @@ _summed_once = bind(Statement("test_the_precision_seams_hold_every_order", meani
                     Realization(_summed_once_value, intercepted=False))
 """The sum of `values` and `products` rounded once (`_summed_once_value`), its derivatives JAX's of the sum
 as written (`_summed_once_meaning`)."""
+
+
+def issued_total(partials: Iterable[jax.Array], *, scale_exponent: int = 0) -> jax.Array:
+    """A kernel body's partials summed in the order they are issued, each addition's rounding carried
+    (`two_sum`) and the carries added once at the end (`compensated_total`), each partial taken at
+    `2^scale_exponent` and the total brought back from it (at exponent zero no multiply at all): a power of
+    two, so scaling is exact where a value stays normal; a negative exponent gives the running total and
+    TwoSum's difference headroom, the caller's to choose for its partials (half holds two at fp32's largest,
+    not three). `partials` is nonempty; a single partial is returned as it is. Apart from `summed_once`,
+    which a traced program's sums take: that orders each pair's operands (`ordered_two_sum`, range-safe with
+    no scale), starts its carry at zero, rounds products in, and states its tangent; this is the issued
+    partials' own order (TwoSum on the first pair, so a lone carry keeps its sign), in range by its scale,
+    with no tangent of its own, as a Pallas kernel body or a Triton dot's blocks sum (the recurrence
+    template's compensated value blocks, attention's fp32 dot blocks)."""
+    def scaled(value, exponent: int):  # A weak scalar: each partial keeps its dtype; none at exponent zero.
+        return value if exponent == 0 else value * 2.0 ** exponent
+
+    read = iter(partials)
+    first = next(read)
+    total, carried = scaled(first, scale_exponent), None
+    for partial in read:
+        total, dropped = two_sum(total, scaled(partial, scale_exponent))
+        carried = dropped if carried is None else carried + dropped
+    return first if carried is None else scaled(compensated_total((total, carried), total), -scale_exponent)
 
 def _rounded(x: jax.Array, dtype: Dtype) -> jax.Array:
     """The value `x` takes in `dtype`, held in `x`'s own dtype (`rounded_operand`'s value).
@@ -2092,7 +2114,7 @@ def bf16_dot_general(lhs: jax.Array, rhs: jax.Array, dimension_numbers) -> jax.A
         from .sharding import contracted_alike
 
         # A contraction Explicit axes split on both operands, forward and in either transpose, lands its sum
-        # where JAX asks to be told (`contracted_alike`, the confirm review of row 12225).
+        # where JAX asks to be told (`contracted_alike`, row 12225).
         lhs, rhs, placed = contracted_alike(lhs.astype(jnp.bfloat16), rhs.astype(jnp.bfloat16), numbers)
 
         def native(lhs, rhs):
@@ -2125,7 +2147,7 @@ def bf16_dot_general(lhs: jax.Array, rhs: jax.Array, dimension_numbers) -> jax.A
             if not holds_sum(operands[side]):
                 return _transposed(rounded, operands, numbers, side, typed).astype(operands[side].dtype)
             # An operand holding a sum still to take has a cotangent of its own type (unreduced over the
-            # sum's axes), which JAX's own transpose of the product forms (the confirm review).
+            # sum's axes), which JAX's own transpose of the product forms.
             def along(operand):
                 lhs, rhs = (operand, operands[1]) if side == 0 else (operands[0], operand)
                 return typed(lhs, rhs, numbers)
@@ -2133,7 +2155,7 @@ def bf16_dot_general(lhs: jax.Array, rhs: jax.Array, dimension_numbers) -> jax.A
             return jax.vjp(along, operands[side])[1](rounded.astype(cotangent.dtype))[0]
 
         # Each operand's cotangent placed as the operand is (a transpose formed against the other operand's
-        # own placement lands on it, the confirm review of row 12225's bilateral split).
+        # own placement lands on it, row 12225's bilateral split).
         # An operand holding a sum still to take keeps the cotangent JAX's rules place (`holds_sum`).
         return tuple(part if holds_sum(operands[side]) or (placed := explicit_spec(operands[side])) is None
                      else jax.sharding.reshard(part, placed)

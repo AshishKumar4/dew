@@ -112,9 +112,9 @@ def forked_steps(forms, operands, given, forked, held: int, documents: int, deca
     bound's documents (a count of its work, `instrumentation.step_flops`, and a checkify of a vmap of it
     hold), but walks a window only below `segments`, every row's most (`most_segments`, outside the rows' map,
     so a step past them is skipped, not selected away); a row's own steps past its last segment change
-    nothing. Every step walking a window, a 2048-token row of three documents at chunk 64 took 1290.8 ms of
-    armada's CPU at a bound of 2048 against 43.2 at its own (row 7952); a while_loop stopping at the last
-    segment counted nothing and broke a checkify of a vmap (train 1239, #3785)."""
+    nothing. Every step walking a window, a 2048-token row of three documents at chunk 64 walked every
+    padded step at a bound of 2048 (row 7952); a while_loop stopping at the last segment counted nothing and
+    broke a checkify of a vmap."""
     loads, stores, begun, adds, entry, turning = forked
     chunks, count = loads.shape
     place = jnp.arange(count)

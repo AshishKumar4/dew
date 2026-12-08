@@ -366,7 +366,7 @@ def test_a_key_decays_read_erase_on_the_template_is_as_exact_as_its_reference(ca
     each key its own decay, reading along its keys, against Kimi's delta attention on the template, every
     leaf, the keys' gradient its reads' and its own summed, which check 1 holds to fla's recorded sites
     (`test_recurrence_mosaic_gradient`): a read's decay taken from another key's, or a term lost between the
-    reads' gradient and the keys', moves it far past. fla's recorded PKDA sites hold it once M-JS-266b's
+    reads' gradient and the keys', moves it far past. fla's recorded PKDA sites hold it once its recorded
     fixture lands (rows 1459, 12696)."""
     dew, reference, truth, draw = KEY_DECAY_CASES[case]
     assert_as_exact(jax.jit(dew), jax.jit(reference), draw,

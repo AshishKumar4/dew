@@ -128,9 +128,9 @@ MEASURED: Mapping[str, tuple[Tiles, ...]] = {
 }
 """mamba_ssm 2.3.2.post1's own Triton autotuner's picks on an A100 SXM4 40GB for a bf16 scan, by launch: each
 launch's BLOCK_SIZE_M, _N and _K (`Tiles`' reading), warps and stages at Nemotron-H 4B's shapes (256-token
-chunks, 96 heads of 80, a state of 128) and 30B's (128-token chunks, 64 heads of 64), M-JS-155-a100. The
-port's derived configs (an H100's picks, `_picks`) ran its training 1.54 and 1.17 times mamba_ssm's there
-(M-JS-144-a100); these are its tuning run's candidates (`_Launch.variants`), no plain run's."""
+chunks, 96 heads of 80, a state of 128) and 30B's (128-token chunks, 64 heads of 64). The port's derived
+configs (an H100's picks, `_picks`) ran its training well behind mamba_ssm's there; these are its tuning
+run's candidates (`_Launch.variants`), no plain run's."""
 
 
 def _picked(ba) -> str:
@@ -1334,9 +1334,10 @@ def _scan_bwd(chunk: int, interpret: bool, residual, cotangent):
     return dx, ddt, dA, db, dc, dd, dh0, None
 
 
-ssd_scan = derivatives.contracted("test_the_ssd_port_holds_its_orders")(
-    derivatives.declared_derivative(derivative_kinds.KernelGlue(), _scan, _scan_fwd, _scan_bwd,
-                                    nondiff_argnums=(8, 9)))
+ssd_scan = derivatives.bind(
+    derivatives.Statement("test_the_ssd_port_holds_its_orders",
+                          law=derivatives.Reverse(_scan_fwd, _scan_bwd), nondiff_argnums=(8, 9)),
+    derivatives.Realization(_scan, kind=derivative_kinds.KernelGlue()))
 """mamba_ssm's chunked SSD scan on the ported kernels: `(y, final)` for `x` `[B, T, H, P]`, the step
 `dt` `[B, T, H]` through its bias, softplus and limit, `A` `[H]`, `B` and `C` `[B, T, G, N]` in `x`'s
 dtype, `D` `[H]`, each row's initial state `h0` `[B, H, P, N]` and each token's document `seq` `[B, T]`

@@ -72,9 +72,8 @@ def _output_streams(call: Call, bv: int) -> tuple[dict, tuple]:
     keys, the scores staged once for every value block's product; under one a key dimension the intra launch's
     scores, and each key block's gated queries staged, their queries and prefix read from global memory at the
     first step alone (`_gated_queries`), no stream's slots held for the walk: streamed, the queries' and two
-    fp32 prefixes' slots (a compensated prefix's halves) staged Kimi delta attention's output at 147,456 bytes
-    at every value block, past a 99 KB part's block (an sm86's, sm89's and sm120's: its call the port's
-    there)."""
+    fp32 prefixes' slots (a compensated prefix's halves) overflow a 99 KB part's block at every value
+    block."""
     chunk = call.chunk
     width, held, memories = call.width, call.held, call.entered
     queries = {} if call.per_key else {"queries": ((chunk, width), call.given)}
@@ -97,13 +96,12 @@ def _output_once(call: Call, steps: int) -> tuple[str, ...]:
     """`output_launch`'s streams loaded once a tile (`mosaic.Walk.once`): the blocks every value block's step
     reads alike, a decay a head's queries and keys, a decay a key dimension's scores, where the walk takes
     more than one step and its family holds once streams apart (`Family.walks_once`); none else. Streamed,
-    each step loaded them again through the ring, a chunk's queries and keys for every value block of a head:
-    at Nemotron-H 4B's narrow output block its SSD forward alone's output launch was bound by its L2 traffic,
-    behind mamba_ssm's chunk scan on a GH200."""
+    each step loads them again through the ring, a chunk's queries and keys for every value block of a head,
+    which at a narrow output block binds the launch on its L2 traffic."""
     if steps == 1 or not call.family.walks_once:
         return ()
     if call.per_key:
-        return dataclasses.replace(call.held, rows=call.rows).parted("scores").names
+        return call.held.parted("scores").names
     return (*call.given.parted("queries").names, *call.given.parted("keys").names)
 
 
@@ -122,8 +120,8 @@ def _gated_queries(call: Call, refs: tuple, row, h, scale: float, staged, *, mem
         tiles = [family.tile_of(view) for view in operand.views(ref, row, chunk, column, call.block)]
         return tiles[0] if len(tiles) == 1 else product.whole(tiles)
 
-    # Every key block's reads issued before any is gated and staged, so their latencies overlap: a block at a
-    # time, each waited on its own, a large share of a GH200's Kimi Linear output launch's stalls.
+    # Every key block's reads issued before any is gated and staged, so their latencies overlap, not each
+    # waited on its own.
     read_blocks = [(read(call.given, q_ref, h // call.group * width + c * call.block),
                     tuple(read(call.gates, ref, h * width + c * call.block) for ref in prefix_refs))
                    for c in range(len(staged))]
@@ -138,9 +136,9 @@ def _output_swizzle(call: Call, bv: int, staging: tuple, landing: dict, *,
     read their operands from shared memory the memory's value-block rows too, whose consumer thread's
     registers fit (`_output_held`, an epilogue's (`normed`) among them, beside its addresses into its
     `staging` and `landing` tiles), halved down
-    to the narrowest Mosaic stages; the narrowest where none fits, which the launch then refuses.
-    Nemotron-H 4B's SSD output held a bf16 key block's whole 64-column depth at 128 bytes, 255 registers
-    and a spill on an A100; at 64 bytes, 32 columns, it compiled within them (row 2943). Warpgroup MMA reads
+    to the narrowest Mosaic stages; the narrowest where none fits, which the launch then refuses (a bf16 key
+    block's whole 64-column depth at 128 bytes spills an A100's narrow SSD output, row 2943). Warpgroup MMA
+    reads
     a product's two operands at one transform, and the queries are the left operand of the scores' product
     and the memory's (`Q Kᵀ`, `Q H`): the keys' swizzle is the memory's, which a 32-wide bf16 block's rows
     fill at 64 bytes, and at the keys' 128 Mosaic GPU found no layout for the launch."""
@@ -196,8 +194,7 @@ def _output_held(call: Call, bv: int, swizzle: int | None = None, *, normed: Nor
     if call.per_key:
         # One accumulator for every product (`Issuer.summed`) beside the values, the intra launch's scores
         # in fp32 and their masked narrow form; apart from it, at the first step, the key blocks' gated
-        # queries, staged before any product (an A100's held 64- and 128-wide value blocks at 247 registers,
-        # an H100's 128-wide at 248).
+        # queries, staged before any product.
         values = [f32(chunk, bv), *held_tile(held, chunk, bv), f32(chunk, chunk),
                   *held_tile(held, chunk, chunk),
                   *products]
@@ -223,40 +220,35 @@ def _output_held(call: Call, bv: int, swizzle: int | None = None, *, normed: Nor
     values = ([f32(rows, bv)] * (memory + fresh if family.products_overlap else 1)
               + held_tile(held, rows, bv))
     # The prologue's high and low prefixes as a row's vectors, read by the first step's scores and by every
-    # value block's output (`algebra.chunk_output`'s decay), held across the walk: unstated, a 192-wide value
-    # head's output stated 248 registers, its budget, where ptxas took 254 and serialized its warpgroup MMAs
-    # (C7512; the resource gate's training forward). An fp32 call's, a column's too,
-    # across the first step's envelope where products overlap: unstated, Qwen3.5's fp32 forward claimed 2
-    # programs an H100 at 204 registers, whose cap spilled.
+    # value block's output (`algebra.chunk_output`'s decay), held across the walk (unstated, a 192-wide head's
+    # understated need lets ptxas serialize its warpgroup MMAs, C7512). An fp32 call's, a column's too, across
+    # the first step's envelope where products overlap (unstated, the planner claims a residency whose cap
+    # spills).
     split = family.products_overlap and held.parts > 1
     prefixes = [f32(rows, 4)] * 2 + ([f32(32, rows)] * 2 if split else [])
     # A write gate on the keys' side scales the scores' columns (`chunk_scores`' `column_scale`): its vector
     # across a thread's columns, 16 fragments on a 64-wide tile (the lowered liveness of Nemotron-H 4B's SSD
-    # output, ssd-evidence5 at 97a10a66b; row 2943).
+    # output; row 2943).
     gated = [f32(rows, rows // 2)] if call.gated_keys else []
     parts = held_tile(held, rows, rows) if held.parts > 1 else []
     if family.products_overlap and given.parts > 2:
         # Accurate three-part products (`Issuer.apart`) overlap every term's fresh sum, then the decay and
         # mask apply, then the scores split into parts (`algebra.chunk_scores`), each stage's tiles dead
-        # before the next's: one stage at a time. One sum priced accepted an unrounded fp32 write gate whose
-        # output ptxas serialized (C7512); every stage at once stated 384 registers where ptxas held an fp32
-        # rated scan's output at 248 spilling none, least 240 (the six sums alone; armada
-        # recurrence-disjoint-score-proof).
+        # before the next's: one stage at a time (one sum priced understates the need and lets ptxas
+        # serialize, C7512; every stage at once overstates it).
         sums = product.accumulators(given.parts, given.parts, grouped=call.grouped_terms)
         stages = ([f32(rows, rows)] * sums + gated, [f32(rows, rows)] * 3 + masks(rows, rows) + gated,
                   [f32(rows, rows)] * 2 + parts + gated)
     else:
         stages = ([f32(rows, rows)] * 3 + masks(rows, rows) + parts + gated,)
     # The keys staged as they arrive, a token a row: `Kᵀ`'s depth its stage's columns, a whole swizzle of it
-    # a load (`swizzle`, `_output_swizzle`'s; a 128-byte one's 64 bf16 columns held Nemotron-H 4B's SSD
-    # output 48 registers past a model of 16, 255 and a spill on an A100, where it stated 216; row 2943).
+    # a load (`swizzle`, `_output_swizzle`'s, its fragments stated at that depth; row 2943).
     scored = product_fragments(call, (given, rows, call.block), (given, call.block, rows),
                                rhs_transposed=True, rhs_swizzle=swizzle)
     # The phases apart at every output width: the first step's scores staged (its branch) before the value
-    # block's products issue, the step's order whether it walks one value block or many. Joined for a walk
-    # of several, an A100's bf16 output with no delta rule was stated 304 registers at a 32-wide block and
-    # 272 at 16 and taken at neither, where ptxas held them at 255 and 238 spilling none (row 6233); its
-    # compile certifies what this states (`tuning`'s spill refusal).
+    # block's products issue, the step's order whether it walks one value block or many (joined, the need
+    # is overstated and refused, row 6233); its compile certifies what this states (`tuning`'s spill
+    # refusal).
     steps = call.value_width // bv
     return Held(carried=prefixes + _normed_carried(rows, bv, steps, normed, call.pair_blocks),
                 phases=(values + products, *(stage + scored for stage in stages),
@@ -277,8 +269,7 @@ def _normed_step(normed: Normed, family, out, index, carry, *, steps: int, bv: i
     if steps == 1:
         return sums, wide
     # Each block its own `[chunk, bv]` tile staged as layout inference stages a landing's (`swizzling.staged`
-    # unstated): a product layout's store into a plain tile has no transfer plan on a Hopper (a GH200's
-    # lowering refused it).
+    # unstated): a product layout's store into a plain tile has no transfer plan on a Hopper.
     rows.at[index][...] = read
     return (sums,)
 
@@ -479,7 +470,7 @@ def output_launch(q, k, h, corrected, prefix: tuple, taken, beta, call: Call, ti
     paired = blocks * (blocks + 1) // 2
     assert skip is None or call.gated_keys, "a skip reads the values a call whose keys take the gate holds"
     width, value_width, bv = call.width, call.value_width, tiles.output_block
-    held, memories, family = dataclasses.replace(call.held, rows=call.rows), call.entered, call.family
+    held, memories, family = call.held, call.entered, call.family
     steps = value_width // bv
     # A decay a head's prefix read as a row's vectors and as a column's, each from its own operand; a key
     # dimension's a key block at a time (`_gated_queries`).
@@ -508,8 +499,7 @@ def output_launch(q, k, h, corrected, prefix: tuple, taken, beta, call: Call, ti
         once_views = {name: view for name, view in views.items() if name in once}
         views = {name: view for name, view in views.items() if name not in once}
         # A decay a head's prefix a block of rows at a time (`mainloop.prefix_reader`), from global memory:
-        # streamed, four more rings' bookkeeping spilled a value block 64 wide's output (388 bytes on an
-        # H100's, 0a261aae0).
+        # streamed, four more rings' bookkeeping spills a wide value block's output.
         prologue = None if call.per_key else functools.partial(prefix_reader(
             call, dict(zip(("gate", "low", "column_gate", "column_low"), prefix_refs, strict=True)), h,
             streamed=False, first=first), None)

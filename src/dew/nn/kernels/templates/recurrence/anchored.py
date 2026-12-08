@@ -7,7 +7,7 @@ in two bf16 parts (`intra._pairing_operand`: one part cancelled a packed documen
 A key block takes its pairs each its own decay (the exact path) wherever its guard fails: a factor past
 `algebra.OWN_REACH`, or a scaled operand's element past `algebra.OWN_BAND` or flushed where it was given
 nonzero. The backward's own pairs (`own_pairs.key_pairs_own`) stay the exact path's: anchored products beside
-it in one launch took its registers past ptxas's 255 on one family or another under every form tried."""
+it in one launch take its registers past 255."""
 
 from __future__ import annotations
 
@@ -32,8 +32,8 @@ def anchoring(call: Call, *, reading: bool = False) -> bool:
     factors within 2^58 from its middle, its guard holding on all but steep draws), its system's rows its
     keys (no erase along reads), its operands 16-bit, as fla_kda's safe-gate diagonal takes them: an
     fp32 call's queries and keys, its own 24 bits, staged in two bf16 parts lost a score cancelling below
-    them (`(1 + 2^-9 + 2^-20, 1 + 2^-9)` against `(1/2, -1/2)` to zero, its exact `2^-21`, the head
-    review's P0 of 6496f845f), which its pairs each their own decay keep; and its family's products
+    them (`(1 + 2^-9 + 2^-20, 1 + 2^-9)` against `(1/2, -1/2)` to zero, its exact `2^-21`), which its
+    pairs each their own decay keep; and its family's products
     reading shared memory (`anchors_on`)."""
     return (call.per_key and not reading and call.decay_bound is not None
             and jnp.dtype(call.given.dtype).itemsize == 2 and anchors_on(call.family))
@@ -42,11 +42,10 @@ def anchoring(call: Call, *, reading: bool = False) -> bool:
 def anchors_on(family: mosaic.Issuer) -> bool:
     """Whether a family takes a bounded call's forward own pairs as anchored products (`anchoring`): where
     its products read their operands from shared memory (`mosaic.Issuer.operands_in_registers` False:
-    warpgroup MMA's, tcgen05's), not where a consumer loads them into its registers (mma.sync's). Kimi
-    Linear's bf16 forward at 4096 tokens, anchored against each pair its own decay: a GH200's intra_own
-    faster, an A100's slower, its forward and its training step slower with it. The anchored block holds
-    fewer programs a multiprocessor on every family (an H100's 3 against 6, an A100's 3 against 5), so
-    residency does not decide it; sm100's and the mma.sync families' other than sm80 unmeasured."""
+    warpgroup MMA's, tcgen05's), not where a consumer loads them into its registers (mma.sync's): anchored, a
+    GH200's own pairs ran faster and an A100's slower than each pair its own decay (sm100's and the mma.sync
+    families' other than sm80 unmeasured). The anchored block holds fewer programs a multiprocessor on every
+    family, so residency does not decide it."""
     return not family.operands_in_registers
 
 
@@ -67,7 +66,7 @@ def forward_held(chunk: int, block: int, outputs: int) -> tuple:
     the anchors' halves, the factors, the keys, an output's rows as given and scaled as they are staged) and
     its products' (each output's `[C, C]` sum and the compact blocks taken from it beside what the exact
     path holds across its offsets): sized as its first form's, whose guard held every row and the keys
-    together, green at every target's gate (d93018eb2)."""
+    together, green at every target's gate."""
     tile = f32(chunk, block)
     return [tile] * (outputs + 6), [tile] * (outputs + 5) + [f32(chunk, chunk), f32(chunk, algebra.SUB)]
 
@@ -75,7 +74,7 @@ def forward_held(chunk: int, block: int, outputs: int) -> tuple:
 def _staged(call: Call, given: jax.Array, scaled: jax.Array, tiles, flags: jax.Array):
     """`scaled` staged as its products' parts in `tiles` (`operands.staged`), and the guard's row flags
     `flags` with its own (`algebra.own_rows_failed` of `given` and it): flagged and staged as it is formed, so
-    no scaled operand is held beside another (an A100's and an H100's launches spilled holding them all)."""
+    no scaled operand is held beside another (held all at once, they spill)."""
     return (operands.staged(call, scaled, tiles),
             jnp.maximum(flags, algebra.own_rows_failed(None, [(given, scaled)])))
 

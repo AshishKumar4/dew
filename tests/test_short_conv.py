@@ -13,6 +13,7 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
+from arm_arithmetic import products_held
 from forks_support import LAYOUTS, assert_forks_as_own_rows
 from reference_error import assert_as_exact, assert_rounds_where_the_reference_does, with_gradients
 from test_recurrence_chunk import ROUTES, on_route
@@ -33,17 +34,13 @@ SHARDED_SEEDS = 8
 `seeds_for`: the fewest for which one device compared with itself resolves the factor."""
 
 
-"""A delta rule's queries, keys and values on two 16-wide heads: the keys and queries normalised."""
-
-
 def training_draw(length: int, parts, dtype, seed: int):
     """A training shape's draw of two rows by seed: the projection, the taps and the pieces' cotangents, on
     the host, so the gate widens them there for the truth (`row_truth`) and the arms take them to the device
-    each call. Two rows: a row's tokens are the distances' terms, and the 0.8b's eight held 28 GiB of an H100
-    at the float64 truth. Drawn by JAX's generator, which `jax.eval_shape` traces without drawing: a GPU
+    each call. Two rows: a row's tokens are the distances' terms, and the float64 truth of more rows outgrew
+    a GPU's memory. Drawn by JAX's generator, which `jax.eval_shape` traces without drawing: a GPU
     tier's dry prepare learns each staged draw's shapes so (`arm_store._first_draws`), where NumPy's drew
-    every seed's model-width rows in full, 394 of the short conv matrix's 406 prepare CPU-s
-    (train-20261205T174150Z; sampled, REC-gpuprep-profile-753200ed)."""
+    every seed's model-width rows in full, the short conv matrix's prepare spent on them."""
     channels = sum(width for width, _ in parts)
     with jax.default_device(jax.devices("cpu")[0]):
         x_key, taps_key, *piece_keys = jax.random.split(jax.random.fold_in(jax.random.key(1724), seed),
@@ -106,11 +103,6 @@ def kernel_conv(x, weights, activation, shift, *, valid, segments, parts, dtype)
                            interpret=interprets())
 
 
-TANGENT_SEEDS = 8
-"""The declared draws of the conv's forward-mode tangent on the kernels against XLA's (check 1), sized by
-`seeds_for`: the fewest for which XLA's tangent compared with itself resolves the factor."""
-
-
 def truth(x, weights, shift, valid, parts, grads, activation=True, segments=None):
     """The float64 conv and its gradients, the same cotangents widened."""
     with jax.enable_x64(new_val=True):
@@ -122,8 +114,7 @@ def truth(x, weights, shift, valid, parts, grads, activation=True, segments=None
 def row_truth(x, weights, parts, grads, segments):
     """`truth`'s pieces and gradients of `x` and the taps, on the host's CPU, a row at a time: each row's
     pieces and input gradient its own, the taps' gradient the rows' summed in float64. On a GPU, a 9B's
-    float64 rows beside its arms filled a tier process's share (4.09 GiB, its pad 192 MiB short; run
-    JS-8497-alone-cb07e38b5-sm90; row 6755's theme)."""
+    float64 rows beside its arms filled a tier process's share (row 6755's theme)."""
     cpu = jax.devices("cpu")[0]
     with jax.default_device(cpu):
         weights = jax.device_put(weights, cpu)
@@ -193,10 +184,21 @@ def computes_causal_conv1d(dtype, out, shape, parts, taps, bias, valid, packed):
                     seeds=FP32_SEEDS, truth_fn=exact)
     if wide:
         return
+    # Each arm and the truth one program (`jax.jit`): run op by op, a draw's pieces and gradients compiled
+    # every primitive of each apart, most of a 16-bit case's compiles. Each float product behind a barrier
+    # (`products_held`), as op-by-op dispatch rounded it, so no fusion sums a tap's product unrounded into its
+    # total (an FMA) where the rounding check reads the reference's bits.
     x, weights, shift, grads = drawn(0)
-    got, got_grads = run(kernel_conv, x, weights, shift, kept, parts, out, grads, segments=segments)
-    want, want_grads = run(xla_conv1d, x, weights, shift, kept, parts, out, grads, segments=segments)
-    exact_pieces, exact_grads = truth(x, weights, shift, kept, parts, grads, segments=segments)
+
+    def ran(conv):
+        return jax.jit(products_held(lambda *drawn: run(conv, *drawn[:3], kept, parts, out, drawn[3],
+                                                        segments=segments)))
+
+    got, got_grads = ran(kernel_conv)(x, weights, shift, grads)
+    want, want_grads = ran(xla_conv1d)(x, weights, shift, grads)
+    with jax.enable_x64(new_val=True):
+        exact_pieces, exact_grads = jax.jit(products_held(lambda *drawn: truth(
+            *drawn[:3], kept, parts, drawn[3], segments=segments)))(x, weights, shift, grads)
     for number, (piece, reference, value) in enumerate(zip(got, want, exact_pieces, strict=True)):
         assert piece.dtype == jnp.dtype(out)
         assert_rounds_where_the_reference_does(piece, reference, value, f"piece {number}")

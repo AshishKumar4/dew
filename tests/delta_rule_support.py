@@ -79,8 +79,8 @@ def recurrence(q, k, v, g, beta, h0, cuts=None, rule=rule_math):
     """`rule` (the token recurrence, `rule_math`, by default) with value heads reading their key head,
     each row through its documents (`cuts`, each row's first tokens, the first 0; None, one a row):
     each from a zero memory but a row's first, which takes the row's, the row's final memory its last
-    document's. The documents run as one batch (`stacked_documents`): four documents traced apart took a
-    cold check-1 task 115 to 120 s of compiles (site-tasks4 at 07287dadc)."""
+    document's. The documents run as one batch (`stacked_documents`): four documents traced apart filled a
+    cold check-1 task with their compiles."""
     group = v.shape[2] // q.shape[2]
     q, k = jnp.repeat(q, group, axis=2), jnp.repeat(k, group, axis=2)
     if cuts is None:

@@ -29,14 +29,12 @@ from dew._hashing import fmix32
 from dew.algebra.scan import Reads, turned
 from dew.nn.activations import logistic, silu
 from dew.nn.aligned import aligned_sum
-from dew.nn.derivative_kinds import KernelGlue, Protected
-from dew.nn.derivatives import contracted, with_gradients_formed
+from dew.nn.derivatives import Realization, Statement, bind, with_gradients_formed
 from dew.nn.norms import OutputNorm, output_normed
 from dew.nn.precision import accurate_exp, at_least_fp32, l2norm, softplus, stochastic_bf16
 
 from ..sharding import explicit_spec, grouped_heads, manual_map
 from . import short_conv
-from .generation import linear_tangent
 
 if TYPE_CHECKING:
     from . import chunked_launch
@@ -609,7 +607,7 @@ def _skip_forward(skip, value):
     return _skip_product(skip, value), (skip, value)
 
 
-def _skip_backward(saved, operands, grad):
+def _skip_backward(saved, operands, grad, live):
     del operands
     skip, value = saved
     # Rows an Explicit axis splits contract into `D`'s own placement, which JAX cannot infer from a
@@ -622,17 +620,18 @@ def _skip_backward(saved, operands, grad):
     # `D`'s gradient formed in its dtype before the value's cotangent leaves (row 6027).
     d_value, d_skip = with_gradients_formed((grad * skip[:, None]).astype(value.dtype),
                                             summed.astype(skip.dtype))
-    return d_skip, d_value
+    return tuple((d_skip, d_value)[index] for index in live)
 
 
-_skip = contracted("test_the_decode_step_holds_every_order")(
-    linear_tangent(_skip_forward, _skip_backward, _skip_product, kind=Protected()))
-"""`D v` (`_skip_product`) differentiated at every order (`generation.linear_tangent`): forward mode the
-product's own tangent, reverse mode its gradient in `D` summing every token's and value's product as a
-product (at JAX's configured precision) rather than one reduction over them all: XLA:CPU's reduction,
-without YNNPACK's fusions, summed a chunked call's `B S Dv` products in turn, 2.1 times the token-by-token
-recurrence's distance from float64 (Mamba2's rated decay, test_recurrence_stability after the gate compiled
-both arms without them). A custom VJP alone refused `jax.jvp` through a decode step's reference."""
+_skip = bind(Statement("test_the_decode_step_holds_every_order", meaning=_skip_product),
+             Realization(_skip_product, forward=_skip_forward, pulled=_skip_backward))
+"""`D v` (`_skip_product`) bound by its meaning (`derivatives.bind`), its first-order reverse its own
+(`_skip_backward`), forward mode and every higher order the product's: its gradient in `D` summing every
+token's and value's product as a product (at JAX's configured precision) rather than one reduction over
+them all: XLA:CPU's reduction, without YNNPACK's fusions, summed a chunked call's `B S Dv` products in turn,
+2.1 times the token-by-token recurrence's distance from float64 (Mamba2's rated decay,
+test_recurrence_stability after the gate compiled both arms without them). A custom VJP alone refused
+`jax.jvp` through a decode step's reference."""
 
 
 def normed(hooks: Hooks, out, given: dict, work, *, dtype=None, axes=None):
@@ -824,38 +823,44 @@ def step(hooks: Hooks, operands: Step, *, dtype=None):
     token's with a conv), the history in its dtype, the state as it is held and updated in place
     where the caller lets it go. A row `active` marks False keeps its history and state, its output
     zeros. A one-tap conv holds no history, so its token is a channel-wise scale: it is taken here
-    and the launch steps the queries, keys and values it makes. Differentiated at every order through
-    `step_reference` (`generation.linear_tangent`), the launch having no derivative of its own: a token
-    traced for `jax.jvp`, however a jit, a scan or a remat staged it, takes the reference's tangent and
-    the launch's value (row 2395)."""
+    and the launch steps the queries, keys and values it makes. Bound as a launch of `step_reference`
+    (`derivatives.bind`), the launch having no derivative of its own: its every derivative the reference's,
+    however a jit, a scan or a remat staged it (row 2395), its reverse mode the binder's (its parameters read
+    once the cotangent has arrived, the rows' cotangents leaving with the parameters' gradients formed, its
+    routes' sums wide), its operands the token's rows and its parameters (`_parted`)."""
     if hooks.ranks > 1:
         raise NotImplementedError(f"a decode token of {hooks.ranks} ranks: a token's step takes one op "
                                   "token, its ranks the caller's (Mamba-3's `step_mamba3`)")
-    def portable(operands):
-        return step_reference(hooks, operands, dtype=dtype)
-
-    def pulled(saved, operands, cotangent):
-        del saved
-        # The rows' cotangents leave only with the parameters' formed (`with_gradients_formed`): a field no
-        # row marks (`ROW`: the taps, the gates' log_a and bias, the skip's D, the epilogue's weight, a rate).
-        (pulled_operands,) = jax.vjp(portable, *operands)[1](cotangent)
-        rows = {field.name for field in dataclasses.fields(pulled_operands) if field.metadata == ROW}
-        values = {field.name: getattr(pulled_operands, field.name)
-                  for field in dataclasses.fields(pulled_operands)}
-        inputs, formed = with_gradients_formed(
-            {name: value for name, value in values.items() if name in rows},
-            {name: value for name, value in values.items() if name not in rows})
-        return (dataclasses.replace(pulled_operands, **inputs, **formed),)
-
     # The template's decode step turns no state (`Hooks.turns`), takes one update a token (`Hooks.substeps`)
     # and the delta rule's own erase beside a decay along the keys alone (`Hooks.erase`, `Hooks.value_decay`):
     # such a token's launch is the reference.
     referenced = (hooks.turns or hooks.substeps > 1 or hooks.erase != 'tied' or hooks.value_decay
                   or hooks.coupled is not None)
     launched = functools.partial(step_reference if referenced else _launched, hooks, dtype=dtype)
-    return contracted("test_the_decode_step_holds_every_order")(
-        linear_tangent(lambda operands: (launched(operands), ()), pulled, portable,
-                       kind=KernelGlue()))(operands)
+
+    def portable(rows, parameters):
+        return step_reference(hooks, _joined(rows, parameters), dtype=dtype)
+
+    stepped = bind(Statement("test_the_decode_step_holds_every_order", meaning=portable),
+                   Realization(lambda rows, parameters: launched(_joined(rows, parameters)), launch=True))
+    return stepped(*_parted(operands))
+
+
+def _parted(operands: Step) -> tuple[Step, Step]:
+    """A token's operands as a launch takes them (`derivatives.bind`'s, its parameters last): its rows' (each
+    field a row marks, `ROW`) and its parameters' (the taps, the gates' `log_a` and bias, the skip's `D`, the
+    epilogue's weight, a rate), each the token's fields with the other's None."""
+    rows = {field.name for field in dataclasses.fields(operands) if field.metadata == ROW}
+    return (dataclasses.replace(operands, **{field.name: None for field in dataclasses.fields(operands)
+                                             if field.name not in rows}),
+            dataclasses.replace(operands, **dict.fromkeys(rows)))
+
+
+def _joined(rows: Step, parameters: Step) -> Step:
+    """A token's operands from its rows' and its parameters' (`_parted`)."""
+    return dataclasses.replace(rows, **{field.name: getattr(parameters, field.name)
+                                        for field in dataclasses.fields(parameters)
+                                        if field.metadata != ROW})
 
 
 def _launched(hooks: Hooks, operands: Step, *, dtype):

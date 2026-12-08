@@ -17,6 +17,7 @@ import numpy as np
 import pytest
 import tiny_models
 from arm_arithmetic import on_float64_device
+from arm_store import ShapedAlike
 from contract_support import ADDS, CANCELLING_LEVELS, FORKED, GIVEN, HELD, normal_float32
 from delta_rule_support import stacked_documents
 from flax import linen as nn
@@ -102,7 +103,6 @@ def formed(forms: str, fn):
     return run
 
 
-
 ISSUING = tuple(next(name for name in targets.TARGETS
                     if (found := targets.architecture(name)) and found.issuers[:1] == (issuer,))
                 for issuer in bundles.COMPOSITIONS if issuer != 'tpu')
@@ -114,7 +114,7 @@ ROUTES = ((None, *(name for name in ISSUING if name != generation.INTERPRETED_GE
 """The routes an interpreted check runs (`on_route`), each a GPU's own bundle at its own facts, one an
 issuer of the registry (`ISSUING`): the interpreter's (`generation.interpreted_target`, wgmma's at the
 widest tiles that hold) and every other's, an A100's mma.sync at its derived tiles, whose arithmetic the
-interpreter runs as the A100 does (launch by launch to 1e-4, M-JS-29d), and a B200's tcgen05: wgmma's
+interpreter runs as the A100 does (launch by launch), and a B200's tcgen05: wgmma's
 alone interpreted, an A100's wrong Kimi delta attention gradients went unseen off a GPU (row 5194). On a
 GPU, the device's own alone."""
 
@@ -147,7 +147,7 @@ def chunk_on(kernel: str, hooks, *args, **kwargs):
              **({'ssd': kernel} if kernel in ('xla', 'mosaic_gpu', 'pallas') else {})}
     with generation.chosen(**named):
         return chunk(hooks, *args, **kwargs)
-"""A row of one sequence, and of packed documents."""
+
 
 SEEDS = dict(zip(((hooks, packed) for hooks in HOOKS + FORMED for packed in PACKED), (
     8, 8, 8, 8, 8, 8, 8, 8, 16, 16, 64, 64, 16, 16, 16, 16, 8, 8, 64, 64, 8, 8, 8, 8, 8, 8,
@@ -190,8 +190,8 @@ def assert_packed_on_par(dew: Callable, reference: Callable, draw: Callable, lab
 def hosted(x, dtype=jnp.float32) -> jax.Array:
     """A float64 NumPy draw rounded once to fp32, then to `dtype`, as JAX takes it. A recorded site's draws
     (`fla_sites`) are NumPy's, their arithmetic float64's, the same bits on any host and jaxlib: JAX's
-    draws and their transcendentals on a host CPU were not (JS-DIGEST-a100: an A100 node drew two
-    gpu-geometry sites' inputs apart from the recording's, where a cpu-geometry one's matched)."""
+    draws and their transcendentals on a host CPU were not (an A100 node drew two gpu-geometry sites'
+    inputs apart from the recording's, where a cpu-geometry one's matched)."""
     return jnp.asarray(np.asarray(x, np.float64).astype(np.float32)).astype(dtype)
 
 
@@ -280,6 +280,7 @@ def draw(hooks: recurrence.Hooks, packed: bool, seed: int, *, length: int = LENG
     return (Chunk(hosted(query), hosted(key), hosted(value), log_decay=hosted(log_decay) if plain else None,
                   beta=hosted(beta) if reads_beta else None, skip=hosted(skip) if hooks.skip else None,
                   state=hosted(state), starts=starts, **gates, **epilogue, **own, **turned),)
+
 
 def token_by_token(hooks: recurrence.Hooks, operands: Chunk, *, segment: int | None = None):
     """The sequence a token at a time through the decode step's reference, a packed document's first
@@ -382,18 +383,11 @@ def against_the_portable_math(label: str, dew_fn, portable_fn, draw, truth_fn, s
     return None if found is None else found[0]
 
 
-
-"""DeltaProduct's forms (`Hooks.substeps`): Gated DeltaProduct's, a decay a head over two updates a token
-(fla's `chunk_gated_delta_product`), and a decay a key dimension over three."""
-
-
-
 def stepped(hooks: recurrence.Hooks, state, query, key, value, log_decay, beta):
     """A decode token of `hooks` through `recurrence.step`: `(output, state')`."""
     token = recurrence.Step(state, query=query, key=key, value=value, log_decay=log_decay, beta=beta)
     out, _, updated = recurrence.step(hooks, token)
     return out, updated
-
 
 
 TURNED = recurrence.Hooks(decay='scalar', delta=False, write_gate=True, skip=True, turns=KEY_WIDTH // 2 - 2)
@@ -404,7 +398,6 @@ Mamba-3 (`mamba3_siso_combined`, state-spaces/mamba e9594ce1c) casts its queries
 and angles to bf16 (mamba_ssm/ops/triton/mamba3/mamba3_siso_combined.py:384-392) and turns a token by
 `tanh(angle) pi dt` (angle_dt.py:94, bounded), so an fp32 call's arbitrary turns have none there; its bf16
 layer sites are held to it recorded (row 7923)."""
-
 
 
 VANISHED = (5, 9, 30, 33)
@@ -420,10 +413,8 @@ def vanishing(operands):
     return dataclasses.replace(operands, log_decay=hosted(log_decay))
 
 
-
 OJA = recurrence.Hooks(decay='vector', erase='values', scale=KEY_WIDTH ** -0.5)
 """Oja's rule with a gate a value dimension (`Hooks.erase` 'values', fla's gated_oja_rule), row 9028."""
-
 
 
 def oja_edge(state, key, value, beta):
@@ -473,12 +464,68 @@ its write (`recurrence_chunk._erases_laid`, `linear_scan.Affine.erased_before`).
 UNTIED = recurrence.Hooks(decay='vector', erase='untied', scale=KEY_WIDTH ** -0.5)
 """GDN-2's and Comba's erase vectors of their own under a decay a key dimension's, which laid tokens take."""
 
-"""The delta rule's transitions beside its tied erase and a decay along the keys (`Hooks.erase`,
-`Hooks.value_decay`, row 9029): GDN-2's and Comba's erase vectors of their own, a head's and a key
-dimension's decay; RWKV7's additive diagonal plus low rank, its tokens erasing the state they enter (row
-9670); two-sided GLA's decay along the values (Oja's rule's erase along the values, row 9028:
-test_gated_oja)."""
+STRIDED = {
+    "two updates a token": (recurrence.Hooks(decay='scalar', substeps=2, scale=KEY_WIDTH ** -0.5), 2),
+    "three updates a token": (recurrence.Hooks(decay='vector', substeps=3, scale=KEY_WIDTH ** -0.5), 3),
+    "untied erase": (UNTIED, 2)}
+"""The calls whose token is laid updates (`recurrence_chunk._laid`), each with its updates a token:
+DeltaProduct's (`Hooks.substeps`, Gated DeltaProduct's decay a head over two, a decay a key dimension over
+three) and an untied erase's two."""
 
+
+@pytest.mark.parametrize('stride', [2, 4])
+@pytest.mark.parametrize('delta', [True, False], ids=['delta rule', 'plain write'])
+def test_a_strided_walk_reads_every_strided_update_alone(stride, delta):
+    """The portable walk reading every `stride`-th update alone (`xla_mainloop`'s `readout_stride`, row
+    15159): given only those updates' queries, `[B, S / stride, H, Dk]`, its outputs are the full walk's at
+    those updates bit for bit and its final memory the full walk's, a strided call's tokens read without the
+    others' work formed and dropped."""
+    hooks = recurrence.Hooks(decay='scalar', delta=delta, write_gate=not delta, scale=KEY_WIDTH ** -0.5)
+    (given,) = draw(hooks, packed=False, seed=15159, length=4 * CHUNK)
+
+    def walked(query, readout_stride):
+        return recurrence_chunk.xla_mainloop(
+            recurrence_chunk.Tiles(CHUNK), query, given.key, given.value, given.log_decay, given.beta,
+            scale=hooks.scale, delta=delta, readout_stride=readout_stride)
+
+    out, final = walked(given.query, 1)
+    read, read_final = walked(given.query[:, stride - 1::stride], stride)
+    assert read.shape[1] == given.query.shape[1] // stride
+    np.testing.assert_array_equal(np.asarray(read), np.asarray(out[:, stride - 1::stride]))
+    np.testing.assert_array_equal(np.asarray(read_final), np.asarray(final))
+
+
+@pytest.mark.parametrize('case', list(STRIDED))
+@pytest.mark.parametrize('packed', PACKED, ids=['one sequence', 'packed'])
+def test_a_strided_call_on_the_portable_walk_is_as_exact_as_its_tokens(case, packed):
+    """A call whose token is laid updates (`STRIDED`) on the portable math, its walk reading each token's
+    last update alone (`xla_mainloop`'s `readout_stride`, row 15159): its output, final memory and every
+    operand's gradient on par from float64 with the recurrence a token at a time (check 1), over one
+    sequence and packed documents."""
+    hooks, stride = STRIDED[case]
+    del stride
+
+    def drawn(seed):
+        (operands,) = draw(hooks, packed=packed, seed=seed)
+        # The output's cotangent a token's each, the token's updates laid apart.
+        seeded = cotangents(operands, seed)
+        if hooks.substeps > 1:
+            # A token's updates' keys, values and write gates in turn, `substeps` a token (`Hooks.substeps`).
+            (updates,) = draw(dataclasses.replace(hooks, substeps=1), packed=False, seed=seed,
+                              length=operands.query.shape[1] * hooks.substeps)
+            operands = dataclasses.replace(operands, key=updates.key, value=updates.value, beta=updates.beta)
+        # Every draw's documents alike (`draw`'s), taken by the arms, no gradient's leaf.
+        return dataclasses.replace(transitioned(hooks, operands, seed), starts=None), seeded
+
+    starts = draw(hooks, packed=packed, seed=0)[0].starts
+
+    def documented(run):
+        return lambda given: run(dataclasses.replace(given, starts=starts))
+
+    ours = jax.jit(with_gradients(documented(lambda given: chunk_on('xla', hooks, given, chunk_size=CHUNK))))
+    truth = jax.jit(with_gradients(documented(functools.partial(token_by_token, hooks))))
+    assert_as_exact(ours, truth, drawn, f"the portable walk of a strided call, {case}", seeds=8,
+                    truth_fn=truth)
 
 
 def transitioned(hooks: recurrence.Hooks, operands, seed: int):
@@ -503,11 +550,6 @@ def transitioned(hooks: recurrence.Hooks, operands, seed: int):
     return operands
 
 
-
-"""Each transition's decode form (`transition_token`'s kinds), its decay a key dimension's."""
-
-
-
 def test_an_additive_erases_decay_gradient_is_its_decays_alone():
     """RWKV7's additive erase (`Hooks.erase` 'additive', `S' = D S - a (b^T S)`) through the chunked op, one
     token of no decay (`g = 0`) and no write over a memory `(1, 2^-27)`, erase vectors `b = (1, 0)` and `a =
@@ -515,7 +557,7 @@ def test_an_additive_erases_decay_gradient_is_its_decays_alone():
     erase reading the memory before its decay independent of it (`linear_scan.Affine.erased_before`, row
     9670). Laid as the delta rule's correction of the decayed memory (`b exp(-g)` read through `D S`), its
     decay entered twice, the second key's `2^-27 - 1/2` rounded to `-1/2` before its decay, and the two
-    cancelled to zero (row 9029's head review)."""
+    cancelled to zero (row 9029)."""
     hooks = recurrence.Hooks(decay='scalar', erase='additive', scale=1.0)
 
     def held(x, *shape):
@@ -529,7 +571,6 @@ def test_an_additive_erases_decay_gradient_is_its_decays_alone():
         return chunk(hooks, operands)[1][0, 0, 1, 0]
 
     assert float(jax.grad(second)(jnp.zeros((1, 1, 1), jnp.float32))[0, 0, 0]) == 2.0 ** -27
-
 
 
 def assert_finite_where_float64_is(operands, seeded, hooks=TURNED) -> None:
@@ -555,8 +596,7 @@ def test_a_turned_documents_discarded_memory_keeps_every_gradient_finite():
     discarded), a query of its first key, zero keys, values, turns and log decays, an output cotangent of 2
     on each of its first two value columns: its output and every gradient finite wherever float64's is a
     normal float32, the turns' zero, where the turns' gradient contracted the discarded memory with the
-    output's cotangent before its zero readers took it out, 2^128 then 0 times inf (row 8519, base review
-    d6c1b2c1a F2)."""
+    output's cotangent before its zero readers took it out, 2^128 then 0 times inf (row 8519)."""
     (operands,) = draw(TURNED, packed=False, seed=0, length=1)
     zero = {name: jnp.zeros_like(getattr(operands, name)) for name in ('key', 'value', 'log_decay', 'turn')}
     first = jnp.zeros_like(operands.query).at[..., 0].set(1.0)
@@ -567,7 +607,6 @@ def test_a_turned_documents_discarded_memory_keeps_every_gradient_finite():
     d_out = jnp.zeros_like(operands.value).at[..., :2].set(2.0)
     seeded = (d_out, jnp.zeros_like(operands.state))
     assert_finite_where_float64_is(operands, seeded)
-
 
 
 ENTRY_CASES = ["a tie", "a band below", "three levels beside the largest", "the levels' own ties"]
@@ -583,8 +622,8 @@ def test_an_entry_write_of_cancelling_terms_is_its_exact_sum(values_first, case)
     """A document's entry write (`chunked_launch.entry_write`) of cancelling terms across exponent bands
     beside a surviving last term: its write, its tangent along the weight and the weight's gradient on par
     from float64 with the surviving last term alone (check 1, row 8715), in both layouts, where each band
-    rounded its own sum (base review 644ef5535 F1), its bands' totals aligned at once dropped 2^-100 (base
-    review f5e6e678d F1), and three levels cancelling beside the largest summed to inf (row 8757)."""
+    rounded its own sum, its bands' totals aligned at once dropped 2^-100, and three levels cancelling
+    beside the largest summed to inf (row 8757)."""
     from dew.nn.kernels.chunked_launch import entry_write
 
     def draw(seed):
@@ -648,7 +687,6 @@ def test_an_entry_write_of_cancelling_terms_is_its_exact_sum(values_first, case)
                     seeds=FEWEST_SEEDS, truth_fn=exact_surviving)
 
 
-
 TURNED_LONG = 512
 """A long turned row's tokens: its documents' angles each a few hundred tokens' turns."""
 
@@ -696,9 +734,9 @@ def test_a_turned_states_long_documents_under_a_short_memory_are_as_exact_as_the
                          documents=LONG_DOCUMENTS, length=TURNED_LONG, seeds=32)
 
 
-
 DOCUMENTS = ((0, 23, 40), (0, 9, 48))
 """Each row's packed documents' first tokens under `draw`'s `packed`."""
+
 
 def entered_draw(hooks, seed: int, entries: bool = False, length: int = LENGTH):
     """`draw`'s packed operands of `length` tokens over a table of `GIVEN` memories a row, with `entries` an
@@ -808,7 +846,6 @@ def document_by_document(hooks, operands, run=None, documents=DOCUMENTS, added: 
                       for r, row in enumerate(bounds)]), finals[-1]
 
 
-
 def test_a_decoder_of_equal_gated_delta_net_layers_traces_the_portable_walk_once():
     """A Qwen3.5 toy decoder (tests/architecture_cases.py's, three equal gated delta net layers) traced
     unrolled for its training step on the portable math: each layer's walk the one trace (`_walk_once`: the
@@ -882,18 +919,16 @@ def assert_forked_on_par(kernel: str, hooks, draw, site: str, *, seeds: int, alo
 @pytest.mark.parametrize('hooks', [HOOKS[4], HOOKS[9], HOOKS[6], FORMED[0], *FORMED[9:12]], ids=str)
 def test_documents_entering_memories_of_their_own_are_as_exact_as_each_alone(hooks):
     """80 draws, 8 a task: at 40 a skip's and a gated decay's bias's gradients, two entries a head, were
-    inconclusive (intervals 1.58 and 1.56 wide, pooled 1.09 and 0.95; jsf-1506b); the gate holds a draw's
-    float64 terms of the walk and its table, 6.4 GB at 8 draws on armada (11-10), so 16 a task passed a
-    task's 12 GB.
+    inconclusive; the gate holds a draw's float64 terms of the walk and its table, so a task takes 8 draws
+    within a task's memory.
     The portable math's walk over a forked call, each document laid from a chunk's edge and its table slot's
     memory taken up there, the stored finals kept in the walk's table (`xla_mainloop`, `_walk`), against
     each document a sequence of its own the recurrence a token at a time (`assert_forked_on_par`): a slot
     entered twice sums both documents' gradients. The readouts reaching a document's entering memory at its
     first token among them (RWKV6's, the delta rule's read before its update, a write gate's own write
-    weighed): a window refused RWKV6's, its memory entering mid-chunk (base review 80b5b68ad F1)."""
+    weighed): a window refused RWKV6's, its memory entering mid-chunk."""
     assert_forked_on_par('xla', hooks, functools.partial(entered_draw, hooks),
                          f'xla {hooks} a forked call\'s documents', seeds=80)
-
 
 
 def narrowed_draw(hooks, seed: int):
@@ -915,18 +950,17 @@ FORKED_TEMPLATE_FORMS = (
 attention, Mamba2's SSD and a turned state (Mamba-3's, each document's frame on from its source's,
 `templates.recurrence.turned`)."""
 
-FORKED_TEMPLATE = [hooks for _, hooks in FORKED_TEMPLATE_FORMS]
-
 
 def the_templates_forked_documents_are_as_exact_as_each_alone(hooks, added: bool = False):
     """The recurrence template over a forked call in 16 bits: its walks take each document's memory up from
     the call's table and keep the finals its documents store (`table.Taking`, `table.Returning`; ledger
     5376), where `added` each document adding its `ADDS` slot (`Chunk.adds`), as its call over each document
-    alone (`assert_forked_on_par`), the same launches' arithmetic."""
-    assert_forked_on_par('mosaic_gpu', hooks, functools.partial(narrowed_draw, hooks),
+    alone (`assert_forked_on_par`), the same launches' arithmetic. Its draws are shaped alike
+    (`ShapedAlike`): `entered_draw`'s shapes are its constants' (`ROWS`, `LENGTH`, `GIVEN`, `DOCUMENTS`), a
+    seed drawing values alone."""
+    assert_forked_on_par('mosaic_gpu', hooks, ShapedAlike(functools.partial(narrowed_draw, hooks)),
                          f'mosaic_gpu {hooks} a forked call\'s documents{" adding a slot" if added else ""}, '
                          'against each alone', seeds=8, alone=True, added=added)
-
 
 
 def test_a_turned_forked_call_adding_a_slot_is_as_exact_as_each_alone():
@@ -939,7 +973,8 @@ def test_a_turned_forked_call_adding_a_slot_is_as_exact_as_each_alone():
 
 UNDELTA_HEADS = 8
 """The value heads of the no-delta gradient check's draws: a skip's gradient a value of each head, two of them
-left a site unresolved at 512 draws, eight at 64 (`seeds_for`, paired, on armada at 40ba1d89c6f)."""
+left a site unresolved at 512 draws, eight at 64 (`seeds_for`, paired)."""
+
 
 # The forms without the delta rule the template's fast backward takes, a decay a head or none, each site's
 # seeds sized by `seeds_for` (paired, at `UNDELTA_HEADS`): a write gate's with and without a skip, Mamba2's
@@ -1004,12 +1039,6 @@ def test_the_templates_gradient_without_the_delta_rule_is_as_exact_as_the_portab
     with generation.run_precision(dataclasses.replace(generation.numerics(), forms='accurate')):
         assert_as_exact(on('mosaic_gpu'), on('xla'), drawn, f'{hooks} packed={packed} on the template',
                         seeds=seeds, truth_fn=restarted(functools.partial(token_by_token, hooks)))
-
-
-
-"""The rounding sites' hooks: a write gate without a decay, which only the portable math takes, and the delta
-rule with a decay, with and without the norm, which the port takes too."""
-
 
 
 ALIGNED_DOCUMENTS = ((0, 23, 24, 40), (9, 48))
@@ -1192,12 +1221,10 @@ def test_a_value_read_by_the_write_and_the_skip_rounds_its_gradient_once():
     assert_rounds_where_the_reference_does(dew, reference(operands), truth, 'a write and a skip of one value')
 
 
-
 PORTABLE_SEEDS = 8
 """The portable rule's differentiation sites' declared draws (check 1), sized by `seeds_for` (paired, on
 armada): the remat rung's gradients, the public seam's tangents, two forwards and a TPU's scan under
 forward mode."""
-
 
 
 def test_a_rated_scan_traced_for_a_jvp_on_a_tpu_gives_its_tangent():
@@ -1270,8 +1297,8 @@ def test_a_call_inside_a_map_holding_an_axis_manual_selects_its_kernel():
     """The chunked op traced inside a map that holds one mesh axis manual and leaves another automatic (a
     DiLoCo replica's step, `dew.training.diloco`): its selectors bind the template's call on each shard of the
     axes its own map holds (`sharding.shard_shapes`), and the trace completes. A sharding over the whole mesh
-    there named the manual axis, a manual subgroup JAX refuses, and the selection raised before any kernel ran
-    (train 942's review of the shared bind)."""
+    there named the manual axis, a manual subgroup JAX refuses, and the selection raised before any kernel
+    ran."""
     from jax.sharding import AbstractMesh, AxisType
 
     mesh = AbstractMesh((2, 2), ("outer", "data"), axis_types=(AxisType.Auto, AxisType.Auto))
@@ -1286,9 +1313,6 @@ def test_a_call_inside_a_map_holding_an_axis_manual_selects_its_kernel():
     with jax.sharding.use_abstract_mesh(mesh):
         out = jax.eval_shape(mapped, given, given, given, heads, heads)
     assert out.shape == given.shape
-
-
-"""RWKV6's recorded sites (`fla_sites.RWKV6`): its recurrence in bf16 and fp32, one sequence and packed."""
 
 
 def test_the_scalar_replay_keeps_a_read_its_state_rescues_from_its_decay():

@@ -106,34 +106,38 @@ def _lower_for_target(fn, target: str) -> None:
 
 
 def _log_scanned(log_decays, writes, carried: float, *, exclusive: bool = False, interpret):
-    """`scan.log_linear_scan`'s states and final state over `log_decays` and `writes` `[T]` from `carried`."""
+    """`scan.log_states`'s states and final state over `log_decays` and `writes` `[T]` from `carried`, its
+    final state stored in a shared scalar (`final_ref`) and read once the warpgroup has synced, as the
+    selective scan's blocks read it."""
     positions = log_decays.shape[0]
+    interpreted = interpret is not None
 
-    def body(g_gmem, b_gmem, states_gmem, last_gmem, exchanged):
+    def body(g_gmem, b_gmem, states_gmem, last_gmem, exchanged, last_smem):
         layout = scan.blocked(positions)
         g, b = (plgpu.load(gmem, layout=layout, optimized=False) for gmem in (g_gmem, b_gmem))
-        states, last = scan.log_linear_scan(g, b, jnp.asarray(carried, jnp.float32), exchanged,
-                                            exclusive=exclusive, interpret=interpret is not None)
+        states = scan.log_states(g, b, jnp.asarray(carried, jnp.float32), exchanged, final_ref=last_smem,
+                                 exclusive=exclusive, interpret=interpreted)
         plgpu.store(states_gmem, states, optimized=False)
-        last_gmem[0] = last
+        mosaic.synced(interpreted)
+        last_gmem[0] = last_smem[()]
 
     vector, scalar = (jax.ShapeDtypeStruct(shape, jnp.float32) for shape in ((positions,), (1,)))
     return plgpu.kernel(body, out_type=(vector, scalar), grid=(1,), grid_names=("block",),
-                        scratch_types=(scan.log_scratch(),), compiler_params=mosaic.compiler_params(),
-                        interpret=interpret)(log_decays, writes)
+                        scratch_types=(scan.log_scratch(), plgpu.SMEM((), jnp.float32)),
+                        compiler_params=mosaic.compiler_params(), interpret=interpret)(log_decays, writes)
 
 
 @pytest.mark.parametrize("target", ["sm80", "sm90"])
 @pytest.mark.parametrize("exclusive", [False, True])
-def test_log_linear_scan_lowers_for_each_family(target, exclusive):
-    """`scan.log_linear_scan` lowers inclusive and exclusive forms for an A100 and an H100 (row 7878)."""
+def test_log_states_lowers_for_each_family(target, exclusive):
+    """`scan.log_states` lowers inclusive and exclusive forms for an A100 and an H100 (row 7878)."""
     _lower_for_target(functools.partial(_log_scanned, carried=CARRIED, exclusive=exclusive, interpret=None),
                       target)
 
 
 @pytest.mark.parametrize("exclusive", [False, True])
-def test_log_linear_scan_preserves_deep_decay_and_cancellation(exclusive):
-    """`scan.log_linear_scan` keeps a carried state `2^120` decaying by `exp(-128)` (multi-token and
+def test_log_states_preserves_deep_decay_and_cancellation(exclusive):
+    """`scan.log_states` keeps a carried state `2^120` decaying by `exp(-128)` (multi-token and
     single-token without premature reset), cancels opposing buckets before absorbing later writes, handles
     hard resets, and keeps write-only prefixes cancelling against `carried = -2^127` finite (row 7878)."""
     positions = scan.THREADS

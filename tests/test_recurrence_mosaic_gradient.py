@@ -70,11 +70,8 @@ def restarted(fn, shape: dict):
 def interpreted_gradient(case: str, dtype: str, remat: str) -> Callable:
     """An interpreted gradient case's test, its one declaration: the case among `INTERPRETED_GRADIENT` and
     its check 1 (`the_mosaic_gradient_is_as_exact_as_its_reference`) run by the test it decorates, a check-1
-    site of its own (its `check1_shards` mark). Whole, these cases took 122 to 225 seconds (train 270's CI on
-    66a222273, ledger 2127), 483 to 653 (train 479's on e82eab19a) and 474 (the recomputed one, train 521's
-    on e65403fc9); a map task of 80 seeds of the three 256-seed cases took 525 s, one of 15 of the two
-    128-seed cases 159 s (other-shards at 77a98366c), so each case is a site apart, on the routes its
-    covering gives it (`COVERED`, `routed`)."""
+    site of its own (its `check1_shards` mark): a whole case exceeds a task's budget (ledger 2127), so each
+    case is a site apart, on the routes its covering gives it (`COVERED`, `routed`)."""
     assert (case, dtype, remat) in INTERPRETED_GRADIENT, (case, dtype, remat)
     return routed(lambda: the_mosaic_gradient_is_as_exact_as_its_reference(case, DTYPES[dtype], remat),
                   COVERED[case, dtype, remat])
@@ -84,7 +81,7 @@ def interpreted_gradient(case: str, dtype: str, remat: str) -> Callable:
 @interpreted_gradient('packed documents', 'bf16', 'kept')
 def test_a_packed_bf16_gradient_is_as_exact_as_its_reference():
     """`the_mosaic_gradient_is_as_exact_as_its_reference` at packed documents in bf16, from the forward's
-    memories kept: a task of 32 seeds took 122 s (grad-shards at 61f6e8d39)."""
+    memories kept: a task of 32 seeds ran past a task's bound."""
 
 
 @pytest.mark.check1_shards(seeds=256, per_task=32)
@@ -188,8 +185,8 @@ def test_a_128_token_chunk_trains_as_64_does_interpreted(case, family):
     mma.sync's bundles, on par from float64
     with the same launches at 64 (check 1, the truth the recurrence a token at a time in float64): the output,
     final memory and every operand's gradient in bf16 (row 4770). No rule derives 128 at the scoreboard's
-    geometries, whose launches at 128 pass a GPU's resources (`template.chunk_of`'s step down,
-    jsf-chunkchoice), so the launches are called as the rule calls them."""
+    geometries, whose launches at 128 pass a GPU's resources (`template.chunk_of`'s step down), so the
+    launches are called as the rule calls them."""
     hooks, dtype = case_hooks(case), jnp.bfloat16
     bundle = bundles.of({'wgmma': 'sm90', 'mma.sync': 'sm80'}[family], jnp.bfloat16)
     (sample, _) = drawn(dtype, 0, **geometry(case))
@@ -321,8 +318,8 @@ def test_a_walk_of_two_roles_is_as_exact_as_its_reference(case, product):
     fill more than a wave), on par from float64 with recorded fla-core's forward, or forward and gradient
     (`fla_sites`), over the case's draws (check 1, truth the recurrence a token at a time's): each role's
     columns, staging and stores its own. Off a GPU interpreted; a GPU that runs no Hopper kernels (an A100)
-    skips it. Its interpreted forward's 256 recorded draws took 108 s whole with the shared cache warm
-    (jsf-slow-37e5) and 135 to 148 s in main's CI (ea1d57903, 614382ac3): a site, two map tasks."""
+    skips it. Its interpreted forward's 256 recorded draws exceed a task's budget: a site, two map
+    tasks."""
     hooks = recurrence.Hooks(decay='scalar', scale=SHAPES[case]['key_width'] ** -0.5, write_bound=1.0)
     tiles = mainloop.Tiles(32, 1, walkers=2, chunk=64)
 
@@ -413,7 +410,7 @@ def test_a_saved_fp32_gradient_under_the_highest_precision_runs_the_numbers_its_
     names (`DELTA_RULE_RESIDUALS`) within a caller's 'highest' product precision, lowered for an H100 on
     this CPU (`kernel_compile.lowered_for`): its fast backward runs at the numbers the selector gave the
     call (`recurrence_chunk.chunk`'s `rounded`), not the accurate forms' the remat's pullback read later
-    under 'highest', whose solve no sm90 thread holds (`base.Unfitted` natively, M-JS-63)."""
+    under 'highest', whose solve no sm90 thread holds (`base.Unfitted` natively)."""
     from fla_sites import ruled
     from kernel_compile import lowered_for
 
@@ -451,9 +448,8 @@ def test_an_fp32_call_on_the_template_trains_as_the_portable_math_under_the_accu
     (test_recurrence_mosaic's turned call, row 7971); one it takes none of (the gated delta rule's at its
     draws' widths, no config whose launches the device holds) refused, its forced training call as check 1
     would run it. The rated scan's packed rate gradient, a head's sum over every token, was inconclusive at 40
-    seeds (its pooled ratio 1.33 in [0.73, 1.89]): 128, 12 a task (~6.7 s a draw: 32 hit 616 s plus 34 s judge
-    on 68d13caa4, row 14410). The turned form's packed eight seeds two tasks: whole, 150 s
-    (tests/test_durations.json at fa6094e8d, row 10885)."""
+    seeds: 128, 12 a task (32 a task exceeded its budget, row 14410). The turned form's packed eight seeds
+    two tasks: whole, they exceed a task's budget (row 10885)."""
     from map_judge import marked_seeds
     from test_recurrence_chunk import assert_packed_on_par, marked, token_by_token
     from test_recurrence_mosaic import LENGTH, REFUSED, TURNED, hooked_draw, taken
@@ -464,7 +460,7 @@ def test_an_fp32_call_on_the_template_trains_as_the_portable_math_under_the_accu
     starts = marked(documents, LENGTH) if packed else None
     # The many-draw packed cell (the rated scan's 128) bounded as a layer bounds its batch (`max_segments`,
     # its most documents a row): unbounded, the template laid a slot a token, each dead one walked by the
-    # interpreter (1,013 cold CPU-s in suite b74bcec557). The eight-draw packed cells
+    # interpreter. The eight-draw packed cells
     # stay unbounded, that layout's witnesses under the accurate forms' fast backward.
     most = max(len(firsts) + (firsts[0] != 0) for firsts in documents)
     bound = {"max_segments": most} if packed and form == "rated" else {}

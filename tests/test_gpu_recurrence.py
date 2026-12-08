@@ -148,6 +148,7 @@ def trains_on_its_port(make):
                     named(with_gradients(apply), gated_delta_rule="xla"), _port_draw(layer),
                     f"{type(layer).__name__} trained on its port", seeds=FEWEST_SEEDS, truth_fn=truth)
 
+
 def repeats_bit_for_bit(make, kernel: str):
     """A layer's training step on `kernel`, the same program on the same inputs, run twice, compiled afresh
     the second time: every gradient the same bit for bit (the kernels sum in a fixed order). The gated delta
@@ -265,19 +266,19 @@ def a_layer_choosing_the_fused_step_decodes_on_a_mesh_as_on_one_device(axis: str
 STRESS = "a stress regime a model's draws do not reach"
 """Why a cell keeps its regime on the GPU: the template's and the SSD port's stress inputs,
 where the GPU's own rounding (TF32, `ex2.approx`) meets a regime a flow's ordinary draws never show, every
-one of them. The template's 120 took 1,851 s on an A100 and 1,578 s on a GH200 (the tier at 173b18381);
-interpreted, their gradients' declared draws would take about 22 CPU-hours a run, and a long sequence's and
+one of them. Natively the template's 120 fill a tier part; interpreted, their gradients' declared draws
+would cost the suite many CPU-hours a run, and a long sequence's and
 a fading memory's are past a task, so the CPU interprets each form's forward in its ordinary regimes alone
 (test_recurrence_template_stability's sharded twins)."""
 
-USERS_PRODUCTS = "the portable math's state products at a user's process's precision (M-JS-96)"
+USERS_PRODUCTS = "the portable math's state products at a user's process's precision"
 """Why the portable backward's cells stay on the GPU, every one: in a user's A100 process its state products,
-stating no precision, ran in TF32, 1823 times the fp32 recurrence's distance from float64, which the
+stating no precision, ran in TF32, far past the fp32 recurrence's distance from float64, which the
 interpreter, exact, and the suite's process, at 'highest', never show."""
 
 RACES = "a race or an asynchronous order the interpreter's one schedule cannot show"
 """Why a repeat-bitwise cell stays on the GPU: the interpreter runs one schedule
-(07cf6603271's register reuse differed run to run on a GH200 while every CPU check passed)."""
+(a build's register reuse differed run to run on a GH200 while every CPU check passed)."""
 
 PACKED_PORT = "the FLA port's packed training, which no flow packs"
 """Why a port's packed training stays on the GPU: no model flow packs documents."""
@@ -354,8 +355,8 @@ def selective_cells() -> list[Cell]:
         # A forked call: its documents' states taken from and stored to its table across a program's chunks,
         # each read back by threads other than its writers' (`Family.kept`, `mosaic.synced`), held to the
         # portable scan, as no upstream forks a call; its decays libdevice's expf
-        # (`selective.Scan.approx_math`: the hardware's ex2.approx put its gradients 2.5-2.8x the portable
-        # scan's distance on both, M-JS-332, row 14282). Kept by name on an H100 and an A100, as no
+        # (`selective.Scan.approx_math`: the hardware's ex2.approx put its gradients past the portable
+        # scan's distance on both). Kept by name on an H100 and an A100, as no
         # covering's axis holds a fork.
         *(Cell(f"the selective template is as exact over a forked call on an {target}: {layout}",
                functools.partial(selective_template.the_template_is_as_exact_over_a_forked_call, layout),
@@ -431,15 +432,10 @@ def fla_port_cells() -> list[Cell]:
             for per_key in (False, True) for dtypes in fla_gdn.FLA_DTYPES]
 
 
-def port_training_cells() -> list[Cell]:
-    """Each recurrence layer trained on its port's kernels, its step repeating bit for bit, and the ports
-    against fla's own."""
-    return [*gdn_port_cells(), *kda_port_cells(), *fla_port_cells()]
-
 TURNED_TAKEN = ("sm90", "sm100")
-"""The generations whose template takes a turned state's forked training (jsf-turnroute at main 079c0949c:
-an sm80's refuses it at its backward's eligibility, `template.Mosaic.trains`, under either precision; an
-sm90's and an sm100's take it)."""
+"""The generations whose template takes a turned state's forked training (an sm80's refuses it at its
+backward's eligibility, `template.Mosaic.trains`, under either precision; an sm90's and an sm100's take
+it)."""
 
 
 def forked_cells(hooks) -> list[Cell]:
@@ -460,8 +456,8 @@ def fp32_template_cells() -> list[Cell]:
     read; TF32 by default) and its exponentials are ex2.approx's, which the interpreter computes
     exactly."""
     return [
-        # The fp32 forward each instruction family takes at a GPU's widths (an sm80's, an sm90's, an sm100's;
-        # jsf-fp32-taken), its training an sm90's alone.
+        # The fp32 forward each instruction family takes at a GPU's widths (an sm80's, an sm90's, an sm100's),
+        # its training an sm90's alone.
         Cell("the template's fp32 forward at the default precision is as exact as fla's: one sequence",
              functools.partial(forward.the_mosaic_forward_is_as_exact_as_its_reference, "one sequence",
                                jnp.float32), fault=NATIVE_ROUNDING),
@@ -560,22 +556,21 @@ FAMILIES = {"two-role walk": walk_cells,
             "port training: gdn": gdn_port_cells, "port training: kda": kda_port_cells,
             "port against fla": fla_port_cells, "decode": decode_cells}
 """The recurrence cells by family, each family a test of its own: the planner times and packs each, and one
-family's failure hides no other's (a single flow of every family ran past a GPU job's 50 minutes). The
-template's stability a family a form and product: every form's in one held 10 GiB and 1431 s of an sm90
-tier's dry prepare, past its container's memory (train 1269); a form's forward and gradient together up to
-706 s (the gated delta net's, scratch jsf-drytime-3 at eb9189cfc), two such in a prepare group 1,650 s (row
-12429). Port training (GDN, KDA, fla-port) and decode run as separate families so `conftest.release()` frees
-compiled executables and device memory between layers (row 14212). The Mosaic mainloop's forward and
+family's failure hides no other's (a single flow of every family ran past a GPU job's time limit). The
+template's stability a family a form and product: every form's in one held an sm90 tier's dry prepare past its
+container's memory; a form's forward and gradient together the longest, two such past a prepare group's time
+(row 12429). Port training (GDN, KDA, fla-port) and decode run as separate families so `conftest.release()`
+frees compiled executables and device memory between layers (row 14212). The Mosaic mainloop's forward and
 gradient on a GPU are the model flows' (tests/test_gpu_flows.py: Kimi's delta attention, Qwen3-Next's gated
-delta net, MiniMax's lightning attention), its cases the CPU's, interpreted and through the compile gate
-(row 5461)."""
+delta net, MiniMax's lightning attention), its cases the CPU's, interpreted and through the compile gate (row
+5461)."""
 
 USERS = {"portable", "fp32 template", *FORKED_FAMILIES}
 """The families whose claim is what a user's process computes, run in a process computing as a user's does
 (`users_process`, tests/conftest.py) and not in the suite's, whose JAX_DEFAULT_MATMUL_PRECISION=highest
 (tests/lane_environment.py) gives every product that states no precision IEEE float32: the portable math's
-state products, stating none, ran there exact and in a user's A100 process as TF32, 1823 times the fp32
-recurrence's distance from float64 (M-JS-96), which no cell saw."""
+state products, stating none, ran there exact and in a user's A100 process as TF32, far past the fp32
+recurrence's distance from float64, which no cell saw."""
 
 
 @pytest.mark.parametrize("family", [
@@ -586,9 +581,8 @@ def test_the_recurrences_run_on_this_gpu(family):
     interpreted and through the compile gate), each one's failure kept and all raised together. Every
     compiled program and held trace released after each family (`conftest.release`: JAX's, the float64
     terms walk's and Dew's own programs'): a dry prepare runs a group's families in one process, which kept
-    every one's (a process of four template stability families killed for memory in its fifth, scratch
-    jsf-rss-split3; clearing JAX's caches after each, none, jsf-rss-clear3; train 1274's prepare-sm90, 10
-    GiB; row 12881)."""
+    every one's (a process of four template stability families killed for memory in its fifth; clearing
+    JAX's caches after each, none; row 12881)."""
     import conftest
 
     try:
@@ -621,7 +615,7 @@ def test_the_generated_recurrence_score_tile_holds_on_the_gpu():
     def call(component):
         def scores(products, decays, scales, out, product_tile, decay_tile, column, staged, ready):
             # The family taken where the kernel is traced: a bundle instance has no statement, and an arm
-            # closing over one runs unprepared (M-AL-4's native run compiled all three arms on its GPU).
+            # closing over one runs unprepared (a native run then compiled all three arms on its GPU).
             family = bundles.of("sm90", jnp.bfloat16)
             for source, tile in ((products, product_tile), (decays, decay_tile), (scales, column)):
                 plgpu.copy_gmem_to_smem(source, tile, ready)

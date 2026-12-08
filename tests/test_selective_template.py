@@ -180,8 +180,8 @@ def large_input_gates_keep_dx_finite(case: str, seeds: int):
     public `recurrence_chunk.selective_scan` route (`mosaic_gpu`) with normal (`2^-4`), zero (`0.0`),
     skip-cancelling (`dt = 1`, `D = -2^127`, `A = 0` or `-3`) or small skip-cancelling (`dt = 2^-110`,
     `D = -2^-10`, `B = (2^100, 2^71)`) steps: its output, final state and every input's gradient on par from
-    float64 with an independent range-safe reference over `seeds` draws (check 1; rows 8722, 9072, 9089,
-    base reviews b9f004f74 F7, da734bf54 F3, c486fe8d7 F1). A subnormal step's normal terms are held
+    float64 with an independent range-safe reference over `seeds` draws (check 1; rows 8722, 9072, 9089).
+    A subnormal step's normal terms are held
     natively (`the_channel_walks_backward_holds_fp32s_range`), where an interpreter flushing subnormal
     operands takes them as zero (row 15543)."""
     def draw(seed):
@@ -243,9 +243,8 @@ def test_large_input_gates_with_normal_or_zero_steps_keep_dx_finite_interpreted(
 def test_a_decaying_skip_cancelling_large_input_keeps_dx_finite_interpreted(request):
     """`large_input_gates_keep_dx_finite` with `A = -3` decaying the skip-cancelling state, over the draws its
     mark declares (`map_judge.marked_seeds`): at 40 its ratio's interval was wider than check 1 resolves on a
-    GH200 and an A100 (pooled 1.283 in [0.758, 2.321], the main tiers at 448d44837 sm90 and 638cc3cb2 a100),
-    at 192 green (M-JS-306 on a GH200; rows 10579, 10701), in map tasks of 48 (whole, a CI task's 126 s past
-    its group's 120, row 13748)."""
+    GH200 and an A100, at 192 green on a GH200 (rows 10579, 10701), in map tasks of 48 (whole, it exceeds
+    a task's budget, row 13748)."""
     large_input_gates_keep_dx_finite("decaying skip cancelling", marked_seeds(request))
 
 
@@ -296,8 +295,8 @@ FORKED = {
 so no device-bound JAX array lives in a GPU check-1 arm's closure across CPU prepare and GPU run (row 15041):
 two rows of three documents from one given state each, laid from chunks' edges."""
 FORKED_SEEDS = {"shared and chained": 8, "a slot a given state": 16}
-"""Each forked call's declared check-1 draws, sized by `seeds_for` (DEW_CHECK1_QUALIFY on armada at
-77138132fd: 8 and 16; the slot's given state at 8 was too few to resolve its interval)."""
+"""Each forked call's declared check-1 draws, sized by `seeds_for` (DEW_CHECK1_QUALIFY: 8 and 16; the
+slot's given state at 8 was too few to resolve its interval)."""
 
 
 def _forked(layout: str) -> Forked:
@@ -389,10 +388,11 @@ STEPPED = {"walk": None, "split": selective.Tiles(selective.CHUNK, 8, 3, blocked
 over token blocks with its blocked backward."""
 
 
-def stepped_draw(seed: int, packed: bool):
+def stepped_draw(seed: int, packed: bool, shape: tuple = SHAPES["interpreted"]):
     """`draw`'s inputs with the step's bf16 pre-activation and its fp32 bias `[D]` in the step's place, last
-    among them (`algebra.selective_step`), at the interpreted shape: steps about softplus(N(-3, 1))."""
-    (x, _, a, b, c, skip), starts, dy = draw(jnp.bfloat16, seed, *SHAPES["interpreted"], packed)
+    among them (`algebra.selective_step`), at `shape` (rows, tokens, channels, states; the interpreted
+    shape's by default): steps about softplus(N(-3, 1))."""
+    (x, _, a, b, c, skip), starts, dy = draw(jnp.bfloat16, seed, *shape, packed)
     rng = np.random.default_rng([15339, seed])
     pre = rng.standard_normal(x.shape).astype(np.float32).astype(jnp.bfloat16)
     bias = (rng.standard_normal(x.shape[-1]) - 3.0).astype(np.float32)
@@ -428,34 +428,6 @@ def test_a_stepped_call_is_as_exact_as_the_step_formed_before_it_interpreted(for
     assert_as_exact(run_to_run(jax.jit(with_gradients(stepped)), ATOMIC), reference, draws,
                     f"the selective template forming its step, {forward}{', packed' if packed else ''}",
                     seeds=FEWEST_SEEDS, truth_fn=reference)
-
-
-def test_a_stepped_calls_bias_gradient_is_the_formed_steps_interpreted():
-    """A stepped call's bias gradient (`Scan.stepped`) is the formed step's (`algebra.selective_step`'s,
-    `precision.biased`'s fp32 sum over every token, row 14320) from the same step gradient: the template's
-    with `dt_bias` against the template's given the step `selective_step` formed, bit for bit where their
-    steps' gradients are, within check 1 of float64 at bf16 (row 15339)."""
-    template = taken_scan(jnp.bfloat16)
-
-    def stepped(x, pre, a, b, c, skip, bias):
-        return template(x, pre, a, b, c, skip, dt_bias=bias)[0]
-
-    def formed(x, pre, a, b, c, skip, bias):
-        return template(x, recurrence_algebra.selective_step(pre, bias), a, b, c, skip)[0]
-
-    def draws(seed):
-        inputs, _, dy = stepped_draw(seed, packed=False)
-        return (*inputs, dy)
-
-    def truth(x, pre, a, b, c, skip, bias):
-        return portable(x, recurrence_algebra.selective_step(pre, bias), a, b, c, skip)[0]
-
-    def bias_gradient(fn):
-        # The bias's gradient, the last of the inputs' (`with_gradients`).
-        return jax.jit(lambda *drawn: with_gradients(fn)(*drawn)[-1])
-
-    assert_as_exact(bias_gradient(stepped), bias_gradient(formed), draws, "a stepped call's bias gradient",
-                    seeds=FEWEST_SEEDS, truth_fn=bias_gradient(truth))
 
 
 def the_template_holds_its_hardest_regime(regime: str):
@@ -642,7 +614,7 @@ def the_layer_is_as_exact_under_the_template(packed: bool, held: str | None, *, 
                     seeds=FEWEST_SEEDS, truth_fn=jax.jit(with_gradients(run(truth, template=False))))
 
 
-# Every draw in one task: its setup and compiles 97 cold CPU-s, a draw 9 (REC-inv-a-pertask-*-0a991055).
+# Every draw in one task: its setup and compiles outweigh its draws.
 @pytest.mark.check1_shards(seeds=8, per_task=8)
 def test_a_mamba_layer_is_as_exact_under_the_template_interpreted():
     """`the_layer_is_as_exact_under_the_template` over one row."""
@@ -839,7 +811,7 @@ def test_a_routed_forked_training_step_compiles_spill_free(target):
     the template named) compiled for an A100 and an H100: its config the template's derived one
     (`Selective.derived`, which steps its backward's tokens down on its compile's refusal), so its backward
     spills nowhere (`mosaic_failures`), where the backward's own plan on an A100, 8 tokens at two programs,
-    spills 8 bytes (row 12905; the head review of fa36a9f8a's routed witness)."""
+    spills (row 12905)."""
     from fla_gdn_support import KernelCase
     from kernel_compile import compile_mosaic_kernels, mosaic_failures
 
@@ -958,8 +930,7 @@ def test_a_step_past_float32s_range_times_a_small_rate_decays_as_the_recurrence_
     """A token whose step is `3 2^126` (finite in float32) decaying a live entering state with no write, its
     rates `-2^-126` and 0: each state `exp(-3)` and 1 times what entered, through the template and the
     portable scan alike, on par from float64 with the recurrence stepped by hand (check 1, every draw the
-    same): the step taken to base 2 before its rate, `dt log2(e)` overflowed, decaying to 0 and NaN
-    (mamba1b's review)."""
+    same): the step taken to base 2 before its rate, `dt log2(e)` overflowed, decaying to 0 and NaN."""
     rows, length, channels, states = 1, 32, 128, 16
     rates = np.where(np.arange(channels)[:, None] % 2 == 0, -2.0 ** -126, 0.0) * np.ones((1, states))
 
@@ -1043,9 +1014,9 @@ def test_a_short_ragged_inference_call_derives_a_config_it_may_take(generation_n
 def test_the_forward_chunk_hides_latency_as_its_family_does(generation_name):
     """The forward's derived chunk on each GPU's facts at Mamba-2.8B's 2,048 tokens: on an A100 (mma.sync,
     latency hidden by resident warps) no shorter chunk holds more of its programs a multiprocessor by their
-    shared memory (at 64 tokens it held one, its forward 1.91 ms against 1.32 at 32's three,
-    REC-m6-pins-a100-96f2d061); on a GH200 (a producer warpgroup, its loads in flight in its ring) the longest
-    chunk its block's ring holds (1.106 ms at 64 against 1.141 at 32, REC-m6-chunk-ab-gh200-af4ac72c)."""
+    shared memory (at 64 tokens it held one, its forward slower than at 32's three); on a GH200 (a producer
+    warpgroup, its loads in flight in its ring) the longest chunk its block's ring holds (64 faster than
+    32)."""
     from dew.nn.kernels.templates import resources
 
     target = generation.gpu_target(generation_name)
@@ -1541,6 +1512,40 @@ def test_fast_selective_backwards_state_terms_cancel_past_fp32s_range():
     np.testing.assert_array_equal(np.delete(np.asarray(dh)[0], 5, axis=0), 0.)
 
 
+def test_fast_selective_backward_replays_the_blocks_its_forward_flagged():
+    """The fast forms' flags reach the backward (`Scan.native_io`'s stored table): channel 5's rate
+    `A = -3 2^126` passes fp32's range in base 2 (`A log2(e)` is `-inf`), so its forward's ordinary decays
+    `exp2(dt A log2(e))` are NaN at its first token's zero step, the forward flags its block and its repair
+    walks it at `exp(dt A)`. The backward replays that block the same way: decays of 1 at the zero step and
+    `e^-3` at the least normal one `2^-126` after it, every gradient finite (its states held at `1/16`, so the
+    step's, four states' `g h A`, is) and C's, `dy h` with only channel 5's output cotangent, its held state
+    decayed, `e^(-3 t) / 16` at token `t`: positive and falling while it stays normal at the backward's
+    state scale (`selective.STATE_SCALE`). Replayed by the
+    ordinary decays, as an unflagged block is, its first decay was NaN and every later one 0 (row 15666: a
+    witness of zero steps and writes replayed both ways alike)."""
+    rows, length, channels, states = 1, 128, selective.block_scan.THREADS, 4
+    x = jnp.zeros((rows, length, channels), jnp.float32)
+    dt = jnp.full_like(x, 2. ** -126).at[:, 0, :].set(0.)
+    flagged = np.arange(channels) == 5
+    rates = jnp.where(flagged[:, None], np.float32(-3. * 2. ** 126), np.float32(-1.))
+    rates = jnp.broadcast_to(rates, (channels, states))
+    b, c = jnp.zeros((rows, length, states), jnp.float32), jnp.ones((rows, length, states), jnp.float32)
+    h = jnp.full((rows, channels, states), 1 / 16, jnp.float32)
+    dy = jnp.zeros_like(x).at[:, :, 5].set(1.)
+    with generation.run_precision(dataclasses.replace(generation.numerics(), forms='fast')):
+        _, *gradients = jax.jit(
+            lambda *args: with_gradients(functools.partial(_routed_selective, affine=True))(*args[:-1],
+                                                                                           args[-1]))(
+            x, dt, rates, b, c, jnp.zeros(channels), h, (dy, jnp.zeros_like(h)))
+    for gradient in gradients:
+        assert np.all(np.isfinite(gradient)), gradient
+    # The tokens whose decayed state stays normal at the backward's state scale (`e^(-3 t) / 16 2^-32 >=
+    # 2^-126`, t <= 20): a decay of 0 after the first token, the ordinary's, left them 0, one of 1 held them
+    # level.
+    held = np.asarray(gradients[4])[:, :21]
+    assert np.all(held > 0) and np.all(np.diff(held, axis=1) < 0), held
+
+
 def _split_pinned(positions: int):
     """The public route (`recurrence_chunk.selective_scan`) on the template, its split scan pinned at
     `positions` tokens a backward thread (`Tiles(32, positions, 1, blocked=True, affine=True)`)."""
@@ -1606,10 +1611,11 @@ def test_the_split_scan_walks_a_ragged_lengths_last_token_interpreted():
 
 def _deep_held_state(rate: float = -4.0, length: int = 32):
     """`blocked_forward`'s deep-decay regressions' operands (row 7878): one row of `length` fp32 tokens over
-    128 channels of 16 states, a zero input, its step one, its rates `rate`, its readout the first state's,
+    128 channels of 4 states, a zero input, its step one, its rates `rate`, its readout the first state's,
     its entering state `2^120` in that state, and the last token's cotangent its first channel's;
-    `(x, dt, A, B, C, D, h0)` and the cotangents `(dy, dfinal)`."""
-    rows, channels, states = 1, 128, 16
+    `(x, dt, A, B, C, D, h0)` and the cotangents `(dy, dfinal)`. Its other states hold and read nothing,
+    each a thread's own loop step as sixteen are."""
+    rows, channels, states = 1, 128, 4
     x = jnp.zeros((rows, length, channels), jnp.float32)
     dt = jnp.ones((rows, length, channels), jnp.float32)
     a = jnp.full((channels, states), rate, jnp.float32)

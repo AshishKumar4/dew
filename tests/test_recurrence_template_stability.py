@@ -31,6 +31,7 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
+from arm_store import ShapedAlike
 from fla_sites import FAINT_CROSS, FLOOR_GATES, LEAVES, the_template_is_as_exact_as_fla
 from generation_support import COMPILES_ON_CPU
 from reference_error import FEWEST_SEEDS, assert_as_exact, widened, with_gradients
@@ -192,14 +193,18 @@ def the_template_stays_finite_and_on_par_where_chunked_forms_break(name, regime,
     which refuses any non-finite leaf on every draw using the prepared executables); a form or gradient it
     refuses is checked refused and skipped."""
     hooks = SITES[name]
+    # A form's draws under a regime its tokens and widths at every seed (`stressed`: a regime's tokens its
+    # own, `LONG` or the draw's), so a prepare learns their shapes from the first seed's (`ShapedAlike`).
     if product == 'forward':
         seeds = SEEDS[name, regime, forms]
 
+        @ShapedAlike
         def draws(seed):
             return (bf16(stressed(hooks, regime, seed)[0], hooks),)
     else:
         seeds = GRADIENT_SEEDS[name, regime]
 
+        @ShapedAlike
         def draws(seed):
             operands, (out, final) = cotangents(hooks, regime, seed)
             return bf16(operands, hooks), (out.astype(jnp.bfloat16), final)
@@ -224,7 +229,7 @@ def the_template_stays_finite_and_on_par_where_chunked_forms_break(name, regime,
         label = label if forms is None else f'{label} ({forms} forms)'
         # Check 1 (`assert_as_exact` and `the_template_is_as_exact_as_fla`) refuses any non-finite leaf on
         # every draw using the prepared executables; a duplicate `assert_finite` pre-pass outside check 1
-        # compiled unprepared on held GPUs (480 s on A100, 562 s on H100). The distance against the portable
+        # compiled unprepared on held GPUs, minutes on an A100 and an H100. The distance against the portable
         # math runs outside its sites, skipped during a GPU tier's prepare.
         preparing = tier_wire.preparing()
         if fla_recorded(hooks):
@@ -272,12 +277,10 @@ def test_each_form_the_template_takes_stays_finite_and_on_par_interpreted(name, 
     tiles most, held as its GPU flow cell is: finite, and its output and final memory on par from float64
     with its reference arm. Held finite alone, a write gate without the delta rule rounded as the SSD is
     (`recurrence_chunk.chunk_rounding`) put its final memory 2.1e4 times the portable math's distance from
-    float64 unseen off a GPU (row 3962). Whole, the cells took 27 to 151 s (Kimi delta attention's aligned
-    keys 128, the rated scan's decays near zero under the accurate forms 151, stab-case at d51a2d2cf): a site
-    each, sharded over the most seeds a cell declares, eight draws a task, where every cell's 64 a task
-    took 966.6 s, Kimi delta attention's decays near zero 329 of it (train 625's CI, armada job
-    20261105212801-7b615468), and a cell's sixteen 638 s, past a train's bound (train de27b8e32's CI, row
-    7458)."""
+    float64 unseen off a GPU (row 3962). Whole, the cells' costs differ severalfold (Kimi delta attention's
+    aligned keys and the rated scan's decays near zero under the accurate forms the longest): a site each,
+    sharded over the most seeds a cell declares, eight draws a task, where every cell's 64 a task and a
+    cell's sixteen ran past a train's bound (row 7458)."""
     the_template_stays_finite_and_on_par_where_chunked_forms_break(name, regime, 'forward', forms)
 
 
@@ -293,14 +296,12 @@ interpreted, and their gradients everywhere, which the GPU tier runs whole (test
 SHARDED_ORDINARY = (('vector delta', 'resets on chunk edges'), ('vector delta', 'the decay bound'),
                     ('scalar delta', 'resets on chunk edges'), ('vector delta', 'saturated gates'))
 """The ordinary regimes' cases past a task whole, each a check-1 site of its own recorded seeds over map
-tasks: Kimi delta attention's 32 seeds of 23 interpreted chunks (its 18 documents laid apart) at 10 s a draw
-(16 before its unit queries' recording, M-JS-233), and its 64 seeds under the decay bound at 2.2 s (179 and
-146 s whole at CI's rate, train of 2026-11-14 05:20Z); the gated delta net with a decay a head, its 32 draws
-under resets on chunk edges (125 s whole, train 1196's CI, row 11974); and Kimi delta attention's 32
-recorded seeds under saturated gates (its fla recording's, `the_template_is_as_exact_as_fla`; 131 s whole,
-train 1286's CI, row 12969). Their marks are literal parameters (`pytest.param`), as the plan reads a site's
-from the source. The gated delta net's and the rated scan's sites are a task's whole at their sized seeds
-(`SEEDS`, 8 to 32)."""
+tasks: Kimi delta attention's 32 seeds of 23 interpreted chunks (its 18 documents laid apart, its unit queries
+recorded) and its 64 seeds under the decay bound; the gated delta net with a decay a head, its 32 draws under
+resets on chunk edges (row 11974); and Kimi delta attention's 32 recorded seeds under saturated gates (its fla
+recording's, `the_template_is_as_exact_as_fla`; row 12969), each past a task whole. Their marks are literal
+parameters (`pytest.param`), as the plan reads a site's from the source. The gated delta net's and the rated
+scan's sites are a task's whole at their sized seeds (`SEEDS`, 8 to 32)."""
 
 
 COVERED_ORDINARY = {'decays near one': None, 'steep then mild': 'vector delta'}
@@ -332,7 +333,7 @@ def test_each_form_the_template_takes_stays_on_par_in_its_ordinary_regimes_inter
     interpreted and on an H100. Its 128 draws held that alone in a test of eight of them, the same programs on
     the same draws (a duplicate census). Sharded together over the most seeds
     a case declares, every map task set up all 36 cases and drew each one's second stage past its own seeds
-    whatever its first decided: 590 of a 714 s task's seconds drawing (train of 2026-11-14 05:20Z)."""
+    whatever its first decided, most of the task drawing."""
     the_template_stays_finite_and_on_par_where_chunked_forms_break(name, regime, 'forward', forms)
 
 
@@ -381,15 +382,15 @@ def test_kimis_unit_keys_under_tiny_gates_at_the_floor_stays_finite_interpreted(
 
 
 @COMPILES_ON_CPU
-# Four draws a task: a task's setup and compiles 165 cold CPU-s, a draw 30 (REC-inv-a-pertask-*-0a991055;
-# a draw a task paid the setup eight times, two took 125 to 151 s at 3c408b8a5, row 12442).
+# Four draws a task: a task's setup and compiles cost several draws (a draw a task paid the setup eight
+# times, row 12442).
 @pytest.mark.check1_shards(seeds=8, per_task=4)
 def test_kimis_faint_cross_terms_are_as_exact_as_fla_interpreted():
     """Kimi delta attention's 16-bit gradient through the template, interpreted, over one key under faint
     write gates beside large ones and no decay (fla_sites' `FAINT_CROSS`): its output, final memory and
     every operand's gradient on par with recorded fla-core's from float64 (check 1). A token's own scores
     pair taken out of the log decay's terms after they were summed in fp32 lost the faint cross term
-    beside it (base review 29b07fb60 F1, row 7906), which a cell held bitwise outside the gate (row 8569)."""
+    beside it (row 7906), which a cell held bitwise outside the gate (row 8569)."""
     mosaic = _arms('vector delta', 'the decay bound', 'forward', None)[0]
     the_template_is_as_exact_as_fla(mosaic, FAINT_CROSS, LEAVES,
                                     'the template, Kimi delta attention under faint cross terms')
@@ -447,7 +448,7 @@ def test_a_key_decays_own_pairs_gradient_near_fp32s_range_is_finite_where_the_re
     `(5/8)` on 2, its output's column 0 gradient `3/2`. Token 0's key's channel 0 takes the scores' term and
     the system's, `(18/16) 2^127` and `(15/16) 2^127`, both decayed by `2^-60`: `(33/16) 2^67`. The own pairs'
     transpose summed the two before the decay, `2^128` past fp32's range, the gradient `+inf`
-    (`algebra.key_diagonal_pairs_back`; head review of a84db53d5)."""
+    (`algebra.key_diagonal_pairs_back`)."""
     length, width = 64, 32
     unit = np.eye(width, dtype=np.float32)
     keys = np.zeros((1, length, 1, width), np.float32)
@@ -534,7 +535,7 @@ def _rated_key_gradient(products, query: float, scale: float = 1.0, key_dtype=jn
 
 HALF_ULP = [(0, 12_132_675 * 2. ** -23, 1.), (64, 9 * 2. ** -28, 1.), (128, 9 * 2. ** -28, 1.)]
 """A compensated score `A + 1 ulp` where the one accumulator keeps `A`, against a query of `(177/128) 2^127`
-(row 15301's review of 91d8c2c76)."""
+(row 15301)."""
 
 CANCELLED = [(0, 2. ** 60, 2. ** 60), (64, 2. ** 30, 2. ** 60), (128, -2. ** 60, 2. ** 60),
              (192, -2. ** 30, 2. ** 60)]
@@ -560,7 +561,7 @@ def test_a_mixed_calls_correctly_rounded_score_against_a_query_near_bf16s_larges
     """A rated call of fp32 queries and values and bf16 keys, whose key gradient returns to bf16 after the
     rule: the compensated score `73/64` times the kept query `(7/4) 2^127` lands on bf16's overflow midpoint,
     where the one accumulator's, as float64's product, rounds to bf16's largest; the backward retried, its key
-    gradient bf16's largest (row 15301's review of 40a7891ad)."""
+    gradient bf16's largest (row 15301)."""
     products = [(0, 73 / 64 - 2. ** -23, 1.), (64, 9 * 2. ** -28, 1.), (128, 9 * 2. ** -28, 1.)]
     key_grad = _rated_key_gradient(products, 7 / 4 * 2.0 ** 127, key_dtype=jnp.bfloat16)
     assert key_grad == float(jnp.finfo(jnp.bfloat16).max), key_grad
@@ -570,7 +571,7 @@ def test_an_fp32_calls_correctly_rounded_score_scaled_past_float32s_largest_retr
     """An fp32 rated call's key gradient where its compensated score rounds up and the read's scale
     `10129639 2^104` takes it past fp32's largest, whose stored parts clip it: the backward retried with the
     one accumulator's value sum, its key gradient `4 - 2^-22` as float64's rounds, where the clipped parts
-    gave 11.953125 (row 15301's review of cc91def89)."""
+    gave 11.953125 (row 15301)."""
     products = [(0, 53 / 32, 1.), (64, 9 * 2. ** -28, 1.), (128, 9 * 2. ** -28, 1.)]
     assert _rated_key_gradient(products, 2.0 ** -126, scale=10_129_639 * 2.0 ** 104) == 4 - 2.0 ** -22
 
@@ -583,7 +584,7 @@ def test_an_fp32_calls_value_blocks_summing_near_float32s_largest_stay_finite(pr
     """An fp32 rated call's key gradient where its scores' gradient is a sum of value blocks' products near
     fp32's largest: float64's rounded to fp32, where a compensated sum in fp32's own frame read
     NaN (TwoSum's difference overflowing) or inf (a running total past the largest before a later block's
-    product brought it back; review of 1e59bb2bf)."""
+    product brought it back)."""
     # float64's sum, exact here, rounded once to fp32.
     assert _rated_key_gradient(products, 1.0) == float(np.float32(exact))
 
@@ -597,7 +598,7 @@ def test_an_fp32_calls_cancelling_value_blocks_leave_its_key_gradient_zero(produ
     """An fp32 rated call's key gradient where its scores' gradient is a sum of value blocks' products that
     cancel exactly, one lane each of 64-wide blocks: float64's 0, at unit scale and at values scaled by 2^60
     against a query of 2^40, where a residual of the blocks' fp32 sum (the parts' leading products apart, row
-    15301's review; in one accumulator, row 15314) reached -inf."""
+    15301; in one accumulator, row 15314) reached -inf."""
     scale = 2.0 ** 60 if scaled else 1.0
     scaled_products = [(column, grad * scale, read * scale) for column, grad, read in products]
     assert _rated_key_gradient(scaled_products, 2.0 ** 40 if scaled else 1.0) == 0.0

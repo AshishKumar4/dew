@@ -212,7 +212,8 @@ def _raised(value, scale):
     (exact), at most twice: once below one at a scale of one or more, again below 2^-64 at two or more. One
     select between the value and its raised copy, the second step a product with the power of two the
     comparison selects: two selects chained a step, at each of a token's two running sums, XLA's CPU compile
-    of a bf16 diagonal scan's three-span forward ran past 400 s where one took 2 (jsf-hang7). The value
+    of a bf16 diagonal scan's three-span forward stalled on the chained selects, where one did not. The
+    value
     unraised is passed as it is, never times one, which flushes a subnormal where the arithmetic flushes to
     zero (XLA's CPU interpreter: ReviewRecurrenceBatch)."""
     magnitude = jnp.abs(value)

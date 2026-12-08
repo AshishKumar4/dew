@@ -465,8 +465,7 @@ class Forked:
         split the call's `rows` and value `heads`: the documents' slots and their added slots a row's, the
         entry write's keys and values `[B, D, R, H, .]` and weights `[B, D, H]` (`entry_specs`), and a
         turned call's load rotation `[B, D, H, A]` its rows' and heads'. Each field's own: a field without one
-        raises, so no launch's specs fall out of step with its operands (row 7973: a launch's copy of this
-        order took the load rotation's none)."""
+        raises, so no launch's specs fall out of step with its operands (row 7973)."""
         P = jax.sharding.PartitionSpec
         placed = {'firsts': P(rows, None), 'loads': P(rows, None), 'stores': P(rows, None),
                   'adds': P(rows, None),
@@ -689,8 +688,8 @@ class ForkedChunks:
         if group > 1:
             key = jnp.repeat(key, group, axis=-2)
         # The weight inside the contraction, so its gradient is one too (`dot_general`'s accumulation), not
-        # an elementwise product summed after: the SSD port's weight gradient took 1.6 to 1.9 times the
-        # error each document alone takes from float64 summed after (armada, 11-11).
+        # an elementwise product summed after: summed after, the SSD port's weight gradient took on more
+        # error than each document alone takes from float64.
         weighed = jnp.where((self.taken >= 0)[:, None], weight, 0)
         return entry_write(jnp.moveaxis(key, 1, 2), jnp.moveaxis(value, 1, 2), weighed[..., None, None])
 
@@ -700,8 +699,8 @@ def _cumsum_kernel(chunk_ref, s_ref, o_ref, *rest, chunk: int, aligned: bool, sc
     """fla's `chunk_local_cumsum_scalar_kernel` (fla/ops/utils/cumsum.py:33-73) for one chunk of one
     head, of each column of a gate per key dimension (fla's vector kernel, :90-133) too: forward, fla's
     inclusive cumulative sum over its tokens and its `scale`, in float64 and rounded once to fp32 (fla's
-    fp32 sum and its fp32 scaling put Kimi delta attention's final memory 1.9 times fla's recorded torch's
-    distance from float64, 1.8 with this, SE-dbg-kda-stage-1a95620b8); every kernel takes the difference
+    fp32 sum and its fp32 scaling put Kimi delta attention's final memory farther from float64, against
+    fla's recorded torch's, than this does); every kernel takes the difference
     of two positions as a range's exponent. With a second output (`rest`), the float64 sum's remainder
     below its fp32 rounding, so a range's exponent is the his' difference and the los' (`algebra.apart`):
     a steep step's rounding otherwise loses the mild steps after it. `reverse`, the decay's gradient,

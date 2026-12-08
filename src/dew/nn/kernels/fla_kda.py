@@ -73,13 +73,11 @@ def _intra_rows_kernel(chunk_ref, q_ref, k_ref, g_ref, beta_ref, lo_ref, aqk_ref
     `safe_gate=False` path) takes the diagonal 16-token blocks so, and factors every block below them
     through its sub-chunk's first row (`(q exp2(g_i - g_n)) (k exp2(g_n - g_j))`, chunk_intra.py:43-391):
     two exponentials rounded and one more product a term, against one exponential here (Dew's portable
-    math's, `dew.algebra.scan`'s decays). This port's earlier factored blocks,
-    which moved decayed keys from sub-chunk to sub-chunk where fla recomputes each factor, put 11 of a
-    packed row's 16384 scores and 5 of its inverse's past twice the pairwise form's distance from
-    float64; fla's own factored form was
-    not measured. A program per place of a chunk, where fla's searches the token's sequence; a place
+    math's, `dew.algebra.scan`'s decays), not factored blocks moving decayed keys from sub-chunk to
+    sub-chunk, which lose scores and the inverse the pairwise form's precision. A program per place of a
+    chunk, where fla's searches the token's sequence; a place
     past the chunk's end does nothing. Each pair's decay is of the separated prefix (`algebra.between`):
-    from the rounded prefix alone a steep token's rounding took every mild one after it."""
+    from the rounded prefix alone a steep token's rounding takes every mild one after it."""
     start, taken = _chunk_of(chunk_ref, chunk, aligned)
     place = pl.program_id(0) % chunk
 
@@ -247,9 +245,8 @@ def _w_u_kernel(chunk_ref, k_ref, v_ref, beta_ref, a_ref, g_ref, lo_ref, *refs, 
     """fla's `recompute_w_u_fwd_kda_kernel` (fla/ops/kda/wy_fast.py:34-140) for one chunk of one head:
     `u = A (v beta)` and `w = A ((k beta) exp2(g))`, each operand rounded to its input dtype before the
     product; the gated keys `k exp2(g_last - g)`; with `queries`, the gated queries `q exp2(g)`. The gated
-    keys' range is the separated prefix's (`_range`): from the rounded prefix alone,
-    Kimi delta attention's final memory was 1.57 times fla's recorded torch's distance from float64 on an
-    H100, 1.27 from both halves (row 1328)."""
+    keys' range is the separated prefix's (`_range`), not the rounded prefix alone, which loses the final
+    memory precision fla's recorded torch keeps (row 1328)."""
     if queries:
         q_ref, w_ref, u_ref, kg_ref, qg_ref = refs
     else:
@@ -380,7 +377,6 @@ class ChunkFwdO(_Launch):
 
     NAME = "chunk_fwd_o"
     KEYS, VALUES = "q", "v"
-    # Measured on an A100-40GB at Kimi Linear's 1 x 4096 x 32 x 128 bf16: 0.25 -> 0.23 ms.
     PICKS = _picks(Tiles(64, 128, 4, 2), small=Tiles(64, 64, 4, 2))
 
     def _fwd(self, q: jax.Array, v: jax.Array, g: jax.Array, g_lo: jax.Array, a: jax.Array,
@@ -815,15 +811,15 @@ def _bwd_intra_kernel(chunk_ref, q_ref, k_ref, g_ref, beta_ref, daqk_ref, dakk_r
     sub-chunk `i` of a chunk, one head and one block of key columns, as fla's grid runs it. The
     gradients of `Aqk` and `Akk` reach the sub-chunk's queries and keys from the sub-chunks before
     (`dq2`, `dk2`, the decay factored at its first row) and after (`dkt`, factored at its last row),
-    fp32 products at the call's solve precision (`fla_gdn._dot`'s `solve`), and from its own tokens
+    fp32 products at `fla_gdn._dot`'s default precision, fla's, and from its own tokens
     one by one in fp32; every factor's decay of the separated prefix. Then beta's
     gradient, this key block's share, and the decay's gradient through every pair `(s, t)`, its range
     `(t, s]`, summed token by token over the pairs whose range holds it (`dr`): the pairs from the
     sub-chunks before to its rows and after, from its tokens to the sub-chunks after, from before to
     after (factored at its first row), and its own; and the write's terms to the chunk's last token
     (`last_ref`, `bwd_wy_dqkg`'s) before it. fla gives each cumulated decay's gradient, `q dq + (dk -
-    dk^T) k`, and sums them back, which cancelled to 2.3e7 times the portable math's error from float64
-    under decays near zero (row 551). Each factor's two decays lie at or below one: the pairs' tokens
+    dk^T) k`, and sums them back, which cancels under decays near zero (row 551). Each factor's two decays
+    lie at or below one: the pairs' tokens
     on either side of the row they factor at. A chunk's rows past its end read as zeros, and its own
     tokens stop there, as fla's varlen loads stop at the sequence's end."""
     count = chunk // SUB
@@ -858,7 +854,6 @@ class BwdIntra(_Launch):
     NAME = "bwd_intra"
     revision: int = 2
     KEYS, VALUES = "k", None
-    # Measured on an A100-40GB at Kimi Linear's 1 x 4096 x 32 x 128 bf16: 2.49 -> 1.98 ms.
     PICKS = _picks(Tiles(64, 0, 4, 1), small=Tiles(32, 0, 4, 1))
 
     def _fwd(self, q: jax.Array, k: jax.Array, g: jax.Array, g_lo: jax.Array, beta: jax.Array,
@@ -991,9 +986,10 @@ def _rule_bwd(scale: float, chunk: int, interpret: bool, keep: bool, wide: bool,
     return (dq.astype(q.dtype), dk.astype(k.dtype), dv.astype(v.dtype), dg, db.astype(beta.dtype), dh0, None)
 
 
-chunk_kda = derivatives.contracted("test_the_delta_rule_ports_hold_their_orders")(
-    derivatives.declared_derivative(derivative_kinds.KernelGlue(), _rule, _rule_fwd, _rule_bwd,
-                                    nondiff_argnums=(7, 8, 9, 10, 11)))
+chunk_kda = derivatives.bind(
+    derivatives.Statement("test_the_delta_rule_ports_hold_their_orders",
+                          law=derivatives.Reverse(_rule_fwd, _rule_bwd), nondiff_argnums=(7, 8, 9, 10, 11)),
+    derivatives.Realization(_rule, kind=derivative_kinds.KernelGlue()))
 """fla's chunked Kimi delta attention on the ported kernels: `(o, final)` for `q`, `k` `[B, T, H, K]`
 (normalised as the caller wants them), `v` `[B, T, HV, V]`, the per-token natural log decay `g` `[B,
 T, HV, K]` fp32, `beta` `[B, T, HV]` and each row's initial memory `h0` `[B, HV, K, V]` fp32, the

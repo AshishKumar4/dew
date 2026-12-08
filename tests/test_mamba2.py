@@ -194,8 +194,8 @@ def test_a_grouped_norms_statistics_come_from_its_scans_output_launch(order, for
     values, which the mixer's program reads to finish its norm, the mixer's output on par (check 1) with the
     same mixer's norm after the portable math's scan, the float64 mixer the truth (row 15329: the layer ran
     its norm after the scan, the launch emitting nothing). Under the accurate forms its skip is added after
-    the launch, so the norm follows it there, the launch emitting nothing, on par alike (train 1631's
-    review of 0734d870478: the epilogue asked before the skip failed the template's planning)."""
+    the launch, so the norm follows it there, the launch emitting nothing, on par alike (the epilogue asked
+    before the skip failed the template's planning)."""
     from kernel_outputs import launched_outputs
 
     from dew.nn.kernels import generation
@@ -244,8 +244,7 @@ def test_a_grouped_norm_after_the_skip_reads_the_scans_output_as_the_portable_ma
     """Mamba-2's chunked scan (`_chunked`) with a two-head grouped norm, gate after and weight rounded, under
     the accurate forms: its keys and queries zero, so the output is its skip `D x` alone, exact in either
     route; the template, its skip added after its launch, the norm after it, bit for bit the portable math's
-    (train 1631's re-review of 8131f5bb427: the norm read the fp32 landing, 0.734375 where the layer's
-    rounding gives 0.73046875)."""
+    (the norm read the fp32 landing, 0.734375 where the layer's rounding gives 0.73046875)."""
     from dew.nn import norms
     from dew.nn.kernels import generation
     from dew.nn.mixers.mamba2 import _chunked
@@ -270,8 +269,8 @@ def test_a_grouped_norm_after_the_skip_reads_the_scans_output_as_the_portable_ma
 def test_a_grouped_norms_layer_trains_on_the_template_under_the_accurate_forms():
     """A bf16 Mamba-2 mixer of two-head norm groups, its scan forced onto the recurrence template,
     interpreted, under the accurate forms: its gradient taken, the template's narrow output read by its norm,
-    finite (train 1631's review of 0734d870478: a grouped norm widened the scan the norm differentiates,
-    which the template's accurate backward refuses, its forward asking the epilogue before its skip)."""
+    finite (a grouped norm widened the scan the norm differentiates, which the template's accurate backward
+    refuses, its forward asking the epilogue before its skip)."""
     from dew.nn.kernels import generation
     from dew.nn.mixers.mamba2 import Mamba2
     from dew.nn.numerics import Numerics
@@ -322,8 +321,8 @@ def test_a_watched_grouped_norm_runs_as_its_modules_call():
 def test_a_masked_rows_readout_reaches_no_grouped_norms_weight_gradient():
     """An fp32 Mamba-2 mixer of two heads under one norm group, its one token masked out (`valid`), its
     decays' logs 100 (each head's decay -inf, the masked token's step zero, its readout NaN, -inf * 0): its
-    norm's weight's gradient zero, the readout masked before the norm reads it (train 1631's review of
-    0734d870478: the grouped norm read it unmasked, 0 * NaN in the weight's gradient)."""
+    norm's weight's gradient zero, the readout masked before the norm reads it (the grouped norm read it
+    unmasked, 0 * NaN in the weight's gradient)."""
     from dew.nn.mixers.mamba2 import Mamba2
 
     layer = Mamba2(emb_features=8, num_heads=2, head_dim=4, state_size=4, n_groups=1, conv_kernel=4,
@@ -355,8 +354,8 @@ def test_a_grouped_norm_of_values_an_explicit_axis_splits_is_on_par_with_the_uns
     an Explicit axis of two splits: by their rows, by their heads (three a device, the split cutting a group)
     or by the gate's heads alone (the values whole, the gated rows split as the gate is): its output and the
     gradients of the values, the gate and the weight on par (check 1) with the norm unsplit, the float64 norm
-    the truth, the output placed as the gated rows are (train 1631's re-review of 7873a5d2e3e and its confirm
-    of c9b347db13a: a group's reshape refused each split, the last where the values were whole)."""
+    the truth, the output placed as the gated rows are (a group's reshape refused each split, the last
+    where the values were whole)."""
     from dew.nn import norms
 
     spec = jax.sharding.PartitionSpec
@@ -393,7 +392,7 @@ def test_a_grouped_norm_of_values_an_explicit_axis_splits_is_on_par_with_the_uns
 def test_a_grouped_norms_weight_is_made_where_an_apply_makes_parameters():
     """The mixer of two-head norm groups applied with every parameter but its norm's weight, making
     parameters (`mutable`, a parameter key): the weight made as an initialization makes it, ones over its
-    heads' values (train 1631's re-review of 7873a5d2e3e: the scan's norm looked the weight up unmade)."""
+    heads' values (the scan's norm looked the weight up unmade)."""
     layer = _grouped_layer(jnp.float32)
     hidden = jnp.asarray(np.random.default_rng(3).standard_normal((1, 32, 32)), jnp.float32)
     params = {name: leaf for name, leaf in layer.init(jax.random.key(0), hidden)["params"].items()

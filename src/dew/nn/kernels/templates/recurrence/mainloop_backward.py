@@ -37,6 +37,7 @@ from dew.nn.kernels.templates.recurrence.mainloop import (
     final_memory_landing,
     finished_form,
     fitting_block,
+    fp32_operand,
     held_tile,
     launch_fits,
     launch_kernel,
@@ -71,7 +72,7 @@ from dew.nn.kernels.templates.recurrence.table import (
     turn_load_scale,
 )
 from dew.nn.kernels.templates.resources import largest_live_set
-from dew.nn.precision import compensated_sum, compensated_total, two_sum
+from dew.nn.precision import compensated_sum, issued_total, two_product
 
 
 def fast_backward_form(delta: bool, rounded: bool, dtype, *, per_key: bool = False,
@@ -150,7 +151,7 @@ def gradients(q, k, v, g, beta, h0, do, dfinal, **options):
     (`Call.compensated_values`) instead, run behind a branch an ordinary call does not take; a gradient
     without a batch row (a decay or skip a head's, summed over rows) takes it where any row does and its own
     is valid. A more accurate score near a dtype's largest can read past its overflow midpoint where the one
-    accumulator's, as float64's rounded, stayed below (row 15301's reviews)."""
+    accumulator's, as float64's rounded, stays below (row 15301)."""
     narrowest = options.pop("narrowest", None)
     out, kept_ = kept_backward(q, k, v, g, beta, h0, do, dfinal, **options)
     # A decay a key dimension's backward (`key_backward.KeyKept`) takes no compensated value products.
@@ -241,8 +242,7 @@ def kept_backward(q, k, v, g, beta, h0, do, dfinal, *, tiles: Tiles, starts=None
     if call.per_key:
         return _key_kept_backward(run, (q, k, v, g, beta), laid_do, dht, tiles, starts, reads)
     # Without the delta rule the launch forming the values' gradient gates them where their columns are the
-    # call's own: padded, a padded copy's gate took 0.115 ms of Nemotron-H 4B's SSD training on an H100 where
-    # XLA's took 0.119; unpadded, 0.038 against XLA's 0.137 (30B; window-h100-c70aaa8-b8109ee).
+    # call's own, sparing XLA's separate pass over them; a padded copy's gate saves nothing.
     gates = not delta and not unit_write and run.value_width == columns
     if call.walks_values:
         local = _local_back(run.q, run.k, laid_do, *run.prefix, run.taken, call, scale=run.scale)
@@ -293,18 +293,16 @@ def kept_backward(q, k, v, g, beta, h0, do, dfinal, *, tiles: Tiles, starts=None
     dg = (_read_decay_gradient(run, after, leaving, memory, decay_pairs, after_w, decay_w)
           if decayed else None)
 
-    def headed(x, size):
-        """`[R, HV * size]` laid back as `[B, T, HV, size]`."""
-        return run.unlaid(x.reshape(rows, heads, size))
-
     def keyed(x):
-        """A value head's gradient `[B, T, HV, Dk]` summed onto its key head's."""
-        return x.reshape(*x.shape[:2], heads // call.group, call.group, width).sum(3)[..., :run.key_width]
+        """A value head's gradient `[R, HV * Dk]` laid back as `[B, T, H, Dk]`, summed onto its key head's."""
+        laid = run.unlaid(x.reshape(rows, heads, width))
+        grouped = laid.reshape(*laid.shape[:2], heads // call.group, call.group, width)
+        return grouped.sum(3)[..., :run.key_width]
 
     # The launches' gradients in the operands' dtype (fla's), summed in fp32, the held operand's parts joined.
     dv = call.held.joined(dv) if delta else dv
     dk_w = None if dk_w is None else call.held.joined(dk_w)
-    extra = None if dk_w is None else keyed(headed(dk_w, width))
+    extra = None if dk_w is None else keyed(dk_w)
     if dg is not None:
         dg = run.unlaid(dg)
         if run.resets:
@@ -315,7 +313,7 @@ def kept_backward(q, k, v, g, beta, h0, do, dfinal, *, tiles: Tiles, starts=None
     grads = _unlaid(run, (q, k, v, g, beta), dq, dk, dv, dg,
                     None if dbeta is None else run.unlaid(dbeta), dh0, starts, extra_dk=extra)
     dreads = (None if d_reads is None or reads is None
-              else keyed(headed(call.held.joined(d_reads), width)).astype(reads.dtype))
+              else keyed(call.held.joined(d_reads)).astype(reads.dtype))
     return (*_tabled_gradients(run, grads, taken), dskip, _entered_gradient(run, taken), dreads), kept_
 
 
@@ -380,16 +378,55 @@ def _key_kept_backward(run, operands: tuple, laid_do, dht, tiles: Tiles, starts,
     dg = None if dg is None else run.unlaid(dg.reshape(rows, heads, width))[..., :run.key_width]
     grads = _unlaid(run, operands, dq, dk, dv, dg, run.unlaid(dbeta), dh0, starts)
     # The reads' gradient a key head's, laid back as the keys' are (`_unlaid`).
-    dreads = (None if d_reads is None or reads is None else run.unlaid(
-        d_reads.reshape(rows, heads // call.group, width))[..., :run.key_width].astype(reads.dtype))
+    dreads = None if d_reads is None or reads is None else _key_headed(run, d_reads).astype(reads.dtype)
     return (*_tabled_gradients(run, grads, taken), None, _entered_gradient(run, taken), dreads), key_kept
 
 
 def _grouped_takes(call: Call) -> bool:
-    """Whether the grouped read's Triton kernels (`ssd_grouped`, `mamba_ssd.grouped_read_grads`) take
-    `call`'s physical widths: its keys', values' and chunk's each a power of two, which their tiles load
+    """Whether the grouped read's Triton kernels (`_grouped_read_gradients`' `mamba_ssd.grouped_read_grads`)
+    take `call`'s physical widths: its keys', values' and chunk's each a power of two, which their tiles load
     whole; a padded value head of 80 or 96 keeps the Mosaic read."""
     return all(n & (n - 1) == 0 for n in (call.width, call.value_width, call.chunk))
+
+
+def _grouped_read_gradients(run, dy, leaving):
+    """mamba_ssm's group-major SSD read adjoints on the walk's saved boundaries (`_grouped_takes`): dB and dC
+    in separate grouped programs (`mamba_ssd.grouped_read_grads`), then their shared d(C Bᵀ) products added.
+    The chunks are contiguous (one unpacked sequence); the state planes stay split, no residual joined before
+    its bf16 product; every product reads the compensated natural-log prefix, and the boundary trace's
+    reduction is the scalar dA's alone."""
+    from dew.nn.kernels import mamba_ssd
+
+    call = run.call
+    heads, groups = call.heads, call.heads // call.group
+    width, values, length = call.width, call.value_width, call.rows
+
+    def tokens(x, count, columns):
+        return x.reshape(1, length, count, columns)
+
+    def planes(x, shape):
+        return tuple(p[None] for p in x.reshape(shape.parts, call.chunks, heads, width, values))
+
+    entered = planes(run.h, call.memories)
+    future = planes(leaving, call.gradient_memories)
+    q, k = tokens(run.q, groups, width), tokens(run.k, groups, width)
+    x, do = tokens(run.v, heads, values), tokens(dy, heads, values)
+    dt = run.beta[None]
+    hi, lo = run.prefix
+    ln2 = np.float32(np.log(2.))
+    logs, err = two_product(hi, jnp.full_like(hi, ln2), bit_split=True)
+    low = err + (hi * np.float32(np.log(2.) - float(ln2)) + lo * ln2)
+    prefix = (logs[None], low[None])
+    grads = mamba_ssd.grouped_read_grads(x, dt, prefix, k, q, do, entered, future,
+                                         chunk=call.chunk, interpret=call.interpret)
+    dc, db, dcb, prev, after, intra = grads
+    ds = dcb.transpose(0, 1, 3, 2, 4).reshape(length, groups * call.chunk)
+    # The gate prefix derivative across an entire chunk reads just the two leading state planes, like the
+    # memory's own reduction; each key block's partial is left for its existing sum.
+    trace = (entered[0].astype(jnp.float32) * future[0].astype(jnp.float32)).sum(-1)
+    memory = trace.reshape(call.chunks, heads, width // call.block, call.block).transpose(2, 1, 0, 3)
+    return (dc.reshape(length, -1), db.reshape(length, -1), None, prev, after,
+            memory.reshape(-1, heads, call.chunks * call.block), ds, intra.reshape(heads, length))
 
 
 def _read_gradients(run, do, dv, dh, *, grouped):
@@ -397,8 +434,7 @@ def _read_gradients(run, do, dv, dh, *, grouped):
     independent alternatives to the generic separately stored score gradient."""
     call = run.call
     if grouped:
-        from dew.nn.kernels.templates.recurrence.ssd_grouped import read_gradients
-        return read_gradients(run, do, dh)
+        return _grouped_read_gradients(run, do, dh)
     if call.fuse_scores and _query_key_split(call)[0] == call.value_width:
         ds, pairs = None, None
     else:
@@ -424,6 +460,12 @@ def _read_decay_gradient(run, after, leaving, memory, pairs, after_w, decay_w):
                                   after + after_w, leaving, memory, ending).reshape(heads, call.rows).T
 
 
+def _key_headed(run, x):
+    """`[R, H * Dk]`, a key head's, laid back as `[B, T, H, Dk]`."""
+    call = run.call
+    return run.unlaid(x.reshape(call.rows, call.heads // call.group, call.width))[..., :run.key_width]
+
+
 def _unlaid(run, operands: tuple, dq, dk, dv, dg, dbeta, dh0, starts, *, extra_dk=None) -> tuple:
     """The backward's gradients laid back as the call's operands (`operands`, `(q, k, v, g, beta)`) and in
     their dtypes: the queries' and keys' `[R, H * Dk]` a key head's (fp32, or in their dtype already,
@@ -432,19 +474,12 @@ def _unlaid(run, operands: tuple, dq, dk, dv, dg, dbeta, dh0, starts, *, extra_d
     memories' `[B * HV * Dk, Dv]` (`chunk_forward._Run.shaped`), zero for a row a document starts."""
     call = run.call
     q, k, v, g, beta = operands
-    rows, heads, width, columns = call.rows, call.heads, call.width, call.value_width
-
-    def key_headed(x):
-        """`[R, H * Dk]`, a key head's, laid back as `[B, T, H, Dk]`."""
-        laid = run.unlaid(x.reshape(rows, heads // call.group, width))
-        return laid[..., :run.key_width]
-
-    dv = run.unlaid(dv.reshape(rows, heads, columns))[..., :run.value_width]
+    dv = run.unlaid(dv.reshape(call.rows, call.heads, call.value_width))[..., :run.value_width]
     dh0 = run.shaped(dh0)
     if starts is not None:
         dh0 = jnp.where(jnp.asarray(starts, bool)[:, 0, None, None, None], 0.0, dh0)
-    dk = key_headed(dk) if extra_dk is None else key_headed(dk) + extra_dk
-    return (key_headed(dq).astype(q.dtype), dk.astype(k.dtype), dv.astype(v.dtype),
+    dk = _key_headed(run, dk) if extra_dk is None else _key_headed(run, dk) + extra_dk
+    return (_key_headed(run, dq).astype(q.dtype), dk.astype(k.dtype), dv.astype(v.dtype),
             None if dg is None else dg.astype(g.dtype),
             None if dbeta is None else dbeta.astype(beta.dtype), dh0)
 
@@ -462,13 +497,12 @@ def _unlaid(run, operands: tuple, dq, dk, dv, dg, dbeta, dh0, starts, *, extra_d
 def _local_back_held(call: Call, vb: int) -> Held:
     """`_local_back`'s consumer thread at value block `vb`: the local scores, their decays and masks; then
     their narrow form's product with a block of the output's gradient and its cast (`algebra.local_gradient`:
-    the scores are narrowed before the products): as one phase, an H100's model stated 248 registers where
-    ptxas needed 136, an A100's 280 against 160. Where it forms the values' gradient whole
-    (`Call.walks_values` false), each value block's local part then held beside the keys' product with the
-    memory's gradient, then beside the values its gate reads: in one phase with the local product, an A100's
-    Nemotron-H 4B SSD stated past its 255 registers where ptxas held fewer, and was refused."""
+    the scores are narrowed before the products), in phases: as one, the model overstates ptxas's need.
+    Where it forms the values' gradient whole (`Call.walks_values` false), each value block's local part then
+    held beside the keys' product with the memory's gradient, then beside the values its gate reads, a phase
+    apart from the local product (in one, its overstated need refused the launch)."""
     pair, blocks = call.pair, call.pair_blocks
-    held, given = dataclasses.replace(call.held, rows=call.rows), call.given
+    held, given = call.held, call.given
     narrow = [*held_tile(held, pair, pair)] * blocks
     # The memory's part of the values' gradient where the walk forms none (`_local_back`'s `stored`): the
     # local part and the product's accumulator and fragments, then the local part and the values the gate
@@ -480,9 +514,8 @@ def _local_back_held(call: Call, vb: int) -> Held:
     # A block of query rows' keys against its queries read transposed (`algebra.local_gradient`'s 'local_t'),
     # the blocks' narrow scores before it held; then each block's narrow scores against its rows of a block of
     # the output's gradient ('local_dv'), whose multi-part product issues an accumulator a term (or an order,
-    # `Family.apart`) where products overlap: an H100's write-gated forked training stated two where ptxas
-    # held three, planned its consumers at 120 registers and spilled 256 bytes at 128 (ptxas 12.9; post9's
-    # cold start certified it twice).
+    # `Family.apart`) where products overlap: stated two, a write-gated forked call planned its consumers
+    # short of ptxas's three and spilled.
     overlapping = call.family.products_overlap and max(held.parts, given.parts) > 2
     sums = product.accumulators(held.parts, given.parts, grouped=call.grouped_terms) if overlapping else 1
     apart = ([[*narrow, *[f32(pair, vb)] * sums]] if sums > 1 else [])
@@ -498,8 +531,7 @@ def _local_back_staged(call: Call, vb: int, *, gates: bool = False) -> tuple:
     """`_local_back`'s staging tiles and landings at value block `vb`: the scores' narrow form and a value
     block's gradient's landing, in the form it leaves in (`_local_values`)."""
     pair = call.pair
-    held = dataclasses.replace(call.held, rows=call.rows)
-    return (staging_tiles(held, *[(pair, pair)] * call.pair_blocks),
+    return (staging_tiles(call.held, *[(pair, pair)] * call.pair_blocks),
             {"row": _local_values(call, gates=gates).landing(pair, vb)})
 
 
@@ -507,8 +539,8 @@ def _local_values(call: Call, *, gates: bool) -> Operand:
     """The form `_local_back` leaves its gradient in: where it `gates` the values (forming them whole without
     the delta rule, `Call.walks_values` false), their gradient leaves it whole, the gate's and the skip's
     terms in it, its one reader the call's own result (`_query_key` streams none): the operands' form,
-    rounded once in the launch where an XLA pass narrowed the fp32 tile after it (30 us of Nemotron-H 30B's
-    SSD training on an H100, FS-WHY3). Otherwise `_value_grads`', which later launches read."""
+    rounded once in the launch, no XLA pass narrowing an fp32 tile after it. Otherwise `_value_grads`', which
+    later launches read."""
     return finished_form(call, once=True) if gates or call.unit_write else _value_grads(call)
 
 
@@ -538,10 +570,10 @@ def _local_back(q, k, do, hi, lo, taken, call: Call, *, scale: float, dh=None, v
     """`[R, HV * Dv]`: the corrected values' gradient from each chunk's own output (`algebra.local_gradient`,
     fla's chunk_bwd_dv_local), its scores in the held operand's form (fla's rounding under the delta rule and
     mamba_ssm's for a rounded call; fp32's three parts for an unrounded call without the delta rule, as its
-    forward's output holds them: rounded to the operands' 16 bits, its write gate's gradient `sum(v du)` was
-    1.4e-3 from float64 against the portable math's 9e-8), a program a chunk and value head (persistent):
-    apart from the memory's reverse walk (`_reverse`), whose tiles beside these spilled 80 bytes a thread on
-    an H100's. A program walks its chunk's key rows a block of `Call.pair` at a time against each block of
+    forward's output holds them: rounded to the operands' 16 bits, its write gate's gradient `sum(v du)` lost
+    the portable math's precision), a program a chunk and value head (persistent): apart from the memory's
+    reverse walk (`_reverse`), whose tiles beside these spill. A program walks its chunk's key rows a block
+    of `Call.pair` at a time against each block of
     query rows from its own on, its operands read once. Where the walk forms no values' gradient
     (`Call.walks_values` false: `dh` the memory's gradient each chunk leaves, `_reverse`'s), it forms them
     whole, fla's chunk_bwd_dv: the keys' product with `dh` decayed to the chunk's end added, the values'
@@ -693,13 +725,21 @@ def _reverse_held(call: Call, bv: int) -> Held:
     slice as an operand, and the stored tiles' casts; under a decay a key dimension a key slice of the memory
     entered, widened for the memory decay's sum. A block of the chunk's rows at a time (`Call.pair`)."""
     chunk, walks = call.pair, call.walks_values
-    held, given = dataclasses.replace(call.held, rows=call.rows), call.given
+    held, given = call.held, call.given
+    keyed, _, read = _reverse_operands(call)
     return Held(carried=[f32(call.width, bv)] * 2, phases=(
         [f32(chunk, bv)] * (1 + walks) + [f32(call.block, bv)] * (call.per_key and call.decayed)
         + held_tile(given, chunk, bv)
         + held_tile(held, call.block, bv) + held_tile(call.memories, call.block, bv)
         + held_tile(_value_grads(call), chunk, bv) * walks
-        + _reverse_products(call, bv),
+        # The step's products' fragments, issued in turn (`algebra.reverse_carried`): the keys against the
+        # memory's gradient staged ('values_dv'); the queries read transposed against the output's gradient
+        # read ('reads', `_reverse_operands`); with the delta rule the weights read transposed against the
+        # corrected values' gradient ('weights_dv').
+        + largest_live_set(
+            *([product_fragments(call, (keyed, chunk, call.block), (held, call.block, bv))] * walks),
+            product_fragments(call, (keyed, call.block, chunk), (read, chunk, bv)),
+            *([product_fragments(call, (held, call.block, chunk), (held, chunk, bv))] if call.delta else [])),
         [f32(chunk, bv)] * (1 + walks + _coarse_reads(call))
         + held_tile(given, chunk, call.block) * _coarse_reads(call)
         + [f32(call.block, bv)] * _reverse_sums(call)))
@@ -711,11 +751,9 @@ def _reverse_sums(call: Call) -> int:
     attention's, its memory's gradient and the decayed output's in fp32's three parts) and a family's
     products overlap, every key slice's terms of both its products ('values_dv' and 'reads',
     `algebra.reverse_carried`), each term its own accumulator, as the states and output walks state theirs;
-    else none. Unstated, lightning attention's reverse walk on an H100 (four heads of 128) stated 105
-    registers at a 16-wide value block where its body held 133 at its peak, twelve such sums, under the 128 a
-    thread launches with, so no register moved to its consumers and ptxas spilled 168 bytes at every rung
-    of its ladder; at 32 wide 199 against 255, which ptxas spilled at every rung and a program a
-    multiprocessor (row 6816)."""
+    else none. Unstated, lightning attention's reverse walk understated its peak under the registers a thread
+    launches with, so no register moved to its consumers and ptxas spilled at every rung of its ladder (row
+    6816)."""
     keyed, held, read = _reverse_operands(call)
     if not call.family.products_overlap or max(keyed.parts, held.parts, read.parts) <= 2:
         return 0
@@ -731,7 +769,7 @@ def _reverse_operands(call: Call) -> tuple[Operand, Operand, Operand]:
     under a decay a key dimension, the keys as given else), the held memory's gradient, and the output's
     gradient read (`reads`: the gradient as given under a decay a key dimension, else decayed in fp32 and
     staged in two parts under a decay a head, a value tile's own parts where it holds more)."""
-    held = dataclasses.replace(call.held, rows=call.rows)
+    held = call.held
     if call.per_key:
         return held, held, call.given
     return call.given, held, Operand(call.rows, 2 if held.parts == 1 else held.parts, jnp.dtype(jnp.float32),
@@ -741,8 +779,8 @@ def _reverse_operands(call: Call) -> tuple[Operand, Operand, Operand]:
 def _coarse_reads(call: Call) -> bool:
     """Whether the reverse walk's read product takes a coarse leading term (`_coarse_read_issue`): a scalar
     decay's bf16 or fp32 call whose memory is held in fp32's three parts, the decayed output gradient read in
-    as many, its queries a bf16 part or fp32's three (an fp32 rated call's initial memory's gradient lay 2.295
-    times the portable math's distance from float64 on an EPYC 7713, 1.227 on a 9684X: train 1614's red)."""
+    as many, its queries a bf16 part or fp32's three (without it, an fp32 rated call's initial memory's
+    gradient lay past the portable math's distance from float64)."""
     return (not call.per_key and call.given.dtype in (jnp.dtype(jnp.bfloat16), jnp.dtype(jnp.float32))
             and call.held.parts > 2)
 
@@ -789,11 +827,10 @@ def _coarse_read_issue(issue: Issuer, name: str, lhs, rhs, *, scale: float) -> j
 def _reverse_issuer(call: Call, sliced, chunked, second, *, scale: float) -> algebra.Issue:
     """`_reverse`'s step's products' issuer over its staging tiles: a key slice's (`sliced`), a chunk's
     (`chunked`) and the spare chunk tile (`second`). The decayed output gradient fp32 as two parts against the
-    queries (fla's split product, 16 of its significand's bits): one part put the initial memory's gradient 5
-    to 7 times the port's distance from float64. Its first part reuses the memory products' tile, each
-    consumed before the next stages; an fp32 call's two parts are the memory products' own (a third took the
-    product's parts apart, each its own accumulator: 277 values live at the walk's peak against a 16-bit
-    call's 133, 100 bytes spilled on an H100, back-need at 5cec06bd8). Where the reads take a coarse term
+    queries (fla's split product, 16 of its significand's bits; one part loses the initial memory's gradient
+    the port's precision). Its first part reuses the memory products' tile, each consumed before the next
+    stages; an fp32 call's two parts are the memory products' own (a third takes the product's parts apart,
+    each its own accumulator, and spills). Where the reads take a coarse term
     (`_coarse_reads`) it stages in `second`, which the reads' three parts leave free."""
     issuer = Issuer(call, {"values_dv": sliced, "weights_dv": chunked,
                            "reads": chunked if len(chunked) > 1 else (*chunked, second)})
@@ -807,11 +844,11 @@ def _compensated_values(issuer: Issuer, name: str, blocks: list) -> jax.Array:
     """The sum of `blocks`' products `lhs @ rhs` (`algebra.scores_gradient`'s `ds`, operands in bf16 parts)
     compensated across the blocks: each block's smaller parts' products in an accumulator of their own, then
     its leading parts' product in another, each such partial halved and added as it is read to a running total
-    with its rounding carried (TwoSum, as `templates.attention`'s compensated blocks), the total and its carry
-    rounded once and doubled (`precision.compensated_total`). A cancellation among the blocks' products leaves
+    with its rounding carried, the total and its carry rounded once and doubled (`precision.issued_total`, as
+    `templates.attention`'s compensated blocks sum). A cancellation among the blocks' products leaves
     no residual the compensated sum's precision does not (rows 15301, 15314); halved, neither the running
-    total nor TwoSum's difference passes fp32's range before a later partial brings it back (review of
-    1e59bb2bf: a finite score near fp32's largest read NaN or inf in fp32's own frame). Within one product the
+    total nor TwoSum's difference passes fp32's range before a later partial brings it back (a finite score
+    near fp32's largest read NaN or inf in fp32's own frame). Within one product the
     tensor core's own order and truncation stand (row 15315)."""
     def part(operand: Parts, index: int) -> Parts:
         return Parts((operand.refs[index],), operand.dtype if len(operand.refs) == 1 else jnp.bfloat16)
@@ -825,27 +862,7 @@ def _compensated_values(issuer: Issuer, name: str, blocks: list) -> jax.Array:
                 yield issuer.summed([(name, part(lhs, i), part(rhs, j)) for i, j in smaller])
             yield issuer.summed([(name, part(lhs, lead_left), part(rhs, lead_right))])
 
-    half = jnp.float32(0.5)
-    read = partials()
-    first = next(read)
-    total, carried = first * half, None
-    for partial in read:
-        total, dropped = two_sum(total, partial * half)
-        carried = dropped if carried is None else carried + dropped
-    return first if carried is None else compensated_total((total, carried), total) * 2
-
-
-def _reverse_products(call: Call, bv: int) -> list:
-    """The fragments of `_reverse`'s step's products, issued in turn (`algebra.reverse_carried`): the keys
-    against the memory's gradient staged ('values_dv'); the queries read transposed against the output's
-    gradient read (`reads`: decayed in fp32 and staged in two parts under a decay a head, a value
-    tile's own parts where it holds more, the gradient as given under a decay a key dimension); and with the
-    delta rule the weights read transposed against the corrected values' gradient ('weights_dv')."""
-    chunk, (keyed, held, read) = call.pair, _reverse_operands(call)
-    return largest_live_set(
-        *([product_fragments(call, (keyed, chunk, call.block), (held, call.block, bv))] * call.walks_values),
-        product_fragments(call, (keyed, call.block, chunk), (read, chunk, bv)),
-        *([product_fragments(call, (held, call.block, chunk), (held, chunk, bv))] if call.delta else []))
+    return issued_total(partials(), scale_exponent=-1)
 
 
 def _reverse_views(call: Call, q_ref, k_ref, w_ref, do_ref, local_ref, h, walked, walked_width: int) -> dict:
@@ -855,7 +872,7 @@ def _reverse_views(call: Call, q_ref, k_ref, w_ref, do_ref, local_ref, h, walked
     width, value_width, given = call.width, call.value_width, call.given
     keyed, key_columns = _reverse_keyed(call, h)
     value_columns = h * value_width + walked
-    held = dataclasses.replace(call.held, rows=call.rows)
+    held = call.held
     valued = {"keys": keyed.views(k_ref, 0, call.rows, key_columns, width),
               "local": _value_grads(call).views(local_ref, 0, call.rows, value_columns, walked_width)}
     return stream_views(lambda f: (call.chunks - 1 - f, 0),
@@ -869,9 +886,8 @@ def _entered_views(call: Call, entered_ref, h, walked, walked_width: int) -> dic
     """The per-key reverse walk's streams of the memory each chunk entered (`memory`, the forward's, in
     `call.memories`' form), a key slice `entered{i}` each, value head `h`'s `walked_width` columns from
     `walked`: step `f` the chunk `chunks - 1 - f`'s slice, as `_reverse_views`' steps, its ring prefetching it
-    for the memory decay's sum. Read from global memory in the step, its load stalled the walk's consumer a
-    quarter of Kimi Linear's reverse walk on an emulated B200 (754k cycles, a load of the accumulator's layout
-    at the walk's every key slice)."""
+    for the memory decay's sum: read from global memory in the step, its load in the accumulator's layout
+    stalls the walk's consumer at every key slice."""
     slices = call.width // call.block
     whole = call.memories.views(entered_ref, 0, call.chunks * call.heads * call.width, walked, walked_width)
     views: dict = {}
@@ -887,7 +903,7 @@ def _reverse_keyed(call: Call, h) -> tuple[Operand, object]:
     given under a decay a head; under one a key dimension each value head's own, gated (`key_gated`'s
     queries, `key_decayed_write`'s keys) and held."""
     if call.per_key:
-        return dataclasses.replace(call.held, rows=call.rows), h * call.width
+        return call.held, h * call.width
     return call.given, h // call.group * call.width
 
 
@@ -913,8 +929,7 @@ def _reverse_launched(program, call: Call, tiles: Tiles, batch: int, sequences: 
     keyed = _reverse_keyed(call, 0)[0]
     valued = {"keys": ((chunk, width), keyed), "local": ((chunk, walked_width), _value_grads(call))}
     blocks = stream_blocks(queries=((chunk, width), keyed), **(valued if call.walks_values else {}),
-                           **({"w": ((chunk, width), dataclasses.replace(call.held, rows=call.rows))}
-                              if call.delta else {}),
+                           **({"w": ((chunk, width), call.held)} if call.delta else {}),
                            out=((chunk, walked_width), given))
     if key_decays:
         # The memory each chunk entered, a key slice a stream (`_entered_views`).
@@ -925,14 +940,14 @@ def _reverse_launched(program, call: Call, tiles: Tiles, batch: int, sequences: 
     out_type = (*out_type, *(() if table is None else table_returned(call, table, batch)))
     # The memory's carried gradient: three memory products a chunk, two without the delta rule's weights.
     steps = call.chunks / sequences
-    held = dataclasses.replace(call.held, rows=call.rows)
+    held = call.held
     final_landing, after = final_memory_landing(call, bv)
     # A sequence and head's value blocks adjacent in the launch's order, reading its keys while L2 holds them
     # (`states._states_launched`).
     return launch_kernel(program, call, rows=0, out_type=out_type, grid=(sequences, call.heads,
                                                                  value_width // walked_width),
                          # Two deep where the block holds both, else one: fp32's two parts and 256-wide keys
-                         # took 237920 and 282848 bytes, past an H100's 232448 (fp32-plan-sm90, cdcd620ef).
+                         # overflow an H100's block.
                          grid_names=("sequences", "heads", "blocks"), blocks=blocks, stages=(1, 2),
                          steps=steps, model=2 * (1 + call.walks_values + call.delta) * chunk * width
                          * walked_width * steps,
@@ -965,7 +980,7 @@ def _reverse(q, k, w, do, local, prefix: tuple, dht, sequences, call: Call, tile
     key dimension `memory` is the memories each chunk enters (`call.memories`), and a
     fourth output `[Dv / BV, chunks * HV * Dk]` fp32 each value block's part of the memory decay's gradient
     `sum(h dh)` (`algebra.key_memory_decay`) from the memory's gradient the walk holds, its key rows a tile's
-    (kda-lower5-sm90 at 6e03eb57e: where the keys' columns met them, no layout held). A forked call's `table`
+    (where the keys' columns met them, no layout held on an sm90). A forked call's `table`
     returns its slots' gradients (`Returning`): the gradient of the memory each chunk takes up, an output
     after the rest (`table_returned`'s first; its stored slots' sums no caller reads)."""
     if call.limbed and call.rate_boundary != 'both':
@@ -1057,21 +1072,16 @@ def _reverse(q, k, w, do, local, prefix: tuple, dht, sequences, call: Call, tile
                                         lambda role: walked + role * bv, bv, row,
                                         lambda role: roled(role)[1]["table"]))
 
-    operands, walks = _reverse_inputs(q, k, w, do, local, prefix, dht, sequences, memory, table)
+    # Its operands in order and the index of its walks' table (`sequences`, `sequence_live`'s) among them:
+    # the keys in place of weights without the delta rule, and the output's gradient in that of the local
+    # one a walk forming no values' gradient reads none of (operands no step reads).
+    walked = (q, k, k if w is None else w, do, do if local is None else local, *prefix, dht, sequences)
+    operands, walks = (*walked, *(() if memory is None else (memory,)),
+                       *(() if table is None else table.returning)), len(walked) - 1
     launched = _reverse_launched(program, call, tiles, batch, sequences.shape[0], table=table,
                                  walks=walks)(*operands)
     # A forked call's stored slots' gathered gradients the walk alone reads.
     return launched[:-1] if returns == 2 else launched
-
-
-def _reverse_inputs(q, k, w, do, local, prefix: tuple, dht, sequences, memory,
-                    table: Table | None) -> tuple[tuple, int]:
-    """`_reverse`'s launch's operands in order, and the index among them of its walks' table (`sequences`,
-    `sequence_live`'s). The keys take the place of weights without the delta rule, and the output's gradient
-    that of the local one a walk forming no values' gradient reads none of: operands no step reads."""
-    walked = (q, k, k if w is None else w, do, do if local is None else local, *prefix, dht, sequences)
-    return (*walked, *(() if memory is None else (memory,)),
-            *(() if table is None else table.returning)), len(walked) - 1
 
 
 def _reverse_carried(call: Call, slots, grad: list, columns, issue: algebra.Issue, prefix: tuple, h, n, *,
@@ -1083,7 +1093,7 @@ def _reverse_carried(call: Call, slots, grad: list, columns, issue: algebra.Issu
     (`_reverse`'s), a block of the chunk's rows at a time (`Call.pair`): the memory entered's gradient, each
     block's corrected values' gradient to `emit(b, dv)` as it is formed."""
     chunk, pair = call.chunk, call.pair
-    family, held, width = call.family, dataclasses.replace(call.held, rows=call.rows), call.width
+    family, held, width = call.family, call.held, call.width
     last = n * chunk + chunk - 1
 
     def block(name, operand, i, b=None):
@@ -1140,7 +1150,7 @@ def _query_key_views(call: Call, keyed: tuple, served: tuple, memory: tuple, *, 
     summed over its value heads, `_grouped_scores`); of each value head's columns the `split`-th `vq` (all of
     them where None, `_query_key_split`)."""
     width, value_width, group = call.width, call.value_width, call.group
-    held, memories, given = dataclasses.replace(call.held, rows=call.rows), call.memories, call.given
+    held, memories, given = call.held, call.memories, call.given
     q_ref, k_ref = keyed
     operands = dict(zip(("values", "out", "value_grads"), ((held, served[0]), (given, served[1]),
                                                            (held, served[2])), strict=True))
@@ -1268,14 +1278,11 @@ def _query_key_split(call: Call) -> tuple[int, int]:
     vq]`, the queries', keys' and scores' gradient's blocks) fit the block's shared memory
     (`targets.shared_budget`) and their live registers (`_query_key_held`) at the widest block that holds
     them (`_query_key_blocks`), a tile where none does:
-    an fp32 call's two parts at Qwen3.5-27B's widths took 237824 bytes and a 256-wide value row's 215040 on
-    an A100, past its 166912 (fp32-plan-sm90 at cdcd620ef, wide-backward). Halved instead, 192 columns took
-    96, a block and a half, and the split's programs read no column past their first block's. Each split's
-    bytes are the launch's own (`shared_allocation`, as `launch_kernel` lays it: its streams one deep, its
-    landing). Compiled as interpreted: the weights' gradient a split once landed zero natively, `-dw` read
-    from its accumulator, because CUDA 12.9's ptxas folded the read's sign flip (an xor) so that the
-    product's HGMMA wrote the zero register, not the split (row 4346: the JAX fork's float-sign-ops
-    lowering; native as interpreted since)."""
+    an fp32 call's two parts and a 256-wide value row overflow an A100's block. A split of whole tiles, not a
+    half (192 columns would take 96, a block and a half), so its programs read no column past their first
+    block's. Each split's bytes are the launch's own (`shared_allocation`, as `launch_kernel` lays it: its
+    streams one deep, its landing). Natively as interpreted: ptxas's fold of the weights' gradient's sign
+    flip into a zero-register HGMMA is the JAX fork's float-sign-ops lowering's to avoid (row 4346)."""
     blocks = _query_key_blocks(call)
     return next(((vq, vb) for vq in whole_blocks(call.value_width, call.value_block)
                  for vb in blocks if _query_key_fits(call, vq, vb, holds=False)),
@@ -1286,9 +1293,9 @@ def _query_key_blocks(call: Call) -> list[int]:
     """The value blocks `_query_key`'s products may step over, widest first: the value tile
     (`Call.value_block`), then where products read registers each half of it down to the narrowest columns
     a family stages (`value_unit`), their operands' fragments and the memories' parts' a block's (a limbed
-    call's two, `Call.limbed`): at Nemotron-H 30B's 64-wide value tile an RTX PRO 6000's query_key stated
-    268 registers past its 255, a 32-wide block's within them. Products reading shared memory hold no
-    fragments a block narrows. Capped by `Call.keys` where a compile spilled at wider blocks
+    call's two, `Call.limbed`), which a 64-wide value tile holds past 255 registers on a consumer
+    Blackwell where a 32-wide block's fit. Products reading shared memory hold no fragments a block narrows.
+    Capped by `Call.keys` where a compile spilled at wider blocks
     (`template.Mosaic._narrowed`)."""
     blocks = [call.value_block]
     while call.family.operands_in_registers and blocks[-1] // 2 >= value_unit(call.family):
@@ -1315,11 +1322,10 @@ def _query_key_held(call: Call, vq: int, vb: int, *, holds: bool) -> Held:
     (one accumulator over the value blocks), that sum gated, its scores' product, and a block's queries or
     keys in fp32 for the range terms; then `sum(S dS)` (`_memory_sum`): the memories' product and its
     diagonal's mask where products read registers, with a block of each operand, else the memories in fp32.
-    An accumulator a value block, the SSD's spilled 168 bytes a thread on an A100, where one needed 249
-    registers (gateqk at c2808ebbe). Where it `holds` its sums (`_query_key_holds`), a sum's tile read back
-    beside the gradient it adds (`_summed_into`): unstated, the scalar write's training at 16-wide value
-    tiles spilled at 255 registers on an A100 against a lower stated count. Its products step over value
-    blocks `vb` wide (`_query_key_blocks`), a block of the chunk's rows' (`Call.pair`)."""
+    One accumulator, not one a value block (which spills). Where it `holds` its sums (`_query_key_holds`), a
+    sum's tile read back beside the gradient it adds (`_summed_into`), which unstated understates its need.
+    Its products step over value blocks `vb` wide (`_query_key_blocks`), a block of the chunk's rows'
+    (`Call.pair`)."""
     chunk = call.pair
     held, memories, given = call.held, call.memories, call.given
 
@@ -1342,8 +1348,7 @@ def _query_key_held(call: Call, vq: int, vb: int, *, holds: bool) -> Held:
     summed = ([f32(call.block, call.block), *masks(call.block, call.block), *trace_operands]
               if call.family.operands_in_registers else [f32(call.block, vb)] * 2)
     # An fp32 call's products overlapping (warpgroup MMA's) keep its row results `after` and `leaving`
-    # beside them: unstated, Qwen3.5's fp32 training claimed 3 programs an H100 at 136 registers, whose cap
-    # spilled.
+    # beside them (unstated, the planner claims a residency whose cap spills).
     # Without a decay gradient (`Call.decayed`) no range terms and no trace.
     rows = [f32(chunk, 4)] * 2 if call.family.products_overlap and held.parts > 1 and call.decayed else []
     gradients = ([f32(chunk, call.block)] * (4 + holds) + rows
@@ -1360,11 +1365,10 @@ def _query_key_landing(call: Call, splits: int, summed: jnp.dtype) -> dict:
     (fp32 where there are two splits or more) and the queries' and keys' sums, stored once each in turn
     (`_sums_stored`): fp32 where its family's stores go through registers, whose row copies round each
     row block to the sums' dtype `summed` (`swizzling.narrowed`), else in it (`_query_key_summed`), as a TMA
-    copy converts none. Rounded whole before its landing, the 16-bit sums' tile took Nemotron-H 4B's 16-wide
-    query_key on an A100 past 255 registers."""
+    copy converts none (rounded whole before its landing, the 16-bit sums' tile spills an A100's narrow
+    query_key)."""
     chunk = call.pair
-    held = dataclasses.replace(call.held, rows=call.rows)
-    weights = held.landing(chunk, call.block) if splits == 1 else ((chunk, call.block), jnp.float32)
+    weights = call.held.landing(chunk, call.block) if splits == 1 else ((chunk, call.block), jnp.float32)
     sums = jnp.float32 if call.family.stores_through_registers else summed
     return {**({"weights": weights} if call.delta else {}), "sums": ((chunk, call.block), sums)}
 
@@ -1396,13 +1400,11 @@ def _query_key_holds(call: Call, vq: int, vb: int) -> bool:
     (`_query_key_staging`): where
     its block's shared memory and its registers fit them beside its streams, as `_query_key_split` fits
     those. Else each value head's added into the output in turn (`Family.added`), the same fp32 sums in the
-    same order: held, an A100's element-wise global atomics each value head (a large share of query_key's
-    stalls, its tensor pipe mostly idle) are one store a key head; an sm86's 100 KB block held
-    no Qwen3.5-27B's two more tiles. Where its family's stores and adds go through registers alone
-    (`Family.stores_through_registers`): a family's TMA reduction adds a tile from shared memory in one copy,
-    which held sums only take residency from (an H100's small Mamba-2 query-key walk certified at its default
-    residency where main's stepped a program fewer, row 6718's test). A key head of one value head at one
-    split adds nothing to hold: its sums stored as they come."""
+    same order: held, element-wise global atomics each value head (which stall query_key) are one store a key
+    head. Where its family's stores and adds go through registers alone (`Family.stores_through_registers`):
+    a family's TMA reduction adds a tile from shared memory in one copy, which held sums only take residency
+    from (row 6718). A key head of one value head at one split adds nothing to hold: its sums stored as they
+    come."""
     if not call.family.stores_through_registers or (call.group == 1 and vq == call.value_width):
         return False
     return _query_key_fits(call, vq, vb, holds=True)
@@ -1420,8 +1422,8 @@ def _query_key_sliced(call: Call, vq: int) -> dict:
 def _query_key_swizzles(call: Call, vq: int, vb: int) -> dict[str, int]:
     """`_query_key`'s value-sliced streams' parts (`_query_key_sliced`), each staged at the widest swizzle a
     value block `vb` wide fills, as `_weighted_swizzles` stages a block's, so a block is whole swizzle rows:
-    a 64-wide stream's 128-byte swizzle split into 32-wide blocks (`_query_key_blocks`) left each block half
-    a swizzle row, which an sm80's register products load whole."""
+    a 64-wide stream's 128-byte swizzle split into 32-wide blocks (`_query_key_blocks`) leaves each block
+    half a swizzle row, which an sm80's register products load whole."""
     return {part: resources.widest_swizzle(dtype, vb)
             for part, (_, dtype) in stream_blocks(**_query_key_sliced(call, vq)).items()}
 
@@ -1439,11 +1441,11 @@ def _query_key_outputs(call: Call, vq: int, summed: jnp.dtype) -> tuple:
     """`_query_key`'s outputs' types at value split `vq`, each split's sums its own (the weights' gradient,
     the delta rule's alone, in fp32 where there are two splits or more; the queries' and keys' in `summed`,
     `_query_key_summed`'s)."""
-    width, held = call.width, call.held
+    width = call.width
     splits = call.value_width // vq
     keyed_out = Rows(call.rows, splits * call.heads // call.group * width, jnp.dtype(summed))
     terms = jax.ShapeDtypeStruct((splits * width // call.block, call.heads, call.rows), jnp.float32)
-    weights = (dataclasses.replace(held, rows=call.rows).shape(call.heads * width) if splits == 1
+    weights = (call.held.shape(call.heads * width) if splits == 1
                else Rows(call.rows, splits * call.heads * width, jnp.dtype(jnp.float32)))
     # The decay's terms where a gradient reaches it (`Call.decayed`).
     decayed = (terms, terms, jax.ShapeDtypeStruct((splits * width // call.block, call.heads,
@@ -1462,7 +1464,7 @@ def _query_key(q, k, corrected, do, dv, h, dh, ds, hi, lo, taken, beta, call: Ca
     `after`, `leaving`, and `sum(S dS)` return per-block fp32 range terms when `call.decayed`."""
     chunk, pair, pairs = call.chunk, call.pair, call.pair_blocks
     width, value_width, family = call.width, call.value_width, call.family
-    held, memories, given = dataclasses.replace(call.held, rows=call.rows), call.memories, call.given
+    held, memories, given = call.held, call.memories, call.given
     grads = _score_grads(call)
     vq, vb = _query_key_split(call)
     holds = _query_key_holds(call, vq, vb)
@@ -1538,7 +1540,7 @@ def _query_key(q, k, corrected, do, dv, h, dh, ds, hi, lo, taken, beta, call: Ca
                 _memory_traced(call, issue, functools.partial(column_tile, call, slots, width=vb), blocks,
                                memory_ref.at[split * key_blocks + c, h, pl.ds(n * call.block, call.block)],
                                memory_scale=load_scale)
-            family.store_wait(0)  # by design: Mosaic GPU waits on no copy at its exit (numerics review 10-26)
+            family.store_wait(0)  # by design: Mosaic GPU waits on no copy at its exit
             return carry, accumulators
 
         # Without the delta rule the scores' products the first step's alone.
@@ -1547,10 +1549,9 @@ def _query_key(q, k, corrected, do, dv, h, dh, ds, hi, lo, taken, beta, call: Ca
 
     summed = _query_key_summed(call, splits, holds)
     tiles, once = _walked_once(call, _query_key_streams(call, vq))
-    # Persistent, but without the delta rule where products read registers (a forked 4B SSD's sm80 training
-    # spilled at every rung): a program a tile paid each tile's setup, most of a modelled B200's CTA against
-    # a persistent one's.
-    # Two deep (30B's A100 560 -> 516 us), a tile's walk past no steps, a persistent ring's the next tile's.
+    # Persistent (a program a tile pays each tile's setup), but without the delta rule where products read
+    # registers (a forked SSD spills there at every rung).
+    # Two deep, a tile's walk past no steps, a persistent ring's the next tile's.
     dq, dk, *rest = launch_kernel(
         program, call, rows=0, out_type=_query_key_outputs(call, vq, summed), stages=(1, min(2, call.group)),
         grid=(splits, width // call.block, call.chunks, call.heads // group),
@@ -1624,7 +1625,7 @@ def _query_key_sinks(call: Call, refs: tuple, h, row, c, split, splits: int, col
     views none without the delta rule)."""
     dq_ref, dk_ref, *weights_ref = refs
     span, block = pl.ds(row, call.pair), pl.ds(columns, call.block)
-    weights_at, held = h * call.width + c * call.block, dataclasses.replace(call.held, rows=call.rows)
+    weights_at, held = h * call.width + c * call.block, call.held
     weights = (() if not weights_ref else
                held.views(weights_ref[0], row, call.pair, weights_at, call.block) if splits == 1 else
                [weights_ref[0].at[span, pl.ds(split * call.heads * call.width + weights_at, call.block)]])
@@ -1641,8 +1642,8 @@ def _memory_traced(call: Call, issue: Issuer, column: Callable, blocks: int, ref
     """`_query_key`'s `sum(S dS)` over a key block's rows, stored to `ref`, read here rather than both
     memories again: where products read registers (mma.sync's), each value block's `S^T dS` diagonal, a
     product of the memories as they lie in shared memory (their elementwise product held two fp32 tiles
-    beside the step's fragments, past an A100's 255 registers); where they read shared memory, that
-    elementwise product (the product's accumulator spilled 44 bytes a thread on an H100's)."""
+    beside the step's fragments past 255 registers); where they read shared memory, that elementwise product
+    (the product's accumulator spills)."""
     memories = call.memories
     traced = functools.reduce(jnp.add, (
         _memory_sum(call, issue, column("entered", memories, j), column("leaving", call.gradient_memories, j))
@@ -1677,8 +1678,7 @@ def _value_grads(call: Call) -> Operand:
     operand's for the delta rule (fla rounds its `dv` so); without it fp32, as mamba_ssm accumulates `dx` and
     sums `ddt` from it in fp32 (`_chunk_scan_chunk_state_bwd_dx`): rounded, a token's write gate's gradient
     `sum(v du)` took the rounding of every `du` it sums."""
-    return dataclasses.replace(call.held, rows=call.rows) if call.delta else Operand(call.rows, 1,
-                                                                                       jnp.dtype(jnp.float32))
+    return call.held if call.delta else fp32_operand(call)
 
 
 def _gated_values_stored(call: Call, slots, columns, out, dv, refs, h, span, slice_index, *, rows=None):
@@ -1701,10 +1701,9 @@ def _score_grads(call: Call) -> Operand:
     value head's, for the delta rule (fla's dqkwg rounds it so); without it the operands', a key head's summed
     over its value heads in fp32 first, as mamba_ssm sums its `dCB` over a group's heads before its products
     round it to bf16 (`_chunk_scan_bwd_dcb`, `_bmm_chunk_bwd`'s `dot_dtype`). Each value head's rounded on
-    its own, even in two bf16 parts, a one-token document's C row, its size 1.3e-6 where the rest sat at 0.1
-    to 0.5, was 0.242 of it from float64 against mamba_ssm's allowed 0.223 (ssd-c-rows-h100-b9d82d9b7)."""
-    held = dataclasses.replace(call.held, rows=call.rows)
-    return held if call.delta else dataclasses.replace(call.given, rows=call.rows)
+    its own, even in two bf16 parts, a one-token document's C row, far smaller than the rest, lay past
+    mamba_ssm's allowed distance from float64."""
+    return call.held if call.delta else call.given
 
 
 def _head_grads(call: Call) -> Operand:
@@ -1712,16 +1711,16 @@ def _head_grads(call: Call) -> Operand:
     head is its key head's alone (the delta rule's, or a group of one), else fp32, the group's sum's terms
     (`_grouped_scores`)."""
     grouped = not call.delta and call.group > 1
-    return Operand(call.rows, 1, jnp.dtype(jnp.float32)) if grouped else _score_grads(call)
+    return fp32_operand(call) if grouped else _score_grads(call)
 
 
 def _grouped_scores(ds: jax.Array, call: Call) -> jax.Array:
     """`_scores_back`'s value heads' scores' gradients `[R, HV * C]` fp32 summed over each key head's group
     in `_score_grads`' form, compensated and rounded once (`precision.compensated_sum`): near-zero decays
-    leave a token's own ds dominant, its 64 heads cancelling to 4e-4 from terms of order 100 (seed 117), so
-    a plain sum lost a quarter of dq/dk (row 2066). Summed in the launch, a program a chunk and key head
-    stepping its value heads, Kimi's log-linear levels' 64 heads ran 64 programs a level, a long launch on a
-    GH200, and its running pair held sm120's consumer-fed thread past 255 registers (row 10522)."""
+    leave a token's own ds dominant, its heads cancelling far below their terms, which a plain sum loses
+    (row 2066). Summed in XLA, not the launch: a program a chunk and key head stepping its value heads
+    underfills the device at many heads, and its running pair holds a consumer-fed thread past 255
+    registers (row 10522)."""
     if call.delta or call.group == 1:
         return ds
     summed = compensated_sum(ds.reshape(ds.shape[0], call.heads // call.group, call.group, call.chunk), (2,))
@@ -1732,13 +1731,11 @@ def _scores_back_held(call: Call, grads: Operand) -> Held:
     """What `_scores_back`'s consumer thread holds: the scores' gradient fp32 and narrow, the pairs'
     decays, the scores and the pair terms, the masks, and the pairs' sum's product: three fp32 tiles at
     once, the decays taken before the scores' product and each block sum into one accumulator
-    (`algebra.scores_gradient`; an accumulator a block, four, and an H100's need was 232 in a bf16 call, 192
-    in one, back-need-one-32 at 9482e4d26). Where the scores' gradient leaves in parts (an fp32 call's), the
-    remainder each part after the first is formed from (`product.formed`): without it the model stated 232
-    registers where ptxas spilled 32 bytes past 255 on an H100 (back-need2 at 170dd3a22). Stored fp32 (a key
-    head's group's terms, `_head_grads`), the fp32 tile is stored as it is, no narrow copy (sm120's 208
-    registers to ptxas at Kimi's log-linear level)."""
-    chunk, given, held = call.pair, call.given, dataclasses.replace(call.held, rows=call.rows)
+    (`algebra.scores_gradient`; an accumulator a block raises the need past one accumulator's). Where the
+    scores' gradient leaves in parts (an fp32 call's), the remainder each part after the first is formed from
+    (`product.formed`), which unstated understates ptxas's need. Stored fp32 (a key head's group's terms,
+    `_head_grads`), the fp32 tile is stored as it is, no narrow copy."""
+    chunk, given, held = call.pair, call.given, call.held
     # A block of the chunk's pairs at a time (`Call.pair`), each block's row sums carried to the next.
     narrow = [] if grads.stored == jnp.float32 else held_tile(grads, chunk, chunk)
     # In turn: the queries against the keys read transposed ('local_t'); the output's gradient against the
@@ -1764,17 +1761,16 @@ def _scores_back(q, k, corrected, do, hi, lo, taken, beta, call: Call, *, scale:
     the decay's gradient from its pair terms (`algebra.scores_gradient`, `algebra.summed_pairs`), fla's
     dqkwg's part the memory's products do not take, a program a chunk and value head; without the delta rule
     a key head's value heads' each fp32, which `_grouped_scores` sums. Persistent: apart from `_query_key`,
-    each launch's tiles a thread's registers hold (one launch spilled 1.5 KB a thread on an H100's, SE
-    bwd-probe at a49c8da50). A program walks its chunk's pairs a block of `Call.pair` rows and columns at a
-    time, a column block against each row block from its own on, its operands read once: ds a block at a
-    time (zero past the diagonal), each block's part of its column's tokens' decay sums its row block's own
-    row of the launch's `[blocks, HV, R]`, which XLA sums (held across the row blocks, the sums and each
-    block's columns' vectors put an A100's 128-token launch 1096 bytes past 255 registers), and each row
+    each launch's tiles a thread's registers hold (one launch spills). A program walks its chunk's pairs a
+    block of `Call.pair` rows and columns at a time, a column block against each row block from its own on,
+    its operands read once: ds a block at a time (zero past the diagonal), each block's part of its column's
+    tokens' decay sums its row block's own row of the launch's `[blocks, HV, R]`, which XLA sums (held
+    across the row blocks, the sums and each block's columns' vectors spill a 128-token chunk), and each row
     block's terms before a column block carried to it."""
     chunk, pair, blocks = call.chunk, call.pair, call.pair_blocks
     width, value_width, family = call.width, call.value_width, call.family
     grads = _head_grads(call)
-    held, given = dataclasses.replace(call.held, rows=call.rows), call.given
+    held, given = call.held, call.given
     value_blocks = value_width // call.value_block
 
     def program(at, q_ref, k_ref, v_ref, do_ref, hi_ref, lo_ref, column_hi_ref, column_lo_ref, taken_ref,
@@ -1875,10 +1871,10 @@ def _system_back(a, k, v, dw, du, hi, lo, beta, taken, call: Call):
     at a time (fla's prepare_wy_repr_bwd's, `algebra.system_gradient`) from `w`'s and `u`'s gradients `dw`,
     `du` (`call.held`) and the inverse `a` less its unit diagonal (`_solved`'s), which `_keys_back` takes.
     Apart from `_keys_back` and `_values_back`, each launch's tiles a thread's registers hold (in one they
-    spilled 360 bytes a thread on an H100's)."""
+    spill)."""
     chunk, vb = call.chunk, call.value_block
     width, value_width, family = call.width, call.value_width, call.family
-    held, given = dataclasses.replace(call.held, rows=call.rows), call.given
+    held, given = call.held, call.given
     # The square's operand, a key block's and a value tile's, each shape's tile one (a chunk as wide as a
     # key block, a value tile as wide as one).
     shapes = (chunk, chunk), (chunk, call.block), (chunk, vb)
@@ -1936,8 +1932,8 @@ def _system_back(a, k, v, dw, du, hi, lo, beta, taken, call: Call):
              product_fragments(call, (held, chunk, call.value_block), (held, call.value_block, chunk),
                                rhs_transposed=True, rhs_staged=True))],
         # The adjoint's (`_wy_inverse_adjoint`): each product's fp32 sum beside the narrow one it read, then
-        # its result beside the pairs' decays. Four fp32 squares counted here, an sm120's gated delta net
-        # training claimed 260 registers, refused at every value block, where ptxas took 175 (row 13064).
+        # its result beside the pairs' decays; four fp32 squares counted here overstate the need and refuse
+        # the launch at every value block (row 13064).
         [f32(chunk, chunk)] * 2 + held_tile(held, chunk, chunk) + masks(chunk, chunk)
         + largest_live_set(
             product_fragments(call, (held, chunk, chunk), (held, chunk, chunk), rhs_transposed=True,
@@ -1961,7 +1957,7 @@ def _values_back(a, v, du, beta, taken, call: Call):
     through `u`."""
     chunk, vb = call.chunk, call.value_block
     value_width, family = call.value_width, call.family
-    held, given = dataclasses.replace(call.held, rows=call.rows), call.given
+    held, given = call.held, call.given
 
     def program(at, a_ref, v_ref, du_ref, beta_ref, taken_ref, dv_ref, dbeta_ref, *, streams, staging,
                 landing):
@@ -1994,8 +1990,8 @@ def _values_back(a, v, du, beta, taken, call: Call):
     model = 2 * chunk * chunk * value_width
     # A value block's gradient in fp32 and narrow, its product through the inverse, and the values in fp32;
     # where products overlap (warpgroup MMA's), the write gates' and their gradient's rows, and past two value
-    # blocks the next block's values loaded beside them (unstated, 192-wide values claimed 3 programs an H100
-    # at 120 registers, whose cap spilled).
+    # blocks the next block's values loaded beside them (unstated, wide values claim a residency whose cap
+    # spills).
     overlapping = ((held_tile(call.given, chunk, vb) if value_width // vb > 2 else []) + [f32(chunk, 4)] * 2
                    if call.family.products_overlap else [])
     held_tiles = Held(phases=(
@@ -2018,14 +2014,14 @@ def _keys_back(a, k, dw, dl, hi, lo, beta, taken, call: Call, reads=None):
     `w` and through the system, beta's through both, the decay's range terms through `w`, and its gradient
     from the pair terms (`algebra.summed_pairs`, in the launch), each a key block's, which `gradients` sums
     (each linear in its block's terms). A program takes one key block: a program walking a chunk's key blocks
-    held each block's operand fragments across the walk, 64 to 200 bytes a thread past an A100's 255
-    registers. Under reads of their own (`reads` `[R, H * Dk]`, `recurrence.Hooks.erase` 'read'), `(dk,
-    dreads, dbeta, after, decay)`: the keys' gradient through the system's columns alone, the reads' through
-    `w` and its rows (`algebra.keys_gradient`'s `reads`), their key block streamed beside the keys'. Its key
-    block the call's, or narrower where a compile found it spilling (`Call.key_block`, `Tiles.keys`)."""
+    holds each block's operand fragments across the walk, past 255 registers. Under reads of their own
+    (`reads` `[R, H * Dk]`, `recurrence.Hooks.erase` 'read'), `(dk, dreads, dbeta, after, decay)`: the keys'
+    gradient through the system's columns alone, the reads' through `w` and its rows
+    (`algebra.keys_gradient`'s `reads`), their key block streamed beside the keys'. Its key block the call's,
+    or narrower where a compile found it spilling (`Call.key_block`, `Tiles.keys`)."""
     chunk, block = call.chunk, call.key_block("recurrence_keys_back")
     width, family = call.width, call.family
-    held, given = dataclasses.replace(call.held, rows=call.rows), call.given
+    held, given = call.held, call.given
     reading = reads is not None
 
     def program(at, a_ref, k_ref, dw_ref, dl_ref, hi_ref, lo_ref, beta_ref, taken_ref, *refs, streams,
@@ -2110,8 +2106,8 @@ def _keys_back(a, k, dw, dl, hi, lo, beta, taken, call: Call, reads=None):
     pair_phase = held_tile(held, chunk, chunk) + [f32(chunk, chunk)] * 4 + masks(chunk, chunk)
     held_tiles = Held(phases=(first_phase, pair_phase) if call.decayed else (first_phase,))
     if held.parts > 1 and product_results(call) == "registers":
-        # An fp32 call's on warpgroup MMA (its stated registers short of an H100's need): its
-        # row outputs kept beside the gradient's phase, and the pair sums' three-part operand, its exact bf16
+        # An fp32 call's on warpgroup MMA (without these, its stated registers short of its need): its row
+        # outputs kept beside the gradient's phase, and the pair sums' three-part operand, its exact bf16
         # triangle and their partial sums.
         rows = f32(chunk, 4)
         first_fp32 = first_phase + [rows] * (2 + 2 * call.decayed)

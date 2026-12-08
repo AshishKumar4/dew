@@ -157,7 +157,7 @@ def raised_exponent(exponents: Iv, lane: Lane) -> Iv:
     monotone in `x`). Taken as one fp32 operand of exp2, an exponent near -40 sat on a grid 2^-18 apart, past
     the fraction's own: legal decays the algebra forms between its points lay outside (778 of 1024 at decays
     down to -3 a token, row 5412's witness). Scaled exactly, a decay past -149 left its subnormal rounding
-    out: a query's memory gradient at a subnormal decay lay one subnormal step past it (M-MC-7)."""
+    out: a query's memory gradient at a subnormal decay lay one subnormal step past it."""
     def scaled(at, side):
         whole = np.floor(at)
         fraction = exp2(Iv(at - whole, at - whole), lane)
@@ -584,8 +584,8 @@ def _undecided(outputs: Sequence[Iv], k, exponents: Exponents, lane: Lane) -> bo
             return True
     band = 2.0 ** recurrence_algebra.OWN_BAND
     # Each scaled operand beside its given one: the kernel's band test reads whether the given element is
-    # nonzero (`own_out_of_band`), so a nonzero one its scaling rounds to zero still leaves the band (a review
-    # of 9aec30a9f: a bf16 query of 2^-110 fifty powers below its anchor scales to 2^-160, zero in fp32).
+    # nonzero (`own_out_of_band`), so a nonzero one its scaling rounds to zero still leaves the band (a bf16
+    # query of 2^-110 fifty powers below its anchor scales to 2^-160, zero in fp32).
     pairs = [(rows, _anchored_operands(rows, k, exponents, lane)[0]) for rows in outputs]
     pairs.append((point(np.asarray(k)), _anchored_operands(outputs[0], k, exponents, lane)[1]))
     for given, found in pairs:
@@ -672,7 +672,6 @@ VALUES_GATED_RECORDS = ("c", "o", "h", "leaving")
 (`values_gated_enclosures`)."""
 WRITES = {"delta": RECORDS, "keys": KEYS_GATED_RECORDS, "values": VALUES_GATED_RECORDS}
 """Each write's records (`Run.write`)."""
-"""The records the witness holds (`enclosed`)."""
 
 
 @functools.cache
@@ -1525,8 +1524,8 @@ def assert_inference_witnessed(lane: Lane, heads: int = 1) -> None:
 
 PARTS_SHARES = {"h": 0.9, "c": 0.9, "o": 0.8}
 """The least share of each record at which an fp32 call whose values are held in parts, run at bf16 instead,
-is refused: its stored memories and corrected values (99% of them over two draws, interpreted at 5dd8e1788)
-and its outputs (89%); the fp32 memory it leaves carries the call's own rounding as much (41-44%)."""
+is refused: its stored memories and corrected values and its outputs, nearly every record of which a bf16
+run moves; the fp32 memory it leaves carries the call's own rounding as much, which no share refuses."""
 
 
 def assert_parts_witnessed(lane: Lane, heads: int = 1) -> None:
@@ -1579,13 +1578,6 @@ class BackStep(NamedTuple):
     dw: np.ndarray
     limbs: int
     """The parts its memory and its gradient are stored in (`Run.limbs`), which the query/key launch reads."""
-
-
-BACK_RECORDS = ("local", "dv", "entering", "ds", "dq", "dk", "dw", "d_l", "values", "keys")
-"""The records the delta rule's fast backward keeps, each a launch's (`Kept`): `_local_back`'s `local`,
-`_reverse`'s `dv` and the gradient of the memory each chunk enters (`entering`), `_scores_back`'s `ds`,
-`_query_key`'s `dq`, `dk`, `dw`, `_system_back`'s `d_l`, `_values_back`'s `values` and `_keys_back`'s
-`keys`."""
 
 
 def tr(iv: Iv) -> Iv:
@@ -1697,7 +1689,9 @@ def back_enclosures(step: BackStep, scale: float, lane: Lane, *, write: str = "d
 class BackRun(NamedTuple):
     """A training call's fast backward under the delta rule as its launches kept it (`recorded_backward`):
     its forward's run (`Run`), the output's and final memory's gradients `do` `[N, H, C, Dv]` and `dfinal`
-    `[H, Dk, Dv]`, and each launch's records by name (`BACK_RECORDS`), `[N, H, ...]` float64 (the gradient
+    `[H, Dk, Dv]`, and each launch's records by name (`Kept`'s: `_local_back`'s `local`, `_reverse`'s `dv`
+    and `entering`, `_scores_back`'s `ds`, `_query_key`'s `dq`, `dk` and `dw`, `_system_back`'s `d_l`,
+    `_values_back`'s `values` and `_keys_back`'s `keys`), `[N, H, ...]` float64 (the gradient
     of the memory each chunk leaves `dh`, `[N, H, Dk, Dv]`, beside them), with the dtype each is stored in,
     and the step's gradients of its operands `(q, k, v, g, beta, h0)` as the training step returns them."""
 
@@ -1927,8 +1921,8 @@ def back_witnessed(back: BackRun, lane: Lane) -> dict[str, np.ndarray]:
 
 CARRIED_GRADIENT_SHARES = {"local": 0.9, "entering": 0.9}
 """The least share of the records reading the output's gradient at which a backward that read another
-output's and final memory's gradients (another seed's) is refused: 99.9% of the local and memory gradients
-interpreted at 1e3091f19. The records each launch forms from the claimed records alone (`dv` from the
+output's and final memory's gradients (another seed's) is refused: nearly every local and memory gradient
+moves under them. The records each launch forms from the claimed records alone (`dv` from the
 claimed local gradient and memory's, its last chunk's alone from the final memory's) refuse only where
 the given gradients enter them."""
 
@@ -1956,9 +1950,9 @@ rule (its values in parts)."""
 
 UNTRAINED = {("sm80", "fp32 under the delta rule"), ("sm80", "bf16 under the accurate forms")}
 """The fast backward's forms (`BACKWARD_FORMS`) the template trains on no target of a generation
-(`Mosaic.trains`), whose training step takes another kernel there: on an A100, an fp32 call's (its registers
-264 to 328 a thread) and a bf16 call's under the accurate forms, its values in three parts (at 9827af608,
-the witness's draw of two heads, which its native cells take). Every other form is trained wherever the
+(`Mosaic.trains`), whose training step takes another kernel there: on an A100, an fp32 call's (its native
+fast backward refused) and a bf16 call's under the accurate forms, its values in three parts (the witness's
+draw of two heads, which its native cells take). Every other form is trained wherever the
 witness runs it and a declared one refused, so a form the template stops training fails its witness rather
 than passing it unwitnessed, and a declared one it trains again fails until struck (row 13550)."""
 

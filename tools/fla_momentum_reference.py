@@ -8,7 +8,7 @@ tests/momentum_sites.py names, over the tests' own seeded draws.
 
 on a GPU, Dew's environment recording and a second Python with torch and fla-core 0.6.0 (`--serve`, the
 "fla-0.6" cohort, tools/reference_releases.py) running fla and its reference, each run a unit of named sites,
-the units then merged into tests/fixtures/fla/momentum_seeded.npz (`momentum_sites.RECORDED`), a summary
+the units then merged into tests/fixtures/fla/momentum_seeded.npz, a summary
 recording (`record_case(..., summary=True)`): per site, seed and leaf, fla's distance from float64 at the
 site's inputs, which the test draws again (`Site.arrays`), and the truth's sketch.
 

@@ -38,9 +38,8 @@ FIXTURES = Path(__file__).resolve().parent / "fixtures" / "linear_attention"
 SHARDED_SEEDS = 8
 """The per-shard contract's declared draws (check 1, `sharded.assert_runs_per_shard`), sized by
 `seeds_for`: the fewest for which one device compared with itself resolves the factor, 8 at each of its seven
-sites (DEW_CHECK1_QUALIFY on armada at 8ebff737a, where 128 were declared). Run as one map task of its 8
-(`check1_shards`, whose counts the plan reads as literals); at 128 the interpreted step took over 180 s a
-case on CI's CPU and ran as map tasks of 16."""
+sites (DEW_CHECK1_QUALIFY, where 128 were declared). Run as one map task of its 8 (`check1_shards`, whose
+counts the plan reads as literals); at 128 a case exceeded a task's budget and ran as map tasks of 16."""
 
 
 @pytest.fixture(scope="module")
@@ -130,17 +129,17 @@ math it runs where no kernel takes it (at the upstream's chunk of 64), and the r
 
 
 PACKED_RULE_SEEDS = {(1, False): 8, (1, True): 8, (8, False): 8, (8, True): 8}
-"""Declared seeds for check 1, sized by `seeds_for` (DEW_CHECK1_QUALIFY on armada at 77138132fd: 8 at
-each, where 2026-10-20's sizing gave 32, 128, 16 and 128): the separate documents' chunked rule against
+"""Declared seeds for check 1, sized by `seeds_for` (DEW_CHECK1_QUALIFY: 8 at each, where an earlier
+sizing gave more): the separate documents' chunked rule against
 the float64 recurrence, for each decay width and strength."""
 
 
 @pytest.mark.parametrize("strong", [False, True], ids=["drawn decay", "strong decay"])
 @pytest.mark.parametrize("decay_width", [1, 8], ids=["per head", "per key dimension"])
 def test_the_chunked_rule_runs_packed_documents_as_each_runs_alone(decay_width, strong):
-    """`the_chunked_rule_runs_packed_documents_as_each_runs_alone` at each decay width and strength: 18 to 20
-    s a case cold, its reference's documents traced once (`delta_rule_support.recurrence`), where four
-    documents traced apart took 115 to 153 s (cuts-whole at aad1c89d7, row 3772)."""
+    """`the_chunked_rule_runs_packed_documents_as_each_runs_alone` at each decay width and strength, its
+    reference's documents traced once (`delta_rule_support.recurrence`), where four documents traced apart
+    exceeded a case's budget (row 3772)."""
     the_chunked_rule_runs_packed_documents_as_each_runs_alone(decay_width, strong)
 
 
@@ -232,8 +231,8 @@ DECODED = 32
 """A decode check's drawn positions: a prefill of 5 and 27 steps past it, which the conv tail and the
 recurrent memory cross, the parallel forwards from 25 positions on past a chunk (24 tokens at these
 keys' width, `held_chunk`). Each step's parallel forward is a program of its own width in the check's,
-whose compile sets the test's time: over the recording's 70 positions, 66 of them took 89 s a test, and
-in map tasks of 4 seeds 140 to 330 s a task under CI's load."""
+whose compile sets the test's time: over the recording's 70 positions it exceeded a task's budget, as
+did map tasks of 4 seeds."""
 
 
 def decoded_draw(recorded: np.ndarray, positions: int = DECODED):

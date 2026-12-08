@@ -72,10 +72,8 @@ def fits(shape: tuple[int, ...], whole: bool) -> bool:
 STEP_SCALARS = 16
 """The registers a step's thread holds at its key loop's peak beside a turn's `UNROLLED` state rows and
 their keys' three staged entries (query, key, decay): each sum's pairwise partials, the token's value,
-write and correction, and its addresses. With them a thread's 80 bound ptxas's least spill-free cap at one
-and two warpgroups over the gated delta net's, Kimi delta attention's, Mamba-2's and the fused step's hooks
-on sm80, sm90 and sm100 (48 to 72 at one, 48 to 80 at two; jsf-stepcaps at base 59b96a9b4c2); uncapped,
-an A100's one-warpgroup step took all 255, two programs a multiprocessor."""
+write and correction, and its addresses, which bound ptxas's least spill-free cap at one and two
+warpgroups over every step's hooks."""
 
 
 def step_registers() -> int:
@@ -100,10 +98,8 @@ def _plan(key_width: int, programs: int, target: targets.GpuTarget) -> tuple[int
     (`UNROLLED`) each and the grid of two-warpgroup programs is one wave of the device (`_resident` at two
     on each multiprocessor): each half walks half the keys, its sums a subtree of XLA's pairwise order, the
     two joined at its top (`_Halves.joined_sums`), so the sums are the one warpgroup's bit for bit. Past a
-    wave the multiprocessors are full at one warpgroup a program and a split only adds its join: at 128
-    rows, Mamba-2's step took 365 us split against 325 whole on an H100 (M-JS-25, row 4864). One
-    warpgroup walking a head's 128 keys alone, a gated delta net's step took an A100's 28 us against the
-    Triton step's 17 at one row (M-JS-20)."""
+    wave the multiprocessors are full at one warpgroup a program and a split only adds its join; within
+    one, a warpgroup walking a head's keys alone leaves the device underfilled."""
     whole = key_width & (key_width - 1) == 0 and key_width >= 2 * UNROLLED
     # A GPU whose multiprocessors no fact states is held one wave of its residency.
     wave = cost.wave(target.multiprocessors, _resident(2, target))
@@ -509,12 +505,11 @@ def _stepped(hooks, state_ref, state_out, value, vectors, write, token: _Token, 
     `state_out` as it is held (`recurrence._held`), the output `(g q)^T S + q^T ((beta k) c^T)`: under the
     delta rule its sums over the keys before the update (the decayed query's and key's reads of the state)
     one pass over the state and its update another, which sums the query's read of the write; without it,
-    nothing corrected, both reads summed in the update's one pass (two passes put an interpreted step test
-    at 2.2 times its time, jsf-rt3). Each key dimension's vectors are read from `vectors` as each head's
+    nothing corrected, both reads summed in the update's one pass (two would read the state twice). Each
+    key dimension's vectors are read from `vectors` as each head's
     scalars (`_key_entry`) and each sum over the keys a pairwise tree (`_summed_keys`), the program's
-    warpgroups each walking a share of the keys, their sums joined (`_Halves`). Every key's entry held at
-    once, a 128-key column spilled 1260 to 1276 bytes a thread (sm80, sm90; the fused step's compile,
-    jsf-r06j)."""
+    warpgroups each walking a share of the keys, their sums joined (`_Halves`), not every key's entry held
+    at once, which spills a wide column."""
     start, span = halves.keys(state_ref.shape[2])
     layout = token.block.layout
 
@@ -568,8 +563,8 @@ def _stepped(hooks, state_ref, state_out, value, vectors, write, token: _Token, 
 
 UNROLLED = 16
 """The keys a turn of the step's loops reads at once, each turn's state rows loaded before any is used so
-their loads overlap: a key a turn, each row's load latency was the step's, one row's gated delta net token
-0.038 ms on an A100 against the Triton step's 0.016 (M-JS-18). A turn holds a register a key's row."""
+their loads overlap, not a key a turn, whose each row's load latency would be the step's. A turn holds a
+register a key's row."""
 
 
 def _summed_keys(key_width: int, read, term, like: jax.Array, count: int = 1):
@@ -619,8 +614,8 @@ def _tree_added(partials: tuple, index, term) -> tuple:
     sum a level, `index`'s set bits the levels held): the term carried up the held levels, each the earlier
     sum on the left, and left at the first free one; after a power of two's terms the total is the top
     level's, else each set bit's level holds a subtree (`_summed_keys` sums them). XLA's reduction sums
-    pairwise: a thread's running sum of 128 keys' terms put the fused step's output at 1.55 to 1.61 times the
-    XLA form's distance from float64 (jsf-r06h). Each level's choice is the loop index's, laid over the
+    pairwise, and a thread's running sum of 128 keys' terms took on the serial sum's error that pairwise
+    sums avoid. Each level's choice is the loop index's, laid over the
     vectors (`mosaic.laid`)."""
     carry, active, found = term, jnp.ones((), bool), []
     for level, partial in enumerate(partials):

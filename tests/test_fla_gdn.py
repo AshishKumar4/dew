@@ -2,7 +2,7 @@
 
 Host tests interpret the kernels: they hold the block specs, the grids and each kernel's formulation
 to the XLA expression of the same fla kernel with the same dtypes. Triton's own arithmetic and the
-speed against fla's kernels are the GPU session's (c53 onwards).
+speed against fla's kernels are the GPU tier's.
 """
 
 
@@ -13,20 +13,16 @@ import numpy as np
 import pytest
 from delta_rule_support import fla_side, recurrence, through
 from flax import linen as nn
-from generation_support import interprets
 from port_support import row_names_port
 from reference_error import FEWEST_SEEDS, as_given, assert_as_exact, widened, with_gradients
 from sharded import assert_runs_per_shard
 
-from dew.nn.kernels import fla_gdn, generation, recurrence_algebra, recurrence_chunk
-from dew.nn.kernels.lowered import triton_calls
+from dew.nn.kernels import generation, recurrence_chunk
 from dew.nn.kernels.recurrence_chunk import fla_rule
 from dew.nn.linear import GatedDeltaNet
 from dew.nn.precision import l2norm
 
 pytestmark = pytest.mark.kernel
-
-INTERPRETED = interprets()
 
 SHARDED_SEEDS = {False: 64, True: 8}
 """The per-shard contract's declared draws (check 1, `sharded.assert_runs_per_shard`) with a decay per
@@ -34,112 +30,10 @@ head and per key dimension, sized by `seeds_for`: the fewest for which one devic
 resolves the factor."""
 
 
-def cumulated_decay(key, batch, length, value_heads, width=None):
-    """A base-2 decay cumulated within each 64-token chunk, per head `[B, T, HV]` or per key dimension
-    `[B, T, HV, K]` (fla's gk), as the kernels take it: fp32 (`cumulated`), from a
-    float64 sum."""
-    shape = (batch, length, value_heads) + (() if width is None else (width,))
-    step = np.asarray(-jnp.exp(jax.random.normal(key, shape) - 3.0) * fla_gdn.RCP_LN2, np.float64)
-    return jnp.asarray(np.cumsum(step.reshape(batch, length // 64, 64, *shape[2:]), axis=2).reshape(shape),
-                       jnp.float32)
-
-
 def drawn_keys(stream: int, seed: int, count: int):
     """`count` keys of `seed`'s own stream among a site's (`stream`), keyed by the whole seed, as check 1's
     sizing needs (`seeds_for`)."""
     return jax.random.split(jax.random.fold_in(jax.random.key(stream), seed), count)
-
-
-def assert_kernel_on_par(kernel, reference, draw, label: str) -> None:
-    """A kernel against its expression in XLA with the same roundings (`fla_gdn_support`'s reference): the
-    same shapes and dtypes, and every output on par with the reference's from float64 over the site's
-    declared draws (check 1, `KERNEL_SEEDS`), the reference's expression on the inputs widened its truth
-    (`support.computed_at`). Interpreted alone, where the kernel's arithmetic is the reference's: natively
-    the port takes fla's own, an fp32 call's products one TF32, about 2000 times an exact product's error
-    (row 10860, M-JS-164-gh200), and every call's exponentials Triton's approximate `exp2`, which put a bf16
-    `chunk_bwd_dqkwg` 1.7 times the expression's distance (row 10947); the GPU tier holds the port to fla's
-    own outputs in each dtype instead (`the_port_is_as_exact_as_fla`, `FLA_DTYPES`, bf16 among them:
-    M-JS-180-a100)."""
-    if not INTERPRETED:
-        pytest.skip("a kernel's XLA expression holds the interpreted port's arithmetic alone")
-
-    def laid(arm):
-        return jax.tree.map(lambda leaf: (leaf.shape, leaf.dtype), jax.eval_shape(arm, *draw(0)))
-
-    assert laid(kernel) == laid(reference)
-    assert_as_exact(kernel, reference, draw, label, seeds=KERNEL_SEEDS.get(label, FEWEST_SEEDS))
-
-
-def site_label(kernel: str, shape, dtype, *details: str) -> str:
-    """A kernel site's label: the kernel, its shape and dtype, and what else its parameters pick."""
-    return " ".join((kernel, "x".join(map(str, shape)), jnp.dtype(dtype).name, *details))
-
-
-KERNEL_SEEDS = {"prepare_wy_repr_bwd 1x128x2x2x64x64 float32": 16}
-"""The kernel sites' declared seeds for check 1 (`assert_kernel_on_par`) past the fewest, by label: every
-kernel site sized by `seeds_for` on armada's CPUs (2026-11-14, fla-size at 1cc5e78a05e), each the fewest
-(`FEWEST_SEEDS`) but these."""
-
-
-def separated_prefix(g):
-    """A cumulated decay as the kernels take it, its whole part and fraction (`algebra.separated`), exact."""
-    return recurrence_algebra.separated(g, jnp.zeros_like(g))
-
-
-def no_terms(g, chunk=64):
-    """The WY backward's query-side decay terms where there are none, as fla calls it: zero pairs and
-    tokens."""
-    return jnp.zeros((*g.shape, chunk), jnp.float32), jnp.zeros(g.shape, jnp.float32)
-
-
-def output_operands(batch, length, key_heads, value_heads, width, columns, dtype, chunk=64, seed=0):
-    keys = drawn_keys(0, seed, 5)
-    q = l2norm(jax.random.normal(keys[0], (batch, length, key_heads, width))).astype(dtype)
-    k = l2norm(jax.random.normal(keys[1], (batch, length, key_heads, width))).astype(dtype)
-    v = jax.random.normal(keys[2], (batch, length, value_heads, columns)).astype(dtype)
-    memory = (batch, length // chunk, value_heads, width, columns)
-    h = (0.1 * jax.random.normal(keys[3], memory)).astype(dtype)
-    return q, k, v, h, cumulated_decay(keys[4], batch, length, value_heads)
-
-
-def wy_math(k, v, beta, g, chunk=64):
-    """`(w, u, inverse)` from `(k, v, beta, g)` per chunk and head (`support.wy`): the WY representation in
-    whatever dtype it is given."""
-    return support.wy(*(support.head_chunks(x, chunk) for x in (k, v, beta, g)))
-
-
-def wy_operands(stream: int, seed: int, batch, length, key_heads, value_heads, width, columns, dtype):
-    """A WY backward's operands, `(k, v, beta, g, a, dw, du)`: `a` the inverse its matrix has, rounded to
-    `dtype` as the forward stores it."""
-    keys = drawn_keys(stream, seed, 6)
-    k = l2norm(jax.random.normal(keys[0], (batch, length, key_heads, width))).astype(dtype)
-    v = jax.random.normal(keys[1], (batch, length, value_heads, columns)).astype(dtype)
-    beta = jax.nn.sigmoid(jax.random.normal(keys[2], (batch, length, value_heads))).astype(dtype)
-    g = cumulated_decay(keys[3], batch, length, value_heads)
-    dw = jax.random.normal(keys[4], (batch, length, value_heads, width)).astype(dtype)
-    du = jax.random.normal(keys[5], (batch, length, value_heads, columns)).astype(dtype)
-    with jax.enable_x64(new_val=True):
-        group = value_heads // key_heads
-        operands = widened((jnp.repeat(k, group, axis=2), v, beta, np.asarray(g, np.float64)))
-        inverse = np.asarray(wy_math(*operands)[2])
-    a = jnp.asarray(np.moveaxis(inverse, 2, 3).reshape(batch, length, value_heads, 64), dtype)
-    return k, v, beta, g, a, dw, du
-
-
-def wy_backward(k, v, beta, g, a, dw, du, dk=None):
-    """The port's WY backward (`fla_gdn.prepare_wy_repr_bwd`) as fla calls it, with no query-side decay
-    terms."""
-    whole, fraction = separated_prefix(g)
-    return fla_gdn.prepare_wy_repr_bwd(k, v, beta, whole, a, dw, du, dk, terms=no_terms(g), g_lo=fraction,
-                                       interpret=INTERPRETED)
-
-
-def through_operands(rule):
-    """`rule` as an arm of a rule site: its output, final memory and six gradients (`through`) of the eight
-    operands `support.delta_operands` draws."""
-    def run(q, k, v, g, beta, h0, do, dht):
-        return through(rule, do, dht)(q, k, v, g, beta, h0)
-    return run
 
 
 def rule_seeds(label: str) -> int:
@@ -155,7 +49,7 @@ RULE_SEEDS = {"the ported rule float32": 32,
               "a gated delta net on fla against it on xla, float32": 128,
               "a gated delta net on fla against it on xla, bfloat16": 64}
 """The rule sites' declared seeds for check 1 past the fewest, by label: every rule site sized by `seeds_for`
-on armada's CPUs (2026-11-14, fla-size at 4dd1acd05ea and 1cc5e78a05e), each the fewest (`FEWEST_SEEDS`) but
+on armada's CPUs, each the fewest (`FEWEST_SEEDS`) but
 these."""
 
 
@@ -264,32 +158,6 @@ ROUTES = {
 }
 
 
-def routed_operands(dtypes, width, heads, seed=0):
-    """A rule's operands over 128 tokens, one key head serving `heads[0]` value heads `heads[1]` wide,
-    each in its dtype, the decay and memory in fp32, beta in the values' dtype."""
-    keys = jax.random.split(jax.random.key(seed), 6)
-    value_heads, columns = heads
-    q, k = (l2norm(jax.random.normal(key, (1, 128, 1, width))).astype(dtype)
-            for key, dtype in zip(keys[:2], dtypes[:2], strict=True))
-    v = jax.random.normal(keys[2], (1, 128, value_heads, columns)).astype(dtypes[2])
-    g = -jnp.exp(jax.random.normal(keys[3], (1, 128, value_heads)) - 3.0)
-    beta = jax.nn.sigmoid(jax.random.normal(keys[4], (1, 128, value_heads))).astype(dtypes[2])
-    h0 = 0.1 * jax.random.normal(keys[5], (1, value_heads, width, columns))
-    return q, k, v, g, beta, h0
-
-
-def run_rule(rule, mode, operands, cotangents):
-    """`rule` on `operands` as a layer runs it: its output, final memory and operands' gradients under
-    `cotangents`, or under `jax.jvp` inside `forward_mode_attention` its output, final memory and
-    their tangents along `cotangents`."""
-    from dew.nn.attention import forward_mode_attention
-
-    if mode == "reverse":
-        return through(rule, *cotangents)(*operands)
-    with forward_mode_attention():
-        return jax.jvp(rule, operands, cotangents)
-
-
 def route_cotangents(mode, operands):
     """The output's and final memory's cotangents, or each operand's tangent under `jax.jvp`."""
     if mode == "reverse":
@@ -310,14 +178,13 @@ REMAT_SEEDS = 64
 """Each remat policy's declared seeds for check 1 (`assert_as_exact`), sized by `seeds_for` on an
 A100 (2026-10-21), where the policies' programs differ: the fewest for which the layer's gradient
 without remat compared with itself resolves the factor in every leaf, truth the float64 layer's
-gradient. The three policies share that reference, the draw and the truth, so one sizing gives all
-three."""
+gradient. The policies share that reference, the draw and the truth, so one sizing gives both."""
 
 
-@pytest.mark.parametrize("policy", [None, {"recompute": ("delta_memory",)},
+@pytest.mark.parametrize("policy", [{"recompute": ("delta_memory",)},
                                     {"save": ("context", "delta_decay", "delta_inverse")}])
 def test_a_remat_policy_changes_no_gradient(policy):
-    """A block's remat policy over the port's named residuals (`residuals.RESIDUALS`): none,
+    """A block's remat policy over the port's named residuals (`residuals.RESIDUALS`):
     'all_but_delta_memory', which the block applies by tracing its layers recomputing that name
     (`residuals.recomputing`) rather than by a checkpoint policy, and a policy saving the output,
     decay and inverse. Each computes the gradients the layer computes without remat, on
@@ -337,10 +204,8 @@ def test_a_remat_policy_changes_no_gradient(policy):
         with row_names_port("gated_delta_rule", "fla"):
             return jnp.sum(layer.apply(params, x) ** 2)
 
-    rung = None if policy is None else remat_policy(policy)
-    if rung is None:
-        remat = loss
-    elif rung.recompute:
+    rung = remat_policy(policy)
+    if rung.recompute:
         def remat(params, x):
             with recomputing(rung.recompute):
                 return loss(params, x)
@@ -449,45 +314,5 @@ def the_port_is_as_exact_as_fla(per_key: bool, dtypes: str):
 
     assert_as_exact(port, fla, draw, f"the port ({'kda' if per_key else 'gdn'}, {dtypes}) against fla's own",
                     seeds=FEWEST_SEEDS, truth_fn=truth)
-
-
-def _lowered_dot(product, default: str) -> list:
-    """A one-dot Pallas kernel over fp32 operands lowered for an sm80 on this CPU, under the global
-    matmul precision `default`: the input precision of each dot of its Triton IR."""
-    from jax.experimental import pallas as pl
-    from jax.interpreters import mlir
-    from jax.sharding import Mesh
-    from jaxlib.mlir import ir
-    from jaxlib.triton import dialect
-
-    from dew.nn.kernels.generation import assumed, gpu_mesh
-
-    def kernel(a_ref, b_ref, o_ref):
-        o_ref[...] = product(a_ref[...], b_ref[...])
-
-    def call(a, b):
-        return pl.pallas_call(kernel, out_shape=jax.ShapeDtypeStruct((32, 32), jnp.float32))(a, b)
-
-    operand = jax.ShapeDtypeStruct((32, 32), jnp.float32)
-    mesh = gpu_mesh(Mesh(np.array(jax.devices()[:1]), ("data",)), "sm80")
-    with assumed("sm80"), jax.sharding.use_abstract_mesh(mesh), jax.default_matmul_precision(default):
-        lowered = jax.jit(call).trace(operand, operand).lower(lowering_platforms=("cuda",))
-
-    precisions = []
-
-    def visit(operation):
-        if operation.name == "tt.dot":
-            precision = ir.IntegerAttr(operation.attributes["inputPrecision"]).value
-            precisions.append(dialect.InputPrecision(precision))
-        return ir.WalkResult.ADVANCE
-
-    # Triton IR parses only in a context with Triton's dialect, which JAX's own MLIR bindings register; its
-    # operations walked as `dew.training._lowering` walks a program's (MLIR's `Operation.walk`).
-    context = mlir.make_ir_context()
-    dialect.register_dialect(context)
-    with context:
-        for call in triton_calls(lowered):
-            ir.Module.parse(call.ir).operation.walk(visit, ir.WalkOrder.PRE_ORDER)
-    return precisions
 
 

@@ -32,6 +32,7 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
+from arm_store import ShapedAlike
 from port_support import row_names_port
 from reference_error import assert_as_exact, with_gradients
 from ssd_support import mamba_side
@@ -327,13 +328,13 @@ SEEDS = {
 }
 """Each template site's declared seeds for its forward's check 1 by form, regime and the run's forms
 (`test_recurrence_template_stability.forms_of`), sized by `seeds_for`: the gated delta net's and the rated
-scan's the most a qualification sized them for the template paired with its reference (DEW_CHECK1_QUALIFY
-at 23108c66b4c), interpreted where the CPU runs the site and natively on an A100 and a GH200 (the GPU
-tier's template stability families, REC-qual-stab-*-23108c66); the other forms' as sized before, the
+scan's the most a qualification sized them for the template paired with its reference
+(DEW_CHECK1_QUALIFY), interpreted where the CPU runs the site and natively on an A100 and a GH200 (the GPU
+tier's template stability families); the other forms' as sized before, the
 fewest for which the token-by-token reference compared with itself resolves the factor in both leaves.
-Sized that way and shared by the rated scan's two forms, twenty-three sites drew 2 to 32 times what their
-check 1 sizes (256 draws where it sizes 8), and three drew less (the rated scan under aligned keys and the
-accurate forms 16 where it sizes 128), a qualification's StaleSeeds."""
+Sized that way and shared by the rated scan's two forms, most sites drew more than their check 1 sizes,
+and three drew less (the rated scan under aligned keys and the accurate forms), a qualification's
+StaleSeeds."""
 
 TURNED_GRADIENT_SEEDS = {
     ('turned', 'decays near one'): 64,
@@ -441,8 +442,8 @@ CASES = [pytest.param(name, regime, id=f'{name}-{regime}') for name in PORTABLE_
 ACCELERATED = [(name, regime) for name in ('scalar delta', 'vector delta')
                for regime in ('decays near zero', 'aligned keys', 'resets on chunk edges')]
 """The gradient sites an accelerator holds too: the portable backward is a TPU's default and any GPU's past
-its kernels, whose compilers fuse and round its arithmetic as the CPU's do not (template numerics review
-2026-10-26 follow-up: its float64 evidence was the CPU's alone); the delta rule a decay a head and a key
+its kernels, whose compilers fuse and round its arithmetic as the CPU's do not (its float64 evidence was
+the CPU's alone); the delta rule a decay a head and a key
 dimension under the regimes its chunked forms break hardest. A TPU runs them here; a GPU in its flow
 (tests/test_gpu_recurrence.py)."""
 
@@ -455,11 +456,9 @@ LONG_REGIMES = frozenset({("rated", "a fading memory"), ("turned", "decays near 
                           ("rated", "a long sequence"), ("turned", "a long sequence"),
                           ("turned", "a fading memory"), ("mamba3", "a long sequence"),
                           ("mamba3", "a fading memory")})
-"""The gradient's cases past two minutes in one process (246 s, train 270's CI on 66a222273, ledger 2125; the
-turned state's decays near zero 167 s, ledger 8937; the rated scan's long sequence 135 s and Mamba-3's 127 s,
-ledger 12408), never red, which the test cut of 2026-12-03 left out of the gradient's cases with the test that
-ran them; named apart from the CI plan's shard declarations, which scheduled tasks of that test after it was
-gone ('requested test not found', c74b6ca593's suite)."""
+"""The gradient's cases past a task's budget in one process (ledgers 2125, 8937 and 12408), never red: kept
+out of the gradient's cases and named apart, so no shard plan schedules a test that no longer holds
+them."""
 
 
 @pytest.mark.parametrize('name, regime', [case for case in CASES + TPU_ACCELERATED
@@ -517,7 +516,7 @@ def _mamba_ssm(regime: str, draws, seeds: int, *, gradients: bool):
     CUDA's grid z, at most 65,535 (a 512-seed block of `RATED_HEADS` 32,768; the staged 2,560 seeds' 163,840
     exceeded it). Its results are the port's tree: the output and final memory, and where `gradients`
     every operand's gradient, on the host: a block's every seed's held on a GPU filled a tier process's share
-    (a fading memory's 256 seeds, 4.09 GiB, run JS-8497-alone-cb07e38b5-sm90; row 6755's theme). With it the
+    (a fading memory's 256 seeds, row 6755's theme). With it the
     draw its check takes (`upstream_arm`'s): `(arm, drawn)`."""
 
     def run_block(drawn):
@@ -554,6 +553,9 @@ def the_ssd_port_stays_finite_and_exact_where_chunked_forms_break(regime):
     hooks = SITES['rated']
     draws, seeds = functools.partial(stressed, hooks, regime, value_heads=RATED_HEADS), PORT_SEEDS[regime]
     upstream, drawn = _mamba_ssm(regime, draws, seeds, gradients=False)
+    # A regime's draws its tokens and heads at every seed (`stressed`): a prepare learns their shapes from
+    # the first seed's (`ShapedAlike`).
+    drawn = ShapedAlike(drawn)
     assert_finite_and_on_par(functools.partial(ssd_port, hooks, chunk_size=CHUNK, **bounded(regime)),
                              functools.partial(token_by_token, hooks), drawn, f'the SSD port under {regime}',
                              seeds=seeds, upstream=upstream)
@@ -566,6 +568,7 @@ def the_ssd_ports_gradient_is_as_exact_as_the_recurrences(regime):
     hooks = SITES['rated']
     draws, seeds = functools.partial(cotangents, hooks, regime), PORT_GRADIENT_SEEDS[regime]
     upstream, drawn = _mamba_ssm(regime, draws, seeds, gradients=True)
+    drawn = ShapedAlike(drawn)  # as the forward's (`the_ssd_port_stays_finite_and_exact_...`)
     assert_finite_and_on_par(
         with_gradients(restarting(
             functools.partial(ssd_port, hooks, chunk_size=CHUNK, **bounded(regime)), regime)),

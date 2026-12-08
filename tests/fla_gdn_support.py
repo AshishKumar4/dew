@@ -11,7 +11,7 @@ import jax
 import jax.numpy as jnp
 from gdn_cases import CASES
 
-from dew.nn.kernels import chunked_launch, fla_gdn, fla_kda, generation, recurrence, short_conv, tuning
+from dew.nn.kernels import chunked_launch, fla_gdn, fla_kda, generation, recurrence, tuning
 from dew.nn.kernels.templates import resources
 from dew.nn.precision import l2norm
 
@@ -181,24 +181,6 @@ def wy(kc, vc, bc, gc):
     (`solve_inverse`'s), in whatever dtype they are given."""
     inverse = solve_inverse(kc, bc, gc)
     return inverse @ (kc * (bc * jnp.exp2(gc))[..., None]), inverse @ (vc * bc[..., None]), inverse
-
-
-def _slotted(passing, rows):
-    """Memories passing between a row's chunks `[B, C - 1, ...]` and a row's own `[B, ...]` at their
-    slots (`chunked_launch.Sequences`): the passing ones row by row, then the rows'."""
-    return jnp.concatenate([passing.reshape(-1, *passing.shape[2:]), rows])
-
-
-def entered_states(per_chunk):
-    """Per-chunk memories `[B, C, HV, K, V]`, each the one a chunk enters, at the slots the port
-    stores them in: each row's chunks' past its first, then each row's initial memory."""
-    return _slotted(per_chunk[:, 1:], per_chunk[:, 0])
-
-
-def left_grads(per_chunk):
-    """Per-chunk memory gradients `[B, C, HV, K, V]`, each of the memory a chunk leaves, at the slots
-    the port stores them in: each row's chunks' but its last, then each row's final memory's."""
-    return _slotted(per_chunk[:, :-1], per_chunk[:, -1])
 
 
 def reference_o(q, k, v, h, g, *, scale: float, chunk: int = 64):
@@ -543,35 +525,3 @@ CONV_SHAPES = {
     # Qwen3.5-9B: 16 key heads, 32 value heads.
     "9b": ((4, 3072), ((2048, 128), (2048, 128), (4096, None))),
 }
-
-
-def _conv_case(name, shape, parts, out, bias, valid, packed) -> KernelCase:
-    """Both kernels through the conv's VJP over bf16 rows `shape` into `parts` in `out`, each launch at
-    its config."""
-    def call():
-        x = jax.ShapeDtypeStruct((*shape, sum(width for width, _ in parts)), jnp.bfloat16)
-        weights = jax.ShapeDtypeStruct((x.shape[-1], 4), jnp.float32)
-        shift = jax.ShapeDtypeStruct((x.shape[-1],), jnp.float32) if bias else None
-        kept = jax.ShapeDtypeStruct(shape, jnp.int8) if valid else None
-        segments = jax.ShapeDtypeStruct(shape, jnp.int32) if packed else None
-
-        def grads(x, weights, shift, kept, segments):
-            def loss(x, weights, shift):
-                out_ = short_conv.conv(x, weights, shift, kept, segments, parts, activation=True,
-                                       eps=1e-6, dtype=jnp.dtype(out), interpret=False)
-                return sum(jnp.sum(piece.astype(jnp.float32)) for piece in out_)
-            return jax.grad(loss, argnums=(0, 1, 2))(x, weights, shift)
-        return grads, (x, weights, shift, kept, segments)
-    return KernelCase(name, call)
-
-
-def conv_training_cases() -> Iterator[KernelCase]:
-    """Both kernels, through the conv's VJP, at each training shape: a delta net's bf16 conv into bf16
-    pieces over right-padded rows and over packed ones, and Mamba's fp32 output with a bias and no norm
-    over whole rows and packed ones."""
-    for model, (shape, parts) in sorted(CONV_SHAPES.items()):
-        yield _conv_case(f"{model}/delta", shape, parts, jnp.bfloat16, bias=False, valid=True, packed=False)
-        yield _conv_case(f"{model}/packed", shape, parts, jnp.bfloat16, bias=False, valid=False, packed=True)
-    for packed in (False, True):
-        yield _conv_case("mamba/packed" if packed else "mamba", (8, 3072), ((3072, None),), jnp.float32,
-                         bias=True, valid=False, packed=packed)

@@ -59,12 +59,6 @@ def observed() -> Iterator[list[Call]]:
         _OBSERVED.reset(token)
 
 
-def _record_observed(call: Call) -> None:
-    """Record `call` when an `observed()` block is active outside tile planning (`PLANNED`)."""
-    if (calls := _OBSERVED.get()) is not None and PLANNED.get() is None:
-        calls.append(call)
-
-
 RESET = -1024.0
 """The log decay a token where a document starts in a packed row laid on its own chunks (`resets`): its
 memory before the token decays to zero (base-2 exponents past -127 are `algebra.between`'s and `raised`'s
@@ -78,8 +72,8 @@ def resets(starts, length: int, chunk: int, *, decays: bool, forked: bool) -> bo
     decay a token's own (`decays`, a decay a head given a token: a decay a key dimension's own pairs factor
     their decays, which a reset's would overflow, `intra`), and no forked table, which loads and stores its
     documents' memories at chunks' edges (`chunked_launch.ForkedChunks`). Laid from each document's chunk
-    edge, Qwen3.5-9B's rows of 12,288 tokens took 225 chunks for 192 (+17%) and gathered every operand in
-    and out, 28 ms of an 8xB300 step (row 15426)."""
+    edge instead, its rows take more chunks than their tokens fill and gather every operand in and out (row
+    15426)."""
     return starts is not None and decays and not forked and length % chunk == 0
 
 
@@ -547,12 +541,11 @@ def prepared(q, k, v, g, beta, h0, *, starts, max_segments, scale, delta, tiles,
     # port is its reference). Without it, a `rounded` call's (the SSD's under the run's fast forms, which its
     # route resolves, `recurrence_chunk.fast_rounding`) in the operands' dtype too, as mamba_ssm rounds its
     # scores and entered memories for its products (`_chunk_scan_fwd`'s `cb` and `prev_states`), its memory
-    # summed and passed in fp32, a training call's boundaries in two limbs (`Call.limbed`): on an H100
-    # Nemotron-H 4B's SSD forward took 0.581 ms against fp32's three parts' 2.031 and the port's 0.606, 30B's
-    # 0.249 against 0.593 and 0.229 (ssd-held-h100-fdab2424c); and fla's simple GLA's, its write gated on the
+    # summed and passed in fp32, a training call's boundaries in two limbs (`Call.limbed`), the port's pace
+    # where fp32's three parts, three products a term, lose it; and fla's simple GLA's, its write gated on the
     # values (`values_gated`, `Call.values_gated`). Else, and under the accurate forms, fp32's three parts, as
-    # the portable math holds them (a 16-bit call's rounded put the output 1.7 times and the final memory up
-    # to 540 times the portable math's distance from float64).
+    # the portable math holds them (a 16-bit call's rounded loses the output's and the final memory's
+    # precision).
     held = given if delta or rounded else Operand(rows, product.bf16_part_count(), jnp.dtype(jnp.float32),
                                                   stacked=family.copies_in_pieces)
     if apart and (delta or per_key or tiles.chunk % apart):
@@ -567,7 +560,9 @@ def prepared(q, k, v, g, beta, h0, *, starts, max_segments, scale, delta, tiles,
                 residents=tiles.residents, keys=tiles.keys, rate_boundary=tiles.rate_boundary,
                 local_scores=tiles.local_scores, head_slope=g.ndim == 1, unit_write=unit_write,
                 grouped_terms=tiles.grouped_terms, alone=not keeps, runs=aligned)
-    _record_observed(call)
+    # Recorded where an `observed()` block is active outside tile planning (`PLANNED`).
+    if (observing := _OBSERVED.get()) is not None and PLANNED.get() is None:
+        observing.append(call)
     table = None if forked is None else tabled(forked, width, columns)
     # A skip reads the values a launch holds as given (`Call.gated_keys`); else it is added after them.
     landed = jnp.dtype(jnp.float32 if skipped and not call.gated_keys else out_dtype or dtype)

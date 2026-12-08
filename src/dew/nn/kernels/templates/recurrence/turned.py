@@ -7,8 +7,8 @@ memory is turned back by its document's last angle (`call`). The turns' gradient
 form (`turn_gradient`): a token's turn moves each pair it lies between, `u < t <= s`, and no other, so its
 cotangent sums those pairs' terms alone. Formed as a suffix sum of each token's frame cotangent (the turned
 keys' and queries' gradients against their quarter turns, mamba_ssm's `angle_dt` backward), its terms are
-each a turned key's or query's size and cancel to the template's rounding of those gradients: Mamba-3's
-chunked angle gradient's worst row was 120 times the recurrence's from float64 (row 7419)."""
+each a turned key's or query's size and cancel to the template's rounding of those gradients (row
+7419)."""
 import functools
 from collections.abc import Callable
 
@@ -17,8 +17,7 @@ import jax.numpy as jnp
 import numpy as np
 
 from dew.algebra import scan
-from dew.nn.derivative_kinds import KernelGlue
-from dew.nn.derivatives import contracted
+from dew.nn.derivatives import Realization, Statement, bind
 from dew.nn.kernels.chunked_launch import AlignedDocuments, Forked, entry_write, scatter_rows
 from dew.nn.kernels.recurrence_algebra import suffix_sums, sums_before
 from dew.nn.precision import at_least_fp32, compensated_add, compensated_difference
@@ -36,9 +35,8 @@ def _wrapped(angle):
     """A double-float angle `(high, low)` within 5 pi of zero (a sum of two within pi or two pi) less its
     whole turns, within pi of zero: at most two, each turn's parts' product exact (`TWO_PI` times one or
     two), so no residual rests on a product's rounding, which XLA's contraction of a multiply into its
-    neighbouring add moves under jit: Dekker's product of a document's whole count of turns lost its
-    residual so, every frame 9.5e-7 radians off on XLA:CPU (1.2e-13 eager), a forked call's final memory
-    2.2 times the recurrence's error from float64 (row 7419)."""
+    neighbouring add moves under jit, which loses Dekker's product of a document's whole count of turns
+    its residual and every frame its precision (row 7419)."""
     turns = jnp.round(angle[0] * np.float32(1 / (2 * np.pi)))
     return compensated_add(angle, (-turns * TWO_PI[0], -turns * TWO_PI[1]))
 
@@ -99,15 +97,12 @@ def bound(query, key, value, state, entry, turn, starts, documents) -> tuple:
 
 def _documents_starts(starts, documents, length: int):
     """A call's documents' first tokens: a forked call's documents begin at their first slots (`documents`'
-    `firsts`), whatever `starts` it gave (base review fbb1c2f71 F4: a call giving its firsts alone read as one
+    `firsts`), whatever `starts` it gave (a call giving its firsts alone read as one
     document); another's `starts`."""
-    return starts if documents is None else _first_tokens(documents[0], length)
-
-
-def _first_tokens(firsts, length: int) -> jax.Array:
-    """Each document's first token `[B, T]` of its first slots `firsts` `[B, D]` (one past a row's last,
-    none)."""
-    firsts = jnp.asarray(firsts, jnp.int32)
+    if documents is None:
+        return starts
+    # Each document's first token `[B, T]` of its first slots `[B, D]` (one past a row's last, none).
+    firsts = jnp.asarray(documents[0], jnp.int32)
     return scatter_rows(rows_like(jnp.zeros((firsts.shape[0], length), bool), firsts), firsts,
                         jnp.ones_like(firsts, bool))
 
@@ -124,10 +119,10 @@ def _in_last_frame(local, starts, documents):
     its first token, less its last's) as rotations `(cos, sin)` `[B, T, H, A]`, and the rotation each
     document turns the memory it enters by, minus its own turns: a forked call's documents' `[B, D, H, A]`
     (`documents`' firsts), else the first document's `[B, 1, H, A]`. Read so, a recent write's key turns by
-    nearly nothing and a final memory is its document's last frame's, the recurrence's own: read in frames
-    from a document's first token and turned back, the final memory under a decay keeping a few tokens was
-    9.6 times the recurrence's worst row from float64 (test_recurrence_chunk's long documents); read in a
-    row's last token's, a document read later documents' turns (row 7419)."""
+    nearly nothing and a final memory is its document's last frame's, the recurrence's own, not read in
+    frames from a document's first token and turned back, which loses the final memory under a short-lived
+    decay (test_recurrence_chunk's long documents), nor in a row's last token's, which reads later
+    documents' turns (row 7419)."""
     batch, length = local[0].shape[:2]
     place = jnp.arange(length)
     ends = (jnp.ones((batch, length), bool).at[:, :-1].set(jnp.asarray(starts, bool)[:, 1:])
@@ -179,7 +174,7 @@ def _framed(query, key, state, entry, turn, starts, documents):
 def _turned_forward(launch, scale, group, held, query, key, value, g, beta, state, skip, entry, turn, starts,
                     documents, context) -> tuple[tuple[jax.Array, jax.Array], tuple]:
     """`_turned_primal` with its launch's pullback: the derivative's forward alone traces the launch for one
-    (a forward-only call launches as inference does, audit KPM-04)."""
+    (a forward-only call launches as inference does)."""
     del scale, group, held
     (q, k, framed_state, framed_entry), turning, ((cos, sin), owned) = _framed(query, key, state, entry, turn,
                                                                               starts, documents)
@@ -226,30 +221,30 @@ def _none_along(mark):
 
 
 def _turned(launch, scale: float, group: int, held: int) -> Callable:
-    """`call`'s rule over `launch` (`generation.linear_tangent`): its reverse mode the crossing form's
-    (`_turned_forward`, `_turned_backward`), the launches opaque within (`KernelGlue`), and its tangent
-    `_turned_primal`'s, the frames' and the launch's own (the portable walk's token replay), so forward mode
-    and every higher order run where the launch's derivative does, where a custom VJP alone refused a
-    jvp of the portable math (row 8573). A call no derivative reaches runs `_turned_primal`, launching as
-    inference does, saving nothing (audit KPM-04); every order past the first differentiates the crossing
-    form as written (`traced`), its launches by their own rules."""
-    from dew.nn.kernels import generation
+    """`call`'s rule over `launch`, bound as a launch of `_turned_primal` (`derivatives.bind`): its reverse
+    mode the crossing form's (`_turned_forward`, `_turned_backward`), the launches opaque within, and its
+    tangent `_turned_primal`'s, the frames' and the launch's own (the portable walk's token replay), so
+    forward mode and every higher order run where the launch's derivative does, where a custom VJP alone
+    refused a jvp of the portable math (row 8573). A call no derivative reaches runs `_turned_primal`,
+    launching as inference does, building no pullback and saving nothing; every order past the first
+    differentiates the crossing form as written (`Realization.traced`), its launches by their own rules."""
 
     def forward(*operands):
         return _turned_forward(launch, scale, group, held, *operands)
 
-    def backward(saved, operands, cotangent):
-        # The marks' (starts, documents' and the launch's context's) cotangents none, as their leaves:
-        # `linear_tangent` reads the cotangents leaf by leaf beside the operands'.
+    def pulled(saved, operands, cotangent, live):
+        # The live leaves' cotangents, of the crossing form's and the marks' (starts, documents' and the
+        # launch's context's, none: never live), read leaf by leaf beside the operands'.
         *cotangents, _, _ = _turned_backward(launch, scale, group, held, saved, cotangent)
-        return (*cotangents, *jax.tree.map(_none_along, operands[-3:]))
+        every = jax.tree.leaves((*cotangents, *jax.tree.map(_none_along, operands[-3:])))
+        return tuple(every[index] for index in live)
 
     def portable(*operands):
         return _turned_primal(launch, scale, group, held, *operands)
 
-    return contracted("test_a_turned_template_call_holds_every_order")(
-        generation.linear_tangent(forward, backward, portable, kind=KernelGlue(), primal=portable,
-                                  traced=True))
+    return bind(Statement("test_a_turned_template_call_holds_every_order", meaning=portable),
+                Realization(portable, launch=True, forward=forward, pulled=pulled, primal=portable,
+                            traced=True))
 
 
 def _crossed(x, y):
@@ -430,7 +425,7 @@ def _walk(step, carry, *xs, reverse: bool = False):
 
 def _rotated_scale(x):
     """Exact power-of-two factor (0.5 where any component exceeds 2^125, else 1.0) and its inverse so a 2-D
-    rotation's <=sqrt(2) growth cannot overflow before a weight enters (base review b9f004f74 F1)."""
+    rotation's <=sqrt(2) growth cannot overflow before a weight enters."""
     limit = np.float32(2.0 ** 125)
     half, one = jnp.asarray(0.5, x.dtype), jnp.asarray(1.0, x.dtype)
     factor = jax.lax.stop_gradient(jnp.where(jnp.max(jnp.abs(x), axis=-1, keepdims=True) > limit, half, one))
@@ -439,7 +434,7 @@ def _rotated_scale(x):
 
 def _reduced_turn(turn, work):
     """Reduce `turn` within pi in at least fp32, preserving wider angle dtypes (e.g. float64 under x64)
-    through prefix sums and trigonometry (base reviews da734bf54 F2, b65e3cab4 F3, d80c85a37 F3)."""
+    through prefix sums and trigonometry."""
     return scan.within_pi(jnp.asarray(turn, jnp.promote_types(at_least_fp32(turn.dtype), work)))
 
 
@@ -447,7 +442,7 @@ def _scaled_einsum(mat, vec, rem):
     """Contract `mat` `[..., K, V]` with `vec` `[..., C, V]` scaled by `rem` `[..., C, 1]`, returning
     `(product, post_scale)`: `rem` enters before contracting where `|vec| * rem <= 2^125`, else stays in
     `post_scale` to apply after the cross product so `2^127 * rem` never overflows before a small paired
-    component absorbs it (base reviews b65e3cab4 F2, 1cf389a60 F1)."""
+    component absorbs it."""
     limit = np.float32(2.0 ** 125)
     one = jnp.asarray(1.0, rem.dtype)
     small = jax.lax.stop_gradient(jnp.max(jnp.abs(vec), axis=-1, keepdims=True) <= limit / rem)
@@ -456,8 +451,8 @@ def _scaled_einsum(mat, vec, rem):
 
 
 def _chunk_frames(g_laid, turn_laid, cut_laid):
-    """Chunk-local log-decay prefix, turn-angle prefix, and closing rotation from laid operands and restarts
-    (base review b9f004f74 F8)."""
+    """Chunk-local log-decay prefix, turn-angle prefix, and closing rotation from laid operands and
+    restarts."""
     log = scan.compensated(g_laid, axis=-1, restarts=cut_laid)
     phi = scan.compensated(turn_laid, axis=-2,
                            restarts=jnp.broadcast_to(cut_laid[..., None], turn_laid.shape))
@@ -466,7 +461,7 @@ def _chunk_frames(g_laid, turn_laid, cut_laid):
 
 def _transfer(state, kept, added, cos_c, sin_c):
     """Rotate a chunk's scaled `(matrix, scale)` by `(cos_c, sin_c)` and add `added`, halving before
-    rotating whenever `kept * matrix` exceeds 2^125 so `sqrt(2)` never overflows (b65e3cab4 F1)."""
+    rotating whenever `kept * matrix` exceeds 2^125 so `sqrt(2)` never overflows."""
     matrix, m_scale = state
     decayed = kept * matrix
     limit, floor = np.float32(2.0 ** 125), np.float32(2.0 ** 124)
@@ -485,7 +480,7 @@ def _transfer(state, kept, added, cos_c, sin_c):
 def _sides(q, k, phi, log, b, reads, writes, scale: float):
     """A chunk's scaled readers and writers with any unabsorbed inverse rotation scale `(readers, rem_q)`
     and `(writers, rem_k)` kept apart: absorb `inv` into the bounded weight when `|weight| <= 0.5` so
-    `|weight * inv| <= 1` and neither side overflows (base reviews da734bf54 F1, b65e3cab4 F2)."""
+    `|weight * inv| <= 1` and neither side overflows."""
     sq, inv_q = _rotated_scale(q)
     sk, inv_k = _rotated_scale(k)
     q_open = scan.rotated(q * sq, *scan.rotation(*phi)).astype(q.dtype)
@@ -606,8 +601,7 @@ def _laid_documents(query, key, value, d_out, g, beta, turn, given, d_final, doc
     opened = jnp.zeros((batch, count, *shape[1:]), work)
     if entry is not None:
         # Each document's entry write, its terms summed aligned (`chunked_launch.entry_write`): formed one at
-        # a time, a rank-two write of 2^80 keys and 2^80 values that cancels was inf - inf (base review
-        # 2354cbaf7 F1).
+        # a time, a rank-two write of 2^80 keys and 2^80 values that cancels was inf - inf.
         key, value, weight = (jnp.asarray(t, work) for t in entry)
         opened = entry_write(jnp.moveaxis(key[..., :turned], 2, 3), jnp.moveaxis(value, 2, 3),
                              weight[..., None, None])

@@ -68,8 +68,8 @@ WIDEST = 128
 WIDEST_KEYS = 256
 """The widest 16-bit keys the port takes, fla's own bound (chunk_delta_h.py's four 64-wide blocks of
 the memory); keys cannot split. Its picks run there (`ChunkBwdDhu.WIDE_KEYS_PICK` the one narrower
-than the 128-wide pick). fp32 keys take at most WIDEST: at 256 an A100's fp32 forward h needs 172,292
-shared bytes at its narrowest tile (CPU compile)."""
+than the 128-wide pick). fp32 keys take at most WIDEST: at 256 an fp32 forward h overflows an A100's block
+at its narrowest tile."""
 
 
 def _paired(rows, columns, rows_lo, columns_lo):
@@ -93,14 +93,14 @@ def _dot(a, b, *, exact: bool, ieee: bool = False):
     """`a @ b`, same-dtype operands, with fp32 accumulation, at least as exact as fla's own product
     (`dew.algebra.error.triton_dot_precision`); reject mismatches before any interpreted product, so CPU tests
     catch dots Triton rejects. Each product names its algorithm, so no global `jax_default_matmul_precision`
-    changes the kernel (the suite's 'highest' made every fp32 product IEEE). An fp32 call took BF16x6 here, an
-    fp32 product's accuracy fla's dots do not take.
+    changes the kernel (a global 'highest' would make every fp32 product IEEE): an fp32 call's products
+    take fla's one TF32 by default, IEEE only where a kernel asks it (`ieee`; among them the output's,
+    `_o_kernel`, and the masks' exact sums, `_exactly`).
     - interpreted (`exact`): the product as the interpreted template issues it (`product.interpreted`):
       an IEEE one summed in float64 and rounded once, every other one as Dew sums an fp32 contraction
       (`precision.accumulated`), its products exact; XLA's CPU dot, which picks its fp32 accumulation by
-      shape, put the stability suite's port arms 1.5 to 2.7 times the portable math's distance from
-      float64 (row 2321), and 1.5 to 2.3 times on the delta rule's and the gated net's sites in a user's
-      process at 4c884d57b89 (jsf-a3-dot)."""
+      shape, put the stability suite's port arms past the portable math's distance from float64 (row
+      2321)."""
     if jnp.dtype(a.dtype) != jnp.dtype(b.dtype):
         raise TypeError(f"Pallas dot operands must have the same dtype, got {a.dtype} and {b.dtype}")
     if exact:
@@ -121,7 +121,7 @@ def _kkt_solve_kernel(chunk_ref, k_ref, g_ref, beta_ref, gl_ref, a_ref, *, chunk
     in `sub`-row blocks (fla's BC = 16 of BT = 64). Every lower block of `k k^T` accumulates over the
     key columns `bk` at a time; the gate and beta scale them; forward substitution inverts each
     diagonal block; and neighbouring inverses merge as `-X_i A_ij X_j`, the merge's products at
-    the call's solve precision (`_dot`'s `solve`). The pairs' decays are the separated prefix's
+    `_dot`'s default precision, fla's. The pairs' decays are the separated prefix's
     (`_paired`)."""
     start, taken = _chunk_of(chunk_ref, chunk, aligned)
 
@@ -414,7 +414,7 @@ def chunk_fwd_h(k, w, u, g, h0, *, g_lo, chunk: int = 64, spans: Sequences | Non
     the base-2 cumulated decay (`recurrence.cumulated`) `[B, T, HV]`, or per key dimension `[B,
     T, HV, K]` (fla's `gk`, Kimi's delta attention), `h0` `[B, HV, K, V]` fp32, each row's. `K` a
     multiple of 64 (fla's blockdim64 kernel takes up to 256). On an A100 fla's autotuner chose BV 32,
-    4 warps, 3 stages (c53). `g_lo` the separated prefix's fraction beside `g`'s whole part
+    4 warps, 3 stages. `g_lo` the separated prefix's fraction beside `g`'s whole part
     (`algebra.separated`)."""
     return spanned(_CHUNK_FWD_H, k, w, u, g, g_lo, h0, chunk=chunk, spans=spans, interpret=interpret)
 
@@ -460,7 +460,7 @@ def _dhu_kernel(span_ref, q_ref, k_ref, w_ref, g_ref, dht_ref, do_ref, dv_ref, g
             # fp32 would compile to FMA loops on sm80): the readout's terms summed from the chunk's
             # last token, the smallest first, as the portable math sums them
             # (`recurrence_algebra.remembered`), where summed from the first the initial memory's
-            # gradient sat 2.3 to 2.4 times its distance from float64 (tests/test_fla_kda.py).
+            # gradient loses its precision (tests/test_fla_kda.py).
             index = jnp.arange(chunk)
             exchange = (index[:, None] + index[None, :] == chunk - 1).astype(jnp.float32)
 
@@ -513,9 +513,8 @@ class ChunkBwdDhu(_Launch):
 
     NAME = "chunk_bwd_dhu"
     KEYS, VALUES = 'k', 'do'
-    # Measured at Qwen3.5-0.8B's shape (8 x 3072, 16 heads of 128, bf16), CUPTI, 2026-10-13: 0/64/4/3
-    # 1.09 ms on an A100 and 0.315 on an H100, the fastest on both. One stage for fp32: three took
-    # 254,984 bytes of an A100's 166,912 (c58); fla's blocks for 99 KB devices (chunk_delta_h.py:352-353).
+    # 0/64/4/3 the fastest on an A100 and an H100 at Qwen3.5-0.8B's shape. One stage for fp32, three
+    # overflowing an A100's block; fla's blocks for 99 KB devices (chunk_delta_h.py:352-353).
     PICKS = _picks(Tiles(0, 64, 4, 3), small=Tiles(0, 64, 4, 1), wide_fp32=Tiles(0, 64, 4, 1),
                    small_fp32=Tiles(0, 32, 4, 1))
     WIDE_KEYS_PICK = Tiles(0, 64, 4, 1)
@@ -580,7 +579,7 @@ def chunk_bwd_dhu(q, k, w, g, dht, do, dv, *, scale: float, g_lo, chunk: int = 6
     row's final memory's gradient and `dv` the corrected values' from the output alone
     (`chunk_bwd_dv_local`); `g` the cumulated decay `[B, T, HV]`, or `[B, T, HV,
     K]` per key dimension (fla's `gk`). fla's
-    A100 choice: BV 32, 4 warps, 3 stages (c53). `g_lo` the separated prefix's fraction beside `g`'s whole
+    A100 choice: BV 32, 4 warps, 3 stages. `g_lo` the separated prefix's fraction beside `g`'s whole
     part (`algebra.separated`)."""
     return spanned(_CHUNK_BWD_DHU, q, k, w, g, g_lo, dht, do, dv, chunk=chunk, spans=spans,
                    scale=scale, interpret=interpret)
@@ -654,7 +653,7 @@ def chunk_bwd_dv_local(q, k, g, do, *, scale: float, g_lo, chunk: int = 64,
                        spans: Sequences | None = None, interpret: bool = False):
     """The corrected values' gradient from each chunk's own output, `[B, T, HV, V]` in `do`'s dtype:
     fla's `chunk_bwd_dv_local` (chunk_o.py:640-676). fla tiles `BK` and `BV` at 64 on an A100
-    (its CONST_TILING for ampere and ada shared memory) and chose 2 warps, 3 stages there (c53). `g_lo` the
+    (its CONST_TILING for ampere and ada shared memory) and chose 2 warps, 3 stages there. `g_lo` the
     separated prefix's fraction beside `g`'s whole part (`algebra.separated`)."""
     return spanned(_CHUNK_BWD_DV_LOCAL, q, k, g, g_lo, do, chunk=chunk, spans=spans,
                    scale=scale, interpret=interpret)
@@ -676,12 +675,6 @@ def _split_dot(a, b, *, exact: bool):
     return sum(_dot(left, right, exact=exact) for left in parts(a) for right in parts(b))
 
 
-def _state_inner_product(memory, memory_grad):
-    """fla chunk_o.py:251: multiply h/dh in their storage dtype, then tl.sum widens to fp32.
-    In particular, bf16 products round before reduction; widening both inputs omits that round."""
-    return jnp.sum((memory * memory_grad).astype(jnp.float32))
-
-
 def _dqkwg_kernel(chunk_ref, q_ref, k_ref, v_ref, g_ref, h_ref, do_ref, dh_ref, dv_ref, gl_ref, dq_ref,
                   dk_ref, dw_ref, dp_ref, dg_ref, *, chunk: int, aligned: bool, scale: float, bv: int,
                   exact: bool):
@@ -693,9 +686,8 @@ def _dqkwg_kernel(chunk_ref, q_ref, k_ref, v_ref, g_ref, h_ref, do_ref, dh_ref, 
     the keys' terms into the memory the chunk leaves through the ranges to its end, and each token's
     terms through the range from the chunk's start, the queries' reads of the memory it enters and
     that memory's decay. `prepare_wy_repr_bwd` adds them to its own pair by pair and sums each token's
-    once (`_summed_back`): summed apart, the two kernels' sums cancelled to 8 to 10 times the
-    token-by-token recurrence's error from float64 under decays near zero, where fla gives each
-    cumulated decay's and sums them back. The value heads' `dq` and `dk` sum in fp32
+    once (`_summed_back`), not each kernel's apart, whose sums cancel under decays near zero, as fla's
+    each cumulated decay's summed back do. The value heads' `dq` and `dk` sum in fp32
     and round to their dtype once, where fla rounds each value head's and sums them after. The heads
     are a loop, not unrolled, so a program holds one head's accumulators at a time. The memory the
     chunk enters and its gradient where it leaves are read at their slots (`Sequences`)."""
@@ -727,7 +719,9 @@ def _dqkwg_kernel(chunk_ref, q_ref, k_ref, v_ref, g_ref, h_ref, do_ref, dh_ref, 
                 value, out_grad = read(v_ref, head, columns), read(do_ref, head, columns)
                 local = read(dv_ref, head, columns)
                 memory, memory_grad = h_ref[entered, head, :, columns], dh_ref[left, head, :, columns]
-                dg_last += _state_inner_product(memory, memory_grad)
+                # fla chunk_o.py:251: h and dh multiplied in their storage dtype, then tl.sum widens to
+                # fp32: bf16 products round before the reduction, which widening both inputs would omit.
+                dg_last += jnp.sum((memory * memory_grad).astype(jnp.float32))
                 ds += _dot(out_grad, value.T, exact=exact)
                 dq += _dot(out_grad, memory.T.astype(out_grad.dtype), exact=exact)
                 dk += _dot(value, memory_grad.T.astype(value.dtype), exact=exact)
@@ -766,9 +760,7 @@ class ChunkBwdDqkwg(_Launch):
     NAME = "chunk_bwd_dqkwg"
     KEYS, VALUES = 'k', 'v'
     # One stage elsewhere: its loop over a key head's value heads holds every block of a head, and a
-    # second stage stages the next head's whole, past an RTX's 99 KB at the 9B's two heads a key.
-    # Measured at Qwen3.5-0.8B's shape, CUPTI, 2026-10-13: 128/128/8/1 1.33 ms on an A100 (64/64/4/1
-    # 2.65, best 128/64/8/1 1.19) and 0.65 on an H100 (64/64/4/1 0.52, 128/64/8/1 1.02).
+    # second stage stages the next head's whole, past a 99 KB block at two value heads a key.
     PICKS = _picks(Tiles(64, 64, 4, 1), wide_bf16=Tiles(128, 128, 8, 1))
 
     def _fwd(self, q: jax.Array, k: jax.Array, v: jax.Array, w: jax.Array, g: jax.Array,
@@ -819,7 +811,7 @@ def chunk_bwd_dqkwg(q, k, v, w, g, h, dv, do, dh, *, scale: float, g_lo, chunk: 
     H, K]` in `q`'s and `k`'s dtypes; `dw` per value head; and the decay's gradient's terms, its pairs
     `[B, T, HV, BT]` and each token's from its chunk's start `[B, T, HV]`, per key block summed, which
     `prepare_wy_repr_bwd` sums with its own once (`_dqkwg_kernel`). fla tiles `BK`, `BV` at 64 on an
-    A100 and chose 4 warps, 2 stages (c53). `g_lo` the separated prefix's fraction beside `g`'s whole
+    A100 and chose 4 warps, 2 stages. `g_lo` the separated prefix's fraction beside `g`'s whole
     part (`algebra.separated`)."""
     return spanned(_CHUNK_BWD_DQKWG, q, k, v, w, g, g_lo, h, dv, do, dh, chunk=chunk, spans=spans,
                    scale=scale, interpret=interpret)
@@ -832,9 +824,8 @@ def _summed_back(index, pairs, after, *, exact: bool):
     `s`. Each token sums only the terms whose range holds it, `sum_{j < t <= i} pairs + sum_{s >= t}
     after`, where fla takes the gradient of each cumulated decay (row sums less column sums) and sums
     those back, adding and taking back every term whose range misses the token: fp32's residue where
-    the gradient is exactly zero (keys of zero before a token, 1.7e-10 at a range late in a long decayed
-    chunk), and the cancellation of terms
-    many times the gradient where it is not. Each row's pairs before `t` are their sum, a product with
+    the gradient is exactly zero, and the cancellation of terms many times the gradient where it is not.
+    Each row's pairs before `t` are their sum, a product with
     the strictly upper mask (`_exactly`): a running sum less its `t`th lost a small pair beside a large
     one (1 beside 2^24 summed to 2^24, then less 2^24, nothing)."""
     before = (index[:, None] < index[None, :]).astype(jnp.float32)
@@ -885,7 +876,7 @@ def _wy_bwd_kernel(chunk_ref, k_ref, v_ref, beta_ref, g_ref, a_ref, dw_ref, du_r
         width = k_ref.shape[-1]
 
         # Each block loop is a loop, not unrolled, so Triton pipelines its loads and holds one block's
-        # values at a time: unrolled, the A100 kernel spilled 406 words and ran 1.93 ms against 1.03.
+        # values at a time (unrolled, it spills and slows).
         def through_keys(block, carry):
             d_x, d_beta, d_gate = carry
             columns = pl.ds(block * bk, bk)
@@ -923,8 +914,8 @@ def _wy_bwd_kernel(chunk_ref, k_ref, v_ref, beta_ref, g_ref, a_ref, dw_ref, du_r
             columns = pl.ds(block * bk, bk)
             key = read(k_ref, columns)
             scaled = key * beta[:, None]
-            # k k^T first, as fla takes it: taken after the dk store, sm90's pipelined loop returned
-            # a different dg on each call of one executable (an H100's repeated calls of one compile).
+            # k k^T first, as fla takes it: taken after the dk store, sm90's pipelined loop returns a
+            # different dg on each call of one executable.
             products = products + _dot(key, key.T, exact=exact)
             d_key = _dot(d_l, key, exact=exact)
             through_w = _dot(inverse_t, read(dw_ref, columns), exact=exact) * (decay * beta)[:, None]
@@ -950,9 +941,8 @@ class PrepareWyReprBwd(_Launch):
 
     NAME = "prepare_wy_repr_bwd"
     KEYS, VALUES = 'k', 'v'
-    # Eight warps for fp32 on every GPU: at TF32x3 four took ptxas 40 s on sm80 and 66 s on sm89, eight
-    # 17 s; one stage on a 99 KB block, whose looped blocks stage the next one, 102,400 bytes at two
-    # (sm89).
+    # Eight warps for fp32 on every GPU (at TF32x3 four take ptxas several times as long to compile); one
+    # stage on a 99 KB block, whose looped blocks stage the next one, two overflowing it.
     PICKS = _picks(Tiles(64, 64, 4, 2), wide_fp32=Tiles(64, 64, 8, 2), small_fp32=Tiles(64, 64, 8, 1))
 
     def _fwd(self, k: jax.Array, v: jax.Array, beta: jax.Array, g: jax.Array, g_lo: jax.Array,
@@ -1003,7 +993,7 @@ def prepare_wy_repr_bwd(k, v, beta, g, a, dw, du, dk=None, *, terms, g_lo, chunk
     per chunk `[B, T, HV, BT]`, `dw` and `du` the gradients of `w` and `u`, and `dk` `[B, T, H, K]`
     the keys' gradient so far, which the returned one includes, added in fp32 before its one
     rounding; without it, fla's call. `dk` is summed over each key head's group. fla tiles `BK`,
-    `BV` at 64 on an A100 and chose 4 warps, 2 stages (c53). `terms` the query side's decay terms, its
+    `BV` at 64 on an A100 and chose 4 warps, 2 stages. `terms` the query side's decay terms, its
     pairs `[B, T, HV, BT]` and each token's `[B, T, HV]` (`chunk_bwd_dqkwg`'s), which the returned decay
     gradient sums with this kernel's once; `g_lo` the separated prefix's fraction beside `g`'s whole part
     (`algebra.separated`)."""
@@ -1017,9 +1007,8 @@ def _o_kernel(chunk_ref, q_ref, k_ref, v_ref, h_ref, g_ref, gl_ref, o_ref, *, ch
     `BV` value columns: `o = scale * ((q h) exp2(g) + tril((q k^T) exp2(g_s - g_t)) v)`, the key
     columns walked `bk` at a time into fp32 accumulators, `A` cast to the values' dtype for its
     product, as fla does. fp32 products are IEEE here (`_dot`'s `ieee`), where the other kernels take
-    fla's one TF32: the output reads them directly, and at TF32x3, the others' products before, a Qwen3.5
-    hybrid's fp32 scores on an H100 sat 2.03 times their fp32 reference's distance from float64, 1.17
-    at IEEE. The memory the chunk enters is read at its slot (`Sequences`)."""
+    fla's one TF32: the output reads them directly, and TF32x3 loses an fp32 call's scores their fp32
+    reference's precision. The memory the chunk enters is read at its slot (`Sequences`)."""
     start, taken = _chunk_of(chunk_ref, chunk, aligned)
     entered = chunk_ref[tables.column(ChunkSpan, "entered")]
 
@@ -1139,9 +1128,8 @@ def cumulated_fwd(q, k, v, g, beta, h0, spans: Sequences, scale: float, chunk: i
     into its whole part and fraction `g` (`algebra.separated`), which is all the rest of the rule reads of
     it: the inverse, `w` and `u`, the memory across chunks, then the output, and what the backward saves.
     Every decay takes both (`algebra.between`, `algebra.raised`): from the rounded prefix alone a steep
-    token's rounding took every mild one after it, the output 1530 times the portable math's distance from
-    float64 (ledger 2098). The prefix is a value the port rounds and holds, and this the port's arithmetic
-    on it."""
+    token's rounding takes every mild one after it (ledger 2098). The prefix is a value the port rounds and
+    holds, and this the port's arithmetic on it."""
     kernels = {"chunk": chunk, "spans": spans, "interpret": interpret}
     prefix, (g, g_lo) = g, g
     a = checkpoint_name(kkt_solve(k, g, beta, g_lo=g_lo, **kernels), Residual.DELTA_INVERSE)
@@ -1183,9 +1171,10 @@ def _rule_bwd(scale: float, chunk: int, interpret: bool, keep: bool, wide: bool,
     return dq, dk, dv, dg.astype(jnp.float32), db, dh0, None
 
 
-chunk_gated_delta_rule = derivatives.contracted("test_the_delta_rule_ports_hold_their_orders")(
-    derivatives.declared_derivative(derivative_kinds.KernelGlue(), _rule, _rule_fwd,
-                                    _rule_bwd, nondiff_argnums=(7, 8, 9, 10, 11)))
+chunk_gated_delta_rule = derivatives.bind(
+    derivatives.Statement("test_the_delta_rule_ports_hold_their_orders",
+                          law=derivatives.Reverse(_rule_fwd, _rule_bwd), nondiff_argnums=(7, 8, 9, 10, 11)),
+    derivatives.Realization(_rule, kind=derivative_kinds.KernelGlue()))
 """fla's chunked gated delta rule on the ported kernels: `(o, final)` for `q`, `k` `[B, T, H, K]`
 (normalized as the caller wants them), `v` `[B, T, HV, V]`, the per-token natural log decay `g`
 `[B, T, HV]` fp32, `beta` `[B, T, HV]` and each row's initial memory `h0` `[B, HV, K, V]` fp32, the
