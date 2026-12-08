@@ -927,7 +927,7 @@ def _chosen(qualified: str, form: StableForm | ComponentForm | TangentForm) -> l
                         choice = error.choose(form.function, operands, accurate=policy == "accurate",
                                               saturation=algebra.SATURATION, admits=gate)
                         candidate = choice.chosen
-                        single = _single(form.function, operands)
+                        single = _single_result(jax.eval_shape(form.function, *operands))
                         closed = jax.make_jaxpr(candidate.form or candidate.function)(*operands)
                     text, _ = printed.source(closed, "form", compensated=candidate.compensated)
                 if found and found[0].single != single:
@@ -1274,13 +1274,9 @@ def _runs(keys: Iterable[str]) -> list[str]:
             for key, count in ((key, len(list(run))) for key, run in itertools.groupby(keys))]
 
 
-def _single(function: Callable, operands: tuple[jax.ShapeDtypeStruct, ...]) -> bool:
-    """Whether `function` returns one array over `operands`, else a tuple of them; another structure is
-    refused, a generated form returning its outputs as a tuple."""
-    return _single_result(jax.eval_shape(function, *operands))
-
-
 def _single_result(shaped) -> bool:
+    """Whether a function's result `shaped` (`jax.eval_shape`'s) is one array, else a tuple of them; another
+    structure is refused, a generated form returning its outputs as a tuple."""
     if isinstance(shaped, jax.ShapeDtypeStruct):
         return True
     if isinstance(shaped, tuple) and all(isinstance(leaf, jax.ShapeDtypeStruct) for leaf in shaped):

@@ -127,7 +127,6 @@ def _classic(form: Ratio) -> Ratio:
     return form
 
 
-
 def _ratio_sums(operands, form: Ratio):
     """A ratio's numerator's and denominator's sums (`_streamed`'s), each `(high, low, exponent)`, its
     denominator's None where it has none (`Ratio`); a reduced form's both without its axis, its sums over the
@@ -361,7 +360,6 @@ def _products_summed(operands, form: Ratio):
     return tuple(jnp.squeeze(part, -1) for part in summed), denominator
 
 
-
 def _ratio_sum(operands, form: Ratio):
     """A ratio's value before it lands (`Ratio`), `(high, low, exponent)`: its numerator's sum
     (`_ratio_sums`) over its denominator's (`_quotient`), where it has one, its quotients summed across
@@ -380,7 +378,6 @@ def _ratio_sum(operands, form: Ratio):
     # The axes as the quotients lie, a reduced form's without its states' axis.
     return _quotients_summed(summed, tuple(place - (form.reduced and place > form.axis)
                                            for place in form.across))
-
 
 
 def _exceptional_products(operands, form: Ratio, rank: int):

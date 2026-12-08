@@ -150,7 +150,6 @@ class Token(Expr):
     def exp2(cls, value: Token) -> Token: ...
 
 
-
 class Affine(Expr):
     """A token's update or readout as an affine map of the state, over its parts free of it (`form_of`)."""
 
@@ -718,7 +717,7 @@ class Chunk(Expr):
 
     @classmethod
     def prefix(cls) -> Chunk: ...
-    """The tokens' exponents' compensated prefix, which every decay is an exponential of (`scan._decays`):
+    """The tokens' exponents' compensated prefix, which every decay is an exponential of (`scan._decays_of`):
     one pass, shared by the decays a form reads."""
 
     @classmethod
@@ -1213,7 +1212,7 @@ def _work(node: Chunk, extents: Extents, shape_of, precision: jax.lax.PrecisionL
     # A decay's prefix and spans, along the keys (`decay_keys` wide) or the values (`across`, theirs).
     for prefix, decay, width in ((Chunk.prefix, Chunk.decay, d), (Chunk.across_prefix, Chunk.across, v)):
         if terms.args_of(node, prefix) is not None:
-            # The compensated prefix (`scan._decays`): one pass over the tokens' exponents, one kernel.
+            # The compensated prefix (`scan._decays_of`): one pass over the tokens' exponents, one kernel.
             return Work(operations=12.0 * c * width, kernels=1.0, kept_bytes=kept(c * width))
         if (args := terms.args_of(node, decay)) is not None:
             # Its pairs' exponentials of the prefix's differences, fused with the prefix's pass; a decay a

@@ -322,7 +322,7 @@ def _declared(ruleset) -> list:
 
 
 SETS = {name: entry.ruleset for name, entry in rules.RULES.items()}
-SETS.update(facts=rules.FACTS, carried=carry._carried(), carrying=carry._carrying())
+SETS.update(facts=rules.FACTS, carried=carry._carried(), carrying=carry.CARRYING)
 RULES = [(name, index, rule) for name, ruleset in SETS.items()
          for index, rule in enumerate(_declared(ruleset))]
 

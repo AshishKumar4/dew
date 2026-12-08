@@ -61,7 +61,6 @@ _REACH = 1 << 23
 other factors'), and a sum's beneath its largest."""
 
 
-
 def _units_scale(units: Units, dtype) -> tuple[float, int]:
     """A static scale as an ordinary factor and a power of two applied to its operand first."""
     magnitude = abs(units.scale)
@@ -108,7 +107,6 @@ def _factors_value(anchors: jax.Array, joined: jax.Array, *, units: Units):
     significand = jnp.where(held, jnp.exp(fraction * np.asarray(math.log(2), fraction.dtype)), 0.0)
     made = scaled.normalized(jnp.where(refused, jnp.nan, significand), whole.astype(jnp.int32), _FACTOR_REACH)
     return made.significand, made.exponent
-
 
 
 def _laid_to(operand: jax.Array, rank: int) -> jax.Array:
@@ -602,7 +600,6 @@ def _quotient(numerator, denominator):
             jnp.where(none, 0, n_exponent - d_exponent))
 
 
-
 def _times(a, b):
     """Two double floats at powers of two multiplied (`_products_summed`), `(high, low, exponent)`: their
     normal forms' high parts' product exact (`two_product`), the low parts' products carried beside it, the
@@ -615,7 +612,6 @@ def _times(a, b):
     high, low, exponent = _renormalized(high, low, a_exponent + b_exponent, high.dtype)
     zero = (a_high == 0) | (b_high == 0)
     return jnp.where(zero, 0.0, high), jnp.where(zero, 0.0, low), jnp.where(zero, 0, exponent)
-
 
 
 def _raised(summed, power: int):

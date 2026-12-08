@@ -533,14 +533,6 @@ def _laid(equation: jcore.JaxprEqn, value, laid: _Made):
     return made
 
 
-def _inv_perm(perm: tuple[int, ...]) -> tuple[int, ...]:
-    """Inverse axis permutation: `inv[perm[k]] == k`."""
-    inv = [0] * len(perm)
-    for place, axis in enumerate(perm):
-        inv[axis] = place
-    return tuple(inv)
-
-
 def _can_push_transpose(value, inv: tuple[int, ...], laid: _Made, entrywise_of: _Made,
                         memo: _Made) -> bool:
     """Whether `transpose(..., perm)` can push bit-exactly through `value` into broadcasts without creating
@@ -602,7 +594,11 @@ def _pushed_transpose(equation: jcore.JaxprEqn, operand, widened: _Made, laid: _
     if (perm == tuple(range(len(perm))) and isinstance(operand, jax_core.Tracer)
             and jax.typeof(operand).sharding == out.sharding):
         return operand
-    inv = _inv_perm(perm)
+    # Its inverse permutation, `inv[perm[k]] == k`.
+    inverse = [0] * len(perm)
+    for place, axis in enumerate(perm):
+        inverse[axis] = place
+    inv = tuple(inverse)
     if not _can_push_transpose(operand, inv, laid, entrywise_of, _Made()):
         return None
     made = _push_transpose(operand, perm, inv, widened, laid, entrywise_of, _Made())

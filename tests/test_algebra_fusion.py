@@ -236,6 +236,82 @@ def test_a_plain_programs_product_runs_the_template_its_call_names(layer, forms)
     assert any(route.choice == "grouped_matmul" and route.kernel == "mosaic" for route in passed)
 
 
+def _batched(x):
+    """`x`'s 256 rows held in two axes, 2 x 128, as a model's `[batch, sequence, features]`."""
+    return x.reshape(2, 128, x.shape[-1])
+
+
+def batched_biased(x, w, bias, other):
+    """A projection of rows held in two axes, as Dew's layers trace one, its bias after it."""
+    del other
+    return _batched(x) @ w + bias
+
+
+def batched_input_gradient(x, w, bias, other):
+    """dy @ Wᵀ over rows held in two axes: an input gradient's product."""
+    del x, bias
+    return jax.lax.dot_general(_batched(other), w, (((2,), (1,)), ((), ())))
+
+
+def batched_kernel_gradient(x, w, bias, other):
+    """xᵀ @ dy over rows held in two axes, both contracted: a kernel gradient's product."""
+    del w, bias
+    return jax.lax.dot_general(_batched(x), _batched(other), (((0, 1), (0, 1)), ((), ())))
+
+
+@pytest.mark.parametrize("layer", [batched_biased, batched_input_gradient, batched_kernel_gradient],
+                         ids=lambda layer: layer.__name__)
+@lowers("sm90")
+def test_a_product_of_rows_in_several_axes_runs_the_template_and_computes_as_written(layer):
+    """A product whose rows a program holds in several axes (`[batch, sequence, features]`, as Dew's own
+    layers trace their projections and gradients), under the pass on an H100 whose template a call names,
+    runs the template's launch over its rows flattened and computes what it does as written, bitwise; its
+    neighbours (the bias) stay XLA's beside it."""
+    operands = draw()
+    with generation.assumed("sm90"), generation.chosen(grouped_matmul="mosaic"):
+        with generation.routes() as passed:
+            got = under_the_pass(layer, *operands)
+        assert_equal(got, as_written(layer, *operands))
+    assert any(route.choice == "grouped_matmul" and route.kernel == "mosaic" for route in passed)
+
+
+def batched_product(x, w):
+    """A product of rows held in two axes, nothing beside it."""
+    return x @ w
+
+
+def test_an_empty_product_of_rows_in_several_axes_computes_as_written():
+    """A product of rows held in several axes with an empty axis (`[2, 3, 0] @ [0, 4]`, a valid dot of no
+    depth), under the pass on an H100 whose template a call names, stays as written and computes its zeros
+    (`fusion._flattens`: no row count is inferred from an empty axis)."""
+    operands = (np.zeros((2, 3, 0), jnp.bfloat16), np.zeros((0, 4), jnp.bfloat16))
+    with generation.assumed("sm90"), generation.chosen(grouped_matmul="mosaic"):
+        assert_equal(under_the_pass(batched_product, *operands), as_written(batched_product, *operands))
+
+
+@pytest.mark.parametrize("laid", ["sequence placed in a partly manual map", "rows reduced"])
+def test_a_product_whose_rows_cannot_merge_as_laid_out_traces_as_written(laid):
+    """A product of rows held in two axes laid out so no flattening keeps them (`fusion._flattens`): the
+    second placed on an Explicit sequence axis in a map manual over the batch alone (JAX merges a placed axis
+    into the rows only as the major one), or the rows held reduced over a mesh axis. Under the pass on an
+    H100 whose template a call names, the product stays as written and the program traces to the types it
+    does as written, placements included."""
+    from jax.sharding import AbstractMesh, AxisType, NamedSharding, PartitionSpec
+
+    mesh = AbstractMesh((1, 2), ("data", "sequence"), axis_types=(AxisType.Explicit, AxisType.Explicit))
+    if laid == "rows reduced":
+        program, spec = batched_product, PartitionSpec(reduced={"sequence"})
+    else:
+        program = jax.shard_map(batched_product, mesh=mesh, out_specs=PartitionSpec(), axis_names={"data"})
+        spec = PartitionSpec(None, "sequence")
+    with jax.sharding.use_abstract_mesh(mesh):
+        rows = jax.ShapeDtypeStruct((2, 128, 512), jnp.bfloat16, sharding=NamedSharding(mesh, spec))
+        weight = jax.ShapeDtypeStruct((512, 256), jnp.bfloat16, sharding=NamedSharding(mesh, PartitionSpec()))
+        with generation.assumed("sm90"), generation.chosen(grouped_matmul="mosaic"):
+            passed = jax.eval_shape(algebra.rewritten(program, kernels=True), rows, weight)
+        assert passed == jax.eval_shape(program, rows, weight)
+
+
 def _normalized(x, scale):
     """An RMSNorm's rows of `x`, widened, by their inverse root mean square and `scale`, cast back."""
     wide = x.astype(jnp.promote_types(x.dtype, jnp.float32))

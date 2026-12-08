@@ -200,8 +200,8 @@ glue is (§6.2), reorderings over its values held by the dominance rule alone (�
     normal float above the narrowest float's least normal power, `rules.least`) and either `|y| >= 1`
     (`floor >= 0`, so `0 < |1/y| <= 1` can never overflow any finite dividend, with positivity required for
     reciprocal-root reuse) or the dividend is bounded with the product under the reach (§6.3). Window
-    formation (`program._windows`) pulls sibling `rsqrt`, unit divisions and negative powers sharing a division
-    head's radicand or divisor into the window;
+    formation (`program._window_clusters`) pulls sibling `rsqrt`, unit divisions and negative powers sharing
+    a division head's radicand or divisor into the window;
   - **decoupled reductions** (declared forms and dev-time rules): dependent nonlinear reductions broken
     with correction terms. Stateful softmax and log-sum-exp merges use their own rescale; weighted or
     masked variance and bilinear covariance use the declared Chan–Golub–LeVeque merge in `moments.py`
@@ -359,7 +359,10 @@ fitted to them, and a rule set ships only with measured receipts.
   less; where a stage refuses or does not pay, the product is weighed with fewer (without its prologue,
   without its epilogue, alone), the stage left as the program wrote it, so a refused consumer leaves no
   product a plain dot (row 8996); so a plain JAX program compiled through Dew runs the templates its products
-  match (row 3450). A search that weighs a region's variants itself (row 9038's whole-layer search) reads them,
+  match (row 3450). A product of rows held in several axes (a model's `[batch, sequence, features]`
+  projections and their gradients, as Dew's own layers trace them) is the template's over its rows
+  flattened, its region the product alone. A search that weighs a region's variants itself (row 9038's
+  whole-layer search) reads them,
   over one `fusion.Index` a body, through `fusion.regions` (each product region as the pass finds it, before `fused_program` sets aside those an
   attention or recurrence region holds; `fusion.eligible`, those it weighs beside the calls that excluded the
   others), `fusion.fewer` (every region of fewer of its stages, the region itself
@@ -614,7 +617,7 @@ class Term(Expr):
   sum stays opaque. This exposes a shared reduction in a norm-of-norms backward (row 13132), not a
   single pass for every normalization backward. What JAX itself states of a
   primitive (a call's program, an entrywise operation, a reduction) every reader takes from `dew.nn.programs`.
-- `terms.region(closed) -> Region` converts a window's equations (`program._windows`):
+- `terms.region(closed) -> Region` converts a window's equations (`program._window_clusters`):
   - every equation outside the language becomes a `leaf` for each of its outputs;
   - a `Protected` span (§6.10) is one marked call, a `leaf` for each of its outputs, its equations kept as
     they are;
@@ -709,8 +712,8 @@ value proven finite alone (`terms.Apart.finite`), whatever its rule composes ove
 condition may not read a bound of a value that may be a NaN or an infinity (row 5780). A quotient by a value nothing holds away from zero may be a
 NaN, so its tanh states no bound, and a product of a value that overflowed its dtype states none, its real
 factors' bound notwithstanding; a program that leans on such a bound states what makes the value finite (a
-declared range away from zero). A window the pass cuts from a program (`program._windows`) takes each value
-it reads from the program as the program proves it (`terms.Proven`: its bound and these facts,
+declared range away from zero). A window the pass cuts from a program (`program._window_clusters`) takes each
+value it reads from the program as the program proves it (`terms.Proven`: its bound and these facts,
 `program._declared`), not as an input of the program is taken: a NaN's tanh made outside the window bounds
 nothing within it. A tanh or an erf of a number is finite (an infinity's is its side's 1, XLA clamping
 the operand before its polynomial), so a product that may overflow still bounds its tanh.
@@ -1077,10 +1080,10 @@ class Rewrite:                        # one region's
 - The pass sits where a function is jitted (§2): an `OuterProgram` rewrites the trace its jit makes
   (`_traced`, `rewritten_program`), so `lower`, `trace`, `compiled` and every relowering read one program;
   `dew.training._candidates.step_program`'s step, the host-master phases and the rollouts are such programs.
-- A region is a window cluster (`program._windows`): each head a rule may lower the price at with the
-  equations of the language that make its operands, `WINDOW` deep, windows that share an equation joined up to
-  `CLUSTER` equations, each saturated and extracted in an e-graph of its own (§6.5), its cheaper roots' forms
-  spliced where their equations stood. A region whose only bounded terms are its literals builds no e-graph
+- A region is a window cluster (`program._window_clusters`): each head a rule may lower the price at with
+  the equations of the language that make its operands, `WINDOW` deep, windows that share an equation joined
+  up to `CLUSTER` equations, each saturated and extracted in an e-graph of its own (§6.5), its cheaper roots'
+  forms spliced where their equations stood. A region whose only bounded terms are its literals builds no e-graph
   (`rules.reorderable`): every reordering makes its new intermediate of an operand the program bounds (§6.3),
   and commutativity alone leaves every price as it was (a positive literal scale's fact, `positive_scale`,
   serves a derivation's own rules, §6.9, not a region of the pass). Most of a training step's regions are
@@ -1279,7 +1282,7 @@ a derived form replaces a hand-written one only where it states the walk, passes
   control flow the template's. Error-aware
   extraction (§1.5) waits for a cell whose cheapest form fails check 1 where an equal one passes: row 3310's
   was the test's schedule, not a form.
-- The chunk's decays (`scan._decays`: the compensated prefix and its exponentials) and a gram's evaluation
+- The chunk's decays (`scan._decays_of`: the compensated prefix and its exponentials) and a gram's evaluation
   by decay kind (`scan._paired`) are written, not extracted. The compensated prefix is the declaration's
   numerics, not a candidate: a plain prefix loses about 1e-6 of a deep decay, which no price weighs.
 - A Mosaic launch built from the derived chunk forms' terms is the generator's work (§6.11). Until then the

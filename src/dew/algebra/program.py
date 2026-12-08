@@ -360,9 +360,9 @@ of another read from outside it."""
 def _windowed(jaxpr: jcore.Jaxpr, accurate: bool, saturation: engine.Saturation,
               spliced: dict[int, list[jcore.JaxprEqn]] | None = None, *,
               _deriving_key: Hashable | None = None) -> jcore.Jaxpr:
-    """`jaxpr` with the values its windows yield (`_windows`) computed in their cheapest forms, where those
-    are cheaper than the windows as traced: each cluster saturated in an e-graph of its own (one e-graph of
-    every window's terms grew its extraction with the program, past 500 seconds a gemma3n training step's),
+    """`jaxpr` with the values its windows yield (`_window_clusters`) computed in their cheapest forms, where
+    those are cheaper than the windows as traced: each cluster saturated in an e-graph of its own (one e-graph
+    of every window's terms grew its extraction with the program, a gemma3n training step's without bound),
     each cheaper value's form traced and spliced in where its equation stood, the rest of the program kept as
     traced, so a body is never traced again. Two clusters whose union passes `CLUSTER` stay apart though they
     share an equation: a value both yield is made by the first's form (`_splices`' `taken`), each form
@@ -592,11 +592,6 @@ def _placed(window: jcore.Jaxpr, traced: jcore.Jaxpr, kept: list) -> dict[int, l
                 equation.replace(invars=[renaming(atom) for atom in equation.invars],
                                  outvars=[renamed.get(var, var) for var in equation.outvars]))
     return {**spliced, **aliases}
-
-
-def _windows(jaxpr: jcore.Jaxpr, *, post_ad: bool = False) -> list[tuple[jcore.Jaxpr, list[jcore.Var]]]:
-    """`jaxpr`'s windows, each cluster a jaxpr of its own and its yielded variables (`_window_clusters`)."""
-    return [(window, yielded) for window, yielded, _ in _window_clusters(jaxpr, post_ad=post_ad)]
 
 
 def _window_clusters(jaxpr: jcore.Jaxpr, *, post_ad: bool

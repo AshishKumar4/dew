@@ -63,12 +63,6 @@ def swap_of(params: i64) -> i64: ...
 """For `x^T @ y`'s parameters, the parameters of the transpose that lays its left operand as `x^T`."""
 
 
-def _carrying():
-    """Which values read the state (`reads`): a term of the language (`terms.LANGUAGE`, every constructor) any
-    of whose operands reads it, a reduction's among them."""
-    return ruleset(*terms.propagated(Term, terms.LANGUAGE, reads, "c"), name="carrying")
-
-
 def _carried():
     """The products' linear algebra over values that read the state (the module's account), each over
     matrices (`matrix`), products and sums in their operands' dtype (`matrix_product`, `rules.plain`) and
@@ -128,7 +122,9 @@ def _carried():
     return ruleset(*sets, name="carried")
 
 
-CARRYING = _carrying()
+CARRYING = ruleset(*terms.propagated(Term, terms.LANGUAGE, reads, "c"), name="carrying")
+"""Which values read the state (`reads`): a term of the language (`terms.LANGUAGE`, every constructor) any of
+whose operands reads it, a reduction's among them."""
 CARRIED = rules.Rules("carried", "reorders", _carried(), receipt="docs/design/algebra.md §6.9; "
                       "tests/test_algebra_scan.py; measured on the recurrence flows' train and decode "
                       "programs with it and without (GH200 and A100): every cell within its A/A")

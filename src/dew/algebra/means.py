@@ -70,7 +70,6 @@ def _laid(array: jax.Array, like: jax.Array) -> jax.Array:
     return array.reshape(array.shape + (1,) * (like.ndim - array.ndim))
 
 
-
 def _weighed(totals, anchors, axis):
     """The one policy of a state's weight, the merged output's and total's alike: the states of positive
     mass, each total and anchor as the law weighs it, and their joined anchor (the largest of the states
@@ -147,7 +146,6 @@ def _weights(totals, anchors, joined):
             jnp.where(present, anchors, joined), joined)
 
 
-
 _MEAN = Ratio(numerator=((1.0, (("v", 0), ("v", 1), ("e", 2, 3))),),
               denominator=((1.0, (("v", 1), ("e", 2, 3))),), axis=0, reduced=True, units=Units())
 """The law's mean (`merged_output`) over the outputs, totals, anchors and the joined anchor, its axis and
@@ -163,17 +161,12 @@ def merged_output(outputs: jax.Array, totals: jax.Array, anchors: jax.Array, uni
     nothing; a row of none is 0. One ratio (`ratio_p`), held to the hull of the outputs of positive mass
     (its value alone); its derivative the ratio's at every order."""
     axis = axis % jnp.ndim(totals)
-    laid, operands = _mean_operands(outputs, totals, anchors, axis)
+    # The law's mean's operands (`_MEAN`'s: outputs, totals, anchors, the joined anchor, `_weighed`'s) and
+    # where each state holds mass, laid along the outputs' channels.
+    held = _weighed(jnp.asarray(totals, outputs.dtype), jnp.asarray(anchors, outputs.dtype), axis)
+    laid, operands = _laid_mean(outputs, *held)
     mean = ratio(operands, dataclasses.replace(_MEAN, axis=axis, units=units))
     return _in_hull(mean, operands[0], laid, axis)
-
-
-def _mean_operands(outputs, totals, anchors, axis: int):
-    """The law's mean's operands (`_MEAN`'s: outputs, totals, anchors, the joined anchor, `_weighed`'s) and
-    where each state holds mass, laid along the outputs' channels."""
-    totals = jnp.asarray(totals, outputs.dtype)
-    holds, totals, anchors, joined = _weighed(totals, jnp.asarray(anchors, outputs.dtype), axis)
-    return _laid_mean(outputs, holds, totals, anchors, joined)
 
 
 def _laid_mean(outputs, holds, totals, anchors, joined):

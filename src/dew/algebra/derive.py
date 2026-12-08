@@ -984,8 +984,9 @@ def _derived_on(graph: EGraph, declaration: Reduction, names: tuple[str, ...],
     merged = [(next(held), next(held)) if index in merging else None for index in range(len(reductions))]
     chosen = chosen[:len(roots)]
     if not math.isfinite(after.value):
+        # The first root whose form keeps one of the derivation's readings: none in the language.
         unwritten = next(root for root, form in zip(derivation_roots(lambda term: term), chosen, strict=True)
-                         if not _written(form))
+                         if any(terms.made_by(term) in _READINGS for term in terms.subterms(form)))
         raise Refused(f"no rule writes {unwritten} in the language: a walked reduction read other than by a "
                       "monoid or a decoupled exponent")
     report = engine.AlgebraReport(region.equations, tuple(saturated.fired), saturated.fired,
@@ -1620,8 +1621,3 @@ def _reads_leaves(form: Term) -> set[int]:
     """The region's leaves `form` reads."""
     return {terms.integer(args[0]) for term in terms.subterms(form)
             if (args := terms.args_of(term, Term.leaf)) is not None}
-
-
-def _written(form: Term) -> bool:
-    """Whether `form` keeps none of the derivation's readings: a form in the language."""
-    return not any(terms.made_by(term) in _READINGS for term in terms.subterms(form))

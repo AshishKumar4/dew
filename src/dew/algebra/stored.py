@@ -640,7 +640,8 @@ def parameter(entry) -> tuple[Primitive, dict]:
         if not isinstance(name, str):
             raise ValueError(f"a parameter named {name!r}")
         values[name] = _value(value)
-    return _primitive(primitive), values
+    # A primitive read by its name (`_primitives`).
+    return _primitives()[primitive], values
 
 
 @functools.cache
@@ -696,11 +697,6 @@ def _primitive_name(primitive) -> str:
     if _primitives().get(primitive.name) is not primitive:
         raise Unstated(f"a primitive jax.lax does not name: {primitive}")
     return primitive.name
-
-
-def _primitive(name) -> Primitive:
-    """A primitive read from JSON by its name (`_primitives`)."""
-    return _primitives()[name]
 
 
 def encoded_value(value) -> list:

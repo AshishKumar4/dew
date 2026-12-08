@@ -425,7 +425,6 @@ def model(region: Region, schedule: Schedule) -> DagCostModel[Seconds]:
     return DagCostModel(marginal_cost=marginal, identity=Seconds(Work(), schedule))
 
 
-
 RISK = {"log": 1.0, "sub": 1e-3}
 """What a node of the stable proposal (`stable`) costs beside its time, in seconds: a logarithm whose value
 is rounded into what follows it, a difference that may cancel its operands' digits. A proposal, not a choice:
