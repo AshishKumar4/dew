@@ -174,8 +174,8 @@ def test_the_chunked_delta_rule_holds_every_order(packed, edge, taken):
 
     plain = (functools.partial(precedent_chunked, chunk_size=16, starts=starts) if edge == "near the largest"
              else recurrence)
-    # Each order one program (`jax.jit`): run op by op, an order's eager dispatch compiled 2,570 programs of
-    # one or two ops, 109 of the case's 156 s near float32's largest (cProfile on armada, row 4433).
+    # Each order one program (`jax.jit`): run op by op, an order's eager dispatch compiles thousands of
+    # programs of one or two ops, most of the case's time near float32's largest (row 4433).
     # One sequence's second jvps sized 16, every other set 8 (`SIZED_SEEDS`).
     seeds = 2 * SIZED_SEEDS if not packed and taken.startswith("second jvp") else SIZED_SEEDS
     assert_drawn_contract(jax.jit(rule), draw, DELTA_RULE_EDGES[edge], f"the chunked delta rule {edge}",
@@ -250,9 +250,8 @@ def test_a_split_convs_bias_holds_its_orders(edge):
 TEMPLATE_ORDER_SETS = {"primal and jvp": ("primal", "jvp"), "vjp": ("vjp",),
                        **{name: held for name, held in ORDER_SETS.items() if name != "first orders"}}
 """The template rule's order sets: `ORDER_SETS`' with its first orders two cases, the primal and its forward
-derivative, and its reverse one, whose interpreted launches compile apart: together at normal draws 121 to
-129 s (tests/test_durations.json at dc7ebf822, row 9776; 169 compiles, 171 lowerings and 133 interpreted
-thread runs, armada's p-9776)."""
+derivative, and its reverse one, whose interpreted launches compile apart: together at normal draws they
+exceed a task's budget (row 9776)."""
 
 
 @pytest.mark.parametrize("taken", list(TEMPLATE_ORDER_SETS))
@@ -295,7 +294,7 @@ def assert_template_contract(edge: str, taken: str, seeds: int | None = None) ->
 SIZED_SEEDS = 8
 """The draws each normal-edge drawn contract here declares for its orders' check 1 on the training mesh
 (`contract_support._on_a_mesh`), the count `seeds_for` sized for every one of its orders under a
-qualification (DEW_CHECK1_QUALIFY at b7bffc581a0, the delta rule ports' two heads at 2145e67b957), one
+qualification (DEW_CHECK1_QUALIFY, the delta rule ports' two heads), one
 sequence's second jvps of the chunked delta rule twice it, the wkv4 scan's by order set (`WKV4_SEEDS`):
 undeclared, each run sized them again, the pilot draws and their confirming block two thirds of the draws
 its interpreted kernels evaluated."""
@@ -331,13 +330,13 @@ CHECK1_SHARDS = {
 }
 """The selective scan's normal-draw sites, an order set each (`ORDER_SETS`), by node id, a literal the CI plan
 reads as it reads a mark's (tools/armada/ci.py): a map task compiles a set's programs once for its draws (an
-interpreted second order's 60 to 170 s, then 30 to 40 s a draw: the five sets in two tasks of four draws each
-ran past 20 minutes a task, a set's eight draws in one 141 to 421 s), four draws a task but the second jvp's
-eight; and the template rule's normal-draw sites, an order set each (`TEMPLATE_ORDER_SETS`), sized each run
-in one cell 92 to 161 s (main's tests/test_durations.json at 0a14c3e75, row 12405), four draws a task; and the
-derived delta rule's, a form and an order set each (`derived_delta_cases`): Kimi's second orders, its per-key
-derivatives' scaled pairs compiled once a map task (about 62 s), took 110 to 166 s a case over their draws in
-one (row 13309), two draws a task; the gated delta rule's and Kimi's first orders, every draw in one."""
+interpreted second order's compile outweighs several draws, and the five sets in two tasks ran past a task's
+budget), four draws a task but the second jvp's eight; and the template rule's normal-draw sites, an order
+set each (`TEMPLATE_ORDER_SETS`), sized each run in one cell past a task's budget (row 12405), four draws a
+task; and the derived delta rule's, a form and an order set each (`derived_delta_cases`): Kimi's second
+orders, its per-key derivatives' scaled pairs compiled once a map task, past a task's budget a case over
+their draws in one (row 13309), two draws a task; the gated delta rule's and Kimi's first orders, every draw
+in one."""
 
 
 def normal_order_cases(test: str, sets: dict) -> list:
@@ -440,8 +439,8 @@ def test_the_diagonal_scan_holds_its_orders(edge, taken):
     over two spans of 64 tokens at an interpreted H100's facts from a state: each token's output and the
     final state finite at every order of the set `taken` (`ORDER_SETS`) wherever float64 is a normal
     float32 and the recurrence a token at a time is, at writes and states scaled to the edge, the log forget
-    gates HGRN's. A case an order set: every order in one, each compiled interpreted, took 156 to 215 s at
-    the normal edge (row 12779)."""
+    gates HGRN's. A case an order set: every order in one, each compiled interpreted, exceeds a task's budget
+    at the normal edge (row 12779)."""
     def draw(seed, scale):
         x, g, state = normal_draw(1453 + 4096 * seed, (2, 70, 128), (2, 70, 128), (2, 128))
         primals = (x * scale, -jax.nn.softplus(-(g + 2.0)), state * scale)
@@ -478,9 +477,9 @@ def test_the_wkv4_scan_holds_its_orders(edge):
 
 WKV4_SEEDS = {"jvp of grad": 256, "jvp of grad, nested jit": 256, "jvp of grad, scanned": 256}
 """The wkv4 scan's normal-draw sites' declared draws by order set where they are not `SIZED_SEEDS`: each
-jvp of its gradient on the mesh sized 256 under a qualification at b7bffc581a0, every other order 8. One cell
-of every order sized each run and took 398 s, its three jvps of the gradient each doubling to 256 with a
-confirming block."""
+jvp of its gradient on the mesh sized 256 under a qualification, every other order 8. One cell of every order
+sized each run exceeds a task's budget, its three jvps of the gradient each doubling to 256 with a confirming
+block."""
 
 
 @pytest.mark.parametrize("taken", list(ORDER_SETS))
