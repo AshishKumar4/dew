@@ -162,10 +162,10 @@ def _split(weights: np.ndarray, dtype) -> np.ndarray:
     side, cancelling at some steps by chance (rows 13650 to 13653). `e` is zero for a weight a normal pair
     holds, else its binade, the pair then its significand, so a weight below the format's normals keeps its
     digits where a device flushes subnormals (DPM-Solver's history weight of a variance-exploding grid at
-    64, 16 and 12 times 2^-126, about -0.4 2^-126 of the history's difference; train 1461's P0), and one in
+    64, 16 and 12 times 2^-126, about -0.4 2^-126 of the history's difference), and one in
     or past the format's top binade is finite, its product with a term the range holds formed in range (a
     variance-exploding grid from 2^97 to 2^126 weighs a zero difference by about -2^141, which cast whole
-    is -inf and times zero NaN; train 1490's P-F1)."""
+    is -inf and times zero NaN)."""
     format_ = np.finfo(dtype)
     tiny = (weights != 0) & (np.abs(weights) < 2.0 ** (float(format_.minexp) + float(format_.nmant) + 2))
     apart = tiny | (np.abs(weights) >= 2.0 ** (float(format_.maxexp) - 1))
@@ -212,19 +212,18 @@ def _sum(row: jax.Array, terms: Sequence[jax.Array], residuals: Sequence[tuple[i
 def _formed(row: jax.Array, operands: Sequence[Sequence[jax.Array]],
             residuals: Sequence[tuple[int, jax.Array]] = ()) -> jax.Array:
     """The step's linear form in `operands` (a history's difference two, weighed by its weight and its
-    negation, so the two cancel before any rounding: their tangents of 2^127 cancel beside a least normal's,
-    train 1519's P-F3) and `residuals`, weighed by `row` (`_weighed_terms`), every product exact
-    and aligned to the largest under its weight's power, summed with every rounding carried and added back
-    once (`aligned.aligned_sum`'s compensated form; Dot2): no product or partial sum leaves the float's
-    range where the sum does not, and a product left once larger ones cancel keeps its digits (2^100,
-    -2^100 and 2^-100 over unit terms read 2^-100, train 1536's F1; a weight below the format's normals keeps
-    its digits, train 1461's P0; a weight past its top, -2^141 over a zero difference, reads 0, train 1490's
-    P-F1). A plain float32 sum rounds each term onto the grid of the largest so far, where a shifted
-    difference's rounding is lost (`unipc.default`: its third step erred 1.498 times the reference's summed
-    plainly, 1.434 compensated). A map linear in its operands (`linear_map`): its tangent the same sum of
-    the tangents, its transpose each part's weight times the cotangent summed back to the part's type
+    negation, so the two cancel before any rounding: their tangents of 2^127 cancel beside a least normal's)
+    and `residuals`, weighed by `row` (`_weighed_terms`), every product exact and aligned to the largest under
+    its weight's power, summed with every rounding carried and added back once (`aligned.aligned_sum`'s
+    compensated form; Dot2): no product or partial sum leaves the float's range where the sum does not, and a
+    product left once larger ones cancel keeps its digits (2^100, -2^100 and 2^-100 over unit terms read
+    2^-100; a weight below the format's normals keeps its digits; a weight past its top, -2^141 over a zero
+    difference, reads 0). A plain float32 sum rounds each term onto the grid of the largest so far, where a
+    shifted difference's rounding is lost (`unipc.default`: its third step erred 1.498 times the reference's
+    summed plainly, 1.434 compensated). A map linear in its operands (`linear_map`): its tangent the same sum
+    of the tangents, its transpose each part's weight times the cotangent summed back to the part's type
     (`_spread_to`, compensated), so `jax.linear_transpose` reads it (a clean prediction of one pixel beside a
-    sample of two pulled back to its own shape; train 1505's F2)."""
+    sample of two pulled back to its own shape)."""
     columns = tuple(index for index, _ in residuals)
     moving = (tuple(tuple(operand) for operand in operands), tuple(residual for _, residual in residuals))
     return linear_map(functools.partial(_summed, columns=columns),
@@ -275,7 +274,7 @@ class Moved(NamedTuple):
     """A shifted difference x - shift m (`_moved`) as `_weighted` weighs it beside its partner m: `whole` as
     the walk takes it, rounded, and `low`, what its product's and its difference's rounding dropped
     (`two_product`, `two_sum`), weighed beside it, so a
-    shift that rounds x away keeps it (2^-26 less 1 is -1 and 2^-26: train 1389's P0); both zero where the
+    shift that rounds x away keeps it (2^-26 less 1 is -1 and 2^-26); both zero where the
     difference is past the float's range though x and m are not (`over`, `finite`), there taken unshifted, a
     x + b m, x weighed by the difference's weight and m by its own unshifted weight (`_shifted`'s b) where its
     row shifted them (`shift`, its column): `x`, the column of m among the step's terms (`partner`) and of b
@@ -299,7 +298,7 @@ class Moved(NamedTuple):
 class Apart(NamedTuple):
     """A history's difference a - b (`_apart`) as `_weighted` weighs it: `whole` as the walk takes it, zero
     where it is past the float's range though a and b are not (`over`, `finite`); apart, w a - w b, where the
-    step taken whole is (a step's two outputs at the float's extremes: train 1379's P-F1)."""
+    step taken whole is (a step's two outputs at the float's extremes)."""
 
     whole: jax.Array
     a: jax.Array
@@ -334,7 +333,7 @@ def _weighted(row: jax.Array, terms: Sequence[Term], timed: jax.Array | None = N
     so is, though their operands are finite, the step is taken plain: each shifted one
     unshifted, a x + b m (`Moved`), each history's difference apart, w a - w b, where it alone is past the
     float's range, and whole where it is not; the weights a walk without them takes, so no step that walk
-    takes finite overflows or loses x for them (train 1362's P-F2, 1373's F1, 1379's P-F1, 1389's P0s).
+    takes finite overflows or loses x for them.
     `timed`, where given, is the row's weights as the walk forms them from its times (`_timed_weights`):
     the step's derivatives in them are theirs, at every order (`_linear`)."""
     # Each shifted difference's rounding weighed beside it, among the weights' residuals (`Moved.low`).
@@ -346,7 +345,7 @@ def _weighted(row: jax.Array, terms: Sequence[Term], timed: jax.Array | None = N
     # The row's weights of the terms alone, its further columns (a shift, a kept weight) none of them. Every
     # product is formed exact from its factors' bits (`_sum`), so none flushes; a history's difference the
     # walk formed that flushed, a subnormal a device flushes to zero, is weighed apart (-0.11 times
-    # -4 2^-126, a DEIS step's; train 1452's P0 review).
+    # -4 2^-126, a DEIS step's).
     partnered = _partnered(row, terms)
     plain_row, plain, apart, weights = partnered, [], [], []
     flushed = jnp.zeros(jnp.shape(total), bool)
@@ -356,8 +355,8 @@ def _weighted(row: jax.Array, terms: Sequence[Term], timed: jax.Array | None = N
             plain.append(jnp.where(term.shifted(row), term.x, term.whole))
         elif isinstance(term, Apart):
             # Apart where it alone is past the float's range, or the difference itself flushed; a finite
-            # difference whole elsewhere (train 1389's P0: a shifted term's overflow expands no difference
-            # that does not).
+            # difference whole elsewhere (a shifted term's overflow expands no difference that does
+            # not).
             lost = (term.whole == 0) & (term.a != term.b) & term.finite & (row[index, 0] != 0)
             flushed = flushed | lost
             expanded = term.over | lost
@@ -376,7 +375,7 @@ def _weighted(row: jax.Array, terms: Sequence[Term], timed: jax.Array | None = N
                         _sum(plain_row, [*plain, *apart]), total)
     # Its derivatives the step's on its operands as the row weighs them, each shifted difference unshifted (a
     # difference's tangent formed before it is weighed passes the float's range where the step's does not:
-    # x = m = 1, their tangents 2^127 and -2^127; train 1430's P0) and each history's difference as its two
+    # x = m = 1, their tangents 2^127 and -2^127) and each history's difference as its two
     # operands; and, where the row moves with the walk's times (`timed`), in them (`_linear`).
     rows, operands, moving = _unshifted(partnered, row, terms, timed)
     return straight_through(_formed(rows, operands) if moving is None else _linear(rows, moving, operands),
@@ -403,9 +402,9 @@ def _linear_tangent(primals, tangents):
     itself, transposed by `_transposed`), so its derivative in the times is the walk's weights' tangents
     under those directions, the derivative in the times of a gradient in the operands too; beside them, the
     weights' tangents under the operands (`_moved_by`), whose derivative in the operands is the other
-    order's. No term of no value multiplies a direction a column weighs by zero (train 1519's P-F3 and its
-    review: the terms held under the weights' tangents read a mixed derivative of zero; a zero factor beside
-    an unused infinite direction read NaN)."""
+    order's. No term of no value multiplies a direction a column weighs by zero (the terms held under the
+    weights' tangents would read a mixed derivative of zero; a zero factor beside an unused infinite
+    direction would read NaN)."""
     row, timed, operands = primals
     _, moved, directions = tangents
     weights, flat = _flat(moved, operands)
@@ -495,11 +494,10 @@ def _spread(weights: jax.Array, cotangent: jax.Array, likes: tuple[jax.ShapeDtyp
             ) -> tuple[jax.Array, ...]:
     """Each of `weights` times `cotangent`, summed to its term's type of `likes` (`_spread_to`, compensated,
     every product formed exactly): a second derivative's map (`_pulled_by`), which a cancellation rounded
-    early loses: a pullback's target-time tangent 1.5 over pixels of 1 + 2^-23 and -1 is -3 2^-24 (train
-    1538's F1: each product rounded first read -2^-22); 2 (2^127) and 2 (-2^127) on two devices cancel in
-    range (train 1536's F2); a device's least normal outlives another's cancelling top-binade products
-    (train 1534's F2). A map linear in `weights` (`linear_map`) whose transpose is each term's cotangent
-    against `cotangent` (`_against`)."""
+    early loses: a pullback's target-time tangent 1.5 over pixels of 1 + 2^-23 and -1 is -3 2^-24 (each
+    product rounded first reads -2^-22); 2 (2^127) and 2 (-2^127) on two devices cancel in range; a device's
+    least normal outlives another's cancelling top-binade products. A map linear in `weights` (`linear_map`)
+    whose transpose is each term's cotangent against `cotangent` (`_against`)."""
     def spread(cotangent: jax.Array, weights: jax.Array) -> tuple[jax.Array, ...]:
         return tuple(_spread_to(cotangent, [weights[index]], like)
                      for index, like in enumerate(likes))
@@ -554,7 +552,7 @@ def _partnered(row: jax.Array, terms: Sequence[Term], weights: jax.Array | None 
     """`weights`' (`row`'s, where given none) of `terms`, each shifted difference's partner (`Moved.partner`)
     at its weight in the step taken unshifted, a x + b m: b (`Moved.kept`) where `row` shifted them, its own
     where it did not. Built once a step, for its plain form and its derivatives alike (`_weighted`,
-    `_unshifted`; train 1505's F4)."""
+    `_unshifted`)."""
     weights = row if weights is None else weights
     weighed = weights[:len(terms)]
     for term in terms:
@@ -601,10 +599,9 @@ def _moved(x, output, row: jax.Array, shift: int, partner: int, kept: int) -> Mo
     the step's term `partner`, whose unshifted weight is the row's column `kept`: taken whole, as the walk
     takes it, the difference of x and the shift's high part times output rounded once, what that rounding
     left carried beside it (`aligned.aligned_sum`'s compensated form: exact products, range-safe), so a shift
-    that rounds x away keeps it (2^-26 less 1 is -1 and 2^-26: train 1389's P0); unshifted where the whole
-    is past the float's range though x and output are not (2^127 less -2^127 is past float32's, while the
-    step itself need not be; train 1362's P-F2), or where a difference of unequal values reads as zero, a
-    subnormal a device flushes (train 1423's P0)."""
+    that rounds x away keeps it (2^-26 less 1 is -1 and 2^-26); unshifted where the whole is past the
+    float's range though x and output are not (2^127 less -2^127 is past float32's, while the step itself
+    need not be), or where a difference of unequal values reads as zero, a subnormal a device flushes."""
     weight = row[shift]
     power = weight[2].astype(jnp.int32)
     terms, powers = [(x,), (-weight[0], output)], [None, power]
@@ -708,7 +705,7 @@ def _tabled(x, depth: int, row: Rows, columns: int, orders: Sequence[int], alpha
     """A walk's first `Tabled` state from `x` over a grid of rates `alpha`, `sigma` (`_solved_levels`): no
     outputs yet, and each step's `row` of `columns` weights at its order of `orders` solved on the host in
     float64, `depth` points of rates back, and split in `x`'s dtype (`_split`), so a float64 walk weighs in
-    float64 (ledger 2063); a grid of one point's none (its review: no row stacked none)."""
+    float64 (ledger 2063); a grid of one point's none."""
     dtype = at_least_fp32(x.dtype)
     ones = np.ones(depth - 1)
     alphas, sigmas = np.concatenate([ones, alpha]), np.concatenate([ones, sigma])
@@ -726,8 +723,8 @@ def _timed_weights(state: Tabled, row: Rows, depth: int, alpha_t: jax.Array, sig
     `timed`): the weights `row` forms at the step's order from the rates its history read and its
     target's (`Tabled`), in the table's dtype, one branch an order up to `depth` (`lax.switch`, so no order
     the step does not take enters its derivative), their value none of the step's, which the table's is
-    (train 1505's F1: a walk over a traced grid, `sample`'s `initial=`, differentiated in its target time read
-    the table's zero). Under no derivative they are none of the walk's program."""
+    (a walk over a traced grid, `sample`'s `initial=`, differentiated in its target time would read the
+    table's zero). Under no derivative they are none of the walk's program."""
     weights = lax.switch(state.order() - 1,
                          [functools.partial(row, jnp, order) for order in range(1, depth + 1)],
                          state.alphas, state.sigmas, alpha_t, sigma_t)

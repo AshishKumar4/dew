@@ -217,7 +217,7 @@ def training_differs(training: JSON, now: dict[str, JSON], *, numerics: bool = T
             # The passes of the phases its run trained alone, those the checkpoint records
             # (`PhasePasses.trained`): a resume may append phases, or change one its run has not trained, as
             # its data's position allows; one that changes or drops a phase its run trained computes another
-            # step (train 1490's P-F3, 1504's F4).
+            # step.
             match training.get("phase_passes"), now.get("phase_passes"):
                 case list() as saved_counts, list() as counts:
                     now = {**now, "phase_passes": trained_counts(saved_counts, counts)}
@@ -239,8 +239,8 @@ def refuse_other_computation[LossT, EffectsT](trainer: "Trainer[LossT, EffectsT]
     (`computation_differs`), read under the numerics its steps trace under (`under_numerics`): the
     trainer's own admission. A configured run takes the part its step's training record `training` states
     of what a run states as it is built, its numerics and its passes (`training_differs` of its
-    `PhasePasses.passes_record`), before it replaces its record (`RunConfig.train`, row 13708; train 1504's
-    F3 review: a refused change of a trained phase's passes had replaced it), the rest once its start is laid
+    `PhasePasses.passes_record`), before it replaces its record (`RunConfig.train`, row 13708), so a
+    refused change of a trained phase's passes replaces nothing, the rest once its start is laid
     out as the checkpoint's, its numerics then not compared again (`numerics_admitted`)."""
     from dew.training.distributed import under_numerics
 

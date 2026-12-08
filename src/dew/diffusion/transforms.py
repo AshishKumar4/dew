@@ -78,8 +78,8 @@ class PredictionTransform(ByValue):
         every program that noises the sample: a compiler fusing one of them into
         the sum (a fused multiply-add) chooses which by the program around
         it, and XLA:CPU's AVX2 code noised EDM2's sample in its one-device
-        step and its fsdp2_tensor2 twin up to 29 ulp apart (train 1596's
-        parallelism matrix, on an EPYC 7713 and on any host capped at AVX2).
+        step and its fsdp2_tensor2 twin up to 29 ulp apart on any host capped
+        at AVX2.
         """
         signal_rate, noise_rate = rates
         signal, noise = uncontracted(signal_rate * x_0, noise_rate * epsilon)

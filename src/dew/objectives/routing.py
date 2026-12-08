@@ -174,7 +174,7 @@ class ExpertBalance:
         The reported number is what the terms add to the prediction's loss.
         """
         # The routers whose scores the loss reads: a router that records its choice alone (a routing replay's
-        # record, Gemma 4's) gives the loss nothing, refused as no router at all is (row 4739's review).
+        # record, Gemma 4's) gives the loss nothing, refused as no router at all is (row 4739).
         routers = router_scores(routing)
         if not routers:
             raise ValueError("aux_loss_alpha requires a model with a mixture whose routers record their "
