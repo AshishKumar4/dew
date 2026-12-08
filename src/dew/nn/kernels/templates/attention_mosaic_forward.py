@@ -241,12 +241,11 @@ def logits_ahead(family: mosaic.Family, tiles: Tiles, value_width: int, dtype, *
 
 def pairs_turns(family: mosaic.Family, tiles: Tiles) -> bool:
     """Whether a launch's two consumers take their turns on the tensor cores in pairs of barriers
-    (`Family.meeting`, `mosaic.Turns`): by default, unless its pin says not (`Tiles.turns`), on a family whose
-    producer loads every step (`Family.takes_pingpong`). A walk that defers its weighted values takes them so
-    (FlashAttention 3's warp-scheduler barriers: on named barriers at parity with the deferring walk alone,
-    0.998-1.047x a GH200's d128 forward's, M-NA-126); another takes its turns at the pair's first
+    (`Family.meeting`, `mosaic.Turns`): only when pinned (`Tiles.turns is True`) on a family whose
+    producer loads every step (`Family.takes_pingpong`). A deferring walk runs without paired turns by
+    default and takes them in pairs when pinned; another takes its turns at the pair's first
     (`Family.turn`)."""
-    return tiles.turns is not False and tiles.consumers == 2 and family.takes_pingpong
+    return tiles.turns is True and tiles.consumers == 2 and family.takes_pingpong
 
 
 def turn_barriers(family: mosaic.Family, tiles: Tiles, *, deferred: bool, interpret: bool):

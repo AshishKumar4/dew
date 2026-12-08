@@ -673,14 +673,16 @@ class MosaicForward(_Mainloop[Tiles]):
         128 at width 128 defers, faster than taking turns alone (M-NA-91: 1.26 and 1.20 FA3's time against
         1.35 and 1.33, causal and full); its 64 x 256 at width 64 holds two weights tiles and its logits
         beside its sums, past 240 (ptxas spilled 192 bytes), and does not. A call its spans bound
-        (`KeySpans.form` "spans") does not either: a query tile of it may walk no key tile (a block of its
-        padding rows), which a deferring walk cannot (`_defers_beyond_its_walks`)."""
+        (`KeySpans.form` "spans") or reading values from the key slot (`reads_key_slot`) does not either:
+        a spanned query tile may walk no key tile (`_defers_beyond_its_walks`), and a borrowed-key walk reads
+        its value slice from the key slot within the same step (`_launch_legal`)."""
         if (config.ahead is not None or config.natural_form or scopes_products(family)
-                or ba.arguments.get("drop") is not None or self.form == "spans"):
+                or ba.arguments.get("drop") is not None or self.form == "spans"
+                or self.reads_key_slot(family)):
             return config
-        if ring_stages(family, config, self.keys) < 3:
-            # Its values' slot is held a step longer: two slots left the ring refilling behind the walk (a
-            # GH200's 64 x 64 at width 256 on two stages ran 1.84 FA3's time deferred, 1.34 not, M-NA-94).
+        if ring_stages(family, config, self.keys) < 2:
+            # A deferring walk holds two ring slots (the previous step's values beside the next step's keys):
+            # a single-slot walk has no second stage to overlap.
             return config
         deferring = dataclasses.replace(config, ahead=True)
         ahead = self._ahead(ba, deferring, target)

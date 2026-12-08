@@ -515,3 +515,49 @@ def test_a_two_sided_window_keeps_its_neighbours_and_no_wrapped_distance(dtype, 
     wraps."""
     found = windowed(jnp.asarray(query, dtype), jnp.asarray(key, dtype), 2, causal=False)
     assert bool(found) == kept
+
+
+def test_document_runs_search_unrolled_on_gpu_and_sorted_on_cpu():
+    """Row 15740: `_runs` uses unrolled binary search on GPU (`generation.by_trips`, avoiding CUB
+    sort-pairs and scatter command-buffer splits) while keeping `method='sort'` on CPU, matching an
+    independent document mask across packed, interleaved, asymmetric, and missing-document IDs."""
+    from reference_error import equations
+
+    from dew.nn import programs
+
+    def lowered_sorts(jaxpr, platform: str) -> int:
+        total = 0
+        for eqn in equations(jaxpr, platform=platform):
+            if eqn.primitive is jax.lax.sort_p:
+                total += 1
+            elif (expanded := programs.high_expansion(eqn)) is not None:
+                total += lowered_sorts(expanded, platform)
+        return total
+
+    interleaved = np.asarray([[2, 1, 2, 0, 1, 3, 0, 3], [1, 1, 2, 2, 3, 3, 0, 0]], np.int32)
+    traced = jax.make_jaxpr(lambda segs: template.spans(8, 8, 2, causal=True, segment_ids=segs))(
+        jnp.asarray(interleaved))
+    cuda_sorts = lowered_sorts(traced.jaxpr, "cuda")
+    cpu_sorts = lowered_sorts(traced.jaxpr, "cpu")
+    assert cuda_sorts == 1, cuda_sorts
+    assert cpu_sorts > cuda_sorts, (cuda_sorts, cpu_sorts)
+
+    cross_keys = np.asarray([[1, 1, 2, 2, 3, 3, 0, 0], [1, 2, 2, 4, 4, 4, 0, 0]], np.int32)
+    cross_queries = np.asarray([[2, 9, 1, 0, 3, 2, 5, 1], [4, 0, 3, 1, 2, 9, 4, 0]], np.int32)
+    causal_tri = np.arange(8)[None, None, :] <= np.arange(8)[None, :, None]
+    for segs, q_arr, k_arr, is_causal in (
+            (jnp.asarray(interleaved), interleaved, interleaved, True),
+            (jnp.asarray(interleaved), interleaved, interleaved, False),
+            (CrossDocuments(jnp.asarray(cross_queries), jnp.asarray(cross_keys)),
+             cross_queries, cross_keys, False)):
+        got = template.spans(8, 8, 2, causal=is_causal, segment_ids=segs)
+        same_doc = (q_arr[:, :, None] == k_arr[:, None, :]) & (q_arr[:, :, None] != 0)
+        any_key = same_doc.any(axis=-1)
+        first_k = np.where(any_key, same_doc.argmax(axis=-1), 0)
+        last_k = np.where(any_key, 8 - same_doc[:, :, ::-1].argmax(axis=-1), 0)
+        expected_end = (np.where(any_key, np.minimum(np.arange(8)[None, :] + 1, last_k), 0)
+                        if is_causal else last_k)
+        np.testing.assert_array_equal(np.asarray(got.start), first_k)
+        np.testing.assert_array_equal(np.asarray(got.end), expected_end)
+        expected = same_doc & causal_tri if is_causal else same_doc
+        np.testing.assert_array_equal(np.asarray(template.dense(got)), expected)

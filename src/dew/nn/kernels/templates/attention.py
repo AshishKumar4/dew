@@ -197,19 +197,24 @@ def _runs(query_ids: jax.Array | None, key_ids: jax.Array | None, batch: int, qu
         order = jnp.broadcast_to(jnp.arange(keys, dtype=jnp.int32)[None, :], (batch, keys))
         return order, jnp.zeros((batch, queries), jnp.int32), jnp.full((batch, queries), keys, jnp.int32)
 
-    def row(wanted, held):
-        order = jnp.argsort(held, stable=True)
-        ordered = held[order]
-        # Each search one sort of the keys' and queries' ids together, no loop: a loop's log2(K) trips ran
-        # as a GPU launch each (M-DD-10: a speculative verify of 4 queries over 4096 keys 284 us against its
-        # 22 us attention), and unrolled, their gathers chained into `_searched`'s unrolled steps, which
-        # XLA:CPU took past four minutes to compile a decode step over a paged pool (tests/test_kv_cache.py's
-        # greedy decodes, red at ce05446f953; either unrolled alone, or this sort, 15 to 30 s).
-        return (order.astype(jnp.int32),
-                jnp.searchsorted(ordered, wanted, side="left", method="sort").astype(jnp.int32),
-                jnp.searchsorted(ordered, wanted, side="right", method="sort").astype(jnp.int32))
+    order = jnp.argsort(key_ids, axis=1, stable=True)
+    ordered = jnp.take_along_axis(key_ids, order, axis=1)
 
-    return jax.vmap(row)(query_ids, key_ids)
+    def searches(*, launched: bool):
+        # Unrolled binary search into one fused elementwise kernel where loop trips are GPU launches
+        # (`generation.by_trips`, avoiding CUB sort + scatter command-buffer breaks on every layer,
+        # row 15740); `method="sort"` elsewhere so XLA:CPU avoids chaining unrolled gathers into
+        # `_searched` (tests/test_kv_cache.py's greedy decodes).
+        method = "scan_unrolled" if launched else "sort"
+
+        def row(keys_sorted, wanted):
+            return (jnp.searchsorted(keys_sorted, wanted, side="left", method=method).astype(jnp.int32),
+                    jnp.searchsorted(keys_sorted, wanted, side="right", method=method).astype(jnp.int32))
+
+        return lambda: jax.vmap(row)(ordered, query_ids)
+
+    lo, hi = generation.by_trips(searches)
+    return order.astype(jnp.int32), lo, hi
 
 
 def _indexed(order: jax.Array, at: jax.Array, fill: int) -> jax.Array:

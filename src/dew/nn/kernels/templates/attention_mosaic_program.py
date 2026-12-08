@@ -327,8 +327,8 @@ class Tiles:
     """Its logits issued a step ahead (`logits_ahead`): where they can by default, never where False."""
     turns: bool | None = None
     """Its consumers' turns (`Family.turn`): where it issues none ahead by default, else as pinned; a
-    deferring walk's in pairs unless pinned False (`attention_mosaic_forward.pairs_turns`, FlashAttention 3's
-    warp-scheduler barriers)."""
+    deferring walk runs without paired turns by default and takes them in pairs when pinned True
+    (`attention_mosaic_forward.pairs_turns`)."""
     persistent: bool | None = None
     """A program a multiprocessor walking its query tiles in turn (`attention_mosaic_launch._persisted`)
     wherever its walk takes it (`attention_mosaic_launch.persists`) by default, never where False."""
