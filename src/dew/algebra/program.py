@@ -13,6 +13,7 @@ import dataclasses
 import functools
 import itertools
 import math
+import threading
 import time
 import weakref
 from collections.abc import Callable, Collection, Hashable, Iterable, Iterator, Mapping, Sequence
@@ -188,8 +189,71 @@ def _holds_retained_object(value) -> bool:
     return contains(value)
 
 
+_SCOPES_HELD = 64
+"""How many structurally safe scopes `_scope_for` holds, the least recently made dropped past it."""
+
+_SCOPES: collections.OrderedDict[_Scope, _Scope] = collections.OrderedDict()
+"""Each structurally safe scope (`_Scope.structural_safe`) by its keys, so every body entered under one
+context (each manual mesh's body made a scope of its own) takes one scope, its context walked once. A scope
+whose context holds an array or an identity-pinned object is never held: holding it would keep that
+alive."""
+
+
 def _scope_for(accurate: bool, saturation: engine.Saturation, kernels: bool) -> _Scope:
-    """Compute derivation and kernel-choice keys once for the current trace and mesh context."""
+    """Compute derivation and kernel-choice keys once for the current trace and mesh context: a scope alike in
+    every key the one held for them (`_SCOPES`)."""
+    made = _scope_of(accurate, saturation, kernels)
+    if not kernels:
+        return made
+    with _HOLDING:
+        held = _SCOPES.get(made)
+        if held is not None:
+            _SCOPES.move_to_end(made)
+            return held
+    if made.structural_safe:
+        with _HOLDING:
+            _SCOPES[made] = made
+            if len(_SCOPES) > _SCOPES_HELD:
+                _SCOPES.popitem(last=False)
+    return made
+
+
+_HOLDING = threading.Lock()
+"""The lock `_SCOPES` and `_MAPPED` are read and written under: compiles trace on several threads."""
+
+_MAPPED: collections.OrderedDict[Hashable, _Scope] = collections.OrderedDict()
+"""Each manual mesh's body's scope (`_mapped_scope`) by the context it is entered in: the enclosing scope and
+what `_entering` enters from it (the map's equation's interned context, its mesh, its newly manual axes and
+its variance check), so a step's every map of one mesh from one scope takes one scope, made once."""
+
+
+def _mapped_scope(enclosing: _Scope | None, mapping: jcore.JaxprEqn, accurate: bool,
+                  saturation: engine.Saturation, kernels: bool) -> _Scope:
+    """The scope of `mapping`'s body (a manual mesh's map), called in the context `_entering` enters it in:
+    `_scope_for`'s there, held by that context (`_MAPPED`), which the enclosing scope and the map's own
+    entries determine; a structurally unsafe one (`_Scope.structural_safe`) made anew each time, never
+    held."""
+    if enclosing is None or not enclosing.structural_safe:
+        return _scope_for(accurate, saturation, kernels)
+    params = mapping.params
+    key = (enclosing, accurate, saturation, kernels, mapping.ctx, params["mesh"], params["newly_manual_axes"],
+           params["check_vma"])
+    with _HOLDING:
+        held = _MAPPED.get(key)
+        if held is not None:
+            _MAPPED.move_to_end(key)
+            return held
+    made = _scope_for(accurate, saturation, kernels)
+    if kernels and made.structural_safe:
+        with _HOLDING:
+            _MAPPED[key] = made
+            if len(_MAPPED) > _SCOPES_HELD:
+                _MAPPED.popitem(last=False)
+    return made
+
+
+def _scope_of(accurate: bool, saturation: engine.Saturation, kernels: bool) -> _Scope:
+    """The scope of the current trace and mesh context (`_scope_for`), made anew."""
     deriving = _deriving(accurate, saturation)
     if not kernels:
         return _Scope(deriving, None, None)
@@ -309,7 +373,9 @@ def _windowed(jaxpr: jcore.Jaxpr, accurate: bool, saturation: engine.Saturation,
     windows = _window_clusters(jaxpr, post_ad=fusion.LOWERED_AS_REWRITTEN.get())
     deriving = ((_deriving(accurate, saturation) if _deriving_key is None else _deriving_key)
                 if windows else None)
-    held = fusion.proven_ranges(jaxpr) if windows else None
+    # The facts the windows read (`_declared`: their inputs and their equations' values) and nothing else.
+    held = (fusion.proven_ranges(jaxpr, {var for window, _, origins in windows
+                                         for var in (*window.invars, *origins)}) if windows else None)
     for window, yielded, origins in windows:
         began = time.perf_counter()
         done, reused = _derived(window, accurate, saturation, deriving, _declared(window, held, origins))
@@ -871,16 +937,18 @@ def _entry(equation: jcore.JaxprEqn) -> str | None:
     return "opened" if _opening(equation) is not None else None
 
 
-def _entered(equation: jcore.JaxprEqn, region: Callable[[jcore.Jaxpr, int, bool, bool], jcore.Jaxpr],
+def _entered(equation: jcore.JaxprEqn,
+             region: Callable[[jcore.Jaxpr, int, bool, jcore.JaxprEqn | None], jcore.Jaxpr],
              opened: Callable[[jcore.Jaxpr, int], jcore.Jaxpr]) -> dict:
     """`equation`'s parameters with each body the pass enters (`_entry`) rebuilt, in the context it enters
     them in (`_entering`), one slot at a time in the order `with_bodies` reads them, each by its slot's
     number among them (one body two slots hold, two numbers): one the pass rewrites as a region of its own by
-    `region(body, number, cleaned, mapped)` (`cleaned`: its caller's dead-code elimination entered it,
-    `_read`; `mapped`: a manual mesh's, its scope its own), where the pass rewrites it at all (`_rewritable`,
-    else kept as it is); an opened Algebra span's by `opened(body, number)`, its math left to the region it
-    opens into (`_opened`). The parameters themselves for an opaque leaf. The one dispatch the pass's rewrite
-    (`_within`) and a search's walk of its bodies (`fused_bodies`) enter bodies by."""
+    `region(body, number, cleaned, mapping)` (`cleaned`: its caller's dead-code elimination entered it,
+    `_read`; `mapping`: `equation` where it is a manual mesh's map, its body's scope its own, else None),
+    where the pass rewrites it at all (`_rewritable`, else kept as it is); an opened Algebra span's by
+    `opened(body, number)`, its math left to the region it opens into (`_opened`). The parameters themselves
+    for an opaque leaf. The one dispatch the pass's rewrite (`_within`) and a search's walk of its bodies
+    (`fused_bodies`) enter bodies by."""
     entry = _entry(equation)
     if entry is None:
         return equation.params
@@ -891,7 +959,8 @@ def _entered(equation: jcore.JaxprEqn, region: Callable[[jcore.Jaxpr, int, bool,
         number = next(slots)
         if entry == "opened":
             return opened(body, number)
-        return region(body, number, cleaned, entry == "mapped") if _rewritable(body) else body
+        mapping = equation if entry == "mapped" else None
+        return region(body, number, cleaned, mapping) if _rewritable(body) else body
 
     with _entering(equation, entry):
         return with_bodies(equation.params, entered)
@@ -928,7 +997,8 @@ def fused_bodies[Weighed](jaxpr: jcore.Jaxpr,
                      else None)
         runs = None if platform is None or platforms is None else platform_branch(platforms, platform)
 
-        def region(inner: jcore.Jaxpr, number: int, cleaned: bool, _mapped: bool) -> jcore.Jaxpr:
+        def region(inner: jcore.Jaxpr, number: int, cleaned: bool, _mapping: jcore.JaxprEqn | None
+                   ) -> jcore.Jaxpr:
             if runs is None or number == runs:
                 walk(inner, (*path, (equation.primitive.name, place, number)), cleaned=cleaned, own=True)
             return inner
@@ -969,8 +1039,8 @@ def _within(jaxpr: jcore.Jaxpr, accurate: bool, saturation: engine.Saturation, k
     equations = []
     # A region's body rewritten in place (a manual mesh's in its own scope, `_entered`), an opened Algebra
     # span's own bodies rewritten, its math left to the region it opens into (`_opened`).
-    def region(body: jcore.Jaxpr, _number: int, cleaned: bool, mapped: bool) -> jcore.Jaxpr:
-        scope = None if mapped else _scope
+    def region(body: jcore.Jaxpr, _number: int, cleaned: bool, mapping: jcore.JaxprEqn | None) -> jcore.Jaxpr:
+        scope = _scope if mapping is None else _mapped_scope(_scope, mapping, accurate, saturation, kernels)
         return _closed(body, accurate, saturation, kernels, _cleaned=cleaned, _scope=scope)
 
     def opened(body: jcore.Jaxpr, _number: int) -> jcore.Jaxpr:
