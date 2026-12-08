@@ -217,6 +217,11 @@ def _check_reads(model: nn.Module) -> None:
     refuse_without_logits(model, "LMObjective")
 
 
+def _streamed_depths(model: nn.Module) -> bool:
+    """Say whether the prediction depths carry their own residual streams (`DecoderTraining`)."""
+    return isinstance(model, DecoderTraining) and model.mtp_hyper_connections is not None
+
+
 def _check_terms(model: nn.Module, *, mtp_weight: float | None, z_loss: float) -> None:
     """Refuse a weight the term it scales cannot carry.
 
@@ -1052,8 +1057,7 @@ class TokenScorer(HeadedObjective[Ratio | RoutedStatistics, Variables]):
                 replay["routed"] = jnp.asarray(covered, bool)[:, :-finals]
         collections = [name for name, asked in ((ROUTER_COLLECTION, routing), (QK, qk_stats),
                        (INDEXER_COLLECTION, indexer), (INSPECTED, watched), (NVFP4_AMAX, amax)) if asked]
-        stream_depth = depths and isinstance(self.model, DecoderTraining) and (
-            self.model.mtp_hyper_connections is not None)
+        stream_depth = depths and _streamed_depths(self.model)
         opened = [*collections, *(['prediction_inputs'] if stream_depth else []), *([EXITS] if exits else [])]
         adaptation = self.adaptation
         if adaptation is not None and adaptation.layers:

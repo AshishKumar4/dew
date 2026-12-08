@@ -40,6 +40,7 @@ from dew.optim import (
 from dew.optim_schedules import learning_rate, rates_of
 from tools.muonclip_reference import clip_scale
 
+
 def in_forms(solver: optax.GradientTransformation, forms: str, dtypes=None) -> optax.GradientTransformation:
     """`solver` whose update traces under numerics in `forms` (`generation.run_precision`), as a run's
     step traces its optimizer's, at `dtypes` where given (a float64 truth's)."""

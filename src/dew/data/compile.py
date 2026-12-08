@@ -1431,12 +1431,14 @@ def _held_steps(pipeline: Pipeline) -> tuple[HostStep, ...]:
     return host
 
 
-def _phase_batches(source: Phases, index: int, phase: _Staged, *, steps: int | None, budget: int | None,
-                   tokens: bool) -> int | None:
-    """The batches phase `index` of `source` reads, which automatic loading sizes its workers for
-    (`Loading.resolved`): of a run of `steps`, its own steps on the step clock, else the run's; of a run of
-    `budget` tokens, its own span of them on the token clock (`tokens`), else the run's, over the most a
-    batch of it holds (`_run_batches`)."""
+def _phase_loader(source: Phases, index: int, phase: _Staged, packed: tuple[Coordinated, ...], *,
+                  host: tuple[HostStep, ...], resume: DataResume, chooser: Chooser, steps: int | None,
+                  budget: int | None, tokens: bool) -> Loader:
+    """Phase `index` of `source` staged as `phase`, compiled (`_compiled`) at the batches it reads, its own
+    fields and device steps among the run's (`Loader.phases`). Those batches, which automatic loading sizes
+    its workers for (`Loading.resolved`), are of a run of `steps` its own steps on the step clock, else the
+    run's; of a run of `budget` tokens its own span of them on the token clock (`tokens`), else the run's,
+    over the most a batch of it holds (`_run_batches`)."""
     start = (source.ends[index - 1] if index else 0) or 0
     until = source.ends[index]
 
@@ -1444,11 +1446,11 @@ def _phase_batches(source: Phases, index: int, phase: _Staged, *, steps: int | N
         return max(0, (length if until is None else min(until, length)) - start)
 
     if steps is not None:
-        return steps if tokens else span(steps)
-    if budget is None:
-        return None
-    return _run_batches(phase, steps=None, examples=None, epochs=None,
-                        tokens=span(budget) if tokens else budget)
+        batches = steps if tokens else span(steps)
+    else:
+        batches = None if budget is None else _run_batches(phase, steps=None, examples=None, epochs=None,
+                                                           tokens=span(budget) if tokens else budget)
+    return _compiled(phase, packed, host=host, resume=resume, chooser=chooser, batches=batches)
 
 
 def _consumed_by(phase: _Staged, pipeline: Pipeline, records: int, key: _OrderKeys,
@@ -1581,9 +1583,8 @@ def _compile_phases(
         `_stamped`)."""
         continued = _continued(source.pipelines[index], consumed, ordered)
         alone = validation if index == 0 else None
-        # A phase that reads its corpora from their start (`continued` the phase as written) with no
-        # validation beside it binds its measure; one continued past an earlier phase is measured as it
-        # continues (row 6713: each phase was measured twice, both copies of a memory read held at peak).
+        # A phase read from its corpora's start with no validation beside it binds its measure; one continued
+        # past an earlier phase is measured as it continues (row 6713: each phase was measured twice).
         fresh = measured is not None and continued is source.pipelines[index] and alone is None
         phase = _staged(continued._then(*train.stages), alone, objective=objective, read=read,
                         provision=provision, loading=loading, seed=seed, rejections=rejections, widths=widths,
@@ -1602,12 +1603,8 @@ def _compile_phases(
     # Every phase declares the most documents a window of any phase holds, so the run steps one program.
     packed = _coordinated(*(phase.train for phase, _ in staged))
 
-    def loader_of(index: int, phase: _Staged) -> Loader:
-        """Phase `index` staged as `phase`, compiled (`_compiled`) at the batches it reads (`_phase_batches`),
-        its own fields and device steps among the run's (`Loader.phases`)."""
-        batches = _phase_batches(source, index, phase, steps=steps, budget=budget, tokens=tokens)
-        return _compiled(phase, packed, host=host, resume=resume, chooser=chooser, batches=batches)
-
+    loader_of = functools.partial(_phase_loader, source, packed=packed, host=host, resume=resume,
+                                  chooser=chooser, steps=steps, budget=budget, tokens=tokens)
     built = [(loader_of(index, phase), end) for index, (phase, end) in enumerate(staged)]
 
     # The first phase's reads counted from the start, each later one's as the run reaches it.
