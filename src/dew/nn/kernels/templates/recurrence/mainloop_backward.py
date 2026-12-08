@@ -393,7 +393,8 @@ def _grouped_read_gradients(run, dy, leaving):
     """mamba_ssm's group-major SSD read adjoints on the walk's saved boundaries (`_grouped_takes`): dB and dC
     in separate grouped programs (`mamba_ssd.grouped_read_grads`), then their shared d(C Bᵀ) products added.
     The chunks are contiguous (one unpacked sequence); the state planes stay split, no residual joined before
-    its bf16 product; only the scalar dA reads the boundary trace and the compensated natural-log prefix."""
+    its bf16 product; every product reads the compensated natural-log prefix, and the boundary trace's
+    reduction is the scalar dA's alone."""
     from dew.nn.kernels import mamba_ssd
 
     call = run.call
