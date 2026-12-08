@@ -415,7 +415,7 @@ class Assignment:
         outer = self.instructions[inside[0]]
         return ran[(self.computation_of[outer.id], outer.name)]
 
-    def viewed_name(self, instruction, index: tuple[int, ...] = ()) -> str | None:
+    def viewed_names(self, instruction, index: tuple[int, ...] = ()) -> tuple[str, ...]:
         """The checkpoint names the value `instruction` makes at `index` (its whole output, or one element of
         its tuple) carries on the views of it that move no byte, where its maker states none: the getter of
         that element, a bitcast reading the value, or the parameter a fusion or an async call binds it to,
@@ -423,7 +423,7 @@ class Assignment:
         Mosaic and cuBLAS calls' outputs, named on their getters, bitcasts and fused parameters alone: read
         unnamed, a rung keeping them priced to drop them). Every such name, joined: a value two views name
         otherwise is kept by a rung keeping either (`RecomputeStatement.drops`), so its bytes are never
-        credited to a rung dropping only one of them; None where none names it."""
+        credited to a rung dropping only one of them; none where none names it."""
         names: set[str] = set()
         seen: set[int] = set()
         pending = [(instruction, tuple(index))]
@@ -444,10 +444,9 @@ class Assignment:
                     view = None
                 if view is None:
                     continue
-                if found := view.frontend_attributes.map.get("checkpoint_name"):
-                    names.update(found.split(","))
+                names.update(_names(view.frontend_attributes.map.get("checkpoint_name")))
                 pending.append((view, ()))
-        return ",".join(sorted(names)) or None
+        return tuple(sorted(names))
 
     def parameter(self, fusion, slot: int) -> int:
         """The id of `fusion`'s fused computation's parameter its operand `slot` binds, each computation's
@@ -473,10 +472,9 @@ class Assignment:
         if shape.tuple_shapes:
             return None
         metadata = instruction.metadata
-        # The defining instruction's name, where it names the element defined (`_names_output`): a tuple
-        # call's names its result alone, an unknown call's none of its elements.
-        own = (instruction.frontend_attributes.map.get("checkpoint_name")
-               if _names_output(instruction, index) else None)
+        # The defining instruction's name, where it names the element defined (`_result_name`): a tuple
+        # call's names its result alone, an op of several results each by its own (`RESULT_NAMES`).
+        own = _result_name(instruction, index)
         # A loop's state element: the row its body writes into it, named and scoped as that row, and the
         # stack it is where the loop writes it alone (`_Loops.row`).
         if self.loops is None:
@@ -493,15 +491,12 @@ class Assignment:
         for position in aliased:
             dims = _union_dims(dims, _at(self.descended.get(position.instruction_id), position.shape_index))
         row = self.loops.row(instruction, index, aliased)
-        named = own or (None if row is None else row.name)
+        named = own or (() if row is None else row.names)
         scoped = None if own else row
-        made, within, getter = _maker(instruction, index, self.instructions, self.computations)
-        if not named and getter is not None:
-            named = getter.frontend_attributes.map.get("checkpoint_name")
-        if not named and _names_output(made, within):
-            named = made.frontend_attributes.map.get("checkpoint_name")
+        made, within, passed, _ = _maker(instruction, index, self.instructions, self.computations)
+        named = named or passed or _result_name(made, within)
         if not named and len(index) <= 1:
-            named = self.viewed_name(instruction, index)
+            named = self.viewed_names(instruction, index)
         # A stack's op is the row its loop writes, which its rung's scope names, however the stack is
         # assigned (row 12463: read as the loop's or its initializer's, a scanned decoder's stacks lay in no
         # rung's scope, so no remat was priced to drop them; train 1474's P-F3).
@@ -510,7 +505,7 @@ class Assignment:
                 "dtype": self.types.values_by_number[shape.element_type].name.lower(), "kind": kind,
                 "instruction": instruction.name, "op_name": op_name,
                 "source": f"{metadata.source_file}:{metadata.source_line}",
-                "names": tuple(named.split(",")) if named else (),
+                "names": named,
                 "parameter": self.parameters.get(allocation),
                 "role": _role(made, within),
                 "dims": tuple(None for _ in shape.dimensions) if dims is None else tuple(dims),
@@ -597,11 +592,11 @@ def _maker(instruction, index: tuple[int, ...], instructions,
     fuse does: a gemm's fusion, its cuBLAS call and the workspace it holds; a dynamic-slice fusion's root,
     `tuple(updated, get-tuple-element(cublas_call, workspace))`, XLA's
     `dynamic_slice_fusion_rewriter_v2.cc` `CreateFusionBody`); `instruction` itself at `index` for any
-    other. Beside them, the nearest get-tuple-element the walk passed that names the value it selects whole
-    (a `checkpoint_name` on it, its result the output itself), whose name is that value's own where its
-    maker's names its tuple (`_names_output`), or None."""
+    other. Beside them, the names of the nearest instruction the walk passed that names the value it selects
+    whole, that value's own where its maker's names its whole tuple, with that instruction (`_projected`),
+    none and None where none does."""
     if instruction.opcode != "fusion":
-        return instruction, index, None
+        return instruction, index, (), None
     return _projected(instructions[computations[instruction.called_computation_ids[0]].root_id], index,
                       instructions, computations, entered=frozenset({"fusion"}))
 
@@ -609,24 +604,28 @@ def _maker(instruction, index: tuple[int, ...], instructions,
 def _projected(made, index: tuple[int, ...], instructions, computations, *, entered: frozenset[str]):
     """The instruction making element `index` of `made`'s output, through tuples, get-tuple-elements and the
     called computations of the ops `entered` names, with where in its own output the element is, and the
-    nearest instruction passed that names the value it selects whole, a get-tuple-element or an entered
-    call or fusion (`_maker`'s, a stack's row's: `_value_named`)."""
-    getter = None
+    names of the nearest instruction passed that names the value it selects whole with that instruction (a
+    get-tuple-element's own, an entered call's or fusion's of the element it returns, `_result_name`: its
+    output's, or that result's of several), none and None where none does (`_maker`'s, a stack's row's:
+    `_value_named`)."""
+    named: tuple[str, ...] = ()
+    namer = None
     while True:
         if made.opcode in entered and made.called_computation_ids:
-            # A call or fusion that names the value it returns names the element selected whole.
-            if getter is None and _names_output(made, index) and made.frontend_attributes.map.get(
-                    "checkpoint_name"):
-                getter = made
+            # A call or fusion naming the value it returns, or the result selected, names that element whole:
+            # read before its body, whose maker states no name of the call's.
+            if namer is None and (found := _result_name(made, index)):
+                named, namer = found, made
             made = instructions[computations[made.called_computation_ids[0]].root_id]
         elif made.opcode == "tuple" and index:
             made, index = instructions[made.operand_ids[index[0]]], index[1:]
         elif made.opcode == "get-tuple-element":
-            if getter is None and not index and made.frontend_attributes.map.get("checkpoint_name"):
-                getter = made
+            if namer is None and not index and (found := _names(made.frontend_attributes.map.get(
+                    "checkpoint_name"))):
+                named, namer = found, made
             made, index = instructions[made.operand_ids[0]], (made.tuple_index, *index)
         else:
-            return made, index, getter
+            return made, index, named, namer
 
 
 def _cublas(maker) -> bool:
@@ -642,6 +641,33 @@ def _names_output(maker, index: tuple[int, ...]) -> bool:
     it). Any other element of a tuple an instruction makes is named by none of it: a cuBLAS call's 32 MiB
     workspace is no checkpointed value."""
     return not index or (index == (0,) and _cublas(maker))
+
+
+RESULT_NAMES = "checkpoint_result_names"
+"""The frontend attribute naming each result of an instruction of several results (a kernel's custom call,
+a variadic sort's) by its own checkpoint names, a JSON list by result index as `output_dims` lists them,
+each entry the list of that result's names: what JAX's name lowering writes where one op makes several
+values, its one `checkpoint_name` naming them all (row 15751)."""
+
+
+def _names(attribute: str | None) -> tuple[str, ...]:
+    """The checkpoint names an instruction's `checkpoint_name` attribute states, which JAX's lowering joins
+    by commas where several name one value."""
+    return tuple(attribute.split(",")) if attribute else ()
+
+
+def _result_name(maker, index: tuple[int, ...]) -> tuple[str, ...]:
+    """The checkpoint names `maker`'s output at `index` carries: for one element of its results, that
+    result's own where the instruction lists its results' (`RESULT_NAMES`, each a name as written; none
+    where its entry lists none, never its sibling's), else its own names where they name the output
+    (`_names_output`: a cuBLAS call's workspace never); none for none."""
+    attributes = maker.frontend_attributes.map
+    listed = attributes.get(RESULT_NAMES)
+    if listed and len(index) == 1:
+        names = json.loads(listed)
+        if index[0] < len(names):
+            return tuple(names[index[0]])
+    return _names(attributes.get("checkpoint_name")) if _names_output(maker, index) else ()
 
 
 def _role(maker, index: tuple[int, ...]) -> str:
@@ -667,7 +693,7 @@ class _Row(NamedTuple):
     (`LiveBuffer.stack`) where the loop writes it a row a step and reads it nowhere else, and whether the
     buffer is one its loop fills it through (`LiveBuffer.filling`)."""
 
-    name: str | None
+    names: tuple[str, ...]
     scope: str
     stack: tuple[int, int] | None
     filling: bool
@@ -689,7 +715,7 @@ class _Loops:
 
     def __init__(self, module: _Module):
         self.module = module
-        self.written: dict[tuple[int, int, bool], tuple[_Written, str | None, str] | None] = {}
+        self.written: dict[tuple[int, int, bool], tuple[_Written, tuple[str, ...], str] | None] = {}
 
     def row(self, instruction, index: tuple[int, ...], locations) -> _Row | None:
         """The row a loop's body writes into the state element a buffer holds, named and scoped as that row,
@@ -706,7 +732,7 @@ class _Loops:
                  else [])
         loops += [(self.module.instructions[location.instruction_id], location.shape_index[0], False)
                   for location in locations if len(location.shape_index) == 1]
-        named: tuple[_Written, str | None, str] | None = None
+        named: tuple[_Written, tuple[str, ...], str] | None = None
         for loop, element, ran in loops:
             if loop.opcode != "while" or (found := self.loop_named(loop, element, ran=ran)) is None:
                 continue
@@ -717,7 +743,7 @@ class _Loops:
                 return _Row(found[1], found[2], (loop.id, element), filling=not output)
         return None if named is None else _Row(named[1], named[2], None, filling=False)
 
-    def loop_named(self, loop, element: int, *, ran: bool) -> tuple[_Written, str | None, str] | None:
+    def loop_named(self, loop, element: int, *, ran: bool) -> tuple[_Written, tuple[str, ...], str] | None:
         """`_loop_named`'s reading of `loop`'s `element`, with its value's name and scope (`_value_named`),
         made once; None where it reads none."""
         key = (loop.id, element, ran)
@@ -954,21 +980,18 @@ def _flows_to(value, ends: set[tuple[int, int]], module: _Module, *, inward: boo
     return True
 
 
-def _value_named(instruction, instructions, computations) -> tuple[str | None, str]:
+def _value_named(instruction, instructions, computations) -> tuple[tuple[str, ...], str]:
     """The checkpoint name of the value `instruction` makes, and the op that names or makes it: its own,
     else, through tuples, get-tuple-elements, the calls XLA kept and fusions, the nearest instruction
     naming the value whole, or its maker's own (`_projected`), as a buffer it defines is named (a scan's
     row a fusion or a jitted call makes, written into its stack: row 12463). The op is the first of them
     stating one, the instruction's, the naming one's, the maker's: the scope a remat rung reads it by."""
-    made, within, namer = _projected(instruction, (), instructions, computations,
-                                     entered=frozenset({"fusion", "call"}))
-    named = instruction.frontend_attributes.map.get("checkpoint_name")
-    if not named and namer is not None:
-        named = namer.frontend_attributes.map.get("checkpoint_name")
-    if not named and _names_output(made, within):
-        named = made.frontend_attributes.map.get("checkpoint_name")
+    made, within, passed, namer = _projected(instruction, (), instructions, computations,
+                                             entered=frozenset({"fusion", "call"}))
+    named = (_names(instruction.frontend_attributes.map.get("checkpoint_name")) or passed
+             or _result_name(made, within))
     ops = (instruction, *((namer,) if namer is not None else ()), made)
-    return named or None, next((op.metadata.op_name for op in ops if op.metadata.op_name), "")
+    return named, next((op.metadata.op_name for op in ops if op.metadata.op_name), "")
 
 
 def _bitcast_of(instruction, instructions):

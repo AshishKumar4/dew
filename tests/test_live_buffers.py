@@ -89,3 +89,44 @@ def test_a_scans_stack_of_the_batchs_rows_scales_with_them():
     assert stacked and all((0, 0) in buffer.dims[1] for buffer in stacked), stacked
     held = LiveSet.of(compiled, frozenset({(0, 0)}))
     assert held is not None and held.scaled >= sum(buffer.bytes for buffer in stacked)
+
+
+def test_each_result_of_an_op_of_several_is_named_by_its_own_names():
+    """A sort of two results, the second named alone as JAX's name lowering records one result of several
+    (`RESULT_NAMES`, by result index): the element read of it is named, its sibling not, where the sort's
+    own `checkpoint_name` would name both (row 15751: a kernel's outputs read unnamed at no remat), each of
+    its names as written, a comma in one no second name. A call of two results so named, whose body makes
+    them unnamed, names each element read of it by its own, the call's names read before its body's. A cuBLAS
+    call naming its auxiliary result alone leaves its product unnamed, its own name never read for an
+    element its list names none (row 15883)."""
+    from live_buffers_support import instruction_ids, read
+
+    from dew.training.live_buffers import _value_named
+
+    module = module_bytes(
+        "HloModule sorted\n\nless {\n  a = f32[] parameter(0)\n  b = f32[] parameter(1)\n"
+        "  c = f32[] parameter(2)\n  d = f32[] parameter(3)\n"
+        "  ROOT lt = pred[] compare(a, b), direction=LT\n}\n\n"
+        "made {\n  x = f32[8]{0} parameter(0)\n  y = f32[8]{0} parameter(1)\n"
+        "  negated = f32[8]{0} negate(x)\n  raised = f32[8]{0} exponential(y)\n"
+        "  ROOT both = (f32[8]{0}, f32[8]{0}) tuple(negated, raised)\n}\n\n"
+        "ENTRY main {\n  k = f32[8]{0} parameter(0)\n  v = f32[8]{0} parameter(1)\n"
+        "  s = (f32[8]{0}, f32[8]{0}) sort(k, v), dimensions={0}, to_apply=less, "
+        'frontend_attributes={checkpoint_result_names="[[], [\\"values\\", \\"rows,cols\\"]]"}\n'
+        "  keys = f32[8]{0} get-tuple-element(s), index=0\n"
+        "  values = f32[8]{0} get-tuple-element(s), index=1\n"
+        "  called = (f32[8]{0}, f32[8]{0}) call(k, v), to_apply=made, "
+        'frontend_attributes={checkpoint_result_names="[[\\"first\\"], [\\"second\\"]]"}\n'
+        "  first = f32[8]{0} get-tuple-element(called), index=0\n"
+        "  second = f32[8]{0} get-tuple-element(called), index=1\n"
+        "  gemm = (f32[8]{0}, f32[8]{0}, s8[16]{0}) custom-call(k, v), custom_call_target=\"__cublas$gemm\", "
+        'frontend_attributes={checkpoint_name="aux",checkpoint_result_names="[[], [\\"aux\\"], []]"}\n'
+        "  product = f32[8]{0} get-tuple-element(gemm), index=0\n"
+        "  aux = f32[8]{0} get-tuple-element(gemm), index=1\n"
+        "  ROOT t = (f32[8]{0}, f32[8]{0}, f32[8]{0}, f32[8]{0}, f32[8]{0}, f32[8]{0}) "
+        "tuple(keys, values, first, second, product, aux)\n}\n")
+    assignment, by_name = read(empty_assignment(), module), instruction_ids(module)
+    named = {element: _value_named(by_name[element], assignment.instructions, assignment.computations)[0]
+             for element in ("keys", "values", "first", "second", "product", "aux")}
+    assert named == {"keys": (), "values": ("values", "rows,cols"), "first": ("first",),
+                     "second": ("second",), "product": (), "aux": ("aux",)}, named
