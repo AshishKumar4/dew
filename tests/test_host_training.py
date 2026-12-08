@@ -555,6 +555,12 @@ def streaming_model(dtype=None) -> CausalTransformer:
                              max_seq_len=8, dtype=dtype)
 
 
+STREAMING_ADAM = optax.adam(.001)
+"""The Adam the decoders that are compared with no other run train by (`streaming_decoder`): those that
+measure the decoder's needs and those whose fits are refused, so each reads the steps an earlier one
+traced."""
+
+
 def streaming_decoder(layout: Layout | None = None, checkpoints: Checkpoints | None = None,
                       dtype=None, rollout=None, optimizer: optax.GradientTransformation | None = None,
                       split: int | str = "auto", remat: str = "auto") -> Trainer:
@@ -565,7 +571,8 @@ def streaming_decoder(layout: Layout | None = None, checkpoints: Checkpoints | N
     recomputed as `remat` states (`FitPolicy.remat`). Each its own
     Adam's, so two decoders key their steps apart
     (`Trainer._step_key`) and a run compared with another traces its own step; decoders handed one Adam
-    key theirs alike, as a resumed run's and the run it resumes do, and read the step the first traced."""
+    (`STREAMING_ADAM`, a resumed run's and the run it resumes) key theirs alike and read the steps the
+    first traced."""
     return Trainer(LMObjective(streaming_model(dtype), 8, head_chunks=1, ema_decay=None),
                    optax.adam(.001) if optimizer is None else optimizer, key=jax.random.key(6),
                    checkpoints=checkpoints, advanced=TrainerAdvanced(layout=layout, rollout=rollout),
@@ -609,14 +616,14 @@ def streaming_needs() -> tuple[int, int, int]:
     roomy_memory = 80 * 2 ** 30
     limit = allocator_limit(roomy_memory, DEW_SHARE)
     with assumed_on_cpu("sm90"), stand_in_gpus(jax.devices("cpu"), roomy_memory):
-        roomy = streaming_decoder()
+        roomy = streaming_decoder(optimizer=STREAMING_ADAM)
         roomy.fit(streaming_data(), steps=1, log_every=100)
     assert roomy.validation is not None
     (fitted,) = [probe for probe in roomy.plan["probes"] if probe["fits"]]
     state = max(roomy.validation.device_bytes.values())
     with (assumed_on_cpu("sm90"), stand_in_gpus(jax.devices("cpu"), memory_limited_to(state)),
           contextlib.suppress(PlanRefused, LayoutRefused)):
-        held = streaming_decoder()
+        held = streaming_decoder(optimizer=STREAMING_ADAM)
         held.fit(streaming_data(), steps=1, log_every=100)
     choice = held.layout_choice
     assert choice is not None and not choice.held and choice.streamed_headroom is not None, choice
@@ -648,14 +655,16 @@ def test_a_fit_its_devices_hold_only_streamed_trains_as_the_streamed_layout_stat
     from dew.training.planning import PlanRefused
 
     with assumed_on_cpu("sm90"), stand_in_gpus(jax.devices("cpu"), memory_limited_to(streamed_only())):
-        chosen = streaming_decoder()
+        # The chosen run reads the steps the needs' fits traced; the given run, compared with it bit for
+        # bit, traces its own.
+        chosen = streaming_decoder(optimizer=STREAMING_ADAM)
         trained = chosen.fit(streaming_data(), steps=2, log_every=100)
         given = streaming_decoder(Layout(host=("variables",)))
         expected = given.fit(streaming_data(), steps=2, log_every=100)
         # A run that states the device layout, `Layout()` written out, keeps it, refused where its devices
         # do not hold it, never streamed in its place (row 9016: equal to the default, it was read as none
         # stated and streamed).
-        stated = streaming_decoder(Layout())
+        stated = streaming_decoder(Layout(), optimizer=STREAMING_ADAM)
         with pytest.raises(PlanRefused):
             stated.fit(streaming_data(), steps=1, log_every=100)
     # The one plan its devices hold: laid out as the streamed layout states, through its construction.
