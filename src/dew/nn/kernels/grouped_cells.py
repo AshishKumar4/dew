@@ -602,11 +602,6 @@ def _measured() -> dict[Cell, tuple[Timed, ...]]:
     return measured
 
 
-QKV_8B_4B = (('chained', 4096, (1024, 1024, 4096)), ('chained', 2560, (1024, 1024, 8192)))
-"""Llama-3.1-8B's and Qwen3.5-4B's query, key and value input gradient as its receipt timed it chained:
-the launch's form, the features, and its products' widths in the launch's order (the value's, the key's, the
-query's: the reverse pass's, `gemm_route._one_launch`; the 4B's query doubled by its output gate)."""
-
 QKV_CHAINED_TIMED = ("a GH200, CUPTI medians: the query, key and value's bf16 input gradient chained in one "
                      "launch faster than XLA's (cuBLAS's) three products at Llama-3.1-8B's 4 x 3072 rows and "
                      "at Qwen3.5-4B's, and at the 8B's than the template's three products each added in the "

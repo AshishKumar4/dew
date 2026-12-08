@@ -1630,21 +1630,6 @@ def nvfp4_block_finished(lhs: NvFp4Block, matrices: NvFp4Block, group_blocks: ja
                          dense=dense)
 
 
-def nvfp4_quantized_product(lhs: jax.Array, matrix: NvFp4, *, out_dtype,
-                            interpret_on_cpu: bool = False) -> jax.Array:
-    """`lhs · W` of a stored NVFP4 matrix `W` (`NvFp4`) with `lhs` quantized to NVFP4 too, as it is used
-    (`NvFp4Block.quantized`: an inference projection on Blackwell's block-scaled tensor cores, both operands
-    E2M1, row 4519's NVFP4 arm): `nvfp4_block_product` of the rows, padded to whole 128s, and the matrix
-    as one group. Unlike `nvfp4_product` (the rows in bfloat16), the rows round to E2M1 under their own
-    block scales: a run opts in by calling it."""
-    rows = lhs.reshape(-1, lhs.shape[-1])
-    padded = jnp.pad(rows, ((0, -rows.shape[0] % SCALE_DEPTH), (0, 0)))
-    blocks = jnp.asarray([padded.shape[0] // SCALE_DEPTH], jnp.int32)
-    out = nvfp4_block_product(NvFp4Block.quantized(padded), NvFp4Block.of(matrix), blocks,
-                              out_dtype=out_dtype, interpret_on_cpu=interpret_on_cpu)
-    return out[:rows.shape[0]].reshape(*lhs.shape[:-1], out.shape[-1])
-
-
 _CONTRACTED_ROWS = jax.lax.RaggedDotDimensionNumbers(
     dot_dimension_numbers=(([0], [0]), ([], [])), lhs_ragged_dimensions=[0], rhs_group_dimensions=[])
 """A ragged dot over its rows, each group's rows of both operands contracted into the group's matrix: a
