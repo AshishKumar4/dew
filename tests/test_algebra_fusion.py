@@ -533,9 +533,9 @@ def test_a_regions_price_is_read_after_a_restart_in_its_own_context(x64, tmp_pat
     store, each context's its own (the program it writes the first's in that context, the two contexts'
     programs apart); so too in processes making 64-bit arrays, whose 16-bit regions are weighed with x64 off
     (no call naming the template there, which x64 refuses: its group offsets are int32). Row 15691: a
-    trainer's compile keyed no fusion price, so every process weighed its every region again, 72 s a process
-    for a 4B step on a GH200; row 15711: a price's x64 re-asked in the process's setting, not the one its
-    region was weighed in, missed on every restart of an x64 process."""
+    trainer's compile keyed no fusion price, so every process weighed its every region again for a 4B step
+    on a GH200; row 15711: a price's x64 re-asked in the process's setting, not the one its region was
+    weighed in, missed on every restart of an x64 process."""
     import json
 
     from process_support import fresh

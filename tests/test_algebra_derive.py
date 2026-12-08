@@ -153,21 +153,6 @@ def walked_whole(forms: Derived, stepped=None):
     return run
 
 
-def merged_whole(forms: Derived):
-    """The keys walked in two disjoint halves, each from the empty state, their states merged and finished: a
-    function of (q, k, v)."""
-    tiles = KEYS // TILE
-
-    def run(q, k, v):
-        values = operands(q, k, v)
-        first = walked(forms, [tile_of(values, tile) for tile in range(tiles // 2)])
-        second = walked(forms, [tile_of(values, tile) for tile in range(tiles // 2, tiles)])
-        shapes = shaped(tile_of(values, 0))
-        return forms.finish(forms.merge(first, second, values, shapes=shapes), values, shapes=shapes)
-
-    return run
-
-
 def unscaled(q, k, v, rows, keys):
     """A walked sum of local products that takes no rescale: each key's score times its value, summed."""
     del rows, keys

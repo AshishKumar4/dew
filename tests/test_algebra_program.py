@@ -428,7 +428,7 @@ def test_a_body_shared_by_its_call_sites_stays_shared():
     """A model calling one jitted layer eight times, nothing to rewrite: with the pass on the model compiles
     as many programs as it does with the pass off (`dew.telemetry.compiles`), so a model's layers lower and
     compile once, their kernels too, not once a call site (each rebuilt body made a Qwen3.5-4B training
-    step's compile 52 to 487 seconds on an H100)."""
+    step's compile many times longer on an H100)."""
     def model(x, ws):
         for w in ws:
             x = _layer(x, w)
@@ -756,12 +756,6 @@ def test_a_held_body_rewritten_under_another_tile_pin_takes_that_pin():
         with tuning.pinned(pins):
             stepped(jnp.ones(()))
     assert len(traces) == 1, len(traces)
-
-def _scaled_twice(s, q_pos, k_pos, a, b):
-    """A score hook the pass rewrites: two bounded scales of the bounded logits summed (the magnitudes the
-    pass's reordering reads), one product of their sum."""
-    capped = jnp.tanh(s)
-    return capped * jnp.tanh(a) + capped * jnp.tanh(b)
 
 
 def _mapped_over_rows(program, specs, devices: int = 2):

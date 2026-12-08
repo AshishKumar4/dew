@@ -21,26 +21,9 @@ def jax_attention(*, causal: bool):
     return attend
 
 
-def flax_attention(*, causal: bool, wide: bool = True):
-    """Flax's attention as a Flax model writes it, its causal mask built from the rows, its softmax in
-    float32 where `wide` (`force_fp32_for_softmax`, the kernels' arithmetic) and Flax's default, the
-    operands' dtype, else."""
-    from flax import linen as nn
-
-    def attend(q, k, v):
-        mask = nn.make_causal_mask(jnp.ones(q.shape[:2])) if causal else None
-        return nn.dot_product_attention(q, k, v, mask=mask, force_fp32_for_softmax=wide)
-    return attend
-
-
 SPELLINGS = {"jax.nn causal, grouped": (jax_attention(causal=True), 2, True),
              "jax.nn, grouped": (jax_attention(causal=False), 2, False)}
 """Each plain program's attention, its key heads over 4 query heads, and whether it is causal."""
-
-FLAX_SPELLINGS = {"softmax in bfloat16": False, "probabilities in float32": True}
-"""Flax's attention, its softmax in its operands' bfloat16 (Flax's default) or in float32
-(`force_fp32_for_softmax`), each different arithmetic from Dew's call: the one a softmax no kernel of Dew's
-takes, the other the float32 probabilities carried into the value product unrounded (row 4860)."""
 
 
 def _routes(choice: str, trace) -> list[str]:
@@ -1327,42 +1310,6 @@ def test_recurrence_recognition_guards_range_tracers_tokens_and_training_vjp():
             lambda *a: (lambda p, pull: (p, pull(p)))(*jax.vjp(dew.jit(bf16_per_key_gla_scan), *a)),
             *gla_shapes)
         assert vjp_out[1].shape == (seq, batch, hv, dv) and len(vjp_grads) == len(gla_shapes)
-
-
-def _scan_bf16_state_init(step):
-    """Return a bounded GDN scan whose fp32 state initializer is losslessly widened from bf16."""
-    def scan_fn(state, q, k, v, g, beta):
-        s_in = _bounded_box(state, 0.125).astype(q.dtype).astype(jnp.float32)
-        return jax.lax.scan(step, s_in, (_bounded_box(q, 0.125), _bounded_box(k, 0.125), _bounded_box(v),
-                                         jnp.minimum(g, 0.0), jax.nn.sigmoid(beta)))
-    return scan_fn
-
-
-@jax.jit
-def forced_fla_delta(state, q, k, v, g, beta):
-    from dew.nn.kernels import recurrence, recurrence_chunk
-
-    return recurrence_chunk.chunk(
-        recurrence.Hooks(decay="scalar", delta=True),
-        recurrence_chunk.Chunk(
-            state=state, query=jnp.swapaxes(q, 0, 1), key=jnp.swapaxes(k, 0, 1),
-            value=jnp.swapaxes(v, 0, 1), log_decay=jnp.swapaxes(g, 0, 1),
-            beta=jnp.swapaxes(jax.nn.sigmoid(beta), 0, 1)), dtype=jnp.bfloat16)
-
-
-def _assert_fla_cancel_preserved(scan_fn, state, q, k, v, g, beta, *, token_idx: int, expected: float,
-                                 fla_expected: float = 0.0):
-    """Assert direct forced FLA rounds `token_idx` to `fla_expected` while `dew.jit(scan_fn)` preserves
-    exact cancellation matching `jax.jit(scan_fn)` bit-for-bit."""
-    with generation.chosen(gated_delta_rule="fla"):
-        fla_out, _ = forced_fla_delta(state, q, k, v, g, beta)
-        assert float(np.asarray(fla_out, np.float32)[0, token_idx, 0, 0]) == fla_expected
-        recognized, written, _ = recurrence_programs(scan_fn)
-        ref_fin, ref_out = written(state, q, k, v, g, beta)
-        got_fin, got_out = recognized(state, q, k, v, g, beta)
-        np.testing.assert_array_equal(np.asarray(got_fin), np.asarray(ref_fin))
-        np.testing.assert_array_equal(np.asarray(got_out, np.float32), np.asarray(ref_out, np.float32))
-        assert float(np.asarray(got_out, np.float32)[token_idx, 0, 0, 0]) == expected
 
 
 def test_a_region_traced_again_under_an_explicit_mesh_keeps_its_operands_shardings():

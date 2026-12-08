@@ -401,25 +401,35 @@ def admits(function: Callable, operands: tuple[jax.ShapeDtypeStruct, ...], cases
     from dew.nn.kernels import options
 
     truth = options.owned_program(function if truth is None else truth)
-    # What no candidate changes at a draw, its values, its reference's and its truth's, computed once for
-    # every candidate held against that reference (`error.choose` asks of each in turn).
-    fixed: dict[tuple[Callable, str, int], tuple] = {}
+    # What no candidate changes at a draw: its values and its truth's, computed once whatever reference a
+    # candidate is held against, and each reference's value, once for every candidate held against it
+    # (`error.choose` asks of each in turn).
+    fixed: dict[tuple[str, int], tuple] = {}
+    referenced: dict[tuple[Callable, str, int], object] = {}
+    # Each form compiled once, however many forms it is held against or held as the reference of: under
+    # the accurate numerics `error.choose` holds each admitted candidate against every other.
+    compiled: dict[Callable, Callable] = {}
+
+    def program(form: Callable) -> Callable:
+        if (held := compiled.get(form)) is None:
+            held = compiled[form] = options.owned_program(form)
+        return held
 
     def admitted(candidate: Callable, reference: Callable) -> bool:
-        ours, theirs = options.owned_program(candidate), options.owned_program(reference)
+        ours, theirs = program(candidate), program(reference)
 
         # Each form computed as it is: the pass off, as the gate holds it for a reference and the truth.
         def judged(family: str, drawn: Draw) -> Callable[[int], tuple]:
             def draw(seed: int):
-                if (found := fixed.get((reference, family, seed))) is None:
+                if (found := fixed.get((family, seed))) is None:
                     values = drawn(seed, operands)
-                    with algebra.passes(on=False):
-                        other = theirs(*values)
-                        with jax.enable_x64(new_val=True):
-                            true = truth(*map(_widened, values))
-                    found = fixed[reference, family, seed] = (values, other, true)
-                values, other, true = found
+                    with algebra.passes(on=False), jax.enable_x64(new_val=True):
+                        true = truth(*map(_widened, values))
+                    found = fixed[family, seed] = (values, true)
+                values, true = found
                 with algebra.passes(on=False):
+                    if (other := referenced.get((reference, family, seed))) is None:
+                        other = referenced[reference, family, seed] = theirs(*values)
                     mine = ours(*values)
                 return mine, other, true
             return draw
@@ -490,8 +500,8 @@ def in_range(function: Callable, operands: tuple[jax.ShapeDtypeStruct, ...], cas
 
     def held(candidate: Callable) -> bool:
         ours = options.owned_program(candidate)
-        # Its second order compiled once, not run op by op at every draw (287 s of the regeneration's 701 on a
-        # CI worker went to JAX's per-operation dispatch of 27,043 such calls), and compiled as written
+        # Its second order compiled once, not run op by op at every draw (JAX's per-operation dispatch of each
+        # such call took much of the regeneration on a CI worker), and compiled as written
         # (`_as_written`): each operation rounds where op-by-op execution rounds it, so a product that
         # overflows before its sum is refused here as there, never contracted into a finite multiply-add.
         second = (None if primals is None else options.owned_program(
@@ -836,15 +846,22 @@ class _TangentCase:
                          truth=tangents.with_transpose(self.truth, len(self.primals), len(self.values)))
         wide = any(jnp.dtype(operand.dtype) == jnp.float64 for operand in self.operands)
 
+        # Each candidate's transpose and its transposability read once, however many forms it is held
+        # against: the gate compiles a form once by the function it is given (`admits`).
+        both = functools.cache(self.both)
+
+        @functools.cache
+        def transposes(candidate: Callable) -> bool:
+            return self.transposable(candidate, policy, label)
+
         def gate(candidate: Callable, reference: Callable) -> bool:
-            return (self.transposable(candidate, policy, label)
-                    and checked(self.both(candidate), self.both(reference)))
+            return transposes(candidate) and checked(both(candidate), both(reference))
 
         def own(candidate: Callable, held: Callable) -> bool:
             # A candidate reading the site it derives (a logistic's tangent through Dew's logistic)
             # differentiates as itself; one JAX cannot transpose is none, so no reference a range filter
             # leaves is one either.
-            if not self.transposable(candidate, policy, label):
+            if not transposes(candidate):
                 return False
             candidate = tangents.sliced(candidate, self.count)
             with self.standing(policy, candidate):

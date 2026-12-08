@@ -95,7 +95,7 @@ def test_the_convex_mean_holds_every_order(taken):
     normal float32 and the plain mean is, its outputs and totals at each edge (`EDGES`): the law runs in
     float64 too, its construct of its operands' format. The order set `taken` (`ORDER_SETS`), at every edge,
     each order's programs compiled once a cell (`contract_support._mesh_program`): a cell an order set, where
-    sets sharing a cell took 246 to 264 s (row 11720)."""
+    sets sharing a cell ran past the CI group target (row 11720)."""
     outputs, totals, anchors = normal_draw(6096, (3, 4, 8), (3, 4), (3, 4))
     along = normal_draw(6097, (3, 4, 8), (3, 4), (3, 4))
     (cotangent,) = normal_draw(6098, (4, 8))

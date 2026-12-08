@@ -40,8 +40,8 @@ def pricing_key(facts: GpuTarget) -> GpuTarget:
 def shape_of(graph: EGraph, term, held: dict | None = None) -> tuple[int, ...] | None:
     """The shape of the value `term`, an e-class the extractor supplied, stands for (`rules.shape`), kept in
     `held` (by `terms.key`) where given: an extraction asks each e-class's shape of every node reading it,
-    and a lookup in the e-graph is egglog's own program, a millisecond each (46 s of a gemma3n training
-    step's pass)."""
+    and a lookup in the e-graph is egglog's own program, dear each (much of a gemma3n training step's
+    pass)."""
     named = key(term)
     if held is not None and named in held:
         return held[named]
