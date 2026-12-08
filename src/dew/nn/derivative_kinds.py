@@ -108,12 +108,17 @@ class KernelGlue:
     layout: Callable | None = dataclasses.field(default=None, compare=False)
 
 
-def undeclared[K](kind: K) -> K:
+def undeclared[K](kind: K) -> K | Protected | KernelGlue:
     """`kind`'s classification alone, every statement of its span's call dropped: a protected span's named
     operation (`computes`), statement and statics, a launch's statement, statics and layout. What a span is
     bound with once its body or its operands no longer hold what those state: one whose operands a lifted
-    value leads (`dew.nn.derivatives.marked`), one a wide pullback widened (`dew.nn.widening`)."""
-    return type(kind)() if isinstance(kind, Protected | KernelGlue) else kind
+    value leads (`dew.nn.derivatives.marked`), one a wide pullback widened (`dew.nn.widening`). A protected
+    span of a kind of its own is a plain protected one so: a walk's law (`dew.algebra.forms.WalkLaw`) is
+    stated of the operands it was bound over, which a widened body reads no more (row 15982: rebuilt bare,
+    the law's kind raised)."""
+    if isinstance(kind, Protected):
+        return Protected()
+    return KernelGlue() if isinstance(kind, KernelGlue) else kind
 
 
 @dataclasses.dataclass(frozen=True)
