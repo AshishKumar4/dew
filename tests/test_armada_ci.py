@@ -701,3 +701,101 @@ def test_a_test_past_the_group_target_is_flagged_and_a_new_one_fails(ci, tmp_pat
 
     assert slow() == (0, ["test_new", "test_old", "test_sized[1]", "test_sized[big]"])
     assert slow("--new", str(base)) == (1, ["test_new", "test_sized[big]"])
+
+
+def test_dry_prepare_cuts_for_and_typed_causes_attribute_without_unrelated_nodes(ci):
+    """`prepares.cuts_for` restricts hashed cuts strictly to requested nodes, and `prepares.graded` records
+    typed `prepare_causes` and `prepare_nodes` before `as_ran` rewrites `kind` and `failed`."""
+    nodes = [f"tests/test_gpu_demo.py::test_{i}" for i in range(5)]
+    cuts = ci.prepares.cuts_for(
+        nodes, {nodes[1], nodes[3], nodes[4]}, dict.fromkeys(nodes, 100.0), bound=150.0,
+    )
+    assert len(cuts) == 3
+    selected = [ci.prepares.members_of(cut, nodes) for cut in cuts]
+    assert selected == [[nodes[1]], [nodes[3]], [nodes[4]]]
+    assert ci.prepares.cuts_for(nodes, {"tests/test_gpu_demo.py::test_absent"}) == []
+
+    def grade(found: dict, records: list[dict], before: set | str | None = None) -> dict:
+        [row] = ci.prepares.graded(
+            [found], {"tests/test_gpu_demo.py": records}, set() if before is None else before, "sm90",
+            lambda named: named.split(":", 1)[1].partition("#")[0], ci.grading.STALE, "capped",
+        )
+        return row
+
+    base_row = {
+        "name": "3.13:tests/test_gpu_demo.py#@prepare-sm90",
+        "exitCode": 0,
+        "output": "",
+        "failed": [],
+    }
+    rec_a = {"test": nodes[1], "where": "tests/test_gpu_demo.py:10", "error": "unprepared", "kind": "site"}
+    rec_cap = {"test": nodes[2], "where": "capped", "error": "cap", "kind": "site"}
+
+    # Green row emits neither prepare_causes nor prepare_nodes.
+    green = grade(base_row, [])
+    assert "prepare_causes" not in green and "prepare_nodes" not in green
+
+    # Pure new_unprepared emits exact typed cause and node ID.
+    unprep = grade(base_row, [rec_a])
+    assert unprep["kind"] == "group" and unprep["failed"] == []
+    assert unprep["prepare_causes"] == ["new_unprepared"]
+    assert unprep["prepare_nodes"] == [nodes[1]]
+
+    # Pure pytest node failure retains its blamed node IDs across as_ran.
+    failed = grade({**base_row, "exitCode": 1, "kind": "nodes", "failed": [nodes[3]]}, [])
+    assert failed["kind"] == "group" and failed["failed"] == []
+    assert failed["prepare_causes"] == ["nodes"]
+    assert failed["prepare_nodes"] == [nodes[3]]
+
+    # Deadline, whole-file crash, capped, and unread baseline keep typed cause and omit prepare_nodes.
+    deadline = grade({**base_row, "exitCode": 1, "kind": "deadline", "failed": []}, [rec_a])
+    assert deadline["prepare_causes"] == ["deadline", "new_unprepared"] and "prepare_nodes" not in deadline
+    capped = grade(base_row, [rec_a, rec_cap])
+    assert capped["prepare_causes"] == ["new_unprepared"] and "prepare_nodes" not in capped
+    unread = grade(base_row, [rec_a], before=ci.prepares.UNREAD)
+    assert unread["kind"] == ci.grading.STALE
+    assert unread["prepare_causes"] == [ci.grading.STALE] and "prepare_nodes" not in unread
+
+
+def test_dry_prepare_excludes_compiles_at_run_across_planning_and_split(ci, tmp_path):
+    """Dry-prepare planning and split validation share one membership rule that excludes `compiles_at_run`
+    nodes, so files whose only GPU tests compile at run plan zero prepare tasks (row 15485)."""
+    mixed = "tests/test_prepare_mixed.py"
+    at_run_only = "tests/test_prepare_at_run_only.py"
+    written(tmp_path, {
+        "test_prepare_mixed.py": (
+            "import pytest\n"
+            "@pytest.mark.gpu\n"
+            "@pytest.mark.parametrize('i', range(2))\n"
+            "def test_lane(i):\n    open('ran', 'a').write(f'lane{i}\\n')\n"
+            "@pytest.mark.gpu\n"
+            "@pytest.mark.users_process\n"
+            "def test_users():\n    open('ran', 'a').write('users\\n')\n"
+            "@pytest.mark.gpu\n"
+            "@pytest.mark.compiles_at_run(reason='runtime only')\n"
+            "def test_at_run():\n    raise AssertionError('no prepare work')\n"
+        ),
+        "test_prepare_at_run_only.py": (
+            "import pytest\n"
+            "@pytest.mark.gpu\n"
+            "@pytest.mark.compiles_at_run(reason='runtime only')\n"
+            "def test_only_at_run():\n    pass\n"
+        ),
+    })
+    interpreter(tmp_path, "3.12")
+    entries = ci.prepares.entries(ci, "3.12", {}, 750, "off", {})
+    planned_files = {ci.parsed_row(row)[1] for e in entries for row in e["rows"]}
+    assert planned_files == {mixed}
+    selected = ci.collection.selected("3.12", ci.prepares.PREPARE_MARKS,
+                                      [mixed, at_run_only], tolerant=True).nodes
+    assert at_run_only not in selected
+    assert len(selected[mixed]["lane"]) == 2 and selected[mixed]["users"] == [f"{mixed}::test_users"]
+    env = {**os.environ, "DEW_SPLIT_EVENLY": "1", "PYTHONPATH": str(Path(ci.prepares.__file__).parent)}
+    for _, group, _ in ci.prepares.planned(selected, {}, "3.12", "@", 750):
+        cut, process = group.split("@")
+        cmd = [".venv-3.12/bin/python", "-m", "pytest", "-q", "-p", "split", f"--ci-group={cut}", mixed]
+        users = "1" if process.endswith("-users") else ""
+        subprocess.run(cmd, env={**env, "DEW_TEST_USERS_ARITHMETIC": users}, check=True)
+    assert sorted((tmp_path / "ran").read_text().splitlines()) == ["lane0", "lane1", "users"]
+
+
