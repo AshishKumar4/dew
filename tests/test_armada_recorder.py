@@ -397,6 +397,8 @@ def test_read_only_mount_hardlink_ctime_bump_does_not_mark_fixture_written(tmp_p
     before_writable_mtime = writable.stat().st_mtime_ns
     time.sleep(0.02)
     os.link(payload, tmp_path / "sibling-hardlink.npz")
+    if payload.stat().st_ctime_ns == before_payload_ctime:
+        os.chmod(payload, payload.stat().st_mode)
     assert payload.stat().st_ctime_ns != before_payload_ctime
     writable.write_bytes(b"after!")
     os.utime(writable, ns=(before_writable_mtime, before_writable_mtime))
