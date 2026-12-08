@@ -165,6 +165,28 @@ def owners(monkeypatch):
 
 
 # ---------------------------------------------------------------------------
+# tools/timing_cases.py
+# ---------------------------------------------------------------------------
+
+def test_the_delta_gates_timing_cells_run_each_arm_on_its_route():
+    """A gated delta net's b and a gates as the timing harness times them (`joined`'s "delta_gates" cells,
+    the layer built through its own initialization, row 15895) compile and run in each arm, each on the route
+    it names (the builder refuses another), and both return one call's results: the gates and the gradients
+    of their kernels and input, alike in structure, shape and dtype, and finite."""
+    tool = load("timing_cases")
+    cell = {"model": "qwen3.5-4b", "join": "delta_gates", "heads": 4, "tokens": 16, "kind": "train"}
+    ran = {}
+    for arm in ("joined", "apart"):
+        call, draw = tool.joined(cell, arm)
+        ran[arm] = jax.tree.map(np.asarray, call(*draw(0)))
+    assert jax.tree.structure(ran["joined"]) == jax.tree.structure(ran["apart"])
+    assert len(jax.tree.leaves(ran["joined"])) == 5
+    for joined, apart in zip(jax.tree.leaves(ran["joined"]), jax.tree.leaves(ran["apart"]), strict=True):
+        assert (joined.shape, joined.dtype) == (apart.shape, apart.dtype)
+        assert np.isfinite(joined.astype(np.float32)).all() and np.isfinite(apart.astype(np.float32)).all()
+
+
+# ---------------------------------------------------------------------------
 # tools/trace_window.py
 # ---------------------------------------------------------------------------
 
