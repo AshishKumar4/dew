@@ -214,7 +214,7 @@ class ResidualMemory(nn.Module):
     dtype: Dtype | None = None
     precision: PrecisionLike = None
     # After every field a caller may give by position, so `ResidualMemory(None, "gelu", True, None)` reads its
-    # fourth as its dtype (train 1484's review: a bias ahead of it read the dtype's None).
+    # fourth as its dtype (a bias ahead of it read the dtype's None).
     bias: bool = True
     epsilon: float = 1e-6
 
@@ -442,7 +442,7 @@ class InContextMemory(LinearProducts):
                        self._keys(x))
         # A call of rows of one document chosen onto the general path (`generation.Choice.MEMORY_FORM`'s
         # "general", which decides such a call alone) takes it, a linear memory's off the shared recurrence
-        # too (train 1531's review R-F3: it ran the recurrence chosen so). A cached call keeps the
+        # too (it ran the recurrence chosen so). A cached call keeps the
         # recurrence's state and a call over forks or packed documents the recurrence's walk of them, as the
         # shared-prefix planner reads a linear memory (`recurrent`): off it, a cached call rounded its update
         # into the baseline weights (`_stepped_from_recurrence`) and a forked one walked a whole row a branch.
@@ -452,7 +452,7 @@ class InContextMemory(LinearProducts):
         hooks = None if general else self._route()
         # A call chosen onto the mini-batched form that its route never takes there (a linear memory's on the
         # shared recurrence, a cached call, one over forks or packed documents) is refused before any of it
-        # runs, its cache untouched, not run elsewhere unasked (the forms theme's review).
+        # runs, its cache untouched, not run elsewhere unasked.
         if choice == "form" and (
                 hooks is not None or call.decode or tokens.forks is not None or segments > 1):
             raise _form_refused("a call its mini-batched form takes none of: a linear memory's on the "
@@ -732,8 +732,7 @@ class InContextMemory(LinearProducts):
         carry. Its views' `widths` (queries', keys', values') are ones the form reads: the queries' the keys',
         each the memory's input, and the values' theirs or one, a target the general path's loss broadcasts
         to them; a target of another width, which the loss broadcasts the memory's output against (one
-        feature over a stream of two, its values unprojected), the general path computes alone (the forms
-        theme's review)."""
+        feature over a stream of two, its values unprojected), the general path computes alone."""
         from dew.nn.kernels import projections
 
         query, key, value = widths
@@ -760,8 +759,8 @@ class InContextMemory(LinearProducts):
         # No call of a head a wrapper must see (`dense.watched_or_owned`, as a joined projection asks): a
         # Flax method interceptor that may intercept it, a capture of its outputs, a quantization scope of
         # Dew's or a direct Qwix provider, whose rules may name its `down` (`head_0/down`): the form reads
-        # its weights, never its call (train 1478's review: an interceptor zeroing `head_0`'s call, the
-        # general path read zeros and the kernel the weights; train 1484's: a direct Qwix rule on
+        # its weights, never its call (an interceptor zeroing `head_0`'s call, the
+        # general path read zeros and the kernel the weights; a direct Qwix rule on
         # `head_0/down` left unused).
         moving = {("down", "kernel"), ("down", "bias")} if network.bias else {("down", "kernel")}
         plain = all(set(traverse_util.flatten_dict(head.initial)) == moving
@@ -786,7 +785,7 @@ class InContextMemory(LinearProducts):
         second = (jnp.zeros_like(memory) if titans
                   else jnp.stack([row["bias"] for row in rows], axis=1)[:, :, None])
         # Every head's queries, keys and values at the views' width, as the general path's reads and loss
-        # broadcast an unprojected view's one head and a stream's width of one (train 1519's review: a plain
+        # broadcast an unprojected view's one head and a stream's width of one (a plain
         # memory of two features over a stream of width one, its values unprojected, refused).
         shape = (*steps.theta.shape, steps.key.shape[-1])
         query, key, value = (jnp.broadcast_to(x, shape) for x in (steps.query, steps.key, steps.value))
@@ -917,10 +916,10 @@ class InContextMemory(LinearProducts):
                                 "memory with its layer norm, its heads computed plainly, views of widths "
                                 "the form reads")
         # The path the call takes reported as a dispatch's (`generation.route`), so a run's routes name it
-        # beside its kernels' (train 1531's review R-F4): derived, the path it resolves to its own preference
+        # beside its kernels': derived, the path it resolves to its own preference
         # (no fallback where `derived` is named), chosen, the choice forced. A fork's rows (no `features`)
         # take no choice of form, the general path theirs alone (`__call__`'s guard): unforced whatever the
-        # choice (train 1536's review).
+        # choice.
         ran = "general" if form is None else "form"
         chosen = choice != "derived" and features is not None
         generation.route(generation.Choice.MEMORY_FORM, kernel=ran, preferred=choice if chosen else ran,

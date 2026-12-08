@@ -30,7 +30,7 @@ if TYPE_CHECKING:
     from run_keys import Reading
 
 
-CLASSES = ("AuthenticAMD-25-17", "AuthenticAMD-26-17", "AuthenticAMD-25-1", "GenuineIntel-6-106")
+CLASSES = ("GenuineIntel-6-106", "AuthenticAMD-25-17", "AuthenticAMD-26-17", "AuthenticAMD-25-1")
 """The CPU classes CI's tasks land on where .armada.json pins none (armada's AMD hosts, the train CI's
 A10s), as `cpu_class` names them: a row green on any of them is reused on any (a GPU/TPU
 library's CI is held by no CPU model), each row still recorded under the class it ran on."""
@@ -76,6 +76,20 @@ def input_path(part: str) -> str | None:
         ".armada.json", ".python-version") else None
 
 
+def _primary_miss(reasons: Sequence[str]) -> str:
+    """Prefer an active class's concrete miss reason over an inactive class lacking a shared epoch."""
+    return next((why for why in reasons if why != ci.records.MISSED["shared"]), reasons[0])
+
+
+def _primary_change(diffs: Sequence[list[str]]) -> list[str]:
+    """Prefer a class on these shared inputs over an inactive class whose record predates them."""
+    if (same_shared := next((parts for parts in diffs
+                             if parts and not any(part.startswith("shared: ") for part in parts)), None)) is not None:
+        return same_shared
+    unrecorded = {ci.run_keys.UNRECORDED, "shared: " + ci.run_keys.UNRECORDED}
+    return next((parts for parts in diffs if parts and not set(parts) <= unrecorded), diffs[0])
+
+
 def reusable(python: str, rows: list[tuple[str, str]], common: str, missed: dict[str, int],
              changed: dict[str, float] | None = None, weights: Mapping[tuple[str, str], float] | None = None,
              alone: dict[str, float] | None = None,
@@ -111,41 +125,42 @@ def reusable(python: str, rows: list[tuple[str, str]], common: str, missed: dict
             found = ci.green_record(python, name, group, common, token, [each], reading, misses.setdefault(
                 each_row, []), changes.setdefault(each_row, []), probes.setdefault(each_row, []),
                 placed=False)
-            # Kept only where its green run is kept by its key, as the task reads it.
-            place = ci.row(python, name, group)
-            exact = (ci.recorded(ci.green_key(python, place, each, found[0]["key"]), token)
-                     if found is not None else None)
-            if found is not None and exact is not None:
+            # An unplaced lookup returns only the exact current-epoch green that its task will read.
+            if found is not None:
+                place, exact = ci.row(python, name, group), found[0]
                 if ci.prepared_row(place) and not (
-                        exact_hit(exact, name, place, common, found[0]["key"], found[0].get("epoch"), reading,
+                        exact_hit(exact, name, place, common, exact["key"], exact.get("epoch"), reading,
                                   inline=False)
                         and ci.run_keys.has_prepare_baseline(python, place, each, exact["row"], token)):
                     misses[each_row].insert(0, "this commit needs its own prepare baseline")
                     continue
+                if not ci.prepared_row(place) and not exact_hit(
+                        exact, name, place, common, exact["key"], exact.get("epoch"), reading, inline=False):
+                    misses[each_row].insert(0, ci.records.MISSED["kept"])
+                    continue
                 if coverage is not None and not ci.invocation.SITE.fullmatch(group):
-                    coverage.observe(found[0].get("parts"))
-                return f"{each}:{found[0]['key']}"
-            if found is not None:
-                misses[each_row].insert(0, ci.records.MISSED["kept"])
+                    coverage.observe(exact.get("parts"))
+                return f"{each}:{exact['key']}"
         return None
 
     with concurrent.futures.ThreadPoolExecutor(32) as pool:
         found = {each: kept for each, kept in zip(rows, pool.map(hit, rows), strict=True) if kept}
+    primary_changes = {row: [_primary_change(diffs)] for row, diffs in changes.items() if diffs}
     if impact is not None and coverage is not None:
         ordinary = [r for r in rows if not ci.invocation.SITE.fullmatch(r[1])]
         misses_by_file: Counter[str] = Counter()
         for row in ordinary:
-            if row not in found and (why := changes.get(row)):
+            if row not in found and (why := primary_changes.get(row)):
                 misses_by_file.update({path for part in why[0] if (path := input_path(part)) is not None})
         impact.update(planned=len(ordinary), kept=sum(r in found for r in ordinary), observed=coverage.rows,
                       universal_files=sorted({path for part in coverage.parts or () if (path := input_path(part))}),
                       missed_by_file=dict(misses_by_file),
                       placement_deferred=[ci.row(python, *r) for r in ordinary
                                           if r not in found and PLACEMENT in misses.get(r, [])])
-    missed.update(Counter(misses[e][0] for e in rows if e not in found))
+    missed.update(Counter(_primary_miss(misses[e]) for e in rows if e not in found))
     if changed is not None:
         unkept = [each for each in rows if each not in found]
-        ci.run_keys.tally_changes(unkept, changes, weights or {}, changed, alone)
+        ci.run_keys.tally_changes(unkept, primary_changes, weights or {}, changed, alone)
         print(*ci.run_keys.probe_misses(python, unkept, probes), sep="", end="", file=sys.stderr)
     return found
 
@@ -189,14 +204,25 @@ def stopped_sites(python: str, sites: Sequence[tuple[str, str]]) -> dict[tuple[s
 
 
 PLACEMENT = "awaiting the executing task's resource limits"
+UNIFORM_LIMITS = "DEW_UNIFORM_LIMITS"
+"""Comma-separated limit names (`followed.LIMITS.values()`) the runner guarantees identical across the
+planner, kept-row tasks, and executing tasks (e.g. `limit:memory` where task cgroups set no MemoryMax).
+Any other observed limit defers reuse until the executing task runs on its actual cgroup."""
+
+
+def deferred_limits() -> set[str]:
+    """The observed cgroup limits that defer plan-time and kept-bundle reuse to the executing task."""
+    uniform = {item.strip() for item in os.environ.get(UNIFORM_LIMITS, "").split(",") if item.strip()}
+    return set(ci.run_keys.followed.LIMITS.values()) - uniform
 
 
 def usable_record(record, *, placed: bool, inline: bool, why: list[str] | None = None,
                   epoch: str | None = None) -> TypeGuard[dict]:
-    """A planner has no destination cgroup. An inline site owns its draws; a pooled row does not."""
+    """A planner has no destination cgroup, save any limit `UNIFORM_LIMITS` declares invariant across tasks.
+    An inline site owns its draws; a pooled row does not."""
     if record is None or record.get("depends") is None:
         return False
-    if not placed and any(limit in record["depends"] for limit in ci.run_keys.followed.LIMITS.values()):
+    if not placed and any(limit in record["depends"] for limit in deferred_limits()):
         if why is not None and epoch is not None and record.get("key") and ci.standing(record, epoch):
             why.append(PLACEMENT)
         return False
@@ -260,7 +286,8 @@ def green_record(python: str, name: str, split: str, common: str, token: str, cl
             if probed is not None and (miss := ci.run_keys.probe_miss(changed[-1], found, parts or [])):
                 probed.append(miss)
         if key is not None:
-            if found["key"] is not None and found["key"] == key and ci.standing(found, current):
+            if (placed and os.environ.get("DEW_PUBLISH_RESULT_POINTERS") != "1"
+                    and found["key"] is not None and found["key"] == key and ci.standing(found, current)):
                 return found, each
             kept = ci.recorded(ci.green_key(python, place, each, key), token)
             if (usable_record(kept, placed=placed, inline=inline) and kept["key"] == key

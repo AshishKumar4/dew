@@ -74,10 +74,10 @@ def softmax_tangent(probability: jax.Array, d_logits: jax.Array) -> jax.Array:
     of Dew's differentiated by it at its first order (`tangent_at_logits`). The map is `diag(p) - p p^T`,
     symmetric, so reverse mode runs this same expression on the cotangent (`generation.linear_map`),
     PyTorch's softmax backward, no division among it; a constant cotangent pulls back to zero as a constant
-    direction maps there (train 1455's review: centering on `sum p dz` gave `[0, -17]`'s constant cotangent
+    direction maps there (centering on `sum p dz` gave `[0, -17]`'s constant cotangent
     near float32's end a gradient of 2^79), each entry centered on its own value at its own scale
     (`_softmax_moved`). The direction is typed as the probabilities vary and placed, so its cotangent is
-    summed back to its own (theme 76's review: a replicated direction beside split probabilities took a
+    summed back to its own (a replicated direction beside split probabilities took a
     split cotangent)."""
     from dew.nn import sharding
     from dew.nn.kernels.generation import linear_map
@@ -201,17 +201,17 @@ def _softmax_moved(probability: jax.Array, moving: jax.Array) -> jax.Array:
     difference to it (`precision.two_sum`) weighed (`precision.two_product`), summed as a double float
     (`precision.summed_pairs`) and divided by the mass (`_over`), its differences' low limbs apart. So a
     constant row's mean is that constant and a row whose weighted sum cancels has the mean that cancels,
-    whatever the probabilities sum to (train 1455's review, train 1468's: `[2^100, -2^100, 0]` at three
+    whatever the probabilities sum to (`[2^100, -2^100, 0]` at three
     equal logits), and small entries beside a large pivot keep their share. Where a difference of an entry
     some probability reaches leaves the range, the row is no constant and the same mean is taken from a zero
     pivot. Each entry is centered on its difference to the pivot less the mean's, every limb of both summed
     exactly and rounded once (`direct`, `aligned_sum`), the pivot never rounded into the mean (a tied class
-    beside a pivot of one kept its share, train 1474's review). The
+    beside a pivot of one kept its share). The
     weighted sum, where it alone passes the range, is held 2^-4 times smaller with the mean's large part,
     never joined (`large`), so a mean past the range whose entries' results are in it is still read, each
     entry centered on its own value at its own scale where that is in range, else 2^-4 times smaller and
     its product scaled back. Every operand of a value not taken is held at zero before arithmetic
-    reads it, so no derivative past the range meets a zero cotangent (train 1455's review)."""
+    reads it, so no derivative past the range meets a zero cotangent."""
     from dew.nn import precision
     from dew.nn.aligned import aligned_sum
 
@@ -228,7 +228,7 @@ def _softmax_moved(probability: jax.Array, moving: jax.Array) -> jax.Array:
     mass = _pair_sum(probability, jnp.zeros_like(probability), axis)
     # A row whose largest difference is below one weighed at a power of two that brings it to [1, 2) (at most
     # 2^100, whose inverse is normal) and its quotients brought back, so the row's largest terms are weighed
-    # at a normal scale, where a CPU flushing subnormals keeps them (train 1493's review: weights of 1/256
+    # at a normal scale, where a CPU flushing subnormals keeps them (weights of 1/256
     # over differences of -2^-121, each term -2^-129, flushed, and a tangent of 2^-124 read zero); a term far
     # below the row's largest may still flush. The power alone moves no bit of a term in range, and is
     # constant to the derivatives.
@@ -248,7 +248,7 @@ def _softmax_moved(probability: jax.Array, moving: jax.Array) -> jax.Array:
     mean = large * 2.0**4 + small
     # Where the weighted sum is in range, each entry's difference to the pivot less the mean's, no pivot
     # rounded into the mean first: `1 - 1.03e-9` rounds to one, and a tied class's `p (1 - mean)` lost its
-    # whole share to the pivot (train 1474's review: logits `[0, 0, -20]` along `[1, 1, 0]`). Else the entry
+    # whole share to the pivot (logits `[0, 0, -20]` along `[1, 1, 0]`). Else the entry
     # less the mean, at its own scale; neither reads the other's operands.
     # The entry's limbs less the mean's summed exactly and rounded once (`aligned_sum`, at least float32), in
     # the direction's dtype as the rest of the map is: no limb meets another rounded first (head reviews:

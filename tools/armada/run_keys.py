@@ -1,6 +1,6 @@
 """The inputs, keys and records of a test run (ci.py's): what a row's key is made of (`Reading`,
 `cache_key`, `inputs`, the host's class), the record a green run writes and main's name for it (`record`,
-`baselined`, `named_at_commit`), and a check-1 site's marks and artifacts (`sites`, `site_inputs`). Loaded
+`baselined`, `result_pointer`), and a check-1 site's marks and artifacts (`sites`, `site_inputs`). Loaded
 by ci.py by its path, as its neighbours are; it loads the neighbours these read (session.py, records.py and
 the rest), which ci.py takes from it: one module of each serves both files, so a test that patches one
 patches every caller's."""
@@ -422,12 +422,16 @@ def baselined(python: str, place: str, held: str, ran: dict, *, green: str | Non
     return True
 
 
-def named_at_commit(python: str, place: str, held: str, key: str, token: str,
-                    until: float | None = None) -> None:
-    """Name an ordinary green result. A prepare's pointer is published by its required outbox instead."""
-    if (commit := head_commit()) is not None:
-        written(main_key(commit, python, place, held), token, json.dumps({"key": key}).encode(), tries=1,
-                until=until)
+def result_pointer(row_: dict, held: str, key: str, *, retry: bytes | None = None) -> None:
+    """The existing result outbox, rather than a best-effort worker PUT, owns pointer publication."""
+    if os.environ.get("DEW_PUBLISH_RESULT_POINTERS") == "1":
+        ref: dict = {"class": held, "green": key}
+        if retry is not None:
+            # Only a failed seal needs the exact record in the durable result. The row is already beside it.
+            record = json.loads(retry)
+            del record["row"]
+            ref["record"] = record
+        row_["result_pointer"] = ref
 
 
 def parted_record(path: Path = invocation.DURATIONS) -> dict[str, dict[str, float]]:
@@ -678,7 +682,7 @@ def _record(python: str, rows: list[dict], log: Path, common: str, network: bool
     if not token or "DEW_XLA_CACHE_URL" not in os.environ:
         return set()
     # Each green dry prepare's baseline first, whatever of its admission to reuse below (record, key,
-    # epoch): a row is named the commit's own only once its baseline is written (`named_at_commit`).
+    # epoch): a prepare's main pointer cannot precede its required baseline.
     held = device_class(network)
     unnamed = baselines(python, rows, held)
     # Each file's record in the process's log (followed.py's `recorded`): none for a file it never reached.
@@ -764,12 +768,12 @@ def _record(python: str, rows: list[dict], log: Path, common: str, network: bool
                            "epoch": current}).encode()
         ran_on = key if key is not None else None if parts is None or green else hashed(common, parts)
         kept_green = write_result(python, row_["name"], held, common, ran_on, token, body, until)
-        if key is not None and kept_green and row_["name"] not in unnamed:
+        if key is not None and row_["name"] not in unnamed:
             if due(row_):
-                if not baselined(python, row_["name"], held, row_, green=key):
+                if kept_green and not baselined(python, row_["name"], held, row_, green=key):
                     unnamed.add(row_["name"])
-            else:
-                named_at_commit(python, row_["name"], held, key, token, until)
+            elif current not in (None, UNREAD):
+                result_pointer(row_, held, key, retry=None if kept_green else body)
     return unnamed
 
 

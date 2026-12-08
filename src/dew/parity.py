@@ -763,12 +763,8 @@ def row_errors(value, truth, terms=None) -> tuple[np.ndarray, np.ndarray]:
     if truth.ndim < 2:
         return np.zeros(0), np.zeros(0)
     held = None if terms is None else np.asarray(terms, _wide(terms))
-    return _row_sizes(truth, held)[1], _rows_rms(np.asarray(value, _wide(value)) - truth, truth.shape[-1])
-
-
-def _rows_rms(values, width: int) -> np.ndarray:
-    """Each row's RMS of `values`, a row `width` wide (`_scaled_rms`)."""
-    return _scaled_rms(np.reshape(values, (-1, width)))
+    errors = np.asarray(value, _wide(value)) - truth
+    return _row_sizes(truth, held)[1], _scaled_rms(np.reshape(errors, (-1, truth.shape[-1])))
 
 
 def _row_sizes(truth, terms=None, *, xp=np) -> tuple:
@@ -1971,7 +1967,7 @@ def modelled_heavy_masks(draws) -> list:
     its scale squared as a recording keeps it (float32), past its uniform share of its row. The one
     classing of a live site's weighing (tests/reference_error.py) and a recorded reference's
     (tools/recorded_references.py), the same in every process on every host: read off the reference's
-    measured errors, it was its host's arithmetic (train 1597: an EPYC 7713's map task classed apart from
+    measured errors, it was its host's arithmetic (an EPYC 7713's map task classed apart from
     9684Xs'), and a recording classed what its live site would not (row 15168). Each scale is squared at its
     leaf's shape, laid out as a measured error is (C order, so its rows sum alike), none where it is stated
     none, and nothing is made for a leaf the rule does not class."""

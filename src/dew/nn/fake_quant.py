@@ -159,9 +159,9 @@ def fp8_codes(values, *, transposed: bool = False):
 
 def _converted(clipped, *, transposed: bool = False):
     """`fp8_codes`' CUDA branch: float32 `clipped` to E4M3FN and back, the narrow value held past XLA GPU's
-    excess precision, which deletes a bare f32 -> f8 -> f32 pair (row 14171's review: 1.0625 kept, where E4M3
+    excess precision, which deletes a bare f32 -> f8 -> f32 pair (row 14171: 1.0625 kept, where E4M3
     ties it to 1.0); its derivative zero, the rounding's (`_round_e4m3fn`'s `lax.round`), where the casts'
-    own would pass the tangent through (train 1495's review K-F1: `jvp` of `MxFp8.quantized(x).decoded()`
+    own would pass the tangent through (`jvp` of `MxFp8.quantized(x).decoded()`
     on CUDA gave ones for zeros). A rounding's straight-through estimate is its caller's (`fp8_rounded`)."""
     codes = clipped.astype(jnp.float8_e4m3fn)
     held = jax.lax.optimization_barrier(codes) if transposed else _held_codes(codes)
@@ -173,12 +173,11 @@ def _held_codes(codes):
     held four to a uint32 word, little-endian as a bitcast reads them back, where the last axis holds
     whole words, then read back by bitcasts: the fusion forming them writes words, which XLA's loop emitter
     takes four a thread as it takes codes, so each thread forms sixteen codes and stores sixteen bytes. Codes
-    written as codes ran four a thread in 128-thread blocks: 7,340,032 blocks for a 256 x 7168 x 2048 bank's
-    natural codes, where its K-major codes' transposing fusion, the same arithmetic at 32 a thread, ran
-    917,504 (sm90 compile, probe e2365886982), 5.1 against 3.05 ms on a GH200 (M-NG-75; row 14171). A
-    `bitcast_convert_type` to words XLA folds into a bitcast of the codes, the emitter's unchanged (probe
-    7ef36fb389); the shifts and ors (`algebra.bits.packed`'s, the one packing of codes into words) keep the
-    words its output."""
+    written as codes ran four a thread in 128-thread blocks, eight times the blocks of a bank's K-major
+    codes' transposing fusion, the same arithmetic at 32 a thread, and slower (row 14171). A
+    `bitcast_convert_type` to words XLA folds into a bitcast of the codes, the emitter's unchanged; the
+    shifts and ors (`algebra.bits.packed`'s, the one packing of codes into words) keep the words its
+    output."""
     from dew.algebra.bits import E4M3, packed  # it imports this module's constants
     from dew.nn.sharding import explicit_spec
 

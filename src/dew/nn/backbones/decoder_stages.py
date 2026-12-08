@@ -68,7 +68,7 @@ def _packed_rows(decoder: CausalTransformer, view: StackView) -> tuple[str, ...]
     """`QUANTIZATION`, where a one-stage scan reads it a row an iteration where it lies (`LAYER_ROWS`) beside
     a stage-local state's runs: where it holds the view's layers (packed frozen weights, `FROZEN_FP8`) and the
     call updates none of it. A collection the call updates (a layer's calibration scale) stays on the scan's
-    own path, which carries what its layers write (train 1443's review: the rows read in place are bound
+    own path, which carries what its layers write (the rows read in place are bound
     immutable, and a layer's write there was refused)."""
     held = decoder.variables.get(QUANTIZATION)
     return ((QUANTIZATION,) if held is not None and not decoder.is_mutable_collection(QUANTIZATION)
@@ -111,7 +111,7 @@ def _one_stage(decoder: CausalTransformer, staged: tuple[str, ...], banked: tupl
         # the scan reads them runs scanned whatever the capture.
         return None
     # A run whose every layer is frozen reads them where they lie, as a stage-local state's runs: past the
-    # one decision above of whether the stack scans at all (theme 74's review).
+    # one decision above of whether the stack scans at all.
     view = dataclasses.replace(view, banked=formed)
     frozen = () if formed or span is not None else _frozen_staged(decoder, view)
     return (dataclasses.replace(view, staged=frozen) if frozen else view), whole

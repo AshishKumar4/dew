@@ -646,7 +646,9 @@ def to_record(value, annotation) -> JSON:
                 for entry_value, entry in zip(value, entries, strict=True)]
     if isinstance(value, Mapping):
         entries = entry_types(annotation, len(value))
-        keys = _key_type(annotation)
+        # The mapping's declared key type, none where it declares none.
+        declared = _unwrapped(annotation)
+        keys = typing.get_args(declared)[0] if typing.get_origin(declared) in _MAPPINGS else None
         mapping = {_record_key(key, keys): to_record(entry_value, entry)
                    for (key, entry_value), entry in zip(value.items(), entries, strict=True)}
         number = _sharing(mapping)
@@ -660,9 +662,11 @@ def to_record(value, annotation) -> JSON:
         return to_record(value.value, None)
     if value is None or isinstance(value, (bool, int, float, str)):
         return value
-    if isinstance(value, type) and _declares_callable(annotation):
-        # A class named where a callable is declared (a rollout's reward by its class), recorded by its import
-        # path as a function is, which reads back as the class (`from_record`).
+    if isinstance(value, type) and any(resolve_alias(member) is Callable
+                                       or typing.get_origin(resolve_alias(member)) is Callable
+                                       for member in _union_members(annotation)):
+        # A class named where a callable is declared, any member of its union (a rollout's reward by its
+        # class), recorded by its import path as a function is, which reads back as the class (`from_record`).
         return {"function": import_path(value)}
     if not isinstance(value, type) and _owned(type(value), called=False):
         # A plain class of Dew's or a trusted package's, rebuilt from its
@@ -673,13 +677,6 @@ def to_record(value, annotation) -> JSON:
         f"{type(value).__name__} is not something a run record can carry; a "
         f"config field holds JSON scalars, sequences, mappings, dataclasses and "
         f"functions with an import path")
-
-
-def _declares_callable(annotation) -> bool:
-    """Whether `annotation` declares a callable (`Callable[...]`), any member of its union (`_union_members`,
-    through its aliases and `Annotated`)."""
-    return any(resolve_alias(member) is Callable or typing.get_origin(resolve_alias(member)) is Callable
-               for member in _union_members(annotation))
 
 
 def _record_of(value: Recorded | DataclassInstance, annotation: Annotation) -> dict[str, JSON]:
@@ -747,12 +744,6 @@ def _same_key(read: RecordKey, key: RecordKey) -> bool:
         return (isinstance(read, tuple) and len(read) == len(key)
                 and all(_same_key(a, b) for a, b in zip(read, key, strict=True)))
     return type(read) is type(key) and read == key
-
-
-def _key_type(annotation: Annotation) -> Annotation:
-    """A mapping annotation's declared key type; None where it declares none."""
-    annotation = _unwrapped(annotation)
-    return typing.get_args(annotation)[0] if typing.get_origin(annotation) in _MAPPINGS else None
 
 
 _MAPPINGS = (dict, Mapping, MutableMapping)
@@ -2179,7 +2170,7 @@ class Bound(ABC):
         recorded as given, read against nothing until its member is built (a world model's views named
         alone, which its environment widens)."""
         # A partial held, at any depth of a container, where the member's argument reads none back is
-        # refused, as `to_record` refuses it under a field's annotation (train 1429's review): its record
+        # refused, as `to_record` refuses it under a field's annotation: its record
         # would read back as no partial. The rest written as held, read against nothing.
         for name, value in self.fields.items():
             found = (_unread_partial(value, _argument_type(self.member, name))

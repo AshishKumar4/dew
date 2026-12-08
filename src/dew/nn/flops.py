@@ -282,7 +282,7 @@ def traced_flops[**Arguments, Result](function: Callable[Arguments, Result], *ar
     from dew.nn.kernels.generation import assumed
 
     # Counted under the CPU it is traced for, so a high-level operation's expansion (`high_expansion`) is the
-    # one its trace staged (train 1493's review of theme 87).
+    # one its trace staged.
     with assumed("cpu"):
         return _program_flops(jax.make_jaxpr(function)(*arguments, **keywords))
 
@@ -321,7 +321,7 @@ def _program_flops(program: jaxpr_core.Jaxpr) -> float:
                 total += max(steps - 1, 0) * math.prod(_shape(equation.outvars[0])) * step_flops
         elif primitive is jax.lax.while_p:
             # A loop doing no product costs nothing whatever its trips (an exact sum's walk of its digits,
-            # `dew.nn.aligned`, in a softmax's derivative: train 1489's suspect run); one doing any is
+            # `dew.nn.aligned`, in a softmax's derivative); one doing any is
             # refused.
             if any(_program_flops(program) for program in loop_programs(equation)):
                 raise MissingFlopsCount("a while loop's trips are unknown to a traced count")
@@ -329,7 +329,7 @@ def _program_flops(program: jaxpr_core.Jaxpr) -> float:
             total += _program_flops(body)
         elif (expansion := high_expansion(equation)) is not None:
             # A high-level operation's work its expansion's, as it lowers (`linear_map`'s, a softmax's
-            # tangent: train 1493's review).
+            # tangent).
             total += _program_flops(expansion)
         elif opaque(equation):
             raise MissingFlopsCount(f"{primitive.name} launches a kernel whose work its trace does not show")
@@ -338,14 +338,14 @@ def _program_flops(program: jaxpr_core.Jaxpr) -> float:
                                     "counted here, and no fact states it does none")
         elif any(_program_flops(body) for body in bodies(equation)):
             # A program it runs of its own, a scatter's updater (`jax.lax.scatter_apply`'s function), as
-            # many times as its trace does not show (81f's review).
+            # many times as its trace does not show.
             raise MissingFlopsCount(f"{primitive.name} runs a program of products its trace does not count")
     return total
 
 
 def _productless(equation: jaxpr_core.JaxprEqn) -> bool:
     """Whether `equation` does no product, by what JAX states of its primitive (`dew.nn.programs`, each by
-    its identity, never by its operands' types or count: 81f's review): an entrywise or positionwise
+    its identity, never by its operands' types or count): an entrywise or positionwise
     operation (JAX's operations on PRNG keys among them), one that moves entries, a reduction, a cumulative
     one, a scatter, or one that makes its value from no operand (`generated`: an `iota`, never a host
     callback that reads none)."""

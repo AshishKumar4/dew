@@ -139,7 +139,7 @@ def linear_attention(query: jax.Array, key: jax.Array, value: jax.Array) -> jax.
     def whole(query, key, value):
         # Each sum one float64 sum rounded once already (Dew's wide CPU arithmetic, `precision.accumulated`),
         # which a group's partial rounded to float32 first would only coarsen, or overflow where the
-        # positions cancel past float32's range (train 1387's review).
+        # positions cancel past float32's range.
         scores = float32_einsum("bngd,bnge->bgde", value, key)
         attended = float32_einsum("bgde,bnge->bngd", scores, query)
         return attended[..., :-1] / (attended[..., -1:] + _ATTENTION_EPS)

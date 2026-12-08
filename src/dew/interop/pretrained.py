@@ -828,7 +828,7 @@ class Pretrained(decoders.ReleaseRecord):
         held = unboxed(deferred_packed(self.variables if variables is None else variables))
         values = model_tree(self.model, held, banks=True)
         # A split tree is written whole: an adapter's factors merged, any other frozen weight (a partly frozen
-        # backbone's) beside the rest, read by its route under `params` (row 15718's review).
+        # backbone's) beside the rest, read by its route under `params` (row 15718).
         values = self.adapter.merge(values) if self.adapter is not None else thaw(values)
         if isinstance(self.model, Differential) and self.model.dex is not None:
             values = self.model.dex_exported(thaw(values))
@@ -1201,7 +1201,8 @@ class PretrainedPipeline(Pretrained):
         if self.adapter is not None:
             values = self.adapter.merge(values)
         # The whole pipeline one generation, its index and configs and weights published together, as a
-        # model's release is (`published_release`; train 1406's review: configs written before weights).
+        # model's release is (`published_release`): staged apart and published at once, so no reader of the
+        # directory finds its configs without its weights.
         published_release(directory,
                           lambda target: diffusion.save_source(self, values, target, max_shard_size))
 
