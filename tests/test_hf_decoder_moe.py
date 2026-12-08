@@ -12,10 +12,10 @@ import numpy as np
 import pytest
 from flax import linen as nn
 from flax.traverse_util import flatten_dict
-from interop_support import fixture_ids, transformers_arms, transformers_model
+from interop_support import clearing_selections, fixture_ids, transformers_arms, transformers_model
 from model_support import attending, flat_tree, prediction_logits, unrolled
 from one_draw import assert_as_exact_as_the_reference
-from reference_error import assert_as_exact, recording
+from reference_error import as_given, assert_as_exact, recording
 from test_hf_decoders import causal_logits, fixture_config, fp32_decoder
 
 from dew.interop import Pretrained, PretrainedDecoder
@@ -520,34 +520,95 @@ def test_the_glm_moe_dsa_mtp_depth_matches_the_reference_composition():
 DEEPSEEK_V4 = FIXTURES / "deepseek-v4-tiny"
 
 
+DEEPSEEK_V4_MTP_SEEDS = 8
+"""The DeepSeek V4 depth's declared draws of ids for check 1 against the released composition, sized by
+`seeds_for` paired with Dew's depth on an AMD host."""
+DEEPSEEK_V4_MTP_IDS = (8, 16)
+"""Each draw's rows of ids and their length: eight of 16, more of each draw's logits than the fixture's two of
+12."""
+
+
+def released_depth(directory: Path, *, wide: bool):
+    """The released raw-stream composition of the checkpoint at `directory` (`deepseek_v4_reference`): the
+    trunk's last layer's streams before its head, captured, and the mtp.0 depth scoring the next token from
+    each position, in float32 or, `wide`, built and run in float64 inside `_dew_torch.precision.float64`;
+    run as given on a draw's ids, its logits as NumPy. The trunk's lightning indexer breaks equal scores
+    (its relu's zeros) toward the lower token index, as jax.lax.top_k does and torch leaves unspecified
+    (`decoder_export_reference.lower_index_ties`)."""
+    import contextlib
+
+    import torch
+    from transformers import DeepseekV4ForCausalLM
+
+    from _dew_torch.precision import float64
+    from tools.decoder_export_reference import lower_index_ties
+    from tools.deepseek_v4_reference import load_mtp_reference
+
+    precision = float64 if wide else contextlib.nullcontext
+    dtype = torch.float64 if wide else torch.float32
+    with precision():
+        trunk = DeepseekV4ForCausalLM.from_pretrained(str(directory), dtype=dtype, local_files_only=True,
+                                                      experts_implementation="eager").eval()
+        trunk.set_attn_implementation("eager")
+        depth = load_mtp_reference(directory, trunk.config, dtype)
+
+    @as_given
+    def logits(ids):
+        tokens = torch.from_numpy(np.asarray(ids, np.int64))
+        captured = []
+        hook = trunk.model.layers[-1].register_forward_hook(lambda _m, _i, output: captured.append(output))
+        try:
+            with precision(), torch.no_grad(), lower_index_ties(trunk):
+                trunk(input_ids=tokens, use_cache=False)
+                return depth(trunk, captured[0][:, :-1], tokens[:, 1:]).numpy()
+        finally:
+            hook.remove()
+    return logits
+
+
 @attending("reference")
 def test_deepseek_v4_mtp_matches_released_raw_stream_composition():
+    """The depth's logits over the trunk's raw streams, and the same depth decoded in windows through its
+    cache, are each on par with the released composition over drawn ids (check 1), its float64 run the
+    truth; the depth refuses the trunk's normed states."""
     source = Pretrained.load(DEEPSEEK_V4, dtype='float32')
     model = source.model
-    ids = np.load(DEEPSEEK_V4 / 'input_ids.npy')
 
     # Each call one program (row 11764: called op by op, each layer's every span compiled its own).
     def called(method, **options):
         return jax.jit(lambda variables, *args: model.apply(variables, *args, method=method, **options))
 
-    hidden, streams = called(model.hidden_and_mtp_inputs)(source.variables, ids)
-    mtp_logits = called(model.mtp_logits)
-    actual = mtp_logits(source.variables, streams, ids)[0]
-    expected = np.load(DEEPSEEK_V4 / 'mtp_logits.npy')
-    np.testing.assert_allclose(actual, expected, atol=1e-4, rtol=0)
-    cache = model.apply(source.variables, ids.shape[0], method=model.init_mtp_cache,
-                        mutable=['cache'])[1]['cache']
+    inputs, mtp_logits = called(model.hidden_and_mtp_inputs), called(model.mtp_logits)
     step = called(model.mtp_step, decode=True, mutable=['cache'])
-    start = 0
-    for size in (3, 1, 5, 2):
-        window = streams[:, start:start + size], ids[:, start + 1:start + size + 1]
-        (logits, prediction), updated = step({**source.variables, 'cache': cache}, *window)
-        np.testing.assert_allclose(logits, expected[:, start:start + size], atol=1e-4, rtol=0)
-        assert prediction.shape == streams[:, start:start + size].shape
-        cache = updated['cache']
-        start += size
+
+    def whole(ids):
+        return mtp_logits(source.variables, inputs(source.variables, ids)[1], ids)[0]
+
+    @as_given
+    def windowed(ids):
+        ids = jnp.asarray(ids)
+        streams = inputs(source.variables, ids)[1]
+        cache = model.apply(source.variables, ids.shape[0], method=model.init_mtp_cache,
+                            mutable=['cache'])[1]['cache']
+        start, parts = 0, []
+        for size in (3, 1, 5, ids.shape[1] - 10):
+            window = streams[:, start:start + size], ids[:, start + 1:start + size + 1]
+            (logits, prediction), updated = step({**source.variables, 'cache': cache}, *window)
+            assert prediction.shape == window[0].shape
+            parts.append(np.asarray(logits))
+            cache, start = updated['cache'], start + size
+        return np.concatenate(parts, axis=1)
+
+    reference, truth = released_depth(DEEPSEEK_V4, wide=False), released_depth(DEEPSEEK_V4, wide=True)
+    draw = clearing_selections(source, fixture_ids(DEEPSEEK_V4, shape=DEEPSEEK_V4_MTP_IDS),
+                               "DeepSeek V4's depth")
+    assert_as_exact(whole, reference, draw, "DeepSeek V4's depth", seeds=DEEPSEEK_V4_MTP_SEEDS,
+                    truth_fn=truth)
+    assert_as_exact(windowed, reference, draw, "DeepSeek V4's depth decoded in windows",
+                    seeds=DEEPSEEK_V4_MTP_SEEDS, truth_fn=truth)
+    ids = jnp.asarray(np.load(DEEPSEEK_V4 / 'input_ids.npy'))
     with pytest.raises(ValueError):
-        mtp_logits(source.variables, hidden, ids)
+        mtp_logits(source.variables, inputs(source.variables, ids)[0], ids)
 
 
 # --------------------------------------------------------------------------

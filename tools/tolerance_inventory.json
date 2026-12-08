@@ -82,7 +82,7 @@
    "lane": "Accuracy Gate"
   },
   "tests/test_hf_decoder_moe.py": {
-   "comparisons": 5,
+   "comparisons": 3,
    "lane": "Models, Serving & RL"
   },
   "tests/test_hf_decoders.py": {
