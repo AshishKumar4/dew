@@ -60,6 +60,7 @@ from dew.telemetry.profile import Profiler, active_profile
 from dew.training import keeping
 from dew.training.ahead import handed, stepping_whole
 from dew.training.distributed import batch_divisor
+from dew.training.live_buffers import Fused
 from dew.training.memory import (
     LIMIT_EXIT,
     CodeBounded,
@@ -583,14 +584,30 @@ def priced(rung: Rung, start: Rung, profile: LiveProfile, bank: int, tiled: Tile
     with the logits each head call `rung` tiles holds at once in their place (`tiled`, from the shape of
     that call's whole logits, `WHOLE_LOGITS`, over the positions they held: a step's main head and its
     next-token heads apart), plus the narrow copies' `bank` (their bytes among the step's arguments on a
-    device, in the units the shortfall reads) where `rung` drops them. None where `kept_at` reads none, or
+    device, in the units the shortfall reads) where `rung` drops them. A buffer `rung` recomputes whose
+    readers made a value its remat saves by name inside their fusions (`Held.fused`: a short convolution
+    fused into its projection's readers at the start, which a rung saving 'conv' makes a buffer of its own)
+    holds that value in its place, made at the buffer's forward's last read and held to the buffer's end, at
+    its share of a finer split where the rows scale it by its own provenance, whole otherwise (row 15547:
+    the conv such a rung keeps was read as no buffer). None where `kept_at` reads none, or
     where `rung` tiles a head whose whole logits the schedule names no buffer of under the head's scope
     (`HEAD_SCOPE`), or whose tile `tiled` does not price."""
     kept = kept_at(rung, start)
     if kept is None:
         return None
     keeps, recomputed = kept
-    added: list[Held] = []
+    said = _stated(rung)
+    # Each value once, however many recomputed buffers its maker reads: made where its forward last reads
+    # the first of them, held as long as that buffer was.
+    made: dict[tuple[int, str], tuple[Held, Fused, bool]] = {}
+    for buffer in profile.held:
+        for value, scaled in buffer.fused if recomputed(buffer) else ():
+            if said is not None and not said.drops(buffer.op_name, (value.name,)):
+                made.setdefault((buffer.trace, value.maker), (buffer, value, scaled))
+    added: list[Held] = [
+        Held(value.bytes, buffer.op_name, (value.name,), scaled=scaled, residual=False, trace=buffer.trace,
+             start=(buffer.until or buffer.start + 1) - 1, end=buffer.end, buffer=-1, storage=-1 - index)
+        for index, (buffer, value, scaled) in enumerate(made.values())]
     if start.tile is None and rung.tile is not None:
         calls = [buffer for buffer in profile.held if WHOLE_LOGITS in buffer.names]
         if tiled is None or not calls or any(HEAD_SCOPE not in call.op_name or len(call.shape) != 2
@@ -1768,7 +1785,7 @@ class FitSearch[LossT, EffectsT]:
             self.at(rung)
             named.append(self.rung())
             _log.warning(said, json.dumps(self.current(), sort_keys=True))
-            return walked(candidates, first, self.kept_walk(rung), after, coarsest=0)
+            return self.kept_walked(candidates, first, rung, after)
 
         narrow, group = self.narrow, self.ns_group
         # What its joined Newton-Schulz stacks hold by count, every process's the same (0: it joins none, or
@@ -1918,21 +1935,34 @@ class FitSearch[LossT, EffectsT]:
         measured miss of it reads as left, a device's bytes, `kept_walk`): each name the traced step of
         `candidate` marks values by (`keeping.named_saves`, `ratio` of its rows at the place's) that the
         place recomputes, chosen within `room` (`keeping.chosen`), those every process keeps (`gather`, which
-        every process calls), sorted, each process's bytes its own. Empty where the place saves by no list."""
+        every process calls), sorted, each process's bytes its own. Empty where the place saves by no list;
+        with no room, its step's names unread, an empty offer still gathered (row 15919)."""
         kept = keeping.saved(place.modules)
-        named = {} if kept is None or candidate is None or candidate.traced is None else keeping.named_saves(
-            candidate.traced, candidate.share, ratio)
+        named = ({} if kept is None or candidate is None or candidate.traced is None or room <= 0
+                 else keeping.named_saves(candidate.traced, candidate.share, ratio))
         taken = keeping.chosen([(name, held, made) for name, (held, made) in named.items()
                                 if name not in (kept or ())], room)
         common = set.intersection(*(set(each) for each in self.gather([name for name, _ in taken])))
         return sorted((name, held) for name, held in taken if name in common)
 
-    def kept_walk(self, place: Rung) -> Callable[[int], bool]:
-        """`fits_here` for a walk of `place` (`climbed`'s `ask`), each compile's place its evidence alone:
+    def kept_walked(self, candidates: Sequence[int], first: int, place: Rung,
+                    after: Callable[[int], int | None]) -> int | None:
+        """`walked` over `place` (`kept_walk`), the search then put back at the rung its split fitted at: a
+        coarser split's probe past that fit, which missed, leaves another installed (the bare base past a
+        kept fit), where the plan the walk found was not (`found`'s `fits_at`; row 15914)."""
+        won: dict[int, Rung] = {}
+        split = walked(candidates, first, self.kept_walk(place, won), after, coarsest=0)
+        if split is not None:
+            self.at(won[split])
+        return split
+
+    def kept_walk(self, place: Rung, won: dict[int, Rung]) -> Callable[[int], bool]:
+        """`fits_here` for a walk of `place` (`kept_walked`), each compile's place its evidence alone:
         `place` first; past a miss, its base keeping what that miss reads room for (`MemoryMiss.room_at`,
         `kept`: its step's names at the split's rows), chosen before the compile the walk makes, none after a
         fit (row 15751); a kept program that misses asks its split again as its base. A run's own remat
-        (`remat_set`), which it compiles at alone, is its own base, nothing kept beside it."""
+        (`remat_set`), which it compiles at alone, is its own base, nothing kept beside it. Each split that
+        fits is noted in `won` with the rung it fitted at."""
         keeps, missed = not self.remat_set, []
         base = dataclasses.replace(place, modules=keeping.unkept(place.modules)) if keeps else place
 
@@ -1942,13 +1972,17 @@ class FitSearch[LossT, EffectsT]:
                 miss = self.misses.get(last[::-1])
                 room = 0 if miss is None else miss.room_at(split) // self.factor
                 kept = [name for name, _ in self.kept(base, self.lowered.get(last), room, last[0] / split)]
-            self.at(place if last is None else base if not kept else
-                    dataclasses.replace(base, modules=keeping.saving(base.modules, kept)))
+            asked = (place if last is None else base if not kept else
+                     dataclasses.replace(base, modules=keeping.saving(base.modules, kept)))
+            self.at(asked)
             fit = self.fits_here(split)
             if not fit and kept:
-                self.at(base)
+                asked = base
+                self.at(asked)
                 fit = self.fits_here(split)
-            if not fit:
+            if fit:
+                won[split] = asked
+            else:
                 missed.append((split, self.rung()))
             return fit
         return fits

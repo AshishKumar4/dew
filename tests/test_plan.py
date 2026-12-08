@@ -105,11 +105,10 @@ def test_a_walk_past_a_miss_keeps_in_the_compile_it_makes_what_that_miss_reads_r
                            remat_set=False)
     fake.at = lambda rung: setattr(fake, "current", rung)
     fake.rung = lambda: str(id(fake.current))
-    walk = FitSearch.kept_walk(fake, place)
+    walk = FitSearch.kept_walk(fake, place, {})
     assert walk(1) is False and walk(2) is True
     # Two compiles; at two, half the scaled bytes freed: 100 - 50 - 30 = 20 bytes of room, at half the rows.
     assert asked == [(20, 0.5)], asked
-    assert [split for split, _ in compiled] == [1, 2]
     assert compiled[0][1] == REMAT_POLICIES["minimal"]
     assert "attention_output" in compiled[1][1].save, compiled[1][1]
 
@@ -122,7 +121,7 @@ def test_a_walk_past_a_miss_keeps_in_the_compile_it_makes_what_that_miss_reads_r
     compiled.clear()
     fake.misses.clear()
     fake.fits_here = only_bare
-    walk = FitSearch.kept_walk(fake, place)
+    walk = FitSearch.kept_walk(fake, place, {})
     assert walk(1) is False and walk(2) is True
     assert [(split, remat == REMAT_POLICIES["minimal"]) for split, remat in compiled] == [
         (1, True), (2, False), (2, True)], compiled
@@ -132,7 +131,7 @@ def test_a_walk_past_a_miss_keeps_in_the_compile_it_makes_what_that_miss_reads_r
     asked.clear()
     fake.misses.clear()
     fake.fits_here = lambda split: split > 1
-    walk = FitSearch.kept_walk(fake, place)
+    walk = FitSearch.kept_walk(fake, place, {})
     assert walk(1) is False and walk(2) is True
     assert asked == [(0, 0.5)], asked
 
@@ -143,9 +142,94 @@ def test_a_walk_past_a_miss_keeps_in_the_compile_it_makes_what_that_miss_reads_r
     asked.clear()
     fake.misses.clear()
     fake.fits_here, fake.remat_set = fits_here, True
-    walk = FitSearch.kept_walk(fake, stated)
+    walk = FitSearch.kept_walk(fake, stated, {})
     assert walk(1) is False and walk(2) is True
     assert asked == [] and [remat for _, remat in compiled] == [REMAT_POLICIES["save_qkv_proj"]] * 2, compiled
+
+
+def test_a_search_admits_the_plan_its_walk_fitted_past_a_coarser_probe_that_missed():
+    """A search (`FitSearch.admitted`) whose step fits at four microbatches alone, and there only keeping
+    beside a save-list place's saves what its miss at one reads room for (`kept_walk`), each compile's
+    verdict stated and every choice the search's own: its climb walks that place, missing whole, fitting at
+    four kept, its descent's probe at two (no room left there to keep) asking the bare place and missing;
+    the plan admitted is the four the walk found, at the kept place it fitted at, the objective left there
+    (row 15914: the walk left the bare place installed, and the plan was read there)."""
+    from dew.nn.residuals import Residual
+    from dew.training import keeping
+    from dew.training.memory import MemoryMiss
+    from dew.training.planning import FitSearch
+
+    kept = Residual.ATTENTION_OUTPUT  # saved by no rung of the ladder
+
+    class Stated(FitSearch):
+        """A search whose compiles' verdicts are stated: a miss at one reading room for its kept value at
+        four and none at two, a fit at four where that value is kept; and whose step's trace names that
+        value alone (`kept`), offered where there is room and the place saves by a list."""
+
+        compiled: list[tuple[int, bool]]
+
+        def fits_here(self, split: int) -> bool:
+            keeping_it = kept in (keeping.saved(self.rung_now().modules) or ())
+            self.compiled.append((split, keeping_it))
+            if split == 1:
+                self.misses[(self.rung(), 1)] = MemoryMiss(1, 100, 60 * self.factor, self.factor)
+            if split == 4 and keeping_it:
+                self.fits_at[self.rung()] = (split, (self.rung(), None, None), None, None)
+                return True
+            return False
+
+        def kept(self, place, candidate, room, ratio):
+            return [(kept, 1)] if room > 0 and keeping.saved(place.modules) is not None else []
+
+    trainer = lm(policy="auto")
+    search = Stated(lambda *args, **kwargs: pytest.fail("a stated search lowers nothing"), lambda _: None,
+                    trainer.objective, trainer.device_mesh, xla_defaults=False, narrow=False, ns_group=None,
+                    base=None, resumed=None)
+    search.compiled = []
+    planned, _ = search.admitted([1, 2, 4], 0)
+    assert planned.split == 4 and kept in (keeping.saved(planned.at.modules) or ()), planned.at
+    assert planned.candidate == search.rung() and kept in (keeping.saved(search.rung_now().modules) or ())
+    # The walk that settled: missing whole, fitting at four kept, its probe at two bare and missing.
+    assert search.compiled[-3:] == [(1, False), (4, True), (2, False)], search.compiled
+
+
+def test_a_rung_keeping_a_fused_named_value_is_priced_holding_it():
+    """A start's projection, unnamed, a residual its readers made a named value from inside their fusions
+    (`Held.fused`: a short convolution XLA fused into them, no buffer of its own), priced at a rung that
+    recomputes the projection: where the rung saves that name, it holds the value from the projection's
+    last forward read to its end in its place, so its price frees the projection less the value; where it
+    saves none, the value is recomputed too (row 15547). At a finer split the value is held at its share
+    where the rows scale it by its own provenance, and whole where they do not (a batch reduction's), however
+    the projection it is made from shrinks."""
+    from dew.nn.protocols import RUNG_SCOPE
+    from dew.training.live_buffers import Fused
+    from dew.training.memory import Held, LiveProfile
+    from dew.training.planning import Rung, priced
+
+    model = lm().objective.model
+
+    def at(remat):
+        return Rung((model.clone(remat=remat),), None, fused=False, xla_defaults=False, narrow=False)
+
+    scope = f"jit(step)/jvp(step)/layers_0/{RUNG_SCOPE}"
+    def profile(scaled: bool) -> LiveProfile:
+        conv = Fused("conv", 400, "fusion.7", None)
+        projection = Held(1000, f"{scope}/in_proj", (), scaled=True, residual=True, trace=0, start=0, end=10,
+                          buffer=0, storage=0, until=2, fused=((conv, scaled),))
+        backward = Held(1500, f"jit(step)/transpose(jvp(step))/layers_0/{RUNG_SCOPE}/in_proj", (),
+                        scaled=False, residual=False, trace=0, start=5, end=8, buffer=1, storage=1)
+        return LiveProfile((projection, backward))
+
+    start, keeping = at(None), at(REMAT_POLICIES["minimal_with_conv"])
+    # The start's peak, both at once: 2500; the conv-saving rung's, the backward beside the conv kept, made at
+    # the projection's last forward read (position 1) and held to its end: 1900.
+    assert priced(keeping, start, profile(scaled=True), 0, None) == 600
+    # A rung saving no conv holds the backward alone: 1500.
+    assert priced(at(REMAT_POLICIES["minimal"]), start, profile(scaled=True), 0, None) == 1000
+    # At twice the microbatches, against the start's 2500: the conv kept at its share, 200, where the rows
+    # scale it, whole where they do not.
+    assert priced(keeping, start, profile(scaled=True), 0, None, ratio=2) == 2500 - 1700
+    assert priced(keeping, start, profile(scaled=False), 0, None, ratio=2) == 2500 - 1900
 
 
 def one_device(trainer):

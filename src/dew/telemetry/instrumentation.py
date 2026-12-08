@@ -93,6 +93,12 @@ def _arrays(shape) -> tuple[tuple[str, tuple[int, ...], int], ...]:
     return ((element, dims, -(-bits * math.prod(dims) // 8)),)
 
 
+def array_bytes(shape) -> int:
+    """The bytes a result of `shape` (an HLO `ShapeProto`) holds, every array of it as XLA sizes it
+    (`_arrays`)."""
+    return sum(size for _, _, size in _arrays(shape))
+
+
 def _first_dims(shape) -> tuple[int, ...]:
     """The dimensions of the first array a result holds (`_arrays`' first), none sized."""
     while shape.tuple_shapes:

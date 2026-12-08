@@ -37,7 +37,7 @@ from typing import Any, NamedTuple, Protocol
 import jax
 
 from dew.telemetry import hlo
-from dew.telemetry.instrumentation import call_scratch, xla_gemm
+from dew.telemetry.instrumentation import array_bytes, call_scratch, xla_gemm
 
 
 @dataclasses.dataclass(frozen=True)
@@ -84,6 +84,18 @@ class LiveBuffer:
     filling: bool = False
 
 
+class Fused(NamedTuple):
+    """A checkpoint-named value a fusion makes inside its body from a buffer it reads, which no buffer of its
+    own holds (`Assignment.made_within`): its name, its bytes as XLA sizes them, the instruction making it
+    (one value, however many buffers it reads) and its dimensions' provenance among the call's arguments
+    (`provenance`; None where it is no array, or unknown)."""
+
+    name: str
+    bytes: int
+    maker: str
+    dims: tuple[frozenset[tuple[int, int]] | None, ...] | None
+
+
 UNPLACED = -1
 """A use's position where its trace states none (`LiveInterval.uses`): a reader with no event and none
 reading through it."""
@@ -122,6 +134,11 @@ class LiveInterval(LiveBuffer):
     event there), each with that instruction's `op_name`: what its value is read by and when, a tuple's
     element through the getter that takes it out, a view's readers through the view; `UNPLACED` where a
     reader's position is stated nowhere."""
+    fused: tuple[Fused, ...] = ()
+    """The checkpoint-named values the fusions reading it make from it in their bodies (`made_within`),
+    sorted: a short convolution XLA fused into its projection's readers, forward and backward alike, values
+    no buffer of their own holds here, each of which a rung that saves its name and recomputes this buffer
+    makes and holds in its place (row 15547)."""
     whole: bool
     complete: bool
     start: int
@@ -195,6 +212,10 @@ class Assignment:
         self.uses: dict[int, list[tuple[Any, int]]] | None = None
         # Each computation's parameter ids by number (`parameter`), built where a fusion is walked into.
         self.bound: dict[tuple[int, int], int] | None = None
+        # The named values each fusion parameter's body makes from it (`made_within`), each read once.
+        self.within: dict[int, frozenset[Fused]] = {}
+        # Each instruction's computation's root (`roots`), built where a fusion's body is read.
+        self.rooted: dict[int, int] | None = None
         # Each loop element's reading (`_Loops`), built where a buffer is described and kept.
         self.loops: _Loops | None = None
         self.types = hlo.pool().FindEnumTypeByName("xla.PrimitiveType")
@@ -239,7 +260,7 @@ class Assignment:
         complete = {allocation.index: {each.logical_buffer_id for each in allocation.assigned
                                        if each.element_type != table}
                     <= traced.get(allocation.index, set()) for allocation in self.proto.buffer_allocations}
-        found = []
+        found: list[LiveInterval] = []
         # A heap's pages each copy one trace's events: the first trace of each sequence of events names it.
         timelines: dict[tuple, int] = {}
         for trace, simulated in enumerate(self.proto.heap_simulator_traces):
@@ -268,17 +289,19 @@ class Assignment:
             allocation = simulated.buffer_allocation_index
             sizes = assigned.get(allocation, {})
             charged = _charged(simulated.events, sizes, kinds)
-            found += [LiveInterval(**{**described, "bytes": sizes[buffer]}, allocation=allocation,
-                                   trace=trace, timeline=timeline, whole=simulated.whole_module_simulation,
-                                   complete=complete[allocation], start=start, end=end, buffer=buffer,
-                                   storage=storages[buffer], charged=buffer in charged,
-                                   uses=self.used(buffer, ran, end))
-                      for buffer, start, end in spans
-                      if buffer in sizes and (described := self.described(buffer, allocation)) is not None]
+            for buffer, start, end in spans:
+                if buffer not in sizes or (described := self.described(buffer, allocation)) is None:
+                    continue
+                uses, fused = self.used(buffer, ran, end)
+                found.append(LiveInterval(
+                    **{**described, "bytes": sizes[buffer]}, allocation=allocation, trace=trace,
+                    timeline=timeline, whole=simulated.whole_module_simulation, complete=complete[allocation],
+                    start=start, end=end, buffer=buffer, storage=storages[buffer], charged=buffer in charged,
+                    uses=uses, fused=fused))
         return tuple(found)
 
     def used(self, buffer_id: int, ran: Mapping[tuple[str, str], int], freed: int | None = None
-             ) -> tuple[tuple[int, str], ...]:
+             ) -> tuple[tuple[tuple[int, str], ...], tuple[Fused, ...]]:
         """Where in a trace (`ran`: each instruction's position in it) the instructions reading logical
         buffer `buffer_id`'s value run, with their `op_name`s: its defining instruction's readers, a tuple
         element's through the getter of its index, a view's through its readers; a reader the trace states
@@ -286,11 +309,14 @@ class Assignment:
         (`freed`, where given). A fusion of no op_name of its own reads it, at its own
         position, as the fused ops reading the operand slots it takes the value in: through views, tuple
         slots and nested fusions, a nested fusion's result its caller's where its root passes the value
-        on; "" where a path reaches no name, a read no phase is told of (trains 1406 and 1427)."""
+        on; "" where a path reaches no name, a read no phase is told of (trains 1406 and 1427). Beside them,
+        the checkpoint-named values each fusion reading it makes from it in its body (`LiveInterval.fused`),
+        read of every fusion the walk meets, whatever its name or its place in the trace."""
         uses = self.readers()
         buffer = self.buffers[buffer_id]
         made = buffer.defined_at.instruction_id
         found: set[tuple[int, str]] = set()
+        fused: set[Fused] = set()
         # Each state the value is at: an instruction whose result holds it, the index within that result,
         # and the fusions (outermost first) whose bodies it is in.
         reading = [(made, tuple(buffer.defined_at.shape_index), ())]
@@ -306,7 +332,76 @@ class Assignment:
                 found.update(self.left(value, within, inside, ran, reading))
             for user, slot in users:
                 found.update(self.read_by(user, slot, within, inside, ran, reading, freed))
-        return tuple(sorted(found))
+                if user.opcode == "fusion" and not within:
+                    # What its body names of what it makes from the value (`made_within`), apart from where
+                    # and as what phase the walk reads it.
+                    fused |= self.made_within(self.parameter(user, slot))
+        return tuple(sorted(found)), tuple(sorted(fused, key=lambda value: (value.name, value.maker)))
+
+    def made_within(self, parameter: int) -> frozenset[Fused]:
+        """The checkpoint-named values a fusion's body makes from its `parameter` (`Fused`): every op reading
+        the parameter and what each of those makes, into the bodies of the fusions nested in it and back out
+        of each through its result (its root, or the element of its root's tuple, read by the caller's
+        readers of that result), that names what it makes and that its body keeps inside, no buffer holding
+        it (`leaves`: what the outer body returns is its output's buffer, a value the profile reads
+        already); read once (`within`)."""
+        if parameter in self.within:
+            return self.within[parameter]
+        uses = self.readers()
+        named: set[Fused] = set()
+        seen: set[tuple[int, tuple[int, ...], tuple[int, ...]]] = set()
+        # Each value reached: its instruction, the element of its result the value is (a nested fusion's
+        # tuple result's), and the nested fusions (outermost first) whose bodies it is in.
+        pending: list[tuple[int, tuple[int, ...], tuple[int, ...]]] = [(parameter, (), ())]
+        while pending:
+            state = pending.pop()
+            if state in seen:
+                continue
+            seen.add(state)
+            value, index, inside = state
+            root = self.instructions[self.roots()[value]]
+            if inside and root.id == value:
+                # Returned out of a nested body: read where the caller's result is.
+                pending.append((inside[-1], index, inside[:-1]))
+                continue
+            for user, slot in uses.get(value, ()):
+                if index and (user.opcode != "get-tuple-element" or user.tuple_index != index[0]):
+                    continue
+                held = user.frontend_attributes.map.get("checkpoint_name")
+                if held and not self.returned(user, inside):
+                    dims = self.descended.get(user.id)
+                    named.update(Fused(name, array_bytes(user.shape), user.name,
+                                       dims if isinstance(dims, tuple) else None) for name in held.split(","))
+                if user.opcode == "fusion":
+                    pending.append((self.parameter(user, slot), (), (*inside, user.id)))
+                elif inside and user.id == root.id and user.opcode == "tuple":
+                    # Packed into a nested body's result: its caller's getter of that element reads it.
+                    pending.append((inside[-1], (slot,), inside[:-1]))
+                else:
+                    pending.append((user.id, (), inside))
+        self.within[parameter] = frozenset(named)
+        return self.within[parameter]
+
+    def returned(self, instruction, inside: tuple[int, ...]) -> bool:
+        """Whether `instruction`'s value is what the outer body returns (`leaves`), through the nested
+        fusions `inside` whose results it is (each nested body's root, or its root tuple's element, the
+        caller's result in turn): its output's buffer, no value kept inside."""
+        if not self.leaves(instruction):
+            return False
+        return not inside or self.returned(self.instructions[inside[-1]], inside[:-1])
+
+    def leaves(self, instruction) -> bool:
+        """Whether `instruction`'s value leaves the computation it is in as that computation's output: it is
+        the root, or an element of the root's tuple."""
+        root = self.instructions[self.roots()[instruction.id]]
+        return root.id == instruction.id or (root.opcode == "tuple" and instruction.id in root.operand_ids)
+
+    def roots(self) -> dict[int, int]:
+        """Each instruction's computation's root, by instruction id, built once and kept."""
+        if self.rooted is None:
+            self.rooted = {instruction.id: computation.root_id for computation in self.computations.values()
+                           for instruction in computation.instructions}
+        return self.rooted
 
     def readers(self):
         """Each instruction's users across the module by its id, with the operand slot each reads it in,

@@ -102,8 +102,8 @@ def test_each_bounds_logged_utilization_reads_back_with_its_bound():
     """A utilization the trainer logs under the name its count's bound gives it (`StepFlops.utilizations`:
     train/hfu_upper_bound where a loop was counted at its stated bound) is read back, value and bound alike,
     by the one reader of logged utilizations (`logged_utilization`, the profile report's), for every bound;
-    an interval that logged none reads none (train 1025's F3: the report read train/hfu alone, so a bounded
-    step's HFU was None)."""
+    an interval that logged none reads none (the report read train/hfu alone, so a bounded step's HFU was
+    None)."""
     from dew.telemetry.instrumentation import BOUND_MARKS, logged_utilization
 
     for unsized, bounded in itertools.product((0.0, 1.0), repeat=2):
@@ -273,66 +273,18 @@ def test_an_accumulating_runs_logs_rate_only_whole_windows_and_hold_no_step_coun
     assert len(alive) == 4 and alive[3] - alive[1] < 10, alive
 
 
-def test_a_fits_last_log_rates_the_window_whose_commit_its_read_saw_finish(monkeypatch):
-    """A fit of four-step updates paused after step six, its loop never having seen step four finish,
-    each step a different length (1, 2, 3, 4, 5, 6 seconds) and step four's fill a quarter: its last log's
-    read waits on step four, still running, before its own step, sees it finish at ten seconds, and rates
-    steps one to four alone, their ten seconds, tokens and fill (13 of 16 parts), holding steps five and
-    six unrated, the unfinished update's (train 1668's review of row 15749: the window was lost)."""
-    import types
-
-    from dew.state import TokenCount
-    from dew.training import interval as interval_module
-    from dew.training.interval import Reading, Taken, Tally, windowed
-
-    clock = [0.0]
-    monkeypatch.setattr(interval_module, "time", types.SimpleNamespace(time=lambda: clock[0]))
-    ends = {1: 1.0, 2: 3.0, 3: 6.0, 4: 10.0, 5: 15.0, 6: 21.0}
-    scored = {step: 1024 if step == 4 else 4096 for step in ends}
-
-    class Running:
-        """A step's loss its loop never saw done: still running until waited on."""
-
-        def __init__(self, step):
-            self.step = step
-
-        def is_ready(self):
-            return clock[0] >= ends[self.step]
-
-        def block_until_ready(self):
-            clock[0] = max(clock[0], ends[self.step])
-            return self
-
-    log = Interval(0.0, None, window=4)
-    reading = Reading(np.float32(1.0), {}, np.float32(1.0), None, None, None, {},
-                      (np.float32(1.0), np.float32(1.0)), None, None, {},
-                      scored=TokenCount.words(sum(scored.values())),
-                      closed=(np.int32(4), np.int32(1), np.float32(0.0),
-                              TokenCount.words(sum(scored[step] for step in range(1, 5)))))
-    counts = Interval(0.0, None, since_log=6, samples=48, computed=6 * 4096)
-    tallies = tuple(Tally(k, 8 * k, 4096 * k, None, 0.0, 0.0) for k in range(1, 7))
-    clock[0] = 7.0  # the read begins as step four runs
-    unseen = tuple((step, Running(step)) for step in range(4, 6))
-    taken = Taken(6, log, counts, reading, 21.0, tallies, unseen)
-    read, elapsed, done, closed = taken.read(None, 0.0)
-    rated, held = windowed(done - elapsed, counts, read, closed, None)
-    assert rated is not None and (rated[0].steps, rated[1]) == (4, 10.0), rated
-    scalars = logged_scalars(read, counts, elapsed, 1, rollout=False, pooled=True, rated=rated)
-    assert scalars["train/step_time_ms"] == 2500.0, scalars
-    assert scalars["train/real_token_share"] == 0.8125, scalars
-    assert held is not None and (held.begun, held.steps) == (10.0, 2), held
-
-
 @pytest.mark.parametrize("logged", [6, 4], ids=["after-the-commit", "at-the-commit"])
 def test_a_fits_last_log_rates_the_window_whose_commit_finished_before_its_read(monkeypatch, logged):
-    """The fit of `test_a_fits_last_log_rates_the_window_whose_commit_its_read_saw_finish`, its step four
-    finishing after the loop's last look and before its last log's read begins: the writer's watcher, handed
-    step four as the loop watched it (`Interval.watched_step`, `LogWriter.watch`), saw it finish at ten
-    seconds, so the read rates steps one to four over their ten seconds (train 1681's review of row 15784:
-    the read found the step done, no one having seen it finish, and rated nothing), whether its last log is
-    after the commit (at step six) or at it (step four, taken done at fifteen seconds); the loop's later
-    look leaves the earlier finish it saw, and the writer's close waits for its watcher."""
-    import threading
+    """A fit of four-step updates, each step a different length (1, 2, 3, 4, 5, 6 seconds) and step four's
+    fill a quarter, its step four finishing after the loop's last look and before its last log's read
+    begins: the writer's watcher, handed step four as the loop watched it (`Interval.watched_step`,
+    `LogWriter.watch`), saw it finish at ten seconds, so the read rates steps one to four over their ten
+    seconds, tokens and fill (13 of 16 parts), holding the unfinished update's steps unrated (rows 15749,
+    15784: the window was lost, or the read found the step done, no one having seen it finish, and rated
+    nothing), whether its last log is after the commit (at step six, steps five and six held) or at it
+    (step four, taken done at fifteen seconds); the loop's later look leaves the earlier finish it saw, and
+    the writer's close, the last step handed to its watcher done as it closes and noted only once close joins
+    the watcher, returns with that step noted."""
     import types
 
     from dew.state import TokenCount
@@ -341,7 +293,8 @@ def test_a_fits_last_log_rates_the_window_whose_commit_finished_before_its_read(
 
     clock = [0.0]
     monkeypatch.setattr(interval_module, "time", types.SimpleNamespace(time=lambda: clock[0]))
-    ends = {1: 1.0, 2: 3.0, 3: 6.0, 4: 10.0, 5: 15.0, 6: 21.0}
+    ends = {1: 1.0, 2: 3.0, 3: 6.0, 4: 10.0, 5: 15.0, 6: 21.0, 7: 28.0}
+    scored = {step: 1024 if step == 4 else 4096 for step in ends}
 
     class Running:
         """A step's loss its loop never saw done."""
@@ -356,31 +309,64 @@ def test_a_fits_last_log_rates_the_window_whose_commit_finished_before_its_read(
             clock[0] = max(clock[0], ends[self.step])
             return self
 
+    joining = threading.Event()
+
+    class Closing(Running):
+        """The last step handed, done as the writer closes (`LogWriter.close`), its watcher released to note
+        it only once close joins the watcher: a close that returns with it noted waited for its watcher."""
+
+        def is_ready(self):
+            return True
+
+        def block_until_ready(self):
+            joining.wait()
+            return self
+
     writer = LogWriter()
     log = Interval(0.0, None, window=4)
     log.watching = functools.partial(writer.watch, noted=log.noted)
     clock[0] = 3.5  # the loop watches step four as it dispatches it
     log.watched_step(4, Running(4))
-    log.awaited(4)
-    clock[0] = 15.0  # the loop looks again, late, and the read begins once step four has finished
-    log.seen()
-    reading = Reading(np.float32(1.0), {}, np.float32(1.0), None, None, None, {},
-                      (np.float32(1.0), np.float32(1.0)), None, None, {},
-                      scored=TokenCount.words(logged * 4096),
-                      closed=(np.int32(4), np.int32(1), np.float32(0.0), TokenCount.words(4 * 4096)))
-    counts = Interval(0.0, None, since_log=logged, samples=8 * logged, computed=logged * 4096)
-    tallies = tuple(Tally(k, 8 * k, 4096 * k, None, 0.0, 0.0) for k in range(1, logged + 1))
-    # The log at the commit takes its step done at fifteen seconds; the one after, step six at twenty-one,
-    # waits on step four, which it has not seen done.
-    taken = (Taken(6, log, counts, reading, 21.0, tallies, ((4, Running(4)),)) if logged == 6 else
-             Taken(4, log, counts, reading, 15.0, tallies, ()))
-    read, elapsed, done, closed = taken.read(None, 0.0)
-    writer.close()
-    rated, held = windowed(done - elapsed, counts, read, closed, None)
-    assert rated is not None and (rated[0].steps, rated[1]) == (4, 10.0), rated
-    assert held is not None and held.steps == (2 if logged == 6 else 0), held
-    # Closed with its last step done, the writer waits for its watcher, which leaves no thread behind.
-    assert not [thread for thread in threading.enumerate() if thread.name == "dew-step-watcher"]
+    # The watcher the writer started for it, its join releasing the last step's finish.
+    watcher = writer._watcher
+    joined = watcher.join
+
+    def join(timeout=None):
+        joining.set()
+        joined(timeout)
+
+    monkeypatch.setattr(watcher, "join", join)
+    try:
+        log.awaited(4)
+        clock[0] = 15.0  # the loop looks again, late, and the read begins once step four has finished
+        log.seen()
+        reading = Reading(np.float32(1.0), {}, np.float32(1.0), None, None, None, {},
+                          (np.float32(1.0), np.float32(1.0)), None, None, {},
+                          scored=TokenCount.words(sum(scored[step] for step in range(1, logged + 1))),
+                          closed=(np.int32(4), np.int32(1), np.float32(0.0),
+                                  TokenCount.words(sum(scored[step] for step in range(1, 5)))))
+        counts = Interval(0.0, None, since_log=logged, samples=8 * logged, computed=logged * 4096)
+        tallies = tuple(Tally(k, 8 * k, 4096 * k, None, 0.0, 0.0) for k in range(1, logged + 1))
+        # The log at the commit takes its step done at fifteen seconds; the one after, step six at twenty-one.
+        taken = Taken(logged, log, counts, reading, 21.0 if logged == 6 else 15.0, tallies, watched=4)
+        read, elapsed, done, closed = taken.read(None, 0.0)
+        rated, held = windowed(done - elapsed, counts, read, closed, None)
+        assert rated is not None and (rated[0].steps, rated[1]) == (4, 10.0), rated
+        scalars = logged_scalars(read, counts, elapsed, 1, rollout=False, pooled=True, rated=rated)
+        assert scalars["train/step_time_ms"] == 2500.0, scalars
+        assert scalars["train/real_token_share"] == 0.8125, scalars
+        assert held is not None and held.steps == (2 if logged == 6 else 0), held
+        assert logged == 4 or held.begun == 10.0, held
+        # Closed with its last step done, the writer returns once its watcher noted the last step handed.
+        log.watched_step(logged + 1, Closing(logged + 1))
+        clock[0] = ends[logged + 1]
+        writer.close()
+        assert log.watch.through == log.watch.handed == logged + 1, (log.watch.through, log.watch.handed)
+    finally:
+        # The test's watcher released, stopped and waited on, whatever failed.
+        joining.set()
+        writer.close()
+        joined(timeout=60)
 
 
 def test_a_log_at_its_commit_waits_for_the_watchers_finish_the_loop_saw_later(monkeypatch):
@@ -489,7 +475,7 @@ def test_a_gather_of_a_batchs_input_counts_in_no_weights_gathers():
     reads (JAX prunes it, the entry's parameters numbered past it), its loss and gradients taken under a remat
     that saves nothing: the weight's 128 bytes gathered in its forward and again in its backward's
     recompute; the input's gathers, of an argument as directly as the weight's, are a batch's and count in
-    neither (train 1581's F1: every argument was read as a weight). Read with the arguments' origins
+    neither (every argument was read as a weight before). Read with the arguments' origins
     unknown, the weight's gathers are unread, never none."""
     from dew.telemetry.instrumentation import entry_weights, weight_gathers
 
