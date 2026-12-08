@@ -479,6 +479,7 @@ def _gmm_mainloop(lhs, rhs, table, shape: tuple, *, tiles: Tiles, transpose_rhs:
                     decoded=packing.decoding(decoded, tiles, wg, bool(interpret), weight_fmt=decode))
                 return _walked_products(family, walk, step, allocations.held, exact_sums, prefetch)
             def finish(wg, tile, accs, store, *, active):
+                _cleared(family, None if tail is None else (workspace, ready, pairs), wg, pair, *tile[4:6])
                 if (tail is not None or when is not None) and not active:
                     return  # another program's tile, or one a bounded walk's flags name not (`guarded_walk`)
                 finished = functools.partial(
@@ -504,13 +505,12 @@ def _gmm_mainloop(lhs, rhs, table, shape: tuple, *, tiles: Tiles, transpose_rhs:
                                              swizzles=None if step_scales is None else scales_of.SWIZZLES,
                                              joined=operand_streams(rewritten),
                                              **_gathered(gather, tiles, lhs.dtype, interpret)))
-    out_type = () if into is not None else (
-        *_declared(lhs, rhs, gather, (m, n, stored), tiles.splits, dtypes, transpose_lhs, transpose_rhs,
-                   beside, beside_matrices, forms), *((flags_declared(walk.grid, tiles),) if flagged else ()))
+    out_type = (*_workspace(tail, (tiles, family, pair * pairs)), *(() if into is not None else (*_declared(
+        lhs, rhs, gather, (m, n, stored), tiles.splits, dtypes, transpose_lhs, transpose_rhs, beside,
+        beside_matrices, forms), *((flags_declared(walk.grid, tiles),) if flagged else ()))))
     operands = _gmm_operands(lhs, rhs, paired, scales, step_scales, mx_scales, gather, scatter, joined,
                              beside_matrices, (chained_operands, when, into))
-    called = (*(operands if dense else (table, *operands)), *prologue_operands, *epilogue_operands,
-              *_workspace(tail, (tiles, family, pair * pairs), interpret))
+    called = (*(operands if dense else (table, *operands)), *prologue_operands, *epilogue_operands)
     kernel = family.kernel(body, out_type=out_type, grid=(multiprocessors // pair,), grid_names=("programs",),
                            consumers=consumers + rewriting, producer=producer, resident=tiles.programs,
                            interpret=interpret, approx_math=APPROX_MATH, cluster=pair, registers=registers,
@@ -520,7 +520,7 @@ def _gmm_mainloop(lhs, rhs, table, shape: tuple, *, tiles: Tiles, transpose_rhs:
                            **_prefetched(tiles, walk.grid, k, transpose_rhs, interpret, dense=dense,
                                          parts=(tail, scales if scales is not None else packed_format,
                                                 mx_scales, gather, chained, when), beside=beside))
-    return kernel(*called)
+    return kernel(*called)[1:] if tail is not None else kernel(*called)
 
 
 def _stated(walk: Walk, called: tuple, out_type: tuple, when, table) -> unit_cost.Stated:
@@ -724,7 +724,8 @@ def _gmm_finished(accs: tuple, tile: tuple, wg, store, *, family: mosaic.Family,
     if partials is None or partials[0] is None:
         finished(*accs)
         return
-    (workspace, ready, pairs), (first, gathered, slot), cta = partials, gathered, mosaic.cluster_index(pair)
+    (workspace, ready, pairs), (first, gathered, slot, _) = partials, gathered
+    cta = mosaic.cluster_index(pair)
     held, firsts = tail_of.slots(workspace, cta, wg, pairs)
     family.fixed_up(accs[0], held, None if ready is None else ready.at[cta, :, wg], program, first, gathered,
                     finished, firsts=firsts, slot=slot, exchange=store.partials)
@@ -1009,8 +1010,9 @@ def _gmm_refs(gmems: tuple, tables: tuple, counts: tuple[int, int, int], *, dens
     chained products' (`Chained.read`: the rows' and the matrices' refs, None unchained), the flags its
     tiles are walked by and the ref it stores into
     (`guarded`'s first two: `guarded_walk`'s); and the prologue's and the epilogue's side operands
-    (`counts`' others), a balanced tail's workspace and the outputs (`_outputs`, through the scatter table;
-    the `into` ref where given), its flags last where `guarded`'s third (`flags_declared`)."""
+    (`counts`' others), and the outputs (`_outputs`, through the scatter table; the `into` ref where
+    given), a balanced tail's workspace first (`_workspace`), its flags last where `guarded`'s third
+    (`flags_declared`)."""
     streamed, *sides = counts
     walked_by, stored_into, flagged = guarded
     table_gmem, gmems = (None, gmems) if dense else (gmems[0], gmems[1:])
@@ -1037,15 +1039,30 @@ def _outputs(o_gmems: tuple, scatter_gmem, interpret: bool) -> tuple:
     return o_gmems
 
 
-def _workspace(tail, launch: tuple, interpret) -> tuple:
+def _workspace(tail, launch: tuple) -> tuple:
     """Dew: a balanced tail's partials (`tail.Tail`): each program's, of the tile its range starts inside,
     and each tail tile's first program's (`Family.fixed_up`'s `firsts`, `tail.slots`), a consumer's share of a
-    tile each, a ref the kernel writes in place, the last of its operands; none without a tail. Its slots
-    are written only where programs share a tile, so it is no declared output, which would leave the rest
-    unwritten (NSNAN-2), and it starts uninitialized (`mosaic.workspace`)."""
+    tile each; none without a tail. The launch's first declared output, which it writes whole, each slot a
+    partial or, where none fills it, zeros (`_cleared`), as a declared output must be: an element left
+    unwritten trips `jax_debug_nans` wherever the launch runs alone. It lives across its launch alone,
+    where an operand made for it before (`lax.empty`'s allocation, which no operand ties to the launch)
+    XLA's scheduler may place anywhere ahead, every launch's then held at once (row 15796)."""
     tiles, family, programs = launch
     return () if tail is None else (
-        mosaic.workspace(tail_workspace(tiles, family, programs, tail), jnp.float32, interpret=interpret),)
+        jax.ShapeDtypeStruct(tail_workspace(tiles, family, programs, tail), jnp.float32),)
+
+
+def _cleared(family: mosaic.Family, partials: tuple | None, wg, pair: int, gathered: tuple, program) -> None:
+    """Dew: the slots of a balanced tail's workspace (`partials`' first; none without a tail) a segment's tile
+    clears (`tail.Tail.segment`'s `cleared`, of its walkers `gathered`, `program`'s), consumer `wg`'s of its
+    cluster member's, zeroed as a partial is stored, in the accumulator's layout, whether or not the segment
+    walks any of the tile."""
+    if partials is None:
+        return
+    workspace, _, pairs = partials
+    _, _, slot, cleared = gathered
+    tail_of.clear(tail_of.slots(workspace, mosaic.cluster_index(pair), wg, pairs), program, slot, cleared,
+                  lambda ref: plgpu.store(ref, family.as_tile(family.zeros(ref.shape)), optimized=False))
 
 
 def _scale_refs(refs: tuple, step_scales, mx_scales, gather, scatter) -> tuple:
@@ -2157,16 +2174,18 @@ def _tgmm_streamed(operands: tuple, groups: tuple, shape: tuple, *, tiles: Tiles
                                              joined=operand_streams(rewritten),
                                              **_tgmm_gathered(tables, allocations.blocks, bool(interpret))))
 
+    partials_out = _workspace(tail, (tiles, family, pair * pairs))
     out_type = _tgmm_declared(lhs, rhs, groups[0], (g, m, n), out_dtype, k_major)
     called = (*groups, lhs, rhs, *(table for table in tables if table is not None), *(step_scales or ()),
-              *prologue_operands, *_workspace(tail, (tiles, family, pair * pairs), interpret))
-    kernel = family.kernel(body, out_type=out_type, grid=(1 if interpret else pairs,),
+              *prologue_operands)
+    kernel = family.kernel(body, out_type=(*partials_out, out_type) if partials_out else out_type,
+                           grid=(1 if interpret else pairs,),
                            grid_names=("programs",), consumers=consumers + rewritten, interpret=interpret,
                            approx_math=APPROX_MATH, name=TGMM, cluster=pair, registers=registers,
                            producer=tiles.producers.of(TGMM), shared=shared, moves=MOVES,
                            resident=tiles.programs, scalars=len(groups), model_flops=2 * rows * m * n,
-                           cost=walk.stated(*called, out_type))
-    return kernel(*called)
+                           cost=walk.stated(*called, *partials_out, out_type))
+    return kernel(*called)[1] if partials_out else kernel(*called)
 
 def _tgmm_finished(wg, tile: tuple, summed, store, *, active, family: mosaic.Family, tiles: Tiles, m: int,
                    o_gmem, partials) -> None:
@@ -2174,14 +2193,16 @@ def _tgmm_finished(wg, tile: tuple, summed, store, *, active, family: mosaic.Fam
     a balanced tail's tile (`partials`: its workspace and readiness flags), its program's partial and the
     other programs' added first (`mosaic.Family.fixed_up`); nothing where its program walks none of it."""
     g_i, depth, columns, _, _, gathered, program, _ = tile
-    if partials is not None and not active:
-        return
+    if partials is not None:
+        _cleared(family, partials, wg, tiles.cluster, gathered, program)
+        if not active:
+            return
     place = _tgmm_place(m, depth.start + tiles.share_row(wg), columns.start, tiles)
     out_gmem = o_gmem.at[g_i]
     if partials is None:
         _stored_chunks(family, summed, lambda value, at: store(0, value, out_gmem, at), place)
         return
-    (workspace, ready, pairs), (first, gathered, slot) = partials, gathered
+    (workspace, ready, pairs), (first, gathered, slot, _) = partials, gathered
     cta = mosaic.cluster_index(tiles.cluster)
     held, firsts = tail_of.slots(workspace, cta, wg, pairs)
     family.fixed_up(summed, held, None if ready is None else ready.at[cta, :, wg], program, first, gathered,

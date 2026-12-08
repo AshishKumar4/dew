@@ -6,6 +6,7 @@ walks them in (`ordered`)."""
 
 import dataclasses
 import functools
+from collections.abc import Callable
 from typing import NamedTuple
 
 import jax
@@ -55,32 +56,52 @@ class Tail:
     def segment(self, index, programs: int, tiles: int) -> tuple:
         """A program's `index`-th segment (`(segment, program)`): its tile's place in the snake, the first
         of the tile's steps it walks and how many, and the programs that walk a part of the tile, the first
-        (which walks its first step) and the exclusive end, and its tail tile's slot
-        (`mosaic.Family.fixed_up`'s `firsts`); a segment past the program's range walks none, at a tile its
-        descriptors can take."""
+        (which walks its first step) and the exclusive end, its tail tile's slot (`mosaic.Family.fixed_up`'s
+        `firsts`) and the slots it clears (`cleared`); a segment past the program's range walks none, at a
+        tile its descriptors can take."""
         segment, program = index
         whole = segment < self.waves
-        lo = jnp.minimum(program, self.partitions) * self.iterations // self.partitions
-        hi = jnp.minimum(program + 1, self.partitions) * self.iterations // self.partitions
+        lo, hi = self.range(program)
         tail_tile = lo // self.steps + jnp.maximum(segment - self.waves, 0)
         start = jnp.where(whole, 0, jnp.maximum(lo, tail_tile * self.steps) - tail_tile * self.steps)
         end = jnp.where(whole, self.steps,
                         jnp.minimum(hi, (tail_tile + 1) * self.steps) - tail_tile * self.steps)
-        # The programs whose ranges reach into the tile: those whose first step `p * iterations //
-        # partitions` lies before its end, the first the last of them whose first step is at or before its
-        # start.
-        first = jnp.where(whole, program,
-                          -(-((tail_tile * self.steps + 1) * self.partitions) // self.iterations) - 1)
-        gathered = jnp.where(whole, program + 1,
-                             -(-((tail_tile + 1) * self.steps * self.partitions) // self.iterations))
+        first, gathered = self.walkers(tail_tile)
+        first = jnp.where(whole, program, first)
+        gathered = jnp.where(whole, program + 1, jnp.minimum(gathered, self.partitions))
         tile = jnp.where(whole, segment * programs + program, self.waves * programs + tail_tile)
         # The tail tile's slot of its first program's partial (`mosaic.Family.fixed_up`'s `firsts`): a slot a
         # tile, which a segment past the tail's tiles (walking none) reads as its last.
         slot = jnp.minimum(jnp.where(whole, 0, tail_tile), self.tiles - 1)
+        # The workspace's slots no partial fills, which this segment zeroes (so the launch declares the
+        # workspace an output it writes whole): the program's own at its first tail segment, where
+        # its range leaves none there (`leaves`), and the slot of a tail tile one program walks whole.
+        cleared = ((segment == self.waves) & jnp.logical_not(self.leaves(program)),
+                   jnp.logical_not(whole) & (end > start) & (gathered - first == 1))
         # A whole wave's tile is its program's alone, whatever the tail's partitions: a program past them
         # (idle in the tail, `_partitions`' split) still stores its whole waves' tiles.
         return (jnp.minimum(tile, tiles - 1), start, jnp.maximum(end - start, 0),
-                (first, jnp.where(whole, gathered, jnp.minimum(gathered, self.partitions)), slot))
+                (first, gathered, slot, cleared))
+
+    def range(self, program) -> tuple:
+        """`program`'s contiguous range of the tail's iterations, its first step and the end (`bounds`'):
+        empty past the partitions."""
+        return (jnp.minimum(program, self.partitions) * self.iterations // self.partitions,
+                jnp.minimum(program + 1, self.partitions) * self.iterations // self.partitions)
+
+    def walkers(self, tail_tile) -> tuple:
+        """The programs whose ranges reach into tail tile `tail_tile`: those whose first step
+        `p * iterations // partitions` lies before its end, the first the last of them whose first step is at
+        or before its start, and the exclusive end."""
+        return (-(-((tail_tile * self.steps + 1) * self.partitions) // self.iterations) - 1,
+                -(-((tail_tile + 1) * self.steps * self.partitions) // self.iterations))
+
+    def leaves(self, program):
+        """Whether `program` leaves its partial in its own slot (`slots`' first, `mosaic.Family.fixed_up`'s
+        `partials`): where its range starts inside a tile, past the step the tile's first program walks
+        first; a range starting at a tile's edge leaves its partial in the tile's slot (`firsts`) or none."""
+        lo, hi = self.range(program)
+        return (lo < hi) & (lo % self.steps != 0)
 
 
 @dataclasses.dataclass(frozen=True)
@@ -268,6 +289,15 @@ def slots(workspace, cta, consumer, pairs: int) -> tuple:
     `firsts`), of cluster member `cta`."""
     return (workspace.at[cta, pl.ds(0, pairs), consumer],
             workspace.at[cta, pl.ds(pairs, workspace.shape[1] - pairs), consumer])
+
+
+def clear(slots: tuple, program, slot, cleared: tuple, zeroed: Callable) -> None:
+    """The slots of a balanced tail's workspace (`slots`') a segment clears (`Tail.segment`'s `cleared`),
+    each `zeroed(ref)`: its program's own and its tail tile's, which no program's partial fills."""
+    held, firsts = slots
+    own, alone = cleared
+    pl.when(own)(lambda: zeroed(held.at[program]))
+    pl.when(alone)(lambda: zeroed(firsts.at[slot]))
 
 
 def ordered(tail: Tail | None, index: tuple, programs: int, interpreted: bool) -> tuple:

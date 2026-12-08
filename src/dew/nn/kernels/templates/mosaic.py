@@ -349,17 +349,6 @@ def predicated(issue: Callable):
         _PREDICATED.reset(token)
 
 
-def workspace(shape: tuple, dtype, *, interpret) -> jax.Ref:
-    """A ref a launch writes in place and reads back, no declared output (a balanced tail's partials, a split
-    decode's slices' states), started uninitialized: on a GPU XLA's AllocateBuffer (`lax.empty`, no memset,
-    as no slot is read before a program writes it); interpreted, NaN, as the interpreter starts an output
-    (`uninitialized_memory='nan'`), so a slot read before any program writes it reaches the outputs as NaN
-    (`tests/kernel_outputs.py`'s sentinel), which a CPU's zeroed allocation would hide."""
-    if interpret:
-        return jax.new_ref(jnp.full(shape, jnp.nan, dtype))
-    return jax.new_ref(lax.empty(shape, dtype))
-
-
 def laid(condition, like: jax.Array) -> jax.Array:
     """The scalar `condition` laid over `like`, a vector predicate of its shape: Mosaic GPU's warpgroup
     semantics select under no scalar predicate (`jnp.where` passes a scalar condition as it is; the fused
@@ -2375,8 +2364,8 @@ class Family[Allocated, Opened, Accumulator](Issuer[Accumulator], Transport[Allo
         partial of several leaves): `partials` is then a ref a leaf, in its structure. Interpreted (`ready`
         None), the tile's first program combines, which the interpreter walks after every other
         (`tail.ordered`). `partials` and `firsts` are a workspace, a slot written only where programs share a
-        tile (none where one program walks it): refs the launch takes in place (a `lax.empty` ref,
-        `gemm.mosaic_gpu._workspace`), never declared outputs, which would be left partly unwritten (NSNAN-2).
+        tile (none where one program walks it), in a launch's declared output whose other slots its segments
+        zero (`gemm.mosaic_gpu._workspace`, `tail.clear`).
         `slot`, where given, is the tile's own slot of `firsts` (a balanced tail's, `tail.Tail.segment`: a
         slot a tail tile, not a program), which its first program writes and its combiner reads; the first
         program's index elsewhere. `exchange`, a consumer's buffers its family moves a partial through in bulk
@@ -2440,17 +2429,19 @@ class Family[Allocated, Opened, Accumulator](Issuer[Accumulator], Transport[Allo
             left, merged = moved
         else:
             left, merged = left_whole, (lambda: combined(read(opening, opened)))
+        # A tile one program walks it stores alone; a shared tile's programs hand their partials over.
+        pl.when(gathered - first == 1)(lambda: store(summed))
         if ready is None:
-            # Interpreted, the tile's first program walked last (`tail.ordered`): its own partial left in its
-            # slot, then every partial merged.
-            pl.when(program != first)(lambda: left(partials, program))
+            # Interpreted, a shared tile's first program walked last (`tail.ordered`): its own partial left in
+            # its slot, then every partial merged.
+            shared = gathered - first > 1
+            pl.when(shared & (program != first))(lambda: left(partials, program))
 
-            @pl.when(program == first)
+            @pl.when(shared & (program == first))
             def _():
                 left(opening, opened)
                 merged()
             return
-        pl.when(gathered - first == 1)(lambda: store(summed))
 
         @pl.when(gathered - first > 1)
         def _():
