@@ -13,6 +13,7 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
+from forks_support import LAYOUTS, assert_forks_as_own_rows
 from reference_error import assert_as_exact, assert_rounds_where_the_reference_does, with_gradients
 from test_recurrence_chunk import ROUTES, on_route
 
@@ -220,6 +221,24 @@ def test_the_backward_walks_a_b300_rows_spans_within_a_tenth_of_its_waves_least(
     assert walked <= 1.1 * 12288 * programs / wave, (tokens, walked)
 
 
-FORKED_GRADIENT_SEEDS = {"permuted": 32, "one token each": 32, "tree": 32}
+FORKED_GRADIENT_SEEDS = {"permuted": 16, "one token each": 32, "tree": 32}
 """Check 1's declared seeds for LFM2's gated short convolution's gradients over forks by layout
-(`forks_support`), sized by `seeds_for` on armada."""
+(`forks_support`) over `FORKED_ROWS` rows, sized by `seeds_for` on armada."""
+FORKED_ROWS = 32
+"""The rows its forked witness lays each layout out in: over 32, JAX's implicit broadcast of the taps summed
+their gradient in each layout's own float32 order, past the gate's bound from its documents' own rows (row
+14324), which the taps' spread through Dew's one broadcast (`kernels.short_conv.spread_taps`) takes out."""
+
+
+@pytest.mark.parametrize("layout", list(LAYOUTS))
+def test_documents_that_continue_another_convolve_after_their_chain_as_their_own_rows_do(layout):
+    """LFM2's gated short convolution over forks (`dew.batch.Forks`) gives each document's tokens, and the
+    gradients through them, what its own row of its ancestors and itself gives (check 1;
+    `forks_support`): each convolves after its chain's last tokens (`forked_conv`), through a parent shorter
+    than the conv reads behind."""
+    from dew.nn.mixers.short_conv import GatedShortConv
+
+    mixer = GatedShortConv(emb_features=8, kernel=3)
+    variables = jax.jit(mixer.init)(jax.random.key(0), jnp.ones((1, 4, 8), jnp.float32))
+    assert_forks_as_own_rows(mixer, variables, 8, layout, "short conv",
+                             gradient_seeds=FORKED_GRADIENT_SEEDS[layout], rows=FORKED_ROWS)

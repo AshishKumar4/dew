@@ -845,7 +845,7 @@ def _ssd_scan(x, b, c, a, state, forked, chunk_size: int, platform: str,
 
 @functools.cache
 def _ssd_rule(chunk_size: int, platform: str, held: int, apart: int = 0):
-    """`_chunk_scan`'s first-order reverse-mode rule (`derivatives.declared_derivative`): its forward and
+    """`_chunk_scan`'s first-order reverse-mode rule (a reverse law, `derivatives.Reverse`): its forward and
     backward the TPU Pallas kernels (`ssd_forward`, `ssd_backward`), taking any forked call's memories and
     materialized entry writes already in kernel layout (`_prepare_forked`). Forward mode and every higher
     order are its route's: the products' wrapper (`recurrence_chunk._per_product`) takes them through the
@@ -873,8 +873,10 @@ def _ssd_rule(chunk_size: int, platform: str, held: int, apart: int = 0):
             dtaken = (dforked[0], no_tokens, dforked[1] if written is not None else None, dturning)
         return dx, db, dc, da, dstate, dtaken
 
-    return derivatives.contracted("test_the_tpu_ssd_scan_holds_its_orders")(
-        derivatives.declared_derivative(derivative_kinds.KernelGlue(), primal, forward, backward))
+    return derivatives.bind(
+        derivatives.Statement("test_the_tpu_ssd_scan_holds_its_orders",
+                              law=derivatives.Reverse(forward, backward)),
+        derivatives.Realization(primal, kind=derivative_kinds.KernelGlue()))
 
 
 def _chunk_scan(x, b, c, a, state, forked, chunk_size: int, platform: str,

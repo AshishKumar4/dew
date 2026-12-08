@@ -17,8 +17,7 @@ import jax.numpy as jnp
 import numpy as np
 
 from dew.algebra import scan
-from dew.nn.derivative_kinds import KernelGlue
-from dew.nn.derivatives import contracted
+from dew.nn.derivatives import Realization, Statement, bind
 from dew.nn.kernels.chunked_launch import AlignedDocuments, Forked, entry_write, scatter_rows
 from dew.nn.kernels.recurrence_algebra import suffix_sums, sums_before
 from dew.nn.precision import at_least_fp32, compensated_add, compensated_difference
@@ -179,7 +178,7 @@ def _framed(query, key, state, entry, turn, starts, documents):
 def _turned_forward(launch, scale, group, held, query, key, value, g, beta, state, skip, entry, turn, starts,
                     documents, context) -> tuple[tuple[jax.Array, jax.Array], tuple]:
     """`_turned_primal` with its launch's pullback: the derivative's forward alone traces the launch for one
-    (a forward-only call launches as inference does, audit KPM-04)."""
+    (a forward-only call launches as inference does)."""
     del scale, group, held
     (q, k, framed_state, framed_entry), turning, ((cos, sin), owned) = _framed(query, key, state, entry, turn,
                                                                               starts, documents)
@@ -226,30 +225,30 @@ def _none_along(mark):
 
 
 def _turned(launch, scale: float, group: int, held: int) -> Callable:
-    """`call`'s rule over `launch` (`generation.linear_tangent`): its reverse mode the crossing form's
-    (`_turned_forward`, `_turned_backward`), the launches opaque within (`KernelGlue`), and its tangent
-    `_turned_primal`'s, the frames' and the launch's own (the portable walk's token replay), so forward mode
-    and every higher order run where the launch's derivative does, where a custom VJP alone refused a
-    jvp of the portable math (row 8573). A call no derivative reaches runs `_turned_primal`, launching as
-    inference does, saving nothing (audit KPM-04); every order past the first differentiates the crossing
-    form as written (`traced`), its launches by their own rules."""
-    from dew.nn.kernels import generation
+    """`call`'s rule over `launch`, bound as a launch of `_turned_primal` (`derivatives.bind`): its reverse
+    mode the crossing form's (`_turned_forward`, `_turned_backward`), the launches opaque within, and its
+    tangent `_turned_primal`'s, the frames' and the launch's own (the portable walk's token replay), so
+    forward mode and every higher order run where the launch's derivative does, where a custom VJP alone
+    refused a jvp of the portable math (row 8573). A call no derivative reaches runs `_turned_primal`,
+    launching as inference does, building no pullback and saving nothing; every order past the first
+    differentiates the crossing form as written (`Realization.traced`), its launches by their own rules."""
 
     def forward(*operands):
         return _turned_forward(launch, scale, group, held, *operands)
 
-    def backward(saved, operands, cotangent):
-        # The marks' (starts, documents' and the launch's context's) cotangents none, as their leaves:
-        # `linear_tangent` reads the cotangents leaf by leaf beside the operands'.
+    def pulled(saved, operands, cotangent, live):
+        # The live leaves' cotangents, of the crossing form's and the marks' (starts, documents' and the
+        # launch's context's, none: never live), read leaf by leaf beside the operands'.
         *cotangents, _, _ = _turned_backward(launch, scale, group, held, saved, cotangent)
-        return (*cotangents, *jax.tree.map(_none_along, operands[-3:]))
+        every = jax.tree.leaves((*cotangents, *jax.tree.map(_none_along, operands[-3:])))
+        return tuple(every[index] for index in live)
 
     def portable(*operands):
         return _turned_primal(launch, scale, group, held, *operands)
 
-    return contracted("test_a_turned_template_call_holds_every_order")(
-        generation.linear_tangent(forward, backward, portable, kind=KernelGlue(), primal=portable,
-                                  traced=True))
+    return bind(Statement("test_a_turned_template_call_holds_every_order", meaning=portable),
+                Realization(portable, launch=True, forward=forward, pulled=pulled, primal=portable,
+                            traced=True))
 
 
 def _crossed(x, y):

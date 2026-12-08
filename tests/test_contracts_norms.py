@@ -306,6 +306,71 @@ def test_a_bound_meaning_holds_every_order(edge):
                     plain_fn=lambda x: 2.0 * x * x * x)
 
 
+@pytest.mark.parametrize("edge", EDGES)
+def test_a_stated_reverse_holds_every_order(edge):
+    """`dew.nn.derivatives.bind` of a meaning with its own first-order reverse (`Realization.pulled`, a
+    stated reverse): its gradient the pullback's, reading what its forward saves (the cube's square: three
+    times it times the cotangent), its forward mode and every order above the first JAX's of the meaning;
+    every order finite wherever float64 is a normal float32 and the cube is."""
+    from dew.nn.derivatives import Realization, Statement, bind
+
+    def cube(x):
+        return x * x * x
+
+    def forward(x):
+        return cube(x), x * x
+
+    def pulled(square, operands, cotangent, live):
+        del operands
+        return (3.0 * square * cotangent,) if live else ()
+
+    bound = bind(Statement("test_a_stated_reverse_holds_every_order", meaning=cube),
+                 Realization(cube, pulled=pulled, forward=forward))
+    (x,) = normal_draw(3291, (5,), scale=EDGES[edge] ** (1 / 3))
+    (direction,) = normal_draw(3292, (5,), scale=EDGES[edge] ** (1 / 3))
+    (cotangent,) = normal_draw(3293, (5,))
+    np.testing.assert_array_equal(np.asarray(jax.vjp(bound, x)[1](cotangent)[0]),
+                                  np.asarray(3.0 * (x * x) * cotangent))
+    assert_contract(bound, (x,), (direction,), cotangent, f"a stated reverse {edge}", truth_fn=cube,
+                    plain_fn=cube)
+
+
+def test_a_stated_reverse_runs_its_value_undifferentiated_and_names_no_operation():
+    """A stated reverse (`Realization.pulled`, `derivatives.bind`) whose realization's kind names an
+    operation (`Protected.computes`): undifferentiated it runs its own value, never its forward, which
+    saves for a derivative alone; and every span it binds, its value's, its forward's and its pullback's,
+    holds its kind's classification alone, so no reader takes a forward returning its saved values beside
+    its value for the operation."""
+    from dew.nn import programs
+    from dew.nn.derivative_kinds import Protected, marked_call_p
+    from dew.nn.derivatives import Realization, Statement, bind
+
+    ran = []
+
+    def square(x):
+        ran.append("value")
+        return x * x
+
+    def forward(x):
+        ran.append("forward")
+        return x * x, (x,)
+
+    def pulled(saved, operands, cotangent, live):
+        del operands
+        (x,) = saved
+        return (2.0 * x * cotangent,) if live else ()
+
+    bound = bind(Statement("test_a_stated_reverse_holds_every_order", meaning=lambda x: x * x),
+                 Realization(square, kind=Protected(computes=square), pulled=pulled, forward=forward))
+    x = jnp.asarray([1.5, -2.0], jnp.float32)
+    jax.make_jaxpr(bound)(x)
+    assert ran == ["value"], ran
+    for program in (jax.make_jaxpr(bound)(x), jax.make_jaxpr(jax.grad(lambda x: bound(x).sum()))(x)):
+        kinds = [equation.params["kind"] for equation in programs.equations(program.jaxpr)
+                 if equation.primitive is marked_call_p]
+        assert kinds and all(kind == Protected() for kind in kinds), kinds
+
+
 @pytest.mark.parametrize("jitted", [False, True], ids=["eager", "jit"])
 def test_a_bound_meaning_of_a_pair_differentiates_its_moving_leaf_alone(jitted):
     """`dew.nn.derivatives.bind` of a meaning whose one operand is a pair, one leaf of it frozen (an argument

@@ -51,13 +51,11 @@ def _rate_schedule(ba, training) -> tuple[Literal['both', 'entered'], bool]:
     (`mainloop.Call.gradient_memories`), and its dB/dC read group-major over the state planes in place
     (`ssd_grouped`, where its kernels take the call's widths, `mainloop_backward._grouped_takes`); every
     other call both limbs, no grouped read. On par with mamba_ssm wherever timed, every leaf and dA as both
-    limbs' (REC-P0-SSD-{a100,gh200}-bd008a3eb: Nemotron-H 4B and 30B, A100 and GH200), a property of the
-    call's form, not of a device or a shape (a template keeps a call unless a measurement shows it slower than
-    its reference). The grouped read took Nemotron-H 30B's training from entered alone's 1.0265 to 0.8712
-    ms on a GH200 (mamba_ssm 0.8651) and from 2.2653 to 1.9348 on an A100 (1.9387), its live bytes 461.5 MB
-    there against entered's 404.9 (REC-P0-SSD30-peak-{a100,gh200}-58d07e93), far under mamba_ssm's own
-    training peak (765 MB to the template's entered 426 at T4096, REC-parity-a100-5f87578b;
-    kernel-templates.md's bar: time and peak against the best existing kernel)."""
+    limbs' (Nemotron-H 4B and 30B, A100 and GH200), a property of the call's form, not of a device or a
+    shape (a template keeps a call unless a measurement shows it slower than its reference). The grouped
+    read brought Nemotron-H 30B's training on a GH200 and an A100 to mamba_ssm's time, its live bytes a little
+    over entered alone's and far under mamba_ssm's own training peak (kernel-templates.md's bar: time and
+    peak against the best existing kernel)."""
     args = ba.arguments
     if (not training or _dtype(ba) != jnp.bfloat16 or args.get('delta', True)
             or not args.get('rounded') or args.get('apart') or args.get('values_gated')
@@ -72,9 +70,9 @@ def _local_score_head(ba, training) -> bool:
     """Whether a training call's tiles fuse its scores' gradient into its local backward
     (`Tiles.local_scores`, `mainloop.Call.fuse_scores`): a lightning head's, its decay a constant of the
     layer (no gradient reaches it), each head one slope (`dew.nn.mixers.lightning`'s full rows), bf16 under
-    the fast forms, a full readout without the delta rule. MiniMax-Text-01's heads took training from 1.33x
-    fla's to 0.979x on an A100 and 0.795x on a GH200 at lower peaks (REC-P0-Lightning-same-slope,
-    6d930c109); a call whose fused launches do not hold takes the unfused ones (`Mosaic._staged`)."""
+    the fast forms, a full readout without the delta rule. MiniMax-Text-01's heads took training from behind
+    fla's to on par on an A100 and ahead on a GH200, at lower peaks; a call whose fused launches do not hold
+    takes the unfused ones (`Mosaic._staged`)."""
     a = ba.arguments
     q, v = a['query'], a['value']
     return (training and _dtype(ba) == jnp.bfloat16 and q.shape == v.shape and a['g'].ndim == 1
@@ -97,9 +95,9 @@ def chunk_of(ba: tokamax.BoundArguments, family: mosaic.Family, target: targets.
     them (`mainloop.limbed`). Without blocks and limbs the least price is the closed form's optimum,
     `sqrt((traffic / memory rate) / (work / tensor rate))`, rounded in log2. A family whose products read
     their operands from registers (mma.sync's, `Family.operands_in_registers`) walks no paired chunk past
-    its role's rows: at 128 tokens an A100's SSD training spilled in its scores' backward (448 bytes) and
-    query/key launch (336) at 255 registers, its plan stating 213 and 208, and refused the call where the
-    40 GB A100's slower memory priced 128 (M-JS-342; a CPU's ptxas spilled them alike)."""
+    its role's rows: at 128 tokens an A100's SSD training spilled in its scores' backward and query/key
+    launch at 255 registers, past its plan's stated counts, and refused the call where the 40 GB A100's
+    slower memory priced 128 (a CPU's ptxas spilled them alike)."""
     rows = family.role_rows
     key_width, value_width, dtype = _widths(ba, family)
     tensor, memory = cost.rates(target, device=True).tensor, target.memory_rate
@@ -263,8 +261,8 @@ def _planned(shapes: tuple, tiles: mainloop.Tiles, family: mosaic.Family, target
     sm87's and an sm80's multiprocessors and shared memory differ), `PLANS_KEPT` of them. A ring's depth
     (`Tiles.stages`) moves only the launches whose ring is the tiles' (`mainloop.Launch.ring`): the call is
     traced once at one stage and those launches planned at the tiles' depth (`Launch.deepened`). Traced at
-    each depth, the derivation took 2.0 s of a CPU's time for Kimi Linear's delta attention on sm100, 30
-    traces of 66 ms (jsf-dtime at 0cbc7f8f1d9); each depth's launches are kept beside the trace's, as a
+    each depth, the derivation took seconds of a CPU's time for Kimi Linear's delta attention on sm100, a
+    trace a depth; each depth's launches are kept beside the trace's, as a
     derivation asks one tiles' plan again for every rule it reads (replanned at each ask, 1.6 million rings
     deepened over a refusal walk's 296 derivations, 461 of its 842 profiled seconds, row 6551)."""
     facts = (target.generation, target.device_kind, target.shared_limit, target.multiprocessors)
@@ -446,8 +444,10 @@ def mosaic_rule(query, key, value, g, beta, state=None, *, tiles, starts=None,
             (grads, dh0, tabled_grads), None if dskip is None else dskip.astype(skip.dtype))
         return (*grads, None if state is None else dh0, None, None, dskip, tabled_grads, dreads, None, None)
 
-    rule = derivatives.contracted("test_the_template_rule_holds_its_orders")(
-        derivatives.declared_derivative(derivative_kinds.KernelGlue(), primal, forward, backward))
+    rule = derivatives.bind(
+        derivatives.Statement("test_the_template_rule_holds_its_orders",
+                              law=derivatives.Reverse(forward, backward)),
+        derivatives.Realization(primal, kind=derivative_kinds.KernelGlue()))
     return rule(query, key, value, g, beta, state, starts, firsts, skip, table, reads, gate, weight)
 
 
@@ -513,9 +513,8 @@ def _running(states: mainloop.Launch, target: targets.GpuTarget) -> int:
     """The programs of a states launch `states` a multiprocessor of `target` runs at once: those it holds
     (`Launch.resident`), but no more than its programs spread over the device's multiprocessors
     (`_spread`). A residency past them hides nothing: on an A100 Qwen3-Next's 128 programs 32 wide held three
-    a multiprocessor one deep and two two deep, and ran two a multiprocessor either way, the forward 0.749 ms
-    one deep against 0.727 two deep (the 27B's 0.943 against 0.916), where the one deep ring narrowed the
-    block to 16 at 0.752 (1.193, gdn-pins-a100-3b0d2267d)."""
+    a multiprocessor one deep and two two deep, and ran two a multiprocessor either way, the forward a little
+    faster two deep (the 27B's alike), where the one deep ring narrowed the block to 16, slower still."""
     return _spread(states.resident, states.programs, target)
 
 
@@ -523,9 +522,9 @@ def _output_hides(launches: tuple[mainloop.Launch, ...], target: targets.GpuTarg
     """Whether the output launch of one product's forward `launches` (`Mosaic._product_launches`) hides any
     latency on `target`: more than one program a multiprocessor running at once (`_spread`) or a ring more
     than one deep. One program one deep, the widest legal block held Kimi Linear's output on an A100
-    latency-bound: 375.0 us of its training against 287.6 at a block of 64, two programs (the 27B gated
-    delta net's 257.1 against 205.6); on a GH200 the 27B's one program two deep at 128 ran 84.2 us against
-    89.9 at 64's two one deep, a narrower block hiding no more (M-JS-219)."""
+    latency-bound, slower in its training than a block of 64 at two programs (the 27B gated delta net's
+    alike); on a GH200 the 27B's one program two deep at 128 ran a little faster than 64's two one deep, a
+    narrower block hiding no more."""
     [output] = [launch for launch in launches if launch.name.split("__")[0].endswith("output")]
     return _spread(output.resident, output.programs, target) > 1 or output.stages > 1
 
@@ -694,7 +693,7 @@ class Mosaic(base.Template[mainloop.Tiles]):
             return True
         # Planned only against a spilled launch's plans: where no compile spilled one, every first derivation
         # and every identity unit, its plans' traces read nothing (row 9697: a third of a derivation's plan
-        # traces, jsf-holds).
+        # traces).
         spilled = {(name, plan) for name, plan in self._spilled(ba, target) if _of(name, training)}
         return bool(spilled) and not spilled.isdisjoint(self._plans(ba, tiles, target).items())
 
@@ -779,29 +778,27 @@ class Mosaic(base.Template[mainloop.Tiles]):
           states launch, a program a value block, sequence and value head walking its sequence's chunks in
           turn, still runs in one wave of the programs the device's multiprocessors hold at once
           (`states_held`), else that widest one with walk roles (`_walked`): a wave's time is its walk's,
-          whose steps wait on their loads, about as long a program 16 wide as 32 (an H100's 114 us a wave 16
-          wide against 95 32 wide, the 27B's and Qwen3-Next's, SE-family-h100-b0980aaff), so one wave of the
-          most programs (fla's chunk_fwd_h runs the 27B gated delta net's 192 programs a 32-wide block on an
-          A100's 108, where 64 wide its 96 left twelve idle the whole walk, SE-rx-ncu-b106b18d8), and past one
+          whose steps wait on their loads, about as long a program 16 wide as 32 (an H100's, the 27B's and
+          Qwen3-Next's), so one wave of the most programs (fla's chunk_fwd_h runs the 27B gated delta net's
+          192 programs a 32-wide block on an A100's 108, where 64 wide its 96 left twelve idle the whole
+          walk), and past one
           wave the fewest programs; the widest where the device's multiprocessors are unknown. Narrower in
           one wave only while the states ring holds one stage: a narrower program reloads the chunk's keys
           and weights whole, which a ring two deep hides at the wider block, so of one wave the widest two
-          deep (keys and values 256 wide over 8 heads, one row: the states launch 0.200 ms 32 wide two deep
-          against 0.212 16 wide on an H100, 0.285 against 0.367 to 0.415 on an A100, and 0.332 and 0.636 at
-          64 wide one deep, batch-window-{h100,a100}-b2ad84c61);
+          deep (keys and values 256 wide over 8 heads, one row: the states launch faster 32 wide two deep
+          than 16 wide on an H100 and an A100, and slower 64 wide one deep);
         - output block: the widest legal beside it (`_staged`), the output launch's registers apart from the
           states launch's: on an A100 the output launch holds 264 registers 32 wide, where the states
-          launch's 384 programs 16 wide took two waves of 593 us (SE-family-a100-0c8018352);
+          launch's 384 programs 16 wide took two waves;
         - stages: the ring of the states launch's steps whose plan hides the most latency, its programs a
           multiprocessor running at once (`_running`) and its depth one choice (`_staged`,
           `resources.hidden`).
         - a forward without a gradient: the same rules without the fast backward's (`Tiles.forward`), where
           they run the states launch in one wave and the training call's do not: on an H100 the 27B gated
-          delta net's forward took 0.513 ms at the training call's 32-wide block, its states launch's 192
-          programs two waves, and 0.433 at 64 wide, one wave of 96, where fla's port took 0.440
-          (JS-fwdtiles2-h100-a7ec9a134); past one wave either way the training call's, as keys 128 and
-          values 256 wide over 16 heads of 8 rows took the states launch 0.114 ms 64 wide three deep against
-          0.095 32 wide five deep (batch-window-h100-0b202f7cc).
+          delta net's forward ran slower at the training call's 32-wide block, its states launch's 192
+          programs two waves, than at 64 wide, one wave of 96, where it met fla's port; past one wave either
+          way the training call's, as keys 128 and values 256 wide over 16 heads of 8 rows ran the states
+          launch faster 32 wide five deep than 64 wide three deep.
         None where no block is legal: the launch refuses the call.
 
         A compile that refused the joined tiles (`report.refused_at`: kernels of the launch spilled) refuses
@@ -1074,9 +1071,8 @@ class Mosaic(base.Template[mainloop.Tiles]):
         if not one_wave(chosen):
             held = self.states_held(ba, chosen, target, training=training)
             # The waves its programs take, a part wave counted whole: Lightning attention's 256 states
-            # programs on a GH200's 132 multiprocessors, one a multiprocessor, ran two waves ungrouped (1.94),
-            # each reading its head's keys apart (127 us against fla's chunk_fwd_h's 82,
-            # REC-m2-fwd-prof-gh200).
+            # programs on a GH200's 132 multiprocessors, one a multiprocessor, ran two waves ungrouped, each
+            # reading its head's keys apart, well behind fla's chunk_fwd_h.
             programs = self._programs(ba, chosen, target, training=training)
             waves = -(-programs // (target.multiprocessors * held))
             walked = self._walked(ba, chosen, target, waves, training=training, refused=refused)
@@ -1101,11 +1097,9 @@ class Mosaic(base.Template[mainloop.Tiles]):
         wave or run on a family whose consumers hide their latency by resident warps (mma.sync, no producer:
         `resources.hidden`), and no compile `refused` the split (each `_chunked` round's, which then takes
         the unsplit tiles its derivation allowed rather than offering the split again, row 15746); `tiles`
-        else. Measured: Nemotron-H 30B's SSD forward 0.920x split in one wave on a GH200
-        (REC-15695-ab-gh200-abbd1d32) and 0.895x past it on an A100; 4B's 0.908x past it on an A100,
-        its walk's multi-wave branch (REC-15695-ab3-a100-a8acfd35), but 1.216x and 1.310x past it on a
-        GH200, whose producer holds its loads in flight across its whole-head walk (REC-m2-ab6-gh200-7e264358,
-        REC-15695-ab2-gh200-7d4361ad; row 15695)."""
+        else. Measured: Nemotron-H 30B's SSD forward faster split in one wave on a GH200 and past it on an
+        A100; 4B's faster past it on an A100, its walk's multi-wave branch, but slower past it on a GH200,
+        whose producer holds its loads in flight across its whole-head walk (row 15695)."""
         split = dataclasses.replace(tiles, split_keys=True)
         more = (self._programs(ba, split, target, training=training)
                 > self._programs(ba, tiles, target, training=training))

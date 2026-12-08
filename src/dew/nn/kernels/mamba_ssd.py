@@ -1334,9 +1334,10 @@ def _scan_bwd(chunk: int, interpret: bool, residual, cotangent):
     return dx, ddt, dA, db, dc, dd, dh0, None
 
 
-ssd_scan = derivatives.contracted("test_the_ssd_port_holds_its_orders")(
-    derivatives.declared_derivative(derivative_kinds.KernelGlue(), _scan, _scan_fwd, _scan_bwd,
-                                    nondiff_argnums=(8, 9)))
+ssd_scan = derivatives.bind(
+    derivatives.Statement("test_the_ssd_port_holds_its_orders",
+                          law=derivatives.Reverse(_scan_fwd, _scan_bwd), nondiff_argnums=(8, 9)),
+    derivatives.Realization(_scan, kind=derivative_kinds.KernelGlue()))
 """mamba_ssm's chunked SSD scan on the ported kernels: `(y, final)` for `x` `[B, T, H, P]`, the step
 `dt` `[B, T, H]` through its bias, softplus and limit, `A` `[H]`, `B` and `C` `[B, T, G, N]` in `x`'s
 dtype, `D` `[H]`, each row's initial state `h0` `[B, H, P, N]` and each token's document `seq` `[B, T]`

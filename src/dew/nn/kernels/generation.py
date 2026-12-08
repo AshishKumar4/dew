@@ -867,8 +867,8 @@ def symbolic_tangent(portable: Callable, operands, tangents, output):
 def linear_tangent(forward: Callable, backward: Callable, portable: Callable, *, kind: TangentKind,
                    live_cotangents: bool = False, zero_cotangents: bool = False,
                    primal: Callable | None = None, nested: bool = True,
-                   unread: tuple[int, ...] = (), traced: bool = False, live_forward: bool = False
-                   ) -> Callable:
+                   unread: tuple[int, ...] = (), traced: bool = False, live_forward: bool = False,
+                   wide_orders: bool = False) -> Callable:
     """A fused kernel as one function of its operands, differentiated at every order through
     `portable`, the same arithmetic in XLA, while every level of it runs the kernels.
     `forward(*operands)` gives the kernel's output and what its backward reads (`saved`, a tree of
@@ -900,7 +900,10 @@ def linear_tangent(forward: Callable, backward: Callable, portable: Callable, *,
     residual a remat policy can keep, and no order differentiates the kernels' forward, whose custom VJP takes
     none (what it saves reaches `pulled` alone, whose tangent reads the operands': a jvp of a gradient through
     a named kernel reached Mosaic GPU's call, row 2655). With `traced`, orders past the first differentiate
-    `forward` and `backward` as written (row 8656: the turned rule's crossing form)."""
+    `forward` and `backward` as written (row 8656: the turned rule's crossing form). With `wide_orders` (a
+    launch the binder binds, `dew.nn.derivatives._launched`, its cotangents live), the pullback whose tangent
+    a higher order takes sums its routes as the launch's first order does, wide where routes meet and typed
+    elsewhere (`widening.wide_pullback`, row 13588)."""
     import jax
     import jax.numpy as jnp
     from jax.custom_derivatives import SymbolicZero, zero_from_primal
@@ -926,13 +929,8 @@ def linear_tangent(forward: Callable, backward: Callable, portable: Callable, *,
     def pulled_jvp(live, primals, tangents):
         saved, operands, cotangent = primals
         _, doperands, dcotangent = tangents
-
-        def pullback(operands, cotangent):
-            outputs, pull = jax.vjp(portable, *operands)
-            whole = pull(_instantiated(cotangent, outputs))
-            # `live` indexes the operands' leaves, as the reverse pass's `backward` takes them.
-            return whole if live is None else tuple(jax.tree.leaves(whole)[index] for index in live)
-
+        pullback = functools.partial(_portable_pullback, portable, live=live, wide=wide_orders,
+                                     zero_cotangents=zero_cotangents)
         value = pulled(saved, operands, cotangent, live)
         return value, symbolic_tangent(pullback, (operands, cotangent), (doperands, dcotangent), value)
 
@@ -973,16 +971,56 @@ def linear_tangent(forward: Callable, backward: Callable, portable: Callable, *,
     def bounding(*operands):
         return forward(*operands)[0] if primal is None else primal(*operands)
 
-    def _instantiated(cotangent, outputs):
-        """`cotangent` with zeros where no reverse pass reached an output (None), each of its output's full
-        type (its sharding and manual axes, `zeros_like` of the output as `portable` traced it)."""
-        if not zero_cotangents:
-            return cotangent
-        return jax.tree.map(lambda each, output: jnp.zeros_like(output) if each is None else each,
-                            cotangent, outputs, is_leaf=lambda each: each is None)
-
     return contracted("test_an_embedding_lookup_holds_every_order")(
         declared_tangent(kind, bounding, bounded_jvp, symbolic_zeros=True))
+
+
+def _portable_pullback(portable: Callable, operands, cotangent, live: tuple[int, ...] | None, *, wide: bool,
+                       zero_cotangents: bool):
+    """`portable`'s pullback at `operands` of its outputs' `cotangent`, the function whose tangent
+    `linear_tangent`'s pulled rule takes (a higher order's): the cotangents of the operands' leaves at `live`
+    (as the reverse pass's `backward` takes them), every operand's where None; an output no reverse pass
+    reached (None, with `zero_cotangents`) pulled back as zeros of its type, from the outputs the pullback's
+    own vjp traced. The cotangent is read by the outputs' structure (`_arrived`): a structural None output
+    (a meaning's `(x * x, None)`) holds no cotangent, an array output one, None where no pass reached it.
+    `wide` (a bound launch's `wide_orders`, its cotangents live) sums its routes as the launch's first order
+    does (`widening.wide_pullback`), JAX's own VJP else."""
+    import jax
+
+    from dew.nn import programs, widening
+
+    if not wide or live is None:
+        outputs, pull = jax.vjp(portable, *operands)
+        whole = pull(_unreached_zeros(cotangent, outputs) if zero_cotangents else cotangent)
+        return whole if live is None else tuple(jax.tree.leaves(whole)[index] for index in live)
+    count = len(jax.tree.leaves(operands))
+    moving, fill = programs.holes(operands, [index in live for index in range(count)])
+
+    def typed(*values):
+        return jax.tree.leaves(portable(*fill(values)))
+
+    arrived = _arrived(cotangent, jax.tree.structure(jax.eval_shape(portable, *operands)))
+    return tuple(widening.wide_pullback(typed, moving, arrived))
+
+
+def _arrived(cotangent, structure) -> list:
+    """`cotangent`'s entry at each array output of `structure` (the outputs' tree, as JAX flattens it), in
+    their order: a cotangent, or None where no reverse pass reached that output; a structural None output
+    (an empty subtree) holds none, so the entries align with the outputs' leaves (row 15871: read as
+    leaves where None is one, a meaning's `(x * x, None)` gave its one output two cotangents)."""
+    return structure.flatten_up_to(cotangent)
+
+
+def _unreached_zeros(cotangent, outputs):
+    """`cotangent` with zeros where no reverse pass reached an output (None), each of its output's full type
+    (its sharding and manual axes, `zeros_like` of the output as the portable program traced it), in the
+    outputs' structure (`_arrived`)."""
+    import jax
+    import jax.numpy as jnp
+
+    flat, structure = jax.tree.flatten(outputs)
+    return structure.unflatten([jnp.zeros_like(output) if each is None else each
+                                for each, output in zip(_arrived(cotangent, structure), flat, strict=True)])
 
 
 def linear_map(apply: Callable, pullback: Callable, residuals, moving, *, out_aval=None,

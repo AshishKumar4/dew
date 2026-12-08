@@ -239,7 +239,7 @@ def entered_conv1d(x, kernel, valid, documents, held, entered, *, bias=None, par
     taps = kernel.astype(wide)
     spread_bias = None if bias is None else short_conv.conv_bias(bias.astype(wide), x.shape[:2])
     windows = short_conv.preactivation([read(tap) for tap in range(taps_count)],
-                                       [taps[:, tap] for tap in range(taps_count)], spread_bias)
+                                       short_conv.spread_taps(taps, x.shape[:2]), spread_bias)
     if activation:
         windows = silu(windows)
     windows = jnp.where(real[:, :, None], windows, 0)

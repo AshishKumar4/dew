@@ -401,8 +401,8 @@ def ssd_draw(seed: int, scale: float, rows: int = 1, heads: int = 2):
 
 @pytest.mark.parametrize("edge", EDGES)
 def test_the_short_conv_holds_every_order(edge):
-    """The short conv on its kernels (`short_conv.conv`, differentiated through XLA's conv by
-    `generation.linear_tangent`; interpreted off a GPU) as a layer reaches them (`linear.causal_conv1d`, the
+    """The short conv on its kernels (`short_conv.conv`, bound as a launch of XLA's conv by
+    `derivatives.bind`; interpreted off a GPU) as a layer reaches them (`linear.causal_conv1d`, the
     kernels named, on an interpreted H100), with its bias and silu: every order finite wherever float64 is a
     normal float32 and the causal depthwise conv as its definition sums it is, at inputs and taps whose
     products near float32's ends. Two rows, which a mesh's data axis splits as the layer launches the kernels

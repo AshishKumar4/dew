@@ -54,7 +54,7 @@ import jax.numpy as jnp
 from dew.nn import sharding
 from dew.nn.aligned import aligned_sum
 from dew.nn.derivative_kinds import Protected
-from dew.nn.derivatives import contracted, declared_tangent
+from dew.nn.derivatives import Realization, Statement, bind, contracted, declared_tangent
 from dew.nn.float_bits import float_bits, two_factor_reach
 from dew.nn.inputs import sequence_blocks
 from dew.nn.kernels import generation
@@ -671,29 +671,13 @@ def _plain_lower_tri_adjoint(spec: tuple[tuple[int, bool], ...], live: tuple[int
                            extra=extra, shape_axes=shape_axes, banded=False)
 
 
-def _lower_tri_adjoint_tangent(spec: tuple[tuple[int, bool], ...], live: tuple[int, ...], axis: int,
-                               extra: int, shape_axes: tuple[int, ...], primals: tuple,
-                               tangents: tuple) -> tuple:
-    """Exact tangent of `_lower_tri_adjoint` for second-order and higher derivatives."""
-    from jax.custom_derivatives import SymbolicZero
-
-    active = tuple(i for i, tangent in enumerate(tangents) if not isinstance(tangent, SymbolicZero))
-    if not active:
-        out = _lower_tri_adjoint(spec, live, axis, extra, shape_axes, *primals)
-        return out, tuple(jnp.zeros_like(part) for part in out)
-
-    def active_plain(*values):
-        full = list(primals)
-        for index, operand in zip(active, values, strict=True):
-            full[index] = operand
-        return _plain_lower_tri_adjoint(spec, live, axis, extra, shape_axes, *full)
-
-    return jax.jvp(active_plain, tuple(primals[i] for i in active), tuple(tangents[i] for i in active))
-
-
-_lower_tri_adjoint = contracted("test_a_mini_batched_memorys_prefixes_and_norm_hold_every_order")(
-    declared_tangent(Protected(), _lower_tri_adjoint_value, _lower_tri_adjoint_tangent,
-                     nondiff_argnums=(0, 1, 2, 3, 4), symbolic_zeros=True))
+_lower_tri_adjoint = bind(
+    Statement("test_a_mini_batched_memorys_prefixes_and_norm_hold_every_order",
+              meaning=_plain_lower_tri_adjoint, nondiff_argnums=(0, 1, 2, 3, 4)),
+    Realization(_lower_tri_adjoint_value, kind=Protected()))
+"""The reverse adjoint walk and slot contractions (`_lower_tri_adjoint_value`, two-band double-floats), its
+derivatives at every order JAX's of its plain mirror (`_plain_lower_tri_adjoint`, `derivatives.bind`): a
+second order's tangent, its value the banded walk's."""
 
 
 def _lower_tri_walk_tangent(spec: tuple[tuple[int, bool], ...], primals: tuple, tangents: tuple) -> tuple:

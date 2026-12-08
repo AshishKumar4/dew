@@ -26,9 +26,8 @@ import jax.numpy as jnp
 import numpy as np
 
 from dew.nn.activations import silu
-from dew.nn.derivative_kinds import KernelGlue, Protected
-from dew.nn.derivatives import contracted, with_gradients_formed
-from dew.nn.precision import at_least_fp32, compensated_sum, l2_normed
+from dew.nn.derivatives import Realization, Statement, bind, with_gradients_formed
+from dew.nn.precision import at_least_fp32, broadcast_summed, compensated_sum, l2_normed
 
 from . import generation
 from .generation import INHERENT, Choice
@@ -102,6 +101,20 @@ def preactivation(window, taps, bias):
     return total if bias is None else total + bias
 
 
+def spread_taps(taps: jax.Array, leading: tuple[int, ...]) -> list[jax.Array]:
+    """A conv's taps `[C, K]`, each tap's weights `[C]` spread over the rows and tokens of `leading` `[B, S]`
+    through Dew's one broadcast (`precision.broadcast_summed`), oldest first, as `preactivation` reads them,
+    the one rule of a conv's taps in XLA's conv (`xla_conv1d`) and a call over forks'
+    (`dew.nn.linear.entered_conv1d`): on a CPU each weight's gradient sums its products over every token
+    whatever order the tokens lie in a row (in blocks, or in float64 under Dew's wide CPU arithmetic), where
+    JAX's implicit broadcast summed them in each layout's own float32 order, a call over forks' past check
+    1's bound from its documents' own rows over 32 forked rows (row 14324); an accelerator transposes the
+    broadcast as JAX does. A CPU's spread is `precision.spread`'s products, as a bias's is, none of them
+    repeated over an fsdp and tensor mesh."""
+    return [broadcast_summed(taps[:, tap], (*leading, taps.shape[0]), (len(leading),))
+            for tap in range(taps.shape[1])]
+
+
 def conv_bias(bias: jax.Array, leading: tuple[int, ...]) -> jax.Array:
     """A conv's bias `[C]` added at every row and token of `leading` `[B, S]` (`_spread_bias`): its gradient
     the wide pre-activation cotangent summed over them in one compensated reduction, rounded once, the one
@@ -113,20 +126,23 @@ def conv_bias(bias: jax.Array, leading: tuple[int, ...]) -> jax.Array:
 # Bounded: a server's calls vary their rows, each shape a wrapper of its own.
 @functools.lru_cache(maxsize=256)
 def _spread_bias(shape: tuple[int, ...]) -> Callable:
-    """A conv's bias spread over the rows and tokens of `shape` `[B, S, C]`, differentiated at every order
-    (`generation.linear_tangent`): reverse mode sums its tokens' cotangents in one compensated reduction
-    rounded once (`compensated_sum`), forward mode takes the broadcast's own tangent. XLA's float32 sum of a
+    """A conv's bias spread over the rows and tokens of `shape` `[B, S, C]`, bound by its meaning, the
+    broadcast (`derivatives.bind`), its first-order reverse its own: its tokens' cotangents summed in one
+    compensated reduction rounded once (`compensated_sum`); forward mode and every higher order the
+    broadcast's. XLA's float32 sum of a
     conv's bias gradient over its tokens left it 1.6 to 2.4 times as far from float64 as the sum rounded once
     (armada's CPU and an A100 and a GH200, row 1710), past what a split conv's shards
     (`linear._shards_summed`) and the kernels' partials add to it."""
     def spread(values: jax.Array) -> jax.Array:
         return jnp.broadcast_to(values, shape)
 
-    return contracted("test_a_convs_bias_holds_every_order")(
-        generation.linear_tangent(lambda values: (spread(values), None),
-                                  lambda saved, operands, cotangent: (
-                                      compensated_sum(cotangent, tuple(range(len(shape) - 1))),),
-                                  spread, kind=Protected()))
+    def pulled(saved, operands, cotangent, live):
+        # The bias, the one operand, live wherever a reverse pass reaches it.
+        del saved, operands, live
+        return (compensated_sum(cotangent, tuple(range(len(shape) - 1))),)
+
+    return bind(Statement("test_a_convs_bias_holds_every_order", meaning=spread),
+                Realization(spread, pulled=pulled))
 
 
 def _launched(interpret: bool):
@@ -150,8 +166,8 @@ def _backward(x, taps, bias, valid, documents, cotangents, parts, activation: bo
     """Every piece's gradients in one launch (`templates.recurrence.conv.backward`) of one piece, the
     pieces' cotangents joined along the channels: a normalised piece's taken through its norm in fp32 by a
     launch joining them (`templates.recurrence.conv.through`), else by XLA's concatenation. A launch of
-    several pieces emitted its walk once a piece, Qwen3.5-4B's three pieces' backward 0.354 ms on a GH200
-    against one piece's 0.266 (M-JS-253b)."""
+    several pieces emitted its walk once a piece, Qwen3.5-4B's three pieces' backward slower on a GH200 than
+    one piece's."""
     from .templates.recurrence import conv
 
     if any(head is not None for _, head in parts):
@@ -173,29 +189,33 @@ def conv(x, taps, bias, valid, documents, parts, *, activation: bool, eps: float
     `((width, head), ...)` of its channels in order, each `[B, T, width]` in `dtype`, a piece with a `head`
     l2-normalised (`eps`) over each `head` channels. `valid` `[B, T]` int8 or None zeroes padding tokens'
     outputs; `documents` `[B, T]` int32 or None numbers packed documents, a tap reading a token only in
-    its output token's. Differentiated at every order through XLA's conv (`xla_conv1d`, the same
-    arithmetic; `generation.linear_tangent`): reverse mode runs the backward kernels, and forward mode takes
-    XLA's tangent however a jit, a scan or a remat staged the call (row 2395)."""
+    its output token's. Bound as a launch of XLA's conv (`xla_conv1d`, the same arithmetic;
+    `derivatives.bind`): reverse mode runs the backward kernels (its own pullback, `Realization.pulled`), and
+    forward mode and every higher order take XLA's conv's derivatives however a jit, a scan or a remat
+    staged the call (row 2395)."""
 
-    def forward(x, taps, bias, valid, documents):
-        return _forward(x, taps, bias, valid, documents, parts, activation, eps, dtype, interpret), ()
+    def value(x, taps, bias, valid, documents):
+        return _forward(x, taps, bias, valid, documents, parts, activation, eps, dtype, interpret)
 
-    def backward(saved, operands, cotangents):
+    def forward(*operands):
+        return value(*operands), ()
+
+    def pulled(saved, operands, cotangents, live):
+        # The kernels' cotangents of the live leaves (`live`, of the operands' leaves: the masks, integers,
+        # never are), every one formed in one launch.
         del saved
         x, taps, bias, valid, documents = operands
-        dx, dw, db = _backward(x, taps, bias, valid, documents, cotangents, parts, activation, eps, interpret)
-        # The masks have no tangent space: float0's zero, as JAX takes it of them.
-        masks = (None if mask is None else jax.custom_derivatives.zero_from_primal(mask)
-                 for mask in (valid, documents))
-        return dx, dw, db, *masks
+        formed = jax.tree.leaves(
+            _backward(x, taps, bias, valid, documents, cotangents, parts, activation, eps, interpret))
+        return tuple(formed[index] for index in live)
 
     def portable(x, taps, bias, valid, documents):
         return xla_conv1d(x, taps, activation, bias, valid=valid, segments=documents, parts=parts,
                           dtype=dtype)
 
-    return contracted("test_the_short_conv_holds_every_order")(
-        generation.linear_tangent(forward, backward, portable,
-                                  kind=KernelGlue()))(x, taps, bias, valid, documents)
+    convolved = bind(Statement("test_the_short_conv_holds_every_order", meaning=portable),
+                     Realization(value, launch=True, forward=forward, pulled=pulled, primal=value))
+    return convolved(x, taps, bias, valid, documents)
 
 
 def xla_conv1d(x, kernel, activation: bool = True, bias=None, *, valid=None, segments=None,
@@ -218,8 +238,8 @@ def xla_conv1d(x, kernel, activation: bool = True, bias=None, *, valid=None, seg
         return jnp.where((before == segments)[..., None], window, 0)
 
     spread_bias = None if bias is None else conv_bias(bias.astype(wide), x.shape[:2])
-    windows = preactivation([read(tap) for tap in range(taps_width)],
-                            [taps[:, tap] for tap in range(taps_width)], spread_bias)
+    windows = preactivation([read(tap) for tap in range(taps_width)], spread_taps(taps, x.shape[:2]),
+                            spread_bias)
     if activation:
         windows = silu(windows)
     if valid is not None:
