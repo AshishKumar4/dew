@@ -405,7 +405,7 @@ def attach_xplane_profile(record: dict, trace_dir: str | Path, steps: int,
                           rows: str | Path | None = None) -> None:
     """The traced tail's kernel summary as `record["profile"]`, beside its
     trimmed kernel rows (`rows`, by default `trace_dir/kernels.json.gz`),
-    with the raw xplane files deleted. A trace the summary cannot read is
+    with the raw xplane files deleted, whole or chunked. A trace the summary cannot read is
     recorded as such: the run's curves stand without it."""
     trace_dir = Path(trace_dir)
     try:
@@ -417,7 +417,8 @@ def attach_xplane_profile(record: dict, trace_dir: str | Path, steps: int,
         record["profile"]["device_lines"] = lines
     except (ValueError, FileNotFoundError) as error:
         record["profile"] = {"error": str(error)}
-    for raw in trace_dir.rglob("*.xplane.pb"):
+    # Every raw trace, whole or chunked (`trace.trace_files`): a run's may run to gibibytes.
+    for raw in trace.trace_files(trace_dir):
         raw.unlink()
 
 

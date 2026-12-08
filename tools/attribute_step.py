@@ -63,7 +63,15 @@ from dew.telemetry.instrumentation import (
     reported_instruction,
 )
 from dew.telemetry.profile import COMMAND_BUFFERS, report_table
-from dew.telemetry.trace import collective, device_events, overlap, program_of, union, window_split
+from dew.telemetry.trace import (
+    collective,
+    device_events,
+    overlap,
+    program_of,
+    trace_files,
+    union,
+    window_split,
+)
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from trace_window import program_times
@@ -217,7 +225,7 @@ def read_capture(trace: Path) -> Capture:
     whole unknown (row 15831: the table's one GEMM row read as the step's GEMMs and FP8 share whole)."""
     capture = capture_of(trace)
     rows = report_table(capture / "reports" / "hlo_stats.json")[1]
-    planes = device_events(capture)[0] if any(capture.rglob("*.xplane.pb")) else None
+    planes = device_events(capture)[0] if trace_files(capture) else None
     step = step_program(planes, rows)
     if planes is not None and step is not None:
         reported = {str(row.get("hlo_op_name") or "") for row in rows if str(row.get("program_id")) == step}
