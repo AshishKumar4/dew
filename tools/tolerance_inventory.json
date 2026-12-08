@@ -1,10 +1,6 @@
 {
  "about": "SLOP020's inventory (tools/lint_slop.py): each file under tests/ and tools/ that still compares floats within a tolerance outside the gate (tests/reference_error.py), its count, its lane (the owner of the modules it imports, PLAN.md). It only shrinks: a file above its count fails; one below it fails until the count comes down; and no commit's inventory may be looser than its parents' (tests/test_tolerance_lint.py). Every accuracy comparison goes through the gate's assertion.",
  "files": {
-  "tests/diffusion_support.py": {
-   "comparisons": 1,
-   "lane": "Models, Serving & RL"
-  },
   "tests/kimi_support.py": {
    "comparisons": 1,
    "lane": "Models, Serving & RL"
@@ -53,10 +49,6 @@
    "comparisons": 3,
    "lane": "Training"
   },
-  "tests/test_dc_ae.py": {
-   "comparisons": 2,
-   "lane": "Models, Serving & RL"
-  },
   "tests/test_decision_joint_checkpoint.py": {
    "comparisons": 2,
    "lane": "Training"
@@ -85,10 +77,6 @@
    "comparisons": 1,
    "lane": "Models, Serving & RL"
   },
-  "tests/test_flux_source.py": {
-   "comparisons": 4,
-   "lane": "Models, Serving & RL"
-  },
   "tests/test_gate_findings.py": {
    "comparisons": 1,
    "lane": "Accuracy Gate"
@@ -102,7 +90,7 @@
    "lane": "Models, Serving & RL"
   },
   "tests/test_host_training.py": {
-   "comparisons": 3,
+   "comparisons": 2,
    "lane": "Models, Serving & RL"
   },
   "tests/test_inference_sampling.py": {
@@ -117,10 +105,6 @@
    "comparisons": 1,
    "lane": "Models, Serving & RL"
   },
-  "tests/test_mimo_v2.py": {
-   "comparisons": 1,
-   "lane": "Models, Serving & RL"
-  },
   "tests/test_moe.py": {
    "comparisons": 2,
    "lane": "Models, Serving & RL"
@@ -132,10 +116,6 @@
   "tests/test_multiprocess.py": {
    "comparisons": 18,
    "lane": "Training"
-  },
-  "tests/test_packed_grpo.py": {
-   "comparisons": 1,
-   "lane": "Models, Serving & RL"
   },
   "tests/test_plan.py": {
    "comparisons": 1,
@@ -175,10 +155,6 @@
   },
   "tests/test_vae_16ch.py": {
    "comparisons": 1,
-   "lane": "Models, Serving & RL"
-  },
-  "tests/test_vision.py": {
-   "comparisons": 2,
    "lane": "Models, Serving & RL"
   },
   "tests/test_wrappers.py": {

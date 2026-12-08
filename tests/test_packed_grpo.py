@@ -146,7 +146,8 @@ def test_packed_grpo_computes_per_call_grpo_on_the_unmerged_chains(policy_loss):
 @attending("xla")
 def test_mismatch_metrics_describe_every_trainable_token_whatever_a_mask_rejects():
     """verl computes IS weights and off-policy metrics over the response mask
-    and applies rejection to the loss alone."""
+    and applies rejection to the loss alone: a masked loss's metrics are the
+    open loss's, bit for bit, the same terms summed alike."""
     packed = pack(_rollouts(), WIDTH)
     model = _model()
     params = GRPOObjective(model, WIDTH - 1).init(jax.random.key(3))
@@ -157,7 +158,7 @@ def test_mismatch_metrics_describe_every_trainable_token_whatever_a_mask_rejects
                                   sequence_mask=(0.99, 1.01)).loss(params, packed, step)
     assert float(masked_aux.metrics["masked/sequence"]) == 1.0
     for key in ("mismatch/kl", "mismatch/k3_kl", "mismatch/ess", "masked/band"):
-        assert float(masked_aux.metrics[key]) == pytest.approx(float(open_aux.metrics[key]))
+        assert float(masked_aux.metrics[key]) == float(open_aux.metrics[key]), key
     assert float(open_aux.metrics["mismatch/kl"]) > 0.1
 
 

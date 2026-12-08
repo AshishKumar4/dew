@@ -70,23 +70,24 @@ def test_every_walk_and_gradient_computes_the_sources_function(variant, walk):
 
 def test_the_autoencoder_scales_as_the_pipeline_does(variant):
     """SANA's pipeline trains on `z * scaling_factor` and decodes
-    `z / scaling_factor`; a video is encoded frame by frame."""
+    `z / scaling_factor`, each one float32 operation on the latent the walk returns, so the normalized
+    latent is the raw one times the factor and the decoded image the walk's over the restored latent, bit
+    for bit; a video is encoded frame by frame."""
     _, (autoencoder, params, _, config), reference = variant
-    scale = config["scaling_factor"]
+    scale = np.float32(config["scaling_factor"])
     assert autoencoder.downscale_factor == 4 and autoencoder.latent_channels == 8
     image = channels_last(reference["image"])
     raw = np.asarray(autoencoder.encode_batch(params, image))
     normalized = np.asarray(autoencoder.encode(params, image))
-    np.testing.assert_allclose(normalized, raw * scale, rtol=1e-6)
+    np.testing.assert_array_equal(normalized, raw * scale)
     # The encoder is deterministic: a key draws nothing.
     np.testing.assert_array_equal(np.asarray(autoencoder.encode(params, image, key=jax.random.key(0))),
                                   normalized)
     video = np.asarray(autoencoder.encode(params, image[None]))
     np.testing.assert_array_equal(video[0], normalized)
     decoded = np.asarray(autoencoder.decode(params, normalized))
-    np.testing.assert_allclose(
-        decoded, np.asarray(autoencoder.decode_batch(params, raw)), rtol=1e-5, atol=1e-5
-    )
+    restored = normalized / scale
+    np.testing.assert_array_equal(decoded, np.asarray(autoencoder.decode_batch(params, restored)))
 
 
 def test_a_standalone_load_reads_its_config_once(source, monkeypatch):

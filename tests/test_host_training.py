@@ -447,7 +447,7 @@ def test_a_nested_decoder_bank_trains_beside_frozen_media_entries():
     # state, so place them again instead of reusing the consumed ones.
     start, _, _ = trainer.place()
     _, changed, *_ = step(start, other)
-    assert abs(float(loss) - float(changed)) > 1e-4, "the pixels do not reach the loss"
+    assert float(loss) != float(changed), "the pixels do not reach the loss"
 
     resident = updated(objective(), batch, DEVICE)
     host = updated(objective(), batch, HOST)
