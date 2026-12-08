@@ -476,19 +476,10 @@ def a_gemma_sized_vocabulary_is_as_exact_as_the_whole_logits(softcap):
                     seeds=SEEDS["gemma"])
 
 
-UNCONFIDENT_SEEDS = {"tiled": 32, "whole": 32, "fused": 32, "logits": 8}
-
-
 @as_given
 def softmax(rows: np.ndarray) -> np.ndarray:
     """NumPy's softmax over the last axis, in the rows' own dtype (`log_softmax`)."""
     return np.exp(log_softmax(rows))
-
-
-def unconfident(seed: int, width: int = 7, count: int = 3) -> tuple[np.ndarray]:
-    """`count` rows of `width` float32 logits, each a standard normal draw: no column stands out, so a
-    target is seldom likelier than a half."""
-    return (np.random.default_rng([width, seed]).standard_normal((count, width)).astype(np.float32),)
 
 
 PROJECTED = CausalTransformer(vocab_size=97, emb_features=32, num_layers=1, num_heads=2, mlp_features=32,

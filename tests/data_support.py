@@ -48,17 +48,6 @@ class Questioned:
                      for question in range(int(element["id"]) % 3 + 1))
 
 
-class Fanned:
-    """An objective's expansion of each record `id` into `id % 4` rows, none for some, each row's two
-    tokens naming it (`id * 10 + question`)."""
-
-    identity = "fanned@1"
-
-    def flat_map(self, element):
-        record = int(element["id"])
-        return tuple({"text": np.full(2, record * 10 + question, np.int32)} for question in range(record % 4))
-
-
 class Twice:
     """An objective's expansion of each record, or packed window, into two rows of it (`FlatMap.examples`)."""
 

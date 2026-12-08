@@ -20,13 +20,6 @@ DELAYED = Numerics(DTYPE_PRESETS["bf16-mixed"], low_precision=LowPrecision(recip
 """A run's numerics in the delayed-scaling NVFP4 recipe, which takes the feed-forward's projections."""
 
 
-class Referenced(LMObjective):
-    """An LM whose average is a frozen reference, as a preference or GRPO objective's is
-    (`Objective.ema_is_reference`)."""
-
-    ema_is_reference = True
-
-
 def delayed_lm(split: int, checkpoints: Checkpoints | None = None, ema_decay: float | None = None, *,
                optimizer: optax.GradientTransformation | None = None,
                objective: type[LMObjective] = LMObjective) -> Trainer:
