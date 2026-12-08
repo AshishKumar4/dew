@@ -225,45 +225,52 @@ class ConfidenceExit:
         return held if held <= bound else np.nextafter(held, np.float32(-np.inf))
 
     def sure_rows(self, logits: jax.Array, inputs: DecisionInputs, temperatures: jax.Array) -> jax.Array:
-        """Whether each token's row is sure `[B, L]`: every real question of the row (`question_segments`)
-        provably has its served top probability at or above `threshold`, as a response computes it
-        (`Calibration.probabilities`: float64 softmax of the question's logits over its options divided by
-        its type's and count's temperature). Here its option logits `logits` `[B, Q, K]` (-inf past its
-        options) are divided by `temperatures` (`Temperatures.table` over `KINDS`, the same temperature cast
-        to float32) and the other options' mass rest = sum of exp(z - max) taken in float32.
+        """Whether each token's row is sure `[B, L]` at this exit's threshold: `sure_rows` at `rest_bound`."""
+        return sure_rows(logits, inputs, temperatures, self.rest_bound)
 
-        Conservative, not exact: a question is sure where rest, widened by a stated rounding bound, still
-        lies under `rest_bound`. The bound covers the float32 cast of the logits' quotient and of the
-        temperature, the difference to the maximum and its exponential (2^-21 of the largest |z| among the
-        question's real options), an exponential within 64 units in the last place and the sum's roundings
-        (2^-16 and 2^-23 an option), float64's own (far under these), and float32 flushing a term under
-        2^-126 to zero; every product and the comparison round the safe way by a factor of 4 on the bound.
-        A question whose served top lies within that bound of the threshold is unsure here though served
-        sure: its row runs its full passes. A question whose every other real option has logit -inf has a
-        served top of exactly 1 and is sure. A question whose served probabilities are NaN (an option's logit
-        NaN or +inf, or no real option of finite logit, as a one-option choice's -inf) is never sure. A row
-        of no real question is sure, and so is a token of no row (a window's padding, which no answer
-        reads), so a window's padding never keeps its passes running."""
-        width = logits.shape[-1]
-        counts = jnp.sum(inputs.options, axis=-1)
-        scaled = logits / temperatures[inputs.kinds, counts][..., None]
-        real = inputs.options
-        held = jnp.where(real, scaled, -jnp.inf)
-        likeliest = jnp.argmax(held, axis=-1)
-        largest = jnp.take_along_axis(held, likeliest[..., None], axis=-1)[..., 0]
-        # The served softmax is a number where no real option is NaN or +inf and the largest is finite.
-        numbered = (jnp.all(~real | ~(jnp.isnan(scaled) | (scaled == jnp.inf)), axis=-1)
-                    & jnp.isfinite(largest))
-        others = real & (jnp.arange(width) != likeliest[..., None]) & (held > -jnp.inf)
-        apart = jnp.where(others & numbered[..., None], held - largest[..., None], -jnp.inf)
-        rest = jnp.sum(jnp.exp(apart), axis=-1)
-        magnitude = jnp.max(jnp.where(real & jnp.isfinite(held), jnp.abs(held), 0.0), axis=-1)
-        margin = 2.0 ** -21 * magnitude + 2.0 ** -16 + 2.0 ** -23 * width
-        bounded = rest * (1 + 4 * margin) + 2 * width * 2.0 ** -126 <= self.rest_bound
-        sure = numbered & (~jnp.any(others, axis=-1) | bounded)
-        unsure = inputs.questions & ~sure
-        owned = inputs.question_segments[:, None, :] == inputs.segments[:, :, None]
-        return ~jnp.any(owned & unsure[:, None, :], axis=-1)
+
+def sure_rows(logits: jax.Array, inputs: DecisionInputs, temperatures: jax.Array, bound: jax.typing.ArrayLike
+              ) -> jax.Array:
+    """Whether each token's row is sure `[B, L]`: every real question of the row (`question_segments`)
+    provably has its served top probability at or above its confidence exit's threshold, as a response
+    computes it (`Calibration.probabilities`: float64 softmax of the question's logits over its options
+    divided by its type's and count's temperature). Here its option logits `logits` `[B, Q, K]` (-inf past
+    its options) are divided by `temperatures` (`Temperatures.table` over `KINDS`, the same temperature cast
+    to float32) and the other options' mass rest = sum of exp(z - max) taken in float32.
+
+    Conservative, not exact: a question is sure where rest, widened by a stated rounding bound, still lies
+    under `bound`, a confidence exit's `rest_bound` (`ConfidenceExit`), an operand of the program that reads
+    it (`_confident_logits`), so one program serves every threshold. The bound covers the float32 cast of the
+    logits' quotient and of the temperature, the difference to the maximum and its exponential (2^-21 of the
+    largest |z| among the question's real options), an exponential within 64 units in the last place and the
+    sum's roundings (2^-16 and 2^-23 an option), float64's own (far under these), and float32 flushing a term
+    under 2^-126 to zero; every product and the comparison round the safe way by a factor of 4 on the bound.
+    A question whose served top lies within that bound of the threshold is unsure here though served sure:
+    its row runs its full passes. A question whose every other real option has logit -inf has a served top of
+    exactly 1 and is sure. A question whose served probabilities are NaN (an option's logit NaN or +inf, or
+    no real option of finite logit, as a one-option choice's -inf) is never sure. A row of no real question
+    is sure, and so is a token of no row (a window's padding, which no answer reads), so a window's padding
+    never keeps its passes running."""
+    width = logits.shape[-1]
+    counts = jnp.sum(inputs.options, axis=-1)
+    scaled = logits / temperatures[inputs.kinds, counts][..., None]
+    real = inputs.options
+    held = jnp.where(real, scaled, -jnp.inf)
+    likeliest = jnp.argmax(held, axis=-1)
+    largest = jnp.take_along_axis(held, likeliest[..., None], axis=-1)[..., 0]
+    # The served softmax is a number where no real option is NaN or +inf and the largest is finite.
+    numbered = (jnp.all(~real | ~(jnp.isnan(scaled) | (scaled == jnp.inf)), axis=-1)
+                & jnp.isfinite(largest))
+    others = real & (jnp.arange(width) != likeliest[..., None]) & (held > -jnp.inf)
+    apart = jnp.where(others & numbered[..., None], held - largest[..., None], -jnp.inf)
+    rest = jnp.sum(jnp.exp(apart), axis=-1)
+    magnitude = jnp.max(jnp.where(real & jnp.isfinite(held), jnp.abs(held), 0.0), axis=-1)
+    margin = 2.0 ** -21 * magnitude + 2.0 ** -16 + 2.0 ** -23 * width
+    bounded = rest * (1 + 4 * margin) + 2 * width * 2.0 ** -126 <= bound
+    sure = numbered & (~jnp.any(others, axis=-1) | bounded)
+    unsure = inputs.questions & ~sure
+    owned = inputs.question_segments[:, None, :] == inputs.segments[:, :, None]
+    return ~jnp.any(owned & unsure[:, None, :], axis=-1)
 
 
 LAYA_ROUNDS = Knockout()
@@ -1417,7 +1424,8 @@ class Decide(SavedRunTask, InItsForm):
             table = self.calibration.temperatures.table([kind.kind for kind in KINDS],
                                                         inputs.options.shape[-1])
             confident = program(_confident_logits, static_argnums=(0, 5))
-            return confident(model, variables, inputs, table, repeats, confidence_exit, media=media)
+            return confident(model, variables, inputs, table, repeats, confidence_exit.after,
+                             confidence_exit.rest_bound, media=media)
         if model.reports_exits:
             reported = program(type(model).exit_logits, static_argnums=(0,))
             return *reported(model, variables, inputs, media=media), None
@@ -1928,16 +1936,17 @@ class PassPlan:
 
 
 def _confident_logits(model: DecisionModel, variables: Variables, inputs: DecisionInputs,
-                      temperatures: jax.Array, repeats: jax.Array | None, confidence_exit: ConfidenceExit, *,
-                      media: ModelInputs | None = None) -> tuple[jax.Array, jax.Array, jax.Array]:
+                      temperatures: jax.Array, repeats: jax.Array | None, after: int,
+                      bound: jax.typing.ArrayLike, *, media: ModelInputs | None = None
+                      ) -> tuple[jax.Array, jax.Array, jax.Array]:
     """`model`'s option logits with each row's passes stopped on its own answers (`ConfidenceExit`, its
     questions' `temperatures` a `Temperatures.table`), every row of a window `repeats` marks `[B]` (one
     repeating another to fill the pass) stopped as a sure row is, each question's 1-based pass and the
     batch rows each later pass ran (`DecisionModel.stopped_logits`): `Decide._forward`'s program."""
     def sure(logits: jax.Array) -> jax.Array:
-        rows = confidence_exit.sure_rows(logits, inputs, temperatures)
+        rows = sure_rows(logits, inputs, temperatures, bound)
         return rows if repeats is None else rows | repeats[:, None]
-    return model.stopped_logits(variables, inputs, sure, after=confidence_exit.after, media=media)
+    return model.stopped_logits(variables, inputs, sure, after=after, media=media)
 
 
 class _Passes(NamedTuple):
