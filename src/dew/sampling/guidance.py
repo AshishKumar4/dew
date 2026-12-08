@@ -46,6 +46,7 @@ from dew.batch import Variables
 from dew.diffusion.process import Denoiser
 from dew.diffusion.schedules import expand
 from dew.nn.derivatives import contracted, surrogate
+from dew.nn.division import divided_exactly
 from dew.nn.precision import at_least_fp32, compensated_add, power2, summed_pairs, two_product
 from dew.sampling.solvers.common import given
 
@@ -348,11 +349,13 @@ def _projected_components(direction, output):
     denominator, denominator_lo = summed(conditioned, conditioned)
     denominator_lo = jnp.where(denominator < floor, 0.0, denominator_lo)
     denominator = jnp.maximum(denominator, floor)
-    quotient = numerator / denominator
+    # Each quotient rounded to nearest, as the reference's float64 projection rounds its own on a CUDA GPU
+    # too (`divided_exactly`, row 15448).
+    quotient = divided_exactly(numerator, denominator)
     product, product_lo = two_product(quotient, denominator)
     residual, residual_lo = compensated_add(
         (numerator, numerator_lo), (-product, -product_lo - quotient * denominator_lo))
-    correction = (residual + residual_lo) / denominator
+    correction = divided_exactly(residual + residual_lo, denominator)
     parallel, parallel_lo = two_product(quotient, conditioned)
     parallel_lo = parallel_lo + correction * conditioned
     orthogonal, orthogonal_lo = compensated_add((vector, jnp.zeros_like(vector)), (-parallel, -parallel_lo))
@@ -387,7 +390,7 @@ def _clipped(vector: jax.Array, threshold: float) -> jax.Array:
     scaled, exponent = _row_scaled(vector)
     norm = jnp.sqrt(jnp.sum(jnp.square(scaled), axis=tuple(range(1, vector.ndim)), keepdims=True))
     limit = power2(jnp.asarray(threshold, vector.dtype), -exponent)
-    return vector * jnp.minimum(1.0, limit / norm)
+    return vector * jnp.minimum(1.0, divided_exactly(limit, norm))
 
 
 @struct.dataclass

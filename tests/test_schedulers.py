@@ -11,14 +11,24 @@ Kolmogorov-Smirnov test; what is exact is held exactly.
 """
 
 import math
+from functools import partial
 from pathlib import Path
 
 import jax
+import jax.numpy as jnp
 import numpy as np
 import pytest
-from reference_error import as_given, assert_as_exact
+from reference_error import as_given, assert_as_exact, declared_seeds, indexed_recording, recording
 
-from dew.diffusion.schedules import CosineGeneralNoiseScheduler
+from dew.diffusion import (
+    DirectPredictionTransform,
+    EpsilonPredictionTransform,
+    MinSNR,
+    Process,
+    VPredictionTransform,
+)
+from dew.diffusion.schedules import CosineGeneralNoiseScheduler, DiscreteNoiseScheduler
+from tools.weighting_reference import RECORDED, TABLES, closed_form, label_of, table_inputs
 
 # Timesteps ascending from low to high noise, in each schedule's own domain:
 # an index into the beta table for the discrete schedules, [0, 1] for the
@@ -37,6 +47,39 @@ def drawn(seed: int, site: int):
 ############################################################################################################
 # min-SNR-gamma loss weighting (Hang et al. 2023), through Process
 ############################################################################################################
+
+
+MIN_SNR_CASES = {"epsilon": (EpsilonPredictionTransform(), "EPSILON", "min_snr_5"),
+                 "v": (VPredictionTransform(), "VELOCITY", "vmin_snr_5"),
+                 "x0": (DirectPredictionTransform(), "START_X", "min_snr_5")}
+"""min-SNR-5 per parameterization as TiankaiHang/Min-SNR-Diffusion-Training@5189997 names it
+(`mse_loss_weight_type`: `min_snr_5` on epsilon and x_0, `vmin_snr_5` on v) and the transform Dew trains
+it with."""
+
+
+def min_snr_weights_are_the_authors(case: str, table: str):
+    """min-SNR-5 on `case`'s parameterization at every step of drawn beta tables of `table`'s family
+    (tools/weighting_reference.py): Dew's weight (`MinSNR` through `Process`) on par with the authors' own
+    `training_losses` in fp32 from their float64 run (check 1, over the seeds the recording declares). On
+    a zero-terminal table the last step has zero SNR, which the authors weight as one. A GPU numerics cell
+    (tests/test_gpu_numerics.py): its SNR and weight are divisions the program asks the GPU to round to
+    nearest (`divided_exactly`), the witness of row 15448's process flag's removal, where with the GPU's
+    own fp32 division the weights stood 2.8x the authors' distance from float64."""
+    transform, mean, weighting = MIN_SNR_CASES[case]
+    options = {"mse_loss_weight_type": weighting}
+    label = label_of("min_snr", mean, options, table)
+    seeds = declared_seeds(RECORDED)[label]
+    draw, recorded, truth = indexed_recording(
+        recording(RECORDED), label, seeds, inputs_of=partial(table_inputs, table),
+        truth_fn=jax.jit(partial(closed_form, "min_snr", mean, options, dtype=jnp.float64)))
+
+    @as_given
+    def weighted(index, inputs):
+        process = Process(DiscreteNoiseScheduler(np.asarray(inputs["betas"])), transform,
+                          weighting=MinSNR(5.0))
+        return {"weight": process.weight(jnp.arange(process.schedule.T))}
+
+    assert_as_exact(weighted, recorded, draw, label, seeds=seeds, truth_fn=truth)
 
 
 ############################################################################################################

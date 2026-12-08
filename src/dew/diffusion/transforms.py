@@ -22,6 +22,7 @@ from jax.typing import ArrayLike
 
 from dew.diffusion.schedules import NoiseScheduler, expand
 from dew.diffusion.schedules.common import ByValue
+from dew.nn.division import divided_exactly
 from dew.nn.precision import divided, uncontracted
 
 
@@ -340,7 +341,7 @@ class MinSNR:
     def __call__(self, schedule, prediction, t):
         snr = schedule.snr(t)
         scale = prediction.target_error_scale(snr)
-        weight = jnp.minimum(snr, self.gamma) / jnp.where(snr == 0, 1.0, scale)
+        weight = divided_exactly(jnp.minimum(snr, self.gamma), jnp.where(snr == 0, 1.0, scale))
         return jnp.where(snr == 0, 1.0, weight)
 
 
