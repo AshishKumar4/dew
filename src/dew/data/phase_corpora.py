@@ -64,8 +64,8 @@ def _corpus_keys(phases: Phases) -> Callable[[Pipeline], str]:
     run's saved cursor names, for the first corpus in phase order that states that content, an unnamed
     store reused across phases among them; for each later corpus of one content (another unnamed store
     alike in every stated field), the content's with its place among them, so they share no corpus (row
-    14119) and no saved cursor's key moves, a phase appended after them included (train 1484: a reused
-    unnamed store's moved, its phase read again from its start). A corpus's own place in the process
+    14119) and no saved cursor's key moves, a phase appended after them included, so no phase of a reused
+    unnamed store reads again from its start. A corpus's own place in the process
     (`_corpus_key`'s `local`) tells a repeat of it from another; no key states it."""
     chains = [chain for pipeline in phases.pipelines for chain in (pipeline, *_corpora(pipeline))]
     seen: dict[str, list[str]] = {}
@@ -88,7 +88,7 @@ def _order_keys(phases: Phases, records: Callable[[Pipeline], int | None]) -> _O
     mix's member's draws and shuffles are keyed by it, so a store read under two names is two corpora, and
     one read under one name in two phases one, continued past what the first trained; a later store of a
     name that reads another content, or an unnamed store alike in every stated field (two torch datasets of
-    one class, whose descriptions are their class's: train 1490's P-F7, 1504's F5), or one read in another
+    one class, whose descriptions are their class's), or one read in another
     view of its places (`_view`, `_same_view`: the trained side of a token holdout beside the held, row
     14641), the name with its place among them, an ordinal of the order the phases read them in, which a
     saved key states with no object of the process. Taken once, where a later phase first asks (its first
@@ -242,7 +242,7 @@ def _view(chain: Pipeline) -> tuple[Stage, ...]:
     the one it read it at (`_moves`). Every step before that one shapes what it moves (a prefix before a
     token holdout cuts another order's tokens, a step on each record their lengths), so all of them are the
     view; the steps after it that keep every place (a prefix, a step on each record) and those after the
-    places (a batch, a repeat) are none of it: a prefix continues its whole (train 1504's F5 review). Places
+    places (a batch, a repeat) are none of it: a prefix continues its whole. Places
     count records, not tokens: a token holdout's either part is a view of its own, its records spans of the
     store's documents (`dew.data.lowering._token_spans`: the one it cuts in two in each part, a document of
     no tokens in neither), so the whole read after one part reads from its own start."""
@@ -255,8 +255,7 @@ def _same_view(left: tuple[Stage, ...], right: tuple[Stage, ...]) -> bool:
     """Whether two views (`_view`) are one: step for step the same (`same_stage`), a step whose identity a
     plan states wholly by its code and what it closes over (a function a factory made) equal to another's
     alike, one it names by its kind alone (a lambda, a partial) the same only as the same object, so two
-    views no identity tells apart are two (train 1575's F1: told by a description that leaves out what a
-    function closes over, two of one factory's functions over other lengths were one)."""
+    views no identity tells apart are two, as two of one factory's functions over other lengths are."""
     return len(left) == len(right) and all(same_stage(made, kept) for made, kept in zip(left, right,
                                                                                         strict=True))
 
@@ -277,7 +276,7 @@ def _moves(stage: Stage) -> bool:
 def _placing(chain: Pipeline) -> int:
     """Where `chain` places its records for the phases that continue it: at its first repeat
     (`dew.data.ordering.place_of`), else where a repeat its continuation writes goes, before its batch (a
-    repeat after a batch would read on in batches; train 1504's F5 review)."""
+    repeat after a batch would read on in batches)."""
     repeat = place_of(chain)
     return _until(chain.stages, (BatchStage, TokenBudget)) if repeat is None else repeat
 
@@ -361,7 +360,7 @@ def _placed(pipeline: Pipeline, place: tuple[int, ...] = ()) -> Iterator[tuple[t
     """Each corpus under `pipeline`'s mixes (`_corpora`), by its place among them: its member's key in each
     mix above it (`dew.data.lowering._member_key`), as a phase's read keys a corpus's draws and skips
     (`_Build.corpus`). Its members' names or places, which no preparation of a store changes, where a
-    store's own name (`_name`) a promoted generation's or a pinned store's may (train 1504's F5 review)."""
+    store's own name (`_name`) a promoted generation's or a pinned store's may."""
     source = pipeline.source
     if isinstance(source, Mixture | Phases):
         members = _members(source.pipelines)
@@ -435,8 +434,8 @@ def _delivered(staged: Pipeline, pipeline: Pipeline, count: int, before: Mapping
     `pipeline` as staged, each by its written chain's key (`key`, `dew.data.compile._consumed_by`): a mix's
     members' by the counts its indexed read draws them by (`ProportionalSelection`), its weights as staged.
     Each read of a corpus draws on from where the phases `before` this one left it, two reads of it (two
-    members of a mix under two names) the union of their places, not one read on past the other's (train
-    1504's F5 review), each place its whole's (`_OrderKeys.coordinates`)."""
+    members of a mix under two names) the union of their places, not one read on past the other's, each
+    place its whole's (`_OrderKeys.coordinates`)."""
     match staged.source, pipeline.source:
         case Phases(), _:
             raise ValueError("nested phases have no single corpus share")

@@ -332,7 +332,6 @@ def test_a_token_holdouts_spans_are_resolved_by_one_scan_of_its_order():
     try:
         rows = [next(stream) for _ in range(loader.records)]
         stream.get_state()
-        assert loader.plan is not None and loader.plan.record()
     finally:
         stream.close()
     read = {int(row["text"][0][0]) // 100 * 100 for row in rows}

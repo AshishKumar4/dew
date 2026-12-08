@@ -69,9 +69,9 @@ PROVIDERS = {
     "hf": ("huggingface_hub.hf_file_system", "HfFileSystem"),
 }
 """Each store Dew reads natively (`is_filesystem`) and the module exporting its provider's class, as Dew
-imported it (gcsfs's the package's, its extended filesystem where gcsfs enables that, review of row 5556's
-head): the class itself, whatever protocols a filesystem states (a storage profile's are its own name and
-its base's, `_profile`) or fsspec's registry holds for them."""
+imported it (gcsfs's the package's, its extended filesystem where gcsfs enables that, row 5556): the class
+itself, whatever protocols a filesystem states (a storage profile's are its own name and its base's,
+`_profile`) or fsspec's registry holds for them."""
 
 
 @overload

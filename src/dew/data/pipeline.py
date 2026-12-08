@@ -794,7 +794,7 @@ def _main_importable() -> bool:
     """Whether a process started afresh imports this one's `__main__`, as `multiprocessing.spawn` prepares a
     child: by its module's name where it has one, but a package's `__main__` (run with `-m`), which spawn
     does not import again, else by its file, which a notebook and `python -c` have none of. Read without
-    asking spawn, which would fix the process's start method (train 977's review). A name defined only
+    asking spawn, which would fix the process's start method. A name defined only
     under `if __name__ == "__main__":` passes here and fails the read as its process dies
     (`dew.data.concurrent._Processes`)."""
     main = vars(sys.modules["__main__"])

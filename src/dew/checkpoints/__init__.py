@@ -336,7 +336,9 @@ class Kept:
     step: int
     metrics: Metrics
     ranked_by: str | None
+    """The ranking the step is ranked by: its save's primary, else its first."""
     mode: str | None
+    """That ranking's direction, 'min' or 'max'; None where it scored the step nothing."""
     kind: str = 'state'
     """'state' for a train state, 'weights' for a step that holds its model
     alone (a weights-only snapshot, or a step kept for its model past the
@@ -351,9 +353,9 @@ def _kept(step: int, metrics: Mapping[str, float], custom: Mapping, payloads: Se
     kind = ('tree' if custom.get('tree') else
             'weights' if custom.get('weights_only') or (MODEL in payloads and RESUME not in payloads) else
             'profiles' if tuple(payloads) == (PROFILES,) else 'state')
-    return Kept(step=step, metrics=Metrics(metrics),
-                ranked_by=custom.get('primary') or next(iter(rules), None),
-                mode=next(iter(rules.values()), {}).get('mode'), kind=kind, rankings=copy.deepcopy(rules))
+    ranked_by = custom.get('primary') or next(iter(rules), None)
+    return Kept(step=step, metrics=Metrics(metrics), ranked_by=ranked_by,
+                mode=rules.get(ranked_by, {}).get('mode'), kind=kind, rankings=copy.deepcopy(rules))
 
 
 def _step_custom(step_directory: str) -> Mapping[str, object] | None:

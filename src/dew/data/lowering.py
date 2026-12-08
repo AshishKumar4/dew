@@ -1672,7 +1672,7 @@ class _Build:
         if cache is not None:
             filled, manifest, prefix = _fill(pipeline, source, cache, self.read)
             cut_for = _positioned(shards, partition, self.stream_loading) if 0 <= last < cache else shards
-            # A stream cut finer than its store for its readers fills none (`fills`, row 11948's review).
+            # A stream cut finer than its store for its readers fills none (`fills`, row 11948).
             shards = dataclasses.replace(cut_for, reader=filled.streamed(
                 cut_for.reader, manifest, transform=prefix, pool=prefix.pool, source=source,
                 transparent=transparent, shard_count=len(cut_for.shards), writes=fills(shards, cut_for)))

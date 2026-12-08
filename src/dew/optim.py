@@ -129,20 +129,22 @@ def _matrix_sides(axes: LogicalAxes) -> tuple[tuple[int, ...], tuple[int, ...]] 
 FRESH_LEARNING_RATE = 2e-4
 """The peak rate a module drawn fresh beside a loaded base trains at where a run names no groups
 (`OptimConfig.fresh_groups`), on the run's own schedule's shape: a base fine-tunes at a rate a fresh
-module barely moves at. On a context-only task over a loaded Qwen3.5 slice held frozen, an IDEFICS block
-at a base rate of 5e-6 learned on every seed from 5e-5 to 5e-4 under AdamW with decay and from 5e-5 to
-5e-3 under the Muon hybrid; at 5e-6 the Muon hybrid learned nothing, and at 1e-3 one AdamW seed in three
-did not learn (ledger 2419). This is the middle of the rates both held on every seed."""
+module barely moves at. It is the middle of the rates a fresh block learned at on every seed under both
+AdamW with decay and the Muon hybrid (ledger 2419)."""
 
 
 def weight_decay_mask(params):
-    """Mark every parameter but the biases and the vectors, which weight decay spares by default:
-    nanoGPT's split (model.py, `GPT.configure_optimizers`), with Megatron Core's and timm's `bias`
-    of any rank (core/optimizer/__init__.py, optim/_param_groups.py), a per-head one included. A
-    stage-local run's leaf is read as a layer of it (`layers_of`)."""
-    def decays(path: jax.tree_util.KeyPath, param) -> bool:
-        return param.ndim - layers_of(path)[1] >= 2 and parameter_path(path)[-1:] != ("bias",)
-    return jax.tree_util.tree_map_with_path(decays, params)
+    """Mark every parameter but the biases and the vectors, which weight decay spares by default
+    (`_decays`)."""
+    return jax.tree_util.tree_map_with_path(_decays, params)
+
+
+def _decays(path: jax.tree_util.KeyPath, param) -> bool:
+    """Whether weight decay takes the parameter at `path` by default: all but the biases and the vectors,
+    nanoGPT's split (model.py, `GPT.configure_optimizers`), with Megatron Core's and timm's `bias` of any
+    rank (core/optimizer/__init__.py, optim/_param_groups.py), a per-head one included. A stage-local run's
+    leaf is read as a layer of it (`layers_of`)."""
+    return param.ndim - layers_of(path)[1] >= 2 and parameter_path(path)[-1:] != ("bias",)
 
 
 def _shifted(numbers: optax.contrib.MuonDimensionNumbers, stacked: int) -> optax.contrib.MuonDimensionNumbers:
@@ -176,8 +178,8 @@ def muon_partition(params) -> dict[str, str]:
     AltUp matrices are), takes Linen's kernel convention, contracting axis 0
     into axis 1.
     """
-    return {jax.tree_util.keystr(path): reason
-            for path, (_, reason) in _placements(params).items()}
+    return {jax.tree_util.keystr(path): _placement(path, param)[1]
+            for path, param in jax.tree_util.tree_leaves_with_path(params)}
 
 
 def muon_weight_dimension_numbers(params):
@@ -186,8 +188,7 @@ def muon_weight_dimension_numbers(params):
     Optax reads one spec tree shaped like the parameters and treats a None
     leaf as an AdamW parameter (optax/contrib/_muon.py:660-675).
     """
-    placed = _placements(params)
-    return jax.tree_util.tree_map_with_path(lambda path, _: placed[path][0], params)
+    return jax.tree_util.tree_map_with_path(lambda path, param: _placement(path, param)[0], params)
 
 
 def declaring(optimizer: optax.GradientTransformation,
@@ -212,24 +213,13 @@ def declaring(optimizer: optax.GradientTransformation,
     return optax.GradientTransformation(init, update)
 
 
-def _placements(params) -> dict[jax.tree_util.KeyPath, tuple[optax.contrib.MuonDimensionNumbers | None, str]]:
-    """Each parameter's Muon dimension numbers, None for AdamW, and the reason (`muon_partition`), by its
-    path. A matrix's declared sides are read first, so a projection of one head, `[embed, 1, head_dim]`,
-    is the matrix its declaration names; only a parameter no declaration makes a matrix is read as a
-    per-channel filter by its shape."""
-    leaves = jax.tree_util.tree_leaves_with_path(params)
-    decaying = jax.tree_util.tree_leaves(weight_decay_mask(params))
-    placed = {}
-    for (path, param), decays in zip(leaves, decaying, strict=True):
-        placed[path] = _placement(path, param, decays)
-    return placed
-
-
-def _placement(path: jax.tree_util.KeyPath, param,
-               decays: bool) -> tuple[optax.contrib.MuonDimensionNumbers | None, str]:
-    """A parameter's Muon dimension numbers or None for AdamW, and why; a stage-local run's leaf read as
-    each of its stored layers, its stacked leading dimensions Muon's batch axes (`layers_of`)."""
-    if not decays:
+def _placement(path: jax.tree_util.KeyPath, param) -> tuple[optax.contrib.MuonDimensionNumbers | None, str]:
+    """A parameter's Muon dimension numbers or None for AdamW, and why (`muon_partition`); a stage-local
+    run's leaf read as each of its stored layers, its stacked leading dimensions Muon's batch axes
+    (`layers_of`). A matrix's declared sides are read first, so a projection of one head, `[embed, 1,
+    head_dim]`, is the matrix its declaration names; only a parameter no declaration makes a matrix is read
+    as a per-channel filter by its shape."""
+    if not _decays(path, param):
         return None, "adamw: a bias or of rank below two"
     stacked = layers_of(path)[1]
     rank = param.ndim - stacked
@@ -1845,8 +1835,8 @@ class OptimizerSpec:
     run of one keeps its pipelined runs stage-local; any other's is read by its state's transforms
     (`dew.training.stages.whole_reading`). Stated by each of Dew's own that does, which the stage-local
     tests hold layer by layer, and never inherited (`__init_subclass__`): a spec of a user's own states
-    none, so its build is read (train 1504's F2: one returning optax.lamb, trusted, took one trust ratio
-    across a stack's layers, as one subclassing AdamW to return it did; its review)."""
+    none, so its build is read: a user's spec returning optax.lamb, trusted, would take one trust ratio across
+    a stack's layers."""
 
     def __init_subclass__(cls, **kwargs) -> None:
         super().__init_subclass__(**kwargs)
@@ -2092,7 +2082,7 @@ def layerwise(transformation: optax.GradientTransformation) -> bool:
     `whole_reading` reads it."""
     try:
         # Both its functions the build's: a pair that keeps the update beside another init (`_replace`) may
-        # build its state otherwise over a stacked tree (review of row 14192's fix).
+        # build its state otherwise over a stacked tree (row 14192).
         return _LAYERWISE.get(transformation.update) is transformation.init
     except TypeError:
         # An update no weak reference names (a builtin's) is none `build` made.
@@ -2320,8 +2310,7 @@ class OptimConfig:
         other parameter is a base group at its own rate; where it names some, the fresh group stands ahead of
         its first catch-all (a pattern of `*`), so a fresh module or leaf no group before that names takes the
         fresh rate, and one a named group claims ahead of it that group's. A base fine-tunes at a rate a fresh
-        module barely moves at: a decision run whose groups named none fresh trained its cross-attention gates
-        to 3e-4 in 1,063 steps at 5e-6, learning nothing, and to 3e-2 at the fresh rate (row 5246)."""
+        module barely moves at (row 5246)."""
         named = self.param_groups
         if any(group.fresh for group in named):
             return named
@@ -2413,11 +2402,10 @@ class OptimConfig:
 
     def stacked(self) -> bool:
         """Whether this config's one rule reads a stage-local run's stacked leaf as its stored layers
-        (`OptimizerSpec.STACKED`): no groups, whose patterns may label a stack's layers apart (train 1504's
-        F1), and no decay mask bound to parameter names (`decay_mask`, a mapping), each of which only the
-        whole tree answers (`whole_reading`). A trainer handed the config and one handed its build alike
-        keep a run stage-local by it (`layerwise`; train 1519's P-F5: a config handed unbuilt was trusted
-        with its groups)."""
+        (`OptimizerSpec.STACKED`): no groups, whose patterns may label a stack's layers apart, and no decay
+        mask bound to parameter names (`decay_mask`, a mapping), each of which only the whole tree answers
+        (`whole_reading`). A trainer handed the config and one handed its build alike keep a run stage-local
+        by it (`layerwise`)."""
         return self.optimizer.STACKED and not self.param_groups and not isinstance(self.decay_mask, Mapping)
 
 
