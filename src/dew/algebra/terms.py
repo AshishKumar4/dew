@@ -84,7 +84,6 @@ from dew.algebra._proofs import (
     _NormTrack,
     _power_apart,
     _reduced,
-    _shape,
     _shared_sign,
     _side_matches,
     _SoftmaxTrack,
@@ -1376,7 +1375,7 @@ def _region[Node: (Term, Skeleton)](closed: jcore.Jaxpr, ranges: Ranges,
         if isinstance(var.aval, ShapedArray)}
     for var, magnitude in zip([*jaxpr.constvars, *jaxpr.invars], given, strict=True):
         env[var] = forms.leaf(leaves)
-        shapes.append((env[var], _shape(var)))
+        shapes.append((env[var], programs.shape_of(var)))
         _typed(dtypes, magnitudes, env[var], var, magnitude)
         leaves += 1
 
@@ -1405,7 +1404,7 @@ def _region[Node: (Term, Skeleton)](closed: jcore.Jaxpr, ranges: Ranges,
             origin, params_ = composed
             out = equation.outvars[0]
             env[out] = read(origin).shaped("broadcast_in_dim", param(equation.primitive, params_))
-            shapes.append((env[out], _shape(out)))
+            shapes.append((env[out], programs.shape_of(out)))
             bound, proved = softmax.step(equation, *facts, apart_of)
             bound, apart[out] = _merge_proven(out, bound, proved, declared.get(n_invars + eq_idx))
             _typed(dtypes, magnitudes, env[out], out, bound)
@@ -1415,7 +1414,7 @@ def _region[Node: (Term, Skeleton)](closed: jcore.Jaxpr, ranges: Ranges,
             term = _term(equation, operation, read, param)
             out = equation.outvars[0]
             env[out] = term
-            shapes.append((term, _shape(out)))
+            shapes.append((term, programs.shape_of(out)))
             bound, proved = softmax.step(equation, *facts, apart_of)
             bound, apart[out] = _merge_proven(out, bound, proved, declared.get(n_invars + eq_idx))
             _typed(dtypes, magnitudes, term, out, bound)
@@ -1431,7 +1430,7 @@ def _region[Node: (Term, Skeleton)](closed: jcore.Jaxpr, ranges: Ranges,
         outputs = []
         for var in equation.outvars:
             env[var] = forms.leaf(leaves)
-            shapes.append((env[var], _shape(var)))
+            shapes.append((env[var], programs.shape_of(var)))
             if is_stop:
                 src = equation.invars[0]
                 apart[var] = apart_of(src)
@@ -2039,7 +2038,7 @@ def _real_bound(equation: jcore.JaxprEqn, name: str, operands: list[Magnitude | 
     if name == "log1p" and _side_matches(apart[0], given[0], 1):
         return given[0] if given[0] == NOTHING else given[0] + 1
     if name == "reduce_sum":
-        shape = _shape(equation.invars[0])
+        shape = programs.shape_of(equation.invars[0])
         return given[0] + _log2(math.prod(shape[axis] for axis in equation.params["axes"]))
     if name == "dot_general":
         left, right = (atom.aval.dtype for atom in equation.invars if isinstance(atom.aval, ShapedArray))
@@ -2047,7 +2046,7 @@ def _real_bound(equation: jcore.JaxprEqn, name: str, operands: list[Magnitude | 
         if slack is None:
             return None
         (contracted, _), _ = equation.params["dimension_numbers"]
-        shape = _shape(equation.invars[0])
+        shape = programs.shape_of(equation.invars[0])
         return given[0] + given[1] + _log2(math.prod(shape[axis] for axis in contracted)) + slack
     return None
 
@@ -2175,7 +2174,7 @@ def _literals[Node: (Term, Skeleton)](forms: type[Node], literals: list, shapes:
             index[named] = len(literals)
             literals.append(_held(atom.val))
         term = forms.literal(index[named])
-        shapes.append((term, _shape(atom)))
+        shapes.append((term, programs.shape_of(atom)))
         _typed(dtypes, magnitudes, term, atom, _magnitude(atom.val))
         return term
 
