@@ -335,8 +335,8 @@ def _mosaic_gradients(spans, hooks):
 def test_a_mosaic_dropping_backwards_kept_anchor_keeps_its_tiny_product():
     """A bf16 Mosaic call interpreted for an H100 at logits -0.5 and 0, dropout at rate 1 - 2^-53 keeping
     only the anchor, whose value is 2^-126 under a dO of 2^-40. Its product 2^-166 needs the power of 2^53
-    before the contraction (`attention_gradient.split_delta`), or dQ's second coordinate is -6.86e-36
-    instead of +1.13e-35 (the base review of 6a57b66de, F1). In the score cotangents the anchor's
+    before the contraction (`attention_gradient.split_delta`), or dQ's second coordinate has the wrong sign
+    instead of +1.13e-35. In the score cotangents the anchor's
     self-difference is exactly zero even though the tile's unscaled product rounds to zero, or the
     anchor's key gradient has the wrong sign. Both gradients are on par with the reference (check 1)."""
     words = jnp.asarray([3181759654, 0], jnp.uint32)
@@ -379,8 +379,8 @@ def test_an_fp16_kept_weight_near_fp16s_largest_keeps_its_output_finite(weight, 
     z, values 0 and fp16's largest: the output z w 65504 / (1 + w), 65513.82 and 65517.09, is below the
     65520 that rounds to inf, finite and on par with the reference (check 1) on both walks of each mainloop
     (`WALKS`), where one fp16
-    rounding of the kept weight put it past: at the multiplier's reach of 4, 4w to 2 (the base review of
-    70c1aa096, F1); with the multiplier, z w to 1.500977 (row 9505). The logit is two fp16 entries of the
+    rounding of the kept weight would push it past (at the multiplier's reach of 4, `4w` rounds to 2; with the
+    multiplier, `z w` rounds to 1.500977). The logit is two fp16 entries of the
     key, their sum in fp32 log(`weight`)."""
     rate = 1.0 - 1.0 / multiplier
     words = first_seed(rate, 2, lambda kept: not bool(kept[0]) and bool(kept[1]))

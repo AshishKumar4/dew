@@ -323,10 +323,9 @@ SPLIT_SPANS = {
 longest program walks, and its consumers' steps a head beside its unsplit launch's: ten 64-key tiles a query
 tile, split three ways, slices of 3, 3 and 4 tiles, ten steps either way; a causal 256 by 256 call at 64 by
 64 tiles, two consumers a program, two slices, whose last pair's consumers reach 3 and 4 tiles, their
-second slices [1, 3) and [2, 4), which its producer streams as one, [1, 4) (the base review of 71686face,
-F3), each consumer walking its own slices, 10 steps either way. A forward on a layout whose consumers feed
-their own rings (`TileWalk.common`) takes one consumer (`MosaicForward.legal`, row 2599), so no split
-launch's holders walk a common envelope."""
+second slices [1, 3) and [2, 4), which its producer streams as one, [1, 4), each consumer walking its own
+slices, 10 steps either way. A forward on a layout whose consumers feed their own rings (`TileWalk.common`)
+takes one consumer (`MosaicForward.legal`), so no split launch's holders walk a common envelope."""
 
 
 def _split_work(form: str, queries: int, keys: int, consumers: int, family: str, splits: int):

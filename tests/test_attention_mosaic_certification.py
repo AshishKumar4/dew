@@ -83,8 +83,8 @@ def test_a_launchs_kernels_are_named_alike_on_every_part_of_one_generation_and_s
     multiprocessors and shared memory), emits the same kernels, and names them alike: a kernel's name
     digests what its emission reads (`report.named`), not the part's name nor its prices, so a step compiled
     ahead on a compile-only H100 (the generation's canonical part) is the program a GH200 runs. The forward's
-    launch held the target whole among its static facts, and a GH200's run named all six of its forward
-    kernels apart from its build's, every program holding them missed (row 8372, M-MC-27-3f)."""
+    launch previously held the target whole among its static facts, so a GH200 named its forward kernels
+    differently from an H100 build and missed every cached program."""
     from dew.nn.kernels.lowered import kernel_calls
 
     tokens, heads, kv_heads, width = 640, 4, 2, 128
@@ -406,8 +406,7 @@ def test_a_launch_is_certified_by_its_kernels_verdict_in_a_tree_edited_outside_t
     though Dew's code changed: outside the launch's code (`report.launch_code`: a trainer's), read before it
     traces, nothing lowered; in its op's module, outside its kernels (`report._lowered_verdict_key`), the
     launch lowered, its kernels the same, and their verdict read, compiling none. Keyed by Dew's whole code
-    alone, every commit compiled every launch of a start again (row 8650: 23 of an edited tree's 51 seconds
-    certifying a hybrid decoder's step ahead, FS-8650-SPLIT), and lowered each (row 10743). A launch with a
+    alone, every commit would recompile and re-lower every launch of a start. A launch with a
     hook, which its identity traces at one tile alone, keys on all of Dew's code: an edit anywhere lowers it
     again."""
     from process_support import REPO_ROOT, fresh, keeping_picks

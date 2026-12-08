@@ -14,7 +14,7 @@ import pytest
 from arm_arithmetic import as_written, products_held
 from reference_error import as_given, assert_as_exact
 from test_attention_template import CASES
-from test_attention_triton import SCORE_HOOKS, check_backward, joint
+from test_attention_triton import SCORE_HOOKS, check_backward
 
 from dew.nn.kernels import tuning
 from dew.nn.kernels.templates import (
@@ -42,26 +42,6 @@ def test_the_plain_jax_backward_is_on_par_under_every_score_hook(hooks, dtype, a
     and the backward's accurate form)."""
     check_backward(CASES["causal-documents-window"], SCORE_HOOKS[hooks], dtype, TILES[1], natural=accurate,
                    accurate=accurate, mainloop="portable")
-
-
-SPLIT_SEEDS = 8
-"""The split sums' site's declared draws (check 1)."""
-
-
-MERGE_SEEDS = 8
-"""The merge site's declared draws (check 1)."""
-
-
-def forwards(query, key, value, spans, hooks=None, *, residuals=False, scale=None):
-    """The Triton mainloop's forward, interpreted, and the plain-JAX one's, at 32 by 32 tiles."""
-    tiles = attention_triton.Tiles(32, 32, 4, 2)
-    with tuning.pinned({attention_triton.TritonForward: tiles}):
-        triton = attention_triton.forward(query, key, value, spans, hooks, residuals=residuals,
-                                          interpret=True, scale=scale)
-    portable = attention_portable.xla_mainloop(attention_portable.Tiles(32, 32, attention_triton.BLOCK),
-                                               query, key, value, spans, hooks, residuals=residuals,
-                                               scale=scale)
-    return triton, portable
 
 
 @pytest.mark.parametrize("natural", [False, True], ids=["default", "natural"])
@@ -106,66 +86,6 @@ def test_a_resumed_state_carried_far_is_as_exact_as_the_references(natural):
                         f"{name} resumed state carried far {'natural' if natural else 'default'}", seeds=8)
 
 
-EDGE_SEEDS = {"a small denominator": 256, "a tiny weight over a large state": 8}
-"""An edge case's declared check-1 seeds (`_scaled_draw`), sized by `seeds_for` paired on armada; a case
-the reference holds exactly (`_accurate_dq`) or a GPU runs takes `GPU_EDGE_SEEDS`."""
-GPU_EDGE_SEEDS = 32
-
-
-def _scaled_draw(query, key, value, dout):
-    """Check 1's draws of an edge case: its operands with the values and the output cotangent each scaled by
-    one factor drawn in [1, 2), which every quantity linear in them follows and no equality among a value's
-    entries, logit or weight moves, so the case stays at its edge at every seed."""
-    def draw(seed):
-        factors = np.random.default_rng([0xED6E, seed]).uniform(1.0, 2.0, 2)
-        return query, key, (value * factors[0]).astype(value.dtype), (dout * factors[1]).astype(dout.dtype)
-    return draw
-
-
-def _reference_dq(spans, hooks, scale):
-    """The reference's dQ of a draw (`template.reference`), the state's hooks in the operands' dtype."""
-    def dq(query, key, value, dout):
-        def attend(q, k, v):
-            given = jax.tree.map(lambda x: x.astype(q.dtype) if isinstance(x, jax.Array) else x, hooks)
-            return template.reference(q, k, v, spans, given, scale=scale)
-        return jax.vjp(attend, query, key, value)[1](dout)[0]
-    return dq
-
-
-def _accurate_dq(query, key, value, spans, hooks, dout, scale, name):
-    """The accurate form's dQ (`natural=True, accurate=True`: the keyed sums, each factor's mantissa and
-    exponent apart, `gradient.dq_finish`) on the Triton mainloop interpreted and the plain-JAX one: finite,
-    and each on par with the reference's own fp32 dQ over the case's draws (`_scaled_draw`, check 1, the
-    truth its float64 run); where the reference's is float64's exactly, which check 1 cannot weigh, each
-    float64's exactly too. The Triton mainloop's first draw's dQ and float64's."""
-    tiles = {"block_q": 32, "block_k": 32, "pad": attention_triton.BLOCK}
-    form = {"scale": scale, "natural": True, "accurate": True}
-
-    def triton(query, key, value, dout):
-        with tuning.pinned({attention_triton.TritonBackward: joint(TILES[1])}):
-            return attention_triton.backward(query, key, value, spans, hooks, dout, interpret=True,
-                                             **form).query
-
-    def portable(query, key, value, dout):
-        return attention_portable.backward(attention_portable.Tiles(**tiles), query, key, value, spans, hooks,
-                                           dout, **form).query
-
-    draw, reference = _scaled_draw(query, key, value, dout), _reference_dq(spans, hooks, scale)
-    found = np.asarray(triton(*draw(0)))
-    assert np.isfinite(found).all(), name
-    theirs = np.asarray(jax.jit(reference)(*draw(0)))
-    with jax.enable_x64(new_val=True):
-        want = np.asarray(reference(*(jnp.asarray(x, jnp.float64) for x in draw(0))))
-    if np.array_equal(theirs, want):
-        for arm, ours in (("triton", found), ("portable", np.asarray(portable(*draw(0))))):
-            np.testing.assert_array_equal(ours, want, err_msg=f"{name}, {arm}")
-    else:
-        for arm, run in (("triton", triton), ("portable", portable)):
-            assert_as_exact(run, reference, draw, f"{name}, {arm}",
-                            seeds=EDGE_SEEDS.get(name, GPU_EDGE_SEEDS))
-    return found, want
-
-
 LARGEST = float(np.finfo(np.float32).max)
 
 
@@ -194,7 +114,7 @@ def test_slices_that_cancel_near_fp32s_largest_merge_on_par_beside_a_least_norma
     third slice's share: on par with the plain fp32 convex combination against float64 (check 1). Summing
     the whole combination at half its size, as the largest outputs' terms are summed, would drop the third's
     last bits below the normal range (0 where the truth is 2^-126); summing the large terms' products
-    unrounded, as a compiled sum did, left one product's rounding (3.6e30, row 6909)."""
+    unrounded, as a compiled sum did, left one product's rounding."""
 
     @_reaches_subnormals
     def draw(seed):
@@ -232,8 +152,7 @@ def _reaches_subnormals(draw):
 @_reaches_subnormals
 def _masses_near_fp32s_largest(seed):
     """Two slices of masses from 2^126 to 2^127 under outputs near 1: shares over the largest, which XLA:CPU
-    divides by through its reciprocal, there below fp32's least normal (row 6904; the base review of
-    7746edbd6, F1: masses of 2^127 merged to 0 where the mean is 1)."""
+    divides by through its reciprocal, below fp32's least normal (where naive division merged to 0)."""
     streams = jax.random.split(jax.random.key(seed), 2)
     totals = 2.0 ** 126 * (1 + jax.random.uniform(streams[0], (2,), jnp.float32))
     outputs = 1 + 0.25 * jax.random.uniform(streams[1], (2,), jnp.float32)
@@ -251,8 +170,8 @@ def _scaled_masses(totals, *others):
 
 def _op_by_op(fn):
     """`fn` traced once per input signature and evaluated primitive-by-primitive (`eval_jaxpr`): keeps
-    XLA:CPU's per-primitive fp32 subnormal handling (row 4023) without re-tracing `jax.jvp` or `jax.grad` in
-    Python on every seed (row 10669)."""
+    XLA:CPU's per-primitive fp32 subnormal handling without re-tracing `jax.jvp` or `jax.grad` in Python on
+    every seed."""
     from jax.core import eval_jaxpr
 
     traced = {}
@@ -276,12 +195,10 @@ def _on_par_jitted_and_op_by_op(ours, reference, draw, label: str, *, seeds: int
     product with its reciprocal and a sum of products into one of unrounded products, so each order is held
     as written and as compiled. As written is op by op (`as_given`, which the gate runs uncompiled) where the
     draw reaches fp32's subnormals (`_reaches_subnormals`), which XLA's CPU keeps one primitive at a time and
-    flushes in a compiled program (row 4023), traced once per signature (`_op_by_op`, row 10669); compiled
-    with no rewrite, its products held from any fused multiply-add (`arm_arithmetic.as_written`,
-    `products_held`, its own program run as given) for every other draw, where op by op compiled each
-    primitive of the merge's windows apart (the cotangent cell 6.81 GiB op by op, 1.28 jitted). The reference
-    runs op by op, so none of those rewrites reaches the bar it sets (row 6909: a compiled reference summing
-    products shared Dew's error)."""
+    flushes in a compiled program, traced once per signature (`_op_by_op`); compiled with no rewrite, its
+    products held from any fused multiply-add (`arm_arithmetic.as_written`, `products_held`, its own program
+    run as given) for every other draw, where op by op compiled each primitive of the merge's windows apart.
+    The reference runs op by op so none of those rewrites reaches the bar it sets."""
     reaches = getattr(draw, "reaches_subnormals", False)
     written = as_given(_op_by_op(ours) if reaches
                        else jax.jit(products_held(ours), compiler_options=as_written()))
@@ -314,8 +231,7 @@ def _cancelling_beside_least_normal(seed):
 
 def _subunit_masses_of_alternate_signs(seed):
     """Eight slices of outputs of alternate signs near 2^127, denominators near 1/8: a mean near zero over a
-    total mass near 1, its derivatives near 2^127, where a gap over the largest mass alone reached 2^129
-    (row 6886)."""
+    total mass near 1, its derivatives near 2^127, where a gap over the largest mass alone reached 2^129."""
     streams = jax.random.split(jax.random.key(seed), 2)
     sizes = 2.0 ** 127 * (1 + 0.25 * jax.random.uniform(streams[0], (8,), jnp.float32))
     totals = 0.125 * (1 + 0.25 * jax.random.uniform(streams[1], (8,), jnp.float32))
@@ -326,7 +242,7 @@ def _subunit_masses_of_alternate_signs(seed):
 def _subunit_masses_near_least_normal(seed):
     """Two slices of outputs of opposite signs near fp32's least normal, denominators near 1/8: a mean near
     zero over a total mass near 1/4, its derivatives near 6 x 2^-126, where a gap over the summed count
-    first fell into the subnormals a CPU flushes (row 6894)."""
+    first fell into the subnormals a CPU flushes."""
     streams = jax.random.split(jax.random.key(seed), 2)
     sizes = 1.5 * 2.0 ** -126 * (1 + 0.25 * jax.random.uniform(streams[0], (2,), jnp.float32))
     totals = 0.125 * (1 + 0.25 * jax.random.uniform(streams[1], (2,), jnp.float32))
@@ -355,11 +271,10 @@ def test_the_merges_derivative_as_to_its_denominators_is_on_par(draw):
     """The derivative of finished slices' merge (`algebra.finished_merged`, at one maximum) as to each
     slice's denominator, (o_j - out) / T, on par with the mean's own derivative formed in fp32 as
     o_j / T - out / T against float64 (check 1): slices of opposite signs near fp32's largest, whose sum's
-    reverse pass overflowed (L/8 returned as inf, row 6827), slices cancelling near 2^127 beside a
-    least-normal one, whose gaps halved would lose its bits, and eight of subunit masses under outputs of
-    alternate signs near 2^127, whose gaps over the largest mass passed fp32 before their sum (row 6886),
-    and two of subunit masses under outputs near fp32's least normal, whose gaps over the summed count first
-    flushed to zero (row 6894)."""
+    reverse pass would overflow, slices cancelling near 2^127 beside a least-normal one whose gaps halved
+    would lose its bits, eight of subunit masses under outputs of alternate signs near 2^127 whose gaps over
+    the largest mass pass fp32 before their sum, and two of subunit masses under outputs near fp32's least
+    normal whose gaps over the summed count flush to zero."""
 
     def ours(outputs, totals):
         return jax.grad(lambda each: _finished_merged_output(outputs, jnp.zeros_like(totals), each).sum())(
@@ -384,10 +299,9 @@ def test_the_merges_derivative_along_its_denominators_is_on_par(draw, run):
     """The derivative of finished slices' merge (`algebra.finished_merged`, at one maximum) along its
     denominators, every other one's direction an eighth of it, on par with the mean's own formed in fp32 as
     (sum(d o / L) - out sum(d / L)) over the masses' sum over L, a power of two near their largest
-    (`_scaled_masses`), against float64 (check 1): the reverse pass's sites whose outputs reach `HALVED`
-    (row 6827, 6886), outputs near 2^120 over masses near 2^-20, whose coefficients passed fp32 where the
-    derivative did not (NaN where it is near 2^116, row 6905), and masses near and past fp32's largest
-    (row 6904)."""
+    (`_scaled_masses`), against float64 (check 1): the reverse pass's sites whose outputs reach `HALVED`,
+    outputs near 2^120 over masses near 2^-20 whose coefficients pass fp32 where the derivative does not, and
+    masses near and past fp32's largest."""
 
     def along(totals):
         return totals * (0.125 * (jnp.arange(totals.shape[0]) % 2 == 0))
@@ -427,8 +341,7 @@ def _along_one_to_two(draw):
 @_reaches_subnormals
 def _tiny_and_huge_masses_along_the_tiny(seed):
     """Two slices of masses near 2^-100 and 2^100 under outputs near 0, a direction near 2^100 along the
-    first's output: its share near 2^-200, past fp32's least subnormal, where its term is near 2^-100 (the
-    base review of 6f09a9627, F1: 0 where it is 2^-100)."""
+    first's output: its share near 2^-200, past fp32's least subnormal, where its term is near 2^-100."""
     streams = jax.random.split(jax.random.key(seed), 3)
     totals = jnp.asarray([2.0 ** -100, 2.0 ** 100], jnp.float32) * (1 + jax.random.uniform(streams[0], (2,)))
     outputs = jax.random.uniform(streams[1], (2,), jnp.float32, -1.0, 1.0)
@@ -446,8 +359,8 @@ def test_the_merges_derivative_along_its_outputs_is_on_par(draw, run):
     """The derivative of finished slices' merge (`algebra.finished_merged`, at one maximum) along drawn
     directions of its outputs alone, on par with sum(w d) / sum(w) formed in fp32, against float64 (check
     1): its masses' tangents inactive form no term, where a zero times a mass coefficient past fp32's
-    largest was NaN (the base review of 7746edbd6, F2: NaN where the derivative is 1), and a share below
-    fp32's least subnormal is never formed where its term is normal (the base review of 6f09a9627, F1)."""
+    largest would be NaN, and a share below fp32's least subnormal is never formed where its term is
+    normal."""
 
     def ours(outputs, totals, direction):
         return jax.jvp(lambda each: _finished_merged_output(each, jnp.zeros_like(totals), totals), (outputs,),
@@ -473,9 +386,8 @@ each order's two jvps over its draws pass the 120 s group target at the first-or
 
 def _equal_outputs_along_large_directions(seed):
     """Two slices of masses near 1 under equal outputs near 0 (a zero gap), masses along [2^60, 0] and outputs
-    along [2^67, 0]: their mixed second derivative near 2^125, which a written chain's autodiff through
-    `jnp.frexp` at the zero gap passed fp32's largest before its 2^-3 (the base review of 67b7edd06, F1:
-    inf where it is 2^125)."""
+    along [2^67, 0]: their mixed second derivative near 2^125, where autodiff through `jnp.frexp` at the
+    zero gap would overflow fp32 before its `2^-3`."""
     streams = jax.random.split(jax.random.key(seed), 4)
     totals = 1 + 0.25 * jax.random.uniform(streams[0], (2,), jnp.float32)
     outputs = jnp.full(2, jax.random.uniform(streams[1], (), jnp.float32, -1.0, 1.0))
@@ -487,8 +399,8 @@ def _equal_outputs_along_large_directions(seed):
 @_reaches_subnormals
 def _a_subnormal_gap_along_units(seed):
     """Two slices of masses near 1 under outputs 0 and a subnormal near 2^-130, masses along [1, 0] and
-    outputs along [0, 1]: a gap below fp32's least normal, where autodiff of `jnp.frexp` multiplied by
-    2^-e = inf (train 934's review: NaN where the mixed second derivative is near -1/4)."""
+    outputs along [0, 1]: a gap below fp32's least normal, where autodiff of `jnp.frexp` would multiply by
+    `2^-e = inf`."""
     streams = jax.random.split(jax.random.key(seed), 4)
     totals = 1 + 0.25 * jax.random.uniform(streams[0], (2,), jnp.float32)
     outputs = jnp.zeros(2, jnp.float32).at[1].set(2.0 ** -130 * (1 + jax.random.uniform(streams[1], ())))
@@ -504,8 +416,8 @@ def test_the_merges_mixed_second_derivative_is_on_par(draw, run):
     """The mixed second derivative of finished slices' merge (`algebra.finished_merged`, at one maximum) along
     drawn directions of its masses and its outputs, in both orders, on par with sum(dw (do - d out)) / W
     formed in fp32 over the masses' power of two (`_scaled_masses`), d out = sum(w do) / W, against float64
-    (check 1): every order of the mean's derivative holds as its first does (the base review of 67b7edd06,
-    F1: inf where it is 2^125; train 934's review: NaN at a subnormal gap where it is near -1/4)."""
+    (check 1): every order of the mean's derivative holds as its first does (finite at zero and subnormal
+    gaps)."""
 
     def ours(outputs, totals, masses, along):
         def merged(outputs, totals):
@@ -561,8 +473,7 @@ def _masses_near_2_126_along_least_normal(seed):
 
 def _unit_masses_under_small_outputs_along_2_127(seed):
     """Two slices of masses near 1 under outputs near 2 and -2, the first mass's tangent near 2^127: a term
-    near it, which a chain doubling the tangent before halving it passed fp32's largest with (the base
-    review of 405c2e725)."""
+    near it, where doubling the tangent before halving it would overflow fp32."""
     streams = jax.random.split(jax.random.key(seed), 3)
     totals = 1 + 0.25 * jax.random.uniform(streams[0], (2,), jnp.float32)
     sizes = 2 * (1 + 0.1 * jax.random.uniform(streams[1], (2,), jnp.float32))
@@ -592,9 +503,7 @@ def test_the_merges_derivative_along_drawn_directions_is_on_par(draw, run):
     """The derivative of finished slices' merge (`algebra.finished_merged`, at one maximum) along drawn
     tangents of its denominators, on par with sum(d (o - out)) / W formed in fp32 over the masses' power
     of two and the tangents' own, exactly (`_halves_over_masses`), against float64 (check 1): a forward
-    pass whose terms are finite where a chain's intermediate overflowed or flushed (train 931's review:
-    inf where it is 7.7e37, NaN where it is near 0, 0 where it is 2.8e-38; the base review of 405c2e725:
-    inf where it is 2^127)."""
+    pass whose terms stay finite where a chain's intermediate would overflow or flush."""
 
     def ours(outputs, totals, direction):
         return jax.jvp(lambda each: _finished_merged_output(outputs, jnp.zeros_like(totals), each), (totals,),
@@ -611,8 +520,7 @@ def test_the_merges_derivative_along_drawn_directions_is_on_par(draw, run):
 
 
 def _zero_gap(seed):
-    """Two slices of drawn masses under equal outputs (a zero gap), drawn directions and a cotangent: train
-    943's review's first input, where a jvp of the gradient was 2 where it is 1/4."""
+    """Two slices of drawn masses under equal outputs (a zero gap), drawn directions and a cotangent."""
     streams = jax.random.split(jax.random.key(seed), 5)
     totals = 1 + 0.25 * jax.random.uniform(streams[0], (2,), jnp.float32)
     outputs = jnp.full(2, jax.random.uniform(streams[1], (), jnp.float32, -1.0, 1.0))
@@ -622,8 +530,7 @@ def _zero_gap(seed):
 
 def _zero_mass(seed):
     """A slice of a drawn mass beside one of none (its weight 0), drawn outputs, directions and a cotangent:
-    the review's second input, -1, 4 where it is -1, 1 (row 7124: a slice of zero total moves the mean along
-    its own total by its gap)."""
+    a slice of zero total moves the mean along its own total by its gap."""
     streams = jax.random.split(jax.random.key(seed), 5)
     totals = jnp.zeros(2, jnp.float32).at[0].set(1 + 0.25 * jax.random.uniform(streams[0], ()))
     outputs = jax.random.uniform(streams[1], (2,), jnp.float32, -1.0, 1.0)
@@ -634,7 +541,7 @@ def _zero_mass(seed):
 @_reaches_subnormals
 def _subnormal_gap(seed):
     """Two slices of drawn masses under outputs 0 and a subnormal near 2^-130, drawn directions and a
-    cotangent: the review's third input, inf where it is finite."""
+    cotangent."""
     streams = jax.random.split(jax.random.key(seed), 5)
     totals = 1 + 0.25 * jax.random.uniform(streams[0], (2,), jnp.float32)
     outputs = jnp.zeros(2, jnp.float32).at[1].set(2.0 ** -130 * (1 + jax.random.uniform(streams[1], ())))
@@ -653,8 +560,7 @@ def test_the_merges_derivatives_of_its_gradient_are_on_par(draw, order, run):
     (`mixed`), and its jvp and gradient along drawn mass directions b, the Hessian's product -c (sum(b (o -
     out)) + (o - out) sum(b)) / W^2, forward over reverse and reverse over reverse, on par with those formed
     in fp32 over the masses' power of two, against float64 (check 1): a reverse pass's derivatives never
-    read the frexp its terms are formed by (train 943's review: 2 where it is 1/4 at a zero gap, inf at a
-    subnormal gap)."""
+    read the frexp its terms are formed by."""
 
     def ours(outputs, totals, along_outputs, along_masses, cotangent):
         def gradient(o, w):

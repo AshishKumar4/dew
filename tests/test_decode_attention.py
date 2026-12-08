@@ -430,8 +430,7 @@ def a_decode_steps_value_tangent_is_finite_past_its_raw_products():
     their first entry, width 64: the kernel's logits, its query prescaled before its products
     (`decode_attention`'s `prescaled`), are 2^125 and finite, so the step's tangent along its values alone is
     the mean of the two keys' value tangents, its derivative's reference forming the logits as the kernel
-    does (`attention.range_safe`), where raw products took them to +inf and the tangent to NaN (train 1473's
-    review of 0d5ebab6a3)."""
+    does (`attention.range_safe`), where raw products would overflow to +inf and turn the tangent to NaN."""
     width, keys = 64, decode_attention.BLOCK
     query = jnp.zeros((1, 1, 1, width), jnp.float32).at[..., 0].set(2.0 ** 64)
     key = jnp.zeros((1, keys, 1, width), jnp.float32).at[:, :2, :, 0].set(2.0 ** 64)

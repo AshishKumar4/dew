@@ -213,9 +213,7 @@ def test_a_call_whose_launch_holds_no_prologue_runs_its_eager_kernels():
     for an H100 on the template: the call takes its prologues before it as its model's eager program does
     (`template.prologued` running `rope.rotation_prologue`'s whole form, its norm module's own call), so it
     routes the eager call's kernels, its norm's among them, each launched on the eager call's operands
-    (taken by XLA as plain jnp, GH200's compiled forward held 32 MiB more and ran 10% longer than the eager
-    one, M-NA-104; its norm's weight handed `[1, D]`, the norm kernel weighed none and the step held 74 MB
-    more, M-NA-105)."""
+    instead of falling back to plain jnp ops with extra live copies."""
     from jax.sharding import Mesh
 
     from dew.nn.programs import equations, opaque

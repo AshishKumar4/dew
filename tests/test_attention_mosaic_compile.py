@@ -383,12 +383,11 @@ def test_a_decode_step_compiles_spill_free_at_its_plans_tiles(generation_name, w
 @COMPILES_ON_CPU
 @pytest.mark.parametrize(("generation_name", "width"), [("sm80", 64), ("sm100", 256)])
 def test_a_public_fp32_decode_fallback_reports_every_plain_forward_kernels_resources(generation_name, width):
-    """Row 7263: a public fp32 decode whose head width or GPU falls back to Pallas-Triton plain-forward
+    """A public fp32 decode whose head width or GPU falls back to Pallas-Triton plain-forward
     kernels (`attention_route.attend`: sm80 64-wide, sm90/sm100 256-wide) reports every Triton kernel's
     shared bytes, registers, spills and TMEM usage through `compile_mosaic_kernels` / `mosaic_failures` with
     zero unread fields, in every build's run; a run of a build this process does not compile with names each
-    Triton kernel unqualified, its figures this process's compile's (Train 1470's review: an sm100's cuda13
-    run carried cuda12's figures as its own)."""
+    Triton kernel unqualified, using this process's own compile figures."""
     from fla_gdn_support import KernelCase
     from kernel_compile import compile_mosaic_kernels, mosaic_failures
 
@@ -1368,11 +1367,9 @@ def _training_attention(spans) -> Callable:
 @COMPILES_ON_CPU
 def test_a_training_forward_at_64_by_128_sums_its_weights_spill_free_on_an_h100():
     """The split training forward at width 128 on an H100 (2 rows of 2,048 tokens, 32 query heads over 8,
-    causal) pinned to 64 x 128, two stages, two consumers (row 14325, M-FS-122b: 82.6 to 76.9 us a launch
-    against 64 x 64), compiled by ptxas for a compile-only H100: every launch spilling nothing on every build
-    the gate judges. Its parent spilled 12 bytes, its anchored step (`attention_algebra.anchored_step`)
-    summing its weights and their narrowed copies widened back after its products (nvdisasm: 233 registers
-    live at its peak, 74 of them defined by IMAD.U32's widening)."""
+    causal) pinned to 64 x 128, two stages, two consumers, compiled by ptxas for a compile-only H100: every
+    launch spilling nothing on every build the gate judges, because `attention_algebra.anchored_step` sums
+    weights and their narrowed copies before issuing products so they do not stay live across the matmuls."""
     tokens, width = 2048, 128
     spans = template.spans(tokens, tokens, 1, causal=True)
     query = jax.ShapeDtypeStruct((2, tokens, 32, width), jnp.bfloat16)

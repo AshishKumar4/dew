@@ -262,14 +262,12 @@ def test_a_padded_merge_compiles_as_one_launch(name, cases):
 def test_a_padded_merge_lowers_on_triton_where_mosaic_measured_slower(where):
     """Rows 9795, 12398, 12480: the generations where Mosaic GPU's merge measured slower
     (`merged.MOSAIC_SLOWER`, an A100's and a GH200's) merge on Pallas Triton's launch, as their compiled
-    executables carry it: a plain merge, and a finished one with a resumed state (`Initial`, the form row
-    11857's GPU run found Pallas Triton refusing), each unhooked as the measured one was, a held config's pin
-    moving none (it flipped the lowering unseen), and a hooked one (a sigmoid output hook), whose Triton merge
-    measured faster too (M-NA-42b, row 15443). Mosaic serves there a merge named Mosaic, hooked or not
-    (`generation.chosen(merge=...)`), as its executable carries its kernel; Pallas Triton lowers no Mosaic
-    GPU primitive rule's `platform_index`. A merge named Mosaic as it traces lowers on it past the block that
-    names it (row 13170). Each generation's Triton compiles, and the Hopper's hooked and named Mosaic ones, a
-    case of its own (`where`: together 189 s, the two Mosaic compiles 161 s, row 12698)."""
+    executables carry it: a plain merge, a finished one with a resumed state (`Initial`), each unhooked with
+    a held config's pin moving none, and a hooked one (a sigmoid output hook). Mosaic serves there a merge
+    named Mosaic, hooked or not (`generation.chosen(merge=...)`), as its executable carries its kernel;
+    Pallas Triton lowers no Mosaic GPU primitive rule's `platform_index`. A merge named Mosaic as it traces
+    lowers on it past the block that names it. Each generation's Triton compiles, and the Hopper's hooked
+    and named Mosaic ones run as separate cases (`where`)."""
     from fla_gdn_support import KernelCase
     from jax._src.pallas.mosaic_gpu import core as plgpu_core, lowering as mosaic_lowering
     from jax.extend import core as jcore
@@ -507,25 +505,23 @@ def _mosaic_expected_bytes(*, rows: int, slices: int, width: int, read_width: in
 
 
 def test_a_gh200s_triton_merge_prices_its_slots_at_its_own_step():
-    """A GH200's merge of one row's 64 channels over 16 slices against 8 (M-NA-20-gh200's, 3.84 and 7.10
-    us): its waited path grows by its slots' at the GH200's own in-kernel step (`_triton_slot_steps`, three
-    steps a slot, `GpuTarget.kernel_step_seconds`: M-FS-114's, no longer the H100's it borrowed), priced
-    beside its copies' path, never dropped (Train 1493's review: with no step of its own the GH200 priced
-    its merge's slots by none); a chunk's padded slots priced as its others."""
+    """A GH200's merge of one row's 64 channels over 16 slices against 8: its waited path grows by its slots'
+    at the GH200's own in-kernel step (`_triton_slot_steps`, three steps a slot,
+    `GpuTarget.kernel_step_seconds`), priced beside its copies' path and never dropped; a chunk's padded
+    slots priced as its others."""
     target = generation.gpu_target("NVIDIA GH200 480GB")
     assert target.kernel_step_seconds is not None
 
     def waited(slices: int) -> float:
         padded = jax.ShapeDtypeStruct((1, slices, 1, 1, 64), jnp.float32)
         stacked = jax.ShapeDtypeStruct((2, 1, 1, slices, 1), jnp.float32)
-        # The Pallas Triton merge, whose launches the receipt timed, whatever the selector takes.
+        # Force the Pallas Triton merge regardless of the default selector.
         with generation.chosen(merge="triton"):
             return cost.chained(merged.launch_work(SPECS["fold"], padded, stacked, 1, 64, target), target)
 
     # Eight slots more, each a step of each of its three passes (`means.merged_state_chunked`'s joining,
     # placing and summing), each step the GH200's at the values a thread of the block its plan takes (one
-    # row's 64 channels over eight-slot chunks at 16 channels a program: one a thread, `_triton_slot_factor`,
-    # M-NA-133's 12.2 against 17.4 us at four).
+    # row's 64 channels over eight-slot chunks at 16 channels a program: one a thread, `_triton_slot_factor`).
     block, *_ = merged._planned_block(algebra.units_of(SPECS["fold"]),
                                       jax.ShapeDtypeStruct((1, 16, 1, 1, 64), jnp.float32),
                                       jax.ShapeDtypeStruct((2, 1, 1, 16, 1), jnp.float32), 1, 64, target,

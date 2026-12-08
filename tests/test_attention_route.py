@@ -729,7 +729,7 @@ def test_an_output_hooks_cotangent_past_float16_holds():
     """A float16 call's output hook whose cotangent passes float16's largest, which the backward's launches
     take it at: 32 keys of zero logits over values of 1 + 2^-10 in one column under a hook of 1 / (o - 1)
     there, a unit cotangent `-2^20` past it, each key's value gradient `-2^15`, finite as the reference's
-    (it read inf, row 15224's second review). Its output and gradients on par with the reference (check 1)."""
+    instead of overflowing to inf. Its output and gradients are on par with the reference (check 1)."""
     shape, keys = (1, 1, 1, 16), 32
     spans = template.spans(shape[1], keys, shape[0], causal=False)
     hooks = template.Hooks(output=Hook(lambda out: out.at[:, 0].set(1 / (out[:, 0] - 1))))

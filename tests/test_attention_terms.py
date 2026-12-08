@@ -162,8 +162,8 @@ def test_a_finite_head_whose_squares_overflow_clips_to_the_threshold(head, thres
 def test_a_clipped_heads_small_component_keeps_its_derivative_both_ways():
     """A head `[2^62, 2^-100, 0, ...]` clipped to `2^61` halves: its derivative along its small component
     is the gain, a tangent `2^-100` there going to `2^-101` and a cotangent `2^64` coming back as `2^63`,
-    bit for bit, where a derivative taken in the head's scaled space lost the first and overflowed the
-    second (row 13137's review)."""
+    bit for bit, where a derivative taken in the head's scaled space would lose the first and overflow the
+    second."""
     from dew.nn.attention_terms import clipped
 
     x = np.zeros(8, np.float32)
@@ -225,7 +225,7 @@ def test_a_giant_heads_derivative_moves_its_seed_bit_for_bit_both_ways(width, he
 def test_a_subnormal_gain_keeps_a_normal_small_output():
     """A 32-wide head of sixteen `2^126` and a `2` clipped to 2, its gain subnormal: the sixteen go to
     `1/2` and the `2` to fp32's smallest normal `2^-126`, bit for bit, the quotient `2 / |y|` normal and
-    taken first, where the head over its length first formed a subnormal (row 13137's review)."""
+    taken first, where taking the head over its length first would form a subnormal."""
     from dew.nn.attention_terms import clipped
 
     x, expected = np.zeros(32, np.float32), np.zeros(32, np.float32)
@@ -236,7 +236,7 @@ def test_a_subnormal_gain_keeps_a_normal_small_output():
 def test_a_tiny_epsilons_radial_share_survives_a_giant_head():
     """`[2^62, 0, ...]` clipped to `2^61` with epsilon `2^-62`: a radial seed `2^120` moves the clip along
     the head by `2^-5`, both ways, jitted, where `eps * s` (`2^-129`) flushed before its division by the
-    scaled length and the share was zero (row 13169's review)."""
+    scaled length and the share would flush to zero."""
     from dew.nn.attention_terms import clipped
 
     x, seed = np.zeros(8, np.float32), np.zeros(8, np.float32)
@@ -270,7 +270,7 @@ def test_a_subnormal_scaled_epsilons_share_rounds_once():
     """`[2^62, 0, ...]` clipped to `2^61` with epsilon `(1 + 2^-19) 2^-64`, its scaled epsilon `2^-131 +
     2^-150` subnormal and its share `2^-126` normal: a radial seed `2^120` moves the clip by `2^-7 +
     2^-26`, both ways, jitted, epsilon's low bit kept, where the scaled epsilon rounded before its division
-    lost it on a backend keeping subnormals (row 13260's review)."""
+    would lose it on a backend keeping subnormals."""
     from dew.nn.attention_terms import clipped
 
     x, seed = np.zeros(8, np.float32), np.zeros(8, np.float32)
@@ -372,7 +372,7 @@ def test_a_giant_heads_derivative_in_its_seed_keeps_a_channels_square_below_the_
 def test_an_ordinary_heads_clip_differentiates_as_its_formula():
     """A head whose squares sum in range clips by its formula as written, so JAX differentiates it: at the
     tie `|x| + eps = threshold` (`[1]`, eps 1, threshold 2) its derivative is `min`'s half, `3/4`; clipped
-    (`[1]`, eps 1, threshold 1: `x / (x + 1)`), its second derivative `-1/4` (row 13137's review)."""
+    (`[1]`, eps 1, threshold 1: `x / (x + 1)`), its second derivative `-1/4`."""
     from dew.nn.attention_terms import clipped
 
     def clip(threshold):

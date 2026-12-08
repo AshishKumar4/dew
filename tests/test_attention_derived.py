@@ -124,7 +124,7 @@ def _raw_peaks(program) -> list[bool]:
 def test_an_undifferentiated_fold_takes_its_tiles_maxima_once_a_row_to_the_same_bits():
     """Attention's forward forms, which nothing differentiates, take a tile's maximum over its raw products
     and scale it once a row (`rules.UNDIFFERENTIATED`, FA3's arithmetic), where without the rule the maximum
-    reads the scaled logits (M-NA-95b: a multiply a logit fed it alone); every state of the walk the same
+    reads the scaled logits (an extra multiply per logit); every state of the walk holds the same
     bits as without it, masked keys at -inf, a row of no key, rows of zeros of either sign and a row whose
     products pass float32's largest at the scale included."""
     logits, value = draw(7)

@@ -1273,10 +1273,9 @@ GPU_ONLY = {
                     "a column near fp32's least normal beside an overflowing one",
                     "a cotangent on a small column beside an overflowing one"},
     "decode": {("a decode step's weight at the exponent's edge on a large value, float32", "default")}}
-"""The cases whose Pallas-Triton kernel interpreted on a CPU passes the suite's 120 s target (118 to 325 s on
-armada, train 281's and 283's CI, rows 2117, 2193, 2204), by test: each runs compiled on a GPU in its flow
-(tests/test_gpu_attention_kernels.py), which proves the kernel the route runs, in seconds, where the
-interpreter proves an interpreter (as `GPU_TRITON_FAMILIES`')."""
+"""The cases whose Pallas-Triton kernel interpreted on a CPU exceeds the per-task target, by test: each runs
+compiled on a GPU in its flow (tests/test_gpu_attention_kernels.py), which proves the kernel the route runs,
+in seconds, where the interpreter proves an interpreter (as `GPU_TRITON_FAMILIES`')."""
 
 
 def _each_once(arms: list[tuple[str, str]]) -> list[tuple[str, str]]:
@@ -1429,11 +1428,11 @@ def test_an_fp16_mean_of_values_at_fp16s_largest_is_finite(mainloop, training, s
     """One fp16 query over a key at logit 0 and 1000 at a logit whose weight, 0.50035, narrows up to 0.5005
     for its product, every value fp16's largest, beside a `sink` or none: the output, their mean (and the
     sink's zero), is 65504, on par with the reference (check 1) on both walks, where the narrowed weights
-    over their unrounded sum put it at 65522, inf in fp16 (row 9519; beside a sink of -20, the base review of
-    545370f65, F2; through Triton and the decode step, of c55dff91f, F1: each dropped a sink's hold). The
-    decode step's call is 17 such rows over 8 key heads, 136 programs past an H100's 132, so its work list
-    takes one slice a row and its walk finishes each row from the packed state itself (of 12e76ca7e, F3).
-    Each key's logit is two fp16 entries of it, their sum in fp32 log(0.50035) at the call's scale, 1/8."""
+    over their unrounded sum would push it past fp16's largest (including beside a sink of -20, through
+    Triton and the decode step). The decode step's call is 17 such rows over 8 key heads, 136 programs past
+    an H100's 132, so its work list takes one slice a row and its walk finishes each row from the packed
+    state itself. Each key's logit is two fp16 entries of it, their sum in fp32 log(0.50035) at the call's
+    scale, 1/8."""
     keys, width = 1001, 64
     rows, heads = (17, 8) if mainloop == "decode" else (1, 1)
     logit = np.float32(8 * np.log(0.50035))
@@ -1587,8 +1586,8 @@ def test_a_quotient_narrows_to_16_bits_as_its_exact_value_does(dtype):
 def test_a_quantized_calls_codes_past_fp16s_largest_are_no_mean(training):
     """One fp16 key at logit 0 and value 1024 under a quantized model's weights (`Hooks.rounds` 127.5, the
     key's code 127) and an output hook taking the output by 1/128: the output is 127 x 1024 / 128, 1016, on
-    par with the reference (check 1), the codes' product no mean of the values, so none held at fp16's
-    largest (the base review of 545370f65, F1: held, 511.75)."""
+    par with the reference (check 1), the codes' product no mean of the values, so none is clamped at fp16's
+    largest."""
     query = jnp.zeros((1, 1, 1, 64), jnp.float16)
     key = jnp.zeros((1, 1, 1, 64), jnp.float16)
     value = jnp.full((1, 1, 1, 64), 1024, jnp.float16)

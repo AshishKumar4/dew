@@ -26,7 +26,7 @@ CASES = {"causal": {"causal": True, "extent": 300}, "sliding": {"causal": True, 
 """Each layer a band serves: a causal one whose band is shorter than its keys (Inkling 2's global layers'),
 a sliding one whose window is its band (its sliding layers'), one at Inkling 2's extent, a full one whose
 keys past each query its band holds none of, and one whose rows share the band's values at origins apart
-(two chunks' places, 0 and 2048: a row's values shared and its origins its own, head review)."""
+(two chunks' places, 0 and 2048: a row's values shared and its origins its own)."""
 
 
 def _banded_terms(extent: int, offset: jax.Array, rows: int, keep: jax.Array):
@@ -93,8 +93,7 @@ def test_a_band_of_masked_keys_leaves_the_keys_past_it_unbiased(mainloop):
     """A full call over 512 keys whose band (extent 1, origins at key 256) holds -inf at every column, on each
     template mainloop (the portable one through the call, Triton's and Mosaic GPU's interpreted as an
     H100): the keys past the band are biased by nothing, so the output is their values' mean, 1, finite. A
-    tile past the band read its clamped column's -inf and scaled it by zero, NaN, on Mosaic (head
-    review)."""
+    tile past the band would otherwise read its clamped column's -inf and scale it by zero (NaN on Mosaic)."""
     from dew.nn.kernels.templates import attention as template, attention_mosaic, attention_triton
     from dew.nn.kernels.templates.hooks import Hook, Side
 

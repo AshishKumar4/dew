@@ -118,8 +118,8 @@ def _kernels(part: int) -> None:
         *cells_of(triton_stages.a_prescaled_tritons_backward_is_on_par_and_repeats_on_an_h100, "sm90"),
         # Its longest compiles first, a part's first cell each (`parted`, every eighth), its four heaviest a
         # part alone and the lighter paired (`_heaviest_apart`). A cell's part is its place's: one placed
-        # between others moves every cell after it into another part, whose prepare record main's does not
-        # match (train 1482); a new cell goes last.
+        # between others shifts later cells into different parts and invalidates prepare cache keys; a new
+        # cell goes last.
         *_heaviest_apart(),
         *(Cell(f"the Pallas-Triton mainloop's default is finite at fp32's edges: {family}",
                functools.partial(stability.default_is_finite, family, "triton"), at_run=FINITE_AT_RUN)

@@ -581,8 +581,8 @@ def test_a_triton_walk_over_values_near_fp32s_largest_walks_scaled_on_par(beside
     64 keys hold values of 2^123 to 2^124 (unscaled sum >= 64 * 2^123 = 2^129 overflows fp32 before the
     rise), while the last 64 hold 2^118 to 2^119 so the reference's globally weighted sum stays finite
     (row 8842). Beside a second head one of whose values is NaN (`nan head`), the first head's still is: the
-    host's bound takes finite magnitudes alone, where the NaN left the whole call unscaled and the first head
-    infinite (the base review of a648b3279, F5)."""
+    host's bound takes finite magnitudes alone, so a NaN in another head never leaves the first head unscaled
+    and infinite."""
     pins = {attention_triton.TritonForward: PINNED[1]}
     heads = 1 if beside == "alone" else 2
 
