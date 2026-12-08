@@ -1375,9 +1375,6 @@ def test_a_program_under_an_eager_transformation_compiles_under_its_own_options(
     np.testing.assert_array_equal(np.asarray(enclosing(rows)), np.full((2, 3), 3.0))
 
 
-REUSED = "register operand A before its group retired"
-
-
 def test_the_compile_gate_reads_machine_code_or_fails_a_kernel_it_could_not_read():
     """The SASS rules' disassembler comes with the compile gate (nvdisasm, the ci extra's, in every lock the
     suite runs on), and a kernel whose machine code went unread (no disassembler) is no kernel the gate

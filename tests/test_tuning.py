@@ -645,11 +645,6 @@ def _facted_calls(*placements: tuning.Placement, rows: int = 15) -> list[tuning.
     return [tuning.Observed(op, keyed, None, arguments, None, placed) for placed in placements]
 
 
-def _timed(ms: float) -> tokamax.BenchmarkData:
-    return tokamax.BenchmarkData(compile_time_ms=0.0, lower_time_ms=0.0, evaluation_times_ms=(ms,),
-                                 metadata={})
-
-
 def test_a_launchs_candidates_are_read_taken_and_compiled_at_its_placement():
     """A launch measured at its call's placement (`tuning._candidate_compiles`, `_measured`'s): its space is
     read there and each candidate asked of there (`KernelOp.pinnable`), against its GPU's facts, so a config
@@ -673,28 +668,6 @@ def test_a_launchs_candidates_are_read_taken_and_compiled_at_its_placement():
     assert {_Facted.REFUSED, _Facted.UNSPACED} <= set(tuning._measurable(plain.op, plain.keyed, [plain]))
 
 
-@dataclasses.dataclass(frozen=True)
-class _Scaled:
-    """A hook of a value alone: equal for equal factors, which a cache may hold."""
-
-    by: float
-
-    def __call__(self, x):
-        return x * self.by
-
-
-def _doubled(x):
-    return 2 * x
-
-
-@dataclasses.dataclass
-class _Lazy:
-    """A hook's options, one field set only once it is computed (`init=False`), unset here."""
-
-    factor: float
-    computed: float = dataclasses.field(init=False, repr=False, compare=False)
-
-
 @pytest.mark.parametrize("viewed", [False, True], ids=["list", "read-only view of a dict"])
 def test_a_launch_whose_hooks_mutable_default_changes_computes_it_as_it_is_then(viewed):
     """A hook function of no closure reading a default that may change (a list, or a read-only view of a
@@ -716,11 +689,6 @@ def test_a_launch_whose_hooks_mutable_default_changes_computes_it_as_it_is_then(
     assert jnp.array_equal(launch(x, hook=hook), 2 * x)
     scales[0] = 3.0
     assert jnp.array_equal(launch(x, hook=hook), 3 * x)
-
-
-def _foreign(lowered) -> tuple[str, ...]:
-    # The foreign kernels a run of `lowered` may reach, no launch traced (`tuning.reach`).
-    return tuning.reach(tuning.Seen(), lowered).foreign
 
 
 def _certified(spilled: int) -> dict:

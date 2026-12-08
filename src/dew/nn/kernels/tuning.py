@@ -2269,20 +2269,19 @@ def _settle(found: Sequence[Observed], *, measurer: Measurer | None) -> int:
             if timing is not None and measuring is not None:
                 ordered = [timing, *(call for call in group if call is not timing)]
                 measured = measuring.measured(timing.op, _live_bucket(timing.op, timing.keyed), ordered)
-                if not measured.prune_errors():
+                if not (fresh := measured.prune_errors()):
                     _log.warning("no config of %s compiled or ran; it keeps its heuristic: %s",
                                  type(op).__name__, next(iter(measured.values()), None))
                     continue
                 # Merged into those held, each config measured again replaced: this group's space is narrower
                 # than another's whose pick the held timings still give. `_store` merges only what was
                 # measured into what it holds as written, another writer's since kept.
-                fresh = measured.prune_errors()
                 timings = Timings({**(held.prune_errors() if held is not None else {}), **fresh})
                 identity, key = _launch_key(ba)
                 _TIMINGS.setdefault((identity, kind), _Picks())[key] = timings
                 # Stored at the placement they were measured at, its derivation theirs.
                 with _placed_in(timing.placed):
-                    timed[_launch_key(ba)] = _described(timing.keyed, timing.admission), fresh
+                    timed[(identity, key)] = _described(timing.keyed, timing.admission), fresh
                 fastest = _usable(timings, group)
             if fastest is None:
                 continue
