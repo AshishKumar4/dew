@@ -45,8 +45,15 @@ from dew.state import TrainState, apart
 from dew.telemetry.compiles import Compiles, Ledger
 from dew.training import Trainer, TrainerAdvanced
 from dew.training.compiler import UNPLACED_REFUSED
-from dew.training.memory import FirstRunFailed, first_run, local_devices, memory_record, recompute_more
-from dew.training.planning import SEARCHED, PlanRefused, Trials
+from dew.training.memory import (
+    FirstRunFailed,
+    first_run,
+    local_devices,
+    memory_record,
+    recompute_more,
+    step_fits,
+)
+from dew.training.planning import SEARCHED, CommitStep, PlanRefused, SampledStep, Trials
 
 ROWS, SEQ = 32, 16
 BATCH = {"text": jnp.asarray((np.arange(ROWS * (SEQ + 1)).reshape(ROWS, SEQ + 1) * 7) % 64, jnp.int32)}
@@ -1127,6 +1134,55 @@ def test_a_borrowed_compile_under_autopgle_profiles_beside_the_state_only_where_
         profiled = borrowed.plan["pgle"]
         assert profiled["runs"] == 2 and bool(profiled["bytes"]) == bool(owned.plan["pgle"]["bytes"])
         assert copies(state) == held and not any(leaf.is_deleted() for leaf in jax.tree.leaves(state))
+
+
+class Stepped(Exception):
+    """A borrowed trial's step was called: the admission before it let the trial run."""
+
+
+@dataclasses.dataclass
+class Seen(Trials):
+    """Trials that keep each plan they profile and the mesh it runs on (`seen`)."""
+    seen: list = dataclasses.field(default_factory=list)
+
+    def profiled(self, step, planned, mesh, runs):
+        self.seen.append((planned, mesh))
+        return super().profiled(step, planned, mesh, runs)
+
+
+def profiled_plan(monkeypatch, trainer):
+    """The plan `trainer` compiles for BATCH on its owned trials under AutoPGLE, its mesh, its placed state
+    and the bytes a device needs for its step (`step_fits` with all of LIMIT free) beside the state."""
+    free(monkeypatch, LIMIT)
+    state, _, _ = trainer.place()
+    trials = Seen(state, BATCH)
+    with autopgle(2):
+        trainer.compile(state, BATCH, trials)
+    ((planned, mesh),) = trials.seen
+    need = LIMIT - (step_fits(planned.executable, mesh, planned.candidate.held)[1] or 0)
+    return planned, mesh, trials.state, need
+
+
+def raise_stepped(state, batch):
+    raise Stepped
+
+
+@pytest.mark.parametrize("program", ["commit", "sampled"])
+def test_a_borrowed_trial_holds_room_for_the_programs_it_runs_beside_the_copy(monkeypatch, program):
+    """A trial a compile given none borrows steps a copy of the state beside the caller's, running the
+    step and its window's commit, never its sampled step (`Trials.profiled`, row 15985). With room for the
+    step and the copy, it is refused where its commit and the copy overflow it; a sampled step that would
+    overflow it, which the trial never runs, refuses nothing. Each is a program of 64 MiB of outputs in the
+    plan's own, which no room for the step holds."""
+    planned, mesh, state, need = profiled_plan(monkeypatch, lm())
+    wide = jax.jit(lambda: jnp.ones((4096, 4096), jnp.float32)).lower().compile()
+    if program == "commit":
+        planned = dataclasses.replace(planned, commit=CommitStep(None, wide))
+    else:
+        planned = dataclasses.replace(planned, sampled=SampledStep(None, wide))
+    free(monkeypatch, need + placed_bytes(apart(state)[0]))
+    with pytest.raises(RuntimeError if program == "commit" else Stepped):
+        Trials(state, BATCH, owned=False).profiled(raise_stepped, planned, mesh, 2)
 
 
 def regression_steps(x, *, pgle: bool):

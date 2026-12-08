@@ -135,6 +135,44 @@ def occupied(window: Accumulation | None, phase: str = "accumulation occupancy")
     return int(np.max(collective_host(occupancy(window), phase=phase)))
 
 
+def local_count(value: jax.Array) -> int:
+    """The largest element of `value` this process holds (its first addressable shard's), read with no
+    round across the pool: a count every device holds alike (the fill of a run's one window), which each
+    process reads of its own (`occupied` reads one through the pool's agreement, every process calling it)."""
+    return int(np.max(np.asarray(value.addressable_data(0))))
+
+
+@dataclasses.dataclass
+class WindowCount:
+    """The microbatches a window committed apart holds, counted on the host (row 15740,
+    `dew.training.compiler.StepCompiler.runner`, `dew.training.planning.Trials.profiled`): read from a
+    state's window where it is not the one it last returned (`read`, `returned`: its fill leaf, no other of
+    the window's leaves held), each process its own (`local_count`), so no process waits on a round another
+    does not enter; advanced a microbatch at a time, full every `size` (`filled`)."""
+
+    size: int
+    count: int = 0
+    fence: jax.Array | None = None
+
+    def read(self, window: Accumulation | None) -> None:
+        """Take the count of `window`, a state's, where it is not the one returned last."""
+        fill = None if window is None else window.fill
+        if fill is None or fill is not self.fence:
+            self.count = 0 if fill is None else local_count(fill)
+
+    def filled(self) -> bool:
+        """Count a microbatch pooled into the window: whether it filled it, the count then begun again."""
+        self.count += 1
+        if self.count < self.size:
+            return False
+        self.count = 0
+        return True
+
+    def returned(self, window: Accumulation | None) -> None:
+        """Note `window` as the one returned, whose count this one is."""
+        self.fence = None if window is None else window.fill
+
+
 def _laid_alike(held, compiled) -> bool:
     """Whether two trees hold leaves of the same shapes and dtypes, compared leaf by leaf."""
     return jax.tree.structure(held) == jax.tree.structure(compiled) and all(

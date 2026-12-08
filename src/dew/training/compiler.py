@@ -44,7 +44,7 @@ from dew.nn.kernels.targets import GpuTarget
 from dew.nn.kernels.templates import compiling
 from dew.nn.sharding import Link, Schedule
 from dew.objectives.base import Objective, head_tile_of
-from dew.state import Accumulation, TrainState, apart, occupied, together
+from dew.state import Accumulation, TrainState, WindowCount, apart, occupied, together
 from dew.telemetry.compiles import Compiles, Ledger, Program, Span, owning
 from dew.telemetry.instrumentation import StepFlops, compiled_memory
 from dew.training._candidates import (
@@ -79,7 +79,6 @@ from dew.training.memory import (
     remat_stated as remat_stated_by,
     remat_topmost,
     rung_record,
-    step_fits,
     step_options,
 )
 from dew.training.model_flops import batch_consumed, batch_tokens, model_batch, model_inputs
@@ -229,12 +228,12 @@ class Building:
             self.trials.state, self.before = self.before, None
 
     def fits(self, planned: Planned) -> tuple[bool, int | None]:
-        """Whether `planned` fits the devices, its narrow copies built where it reads any, its step and,
-        where it samples, its sampled step, and the step's headroom."""
+        """Whether `planned` fits the devices, its narrow copies built where it reads any, every program it
+        runs (`Planned.fits`), and the headroom of the last it checked."""
         candidate, mesh, state = planned.candidate, self.stepping.settings.device_mesh, self.trials.state
         if not candidate.copies:
             self.charged = (candidate.held, candidate.built)
-            return self._judged(planned, *self.charged)
+            return planned.fits(mesh, *self.charged)
         made: list = []
 
         def built() -> tuple[Variables, int, int] | None:
@@ -261,26 +260,13 @@ class Building:
             # Their bytes, which the allocators now hold: no longer beside the step, nor among the bytes its
             # arguments build in place.
             self.charged = (candidate.held - charge, candidate.built - payload)
-            fit, headroom = self._judged(planned, *self.charged)
+            fit, headroom = planned.fits(mesh, *self.charged)
             if fit:
                 self.before, self.trials.state = state, dataclasses.replace(state, compute=copies)
             return fit, headroom
         finally:
             if not made or self.trials.state.compute is not made[-1]:
                 released(made)
-
-    def _judged(self, planned: Planned, held: int, built: int) -> tuple[bool, int | None]:
-        """`step_fits` of `planned`'s step and, where it samples, its sampled step, and where it commits its
-        window apart, its commit, `held` bytes beside it, `built` of them among its arguments; its headroom
-        the sampled step's where it samples, which stands for the step as its search's probe read it
-        (`Planned.judged`; row 11832), else the commit's where that alone does not fit."""
-        mesh = self.stepping.settings.device_mesh
-        fit, headroom = step_fits(planned.executable, mesh, held, built)
-        if fit and planned.sampled is not None:
-            fit, headroom = step_fits(planned.sampled.executable, mesh, held, built)
-        if fit and planned.commit is not None:
-            fit, headroom = step_fits(planned.commit.executable, mesh, held, built)
-        return fit, headroom
 
 
 class Plan(NamedTuple):
@@ -1370,6 +1356,8 @@ class StepCompiler[L, E]:
         whole = self.whole_program()
 
         commit = self._commit_of(planned)
+        # The microbatches its window holds, counted on the host where its commit is apart (row 15740).
+        count = None if commit is None else WindowCount(window)
 
         def run(current, batch, sampled: bool = False):
             # A sampled step summarizes what the run inspects (`Planned.sampled`); every other, the plan's.
@@ -1382,16 +1370,21 @@ class StepCompiler[L, E]:
                 current, donor = laid_out(current, window)
             with stepping.traced_on(mesh):
                 current = held_beside(stepping, candidate, current, window, donor)
+                if count is not None:
+                    count.read(current.accumulation)
                 outputs = []
                 moving, frozen = apart(current)
                 for part, executable in zip(parts, executables, strict=True):
                     moving, *output = communicators.called(
                         executable, functools.partial(executable, moving, frozen, batch, part))
                     outputs.append(tuple(output))
-                if commit is not None and not inspecting:
-                    # The window its microbatches pooled apart, committed once they all have (row 15740): the
-                    # last microbatch's loss and finiteness the step's after its commit, its telemetry the
-                    # commit's beside that microbatch's own statistics (`Committed.own`).
+                    # The window full: a sampled step's program committed it under its own conditional;
+                    # else it commits apart now (row 15740), after the microbatch that filled it, whichever
+                    # microbatch of a step that is (a window resumed at another split): that microbatch's
+                    # loss and finiteness the step's after its commit, its telemetry the commit's beside its
+                    # own statistics (`Committed.own`).
+                    if commit is None or count is None or not count.filled() or inspecting:
+                        continue
                     loss, metrics, finite, accepted, last = outputs[-1]
                     moving, loss, finite, committed = communicators.called(
                         commit, functools.partial(commit, moving, frozen, loss, finite))
@@ -1399,6 +1392,8 @@ class StepCompiler[L, E]:
                         committed, own=last.own, unfinite_layer=last.unfinite_layer))
                 stepped = together(moving, frozen)
                 returned[0] = stepped.window_size
+                if count is not None:
+                    count.returned(stepped.accumulation)
                 # A split step's metrics through its whole, which pools them and reads each as its value.
                 return (stepped, *(whole(outputs) if split > 1 else outputs[0]))
         return run
