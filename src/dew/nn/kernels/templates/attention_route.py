@@ -53,7 +53,7 @@ from dew.nn.kernels.templates.attention import (
 )
 from dew.nn.kernels.templates.hooks import NO_HOOK, Hook, Side
 from dew.nn.precision import configured_precision, float32_einsum, two_product
-from dew.nn.residuals import Residual
+from dew.nn.residuals import REMATTED, Residual
 
 if TYPE_CHECKING:
     from dew.nn.kernels.templates import attention_algebra as algebra
@@ -112,7 +112,7 @@ def attend(query: jax.Array, key: jax.Array, value: jax.Array, spans: KeySpans, 
     output = hooks.output
     wide = None if output.fn is None else jnp.promote_types(query.dtype, jnp.float32).name
     config = _Config(scale, *run_forms(natural, accurate), narrowed, in_key,
-                     _facts.matmul_precision(), wide)
+                     _facts.matmul_precision(), wide, _keeps_output_residuals())
     out = _attend(config, query, key, value, spans, dataclasses.replace(hooks, output=NO_HOOK))
     if output.fn is None:
         return out
@@ -213,6 +213,10 @@ class _Config:
     out_dtype: str | None = None
     """The output's dtype where it stays wider than the query's: an output hook's input, the normalized output
     in fp32 (`attend`), None where the call's output is its query's dtype."""
+    keep_output_residuals: bool = True
+    """Whether a differentiated `Kept.OUTPUT` forward keeps compact `_OutputResiduals(out, peak, total)`
+    (`_keeps_output_residuals`), part of `_Config` so `_route`'s cache never reuses one remat rung's
+    residuals under another (row 15878)."""
 
     def narrowed(self, query: jax.Array, key: jax.Array,
                  value: jax.Array) -> tuple[jax.Array, jax.Array, jax.Array]:
@@ -265,18 +269,34 @@ class _OutputResiduals(NamedTuple):
     total: jax.Array
 
 
+def _keeps_output_residuals() -> bool:
+    """Whether Mosaic attention should keep compact `_OutputResiduals(out, peak, total)` rather than split
+    residuals: True outside an enclosing block checkpoint (`REMATTED` None) or when `Residual.ATTENTION_KEPT`
+    is in the checkpoint's retained names, and False when a block checkpoint replays attention in backward,
+    where deferring `output_split` shrinks recomputed attention below MLP backward's working set and lets XLA
+    hoist recomputed attention ahead of MLP backward (row 15878)."""
+    kept = REMATTED.value
+    return kept is None or Residual.ATTENTION_KEPT in kept
+
+
+@tuning.one_call
 def _attend_forward(config: _Config, query: jax.Array, key: jax.Array, value: jax.Array, spans: KeySpans,
                     hooks: Hooks) -> tuple[jax.Array, Residuals | _OutputResiduals]:
     """The forward of a differentiated call, which keeps the residuals its backward reads, named
     (`Residual.ATTENTION_KEPT`) so a remat policy saving them skips this forward's replay in the backward:
-    `(out, peak, total)` when the mainloop keeps output residuals (`Kept.OUTPUT`, rebuilding `output_split`
-    in the backward without storing a wide copy or constant broadcasts), else `(out, (peak, total, anchors,
-    split))`."""
-    out, saved = _forward_residuals(*config.narrowed(query, key, value), spans, hooks, config)
-    if isinstance(saved, _OutputResiduals):
-        out, peak, total = checkpoint_name((out, saved.peak, saved.total), Residual.ATTENTION_KEPT)
+    `(out, peak, total)` when a non-portable mainloop runs `Kept.OUTPUT` and attention residuals are kept
+    across the step (`_keeps_output_residuals`, rebuilding `output_split` in the backward without storing a
+    wide copy or constant broadcasts), else `(out, (peak, total, anchors, split))`."""
+    narrow_query, narrow_key, narrow_value = config.narrowed(query, key, value)
+    kept, binding, decodes, mainloop = _planned(narrow_query, narrow_key, narrow_value, spans, hooks, config,
+                                                residuals=True)
+    out, peak, total, anchors, split = _run_forward(
+        narrow_query, narrow_key, narrow_value, spans, hooks, config, kept, binding, decodes, mainloop,
+        residuals=True)
+    if kept is Kept.OUTPUT and mainloop != 'portable' and config.keep_output_residuals:
+        out, peak, total = checkpoint_name((out, peak, total), Residual.ATTENTION_KEPT)
         return out, _OutputResiduals(out, peak, total)
-    return checkpoint_name((out, saved), Residual.ATTENTION_KEPT)
+    return checkpoint_name((out, (peak, total, anchors, split)), Residual.ATTENTION_KEPT)
 
 
 @overload
@@ -460,19 +480,6 @@ def _forward(query: jax.Array, key: jax.Array, value: jax.Array, spans: KeySpans
     kept, binding, decodes, mainloop = _planned(query, key, value, spans, hooks, config, residuals=residuals)
     return _run_forward(query, key, value, spans, hooks, config, kept, binding, decodes, mainloop,
                         residuals=residuals)
-
-
-@tuning.one_call
-def _forward_residuals(query: jax.Array, key: jax.Array, value: jax.Array, spans: KeySpans, hooks: Hooks,
-                       config: _Config) -> tuple[jax.Array, Residuals | _OutputResiduals]:
-    """Differentiated forward returning `_OutputResiduals(out, peak, total)` when the chosen non-portable
-    mainloop runs `Kept.OUTPUT`, else the full `(peak, total, anchors, split)` residuals."""
-    kept, binding, decodes, mainloop = _planned(query, key, value, spans, hooks, config, residuals=True)
-    out, peak, total, anchors, split = _run_forward(
-        query, key, value, spans, hooks, config, kept, binding, decodes, mainloop, residuals=True)
-    if kept is Kept.OUTPUT and mainloop != 'portable':
-        return out, _OutputResiduals(out, peak, total)
-    return out, (peak, total, anchors, split)
 
 
 def rounded(query: jax.Array, key: jax.Array, value: jax.Array, spans: KeySpans, hooks: Hooks) -> jax.Array:

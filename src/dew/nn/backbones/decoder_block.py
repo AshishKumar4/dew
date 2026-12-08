@@ -1188,11 +1188,14 @@ class DecoderBlock(nn.Module):
         the bank of block summaries the looped pass before left (`cross_pass`), None in a first pass."""
         # Under the scope its rung's values are told by (`RUNG_SCOPE`), whichever rung it runs at.
         retained = () if self.remat is None or decode else (*self.remat.save, *self.remat.offload)
-        with recomputing(recomputed_inside(self.remat), retained=retained), jax.named_scope(RUNG_SCOPE):
-            if self.remat is None or self.remat.recompute or self.is_initializing() or decode:
+        remat = (None if self.remat is None or self.remat.recompute or self.is_initializing() or decode
+                 else self.remat)
+        with (recomputing(recomputed_inside(self.remat), retained=retained, rematted=remat is not None),
+              jax.named_scope(RUNG_SCOPE)):
+            if remat is None:
                 return self._forward(x, train, decode, kv_store, per_layer_input, attention_metadata,
                                      prediction_phase, prior_bank)
-            return self._rematted(self.remat, x, train, kv_store, per_layer_input, attention_metadata,
+            return self._rematted(remat, x, train, kv_store, per_layer_input, attention_metadata,
                                   prediction_phase, prior_bank)
 
     def _rematted(self, remat: RematPolicy, x, train: bool, kv_store, per_layer_input, attention_metadata,
