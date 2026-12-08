@@ -29,7 +29,7 @@ from dew.nn.kernels import (
     targets,
     tuning,
 )
-from dew.nn.kernels.templates.gemm import mosaic_gpu, tiling
+from dew.nn.kernels.templates.gemm import mosaic_gpu, mosaic_tgmm, tiling
 from dew.nn.kernels.templates.hooks import Hook, Side
 from dew.nn.moe import expert_projection
 
@@ -106,7 +106,7 @@ def test_the_hopper_grouped_matmuls_sum_each_groups_rows_as_exactly_as_xla(sizes
                       tiling.Tiles(128, 128, 64, 2, 1, warpgroups=2, family='wgmma'),
                       tiling.Tiles(128, 256, 64, 2, 1, warpgroups=2, family='wgmma'))
     for tiles in gradient_tiled[turn::2]:
-        got = mosaic_gpu.tgmm(arrays[0], arrays[2], group_sizes, tiles=tiles, out_dtype=jnp.float32,
+        got = mosaic_tgmm.tgmm(arrays[0], arrays[2], group_sizes, tiles=tiles, out_dtype=jnp.float32,
                               multiprocessors=1, interpret=grouped_launch.INTERPRETED)
         for index, admitted in enumerate(kernel_gradient):
             held(got[index], admitted, f"kernel gradient {tiles} of group {index}")
@@ -399,7 +399,7 @@ def test_tritons_tile_counts_every_stage_where_its_mma_reads_shared_memory_async
 def test_a_hoppers_gpt_oss_kernel_gradient_takes_a_cooperative_tile_its_depth_leaves_partial():
     """gpt-oss's expert kernel gradient (2880 deep and wide: 2880 divides by no cooperative wgmma tile's 128
     rows) on an H100 derives a tile the launch takes (`legal`, `candidate`), and a two-consumer 128-row tile,
-    its last row tile half past the depth (`mosaic_gpu.ragged_rows`; row 2295: one consumer's 64 x 192 tile
+    its last row tile half past the depth (`mosaic_tgmm.ragged_rows`; row 2295: one consumer's 64 x 192 tile
     ran 1.79x Triton's time), is one it takes and lowers for CUDA; interpreted at a smaller depth no 128 rows
     divide (320), its value bitwise the gradient at a tile that divides it, each partial share's rows past the
     depth stored nowhere. A depth a cooperative tile divides keeps whole tiles. On an A100, a 192-row
@@ -417,7 +417,7 @@ def test_a_hoppers_gpt_oss_kernel_gradient_takes_a_cooperative_tile_its_depth_le
         cooperative = tiling.Tiles(128, 192, 64, 2, 1, warpgroups=2, family="wgmma")
         assert 2880 % cooperative.block_m and launch.legal(bound, cooperative, target) and launch.candidate(
             bound, cooperative, target)
-        lowered = functools.partial(mosaic_gpu.tgmm, tiles=cooperative, out_dtype=jnp.float32,
+        lowered = functools.partial(mosaic_tgmm.tgmm, tiles=cooperative, out_dtype=jnp.float32,
                                     multiprocessors=132, interpret=False)
         # Lowered for an H100 whatever the lane's GPU: Mosaic reads the architecture from the abstract
         # device (an A100's default rejected the H100's barrier copy).
@@ -437,7 +437,7 @@ def test_a_hoppers_gpt_oss_kernel_gradient_takes_a_cooperative_tile_its_depth_le
 
         def gradient(block_m, warpgroups):
             tiles = tiling.Tiles(block_m, 128, 64, 2, 1, warpgroups=warpgroups, family="wgmma")
-            return np.asarray(mosaic_gpu.tgmm(tokens, cotangent, groups, tiles=tiles, out_dtype=jnp.float32,
+            return np.asarray(mosaic_tgmm.tgmm(tokens, cotangent, groups, tiles=tiles, out_dtype=jnp.float32,
                                               multiprocessors=4, interpret=grouped_launch.INTERPRETED))
 
         np.testing.assert_array_equal(gradient(128, 2), gradient(64, 1))
@@ -445,7 +445,7 @@ def test_a_hoppers_gpt_oss_kernel_gradient_takes_a_cooperative_tile_its_depth_le
         tokens = jnp.asarray(rng.integers(-3, 4, size=(300, 264)), jnp.bfloat16)
         cotangent = jnp.asarray(rng.integers(-3, 4, size=(300, 64)), jnp.bfloat16)
         narrow = tiling.Tiles(192, 64, 32, 2, 1, family="mma.sync")
-        got = mosaic_gpu.tgmm(tokens, cotangent, groups, tiles=narrow, out_dtype=jnp.float32,
+        got = mosaic_tgmm.tgmm(tokens, cotangent, groups, tiles=narrow, out_dtype=jnp.float32,
                               multiprocessors=4, interpret=grouped_launch.INTERPRETED)
     # Every product and sum exact (small integers): each group's rows' tokens times their cotangent.
     ends = np.cumsum(np.asarray(groups))
@@ -845,6 +845,6 @@ def test_an_amperes_transposed_walk_prefetches_where_its_panels_hold_in_l2():
                 == gradient.registers(interpreted, tile, target) + 16)
         assert (launch.registers(input_gradient(interpret=False), tile, target)
                 == launch.registers(input_gradient(interpret=True), tile, target) + 16)
-        # A split kernel gradient's runs (`mosaic_gpu._tgmm_split`) walk whole steps no dense call states.
+        # A split kernel gradient's runs (`mosaic_tgmm._tgmm_split`) walk whole steps no dense call states.
         split = dataclasses.replace(tile, splits=2)
         assert pricing.tgmm_prefetch_registers(family, split, ba=compiled, target=target) == 0

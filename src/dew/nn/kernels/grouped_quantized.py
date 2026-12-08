@@ -327,7 +327,7 @@ class MosaicMxGmm(_ScaledGmm):
 @dataclasses.dataclass(frozen=True)
 class MosaicStepScaledTgmm(MosaicTgmm):
     """`MosaicTgmm` of a blockwise FP8 recipe's kernel gradient (`gemm.blockwise_fp8_kernel_gradient`, row
-    4518), planned on the call it is: FP8 operands rows-contiguous (`mosaic_gpu.tgmm`'s `k_major`, as
+    4518), planned on the call it is: FP8 operands rows-contiguous (`mosaic_tgmm.tgmm`'s `k_major`, as
     Hopper's FP8 tensor cores read both), each exactly summed 128-row step's partial times its depth rows' and
     columns' scales, its rows' scales streamed beside its ring, groups of whole steps, no split or hook."""
 
@@ -341,16 +341,16 @@ class MosaicStepScaledTgmm(MosaicTgmm):
              config: tiling.Tiles, return_residuals: bool = False, whole_steps: bool = False):
         # Bound as a kernel gradient states its operands, rows first: the rows-contiguous operands' transposes
         # (`gemm.blockwise_fp8_kernel_gradient`), which XLA folds into the kernel's own operands, read back as
-        # they lie (`mosaic_gpu.tgmm`'s `k_major`); its scales (`step_scales`, the binding's operand) its
+        # they lie (`mosaic_tgmm.tgmm`'s `k_major`); its scales (`step_scales`, the binding's operand) its
         # mainloop's `step_scales`. Its layout's steps are whole by the caller's (`k_major`), unsplit. A dense
         # call's walk is its planner's and its kernel's alike (`dense`, row 15668).
-        from .templates.gemm import mosaic_gpu
+        from .templates.gemm import mosaic_tgmm
 
         del prologue_operands, gather, beside, hooks, return_residuals, whole_steps
         target = generation.gpu_target()
         bound = self.bind(tokens, cotangent, sizes, out_dtype=out_dtype, interpret=interpret,
                           exact_sums=exact_sums, dense=dense, step_scales=step_scales)
-        out = mosaic_gpu.tgmm(tokens.T, cotangent.T, sizes, tiles=config, out_dtype=out_dtype,
+        out = mosaic_tgmm.tgmm(tokens.T, cotangent.T, sizes, tiles=config, out_dtype=out_dtype,
                               multiprocessors=self._launched(config, interpret, target),
                               interpret=INTERPRETED if interpret else False, exact_sums=exact_sums,
                               dense=dense, k_major=True, step_scales=tuple(step_scales),

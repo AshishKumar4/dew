@@ -160,7 +160,7 @@ def test_a_tpu_grouped_gemm_states_its_cost_to_the_flop_count():
     on this CPU, state the work their walks emit (row 14181: 256 rows in two groups at 128-row tiles,
     three tiles where the data puts the groups' boundary within one, its 1.5x the products'), which the
     kernel report and the FLOP count both read, and declare the model's apart, its products' exactly."""
-    from dew.nn.kernels.templates.gemm import mosaic_gpu, tiling
+    from dew.nn.kernels.templates.gemm import mosaic_gpu, mosaic_tgmm, tiling
     from dew.telemetry.instrumentation import hlo_flops
 
     tiles = tiling.Tiles(128, 128, 128, 2, 1, family='mxu')
@@ -171,7 +171,7 @@ def test_a_tpu_grouped_gemm_states_its_cost_to_the_flop_count():
     def step(lhs, rhs, sizes):
         out = mosaic_gpu.gmm(lhs, rhs, sizes, tiles=tiles, transpose_rhs=False, out_dtype=jnp.bfloat16,
                              multiprocessors=1)
-        return out, mosaic_gpu.tgmm(lhs, out, sizes, tiles=tiles, out_dtype=jnp.bfloat16, multiprocessors=1)
+        return out, mosaic_tgmm.tgmm(lhs, out, sizes, tiles=tiles, out_dtype=jnp.bfloat16, multiprocessors=1)
 
     device = jax.sharding.AbstractDevice(device_kind=TARGETS["v5e"].device_kind, num_cores=1, platform="tpu")
     mesh = jax.sharding.AbstractMesh((1,), ("data",), axis_types=(jax.sharding.AxisType.Auto,),

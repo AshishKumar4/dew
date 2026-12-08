@@ -76,7 +76,7 @@ class _Mosaic(tiling.TilesTemplate, _GroupedLaunch[tiling.Tiles]):
 
     STORES_FORMS: ClassVar[bool] = False
     """Whether its mainloop stores an output in a form of its own (`Hooks.out_forms`, `mosaic_gpu.gmm`'s
-    `out_forms`): `MosaicGmm`'s; a kernel gradient's (`mosaic_gpu.tgmm`) none."""
+    `out_forms`): `MosaicGmm`'s; a kernel gradient's (`mosaic_tgmm.tgmm`) none."""
     config_cls: ClassVar[type[tiling.Tiles]] = tiling.Tiles
 
     def _operand_dtype(self, ba):
@@ -254,7 +254,7 @@ class _Mosaic(tiling.TilesTemplate, _GroupedLaunch[tiling.Tiles]):
         prologue += rewritten if prologue else 0
         if (prologue and config.warpgroups == 1 and self.STAGED_ROWS and not family.operands_in_registers
                 and not family.rewrites_in_persist and not self.unstaged(ba)):
-            # One consumer prepares each step whole (`mosaic_gpu._staged_halves`): beside its rewrite it
+            # One consumer prepares each step whole (`mosaic_tgmm._staged_halves`): beside its rewrite it
             # zeroes the neighbouring groups' rows of the cotangent's every atom, no other consumer to meet
             # halfway (`_zero_neighbours_of`'s aligned skip), the cotangent stage held with the prologue's.
             # Under JAX 0.12.1.post4 an H100's gated kernel gradient at 64 x 256 so spilled 40 bytes at its
@@ -802,7 +802,7 @@ class _Mosaic(tiling.TilesTemplate, _GroupedLaunch[tiling.Tiles]):
         # A family fixing its rings' slots streams them whatever the stages (`mosaic.Transport.ring_slots`).
         most = family.ring_slots or most
         # A family rewriting the staged rows in a role of its own runs it beside the consumers
-        # (`mosaic_gpu.tgmm`'s `roles`).
+        # (`mosaic_tgmm.tgmm`'s `roles`).
         rewritten = self.rewritten(ba, family)
         roles = config.warpgroups + mosaic_gpu.rewriters(family, rewritten)
         # Its producer at the registers its tile states, as its kernel lowers it: a derived tile's its
@@ -828,15 +828,15 @@ class _Mosaic(tiling.TilesTemplate, _GroupedLaunch[tiling.Tiles]):
         return not self.STAGED_ROWS and mosaic_gpu.prologue_rewritten(family, ba.arguments['hooks'].prologue)
 
     def unstaged(self, ba) -> bool:
-        """Whether a kernel gradient's rows stage is read as loaded (`mosaic_gpu.rows_unstaged`): a dense call
-        (or its split's runs, `whole_steps`) of no prologue or table, laid rows-major, which no consumer or
-        role prepares."""
-        from .templates.gemm import mosaic_gpu
+        """Whether a kernel gradient's rows stage is read as loaded (`mosaic_tgmm.rows_unstaged`): a dense
+        call (or its split's runs, `whole_steps`) of no prologue or table, laid rows-major, which no consumer
+        or role prepares."""
+        from .templates.gemm import mosaic_tgmm
 
         tabled = ba.arguments.get('gather') is not None or ba.arguments.get('scatter') is not None
         whole = bool(ba.arguments.get('dense')) or bool(ba.arguments.get('whole_steps'))
         return (self.STAGED_ROWS and not self.K_MAJOR
-                and mosaic_gpu.rows_unstaged(dense=whole,
+                and mosaic_tgmm.rows_unstaged(dense=whole,
                                              prologue=ba.arguments['hooks'].prologue, tabled=tabled))
 
     def _admits(self, ba, config, target):
@@ -1786,7 +1786,7 @@ class MosaicGmm(_Mosaic):
 
 @dataclasses.dataclass(frozen=True)
 class MosaicTgmm(_Mosaic):
-    """`Tgmm` through the template's mainloop (`mosaic_gpu.tgmm`) on a GPU family's bundle or a TPU core's:
+    """`Tgmm` through the template's mainloop (`mosaic_tgmm.tgmm`) on a GPU family's bundle or a TPU core's:
     `block_m` x `block_n` tiles of each group's gradient, its rows `block_k` at a time."""
 
     ROWS: ClassVar[tuple[str, ...]] = ('tokens', 'cotangent')
@@ -1816,27 +1816,27 @@ class MosaicTgmm(_Mosaic):
             whole=allocations.stores_whole(self._generated_extents(ba)[0], config.block_m))
 
     def _steps(self, ba, config: tiling.Tiles, family: mosaic.Family, *, tailed: bool) -> int | None:
-        # The steps its kernel states its ring by, by its kernel's own rule and walk (`mosaic_gpu.tgmm`'s:
+        # The steps its kernel states its ring by, by its kernel's own rule and walk (`mosaic_tgmm.tgmm`'s:
         # `tgmm_states_steps`, `tgmm_walked`): a dense call's walk's, its last wave unbalanced and no table
         # gathering its rows, its ring no deeper than them (`mosaic_sm80._depth`); every other's trips traced,
         # its ring whole, a split's runs' among them (`_ran`: each run a group of its own). Row 15607: a rule
         # of the planner's own read an empty pair of tables as a gather.
-        from .templates.gemm import mosaic_gpu
+        from .templates.gemm import mosaic_tgmm
 
         call = ba.arguments
         dense, whole_steps = bool(call.get('dense')), bool(call.get('whole_steps'))
-        if not mosaic_gpu.tgmm_states_steps(dense=dense, tailed=tailed, gather=call.get('gather')):
+        if not mosaic_tgmm.tgmm_states_steps(dense=dense, tailed=tailed, gather=call.get('gather')):
             return None
         groups = call['sizes'].shape[0]
         m, _, n = self._generated_extents(ba)
-        return mosaic_gpu.tgmm_walked(config, family, rows=walked_rows(ba.args, gradient=True), m=m, n=n,
+        return mosaic_tgmm.tgmm_walked(config, family, rows=walked_rows(ba.args, gradient=True), m=m, n=n,
                                       groups=groups, per=None if self.K_MAJOR or whole_steps else groups,
                                       dense=dense, whole_steps=whole_steps, unstaged=self.unstaged(ba),
                                       interpret=bool(call['interpret'])).steps
 
     def _generated_extents(self, ba) -> tuple[int, int | None, int]:
         # A gradient tile's rows are the tokens' width; its steps run over a group's rows, padded to whole
-        # steps (`mosaic_gpu.tgmm`); its columns every cotangent's side by side (`tgmm_call`'s `beside`).
+        # steps (`mosaic_tgmm.tgmm`); its columns every cotangent's side by side (`tgmm_call`'s `beside`).
         cotangents = (ba.arguments['cotangent'], *(ba.arguments.get('beside') or ()))
         return ba.arguments['tokens'].shape[1], None, sum(each.shape[1] for each in cotangents)
 
@@ -1869,7 +1869,7 @@ class MosaicTgmm(_Mosaic):
 
     def _tile(self, ba, target) -> tiling.Tiles | None:
         # The derived tile, split where its output tiles underfill a wave (`_split_tile`). An exact sum splits
-        # too, its runs summed exactly and their partials by IEEE adds (`mosaic_gpu.tgmm`): unsplit,
+        # too, its runs summed exactly and their partials by IEEE adds (`mosaic_tgmm.tgmm`): unsplit,
         # Qwen3.5-4B's key kernel gradient ran 2.03-2.06x the tensor cores' split sums on a GH200
         # (W123-gh200, W124-gh200).
         tile = self._split_tile(ba, target)
@@ -1939,7 +1939,7 @@ class MosaicTgmm(_Mosaic):
         itemsizes = (tokens.dtype.itemsize, cotangent.dtype.itemsize)
         rows, groups = walked_rows(ba.args, gradient=True), ba.arguments['sizes'].shape[0]
         whole_steps = bool(ba.arguments.get('whole_steps'))
-        # Its steps whole where its runs' are or its operands lie rows-contiguous (`mosaic_gpu.tgmm`'s).
+        # Its steps whole where its runs' are or its operands lie rows-contiguous (`mosaic_tgmm.tgmm`'s).
         whole = whole_steps or self.K_MAJOR
         walk = pricing.tgmm_walk(tile, pricing.family_of(tile, jnp.bfloat16, target), rows=depth, width=width,
                                  depth=rows, called=rows, groups=groups, per=None if whole else groups,
@@ -1955,9 +1955,9 @@ class MosaicTgmm(_Mosaic):
                            else 0.0, tail=tail)
 
     def _partials(self, ba):
-        """The call `ba` writing fp32 partials, as a split's slices do (`mosaic_gpu.tgmm`): each slice a group
-        of its own, so no dense call's; a dense call's slices whole steps from its first row (`whole_steps`),
-        their stages read as loaded as its own (`unstaged`)."""
+        """The call `ba` writing fp32 partials, as a split's slices do (`mosaic_tgmm.tgmm`): each slice a
+        group of its own, so no dense call's; a dense call's slices whole steps from its first row
+        (`whole_steps`), their stages read as loaded as its own (`unstaged`)."""
         return self.bind(*ba.args, **{**ba.kwargs, 'out_dtype': 'float32', 'dense': False,
                                       'whole_steps': bool(ba.arguments.get('dense'))})
 
@@ -1983,13 +1983,13 @@ class MosaicTgmm(_Mosaic):
         # consumer's 64 x 192 tile alone, 1.79x Triton's time on an H100, where every other model's kernel
         # gradient, a cooperative tile, ran 0.78-0.92 of it, FSCELLS1).
         # A depth some cooperative tile divides keeps its whole tiles.
-        from .templates.gemm import mosaic_gpu
+        from .templates.gemm import mosaic_tgmm
 
         rows, _, _ = self._generated_extents(ba)
         cooperative = family.role_rows * min(family.consumers, tiling.CONSUMERS)
         prologue = ba.arguments['hooks'].prologue
         return (family.bounded_loads and rows % cooperative != 0
-                and mosaic_gpu.ragged_rows(rows, prologue=prologue, k_major=self.K_MAJOR))
+                and mosaic_tgmm.ragged_rows(rows, prologue=prologue, k_major=self.K_MAJOR))
 
     def _legal(self, ba, config: tiling.Tiles, target) -> bool:
         from .templates.gemm import pricing
@@ -2032,7 +2032,7 @@ class MosaicTgmm(_Mosaic):
 
     def _takes_beside(self, ba, config: tiling.Tiles, target=None) -> bool:
         """Whether `config` runs the call's cotangents side by side (`tgmm_call`'s `beside`), as the launch
-        refuses them (`beside.refusal`: the parts `mosaic_gpu.tgmm` reads besides, a prologue, tables and a
+        refuses them (`beside.refusal`: the parts `mosaic_tgmm.tgmm` reads besides, a prologue, tables and a
         rows-contiguous layout's)."""
         from .templates.gemm import beside, pricing
 
@@ -2052,9 +2052,9 @@ class MosaicTgmm(_Mosaic):
              return_residuals: bool = False,
              whole_steps: bool = False) -> tuple[jax.Array | tuple[jax.Array, ...], None]:
         # The call as the launch runs it, its depth and width padded to whole tiles (`_aligned`), its output
-        # sliced back. `whole_steps`, a dense call's split runs (`_partials`), as `mosaic_gpu.tgmm`'s;
+        # sliced back. `whole_steps`, a dense call's split runs (`_partials`), as `mosaic_tgmm.tgmm`'s;
         # `beside`, cotangents side by side, an output each (their widths whole column tiles, unpadded).
-        from .templates.gemm import mosaic_gpu
+        from .templates.gemm import mosaic_tgmm
 
         target = generation.gpu_target()
         depth, width = tokens.shape[1], cotangent.shape[1]
@@ -2064,8 +2064,8 @@ class MosaicTgmm(_Mosaic):
                           interpret=interpret, hooks=hooks, exact_sums=exact_sums, dense=dense,
                           whole_steps=whole_steps)
         call = self._aligned(bound, target, config=config).arguments
-        # The gradient, or with cotangents side by side one each (a tuple, `mosaic_gpu.tgmm`'s `beside`).
-        out = mosaic_gpu.tgmm(
+        # The gradient, or with cotangents side by side one each (a tuple, `mosaic_tgmm.tgmm`'s `beside`).
+        out = mosaic_tgmm.tgmm(
             call['tokens'], call['cotangent'], sizes, tiles=config, out_dtype=out_dtype,
             multiprocessors=self._programs(config, target), interpret=INTERPRETED if interpret else False,
             prologue=hooks.before(), prologue_operands=call['prologue_operands'],

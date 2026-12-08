@@ -82,7 +82,7 @@ def walked_rows(arguments, *, gradient: bool) -> int:
 
 def tgmm_gather(gather: tuple | None) -> tuple | None:
     """A kernel gradient's `gather` as every reader of its call takes it (its op, `grouped_matmul.tgmm_call`;
-    its launch's binding, `_GroupedLaunch.bind`; its kernel, `mosaic_gpu.tgmm`): its pair of tables, or None
+    its launch's binding, `_GroupedLaunch.bind`; its kernel, `mosaic_tgmm.tgmm`): its pair of tables, or None
     where it has no table for either operand, an empty pair of them gathering no rows (row 15607)."""
     if gather is None:
         return None

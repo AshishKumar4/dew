@@ -16,7 +16,7 @@ from generation_support import COMPILES_ON_CPU, INTERPRETS
 from reference_error import assert_as_exact
 
 from dew.nn.kernels import gemm, generation, grouped_launch, grouped_matmul, tuning
-from dew.nn.kernels.templates.gemm import mosaic_gpu, tiling
+from dew.nn.kernels.templates.gemm import mosaic_gpu, mosaic_tgmm, tiling
 from dew.nn.kernels.templates.gemm.hooks import ColumnLocal
 from dew.nn.kernels.templates.hooks import Hook
 
@@ -196,12 +196,12 @@ def tcgen05s_epilogues_hold_check_1_on_blackwell(case, tiles):
 
 def _pair_gradient(out_dtype, *, k_major: bool = False, rows: int = 4096, depth: int = 1024,
                    width: int = 1024):
-    """The dense kernel gradient (`mosaic_gpu.tgmm`, x^T dy over `rows`) on a pair's tile (`PAIRED`): each
+    """The dense kernel gradient (`mosaic_tgmm.tgmm`, x^T dy over `rows`) on a pair's tile (`PAIRED`): each
     CTA its 128 of the pair's 256 depth rows by the pair's 256 columns, loading its share of both
     operands' blocks along their features (`rings.Paired`), as cuBLASLt runs a B200's (cta_group::2);
     `k_major`, its operands rows-contiguous (`[depth, rows]`, `[width, rows]`), as blockwise FP8's lie."""
     def product(lhs, rhs):
-        return mosaic_gpu.tgmm(lhs, rhs, jnp.asarray([rows], jnp.int32), tiles=PAIRED, out_dtype=out_dtype,
+        return mosaic_tgmm.tgmm(lhs, rhs, jnp.asarray([rows], jnp.int32), tiles=PAIRED, out_dtype=out_dtype,
                                multiprocessors=generation.gpu_target("sm100").multiprocessors, dense=True,
                                k_major=k_major)[0]
 

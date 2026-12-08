@@ -13,7 +13,7 @@
 # limitations under the License.
 
 """Dew: matrices side by side (`mosaic_gpu.gmm`'s `beside`), and a kernel gradient's cotangents side by
-side (`mosaic_gpu.tgmm`'s): one launch's column tiles over several arrays' columns in order (`Beside`, its
+side (`mosaic_tgmm.tgmm`'s): one launch's column tiles over several arrays' columns in order (`Beside`, its
 kernel refs `BesideRefs`), each tile stored into its own array's output; what a launch refuses of them
 (`refusal`)."""
 
@@ -84,7 +84,7 @@ class Beside(Partition):
             for gmem, start in zip(gmems, self.starts, strict=True)))
 
     def placed(self, store: Callable, place: tuple, column_tile, outs: tuple) -> None:
-        """A kernel gradient's tile at `place` (`mosaic_gpu._tgmm_place`, its column its fourth entry) stored
+        """A kernel gradient's tile at `place` (`mosaic_tgmm._tgmm_place`, its column its fourth entry) stored
         (`store(out, place)`) into its own cotangent's output of `outs`, at its own columns."""
         which = self.which(column_tile)
         for index, (start, out) in enumerate(zip(self.starts, outs, strict=True)):

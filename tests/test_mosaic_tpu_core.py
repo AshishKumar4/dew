@@ -102,7 +102,7 @@ def _gemm_on_a_tpu_core():
     tiles whole and its last partial (256 rows over 384, stored through a window read back), the grouped
     forward (three groups, one empty, rows past the routed ones zero) with its matrices stored as they come
     and transposed, and the grouped kernel gradient."""
-    from dew.nn.kernels.templates.gemm import mosaic_gpu, tiling
+    from dew.nn.kernels.templates.gemm import mosaic_gpu, mosaic_tgmm, tiling
 
     rows, depth, width = 384, 512, 256
     tiles = tiling.Tiles(128, 128, 128, 2, 1, family="mxu")
@@ -127,7 +127,7 @@ def _gemm_on_a_tpu_core():
         "grouped": (functools.partial(grouped, transpose_rhs=False), (x, w, sizes), routed),
         "grouped transposed": (functools.partial(grouped, transpose_rhs=True),
                                (x, np.swapaxes(w, 1, 2), sizes), routed),
-        "kernel gradient": (functools.partial(mosaic_gpu.tgmm, tiles=tiles, out_dtype=jnp.float32,
+        "kernel gradient": (functools.partial(mosaic_tgmm.tgmm, tiles=tiles, out_dtype=jnp.float32,
                                               multiprocessors=2), (x, dy, sizes),
                             np.stack([xf[:100].T @ dyf[:100], np.zeros((depth, width), np.float32),
                                       xf[100:350].T @ dyf[100:350]])),

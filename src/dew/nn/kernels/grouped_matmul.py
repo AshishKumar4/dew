@@ -559,7 +559,7 @@ def tgmm_call(tokens, cotangent, sizes, prologue_operands: tuple = (), gather: t
     (`gmm_call`'s `gather`: a mixture of experts' tokens and a scattered product's cotangent, read where
     they lie), Mosaic GPU's launch's alone; an empty pair of them none (`tgmm_gather`), so the call routes,
     keys and binds as one with none; `beside`, further cotangents of the same rows and dtype side by side
-    with `cotangent`, each one's gradient an output of the one launch (`mosaic_gpu.tgmm`'s `beside`: a gated
+    with `cotangent`, each one's gradient an output of the one launch (`mosaic_tgmm.tgmm`'s `beside`: a gated
     MLP's gate and up kernel gradients reading the rows once), Mosaic GPU's launch's alone."""
     gather = tgmm_gather(gather)
     arguments = (tokens, cotangent, sizes, tuple(prologue_operands),

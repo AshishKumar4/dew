@@ -72,7 +72,7 @@ class Allocations:
     apart: bool = False
     """Whether a core holding its values in scratch memory holds a step's product beside its accumulators
     (`Issuer.value_scratch`'s `summed`), not added into them in place: a kernel gradient whose stages its
-    walk rewrites (not read as loaded, `mosaic_gpu.rows_unstaged`), which on a v6e held one fp32 tile more
+    walk rewrites (not read as loaded, `mosaic_tgmm.rows_unstaged`), which on a v6e held one fp32 tile more
     than one read as loaded at every tile, 1.0 MiB at 512 x 512, 2.0 at 1024 x 512, 0.25 at 256 x 256, its
     step count traced alike in both (row 14327, probe/gemm-41g), for a reason not established."""
 
@@ -255,7 +255,7 @@ def stores_whole(rows: int, row_tile: int, *, dense: bool = True, scattered: boo
     rows, `row_tiles.output_rows`; a kernel gradient's depth) is a whole tile from its window's first row
     (`Allocations.whole`): a dense call's, each tile from its own first row (a kernel gradient's every tile,
     each group's gradient its own), whose rows are whole tiles of `row_tile` rows (a product's cluster's row
-    tiles side by side, `mosaic_gpu._stored_rows`; a kernel gradient's tile, `mosaic_gpu._tgmm_place`), its
+    tiles side by side, `mosaic_gpu._stored_rows`; a kernel gradient's tile, `mosaic_tgmm._tgmm_place`), its
     rows landing where they are walked (no scatter); a grouped product's tiles store their group's rows from
     wherever the group starts in them."""
     return dense and not scattered and rows % row_tile == 0

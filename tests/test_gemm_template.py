@@ -20,7 +20,7 @@ from tuned import each_config
 
 from dew.nn.kernels import fused_gemm, gemm, generation, grouped_launch, grouped_matmul, tuning
 from dew.nn.kernels.templates import cost, mosaic_sm90, product, resources, tail
-from dew.nn.kernels.templates.gemm import mosaic_gpu, pricing, tiling
+from dew.nn.kernels.templates.gemm import mosaic_tgmm, pricing, tiling
 from dew.nn.kernels.templates.hooks import Hook, Side
 
 pytestmark = pytest.mark.kernel
@@ -803,7 +803,7 @@ def test_a_split_kernel_gradient_holds_check_1(splits):
     tiles = tiling.Tiles(64, 64, 64, 2, 1, splits=splits, family='wgmma')
 
     def split(x, dy):
-        return mosaic_gpu.tgmm(x, dy, sizes, tiles=tiles, out_dtype=jnp.float32, multiprocessors=1,
+        return mosaic_tgmm.tgmm(x, dy, sizes, tiles=tiles, out_dtype=jnp.float32, multiprocessors=1,
                                interpret=grouped_launch.INTERPRETED)
 
     def plain(x, dy, truth=False):
@@ -831,7 +831,7 @@ def test_a_dense_split_kernel_gradient_reads_its_runs_as_loaded_and_holds_check_
         tiles = tiling.Tiles(128, 128, 64, 2, 1, splits=splits, family=family)
 
         def split(x, dy):
-            return mosaic_gpu.tgmm(x, dy, jnp.asarray([ROWS], jnp.int32), tiles=tiles, out_dtype=jnp.float32,
+            return mosaic_tgmm.tgmm(x, dy, jnp.asarray([ROWS], jnp.int32), tiles=tiles, out_dtype=jnp.float32,
                                    multiprocessors=1, interpret=grouped_launch.INTERPRETED, dense=True)
 
         def plain(x, dy, truth=False):
@@ -853,7 +853,7 @@ def test_a_kernel_gradient_its_consumers_feed_holds_check_1(exact_sums):
     tiles = dataclasses.replace(FED, stages=2)
 
     def fed(x, dy):
-        return mosaic_gpu.tgmm(x, dy, jnp.asarray(SIZES), tiles=tiles, out_dtype=jnp.float32,
+        return mosaic_tgmm.tgmm(x, dy, jnp.asarray(SIZES), tiles=tiles, out_dtype=jnp.float32,
                                multiprocessors=1, interpret=grouped_launch.INTERPRETED, exact_sums=exact_sums)
 
     def plain(x, dy):

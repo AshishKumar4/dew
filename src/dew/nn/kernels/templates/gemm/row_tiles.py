@@ -216,7 +216,7 @@ def prefix_sums(values: jax.Array | np.ndarray) -> jax.Array | np.ndarray:
 
 def static(values) -> bool:
     """Whether a call's group sizes are known as it traces (a dense call's one group of every row,
-    `mosaic_gpu.tgmm`), so their tables are computed on the host, constants of the launch: traced, a dense
+    `mosaic_tgmm.tgmm`), so their tables are computed on the host, constants of the launch: traced, a dense
     split's three runs' tables took a sort and a fused reduction of 2.4 us beside its 62 us kernel on a GH200
     (the 4B key projection's kernel gradient, M-NG-90)."""
     return isinstance(values, np.ndarray)
@@ -252,8 +252,8 @@ def group_blocks(group_sizes: jax.Array | np.ndarray, block_k: int, origin: int)
 
 
 def walk_tables(group_sizes: jax.Array | np.ndarray, block_k: int, origin: int) -> tuple:
-    """A kernel gradient's group tables (`mosaic_gpu.tgmm`'s walk): the sizes, `group_blocks`' starts, ends,
-    steps and first steps' rows, and the groups' walking order, longest first (`mosaic_gpu._segmented`), a
+    """A kernel gradient's group tables (`mosaic_tgmm.tgmm`'s walk): the sizes, `group_blocks`' starts, ends,
+    steps and first steps' rows, and the groups' walking order, longest first (`mosaic_tgmm._segmented`), a
     group's tiles their steps, ties in their order; on the host where the sizes are (`static`)."""
     starts, ends, steps, block_starts = group_blocks(group_sizes, block_k, origin)
     order = (np.argsort(-steps, kind='stable') if static(steps) else jnp.argsort(-steps)).astype(np.int32)

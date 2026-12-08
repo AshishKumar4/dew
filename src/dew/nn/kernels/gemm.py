@@ -1349,7 +1349,7 @@ def blockwise_fp8_kernel_gradient(lhs_t: jax.Array, rhs_t: jax.Array, group_bloc
     its group's sum: a blockwise FP8 recipe's kernel gradient (DeepSeek-V3's, row 4518). Group `g` holds
     `group_blocks[g]` whole 128-row blocks, in order (a recipe pads each group's rows to them, DeepGEMM's
     contiguous layout), so no block straddles groups. Its selector (`BLOCKWISE_FP8`) runs the template's
-    rows-contiguous kernel gradient where named (`mosaic_gpu.tgmm`'s `k_major`), else XLA's."""
+    rows-contiguous kernel gradient where named (`mosaic_tgmm.tgmm`'s `k_major`), else XLA's."""
     from dew.nn.kernels import grouped_quantized
 
     launch = grouped_quantized.MosaicStepScaledTgmm()

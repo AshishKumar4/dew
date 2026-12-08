@@ -40,7 +40,7 @@ from dew.nn.kernels import (
     tuning,
 )
 from dew.nn.kernels.templates import assembled, bundles, copies, report, resources, swizzling
-from dew.nn.kernels.templates.gemm import mosaic_gpu, pricing, tiling
+from dew.nn.kernels.templates.gemm import mosaic_gpu, mosaic_tgmm, pricing, tiling
 from dew.nn.kernels.templates.gemm.hooks import Hooks
 
 
@@ -320,7 +320,7 @@ its plain form's crossed with them (`CROSSED_FORMS`' rule), its boundaries the p
 PLAIN_FORMS = ("forward", "forward bf16", "forward fp16", "input gradient", "input gradient fp16",
                "kernel gradient", "kernel gradient fp32", "kernel gradient fp16", "dense kernel gradient")
 """The forms every family's GEMM launches emit: each product and output dtype they take, and a dense kernel
-gradient, its stages read as loaded (`mosaic_gpu.rows_unstaged`)."""
+gradient, its stages read as loaded (`mosaic_tgmm.rows_unstaged`)."""
 
 FP8_FORMS = ("forward fp8",)
 """The FP8 forms a family whose products take FP8 operands emits (`Family.fp8_formats`)."""
@@ -467,7 +467,7 @@ def test_an_sm100_swiglu_pairs_model_holds_the_next_chunks_loads_beside_its_hook
     ("kernel gradient", 256, 1, True), ("gated kernel gradient", 256, 2, True)])
 def test_an_h100s_one_consumer_gated_kernel_gradient_model_holds_its_whole_step(form, block_n, warpgroups,
                                                                                  held):
-    """An H100's one consumer preparing a gated kernel gradient's step whole (`mosaic_gpu._staged_halves`,
+    """An H100's one consumer preparing a gated kernel gradient's step whole (`mosaic_tgmm._staged_halves`,
     its rewrite beside the zeroing of the cotangent's every atom): its 64 x 256 tile, which spilled 40 bytes
     at its 248 registers under JAX 0.12.1.post4 where its model held 226, is past the registers its model
     leaves a consumer; its 64 x 128, the unhooked 64 x 256 and two consumers' 128 x 256 (the same 64 rows a
@@ -595,7 +595,7 @@ def _emitted_forms(family) -> set[str]:
              *(set(HOOKED_FORMS) - set(tiled)),
              *(FP8_FORMS if family.fp8_formats else ())}
     if not family.issues_in_consumers:
-        # A dense kernel gradient's step prepares nothing (`mosaic_gpu.rows_unstaged`); a prologue's does.
+        # A dense kernel gradient's step prepares nothing (`mosaic_tgmm.rows_unstaged`); a prologue's does.
         rewritten = mosaic_gpu.prologue_rewritten(family, lambda rows: rows)
         forms = {form for form in forms
                  if (form.startswith("dense") or ("kernel gradient" not in form and form not in EXACT_FORMS))
@@ -1447,7 +1447,7 @@ def test_a_tpu_gemm_tile_compiles_within_the_vmem_its_derivation_states(case):
         def gemm(x, y):
             group = jnp.asarray(group_sizes, jnp.int32)
             if gradient:
-                return mosaic_gpu.tgmm(x, y, group, tiles=tile, out_dtype=jnp.float32, multiprocessors=1,
+                return mosaic_tgmm.tgmm(x, y, group, tiles=tile, out_dtype=jnp.float32, multiprocessors=1,
                                        dense=dense)
             return mosaic_gpu.gmm(x, y, group, tiles=tile, transpose_rhs=False, out_dtype=jnp.bfloat16,
                                   multiprocessors=1, dense=dense)

@@ -495,7 +495,7 @@ def test_a_walk_of_fewer_tiles_than_its_residency_launches_a_program_a_tile():
     in 21-40 us where 132 programs ran it in 9-11 (row 14225, M-NG-80c-gh200). A B200's 256 x 256 kernel
     gradient at a pair's one tile launches that pair, a cluster of two (review of 5b2b5e3d48: counted in
     tiles, not programs, it launched none)."""
-    from dew.nn.kernels.templates.gemm import mosaic_gpu, tiling
+    from dew.nn.kernels.templates.gemm import mosaic_gpu, mosaic_tgmm, tiling
 
     tiles = tiling.Tiles(64, 64, 64, 4, 1, warpgroups=1, family="wgmma", programs=3)
     shaped = jax.ShapeDtypeStruct
@@ -512,7 +512,7 @@ def test_a_walk_of_fewer_tiles_than_its_residency_launches_a_program_a_tile():
     paired = tiling.Tiles(128, 128, 64, 4, 1, cluster=2, family="tcgen05.pair")
 
     def gradient(x, dy):
-        return mosaic_gpu.tgmm(x, dy, jnp.asarray([256], jnp.int32), tiles=paired, out_dtype=jnp.float32,
+        return mosaic_tgmm.tgmm(x, dy, jnp.asarray([256], jnp.int32), tiles=paired, out_dtype=jnp.float32,
                                multiprocessors=148, dense=True)
 
     with generation.assumed("sm100"):
@@ -528,10 +528,10 @@ def test_a_dense_kernel_gradients_split_computes_its_tables_on_the_host():
     import jax.extend.core as jcore
 
     from dew.nn import programs
-    from dew.nn.kernels.templates.gemm import mosaic_gpu, tiling
+    from dew.nn.kernels.templates.gemm import mosaic_tgmm, tiling
 
     split = functools.partial(
-        mosaic_gpu.tgmm, group_sizes=jnp.asarray([8192], jnp.int32), out_dtype=jnp.float32,
+        mosaic_tgmm.tgmm, group_sizes=jnp.asarray([8192], jnp.int32), out_dtype=jnp.float32,
         multiprocessors=132, dense=True,
         tiles=tiling.Tiles(128, 256, 64, 4, 4, warpgroups=2, cluster=2, family="wgmma", splits=3))
     with generation.assumed("sm90"):

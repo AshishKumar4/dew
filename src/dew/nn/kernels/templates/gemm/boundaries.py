@@ -1,4 +1,4 @@
-"""Dew: a grouped kernel gradient's group boundaries (`mosaic_gpu.tgmm`): where a group's steps start
+"""Dew: a grouped kernel gradient's group boundaries (`mosaic_tgmm.tgmm`): where a group's steps start
 (`step_origin`), the rows each step reads, whole steps from its first (`stepped_rows`), and the neighbouring
 groups' rows its first and last steps hold zeroed (`zero_neighbours_of`), by its consumers in column shares
 (`zeroed_atoms`, `zeroing_columns`) or by its family's rewriting role (`stage_rewrite`)."""
@@ -71,7 +71,7 @@ def _rewritten_stage(family: mosaic.Family, starts_gmem, ends_gmem, block_k: int
     """A step's neighbouring groups' rows zeroed in both stages, whole (`zero_neighbours_of`), by its family's
     rewriting role (`mosaic.Family.persist`'s `prepared`), in the layouts it reads them in (`rewriting`):
     its tile's group, steps, program's first step and group's first step's first row its schedule's
-    (`mosaic_gpu._tgmm_scheduled`)."""
+    (`mosaic_tgmm._tgmm_scheduled`)."""
     g_i, _, _, steps, start, _, _, head = tile
     widths = [(stage, zeroing_columns(family, stage.dtype)) for stage in (slots['ring_0'], slots['ring_1'])]
     shares = [(stage.at[:, pl.ds(column, width)], None) for stage, width in widths

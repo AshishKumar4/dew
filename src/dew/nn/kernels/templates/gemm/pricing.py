@@ -736,7 +736,7 @@ def tgmm_prefetch_registers(family: mosaic.Family, config: "Tiles", *, ba, targe
         return 0
     tokens = ba.arguments['tokens']
     rows = tokens.shape[0]
-    # A split kernel gradient's runs are whole steps no dense call states (`mosaic_gpu._tgmm_split`), so
+    # A split kernel gradient's runs are whole steps no dense call states (`mosaic_tgmm._tgmm_split`), so
     # its walk prefetches nothing.
     active = mosaic_gpu.tgmm_prefetches(
         family, config, rows, tokens.dtype, target,

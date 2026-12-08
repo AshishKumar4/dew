@@ -183,7 +183,7 @@ def an_e5m2_blockwise_kernel_gradient_at_fp32s_largest_is_finite(edge: str, inte
                                                                  ) -> None:
     """A blockwise E5M2 kernel gradient through the template, one group of one 128-row block whose depth
     rows each hold `E5M2_EDGES[edge]`'s row codes and its columns its column codes, at its scales: each entry
-    fp32's largest, as the product's (`mosaic_gpu.tgmm`'s step scaling, row 13291). Its routes name the
+    fp32's largest, as the product's (`mosaic_tgmm.tgmm`'s step scaling, row 13291). Its routes name the
     template (row 13292)."""
     rows, matrix, (row_scale, column_scale), want = _e5m2_edge(edge)
     lhs_t = np.broadcast_to(rows[:128], (GRADIENT_DEPTH, 128)).astype(jnp.float8_e5m2)
@@ -256,7 +256,7 @@ def _gradient_cublaslt(*operands):
 def a_blockwise_kernel_gradient_is_on_par(interpret: bool = False):
     """Each group's rows of FP8 operands (rows contiguous) contracted over its whole 128-row blocks, each
     block's partial times its depth rows' and its columns' scales before it is added to its group's sum,
-    through the template named (`mosaic_gpu.tgmm`'s `k_major` and `step_scales`), on par with cuBLASLt's FP8
+    through the template named (`mosaic_tgmm.tgmm`'s `k_major` and `step_scales`), on par with cuBLASLt's FP8
     GEMM on the same codes a block at a time (check 1, `_gradient_cublaslt`: block-scaled FP8 on Hopper is
     held at parity with cuBLASLt), from float64; an empty group's gradient is zero. On this GPU, or
     `interpret`ed (test_gpu_gemm's cell)."""
@@ -436,7 +436,7 @@ def _swiglu(gate, up):
 def test_a_dense_step_scaled_kernel_gradient_reads_no_group_sizes():
     """A blockwise FP8 recipe's kernel gradient (`grouped_quantized.MosaicStepScaledTgmm`) called dense, its
     256 rows two 128-row steps on an H100's derivation: its walk is the dense one its planner priced, its
-    tables static (`mosaic_gpu.tgmm`'s `dense`), so its program reads its group sizes nowhere (row 15668: the
+    tables static (`mosaic_tgmm.tgmm`'s `dense`), so its program reads its group sizes nowhere (row 15668: the
     launch dropped `dense` at its emission and its kernel walked a grouped table its planner never priced)."""
     from dew.nn import programs
     from dew.nn.kernels import grouped_quantized

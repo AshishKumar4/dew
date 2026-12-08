@@ -1,6 +1,6 @@
 """The GEMM template's gathered rows (row 1376): a grouped product whose rows are read from the tokens where a
 table says, a mixture of experts' sort fused into the rows' loads (`mosaic_gpu.gmm`'s `gather`), and a kernel
-gradient's operands read so (`mosaic_gpu.tgmm`'s)."""
+gradient's operands read so (`mosaic_tgmm.tgmm`'s)."""
 
 import dataclasses
 import functools
@@ -16,7 +16,7 @@ from reference_error import assert_as_exact
 
 from dew.nn.kernels import formats, gemm, generation, grouped_matmul, tuning
 from dew.nn.kernels.templates import product, rings
-from dew.nn.kernels.templates.gemm import mosaic_gpu, pricing, row_tiles, tiling
+from dew.nn.kernels.templates.gemm import mosaic_gpu, mosaic_tgmm, pricing, row_tiles, tiling
 from dew.nn.kernels.templates.hooks import Hook, Side
 
 SEEDS = 8
@@ -177,7 +177,7 @@ producer warpgroup's cp.async gathers and Blackwell's load warp's TMA four-row g
 
 def a_gathered_kernel_gradient_is_its_gathered_rows_gradient(interpret=False, splits: int = 1,
                                                             tiles: tiling.Tiles | None = None) -> tuple:
-    """A kernel gradient's gathered operands (`mosaic_gpu.tgmm`'s `gather`, row 1376: the tokens a mixture of
+    """A kernel gradient's gathered operands (`mosaic_tgmm.tgmm`'s `gather`, row 1376: the tokens a mixture of
     experts' slots read, and a scattered product's cotangent at its slots), bitwise the same tile's gradient
     of the rows gathered first, the tokens' rows alone and both operands', its groups ragged, one empty, rows
     past them, its depth split or not, at 257 rows (a table padded to whole steps, an ungathered operand to
@@ -193,7 +193,7 @@ def a_gathered_kernel_gradient_is_its_gathered_rows_gradient(interpret=False, sp
     table = rng.permutation(np.concatenate([np.arange(150), rng.integers(0, 200, 107)])).astype(np.int32)
     cotangent = rng.integers(-3, 4, size=(257, 128)).astype(jnp.bfloat16)
     slots = rng.permutation(257).astype(np.int32)
-    gradient = functools.partial(mosaic_gpu.tgmm, group_sizes=sizes, tiles=tiles, out_dtype=jnp.float32,
+    gradient = functools.partial(mosaic_tgmm.tgmm, group_sizes=sizes, tiles=tiles, out_dtype=jnp.float32,
                                  multiprocessors=4 if interpret else 132, interpret=interpret)
 
     def gathered(rows, columns, *tables):

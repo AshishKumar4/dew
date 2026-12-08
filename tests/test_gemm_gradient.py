@@ -1,4 +1,4 @@
-"""The GEMM template's kernel gradient (`mosaic_gpu.tgmm`, dW = x^T dy) on each instruction family,
+"""The GEMM template's kernel gradient (`mosaic_tgmm.tgmm`, dW = x^T dy) on each instruction family,
 interpreted on the CPU: a dense call's stages read as loaded, and an exactly summed gradient's depth split."""
 
 
@@ -13,7 +13,7 @@ from generation_support import INTERPRETS
 from jax.sharding import Mesh
 
 from dew.nn.kernels import generation, grouped_launch
-from dew.nn.kernels.templates.gemm import mosaic_gpu, tiling
+from dew.nn.kernels.templates.gemm import mosaic_tgmm, tiling
 
 pytestmark = pytest.mark.kernel
 
@@ -31,7 +31,7 @@ def test_a_dense_kernel_gradient_of_two_consumers_rotates_its_ring_and_sums_ever
     dy = jnp.asarray(draw.integers(-3, 4, (rows, 64)), jnp.bfloat16)
     tiles = tiling.Tiles(128, 64, 32, 3, 1, warpgroups=2, family="mma.sync")
     with generation.assumed("sm80"):
-        dw = mosaic_gpu.tgmm(x, dy, jnp.asarray([rows], jnp.int32), tiles=tiles, out_dtype=jnp.float32,
+        dw = mosaic_tgmm.tgmm(x, dy, jnp.asarray([rows], jnp.int32), tiles=tiles, out_dtype=jnp.float32,
                              multiprocessors=1, interpret=grouped_launch.INTERPRETED, dense=True)
     np.testing.assert_array_equal(np.asarray(dw)[0], np.asarray(x, np.float32).T @ np.asarray(dy, np.float32))
 
@@ -48,7 +48,7 @@ def test_a_dense_kernel_gradient_with_a_prologue_lowers_for_an_a100(rows):
     tiles = tiling.Tiles(128, 128, 32, 3, 1, warpgroups=2, family="mma.sync")
 
     def dw(x, dy, scale):
-        return mosaic_gpu.tgmm(x, dy, jnp.asarray([rows], jnp.int32), tiles=tiles, out_dtype=jnp.float32,
+        return mosaic_tgmm.tgmm(x, dy, jnp.asarray([rows], jnp.int32), tiles=tiles, out_dtype=jnp.float32,
                                multiprocessors=1, interpret=False, dense=True, prologue=scaled,
                                prologue_operands=(scale,), prologue_axes=(("depth",),))
 
@@ -70,7 +70,7 @@ def test_a_kernel_gradient_of_cotangents_side_by_side_is_each_ones_own():
     x = jnp.asarray(draw.integers(-2, 3, (256, 128)), jnp.bfloat16)
     gate, up = (jnp.asarray(draw.integers(-2, 3, (256, width)), jnp.bfloat16) for width in (64, 128))
     tiles = tiling.Tiles(128, 64, 64, 2, 1, warpgroups=1, family="wgmma")
-    run = functools.partial(mosaic_gpu.tgmm, group_sizes=jnp.asarray([256], jnp.int32), tiles=tiles,
+    run = functools.partial(mosaic_tgmm.tgmm, group_sizes=jnp.asarray([256], jnp.int32), tiles=tiles,
                             out_dtype=jnp.float32, multiprocessors=2, interpret=grouped_launch.INTERPRETED,
                             dense=True)
     with generation.assumed("sm90"):
@@ -109,10 +109,11 @@ def test_cotangents_side_by_side_derive_and_pin_no_depth_split():
                                                       (8000, 4, None), (512, 4, None)])
 def test_a_dense_kernel_gradients_split_states_its_alike_runs_steps(rows, runs, stated):
     """A dense kernel gradient's split (`whole_steps`, its `runs` alike) states each run's steps to its
-    schedule (`mosaic_gpu.tgmm_stated`), its trips known, where its rows' steps divide into the runs alike and
-    each run is at least the tile's stages (its ring whole, as its planner sizes it); its trips traced where a
-    run would be the rest (8192 rows in 3 runs, 250 steps in 4) or shorter than the ring (512 rows in 4)."""
+    schedule (`mosaic_tgmm.tgmm_stated`), its trips known, where its rows' steps divide into the runs alike
+    and each run is at least the tile's stages (its ring whole, as its planner sizes it); its trips traced
+    where a run would be the rest (8192 rows in 3 runs, 250 steps in 4) or shorter than the ring (512 rows
+    in 4)."""
     tile = tiling.Tiles(128, 128, 32, 5, 1, warpgroups=1, cluster=1, family="mma.sync", programs=2)
-    assert mosaic_gpu.tgmm_stated(None, tile, rows, runs, dense=False, whole_steps=True, tailed=False,
+    assert mosaic_tgmm.tgmm_stated(None, tile, rows, runs, dense=False, whole_steps=True, tailed=False,
                                   gather=None) == stated
 
