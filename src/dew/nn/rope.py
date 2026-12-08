@@ -181,8 +181,8 @@ class LongRopeScaling:
 def rope_scaling_from_record(record: Mapping[str, object]) -> "Scaling":
     """The scaling a record holds, read by the registry's one rule for a union field (`from_record`): a
     class record (`{"class", "fields"}`) by its class, else the one member that builds from it, its own
-    `rope_type` check passing (Train 1208's review F4: a second reader dispatched by `rope_type` alone and
-    refused what the registry built). A record no member builds from is refused."""
+    `rope_type` check passing (a second reader dispatched by `rope_type` alone
+    would refuse what the registry built). A record no member builds from is refused."""
     built = from_record(Scaling, record)
     if not isinstance(built, RopeScaling | LongRopeScaling | YarnScaling):
         raise ValueError(f"rope_scaling {dict(record)!r} is the record of no scaling: Llama 3.1's ramp, "

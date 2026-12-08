@@ -727,7 +727,7 @@ def packed_values(matrix: NvFp4) -> jax.Array:
     matrix's (`NvFp4.decoded`, whose values owe `bits.NVFP4_OWED`, times its stored tensor scale), the exact
     product rounded once, a subnormal among them and an overflow an infinity (`float_bits.owed_product`). The
     one decode of a packed matrix's values, a Linear's applied kernel's (`LinearProducts.applied_kernel`, row
-    11740's review) and an export's (`decoded_packed`)."""
+    11740) and an export's (`decoded_packed`)."""
     from dew.algebra.bits import NVFP4_OWED
     from dew.nn.float_bits import owed_product
 
@@ -749,8 +749,8 @@ def deferred_packed(variables: Variables) -> Variables:
     """`variables` with each packed leaf of `QUANTIZATION` its parameter again in `params`, under its name,
     the leaf gone from the collection (and the collection where it held nothing else), each decoded as it
     is read (`PackedDecode`): the float tree an export or a save takes, holding one tensor's decode at a
-    time under its shards' bound (train 1369's review), as `decoded_frozen_fp8` decodes a frozen FP8 site.
-    The one traversal of every packed format (train 1349's review F4): a packed bank
+    time under its shards' bound, as `decoded_frozen_fp8` decodes a frozen FP8 site. The one traversal of
+    every packed format: a packed bank
     (`dew.nn.dense.packed_matrix`) decoded float32, an expert bank's `[..., experts, in, out]` (a scanned
     run's banks stacked on its layer axis before their experts) or a Linear's kernel `[..., in, out]`, each
     value its code times its block's scale times its matrix's, exactly (`packed_values`, on this host,
@@ -914,35 +914,36 @@ def _fp8_rows(values: jax.Array, rows: jax.Array, row_scales: jax.Array) -> jax.
     """`values @ rows.T`, `[M, K]` by E4M3 `[N, K]`, in float32: `values`' rows cast by the FP8 block cast
     and multiplied by `rows` as the GEMM template multiplies FP8 (`gemm.fp8_codes_product`): on
     Hopper's FP8 tensor cores, each 128-deep step's product promoted into the fp32 sum apart, within the
-    FP8 contract (testing.md, FP8 products: 2.8 to 12.8 times closer to float64 than cuBLASLt's FP8 GEMM, 1.36
-    times its time at a training shape, row 3620); elsewhere the codes as exact bfloat16 values summed in
-    fp32, held apart from XLA's FP8 GEMM, whose sum is narrower (ledger 1625), the matrix's converted in the
-    template's stages where its selector takes them (row 8548). Both rows' scales apply after (`_scaled`).
-    Float64 `values` take the product the casts stand for in float64 (`_fp8_rows_exactly`)."""
+    FP8 contract (testing.md, FP8 products, closer to float64 than cuBLASLt's FP8 GEMM); elsewhere the
+    codes as exact bfloat16 values summed in fp32, held apart from XLA's FP8 GEMM, whose sum is narrower
+    (ledger 1625), the matrix's converted in the template's stages where its selector takes them (row
+    8548). Both rows' scales apply after (`_scaled`). Float64 `values` take the product the casts stand for
+    in float64, the cast's codes times their scales (`_fp8_rows_exactly`)."""
     from dew.nn.kernels import gemm
 
     codes, scales = fp8_block_cast(values, (1, values.shape[1]))
     if values.dtype == jnp.float64:
-        return _fp8_rows_exactly(codes, scales, rows, row_scales)
+        return _fp8_rows_exactly(codes.astype(jnp.float64) * scales.astype(jnp.float64), rows, row_scales,
+                                 jnp.float64)
     product = gemm.fp8_codes_product(codes, rows, out_dtype=jnp.float32)
     return twice_scaled(product, scales, row_scales.T)
 
 
-def _fp8_rows_exactly(codes: jax.Array, scales: jax.Array, rows: jax.Array,
-                      row_scales: jax.Array) -> jax.Array:
-    """`_fp8_rows` of float64 values, the product its FP8 rows stand for: the cast's `codes` times their
-    `scales` against `rows` times theirs, every product and sum in float64 unrounded, so the computation
-    rounds where the FP8 cast rounds (its float32 input's, `fp8_block_cast`) and nowhere else. Check 1's
-    truth of a run over a frozen FP8 kernel, forward and for its input's gradient alike (row 14107): the
-    packed rows, widened or as stored, stand for the same float64 values."""
+def _fp8_rows_exactly(left: jax.Array, rows: jax.Array, row_scales: jax.Array,
+                      dtype: jax.typing.DTypeLike) -> jax.Array:
+    """`left @ rows.T` against the FP8 rows decoded, `rows` times their `row_scales`, in `dtype` at the
+    highest precision (no TF32) and with no FP8 cast of `left`. In float64, `_fp8_rows` of float64 values,
+    every product and sum unrounded, so it rounds where the FP8 cast that formed `left` rounds (its float32
+    input's, `fp8_block_cast`) and nowhere else: check 1's truth of a run over a frozen FP8 kernel, forward
+    and for its input's gradient alike (row 14107), the packed rows, widened or as stored, standing for the
+    same float64 values. In float64 or float32, the product's tangent along its direction
+    (`_frozen_fp8_tangent`). Through XLA's dense product as the narrower product's portable route
+    multiplies (`xla_dot`), so a contraction Explicit axes split on both sides lands where JAX asks to be
+    told: a bare `jnp.dot` refuses activations and rows both split over a tensor axis."""
     from dew.nn.kernels.xla_products import xla_dot
 
-    cast = codes.astype(jnp.float64) * scales.astype(jnp.float64)
-    stood = rows.astype(jnp.float64) * row_scales.astype(jnp.float64)
-    # Through XLA's dense product as the narrower product's portable route multiplies (`xla_dot`), so a
-    # contraction Explicit axes split on both sides lands where JAX asks to be told (train 1478's review:
-    # a bare `jnp.dot` refused activations and rows both split over a tensor axis).
-    return xla_dot(cast, stood.T, precision=EXACT_FLOAT32, preferred_element_type=jnp.float64)
+    decoded = rows.astype(dtype) * row_scales.astype(dtype)
+    return xla_dot(left.astype(dtype), decoded.T, precision=EXACT_FLOAT32, preferred_element_type=dtype)
 
 
 def _frozen_fp8_value(x: jax.Array, forward: jax.Array, forward_scale: jax.Array, dgrad: jax.Array,
@@ -957,20 +958,14 @@ def _frozen_fp8_tangent(primals, tangents, value):
     transpose is the FP8 input gradient, in `x`'s dtype (`generation.linear_map`). Its residuals are
     the packed leaves and an empty array of `x`'s dtype, all a backward reads, so a staged pullback, a
     remat or a scan keeps no copy of `x`."""
-    from dew.nn.kernels.xla_products import xla_dot
-
     x, forward, forward_scale, dgrad, dgrad_scale = primals
 
     def tangent(residuals, direction):
         rows, row_scales = (jax.lax.stop_gradient(leaf) for leaf in residuals[:2])
-        # In float64 where the direction is (check 1's truth, `_fp8_rows_exactly`), else float32; through
-        # XLA's dense product as the value's float64 product (`xla_dot`), so a contraction Explicit axes split
-        # on both sides is placed (train 1484's review P-F6: a bare dot refused the tangent where the value
-        # took it).
+        # In float64 where the direction is (check 1's truth), else float32, placed as the value's float64
+        # product is.
         wide = jnp.promote_types(direction.dtype, jnp.float32)
-        decoded = rows.astype(wide) * row_scales.astype(wide)
-        return xla_dot(direction.astype(wide), decoded.T, precision=EXACT_FLOAT32,
-                       preferred_element_type=wide)
+        return _fp8_rows_exactly(direction, rows, row_scales, wide)
 
     def transposed(residuals, cotangent):
         _, _, rows, row_scales, like = residuals

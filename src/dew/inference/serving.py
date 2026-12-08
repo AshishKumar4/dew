@@ -625,12 +625,10 @@ def _unserved_modes(model: nn.Module, *, paged: bool = False, chunked: bool = Fa
 
 PAGE_SIZE = 64
 """The slots a page holds where a server's requests share prompts and neither its caller nor the model's
-layout names a page size (`Server.from_task`'s 'shared'). A served GRPO batch of 8 prompts x 8 samples at
-Qwen3-0.6B's config on a GH200 (M-IG-11, 64 new tokens, medians of 5 rounds, each arm alone): pages of 64
-took 0.453 s at 512-token prompts and 0.615 s at 2048 against a dense cache's 0.439 and 1.154, and pages of
-16 0.509 and 0.703. Over prompts no two of which share, pages of 64 drew 13 to 21% fewer output tokens a
-second than whole rows on an A100 at that config, 256- and 512-token prompts at 32 to 128 slots (M-IG-12);
-a server pages by itself from `SHARED_PAGES_FROM`, or where its caller or the model's layout says so."""
+layout names a page size (`Server.from_task`'s 'shared'): for a served GRPO batch of a few prompts by
+several samples each, pages of 64 were faster than pages of 16, and over long shared prompts faster than a
+dense cache. Over short prompts no two of which share, pages drew fewer output tokens a second than whole
+rows; a server pages by itself from `SHARED_PAGES_FROM`, or where its caller or the model's layout says so."""
 
 
 @dataclass(frozen=True)
@@ -640,8 +638,7 @@ class DenseKV:
 
     layout: KVCache | None = None
     """The rows' layout (`dew.nn.kv_cache.KVCache`) as it states it, its format among it (`quantized`, None
-    unquantized: Train 1209's review F2, a format a server could not ask for) and its offload; None, the
-    model's own unpaged."""
+    unquantized) and its offload; None, the model's own unpaged."""
 
     def __post_init__(self) -> None:
         if self.layout is not None and self.layout.page_size is not None:
@@ -663,9 +660,8 @@ class PagedKV:
     """The pool's pages over the model's own layout; None, a row's capacity of pages for every slot."""
     layout: KVCache | None = None
     """The pool's layout (`dew.nn.kv_cache.KVCache`) as it states it in place of the model's: its format
-    (`quantized`, None unquantized: Train 1209's review F2), its offload, its page size (None,
-    `PAGE_SIZE`) and its pool; None, the model's own, paged at `page_size` (Train 1208's review F3: the
-    layout's fields were mirrored here under other None meanings)."""
+    (`quantized`, None unquantized), its offload, its page size (None, `PAGE_SIZE`) and its pool; None, the
+    model's own, paged at `page_size`."""
     prefix_cache: bool | None = None
     """Whether a request reuses the pages of a prompt prefix an earlier request computed, its prompt's or
     the whole history a finished one drew (`PagedRows.finished`); None, wherever the server can reuse a
@@ -732,10 +728,6 @@ def served_layout(task: TextGeneration, capacity: int, cache: ServedCache | None
                                                measured=_measured(cache, base))
     return None if isinstance(cache, PagedKV) and cache.shared and not shares else layout
 
-
-def _served_mesh(task: TextGeneration) -> Mesh | None:
-    """The mesh `task`'s served weights lie on (`TextGeneration.mesh`), which a server serves on."""
-    return task.mesh
 
 class Server:
     """Serves text requests with continuous batching over one resident KV cache.
@@ -864,9 +856,11 @@ class Server:
                                  f"which this model cannot take: {self.mixed_refusal}")
             else:
                 _log.info("the admitting step prefills in a forward of its own: %s", self.mixed_refusal)
+            # Its paged pool in host memory where the served model keeps it there (`KVCache.offloaded`).
+            offloaded = isinstance(model, Layered) and model.kv_cache.offloaded
             formats, chosen = resident_formats(
                 model, self.variables, self.pad_id, rows.placement, decode_steps, shapes,
-                state_shardings(self.mesh, shapes, offloaded=_offloaded(model)), self._admitted, transforms,
+                state_shardings(self.mesh, shapes, offloaded=offloaded), self._admitted, transforms,
                 stopping, grammar, progress)
             self._step, self._admitting = map(dispatched, decode_programs(formats, self._admitted,
                                                                           compiler_options()))
@@ -1115,7 +1109,7 @@ class Server:
         A server draws at the progress its task draws at (`TextGeneration.progress`), the run's end or a
         run's, and `reload` moves it to the version it serves.
         """
-        mesh = _served_mesh(task)
+        mesh = task.mesh
         policy = task.controls()
         transforms, stopping, strategy = policy.components()
         layout = _laid(task.model, cache, capacity, strategy, prefill_mesh, chunk)
@@ -1399,12 +1393,8 @@ class Server:
         booking's state, as `States` names it."""
         if row.prefilled not in row.snapshots or not isinstance(self.rows, PagedRows):
             return
-        self._booked(slot, self.rows.kept(row))
-
-    def _booked(self, slot: int, entry: int | None) -> None:
-        """Book the next call to keep the state `slot` holds in `States` entry `entry` (none where None), a
-        later booking of one entry replacing an earlier."""
-        if entry is not None:
+        if (entry := self.rows.kept(row)) is not None:
+            # A later booking of one entry replaces an earlier.
             self._captures = [*_without(self._captures, entry), (slot, entry)]
 
     def _piece_end(self, row: _Row) -> int:
@@ -2060,12 +2050,10 @@ def _measured(cache: ServedCache | None, base: KVCache | None, chunk: int | None
 SHARED_PAGES_FROM = 2048
 """The row capacity from which a server pages its rows by itself (`PagedKV.shared`), where neither its
 caller (a stated prefix cache or host pages) nor the model's layout chooses pages (`_measured`): its
-measured workload's crossover. A GH200 serving Qwen3-0.6B's groups of 8 samples a prompt took 0.453 s paged
-against 0.439 s whole at 512-token prompts and 0.615 s against 1.154 s at 2048 (M-IG-11, row 7420); over
-prompts no two of which share (M-IG-12, an A100 and a GH200), pages of 64 drew 13-30% fewer output tokens a
-second at 256-512, and at 2048 the GH200 +1.1/+8.3/-3.2% at 32/64/128 slots, the A100 -11.0/-4.4% at 32/64.
-A heuristic of that workload: matched sweeps by device, concurrency, context and sharing would place it
-better."""
+measured workload's crossover (row 7420). Groups of samples sharing a prompt ran slower paged than whole at
+short prompts and faster from about this length; over prompts no two of which share, pages drew fewer
+output tokens a second at short prompts and, at this length, more or fewer by device and slots. A heuristic
+of that workload: matched sweeps by device, concurrency, context and sharing would place it better."""
 
 
 def _pages_pay(model: nn.Module, paged: KVCache, capacity: int, strategy: Strategy,
@@ -2190,11 +2178,6 @@ def _cache_rows(model: nn.Module, layout: KVCache, slots: int, capacity: int, gr
                                    host=host // groups)
                              for _ in range(groups)], chunk, capacity // layout.page_size,
                             states=slots // groups if states is None else states, every=every)
-
-
-def _offloaded(model: nn.Module) -> bool:
-    """Whether the served model keeps its paged pool in host memory (`KVCache.offloaded`)."""
-    return isinstance(model, Layered) and model.kv_cache.offloaded
 
 
 def _without(pairs: list[tuple[int, int]], entry: int) -> list[tuple[int, int]]:

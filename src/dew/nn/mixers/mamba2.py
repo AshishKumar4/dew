@@ -508,11 +508,10 @@ def _ssd(convolved, dt, heads, *, num_heads: int, head_dim: int, n_groups: int,
     `x`, `B` and `C`, the step through softplus with its bias and the limit,
     then the recurrent step for one token and the chunked scan otherwise.
     Returns the output `[B, S, H * P]` in the operands' dtype, as mamba_ssm's kernels return it (rounded once:
-    an fp32 output's write and its gradient's read took 340 us of Nemotron-H 4B's SSD training on an A100, a
-    step 0.968 times mamba_ssm's at its dtype against 1.067 at fp32, M-JS-196), and the zero-start state
-    leaving it, `[B, H, N, P]` as `held` is. With `normed` (`Mamba2._in_scan`), the output is the gated
-    norm's over `gate` `[B, S, H * P]` and `weight` `[H, P]`: the chunked scan's (`_chunked`), a decode
-    token's after its step.
+    an fp32 output's write and its gradient's read cost an SSD training step more than its narrower dtype's),
+    and the zero-start state leaving it, `[B, H, N, P]` as `held` is. With `normed` (`Mamba2._in_scan`), the
+    output is the gated norm's over `gate` `[B, S, H * P]` and `weight` `[H, P]`: the chunked scan's
+    (`_chunked`), a decode token's after its step.
 
     Under `axis` the scan runs from zero and the output gains `C_t . exp(acs_t)
     h` for the state `h` the earlier shards leave, `acs_t` the inclusive sum of

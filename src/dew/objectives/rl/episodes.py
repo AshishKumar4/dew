@@ -403,7 +403,7 @@ class EpisodeCollector:
     journal: EpisodeJournal | None = None
     cache: PagedKV | None = None
     """The paged cache the cohort's turns are served over (`dew.inference.serving.PagedKV`, as
-    `Server.from_task` takes it: one name for a served cache, Train 1208's review F3): its
+    `Server.from_task` takes it: one name for a served cache): its
     `TextGeneration` policy, bound to the snapshot, is served by a `dew.inference.serving.Server` in
     process, whose prefix cache keeps each row's history, so a turn whose context continues its row's
     last reads that history's full pages from the cache and prefills only the rest (the history's tokens
@@ -937,7 +937,7 @@ class _ServedTurns:
         # serves but for its weights, every field `Server.from_task` builds from (the model with its static
         # settings, the processor, the sampling, the lengths; `reload` takes weights alone, so a policy whose
         # `bind` hands its snapshot to another model over a tree of the same shapes was served by the model
-        # before it: train 1536's review, F2), the trace states its programs are traced and its host leaves
+        # before it), the trace states its programs are traced and its host leaves
         # placed under (`_cache.trace_states`: the kernel choices, the PRNG its rows' keys are drawn by, the
         # default device among them) and the XLA options they compile with (`options.compiler_options`), and
         # the snapshot's tree as a server takes it (`TextGeneration.served`: a load's device copy where its
@@ -951,7 +951,7 @@ class _ServedTurns:
         # and a policy's `bind` keeps them; a subclass's fields of its own the server reads none of. The run's
         # numerics and kernel pins the server's steps trace under (`InItsForm`, `Server._context`) are the
         # task's own, set on its server as it is made and never by `reload`, so a policy bound to other ones
-        # over the same model and tree is served by a server of its own (train 1539's review, F1): its
+        # over the same model and tree is served by a server of its own: its
         # numerics, and its pins as they hold where a server is made (`InItsForm.pinned`, a caller's own
         # choices over them), among the trace states. Of the progress it draws at, the kind alone, the run's
         # end or a run's progress, which a server serves as it was built (`Server.reload`); the updates a

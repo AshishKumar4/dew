@@ -76,9 +76,9 @@ __all__ = ["LAYERS", "any_layer", "group_layers", "group_name", "layer_index"]
 def array_rows(path, leaf, shape: tuple[int, ...]) -> list:
     """A stacked leaf's rows, `StackView.layer_form`'s cut for arrays: each index of its leading `shape`,
     taken where it lies (`sharding.leading_row`), so a host array stays on the host, a device array where it
-    is (placed past its stage where an Explicit axis splits it, train 1422's review), and a packed leaf an
-    export decodes as it reads it (`quantization.PackedDecode`) decodes each row as it is read (train
-    1399's review: a reshape it has none of)."""
+    is (placed past its stage where an Explicit axis splits it), and a packed leaf an
+    export decodes as it reads it (`quantization.PackedDecode`) decodes each row as it is read (a reshape it
+    has none of)."""
     del path
     # The leaf's own leading dimensions, so one whose rows are not the declared `shape` fails the cut's
     # count rather than lose a row.

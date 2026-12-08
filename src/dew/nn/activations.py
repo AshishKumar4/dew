@@ -128,8 +128,8 @@ def logistic(x: jax.Array) -> jax.Array:
 def silu(x: jax.Array) -> jax.Array:
     """`x * sigmoid(x)` as `x` times Dew's one `logistic`, in at least fp32 and rounded once to `x`'s dtype,
     its derivative through the logistic's declared tangent: a backend's logistic, a v5e's approximate even at
-    HIGHEST, held Mamba-2's layer at 3.5 times its CPU float32 through its conv's and its gate's silus, where
-    this holds it at 0.89 times (row 7062, M-JS-136). Every silu of Dew's, an MLP's and a mixer's alike."""
+    HIGHEST, held Mamba-2's layer farther from float64 than its CPU float32 through its conv's and its gate's
+    silus, where this holds it closer (row 7062). Every silu of Dew's, an MLP's and a mixer's alike."""
     work = x.astype(at_least_fp32(x.dtype))
     return (work * logistic(work)).astype(x.dtype)
 

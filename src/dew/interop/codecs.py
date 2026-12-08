@@ -851,6 +851,19 @@ def _table(name: str) -> tuple[str, bool] | None:
     return (name.removesuffix(".weight"), True) if name.endswith(".weight") else None
 
 
+def _as_loaded(decoded: ArrayLike, given: np.ndarray, loaded: str | None) -> np.ndarray:
+    """Whether each value `given` is its code's float32 decode (`decoded`) as the load kept it, in `loaded`'s
+    dtype (float32 where a bank was served packed, None: it reaches the export decoded exactly in float32,
+    `quantization.packed_values`), bit for bit, a zero's sign and a NaN's payload among the bits: both sides
+    in one dtype that holds them exactly, float64 where either is, else float32, which holds bfloat16's,
+    float16's and float32's values alike (NumPy joins no two 16-bit floats); no copy where they match."""
+    kept_as = np.dtype(np.float32 if loaded is None else loaded)
+    common = np.dtype(np.float64 if np.float64 in (kept_as, given.dtype) else np.float32)
+    bits = np.dtype(f"uint{8 * common.itemsize}")
+    as_loaded = np.asarray(decoded, np.float32).astype(kept_as, copy=False).astype(common, copy=False)
+    return as_loaded.view(bits) == given.astype(common, copy=False).view(bits)
+
+
 def fp8_tables(modules: tuple[str, ...], rest: SourceQuantization, grid: Mapping[str, Stored] | None,
                loaded: Mapping[str, str | None] | None) -> SourceQuantization:
     """`rest`, a checkpoint's FP8 format, beside the embedding tables transformers stores in float8_e4m3fn
@@ -915,12 +928,7 @@ def fp8_tables(modules: tuple[str, ...], rest: SourceQuantization, grid: Mapping
             raise ValueError(f"{name}: a table's write-back reads the codes, scale and dtype its load kept")
         kept = {part: grid[part] for part in (name, key) if part in grid}
         given = np.asarray(weight)
-        kept_as = np.dtype(np.float32 if loaded[name] is None else loaded[name])
-        # Each value as given against its code's decode as the load kept it, bit for bit in one dtype.
-        common = np.dtype(np.float64 if np.float64 in (kept_as, given.dtype) else np.float32)
-        bits = np.dtype(f"uint{8 * common.itemsize}")
-        as_loaded = np.asarray(scaled(kept[name], key, kept)).astype(kept_as).astype(common)
-        unchanged = as_loaded.view(bits) == given.astype(common).view(bits)
+        unchanged = _as_loaded(scaled(kept[name], key, kept), given, loaded[name])
         codes = np.asarray(unread.held(kept[name]))
         if not unchanged.all():
             factor = np.asarray(scaled(np.ones(1, np.float32), key, kept), np.float64)
@@ -1543,11 +1551,6 @@ def _block_structure(weights: Mapping[str, object]) -> tuple[int, int] | None:
     return _records.integer(block[0], 'block_structure'), _records.integer(block[1], 'block_structure')
 
 
-def _code_range(scheme: _WeightScheme) -> tuple[float, float]:
-    return ((-E4M3_MAX, E4M3_MAX) if scheme.kind == 'float'
-            else (-(1 << (scheme.bits - 1)), (1 << (scheme.bits - 1)) - 1))
-
-
 @overload
 def _per_input(values: np.ndarray, scheme: _WeightScheme, shape: tuple[int, int],
                order: np.ndarray | None) -> np.ndarray: ...
@@ -1642,11 +1645,6 @@ def _ct_zero(scheme: _WeightScheme, tensors: Mapping[str, Stored], name: str,
     return zero
 
 
-def _ct_order(tensors: Mapping[str, Stored], name: str) -> Stored | None:
-    order = tensors.get(name.removesuffix('.weight') + CT_PARTS['order'])
-    return None if order is None else unread.held(order)
-
-
 @overload
 def _nvfp4_scales(scheme: _WeightScheme, scales: np.ndarray, overall: np.ndarray,
                   shape: tuple[int, int]) -> np.ndarray: ...
@@ -1682,7 +1680,8 @@ def _ct_decode(tensors: Mapping[str, Stored], name: str, *, scheme: _WeightSchem
     codes = _ct_codes(scheme, tensors, name)
     shape = (codes.shape[0], codes.shape[1])
     scales = unread.held(tensors[_ct_parts(scheme, name)['scale']])
-    order = _ct_order(tensors, name)
+    stored = tensors.get(name.removesuffix('.weight') + CT_PARTS['order'])
+    order = None if stored is None else unread.held(stored)
     zero = _ct_zero(scheme, tensors, name, shape)
     zeros = zero if isinstance(zero, int) else _per_input(zero, scheme, shape, order)
     return _scaled_product(codes, zeros, unread.held(_per_input(scales, scheme, shape, order)))
@@ -1724,7 +1723,8 @@ def _ct_encode(name: str, weight: np.ndarray, *, scheme: _WeightScheme,
             / _per_input(scales, scheme, shape, order).astype(np.float32)).astype(dtype)
     if not isinstance(zeros, int):
         over = (over.astype(np.float32) + zeros.astype(np.float32)).astype(dtype)
-    low, high = _code_range(scheme)
+    low, high = ((-E4M3_MAX, E4M3_MAX) if scheme.kind == 'float'
+                 else (-(1 << (scheme.bits - 1)), (1 << (scheme.bits - 1)) - 1))
     clamped = np.clip(over.astype(np.float32), low, high)
     if order is not None:
         out[order_name] = order
@@ -2132,27 +2132,13 @@ def _encode_inkling2(name: str, weight: np.ndarray, *, grid: Mapping[str, Stored
         raise ValueError(f"{name}: its load recorded no dtype it decoded the bank into, which a value left "
                          "as loaded is told apart in")
     given = np.asarray(weight)
-    # A bank served packed (None) reaches the export decoded exactly in float32
-    # (`quantization.packed_values`).
-    kept_as = np.dtype(np.float32 if loaded[name] is None else loaded[name])
-    # Both sides held exactly in one dtype: float64 where either is, else float32, which holds bfloat16's,
-    # float16's and float32's values alike (NumPy joins no two 16-bit floats); no copy where they match.
-    common = np.dtype(np.float64 if np.float64 in (kept_as, given.dtype) else np.float32)
-
-    bits = np.dtype(f"uint{8 * common.itemsize}")
-
-    def unchanged(decoded) -> np.ndarray:
-        # Each value as given against its code's decode as the load kept it, bit for bit in the one dtype: a
-        # zero's sign and a NaN's payload (an E8M0 0xff scale's group decodes to NaN) among them.
-        as_loaded = np.asarray(decoded, np.float32).astype(kept_as, copy=False).astype(common, copy=False)
-        return as_loaded.view(bits) == given.astype(common, copy=False).view(bits)
-
     if grid is not None and name + "_amax" in grid:
         scale, amax, denominator, original = _gridded(
             grid, name, (name + "_scale", name + "_amax", name + "_outer_scale_denominator", name))
         stored = np.asarray(_bytes(original, _CODE_DTYPES))
-        kept = unchanged(_decode_inkling2({name: original, name + "_scale": scale, name + "_amax": amax,
-                                           name + "_outer_scale_denominator": denominator}, name))
+        decoded = _decode_inkling2({name: original, name + "_scale": scale, name + "_amax": amax,
+                                    name + "_outer_scale_denominator": denominator}, name)
+        kept = _as_loaded(decoded, given, loaded[name])
         packed = stored
         if not kept.all():
             factor = (np.asarray(amax, np.float32) / np.asarray(denominator, np.float32)).astype(np.float64)
@@ -2175,7 +2161,8 @@ def _encode_inkling2(name: str, weight: np.ndarray, *, grid: Mapping[str, Stored
         return {name: packed.view(np.asarray(original).dtype), name + "_scale": np.asarray(scale),
                 name + "_amax": np.asarray(amax), name + "_outer_scale_denominator": np.asarray(denominator)}
     exponents, original = _gridded(grid, name, (name + "_scale", name))
-    kept = unchanged(_decode_inkling2({name: original, name + "_scale": exponents}, name))
+    decoded = _decode_inkling2({name: original, name + "_scale": exponents}, name)
+    kept = _as_loaded(decoded, given, loaded[name])
     codes = np.asarray(original).view(np.uint8)
     if not kept.all():
         # A group whose E8M0 scale is 0xff decodes every code of it to NaN, so no other value is one any code
