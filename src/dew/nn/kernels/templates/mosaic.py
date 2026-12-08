@@ -58,7 +58,7 @@ from dew.nn.kernels.templates import (
 )
 from dew.nn.kernels.templates.cost import Stated
 from dew.nn.kernels.templates.product import Support
-from dew.nn.kernels.templates.rings import CLUSTER, Ref, besides, drain, loaded_once, released_once
+from dew.nn.kernels.templates.rings import CLUSTER, Ref, besides, drain, loaded_once, produced, released_once
 from dew.nn.kernels.templates.stores import Output, column_spans, written
 from dew.telemetry.instrumentation import MODEL_FLOPS
 
@@ -1780,7 +1780,7 @@ class Transport[Allocated, Opened](abc.ABC):
                              "differ: each role its launch was sized by runs its own body")
         schedule = self.role_schedule(consumers, floor, joined)
         # The producer and the issuer one unit each, of no index (`handoffs.Schedule.run`'s).
-        units = {"producer": producer, "issuer": issuer}
+        units = {"producer": produced(producer), "issuer": issuer}
         bodies = {"consumer": consumer, **bodies,
                   **{name: lambda index, body=body: body() for name, body in units.items()}}
         return schedule.run(exclusive=exclusive, static="consumer" if static_consumers else None,
@@ -1798,7 +1798,7 @@ class Transport[Allocated, Opened](abc.ABC):
     def streams(self, blocks: dict, stages: int, consumers: int,
                 multicast: tuple[str, ...] = (), swizzles: dict[str, int] | None = None,
                 copies: dict[str, int] | None = None, gathered: tuple[str, ...] = (),
-                joined: tuple[str, ...] = ()) -> Allocated:
+                joined: tuple[str, ...] = (), depths: dict[str, int] | None = None) -> Allocated:
         """The scoped allocations of a stream of each `blocks[name]` `(shape, dtype)` in `stages` slots read
         by `consumers` (`opened` once scoped), each stream `multicast` names one the programs of a cluster
         share, loaded once between them (`kernel`'s `cluster`), each `swizzles` names staged at its swizzle
@@ -1807,7 +1807,7 @@ class Transport[Allocated, Opened](abc.ABC):
         family that gathers rows alone, `gathers_rows`), and the streams `joined` names one barrier pair
         between them where a family's producer loads them by TMA a step at a time (`rings.joined`: sm90's);
         a family loading otherwise (cp.async's, a TPU's DMAs, tcgen05's rings its products release) holds a
-        pair a stream."""
+        pair a stream; a stream `depths` names in that many slots instead (sm90's, else `rings.one_depth`)."""
 
     @abc.abstractmethod
     def opened(self, allocated: Allocated, views: dict | None = None) -> Opened:

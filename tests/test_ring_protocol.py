@@ -97,7 +97,7 @@ def walked(stages: int, consumers: int, tiles: tuple, in_flight: int, unrolled: 
            streams: tuple = ("a",), pingpong: bool = False, empty_active: bool = False, joined: bool = False,
            among: bool = False, once: bool = False, fed: bool = False, split: int | None = None,
            products: bool = False, rewritten: bool = False, ahead: bool = False, fenced: bool = True,
-           deferred: bool = False):
+           deferred: bool = False, depths: tuple = ()):
     """The ring family's persistent walk at the configuration over a ring of each of `streams`, each step
     reading its slot of each, its two consumers taking alternate tiles whole where `pingpong` (each slot
     released by its tile's owner alone), a tile of no steps active where `empty_active` (its turn taken, its
@@ -114,8 +114,9 @@ def walked(stages: int, consumers: int, tiles: tuple, in_flight: int, unrolled: 
     product runs, each write fenced by `plgpu.commit_smem` where `fenced`, its product reading its own
     rows), and where `deferred` a second product, of its first stream's slot and its last stream's slot of
     the step before, issued at the step's start and the last step's drained after the walk
-    (`RingFamily._walked`'s `deferred`, FlashAttention 3's PV): each warpgroup's program and the barriers'
-    arrivals (`ring_protocol.programs`)."""
+    (`RingFamily._walked`'s `deferred`, FlashAttention 3's PV), each stream `depths` names (pairs of a name
+    and its slots) in a ring of its own depth (`Family.streams`' `depths`): each warpgroup's program and the
+    barriers' arrivals (`ring_protocol.programs`)."""
     family = REWRITING if rewritten else mosaic_sm90.FED if fed else mosaic_sm90.WGMMA
     starts = [sum(tiles[:index]) for index in range(len(tiles))]
     names = streams  # the streams' names, not their allocations' keys (a joined pair's one)
@@ -189,7 +190,8 @@ def walked(stages: int, consumers: int, tiles: tuple, in_flight: int, unrolled: 
                               if rewritten else {}))
 
         ringed = family.streams(dict.fromkeys(streams, (BLOCK, jnp.bfloat16)), stages,
-                                1 if pingpong else consumers, joined=streams if joined else ())
+                                1 if pingpong else consumers, joined=streams if joined else (),
+                                depths=dict(depths))
         family.scoped(scope, streams={"walked": ringed,
                                       "once": family.streams({"o": (BLOCK, jnp.bfloat16)}, 1, consumers)}
                       if once else ringed)
@@ -240,6 +242,60 @@ def test_an_add_waits_only_where_a_store_still_in_flight_may_read_its_buffer(chu
     threads, arrivals = programs(kernel, threads=1)
     assert sum(event.kind == "store_wait" for event in threads[0]) == 2 * waits + 1
     assert explore(threads, arrivals) > 0
+
+
+DEEPER = [{**case, "depths": (("b", shallow),)} for case in ring_protocol.configurations(
+    stages=(2, 3, 4), consumers=(1, 2), tiles=((3,), (2, 0, 3)), in_flight=(0, 1), unrolled=(False, True))
+    for shallow in (1, 2) if case["stages"] % shallow == 0 and case["in_flight"] < shallow < case["stages"]]
+"""Two rings of two depths in one walk: the first `stages` deep, the second as deep as its depth (one, or
+two where the first's slots are four), a divisor of the first's (`rings.rotation`), fewer steps' products in
+flight past a step than the shallower's slots."""
+
+
+def _deeper_id(case: dict) -> str:
+    stepping = 'unrolled' if case['unrolled'] else 'stepped'
+    return (f"stages{case['stages']}-b{case['depths'][0][1]}-consumers{case['consumers']}"
+            f"-tiles{case['tiles']}-inflight{case['in_flight']}-{stepping}")
+
+
+@pytest.mark.parametrize("products", [False, True], ids=["read", "products"])
+@pytest.mark.parametrize("case", DEEPER, ids=[_deeper_id(c) for c in DEEPER])
+def test_a_walk_over_rings_of_two_depths_holds_every_property_in_every_interleaving(case, products):
+    """A walk over two rings, the second shallower (`Family.streams`' `depths`: an attention backward's
+    gradients' cotangents one deep beside its queries two), each consumer reading its slot of each or taking
+    a warpgroup product of them and each ring turned at its own depth (`rings.Turn.within`), its producer
+    loading each at its own: every interleaving explored, each property held (no read before its load lands,
+    no refill before every consumer has read it), the producer loading every step of each."""
+    threads, arrivals = walked(**case, streams=STREAMS, products=products)
+    producer = threads[-1]
+    assert sum(event.kind == "load" for event in producer) == len(STREAMS) * sum(case["tiles"])
+    assert explore(threads, arrivals) > 0
+
+
+HELD_TWO = list(ring_protocol.configurations(
+    stages=(4,), consumers=(1, 2), tiles=((3,), (2, 0, 3)), in_flight=(0,), unrolled=(False, True)))
+"""A walk four deep beside two holding two steps' slots of a stream: one read ahead (the deeper) or deferred
+(the shallower, two deep)."""
+
+
+@pytest.mark.parametrize("form", ["ahead", "deferred"])
+@pytest.mark.parametrize("case", HELD_TWO, ids=[
+    f"consumers{c['consumers']}-tiles{c['tiles']}-{'unrolled' if c['unrolled'] else 'stepped'}"
+    for c in HELD_TWO])
+def test_a_walk_holding_two_steps_of_a_stream_over_rings_of_two_depths_holds_every_property(case, form):
+    """Rings four and two deep in one walk, its consumers rewriting their rows of the deeper's next slot a
+    step ahead (`reads_ahead`) or deferring a product of the shallower's slot of the step before to the next
+    step (`deferred`, FlashAttention 3's PV): every interleaving explored, each property held."""
+    threads, arrivals = walked(**case, streams=STREAMS, depths=(("b", 2),), **{form: True})
+    assert explore(threads, arrivals) > 0
+
+
+def test_a_walk_deferring_a_one_deep_stream_is_refused():
+    """A deferred stream's ring one deep beside a deeper one: the step's slot of it held for the next step's
+    product is the one its producer refills for that step, so the walk is refused as it traces
+    (`RingFamily.walk`) rather than waiting forever."""
+    with pytest.raises(ValueError):
+        walked(2, 1, (3,), 0, unrolled=False, streams=STREAMS, depths=(("b", 1),), deferred=True)
 
 
 def test_a_rewrite_published_before_its_write_is_caught():

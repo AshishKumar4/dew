@@ -218,3 +218,25 @@ def cached_runs(ci, root: Path, monkeypatch, cache_worker) -> Callable[[], int]:
         return len((root / "runs").read_text())
 
     return run
+
+
+def cached_cgroup_checkout(
+    ci, root: Path, monkeypatch, cache_worker, files: dict[str, str],
+    *, cgroup: dict[str, str] | None = None,
+) -> tuple[Path, Path | None]:
+    """Write `files`, open a cached checkout pinned to Intel family 6 model 143 with `ci.READ_TOKEN`
+    set, and optionally populate `DEW_CGROUP_ROOT` with `cgroup`."""
+    written(root, files)
+    out = cached_checkout(ci, root, monkeypatch, cache_worker)
+    config = json.loads((ROOT / ".armada.json").read_text())
+    config["task"]["cpu"] = {"vendor": "GenuineIntel", "family": 6, "model": 143}
+    Path(".armada.json").write_text(json.dumps(config))
+    monkeypatch.setenv(ci.READ_TOKEN, "token")
+    if cgroup is None:
+        return out, None
+    parent = root / ".cgroup"
+    parent.mkdir()
+    monkeypatch.setenv("DEW_CGROUP_ROOT", str(parent))
+    for name, text in cgroup.items():
+        (parent / name).write_text(text)
+    return out, parent

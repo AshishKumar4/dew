@@ -363,3 +363,42 @@ def test_a_file_whose_followed_child_opened_a_checkout_file_to_write_says_so(tmp
     (children / "1.log").write_text("owner\ttests/a.py\nbegan\t0\nfile\tsrc/b.py\nended\t1\nclosed\t1\n")
     record = followed.recorded(log)["tests/a.py"]
     assert record["depends"] == ["src/b.py", "tests/a.py"] and record["why"] is None
+
+
+def test_read_only_mount_hardlink_ctime_bump_does_not_mark_fixture_written(tmp_path, monkeypatch):
+    """Sibling hardlinks into a read-only fixture mount advance st_ctime_ns via st_nlink without
+    modifying the file; watched.changed must ignore ctime-only shifts on ST_RDONLY mounts while
+    still catching ctime-only writes (mtime rollback) on writable directories."""
+    import os
+    import time
+    from types import SimpleNamespace
+
+    watched = load("watched", "tools/armada")
+    checkout = tmp_path / "checkout"
+    fetched = checkout / "tests/fixtures/fetched"
+    fetched.mkdir(parents=True)
+    payload = fetched / ("a" * 64 + ".npz")
+    payload.write_bytes(b"sealed-fixture")
+    writable = checkout / "tests/data.txt"
+    writable.write_bytes(b"before")
+    fetched_id = (fetched.stat().st_dev, fetched.stat().st_ino)
+    real_fstatvfs = os.fstatvfs
+
+    def marked_fstatvfs(fd: int):
+        info = real_fstatvfs(fd)
+        st = os.fstat(fd)
+        if (st.st_dev, st.st_ino) == fetched_id:
+            return SimpleNamespace(f_flag=info.f_flag | os.ST_RDONLY)
+        return info
+
+    monkeypatch.setattr(os, "fstatvfs", marked_fstatvfs)
+    before = watched.stamps(str(checkout), ())
+    before_payload_ctime = payload.stat().st_ctime_ns
+    before_writable_mtime = writable.stat().st_mtime_ns
+    time.sleep(0.02)
+    os.link(payload, tmp_path / "sibling-hardlink.npz")
+    assert payload.stat().st_ctime_ns != before_payload_ctime
+    writable.write_bytes(b"after!")
+    os.utime(writable, ns=(before_writable_mtime, before_writable_mtime))
+    after = watched.stamps(str(checkout), ())
+    assert watched.changed(before, after) == {"tests/data.txt"}
