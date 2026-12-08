@@ -519,7 +519,7 @@ def _tgmm_finished(wg, tile: tuple, summed, store, *, active, family: mosaic.Fam
 def ragged_rows(m: int, *, prologue, k_major: bool) -> bool:
     """Dew: whether `tgmm` takes a depth `m` (its output's rows) that its tile's rows do not divide, its
     last row tile partial (row 2295: GPT-OSS's 2880 divides by no cooperative wgmma tile's 128 rows, so its
-    kernel gradient ran one consumer's 64 x 192 tile, 1.79x Triton's time): its depth's loads past the
+    kernel gradient ran one consumer's 64 x 192 tile, behind Triton's): its depth's loads past the
     rows reading zeros (or padded), each consumer storing only its rows within the depth (`_tgmm_place`),
     in whole multiples of 8 rows a store takes; no prologue (whose side operands follow the depth) and no
     rows-contiguous layout (whose depth is its operands' outer axis, the step-scaled gradient's)."""

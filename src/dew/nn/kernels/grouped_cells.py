@@ -2,9 +2,9 @@
 generation is its cell in `grouped_matmul`'s selector (`grouped_matmul.DECLARED`), and the receipts that
 timed the products holding cells (`MEASURED`, `SCOREBOARDS`), each as Dew's records name it. A cell is a
 generation's, not an instruction family's: one family's generations part in speed against their references
-(mma.sync's A100 forward at 1.000x XLA's dot where an A10's is 1.28x), so a receipt is evidence for the
-generation it ran on alone, and a generation no receipt timed takes the template (a template replaces
-a reference route at parity)."""
+(mma.sync's A100 forward at parity with XLA's dot where an A10's runs behind it), so a receipt is
+evidence for the generation it ran on alone, and a generation no receipt timed takes the template (a
+template replaces a reference route at parity)."""
 
 import dataclasses
 import enum
@@ -262,7 +262,7 @@ class Scoreboard(NamedTuple):
         """Whether the template at `projection` making `made` is at parity with XLA's dot: its median over
         XLA's within `generation.PARITY` and its program's temporaries (its workspace among them) no more
         than XLA's, both measured. Overlapping rounds are no parity of their own: a retime's 25 rounds
-        overlapped at a GH200's Qwen3-32B qkv kernel gradient whose median ran 1.072x XLA's, a loss past 5%
+        overlapped at a GH200's Qwen3-32B qkv kernel gradient whose median ran behind XLA's past parity
         (kernel-templates.md §7)."""
         template, reference, (held, theirs) = self.times[made][projection]
         return template[1] <= generation.PARITY * reference[1] and held <= theirs
@@ -624,7 +624,7 @@ class Together(NamedTuple):
 
 QKV_4B_SHORT = (('chained', 2560, (1024, 1024, 8192)),)
 """Qwen3.5-4B's query, key and value chained input gradient, where its receipt measured the template behind
-XLA at 1 x 2048 (1.32x; rows 9665, 9768, 10151)."""
+XLA at 1 x 2048 (rows 9665, 9768, 10151)."""
 
 TOGETHER = (
     Together('sm90', Made.INPUT_GRADIENT, Timed(frozenset(QKV_4B_SHORT), 2048, 2048), 'apart',
