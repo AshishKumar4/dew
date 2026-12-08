@@ -9,10 +9,10 @@ operands it deduplicates: one parameter for both aliased operands, which copy in
 both outputs, so dK and dV both held dK + dV. A backward alone in its own program is not wrapped, so the
 Mosaic backward's own cells (called with the residuals as arguments) never saw it. The dK/dV launch's hook
 gradients
-(`attention_mosaic_backward._dkv_launched`) are such refs too: two key parameters, or two tile parameters,
-of one shape were one buffer alike, which the kernel matrix's bias cells hold (tests/attention_matrix.py:
-two key or two tile parameters, the route's training step). The route's training steps through the one
-launch on an H100, on par with the reference path's (check 1), hold the rest.
+(`attention_mosaic_dkv._dkv_launched`) are such refs too: two key parameters, or two tile parameters, of one
+shape were one buffer alike, which the kernel matrix's bias cells hold (tests/attention_matrix.py: two key
+or two tile parameters, the route's training step). The route's training steps through the one launch on an
+H100, on par with the reference path's (check 1), hold the rest.
 """
 
 import jax

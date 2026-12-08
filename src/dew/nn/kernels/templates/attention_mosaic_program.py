@@ -388,7 +388,7 @@ class BackwardTiles:
     step from the call's own in its consumers' shared memory, where a stream of them beside the call's
     passes the block (width 256's)."""
     shared_keys: bool = False
-    """Whether the fused launch's consumers share one key block (`attention_mosaic_fused._coop_launch`):
+    """Whether the fused launch's consumers share one key block (`attention_mosaic_coop._coop_launch`):
     each forms the logits of its share of the keys and holds its share of the head's columns of dK, dV and
     dQ, where a consumer's own keys' whole dK and dV sums pass its registers (width 256's)."""
     narrow: bool = False
@@ -1386,7 +1386,7 @@ class TileWalk(NamedTuple):
     program's holders reads (`common`: `Family.walk_own` on a layout whose consumers feed their rings, a
     shared dQ's or staged logits' dK/dV walk), a tile its own does not see masked whole; and the consumers
     that take each of its steps together, each its share of the tile (`sharing`: the fused backward's over
-    shared keys, `attention_mosaic_fused._coop_launch`, its consumers each a share of the key block's
+    shared keys, `attention_mosaic_coop`, its consumers each a share of the key block's
     columns); and the contiguous slices a tile's walk is split into, a program each (`splits`,
     `_Program._sliced`)."""
 

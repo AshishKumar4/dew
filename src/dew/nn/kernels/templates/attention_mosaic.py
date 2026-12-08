@@ -56,15 +56,8 @@ from dew.nn.kernels.templates.attention import (
     walked_initial,
 )
 from dew.nn.kernels.templates.attention_launch import AttentionLaunch
-from dew.nn.kernels.templates.attention_mosaic_backward import (
-    DQ_KERNEL,
-    _dkv_allocations,
-    _dkv_sibling_scope,
-    _dkv_summed_allocations,
-    _dq_allocations,
-    dq_halves,
-    launch_gradients,
-)
+from dew.nn.kernels.templates.attention_mosaic_backward import launch_gradients
+from dew.nn.kernels.templates.attention_mosaic_coop import _coop_allocations
 from dew.nn.kernels.templates.attention_mosaic_derivation import (
     WARPGROUP_WARPS,
     _band_held,
@@ -88,6 +81,13 @@ from dew.nn.kernels.templates.attention_mosaic_derivation import (
     ranks,
     shared_candidates,
 )
+from dew.nn.kernels.templates.attention_mosaic_dkv import (
+    _dkv_allocations,
+    _dkv_sibling_scope,
+    _dkv_summed_allocations,
+    dq_halves,
+)
+from dew.nn.kernels.templates.attention_mosaic_dq import DQ_KERNEL, _dq_allocations
 from dew.nn.kernels.templates.attention_mosaic_forward import (
     NATURAL_NAME,
     SplitOutput,
@@ -106,7 +106,6 @@ from dew.nn.kernels.templates.attention_mosaic_forward import (
     scaled_forward,
 )
 from dew.nn.kernels.templates.attention_mosaic_fused import (
-    _coop_allocations,
     dq_summed,
     fused_reduces,
     fused_staging,
@@ -1718,9 +1717,8 @@ class MosaicBackward(_Mainloop[BackwardTiles]):
         # head widths, its dK/dV program queries first on the dQ launch's layout or keys first on
         # one whose consumers share a key block (`split_queries`), each consumer's share of a slot's queries
         # a warpgroup MMA's rows (dQ's product's M). A score hook's and an initial state's only
-        # queries first (at width 256 its consumers sharing a key block,
-        # `attention_mosaic_fused._coop_launch`), and a hook of no parameters, whose gradients no launch
-        # writes (Gemma 2's softcap, FlashAttention 3's);
+        # queries first (at width 256 its consumers sharing a key block, `attention_mosaic_coop`), and a
+        # hook of no parameters, whose gradients no launch writes (Gemma 2's softcap, FlashAttention 3's);
         # the state's (gpt-oss's sinks) the first pass's D and the keys' share of the weights give
         # (`gradient.split_mass`), its weights' denominator the forward's. A dropping call's only queries
         # first, each consumer its own keys and its own draw, under the dropping call's D (FlashAttention

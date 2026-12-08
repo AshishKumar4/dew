@@ -573,7 +573,7 @@ def backward_registers(family: mosaic.Family, config: BackwardTiles, width: int,
     if family.places_on_role:
         # A compute warpgroup of a walk whose products a role issues (`placed.Tcgen05Walked`): its resident
         # side's row a thread (keys first a key, queries first a query), a part of a step's walked tile at
-        # once (`attention_mosaic_backward.PART`), its scores and their cotangents
+        # once (`attention_mosaic_scores.PART`), its scores and their cotangents
         # read from tensor memory fp32 beside their statistics (keys first every thread the part's whole, a
         # column's layout; queries first its row's, carried with its rows' sums) and its weights and score
         # cotangents formed fp32 (its kept sums in tensor memory, not its registers).
@@ -588,15 +588,15 @@ def backward_registers(family: mosaic.Family, config: BackwardTiles, width: int,
         return _dq_registers(family, config, width, value_width, dtype, products, held, vectors,
                              accurate=accurate, slopes=slopes)
     if config.shared_keys:
-        # Shared keys (`attention_mosaic_fused._coop_launch`): a consumer's share of the head's columns of dK
-        # and dV carried, beside a step's two products over its share of the keys and its share of the dQ
-        # tile, its statistics row vectors.
+        # Shared keys (`attention_mosaic_coop`): a consumer's share of the head's columns of dK and dV
+        # carried, beside a step's two products over its share of the keys and its share of the dQ tile,
+        # its statistics row vectors.
         share = config.consumers
         carried = [(block_k, width // share, jnp.float32), (block_k, value_width // share, jnp.float32)]
         products = [(block_q, block_k // share, jnp.float32)] * 2 + [(block_q, block_k // share, jnp.int8)]
         if jnp.dtype(dtype) == jnp.dtype(jnp.float16):
-            # fp16's operands as two parts at the running scale (`attention_mosaic_fused._coop_sixteen_step`):
-            # an operand's scaled tile and both its parts beside the products.
+            # fp16's operands as two parts at the running scale (`attention_mosaic_coop._sixteen_step`): an
+            # operand's scaled tile and both its parts beside the products.
             products += [(block_q, block_k // share, jnp.float32), *[(block_q, block_k // share, dtype)] * 2]
         statistics = len(STATISTICS) * family.row_registers(block_q, jnp.float32)
         # A score hook's slopes held beside both products to its pullback (as the fused launch's below).
@@ -660,8 +660,8 @@ def _keys_first_registers(family: mosaic.Family, config: BackwardTiles, width: i
     added = [[step[0], (queries, width, jnp.float32)]] if config.fused else []
     # Its products' fragments where they read registers (`_products`), keys first: the logits' and the
     # output cotangents' of the keys against the queries over the whole head, which every column share
-    # recomputes (`attention_mosaic_backward._dkv_step`'s products read the slots whole), then dV's and dK's
-    # of the weights and the score cotangents in registers, its share of their columns.
+    # recomputes (`attention_mosaic_dkv`'s products read the slots whole), then dV's and dK's of the weights
+    # and the score cotangents in registers, its share of their columns.
     weights = (block_k, queries, dtype)
     columns = config.columns
     dq_product = (resources.Product(queries, block_k, width,

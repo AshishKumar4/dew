@@ -269,7 +269,7 @@ def test_split_queries_dkv_budgets_post_walk_sum_scope_as_sibling_maximum():
     budgets it as a sibling maximum of the walk's allocation rather than ignoring it or adding it to the
     walk."""
     from dew.nn.kernels.templates import across, resources
-    from dew.nn.kernels.templates.attention_mosaic_backward import _dkv_allocations
+    from dew.nn.kernels.templates.attention_mosaic_dkv import _dkv_allocations
     from dew.nn.kernels.templates.attention_mosaic_program import BackwardTiles, bundle_of, launch_scope
 
     q = jax.ShapeDtypeStruct((1, 4096, 16, 64), jnp.bfloat16)
@@ -303,8 +303,8 @@ def test_backward_price_work_keys_on_typed_operand_signature():
     change beyond `(shape, dtype)` (such as `weak_type`) re-traces instead of returning a stale launch
     work record (row 15913)."""
     from dew.nn.kernels import tuning
-    from dew.nn.kernels.templates.attention_mosaic_backward import DQ_KERNEL
     from dew.nn.kernels.templates.attention_mosaic_derivation import backward_price_work
+    from dew.nn.kernels.templates.attention_mosaic_dq import DQ_KERNEL
 
     q = jax.ShapeDtypeStruct((1, 2048, 8, 64), jnp.bfloat16)
     k = jax.ShapeDtypeStruct((1, 2048, 2, 64), jnp.bfloat16)

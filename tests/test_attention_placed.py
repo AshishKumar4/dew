@@ -402,8 +402,8 @@ def test_the_walked_backward_at_width_256_holds_check_1_interpreted(call):
 def test_a_fused_walks_dq_ring_and_its_reducer_hold_every_property_in_every_interleaving(call):
     """The fused keys-first dK/dV launch on a B200 (`KEYS_TILES["fused"]` at width 64: each compute
     warpgroup's step's dQ filled a slot at a time into its ring, which its reducer warp's TMA adds read, a
-    slot's fill and free a barrier's phase each, `attention_mosaic_backward._PlacedDq`), traced as a B200
-    builds it over 128 keys and two query steps, the full call's and the causal's (whose program walks fewer):
+    slot's fill and free a barrier's phase each, `attention_mosaic_dkv._PlacedDq`), traced as a B200 builds
+    it over 128 keys and two query steps, the full call's and the causal's (whose program walks fewer):
     every interleaving of its compute warpgroups, its load, issuer and two reducer warps and its copies'
     landings explored (`ring_protocol.explore`), no deadlock, every barrier's phase whole and observed, and
     no slot written while an add still reads it. Two query steps, each its dQ's chunks through the two slots
@@ -432,7 +432,7 @@ def test_a_fused_walks_dq_ring_and_its_reducer_hold_every_property_in_every_inte
 @COMPILES_ON_CPU
 def test_a_fused_walk_and_its_dq_reducer_compile_spill_free_on_a_b200():
     """The fused keys-first backward (`KEYS_TILES["fused"]`: its dQ rings drained by their reducer warps' TMA
-    adds, `attention_mosaic_backward._PlacedDq`) at widths 64 and 128 over 512 causal tokens, four query heads
+    adds, `attention_mosaic_dkv._PlacedDq`) at widths 64 and 128 over 512 causal tokens, four query heads
     over two, compiled by ptxas for a compile-only B200: its launch lowers, the reducer's barrier waits,
     adds and arrivals among it, and spills nothing (`mosaic_failures`)."""
     from fla_gdn_support import KernelCase

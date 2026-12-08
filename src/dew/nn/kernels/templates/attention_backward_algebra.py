@@ -93,7 +93,8 @@ def softmax_cotangents(logits, products, peak, total, anchor, delta, keep=None, 
     cotangents = scored()
     if keep is not None:
         # Guard against fp32 overflow in `(dP - c) - (D - c)` on dropped rows by retrying at 1/4 scale.
-        cotangents = jnp.where(algebra.finite(cotangents), cotangents, scored(0.25) * 4.0)
+        quartered = scored(0.25)
+        cotangents = jnp.where(algebra.finite(cotangents), cotangents, quartered * 4.0)
     return e, weights, gradient.where_seen(seen, cotangents, 0.0)
 
 @functools.cache
