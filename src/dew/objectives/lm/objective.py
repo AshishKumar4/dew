@@ -217,11 +217,6 @@ def _check_reads(model: nn.Module) -> None:
     refuse_without_logits(model, "LMObjective")
 
 
-def _streamed_depths(model: nn.Module) -> bool:
-    """Say whether the prediction depths carry their own residual streams (`DecoderTraining`)."""
-    return isinstance(model, DecoderTraining) and model.mtp_hyper_connections is not None
-
-
 def _check_terms(model: nn.Module, *, mtp_weight: float | None, z_loss: float) -> None:
     """Refuse a weight the term it scales cannot carry.
 
@@ -1057,7 +1052,8 @@ class TokenScorer(HeadedObjective[Ratio | RoutedStatistics, Variables]):
                 replay["routed"] = jnp.asarray(covered, bool)[:, :-finals]
         collections = [name for name, asked in ((ROUTER_COLLECTION, routing), (QK, qk_stats),
                        (INDEXER_COLLECTION, indexer), (INSPECTED, watched), (NVFP4_AMAX, amax)) if asked]
-        stream_depth = depths and _streamed_depths(self.model)
+        stream_depth = depths and isinstance(self.model, DecoderTraining) and (
+            self.model.mtp_hyper_connections is not None)
         opened = [*collections, *(['prediction_inputs'] if stream_depth else []), *([EXITS] if exits else [])]
         adaptation = self.adaptation
         if adaptation is not None and adaptation.layers:
@@ -1176,7 +1172,8 @@ class TokenScorer(HeadedObjective[Ratio | RoutedStatistics, Variables]):
         from d on, a filled row's (`rows`) at nothing, through the fused head where `table` is given."""
         scores = []
         for depth, state in enumerate(states, start=1):
-            depth_weights = self._depth_weights(prepared, roles, dtype, depth)
+            depth_weights = self._scored(jnp, prepared.tokens, prepared.token_fields, roles, depth)
+            depth_weights = depth_weights.astype(dtype)
             if rows is not None:
                 depth_weights = jnp.where(rows[:, None] > 0, depth_weights, 0)
             depth_total = None
@@ -1219,11 +1216,6 @@ class TokenScorer(HeadedObjective[Ratio | RoutedStatistics, Variables]):
                 f"{tuple(prepared.tokens.shape)} ids; the roles align with the input "
                 "tokens, one per token")
         return self._scored(jnp, prepared.tokens, prepared.token_fields, roles).astype(dtype)
-
-    def _depth_weights(self, prepared, roles, dtype, depth: int):
-        """Weight the targets one prediction depth scores: depth d's state at
-        p scores the target d further out (`scored_targets`)."""
-        return self._scored(jnp, prepared.tokens, prepared.token_fields, roles, depth).astype(dtype)
 
     def _scored(self, xp, tokens, fields, roles, depth: int = 0):
         """The targets this objective scores at `depth` (`scored_targets`), its `loss_role`'s alone,
@@ -1399,11 +1391,6 @@ class TokenScorer(HeadedObjective[Ratio | RoutedStatistics, Variables]):
             return tokens, np.concatenate([asked, drawn], axis=1), ids[0][asked[0]]
 
         return text_preview("LM preview", setup, generate, None if settings is None else settings.decode)
-
-
-def _steps_in_context(model) -> bool:
-    """Whether `model` holds a level an objective steps in context (`SteppedInContext`)."""
-    return isinstance(model, SteppedInContext) and model.in_context
 
 
 class LMObjective(TokenScorer):
@@ -1601,7 +1588,7 @@ class LMObjective(TokenScorer):
             if adaptation.layers and not isinstance(stepped, SteppedFeedForward):
                 raise ValueError("adaptation steps the decoder's own feed-forward blocks, which this model "
                                  "does not name (`SteppedFeedForward`)")
-            if not adaptation.layers and not _steps_in_context(self.model):
+            if not adaptation.layers and not (isinstance(stepped, SteppedInContext) and stepped.in_context):
                 raise ValueError("adaptation steps a continuum level, which this model does not have "
                                  "(CausalTransformer.continuum, `SteppedInContext`)")
         self.adaptation = adaptation

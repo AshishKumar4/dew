@@ -291,14 +291,8 @@ def _muon_groups(learning_rate, weight_decay=0.0, adam_weight_decay=None, *, ns_
     NorMuon's neuron-wise normalization of the orthogonal update at that second-moment decay
     (`scale_by_neuron_norm`).
 
-    Its Newton-Schulz runs once an update, whatever its microbatches: a Qwen3.5-4B decision fine-tune on
-    one H100 takes each accumulating microbatch of 8192 tokens about as AdamW does (471 ms against 469)
-    and its update's in 860 ms against AdamW's 516 (the bfloat16 iteration), so an update of eight
-    microbatches, 65,536 tokens, takes about 4156 ms against 3797, 9.4% over AdamW, and one of 32,
-    262,144 tokens, 15,529 against 15,145, 2.5%; at 8192 tokens, one microbatch an update, 844 ms against
-    495 (1.71x), the iteration undivided (node jobs LR-h100-muon-2752c at 699d038ca and
-    LR-h100-muon-262144 at 8ac4afe5d; `ns_operands` holds each precision's; ledger 2637, 2685, 2752). A
-    state partitioned over devices (FSDP) is untimed."""
+    Its Newton-Schulz runs once an update, whatever its microbatches, so an update that accumulates more of
+    them amortizes that work over more tokens (rows 2637, 2685, 2752; `ns_operands` holds each precision's)."""
     def labels(params):
         return jax.tree.map(lambda numbers: "adam" if numbers is None else "muon",
                             muon_weight_dimension_numbers(params), is_leaf=muon_leaf)
@@ -558,28 +552,6 @@ def _rescaled(stepped: jax.Array, columns: jax.Array) -> jax.Array:
     return (stepped.astype(at_least_fp32(stepped.dtype)) * columns).astype(stepped.dtype)
 
 
-def _mla_query_gamma(scale: jax.Array, nope: jax.Array, width: int) -> jax.Array:
-    """Build the per-head rescale for a latent query projection.
-
-    Returns `[heads, width]`. The no-positional-embedding slice takes
-    `sqrt(scale)`, because query and key each carry half the clip; the rotary
-    slice takes the full `scale`, since no key rescales with it. `nope` stays
-    a traced value, so only the shape is static."""
-    is_nope = jnp.arange(width)[None, :] < nope
-    return jnp.where(is_nope, jnp.sqrt(scale)[:, None], scale[:, None])
-
-
-def _mla_key_gamma(scale: jax.Array, nope: jax.Array, width: int) -> jax.Array:
-    """Build the per-head rescale for a latent key and value projection.
-
-    Returns `[heads, width]`. The no-positional-embedding slice takes
-    `sqrt(scale)`, half the clip; the value slice keeps 1.0, since no logit
-    passes through it."""
-    is_nope = jnp.arange(width)[None, :] < nope
-    return jnp.where(is_nope, jnp.sqrt(scale)[:, None],
-                     jnp.ones((), scale.dtype))
-
-
 def _qk_normed(params) -> set[tuple[str, ...]]:
     """The layers whose parameters hold a query or key norm (`q_norm`,
     `k_norm`), read off the tree's paths, a stage-local run's as its stored
@@ -721,9 +693,12 @@ def _leaf_rescale(layer: _ClipLayer, maxima: jax.Array, tau) -> jax.Array:
     heads, last, wide = layer.heads, layer.last, layer.wide
     if layer.per_head:
         scale = _clip_scale(maxima.reshape(heads, -1)[:, 0], tau, layer.guard)
-        gamma = (_mla_key_gamma if layer.projection == 'kv_b_proj' else _mla_query_gamma)(
-            scale, layer.latent(), last // heads)
-        return _columns(gamma, heads, last, wide)
+        # Each head's no-positional-embedding slice takes sqrt(scale), query and key each carrying half the
+        # clip; a query's rotary slice the whole scale, since no key rescales with it, and a key's value
+        # slice 1, since no logit passes through it. The slice's width stays traced (`latent`).
+        rest = jnp.ones((), scale.dtype) if layer.projection == 'kv_b_proj' else scale[:, None]
+        nope = jnp.arange(last // heads)[None, :] < layer.latent()
+        return _columns(jnp.where(nope, jnp.sqrt(scale)[:, None], rest), heads, last, wide)
     if layer.projection in ('q_proj', 'q_b_proj'):
         groups, _, head_dim = layer.grouped()
         largest = jax.ops.segment_max(maxima.reshape(heads, -1)[:, 0], groups, num_segments=heads)
@@ -787,8 +762,11 @@ def scale_by_qk_clip(tau: float = 100.0) -> optax.GradientTransformationExtraArg
         raise ValueError(f"the clip threshold bounds positive logits, got {tau}")
 
     def init_fn(params) -> QKClipState:
-        return QKClipState(jnp.zeros([], jnp.int32), _rescales(params, None, tau, None),
-                           _unpooled(params))
+        # No maxima pooled yet: a zero column of each query and key leaf clips nothing (`_clip_scale`), so a
+        # logit's largest taken with it rescales as itself, bit for bit, and the state stays finite.
+        unpooled = {key: jnp.zeros(param.shape[-1], at_least_fp32(param.dtype))
+                    for key, _, param in _clipped(params)}
+        return QKClipState(jnp.zeros([], jnp.int32), _rescales(params, None, tau, None), unpooled)
 
     def update_fn(updates, state, params=None, qk_stats=None, **extra_args):
         del extra_args
@@ -863,14 +841,6 @@ def _rescales(params, qk_stats, tau, pooled) -> dict[str, jax.Array]:
         clip = _ClipLayer.of(qk_stats, normed, layer, param)
         held[key] = _leaf_rescale(clip, jnp.maximum(pooled[key], _leaf_maxima(clip)), tau)
     return held
-
-
-def _unpooled(params) -> dict[str, jax.Array]:
-    """No maxima pooled yet (`QKClipState.pooled`): zero a column of each query and key leaf, which clips
-    nothing, as no maximum at or below zero does (`_clip_scale`), so a logit's largest taken with it rescales
-    as itself, bit for bit, and the state stays finite, as every checkpointed state must."""
-    return {key: jnp.zeros(param.shape[-1], at_least_fp32(param.dtype))
-            for key, _, param in _clipped(params)}
 
 
 POST_STEP = (QKClipState, BoundsState)
@@ -1091,8 +1061,6 @@ def delta_gradient_descent(learning_rate: float | optax.Schedule) -> optax.Gradi
         return stepped_updates, DeltaState(jnp.asarray(optax.safe_increment(state.updates)))
 
     return optax.GradientTransformationExtraArgs(init_fn, update_fn)
-
-
 
 
 def _coupled_decay(solver: optax.GradientTransformation, weight_decay: float,
@@ -2100,7 +2068,6 @@ optax_factories: Aliases[Callable[..., optax.GradientTransformation], optax.Grad
     "Optax factory", {}, base="optax:GradientTransformation")
 """The Optax factories an `Optax` spec names by import path, each declared to return a gradient transformation
 before it is called, as every import path a record names is (`dew.registry.Aliases`)."""
-
 
 
 def _claims(modules: Sequence[str], leaves: Sequence[str]) -> tuple[str, ...]:

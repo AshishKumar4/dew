@@ -903,7 +903,8 @@ class SegmentLayout(Layout):
         (`QUESTION_KINDS`, `JOINT_KINDS`, `__post_init__`), or the layout's built-in row (`built_in`)."""
         if self.segments is not None:
             return tuple(self.segments)
-        return built_in(self.labels, self.order or ("state_first" if self._state_first else "question_first"))
+        order = self.order or ("state_first" if self.form == "state_first" else "question_first")
+        return built_in(self.labels, order)
 
     @property
     def _unit(self) -> Unit:
@@ -1060,7 +1061,9 @@ class SegmentLayout(Layout):
             characters = 0
         else:
             laid, held, characters = self._cut(built, state_texts, copies, encoder)
-        whole, state_kept = _least_kept(held)
+        # The copy that keeps the least share of its own tokens (the first of equals), so
+        # `Encoded.state_kept < state_tokens` says whether any copy was cut; (0, 0) for a row of none.
+        whole, state_kept = min(held, key=lambda pair: pair[1] / pair[0] if pair[0] else 1.0, default=(0, 0))
         if not held:
             # A row of no State segment holds none of the state: all of it is cut.
             if tokens is None:
@@ -1581,11 +1584,6 @@ class SegmentLayout(Layout):
                 and (self.framing.chat_template is not None or bool(encoder.tokenizer.chat_template)))
 
     @property
-    def _state_first(self) -> bool:
-        """Whether a row starts with the state, before the question; a marker row puts it after."""
-        return self.form == "state_first"
-
-    @property
     def joint(self) -> bool:
         """Whether every question of a request shares one row (the joint form), rather than one row each."""
         return self.form == "joint"
@@ -1882,13 +1880,6 @@ def allocated(lengths: Sequence[int], copies: "Sequence[State]", room: int,
     a copy kept whole (`keep="all"`) all of its `lengths`, whatever its cap, and the others what is
     left, each at most its cap (`caps`, `SegmentLayout._state_caps`)."""
     return share_tokens(lengths, room, caps=list(caps), whole=[copy.keep == "all" for copy in copies])
-
-
-def _least_kept(pairs: Sequence[tuple[int, int]]) -> tuple[int, int]:
-    """Of each copy's tokens and how many it keeps, the copy that keeps the least share of its own
-    (the first of equals), so `Encoded.state_kept < state_tokens` says whether any copy was cut;
-    `(0, 0)` for a row of none."""
-    return min(pairs, key=lambda pair: pair[1] / pair[0] if pair[0] else 1.0, default=(0, 0))
 
 
 def _alike(whole: Sequence[Sequence[int]], kept: Sequence[Sequence[int]]) -> bool:
@@ -2345,7 +2336,6 @@ type RowSegment = (Text | Special | Media | State | Schema | Instructions | Opti
 (`DecisionRunConfig.segments`); each layout refuses the parts it has none of."""
 
 
-
 JOINT_SEGMENTS: tuple[Segment, ...] = (Text("STATE:\n"), Media(), State(), Schema(), Text("\n"))
 """The joint row's user turn as the Laya joint release lays it out: the state's heading, the
 images, the state, the schema, and a line break before the turn's end."""
@@ -2456,7 +2446,6 @@ def default_layout(causal: bool, one_question: bool) -> Layout:
 
 def _begin(specials: Specials) -> list[int]:
     return [] if specials.begin is None else [specials.begin]
-
 
 
 def _parallel(spans: list[tuple[int, int]], length: int) -> tuple[tuple[int, ...], tuple[int, ...]]:

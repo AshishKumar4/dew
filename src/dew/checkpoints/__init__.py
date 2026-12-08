@@ -201,9 +201,8 @@ why its record cannot rebuild it (`Checkpoints.python_run`)."""
 REPLICA_SLICE_BYTES = 1 << 20
 """The least a replica writes of an array whose copies the save's devices hold (Orbax's
 `min_slice_bytes_for_replica_parallel`); a smaller one is written whole by one replica. Orbax's standard
-handler cuts every replicated array across its replicas however small, a slice program each: on eight
-CPU devices an rCM UNet run wrote its frozen teacher in 10.0 s against 2.5 s with slices of at least
-1 MiB, its first save in 11.7 s against 3.6 s, and ran in 119 s against 90 s (row 3512)."""
+handler cuts every replicated array across its replicas however small, a slice program each, which made a
+run's saves several times slower than slices of at least 1 MiB (row 3512)."""
 
 
 def _types() -> ocp.type_handlers.TypeHandlerRegistry:

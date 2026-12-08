@@ -762,13 +762,6 @@ def _own_key(branch: Pipeline) -> int | None:
     return None if branch.name is None else _member_key(_members([branch]), 0)
 
 
-def _keys_shuffles(build: _Build) -> bool:
-    """Whether `build` shuffles its chain by the chain's own name (`_own_key`): from plan version 9, a named
-    chain whose order shuffles at its root; one that shuffles nothing reads alike under any name."""
-    return build.named is not None and any(
-        isinstance(stage, Shuffle) for stage in build.lowering.stages)
-
-
 def _build(branch: Pipeline, read: Read, loading: Loading, *, batch: int, training: bool, seed: int = 0,
            lowering: _Lowering | None = None) -> _Build:
     """The build a reader of a prepared `branch` reads it by, in batches of `batch`: training's, or a
@@ -1176,16 +1169,13 @@ def _compiled(
     (`_held_coordinated`), and how its training read reads, its read chosen by `chooser` (`TrainingRead`)."""
     train, validation, original, build = staged.train, staged.validation, staged.original, staged.build
     counts, validation_counts = staged.counts, staged.validation_counts
-    read, seed, batch, global_order = (
-        build.read,
-        build.seed,
-        build.batch,
-        build.global_order,
-    )
+    read, seed, batch, global_order = build.read, build.seed, build.batch, build.global_order
     sources = [source for _, source in _leaves(original)]
     # The plan of this read, whole: its manifest, its facts, its members' digests, its caches and its rules.
     described = [stage for stage in written(tuple(_steps(original)))
                  if not isinstance(stage, (Workers, Prefetch))]
+    shuffles_named = build.named is not None and any(
+        isinstance(stage, Shuffle) for stage in build.lowering.stages)
     def planned() -> Plan:
         """The plan, its steps described under the field rule in force (`dew.data.plan.described_under`),
         which a position saved under an earlier version is compared with (`Plan.under`)."""
@@ -1195,9 +1185,10 @@ def _compiled(
         return Plan(
             "global" if global_order else "per-share",
             manifest,
-            # A named chain's own key, which its shuffles draw by (`_own_key`), so a position saved under
-            # another name is refused, as another permutation of its records.
-            {"read": read, "seed": seed, **({"named": build.named} if _keys_shuffles(build) else {}),
+            # A named chain's own key, which its shuffles draw by (`_own_key`, plan version 9), so a position
+            # saved under another name is refused, as another permutation of its records; one that shuffles
+            # nothing reads alike under any name.
+            {"read": read, "seed": seed, **({"named": build.named} if shuffles_named else {}),
              **build.lowering.order},
             _derived(train, build),
             cache=_cache_references(original, read),
@@ -1371,7 +1362,8 @@ def _declared(*pipelines: Pipeline) -> _Declared:
             for child in source.pipelines:
                 walk(child, packed=packed, itself=itself)
             return
-        documents = _packed_documents(source)
+        # The most documents a window of a memory read's packed windows holds, None where it packed none.
+        documents = source.segments if isinstance(source, _Memory) else None
         written = _written(source, ())
         itself = itself or any(isinstance(stage, Map) and isinstance(stage.step, LaysOutWindows)
                                for stage in written)
@@ -1429,11 +1421,6 @@ def _floor(pipeline: Pipeline, at: int, pack: Pack) -> int | None:
             return None
         floors.append(len(row[field]) if stating is None else stating.shortest(row, field))
     return max(1, min(floors))
-
-
-def _packed_documents(source: Source) -> int | None:
-    """The most documents a window of a memory read's packed windows holds, None where it packed none."""
-    return source.segments if isinstance(source, _Memory) else None
 
 
 def _held_steps(pipeline: Pipeline) -> tuple[HostStep, ...]:
@@ -1576,16 +1563,6 @@ def _built_phases(source: Phases, staged: Sequence[tuple[_Staged, int | None]],
     return built
 
 
-def _measured_phase(measured: tuple[_TrainingMeasured, ...] | None, index: int, continued: Pipeline,
-                    phases: Sequence[Pipeline], validation: Pipeline | None) -> _TrainingMeasured | None:
-    """The measure among `measured` (each phase's, as `run_widths` read them) that phase `index` binds where
-    it reads its corpora from their start (`continued`, the phase as written) with no validation beside it;
-    None for one continued past an earlier phase, measured as it continues (row 6713: each phase was
-    measured twice, both copies of a memory read held at the start's peak)."""
-    fresh = measured is not None and continued is phases[index] and validation is None
-    return measured[index] if fresh and measured is not None else None
-
-
 def _compile_phases(
     train: Pipeline,
     source: Phases,
@@ -1607,7 +1584,7 @@ def _compile_phases(
 ) -> Loader:
     """`train`'s phases (`source`, its source), each compiled on its own, every phase and the validation
     binding the run's `widths` (`run_widths`), measured over every phase and held chain, one program for them
-    all, a phase binding its measure among `measured` where it may (`_measured_phase`)."""
+    all, a phase binding its measure among `measured` where it may."""
     # In one global order, each corpus by the key it continues by (`_order_keys`), its whole's records a pass
     # counted by index where a chain bounding it is read past its bound.
     ordered = _order_keys(source, lambda chain: held_records(chain, _build(chain, read, loading, batch=1,
@@ -1622,9 +1599,13 @@ def _compile_phases(
         `_stamped`)."""
         continued = _continued(source.pipelines[index], consumed, ordered)
         alone = validation if index == 0 else None
+        # A phase that reads its corpora from their start (`continued` the phase as written) with no
+        # validation beside it binds its measure; one continued past an earlier phase is measured as it
+        # continues (row 6713: each phase was measured twice, both copies of a memory read held at peak).
+        fresh = measured is not None and continued is source.pipelines[index] and alone is None
         phase = _staged(continued._then(*train.stages), alone, objective=objective, read=read,
                         provision=provision, loading=loading, seed=seed, rejections=rejections, widths=widths,
-                        measured=_measured_phase(measured, index, continued, source.pipelines, alone))
+                        measured=measured[index] if fresh and measured is not None else None)
         return _skipping(_stamped(phase, members or {}), consumed, source.pipelines[index], ordered)
 
     tokens = source.clock == "tokens"

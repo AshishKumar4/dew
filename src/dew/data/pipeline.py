@@ -1491,7 +1491,8 @@ class Dataset:
     ) -> Pipeline:
         """Keep the records `predicate` accepts; the rest are counted under
         `reason`, by default the predicate's own (`images.MinSide`'s "too_small")."""
-        return self._then(Filter(predicate, reason or _reason(predicate), identity))
+        reason = reason or (predicate.reason if isinstance(predicate, Reasoned) else "filtered")
+        return self._then(Filter(predicate, reason, identity))
 
     def flat_map(self, step: ExpandStep | ColumnStep, *, batched: bool = False,
                  batch_size: int = 1000, identity: str | None = None,
@@ -1958,10 +1959,6 @@ def _named_step(step: _Step) -> str:
     if isinstance(step, types.FunctionType | types.MethodType | types.BuiltinFunctionType):
         return step.__qualname__
     return type(step).__name__
-
-
-def _reason(predicate: Callable[[Batch], bool]) -> str:
-    return predicate.reason if isinstance(predicate, Reasoned) else "filtered"
 
 
 def _host(step: RecordStep | Configured | HostStep) -> TypeGuard[HostStep]:
