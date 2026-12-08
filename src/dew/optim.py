@@ -2384,28 +2384,31 @@ class OptimConfig:
         return self._claiming(_claims(modules, leaves))
 
     def resuming(self, recorded: Sequence[ParamGroup]) -> OptimConfig:
-        """This config as a run resuming its own step trains in it, `recorded` the groups its record holds:
-        its groups claiming what its start drew fresh beside a loaded base as its start claimed it
-        (`claiming`), which a resumed run, restoring what it drew, need not draw again to state (a decision
-        run resumed from its own step's declaration holds its head and the leaves its loop drew). Those
-        claims are the patterns the record's groups hold ahead of a claiming group's own (`ParamGroup.fresh`),
-        each at its place under its name, or else those of the one group its start added for them
-        (`fresh_groups`), ahead of its first catch-all. Its groups as they are where the record holds no such
-        claims, which the resume then refuses as another partition (`dew.config.partitioned`)."""
+        """This config as a run resuming its own step trains in it where its resumed objective draws nothing
+        fresh beside a loaded base (a decision run resumed from its own step's declaration holds its head and
+        the leaves its loop drew), `recorded` the groups its record holds: its groups claiming what its start
+        drew as its start claimed it (`claiming`), the claims the record holds. Those are the patterns the
+        record holds ahead of each claiming group's own (`ParamGroup.fresh`; none where its start drew
+        nothing), each group at its place under its name; or else those of the one group its start added for
+        them (`fresh_groups`) ahead of its first catch-all, where the start adds it now as the record holds
+        it, its rate and decay as well: an explicit group of the start's that the run no longer names is
+        another recipe. Its groups as they are where the record holds no such claims, which the resume then
+        refuses as another partition (`dew.config.partitioned`)."""
         named = self.param_groups
         claiming = [index for index, group in enumerate(named) if group.fresh]
         if not claiming:
             at = next((index for index, group in enumerate(named) if "*" in group.patterns), len(named))
-            added = recorded[at] if len(recorded) == len(named) + 1 else None
-            taken = {group.name for group in named}
-            return self if added is None or added.name in taken else self._claiming(added.patterns)
+            if len(recorded) != len(named) + 1 or not recorded[at].patterns:
+                return self
+            claimed = self._claiming(recorded[at].patterns)
+            return claimed if claimed.param_groups[at] == recorded[at] else self
         if len(recorded) != len(named):
             return self
         claims: set[tuple[str, ...]] = set()
         for index in claiming:
             own, held = named[index].patterns, recorded[index]
             cut = len(held.patterns) - len(own)
-            if held.name != named[index].name or cut <= 0 or held.patterns[cut:] != own:
+            if held.name != named[index].name or cut < 0 or held.patterns[cut:] != own:
                 return self
             claims.add(held.patterns[:cut])
         return self._claiming(claims.pop()) if len(claims) == 1 else self

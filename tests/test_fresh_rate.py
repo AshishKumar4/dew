@@ -191,3 +191,33 @@ def test_the_command_that_started_a_run_whose_named_glob_holds_its_loops_drawn_l
     assert int(launched(run, tmp_path, "looped", (looping, BASE), 2).step) == 2
     assert groups(tmp_path, "looped") == recorded
 
+
+@pytest.mark.mesh(devices=8)
+def test_a_relaunch_that_drops_an_explicit_group_of_its_start_is_refused(tmp_path):
+    """A decision run whose explicit group, at a rate of its own, claims its fresh head by its own pattern
+    under the name its start would give a group of what it drew (`OptimConfig.fresh_groups`) resumes as
+    launched; relaunched without that group, it is refused, not trained on in a default group at the
+    fresh rate in its place."""
+    run = dataclasses.replace(context_run(tmp_path), validation=None, context=None, lora=None)
+    explicit = ParamGroup("fresh", ("head/*",), learning_rate_multiplier=3.0, decay_norms_and_biases=False)
+    launched(run, tmp_path, "explicit", (explicit, BASE), 1)
+    assert int(launched(run, tmp_path, "explicit", (explicit, BASE), 2).step) == 2
+    with pytest.raises(ValueError):
+        launched(run, tmp_path, "explicit", (BASE,), 3)
+
+
+def test_a_run_drawing_nothing_fresh_resumes_its_claiming_group_as_its_record_holds_it(tmp_path):
+    """A run that draws nothing fresh, naming a group that would claim what it drew beside patterns of its
+    own (`ParamGroup.fresh`), resumes in the group its record holds, resolved as its start resolved it,
+    the record's optimizer building as it is."""
+    from run_kinds import lm
+
+    from dew.config import RunConfig
+
+    run, whole = lm(tmp_path, drawn=False), (ParamGroup("all", ("*",), fresh=True),)
+    launched(run, tmp_path, "lm", whole, 1)
+    recorded = groups(tmp_path, "lm")
+    assert int(launched(run, tmp_path, "lm", whole, 2).step) == 2
+    assert groups(tmp_path, "lm") == recorded and not recorded[0].fresh
+    RunConfig.load(str(tmp_path / "runs" / "lm")).optim.build(2)
+

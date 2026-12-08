@@ -1761,12 +1761,12 @@ class RunConfig:
         """The run's optimizer as it trains under `name`: its groups as they take what it draws fresh beside a
         loaded base (`OptimConfig.claiming`, as a `Trainer` given the config takes them): its own, or its
         named ones with the fresh group beside them, or none named, the default groups
-        (`OptimConfig.fresh_groups`). A resumed run that names no groups trains in those its record names,
-        as its optimizer state holds them; where its record names none, in those it takes now. One that
-        names some trains in its own, their rates and a bounded group's interval as it states them, claiming
-        what its start drew fresh as its record holds it (`OptimConfig.resuming`), so the command that
-        started it resumes it, whatever its resumed objective draws. Each is refused where their names,
-        patterns or which of them are bounded are not the record's, which shape the optimizer state it
+        (`OptimConfig.fresh_groups`). A resumed run that names no groups trains in those its record names, as
+        its optimizer state holds them; where its record names none, in those it takes now. One that names
+        some trains in its own, their rates and a bounded group's interval as it states them, claiming what
+        its start drew fresh as its record holds it where its resumed objective draws nothing
+        (`OptimConfig.resuming`), so the command that started it resumes it. Each is refused where their
+        names, patterns or which of them are bounded are not the record's, which shape the optimizer state it
         resumes (`partitioned`). Every process agrees on the groups before any records them."""
         def resolved() -> JSON:
             named = self.optim.param_groups
@@ -1776,12 +1776,13 @@ class RunConfig:
                 self.trainer.resume) is not None and saved.exists() else None
             # The record's own groups where the run names none, else its own; either claims what the run
             # draws fresh, or is refused where it draws none, as a `Trainer` given the config takes them
-            # (`OptimConfig.claiming`), which then finds them claimed. Its own on a resume claim what its
-            # start drew, as its record holds the claims (`OptimConfig.resuming`).
+            # (`OptimConfig.claiming`), which then finds them claimed. Its own on a resume whose objective
+            # draws nothing fresh claim what its start drew as its record holds it (`OptimConfig.resuming`).
             chosen = recorded if recorded and not named else named
             optim = dataclasses.replace(self.optim, param_groups=chosen)
-            claimed = (optim.resuming(recorded) if recorded is not None and named
-                       else optim.claiming(*objective.fresh_trained()))
+            drawn = objective.fresh_trained()
+            claimed = (optim.resuming(recorded) if recorded is not None and named and not any(drawn)
+                       else optim.claiming(*drawn))
             if recorded is not None and partitioned(claimed.param_groups) != partitioned(recorded):
                 raise ValueError(f"run {name!r} resumes an optimizer state partitioned by the groups "
                                  f"{partitioned(recorded)} (names, patterns and whether each is bounded), "
