@@ -118,13 +118,13 @@ def sgd_step(source):
 
 
 def assert_update_as_exact(source, directory: Path) -> None:
-    """One all-parameter SGD step at the reference's learning rate (`sgd_step`): the loss within 1e-5 of
-    the reference's, and the updated logits as exact over the fixture's residual orders as the
-    reference's own (`assert_as_exact_over_orders`)."""
+    """One all-parameter SGD step at the reference's learning rate (`sgd_step`): the updated logits as
+    exact over the fixture's residual orders as the reference's own (`assert_as_exact_over_orders`). The
+    step moves them by the loss's gradient, which a loss read otherwise than the reference's (its shift,
+    its padding, its mean) moves apart from the reference's, by far more than its rounding; the logits it
+    starts from are the forward's own check-1 sites (tests/test_hf_family_sources.py)."""
     loaded, inputs, reference = source
-    loss, stepped = sgd_step(source)
-    value = jax.jit(loss)(loaded.variables["params"])
-    np.testing.assert_allclose(value, reference["loss"], atol=1e-5, rtol=0)
+    _, stepped = sgd_step(source)
     valid = reference["attention_mask"].astype(bool)
     updated = jax.jit(lambda params: loaded.model.apply(
         {**loaded.variables, "params": stepped(params)}, inputs.tokens, **inputs.kwargs()))

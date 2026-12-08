@@ -14,8 +14,8 @@ numbers:
 
     JAX_PLATFORMS=cpu PYTHONPATH=src python tools/masked_diffusion_export_reference.py
 
-Observed on CPU in fp32, every position's argmax equal and the tolerance
-1e-4 on the trained export:
+Observed on CPU in fp32 over the trained export, every position's argmax
+equal (the tests hold the export's read by check 1):
 
 | family | source tensors | logit magnitude | max abs logit difference |
 | ------ | -------------- | --------------- | ------------------------ |
@@ -33,9 +33,12 @@ loading report has to name no missing, unexpected or mismatched tensor.
 
 from pathlib import Path
 
+import jax
 import numpy as np
 import pytest
+from interop_support import token_draw
 from model_support import attending, cached_round_trips
+from reference_error import as_given, assert_as_exact
 
 from dew.data import Memory
 from dew.data.compile import compile
@@ -45,8 +48,10 @@ from tools import masked_diffusion_export_reference as tool
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 FIXTURES = REPO_ROOT / "tests" / "fixtures" / "hf"
-LOGITS = 1e-4
 CASES = {case.name: case for case in tool.CASES}
+EXPORT_SEEDS = {"llada": 8, "dream": 8}
+"""Each family's check-1 seeds over its trained export's read (`test_transformers_reads_the_trained_export`),
+sized by `seeds_for` paired with Dew's forward."""
 
 
 @pytest.fixture(scope="module")
@@ -65,15 +70,22 @@ def trip(request, trips):
     return trips(request.param)
 
 
-def test_transformers_reads_the_trained_export(trip):
-    """The export is a complete checkpoint for the reference implementation:
-    nothing missing, unexpected or mismatched, same ids, same argmax, and
-    the logits agree to 1e-4."""
+def test_transformers_reads_the_trained_export(trip, workspace):
+    """The export is a complete checkpoint for the reference implementation: nothing missing,
+    unexpected or mismatched, the same argmax on the fixture's ids, and Dew's logits over the trained
+    weights on par with the reference's read of the export over ids drawn in the fixture's range
+    (check 1), the truth that read in float64."""
     assert dict(trip.report) == {"missing_keys": [], "unexpected_keys": [],
                                  "mismatched_keys": [], "error_msgs": []}
     assert np.array_equal(np.argmax(trip.theirs, -1), np.argmax(trip.ours, -1))
-    difference = float(np.max(np.abs(trip.theirs - trip.ours)))
-    assert difference < LOGITS, f"max |logit difference| {difference:.3e}"
+    forward = jax.jit(trip.source.model.apply)
+    ids = np.asarray(trip.ids)
+    label = f"{trip.case.name}'s trained export"
+    reference, truth = (tool.reference_forward(trip.case, trip.export, workspace, wide=wide)[0]
+                        for wide in (False, True))
+    assert_as_exact(as_given(lambda tokens: np.asarray(forward(trip.trained, tokens), np.float64)),
+                    as_given(reference), token_draw(0xDE1, int(ids.max()) + 1, ids.shape, low=int(ids.min())),
+                    label, seeds=EXPORT_SEEDS[trip.case.name], truth_fn=as_given(truth))
 
 
 @attending("reference")
@@ -87,7 +99,6 @@ def test_a_masked_diffusion_run_exports_and_reloads_as_a_masked_decoder(fixture,
     import math
 
     import grain.python as grain
-    import jax
     import optax
 
     from dew.checkpoints import Checkpoints

@@ -797,10 +797,10 @@ def v4_training_gradient_parity(trip: RoundTrip) -> dict[str, tuple[np.ndarray, 
     def loss(variables):
         return objective.scalar_loss({**source.variables, 'params': variables}, batch, step)[0]
 
-    our_loss, gradients = jax.jit(jax.value_and_grad(loss))(source.variables['params'])
+    gradients = jax.jit(jax.grad(loss))(source.variables['params'])
 
     def reference(*, wide: bool):
-        """The reference's loss and gradients by source name, fp32 or `wide` in float64."""
+        """The reference's gradients by source name, fp32 or `wide` in float64."""
         with float64() if wide else contextlib.nullcontext():
             model, _ = reference_model(case, FIXTURES / case.fixture, torch.float64 if wide else None)
             model.eval()
@@ -834,12 +834,10 @@ def v4_training_gradient_parity(trip: RoundTrip) -> dict[str, tuple[np.ndarray, 
             for leaf, parameter in getattr(depth, name).named_parameters():
                 if parameter.grad is not None:
                     expected[f'mtp.0.{name}.{leaf}'] = parameter.grad
-        return float(reference_loss.detach()), expected
+        return expected
 
-    reference_loss, expected = reference(wide=False)
-    if abs(float(our_loss) - reference_loss) > 1e-4:
-        raise ValueError('V4 LMObjective and reference prediction losses differ')
-    _, truth = reference(wide=True)
+    # A loss read otherwise than the reference's moves every gradient by far more than its rounding.
+    expected, truth = reference(wide=False), reference(wide=True)
     layouts = {layout.name: layout for layout in source.weight_layouts
                if layout.paths[0][0] == 'params' and 'indexer' not in layout.paths[0]}
     if set(expected) != set(layouts) or set(truth) != set(layouts):

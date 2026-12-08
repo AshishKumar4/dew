@@ -11,7 +11,7 @@ import jax.numpy as jnp
 import numpy as np
 import pytest
 from low_precision_support import edge_values
-from reference_error import assert_as_exact, assert_fp32_reduction_bound, dot_precisions
+from reference_error import as_given, assert_as_exact, dot_precisions
 
 from dew.nn.aligned import aligned_sum
 from dew.nn.attention import scaled_dot_product_attention
@@ -226,25 +226,39 @@ def test_fused_attention_default_precision_matches_the_attention_equation():
                                       np.asarray(attended(None)(*operands)))
 
 
+ROUNDED_SEEDS = 8
+"""The rounding-survives site's declared draws (check 1), sized by `seeds_for` paired."""
+
+
+def _reduced(values):
+    """A row's sum and mean of squares, as a norm's statistics read them."""
+    return {"sums": jnp.sum(values, axis=-1), "squares": jnp.mean(jnp.square(values), axis=-1)}
+
+
 @pytest.mark.parametrize("helper", ["rounded_operand", "rounded_to"])
 def test_a_rounding_survives_the_reduction_it_feeds(helper):
     """XLA:CPU's YNNPACK reduce fusion sums the unrounded values of a bare
     `astype` round trip, even with excess precision off (openxla/xla#49978);
     the helpers' optimization barrier keeps the rounding a sum and a mean
-    of squares read, as a norm's statistics do."""
+    of squares read, as a norm's statistics do: over drawn rows, the two
+    reductions of the helper's rounding, compiled as Dew's users run them,
+    are on par with the same reductions of the values rounded on the host
+    (check 1), the truth those reductions in float64. Summing the unrounded
+    values moves a row's sum by up to a whole rounding's sum, far past the
+    reductions' own float32 error."""
     from dew.nn import precision
-    x = np.random.default_rng(0).normal(size=(8, 4096)).astype(np.float32) * 3
-    rounded = x.astype(jnp.bfloat16).astype(np.float64)
-    held = jax.jit(lambda v: getattr(precision, helper)(v, jnp.bfloat16).astype(jnp.float32))
-    sums = np.asarray(jax.jit(lambda v: jnp.sum(held(v), axis=-1))(x), np.float64)
-    squares = np.asarray(jax.jit(lambda v: jnp.mean(jnp.square(held(v)), axis=-1))(x), np.float64)
-    assert_fp32_reduction_bound(sums, rounded.sum(-1), np.abs(rounded).sum(-1), x.shape[-1])
-    mean_square = np.mean(rounded ** 2, -1)
-    assert_fp32_reduction_bound(squares, mean_square, mean_square, x.shape[-1] + 2)
-    # The bound is a worst case (4.8 on these sums), wider than what dropping
-    # the rounding moves them (at most 0.96), so each sum must also be nearer
-    # the rounded values' than the unrounded ones'.
-    assert np.all(np.abs(sums - rounded.sum(-1)) < np.abs(sums - x.astype(np.float64).sum(-1)))
+
+    def draw(seed):
+        return (np.random.default_rng(seed).normal(size=(8, 4096)).astype(np.float32) * 3,)
+
+    reduced = jax.jit(_reduced)
+
+    def rounded(x, dtype):
+        return np.asarray(x).astype(jnp.bfloat16).astype(dtype)
+
+    assert_as_exact(lambda x: _reduced(getattr(precision, helper)(x, jnp.bfloat16).astype(jnp.float32)),
+                    as_given(lambda x: reduced(rounded(x, np.float32))), draw, f"{helper} reduced",
+                    seeds=ROUNDED_SEEDS, truth_fn=as_given(lambda x: _reduced(rounded(x, np.float64))))
 
 
 @pytest.mark.parametrize("configured, default", [("F32_F32_F32", False), ("BF16_BF16_F32", False),

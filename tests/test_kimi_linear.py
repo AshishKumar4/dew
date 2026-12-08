@@ -33,8 +33,7 @@ def source():
 @attending("reference")
 def test_one_sgd_step_updates_the_logits_as_exactly_as_the_reference(source):
     """One all-parameter SGD step at the reference's learning rate (1e-2,
-    which moves the logits by up to 3.8). The loss is within 1e-5 of the
-    reference's (4.8e-7 apart). The step concentrates its rounding in a few
+    which moves the logits by up to 3.8). The step concentrates its rounding in a few
     directions, so one run's distance of the updated logits from a float64
     step is a draw of a few degrees of freedom, and one draw against one
     reference draw is a coin flip at the factor: Dew's draws here run from

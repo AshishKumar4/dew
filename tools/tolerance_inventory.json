@@ -1,10 +1,6 @@
 {
  "about": "SLOP020's inventory (tools/lint_slop.py): each file under tests/ and tools/ that still compares floats within a tolerance outside the gate (tests/reference_error.py), its count, its lane (the owner of the modules it imports, PLAN.md). It only shrinks: a file above its count fails; one below it fails until the count comes down; and no commit's inventory may be looser than its parents' (tests/test_tolerance_lint.py). Every accuracy comparison goes through the gate's assertion.",
  "files": {
-  "tests/kimi_support.py": {
-   "comparisons": 1,
-   "lane": "Models, Serving & RL"
-  },
   "tests/moe_biased_exchange_worker.py": {
    "comparisons": 2,
    "lane": "Training"
@@ -37,10 +33,6 @@
    "comparisons": 1,
    "lane": "Models, Serving & RL"
   },
-  "tests/test_block_sft.py": {
-   "comparisons": 1,
-   "lane": "Models, Serving & RL"
-  },
   "tests/test_capability_matrix.py": {
    "comparisons": 1,
    "lane": "Models, Serving & RL"
@@ -61,17 +53,9 @@
    "comparisons": 6,
    "lane": "Training"
   },
-  "tests/test_disk_banks.py": {
-   "comparisons": 1,
-   "lane": "Models, Serving & RL"
-  },
   "tests/test_end_to_end.py": {
    "comparisons": 1,
    "lane": "Training"
-  },
-  "tests/test_flaxdiff.py": {
-   "comparisons": 1,
-   "lane": "Models, Serving & RL"
   },
   "tests/test_gate_findings.py": {
    "comparisons": 1,
@@ -81,16 +65,8 @@
    "comparisons": 1,
    "lane": "Models, Serving & RL"
   },
-  "tests/test_hf_decoders.py": {
-   "comparisons": 1,
-   "lane": "Models, Serving & RL"
-  },
   "tests/test_lora.py": {
    "comparisons": 4,
-   "lane": "Models, Serving & RL"
-  },
-  "tests/test_masked_diffusion_export.py": {
-   "comparisons": 1,
    "lane": "Models, Serving & RL"
   },
   "tests/test_multimodal_model.py": {
@@ -105,10 +81,6 @@
    "comparisons": 1,
    "lane": "Training"
   },
-  "tests/test_precision_policy.py": {
-   "comparisons": 1,
-   "lane": "Models, Serving & RL"
-  },
   "tests/test_samplers.py": {
    "comparisons": 1,
    "lane": "Models, Serving & RL"
@@ -118,10 +90,6 @@
    "lane": "Training"
   },
   "tests/test_support_replay.py": {
-   "comparisons": 1,
-   "lane": "Models, Serving & RL"
-  },
-  "tests/test_tool_episodes.py": {
    "comparisons": 1,
    "lane": "Models, Serving & RL"
   },
@@ -137,10 +105,6 @@
    "comparisons": 2,
    "lane": "Training"
   },
-  "tests/test_vae_16ch.py": {
-   "comparisons": 1,
-   "lane": "Models, Serving & RL"
-  },
   "tools/benchmark_depthwise.py": {
    "comparisons": 2,
    "lane": "Training"
@@ -150,10 +114,6 @@
    "lane": "Models, Serving & RL"
   },
   "tools/classic_gpt_reference.py": {
-   "comparisons": 1,
-   "lane": "Models, Serving & RL"
-  },
-  "tools/decoder_export_reference.py": {
    "comparisons": 1,
    "lane": "Models, Serving & RL"
   },

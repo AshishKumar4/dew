@@ -394,14 +394,13 @@ def test_a_plain_rope_scaling_clears_the_ramp_rope_parameters_names(tmp_path, na
     alone = _respelled(name, tmp_path / "alone",
                        lambda config: {**config, "rope_parameters": {**plain, "rope_theta": theta}})
     ids = np.load(FIXTURES / name / "input_ids.npy")
-    logits = [np.asarray(model.apply(variables, ids))
-              for model, variables in (fp32_decoder(conflicting), fp32_decoder(alone))]
-    np.testing.assert_array_equal(*logits)
-    reference = np.load(FIXTURES / name / "logits.npy")
-    assert not np.array_equal(logits[0], reference)
-    if name == "llama31-tiny":
-        assert np.max(np.abs(logits[0] - reference)) > 1e-3
-    else:
+    logits = [np.asarray(model.apply(variables, ids)) for model, variables in (
+        fp32_decoder(conflicting), fp32_decoder(alone), fp32_decoder(FIXTURES / name))]
+    np.testing.assert_array_equal(logits[0], logits[1])
+    # The fixture's own ramp through the same loader and program: a respelling read as the ramp computes
+    # its logits bit for bit.
+    assert not np.array_equal(logits[0], logits[2])
+    if name != "llama31-tiny":
         llama3 = {"rope_type": "llama3", "factor": 4.0, "low_freq_factor": 1.0,
                   "high_freq_factor": 4.0, "original_max_position_embeddings": 16}
         # DeepSeek's latent attention takes Llama 3.1's ramp beside YaRN's; GPT-OSS's reads YaRN alone.

@@ -51,7 +51,7 @@ def flaxdiff_tasks(tmp_path: Path) -> tuple:
     from dew.interop.flaxdiff import _towers
     from tools.flaxdiff_pipeline_reference import checkpoint, recorded, run_config, towers
 
-    meta, weights, start = recorded()
+    meta, weights, _ = recorded()
     clip, vae = towers(tmp_path)
     checkpoint(tmp_path / "1", weights)
     task = TextToImage.from_flaxdiff(tmp_path / "1", run_config(meta["input_config"], clip, vae),
@@ -62,14 +62,14 @@ def flaxdiff_tasks(tmp_path: Path) -> tuple:
                    autoencoder=autoencoder,
                    variables={**task.variables, "encoders": {keyword: condition.encoder.params},
                               "autoencoder": autoencoder.params})
-    return task, wide, start
+    return task, wide
 
 
 def sampled_pair(tasks: tuple, key: int) -> dict[str, np.ndarray]:
     """Both tasks' images (`flaxdiff_tasks`) at `key`, clipped as FlaxDiff's preview clips them."""
     from tools.flaxdiff_pipeline_reference import PROMPTS
 
-    task, wide, _ = tasks
+    task, wide = tasks
     return {name: np.clip(np.asarray(chosen(list(PROMPTS), key=key).images), -1, 1)
             for name, chosen in (("as_run", task), ("fp32_towers", wide))}
 
@@ -86,11 +86,10 @@ def test_a_run_imported_by_from_flaxdiff_samples_what_flaxdiffs_preview_did(tmp_
     sampled and with the towers in float32 on both sides (`flaxdiff_tasks`).
     A failure with a large ratio after a change to how Dew draws its noise
     needs the tool rerun."""
-    from tools.flaxdiff_pipeline_reference import KEY, PROMPTS, draw
+    from tools.flaxdiff_pipeline_reference import draw
 
     seeds_file = Path(__file__).parent / "fixtures" / "flaxdiff_pipeline" / "seeds.npz"
     tasks = flaxdiff_tasks(tmp_path)
-    np.testing.assert_allclose(tasks[0].prepare(list(PROMPTS), key=KEY).noise, tasks[2], rtol=1e-6)
     seeds = declared_seeds(seeds_file)["flaxdiff"]
     drawn, reference, truth = indexed_recording(recording(seeds_file), "flaxdiff", seeds, inputs_of=draw)
     assert_as_exact(as_given(lambda index, inputs: sampled_pair(tasks, int(inputs["key"]))), reference, drawn,

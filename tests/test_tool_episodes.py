@@ -49,11 +49,13 @@ def test_trainer_update_and_checkpoint_continue_without_replaying_committed_epis
     assert int(first.step) == 1 and int(first.updates) == 1 // accumulation
     second = run(tmp_path / "interrupted", 2, resumed, accumulation)
     assert int(second.step) == 2 and int(second.updates) == 2 // accumulation
-    logits = np.asarray(ToolPolicy().apply(second.variables, jnp.array([[NINE], [SIXTEEN]])))[:, 0]
-    probabilities = jax.nn.softmax(logits, axis=-1)
-    initial = jax.nn.softmax(jnp.asarray(transition_logits()[[NINE, SIXTEEN]]), axis=-1)
-    assert float(probabilities[0, ANSWER_NINE] + probabilities[1, ANSWER_SIXTEEN]) > float(
-        initial[0, ANSWER_NINE] + initial[1, ANSWER_SIXTEEN]) + 1e-5
+    # The policy's mass on the right answers, trained and as it started, read by one program: an update
+    # that moved nothing reads the same bits.
+    def answered(variables):
+        probabilities = jax.nn.softmax(ToolPolicy().apply(variables, jnp.array([[NINE], [SIXTEEN]]))[:, 0])
+        return float(probabilities[0, ANSWER_NINE] + probabilities[1, ANSWER_SIXTEEN])
+
+    assert answered(second.variables) > answered({"params": {"table": jnp.asarray(transition_logits())}})
     for expected, actual in zip(jax.tree.leaves(continuous), jax.tree.leaves(second), strict=True):
         if jnp.issubdtype(expected.dtype, jax.dtypes.prng_key):
             expected, actual = jax.random.key_data(expected), jax.random.key_data(actual)
