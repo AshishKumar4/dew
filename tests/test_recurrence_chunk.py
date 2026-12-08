@@ -1080,8 +1080,9 @@ def test_a_packed_call_of_whole_chunks_runs_on_its_rows_own_chunks_interpreted(h
     # wider takes no fast backward on a GPU (`mainloop_backward.fast_backward_form`'s `wide`).
     aligned = restarted(
         functools.partial(chunk_on, 'mosaic_gpu', hooks, chunk_size=CHUNK, dtype=jnp.bfloat16))
+    # Its calls as its trace constructs them (`chunk_forward.observed`), none of its interpreted kernels run.
     with chunk_forward.observed() as calls:
-        jax.block_until_ready(aligned(*drawn(0)))
+        aligned.trace(*drawn(0))
     assert calls and all(call.runs and call.rows == 2 * ALIGNED_LENGTH for call in calls), calls
     assert_as_exact(aligned, restarted(documents_alone(hooks, 'mosaic_gpu', ALIGNED_DOCUMENTS)), drawn,
                     f'{hooks} over whole-chunk packed rows, against each document alone', seeds=seeds,
