@@ -1109,23 +1109,23 @@ def test_a_refusal_another_thread_records_as_a_trace_reads_it_retraces_the_progr
     traced, asked, refused = [], threading.Event(), threading.Event()
 
     def other(context):
-        asked.wait()
-        context.run(report._refused_launch, identity, "tile", {"kernel"})
-        refused.set()
+        if asked.wait(60):
+            context.run(report._refused_launch, identity, "tile", {"kernel"})
+            refused.set()
 
     def stepped(x):
         traced.append(1)
         chosen = bool(report.refusals_of(identity))
         if not asked.is_set():
             asked.set()
-            refused.wait()
+            assert refused.wait(60), "the other thread recorded no refusal"
         return x + 1.0 if chosen else x * 2.0
 
     with report.refusals():
         thread = threading.Thread(target=other, args=(contextvars.copy_context(),))
         thread.start()
         result = owned_program(stepped)(jnp.full(4, 3.0, jnp.float32))
-        thread.join()
+        thread.join(60)
     assert (len(traced), float(result[0])) == (2, 4.0), (traced, result)
 
 
