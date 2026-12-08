@@ -389,6 +389,11 @@ def selective_cells() -> list[Cell]:
                selective_template.the_channel_walks_backward_holds_fp32s_range,
                target, mosaic=True, at_run=BITWISE)
           for target in ("sm90", "sm80")),
+        *(Cell(f"the selective scan's accurate forms hold the fast backward's least-normal states natively "
+               f"on an {target}",
+               selective_template.the_accurate_forms_hold_the_fast_backwards_least_normal_states,
+               target, at_run=BITWISE)
+          for target in ("sm90", "sm80")),
     ]
 
 
