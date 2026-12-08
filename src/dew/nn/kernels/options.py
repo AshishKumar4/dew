@@ -887,8 +887,9 @@ class OuterProgram:
         past JAX's trace cache (`_jitted`; `report.settled_trace`), so it lowers once; a program traced
         within another's (a launch's own, as its capture traces it) settles nothing mid-trace. Beside its
         trace, the jit that made it and the launches refused as it traced (`held`'s, a settle's own retrace's,
-        or, where its settle refused only configs their derivations offer again, the refusals after it), and
-        the program its jit traced, before the pass reads it (the one JAX's trace cache
+        or, where its settle refused only configs their derivations offer again, the refusals after it; with
+        those its derivations refused and stepped past as they took their configs, `report.refusals_read`),
+        and the program its jit traced, before the pass reads it (the one JAX's trace cache
         answers that jit with again, `_stable_trace`). Each trace reads those refusals alone and its own
         (`report.reading`), never another thread's recorded as it traces, so the program a jit's trace cache
         keeps is the one they make; `held`'s, where it is a held jit (`frozen`), none of its own, its cache
@@ -898,10 +899,11 @@ class OuterProgram:
 
         outermost = not _PASSING.get()
         token = _PASSING.set(True)
-        made = held
+        made, reads = held, list[report.Reading]()
 
         def traced_by(by: tuple[jax.stages.Wrapped, tuple], *, frozen: bool) -> jax.stages.Traced:
-            with report.reading(by[1], frozen=frozen):
+            with report.reading(by[1], frozen=frozen) as read:
+                reads.append(read)
                 return by[0].trace(*args, **kwargs)
 
         def retraced() -> jax.stages.Traced:
@@ -916,6 +918,10 @@ class OuterProgram:
                 # Its settle refused only configs their derivations offer again (`report.keep_refusal`): the
                 # trace is the one a trace under those refusals makes, its jit made under them.
                 made = (held[0], after)
+            elif (stepped := report.refusals_read(reads[-1], traced.jaxpr)) is not None:
+                # Its derivations stepped past refusals of their own as they took their configs: the trace is
+                # the one a trace under them makes, raced by no other thread's (`_stable_trace`).
+                made = (made[0], stepped)
             rewritten = algebra.rewritten_program(traced.jaxpr)
             if rewritten is traced.jaxpr:
                 return traced, made, traced.jaxpr

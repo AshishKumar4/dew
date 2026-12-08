@@ -46,6 +46,7 @@ from dew.nn.kernels.templates.assembled import (
 
 if TYPE_CHECKING:
     import tokamax
+    from jax.extend import core as jax_core
 
     from dew.nn.kernels.lowered import KernelCall
     from dew.nn.kernels.templates.resources import RegisterModel
@@ -235,6 +236,9 @@ class Reading:
     refused: dict[tuple[str, Hashable], frozenset[Refused]]
     frozen: bool = False
     by_launch: dict[str, frozenset] = dataclasses.field(default_factory=dict)
+    begun: frozenset[tuple[str, Hashable]] = frozenset()
+    """The refusals in effect as it began, each launch's identity and config: the rest of `refused` its
+    own."""
 
 
 class ReadingRefused(BaseException):
@@ -259,7 +263,8 @@ def reading(entries: tuple, *, frozen: bool = False) -> Iterator[Reading]:
     frozen too: a trace inside a held jit's makes part of its program."""
     outer = _READING.get()
     frozen = frozen or (outer is not None and outer.frozen)
-    held = Reading({(identity, config): kernels for identity, config, kernels in entries}, frozen)
+    refused = {(identity, config): kernels for identity, config, kernels in entries}
+    held = Reading(refused, frozen, begun=frozenset(refused))
     token = _READING.set(held)
     try:
         yield held
@@ -1594,9 +1599,67 @@ def refusal_snapshot() -> tuple[tuple[str, Hashable, frozenset[Refused]], ...]:
     explicitly, the roles with them (`refuse` within `refusals`); a shared compilation cache alone must not
     transfer them between programs."""
     with _GUARD:
-        refused = (_READING.get() or _registry()).refused
-        return tuple(sorted(((identity, config, kernels) for (identity, config), kernels in refused.items()),
-                            key=repr))
+        return _ordered((_READING.get() or _registry()).refused)
+
+
+def refusals_read(read: Reading, program: "jax_core.Jaxpr"
+                  ) -> tuple[tuple[str, Hashable, frozenset[Refused]], ...] | None:
+    """The refusals `read` holds, as `refusal_snapshot` orders them, where its trace recorded some of its own
+    and its `program` launches none of their configs (`_launched_in`): a launch it certified inline refused
+    a config and its derivation stepped past it as it took one (`tuning.KernelOp._certified`), so the
+    program is the one a trace under them makes, kept rather than traced again
+    (`options.OuterProgram._stable_trace`: a dense step's prepare traced its step twice for one launch's
+    verdict). None where it recorded none, or the program launches one: a call that took the config before
+    its refusal (one certified aside, a launch at a config it was given)."""
+    with _GUARD:
+        refused = dict(read.refused)
+    own = refused.keys() - read.begun
+    if not own or own & _launched_in(program):
+        return None
+    return _ordered(refused)
+
+
+def _launched_in(program: "jax_core.Jaxpr") -> set[tuple[str, Hashable]]:
+    """Each launch a traced program's kernels name, its identity and config (`traced`): a Mosaic GPU call's
+    by the launch its call carries (`launch_metadata`), any other's by its kernel's name (`named`); none
+    within a kernel's body. A traced program's `_launches`."""
+    from jax._src.pallas.mosaic_gpu import core as gpu_core
+    from jax.experimental.pallas import mosaic_gpu as plgpu
+
+    from dew.nn import programs
+
+    found = set()
+
+    def walked(inner) -> None:
+        for equation in inner.eqns:
+            if not programs.opaque(equation):
+                for body in programs.bodies(equation):
+                    walked(body)
+                continue
+            params = equation.params
+            compiler = params.get("compiler_params")
+            if isinstance(compiler, plgpu.CompilerParams) and compiler.metadata:
+                # Any call's bytes, Dew's launch digests among them: those naming none traced here none.
+                digest = compiler.metadata.decode(errors="replace")
+            else:
+                # A Mosaic GPU core map's name its mesh's (`plgpu.kernel`), any other call's its own, where
+                # either holds one (a TPU core map's mesh holds none).
+                meshes = params.get("meshes", ())
+                name = (meshes[0].kernel_name if meshes and isinstance(meshes[0], gpu_core.Mesh)
+                        else params.get("name"))
+                digest = kernel_of(name)[1] if isinstance(name, str) else None
+            if digest is not None and (launch := traced(digest)) is not None:
+                found.add((launch.identity, launch.config))
+
+    walked(program)
+    return found
+
+
+def _ordered(refused: Mapping[tuple[str, Hashable], frozenset[Refused]]
+             ) -> tuple[tuple[str, Hashable, frozenset[Refused]], ...]:
+    """`refused`'s entries, a registry's or a reading's, each `(identity, config, kernels)` in one order."""
+    return tuple(sorted(((identity, config, kernels) for (identity, config), kernels in refused.items()),
+                        key=repr))
 
 
 def refused_launches() -> tuple[tuple[str, Hashable, frozenset[str]], ...]:
