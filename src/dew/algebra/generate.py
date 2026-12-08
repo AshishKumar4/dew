@@ -885,11 +885,10 @@ class _TangentCase:
                 except error.OutOfRange as excusing:
                     raise error.OutOfRange(f"{label}: {excusing}") from excusing
             candidate = choice.chosen
-            closed = jax.make_jaxpr(tangents.sliced(candidate.form or candidate.function, self.count))(
-                *self.operands)
-            # The form's own values alone: an evaluated candidate computes a term no root reads.
-            return candidate, closed.replace(jaxpr=programs.with_equations(
-                closed.jaxpr, programs.live(closed.jaxpr.eqns, closed.jaxpr.outvars)))
+            # An evaluated candidate computes terms no root reads, which its printing drops
+            # (`printed.formed`'s liveness).
+            return candidate, jax.make_jaxpr(tangents.sliced(candidate.form or candidate.function,
+                                                             self.count))(*self.operands)
 
     @property
     def equal(self) -> list[tuple[int, int]]:
@@ -959,12 +958,8 @@ def _component(form: ComponentForm, operands, policy: str, target: str, label: s
     for atom in (*closed.jaxpr.invars, *closed.jaxpr.outvars):
         if not isinstance(aval := atom.aval, ShapedArray) or not aval.sharding.mesh.empty:
             raise printed.Unprintable(f"{label}: a flat component cannot preserve placement")
-    single = _single_result(shaped)
-    body = closed.jaxpr
-    live = programs.live(body.eqns, body.outvars)
-    live_body = closed.replace(jaxpr=programs.with_equations(body, live))
-    flattened, _ = printed.formed(live_body, borrow_shapes=True)
-    return single, flattened, closed
+    flattened, _ = printed.formed(closed, borrow_shapes=True)
+    return _single_result(shaped), flattened, closed
 
 
 def _admit_components(module: str, chosen: Sequence[_Chosen], text: str) -> None:
