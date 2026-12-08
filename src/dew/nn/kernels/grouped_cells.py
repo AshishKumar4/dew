@@ -81,8 +81,11 @@ class Kind(NamedTuple):
 
 FOUR_B = ((2560, 9216), (9216, 2560), (2560, 1024), (2560, 64))
 """Qwen3.5-4B's dense projections' matrices `[in, out]`: its MLP's up and down, its attention's key, its
-gated delta net's gates, which a GH200's and a B200's receipts timed at 24,576 tokens, each product of each
-(the 4B step's 49,152, four rows, held the same cells at parity with cuBLASLt)."""
+gated delta net's gates, which a GH200's and a B200's receipts timed at 24,576 tokens, each product of each.
+A whole 4B step's A/B speaks for none of these cells alone: the MLP products its trace-time route launched
+ran on the template, the step at parity with cuBLASLt in aggregate, not cell by cell, while its other
+products, the key's and the gates' among them, stayed XLA's dot in both arms (the program pass routed no
+rank-3 product until row 16004)."""
 
 SUMS = ((128, 256), 'float32')
 """The fp32 sums a declared epilogue's program is stated at (`Epilogue`): a tile's, its rows and columns
