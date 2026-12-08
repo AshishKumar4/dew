@@ -21,9 +21,10 @@ from jax._src import core as jax_core
 from dew import _cache
 from dew._facts import Held
 from dew.algebra import derive as derivation, engine, records, rules, setting, terms
-from dew.algebra.forms import Accumulated, Added, Derived, Merged, Refused, bound
+from dew.algebra.forms import Accumulated, Added, Derived, Merged, Refused
 from dew.algebra.terms import Term
 from dew.nn.precision import float32_dot_general
+from dew.nn.programs import bound
 
 PLAIN_PRODUCT = (((1,), (0,)), ((), ()))
 """A matrix product's dimension numbers, `a @ b`: the left's last axis with the right's first, no batch."""
