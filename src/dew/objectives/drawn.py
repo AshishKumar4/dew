@@ -32,10 +32,10 @@ def drawing() -> Iterator[None]:
     unrolled it is mostly hash arithmetic whose code generation is its compile, which rolled draws cut
     several times over, and the state's placement with it (row 6740).
     Rolled, a draw's rounds no longer fuse into the leaf it makes, which costs one round's state a leaf,
-    partitioned as the leaf is: one shard of temporaries a device and no collective, where JAX's threefry
-    kernel, unpartitioned, holds the whole draw's. The setting is in JAX's trace
-    context and jit key, so every site of the program enters it alike; a step, whose draws fuse into what
-    reads them, keeps JAX's default.
+    partitioned as the leaf is (a measured draw over eight GPUs held one shard of temporaries a device and
+    no collective, where JAX's threefry kernel, unpartitioned, held several times the draw). The setting is
+    in JAX's trace context and jit key, so every site of the program enters it alike; a step, whose draws
+    fuse into what reads them, keeps JAX's default.
     Within it the draw's forward is a fresh draw's (`fresh_draw`), as its trace and its init's are."""
     with jax_config.threefry_rolled_lowering(new_val=True), fresh_draw():
         yield
