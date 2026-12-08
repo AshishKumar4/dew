@@ -1,7 +1,6 @@
-"""The one launch point of Dew's Pallas kernels: `pallas_call` and Mosaic GPU's `kernel`, Pallas's own, each
-call held to the per-shard boundary (`dew.nn.sharding.per_shard`), so no route launches a kernel over
-operands an automatic mesh axis splits, where every device would run the whole batch (rows 1897, 1923,
-4077)."""
+"""The one launch point of Dew's Pallas kernels: `pallas_call` and Mosaic GPU's `kernel`, each call held to
+the per-shard boundary (`dew.nn.sharding.per_shard`), so no kernel launches over operands an automatic mesh
+axis splits, where every device would run the whole batch (rows 1897, 1923, 4077)."""
 
 import contextlib
 import contextvars
@@ -57,10 +56,10 @@ _MOSAIC_GPU_REGISTERING = threading.Lock()
 
 
 def _register_mosaic_gpu_lowerings() -> None:
-    """Register Dew's primitive owners' Pallas Mosaic GPU lowerings on first `kernel` (rows 9795, 12330),
-    every one before any caller goes on to lower: the Pallas Mosaic GPU lowering cache keys a lowering by the
-    rules it reaches, by identity, and discards one whose rules changed as it lowered, so a kernel launched
-    on one thread while another installed a rule would read another registry (row 13752)."""
+    """Register Dew's primitive owners' Pallas Mosaic GPU lowerings on first `kernel`, all before any caller
+    lowers: the Pallas Mosaic GPU lowering cache keys a lowering by the identity of the rules it reaches and
+    discards one whose rules changed as it lowered, so a kernel launched on one thread while another
+    installed a rule would read another registry (row 13752)."""
     from dew.algebra import scaled
     from dew.nn import division
 
@@ -72,11 +71,10 @@ def _register_mosaic_gpu_lowerings() -> None:
 
 def pallas_call(kernel: Callable, *, name: str, **params) -> Callable:
     """`jax.experimental.pallas.pallas_call(kernel, name=name, **params)` held per shard (`_held`), named by
-    its `name` and the launch tracing it (`report.named`: its digest beside, which its profile names it by
-    and a tuning run reads its launch back by, `tuning._reached`), its body traced as a launch's
-    (`_traced`), its outputs typed as its operands make them (`_typed`); an `out_shape` stating its outputs
-    as its operands' axes (`outputs.Output`) its shapes, its call declaring their dimensions
-    (`outputs.declared`)."""
+    its `name` and the launch tracing it (`report.named`), with its digest beside: the name its profile
+    carries and `tuning._reached` reads its launch back by; its body traced as a launch's (`_traced`), its
+    outputs typed as its operands make them (`_typed`); an `out_shape` gives its shapes as its operands'
+    axes (`outputs.Output`), its call declaring their dimensions (`outputs.declared`)."""
     from dew.nn.kernels.templates import report
 
     name = report.named(name)
@@ -130,11 +128,10 @@ def _scratch_noted(entry: Callable, scratch) -> Callable:
 def _typed(made: Callable, out, name: str) -> Callable:
     """`made(typed)`'s launch held per shard (`_held`), `typed` its outputs `out` (`jax.ShapeDtypeStruct`s)
     as its operands make them where values are typed by the manual axes they vary over
-    (`dew.nn.sharding.checked`): each device computes its results from its own operands, so each varies over
-    every axis an operand varies over unless it states its own (`computed_from`; row 9808: a result typed
-    the same on every device beside a bias each device reads its own of), stated as a typed aval, which
-    Pallas takes as it is where Mosaic GPU's wrapper reads a struct with the check off and drops its type.
-    `out` as it is elsewhere. One launch made a typing."""
+    (`dew.nn.sharding.checked`): each result varies over every axis an operand varies over unless it states
+    its own (`computed_from`), since each device computes its results from its own operands; stated as a
+    typed aval, which Pallas takes as it is where Mosaic GPU's wrapper reads a struct with the check off and
+    drops its type. `out` as it is elsewhere."""
     launches = {}
 
     def launched(*operands):
@@ -163,9 +160,8 @@ None outside any launch's body."""
 
 def interpreting() -> bool | None:
     """Whether the launch whose body is tracing runs in Pallas's interpreter (`pallas_call`, `kernel`): None
-    outside any launch's body. A family's products read it so they issue no instruction the interpreter lacks
-    (mma.sync's sums, `mosaic_sm80.Mma.products`), whatever a caller states (row 5209's A100 backward:
-    products called with no interpret flag issued mma.sync's)."""
+    outside any launch's body. A family's products read it, whatever a caller states, so they issue no
+    instruction the interpreter lacks (mma.sync's sums, `mosaic_sm80.Mma.products`)."""
     return _INTERPRETING.get()
 
 
@@ -174,12 +170,9 @@ def tracing_body(interpret):
     """Within the block, a launch's body traces (`interpreting`), run in Pallas's interpreter where
     `interpret` is given: a launch's own (`_traced`), or a probe of what one traces on its tiles (a hook's
     primitives, `templates.gemm.hooks`). A body a GPU or TPU kernel lowers from traces its integers in 32
-    bits whatever `jax_enable_x64` holds, as Mosaic's lowering reads them (a barrier's phase, a loop's
-    index; row 10121: x64's 64-bit integers failed a GH200's launch); the interpreter runs either. A body is
-    staged whatever compile-time evaluation encloses its launch (`jax.ensure_compile_time_eval`, a host's
-    evaluation, `programs.on_host`, which a model's load reaches): its primitives of no inputs (a grid's
-    `program_id`) have no eager rule, and folded eagerly they raised (row 15220: GLiDE-9B's load on a
-    GH200, certifying its RMSNorm)."""
+    bits whatever `jax_enable_x64` holds, as Mosaic's lowering reads them; the interpreter runs either.
+    A body is staged whatever compile-time evaluation encloses its launch (`jax.ensure_compile_time_eval`,
+    `programs.on_host`): its primitives of no inputs (a grid's `program_id`) have no eager rule."""
     token = _INTERPRETING.set(bool(interpret))
     try:
         with (contextlib.nullcontext() if interpret else jax.enable_x64(new_val=False),
@@ -202,10 +195,10 @@ def _traced(body: Callable, interpret) -> Callable:
 
 
 def _held(launch: Callable, name: str) -> Callable:
-    """`launch`, each call raising unless it runs per shard (`per_shard`), the refusal naming it `name`, and
-    staged whatever compile-time evaluation encloses it, as its body is (`tracing_body`): a launch run
-    eagerly there is lowered with its body traced again (Pallas's interpreter re-traces it), which eager
-    folding binds as `tracing_body` would not (row 15220)."""
+    """`launch`, each call raising unless run per shard (`per_shard`), the refusal naming it `name`, and
+    staged under any enclosing compile-time evaluation, as its body is (`tracing_body`): run eagerly there,
+    its lowering re-traces the body (Pallas's interpreter does), which eager folding binds as `tracing_body`
+    would not (row 15220)."""
 
     @functools.wraps(launch)
     def launched(*operands, **options):
@@ -220,15 +213,12 @@ def filled(shape: Sequence[int], dtype, anchor: jax.Array, *anchors: jax.Array, 
            ) -> jax.Array:
     """A buffer of `shape` filled with `fill` that one launch alone takes in place (a ref its programs add
     into atomically: an accumulator's zeros, a state's start), its fill passed through an optimization
-    barrier with that launch's own operands (`anchor` and `anchors`, one at least) and broadcast after it:
-    each launch's broadcast has an operand of its own, which XLA's common-subexpression elimination cannot
-    merge with another's, as jax.checkpoint's `prevent_cse` passes a computation's inputs through a barrier
-    it then consumes. XLA merges every equal `broadcast(constant)` of one shape (HloCSE sets aside only
-    instructions with no operands or with side effects), and a barrier after the broadcast forwards its
-    buffer: unbound, one buffer served every layer's launch and lived from the first backward to the last
-    (the 4B's split-1 step: the shared-keys backward's dQ zeros, 805 MB, live from layer 31's backward to
-    layer 3's). The launch cannot zero its own target in its kernel: other programs add into it with no
-    grid-wide barrier before their first add, so the fill is made before the launch, each launch its own,
-    on every family (Mosaic's, Pallas-Triton's and the recurrence's alike)."""
+    barrier with that launch's own operands (`anchor` and `anchors`, one at least) and broadcast after it,
+    so XLA's common-subexpression elimination cannot merge one launch's broadcast with another's: HloCSE
+    merges every equal `broadcast(constant)` of one shape, and a barrier after the broadcast forwards its
+    buffer; unbound, one buffer serves every layer's launch and lives from the first backward to the last.
+    The launch cannot zero its own target in its kernel: other programs add into it with no grid-wide
+    barrier before their first add, so each launch's fill is made before it, on every family (Mosaic's,
+    Pallas-Triton's and the recurrence's alike)."""
     value, _ = jax.lax.optimization_barrier((jnp.asarray(fill, dtype), (anchor, *anchors)))
     return jnp.broadcast_to(value, tuple(shape))

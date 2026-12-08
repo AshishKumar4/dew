@@ -28,13 +28,13 @@ class Emitted:
     roles: tuple["Role", ...]
     touched: frozenset[int] = frozenset()
     """The body's buffers (its operands' and outputs' places among its inputs, `_Buffer`) an access of it
-    takes on any path its data may take: a copy's either way, a load, a store, a read or a swap of a ref, an
-    atomic update, a TPU core's copy (`_Counting.equation`): the buffers a launch moves, each once, its
-    compulsory bytes where it states none (`launch_work`; audit C3, row 14238)."""
+    takes on any path its data may take (a copy either way, load, store, ref read or swap, atomic update,
+    TPU core copy: `_Counting.equation`): the buffers a launch moves, each once, its compulsory bytes
+    where it states none (`launch_work`)."""
     ctas: int = 1
-    """The CTAs of the cluster a program of the count is (`emitted`'s `cluster`), its roles each CTA's
-    warpgroups at its place in the cluster: what one CTA alone issues (a pair's leader's products) counted
-    once, what each issues (its rows' finish) each's (row 14275)."""
+    """The CTAs of the cluster the counted program is (`emitted`'s `cluster`), its roles each CTA's
+    warpgroups at its place in the cluster: what one CTA alone issues counted once, what each issues
+    counted per CTA (row 14275)."""
     segments: tuple[float, ...] | None = None
     """The share of a walk's steps each segment of a walking warpgroup's walk takes, in the order it walks
     them, each an equal run of its loops (`cost.Stated.segments`), None where its loops step alike
@@ -48,13 +48,10 @@ class Emitted:
     @functools.cached_property
     def stepped(self) -> tuple[Work | None, ...]:
         """Each warpgroup's step of its walk, None for one walking nothing: its loops' steps (`Role.walks`)
-        each at its share of the walk's steps (`segments`: a causal walk's tiles it sees whole, then its
-        masked ones), else their mean, the walk's step wherever its loops step alike in it (a rotation's,
-        `rings.stepping`) and where its loops split one walk into parts that together take as many of its
-        steps' work as they mark (a pipelined walk's opening, steady and closing loops: the opening issuing a
-        step ahead, the closing none); with `fixed` and `tiled` summed once a count, which every reading of
-        the launch's work takes (`issued`, `paths`: `launch_work` reads it a unit at a time; Train 1520's
-        review, F5). A loop's guards on its steps' place are read at their trips (`ranges.Place`)."""
+        each at its share of the walk's steps (`segments`), else their mean, the walk's step where its loops
+        step alike (`rings.stepping`) or split it in parts together taking as much work as they mark; `fixed`
+        and `tiled` summed once a count, as every reading of the launch's work takes it (`issued`, `paths`,
+        `launch_work`). A loop's guards on its steps' place are read at their trips (`ranges.Place`)."""
         return tuple(mean(role.walks, self.segments) if role.walks else None for role in self.roles)
 
     @functools.cached_property
@@ -109,11 +106,10 @@ class Emitted:
 
     def ended(self, unit: Callable[[Work], float], steps: float, programs: int) -> float:
         """Its `programs`' walks' end trips in `unit` (`Role.endings`), each program walking a walking
-        warpgroup's equal share of `steps` (`read`'s), each loop its segment's share of them, its trips as
-        the loop marks them (`Ending.trips`): a program of two trips or more its first and last trips'
-        (`ends`), of one its one trip's (`only`), of none none; at a share between, the programs of the
-        counts about it in proportion (row 14298: both ends' corrections taken from a program's one step, a
-        walk of one trip a program priced below its one trip's work, below none)."""
+        warpgroup's equal share of `steps` (`read`'s), each loop its segment's share, its trips as the loop
+        marks them (`Ending.trips`): a program of two trips or more its first and last trips' (`ends`), of
+        one its one trip's (`only`, never both ends' corrections from its one step: row 14298), of none
+        none; at a share between, the programs of the counts about it in proportion."""
         if not (self.walking and programs):
             return 0.0
         each = steps / (programs * self.walking)
@@ -125,7 +121,7 @@ class Emitted:
                                          for own, arm in zip(held, ending.arms, strict=True)])
                         - ending.combined(held))
             # A loop's steps a program: its segment's share of its walk's (a causal walk's masked tiles, one
-            # trip a program where its whole ones walk many: Train 1536's review, F3), else the walk's.
+            # trip a program where its whole ones walk many), else the walk's.
             walked, segments = each, self.segments
             loops = len(role.walks) // len(segments) if segments else 0
             if segments and loops and ending.walk is not None:
@@ -140,11 +136,9 @@ class Emitted:
 
     def read(self, at: int, stated: Stated, programs: int) -> float:
         """The bytes a launch's copies read of the buffer at `at` (`Work.device_reads`): its walk's reads
-        (`_walked`), so a role copying a buffer another does not adds none of its reads or steps to it (the
-        review of k01-86; Train 1527's review, K-F2: the busiest role's reads at every step, shared by the
-        roles' read ratio, read a 512-byte row one role copied once a step as 683 bytes); its producers'
-        stream's reads as often as they stream (`streams`), its reads outside its walks each of its
-        `programs`', and a tile's its `tiles` times."""
+        (`_walked`), so a role copying a buffer another does not adds none of its reads or steps to it; its
+        producers' stream's reads as often as they stream (`streams`), its reads outside its walks each of
+        its `programs`', and a tile's its `tiles` times."""
         def of(work: Work) -> float:
             return work.device_reads[at] if at < len(work.device_reads) else 0.0
 
@@ -153,11 +147,10 @@ class Emitted:
                 + of(self.tiled) * (stated.tiles or 0))
 
     def _walked(self, of: Callable[[Work], float], stated: Stated, programs: int) -> float:
-        """Read bytes forced by loop counts and the available aggregate steps. Count each proved loop
-        at its own rate first. Every other step could belong to the cheapest unresolved loop, even
-        if it reads nothing. A counted segment constrains that choice across all roles together;
-        estimated segment shares and a collapse that lost loop order cannot do so.
-        """
+        """Read bytes forced by loop counts and the available aggregate steps: each proved loop counted at
+        its own rate first, every other step possibly belonging to the cheapest unresolved loop, even one
+        reading nothing. A counted segment constrains that choice across all roles together; estimated
+        segment shares and a collapse that lost loop order cannot."""
         totals = (stated.steps,)
         if isinstance(stated.segments, SegmentSteps):
             counts = stated.segments.counts
@@ -189,8 +182,8 @@ class Emitted:
     def paths(self, steps: float, tiles: float = 1) -> tuple[Chain, ...]:
         """A program's dependent paths: each warpgroup's work outside its walks followed by a tile's work
         `tiles` times and a step of its walk `steps` times (`cost.followed`), the warpgroups side by side
-        (`Work.__add__`): a role finishing a tile beside one walking the next, as a persistent launch's turns
-        let them (`persistent.tiled`; the one tile of fill or drain its roles do not overlap left out)."""
+        (`Work.__add__`), as a persistent launch's turns let a role finish a tile beside one walking the next
+        (`persistent.tiled`; the one tile of fill or drain its roles do not overlap left out)."""
         def walked(role: Role, stepped: Work | None) -> Work:
             step = () if stepped is None else tuple(chain.times(steps) for chain in stepped.chains)
             tile = tuple(chain.times(tiles) for chain in role.tiled.chains)
@@ -200,14 +193,12 @@ class Emitted:
 
 
 class Ending(NamedTuple):
-    """A walk's loop's end trips past its steady ones' (`_Counting.loop`, where a guard reads which trip it
-    is): its first and last trips' work past two steady trips' (`ends`), a program's that walks it two trips
-    or more; its one trip's past a steady one's (`only`), a program's that walks it one; how its trips follow
-    from the steps it walks (`trips`, `(offset, per)`: `(steps - offset) / per` trips, its steady trip
-    marking `per` steps and its first and last together `2 per + offset`; a walk of a step a trip `(0, 1)`,
-    one whose last trip marks none, a drain, `(-1, 1)`); and the loop among its role's walks it ends (`walk`,
-    `Role.walks`' index), whose segment's share of the steps it walks (`Emitted.segments`), None for every
-    step of the walk (a conditional's arms' together)."""
+    """A walk's loop's end trips past its steady ones' (`_Counting.loop`): its first and last trips' work
+    past two steady trips' (`ends`), a program's walking it two trips or more; its one trip's past a steady
+    one's (`only`), a program's walking it one; its trips from its steps (`trips`, `(offset, per)`:
+    `(steps - offset) / per` trips, a steady trip marking `per` steps, its first and last together
+    `2 per + offset`); and the loop among its role's walks it ends (`walk`, `Role.walks`' index), whose
+    segment's share of the steps it walks (`Emitted.segments`), None for every step of the walk."""
 
     ends: Work
     only: Work
@@ -217,12 +208,10 @@ class Ending(NamedTuple):
 
 class Choice(NamedTuple):
     """A conditional's arms' walk ends (`_Counting.cond`): each arm's endings (`Ending`, or a nested
-    conditional's) priced apart at its own loops' shares and trips (`Emitted.ended`), beside the arm's own
-    work outside its walks (`held`), then combined as the conditional's arms are (`combined`), less their
-    work so combined (the launch's work outside its walks holds it): the most any arm takes where its data
-    decides which runs, so an arm's ends ride with its own work (the review of K01-90) and two arms' ends
-    never add (the review of K01-95); weighed by `weights` where a share's issue picks the arm
-    (`Stated.issued`)."""
+    conditional's) priced apart at its own loops' shares and trips (`Emitted.ended`) beside its own work
+    outside its walks (`held`), combined as the arms are (`combined`) less their work so combined (the
+    launch's work outside its walks holds it): the most any arm takes where its data decides which runs, so
+    two arms' ends never add; weighed by `weights` where a share's issue picks the arm (`Stated.issued`)."""
 
     arms: tuple[tuple["Ending | Choice", ...], ...]
     held: tuple[Work, ...]
@@ -261,24 +250,22 @@ class Role:
     fixed: Work
     walks: tuple[Work, ...]
     tiled: Work = dataclasses.field(default_factory=Work)
-    """One tile's work of a loop its persistent launch visits its tiles by (`derivative_kinds.TileVisit`
-    marks) and no walk step marks: a role finishing each tile (an epilogue's read-out and stores), its walk's
-    tiles their steps' (`walks`)."""
+    """One tile's work of a loop its persistent launch visits by tile (`derivative_kinds.TileVisit` marks)
+    and no walk step marks: a role finishing each tile; a walk's tiles are their steps' (`walks`)."""
     endings: tuple["Ending | Choice", ...] = ()
     """Its walks' loops' end trips' work past steady trips' (`Ending`, `_Counting.loop`, where a guard reads
     which trip it is), each loop's at the trips its own steps take (`Emitted.ended`); a conditional's arms'
     apart (`Choice`)."""
     live: int = 0
     """The most 32-bit registers a thread of it holds its body's values in at once (`_Counting.run`): its
-    arrays' at their layouts' registers, its warpgroup accumulators' (`_words`); none of what ptxas adds
-    (addresses, indices, temporaries)."""
+    arrays' at their layouts' registers, its warpgroup accumulators' (`_words`); none of what ptxas adds."""
     streamed: Work = dataclasses.field(default_factory=Work)
     """One step of the stream it loads its consumers' rings by (`derivative_kinds.Streamed` marks, a
     producer's `rings.streamed`), its loads' reads and control a step (`Emitted.streams`)."""
     proven: tuple[float | None, ...] = ()
-    """The steps a program of it walks each of its walks (`walks`, alike in order) where its count proves
-    them (`emission._proven`: a range of concrete bounds from zero stepped by one, every trip marking the
-    same steps exactly), None where it does not (`Emitted._walked`)."""
+    """The steps a program of it walks per walk (`walks`, alike in order) where its count proves them
+    (`emission._proven`: a range of concrete bounds from zero stepped by one, every trip marking the same
+    steps exactly), None where it does not (`Emitted._walked`)."""
     ordered: bool = True
     """The original loop order survives; a warp or data-dependent arm may collapse several walks into one."""
 
@@ -313,7 +300,7 @@ def mean(walks: Sequence[Work], shares: Sequence[float] | None = None) -> Work:
     """A step of `walks`, a role's loops: their steps' mean (`Emitted.stepped`), their paths followed one by
     the next through the ring they share (`cost.followed`), each loop's weight kept, before the mean; or, at
     `shares` (its walk's segments' shares of its steps, `Emitted.segments`), each segment's step, the mean of
-    its loops (an equal run of them a segment, in order: a pipelined walk's parts), at its share."""
+    its loops (an equal run of them a segment, in order), at its share."""
     if shares is None:
         paths = functools.reduce(followed, (walk.chains for walk in walks))
         return repeated(dataclasses.replace(sum(walks, Work()), chains=paths), 1 / len(walks))

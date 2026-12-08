@@ -24,9 +24,8 @@ from dew.nn.kernels.templates.bodies import MOVES, RESIDENT
 class Role:
     """One of a program's roles (`Schedule`): `count` units, warpgroups or (`warp`) warps of the program's
     last warpgroup (`places`), each running the body `Schedule.run` binds to `name` at its index among them;
-    `weight` its warpgroups' share of
-    the registers the program's raises divide (`resources.role_registers`), a fraction of a consumer's where a
-    role holds fewer (a correction warpgroup's half), 0 lowering them to setmaxnreg's least (the last
+    `weight` its warpgroups' share of the registers the program's raises divide (`resources.role_registers`),
+    a fraction of a consumer's where a role holds fewer, 0 lowering them to setmaxnreg's least (the last
     warpgroup's). Warp roles share their warpgroup, so its least too."""
     name: str
     count: int = 1
@@ -43,8 +42,8 @@ class Role:
 Joined = tuple[tuple[Role, int], ...]
 """A program's roles beside its consumers, its producer and its issuer, each with its count
 (`Schedule.joined`): the one value its launch sizes its warpgroups and registers by (`Family.kernel`,
-`Family.programs`) and its schedule runs (`Family.scheduled`), a body named for each (row 9785: stated to
-the two apart, a correction warpgroup launched beside no body ran nothing and its hand-offs waited)."""
+`Family.programs`) and its schedule runs (`Family.scheduled`), a body named for each (stated to the two
+apart, a warpgroup launched beside no body runs nothing and its hand-offs wait)."""
 
 
 REDUCER = Role("reducer", warp=True, weight=0)
@@ -67,12 +66,11 @@ class HandOff:
 
 @dataclasses.dataclass(frozen=True)
 class Schedule:
-    """A program's roles and the buffers between them: its warpgroup roles in turn, each its `count`
-    warpgroups, its register budget raised to its weight's share (`registers`); then one warpgroup at
-    setmaxnreg's least, which holds either a role of weight 0 (a register family's producer) or the warp roles
-    (tcgen05's load and product warps, each its `count` warps of it, `places`). A program of one role runs it
-    on every warpgroup and moves no registers. Its hand-offs' barriers count arrivals by the roles that fill
-    and give back each (`HandOff`), so no template states an arrival count."""
+    """A program's roles and the buffers between them: warpgroup roles in turn, each its `count` warpgroups
+    and register budget raised to its weight's share (`registers`); then one warpgroup at setmaxnreg's least
+    holding a weight-0 role or the warp roles (tcgen05 load/product warps, each its `count` warps, `places`).
+    A one-role program runs it on every warpgroup, moving no registers. Hand-off barriers count arrivals by
+    the roles filling and giving back each (`HandOff`), so no template states an arrival count."""
     roles: tuple[Role, ...]
     handoffs: tuple[HandOff, ...] = ()
     axis: str | None = "wg"
@@ -104,10 +102,9 @@ class Schedule:
 
     def joined(self, role: Role, count: int, *handoffs: HandOff) -> Schedule:
         """The schedule with `count` units of `role` and the `handoffs` it fills or gives back: a warp role
-        among its last warpgroup's warp roles (a launch's `REDUCER`, a warp a compute role); a warpgroup role
-        of a weight after its raised roles, before its last warpgroup's (a correction warpgroup beside an
-        attention launch's consumers, FlashAttention-4's), its registers its weight's share of the raise
-        (`registers`). A warpgroup role of weight 0 has no warpgroup to join: the last is the lowered one."""
+        among its last warpgroup's warp roles; a warpgroup role of a weight after its raised roles, before
+        its last warpgroup's, its registers its weight's share of the raise (`registers`). A warpgroup role
+        of weight 0 has no warpgroup to join: the last is the lowered one."""
         placed = dataclasses.replace(role, count=count)
         if role.warp:
             if not any(other.warp for other in self.roles):
@@ -168,20 +165,15 @@ class Schedule:
     def run[R](self, *, exclusive: bool = False, static: str | None = None,
                **bodies: Callable[..., R]) -> R | None:
         """Each role's body by its name, at its index among its role's units: on a schedule of one role,
-        `body(index)` on every warpgroup, its index along `axis` (the value it returns, a program's whose
-        consumers keep theirs); otherwise each raised role's `body(index)` on its warpgroups, their
-        registers raised to its share at the launch's residency (`registers`, `bodies.RESIDENT`), and the
-        last warpgroup's, lowered to the least, its role's `body(0)` or each warp role's `body(index)` on
-        each of its warps (`places`, each warp's body traced at its own index), each body its register
-        instruction first. Each role is a conditional of its own, or, `exclusive`, a branch of one switch
-        on the warpgroup, for bodies that form every value they read within themselves (an attention
-        forward's `_placed`): conditionals apart are regions the compiler allocates apart around the
-        producer's register drop, where a B200's forward at width 256 held the consumers' values across it
-        and spilled 172 bytes, 112 under one switch and none with its values formed in each role (row
-        5466); a switch commons a value both bodies read above their register instructions, where a
-        recurrence's persistent tile index and its count spilled 52 bytes, conditionals apart none.
-        `static` names a role each of whose warpgroups is a branch of its own, its index a static number, so
-        the warpgroup index selects the branch alone, none of it carried across the register move."""
+        `body(index)` on every warpgroup, its index along `axis`, its value returned; otherwise each raised
+        role's `body(index)` on its warpgroups raised to its register share at the launch's residency
+        (`registers`, `bodies.RESIDENT`), and the last warpgroup's, lowered to the least, its role's
+        `body(0)` or each warp role's `body(index)` on each of its warps (`places`, each traced at its own
+        index), each body its register instruction first. Each role is a conditional of its own, which can
+        spill values held across the producer's register drop, or, `exclusive`, a branch of one switch on
+        the warpgroup for bodies forming every value they read within themselves, as a switch commons a
+        value both read above their register instructions, spilling it. `static` names a role with a branch
+        per warpgroup, selected by its static index alone, none of it carried across the register move."""
         if set(bodies) != {role.name for role in self.roles}:
             raise ValueError(f"a schedule of {[role.name for role in self.roles]} given bodies for "
                              f"{sorted(bodies)}")
@@ -191,9 +183,7 @@ class Schedule:
         wg = lax.axis_index(self.axis)
         budgets = self.registers(RESIDENT.get())
         # Registers move between the roles only where the consumers need more than the program's entry share
-        # (`MOVES`): a drop that buys nothing holds the values both sides of it form across it (a B200's d256
-        # forward over two rows spilled its row's 64-bit offset at the producer's drop under ptxas 12.9, and
-        # held it in 154 registers with none moved).
+        # (`MOVES`): a drop that buys nothing holds the values both sides of it form across it.
         moving = MOVES.get()
         branches, bounds, first = [], [], 0
         for role in self.raised:
@@ -201,8 +191,7 @@ class Schedule:
                 if moving:
                     plgpu.set_max_registers(budgets[role.name], action="increase")
                 # The first role's warpgroups are those below its count, each its own index: no bound and no
-                # shift is traced for it (an attention forward's spill-free registers on an H100 turn on it,
-                # test_attention_mosaic's compile gate).
+                # shift is traced for it (keeps an attention forward's registers spill-free on an H100).
                 bodies[role.name]((wg if first == 0 else wg - first) if index is None else index)
 
             if role.name == static and role.count > 1:
