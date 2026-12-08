@@ -56,7 +56,7 @@ import jax.numpy as jnp
 from flax import linen as nn
 
 from .dense import watched_or_owned
-from .derivatives import portable_formed
+from .derivatives import Realization, Statement, bind
 from .flops import projection_flops
 from .norms import unweighted_rmsnorm
 from .precision import at_least_fp32, computed_einsum
@@ -278,10 +278,10 @@ class DepthAttention(nn.Module):
 
     def __call__(self, values):
         # The values' cotangent leaves only with the query's scale and kernel gradients formed, the
-        # mixture recomputed from its operands in the reverse mode (`portable_formed`): XLA otherwise puts
-        # those reductions over every token off to the step's end, holding the fp32 keys and values live
-        # across layers and an exit-gated loop's unrolled passes (row 11713). A call a quantization may own
-        # or a caller watches runs as it is (`watched_or_owned`).
+        # mixture recomputed from its operands in the reverse mode (a launch of its meaning, `bind`): XLA
+        # otherwise puts those reductions over every token off to the step's end, holding the fp32 keys and
+        # values live across layers and an exit-gated loop's unrolled passes (row 11713). A call a
+        # quantization may own or a caller watches runs as it is (`watched_or_owned`).
         read = depth_rectified if self.rectified else depth_attended
         parameters = (self.scale, self.kernel, *((self.bias,) if self.rectified else ()))
         if watched_or_owned(self):
@@ -291,7 +291,8 @@ class DepthAttention(nn.Module):
         def attended(values, parameters):
             return read(values, *parameters, norm_eps=self.norm_eps, normalize_values=self.normalize_values,
                         scaled=self.scaled)
-        return portable_formed(attended)(values, parameters)
+        return bind(Statement("test_a_portable_formed_rule_holds_every_order", meaning=attended),
+                    Realization(attended, launch=True))(values, parameters)
 
 
 def depth_attended(values: jax.Array, scale: jax.Array, kernel: jax.Array, *, norm_eps: float,

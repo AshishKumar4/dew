@@ -5,7 +5,7 @@ import jax
 import jax.numpy as jnp
 from flax.typing import Dtype
 
-from dew.nn.derivatives import portable_formed
+from dew.nn.derivatives import Realization, Statement, bind
 
 
 def sink_softmax(logits: jax.Array, sinks: jax.Array, dtype: Dtype | None = None) -> jax.Array:
@@ -30,7 +30,8 @@ def sink_softmax(logits: jax.Array, sinks: jax.Array, dtype: Dtype | None = None
     def portable(logits, sinks):
         return _weights(logits, sinks, dtype)
 
-    return portable_formed(portable)(logits, sinks)
+    return bind(Statement("test_a_portable_formed_rule_holds_every_order", meaning=portable),
+                Realization(portable, launch=True))(logits, sinks)
 
 
 def _weights(logits: jax.Array, sinks: jax.Array, dtype: Dtype | None) -> jax.Array:

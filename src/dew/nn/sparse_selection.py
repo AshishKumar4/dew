@@ -22,7 +22,7 @@ from jax.sharding import PartitionSpec as P
 from dew.mesh import logical_spec
 from dew.nn.attention import AttentionImpl, dispatched_route, scaled_dot_product_attention
 from dew.nn.derivative_kinds import KernelGlue
-from dew.nn.derivatives import contracted
+from dew.nn.derivatives import Realization, Statement, bind
 from dew.nn.inputs import sequence_blocks
 from dew.nn.kernels import decode_attention, generation
 from dew.nn.kernels.generation import INHERENT, Choice, Route, backend
@@ -323,16 +323,19 @@ def _template_forward(absorbed, query_rot, latent, rot, indices, *, scale: float
 def templated_context(scale: float, precision, block: int) -> Callable:
     """`blocked_context`'s heads' context under `scale`, its value the attention template's decode over the
     selected latents (`_template_forward`), its derivatives at every order the blocked XLA path's at
-    `precision` and `block` (`generation.linear_tangent`): reverse mode its pullback, forward mode its
-    tangent; a selection takes none."""
+    `precision` and `block` (`bind`'s stated reverse): reverse mode its pullback, forward mode and the
+    orders above the first its tangent; a selection takes none."""
     portable = functools.partial(blocked_context, scale=scale, precision=precision, block=block)
+    forward = functools.partial(_template_forward, scale=scale)
 
-    def backward(saved, operands, cotangent):
-        return tuple(jax.vjp(portable, *operands)[1](cotangent))
+    def backward(saved, operands, cotangent, live):
+        # The cotangents of the operands' leaves at `live`, those a reverse pass differentiates.
+        pulled = jax.tree.leaves(jax.vjp(portable, *operands)[1](cotangent))
+        return tuple(pulled[index] for index in live)
 
-    return contracted("test_the_sparse_latent_kernel_holds_every_order")(
-        generation.linear_tangent(functools.partial(_template_forward, scale=scale), backward, portable,
-                                  kind=KernelGlue()))
+    return bind(Statement("test_the_sparse_latent_kernel_holds_every_order", meaning=portable),
+                Realization(lambda *operands: forward(*operands)[0], kind=KernelGlue(), pulled=backward,
+                            forward=forward))
 
 
 def block_maxima(scores, visible, block_size: int):
