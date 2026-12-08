@@ -52,53 +52,31 @@ from dew.nn.kernels.templates.attention import (
 from dew.nn.precision import power2
 
 
-def _tile_param(value: jax.Array, kind: Kind, row, head, rows: jax.Array, keys: jax.Array,
-                origins: jax.Array | None = None):
-    """A score hook parameter's values for a tile of query rows `rows` and keys `keys` (index arrays) of
-    batch row `row` and query head `head`, as `kind` lays them out (its `Kind`): a head's scalar, else the
-    tile's `[block_q, block_k]` entries, a singleton along an axis it does not vary on; a band's at each
-    key's column from its query's origin (`origins`, its QUERY side after it), zeros past its band."""
-    if kind is Kind.OUTPUT:
-        raise ValueError("an output hook's parameter has no score tile")
-    # A band's origins' row the program's own (its values' and its origins' rows each shared apart).
-    origin_row = None if origins is None else shared_place(origins.shape, row, 0)[0]
-    if kind is not Kind.HEAD:
-        row, head = shared_place(value.shape, row, head)
-    if kind is Kind.BAND:
-        assert origins is not None and origin_row is not None, "a band is read by its origins, after it"
-        return band.band_read(value[row, head, rows], origins[origin_row, 0, rows], keys)
-    places = {"batch": row, "heads": head, "queries": rows[:, None], "keys": keys[None, :]}
-    return value[axes.named(kind, places)]
-
-
 def _tile_params(params: tuple, kinds: tuple[Kind, ...], row, head, rows: jax.Array,
                  keys: jax.Array) -> tuple:
-    """Each score hook parameter's values for a tile (`_tile_param`), a band's read by its origins, the
-    side after it (`band_origins_of`)."""
+    """Each score hook parameter's values for a tile of query rows `rows` and keys `keys` of batch row
+    `row` and query head `head`, as its `Kind` lays them out; a band's read by its origins, the side after
+    it (`band_origins_of`)."""
     pairs = band_origins_of(kinds)
-    return tuple(_tile_param(param, kind, row, head, rows, keys,
-                             params[pairs[index]] if index in pairs else None)
-                 for index, (param, kind) in enumerate(zip(params, kinds, strict=True)))
+    out = []
+    for index, (value, kind) in enumerate(zip(params, kinds, strict=True)):
+        if kind is Kind.OUTPUT:
+            raise ValueError("an output hook's parameter has no score tile")
+        r, h = (row, head) if kind is Kind.HEAD else shared_place(value.shape, row, head)
+        if kind is Kind.BAND:
+            origins = params[pairs[index]]
+            origin_row, _ = shared_place(origins.shape, row, 0)
+            out.append(band.band_read(value[r, h, rows], origins[origin_row, 0, rows], keys))
+        else:
+            places = {"batch": r, "heads": h, "queries": rows[:, None], "keys": keys[None, :]}
+            out.append(value[axes.named(kind, places)])
+    return tuple(out)
 
 
-def _output_param(value: jax.Array, kind: Kind, row, head, rows: jax.Array):
-    """An output hook parameter's values for query rows `rows` of batch row `row` and query head `head`, as
-    `kind` lays them out (its `Kind`): a head's scalar, else the output tile's `[block_q, Dv]` entries, a
-    query's a singleton along the width."""
-    if "keys" in kind:
-        raise ValueError("an output hook's parameter has no key axis")
-    queries = rows if "width" in kind else rows[:, None]
-    return value[axes.placed(kind, {"batch": row, "heads": head, "queries": queries})]
-
-
-def _identity(step: jax.Array) -> jax.Array:
-    """A walk's step as its key tile: a range's walk, one step a tile."""
-    return step
-
-
-def _composed(keys_at, tile_of):
-    """`keys_at` of each step's key tile (`stepped`)."""
-    return lambda step: keys_at(tile_of(step))
+def _ungrid(x: jax.Array, blocks: int, batch: int, heads: int) -> jax.Array:
+    """Map `[blocks * batch * heads, tile, ...]` program outputs back to `[B, H, blocks * tile, ...]`."""
+    return jnp.moveaxis(x.reshape(blocks, batch, heads, *x.shape[1:]), 0, 2).reshape(
+        batch, heads, blocks * x.shape[1], *x.shape[2:])
 
 
 def forward(spec: algebra.Forward, query: jax.Array, key: jax.Array, value: jax.Array, start: jax.Array,
@@ -152,7 +130,7 @@ def forward(spec: algebra.Forward, query: jax.Array, key: jax.Array, value: jax.
         resumed = None if initial is None else (initial[0][row, head, rows], initial[1][row, head, rows],
                                                 initial[2][row, head, rows])
 
-        tile_of = _identity
+        tile_of = None
         if spec.form == "spans" and blocks_map.ranges is not None:
             # Runs walk their ranges' tiles in turn.
             hi, tile_of = ranges_walk(blocks_map.ranges[row, i])
@@ -161,12 +139,20 @@ def forward(spec: algebra.Forward, query: jax.Array, key: jax.Array, value: jax.
             lo, hi = blocks_map.lo[row, i], blocks_map.hi[row, i]
         else:
             lo, hi = key_tiles(spec.form, first_query, block_q, block_k, spec.keys)
-        out_params = tuple(_output_param(param, kind, row, head, rows)
-                           for param, kind in zip(output_params, output_kinds, strict=True))
+        placed_outputs = []
+        for param, kind in zip(output_params, output_kinds, strict=True):
+            if "keys" in kind:
+                raise ValueError("an output hook's parameter has no key axis")
+            queries_idx = rows if "width" in kind else rows[:, None]
+            placed_outputs.append(
+                param[axes.placed(kind, {"batch": row, "heads": head, "queries": queries_idx})])
+        out_params = tuple(placed_outputs)
 
         def walk(form: algebra.Forward):
             # The walk in `form`: the call's, or the fold's rewalk's (`algebra.walked`).
-            tiles_of = _composed(functools.partial(keys_at, form), tile_of)
+            def tiles_of(step):
+                return keys_at(form, step if tile_of is None else tile_of(step))
+
             return attention_program.walk(form, lo, hi, tiles_of, anchor_rows, resumed, block_q, value_width,
                                           training=residuals, dropping=drop is not None,
                                           most=keys // block_k)
@@ -181,28 +167,12 @@ def forward(spec: algebra.Forward, query: jax.Array, key: jax.Array, value: jax.
         return algebra.walked(spec, walk, finished)
 
     mapped = jax.lax.map(program, jnp.arange(blocks * batch * heads))
-    return _unmapped(mapped, (blocks, batch, heads, block_q, value_width), residuals=residuals)
-
-
-def _unmapped(mapped, shape: tuple[int, ...], *, residuals: bool):
-    """The programs' outputs `[blocks * batch * heads, bq, ...]` back to `[B, Qp, H, Dv]`, and with
-    `residuals` theirs to `[B, H, Qp, ...]`, as `forward` returns them; `shape` the programs' grid and
-    tile, `(blocks, batch, heads, block_q, value_width)`."""
-    blocks, batch, heads, block_q, value_width = shape
-    queries = blocks * block_q
-    out = mapped[0] if residuals else mapped
-    out = out.reshape(blocks, batch, heads, block_q, value_width).transpose(1, 0, 3, 2, 4)
-    out = out.reshape(batch, queries, heads, value_width)
+    rowwise = functools.partial(_ungrid, blocks=blocks, batch=batch, heads=heads)
+    out = jnp.swapaxes(rowwise(mapped[0] if residuals else mapped), 1, 2)
     if not residuals:
         return out, None
     _, m, denominator, anchors, others, own, others_total, shift = mapped
-
-    def rowwise(x):
-        return x.reshape(blocks, batch, heads, block_q).transpose(1, 2, 0, 3).reshape(batch, heads, queries)
-
-    others = others.reshape(blocks, batch, heads, block_q, value_width).transpose(1, 2, 0, 3, 4)
-    split = Split(others.reshape(batch, heads, queries, value_width), rowwise(own), rowwise(others_total),
-                  rowwise(shift))
+    split = Split(rowwise(others), rowwise(own), rowwise(others_total), rowwise(shift))
     return out, (rowwise(m), rowwise(denominator), rowwise(anchors), split)
 
 
@@ -341,7 +311,7 @@ def _dq_launch(query, key, value, dout, peak, total, initial_term, maximum, key_
         maxima, chosen = maximum[row, head, rows], key_index[row, head, rows]
         shifts = shift[row, head, rows]
         anchor_rows = jax.lax.dynamic_slice_in_dim(anchor_value[row, :, head], i * block_q, block_q)
-        lo, hi, tile_of = bounds.lo[row, i], bounds.hi[row, i], _identity
+        lo, hi, tile_of = bounds.lo[row, i], bounds.hi[row, i], None
         if bounds.ranges is not None:
             # Runs walk their ranges' tiles in turn, as the forward does.
             hi, tile_of = ranges_walk(bounds.ranges[row, i])
@@ -350,7 +320,7 @@ def _dq_launch(query, key, value, dout, peak, total, initial_term, maximum, key_
         def formed(step, *, slopes: bool = False):
             # A key tile's coordinates, mask, keys and values, and its logits as the forward formed them,
             # with their hook's slopes where asked.
-            j = tile_of(step)
+            j = step if tile_of is None else tile_of(step)
             columns = j * block_k + jnp.arange(block_k)
             params = _tile_params(score_params, score_kinds, row, head, rows, columns)
             k_tile = jax.lax.dynamic_slice_in_dim(key[row, :, kv_head], j * block_k, block_k)
@@ -411,32 +381,15 @@ def _dq_launch(query, key, value, dout, peak, total, initial_term, maximum, key_
         dq, delta, lost, denominator, mass, grads = gradient.dq_finish(found, prior, state_total, peak0,
                                                                       (total0, mean0), m, anchor, delta,
                                                                       accurate=accurate)
-        return dq, (delta, anchor, m, denominator, mass, lost), chosen, _written(grads, score_kinds)
+        written = tuple(jnp.sum(grad)[None] if kind == Kind.HEAD else grad
+                        for grad, kind in zip(grads, score_kinds, strict=True) if kind in DQ_GRADS)
+        return dq, (delta, anchor, m, denominator, mass, lost), chosen, written
 
     dq, rows_out, chosen, written = jax.lax.map(program, jnp.arange(blocks * batch * heads))
-    return _dq_outputs(dq, rows_out, chosen, written, score_kinds, blocks, batch, heads, queries)
-
-
-def _written(grads, kinds: tuple[Kind, ...]) -> tuple[jax.Array, ...]:
-    """A dQ program's hook gradients as it writes them (`DQ_GRADS`): a head's partial sum, a query's own."""
-    return tuple(jnp.sum(grad)[None] if kind == Kind.HEAD else grad
-                 for grad, kind in zip(grads, kinds, strict=True) if kind in DQ_GRADS)
-
-
-def _dq_outputs(dq, rows_out, chosen, written, kinds: tuple[Kind, ...], blocks: int, batch: int, heads: int,
-                queries: int):
-    """The dQ programs' outputs `[blocks * batch * heads, bq, ...]` laid out as the Triton launch's."""
-    def queried(x):
-        # [blocks * batch * heads, bq, ...] to [B, H, Qp, ...].
-        return jnp.moveaxis(x.reshape(blocks, batch, heads, *x.shape[1:]), 0, 2).reshape(
-            batch, heads, queries, *x.shape[2:])
-
-    grads, written = [], list(written)
-    for kind in kinds:
-        if kind not in DQ_GRADS:
-            continue
-        piece = written.pop(0)
-        grads.append(piece.reshape(blocks, batch, heads, 1) if kind == Kind.HEAD else queried(piece))
+    queried = functools.partial(_ungrid, blocks=blocks, batch=batch, heads=heads)
+    held = iter(written)
+    grads = [next(held).reshape(blocks, batch, heads, 1) if kind == Kind.HEAD else queried(next(held))
+             for kind in score_kinds if kind in DQ_GRADS]
     return jnp.swapaxes(queried(dq), 1, 2), tuple(queried(x) for x in rows_out), queried(chosen), grads
 
 
@@ -492,9 +445,7 @@ def _dkv_launch(query, key, value, dout, peak, total, anchor, delta, key_index, 
     blocks = keys // block_k
 
 
-    def program(index):
-        j, rest = index // (batch * heads), index % (batch * heads)
-        row, head = rest // heads, rest % heads
+    def program(j, row, head):
         draw = None if drop is None else drop.draw(row, head)
         columns = j * block_k + jnp.arange(block_k)
         kv_head = head // group
@@ -536,15 +487,14 @@ def _dkv_launch(query, key, value, dout, peak, total, anchor, delta, key_index, 
 
     def step(bands, index):
         # A band's gradient added into its compact `[B, H, Qp, Kb]` as each program writes its piece: its
-        # rows' columns of the program's keys (`_band_added`), no `[B, H, Qp, Kp]` held (head review).
-        dk, dv, written = program(index)
+        # rows' columns of the program's keys (`_band_added`), no `[B, H, Qp, Kp]` held.
         j, rest = index // (batch * heads), index % (batch * heads)
-        held, kept = iter(bands), []
-        added = []
+        row, head = rest // heads, rest % heads
+        dk, dv, written = program(j, row, head)
+        held, kept, added = iter(bands), [], []
         for place, grad in zip(graded, written, strict=True):
             if place in banded:
-                added.append(_band_added(next(held), grad, banded[place], rest // heads, rest % heads,
-                                         j * block_k))
+                added.append(_band_added(next(held), grad, banded[place], row, head, j * block_k))
             else:
                 kept.append(grad)
         return tuple(added), (dk, dv, tuple(kept))
@@ -552,8 +502,15 @@ def _dkv_launch(query, key, value, dout, peak, total, anchor, delta, key_index, 
     start = tuple(jnp.zeros((batch, heads, queries, score_params[index].shape[-1]), jnp.float32)
                   for index in banded)
     bands, (dk, dv, written) = jax.lax.scan(step, start, jnp.arange(blocks * batch * heads))
-    return _dkv_laid_out(dk, dv, written, [kind for kind in score_kinds if kind in DKV_GRADS], bands,
-                         batch=batch, heads=heads, queries=queries, keys=keys, block_k=block_k)
+    keyed = functools.partial(_ungrid, blocks=blocks, batch=batch, heads=heads)
+    held, banded_iter = iter(written), iter(bands)
+    grads = tuple(
+        next(banded_iter) if kind is Kind.BAND
+        else keyed(next(held)) if kind == Kind.KEY
+        else jnp.moveaxis(next(held).reshape(blocks, batch, heads, queries, block_k), 0, 3).reshape(
+            batch, heads, queries, keys)
+        for kind in score_kinds if kind in DKV_GRADS)
+    return keyed(dk).swapaxes(1, 2), keyed(dv).swapaxes(1, 2), grads
 
 
 def _band_added(band: jax.Array, piece: jax.Array, origins: jax.Array, row, head, k_first) -> jax.Array:
@@ -619,29 +576,6 @@ def _fused_launch(query, key, value, dout, peak, total, anchor, delta, key_index
         return jnp.swapaxes(x.reshape(batch, heads, *x.shape[1:]), 1, 2)
 
     return laid_out(dq), laid_out(dk), laid_out(dv)
-
-
-def _dkv_laid_out(dk, dv, written, kinds, bands, *, batch: int, heads: int, queries: int, keys: int,
-                  block_k: int):
-    """`_dkv_launch`'s programs' results laid out: dK, dV and the key parameters' gradients (`kinds`, each of
-    `written`'s but a band's) from `[blocks * batch * heads, bk, ...]` to `[B, Kp, H, ...]`, the tile
-    parameters' from `[blocks * batch * heads, Qp, bk]` to `[B, H, Qp, Kp]`, a band's its own (`bands`, in
-    turn, `[B, H, Qp, Kb]` as `_band_added` wrote it)."""
-    blocks = keys // block_k
-
-    def keyed(x):
-        return jnp.moveaxis(x.reshape(blocks, batch, heads, *x.shape[1:]), 0, 2).reshape(
-            batch, heads, keys, *x.shape[2:]).swapaxes(1, 2)
-
-    def tiles(x):
-        return jnp.moveaxis(x.reshape(blocks, batch, heads, queries, block_k), 0, 3).reshape(
-            batch, heads, queries, keys)
-
-    held, banded = iter(written), iter(bands)
-    return keyed(dk), keyed(dv), tuple(
-        next(banded) if kind is Kind.BAND
-        else keyed(next(held)[..., None])[..., 0].swapaxes(1, 2) if kind == Kind.KEY else tiles(next(held))
-        for kind in kinds)
 
 
 def _launch(query, key, value, dout, peak, total, initial_term, maximum, key_index, anchor_value, shift,

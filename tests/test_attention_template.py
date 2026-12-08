@@ -311,6 +311,113 @@ def test_hooks_are_a_pytree_whose_values_a_compiled_call_takes():
     assert np.abs(np.asarray(grads.score.sides[0].value)).sum() > 0
 
 
+def test_a_prologue_launch_keys_distinct_side_widths_apart_within_one_call():
+    """Two launches sharing a query prologue callable at the same head width with different side widths key
+    apart inside `tuning.one_call` (`attention_launch.hook_program` includes the stated side widths in its
+    call-scoped cache key), matching their uncached program keys, while omitted `query_widths` matches
+    explicit full head width."""
+    from dew.nn.kernels import tuning
+    from dew.nn.kernels.templates import attention_mosaic
+
+    def scale_leading(q, pos, table):
+        del pos
+        cols = table.shape[-1]
+        return q.at[:, :cols].multiply(table)
+
+    narrow = attention_mosaic.MosaicForward(
+        query_mod=scale_leading, query_kinds=(template.Kind.OUTPUT,), query_dtypes=("bfloat16",),
+        query_widths=(16,), query_width=64, query_dtype="bfloat16")
+    wide = dataclasses.replace(narrow, query_widths=(32,))
+    full = dataclasses.replace(narrow, query_widths=(64,))
+    implicit = dataclasses.replace(narrow, query_widths=())
+
+    expected_narrow = narrow.traced("query_mod", scale_leading)
+    expected_wide = wide.traced("query_mod", scale_leading)
+    expected_full = full.traced("query_mod", scale_leading)
+    assert len({expected_narrow, expected_wide, expected_full}) == 3
+
+    @tuning.one_call
+    def inside():
+        return (narrow.traced("query_mod", scale_leading),
+                wide.traced("query_mod", scale_leading),
+                full.traced("query_mod", scale_leading),
+                implicit.traced("query_mod", scale_leading))
+
+    got_narrow, got_wide, got_full, got_implicit = inside()
+    assert got_narrow == expected_narrow
+    assert got_wide == expected_wide
+    assert got_full == expected_full
+    assert got_implicit == expected_full
+
+
+def test_attention_products_sum_and_banded_match_exact_dyadic_oracle():
+    """`attention_products.attend` combines products via `SUM` and `Banded` on both the regular route and
+    wide float64 execution, matching exact outputs and gradients across near/far band copies."""
+    from dew.nn.kernels.templates import attention_products as products, attention_route
+
+    spans = template.spans(4, 4, 1)
+    q0 = jnp.broadcast_to(jnp.asarray([1.0, 0.0], jnp.float32), (1, 4, 1, 2))
+    q1 = jnp.broadcast_to(jnp.asarray([0.0, 1.0], jnp.float32), (1, 4, 1, 2))
+    k0 = jnp.broadcast_to(jnp.asarray([0.0, 1.0], jnp.float32), (1, 4, 1, 2))
+    k1 = jnp.broadcast_to(jnp.asarray([1.0, 0.0], jnp.float32), (1, 4, 1, 2))
+    value = jnp.asarray([[[[1.0, 0.0]], [[2.0, 0.0]], [[4.0, 0.0]], [[8.0, 0.0]]]], jnp.float32)
+    cotangent = jnp.ones_like(value)
+
+    def sum_val_and_grads(qs, ks, values):
+        out, pull = jax.vjp(
+            lambda q_pair, k_pair, v: products.attend(
+                q_pair, k_pair, v, spans, products.SUM, scale=1.0, natural=True, accurate=True),
+            qs, ks, values)
+        return out, *pull(cotangent)
+
+    def ref_sum(qs, ks, values):
+        out, pull = jax.vjp(
+            lambda q_pair, k_pair, v: attention_route.attend(
+                jnp.concatenate(q_pair, axis=-1), jnp.concatenate(k_pair, axis=-1), v, spans,
+                scale=1.0, natural=True, accurate=True),
+            qs, ks, values)
+        return out, *pull(cotangent)
+
+    for mine, theirs in zip(
+            jax.tree.leaves(sum_val_and_grads((q0, q1), (k0, k1), value)),
+            jax.tree.leaves(ref_sum((q0, q1), (k0, k1), value)), strict=True):
+        np.testing.assert_array_equal(np.asarray(mine), np.asarray(theirs))
+
+    # Banded((1,)): query 0 sees keys {0, 1} through product 0 and {2, 3} through product 1. All logits are
+    # 0 -> uniform weight 1/4, output mean (1+2+4+8)/4 = 3.75, and d(logit)_{i,j} = (v_j - 3.75) / 4.
+    def banded_run(dtype):
+        qs = (q0.astype(dtype), q1.astype(dtype))
+        ks = (k0.astype(dtype), k1.astype(dtype))
+        values = value.astype(dtype)
+        dout = cotangent.astype(dtype)
+        out, pull = jax.vjp(
+            lambda q_pair, k_pair, v: products.attend(
+                q_pair, k_pair, v, spans, products.Banded((1,)), scale=1.0, natural=True, accurate=True),
+            qs, ks, values)
+        return out, *pull(dout)
+
+    vals = np.asarray([1.0, 2.0, 4.0, 8.0], np.float64)
+    mean = vals.mean()
+    ds = (vals - mean) / 4.0
+    near = np.isin(np.arange(4)[:, None] - np.arange(4)[None, :], (-1, 0, 1))
+    expected_dq0_ch1 = (near * ds[None, :]).sum(axis=1)
+    expected_dq1_ch0 = ((~near) * ds[None, :]).sum(axis=1)
+    expected_dk0_ch0 = (near * ds[None, :]).sum(axis=0)
+    expected_dk1_ch1 = ((~near) * ds[None, :]).sum(axis=0)
+
+    for dtype, x64 in ((jnp.float32, False), (jnp.float64, True)):
+        with jax.enable_x64(new_val=x64):
+            out, (dq0, dq1), (dk0, dk1), dv = banded_run(dtype)
+        out_dtype = np.asarray(out).dtype
+        assert out_dtype == np.dtype(dtype)
+        np.testing.assert_array_equal(np.asarray(out)[0, :, 0, 0], np.full((4,), mean, out_dtype))
+        np.testing.assert_array_equal(np.asarray(dq0)[0, :, 0, 1], expected_dq0_ch1.astype(out_dtype))
+        np.testing.assert_array_equal(np.asarray(dq1)[0, :, 0, 0], expected_dq1_ch0.astype(out_dtype))
+        np.testing.assert_array_equal(np.asarray(dk0)[0, :, 0, 0], expected_dk0_ch0.astype(out_dtype))
+        np.testing.assert_array_equal(np.asarray(dk1)[0, :, 0, 1], expected_dk1_ch1.astype(out_dtype))
+        np.testing.assert_array_equal(np.asarray(dv)[0, :, 0, 0], np.ones((4,), out_dtype))
+
+
 CORE_CASES = {
     "causal": ((3, 3), {"causal": True}, [[1, 0, 0], [1, 1, 0], [1, 1, 1]]),
     "a window of two either side": ((4, 4), {"sliding_window": 2},

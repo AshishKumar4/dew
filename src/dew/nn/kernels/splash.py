@@ -366,26 +366,20 @@ def _shared_operands(
     """The segment ids', the sinks', the partial mask's and the query places' specs and arrays every kernel
     reads, its keys along its lanes (the forward's and the dQ kernel's) or its sublanes (the dK/dV
     kernel's): the specs of the first three, the arrays of the first three, and the last's spec and array."""
+    def seq_operand(array: jax.Array | np.ndarray, seq_len: int, block: int, index_map: Callable,
+                    in_lanes: bool):
+        if in_lanes:
+            return (pl.BlockSpec((block, NUM_LANES), index_map),
+                    jax.lax.broadcast_in_dim(array, (seq_len, NUM_LANES), (0,)))
+        return (pl.BlockSpec((NUM_SUBLANES, block), index_map),
+                jax.lax.broadcast_in_dim(array, (NUM_SUBLANES, seq_len), (1,)))
+
     if segment_ids is None:
         segment_specs, segments = [None, None], [None, None]
-    elif keys_in_lanes:
-        segment_specs = [
-            pl.BlockSpec((bq, NUM_LANES), maps.query_rows),
-            pl.BlockSpec((NUM_SUBLANES, bkv), maps.key_columns),
-        ]
-        segments = [
-            jax.lax.broadcast_in_dim(segment_ids.q, (q_seq_len, NUM_LANES), (0,)),
-            jax.lax.broadcast_in_dim(segment_ids.kv, (NUM_SUBLANES, kv_seq_len), (1,)),
-        ]
     else:
-        segment_specs = [
-            pl.BlockSpec((NUM_SUBLANES, bq), maps.query_rows),
-            pl.BlockSpec((bkv, NUM_LANES), maps.key_columns),
-        ]
-        segments = [
-            jax.lax.broadcast_in_dim(segment_ids.q, (NUM_SUBLANES, q_seq_len), (1,)),
-            jax.lax.broadcast_in_dim(segment_ids.kv, (kv_seq_len, NUM_LANES), (0,)),
-        ]
+        q_spec, q_seg = seq_operand(segment_ids.q, q_seq_len, bq, maps.query_rows, keys_in_lanes)
+        kv_spec, kv_seg = seq_operand(segment_ids.kv, kv_seq_len, bkv, maps.key_columns, not keys_in_lanes)
+        segment_specs, segments = [q_spec, kv_spec], [q_seg, kv_seg]
     sinks_spec = None
     if sinks is not None:
         assert sinks.shape == (heads,)
@@ -395,14 +389,10 @@ def _shared_operands(
     mask_block = (None, bq, bkv) if keys_in_lanes else (None, bkv, bq)
     mask_spec = None if mask_info.partial_mask_blocks is None else pl.BlockSpec(mask_block, maps.mask)
     assert mask_info.partial_mask_blocks is None or mask_info.q_sequence is None
-    q_sequence = q_sequence_spec = None
-    if mask_info.q_sequence is not None:
-        if keys_in_lanes:
-            q_sequence = jax.lax.broadcast_in_dim(mask_info.q_sequence, (q_seq_len, NUM_LANES), (0,))
-            q_sequence_spec = pl.BlockSpec((bq, NUM_LANES), maps.query_rows)
-        else:
-            q_sequence = jax.lax.broadcast_in_dim(mask_info.q_sequence, (NUM_SUBLANES, q_seq_len), (1,))
-            q_sequence_spec = pl.BlockSpec((NUM_SUBLANES, bq), maps.query_rows)
+    q_sequence_spec, q_sequence = (
+        (None, None) if mask_info.q_sequence is None
+        else seq_operand(mask_info.q_sequence, q_seq_len, bq, maps.query_rows, keys_in_lanes)
+    )
     return (
         [*segment_specs, sinks_spec],
         [*segments, sinks],
@@ -1352,33 +1342,6 @@ def _cached_splash_op(blocks: BlockSizes, call: _Call, precision: str | None) ->
     return _build_splash_op(blocks, call, precision)
 
 
-def _attention(
-    fwd_mask_info,
-    dq_mask_info,
-    dkv_mask_info,
-    q,
-    k,
-    v,
-    segment_ids,
-    sinks,
-    blocks: BlockSizes,
-    call: _Call,
-) -> jax.Array:
-    # Mosaic multiplies 16-bit operands at the default precision only (`attention_tpu`); hold `'default'`
-    # on every native 16-bit Splash rule, else keep the caller's configured precision across backward/tangent.
-    precision = (
-        "default"
-        if jnp.finfo(q.dtype).bits == 16 and not call.interpret
-        else jax.config.jax_default_matmul_precision
-    )
-    op = (
-        _cached_splash_op(blocks, call, precision)
-        if call.mask_function is None or tuning.holdable(call.mask_function)
-        else _build_splash_op(blocks, call, precision)
-    )
-    return op(fwd_mask_info, dq_mask_info, dkv_mask_info, q, k, v, segment_ids, sinks)
-
-
 def _collapsed(mask_info: mask_info_lib.MaskInfo) -> mask_info_lib.MaskInfo:
     """`mask_info` with its partial mask blocks' leading dimensions (heads, query blocks, key blocks)
     collapsed into one, as the kernels take them."""
@@ -1402,7 +1365,19 @@ def _splash(
     blocks: BlockSizes,
     call: _Call,
 ) -> jax.Array:
-    return _attention(
+    # Mosaic multiplies 16-bit operands at the default precision only (`attention_tpu`); hold `'default'`
+    # on every native 16-bit Splash rule, else keep the caller's configured precision across backward/tangent.
+    precision = (
+        "default"
+        if jnp.finfo(q.dtype).bits == 16 and not call.interpret
+        else jax.config.jax_default_matmul_precision
+    )
+    op = (
+        _cached_splash_op(blocks, call, precision)
+        if call.mask_function is None or tuning.holdable(call.mask_function)
+        else _build_splash_op(blocks, call, precision)
+    )
+    return op(
         _collapsed(fwd_mask_info),
         _collapsed(dq_mask_info),
         _collapsed(dkv_mask_info),
@@ -1411,8 +1386,6 @@ def _splash(
         v,
         segment_ids,
         sinks,
-        blocks,
-        call,
     )
 
 
