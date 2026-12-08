@@ -1739,12 +1739,24 @@ def key_block(call: Call, held: Callable[[int], Held], staged: Callable[[int], t
     if streamed is None:
         return fitting_block(call, held, staged, call.family.depths(jnp.bfloat16)[0],
                              _key_unit(call, contracted=contracted))
-    resident = functools.partial(_resident, call, held, staged, streamed, reducing=reducing,
-                                 after_walks=after_walks)
-    # Where no block holds a program, the narrowest, as `fitting_block` falls back: the widest, which the
-    # register-unchecked gate compiled, spilled where the narrowest's need was the question (row 5298).
-    return max(key_blocks(call, contracted=contracted),
-               key=lambda block: (resident(block), block if resident(block) else -block))
+    return resident_key_block(call, held, staged, streamed, contracted=contracted, reducing=reducing,
+                              after_walks=after_walks)[0]
+
+
+def resident_key_block(call: Call, held: Callable[[int], Held], staged: Callable[[int], tuple],
+                       streamed: Callable[[int], dict], *, contracted: bool = False, reducing: int = 0,
+                       after_walks: tuple = ()) -> tuple[int, int]:
+    """`(block, programs)`: the key block of a walk under a decay a key dimension a multiprocessor holds most
+    programs of (`_resident`, its roles' `reducing` share of scratch and its staging read past its walk,
+    `after_walks`, counted), the widest of those, each block's residency planned once; where none holds a
+    program, the narrowest at none, as `fitting_block` falls back: the widest, which the register-unchecked
+    gate compiled, spilled where the narrowest's need was the question (row 5298)."""
+    def ranked(block: int) -> tuple[int, int, int]:
+        programs = _resident(call, held, staged, streamed, block, reducing=reducing, after_walks=after_walks)
+        return programs, block if programs else -block, block
+
+    programs, _, block = max(map(ranked, key_blocks(call, contracted=contracted)))
+    return block, programs
 
 
 def _key_unit(call: Call, *, contracted: bool) -> int:
@@ -1779,15 +1791,6 @@ def launch_fits(call: Call, held: Held, staged: tuple, blocks: dict, *,
     registers = held.registers(call.family, addressed(staging, landing))
     return (resources.shared_bytes(call.family, scope(1)) <= targets.shared_budget(call.target)
             and registers <= call.family.registers(1))
-
-
-def key_block_holds(call: Call, held: Callable[[int], Held], staged: Callable[[int], tuple],
-                    streamed: Callable[[int], dict], *, contracted: bool = False, reducing: int = 0) -> bool:
-    """Whether a walk under a decay a key dimension holds a program a multiprocessor at any of its key
-    blocks (`key_block`'s, `_resident`, its roles' `reducing` share of scratch counted): a launch's form a
-    plan may take only where it does (the KDA forward's anchored own pairs, `anchored.step`)."""
-    return any(_resident(call, held, staged, streamed, block, reducing=reducing)
-               for block in key_blocks(call, contracted=contracted))
 
 
 def _resident(call: Call, held: Callable[[int], Held], staged: Callable[[int], tuple],

@@ -48,12 +48,12 @@ from dew.nn.kernels.templates.recurrence.mainloop import (
     fp32_operand,
     held_tile,
     key_block,
-    key_block_holds,
     launch_kernel,
     limb_blocks,
     limb_tiles,
     limb_views,
     masks,
+    resident_key_block,
     stream_blocks,
     stream_tile,
     stream_views,
@@ -842,12 +842,15 @@ def own_plan(call: Call, products: tuple[str, ...], reads=None) -> tuple[bool, i
 
 def anchored_plan(call: Call, wanted: bool, plan: Callable[..., tuple]) -> tuple[bool, int]:
     """An own pairs launch's `(anchors, keys)`, one fit for its plan and its launch: its own pairs anchored
-    products (`anchored.step`) where the call takes them (`wanted`) and a block of them,
-    `plan(anchors=True)`'s held, staged and streamed, holds a program with its one warpgroup's reduction
-    scratch and within the device's block budget (`key_block_holds`), else each pair its own decay; its key
-    block the one its plan holds at that same scratch (`key_block`)."""
-    anchors = wanted and key_block_holds(call, *plan(anchors=True), contracted=True, reducing=1)
-    return anchors, key_block(call, *plan(anchors=anchors), contracted=True, reducing=int(anchors))
+    products (`anchored.step`) and the key block their plan, `plan(anchors=True)`'s held, staged and
+    streamed, holds most programs of with its one warpgroup's reduction scratch within the device's block
+    budget (`resident_key_block`), where the call takes them (`wanted`) and a block holds a program; else
+    each pair its own decay at its plan's key block (`key_block`)."""
+    if wanted:
+        block, programs = resident_key_block(call, *plan(anchors=True), contracted=True, reducing=1)
+        if programs:
+            return True, block
+    return False, key_block(call, *plan(anchors=False), contracted=True)
 
 
 def _own_back_refs(refs: tuple, prefixes: int, *, clamped: bool, reading: bool,
