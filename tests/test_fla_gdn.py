@@ -13,7 +13,6 @@ import numpy as np
 import pytest
 from delta_rule_support import fla_side, recurrence, through
 from flax import linen as nn
-from generation_support import interprets
 from port_support import row_names_port
 from reference_error import FEWEST_SEEDS, as_given, assert_as_exact, widened, with_gradients
 from sharded import assert_runs_per_shard
@@ -24,8 +23,6 @@ from dew.nn.linear import GatedDeltaNet
 from dew.nn.precision import l2norm
 
 pytestmark = pytest.mark.kernel
-
-INTERPRETED = interprets()
 
 SHARDED_SEEDS = {False: 64, True: 8}
 """The per-shard contract's declared draws (check 1, `sharded.assert_runs_per_shard`) with a decay per

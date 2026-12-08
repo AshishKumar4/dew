@@ -50,11 +50,6 @@ def stepwise(x, dt, A, B, C, D, state, starts=None):
     return jnp.moveaxis(outputs, 0, 1), state
 
 
-DIFFERENTIATED = ("a cotangent near the largest",)
-"""The cases whose gradients a float32 recurrence holds where float64's are float32s: the others' states
-near the largest times cotangents of one put their gradients' products past it in any order."""
-
-
 RATES_PAST_THE_RANGE = ("vanishing decays", "a decay of e^-3")
 """`rate_past_the_range`'s cases."""
 
