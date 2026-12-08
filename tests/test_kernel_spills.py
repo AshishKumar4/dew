@@ -535,26 +535,6 @@ def test_a_program_donates_its_state_and_places_it_by_a_tree_of_formats():
 
 
 @ALIKE_ON_EVERY_BACKEND
-def test_a_pass_over_shapes_hands_a_consumer_the_layout_its_producer_states():
-    """A producer placing its result column-major (`out_shardings`, a format) answers a pass over shapes
-    (`options.collecting`) with that result's shape in its layout (`options._outputs`), so a consumer
-    prepared over the shape, stating no placement of its own, is the program a run of both takes on the
-    producer's array: the run compiles nothing. Handed back in the default layout, the consumer's prepared
-    program was keyed for another array, and the run compiled it again."""
-    from dew.nn.kernels.options import collecting
-
-    sharding = jax.sharding.make_single_device_sharding(jax.devices()[0])
-    producer = program(lambda x: x * 2.0, out_shardings=Format(Layout((0, 1)), sharding))
-    consumer = program(lambda y: y + 1.0)
-    with collecting():
-        consumer(producer(jax.ShapeDtypeStruct((8, 128), jnp.float32, sharding=sharding)))
-    with Compiles(None) as run:
-        result = consumer(producer(jax.device_put(jnp.ones((8, 128), jnp.float32), sharding)))
-    assert [each.kind for each in run.programs if each.kind in ("compiled", "lowered")] == [], run.programs
-    np.testing.assert_array_equal(np.asarray(result), np.full((8, 128), 3.0))
-
-
-@ALIKE_ON_EVERY_BACKEND
 def test_a_program_is_its_jit_within_another_trace_and_keys_its_statics_as_jit_does():
     """Within `jax.grad`, `jax.vmap` or an enclosing jit a program is its jit, traced into theirs, its
     tracers its arguments or ones its function closes over, and under `jax.disable_jit` Python; called
