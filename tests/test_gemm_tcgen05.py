@@ -28,8 +28,7 @@ columns, four 64-deep stages."""
 TILES = (tiling.Tiles(128, 128, 64, 2, 1, family='tcgen05'),
          tiling.Tiles(128, 256, 64, 3, 2, family='tcgen05'))
 """A tile of each accumulator width, its accumulators within the 512 columns of tensor memory, its ring within
-a B200's shared memory beside two outputs' staging (four stages asked 245,900 of its 232,448 bytes,
-gate-2738-gemm-b200, row 4449)."""
+a B200's shared memory beside two outputs' staging (four stages asked past it, row 4449)."""
 
 
 DEEP = (tiling.Tiles(128, 128, 64, 6, 1, family='tcgen05'),
