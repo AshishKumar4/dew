@@ -219,7 +219,7 @@ def refuse_lossy_wrapper(wrapper: nn.Module, config: Mapping[str, object]) -> No
     except (KeyError, ValueError) as error:
         raise ExportRefused(f"the {wrapper.family} config written for this model does not read back: "
                             f"{error}") from error
-    hf_decoders.refuse_another_class(wrapper, rebuilt, wrapper.family)
+    hf_decoders.refuse_another_class(wrapper, type(rebuilt), wrapper.family)
     hf_decoders.refuse_rebuilt(wrapper.language_model, language, wrapper.family)
     _refuse_parts_changed(wrapper, _parts_computation(rebuilt), wrapper.family)
 

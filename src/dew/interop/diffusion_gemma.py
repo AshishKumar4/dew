@@ -25,6 +25,7 @@ from dew.interop.hf_decoders import (
     NOTHING_CHECKED,
     Checked,
     export_config,
+    refuse_another_class,
     refuse_lossy_export,
     translate_config,
     translate_denoiser_weights,
@@ -304,13 +305,16 @@ def published_config(model: DiffusionGemma) -> Mapping[str, object]:
     Dew places images by position and keeps no image token ids, so the config
     names none and transformers' defaults stand. A model the written fields
     would rebuild differently is refused, naming the fields that differ
-    (`refuse_lossy_export`). The text record is the decoder view, as
-    `causal` is fixed by the classes on both sides: Dew's text stack is the
-    causal encoder view DiffusionGemma requires, and transformers' encoder
-    attends causally unless use_bidirectional_attention is "all", which this
-    config never writes, while its decoder never does
-    (modeling_diffusion_gemma.py:281, :383, 5.16.1).
+    (`refuse_lossy_export`), and so is a subclass of DiffusionGemma, which the
+    config reads back as DiffusionGemma itself (`refuse_another_class`). The
+    text record is the decoder view, as `causal` is fixed by the classes on
+    both sides: Dew's text stack is the causal encoder view DiffusionGemma
+    requires, and transformers' encoder attends causally unless
+    use_bidirectional_attention is "all", which this config never writes,
+    while its decoder never does (modeling_diffusion_gemma.py:281, :383,
+    5.16.1).
     """
+    refuse_another_class(model, DiffusionGemma, "diffusion_gemma")
     text = {name: value for name, value in export_config(model.text).items() if name not in _GEMMA4_ONLY}
     text.update(model_type="diffusion_gemma_text",
                 use_bidirectional_attention=None if model.conditioner is None else "vision")

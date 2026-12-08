@@ -367,17 +367,18 @@ def test_an_lm_run_over_a_sources_own_processor_reloads_that_processor(tmp_path,
 
 
 def make_block_run(directory, fixture="diffusion-gemma-workflow", scale=0.0, tokenizer="byte",
-                   pad_token_id=0):
+                   pad_token_id=0, subclass=None):
     """A block-diffusion run directory: a committed DiffusionGemma fixture's
     weights under a checkpoint that records the objective, its `pad_token_id`
     and the tokenizer `tokenizer` names, each parameter moved by `scale` times
     a seeded normal draw (a stand-in for training, `model_support.moved`); returns the objective and
     the saved state. The default fixture reads images and is the published
     layout's own; `diffusion-gemma-sft` is Google's dense text-only model,
-    which transformers' class cannot build, so its export is refused."""
+    which transformers' class cannot build, so its export is refused. Where `subclass` is given, the run
+    trains the fixture's model as an instance of it (`model_support.as_subclass`)."""
     from pathlib import Path
 
-    from model_support import moved
+    from model_support import as_subclass, moved
 
     from dew.data.text import tokenizer_for
     from dew.interop import Pretrained
@@ -385,7 +386,8 @@ def make_block_run(directory, fixture="diffusion-gemma-workflow", scale=0.0, tok
 
     fixture = Path(__file__).resolve().parent / "fixtures/hf" / fixture
     bundle = Pretrained.load(str(fixture), dtype="float32", max_seq_len=32)
-    objective = BlockDiffusionObjective(bundle.model, prompt_length=3, variables=bundle.variables,
+    model = bundle.model if subclass is None else as_subclass(bundle.model, subclass)
+    objective = BlockDiffusionObjective(model, prompt_length=3, variables=bundle.variables,
                                         pad_token_id=pad_token_id,
                                         processor=RunProcessor(tokenizer_for(tokenizer)))
     state = Trainer(objective, optax.sgd(0.01), key=jax.random.PRNGKey(2)).initial_state()
