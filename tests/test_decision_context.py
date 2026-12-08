@@ -283,6 +283,13 @@ def test_a_context_read_by_a_configured_encoder_trains_saves_and_resumes_exactly
     trainer = Trainer(objective, optax.adam(1e-3), key=0, checkpoints=Checkpoints(directory, keep=2))
     state = trainer.fit(data, steps=2, log_every=1, checkpoint_every=1)
     trainer.checkpoints.wait()
+    # Its encoder held frozen (`FROZEN`), as a configured encoder's is unless trained: two steps, the second
+    # reaching the encoder past the cross-attention's gate, leave it as drawn and hold no Adam state of it.
+    drawn = jax.tree.leaves(objective.model.context.encoder.params)
+    held = jax.tree.leaves(state.variables[FROZEN]["context"])
+    assert all(np.array_equal(np.asarray(after), np.asarray(before))
+               for after, before in zip(held, drawn, strict=True))
+    assert "context" not in state.variables["params"]
     trained = objective.pipeline(state)
     loaded = Decide.from_run(directory)
     assert isinstance(loaded.model.context.encoder, CharTable)
@@ -386,24 +393,22 @@ def test_a_backbones_own_context_pass_takes_no_gradient_where_only_its_cross_att
 
 
 @attending("reference")
-def test_a_configured_context_encoder_is_frozen_unless_trained_and_counted_as_it_runs():
-    """A configured context encoder's weights are held frozen (`FROZEN`) and run forward alone, as a
-    diffusion run's text towers do: a step leaves them as drawn; trained (`context_trained=True`) they are
-    parameters a step moves. They trained always, their Adam state beside them (theme 22's review)."""
+def test_a_trained_configured_context_encoder_is_parameters_a_step_moves():
+    """A configured context encoder trained (`context_trained=True`) is parameters a step moves, none of it
+    held frozen; held frozen (`FROZEN`), as by default, a step leaves it as drawn
+    (`test_a_context_read_by_a_configured_encoder_trains_saves_and_resumes_exactly`). They trained always,
+    their Adam state beside them (theme 22's review)."""
     from dew.batch import FROZEN
 
-    for trained in (False, True):
-        objective = configured(trained=trained)
-        data = decision_rows(examples(), 8, objective=objective.data())
-        drawn = objective.model.context.encoder.params
-        # Two steps: the cross-attention's gate opens from zero on the first, so the second reaches the
-        # encoder.
-        state = Trainer(objective, optax.adam(1e-1), key=0).fit(data, steps=2, log_every=1)
-        held = state.variables["params" if trained else FROZEN]["context"]
-        moved = [bool(np.any(np.asarray(after) != np.asarray(before)))
-                 for after, before in zip(jax.tree.leaves(held), jax.tree.leaves(drawn), strict=True)]
-        assert any(moved) == trained
-        assert "context" not in state.variables.get(FROZEN if trained else "params", {})
+    objective = configured(trained=True)
+    data = decision_rows(examples(), 8, objective=objective.data())
+    drawn = objective.model.context.encoder.params
+    # Two steps: the cross-attention's gate opens from zero on the first, so the second reaches the encoder.
+    state = Trainer(objective, optax.adam(1e-1), key=0).fit(data, steps=2, log_every=1)
+    held = state.variables["params"]["context"]
+    assert any(bool(np.any(np.asarray(after) != np.asarray(before)))
+               for after, before in zip(jax.tree.leaves(held), jax.tree.leaves(drawn), strict=True))
+    assert "context" not in state.variables.get(FROZEN, {})
 
 
 def test_a_runs_configured_context_encoder_computes_in_its_dtype_and_reads_text(tmp_path):
