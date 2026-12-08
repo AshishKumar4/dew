@@ -2034,9 +2034,7 @@ class Transport[Allocated, Opened](abc.ABC):
         past every other named barrier it allocates, so no two of a kernel's users share one, within the
         block's 16), whose turn arrives and waits in one instruction; else `meeting`'s shared ones (an
         interpreted launch's)."""
-        if named:
-            return plgpu.CtaBarrier(num_arrivals=consumers, num_barriers=2)
-        return self.meeting(consumers)
+        return plgpu.CtaBarrier(num_arrivals=consumers, num_barriers=2) if named else self.meeting(consumers)
 
     def meet(self, halves) -> None:
         """The two consumers wait for each other at `halves` (`meeting`'s), two barriers in turn: neither
@@ -2141,10 +2139,14 @@ class Transport[Allocated, Opened](abc.ABC):
     def added(self, value: jax.Array, view, interpret: bool, *, smem, pending: int = 0) -> None:
         """`value` added into its view (fp32, in global memory) through `smem` (a chunk of its columns at a
         time where `smem` is narrower, `chunked`), atomically against every other role's adds into it;
-        interpreted, a read and a write of the view, atomic against other
-        programs' alone (the interpreter runs a program's roles at once and a grid's programs in turn).
-        `smem` is written once at most `pending` of the program's earlier adds may still be reading theirs
-        (each through a buffer of its own: a caller's slots of a stage in turn), 0 its own add's last."""
+        interpreted, a read and a write of the view, atomic against other programs' alone (the interpreter
+        runs a program's roles at once and a grid's programs in turn). `smem` (`added_staging`'s) is written
+        once at most `pending` of the program's earlier adds may still be reading theirs (each through a
+        buffer of its own: a caller's slots of a stage in turn), 0 its own add's last."""
+
+    def added_staging(self, shape: tuple[int, ...]):
+        """A scoped fp32 staging of `shape` for `added`'s adds into global memory: the family's own."""
+        return self.staged_memory(shape, jnp.float32)
 
     def partials_ready(self, shape: tuple[int, ...], interpret: bool):
         """The semaphores of `shape` a tile's partials are signalled on across programs (`fixed_up`); none

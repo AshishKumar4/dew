@@ -234,11 +234,13 @@ def column_spans(columns: int, width: int) -> list[tuple[int, int]]:
 
 
 def chunked(value: jax.Array, view, smem) -> list[tuple[jax.Array, "Ref"]]:
-    """`value` and its `view` a chunk of `smem`'s columns at a time (`column_chunks`)."""
+    """`value` and its `view` a chunk of `smem`'s columns at a time (`column_chunks`), the last chunk's place
+    clipped as its piece is."""
     width = smem.shape[-1]
     if width >= value.shape[-1]:
         return [(value, view)]
-    return [(piece, view.at[..., pl.ds(first, width)]) for first, piece in column_chunks(value, width)]
+    return [(piece, view.at[..., pl.ds(first, piece.shape[-1])])
+            for first, piece in column_chunks(value, width)]
 
 @dataclasses.dataclass(frozen=True)
 class StagedWriter:
