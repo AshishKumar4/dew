@@ -1179,13 +1179,16 @@ class Decide(SavedRunTask, InItsForm):
                                           and shape.length >= max(len(row.tokens) for row in self._probe)],
                               confidence_exit)
 
-    def compile_passes(self, variables: Variables | None, passes: Sequence[PlannedPass[Encoded]], *,
+    def compile_passes(self, variables: Variables | None,
+                       passes: Sequence[PlannedPass[Encoded] | Sequence[Encoded]], *,
                        confidence_exit: ConfidenceExit | None = None) -> tuple[PassShape, ...]:
-        """Compile the program each of `passes` (each a pass's text rows as a server's plan placed them,
-        `dew.inference.scoring.ScoringServer.compile_waiting`) runs over `variables`: its shape and its own
-        rows' options and question slots, a pass widening them a program of its own (`_widths`), each
-        program once, all at once (`_compiled`), under `confidence_exit` where given; the shapes compiled."""
-        return self._compiled(variables, passes, confidence_exit)
+        """Compile the program each of `passes` runs over `variables`: a pass's text rows as a server's plan
+        placed them (`PlannedPass`, `dew.inference.scoring.ScoringServer.compile_waiting`), or its rows alone,
+        placed here as a plan places them (`_planned`); its shape and its own rows' options and question
+        slots, a pass widening them a program of its own (`_widths`), each program once, all at once
+        (`_compiled`), under `confidence_exit` where given; the shapes compiled."""
+        return self._compiled(variables, [rows if isinstance(rows, PlannedPass) else self._planned(rows)
+                                          for rows in passes], confidence_exit)
 
     def _compiled(self, variables: Variables | None, passes: Sequence[PlannedPass[Encoded]],
                   confidence_exit: ConfidenceExit | None) -> tuple[PassShape, ...]:

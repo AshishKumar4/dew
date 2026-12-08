@@ -284,6 +284,21 @@ def test_a_row_its_pass_refuses_leaves_the_rows_it_took_to_run_as_placed(decide)
 
 
 @attending("xla")
+def test_a_pass_of_rows_alone_compiles_as_the_pass_its_plan_places(decide):
+    """`Decide.compile_passes` handed a pass of encoded rows alone (its public form, before a server's plan
+    placed a pass) places it as a plan places those rows (`_planned`) and compiles the program that pass
+    runs: the shape a pass its plan placed compiles, and the same once compiled (row 15905: a pass of rows
+    alone failed on its placement)."""
+    from dew.decision import Question
+
+    asked = {name: Question.from_wire(wire) for name, wire in REQUEST["questions"].items()}
+    rows = decide.rows([(REQUEST["state"], asked)])[0]
+    placed = decide._planned(rows)
+    assert decide.compile_passes(None, [rows]) == decide.compile_passes(None, [placed])
+    assert decide.compile_passes(None, [rows]) and placed.shape in decide.pass_shapes
+
+
+@attending("xla")
 def test_a_pass_its_plan_cuts_short_runs_its_first_rows_at_their_narrower_shape_as_placed(decide):
     """Three bodies of one row a window each, over a budget of one, two or eight windows: the three would
     take a pass of eight, so the plan runs the first two in a pass of two and the last after in a pass of its
