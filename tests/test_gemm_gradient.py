@@ -13,7 +13,7 @@ from generation_support import INTERPRETS
 from jax.sharding import Mesh
 
 from dew.nn.kernels import generation, grouped_launch
-from dew.nn.kernels.templates.gemm import mosaic_tgmm, tiling
+from dew.nn.kernels.templates.gemm import allocations, mosaic_tgmm, pricing, tiling
 
 pytestmark = pytest.mark.kernel
 
@@ -57,6 +57,32 @@ def test_a_dense_kernel_gradient_with_a_prologue_lowers_for_an_a100(rows):
     mesh = generation.gpu_mesh(Mesh(np.array(jax.devices()[:1]), ("data",)), "sm80")
     with generation.assumed("sm80"), jax.sharding.use_abstract_mesh(mesh):
         jax.jit(dw).trace(*operands).lower(lowering_platforms=("cuda",))
+
+
+@INTERPRETS
+def test_a_hopper_kernel_gradient_wider_than_its_swizzle_stages_its_cotangent_in_parts():
+    """A dense kernel gradient on an H100's bundle at 128 x 160 (a cotangent block's rows 320 bytes, no whole
+    number of the widest swizzle's 128) stages its cotangent's columns in parts
+    (`allocations.cotangent_parts`: 128 at the widest swizzle, 32 at their own), a product and an
+    accumulator a part, each stored at its own columns: interpreted over small integers, its two column
+    tiles bitwise the product of the rows and the cotangent; and lowered for a GH200, its parts' products
+    and stores as its kernel issues them."""
+    draw = np.random.default_rng(15790)
+    x = jnp.asarray(draw.integers(-3, 4, (256, 128)), jnp.bfloat16)
+    dy = jnp.asarray(draw.integers(-3, 4, (256, 320)), jnp.bfloat16)
+    tiles = tiling.Tiles(128, 160, 64, 2, 1, warpgroups=2, family="wgmma", staging=(32, 2))
+    run = functools.partial(mosaic_tgmm.tgmm, group_sizes=jnp.asarray([256], jnp.int32), tiles=tiles,
+                            out_dtype=jnp.float32, multiprocessors=2, dense=True)
+    with generation.assumed("sm90"):
+        family = pricing.family_of(tiles, jnp.bfloat16)
+        assert allocations.cotangent_parts(family, 160, jnp.bfloat16) == (128, 32)
+        dw = run(x, dy, interpret=grouped_launch.INTERPRETED)
+    np.testing.assert_array_equal(np.asarray(dw)[0], np.asarray(x, np.float32).T @ np.asarray(dy, np.float32))
+    bf16 = functools.partial(jax.ShapeDtypeStruct, dtype=jnp.bfloat16)
+    mesh = generation.gpu_mesh(Mesh(np.array(jax.devices()[:1]), ("data",)), "sm90")
+    with generation.assumed("sm90"), jax.sharding.use_abstract_mesh(mesh):
+        jax.jit(functools.partial(run, interpret=False)).trace(bf16((256, 128)), bf16((256, 320))).lower(
+            lowering_platforms=("cuda",))
 
 
 @INTERPRETS

@@ -1799,7 +1799,7 @@ class MosaicTgmm(_Mosaic):
         return False
 
     def _allocations(self, ba, config: tiling.Tiles, family: mosaic.Family) -> allocations.Allocations:
-        from .templates.gemm import allocations
+        from .templates.gemm import allocations, mosaic_tgmm
 
         return allocations.tgmm_allocations(
             config, family, lhs_dtype=ba.arguments['tokens'].dtype,
@@ -1808,7 +1808,33 @@ class MosaicTgmm(_Mosaic):
             out_dtype=ba.arguments['out_dtype'], k_major=self.K_MAJOR, step_scaled=self.K_MAJOR,
             unstaged=self.unstaged(ba), interpret=bool(ba.arguments['interpret']),
             gathered=tuple(table is not None for table in ba.arguments.get('gather') or (None, None)),
-            whole=allocations.stores_whole(self._generated_extents(ba)[0], config.block_m))
+            whole=allocations.stores_whole(self._generated_extents(ba)[0], config.block_m),
+            parts=mosaic_tgmm.staged_parts(family, config, ba.arguments['cotangent'].dtype,
+                                           plain=self._plain(ba)))
+
+    def _plain(self, ba) -> bool:
+        """Whether the walk is plain (`mosaic_tgmm.staged_parts`): its stages read as loaded (`unstaged`),
+        summed by its tensor cores, unscaled, no cotangents beside, ungathered; its kernel's tiles then take
+        their cotangent in parts (`_parts`), which its planner allocates as its kernel does."""
+        call = ba.arguments
+        return (self.unstaged(ba) and not call.get('exact_sums') and not call.get('beside')
+                and not self._scaled)
+
+    def _parts(self, ba, config: tiling.Tiles, target) -> tuple[int, int] | None:
+        """The column parts the launch at `config` stages its cotangent in (`mosaic_tgmm.staged_parts`) on a
+        plain walk (`_plain`); None where it stages it whole."""
+        from .templates.gemm import mosaic_tgmm, pricing
+
+        family = pricing.family_of(config, ba.arguments['tokens'].dtype, target)
+        return mosaic_tgmm.staged_parts(family, config, ba.arguments['cotangent'].dtype,
+                                        plain=self._plain(ba))
+
+    def _tail_plan(self, ba, ran, config: tiling.Tiles, target) -> tail_of.Quote | None:
+        # A tile whose cotangent takes parts stores each tile once (`mosaic_tgmm.staged_parts` takes none
+        # with a tail): no balanced tail's partials, so its kernel takes the parts its planner allocates.
+        if self._parts(ba, config, target) is not None:
+            return None
+        return super()._tail_plan(ba, ran, config, target)
 
     def _steps(self, ba, config: tiling.Tiles, family: mosaic.Family, *, tailed: bool) -> int | None:
         # The steps its kernel states its ring by, by its kernel's own rule and walk (`mosaic_tgmm.tgmm`'s:

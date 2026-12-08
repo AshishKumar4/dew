@@ -37,9 +37,11 @@ from dew.nn.kernels import generation, grouped_launch, tuning
 from dew.nn.kernels.templates import axes, mosaic, outputs, rings, tail as tail_of
 from dew.nn.kernels.templates.gemm import row_tiles, rows_padded, sides_padded, step_scales as scales_of
 from dew.nn.kernels.templates.gemm.allocations import (
+    TAIL,
     gathered_rings,
     multicast,
     operand_streams,
+    cotangent_parts,
     stepped_sides,
     stores_whole,
     tgmm_allocations,
@@ -337,6 +339,19 @@ def _stored_chunks(family: mosaic.Family, summed, store: Callable, place: tuple)
         store(chunk, (row_start, first_row, stored, at, *ladder))
 
 
+def _stored_parts(family: mosaic.Family, parts: tuple, store: Callable, place: tuple) -> None:
+    """Dew: a `tgmm` tile's columns in parts (`cotangent_parts`), each stored from its first column on as its
+    part of the tile's sequence of chunks (`stores.staged_chunks`' `within`): its chunks in their turns'
+    buffers, waiting as the whole tile's would."""
+    row_start, first_row, stored, column, *ladder = place
+    total, first = sum(part.shape[1] for part in parts), 0
+    for part in parts:
+        within = (first, total)
+        _stored_chunks(family, part, lambda value, at, within=within: store(value, at, within=within),
+                       (row_start, first_row, stored, column + first, *ladder))
+        first += part.shape[1]
+
+
 def _tgmm_declared(lhs, rhs, sizes, shape: tuple[int, int, int], dtype, k_major: bool):
     """Dew: a `tgmm` launch's output, each group's depth by width, stated as its operands' axes
     (`outputs.output`): its groups `sizes`', its depth `lhs`'s and its width `rhs`'s, each where `k_major`
@@ -377,19 +392,17 @@ def _tgmm_streamed(operands: tuple, groups: tuple, shape: tuple, *, tiles: Tiles
     family = family_of(tiles, lhs.dtype)
     rewritten = rewrites(family, k_major, unstaged)
     rows, m, n, g = shape
-    block_m, block_n, block_k = tiles.block_m, tiles.block_n, tiles.block_k
+    block_n, block_k = tiles.block_n, tiles.block_k
     consumers = tiles.warpgroups
     atom, atoms_each = zeroed_atoms(family, rhs.dtype, block_n, consumers)
     # A consumer's accumulators: its share of the rows by its columns (`tile_columns`); a cluster's tiles.
     grid = walk.grid  # `pricing.tgmm_walk`'s, which its planner prices too
     pair, pairs = tiles.cluster, multiprocessors // tiles.cluster
     stepped, read, fixed = stepped_sides(family, prologue_axes, 'rows')
-    allocations = tgmm_allocations(tiles, family, lhs_dtype=lhs.dtype, rhs_dtype=rhs.dtype,
-                                   gathered=tuple(table is not None for table in tables),
-                                   interpret=bool(interpret), prologue_axes=prologue_axes, unstaged=unstaged,
-                                   prologue_dtypes=_dtypes_of(prologue_operands), out_dtype=out_dtype,
-                                   k_major=k_major, step_scaled=step_scales is not None,
-                                   whole=stores_whole(m, block_m))
+    allocations, parts = _tgmm_allocated(
+        family, tiles, operands, (prologue_operands, prologue_axes), out_dtype=out_dtype, m=m,
+        interpret=bool(interpret), unstaged=unstaged, k_major=k_major, scaled=step_scales is not None,
+        plain=not exact_sums and all(side is None for side in (step_scales, tail, beside)))
     prefetching = tgmm_prefetches(family, tiles, rows, lhs.dtype, generation.gpu_target(),
                                   dense=bool(stated) and g == 1, prologue=prologue,  # a split's runs none
                                   scaled=step_scales is not None, exact_sums=exact_sums,
@@ -405,7 +418,8 @@ def _tgmm_streamed(operands: tuple, groups: tuple, shape: tuple, *, tiles: Tiles
             operands=(lhs_gmem, rhs_gmem, side_gmems), tail=tail, programs=pairs, grid=grid,
             tiles=tiles, stepped=stepped, prologue_axes=prologue_axes, interpreted=bool(interpret),
             k_major=k_major, scale_gmems=scale_gmems, table_gmems=table_gmems, origin=origin,
-            dense_steps=stated, beside=None if beside is None else (beside, (rhs_gmem, *beside_gmems)))
+            dense_steps=stated, beside=None if beside is None else (beside, (rhs_gmem, *beside_gmems)),
+            parts=parts)
 
         def scope(fixed_smems, fixed_barriers, *meeting, streams):
             halves = meeting[0] if meeting else None
@@ -491,7 +505,9 @@ def _tgmm_finished(wg, tile: tuple, summed, store, *, active, family: mosaic.Fam
     """Dew: consumer `wg`'s share of a `tgmm` tile stored (`mosaic.Family.persist`'s `finish`): at once, or,
     a balanced tail's tile (`partials`: its workspace and readiness flags), its program's partial and the
     other programs' added first (`mosaic.Family.fixed_up`); nothing where its program walks none of it.
-    Cotangents side by side (`beside`): a column tile's into its own cotangent's output (`Beside.placed`)."""
+    Cotangents side by side (`beside`): a column tile's into its own cotangent's output (`Beside.placed`);
+    its columns in parts (`summed` a tuple, `cotangent_parts`: stored once each, no partials nor cotangents
+    beside), each at its own columns (`_stored_parts`)."""
     g_i, depth, columns, _, _, gathered, program, _ = tile
     if partials is not None:
         _cleared(family, partials, wg, tiles.cluster, gathered, program)
@@ -505,6 +521,10 @@ def _tgmm_finished(wg, tile: tuple, summed, store, *, active, family: mosaic.Fam
         return
     (o_gmem,) = o_gmems
     out_gmem = o_gmem.at[g_i]
+    if isinstance(summed, tuple):
+        _stored_parts(family, summed, lambda value, at, **within: store(0, value, out_gmem, at, **within),
+                      place)
+        return
     if partials is None:
         _stored_chunks(family, summed, lambda value, at: store(0, value, out_gmem, at), place)
         return
@@ -514,6 +534,37 @@ def _tgmm_finished(wg, tile: tuple, summed, store, *, active, family: mosaic.Fam
     family.fixed_up(summed, held, None if ready is None else ready.at[cta, :, wg], program, first, gathered,
                     lambda value: store(0, value, out_gmem, place), firsts=firsts, slot=slot,
                     exchange=store.partials)
+
+
+def _tgmm_allocated(family: mosaic.Family, tiles: Tiles, operands: tuple, prologue: tuple, *, out_dtype,
+                    m: int, interpret: bool, unstaged: bool, k_major: bool, plain: bool,
+                    scaled: bool) -> tuple:
+    """Dew: a streamed `tgmm`'s allocations (`tgmm_allocations`) and its cotangent's column parts (`_parts`,
+    None where staged whole): parts where its stages are read as loaded (`unstaged`) in its columns' order
+    and its walk is otherwise `plain` (summed by the tensor cores, unscaled, stored once each, no cotangents
+    beside), its operands ungathered. `operands` its rows', cotangent's and gather tables, `prologue` its
+    operands and axes."""
+    lhs, rhs, tables = operands[0], operands[1], tuple(operands[2:])
+    prologue_operands, prologue_axes = prologue
+    parts = _parts(family, tiles, rhs.dtype, plain=plain and unstaged and not k_major
+                   and all(table is None for table in tables))
+    return tgmm_allocations(tiles, family, lhs_dtype=lhs.dtype, rhs_dtype=rhs.dtype,
+                            gathered=tuple(table is not None for table in tables), interpret=interpret,
+                            prologue_axes=prologue_axes, unstaged=unstaged,
+                            prologue_dtypes=_dtypes_of(prologue_operands), out_dtype=out_dtype,
+                            k_major=k_major, step_scaled=scaled, whole=stores_whole(m, tiles.block_m),
+                            parts=parts), parts
+
+
+def _parts(family: mosaic.Family, tiles: Tiles, dtype, *, plain: bool) -> tuple[int, int] | None:
+    """Dew: the column parts a `tgmm` tile stages its cotangent in (`cotangent_parts`), where it is `plain`
+    (its stages read as loaded, summed by the tensor cores, stored once each, ungathered: the one walk whose
+    step is a product a part) and its output's chunks divide each part (`stores.staged_chunks`' `within`
+    stores a part from its first chunk on); None where it stages it whole."""
+    parts = cotangent_parts(family, tiles.block_n, dtype) if plain else None
+    if parts is None or tiles.staging is None or any(part % tiles.staging[0] for part in parts):
+        return None
+    return parts
 
 
 def ragged_rows(m: int, *, prologue, k_major: bool) -> bool:
@@ -582,7 +633,9 @@ def _tgmm_staged(index, slots, *, family: mosaic.Family, stages: tuple, start, g
     if rewritten or k_major:
         return _whole_stages(slots, None if rewritten else mine[0])
     if unstaged:
-        return slots['ring_0'].at[:, mine[0]].transpose((1, 0)), slots['ring_1']
+        # Its cotangent's columns in parts (`cotangent_parts`), a product each, where its stages hold them.
+        cotangent = (slots['ring_1'], slots[TAIL]) if TAIL in stages else slots['ring_1']
+        return slots['ring_0'].at[:, mine[0]].transpose((1, 0)), cotangent
     return _staged_halves(family, [slots[name] for name in stages], (step, *group), mine, hook_of(step),
                           halves)
 
@@ -604,7 +657,7 @@ def _tgmm_scheduled(index, *, groups: tuple, operands: tuple, tail: tail_of.Tail
                     grid: tuple, tiles: Tiles, stepped: tuple, prologue_axes: tuple,
                     interpreted: bool, origin: int, k_major: bool = False, scale_gmems=None,
                     table_gmems: tuple = (None, None), dense_steps: int | None = None,
-                    beside: tuple | None = None) -> tuple:
+                    beside: tuple | None = None, parts: tuple[int, int] | None = None) -> tuple:
     """Dew: a streamed kernel gradient's tile at the persistent walk's `index` (`mosaic.Family.persist`'s
     schedule): whether its program walks any of its rows, how many steps, its streams' views (step `j` its
     group's `j`-th step of rows from the program's first, at the tile's depth and columns), and its group,
@@ -615,7 +668,8 @@ def _tgmm_scheduled(index, *, groups: tuple, operands: tuple, tail: tail_of.Tail
     step its rows at the table's entries, `rings.Rows` of one row). A dense call's one group (`dense_steps`,
     its steps) starts at row 0 and walks every tile's steps, stated, so its walk's trips are known
     (`mosaic_sm80._Walk.rotates`: its ring's slots constants), the walk's as priced (`pricing.tgmm_walk`).
-    `beside`, cotangents side by side and their refs, the first `rhs`'s: a column tile reads its own's."""
+    `beside`, cotangents side by side and their refs, the first `rhs`'s: a column tile reads its own's;
+    `parts`, the cotangent's columns in parts (`cotangent_parts`), each its own stream's view."""
     sizes_gmem, blocks_gmem, block_starts_gmem, order_gmem = groups
     lhs_gmem, rhs_gmem, side_gmems = operands
     index = tail_of.ordered(tail, index, programs, interpreted)
@@ -681,6 +735,11 @@ def _tgmm_scheduled(index, *, groups: tuple, operands: tuple, tail: tail_of.Tail
         # Cotangents side by side (`Beside.stepped`): the column tile's own cotangent's block.
         side_by_side, cotangent_gmems = beside
         views['ring_1'] = side_by_side.stepped(cotangent_gmems, n_i, row_block)
+    if parts is not None:
+        # The cotangent's columns in parts, each its own stream's (`cotangent_parts`).
+        widest, rest = parts
+        views['ring_1'] = (rhs_gmem.at[:, pl.ds(columns.start, widest)], row_block)
+        views[TAIL] = (rhs_gmem.at[:, pl.ds(columns.start + widest, rest)], row_block)
     if scale_gmems is not None:
         # Its depth rows' scales and its columns', a step's row of each at the tile's (`step_scales`).
         views['row_scales'] = (scale_gmems[0].at[:, depth], scale_block)
@@ -766,8 +825,10 @@ def _walked_gradient(family: mosaic.Family, walk, staged, held: tuple, exact_sum
     tensor core's accumulation truncates each add), times `scaling(index, slots)`'s multiplier where given
     (`tgmm`'s `step_scales`); with a `window` of several steps (`mosaic.Issuer.summed_window`), the
     tensor cores' sum of each window's steps added at its end, the last window's however short. A tile of
-    no steps is zero. `held`, its one accumulator's shape as its launch holds it (`Allocations.held`)."""
-    (shape,) = held
+    no steps is zero. `held`, its accumulators' shapes as its launch holds them (`Allocations.held`): one,
+    or a part of its columns each where its cotangent's are staged in parts (`cotangent_parts`, a product a
+    part, the tensor cores adding), the sums then those parts'."""
+    shape = held[0]
     if exact_sums and family.sums_in_persist:
         # Its persist sums the windows itself (`_summed`): the steps walked plainly.
         exact_sums = False
@@ -794,8 +855,12 @@ def _walked_gradient(family: mosaic.Family, walk, staged, held: tuple, exact_sum
         return running
 
     def step(index, slots, nothing, accumulators, prefetched=None, boundary=None):
-        (acc,) = accumulators
         lhs, rhs = staged(index, slots)
+        if len(accumulators) > 1:
+            # Its cotangent's columns in parts, each part's product into its own accumulator.
+            return nothing, tuple(family.products(acc, lhs, part) for acc, part in zip(accumulators, rhs,
+                                                                                       strict=True))
+        (acc,) = accumulators
         if boundary is not None:
             acc, following = family.products_across(acc, lhs, rhs, prefetched, boundary)
             return (nothing, (acc,)), following
@@ -804,5 +869,5 @@ def _walked_gradient(family: mosaic.Family, walk, staged, held: tuple, exact_sum
     # A prefetching walk (`tgmm_prefetches`) reads its next step's first fragments under this step's last
     # product, its staging the same at every step.
     prefetch = {'prefetch': lambda slots: family.first_fragments(*staged(0, slots))} if prefetching else {}
-    _, (summed,) = walk(step, None, held, **prefetch)
-    return summed
+    _, summed = walk(step, None, held, **prefetch)
+    return summed if len(summed) > 1 else summed[0]
