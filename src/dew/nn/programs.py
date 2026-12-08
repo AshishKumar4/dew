@@ -29,6 +29,8 @@ from jax._src import (
     mesh as mesh_lib,
     xla_metadata as jax_xla_metadata,
 )
+from jax._src.callback import io_callback_p, pure_callback_p
+from jax._src.debugging import debug_callback_p
 from jax._src.interpreters import partial_eval
 from jax._src.lax import lax as jax_lax_internal, parallel as jax_parallel
 from jax._src.literals import TypedNdArray
@@ -149,6 +151,17 @@ def equations(jaxpr: jcore.Jaxpr) -> Iterator[jcore.JaxprEqn]:
     yield from jaxpr.eqns
     for inner in jcore.subjaxprs(jaxpr):
         yield from equations(inner)
+
+
+HOST_CALLS = frozenset({pure_callback_p, io_callback_p, debug_callback_p})
+"""JAX's host callback primitives (`jax.pure_callback`'s, `jax.experimental.io_callback`'s,
+`jax.debug.callback`'s): each binds a function the backend it runs on lowers, which may hold an array."""
+
+
+def calls_the_host(jaxpr: jcore.Jaxpr) -> bool:
+    """Whether `jaxpr` calls back to the host anywhere within it (`HOST_CALLS`, `equations`), a branch another
+    platform takes among them (`jax.lax.platform_dependent`), which a lowering for this one holds none of."""
+    return any(equation.primitive in HOST_CALLS for equation in equations(jaxpr))
 
 
 def computed(value) -> TypeGuard[jcore.Var]:

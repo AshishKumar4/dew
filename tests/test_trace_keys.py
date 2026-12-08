@@ -305,21 +305,16 @@ def test_a_trace_kept_past_its_steps_release_holds_none_of_its_executables():
     assert (held(), np.array_equal(np.asarray(kept.lower().compile()(x)), stepped)) == (0, True)
 
 
-@pytest.mark.mesh(devices=4)
 @pytest.mark.parametrize("branch", ["none", "taken", "another_platforms"])
-def test_a_step_keeps_its_trace_past_its_lowering_unless_it_calls_the_host(branch):
-    """A step whose update calls no host callback keeps its trace once its lowering is let go, so a refit in
-    the same process traces it no more; one whose update calls a host callback over an array (an Optax
-    update's `jax.pure_callback`) keeps none, where its program calls it here and where only a branch
-    another platform takes does (`jax.lax.platform_dependent`, which this platform's lowering holds none
-    of): the callback's function holds the array, which no constant of its trace names
-    (`_candidates._bufferless`), so a refit traces its step again."""
+def test_a_program_calls_the_host_wherever_a_branch_of_it_does(branch):
+    """A program calls the host (`dew.nn.programs.calls_the_host`, which keeps a step's trace from being
+    kept past its lowering: `_candidates._bufferless`) where it calls a host callback (a
+    `jax.pure_callback` over an array its function holds) here, and where only a branch another platform
+    takes does (`jax.lax.platform_dependent`, which this platform's lowering holds none of); one calling
+    none does not."""
     import jax.numpy as jnp
-    import optax
 
-    from dew.data.dataset import Loader
-    from dew.telemetry.compiles import Compiles
-    from dew.training import Trainer, _candidates
+    from dew.nn.programs import calls_the_host
 
     held = np.full(3, 0.5, np.float32)
 
@@ -333,10 +328,31 @@ def test_a_step_keeps_its_trace_past_its_lowering_unless_it_calls_the_host(branc
             return called(update)
         return jax.lax.platform_dependent(update, cpu=lambda update: 0.5 * update, default=called)
 
-    def update(updates, state, params=None):
-        return jax.tree.map(lambda update: -1e-2 * scaled(update), updates), state
+    assert calls_the_host(jax.make_jaxpr(scaled)(jnp.ones(3)).jaxpr) == (branch != "none")
 
-    optimizer = optax.GradientTransformation(lambda params: optax.EmptyState(), update)
+
+@pytest.mark.mesh(devices=4)
+def test_a_step_keyed_by_an_optimizer_it_holds_keeps_no_trace_past_its_lowering():
+    """A step keyed by an Optax transformation given built (a tuple, which its key holds strongly: `Held`)
+    keeps no trace once its lowering is let go, so a refit in the same process traces it again: the kept
+    key would keep the transformation, and every array its functions own (its `init`'s, which the step's
+    trace never names), alive past its trainer (`_candidates._owning`)."""
+    import jax.numpy as jnp
+    import optax
+
+    from dew.data.dataset import Loader
+    from dew.telemetry.compiles import Compiles
+    from dew.training import Trainer, _candidates
+
+    owned = jnp.ones(3)
+
+    def init(params):
+        return optax.EmptyState() if owned.shape else None
+
+    def update(updates, state, params=None):
+        return jax.tree.map(lambda update: -1e-2 * update, updates), state
+
+    optimizer = optax.GradientTransformation(init, update)
     rows = {"text": np.random.default_rng(0).integers(0, 8, size=(8, 17)).astype(np.int32)}
     traced = []
     for _ in range(2):
@@ -347,7 +363,7 @@ def test_a_step_keeps_its_trace_past_its_lowering_unless_it_calls_the_host(branc
         traced.append(sum(program.kind == "traced" for program in compiles.programs))
         _candidates.forget_unplanned(
             [kept.candidate.lowered for kept in list(_candidates._CANDIDATES.values())], None)
-    assert (traced[0] > 0, traced[1] > 0) == (True, branch != "none"), traced
+    assert (traced[0] > 0, traced[1] > 0) == (True, True), traced
 
 
 def walk_programs(jaxpr) -> list:

@@ -12,6 +12,7 @@ import dataclasses
 import functools
 import operator
 import threading
+import weakref
 from collections.abc import Callable, Hashable, Mapping, Sequence
 from typing import TYPE_CHECKING, NamedTuple, Protocol
 
@@ -19,11 +20,10 @@ import jax
 import jax.extend.core as jcore
 import jax.numpy as jnp
 import numpy as np
-from jax._src.callback import io_callback_p, pure_callback_p
-from jax._src.debugging import debug_callback_p
 from jax.sharding import AbstractMesh, Mesh, NamedSharding, PartitionSpec as P
 
 from dew import newton_schulz
+from dew.algebra.program import traced_as
 from dew.batch import CLOSES_WINDOW, Batch, loop_passes_given
 from dew.data.dataset import Stage
 from dew.data.pipeline import DeviceStep
@@ -42,9 +42,10 @@ from dew.nn.kernels.options import (
     program_key,
 )
 from dew.nn.kernels.targets import GpuTarget
-from dew.nn.programs import equations
+from dew.nn.programs import calls_the_host
 from dew.nn.residuals import keeping_gathered
 from dew.nn.sharding import Link, Schedule, spread_axes, spread_over
+from dew.objectives.base import Held
 from dew.objectives.lm.chunked import head_products
 from dew.state import Accumulation, TrainState, apart, taken, together
 from dew.telemetry.instrumentation import Origins, entry_weights
@@ -224,15 +225,10 @@ arguments' types and the host constants its lowering held in its module too, nev
 (`_bufferless`), so no executable or device buffer outlives its step's release (row 12131)."""
 
 
-_HOST_CALLS = frozenset({pure_callback_p, io_callback_p, debug_callback_p})
-"""JAX's host callback primitives (`jax.pure_callback`'s, `jax.experimental.io_callback`'s,
-`jax.debug.callback`'s): each binds a function, which may hold an array its trace made."""
-
-
 def _bufferless(traced: _Traced) -> bool:
     """Whether keeping `traced` keeps no device buffer: none of the values its trace captured
-    (`closure_convert`'s constants) is a device array, and no equation of its program at any depth calls the
-    host (`_HOST_CALLS`), whose function may hold one no constant names (an Optax update's
+    (`closure_convert`'s constants) is a device array, and its program calls the host nowhere
+    (`calls_the_host`), whose function may hold one no constant names (an Optax update's
     `jax.pure_callback`), in a branch another platform takes among them (`jax.lax.platform_dependent`),
     which a lowering for this one holds none of. A host array among its constants (a NumPy value, which JAX
     holds as a `TypedNdArray` as it traces, as a training step's trace does) is no buffer of a device's: the
@@ -240,8 +236,7 @@ def _bufferless(traced: _Traced) -> bool:
     constants, _ = traced.traced.closure_convert()
     if any(isinstance(leaf, jax.Array) for leaf in jax.tree.leaves(constants)):
         return False
-    return not any(equation.primitive in _HOST_CALLS
-                   for equation in equations(traced.traced.jaxpr.jaxpr))
+    return not calls_the_host(traced.traced.jaxpr.jaxpr)
 
 
 def _kept(key: Hashable, candidate: Candidate, traced: _Traced | None) -> None:
@@ -271,11 +266,25 @@ def _dropped(key: Hashable, *, lowerable: bool = False) -> None:
     if not keys:
         _BY_PROGRAM.pop(program, None)
     _BY_LOWERING.pop(id(candidate.lowered), None)
-    if lowerable and traced is not None:
+    if lowerable and traced is not None and not _owning(key):
         _LOWERABLE[key] = (dataclasses.replace(candidate, program=None),
                            traced._replace(traced=_detached(traced.traced)))
         while len(_LOWERABLE) > KEPT_CANDIDATES:
             _LOWERABLE.popitem(last=False)
+
+
+def _owning(key: Hashable) -> bool:
+    """Whether `key` holds an object strongly (`Held`, of one no weak reference takes: an Optax
+    transformation given built, a tuple), whose functions may own device arrays its step's trace never
+    names (its `init`'s): kept past its step's release (`_LOWERABLE`), the key would keep them alive past
+    their trainer, so a step so keyed leaves no trace."""
+    if isinstance(key, Held):
+        try:
+            weakref.ref(key.value)
+        except TypeError:
+            return key.value is not None
+        return False
+    return isinstance(key, tuple) and any(map(_owning, key))
 
 
 def _detached(traced: jax.stages.Traced) -> jax.stages.Traced:
@@ -283,8 +292,7 @@ def _detached(traced: jax.stages.Traced) -> jax.stages.Traced:
     the executables compiled from `traced`'s lowerings: JAX keeps a lowering, and with it every executable
     compiled from it, for as long as the jaxpr it lowered lives (its lowering cache, `pjit._pjit_lower`, is
     keyed by the jaxpr object), so a trace kept over that jaxpr would keep them past the step's release."""
-    return jax.stages.Traced(traced._meta_tys_flat, {**traced._params, "jaxpr": traced.jaxpr.replace()},
-                             traced._in_tree, traced.out_tree, traced._consts, traced._fun_sourceinfo)
+    return traced_as(traced, traced.jaxpr.replace())
 
 
 class _Kept:
