@@ -85,7 +85,7 @@ def _key_scores_back(scores, do, corrected, taken, call: Call):
     from dew.nn.kernels.templates.recurrence.mainloop_backward import _value_grads
 
     value_width, family = call.value_width, call.family
-    held, given = dataclasses.replace(call.held, rows=call.rows), call.given
+    held, given = call.held, call.given
     grads, square = _value_grads(call), fp32_operand(call)
     vb = call.value_block
     blocks = value_width // vb
@@ -160,7 +160,7 @@ def _key_memory_back(q, k, prefix, do, corrected, dv, memory, dh, a, beta, taken
     from dew.nn.kernels.templates.recurrence.mainloop_backward import _value_grads
 
     width, value_width, family = call.width, call.value_width, call.family
-    held, memories, given = dataclasses.replace(call.held, rows=call.rows), call.memories, call.given
+    held, memories, given = call.held, call.memories, call.given
     grads, square = _value_grads(call), fp32_operand(call)
     keys, values = _key_memory_tiles(call, reads=reading)
     key_steps, value_steps = width // keys, value_width // values
@@ -270,7 +270,7 @@ def _key_memory_views(call: Call, n, h, value_steps: int, keyed_refs: tuple, pre
     from dew.nn.kernels.templates.recurrence.mainloop_backward import _value_grads
 
     chunk, width, value_width, given = call.chunk, call.width, call.value_width, call.given
-    held, memories = dataclasses.replace(call.held, rows=call.rows), call.memories
+    held, memories = call.held, call.memories
     (q_ref, k_ref, reads_ref), (do_ref, v_new_ref, dv_ref, a_ref, h_ref, dh_ref) = keyed_refs, refs
     row, keyed, memory_row = n * chunk, h // call.group * width, (n * call.heads + h) * width
     valued = (row, chunk, h * value_width, value_width)
@@ -314,7 +314,7 @@ def _key_memory_streams(call: Call, keys: int, values: int, *, reads: bool = Fal
     from dew.nn.kernels.templates.recurrence.mainloop_backward import _value_grads
 
     chunk, given, memories = call.chunk, call.given, call.memories
-    held = dataclasses.replace(call.held, rows=call.rows)
+    held = call.held
     return stream_blocks(out=((chunk, values), given), corrected=((chunk, values), held),
                          value_grads=((chunk, values), _value_grads(call)), lower=((chunk, chunk), held),
                          queries=((chunk, keys), given), keys=((chunk, keys), given),
@@ -327,10 +327,11 @@ def _key_memory_staged(call: Call, keys: int) -> tuple:
     """`_key_memory_back`'s staging tiles and landings at key block `keys`: the weights' merge's two sets of
     a key block's, the column sums' scratch where they take the consumer's own
     (`mainloop.column_sums_scratch`); a key block's landing and the system's square."""
-    held = dataclasses.replace(call.held, rows=call.rows)
-    staging = ([staging_tiles(held, (call.chunk, keys))[0] for _ in range(2)],
+    staging = ([staging_tiles(call.held, (call.chunk, keys))[0] for _ in range(2)],
                column_sums_scratch(call) if call.decayed else ())
-    return staging, _landings(call, keys)
+    # A launch's landing for its fp32 stores: a key block's gradients and, its columns at a time, the
+    # inverse's.
+    return staging, {"block": fp32_operand(call).landing(call.chunk, keys)}
 
 
 @lowered_once
@@ -356,9 +357,13 @@ def _key_values_back(dv, v, a, beta, d_system, taken, call: Call):
     from dew.nn.kernels.templates.recurrence.mainloop_backward import _value_grads
 
     value_width, family = call.value_width, call.family
-    held, given, grads, square = dataclasses.replace(call.held, rows=call.rows), call.given, _value_grads(
-        call), fp32_operand(call)
-    vb = _key_values_block(call)
+    held, given, grads, square = call.held, call.given, _value_grads(call), fp32_operand(call)
+    # The widest whole number of 16 columns dividing `Call.value_block` whose register model fits a
+    # consumer thread's (`mainloop.fitting_block`): an RTX PRO 6000's fed mma.sync, 20 registers a thread
+    # held past mma.sync's 40 (`bundles.MmaFed.HELD_ON`), took Kimi Linear's at 64 past its 255 and refused
+    # its fast backward (row 10153).
+    vb = fitting_block(call, functools.partial(_key_values_held, call),
+                       functools.partial(_key_values_staged, call), call.value_block, 16)
     values = _key_values_walked(call, vb)
     steps, blocks = value_width // values, values // vb
     walked = steps > 1
@@ -428,15 +433,6 @@ def _carried_summed(call: Call, issue: Issuer, carried) -> Callable[..., jax.Arr
     return lambda products, **given: carried + issue.summed(products, **given)
 
 
-def _key_values_block(call: Call) -> int:
-    """`_key_values_back`'s value block: the widest whole number of 16 columns dividing `Call.value_block`
-    whose register model fits a consumer thread's (`mainloop.fitting_block`): an RTX PRO 6000's fed
-    mma.sync, 20 registers a thread held past mma.sync's 40 (`bundles.MmaFed.HELD_ON`), took Kimi Linear's
-    at 64 past its 255 and refused its fast backward (row 10153)."""
-    return fitting_block(call, functools.partial(_key_values_held, call),
-                         functools.partial(_key_values_staged, call), call.value_block, 16)
-
-
 def _key_values_walked(call: Call, vb: int) -> int:
     """`_key_values_back`'s value columns a step at value block `vb`: of the widths a whole number of value
     blocks dividing the values' (`whole_blocks`), widest first, the first whose launch fits the GPU
@@ -455,7 +451,7 @@ def _key_values_streams(call: Call, values: int) -> dict:
     values' gradient and the values `[C, values]`, the inverse and the system's gradient `[C, C]`."""
     from dew.nn.kernels.templates.recurrence.mainloop_backward import _value_grads
 
-    chunk, held = call.chunk, dataclasses.replace(call.held, rows=call.rows)
+    chunk, held = call.chunk, call.held
     return stream_blocks(value_grads=((chunk, values), _value_grads(call)),
                          values=((chunk, values), call.given), lower=((chunk, chunk), held),
                          system=((chunk, chunk), fp32_operand(call)))
@@ -464,7 +460,7 @@ def _key_values_streams(call: Call, values: int) -> dict:
 def _key_values_staged(call: Call, vb: int) -> tuple:
     """`_key_values_back`'s staging at value block `vb` (a value block's and the square's operand tiles) and
     its landings (the values' gradient's a value block wide, the system's)."""
-    chunk, held = call.chunk, dataclasses.replace(call.held, rows=call.rows)
+    chunk, held = call.chunk, call.held
     staging = (staging_tiles(held, (chunk, vb))[0], staging_tiles(held, (chunk, chunk))[0])
     landing = {"values": finished_form(call, once=True).landing(chunk, vb),
                "square": fp32_operand(call).landing(chunk, chunk)}
@@ -478,7 +474,7 @@ def _key_values_held(call: Call, vb: int, *, walked: bool = False) -> Held:
     operand (`algebra.key_system_back`). Where its steps are `walked` a few value blocks at a time, the
     system's sum and the write gates' carried across them beside each step's own."""
     chunk = call.chunk
-    held = dataclasses.replace(call.held, rows=call.rows)
+    held = call.held
     carried = [f32(chunk, chunk), f32(chunk, 1)] if walked else []
     # A walk's step's products into its carried sum where the family carries its accumulators as values
     # (`_carried_summed`), else into a fresh one beside it.
@@ -506,7 +502,7 @@ def _key_memory_held(call: Call, keys: int, values: int, *, reads: bool = False)
     the key block's decays, gated keys and their WY gradient beside the log decay's terms gathered so far,
     the system's product (`algebra.key_memory_block`'s 'weights_merge') and its operands' fragments."""
     chunk = call.chunk
-    held, given, memories = dataclasses.replace(call.held, rows=call.rows), call.given, call.memories
+    held, given, memories = call.held, call.given, call.memories
     # The three sums, held at most beside four more `[C, keys]` tiles where the last's terms are formed;
     # carried across a key block's steps where they walk its value row, each step's fresh sum beside them
     # where the family carries no accumulator as a value (`_carried_summed`).
@@ -536,12 +532,6 @@ def _key_memory_held(call: Call, keys: int, values: int, *, reads: bool = False)
         apart + fresh + memory,
         [f32(chunk, keys)] * (4 + reads) + apart + fresh + held_tile(held, chunk, keys) * (2 + reads)
         + [f32(chunk, chunk)] * merged + merging))
-
-
-def _landings(call: Call, keys: int) -> dict:
-    """A launch's landing tile for its fp32 stores, a key block's `[C, keys]`: the key block's gradients' and,
-    a key block's columns at a time, the inverse's (`_key_memory_back`)."""
-    return {"block": fp32_operand(call).landing(call.chunk, keys)}
 
 
 @lowered_once

@@ -488,7 +488,7 @@ class Call:
     ranged: bool = False
     """Whether its solve holds the chunk inverse at fp32's range: a 16-bit delta rule whose form proves no
     bound on the inverse's entries (`recurrence.Hooks.inverse_bound`), its merges in bf16 parts
-    (`_merging`)."""
+    (`_merged`)."""
     unit_pairs: bool = False
     """Whether every operand of its own pairs is at most one in size: its keys of unit norm
     (`recurrence.Hooks.l2norm`'s, or as `Hooks.write_bound` declares, `Hooks.inverse_bound`'s contract), its
@@ -759,12 +759,12 @@ def block_stored(call: Call, ref, row, column, smem, width: int | None = None):
     operands' dtype (as fla's prepare_wy_repr_bwd writes them), to `ref`'s `index`-th block of `width`
     columns (`call.block` where None) from `column` on the chunk's rows from `row`, through `smem`
     (`Operand.store`)."""
-    held = dataclasses.replace(call.held, rows=call.rows)
     width = call.block if width is None else width
 
     def stored(kind: str, index: int, grad) -> None:
         del kind
-        held.store(ref, grad, row, call.chunk, column + index * width, width, family=call.family, smem=smem)
+        call.held.store(ref, grad, row, call.chunk, column + index * width, width, family=call.family,
+                        smem=smem)
 
     return stored
 
@@ -855,10 +855,7 @@ def _merges(call: Call) -> tuple:
     (row 2381): such a `ranged` call's merges take fp32's range in bf16 parts (`_merged`), two of them, where
     three spilled the solve on an A100 and an H100 and one put a normalized call's inverse 2.1 to 2.7 times as
     far from float64; two keep 16 bits, past the TF32 fla merges in."""
-    chunk = call.chunk
-    merged = _merged(call)
-    tile = (chunk, chunk)
-    return tuple(tuple(plgpu.SMEM(tile, merged.stored) for _ in range(merged.parts)) for _ in range(3))
+    return staging_tiles(_merged(call), *[(call.chunk, call.chunk)] * 3)
 
 
 def merge_parts(family: mosaic.Family, dtype, *, held: int, ranged: bool) -> int:
@@ -920,11 +917,6 @@ def summed_issuer(staging: tuple, call: Call) -> tuple:
     parts = (product.bf16_part_count(jnp.float32, accurate=True)
              if call.family.operands_in_registers else staged[0])
     return Issuer(call, {"summed": parts, "summed.exact": exact}), column_sums(call, scratch)
-
-
-def _merging(staging, call: Call) -> Issuer:
-    """The inverse's products on `_merges`' staging tiles."""
-    return Issuer(call, {"merge": list(staging)})
 
 
 def chunk_liveness(index: int):
@@ -1184,12 +1176,6 @@ def allocation_scope(family: mosaic.Family, streams: dict, staged: tuple, *, red
         walks += walked
     return resources.Scope(program=tuple(program), walks=tuple(walks), after=tuple(after), reduces=reduces,
                            addresses=addresses)
-
-
-def _inverse_flops(chunk: int) -> float:
-    """The tensor FLOPs of a `chunk`'s inverse (`algebra.doubled`): two whole-tile products a doubling level,
-    from two-wide blocks to the chunk's (`log2(C) - 1` levels), each `2 C^3`, masked after they issue."""
-    return 4 * chunk ** 3 * (int(math.log2(chunk)) - 1)
 
 
 def stored_unless(call: Call, quiet: Callable[[], jax.Array], *, only: jax.Array | bool = True
@@ -1549,9 +1535,11 @@ def _solved_resources(call: Call, *, keeps: bool, applies: bool, narrow: bool) -
     block (`narrow` where a value tile is narrower than a block, `Call.value_block`)."""
     chunk = call.chunk
     width, value_width = call.width, call.value_width
-    held = dataclasses.replace(call.held, rows=call.rows)
-    # The keys' products and the inverse's doubling, then the inverse against each key and value block.
-    model = (2 * chunk * chunk * width + _inverse_flops(chunk)
+    held = call.held
+    # The keys' products and the inverse's doubling (`algebra.doubled`: two whole-tile products of `2 C^3`
+    # a level, `log2(C) - 1` levels, masked after they issue), then the inverse against each key and value
+    # block.
+    model = (2 * chunk * chunk * width + 4 * chunk ** 3 * (int(math.log2(chunk)) - 1)
              + (2 * chunk * chunk * (width + value_width) if applies else 0))
     # The keys' products' sum and the system's pairs; then the doubling's inverse, power and product, beside
     # the masks (an fp32 call's merges split the inverse and the power into their parts); then the inverse
@@ -1607,7 +1595,7 @@ def _solved(k, v, hi, lo, beta, taken, call: Call, *, keeps: bool = True, applie
     width, value_width, family = call.width, call.value_width, call.family
     # The values a tile narrower than a block (`Call.value_block`): their own staging and landing.
     narrow = applies and call.value_block != call.block
-    held = dataclasses.replace(call.held, rows=call.rows)
+    held = call.held
 
     def program(at, *refs, streams, staging, landing):
         k_ref, refs = refs[0], refs[1:]
@@ -1657,7 +1645,7 @@ def _solved(k, v, hi, lo, beta, taken, call: Call, *, keeps: bool = True, applie
             product = Issuer(call).summed([("intra", block(rows_of, c), block("keys", c).T)
                                            for c in range(width // call.block)])
             system = algebra.keyed(product, gate, low, betas, *columns)
-            merging = _merging(merges, call)
+            merging = Issuer(call, {"merge": list(merges)})
             # Its merges of their supports alone where its issuer takes one (mma.sync's), none formed else.
             lower = algebra.solved(system, merging, supported=merging.supported if merging.supports else None)
             if keeps:
@@ -1823,7 +1811,7 @@ def _doubling_held(call: Call) -> list:
     """A chunk's inverse by doubling as a thread holds it (`algebra.doubled`): the inverse and a level's merge
     products beside the masks, merges in parts (`_merged`) splitting their operands into them; the system,
     staged negated for the merges, held no longer. The merges stage both operands through the issuer's
-    shared buffers (`_merging`) on every family. On tcgen05, whose products accumulate in tensor memory (no
+    shared buffers (`_merges`) on every family. On tcgen05, whose products accumulate in tensor memory (no
     `Family.takes_register_left` among its families), the masked first result is staged before the second
     merge and read back after it, the inverse beside one result: counted three tiles there, the model stated
     180 registers for Kimi delta attention's solve and 186 for the 27B gated delta net's where ptxas held
@@ -1907,7 +1895,7 @@ def _weighted_held(call: Call, block: int) -> Held:
     its range decay's two terms (`algebra.range_decay`, as `between`'s) and its decayed write too.
     The decayed keys alone (`recurrence_decayed_keys`, no delta rule) hold no inverse, which no step reads."""
     chunk = call.chunk
-    held = dataclasses.replace(call.held, rows=call.rows)
+    held = call.held
     # Under a decay a key dimension with the delta rule, a value block's steps before the key blocks': the
     # inverse, a value tile, its write-gated fp32 copy beside the product's accumulator and fragments (an
     # H100's ptxas asked more registers than its residency left with the gated copy unstated).
@@ -1932,14 +1920,6 @@ def _weighted_held(call: Call, block: int) -> Held:
            if call.delta else []),))
 
 
-def _last_prefix(call: Call, prefix_refs: tuple, row, column, keyed: int) -> tuple:
-    """`_weighted`'s key block's last token's prefix, a column's vector a limb from `column` on, read from
-    global memory ahead of its step's slots' wait, its latency the wait's: read after the values' weights,
-    the next instruction waited on it in a GH200's Kimi Linear weighted launch."""
-    ends = pl.ds(column, keyed)
-    return tuple(call.family.columns_of(ref.at[row + call.chunk - 1, ends]) for ref in prefix_refs)
-
-
 @building(lambda launch: ("recurrence_weighted", "recurrence_decayed_keys"))
 def _weighted(k, v, a, prefix: tuple, beta, taken, call: Call):
     """`(w [R, HV * Dk], u [R, HV * Dv])` as `call.held` (`algebra.weighted`): the inverse against the decayed
@@ -1956,7 +1936,7 @@ def _weighted(k, v, a, prefix: tuple, beta, taken, call: Call):
     review)."""
     chunk = call.chunk
     width, value_width, family = call.width, call.value_width, call.family
-    held = dataclasses.replace(call.held, rows=call.rows)
+    held = call.held
     # Under a decay a key dimension a walk of the key blocks, the block a multiprocessor holds most programs
     # of (`key_block`): streaming every block at once, the launch held one program on an H100 by its shared
     # memory alone.
@@ -1994,7 +1974,12 @@ def _weighted(k, v, a, prefix: tuple, beta, taken, call: Call):
             """A step: under a decay a key dimension its value block (where `values`) and its key block
             (where `keys`), else every block of both."""
             key_step = call.per_key and keys
-            last = _last_prefix(call, prefix_refs, row, h * width + index * keyed, keyed) if key_step else ()
+            # The key block's last token's prefix, a column's vector a limb, read from global memory ahead of
+            # the step's slots' wait, its latency the wait's: read after the values' weights, the next
+            # instruction waited on it in a GH200's Kimi Linear weighted launch.
+            ends = pl.ds(h * width + index * keyed, keyed)
+            last = (tuple(call.family.columns_of(ref.at[row + chunk - 1, ends]) for ref in prefix_refs)
+                    if key_step else ())
             # Every slot waited for each step, the values' too, which the first step alone reads: a load no
             # step waits for leaves its barrier's phases unobserved (the interpreter refuses it).
             slots.acquire_all()
@@ -2047,7 +2032,10 @@ def _weighted(k, v, a, prefix: tuple, beta, taken, call: Call):
     model = 2 * chunk * chunk * (width + values) if call.delta else 0
     staging, landing = _weighted_staged(call, keyed)
     inputs = (k, v, k if a is None else a, *prefix, beta, taken)
-    walked, held_once = _weighted_split(call, keyed, once)
+    # Its streams split into those its walk steps through and those loaded `once` (`_weighted_once`).
+    streamed = _weighted_streamed(call, keyed)
+    walked = {name: block for name, block in streamed.items() if name not in once}
+    held_once = {name: block for name, block in streamed.items() if name in once}
     return launch_kernel(program, call, rows=0, out_type=out_type, grid=(call.chunks, call.heads),
                          grid_names=("chunks", "heads"),
                          blocks=walked, once=held_once or None,
@@ -2077,7 +2065,7 @@ def _weighted_views(call: Call, refs: tuple, n, h, steps: tuple[int, int]) -> tu
     given = {"keys": call.given.views(k_ref, row, chunk, h // call.group * width, width)}
     if call.per_key:
         given.update(limb_views(call, prefix_refs, row, chunk, h * width, width))
-    held = dataclasses.replace(call.held, rows=call.rows)
+    held = call.held
     whole = {"inverse": held.views(a_ref, row, chunk, h * chunk, chunk)} if call.delta else {}
     values = call.given.views(v_ref, row, chunk, h * value_width, value_width)
     if call.delta and not call.per_key:
@@ -2130,23 +2118,13 @@ def _weighted_swizzles(call: Call, keyed: int) -> dict:
             for part in operand.parted(name).names}
 
 
-def _weighted_split(call: Call, keyed: int, once: tuple[str, ...]) -> tuple[dict, dict]:
-    """`_weighted`'s streams' blocks at key block `keyed` (`_weighted_streamed`) split into those its walk
-    steps through and those loaded `once`, its names its streams' own (`Operand.parted`, `vector_blocks`, as
-    `_weighted_once` builds them)."""
-    streamed = _weighted_streamed(call, keyed)
-    return ({name: block for name, block in streamed.items() if name not in once},
-            {name: block for name, block in streamed.items() if name in once})
-
-
 def _weighted_once(call: Call) -> tuple[str, ...]:
     """`_weighted`'s streams loaded once a chunk (`mosaic.Walk.once`): under a decay a key dimension with the
     delta rule, where the family holds once streams apart (`walks_once`), the inverse and the write gates
     every step reads alike; none else (a decay a head's launch walks one step)."""
     if not (call.per_key and call.delta and call.family.walks_once):
         return ()
-    held = dataclasses.replace(call.held, rows=call.rows)
-    return (*held.parted("inverse").names, *vector_blocks(call, "write"))
+    return (*call.held.parted("inverse").names, *vector_blocks(call, "write"))
 
 
 def _weighted_blocks(call: Call, keyed: int) -> dict:
@@ -2159,12 +2137,10 @@ def _weighted_blocks(call: Call, keyed: int) -> dict:
     if call.per_key:
         given.update(limb_blocks(call, chunk, width))
     if call.delta:
-        given.update(inverse=((chunk, chunk), dataclasses.replace(call.held, rows=call.rows)))
-    if call.delta:
         # The values whole under a decay a head; a value block a step beside the key blocks' under a key
         # dimension's (`Call.value_block`).
         values = call.value_block if call.per_key else call.value_width
-        given.update(values=((chunk, values), call.given))
+        given.update(inverse=((chunk, chunk), call.held), values=((chunk, values), call.given))
     return given
 
 
@@ -2179,7 +2155,7 @@ def _weighted_staged(call: Call, keyed: int) -> tuple:
     the delta rule takes them, a value tile's (`Call.value_block`) and a key block's, one set where they
     are as wide, and their landings: a value tile's, a block's and a key block's own only where it is one."""
     chunk, vb = call.chunk, call.value_block
-    held = dataclasses.replace(call.held, rows=call.rows)
+    held = call.held
     widths = ((chunk, vb), (chunk, keyed if call.per_key else call.block))
     staging = staging_tiles(held, *dict.fromkeys(widths)) if call.delta else ()
     return staging, {"block": held.landing(chunk, call.block),

@@ -255,7 +255,7 @@ def _states(k, w, u, prefix: tuple, beta, h0, sequences, taken, call: Call, tile
     width, value_width, bv, family = call.width, call.value_width, tiles.block_v, call.family
     plain, key_width, walk_call = _walked_keys(call, tiles, table)
     slices, walkers, walked_width = key_width // call.block, tiles.walkers, bv * tiles.walkers
-    held = dataclasses.replace(call.held, rows=call.rows)
+    held = call.held
     batch = h0.shape[0] // (call.heads * width)
     initial = Operand(h0.shape[0], 1, jnp.dtype(jnp.float32))
     delta = w is not None
@@ -381,8 +381,7 @@ def _states_launched(program, call: Call, tiles: Tiles, delta: bool, keys: Opera
     chunk = call.chunk
     width, value_width, walked_width = call.width, call.value_width, tiles.block_v * tiles.walkers
     bv = tiles.block_v
-    held, initial = dataclasses.replace(call.held, rows=call.rows), Operand(batch * call.heads * width, 1,
-                                                                            jnp.dtype(jnp.float32))
+    held, initial = call.held, Operand(batch * call.heads * width, 1, jnp.dtype(jnp.float32))
     out_type = (call.memories.shape(value_width),
                 *((held.shape(call.heads * value_width),) if stores_corrected else ()),
                 jax.ShapeDtypeStruct((batch * call.heads * width, value_width), jnp.float32),

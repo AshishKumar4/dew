@@ -824,25 +824,6 @@ def _backward(x, b, c, a, states, dy, dfinal, chunk_size: int, platform: str, fo
             _heads_first(da.reshape(batch, heads, total)), dstate, *dforked)
 
 
-def _ssd_scan(x, b, c, a, state, forked, chunk_size: int, platform: str,
-              held: int = 0, apart: int = 0) -> tuple[jax.Array, ...]:
-    """Run the chunked SSD scan on the Pallas kernel for `platform`.
-
-    Operands arrive as `xla_chunk_scan` takes them, all fp32: `x`
-    `[B, T, H, P]` already scaled by `dt`, `b` and `c` `[B, T, H, N]` with the
-    groups expanded, `a` `[B, T, H]` the per-step `A dt`, the length whole
-    chunks of `chunk_size`, `state` `[B, H, P, N]` entering the sequence, and
-    `forked` None or a forked call's `(given [B, S', H, P, N] float32, tokens
-    (loads, stores, documents, adds [B, T] int32), entry or None, turning?)`,
-    its documents walked in place, each taking its memory up at its first token
-    with its entry write added (`recurrence_chunk.Chunk.loads`, `held` stored
-    slots). Returns the output `[B, T, H, P]` and the final state, the same pair
-    `xla_chunk_scan` returns.
-    """
-    return tuple(_forward(x, b, c, a, state, chunk_size, platform, keep_entered=False,
-                          forked=_prepare_forked(forked, chunk_size), held=held, apart=apart)[:2])
-
-
 @functools.cache
 def _ssd_rule(chunk_size: int, platform: str, held: int, apart: int = 0):
     """`_chunk_scan`'s first-order reverse-mode rule (a reverse law, `derivatives.Reverse`): its forward and
@@ -882,13 +863,20 @@ def _ssd_rule(chunk_size: int, platform: str, held: int, apart: int = 0):
 def _chunk_scan(x, b, c, a, state, forked, chunk_size: int, platform: str,
                 held: int = 0, *, apart: int = 0) -> tuple[jax.Array, ...]:
     """Run the chunked SSD scan on the Pallas kernel for `platform`, reverse mode its own (`_ssd_rule`), every
-    other order its route's (`recurrence_chunk._ssd_tpu` under `_per_product`)."""
+    other order its route's (`recurrence_chunk._ssd_tpu` under `_per_product`). Operands arrive as
+    `xla_chunk_scan` takes them, all fp32: `x` `[B, T, H, P]` already scaled by `dt`, `b` and `c` `[B, T, H,
+    N]` with the groups expanded, `a` `[B, T, H]` the per-step `A dt`, the length whole chunks of
+    `chunk_size`, `state` `[B, H, P, N]` entering the sequence, and `forked` None or a forked call's `(given
+    [B, S', H, P, N] float32, tokens (loads, stores, documents, adds [B, T] int32), entry or None, turning?)`,
+    its documents walked in place, each taking its memory up at its first token with its entry write added
+    (`recurrence_chunk.Chunk.loads`, `held` stored slots). Returns the output `[B, T, H, P]` and the final
+    state, the same pair `xla_chunk_scan` returns."""
     return _ssd_rule(chunk_size, platform, held, apart)(
         x, b, c, a, state, _prepare_forked(forked, chunk_size))
 
 
 def tpu_documents(state, forked, length: int, chunk_size: int, work, widths: tuple[int, int]):
-    """A forked call's documents as the TPU's Pallas scan walks them in place (`_ssd_scan`'s `forked`):
+    """A forked call's documents as the TPU's Pallas scan walks them in place (`_chunk_scan`'s `forked`):
     `(given [B, S', H, P, N] float32, tokens, entry)` (plus `turning` `(cos, sin [B, D, H, N])` when
     `forked.turning` is given for a turned call, row 7940)."""
     from dew.nn.kernels.chunked_launch import zero_padded

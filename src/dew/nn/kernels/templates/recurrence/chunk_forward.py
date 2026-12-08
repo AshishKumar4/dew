@@ -59,12 +59,6 @@ def observed() -> Iterator[list[Call]]:
         _OBSERVED.reset(token)
 
 
-def _record_observed(call: Call) -> None:
-    """Record `call` when an `observed()` block is active outside tile planning (`PLANNED`)."""
-    if (calls := _OBSERVED.get()) is not None and PLANNED.get() is None:
-        calls.append(call)
-
-
 RESET = -1024.0
 """The log decay a token where a document starts in a packed row laid on its own chunks (`resets`): its
 memory before the token decays to zero (base-2 exponents past -127 are `algebra.between`'s and `raised`'s
@@ -567,7 +561,9 @@ def prepared(q, k, v, g, beta, h0, *, starts, max_segments, scale, delta, tiles,
                 residents=tiles.residents, keys=tiles.keys, rate_boundary=tiles.rate_boundary,
                 local_scores=tiles.local_scores, head_slope=g.ndim == 1, unit_write=unit_write,
                 grouped_terms=tiles.grouped_terms, alone=not keeps, runs=aligned)
-    _record_observed(call)
+    # Recorded where an `observed()` block is active outside tile planning (`PLANNED`).
+    if (observing := _OBSERVED.get()) is not None and PLANNED.get() is None:
+        observing.append(call)
     table = None if forked is None else tabled(forked, width, columns)
     # A skip reads the values a launch holds as given (`Call.gated_keys`); else it is added after them.
     landed = jnp.dtype(jnp.float32 if skipped and not call.gated_keys else out_dtype or dtype)

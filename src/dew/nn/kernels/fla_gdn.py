@@ -675,12 +675,6 @@ def _split_dot(a, b, *, exact: bool):
     return sum(_dot(left, right, exact=exact) for left in parts(a) for right in parts(b))
 
 
-def _state_inner_product(memory, memory_grad):
-    """fla chunk_o.py:251: multiply h/dh in their storage dtype, then tl.sum widens to fp32.
-    In particular, bf16 products round before reduction; widening both inputs omits that round."""
-    return jnp.sum((memory * memory_grad).astype(jnp.float32))
-
-
 def _dqkwg_kernel(chunk_ref, q_ref, k_ref, v_ref, g_ref, h_ref, do_ref, dh_ref, dv_ref, gl_ref, dq_ref,
                   dk_ref, dw_ref, dp_ref, dg_ref, *, chunk: int, aligned: bool, scale: float, bv: int,
                   exact: bool):
@@ -726,7 +720,9 @@ def _dqkwg_kernel(chunk_ref, q_ref, k_ref, v_ref, g_ref, h_ref, do_ref, dh_ref, 
                 value, out_grad = read(v_ref, head, columns), read(do_ref, head, columns)
                 local = read(dv_ref, head, columns)
                 memory, memory_grad = h_ref[entered, head, :, columns], dh_ref[left, head, :, columns]
-                dg_last += _state_inner_product(memory, memory_grad)
+                # fla chunk_o.py:251: h and dh multiplied in their storage dtype, then tl.sum widens to
+                # fp32: bf16 products round before the reduction, which widening both inputs would omit.
+                dg_last += jnp.sum((memory * memory_grad).astype(jnp.float32))
                 ds += _dot(out_grad, value.T, exact=exact)
                 dq += _dot(out_grad, memory.T.astype(out_grad.dtype), exact=exact)
                 dk += _dot(value, memory_grad.T.astype(value.dtype), exact=exact)

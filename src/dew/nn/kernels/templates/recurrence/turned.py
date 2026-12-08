@@ -100,13 +100,10 @@ def _documents_starts(starts, documents, length: int):
     """A call's documents' first tokens: a forked call's documents begin at their first slots (`documents`'
     `firsts`), whatever `starts` it gave (a call giving its firsts alone read as one
     document); another's `starts`."""
-    return starts if documents is None else _first_tokens(documents[0], length)
-
-
-def _first_tokens(firsts, length: int) -> jax.Array:
-    """Each document's first token `[B, T]` of its first slots `firsts` `[B, D]` (one past a row's last,
-    none)."""
-    firsts = jnp.asarray(firsts, jnp.int32)
+    if documents is None:
+        return starts
+    # Each document's first token `[B, T]` of its first slots `[B, D]` (one past a row's last, none).
+    firsts = jnp.asarray(documents[0], jnp.int32)
     return scatter_rows(rows_like(jnp.zeros((firsts.shape[0], length), bool), firsts), firsts,
                         jnp.ones_like(firsts, bool))
 

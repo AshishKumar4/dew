@@ -103,7 +103,7 @@ def _output_once(call: Call, steps: int) -> tuple[str, ...]:
     if steps == 1 or not call.family.walks_once:
         return ()
     if call.per_key:
-        return dataclasses.replace(call.held, rows=call.rows).parted("scores").names
+        return call.held.parted("scores").names
     return (*call.given.parted("queries").names, *call.given.parted("keys").names)
 
 
@@ -478,7 +478,7 @@ def output_launch(q, k, h, corrected, prefix: tuple, taken, beta, call: Call, ti
     paired = blocks * (blocks + 1) // 2
     assert skip is None or call.gated_keys, "a skip reads the values a call whose keys take the gate holds"
     width, value_width, bv = call.width, call.value_width, tiles.output_block
-    held, memories, family = dataclasses.replace(call.held, rows=call.rows), call.entered, call.family
+    held, memories, family = call.held, call.entered, call.family
     steps = value_width // bv
     # A decay a head's prefix read as a row's vectors and as a column's, each from its own operand; a key
     # dimension's a key block at a time (`_gated_queries`).

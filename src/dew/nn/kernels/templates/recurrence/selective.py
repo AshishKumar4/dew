@@ -991,19 +991,12 @@ class DocumentsBack:
 
 def _forked_refs(scan: Scan, refs, layout, rows: int, row) -> tuple:
     """A forked backward's channel walk of the row's documents (`DocumentsBack`) and its refs as
-    `_unforked_refs` gives an unforked one's, no split's flags among them."""
+    an unforked one's are given, no split's flags among them."""
     (given_ref, stored_ref, firsts_ref, loads_ref, stores_ref, ranges_ref, dbc_ref, dslots_ref, dx_ref,
      ddt_ref, da_ref, dd_ref, dstate_ref, exchanged, staged, carried, tokens) = refs
     walked = functools.partial(DocumentsBack, scan, given_ref, stored_ref, firsts_ref, loads_ref, stores_ref,
                                ranges_ref, dslots_ref, exchanged, tokens, layout, rows, row)
     return walked, (None, dbc_ref, dx_ref, ddt_ref, da_ref, dd_ref, dstate_ref, exchanged, staged, carried)
-
-
-def _unforked_refs(scan: Scan, refs) -> tuple:
-    """An unforked backward's refs after its operands: the split's flags (`Scan.affine`; None where absent),
-    B's and C's sums, its outputs and its scratch."""
-    flags_ref, refs = (refs[0], refs[1:]) if scan.affine else (None, refs)
-    return (flags_ref, *refs)
 
 
 def _added(ref, value, *, layout, staged, plain: bool) -> None:
@@ -1057,7 +1050,9 @@ def backward(x, dt, b, c, parameters, entered, resets, dy, dfinal, scan: Scan, t
         row = lax.axis_index("rows")
         walked, (flags_ref, dbc_ref, dx_ref, ddt_ref, da_ref, dd_ref, dstate_ref, exchanged, staged,
                  carried) = (_forked_refs(scan, refs, layout, x.shape[0], row) if scan.forked
-                             else (None, _unforked_refs(scan, refs)))
+                             # An unforked one's refs: the split's flags (`Scan.affine`; None where absent),
+                             # B's and C's sums, its outputs and its scratch.
+                             else (None, refs if scan.affine else (None, *refs)))
 
         def load(ref):
             return plgpu.load(ref, layout=layout, optimized=False).astype(jnp.float32)

@@ -399,7 +399,7 @@ def compose(first: Span, second: Span, issue: Issue = portable) -> Span:
     return Span(transfer, second.applied(first.write, issue))
 
 
-def entering(span: Span, axis: str, initial=None, issue: Issue = portable) -> jax.Array:
+def entering(span: Span, axis: str, initial=None) -> jax.Array:
     """The memory each shard of a sequence the mesh axis `axis` splits enters its `span` with, inside a
     `shard_map` that holds `axis` manual: the shards' spans before it composed (`compose`) and applied to
     `initial`, the memory the first shard enters (zero where None). A Kogge-Stone scan: shifts 1, 2, 4, ...
@@ -414,13 +414,13 @@ def entering(span: Span, axis: str, initial=None, issue: Issue = portable) -> ja
 
     span, shift = Span(*span), 1
     while shift < shards:
-        composed = compose(shifted(span, shift), span, issue)
+        composed = compose(shifted(span, shift), span, portable)
         span = jax.tree.map(functools.partial(jnp.where, index >= shift), composed, span)
         shift *= 2
     before = shifted(span, 1)
     if initial is None:
         return jnp.where(index > 0, before.write, 0.0)
-    return jnp.where(index > 0, before.applied(initial.astype(before.write.dtype), issue), initial)
+    return jnp.where(index > 0, before.applied(initial.astype(before.write.dtype), portable), initial)
 
 
 # A chunk's tiles. The functions below are the same algebra on one chunk of one head, as a mainloop's
@@ -814,15 +814,15 @@ def gated_up(prefix: tuple, reference: tuple, index: jax.Array, place) -> jax.Ar
 
 
 def key_block_pairs(rows: Sequence[Callable[[], jax.Array]], keys: jax.Array, prefix: tuple,
-                    at: Callable[[int], tuple], *, chunk: int, scales: Sequence[float],
-                    sub: int = SUB) -> tuple[list[jax.Array], Callable[[int], jax.Array]]:
+                    at: Callable[[int], tuple], *, chunk: int,
+                    scales: Sequence[float]) -> tuple[list[jax.Array], Callable[[int], jax.Array]]:
     """A chunk's pairs under a decay a key dimension, one key block's, as the operands of the products
     whose sum they are: `(gated, raised)`, each of `rows`' gated rows `[C, BK]` (each forming its row when
     called: the queries, the write-gated keys; fp32), and `raised(s)` sub-chunk `s`'s keys gated up `[C,
     BK]`. A caller stages each row set's gated rows once and each later sub-chunk's keys in turn, and
     issues for each sub-chunk `s` past the first one product a row set (`(name, lhs, rhs)`, 'pairs'): the
-    `sub` rows of `s` of the staged rows (a `Staged` tile's `rows`) against the staged keys read
-    transposed, `[sub, C]` a row set and sub-chunk, `sum_k r_ik k_jk exp2(g_ik - g_jk)` for row `i` in `s`
+    `SUB` rows of `s` of the staged rows (a `Staged` tile's `rows`) against the staged keys read
+    transposed, `[SUB, C]` a row set and sub-chunk, `sum_k r_ik k_jk exp2(g_ik - g_jk)` for row `i` in `s`
     and key `j` in an earlier sub-chunk, zero for keys from `s` on (a sub-chunk's own pairs are
     `key_diagonal_bands`', each its own decay, as fla's token-parallel diagonal). Each pair's decay splits
     at `s`'s first token `G_s`, as fla_kda's inter-sub-chunk products split it
@@ -838,24 +838,24 @@ def key_block_pairs(rows: Sequence[Callable[[], jax.Array]], keys: jax.Array, pr
     near its own size from float64 on an A100, against far less taken each its own decay (row 5194)."""
     index, _ = tile_indices(prefix[0].shape)
     # Every row gated down to its own sub-chunk's first token.
-    down = decay(prefix, _laid_references(lambda s: at(s * sub), index, chunk, sub))
+    down = decay(prefix, _laid_references(lambda s: at(s * SUB), index, chunk, SUB))
     # Scaled once gated down, so a large row its decay attenuates stays finite.
     gated = [row() * down * scale for row, scale in zip(rows, scales, strict=True)]
-    return gated, lambda s: keys * gated_up(prefix, at(s * sub), index, s * sub)
+    return gated, lambda s: keys * gated_up(prefix, at(s * SUB), index, s * SUB)
 
 
 
-def key_diagonal_bands(rows: list, shifted: Callable[[jax.Array], tuple], *, sub: int = SUB,
+def key_diagonal_bands(rows: list, shifted: Callable[[jax.Array], tuple], *,
                        unit_pairs: bool = False) -> list:
     """Each sub-chunk's own pairs of one key block under a decay a key dimension, each its own decay, as the
-    sub-chunks' diagonal blocks `[C, sub]` a product: its row `i`'s column `c` the pair `(i, j)` of the token
+    sub-chunks' diagonal blocks `[C, SUB]` a product: its row `i`'s column `c` the pair `(i, j)` of the token
     `j` at `c` in `i`'s sub-chunk, `sum_k r_ik k_jk exp2(g_ik - g_jk)`, zero where `j` follows `i`
     (fla_kda's token-parallel diagonal, chunk_kda_fwd_intra_token_parallel), as the walk's sums take them in
     place (`own_pairs.intra_own`). `rows` the products' rows `[C, BK]` fp32, each against the
     block's keys; `shifted(e)` its keys and each token's own decay `(keys, decays)` (`token_decays`), each row
     `i` holding token `i - e`'s, any finite value where `i - e` leaves its sub-chunk (masked). A pair's decay
     is the product of its tokens' own, formed across the offsets as the token recurrence forms it (`pair_e =
-    pair_(e - 1) a_(i - e + 1)`, at most `sub - 1` roundings, every factor at most one), each term the row
+    pair_(e - 1) a_(i - e + 1)`, at most `SUB - 1` roundings, every factor at most one), each term the row
     times the key, then times the decay, in a rolled loop over the offsets, each offset's keys and decays read
     once for every product; each offset's sums selected into its band's column, written once, and a row before
     its offset selected out of every column once, at the end, not term by term nor offset by offset (its sum
@@ -875,12 +875,12 @@ def key_diagonal_bands(rows: list, shifted: Callable[[jax.Array], tuple], *, sub
     the row times the key first, which loses no term in range to the decay (row 7299; a decayed row lost
     2^-100 against a key of 2^60; a decayed key 2^-160 against a row of 2^100)."""
     index, _ = tile_indices(rows[0].shape)
-    lane = jax.lax.broadcasted_iota(jnp.int32, (index.shape[0], sub), 1)
+    lane = jax.lax.broadcasted_iota(jnp.int32, (index.shape[0], SUB), 1)
     token = jax.lax.broadcasted_iota(jnp.int32, lane.shape, 0)
 
     def column(e):
         # A row's pair `e` tokens back, at its column within the sub-chunk's block.
-        return token % sub - e
+        return token % SUB - e
 
     def offset(e, carried):
         bands, pair, following = carried
@@ -903,18 +903,18 @@ def key_diagonal_bands(rows: list, shifted: Callable[[jax.Array], tuple], *, sub
                       for band, total in zip(bands, summed, strict=True)), pair, decays)
 
     zero, one = jnp.zeros(lane.shape, jnp.float32), jnp.ones(index.shape, jnp.float32)
-    bands = jax.lax.fori_loop(0, sub, folded if unit_pairs else offset, ((zero,) * len(rows), one, one))[0]
+    bands = jax.lax.fori_loop(0, SUB, folded if unit_pairs else offset, ((zero,) * len(rows), one, one))[0]
     # Each column written once, by its offset's select; a column past its row selected out once, at the end.
-    return [jnp.where(token % sub >= lane, band, 0.0) for band in bands]
+    return [jnp.where(token % SUB >= lane, band, 0.0) for band in bands]
 
 
-def token_decays(prefix: tuple, earlier: tuple, *, sub: int = SUB) -> jax.Array:
+def token_decays(prefix: tuple, earlier: tuple) -> jax.Array:
     """Each token's own decay `exp2(g_i - g_(i - 1))` `[C, BK]` of a key block's separated prefix `prefix`
     (`separated`) and `earlier`, each row `i` holding token `i - 1`'s: a sub-chunk's own pairs' factors
     (`key_diagonal_bands`, `key_diagonal_pairs_back`), its exponent at most zero (`decay`). A sub-chunk's
     first token's is one, no pair of its own sub-chunk spanning it, whatever `earlier` holds there."""
     index, _ = tile_indices(prefix[0].shape)
-    first = index % sub == 0
+    first = index % SUB == 0
     return decay(prefix, tuple(jnp.where(first, half, before) for half, before in zip(prefix, earlier,
                                                                                        strict=True)))
 
@@ -933,12 +933,12 @@ MIDDLE = SUB // 2
 sub-chunk's decays."""
 
 
-def own_anchors(at: Callable[[int], tuple], shape: tuple[int, ...], sub: int = SUB) -> tuple:
+def own_anchors(at: Callable[[int], tuple], shape: tuple[int, ...]) -> tuple:
     """Each row's sub-chunk's anchor, the separated prefix at its `MIDDLE` token (`at(token)`, a column's
     vectors), laid over its rows, each half `shape` `[C, BK]` (`_laid_references`): the point both factors of
     a sub-chunk's own pair are taken against (`own_anchored`), fla_kda's safe gate's shifted first token."""
     index, _ = tile_indices(shape)
-    return _laid_references(lambda s: at(s * sub + MIDDLE), index, shape[0], sub)
+    return _laid_references(lambda s: at(s * SUB + MIDDLE), index, shape[0], SUB)
 
 
 def own_anchored(prefix: tuple, anchors: tuple) -> tuple[jax.Array, jax.Array]:
@@ -977,15 +977,15 @@ def own_rows_failed(reached: jax.Array | None, operands: Sequence[tuple[jax.Arra
     return jnp.max(jnp.where(functools.reduce(jnp.logical_or, flags), 1.0, 0.0), axis=1)
 
 
-def own_compact(square: jax.Array, *, sub: int = SUB) -> jax.Array:
-    """A chunk's `[C, C]` product's own sub-chunks' blocks compact `[C, sub]` (`key_diagonal_bands`' form, a
+def own_compact(square: jax.Array) -> jax.Array:
+    """A chunk's `[C, C]` product's own sub-chunks' blocks compact `[C, SUB]` (`key_diagonal_bands`' form, a
     row's column its earlier token's place in its sub-chunk's block): each row's pairs at or before it in its
     own block, zero past it (selected: an anchored pair past its row may be any value, `own_anchored`), the
     rest of the product unread."""
-    rows, lanes = tile_indices((square.shape[0], sub))
+    rows, lanes = tile_indices((square.shape[0], SUB))
     found = jnp.zeros(rows.shape, jnp.float32)
-    for s in range(square.shape[1] // sub):
-        found = jnp.where((rows // sub == s) & (lanes <= rows % sub), square[:, s * sub:(s + 1) * sub], found)
+    for s in range(square.shape[1] // SUB):
+        found = jnp.where((rows // SUB == s) & (lanes <= rows % SUB), square[:, s * SUB:(s + 1) * SUB], found)
     return found
 
 
@@ -1040,13 +1040,13 @@ def columns_before(found: jax.Array, start: int) -> jax.Array:
     return jnp.where(tile_indices(found.shape)[1] < start, found, 0.0)
 
 
-def block_masked(block: jax.Array, *, strict: bool, scale: float, sub: int = SUB) -> jax.Array:
+def block_masked(block: jax.Array, *, strict: bool, scale: float) -> jax.Array:
     """A block of own pairs (`key_diagonal_bands`') as its output takes it: a token's pair with itself (its
     row's column within the sub-chunk) dropped where `strict` (the system, strictly lower), else kept and
     `scale`d (the scores)."""
     lane = jax.lax.broadcasted_iota(jnp.int32, block.shape, 1)
     token = jax.lax.broadcasted_iota(jnp.int32, block.shape, 0)
-    return jnp.where(lane < token % sub, block, 0.0) if strict else block * scale
+    return jnp.where(lane < token % SUB, block, 0.0) if strict else block * scale
 
 
 def key_decayed_write(key, gates: tuple, last: tuple):

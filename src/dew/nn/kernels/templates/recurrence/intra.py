@@ -60,12 +60,6 @@ from dew.nn.kernels.templates.recurrence.mainloop import (
 from dew.nn.precision import compensated_add
 
 
-def systems(call: Call) -> Operand:
-    """The form a chunk's keys' system takes in fp32, as fla's intra rows store their `Akk`: its pairs'
-    backward's (`key_backward`)."""
-    return Operand(call.rows, 1, jnp.dtype(jnp.float32))
-
-
 def placed_form(call: Call) -> Operand:
     """The form the own pairs' scores (`own_pairs.intra_own`'s) take to the walk's read, which places them on
     their diagonal blocks (`_read_out`): one part in the held scores' dtype, as the walk stores the scores,
@@ -182,15 +176,12 @@ def _rows_of(ref, keys: int) -> jax.Array:
     return plgpu.load(ref, layout=layout, optimized=False)
 
 
-def intra_block_stored(call: Call, name: str, block, ref, landing: dict, *, row, head,
-                       wait: bool = True) -> None:
+def intra_block_stored(call: Call, name: str, block, ref, landing: dict, *, row, head) -> None:
     """The intra walk's sub-chunk row block `[SUB, C]` of output `name` (the scores, or the system's inverse)
     at `row`, a sub-chunk's rows of the chunk's square, as `call.held`, each through its own landing, its
-    last copy left in flight unless `wait` (`Family.stored`)."""
-    chunk = call.chunk
-    form = dataclasses.replace(call.held, rows=call.rows)
-    form.store(ref, block, row, algebra.SUB, head * chunk, chunk, family=call.family,
-               smem=landing["square" if name == "scores" else "inverse"], wait=wait)
+    last copy left in flight (`Family.stored`)."""
+    call.held.store(ref, block, row, algebra.SUB, head * call.chunk, call.chunk, family=call.family,
+                    smem=landing["square" if name == "scores" else "inverse"], wait=False)
 
 
 def _sum_index(call: Call, output: int, later: int) -> int:
@@ -445,7 +436,15 @@ def _sub_chunk_walk(q, k, prefix, beta, taken, own: tuple, call: Call, *, scale:
                            read=read)
 
     blocks = pair_streams(call, keys, queries=scored, reads=reading)
-    out_forms = [dataclasses.replace(call.held, rows=call.rows)] * outputs
+    # Each stream its widest swizzle at `keys` columns, or unswizzled where an fp32 call takes mma.sync's
+    # products (`mosaic_sm80.MmaIssuer`, an A100's and a consumer Blackwell's alike): Mosaic GPU synthesizes
+    # no shared-memory transfer from a 128-byte swizzled fp32 tile into the register layout a TF32 product's
+    # operand takes, so an A100's fast fp32 Kimi delta attention lowered no intra launch (row 12647). The
+    # walk serves a decay a key dimension alone, so no term of it states one (row 12853).
+    plain = isinstance(call.family, mosaic_sm80.MmaIssuer) and call.given.stored == jnp.float32
+    swizzles = {name: swizzling.UNSWIZZLED if plain else resources.widest_swizzle(dtype, keys)
+                for name, (_, dtype) in blocks.items()}
+    out_forms = [call.held] * outputs
     staging, landing = _sub_chunk_staged(call, keys, products=products)
     inputs = (q, k, *((reads,) if reading else ()), *prefix, beta, taken, *own)
     return launch_kernel(program, call, rows=0,
@@ -455,7 +454,7 @@ def _sub_chunk_walk(q, k, prefix, beta, taken, own: tuple, call: Call, *, scale:
                          model=_sub_chunk_flops(call, keys, outputs),
                          held=_sub_chunk_held(call, keys, outputs), staging=staging, landing=landing,
                          name=_named("recurrence_intra", products), sums=(chunk,) * (outputs * later),
-                         swizzles=_pair_swizzles(call, blocks, keys), after_walks=read_out)(*inputs)
+                         swizzles=swizzles, after_walks=read_out)(*inputs)
 
 
 def _read_out(call: Call, products: tuple[str, ...], totals, own_refs: Sequence, solve: tuple, landing: dict,
@@ -491,8 +490,8 @@ def _read_out(call: Call, products: tuple[str, ...], totals, own_refs: Sequence,
 
     def stored(name, block, b):
         family.store_wait(0)
-        intra_block_stored(call, name, block, sums[0 if name == "scores" else 1], landing,
-                           row=row + b * sub, head=head, wait=False)
+        intra_block_stored(call, name, block, sums[0 if name == "scores" else 1], landing, row=row + b * sub,
+                           head=head)
 
     blocks = chunk // sub
     solving = "system" in products
@@ -542,18 +541,6 @@ def _solved(call: Call, totals, inverse_tiles: tuple, solve: tuple, stored: Call
         if b + 1 < chunk // sub:
             family.settled(0)
             operands.staged(call, found, tuple(ref.at[pl.ds(b * sub, sub)] for ref in stacked))
-
-
-def _pair_swizzles(call: Call, blocks: dict, keys: int) -> dict[str, int]:
-    """The intra walk's streams' swizzles: each its widest at `keys` columns (`resources.widest_swizzle`), or
-    unswizzled (`swizzling.UNSWIZZLED`) where an fp32 call takes mma.sync's products (its issuer's,
-    `mosaic_sm80.MmaIssuer`, an A100's and a consumer Blackwell's alike): Mosaic GPU synthesizes no
-    shared-memory transfer from a 128-byte swizzled fp32 tile into the register layout a TF32 product's
-    operand takes, so an A100's fast fp32 Kimi delta attention lowered no intra launch (row 12647). The walk
-    serves a decay a key dimension alone, so no term of it states one (row 12853)."""
-    plain = isinstance(call.family, mosaic_sm80.MmaIssuer) and call.given.stored == jnp.float32
-    return {name: swizzling.UNSWIZZLED if plain else resources.widest_swizzle(dtype, keys)
-            for name, (_, dtype) in blocks.items()}
 
 
 def _sub_chunk_held(call: Call, block: int, outputs: int = 1) -> Held:
@@ -725,7 +712,7 @@ def _sub_chunk_staged(call: Call, keys: int, *, products: tuple[str, ...]) -> tu
     products may still read them as the next is staged: a buffer a sub-chunk held 32 KiB more a program at
     Kimi Linear's 64-key block in two parts. The tiles the walk's read-out takes are `_read_out_staged`'s."""
     chunk, pairing, sub = call.chunk, _pairing_operand(call), algebra.SUB
-    held = dataclasses.replace(call.held, rows=call.rows)
+    held = call.held
     landing = {"square": held.landing(sub, chunk),
                **({"inverse": held.landing(sub, chunk)} if "system" in products else {})}
     lefts = tuple(staging_tiles(pairing, (chunk, keys))[0] for _ in products)
