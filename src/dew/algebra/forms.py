@@ -139,7 +139,7 @@ def interpreted(jaxpr: jcore.Jaxpr, consts: Sequence, values: Sequence,
     return [read(atom) for atom in jaxpr.outvars]
 
 
-def lazily(closed, values: Sequence) -> Callable[[jcore.Var], object]:
+def lazily(closed, values: Sequence) -> Callable[[jcore.Var], jax.Array]:
     """A reader of `closed`'s values over its inputs' `values`: a value's first read evaluates, in order, the
     equations it reads (`programs.read_by`) that no earlier read evaluated, each bound by `programs.bound`."""
     env = dict(zip(closed.jaxpr.constvars, closed.consts, strict=True))
@@ -148,7 +148,7 @@ def lazily(closed, values: Sequence) -> Callable[[jcore.Var], object]:
     def read(atom):
         return atom.val if isinstance(atom, jcore.Literal) else env[atom]
 
-    def value(var: jcore.Var):
+    def value(var: jcore.Var) -> jax.Array:
         if var not in env:
             needed = programs.read_by(closed.jaxpr, {var})
             for equation in closed.jaxpr.eqns:
