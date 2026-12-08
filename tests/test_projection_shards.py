@@ -195,3 +195,29 @@ def test_a_projections_weight_gradient_leaves_its_map_as_its_placement_states(ax
     assert step.memory_analysis().temp_size_in_bytes <= partitioner
 
 
+
+
+def test_a_projection_no_launch_takes_reduce_scatters_its_weight_gradient_to_its_placement():
+    """A bf16 Dense's step over rows a two-device fsdp mesh splits, its product one no launch takes (XLA's
+    own, as every product of a GH200's is): the partitioner's product, its kernel's gradient formed where the
+    layout places the kernel (`Realization.placed`, `projections._in_layer_product`), so the step
+    reduce-scatters it there and sums no weight-shaped value whole on every device, where a gradient formed
+    unconstrained before its formation tie was all-reduced whole and sliced past it (row 15877)."""
+    from kernel_compile import _device
+
+    mesh = _device("sm90", (("fsdp", 2),), memory=2**30)
+    shapes = ((8, 256, 512), (512, 1024), (1024,), (8, 256, 1024))
+    with (jax.sharding.use_abstract_mesh(mesh.abstract_mesh), nn.logical_axis_rules(DEFAULT_RULES),
+          _declared()):
+        weight = _kernel("first", shapes[1], jnp.bfloat16)
+    assert any(weight), weight
+    specs = (PartitionSpec("fsdp"), weight, PartitionSpec(), PartitionSpec("fsdp"))
+    placed = [jax.ShapeDtypeStruct(shape, jnp.bfloat16, sharding=jax.sharding.NamedSharding(mesh, spec))
+              for shape, spec in zip(shapes, specs, strict=True)]
+    with (generation.assumed("sm90"), generation.chosen(grouped_matmul="xla"), jax.set_mesh(mesh),
+          nn.logical_axis_rules(DEFAULT_RULES), placing(LAYOUT), _declared()):
+        step = jax.jit(with_gradients(_call({"axis": "fsdp"}))).lower(*placed).compile()
+    found = collectives(step)
+    assert "reduce-scatter" in {op for op, _ in found}, found
+    assert all(math.prod(each) < math.prod(shapes[1]) for op, values in found if op == "all-reduce"
+               for each in values), found

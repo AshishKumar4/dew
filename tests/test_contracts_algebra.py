@@ -398,6 +398,115 @@ def test_a_decayed_pair_holds_its_derivatives():
     assert gradient == 2
 
 
+def test_a_held_group_of_decayed_pairs_keeps_its_symbolic_zero_tangent():
+    """Two groups of decayed pairs at once (`scan._portable_pairs`, bound by its meaning), the first's left
+    factor moving and the second wholly held with zero pairs: the second's tangent stays a symbolic zero
+    (`derivatives.held_tangent`), so a square root of its zero pairs adds nothing to the derivative, which
+    is the first pair's own, 1, forward and reverse, where an instantiated zero met the root's infinite
+    slope as NaN."""
+    # A block of one row, one key and one channel each (`[block, rows, channels]`, the decay's
+    # `[block, rows, keys, channels]`), the groups joined along their blocks as a walk joins them.
+    ones, decay = jnp.ones((1, 1, 1), jnp.float32), jnp.ones((1, 1, 1, 1), jnp.float32)
+
+    def total(x):
+        moving, held = scan._portable_pairs((x, ones, decay, None), (jnp.zeros_like(ones), ones, decay, None))
+        return jnp.sum(moving + jnp.sqrt(held))
+
+    _, tangent = jax.jvp(total, (ones,), (ones,))
+    assert float(tangent) == 1.0
+    assert float(jax.grad(total)(ones).sum()) == 1.0
+
+
+def test_a_bound_meanings_output_its_directions_never_reach_keeps_its_symbolic_zero():
+    """A meaning of two outputs bound by `derivatives.bind`, its second through a custom rule that drops its
+    tangent (zeros of its own): that output's tangent is a symbolic zero, read from the tangent's own program
+    (`derivatives.held_tangent`), so a square root of its zero value adds nothing and the derivative is the
+    first output's, `2 x dx`, where an instantiated zero met the root's infinite slope as NaN."""
+    from dew.nn.derivatives import Realization, Statement, bind
+
+    @jax.custom_jvp
+    def dropped(x):
+        return x * 0.0
+
+    dropped.defjvp(lambda primals, tangents: (dropped(*primals), jnp.zeros_like(primals[0])))
+
+    def meaning(x):
+        return x * x, dropped(x)
+
+    bound = bind(Statement("test_a_bound_meaning_holds_every_order", meaning=meaning), Realization(meaning))
+
+    def total(x):
+        square, zero = bound(x)
+        return jnp.sum(square + jnp.sqrt(zero))
+
+    x, dx = jnp.asarray([1.5, -2.0], jnp.float32), jnp.asarray([0.25, 1.0], jnp.float32)
+    _, tangent = jax.jvp(total, (x,), (dx,))
+    assert float(tangent) == float(jnp.sum(2 * x * dx))
+
+
+def test_a_bound_meanings_tangent_through_a_ref_keeps_every_output():
+    """A meaning of two outputs bound by `derivatives.bind`, its second through a custom rule that writes
+    its direction into a Ref and reads it back frozen: that output's tangent is the direction, kept
+    (`derivatives._reached` holds every output of a tangent program holding a Ref), never a symbolic zero
+    a walk over the values alone would read it as."""
+    from dew.nn.derivatives import Realization, Statement, bind
+
+    @jax.custom_jvp
+    def carried(x):
+        return x
+
+    @carried.defjvp
+    def _(primals, tangents):
+        (x,), (dx,) = primals, tangents
+        held = jax.new_ref(jnp.zeros_like(dx))
+        held[...] = dx
+        return x, jax.freeze(held)
+
+    def meaning(x):
+        return x * 1.0, carried(x)
+
+    bound = bind(Statement("test_a_bound_meaning_holds_every_order", meaning=meaning), Realization(meaning))
+    x, dx = jnp.asarray([1.5, -2.0], jnp.float32), jnp.asarray([0.25, 1.0], jnp.float32)
+    _, (first, second) = jax.jvp(bound, (x,), (dx,))
+    np.testing.assert_array_equal(np.asarray(first), np.asarray(dx))
+    np.testing.assert_array_equal(np.asarray(second), np.asarray(dx))
+
+
+def test_a_bound_meanings_tangent_through_an_ordered_callback_keeps_every_output():
+    """A meaning of two outputs bound by `derivatives.bind`, its second through a custom rule that saves its
+    direction on the host by one ordered callback and returns it by another, operands and results arrays
+    alone: that output's tangent is the direction, kept (`derivatives._reached` holds every output of a
+    tangent program with an effect), never a symbolic zero a walk over its values would read it as."""
+    from jax.experimental import io_callback
+
+    from dew.nn.derivatives import Realization, Statement, bind
+
+    held = []
+
+    def saved(direction):
+        held.append(np.asarray(direction))
+        return np.zeros((), np.int32)
+
+    @jax.custom_jvp
+    def carried(x):
+        return x
+
+    @carried.defjvp
+    def _(primals, tangents):
+        (x,), (dx,) = primals, tangents
+        io_callback(saved, jax.ShapeDtypeStruct((), jnp.int32), dx, ordered=True)
+        return x, io_callback(lambda: held[-1], jax.ShapeDtypeStruct(dx.shape, dx.dtype), ordered=True)
+
+    def meaning(x):
+        return x * 1.0, carried(x)
+
+    bound = bind(Statement("test_a_bound_meaning_holds_every_order", meaning=meaning), Realization(meaning))
+    x, dx = jnp.asarray([1.5, -2.0], jnp.float32), jnp.asarray([0.25, 1.0], jnp.float32)
+    _, (first, second) = jax.jvp(bound, (x,), (dx,))
+    np.testing.assert_array_equal(np.asarray(first), np.asarray(dx))
+    np.testing.assert_array_equal(np.asarray(second), np.asarray(dx))
+
+
 def test_a_generated_module_whose_tables_are_not_its_declarations_is_refused():
     """A surrogate assembled over a generated module whose table lacks a declared case, or holds one no
     longer declared, is refused (a stale module), never run by one lookup as if current."""
