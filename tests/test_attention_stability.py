@@ -1475,7 +1475,7 @@ def test_a_mean_of_an_infinite_value_stays_infinite_through_the_hold():
     """One fp16 query over one key at logit 0 whose value is inf, and over two keys whose values are inf and
     -inf: the reference's mean held at fp16's largest from finite sums (`attention.held_mean`) leaves the
     infinite mean inf and the opposite infinities' NaN, as their mean is, where the held value less the
-    unheld one took inf to NaN (the head review of 12e76ca7e, F2)."""
+    unheld one took inf to NaN."""
     query = jnp.zeros((1, 1, 1, 8), jnp.float16)
     one, two = template.spans(1, 1, 1), template.spans(1, 2, 1)
     inf = jnp.full((1, 1, 1, 8), jnp.inf, jnp.float16)

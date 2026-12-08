@@ -643,16 +643,18 @@ def test_a_merges_price_is_held_by_its_hook_as_its_epilogue_calls_it_for_its_tar
         return o * jax.nn.sigmoid(g) if _CTX_HOOK_MODE.get() == "sigmoid" else o + g
 
     assert tuning.holdable(ctx_hook)
-    # A B200's, whose merge Mosaic GPU serves (`merged.MOSAIC_SLOWER`).
+    # A B200's, whose merge Mosaic GPU serves (`merged.MOSAIC_SLOWER`); width 16 tests a single candidate
+    # block per hook (multi-block pricing is covered above), avoiding 4x redundant traces per hook.
     mosaic = generation.gpu_target("sm100")
-    p_s = jax.ShapeDtypeStruct((1, 8, 16, 2, 128), jnp.float32)
+    width = 16
+    p_s = jax.ShapeDtypeStruct((1, 8, 16, 2, width), jnp.float32)
     s_s = jax.ShapeDtypeStruct((2, 1, 2, 8, 16), jnp.float32)
-    g_s = jax.ShapeDtypeStruct((1, 1, 8, 128), jnp.bfloat16)
-    w_off = merged.launch_work(spec, p_s, s_s, 4, 128, mosaic, out_dtype=jnp.bfloat16, out_heads=8,
+    g_s = jax.ShapeDtypeStruct((1, 1, 8, width), jnp.bfloat16)
+    w_off = merged.launch_work(spec, p_s, s_s, 4, width, mosaic, out_dtype=jnp.bfloat16, out_heads=8,
                                output_mod=ctx_hook, output_kinds=(template.Kind.OUTPUT,), output_specs=(g_s,))
     token = _CTX_HOOK_MODE.set("sigmoid")
     try:
-        w_on = merged.launch_work(spec, p_s, s_s, 4, 128, mosaic, out_dtype=jnp.bfloat16, out_heads=8,
+        w_on = merged.launch_work(spec, p_s, s_s, 4, width, mosaic, out_dtype=jnp.bfloat16, out_heads=8,
                                   output_mod=ctx_hook, output_kinds=(template.Kind.OUTPUT,),
                                   output_specs=(g_s,))
     finally:
@@ -672,7 +674,7 @@ def test_a_merges_price_is_held_by_its_hook_as_its_epilogue_calls_it_for_its_tar
     def subtracting(o, g):
         return o - g if g.dtype == jnp.float32 else o + g
 
-    worked = {hook: merged.launch_work(spec, p_s, s_s, 4, 128, mosaic, out_dtype=jnp.bfloat16, out_heads=8,
+    worked = {hook: merged.launch_work(spec, p_s, s_s, 4, width, mosaic, out_dtype=jnp.bfloat16, out_heads=8,
                                        output_mod=hook, output_kinds=(template.Kind.OUTPUT,),
                                        output_specs=(g_s,))
               for hook in (strict, gating, subtracting)}
@@ -687,11 +689,11 @@ def test_a_merges_price_is_held_by_its_hook_as_its_epilogue_calls_it_for_its_tar
 
     with generation.assumed("sm80"):
         gated, subtracted = (merged.launch_work(
-            spec, p_s, s_s, 4, 128, mosaic, out_dtype=jnp.bfloat16, out_heads=8,
+            spec, p_s, s_s, 4, width, mosaic, out_dtype=jnp.bfloat16, out_heads=8,
             output_mod=on_b200(lambda o, g: o + g, apart), output_kinds=(template.Kind.OUTPUT,),
             output_specs=(g_s,)) for apart in (lambda o, g: o * jax.nn.sigmoid(g), lambda o, g: o - g))
     assert gated.exponentials > subtracted.exponentials, (gated, subtracted)
-    # A merge's plan is held by what its hook computes (`hook_program`, row 12420): a hook closing over an
+    # A merge's plan is held by what its hook computes (`hook_program`): a hook closing over an
     # array is planned once for its program, as one that holds none is.
     captured = jnp.ones((), jnp.float32)
 
@@ -705,13 +707,13 @@ def test_a_merges_price_is_held_by_its_hook_as_its_epilogue_calls_it_for_its_tar
 
     held = []
     for _ in range(2):
-        merged.launch_work(spec, p_s, s_s, 4, 128, mosaic, out_dtype=jnp.bfloat16, out_heads=8,
+        merged.launch_work(spec, p_s, s_s, 4, width, mosaic, out_dtype=jnp.bfloat16, out_heads=8,
                            output_mod=closing, output_kinds=(template.Kind.OUTPUT,), output_specs=(g_s,))
         held.append(newest())
     assert held[0][0] == held[1][0] and held[0][1] is held[1][1]
     # Real `MergedPadded` wraps holdable hooks in `tuning.Prepared`; its pricing reads the held plan.
     op_prep = merged.MergedPadded(
-        units=algebra.units_of(spec), queries=4, width=128, out_dtype=jnp.dtype(jnp.bfloat16), out_heads=8,
+        units=algebra.units_of(spec), queries=4, width=width, out_dtype=jnp.dtype(jnp.bfloat16), out_heads=8,
         output_mod=ctx_hook, output_kinds=(template.Kind.OUTPUT,),
         output_dtypes=(template.kept_dtype(jnp.bfloat16),), family="tcgen05")
     with generation.assumed("sm100"):
