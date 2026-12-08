@@ -270,13 +270,14 @@ def test_a_refit_lowers_again_the_steps_its_first_fit_let_go_tracing_none(tmp_pa
 
 
 @pytest.mark.mesh(devices=4)
-@pytest.mark.parametrize("branch", ["taken", "another_platforms"])
-def test_a_step_calling_a_host_callback_keeps_no_trace_past_its_lowering(branch):
-    """A step whose update calls a host callback over an array (an Optax update's `jax.pure_callback`)
-    keeps no trace once its lowering is let go, where its program calls it here and where only a branch
+@pytest.mark.parametrize("branch", ["none", "taken", "another_platforms"])
+def test_a_step_keeps_its_trace_past_its_lowering_unless_it_calls_the_host(branch):
+    """A step whose update calls no host callback keeps its trace once its lowering is let go, so a refit in
+    the same process traces it no more; one whose update calls a host callback over an array (an Optax
+    update's `jax.pure_callback`) keeps none, where its program calls it here and where only a branch
     another platform takes does (`jax.lax.platform_dependent`, which this platform's lowering holds none
     of): the callback's function holds the array, which no constant of its trace names
-    (`_candidates._bufferless`), so a refit in the same process traces its step again."""
+    (`_candidates._bufferless`), so a refit traces its step again."""
     import jax.numpy as jnp
     import optax
 
@@ -290,6 +291,8 @@ def test_a_step_calling_a_host_callback_keeps_no_trace_past_its_lowering(branch)
         return jax.pure_callback(lambda: held[:1], jax.ShapeDtypeStruct((1,), jnp.float32))[0] * update
 
     def scaled(update):
+        if branch == "none":
+            return 0.5 * update
         if branch == "taken":
             return called(update)
         return jax.lax.platform_dependent(update, cpu=lambda update: 0.5 * update, default=called)
@@ -308,7 +311,7 @@ def test_a_step_calling_a_host_callback_keeps_no_trace_past_its_lowering(branch)
         traced.append(sum(program.kind == "traced" for program in compiles.programs))
         _candidates.forget_unplanned(
             [kept.candidate.lowered for kept in list(_candidates._CANDIDATES.values())], None)
-    assert traced[0] > 0 and traced[1] > 0, traced
+    assert (traced[0] > 0, traced[1] > 0) == (True, branch != "none"), traced
 
 
 def walk_programs(jaxpr) -> list:

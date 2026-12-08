@@ -202,7 +202,7 @@ class _Traced(NamedTuple):
 
 
 class _Held(NamedTuple):
-    """A kept step (`_CANDIDATES`): its candidate, and its trace where keeping it keeps no buffer
+    """A kept step (`_CANDIDATES`): its candidate, and its trace where keeping it keeps no device buffer
     (`_bufferless`), which it keeps once its lowering is let go (`_LOWERABLE`)."""
 
     candidate: Candidate
@@ -220,8 +220,8 @@ _LOWERABLE: collections.OrderedDict[Hashable, tuple[Candidate, _Traced]] = colle
 """The kept steps whose lowerings were let go (`forget_unplanned`, `forget_program`), the latest
 `KEPT_CANDIDATES`, each its candidate without its program and its trace: a candidate an equal trainer asks for
 again lowers it from its trace (`candidate_for`), tracing nothing. A trace holds its program's IR, its
-arguments' types and no array (`_bufferless`), so no executable, device buffer or host array outlives its
-step's release (row 12131)."""
+arguments' types and the host constants its lowering held in its module too, never a device array
+(`_bufferless`), so no executable or device buffer outlives its step's release (row 12131)."""
 
 
 _HOST_CALLS = frozenset({pure_callback_p, io_callback_p, debug_callback_p})
@@ -230,20 +230,22 @@ _HOST_CALLS = frozenset({pure_callback_p, io_callback_p, debug_callback_p})
 
 
 def _bufferless(traced: _Traced) -> bool:
-    """Whether keeping `traced` keeps no buffer: none of the values its trace captured (`closure_convert`'s
-    constants) is a device or host array, and no equation of its program at any depth calls the host
-    (`_HOST_CALLS`), whose function may hold an array no constant names (an Optax update's
+    """Whether keeping `traced` keeps no device buffer: none of the values its trace captured
+    (`closure_convert`'s constants) is a device array, and no equation of its program at any depth calls the
+    host (`_HOST_CALLS`), whose function may hold one no constant names (an Optax update's
     `jax.pure_callback`), in a branch another platform takes among them (`jax.lax.platform_dependent`),
-    which a lowering for this one holds none of."""
+    which a lowering for this one holds none of. A host array among its constants (a NumPy value, which JAX
+    holds as a `TypedNdArray` as it traces, as a training step's trace does) is no buffer of a device's: the
+    lowering kept in its place held it in its module too."""
     constants, _ = traced.traced.closure_convert()
-    if any(isinstance(leaf, jax.Array | np.ndarray) for leaf in jax.tree.leaves(constants)):
+    if any(isinstance(leaf, jax.Array) for leaf in jax.tree.leaves(constants)):
         return False
     return not any(equation.primitive in _HOST_CALLS
                    for equation in equations(traced.traced.jaxpr.jaxpr))
 
 
 def _kept(key: Hashable, candidate: Candidate, traced: _Traced | None) -> None:
-    """Keep `candidate` under `key` and its indexes, with its trace where keeping it keeps no buffer
+    """Keep `candidate` under `key` and its indexes, with its trace where keeping it keeps no device buffer
     (`_bufferless`), under `_KEEPING`, the oldest past `KEPT_CANDIDATES` let go."""
     _dropped(key)
     _LOWERABLE.pop(key, None)
