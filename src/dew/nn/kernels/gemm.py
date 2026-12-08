@@ -53,6 +53,7 @@ from jax.custom_derivatives import zero_from_primal
 from dew import _cache
 from dew._facts import Held
 from dew.algebra import bits
+from dew.nn import float_bits
 from dew.nn.derivative_kinds import KernelGlue
 from dew.nn.derivatives import (
     Realization,
@@ -2240,10 +2241,10 @@ def _rounded_accumulators(kept: dict, count: int, epilogue, acc, sides, *, dtype
     differentiated = vjp[0].jaxpr
 
     def stored(value, width):
-        # The kept output that is `value`, stored exactly (`epilogue_vjp.lossless_cast`), at any of its
+        # The kept output that is `value`, stored exactly (`float_bits.dtype_lossless_in`), at any of its
         # places.
         return next((kept[out] for out, var in enumerate(jaxpr.outvars) if var is value and out in kept
-                     and epilogue_vjp.lossless_cast(width, dtypes[out])), None)
+                     and float_bits.dtype_lossless_in(width, dtypes[out])), None)
 
     def read(at: int):
         var = jaxpr.invars[at]

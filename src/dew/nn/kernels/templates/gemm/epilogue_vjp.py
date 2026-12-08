@@ -5,22 +5,8 @@ for its accumulator, row 1376), and the widths its cotangents arrive in (a joine
 import jax
 import jax.numpy as jnp
 
+from dew.nn.float_bits import dtype_lossless_in
 from dew.nn.programs import called, computed
-
-
-def lossless_cast(source, target) -> bool:
-    """Whether casting `source` values to `target` keeps every one exactly: the same dtype, or two floating
-    dtypes whose `target` holds every normal and subnormal of `source` (as many mantissa bits, as wide an
-    exponent range, as small a least subnormal). Never an integer's (int32 to fp32 rounds 2**24 + 1), and
-    no promotion is asked (float8 against fp32 has none, `jnp.promote_types` raising; #4050's review)."""
-    source, target = jnp.dtype(source), jnp.dtype(target)
-    if source == target:
-        return True
-    if not (jnp.issubdtype(source, jnp.floating) and jnp.issubdtype(target, jnp.floating)):
-        return False
-    have, want = jnp.finfo(target), jnp.finfo(source)
-    return (have.nmant >= want.nmant and have.maxexp >= want.maxexp and have.minexp <= want.minexp
-            and have.minexp - have.nmant <= want.minexp - want.nmant)
 
 
 def read_rounded_alone(jaxpr, var, width) -> bool:
@@ -71,21 +57,21 @@ def passes_cotangent(vjp: tuple, at: int, dtypes: tuple, narrow) -> bool:
     narrow = jnp.dtype(narrow)
 
     def held(dtype) -> bool:
-        return lossless_cast(dtype, narrow)
+        return dtype_lossless_in(dtype, narrow)
 
     widened = True  # every conversion between a value of the chain and the result widens, exactly
     for value, source in zip(chain, (*chain[1:], None), strict=True):
         if widened and held(value.aval.dtype):
             return True
         if source is not None:
-            widened = widened and lossless_cast(source.aval.dtype, value.aval.dtype)
+            widened = widened and dtype_lossless_in(source.aval.dtype, value.aval.dtype)
     if chain[-1] not in cotangents:
         return False
     # Its cotangent held only where every conversion since widened it exactly, the stored output's cast to
     # the epilogue's own output dtype (`gemm._pulled`'s, ahead of the VJP) among them: an fp16 cotangent
     # rounded to bf16 on its way (65504 to 65536) is no longer one fp16 holds.
     stored = dtypes[cotangents.index(chain[-1])]
-    return widened and lossless_cast(stored, chain[-1].aval.dtype) and held(stored)
+    return widened and dtype_lossless_in(stored, chain[-1].aval.dtype) and held(stored)
 
 
 def converted_from(jaxpr, var) -> list:
