@@ -619,16 +619,45 @@ def word_packed_op(format_name: str, row: str) -> selection.Op[WordPackedCase]:
     ))
 
 
-def _packed_weight_rules(launch: grouped_quantized.MosaicWordPackedGmm, make_bank,
-                         interpret: bool, *, dense: bool, finite: bool = True):
-    """`(value, pulled, portable)` of an inline-decoding packed weight product (`ternary_weight_product`,
-    `window_product`) of operands `(rows, words, sizes, *rest)`, its bank `make_bank(words, *rest)` (a
-    window's meta among `rest`), held as given, grouped by the launch alone (`as_groups`, row 14220), which
-    callers bind by its meaning (`derivatives.bind`: `portable`, its launch `value` stating its own pullback
-    `pulled`). Its rows' cotangent is
-    the decoded matrix's products of the cotangent's bfloat16 parts where its weights are `finite` (a
-    ternary code's), else its portable product's own transpose (XLA's, the cotangent whole at the configured
-    precision: a window's infinity times a part's zero would be NaN where one transpose reads it whole)."""
+def word_packed(op: selection.Op[WordPackedCase], launch: grouped_quantized.MosaicWordPackedGmm, packed, lhs,
+                group_sizes: jax.Array | None, second, whole: Callable, *, name: str,
+                interpret_on_cpu: bool) -> tuple:
+    """A word-packed matrix's call (`ternary_weight_product`, `window_product`, `name`): `packed` admitted
+    at its call's rank, and `(dense, words, sizes, bank, mosaic)`: its words and group sizes as its launch
+    reads them (a dense matrix its one group), its bank of its words and `second` leaf (`bank(words,
+    second)`: the call's own static fields over its leaves, its tree's structure alone held, so a rule
+    closing over it fingerprints no plane on the host), and whether `op` takes `launch` (planned on the
+    rows as bf16, `whole(words, sizes)` its `WordPackedCase.whole`)."""
+    packed.admitted()
+    dense = group_sizes is None
+    if len(packed.shape) != (2 if dense else 3):
+        raise ValueError(f"{name} weight rank mismatch for dense={dense}: {packed.shape}")
+    words = jnp.asarray(packed.words)
+    sizes = jnp.asarray([lhs.shape[0]], jnp.int32) if dense else group_sizes.astype(jnp.int32)
+    structure = jax.tree.structure(packed)
+
+    def bank(words, second):
+        return jax.tree.unflatten(structure, [words, second])
+
+    bound = launch.bind(jax.ShapeDtypeStruct(lhs.shape, jnp.bfloat16), bank(grouped_spec(words), second),
+                        jax.ShapeDtypeStruct(sizes.shape, sizes.dtype), (), (), None, None, None,
+                        out_dtype="float32", trans_rhs=False, interpret=interpret_on_cpu, dense=dense,
+                        exact_sums=False)
+    with xla_products.interpreted_context(interpret_on_cpu):
+        case = WordPackedCase(functools.partial(_planned, launch, bound), whole(words, sizes))
+        mosaic = selection.select(op, case).kernel == "mosaic"
+    return dense, words, sizes, bank, mosaic
+
+
+def word_packed_product(launch: grouped_quantized.MosaicWordPackedGmm, make_bank, interpret: bool, *,
+                        dense: bool, contract: str, finite: bool = True) -> Callable:
+    """An inline-decoding packed weight product (`word_packed`'s Mosaic launch) of operands `(rows, words,
+    sizes, *rest)`, its bank `make_bank(words, *rest)` (a window's meta among `rest`), held as given, grouped
+    by the launch alone (`as_groups`, row 14220), bound by its meaning (`derivatives.bind`, `contract` its
+    witness: its portable product, its launch stating its own pullback). Its rows' cotangent is the decoded
+    matrix's products of the cotangent's bfloat16 parts where its weights are `finite` (a ternary code's),
+    else its portable product's own transpose (XLA's, the cotangent whole at the configured precision: a
+    window's infinity times a part's zero would be NaN where one transpose reads it whole)."""
     def decoded(*bank) -> jax.Array:
         return decoded_matrix(make_bank(*bank))
 
@@ -660,7 +689,8 @@ def _packed_weight_rules(launch: grouped_quantized.MosaicWordPackedGmm, make_ban
                 [d_rows] = jax.vjp(lambda rows: portable(rows, w, s, *rest), r)[1](cotangent)
         leaves = (d_rows.astype(r.dtype), *(zero_from_primal(each) for each in (w, s, *rest)))
         return tuple(leaves[index] for index in live)
-    return value, backward, portable
+    return bind(Statement(contract, meaning=portable), Realization(value, launch=True, pulled=backward))
+
 
 def decoded_matrix(matrix) -> jax.Array:
     """A packed matrix (`TernaryWeights` its codes unscaled, `NvFp4`, `Bf16Window`) decoded to bf16."""

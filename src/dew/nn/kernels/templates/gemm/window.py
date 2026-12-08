@@ -6,14 +6,12 @@ where a receipt finds that faster than the decoded matrix's GEMM; else the decod
 from __future__ import annotations
 
 import dataclasses
-import functools
 from typing import ClassVar
 
 import jax
 import jax.numpy as jnp
 
-from dew.nn.derivatives import Realization, Statement, bind
-from dew.nn.kernels import gemm, grouped_quantized, selection, xla_products
+from dew.nn.kernels import gemm, grouped_quantized, xla_products
 from dew.nn.kernels.formats import Bf16Window
 from dew.nn.kernels.templates.gemm import grouped_spec, launched_whole
 
@@ -57,39 +55,16 @@ def window_product(lhs: jax.Array, window: Bf16Window, group_sizes: jax.Array | 
     a decoded weight (its stored bits again) exact, summed in fp32 and rounded once to `out_dtype` (`lhs`'s
     where None); decoded a stage at a time in the GEMM mainloop where the selector takes it (`WINDOW`), else
     the decoded matrix's XLA dot (`xla_products.decoded_dot`). Frozen: its gradient is the rows' alone."""
-    window.admitted()
-    dense = group_sizes is None
-    if (dense and len(window.shape) != 2) or (not dense and len(window.shape) != 3):
-        raise ValueError(f"window_product weight rank mismatch for dense={dense}: {window.shape}")
     rows = lhs.astype(jnp.bfloat16)
-    # The launch's bank is grouped (a dense window its one group), by the launch alone (`as_groups`): its
-    # planes held as given across the product's derivative, which a scan over layers forwards (row 14220).
-    words, meta = jnp.asarray(window.words), jnp.asarray(window.meta)
-    sizes = jnp.asarray([lhs.shape[0]], jnp.int32) if dense else group_sizes.astype(jnp.int32)
+    meta = jnp.asarray(window.meta)
     launch = MosaicWindowPackedGmm()
-
-    def _spec(operand):
-        return jax.ShapeDtypeStruct(jnp.shape(operand), jnp.result_type(operand))
-
-    # The bank planned and run alike: the call's own static fields (its form, its format) over its leaves, its
-    # tree's structure alone held (a rule closing over the bank's planes would fingerprint them on the host).
-    structure = jax.tree.structure(window)
-
-    def bank(words, meta):
-        return jax.tree.unflatten(structure, [words, meta])
-
-    bank_spec = bank(grouped_spec(words), grouped_spec(meta))
-    bound = launch.bind(_spec(rows), bank_spec, _spec(sizes), (), (), None, None, None, out_dtype="float32",
-                        trans_rhs=False, interpret=interpret_on_cpu, dense=dense, exact_sums=False)
-    with xla_products.interpreted_context(interpret_on_cpu):
-        case = gemm.WordPackedCase(functools.partial(gemm._planned, launch, bound),
-                                   launched_whole(lhs, window, group_sizes))
-        mosaic = selection.select(WINDOW, case).kernel == "mosaic"
+    dense, words, sizes, bank, mosaic = gemm.word_packed(
+        WINDOW, launch, window, lhs, group_sizes, grouped_spec(meta),
+        lambda words, sizes: launched_whole(lhs, window, group_sizes), name="window_product",
+        interpret_on_cpu=interpret_on_cpu)
     if mosaic:
-        value, pulled, portable = gemm._packed_weight_rules(launch, bank, interpret_on_cpu, dense=dense,
-                                                            finite=False)
-        product = bind(Statement("test_a_window_product_holds_every_order", meaning=portable),
-                       Realization(value, launch=True, pulled=pulled))
+        product = gemm.word_packed_product(launch, bank, interpret_on_cpu, dense=dense,
+                                           contract="test_a_window_product_holds_every_order", finite=False)
         operands = (words, sizes, meta)
     else:
         product = _decoded_dot

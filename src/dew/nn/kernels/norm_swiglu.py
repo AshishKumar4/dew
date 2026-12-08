@@ -1155,8 +1155,11 @@ _RMS_FORWARD = RmsForward()
 _RMS_BACKWARD = RmsBackward()
 
 
-def _flat(value):
-    return None if value is None else value.reshape(math.prod(value.shape[:-1]), value.shape[-1])
+def _by_rows(value):
+    """`value` as a launch's `[rows, width]` operand: its last axis a row's, a vector one row, None none."""
+    if value is None or not value.ndim:
+        return None if value is None else value.reshape(1, 1)
+    return value.reshape(math.prod(value.shape[:-1]), value.shape[-1])
 
 
 def _logical(norm: _Norm, shape: tuple[int, ...]) -> _Norm:
@@ -1166,7 +1169,7 @@ def _logical(norm: _Norm, shape: tuple[int, ...]) -> _Norm:
 
 def _rms_with_mean_square(x, branch, scale, gate, norm: _Norm):
     """`(stream, y)` and each row's mean square with epsilon, the stream `x + branch`, or `x` itself."""
-    y, stream, mean_square = _RMS_FORWARD(_flat(x), _flat(branch), scale, _flat(gate),
+    y, stream, mean_square = _RMS_FORWARD(_by_rows(x), _by_rows(branch), scale, _by_rows(gate),
                                           **_logical(norm, x.shape)._asdict())
     return (x if branch is None else stream.reshape(x.shape), y.reshape(x.shape)), mean_square
 
@@ -1178,7 +1181,7 @@ def _rms_backward_call(stream, scale, gate, mean_square, dy, ds, norm: _Norm):
         zeros = [None if value is None else jnp.zeros_like(value) for value in (stream, gate, scale)]
         return (zeros[0] if ds is None else ds), zeros[1], zeros[2]
     dx, dgate, partial, correction = _RMS_BACKWARD(
-        _flat(stream), scale, _flat(gate), mean_square, _flat(dy), _flat(ds), offset=norm.offset,
+        _by_rows(stream), scale, _by_rows(gate), mean_square, _by_rows(dy), _by_rows(ds), offset=norm.offset,
         stored=norm.stored, after_cast=norm.after_cast, inverse_rounded=norm.inverse_rounded,
         activation=norm.activation, interpret=norm.interpret, weight_first=norm.weight_first,
         epilogue=_logical(norm, stream.shape).epilogue)
@@ -1259,20 +1262,7 @@ def rms_norm(x, scale, epsilon: float, dtype, offset: bool, after_cast: bool, po
     norm = _norm(epsilon, dtype, offset, after_cast, scale)._replace(inverse_rounded=inverse_rounded,
                                                                      weight_first=weight_first,
                                                                      epilogue=epilogue)
-
-    def forward(x, scale):
-        (_, y), mean_square = _rms_with_mean_square(x, None, scale, None, norm)
-        return y, mean_square
-
-    def backward(mean_square, operands, dy):
-        x, scale = operands
-        dx, _, dscale = _rms_backward_call(x, scale, None, mean_square, dy, None, norm)
-        return dx, dscale
-
-    local = bind(Statement("test_the_fused_norms_and_products_hold_every_order",
-                           meaning=_stored(portable, norm, 1)),
-                 _realized(forward, _typed(backward, parameters=1)))
-    return _per_shard(local, axes, (x, scale), (False, True))
+    return _normed(norm, portable, axes, x, None, scale)
 
 
 def gated_rms_norm(x, gate, scale, epsilon: float, dtype, activation: str, portable, *, axes=None):
@@ -1281,19 +1271,33 @@ def gated_rms_norm(x, gate, scale, epsilon: float, dtype, activation: str, porta
     arithmetic in XLA. The reverse pass reads `x`, `gate` and the cotangent once and writes both input
     gradients beside the weight's partial sums; it is differentiated as `stream_rms_norm` is."""
     norm = _norm(epsilon, dtype, offset=False, after_cast=False, scale=scale, activation=activation)
+    return _normed(norm, portable, axes, x, gate, scale)
 
-    def forward(x, gate, scale):
+
+def _normed(norm: _Norm, portable, axes, x, gate, scale):
+    """`norm`'s launch over `x` (gated by `gate`, None for none) and the weight `scale`, bound by its
+    meaning, `portable` over the same operands (`x, scale` or `x, gate, scale`), each map's shard its own
+    rows (`_per_shard`): its forward the norm and each row's mean square, its reverse every operand's
+    cotangent in one pass."""
+    operands = (x, scale) if gate is None else (x, gate, scale)
+
+    def held(operands):
+        return (operands[0], None, operands[1]) if gate is None else operands
+
+    def forward(*operands):
+        x, gate, scale = held(operands)
         (_, y), mean_square = _rms_with_mean_square(x, None, scale, gate, norm)
         return y, mean_square
 
     def backward(mean_square, operands, dy):
-        x, gate, scale = operands
-        return _rms_backward_call(x, scale, gate, mean_square, dy, None, norm)
+        x, gate, scale = held(operands)
+        dx, dgate, dscale = _rms_backward_call(x, scale, gate, mean_square, dy, None, norm)
+        return (dx, dscale) if gate is None else (dx, dgate, dscale)
 
     local = bind(Statement("test_the_fused_norms_and_products_hold_every_order",
-                           meaning=_stored(portable, norm, 2)),
+                           meaning=_stored(portable, norm, len(operands) - 1)),
                  _realized(forward, _typed(backward, parameters=1)))
-    return _per_shard(local, axes, (x, gate, scale), (False, False, True))
+    return _per_shard(local, axes, operands, (False,) * (len(operands) - 1) + (True,))
 
 
 def _product(gate, up, dtype, interpret: bool):
@@ -1360,23 +1364,20 @@ def _backward_tile(gate_ref, up_ref, dy_ref, dg_ref, du_ref, tile) -> None:
     plgpu.store(du_ref.at[rows, up_columns], du.astype(du_ref.dtype), mask=mask)
 
 
-def _swiglu_forward(gate_ref, up_ref, y_ref, *, block: int, interpret: bool):
-    _forward_tile(gate_ref, up_ref, y_ref, _tile_of(gate_ref, block, packed=False), interpret=interpret)
+def _swiglu_forward(*refs, block: int, interpret: bool, packed: bool):
+    """SwiGLU's forward kernel over its gate's and up's refs and its output's, or, `packed`, the one
+    `[rows, 2 * width]` ref holding both (`_tile_of`)."""
+    gate_ref, up_ref, y_ref = (refs[0], *refs) if packed else refs
+    _forward_tile(gate_ref, up_ref, y_ref, _tile_of(gate_ref, block, packed=packed), interpret=interpret)
 
 
-def _swiglu_backward(gate_ref, up_ref, dy_ref, dg_ref, du_ref, *, block: int, interpret: bool):
+def _swiglu_backward(*refs, block: int, interpret: bool, packed: bool):
+    """SwiGLU's reverse kernel over the gate, up, cotangent and the two gradients' refs, or, `packed`, the
+    packed operand's, the cotangent's and the packed gradient's."""
     del interpret
-    _backward_tile(gate_ref, up_ref, dy_ref, dg_ref, du_ref, _tile_of(gate_ref, block, packed=False))
-
-
-def _packed_forward(gate_up_ref, y_ref, *, block: int, interpret: bool):
-    _forward_tile(gate_up_ref, gate_up_ref, y_ref, _tile_of(gate_up_ref, block, packed=True),
-                  interpret=interpret)
-
-
-def _packed_backward(gate_up_ref, dy_ref, d_ref, *, block: int, interpret: bool):
-    del interpret
-    _backward_tile(gate_up_ref, gate_up_ref, dy_ref, d_ref, d_ref, _tile_of(gate_up_ref, block, packed=True))
+    gate_ref, up_ref, dy_ref, dg_ref, du_ref = ((refs[0], refs[0], refs[1], refs[2], refs[2]) if packed
+                                                 else refs)
+    _backward_tile(gate_ref, up_ref, dy_ref, dg_ref, du_ref, _tile_of(gate_ref, block, packed=packed))
 
 
 @dataclasses.dataclass(frozen=True)
@@ -1410,9 +1411,9 @@ class _Rows(tuning.KernelOp):
 
 
 def _launch(kernel, name: str, operands, outputs, grid: tuple[int, ...], config: BlockConfig,
-            interpret: bool):
+            interpret: bool, *, packed: bool):
     return _launched(*operands, kernel=kernel, name=name, outputs=outputs, grid=grid, warps=config.warps,
-                     interpret=interpret, arithmetic=(('block', config.block),)), None
+                     interpret=interpret, arithmetic=(('block', config.block), ('packed', packed))), None
 
 
 def _row_grid(rows: int, width: int, config: BlockConfig) -> tuple[int, int]:
@@ -1430,7 +1431,7 @@ class SwigluForward(_Rows):
     def _fwd(self, gate: jax.Array, up: jax.Array, *, interpret: bool, config: BlockConfig,
              return_residuals: bool = False):
         return _launch(_swiglu_forward, "swiglu_forward", (gate, up), _Out(gate.dtype, ((0, 0), (0, 1))),
-                       _row_grid(gate.shape[0], gate.shape[1], config), config, interpret)
+                       _row_grid(gate.shape[0], gate.shape[1], config), config, interpret, packed=False)
 
 
 @dataclasses.dataclass(frozen=True)
@@ -1443,12 +1444,13 @@ class SwigluBackward(_Rows):
              return_residuals: bool = False):
         outputs = (_Out(gate.dtype, ((0, 0), (0, 1))), _Out(up.dtype, ((1, 0), (1, 1))))
         return _launch(_swiglu_backward, "swiglu_backward", (gate, up, dy), outputs,
-                       _row_grid(gate.shape[0], gate.shape[1], config), config, interpret)
+                       _row_grid(gate.shape[0], gate.shape[1], config), config, interpret, packed=False)
 
 
 @dataclasses.dataclass(frozen=True)
 class PackedSwigluForward(_Rows):
-    """SwiGLU's forward launch over a packed projection's output, read in place (`_packed_forward`)."""
+    """SwiGLU's forward launch over a packed projection's output, read in place (`_swiglu_forward`,
+    `packed`)."""
 
     ROWS: ClassVar[tuple[str, ...]] = ('gate_up',)
 
@@ -1458,22 +1460,24 @@ class PackedSwigluForward(_Rows):
 
     def _fwd(self, gate_up: jax.Array, *, interpret: bool, config: BlockConfig,
              return_residuals: bool = False):
-        return _launch(_packed_forward, "swiglu_forward", (gate_up,),
+        return _launch(_swiglu_forward, "swiglu_forward", (gate_up,),
                        _Out(gate_up.dtype, ((0, 0), (0, 1, 2))),
-                       _row_grid(gate_up.shape[0], gate_up.shape[1] // 2, config), config, interpret)
+                       _row_grid(gate_up.shape[0], gate_up.shape[1] // 2, config), config, interpret,
+                       packed=True)
 
 
 @dataclasses.dataclass(frozen=True)
 class PackedSwigluBackward(_Rows):
-    """The packed SwiGLU's reverse launch (`_packed_backward`): the gradient in its input's layout."""
+    """The packed SwiGLU's reverse launch (`_swiglu_backward`, `packed`): the gradient in its input's
+    layout."""
 
     ROWS: ClassVar[tuple[str, ...]] = ('gate_up', 'dy')
 
     def _fwd(self, gate_up: jax.Array, dy: jax.Array, *, interpret: bool, config: BlockConfig,
              return_residuals: bool = False):
-        return _launch(_packed_backward, "swiglu_backward", (gate_up, dy),
+        return _launch(_swiglu_backward, "swiglu_backward", (gate_up, dy),
                        _Out(gate_up.dtype, ((0, 0), (0, 1))), _row_grid(dy.shape[0], dy.shape[1], config),
-                       config, interpret)
+                       config, interpret, packed=True)
 
 
 _SWIGLU_FORWARD = SwigluForward()
@@ -1482,43 +1486,21 @@ _PACKED_FORWARD = PackedSwigluForward()
 _PACKED_BACKWARD = PackedSwigluBackward()
 
 
-def _by_rows(value):
-    """`value` as a `_Rows` launch's `[rows, width]` operand: its last axis a row's, a vector one row."""
-    return value.reshape(-1, value.shape[-1]) if value.ndim else value.reshape(1, 1)
-
-
-def _swiglu(gate, up, interpret: bool):
-    return _SWIGLU_FORWARD(_by_rows(gate), _by_rows(up), interpret=interpret).reshape(gate.shape)
-
-
-def _swiglu_bwd(interpret: bool, residual, dy):
-    gate, up = residual
-    dg, du = _SWIGLU_BACKWARD(_by_rows(gate), _by_rows(up), _by_rows(dy), interpret=interpret)
-    return dg.reshape(gate.shape), du.reshape(up.shape)
-
-
-def _rows(gate_up):
-    """A packed `[..., 2, H]` output as the launches' `[rows, 2 * H]`."""
-    return gate_up.reshape(-1, 2 * gate_up.shape[-1])
-
-
-def _packed(gate_up, interpret: bool):
-    y = _PACKED_FORWARD(_rows(gate_up), interpret=interpret)
-    return y.reshape(gate_up.shape[:-2] + gate_up.shape[-1:])
-
-
-def _packed_bwd(interpret: bool, gate_up, dy):
-    return _PACKED_BACKWARD(_rows(gate_up), dy.reshape(-1, dy.shape[-1]), interpret=interpret).reshape(
-        gate_up.shape),
-
-
 def swiglu(gate, up, portable, *, axes=None):
     """The fused SiLU product, `portable(gate, up)` its arithmetic in XLA, interpreted or lowered,
     placed on a mesh and differentiated as `stream_rms_norm` is."""
     interpret = not generation.triton_runs()
+
+    def forward(gate, up):
+        return _SWIGLU_FORWARD(_by_rows(gate), _by_rows(up), interpret=interpret).reshape(gate.shape), ()
+
+    def backward(saved, operands, dy):
+        gate, up = operands
+        dg, du = _SWIGLU_BACKWARD(*map(_by_rows, (gate, up, dy)), interpret=interpret)
+        return dg.reshape(gate.shape), du.reshape(up.shape)
+
     local = bind(Statement("test_the_fused_norms_and_products_hold_every_order", meaning=portable),
-                 _realized(lambda gate, up: (_swiglu(gate, up, interpret), ()),
-                           _typed(lambda saved, operands, dy: _swiglu_bwd(interpret, operands, dy))))
+                 _realized(forward, _typed(backward)))
     return _per_shard(local, axes, (gate, up), (False, False))
 
 
@@ -1528,9 +1510,20 @@ def packed_swiglu(gate_up, portable, *, axes=None):
     the pair axis is never split; `portable(gate_up)` is its arithmetic in XLA, which differentiates it
     as `stream_rms_norm`'s does."""
     interpret = not generation.triton_runs()
+
+    def rows(gate_up):  # each shard's `[..., 2, H]` as the launches' `[rows, 2 * H]`
+        return gate_up.reshape(math.prod(gate_up.shape[:-2]), 2 * gate_up.shape[-1])
+
+    def forward(gate_up):
+        y = _PACKED_FORWARD(rows(gate_up), interpret=interpret)
+        return y.reshape(gate_up.shape[:-2] + gate_up.shape[-1:]), ()
+
+    def backward(saved, operands, dy):
+        (gate_up,) = operands
+        return _PACKED_BACKWARD(rows(gate_up), _by_rows(dy), interpret=interpret).reshape(gate_up.shape),
+
     local = bind(Statement("test_the_fused_norms_and_products_hold_every_order", meaning=portable),
-                 _realized(lambda gate_up: (_packed(gate_up, interpret), ()),
-                           _typed(lambda saved, operands, dy: _packed_bwd(interpret, operands[0], dy))))
+                 _realized(forward, _typed(backward)))
 
     if not automatic_axes():
         return local(gate_up)

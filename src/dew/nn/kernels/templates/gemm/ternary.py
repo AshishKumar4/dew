@@ -13,10 +13,10 @@ import jax
 import jax.numpy as jnp
 
 from dew.nn import float_bits, precision
-from dew.nn.derivatives import Realization, Statement, bind, contracted, surrogate
-from dew.nn.kernels import gemm, grouped_quantized, selection, xla_products
+from dew.nn.derivatives import contracted, surrogate
+from dew.nn.kernels import gemm, grouped_quantized
 from dew.nn.kernels.formats import TernaryWeights, scale_factor
-from dew.nn.kernels.templates.gemm import grouped_spec, launched_whole
+from dew.nn.kernels.templates.gemm import launched_whole
 from dew.nn.kernels.templates.gemm.factored import factored, int8_epilogue
 
 TERNARY_WEIGHT_ROW = "ledger 1464"
@@ -61,45 +61,23 @@ def ternary_weight_product(lhs: jax.Array, weights: TernaryWeights, group_sizes:
     decodes staged uint32 ternary words inline in the GEMM mainloop on sm80/sm90 into exact bf16
     `{-1, 0, +1}`, accumulates exact integer products in fp32, applies `(peak / 127) * weights.scale` via
     `precision.twice_scaled`, and rounds once to `out_dtype`."""
-    weights.admitted()
-    dense = group_sizes is None
-    if (dense and len(weights.shape) != 2) or (not dense and len(weights.shape) != 3):
-        raise ValueError(f"ternary_weight_product weight rank mismatch for dense={dense}: {weights.shape}")
-    # The words held as given across the product's derivative, grouped in it (`gemm._packed_weight_rules`,
-    # `as_groups`): a scan over layers forwards them, where it stacked each step's grouped copy (row 14220).
-    words = jnp.asarray(weights.words)
-    sizes = jnp.asarray([lhs.shape[0]], jnp.int32) if dense else group_sizes.astype(jnp.int32)
+    # Whole as its launch reads its operands, the rows and the words: the scale multiplies its product
+    # after it (`factored`), placed as it is. The words held as given across the product's derivative, grouped
+    # in it (`gemm.word_packed_product`): a scan over layers forwards them, where it stacked each step's
+    # grouped copy (row 14220).
     launch = MosaicTernaryPackedGmm()
-
-    def _spec(operand):
-        return jax.ShapeDtypeStruct(jnp.shape(operand), jnp.result_type(operand))
-
-    # The bank planned and run alike: the call's own static fields (its form, its format) over its leaves, its
-    # tree's structure alone held (a rule closing over the bank's words would fingerprint them on the host).
-    structure = jax.tree.structure(weights)
-
-    def bank(words, scale):
-        return jax.tree.unflatten(structure, [words, scale])
-
-    bank_spec = bank(grouped_spec(words), jax.ShapeDtypeStruct((), jnp.float32))
-    bound = launch.bind(jax.ShapeDtypeStruct(lhs.shape, jnp.bfloat16), bank_spec, _spec(sizes), (), (),
-                        None, None, None, out_dtype="float32", trans_rhs=False, interpret=interpret_on_cpu,
-                        dense=dense, exact_sums=False)
-    with xla_products.interpreted_context(interpret_on_cpu):
-        # Whole as its launch reads its operands, the rows and the words: the scale multiplies its product
-        # after it (`factored`), placed as it is.
-        case = gemm.WordPackedCase(functools.partial(gemm._planned, launch, bound),
-                                   launched_whole(lhs, words, sizes))
-        mosaic = selection.select(TERNARY_WEIGHT, case).kernel == "mosaic"
+    dense, words, sizes, bank, mosaic = gemm.word_packed(
+        TERNARY_WEIGHT, launch, weights, lhs, group_sizes,
+        jax.ShapeDtypeStruct((), jnp.float32), lambda words, sizes: launched_whole(lhs, words, sizes),
+        name="ternary_weight_product", interpret_on_cpu=interpret_on_cpu)
     # The codes alone, no scale (the rescue's decoded matrix's, `factored`, and the portable product's): a
     # derivative rule closes over no differentiated value.
     codes = (dataclasses.replace(weights, scale=jnp.ones((), jnp.float32)), group_sizes)
     if mosaic:
         one = jnp.ones((), jnp.float32)
-        value, pulled, portable = gemm._packed_weight_rules(launch, lambda w: bank(w, one), interpret_on_cpu,
-                                                            dense=dense)
-        product = bind(Statement("test_a_ternary_weight_product_holds_every_order", meaning=portable),
-                       Realization(value, launch=True, pulled=pulled))
+        product = gemm.word_packed_product(launch, lambda w: bank(w, one), interpret_on_cpu,
+                                           dense=dense,
+                                           contract="test_a_ternary_weight_product_holds_every_order")
         operands = (words, sizes)
     else:
         # The codes decoded in the product, its derivative's too: what it holds is the words (row 14220).
