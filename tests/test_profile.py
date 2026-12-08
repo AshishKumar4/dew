@@ -12,6 +12,7 @@ from export_support import Stalled
 import dew
 from dew.telemetry import profile
 from dew.telemetry.profile import active_profile
+from dew.telemetry.trace import host_traces, newest_trace, trace_files
 
 
 @pytest.fixture
@@ -131,7 +132,7 @@ def test_a_capture_without_reports_keeps_its_trace_and_manifest_and_needs_no_xpr
         "completed", "completed", [])
     assert "xprof" not in written["versions"]
     assert not (capture / "reports").exists()
-    assert list(capture.glob("plugins/profile/*/*.xplane.pb"))
+    assert trace_files(capture, "plugins/profile/*")
 
 
 def test_a_profile_counts_overlapped_collectives_once_and_the_gaps_as_idle():
@@ -218,9 +219,52 @@ def test_a_runs_window_without_reports_exports_no_executables_hlo(tmp_path):
         with profiler:
             jax.block_until_ready(work())
         (capture,) = profiler.captures
-        (plane,) = capture.glob("plugins/profile/*/*.xplane.pb")
+        (plane,) = trace_files(capture, "plugins/profile/*")
         return Path(__file__).name.encode() in plane.read_bytes()
 
     assert held(dew.Profiler(tmp_path / "guided", reports=False))
     window = owned_capture(ProfileWindow(str(tmp_path / "window"), steps=1, reports=False))
     assert window is not None and not held(window)
+
+
+def test_a_session_holding_a_host_whole_and_chunked_reads_its_chunked_trace_once(tmp_path):
+    """A session holding a host's trace both chunked (`.xplane.riegeli`, row 15978) and whole (`.xplane.pb`,
+    here the newer) reads that host once, from its chunked file (`host_traces`, which the report conversion
+    reads), and so does `newest` (`newest_trace`), a host named as a format's suffix (`worker.xplane.riegeli`)
+    apart from the host its own name strips to; every file of either format is a raw trace (`trace_files`).
+    No file is decoded: a chunked one's native reading waits on the profiler that writes it."""
+    import os
+
+    sessions = tmp_path / "plugins" / "profile"
+    names = ("s1/h.xplane.riegeli", "s1/h.xplane.pb", "s1/g.xplane.pb", "s1/worker.xplane.riegeli.xplane.pb",
+             "s1/worker.xplane.riegeli", "s2/h.xplane.pb")
+    for name in names:
+        (sessions / name).parent.mkdir(parents=True, exist_ok=True)
+        (sessions / name).write_bytes(b"")
+    os.utime(sessions / "s1" / "h.xplane.riegeli", (1.9e9, 1.9e9))
+    os.utime(sessions / "s1" / "h.xplane.pb", (2e9, 2e9))
+    assert newest_trace(tmp_path) == sessions / "s1" / "h.xplane.riegeli"
+    chosen = [path.relative_to(sessions).as_posix() for path in host_traces(tmp_path, "plugins/profile/*")]
+    assert chosen == ["s1/g.xplane.pb", "s1/h.xplane.riegeli", "s1/worker.xplane.riegeli",
+                      "s1/worker.xplane.riegeli.xplane.pb", "s2/h.xplane.pb"]
+    assert len(trace_files(tmp_path, "plugins/profile/*")) == len(names)
+
+
+def test_a_profiled_runs_cleanup_removes_its_raw_traces_whole_and_chunked(tmp_path):
+    """A reference run's cleanup removes every raw trace of its capture, whole (`.xplane.pb`) or chunked
+    (`.xplane.riegeli`, row 15978), whichever its summary read (`attach_xplane_profile`, over `trace_files`):
+    here a CPU capture's whole trace, the newest, which it reads, beside another host's chunked one."""
+    import os
+
+    from tools.reference_runs.common import attach_xplane_profile
+
+    with jax.profiler.trace(str(tmp_path)):
+        jax.jit(lambda x: x + 1)(jnp.ones(4)).block_until_ready()
+    (whole,) = trace_files(tmp_path)
+    chunked = whole.parent / "other.xplane.riegeli"
+    chunked.write_bytes(b"")
+    os.utime(chunked, (1e9, 1e9))
+    os.utime(whole, (2e9, 2e9))
+    record: dict = {}
+    attach_xplane_profile(record, tmp_path, steps=1)
+    assert "error" in record["profile"] and not trace_files(tmp_path)

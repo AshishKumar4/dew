@@ -113,14 +113,46 @@ def planes_of(capture, tpu_line: str = "XLA Ops") -> tuple[dict[str, list[Kernel
     return planes, sorted(lines)
 
 
+TRACE_FILES = ("*.xplane.pb", "*.xplane.riegeli")
+"""The files a capture writes a host's trace to: its XSpace whole (`.xplane.pb`), or in chunks
+(`.xplane.riegeli`), which no 2 GiB protobuf limit bounds (row 15978). `jax.profiler.ProfileData` and XProf
+read either."""
+
+
+def trace_files(directory: str | Path, within: str = "**") -> list[Path]:
+    """Every host trace file under `directory` (`TRACE_FILES`), at `within`'s depth: anywhere by default.
+    Each of a host's files where it holds both, as a capture's cleanup removes them (`host_traces` reads one
+    of each host)."""
+    return sorted(path for pattern in TRACE_FILES for path in Path(directory).glob(f"{within}/{pattern}"))
+
+
+def host_traces(directory: str | Path, within: str = "**") -> list[Path]:
+    """One trace file of each host of each session under `directory` (`trace_files`), its chunked one
+    (`.xplane.riegeli`) where it holds both: what a converter reads, each host once."""
+    chosen: dict[tuple[Path, str], Path] = {}
+    for path in trace_files(directory, within):
+        # The host's name is all before the format's own suffix, the last `.xplane.` (a host may name one).
+        host, _, _ = path.name.rpartition(".xplane.")
+        if (path.parent, host) not in chosen or path.name.endswith(".xplane.riegeli"):
+            chosen[path.parent, host] = path
+    return sorted(chosen.values())
+
+
+def newest_trace(directory: str | Path) -> Path:
+    """The newest JAX trace file under `directory`, whole or chunked: of each host's files, the one a
+    converter reads (`host_traces`), so a newer whole file never stands in for its complete chunked
+    sibling."""
+    traces = sorted(host_traces(directory), key=os.path.getmtime)
+    if not traces:
+        raise FileNotFoundError(f"no xplane.pb or xplane.riegeli under {directory}")
+    return traces[-1]
+
+
 def newest(directory: str | Path):
-    """The newest JAX trace under `directory`, read (`jax.profiler.ProfileData`)."""
+    """The newest JAX trace under `directory` (`newest_trace`), read (`jax.profiler.ProfileData`)."""
     from jax.profiler import ProfileData
 
-    traces = sorted(Path(directory).rglob("*.xplane.pb"), key=os.path.getmtime)
-    if not traces:
-        raise FileNotFoundError(f"no xplane.pb under {directory}")
-    return ProfileData.from_file(str(traces[-1]))
+    return ProfileData.from_file(str(newest_trace(directory)))
 
 
 EXECUTE = "PJRT_LoadedExecutable_Execute"
