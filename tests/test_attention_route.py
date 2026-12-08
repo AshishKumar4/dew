@@ -464,6 +464,7 @@ def _terms(case: dict):
     draw `(query, key, value, sinks, dout)` for GPU prepare."""
     queries, keys = geometry(case)
 
+    @jax.jit
     def terms(query, key, value, sinks, dout):
         spans = template.spans(queries, keys, ROWS, **arguments(case))
         keep = template.dense(spans)[:, None]
@@ -684,8 +685,7 @@ def test_the_route_takes_score_hooks_the_initial_state_and_an_output_hook():
                     "the route's output hook", seeds=FEWEST_SEEDS, truth_fn=with_gradients(truth))
 
 
-@pytest.mark.parametrize("form", attention_route.FORMS)
-def test_an_output_hook_reads_the_normalized_output_before_it_narrows(form):
+def test_an_output_hook_reads_the_normalized_output_before_it_narrows():
     """A bfloat16 call's output hook reads the normalized output in fp32 and the output narrows once after
     it, as the template's contract takes it (`reference`): four keys of zero logits over values 1, 1, 1 and
     1 + 2^-7 in one column, whose mean 1 + 2^-9 a bfloat16 reads as 1, under a hook taking that column to
@@ -696,6 +696,7 @@ def test_an_output_hook_reads_the_normalized_output_before_it_narrows(form):
     as the backward's launches take it."""
     shape = (1, 4, 1, 16)
     spans = template.spans(shape[1], shape[1], shape[0], causal=False)
+    forms = tuple(attention_route.FORMS)
 
     def hook(out, gate):
         return out.at[:, 0].set(gate[:, 0] / (out[:, 0] - 1))
@@ -703,11 +704,12 @@ def test_an_output_hook_reads_the_normalized_output_before_it_narrows(form):
     def hooked(gate):
         return template.Hooks(output=Hook(hook, (Side(gate, template.Kind.OUTPUT),)))
 
-    def ours(query, key, value, gate):
-        return attention_route.attend(query, key, value, spans, hooked(gate), accurate=form == "accurate")
-
-    def contract(query, key, value, gate):
-        return template.reference(query, key, value, spans, hooked(gate))
+    arms = {form: with_gradients(lambda query, key, value, gate, acc=form == "accurate":
+                                 attention_route.attend(query, key, value, spans, hooked(gate),
+                                                        accurate=acc))
+            for form in forms}
+    ref = with_gradients(lambda query, key, value, gate:
+                         template.reference(query, key, value, spans, hooked(gate)))
 
     def draw(seed):
         values, signs, powers, cotangent = jax.random.split(jax.random.key(seed), 4)
@@ -718,12 +720,12 @@ def test_an_output_hook_reads_the_normalized_output_before_it_narrows(form):
         return (zeros, zeros, value.at[0, 3, 0, 0].add(2 ** -7), gate,
                 jax.random.normal(cotangent, shape, jnp.bfloat16))
 
-    assert_as_exact(jax.jit(with_gradients(ours)), jax.jit(with_gradients(contract)), draw,
-                    f"an output hook past a {form} bfloat16 call", seeds=FEWEST_SEEDS)
+    assert_as_exact(jax.jit(lambda *xs: {form: fn(*xs) for form, fn in arms.items()}),
+                    jax.jit(lambda *xs: dict.fromkeys(forms, ref(*xs))), draw,
+                    "an output hook past fast and accurate bfloat16 calls", seeds=FEWEST_SEEDS)
 
 
-@pytest.mark.parametrize("form", attention_route.FORMS)
-def test_an_output_hooks_cotangent_past_float16_holds(form):
+def test_an_output_hooks_cotangent_past_float16_holds():
     """A float16 call's output hook whose cotangent passes float16's largest, which the backward's launches
     take it at: 32 keys of zero logits over values of 1 + 2^-10 in one column under a hook of 1 / (o - 1)
     there, a unit cotangent `-2^20` past it, each key's value gradient `-2^15`, finite as the reference's
@@ -731,12 +733,12 @@ def test_an_output_hooks_cotangent_past_float16_holds(form):
     shape, keys = (1, 1, 1, 16), 32
     spans = template.spans(shape[1], keys, shape[0], causal=False)
     hooks = template.Hooks(output=Hook(lambda out: out.at[:, 0].set(1 / (out[:, 0] - 1))))
+    forms = tuple(attention_route.FORMS)
 
-    def ours(query, key, value):
-        return attention_route.attend(query, key, value, spans, hooks, accurate=form == "accurate")
-
-    def contract(query, key, value):
-        return template.reference(query, key, value, spans, hooks)
+    arms = {form: with_gradients(lambda query, key, value, acc=form == "accurate":
+                                 attention_route.attend(query, key, value, spans, hooks, accurate=acc))
+            for form in forms}
+    ref = with_gradients(lambda query, key, value: template.reference(query, key, value, spans, hooks))
 
     def draw(seed):
         width = (shape[0], keys, 1, shape[3])
@@ -744,12 +746,12 @@ def test_an_output_hooks_cotangent_past_float16_holds(form):
         return (jnp.zeros(shape, jnp.float16), jnp.zeros(width, jnp.float16), value,
                 jnp.ones(shape, jnp.float16))
 
-    assert_as_exact(jax.jit(with_gradients(ours)), jax.jit(with_gradients(contract)), draw,
-                    f"an output hook's cotangent past a {form} float16 call", seeds=FEWEST_SEEDS)
+    assert_as_exact(jax.jit(lambda *xs: {form: fn(*xs) for form, fn in arms.items()}),
+                    jax.jit(lambda *xs: dict.fromkeys(forms, ref(*xs))), draw,
+                    "an output hook's cotangent past fast and accurate float16 calls", seeds=FEWEST_SEEDS)
 
 
-@pytest.mark.parametrize("form", attention_route.FORMS)
-def test_an_output_hooks_small_cotangents_hold_beside_large_ones(form):
+def test_an_output_hooks_small_cotangents_hold_beside_large_ones():
     """A float16 call's output hook raising one column by 2^32, its cotangent there past float16's largest,
     beside another column's cotangent of 2^-13: the value's gradient in that column `2^-15`, a float16
     subnormal, as the reference's (the whole cotangent taken beneath the large column's power read it 0, row
@@ -757,6 +759,7 @@ def test_an_output_hooks_small_cotangents_hold_beside_large_ones(form):
     shape, keys = (1, 1, 1, 16), 4
     spans = template.spans(shape[1], keys, shape[0], causal=False)
     hooks = template.Hooks(output=Hook(lambda out: out.at[:, 0].multiply(2.0 ** 32)))
+    forms = tuple(attention_route.FORMS)
 
     def value_gradient(call):
         def gradient(query, key, value, cotangent):
@@ -764,8 +767,10 @@ def test_an_output_hooks_small_cotangents_hold_beside_large_ones(form):
             return pull(cotangent)[0][..., 1:]
         return gradient
 
-    def ours(query, key, value, spans, hooks):
-        return attention_route.attend(query, key, value, spans, hooks, accurate=form == "accurate")
+    arms = {form: value_gradient(lambda q, k, v, sp, hk, acc=form == "accurate":
+                                 attention_route.attend(q, k, v, sp, hk, accurate=acc))
+            for form in forms}
+    ref = value_gradient(template.reference)
 
     def draw(seed):
         width = (shape[0], keys, 1, shape[3])
@@ -773,8 +778,9 @@ def test_an_output_hooks_small_cotangents_hold_beside_large_ones(form):
         cotangent = jnp.zeros(shape, jnp.float16).at[0, 0, 0, 0].set(1).at[0, 0, 0, 1].set(2 ** -13)
         return jnp.zeros(shape, jnp.float16), jnp.zeros(width, jnp.float16), value, cotangent
 
-    assert_as_exact(jax.jit(value_gradient(ours)), jax.jit(value_gradient(template.reference)), draw,
-                    f"an output hook's small cotangents beside large ones in a {form} float16 call",
+    assert_as_exact(jax.jit(lambda *xs: {form: fn(*xs) for form, fn in arms.items()}),
+                    jax.jit(lambda *xs: dict.fromkeys(forms, ref(*xs))), draw,
+                    "an output hook's small cotangents beside large ones in fast and accurate float16 calls",
                     seeds=FEWEST_SEEDS)
 
 

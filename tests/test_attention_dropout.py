@@ -372,12 +372,9 @@ def _walked(spans, hooks, training: bool, mainloop: str = "portable", **options)
     return walked
 
 
-@pytest.mark.parametrize("mainloop", WALKS)
-@pytest.mark.parametrize("training", [False, True], ids=["inference", "training"])
 @pytest.mark.parametrize(("weight", "multiplier"), [(0.4999, 3.00085), (0.5002, 2.9998)],
                          ids=["rounded-at-its-reach", "rounded-with-its-multiplier"])
-def test_an_fp16_kept_weight_near_fp16s_largest_keeps_its_output_finite(weight, multiplier, training,
-                                                                        mainloop):
+def test_an_fp16_kept_weight_near_fp16s_largest_keeps_its_output_finite(weight, multiplier):
     """Two fp16 keys at logits 0 and log(`weight`), the first dropped and the second kept at the multiplier
     z, values 0 and fp16's largest: the output z w 65504 / (1 + w), 65513.82 and 65517.09, is below the
     65520 that rounds to inf, finite and on par with the reference (check 1) on both walks of each mainloop
@@ -395,11 +392,15 @@ def test_an_fp16_kept_weight_near_fp16s_largest_keeps_its_output_finite(weight, 
     value = jnp.zeros((1, 2, 1, 8), jnp.float16).at[0, 1].set(jnp.finfo(jnp.float16).max)
     spans, hooks = template.spans(1, 2, 1), hooked(words, 1, 1, rate)
 
-    walked = _walked(spans, hooks, training, mainloop, scale=1.0)
-    assert_as_exact(walked, lambda query, key, value: template.reference(query, key, value, spans, hooks,
-                                                                         scale=1.0),
-                    lambda seed: (query, key, value), "an fp16 kept weight near fp16's largest",
-                    seeds=FEWEST_SEEDS)
+    arms = {f"{mainloop}-{'training' if training else 'inference'}":
+            _walked(spans, hooks, training, mainloop, scale=1.0)
+            for mainloop in WALKS for training in (False, True)}
+    names = tuple(arms)
+    assert_as_exact(
+        lambda *qkv: {name: fn(*qkv) for name, fn in arms.items()},
+        lambda query, key, value: dict.fromkeys(
+            names, template.reference(query, key, value, spans, hooks, scale=1.0)),
+        lambda seed: (query, key, value), "an fp16 kept weight near fp16's largest", seeds=FEWEST_SEEDS)
 
 
 def _anchor_below_least_subnormal():
@@ -416,9 +417,7 @@ def _anchor_below_least_subnormal():
     return spans, hooks, (query, key, value)
 
 
-@pytest.mark.parametrize("mainloop", WALKS)
-@pytest.mark.parametrize("training", [False, True], ids=["inference", "training"])
-def test_a_kept_anchor_below_fp16s_least_subnormal_keeps_its_term(training, mainloop):
+def test_a_kept_anchor_below_fp16s_least_subnormal_keeps_its_term():
     """One fp16 query over a sink at 18 and two keys at logits -1 and 0, values 0 and 2^15, at a rate of
     1 - 2^-14 under a draw dropping the first key and keeping the second, the row's anchor: its weight e^-18
     is below fp16's least subnormal, its term times the multiplier 2^14 is not, so the output is about
@@ -426,9 +425,14 @@ def test_a_kept_anchor_below_fp16s_least_subnormal_keeps_its_term(training, main
     walk's split sums rounded the anchor's own weight to fp16 before the multiplier took it, 0 (the base
     review of 70c1aa096, F2; row 9506)."""
     spans, hooks, operands = _anchor_below_least_subnormal()
-    walked = _walked(spans, hooks, training, mainloop, scale=1.0)
-    assert_as_exact(walked, lambda query, key, value: template.reference(query, key, value, spans, hooks,
-                                                                         scale=1.0),
-                    lambda seed: operands, "a kept anchor below fp16's least subnormal", seeds=FEWEST_SEEDS)
+    arms = {f"{mainloop}-{'training' if training else 'inference'}":
+            _walked(spans, hooks, training, mainloop, scale=1.0)
+            for mainloop in WALKS for training in (False, True)}
+    names = tuple(arms)
+    assert_as_exact(
+        lambda *qkv: {name: fn(*qkv) for name, fn in arms.items()},
+        lambda query, key, value: dict.fromkeys(
+            names, template.reference(query, key, value, spans, hooks, scale=1.0)),
+        lambda seed: operands, "a kept anchor below fp16's least subnormal", seeds=FEWEST_SEEDS)
 
 

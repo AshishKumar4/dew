@@ -57,19 +57,21 @@ def _forgetting(segment_ids=None, implementation="template"):
     return ours, reference
 
 
-@pytest.mark.parametrize("implementation", ["template", "auto"])
 @pytest.mark.parametrize("packed", [False, True], ids=["one-document", "packed"])
-def test_forgetting_attention_holds_check_1_against_its_logits_written_out(packed, implementation):
+def test_forgetting_attention_holds_check_1_against_its_logits_written_out(packed):
     """FoX's causal attention (`forgetting_attention`, its gates' prefixes a separable bias) on the template
     and as the selector routes it by default ('auto'): each logit plus its query's cumulative log forget gate
     and minus its key's, written out here as a dense bias over the reference path (row 52), packed documents
     apart where `packed`: the output and the queries', keys', values' and forget logits' gradients on par
     (check 1)."""
     segment_ids = (jnp.repeat(jnp.asarray([[1] * 40 + [2] * 56]), ROWS, axis=0) if packed else None)
-    ours, reference = _forgetting(segment_ids, implementation)
-    assert_as_exact(jax.jit(with_gradients(ours)), jax.jit(with_gradients(reference)),
+    routes = ("template", "auto")
+    arms = {route: with_gradients(_forgetting(segment_ids, route)[0]) for route in routes}
+    ref = with_gradients(_forgetting(segment_ids, "template")[1])
+    assert_as_exact(jax.jit(lambda *xs: {route: fn(*xs) for route, fn in arms.items()}),
+                    jax.jit(lambda *xs: dict.fromkeys(routes, ref(*xs))),
                     _gated(HEADS, KV_HEADS),
-                    f"forgetting attention {'packed' if packed else 'one document'} {implementation}",
+                    f"forgetting attention {'packed' if packed else 'one document'} template and auto",
                     seeds=SEEDS)
 
 

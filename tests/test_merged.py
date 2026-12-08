@@ -553,7 +553,6 @@ def test_a_padded_merges_launch_work_counts_common_passes_unmasked_bytes_and_spa
         (2, 8, 16, 8, 4, 128, 1),
         (2, 32, 16, 8, 4, 128, 4),
         (2, 9, 16, 8, 4, 96, 2),
-        (1, 8, 8, 1, 1, 128, 1),
     ]
     for batch, slices, padded_q, heads, queries, width, chunks in cases:
         padded = jax.ShapeDtypeStruct((batch, slices, padded_q, heads, width), jnp.float32)

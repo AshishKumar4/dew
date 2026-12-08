@@ -121,28 +121,34 @@ def check(case: dict, names: tuple[str, ...], dtype, config: attention_triton.Ti
 
 
 def check_each(case: dict, names: tuple[str, ...], dtype, configs, *, residuals: bool = False,
-               width: int = 32, value_width: int = 32, natural: bool = template.NATURAL,
-               mainloop: str = "triton"):
+               width: int = 32, value_width: int = 32, natural: bool | tuple[bool, ...] = template.NATURAL,
+               mainloop: str | tuple[str, ...] = "triton"):
     """`attention_triton.forward` pinned at each of `configs` (or with `mainloop` "portable" the plain-JAX
     mainloop's `attend` at their tiles) on par with `template.reference` over `case`'s keys and the hooks
-    `names`, at the site's declared seeds, its exponent `natural` or the fold: one check of every config,
-    each its own leaves, so each draw's reference and its float64 truth are computed once for all."""
+    `names`, at the site's declared seeds, its exponent `natural` or the fold (or both as a tuple): one check
+    of every `(config, natural, mainloop)` arm, each its own leaves, so each draw's reference and its float64
+    truth are computed once for all."""
     queries, keys = geometry(case)
     gate = gate_of(queries, value_width) if "gate" in names else None
+    naturals = natural if isinstance(natural, tuple) else (natural,)
+    mainloops = mainloop if isinstance(mainloop, tuple) else (mainloop,)
+    arms = [(config, nat, ml) for config in configs for nat in naturals for ml in mainloops]
+    multi = len(naturals) > 1 or len(mainloops) > 1
+    arm_keys = [f"{config}-natural={nat}-{ml}" if multi else str(config) for config, nat, ml in arms]
     # The maxima are in the logits' own units, raw products in the raw form (`algebra.Forward.raw`), the
     # query's taken by its scale's power of two (`template.prescale`), taken to the reference's natural ones
     # as the algebra takes them (`algebra.Forward.naturalized`).
     power, scale = template.prescale(dtype, width, width ** -0.5)
 
-    def at(config, query, key, value, spans, hooks, spec):
-        if mainloop == "portable":
+    def at(config, nat: bool, ml: str, query, key, value, spans, hooks, spec):
+        if ml == "portable":
             tiles = attention_portable.Tiles(config.block_q, config.block_k, attention_triton.BLOCK)
             out = attention_portable.xla_mainloop(tiles, query, key, value, spans, hooks, residuals=residuals,
-                                                  natural=natural)
+                                                  natural=nat)
         else:
             with tuning.pinned({attention_triton.TritonForward: config}):
                 out = attention_triton.forward(query, key, value, spans, hooks, residuals=residuals,
-                                               natural=natural, interpret=not ON_GPU)
+                                               natural=nat, interpret=not ON_GPU)
         # The maxima and denominators the reference keeps too; the anchor keys only the backward reads,
         # held to its gradients (`check_backward`).
         if not residuals:
@@ -155,15 +161,17 @@ def check_each(case: dict, names: tuple[str, ...], dtype, configs, *, residuals:
 
     def ours(query, key, value):
         spans, hooks = setup()
-        spec = algebra.Forward(spans.form, keys, ids=spans.query_ids is not None, scale=scale,
-                               score_mod=hooks.score.fn, natural=natural, initial=hooks.initial is not None,
-                               prescale=power)
-        return {str(config): at(config, query, key, value, spans, hooks, spec) for config in configs}
+        specs = {nat: algebra.Forward(spans.form, keys, ids=spans.query_ids is not None, scale=scale,
+                                      score_mod=hooks.score.fn, natural=nat,
+                                      initial=hooks.initial is not None, prescale=power)
+                 for nat in naturals}
+        return {key_name: at(config, nat, ml, query, key, value, spans, hooks, specs[nat])
+                for key_name, (config, nat, ml) in zip(arm_keys, arms, strict=True)}
 
     def xla(query, key, value):
         spans, hooks = setup()
-        return dict.fromkeys(map(str, configs), template.reference(query, key, value, spans, hooks,
-                                                                   residuals=residuals))
+        return dict.fromkeys(arm_keys, template.reference(query, key, value, spans, hooks,
+                                                          residuals=residuals))
 
     assert_as_exact(jax.jit(ours), jax.jit(xla), drawing(queries, keys, dtype, width, value_width),
                     f"{mainloop} forward {case} {sorted(names)} {jnp.dtype(dtype).name} {list(configs)} "
@@ -174,11 +182,10 @@ def check_each(case: dict, names: tuple[str, ...], dtype, configs, *, residuals:
 DTYPE_IDS = [jnp.dtype(dtype).name for dtype in attention_triton.DTYPES]
 
 
-@pytest.mark.parametrize("config", PINNED, ids=str)
 @pytest.mark.parametrize("form", FORMS)
-def test_the_forward_is_on_par_over_every_call_form(form, config):
-    """Each call form's keys (`template.spans`), fp32, no hooks, at each pinned config."""
-    check(CASES[form], HOOKS["none"], jnp.float32, config)
+def test_the_forward_is_on_par_over_every_call_form(form):
+    """Each call form's keys (`template.spans`), fp32, no hooks, across all pinned configs in one pass."""
+    check_each(CASES[form], HOOKS["none"], jnp.float32, PINNED)
 
 
 @pytest.mark.parametrize("form", [form for form in CASES if form not in FORMS])
@@ -187,40 +194,36 @@ def test_the_forward_is_on_par_over_the_core_s_other_call_forms(form):
     check(CASES[form], HOOKS["none"], jnp.float32, PINNED[1])
 
 
-@pytest.mark.parametrize("config", PINNED[:3], ids=str)
 @pytest.mark.parametrize("form", RUN_CASES)
-def test_the_plain_forward_is_on_par_over_runs(form, config):
+def test_the_plain_forward_is_on_par_over_runs(form):
     """Each query's runs (`test_attention_template.RUN_CASES`), a decision row's: the plain-JAX mainloop
     walks each query block's ranges in turn, at tiles that part its fragments."""
-    check(RUN_CASES[form], HOOKS["none"], jnp.float32, config, mainloop="portable")
+    check_each(RUN_CASES[form], HOOKS["none"], jnp.float32, PINNED[:3], mainloop="portable")
 
 
-@pytest.mark.parametrize("config", PINNED[:2], ids=str)
 @pytest.mark.parametrize("form", RUN_CASES)
-def test_the_frozen_mainloop_is_on_par_over_runs(form, config):
+def test_the_frozen_mainloop_is_on_par_over_runs(form):
     """Each query's runs (`test_attention_template.RUN_CASES`), a decision row's: the Pallas-Triton
     mainloop walks each query block's runs' envelope (`attention.block_map`), each entry masked by its
-    runs (`within`), its forward and backward on par (check 1; row 4862, where an fp32 decision fine-tune's
-    runs fell to the plain-JAX mainloop)."""
-    check(RUN_CASES[form], HOOKS["none"], jnp.float32, config)
-    check_backward(RUN_CASES[form], (), jnp.float32, config)
+    runs (`within`), its forward and backward on par across pinned tiles (check 1; row 4862)."""
+    check_each(RUN_CASES[form], HOOKS["none"], jnp.float32, PINNED[:2])
+    check_backward_each(RUN_CASES[form], (), jnp.float32, [(cfg, None) for cfg in PINNED[:2]])
 
 
-@pytest.mark.parametrize("config", PINNED[:2], ids=str)
-def test_one_run_a_query_is_the_interval_the_frozen_mainloop_walks(config):
+def test_one_run_a_query_is_the_interval_the_frozen_mainloop_walks():
     """One run a query (`test_attention_template.ONE_RUN`, a chunked or banded local-attention layer's runs)
     is one key interval, which the Pallas-Triton mainloop walks forward and backward (ledger 1991)."""
-    check(ONE_RUN, HOOKS["none"], jnp.float32, config)
-    check_backward(ONE_RUN, (), jnp.float32, config)
+    check_each(ONE_RUN, HOOKS["none"], jnp.float32, PINNED[:2])
+    check_backward_each(ONE_RUN, (), jnp.float32, [(cfg, None) for cfg in PINNED[:2]])
 
 
-@pytest.mark.parametrize("natural", [False, True], ids=["fold", "natural"])
 @pytest.mark.parametrize("dtype", attention_triton.DTYPES, ids=DTYPE_IDS)
 @pytest.mark.parametrize("hooks", HOOKS.values(), ids=HOOKS)
-def test_the_forward_is_on_par_under_every_hook(hooks, dtype, natural):
+def test_the_forward_is_on_par_under_every_hook(hooks, dtype):
     """Each hook over causal packed documents under a window, the residuals too, at one config, in both
-    forms of the exponent."""
-    check(CASES["causal-documents-window"], hooks, dtype, PINNED[1], residuals=True, natural=natural)
+    forms of the exponent sharing one reference and truth per draw."""
+    check_each(CASES["causal-documents-window"], hooks, dtype, (PINNED[1],), residuals=True,
+               natural=(False, True))
 
 
 HEAD_WIDTHS = [(32, 32), (64, 64), (80, 48), (128, 128), (192, 160)]
@@ -229,19 +232,20 @@ to 256): powers of two from the narrowest, and widths that ride in zero-padded t
 and 64, 192 and 160 to 256), values narrower than keys."""
 
 
-@pytest.mark.parametrize("mainloop", ["triton", "portable"])
 @pytest.mark.parametrize("width, value_width", HEAD_WIDTHS)
-def test_the_forward_is_on_par_at_head_widths_padded_to_powers_of_two(width, value_width, mainloop):
+def test_the_forward_is_on_par_at_head_widths_padded_to_powers_of_two(width, value_width):
     """The forward at each of `HEAD_WIDTHS`, on the Pallas-Triton mainloop and the plain-JAX one."""
-    check(CASES["causal"], HOOKS["none"], jnp.bfloat16, PINNED[0], width=width, value_width=value_width,
-          mainloop=mainloop)
+    check_each(CASES["causal"], HOOKS["none"], jnp.bfloat16, (PINNED[0],), width=width,
+               value_width=value_width, mainloop=("triton", "portable"))
 
 
 @pytest.mark.parametrize("case", IRREGULAR)
 def test_the_forward_walks_many_key_tiles(case):
-    """The irregular calls (`IRREGULAR`) at 32-key tiles, every hook, fp32: the maximum moves across
-    key tiles and whole tiles take the unmasked path."""
-    check(IRREGULAR[case], HOOKS["all"], jnp.float32, PINNED[0], residuals=True)
+    """The irregular calls (`IRREGULAR`) at 32-key tiles, every hook, fp32: at `(97, 129)` (4 irregular query
+    tiles over 5 irregular key tiles, matching `test_the_backward_walks_many_key_tiles`), the maximum moves
+    across key tiles and whole tiles take the unmasked path."""
+    call = {**IRREGULAR[case], "shape": (97, 129)}
+    check(call, HOOKS["all"], jnp.float32, PINNED[0], residuals=True)
 
 
 def test_a_query_that_sees_no_key_reads_zero_and_a_sink_keeps_its_share():
@@ -412,18 +416,28 @@ def check_backward(case: dict, names: tuple, dtype, config, dkv_config=None, **o
 
 def check_backward_each(case: dict, names: tuple, dtype, configs, *, width: int = 32, value_width: int = 32,
                         natural: bool = template.NATURAL, accurate: bool = template.ACCURATE,
-                        mainloop: str = "triton"):
+                        mainloop: str | tuple[str, ...] = "triton",
+                        forms: dict[str, dict[str, bool]] | None = None):
     """`attention_triton.backward` at each `(config, dkv_config)` of `configs`, its dQ launch at `config`
     and its dK/dV launch at `dkv_config` (`config` too where None; its tiles are always the dQ launch's), or
-    with `mainloop` "portable" the plain-JAX mainloop's `backward` at `config`'s tiles, its every gradient
-    (queries, keys, values, each score parameter, the initial state's) on par with `jax.vjp` of the
-    template's XLA arithmetic, from float64: the hooks' parameters and initial state are drawn with the
-    operands, so their gradients' truth is float64 too; its exponent `natural` or the fold, and its backward
-    `accurate` or the fast form. One check of every pair, each its own leaves, so each draw's reference and
-    its float64 truth are computed once for all."""
+    with `mainloop` "portable" the plain-JAX mainloop's `backward` at `config`'s tiles (or both as a tuple),
+    its every gradient (queries, keys, values, each score parameter, the initial state's) on par with
+    `jax.vjp` of the template's XLA arithmetic, from float64: the hooks' parameters and initial state are
+    drawn with the operands, so their gradients' truth is float64 too; its exponent `natural` or the fold,
+    and its backward `accurate` or the fast form (or every entry of `forms` together). One check of every
+    `(pair, mainloop, form)` arm, each its own leaves, so each draw's reference and its float64 truth are
+    computed once for all."""
     queries, keys = geometry(case)
     score_mod, kinds, draw_hooks = score_hooks(names, queries, keys, value_width)
     draw_qkv = drawing(queries, keys, dtype, width, value_width)
+    mainloops = mainloop if isinstance(mainloop, tuple) else (mainloop,)
+    form_map = forms if forms is not None else {"": {"natural": natural, "accurate": accurate}}
+    arms = [(pair, ml, fname, opts.get("natural", natural), opts.get("accurate", accurate))
+            for pair in configs for ml in mainloops for fname, opts in form_map.items()]
+    arm_keys = [
+        "-".join(part for part in (
+            str(pair), ml if len(mainloops) > 1 else "", fname if len(form_map) > 1 else "") if part)
+        for pair, ml, fname, _, _ in arms]
 
     def draw(seed):
         query, key, value = draw_qkv(seed)
@@ -434,20 +448,22 @@ def check_backward_each(case: dict, names: tuple, dtype, configs, *, width: int 
         sides = tuple(Side(value, kind) for value, kind in zip(params, kinds, strict=True))
         return template.Hooks(score=Hook(score_mod, sides), initial=initial)
 
-    def at(config, dkv_config, spans, query, key, value, dout, params, initial):
-        if mainloop == "portable":
+    def at(config, dkv_config, ml: str, nat: bool, acc: bool, spans,
+           query, key, value, dout, params, initial):
+        if ml == "portable":
             tiles = attention_portable.Tiles(config.block_q, config.block_k, attention_triton.BLOCK)
             grads = attention_portable.backward(tiles, query, key, value, spans, hooked(params, initial),
-                                                dout, natural=natural, accurate=accurate)
+                                                dout, natural=nat, accurate=acc)
         else:
             with tuning.pinned({attention_triton.TritonBackward: joint(config, dkv_config)}):
                 grads = attention_triton.backward(query, key, value, spans, hooked(params, initial), dout,
-                                                  natural=natural, accurate=accurate, interpret=not ON_GPU)
+                                                  natural=nat, accurate=acc, interpret=not ON_GPU)
         return grads.query, grads.key, grads.value, floating(grads.score_params, params), grads.initial
 
     def ours(*inputs):
         spans = template.spans(queries, keys, ROWS, **arguments(case))
-        return {str(pair): at(*pair, spans, *inputs) for pair in configs}
+        return {key_name: at(*pair, ml, nat, acc, spans, *inputs)
+                for key_name, (pair, ml, _, nat, acc) in zip(arm_keys, arms, strict=True)}
 
     def xla(query, key, value, dout, params, initial):
         spans = template.spans(queries, keys, ROWS, **arguments(case))
@@ -457,10 +473,11 @@ def check_backward_each(case: dict, names: tuple, dtype, configs, *, width: int 
 
         _, pull = jax.vjp(attend, query, key, value, params, initial)
         dq, dk, dv, dparams, dinitial = pull(dout.astype(query.dtype))
-        return dict.fromkeys(map(str, configs), (dq, dk, dv, floating(dparams, params), dinitial))
+        return dict.fromkeys(arm_keys, (dq, dk, dv, floating(dparams, params), dinitial))
+    form_desc = f"forms {list(form_map)}" if forms is not None else f"natural {natural} accurate {accurate}"
     assert_as_exact(jax.jit(ours), jax.jit(xla), draw,
                     f"{mainloop} backward {case} {names} {jnp.dtype(dtype).name} {list(configs)} "
-                    f"{width}/{value_width} natural {natural} accurate {accurate}",
+                    f"{width}/{value_width} {form_desc}",
                     seeds=BACKWARD_SEEDS.get((names, jnp.dtype(dtype).name), SEEDS))
 
 
@@ -770,13 +787,13 @@ def test_the_backward_resumes_queries_that_read_no_key():
     check_backward({"causal": True, "starts": True}, SCORE_HOOKS["resumed"], jnp.float32, PINNED[0])
 
 
-@pytest.mark.parametrize("mainloop", ["triton", "portable"])
 @pytest.mark.parametrize("width, value_width", [(32, 32), (48, 24), (80, 48), (192, 160)])
-def test_the_backward_is_on_par_at_head_widths_padded_to_powers_of_two(width, value_width, mainloop):
+def test_the_backward_is_on_par_at_head_widths_padded_to_powers_of_two(width, value_width):
     """The backward from the narrowest heads to ones past 128 that ride in zero-padded, values narrower than
-    keys, bf16, on the Pallas-Triton mainloop and the plain-JAX one (kernel-templates.md §A row 23)."""
-    check_backward(CASES["causal-window"], (), jnp.bfloat16, PINNED[0], width=width, value_width=value_width,
-                   mainloop=mainloop)
+    keys, bf16, on the Pallas-Triton mainloop and the plain-JAX one sharing one reference per draw
+    (kernel-templates.md §A row 23)."""
+    check_backward_each(CASES["causal-window"], (), jnp.bfloat16, ((PINNED[0], None),), width=width,
+                        value_width=value_width, mainloop=("triton", "portable"))
 
 
 @pytest.mark.parametrize("case", IRREGULAR)
@@ -910,29 +927,27 @@ def _staged_takes(generation_name: str, dtype, width: int, hooks: tuple, config:
 
 
 @COMPILES_ON_CPU
-@pytest.mark.parametrize("config", STAGED_TILES, ids=lambda t: f"{t.block_q}x{t.block_k}")
 @pytest.mark.parametrize("step", [False, True], ids=["forward", "step"])
 @pytest.mark.parametrize(("generation_name", "dtype", "width", "hooks"), STAGED_CALLS.values(),
                          ids=STAGED_CALLS)
-def test_a_triton_launchs_shared_memory_is_what_triton_allocates(generation_name, dtype, width, hooks, step,
-                                                                 config):
+def test_a_triton_launchs_shared_memory_is_what_triton_allocates(generation_name, dtype, width, hooks, step):
     """Each Triton launch of a call, compiled by XLA's CUDA backend for a compile-only GPU on this CPU at
     tiles either side of each staging rule's turns: the shared memory its model counts (`Staging`:
     `TritonForward.staging`, `_dq_staging`, `_dkv_staging`) is the bytes Triton launched it with, where
     Triton's rules determine them, and at or above them where it counts a tile whole that Triton's
     allocator overlaps by liveness. An undercount once derived an A100's fp32 training forward Triton
     refused (180224 bytes asked of 166912, where 131072 were counted)."""
-    required = next((tile for tile in STAGED_TILES
-                     if _staged_takes(generation_name, dtype, width, hooks, tile, step=step)), None)
-    assert required is not None
-    staged = _staged_launches(generation_name, dtype, width, hooks, config, step=step)
-    if config == required:
-        assert staged
-    for kernel, (launched, staging) in staged.items():
-        if staging.whole:
-            assert staging.bytes >= launched, (kernel, config, staging, launched)
-        else:
-            assert staging.bytes == launched, (kernel, config, staging, launched)
+    legal = [tile for tile in STAGED_TILES
+             if _staged_takes(generation_name, dtype, width, hooks, tile, step=step)]
+    assert legal
+    for config in legal:
+        staged = _staged_launches(generation_name, dtype, width, hooks, config, step=step)
+        assert staged, (generation_name, config, step)
+        for kernel, (launched, staging) in staged.items():
+            if staging.whole:
+                assert staging.bytes >= launched, (kernel, config, staging, launched)
+            else:
+                assert staging.bytes == launched, (kernel, config, staging, launched)
 
 
 def _trained(spans: template.KeySpans):

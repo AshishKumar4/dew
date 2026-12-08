@@ -16,22 +16,28 @@ from dew.nn.kernels.templates.attention_mosaic_program import TileWalk, stated
 pytestmark = pytest.mark.kernel
 
 
-def _counted(fn, *arrays, generation_name: str = "sm90") -> tuple[float, float]:
-    """The model's share of the Mosaic launches' work `fn` lowers for a GPU of `generation_name` (an H100's)
-    each declares (`instrumentation.MODEL_FLOPS`) and the hardware's work each states (its cost estimate), as
-    the lowered program's structured reader reads them (`lowered.kernel_launches`, each launch times the calls
-    a call of the program makes)."""
-    from dew.nn.kernels.lowered import kernel_launches
-
-    # Lowered deviceless for the GPU whatever the host, so a GPU host of another generation lowers no TMA of
-    # its own.
+def _lowered(fn, *arrays, generation_name: str = "sm90"):
+    """`fn` lowered deviceless for a GPU of `generation_name` (an H100's) whatever the host, so a GPU host
+    of another generation lowers no TMA of its own."""
     mesh = generation.gpu_mesh(Mesh(np.array(jax.devices()[:1]), ("data",)), generation_name)
     with generation.assumed(generation_name), jax.sharding.use_abstract_mesh(mesh):
-        lowered = jax.jit(fn).trace(*arrays).lower(lowering_platforms=("cuda",))
+        return jax.jit(fn).trace(*arrays).lower(lowering_platforms=("cuda",))
+
+
+def _counted_lowered(lowered) -> tuple[float, float]:
+    """The model's share of the Mosaic launches' work `lowered` declares (`instrumentation.MODEL_FLOPS`) and
+    the hardware's work each states, as `lowered.kernel_launches` reads them."""
+    from dew.nn.kernels.lowered import kernel_launches
+
     launches = [(call, times) for call, times in kernel_launches(lowered) if call.kind == "mosaic_gpu"]
     assert launches and all(call.flops is not None and call.model_flops is not None for call, _ in launches)
     return (sum((call.model_flops or 0.0) * times for call, times in launches),
             sum((call.flops or 0.0) * times for call, times in launches))
+
+
+def _counted(fn, *arrays, generation_name: str = "sm90") -> tuple[float, float]:
+    """`_counted_lowered` of `fn` lowered for a GPU of `generation_name` (`_lowered`)."""
+    return _counted_lowered(_lowered(fn, *arrays, generation_name=generation_name))
 
 
 @pytest.mark.parametrize("causal, queries, keys, pairs", [
@@ -75,13 +81,8 @@ def test_the_mosaic_launches_state_the_models_attention_flops(causal, queries, k
                if not causal or first_k < first_q + block)
     backward_issued = 2 * rows * heads * read * (width + width)
 
-    mesh = generation.gpu_mesh(Mesh(np.array(jax.devices()[:1]), ("data",)), "sm90")
-
     def trained(query, key, value):
         return attention_mosaic.forward(query, key, value, spans, residuals=template.Kept.SPLIT)
-
-    with generation.assumed("sm90"):
-        residuals = jax.eval_shape(trained, query, key, key)[1:]
 
     def backward(query, key, value, dout, residuals):
         return attention_mosaic.backward(query, key, value, spans, None, dout, residuals=residuals)
@@ -90,23 +91,23 @@ def test_the_mosaic_launches_state_the_models_attention_flops(causal, queries, k
     product = issued // 2
     pins = (attention_mosaic.Tiles(block, block, 2, consumers, family=WGMMA),
             attention_mosaic.BackwardTiles(block, block, 2, consumers, fused=True, family=WGMMA))
-    with _pinned(*pins):
-        plain = _counted(lambda q, k, v: attention_mosaic.forward(q, k, v, spans), query, key, key)
-    assert plain == (forward, issued)
-    # A forward whose launches walk its value columns a block apiece: each recomputes `Q K^T`, which the
-    # model owns once. The blocks' launches are one kernel called once a block, as the step's FLOP count
-    # weighs it (`hlo_flops`, against the whole walk's count).
-    def weighed(fn):
-        with generation.assumed("sm90"), jax.sharding.use_abstract_mesh(mesh):
-            found = hlo_flops(jax.jit(fn).trace(query, key, key).lower(lowering_platforms=("cuda",))
-                              .as_text(dialect="hlo"))
+    with generation.assumed("sm90"), _pinned(*pins):
+        residuals = jax.eval_shape(trained, query, key, key)[1:]
+
+    def weighed(lowered):
+        found = hlo_flops(lowered.as_text(dialect="hlo"))
         assert found is not None
         return found.model, found.hardware
 
     with _pinned(*pins):
-        whole = weighed(lambda q, k, v: attention_mosaic.forward(q, k, v, spans))
+        plain_lowered = _lowered(lambda q, k, v: attention_mosaic.forward(q, k, v, spans), query, key, key)
+    assert _counted_lowered(plain_lowered) == (forward, issued)
+    # A forward whose launches walk its value columns a block apiece: each recomputes `Q K^T`, which the
+    # model owns once. The blocks' launches are one kernel called once a block, as the step's FLOP count
+    # weighs it (`hlo_flops`, against the whole walk's count).
+    whole = weighed(plain_lowered)
     with _pinned(attention_mosaic.Tiles(block, block, 2, consumers, family=WGMMA, columns=width // 2)):
-        blocked = weighed(lambda q, k, v: attention_mosaic.forward(q, k, v, spans))
+        blocked = weighed(_lowered(lambda q, k, v: attention_mosaic.forward(q, k, v, spans), query, key, key))
     assert blocked == (whole[0], whole[1] + product)
     with _pinned(*pins):
         assert _counted(trained, query, key, key) == (forward, issued + product)
@@ -125,7 +126,7 @@ def test_a_common_walk_states_every_tile_each_holder_walks():
     query = jax.ShapeDtypeStruct((rows, 128, heads, width), jnp.bfloat16)
     key = jax.ShapeDtypeStruct((rows, 192, heads, width), jnp.bfloat16)
     spans = template.spans(128, 192, rows, causal=True)
-    with generation.assumed("sm90"):
+    with generation.assumed("sm90"), _pinned(attention_mosaic.Tiles(block, block, 2, 2, family=WGMMA)):
         residuals = jax.eval_shape(lambda q, k, v: attention_mosaic.forward(
             q, k, v, spans, residuals=template.Kept.SPLIT), query, key, key)[1:]
 

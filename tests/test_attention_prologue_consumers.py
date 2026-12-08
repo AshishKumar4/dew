@@ -79,27 +79,34 @@ def _probed(layer):
     return call
 
 
-@pytest.mark.parametrize("implementation", ["template", "xla"])
 @pytest.mark.parametrize("family", LAYERS)
-def test_a_prologued_mixer_call_is_on_par_with_its_heads_taken_before_it(family, implementation):
+def test_a_prologued_mixer_call_is_on_par_with_its_heads_taken_before_it(family):
     """A bfloat16 layer's uncached call with its heads' norm and rotation in the attention call's
     prologues, through the template (its CPU mainloop taking them) and XLA (taking them first): its output
     and the gradients of its input and every parameter, the norms' weights among them, on par with the same
     layer's heads taken before the call (its logits read, `_probed`), from the float64 layer (check 1)."""
     layer = LAYERS[family]()
     _, draw = _drawn(layer)
+    routes = ("template", "xla")
 
-    def under(fn):
-        def run(*operands):
-            with generation.chosen(attention=implementation):
-                return fn(*operands)
-        return run
+    def run_all(fn):
+        grad_fn = with_gradients(fn)
+
+        def call(*operands):
+            results = {}
+            for implementation in routes:
+                with generation.chosen(attention=implementation):
+                    results[implementation] = grad_fn(*operands)
+            return results
+
+        return call
 
     wide = layer.clone(dtype=jnp.float64) if family == "latent" else layer.clone(
         ctx=dataclasses.replace(layer.ctx, dtype=jnp.float64))
-    assert_as_exact(under(with_gradients(layer.apply)), dew_path(under(with_gradients(_probed(layer)))),
-                    draw, f"prologued {family} {implementation}", seeds=SEEDS,
-                    truth_fn=with_gradients(_probed(wide)))
+    truth = with_gradients(_probed(wide))
+    assert_as_exact(run_all(layer.apply), dew_path(run_all(_probed(layer))), draw,
+                    f"prologued {family} template and xla", seeds=SEEDS,
+                    truth_fn=lambda *operands: dict.fromkeys(routes, truth(*operands)))
 
 
 @pytest.mark.parametrize("implementation", ["template", "xla"])
@@ -215,8 +222,8 @@ def test_a_call_whose_launch_holds_no_prologue_runs_its_eager_kernels():
 
     context = _context(norm_eps=1e-6, scale_after_cast=True)
     layer = CausalSelfAttention(dataclasses.replace(context, head_dim=256))
-    params, draw = _drawn(layer)
-    x = draw(0)[1]
+    x = jax.ShapeDtypeStruct((ROWS, TOKENS, WIDTH), jnp.bfloat16)
+    params = jax.eval_shape(lambda key, inp: nn.unbox(layer.init(key, inp)), jax.random.key(0), x)
     mesh = generation.gpu_mesh(Mesh(np.array(jax.devices()[:1]), ("data",)), "sm90")
 
     def routed(call):

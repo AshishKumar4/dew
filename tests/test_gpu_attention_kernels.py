@@ -132,7 +132,7 @@ def _kernels(part: int) -> None:
           for family, name in sorted(stability.GPU_ONLY["accurate"])),
         *(Cell(f"the Pallas-Triton backward reads a scaled forward's rows whatever its pass: {family}",
                functools.partial(
-                   stability.test_the_frozen_triton_backward_reads_a_scaled_forwards_rows_whatever_its_pass,
+                   stability.frozen_triton_unsplit_is_finite,
                    family), at_run=FINITE_AT_RUN)
           for family in sorted(stability.GPU_ONLY["frozen rows"])),
         *(Cell(f"decode is finite and as exact as the reference at fp32's edges: {family} {form}",

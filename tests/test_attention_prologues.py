@@ -200,32 +200,37 @@ def qwen3_angles(tokens: int, width: int) -> tuple[jax.Array, jax.Array]:
 
 
 @INTERPRETS
-@pytest.mark.parametrize("training", [template.Kept.NONE, template.Kept.SPLIT], ids=["plain", "training"])
 @pytest.mark.parametrize("width", [64, 128])
-def test_the_mosaic_forward_takes_qwen3s_prologues_where_it_loads_the_query_interpreted(width, training):
+def test_the_mosaic_forward_takes_qwen3s_prologues_where_it_loads_the_query_interpreted(width):
     """The Mosaic forward on wgmma under Qwen3's query and key prologues as its mixer forms them
     (`qwen3_hooks`: the norm's weight, then the angles at their own columns, each loaded where the prologue
-    first reads it), under the interpreter: its output on par with the reference's, which takes them over
-    the whole operands (check 1)."""
+    first reads it), under the interpreter for both plain and training walks: each output on par with the
+    shared reference's, which takes them over the whole operands (check 1)."""
     spans = template.spans(TOKENS, TOKENS, ROWS, causal=True)
     tiles = attention_mosaic.Tiles(64, 64, 2, 2, family=WGMMA)
     target = generation.gpu_target("sm90")
+    walks = (("plain", template.Kept.NONE), ("training", template.Kept.SPLIT))
+    names = tuple(name for name, _ in walks)
+
     def ours(query, key, value, query_weight, key_weight, cos, sin):
         hooked = qwen3_hooks(query_weight[0], key_weight[0], cos, sin, TOKENS, width)
+        results = {}
         with _device(interpret=True, target=target), _pinned(tiles):
-            out = attention_mosaic.forward(query, key, value, spans, hooked, residuals=training,
-                                           interpret=True)
-        return out if training is template.Kept.NONE else out[0]
+            for name, kept in walks:
+                out = attention_mosaic.forward(query, key, value, spans, hooked, residuals=kept,
+                                               interpret=True)
+                results[name] = out if kept is template.Kept.NONE else out[0]
+        return results
 
     def reference(query, key, value, query_weight, key_weight, cos, sin):
         hooked = qwen3_hooks(query_weight[0], key_weight[0], cos, sin, TOKENS, width)
-        return template.reference(query, key, value, spans, hooked)
+        return dict.fromkeys(names, template.reference(query, key, value, spans, hooked))
 
     def draw(seed):
         return (*drawing(jnp.bfloat16, width)(seed)[:5], *qwen3_angles(TOKENS, width))
 
-    assert_as_exact(jax.jit(ours), jax.jit(reference), draw,
-                    f"mosaic {training.name.lower()} forward qwen3 {width}", seeds=SEEDS)
+    assert_as_exact(jax.jit(ours), jax.jit(reference), draw, f"mosaic plain+training forward qwen3 {width}",
+                    seeds=SEEDS)
 
 
 @COMPILES_ON_CPU
@@ -340,8 +345,7 @@ def angles(width: int, tokens: int = TOKENS) -> tuple[Side, Side]:
     return Side(cos, template.Kind.OUTPUT), Side(sin, template.Kind.OUTPUT)
 
 
-@pytest.mark.parametrize("implementation", ["template", "reference", "xla"])
-def test_a_public_call_takes_its_prologues_alike_on_every_route(implementation):
+def test_a_public_call_takes_its_prologues_alike_on_every_route():
     """`scaled_dot_product_attention` under a query and a key prologue reading a row's angles (`angled`): the
     template's kernels take them, every other route before its call, so each route's output and its
     gradients of the query, key, value and both norms' weights are on par with the prologues written out in
@@ -349,15 +353,22 @@ def test_a_public_call_takes_its_prologues_alike_on_every_route(implementation):
     width = 32
     spans = template.spans(TOKENS, TOKENS, ROWS, causal=True)
     cos, sin = angles(width)
+    routes = ("template", "reference", "xla")
 
-    def ours(query, key, value, query_weight, key_weight):
-        return scaled_dot_product_attention(
-            query, key, value, causal=True, implementation=implementation,
-            query_prologue=Hook(angled, (Side(query_weight, template.Kind.WIDTH), cos, sin)),
-            key_prologue=Hook(angled, (Side(key_weight, template.Kind.WIDTH), cos, sin)))
+    def call_on(implementation: str):
+        return with_gradients(lambda query, key, value, query_weight, key_weight:
+                              scaled_dot_product_attention(
+                                  query, key, value, causal=True, implementation=implementation,
+                                  query_prologue=Hook(angled, (Side(query_weight, template.Kind.WIDTH),
+                                                               cos, sin)),
+                                  key_prologue=Hook(angled, (Side(key_weight, template.Kind.WIDTH),
+                                                             cos, sin))))
 
-    assert_as_exact(jax.jit(with_gradients(ours)), jax.jit(with_gradients(written_reference(spans, width))),
-                    drawing(jnp.float32, width), f"public prologued {implementation}", seeds=SEEDS)
+    arms = {route: call_on(route) for route in routes}
+    ref = with_gradients(written_reference(spans, width))
+    assert_as_exact(jax.jit(lambda *xs: {route: fn(*xs) for route, fn in arms.items()}),
+                    jax.jit(lambda *xs: dict.fromkeys(routes, ref(*xs))),
+                    drawing(jnp.float32, width), "public prologued routes", seeds=SEEDS)
 
 
 @INTERPRETS
