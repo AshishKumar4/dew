@@ -572,6 +572,20 @@ def test_a_names_rows_are_proven_through_a_steps_control_flow():
                                                  np.ones((), bool)).jaxpr, 0.5)
     assert routes["routed"][0] == routes["frozen"][0] == routes["shifted"][0] == 8 * 4 * 4 // 2, routes
 
+    # A scan adding to its carry a bias it reads unchanged every step (a constant, a fill of the carry's
+    # shape): the sum it names leads with the rows as its carry does, the bias's fill carried in with it
+    # (row 15901), and is offered, charged whole beside the fill.
+    def biased_scan(x):
+        bias = jnp.broadcast_to(jnp.arange(4.0), (8, 4))
+        def step(carry, _):
+            return ad_checkpoint.checkpoint_name(carry + bias, "biased"), None
+
+        carried, _ = jax.lax.scan(step, rows_of(x), length=2)
+        return carried.sum()
+
+    biased = named_saves(jax.make_jaxpr(biased_scan)(jnp.ones((8, 4), jnp.float32)).jaxpr, 0.5, ratio=0.5)
+    assert biased["biased"][0] == 2 * (8 * 4 * 4 // 2), biased
+
 
 def test_a_split_steps_named_values_are_priced_from_the_microbatch_it_slices():
     """A step read in two microbatches takes its whole batch and slices the microbatch it steps inside
