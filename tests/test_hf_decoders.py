@@ -273,11 +273,10 @@ def _respelled(name, tmp_path, edit):
     return respelled(FIXTURES / name, tmp_path / name, edit)
 
 
-def _reference_logits(name, directory):
-    """The reference logits the fixture shipped, beside what `directory` loads to."""
+def _fixture_logits(name, directory):
+    """The logits of what `directory` loads to over fixture `name`'s ids."""
     model, variables = fp32_decoder(directory)
-    ids = np.load(FIXTURES / name / "input_ids.npy")
-    return np.asarray(model.apply(variables, ids)), np.load(FIXTURES / name / "logits.npy")
+    return np.asarray(model.apply(variables, np.load(FIXTURES / name / "input_ids.npy")))
 
 
 def _without(*fields):
@@ -364,9 +363,10 @@ _YARN_SOURCES = (
 def test_a_source_spelled_another_way_computes_the_reference_logits(name, edit, tmp_path):
     """A source that leaves its config class's defaults unstated, or spells
     its rope another way the class reads, loads to the model the fully
-    spelled fixture is, and computes the reference's logits."""
-    ours, theirs = _reference_logits(name, _respelled(name, tmp_path, edit))
-    assert np.max(np.abs(ours - theirs)) < 1e-4
+    spelled fixture is: its logits are the fixture's, bit for bit, whose own are on par with the
+    reference's (`test_fp32_logits_match_the_reference_implementation`)."""
+    np.testing.assert_array_equal(_fixture_logits(name, _respelled(name, tmp_path, edit)),
+                                  _fixture_logits(name, FIXTURES / name))
 
 
 @attending("reference")
@@ -531,42 +531,25 @@ def biased_qwen3(rng):
         for index, (path, leaf) in enumerate(leaves)])
 
 
-def transformers_logits(export, ids, tmp_path):
-    """What transformers computes for `ids` on the checkpoint at `export`."""
-    script = """
-import sys
-import numpy as np, torch
-from transformers import AutoModelForCausalLM
-directory, ids_path, out = sys.argv[1:4]
-model = AutoModelForCausalLM.from_pretrained(directory, dtype=torch.float32)
-model.eval()
-model.set_attn_implementation("eager")
-with torch.no_grad():
-    logits = model(input_ids=torch.from_numpy(np.load(ids_path).astype(np.int64))).logits
-np.save(out, logits.to(torch.float32).numpy())
-"""
-    ids_path, out = tmp_path / "ids.npy", tmp_path / "theirs.npy"
-    np.save(ids_path, ids)
-    subprocess.run([sys.executable, "-c", script, str(export), str(ids_path), str(out)],
-                   check=True, capture_output=True)
-    return np.load(out)
+EXPORT_READ_SEEDS = 8
+"""A Qwen3 export's declared draws of ids for check 1 against transformers' logits over it, sized by
+`seeds_for` paired with Dew's logits on the CPU."""
 
 
-def assert_transformers_reads_the_export(model, variables, export, tmp_path) -> None:
-    """`model`'s export to `export` is a checkpoint transformers reads, computing Dew's logits over the
-    Qwen3 fixture's ids."""
+def assert_transformers_reads_the_export(model, variables, export, label: str) -> None:
+    """`model`'s export to `export` is a checkpoint transformers reads, computing Dew's logits: on par with
+    transformers' over drawn ids in the Qwen3 fixture's shape, against its float64 twin (check 1)."""
     PretrainedDecoder.from_model(model, variables).save(export)
-    ids = np.load(FIXTURES / "qwen3-tiny" / "input_ids.npy")
-    ours = np.asarray(model.apply(variables, jnp.asarray(ids, jnp.int32)))
-    difference = float(np.max(np.abs(transformers_logits(export, ids, tmp_path) - ours)))
-    assert difference < 1e-4, f"max |logit difference| {difference:.3e}"
+    theirs, truth = transformers_arms(transformers_model(export), causal_logits)
+    assert_as_exact(lambda ids: model.apply(variables, ids), theirs, fixture_ids(FIXTURES / "qwen3-tiny"),
+                    label, seeds=EXPORT_READ_SEEDS, truth_fn=truth)
 
 
 @attending("reference")
 def test_our_export_loads_in_transformers_with_the_same_logits(tmp_path):
     """The export is a real HF checkpoint: transformers reads it and agrees."""
     model, variables = fp32_decoder(FIXTURES / "qwen3-tiny")
-    assert_transformers_reads_the_export(model, variables, tmp_path / "exported", tmp_path)
+    assert_transformers_reads_the_export(model, variables, tmp_path / "exported", "a qwen3 export read")
 
 
 @attending("reference")
@@ -576,7 +559,7 @@ def test_a_biased_qwen3_export_carries_its_biases_into_transformers(tmp_path, rn
     does and a biased export is a checkpoint it reads."""
     model, variables = biased_qwen3(rng)
     export = tmp_path / "biased"
-    assert_transformers_reads_the_export(model, variables, export, tmp_path)
+    assert_transformers_reads_the_export(model, variables, export, "a biased qwen3 export read")
 
     again, reloaded = fp32_decoder(export)
     assert again == model

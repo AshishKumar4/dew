@@ -55,7 +55,7 @@ DELTA = {"class": "gated_delta_net", "fields": {
 
 def test_fsdp_beside_tensor_computes_each_matmul_of_the_step_once():
     """Two fsdp shards beside two tensor shards split every matmul of the
-    step, so their devices together compute one device's FLOPs. With the
+    step, so their devices together compute one device's FLOPs, the same count. With the
     mlp's and o_proj's widths split over fsdp and tensor at once, the
     residual width left whole, GSPMD gathered a block's activations over
     fsdp and repeated those products on both devices of each pair: 1.21
@@ -64,7 +64,7 @@ def test_fsdp_beside_tensor_computes_each_matmul_of_the_step_once():
         return step_flops(tiny(), mesh, devices, layout=Layout(min_shard=TINY_SHARD))
 
     one = flops(MeshSpec(), jax.devices()[:1])
-    assert flops(MeshSpec(fsdp=2, tensor=2), jax.devices()[:4]) == pytest.approx(one, rel=1e-6)
+    assert flops(MeshSpec(fsdp=2, tensor=2), jax.devices()[:4]) == one
 
 
 def step_flops(model, mesh: MeshSpec, devices, *, layout: Layout, links=None) -> float:
@@ -105,7 +105,7 @@ def test_tensor_parallelism_computes_latent_attentions_down_projections_once():
                           links={TENSOR_AXIS: Link(1e15, 1e12)})
 
     one = flops(MeshSpec(), jax.devices()[:1])
-    assert flops(MeshSpec(tensor=4), jax.devices()[:4]) == pytest.approx(one, rel=1e-6)
+    assert flops(MeshSpec(tensor=4), jax.devices()[:4]) == one
 
 
 LENGTH = 20

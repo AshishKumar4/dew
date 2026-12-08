@@ -408,9 +408,10 @@ def test_the_gradients_match_the_reference_implementation(name, trips):
 @pytest.mark.parametrize("name", BALANCED, ids=BALANCED)
 def test_the_balancing_bias_moves_by_its_rate_and_lands_in_the_export(name, trips):
     """The routers' balancing bias is state the step moves, not a
-    parameter. It is a sign step of the balance rate, so every entry of
-    the exported bias sits either where the checkpoint left it or one
-    whole rate away, and the busiest expert's entry has moved."""
+    parameter. It is a sign step of the balance rate, taken in float32 and
+    rounded once to the bias's dtype (`routing._updated_bias`), so every
+    entry of the exported bias is, bit for bit, where the checkpoint left
+    it or that one step away, and some expert's entry has moved."""
     trip = trips(name)
     rate = CASES[name].balance_rate
     assert rate is not None
@@ -419,11 +420,15 @@ def test_the_balancing_bias_moves_by_its_rate_and_lands_in_the_export(name, trip
     assert biases, f"{name} carries no balancing bias"
 
     for bias in biases:
-        moved = np.abs(trip.exported_tensors[bias].astype(np.float32)
-                       - trip.source_tensors[bias].astype(np.float32))
-        assert float(np.max(moved)) == pytest.approx(rate, rel=1e-5), bias
-        assert np.all((moved < rate * 1e-3) | (np.abs(moved - rate) < rate * 1e-5)), (
-            f"{bias} moved by {sorted(set(moved.tolist()))}, not by whole rate steps")
+        source, exported = trip.source_tensors[bias], trip.exported_tensors[bias]
+        assert exported.dtype == source.dtype, bias
+        wide = source.astype(np.float32)
+        held = [source, *((wide + np.float32(sign) * np.float32(rate)).astype(source.dtype)
+                          for sign in (-1, 1))]
+        bits = np.dtype(f"u{source.dtype.itemsize}")
+        stepped = [np.asarray(candidate).view(bits) == exported.view(bits) for candidate in held]
+        assert np.all(np.logical_or.reduce(stepped)), f"{bias} moved by other than one whole rate step"
+        assert not np.all(stepped[0]), f"{bias} did not move"
 
 
 @pytest.mark.shared_setup("models", by=r"[a-z0-9_+]+(?:-[a-z0-9_+]+)*")

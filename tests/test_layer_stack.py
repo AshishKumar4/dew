@@ -20,7 +20,7 @@ import pytest
 import selection_margins
 from arm_arithmetic import float64_held, unrewritten
 from flax import linen as nn
-from model_support import attending, flat_tree, largest_difference, stepped_decode, steps_from, unrolled
+from model_support import attending, flat_tree, stepped_decode, steps_from, unrolled
 from reference_error import (
     FEWEST_SEEDS,
     GateFailure,
@@ -151,11 +151,6 @@ shapes' bit for bit on a CPU), the most any platform gives: Gemma 3n's 128 on an
 the selection margin (8 on armada); the others' on armada, whose errors are heavy-tailed across draws: the
 four largest of 1024 draws hold up to 40% of a Gemma 4 leaf's pooled error, of 64 up to 43% of a DeepSeek
 one's, which the plain loop against itself resolves within no 512 draws."""
-def same_metrics(left: dict, right: dict, relative: float = 1e-5) -> bool:
-    """Every metric within `relative` of the other run's; perplexity is exp
-    of the cross entropy, so an absolute bound would say nothing about it."""
-    return left.keys() == right.keys() and all(
-        abs(left[name] - right[name]) <= relative * max(1.0, abs(left[name])) for name in left)
 
 
 def scanned_pair(build):
@@ -396,31 +391,54 @@ def next_token_cross_entropy(logits, ids):
     return -jnp.take_along_axis(jax.nn.log_softmax(logits[:, :-1]), ids[:, 1:, None], axis=-1).mean()
 
 
+MOE_SOWN_SEEDS = 128
+"""The scanned MoE stack's declared draws of token rows for check 1 of its loss and metrics against the
+plain loop's, sized by `seeds_for` paired with the plain loop on the CPU."""
+
+
 @attending("reference")
 @pytest.mark.usefixtures("scanned_stacks")
 def test_a_scanned_moe_stack_sows_and_balances_like_the_plain_loop():
     """The routers sow through the scanned view, so the balance loss and the
-    aux-loss-free bias move as they do under the plain loop. Observed loss
-    difference on CPU 0.0, bias difference 0.0."""
+    aux-loss-free bias move as they do under the plain loop: the loss and every metric on par with the plain
+    loop's against its float64 twin (check 1), and the moved biases the plain loop's, bit for bit, as each
+    moves by the sign of its expert's routed count against the mean (`moe`), which both arms route alike."""
     plain, scanned, variables, _ = scanned_pair(SHAPES["deepseek"])
-    batch = {"text": jax.random.randint(jax.random.key(2), (BATCH, 12), 0, VOCAB)}
     step = Step(step=jnp.zeros((), jnp.int32), key=jax.random.key(3), ema=None)
+    balance = ExpertBalance(balance_rate=0.01, aux_loss_alpha=0.1)
 
-    def outcome(model):
-        objective = LMObjective(model, 11, balance=ExpertBalance(balance_rate=0.01, aux_loss_alpha=0.1))
-        loss, aux = objective.scalar_loss(variables, batch, step)
-        assert aux.effects is not None
-        return (float(loss), {name: float(value) for name, value in aux.metrics.items()},
-                objective.apply_effects(variables, aux.effects)["moe"])
+    def sown(model, held):
+        # One compiled program an arm, where op-by-op draws map a library each until the process runs out of
+        # mappings (row 15061).
+        objective = LMObjective(model, 11, balance=balance)
 
-    outcomes = [unrolled(outcome)(plain), outcome(scanned)]
-    (loss, metrics, moe), (scanned_loss, scanned_metrics, scanned_moe) = outcomes
+        @jax.jit
+        def run(held, text):
+            loss, aux = objective.scalar_loss(held, {"text": text}, step)
+            assert aux.effects is not None
+            return loss, aux.metrics, objective.apply_effects(held, aux.effects)["moe"]
+        return functools.partial(run, held)
 
-    assert abs(loss - scanned_loss) < 1e-5, (loss, scanned_loss)
-    assert same_metrics(metrics, scanned_metrics), (metrics, scanned_metrics)
+    def scored(run):
+        return as_given(lambda text: run(text)[:2])
+
+    with jax.enable_x64(new_val=True):
+        twin, wide = plain.clone(dtype=jnp.float64), float64_held(variables)
+    truth = sown(twin, wide)
+
+    @as_given
+    def truth_scored(text):
+        with jax.enable_x64(new_val=True), jax.default_device(jax.devices("cpu")[0]):
+            return unrolled(truth)(text)[:2]
+
+    draw = token_rows_draw(BATCH, 12, 0xD5)
+    assert_as_exact(scored(sown(scanned, variables)), scored(unrolled(sown(plain, variables))), draw,
+                    "a scanned MoE stack's loss and metrics", seeds=MOE_SOWN_SEEDS, truth_fn=truth_scored)
+    (text,) = draw(0)
+    moe, scanned_moe = unrolled(sown(plain, variables))(text)[2], sown(scanned, variables)(text)[2]
     assert paths(moe) == paths(scanned_moe)
-    assert max(jax.tree.leaves(jax.tree.map(
-        lambda a, b: float(jnp.max(jnp.abs(a - b))), moe, scanned_moe))) < 1e-6
+    for scanned_leaf, leaf in zip(jax.tree.leaves(scanned_moe), jax.tree.leaves(moe), strict=True):
+        np.testing.assert_array_equal(scanned_leaf, leaf)
 
 
 TINY = {"vocab_size": VOCAB, "emb_features": 32, "num_layers": 4, "num_heads": 4,
@@ -587,26 +605,16 @@ def routed(**overrides):
     return tiny(mixture={"experts": 4, "top_k": 2, "bias": True}, **overrides)
 
 
-def token_batch(rows: int = BATCH):
-    return token_rows(VOCAB, rows, SEQ_LEN + 1)
-
-
 # A pipeline of four microbatches over two stages beside a row axis of four
 # shards (data2 x fsdp2 on the eight devices) needs a multiple of sixteen
 # rows, so each microbatch takes a share of every device's.
 PIPELINED_ROWS = 16
 
 
-def loss_and_grads(objective, spec, variables, batch, devices=None, microbatches=None):
-    """The objective's loss, metrics and gradients on `spec`'s mesh over
-    `devices` (every device by default), with the pipeline's schedule of
-    `microbatches` in context the way the trainer's compiled step puts it
-    there (`stepping`'s, at one batch)."""
-    return stepping(objective, spec, variables, devices, microbatches)(batch)
-
-
 def stepping(objective, spec, variables, devices=None, microbatches=None):
-    """A batch's loss, metrics and gradients (`loss_and_grads`'), the objective's variables placed on `spec`'s
+    """A batch's loss, metrics and gradients on `spec`'s mesh over `devices` (every device by default), with
+    the pipeline's schedule of `microbatches` in context the way the trainer's compiled step puts it there,
+    the objective's variables placed on `spec`'s
     mesh once and its step compiled once for every batch of one shape, the batch its argument: a check's
     draws each one call, where each draw placed, traced and compiled its step anew (rows 10147, 10162: a
     pipelined arm's eight draws, 864 s of a CI task)."""
@@ -631,6 +639,41 @@ def stepping(objective, spec, variables, devices=None, microbatches=None):
                 jax.tree.map(np.asarray, grads))
 
     return run
+
+
+def stepped(objective, variables, spec, *, microbatches=None, devices=None, wide: bool = False):
+    """A check-1 arm of `objective`'s step on `spec`'s mesh over `devices` (`stepping`): a draw's token rows
+    to its loss and gradients, its variables placed and its step compiled at its first draw in the context
+    the check calls it in (a truth's x64), and called as given at every draw after; the loss a float64 where
+    `wide` (a float64 truth's), else a float32."""
+    held = []
+
+    @as_given
+    def step(text):
+        if not held:
+            held.append(stepping(objective, spec, variables, devices, microbatches))
+        loss, _, grads = held[0]({"text": text})
+        return (np.float64 if wide else np.float32)(loss), grads
+
+    return step
+
+
+def stepped_twin(model, variables, seq_len: int, *, spec=None, unroll: bool = False):
+    """`stepped`'s float64 truth: `model`'s float64 twin over `variables` widened (`float64_held`), its step
+    over `seq_len` tokens in float64 on the host's CPU, which every lane keeps for float64 (no accelerator's
+    emulated float64): on its one device, or on `spec`'s mesh over the host's devices where the model needs
+    one (an exchange dispatch's expert axis), the stack a layer at a time where `unroll` (`unrolled`)."""
+    with jax.enable_x64(new_val=True):
+        twin, wide = model.clone(dtype=jnp.float64), float64_held(variables)
+    devices = jax.devices("cpu") if spec else jax.devices("cpu")[:1]
+    truth = stepped(LMObjective(twin, seq_len), wide, spec or MeshSpec(), devices=devices, wide=True)
+    return unrolled(truth) if unroll else truth
+
+
+def token_rows_draw(rows: int, length: int, salt: int):
+    """A check-1 draw of `rows` token rows `length` long below `VOCAB`, each seed's its own under `salt`."""
+    return lambda seed: (np.random.default_rng([salt, seed]).integers(0, VOCAB, size=(rows, length))
+                         .astype(np.int32),)
 
 
 def layer_states(model, variables, ids):
@@ -673,91 +716,86 @@ def token_draw(rows):
     return lambda seed: (token_rows(VOCAB, rows, SEQ_LEN, seed=seed)["text"],)
 
 
+PIPELINE_SEEDS = {"exchange": 32, "scanned": 16, "bf16": 8, "stage4": 16, "stage2_sequence2": 8}
+"""Each pipeline cell's declared draws of token rows for check 1 against its plain step's (`assert_as_exact`),
+sized by `seeds_for` paired with the plain step on the CPU, which every lane keeps for float64."""
+
+
 @mesh_lane
 def test_a_pipeline_trains_an_exchange_dispatch():
     """Experts traded over the expert axis inside two stages, against the same
     exchange unpipelined: the dispatch's kernels, read as stored when nothing
     differentiates them, are widened for a pipeline, whose stages trace the
-    dispatch inside their own manual axes."""
+    dispatch inside their own manual axes. Its loss and gradients are on par with the unpipelined step's
+    against the plain layout's float64 twin (check 1)."""
     model = tiny(mixture={"experts": 4, "top_k": 2, "dispatch": "exchange"})
-    objective = LMObjective(model, SEQ_LEN)
     variables = nn.unbox(model.init(jax.random.key(0), jnp.ones((1, SEQ_LEN), jnp.int32)))
-    batch = token_batch(PIPELINED_ROWS)
-
-    loss, _, grads = loss_and_grads(objective, MeshSpec(expert=2, fsdp=2), variables, batch)
-    piped, _, piped_grads = loss_and_grads(
-        objective, MeshSpec(expert=2, stage=2), variables, batch, microbatches=4)
-
-    assert abs(loss - piped) < 1e-5, (loss, piped)
-    difference = largest_difference(grads, piped_grads)
-    assert difference < 1e-5, f"max |gradient difference| {difference:.3e}"
+    objective = LMObjective(model, SEQ_LEN)
+    assert_as_exact(stepped(objective, variables, MeshSpec(expert=2, stage=2), microbatches=4),
+                    stepped(objective, variables, MeshSpec(expert=2, fsdp=2)),
+                    token_rows_draw(PIPELINED_ROWS, SEQ_LEN + 1, 0xE7C), "an exchange dispatch piped",
+                    seeds=PIPELINE_SEEDS["exchange"],
+                    truth_fn=stepped_twin(model, variables, SEQ_LEN, spec=MeshSpec(expert=2, fsdp=2)))
 
 
 @pytest.mark.usefixtures("scanned_stacks")
 @mesh_lane
 def test_a_scanned_pipeline_has_the_loss_and_gradient_of_the_plain_loop():
     """Stages of two like layers scan inside the pipeline; the loss and the
-    gradients hold to the plain loop's. Largest observed differences on
-    CPU: loss 0.0, gradients 1.6e-07 on leaves of order 0.2."""
-    variables = nn.unbox(tiny().init(jax.random.key(0), jnp.ones((1, SEQ_LEN), jnp.int32)))
-    batch = token_batch()
-
-    loss, _, grads = unrolled(loss_and_grads)(LMObjective(tiny(), SEQ_LEN), MeshSpec(fsdp=4), variables,
-                                              batch)
-    piped, _, piped_grads = loss_and_grads(
-        LMObjective(tiny(), SEQ_LEN),
-        MeshSpec(fsdp=2, stage=2), variables, batch, microbatches=2)
-
-    assert abs(loss - piped) < 1e-5, (loss, piped)
-    difference = largest_difference(grads, piped_grads)
-    assert difference < 1e-5, f"max |gradient difference| {difference:.3e}"
+    gradients are on par with the plain loop's against its float64 twin (check 1)."""
+    model = tiny()
+    variables = nn.unbox(model.init(jax.random.key(0), jnp.ones((1, SEQ_LEN), jnp.int32)))
+    objective = LMObjective(model, SEQ_LEN)
+    assert_as_exact(stepped(objective, variables, MeshSpec(fsdp=2, stage=2), microbatches=2),
+                    unrolled(stepped(objective, variables, MeshSpec(fsdp=4))),
+                    token_rows_draw(BATCH, SEQ_LEN + 1, 0x5CA), "a scanned pipeline",
+                    seeds=PIPELINE_SEEDS["scanned"],
+                    truth_fn=stepped_twin(model, variables, SEQ_LEN, unroll=True))
 
 
 @attending("xla")
 @mesh_lane
 def test_a_pipeline_under_a_bf16_policy_trains_the_loss_of_the_plain_loop():
     """The stages hand the residual stream on in the dtype it settles in, so
-    a bf16 policy pipelines as it scans: the loss within bf16 rounding of
-    the plain loop's and every gradient finite. Observed loss difference on
-    CPU: 3.4e-04 on a loss of order 5."""
+    a bf16 policy pipelines as it scans: its loss and gradients on par with the plain loop's against its
+    float64 twin (check 1), every gradient finite."""
     model = bf16()
     variables = nn.unbox(model.init(jax.random.key(0), jnp.ones((1, SEQ_LEN), jnp.int32)))
-    batch = token_batch(PIPELINED_ROWS)
-
-    loss, _, _ = unrolled(loss_and_grads)(LMObjective(model, SEQ_LEN), MeshSpec(fsdp=4), variables, batch)
-    piped, _, piped_grads = loss_and_grads(
-        LMObjective(model, SEQ_LEN), MeshSpec(fsdp=2, stage=2), variables, batch, microbatches=4)
-
-    assert abs(loss - piped) < 1e-2 * max(1.0, abs(loss)), (loss, piped)
-    assert all(np.isfinite(leaf).all() for leaf in jax.tree.leaves(piped_grads))
+    objective = LMObjective(model, SEQ_LEN)
+    piped = stepped(objective, variables, MeshSpec(fsdp=2, stage=2), microbatches=4)
+    draw = token_rows_draw(PIPELINED_ROWS, SEQ_LEN + 1, 0xBF1)
+    assert_as_exact(piped, unrolled(stepped(objective, variables, MeshSpec(fsdp=4))), draw,
+                    "a pipeline under a bf16 policy", seeds=PIPELINE_SEEDS["bf16"],
+                    truth_fn=stepped_twin(model, variables, SEQ_LEN, unroll=True))
+    assert all(np.isfinite(leaf).all() for leaf in jax.tree.leaves(piped(*draw(0))[1]))
 
 
 @pytest.mark.mesh(devices=4)
-@pytest.mark.parametrize("spec", [MeshSpec(stage=4), MeshSpec(stage=2, sequence=2)],
+@pytest.mark.parametrize(("spec", "cell"), [(MeshSpec(stage=4), "stage4"),
+                                            (MeshSpec(stage=2, sequence=2), "stage2_sequence2")],
                          ids=["stage4", "stage2_sequence2"])
-def test_a_pipeline_whose_rows_no_axis_splits_computes_the_whole_stacks_step(spec):
+def test_a_pipeline_whose_rows_no_axis_splits_computes_the_whole_stacks_step(spec, cell):
     """On four devices, four stages, or two beside a sequence axis of two,
     leave no mesh axis for the rows: every device holds all eight, so any
     microbatch count that divides them takes a share of every device's
-    rows, and the pipeline runs. The refusal of microbatches that miss a
+    rows, and the pipeline runs, its loss and gradients on par with the whole stack's step against its
+    float64 twin (check 1). The refusal of microbatches that miss a
     device read the first axis of the rows' spec, which is empty there, and
     raised IndexError instead (layout_parity's stage4 and stage2_sequence2
     rows on four GPUs; eight devices put the rest on data and never showed
-    it). Largest observed differences on CPU: loss 0.0, gradients 1.4e-07
-    on leaves of order 0.1."""
+    it)."""
     model = tiny(max_seq_len=16)
     variables = nn.unbox(model.init(jax.random.key(0), jnp.ones((1, 16), jnp.int32)))
-    rng = np.random.default_rng(0)
-    batch = {"text": rng.integers(0, VOCAB, size=(BATCH, 17)).astype(np.int32)}
     objective, four = LMObjective(model, 16), jax.devices()[:4]
+    assert_as_exact(stepped(objective, variables, spec, microbatches=4, devices=four),
+                    stepped(objective, variables, MeshSpec(), devices=four),
+                    token_rows_draw(BATCH, 17, 0x57A), f"a pipeline over {cell}", seeds=PIPELINE_SEEDS[cell],
+                    truth_fn=stepped_twin(model, variables, 16))
 
-    loss, _, grads = loss_and_grads(objective, MeshSpec(), variables, batch, four)
-    piped, _, piped_grads = loss_and_grads(objective, spec, variables, batch, four, microbatches=4)
 
-    assert abs(loss - piped) < 1e-5, (loss, piped)
-    difference = largest_difference(grads, piped_grads)
-    assert difference < 1e-5, f"max |gradient difference| {difference:.3e}"
-
+GLM5_SCAN_SEEDS = 8
+"""GLM-5-Next's scanned forward's declared draws of tokens for check 1 against the unrolled one's, sized by
+`seeds_for` paired with the unrolled forward on the CPU."""
 
 FUSED_DELTA_STACK = {"layer_types": ("linear_attention",) * 4, "kinds": {
     "linear_attention": {"mixer": {"class": "gated_delta_net", "fields": {
@@ -779,30 +817,11 @@ def test_a_pipeline_of_delta_nets_split_over_the_sequence_leaves_the_stage_axis_
 
     model = tiny(max_seq_len=16, **FUSED_DELTA_STACK)
     variables = nn.unbox(model.init(jax.random.key(0), jnp.ones((1, 16), jnp.int32)))
-    four = jax.devices()[:4]
-    with jax.enable_x64(new_val=True):
-        twin, wide = tiny(max_seq_len=16, dtype=jnp.float64, **FUSED_DELTA_STACK), float64_held(variables)
-
-    def stepped(model, variables, spec, microbatches=None, devices=four):
-        # Each arm placed and compiled on its own mesh at its first draw, in the context the check calls it
-        # in (the truth's x64), and called as given at every draw after (`stepping` sets its mesh).
-        held = []
-
-        @as_given
-        def step(text):
-            if not held:
-                held.append(stepping(LMObjective(model, 16), spec, variables, devices, microbatches))
-            loss, _, grads = held[0]({"text": text})
-            return np.float32(loss) if model is not twin else np.float64(loss), grads
-
-        return step
-
-    def draw(seed):
-        return (np.random.default_rng([0x5EA, seed]).integers(0, VOCAB, size=(BATCH, 17)).astype(np.int32),)
-
-    piped = stepped(model, variables, MeshSpec(stage=2, sequence=2), 4)
-    plain = stepped(model, variables, MeshSpec())
-    truth = stepped(twin, wide, MeshSpec(), devices=jax.devices("cpu")[:1])
+    four, objective = jax.devices()[:4], LMObjective(model, 16)
+    draw = token_rows_draw(BATCH, 17, 0x5EA)
+    piped = stepped(objective, variables, MeshSpec(stage=2, sequence=2), microbatches=4, devices=four)
+    plain = stepped(objective, variables, MeshSpec(), devices=four)
+    truth = stepped_twin(model, variables, 16)
     label = "delta nets piped over the sequence"
     with nn.logical_axis_rules((("activation_heads", "stage"), *DEFAULT_RULES)):
         # The draws its paired verdict needs, sized as it judges them (`seeds_for`): the fewest a site takes
@@ -820,12 +839,25 @@ def test_a_scanned_glm5_next_computes_its_unrolled_forward():
     scalar view (ynnpack/subgraph/dot.cc:613-636, fixed in XNNPACK 0e7357e2):
     with the chunk loop's zero state fused there, the scan was off by 8.7,
     10.1 or NaN in about 60% of compilations (row 1701). Dew's zero state now
-    reaches the loop materialized: 96 compilations ran right (jsf-1701)."""
+    reaches the loop materialized: 96 compilations ran right (jsf-1701). The scanned logits are on par
+    with the unrolled ones over drawn tokens against the model's float64 twin's (check 1)."""
     loaded = Pretrained.load(FIXTURES / "glm5-next-tiny", dtype="float32", param_dtype="float32")
-    tokens = (jnp.arange(24, dtype=jnp.int32).reshape(2, 12) * 7) % 31 + 1
-    plain = np.asarray(unrolled(jax.jit(loaded.model.apply))(loaded.variables, tokens), np.float64)
-    got = np.asarray(jax.jit(loaded.model.apply)(loaded.variables, tokens), np.float64)
-    assert np.abs(got - plain).max() <= 1e-4 * np.abs(plain).max()
+    model, variables = loaded.model, loaded.variables
+    with jax.enable_x64(new_val=True):
+        twin, wide = model.clone(dtype=jnp.float64), float64_held(variables)
+    forward = unrolled(jax.jit(twin.apply))
+
+    @as_given
+    def truth(tokens):
+        with jax.enable_x64(new_val=True), jax.default_device(jax.devices("cpu")[0]):
+            return np.asarray(forward(wide, tokens))
+
+    def draw(seed):
+        return (np.random.default_rng([0x615, seed]).integers(1, 32, (2, 12)).astype(np.int32),)
+
+    scanned, plain = jax.jit(model.apply), unrolled(jax.jit(model.apply))
+    assert_as_exact(lambda tokens: scanned(variables, tokens), lambda tokens: plain(variables, tokens), draw,
+                    "GLM-5-Next's scanned forward", seeds=GLM5_SCAN_SEEDS, truth_fn=truth)
 
 
 @attending("reference")

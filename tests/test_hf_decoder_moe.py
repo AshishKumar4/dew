@@ -13,10 +13,10 @@ import pytest
 from flax import linen as nn
 from flax.traverse_util import flatten_dict
 from interop_support import fixture_ids, transformers_arms, transformers_model
-from model_support import attending, flat_tree, prediction_logits, stepped_outputs, unrolled
+from model_support import attending, flat_tree, prediction_logits, unrolled
 from one_draw import assert_as_exact_as_the_reference
-from reference_error import assert_as_exact, declared_seeds, indexed_recording, recording, widened
-from test_hf_decoders import fixture_config, fp32_decoder, recorded_logit_difference
+from reference_error import assert_as_exact, recording
+from test_hf_decoders import causal_logits, fixture_config, fp32_decoder
 
 from dew.interop import Pretrained, PretrainedDecoder
 from dew.interop.codecs import dequantize_mxfp4, quantize_mxfp4
@@ -26,83 +26,27 @@ from dew.quantization import packed_values
 FIXTURES = Path(__file__).resolve().parent / "fixtures" / "hf"
 
 
-RECORDED = ('minimax-m2-tiny', 'minimax-m2-fp8-tiny')
-"""The routed decoders whose reference is transformers 5.18.0, past the suite's release (MiniMax-M2's
-rotary fix, tools/reference_releases.py), so the test cannot run it: each one's logits recorded over
-check 1's seeds in its recorded_logits.npz (tools/hf_reference.py `--minimax-m2-recording`), whose
-declared count it reads. transformers 5.17.0 reads every other one as its recorder did, in the test."""
-
-ROUTED_SEEDS = 8
-"""Each in-test routed decoder's declared draws of ids against transformers' logits (check 1), whole,
-prefilled and stepped through the cache, and left-padded, sized by `seeds_for` paired with Dew's logits
-on the CPU."""
-
-
-def assert_routed(name: str, ours, label: str, leaf: str = 'logits', *, wide=None, prefill: int | None = None,
-                  **fields) -> None:
-    """Check 1 of `ours(model, variables)`, Dew's fp32 function of a draw's ids (`fixture_ids`), against
-    transformers' logits over them, the padded rows' `fields` beside them (their `attention_mask`, which
-    pads the ids with 0, and `position_ids`) at the mask's valid places: run in the test from its float64
-    twin, or for a `RECORDED` decoder its recording's `leaf`, the truth Dew's `wide` (by default `ours`)
-    run in float64 and held to the recording's sketch (`indexed_recording`). With `prefill`, `ours`
-    decodes through its cache and transformers' logits are read at the shapes its steps compute
-    (`stepped_outputs`: the prefill's from one forward over it, each later id's from one over the ids up
-    to it; ledger 1543), the float64 truth one forward over the whole row."""
-    import torch
-
-    directory = FIXTURES / name
-    model, variables = fp32_decoder(directory)
-    draw = fixture_ids(directory)
-    if name in RECORDED:
-        path = directory / 'recorded_logits.npz'
-        seeds = declared_seeds(path)['logits']
-        # A cached decode's reference is the recording's at the shapes its steps compute.
-        leaf = leaf if prefill is None else 'stepped_logits'
-        fp32 = ours(model, variables)
-        wide = (wide or ours)(model.clone(dtype=jnp.float64), widened(variables))
-        recorded, reference, truth = indexed_recording(
-            recording(path), 'logits', seeds, leaves=(leaf,), truth_fn=lambda inputs: {leaf: wide(
-                inputs['input_ids'])}, inputs_of=lambda seed: {'input_ids': draw(seed)[0]})
-        assert_as_exact(lambda index, inputs: {leaf: fp32(inputs['input_ids'])}, reference, recorded, label,
-                        seeds=seeds, truth_fn=truth)
-        return
-    tensors = {key: torch.from_numpy(value) for key, value in fields.items()}
-    valid = tensors.get('attention_mask')
-
-    def read(model, ids):
-        if valid is None:
-            return model(ids, use_cache=False).logits
-        return model(torch.where(valid, ids, 0), **tensors, use_cache=False).logits[valid]
-
-    def stepped(model, ids):
-        return torch.from_numpy(np.asarray(stepped_outputs(
-            lambda length: read(model, ids[:, :length]).numpy(), ids.shape[1], prefill)))
-
-    reference, _ = transformers_arms(transformers_model(directory), read if prefill is None else stepped)
-    _, truth = transformers_arms(transformers_model(directory), read)
-    assert_as_exact(ours(model, variables), reference, draw, label, seeds=ROUTED_SEEDS, truth_fn=truth)
-
-
-def whole(model, variables):
-    """`model`'s logits over a draw's ids, for `assert_routed`."""
-    return lambda ids: model.apply(variables, ids)
-
-
 # --------------------------------------------------------------------------
 # GPT OSS: attention sinks, biased interleaved experts, YaRN over GQA
 # --------------------------------------------------------------------------
 
 GPT_OSS = FIXTURES / "gpt-oss-tiny"
 
+GPT_OSS_SEEDS = 8
+"""GPT OSS's declared draws of ids against transformers' logits (check 1), sized by `seeds_for` paired with
+Dew's logits on the CPU."""
+
 
 @attending("xla")
 def test_gpt_oss_logits_match_the_reference_implementation():
-    """fp32 parity through xla sink attention: tolerance 1e-4, observed
-    max |logit difference| 2.5e-06 with identical argmax."""
+    """fp32 parity through xla sink attention: Dew's logits over drawn ids in the fixture's shape are on par
+    with transformers' run in the test, against its float64 twin (check 1)."""
     pretrained = Pretrained.load(str(GPT_OSS), dtype="float32")
     model, variables = pretrained.model, pretrained.variables
-    difference = recorded_logit_difference(model, variables, GPT_OSS)
-    assert difference < 1e-4, f"max |logit difference| {difference:.3e}"
+    forward = jax.jit(model.apply)
+    theirs, truth = transformers_arms(transformers_model(GPT_OSS), causal_logits)
+    assert_as_exact(lambda ids: forward(variables, ids), theirs, fixture_ids(GPT_OSS), "GPT OSS's logits",
+                    seeds=GPT_OSS_SEEDS, truth_fn=truth)
     flat = flat_tree(variables["params"])
     assert flat["layers_0.self_attn.sinks"].shape == (4,)
     assert flat["layers_1.mlp.experts.gate_up_proj_bias"].shape == (4, 128)
