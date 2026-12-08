@@ -675,8 +675,8 @@ def _split(producer, values):
         return Refusal('no_base', "the operand's every element is computed, none loaded")
     base = full[0]
     if (stored := programs.dtype_of(base)) != (made := programs.dtype_of(out)):
-        return Refusal('dtype_changes',
-                       f"the producer turns its {stored} base into {made}, which the kernels would multiply in")
+        return Refusal('dtype_changes', f"the producer turns its {stored} base into {made}, which the "
+                                        "kernels would multiply in")
     sides = [var for var in inputs if var is not base]
     given = {var: index for index, var in enumerate(jaxpr.invars)}
     read = {given[var] for var in (base, *sides) if var in given}
