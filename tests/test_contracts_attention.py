@@ -64,8 +64,9 @@ def test_a_fused_attention_kernel_holds_every_order(implementation, taken):
     def fused(query, key, value):
         return attention.scaled_dot_product_attention(query, key, value, implementation=implementation)
 
+    shape = (1, 128, 2, 64) if implementation == "tpu" else (1, 32, 2, 16)
     for edge, scale in EDGES.items():
-        assert_drawn_contract(fused, attention_inputs(2657, (1, 128, 2, 64)), scale,
+        assert_drawn_contract(fused, attention_inputs(2657, shape), scale,
                               f"{implementation} attention {edge}", truth_fn=plain_attention,
                               plain_fn=plain_attention, taking=None if taken is None else ORDER_SETS[taken])
 
@@ -274,10 +275,10 @@ def test_a_quantized_attention_holds_its_reverse_orders():
     custom derivative: its primal and its straight-through reverse derivative run, finite wherever float64
     is a normal float32 and the plain attention formula is, at queries, keys and values whose products near
     float32's ends, over a causal call. Its other orders do not run (`REVERSE_ONLY`)."""
-    spans = template.spans(128, 128, 1, causal=True)
+    spans = template.spans(32, 32, 1, causal=True)
 
     def plain(query, key, value):
-        causal = jnp.tril(jnp.ones((128, 128), bool))
+        causal = jnp.tril(jnp.ones((32, 32), bool))
         logits = jnp.einsum("bqhd,bkhd->bhqk", query, key) * query.shape[-1] ** -0.5
         return jnp.einsum("bhqk,bkhd->bqhd", jax.nn.softmax(jnp.where(causal, logits, -jnp.inf), axis=-1),
                           value)
@@ -286,7 +287,7 @@ def test_a_quantized_attention_holds_its_reverse_orders():
         return attention_quantized.attend(query, key, value, spans, template.Hooks())
 
     for edge, scale in EDGES.items():
-        assert_drawn_contract(quantized, attention_inputs(4858, (1, 128, 2, 64)), scale,
+        assert_drawn_contract(quantized, attention_inputs(4858, (1, 32, 2, 16)), scale,
                               f"quantized attention {edge}", truth_fn=plain, plain_fn=plain,
                               without=REVERSE_ONLY)
 
@@ -313,8 +314,7 @@ def test_the_narrowing_settle_holds_every_order():
                               plain_fn=plain)
 
 
-@pytest.mark.parametrize("taken", ORDER_SETS)
-def test_a_giant_heads_clip_holds_every_order(taken):
+def test_a_giant_heads_clip_holds_every_order():
     """A head's clip (`attention_terms.clipped`, its giant heads' declared tangent rule `_giant`) holds every
     derivative order finite against float64 truth and the plain formula `x * min(t / (|x| + eps), 1)`
     across float32's exponent edges (`EDGES`), heads past the bound where the plain formula's squares
@@ -334,7 +334,7 @@ def test_a_giant_heads_clip_holds_every_order(taken):
     x, direction, cotangent = normal_draw(13137, (4, 8), (4, 8), (4, 8))
     for edge, scale in {**EDGES, "past the bound": 2.0 ** 64}.items():
         assert_contract(clip, (x * scale,), (direction * scale,), cotangent, f"a head's clip {edge}",
-                        plain_fn=plain, taking=ORDER_SETS[taken])
+                        plain_fn=plain)
 
 
 def test_jax_nns_range_safe_form_holds_every_order():

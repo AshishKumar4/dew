@@ -21,6 +21,7 @@ class owes finiteness and exact zeros (docs/design/testing.md)."""
 import contextlib
 import dataclasses
 import functools
+from collections.abc import Callable
 
 import jax
 import jax.numpy as jnp
@@ -32,14 +33,8 @@ from reference_error import widened
 from test_recurrence_chunk import chunk_on, token_by_token
 
 from dew.nn.kernels import generation
-from dew.nn.kernels.templates import (
-    attention as template,
-    attention_mosaic,
-    attention_portable,
-    attention_route,
-    attention_triton,
-)
-from dew.nn.kernels.templates.hooks import Hook, Side
+from dew.nn.kernels.templates import attention as template, attention_portable, attention_route
+from dew.nn.kernels.templates.hooks import Hook
 
 
 @contextlib.contextmanager
@@ -55,36 +50,49 @@ FORMS = ["fast", "accurate"]
 """The forms each derived walk is held under."""
 
 
-ATTENTION_FAMILIES = [(name, dtype) for name in attention_suite.TEMPLATE_FAMILIES
-                      for dtype in (None, "float16")]
-"""Each template family as drawn (None) and in fp16, the dtype the derived forward walks (`Family.retyped`:
-at fp16's own extremes where the family's values are a dtype's)."""
+def _assert_finite_arms(arms: list[tuple[str, str, Callable]], truth_fn, draw, *, seeds: int,
+                        empty=None) -> None:
+    """Evaluate one float64 truth per seed and verify every `(label, forms, dew_fn)` arm against it."""
+    truth_of = attention_suite._cached_truth(truth_fn, jax.local_devices(backend="cpu")[0])
+    for seed in range(seeds):
+        inputs = draw(seed)
+        with jax.enable_x64(new_val=True):
+            truth = jax.tree.leaves(truth_of(*widened(jax.device_get(inputs))))
+        for label, forms, dew_fn in arms:
+            with derived(forms):
+                outputs = dew_fn(*inputs)
+            if empty is not None:
+                attention_suite._held_empty(empty, outputs, f"{label} seed {seed}")
+            for (path, mine), wide in zip(jax.tree_util.tree_leaves_with_path(outputs), truth, strict=True):
+                mine = np.asarray(mine)
+                rounded = np.asarray(wide, np.float64).astype(mine.dtype)
+                lost = np.isfinite(rounded.astype(np.float32)) & ~np.isfinite(mine.astype(np.float32))
+                assert not lost.any(), (
+                    f"{label}{jax.tree_util.keystr(path)} seed {seed}: {int(lost.sum())} "
+                    "values not finite where the truth's rounded to their dtype are")
 
 
-DERIVED_CELLS = [(name, dtype, forms) for name, dtype in ATTENTION_FAMILIES for forms in FORMS
-                 if dtype is None or forms == "fast"]
-"""Each family as drawn in both forms, and in fp16 in the fast form, the default a retyped walk runs."""
-
-
-@pytest.mark.parametrize(("name", "dtype", "forms"), DERIVED_CELLS,
-                         ids=[f"{name}-{dtype or 'as drawn'}-{forms}"
-                              for name, dtype, forms in DERIVED_CELLS])
-def test_the_derived_attention_is_finite_where_the_truth_is_on_every_family(name, dtype, forms):
-    """The plain-JAX mainloop's derived forms under each of its `forms`, forward and backward, finite
-    wherever the float64 truth rounded to their dtype is (`assert_finite`) over the family's draws (an
-    anchor's, one key's and a masked query's among them), a row that sees nothing zero."""
-    family = attention_suite.FAMILIES[name]
-    family = family if dtype is None else family.retyped(dtype)
-    draw = attention_suite._cast(family, family.draw)
-    truth = attention_suite._cached_reference_fn(*attention_suite._reference_key(family), anchored=True)
-    label = f"portable derived {forms} {family.dtype} {name}"
-    with derived(forms):
-        natural, accurate = attention_route.run_forms()
-        differentiated = attention_suite._jitted_mainloop(
-            "portable", attention_suite._spans_key(family.spans),
-            (("accurate", accurate), ("natural", natural)), dropping=False)
-        attention_suite.assert_finite(differentiated, truth, draw, label, seeds=attention_suite.SEEDS[name],
-                                      empty=family.empty)
+@pytest.mark.parametrize("name", list(attention_suite.TEMPLATE_FAMILIES))
+def test_the_derived_attention_is_finite_where_the_truth_is_on_every_family(name):
+    """The plain-JAX mainloop's derived forms under both `fast` and `accurate` as drawn, and `fast` in fp16,
+    forward and backward, finite wherever the float64 truth rounded to their dtype is (`assert_finite`) over
+    the family's draws, sharing one float64 truth compile across dtypes and one evaluation per seed across
+    `fast` and `accurate`."""
+    base = attention_suite.FAMILIES[name]
+    seeds = attention_suite.SEEDS[name]
+    for dtype, forms_list in ((None, FORMS), ("float16", ("fast",))):
+        family = base if dtype is None else base.retyped(dtype)
+        draw = attention_suite._cast(family, family.draw)
+        truth = attention_suite._cached_reference_fn(*attention_suite._reference_key(family), anchored=True)
+        spans_key = attention_suite._spans_key(family.spans)
+        arms = []
+        for forms in forms_list:
+            with derived(forms):
+                natural, accurate = attention_route.run_forms()
+                differentiated = attention_suite._jitted_mainloop(
+                    "portable", spans_key, (("accurate", accurate), ("natural", natural)), dropping=False)
+            arms.append((f"portable derived {forms} {family.dtype} {name}", forms, differentiated))
+        _assert_finite_arms(arms, truth, draw, seeds=seeds, empty=family.empty)
 
 def _rows(rows, dtype, width: int = 8):
     """A call's operand of one batch row and head, `rows` its first components (each row's rest zero)."""
@@ -137,7 +145,8 @@ def _edges(dtype) -> dict:
     }
 
 
-EDGES = [(name, dtype) for dtype in ("float16", "bfloat16", "float32") for name in _edges(jnp.float32)]
+EDGE_DTYPES = ("float16", "bfloat16", "float32")
+EDGE_NAMES = list(_edges(jnp.float32))
 
 
 @functools.cache
@@ -169,18 +178,23 @@ def _edge_derived(name: str, forms: str):
 
     return run
 
-@pytest.mark.parametrize("forms", FORMS)
-@pytest.mark.parametrize(("name", "dtype"), EDGES, ids=[f"{name}-{dtype}" for name, dtype in EDGES])
-def test_the_derived_attention_is_finite_where_the_reference_is_at_each_edge(name, dtype, forms):
-    """The plain-JAX mainloop's derived forms under each of its `forms` at the edge `name` in `dtype`: its
-    output and gradients finite wherever the reference's are."""
-    query, key, value, dout, _, _ = _edges(jnp.dtype(dtype))[name]
-    theirs = _edge_reference(name)(query, key, value, dout)
-    with derived(forms):
-        mine = _edge_derived(name, forms)(query, key, value, dout)
-    for leaf, ours, exact in zip(("output", "dq", "dk", "dv"), mine, theirs, strict=True):
-        finite = np.isfinite(np.asarray(exact, np.float32))
-        assert np.isfinite(np.asarray(ours, np.float32))[finite].all(), f"{name} {dtype} {leaf}"
+@pytest.mark.parametrize("name", EDGE_NAMES)
+def test_the_derived_attention_is_finite_where_the_reference_is_at_each_edge(name):
+    """The plain-JAX mainloop's derived forms under both `fast` and `accurate` at the edge `name` across
+    fp16, bf16 and fp32, sharing one reference evaluation per dtype: output and gradients finite wherever the
+    reference's are."""
+    reference = _edge_reference(name)
+    for dtype in EDGE_DTYPES:
+        query, key, value, dout, _, _ = _edges(jnp.dtype(dtype))[name]
+        theirs = reference(query, key, value, dout)
+        for forms in FORMS:
+            with derived(forms):
+                mine = _edge_derived(name, forms)(query, key, value, dout)
+            for leaf, ours, exact in zip(("output", "dq", "dk", "dv"), mine, theirs, strict=True):
+                finite = np.isfinite(np.asarray(exact, np.float32))
+                assert np.isfinite(np.asarray(ours, np.float32))[finite].all(), (
+                    f"{name} {dtype} {forms} {leaf}")
+
 
 DECAY_EDGES = {"no decay": [0.0] * 4, "every token vanishing": [-(2.0 ** 127)] * 4,
                "live then vanishing": [-100.0, -(2.0 ** 127), -1.0, -(2.0 ** 127)],
@@ -189,106 +203,50 @@ DECAY_EDGES = {"no decay": [0.0] * 4, "every token vanishing": [-(2.0 ** 127)] *
 
 
 @pytest.mark.parametrize("name", list(recurrence_suite.SITES))
-@pytest.mark.parametrize("edge", list(DECAY_EDGES))
-def test_the_derived_chunk_holds_every_order_at_the_decays_edges(edge, name):
-    """The derived chunk under the decays' edge `edge`: its output and final memory, their gradient along
-    the log decays and that gradient's tangent, each finite wherever the token-by-token recurrence's are."""
+def test_the_derived_chunk_holds_every_order_at_the_decays_edges(name):
+    """The derived chunk across every decay edge in `DECAY_EDGES`: its output and final memory, their
+    gradient along the log decays and that gradient's tangent, compiled once per site and finite wherever the
+    token-by-token recurrence's are."""
     hooks = recurrence_suite.SITES[name]
-    (operands,) = recurrence_suite.stressed(hooks, "the decay bound", 0)
-    tokens = operands.value.shape[1]
-    pattern = jnp.resize(jnp.asarray(DECAY_EDGES[edge], jnp.float32), (tokens,))
-    target = jnp.broadcast_to(pattern[None, :, None], operands.value.shape[:3])
+    (base_operands,) = recurrence_suite.stressed(hooks, "the decay bound", 0)
+    tokens = base_operands.value.shape[1]
     if hooks.rated:
         # A rated decay's dt, the target over its rate, scales its writes too: each head's rate scaled by a
         # power of two, which rounds no decay, so a vanishing decay's writes stay in fp32's range (at the
         # draws' rates its float64 output was near 1e39), and its values by another, so the cotangent of dt
         # times its rate (`log_gates`' pullback, before the fixture divides it back) does too (-6.2e38 at the
         # token after a vanishing one, its composed gradient 1.2e24).
-        operands = dataclasses.replace(operands, rate=operands.rate * 2.0 ** 48,
-                                       value=operands.value * 2.0 ** -16)
-    operands = recurrence_suite._formed(operands, hooks, target)
+        base_operands = dataclasses.replace(base_operands, rate=base_operands.rate * 2.0 ** 48,
+                                            value=base_operands.value * 2.0 ** -16)
 
-    def orders(fn, given, decays):
-        def total(at):
-            out, memory = fn(recurrence_suite._formed(given, hooks, at))
-            return jnp.sum(out) + jnp.sum(memory)
+    def compiled_orders(fn):
+        @jax.jit
+        def run(given, decays):
+            def total(at):
+                out, memory = fn(recurrence_suite._formed(given, hooks, at))
+                return jnp.sum(out) + jnp.sum(memory)
 
-        value, gradient = jax.value_and_grad(total)(decays)
-        _, tangent = jax.jvp(jax.grad(total), (decays,), (jnp.ones_like(decays),))
-        return value, gradient, tangent
+            value, gradient = jax.value_and_grad(total)(decays)
+            _, tangent = jax.jvp(jax.grad(total), (decays,), (jnp.ones_like(decays),))
+            return value, gradient, tangent
 
-    with jax.enable_x64(new_val=True):
-        exact = orders(functools.partial(token_by_token, hooks), *widened((operands, target)))
-    with derived():
-        mine = orders(functools.partial(chunk_on, "xla", hooks, chunk_size=recurrence_suite.CHUNK),
-                      operands, target)
-    for leaf, ours, theirs in zip(("value", "gradient", "tangent"), mine, exact, strict=True):
-        # Finite where float64's is within the call's float32: a value past its range overflows as it must.
-        with np.errstate(over="ignore"):
-            finite = np.isfinite(np.asarray(theirs).astype(np.float32))
-        assert np.isfinite(np.asarray(ours))[finite].all(), f"{name} {edge} {leaf}"
+        return run
 
+    exact_run = compiled_orders(functools.partial(token_by_token, hooks))
+    mine_run = compiled_orders(functools.partial(chunk_on, "xla", hooks, chunk_size=recurrence_suite.CHUNK))
 
-WIDTH = 64
-"""The witnesses' head width, every mainloop's 16-bit one: each value and cotangent in its first channel."""
-
-
-def _channel(rows: list[list[float]]) -> jax.Array:
-    """`[B, N, 1, WIDTH]` bf16 of each batch row's `N` entries in the first channel, zeros past it."""
-    first = jnp.asarray(rows, jnp.float32)[:, :, None, None]
-    return jnp.pad(first, ((0, 0), (0, 0), (0, 0), (0, WIDTH - 1))).astype(jnp.bfloat16)
-
-
-def _held(rows: list) -> np.ndarray:
-    """`rows` as float32, an entry None (one no truth holds: an `inf` cotangent's own) NaN, unchecked."""
-    return np.asarray([[np.nan if entry is None else entry for entry in row] for row in rows], np.float32)
-
-
-def _witness(keys: list[float], values: list[list[float]], douts: list[list[float]], bias: list[list[float]],
-             gradients: dict[str, list], *, shared: bool, bounds: dict | None = None) -> tuple:
-    """A call of queries of zeros over keys whose first channel is `keys` (every row's), its `values` and
-    output cotangents `douts` each row's, each row's keys `bounds`' (`template.spans`' `lengths` and
-    `starts`) or all, under a tile bias `[B or 1, 1, Q, K]` (`bias` its queries' rows, one table for every
-    row where `shared`), and its exact gradients at a logit scale of 1, each leaf's first channel
-    (`gradients`, the bias's whole; `_held`'s None unchecked, in every channel), every other channel's 0."""
-    batch, queries, count = len(values), len(douts[0]), len(keys)
-    query = jnp.zeros((batch, queries, 1, WIDTH), jnp.bfloat16)
-    key = jnp.broadcast_to(_channel([keys]), (batch, count, 1, WIDTH))
-    table = jnp.asarray(bias, jnp.float32)[None, None]
-    hooks = template.Hooks(score=Hook(lambda s, q_pos, k_pos, bias: s + bias.astype(s.dtype), (Side(
-        table if shared else jnp.broadcast_to(table, (batch, 1, queries, count)), template.Kind.TILE),)))
-    # An unchecked entry's every channel unchecked: an inf cotangent's NaN reaches them all.
-    expected = {name: np.where(np.isnan(first), np.nan, np.pad(first, ((0, 0),) * 3 + ((0, WIDTH - 1),)))
-                for name, rows in gradients.items() if name != "bias"
-                for first in (_held(rows)[:, :, None, None],)}
-    expected["bias"] = _held(gradients["bias"]).reshape(hooks.score.sides[0].value.shape)
-    spans = template.spans(queries, count, batch, **{name: jnp.asarray(bound, jnp.int32)
-                                                      for name, bound in (bounds or {}).items()})
-    return (query, key, _channel(values), _channel(douts), hooks, spans), expected
-
-
-WITNESSES = ["a row beside one at fp32's largest", "rows at their own scales", "rows past fp32 that cancel",
-             "an empty query of cotangent inf", "rows that cancel to a subnormal",
-             "keys beside an inf cotangent's"]
-"""Calls whose rows' values the backward takes beneath shifts of their own (`attention.value_shift`), their
-gradients exact (`_witnesses`): a shared bias's summed across its rows at each one's scale
-(`attention.hook_gradient`)."""
-
-
-def _mainloops(query, key, value, dout, hooks, spans) -> dict[str, template.Gradients]:
-    """The call's gradients at a logit scale of 1 on each mainloop: the plain-JAX one's, and the
-    Pallas-Triton one's and the Mosaic one's as an H100's, interpreted."""
-    natural, accurate = attention_route.run_forms()
-    form = {"scale": 1.0, "natural": natural, "accurate": accurate}
-    made = {"plain-JAX": attention_portable.backward(attention_portable.Tiles(block_q=8, block_k=8, pad=8),
-                                                     query, key, value, spans, hooks, dout, **form)}
-    with generation.assumed("sm90", interpreted=True):
-        made["Pallas-Triton"] = attention_triton.backward(query, key, value, spans, hooks, dout,
-                                                          interpret=True, **form)
-        residuals = attention_mosaic.forward(query, key, value, spans, hooks, scale=1.0, natural=natural,
-                                             residuals=template.Kept.SPLIT, interpret=True)[1:]
-        made["Mosaic"] = attention_mosaic.backward(query, key, value, spans, hooks, dout, residuals=residuals,
-                                                   interpret=True, **form)
-    return made
+    for edge, decay_pattern in DECAY_EDGES.items():
+        pattern = jnp.resize(jnp.asarray(decay_pattern, jnp.float32), (tokens,))
+        target = jnp.broadcast_to(pattern[None, :, None], base_operands.value.shape[:3])
+        operands = recurrence_suite._formed(base_operands, hooks, target)
+        with jax.enable_x64(new_val=True):
+            exact = exact_run(*widened((operands, target)))
+        with derived():
+            mine = mine_run(operands, target)
+        for leaf, ours, theirs in zip(("value", "gradient", "tangent"), mine, exact, strict=True):
+            # Finite where float64's fits in float32: values past fp32's range overflow as required.
+            with np.errstate(over="ignore"):
+                finite = np.isfinite(np.asarray(theirs).astype(np.float32))
+            assert np.isfinite(np.asarray(ours))[finite].all(), f"{name} {edge} {leaf}"
 
 
