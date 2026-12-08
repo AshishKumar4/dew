@@ -52,10 +52,12 @@ RELEASES = [
       for site in ("joint", "joint_head", "joint_images")),
     # Where Dew's Gated DeltaNet runs its port, fla's algorithm, the release is held to the same release on
     # fla's own rule on CUDA (sm80 and up, the port's native floor), over the requests parity.npz's joint
-    # site laid out.
-    ReleaseParity("joint fla", joint_release, JOINT / "parity_fla.npz", "joint", JOINT / "requests.json",
-                  every_slot=True, kernels={"attention": "xla", "gated_delta_rule": "fla"},
-                  inputs=JOINT / "parity.npz", cuda=(8, 0)),
+    # site laid out: a GPU tier's case (`gpu`), which a GPU batch selects by its mark.
+    pytest.param(ReleaseParity("joint fla", joint_release, JOINT / "parity_fla.npz", "joint",
+                               JOINT / "requests.json", every_slot=True,
+                               kernels={"attention": "xla", "gated_delta_rule": "fla"},
+                               inputs=JOINT / "parity.npz", cuda=(8, 0)),
+                 marks=pytest.mark.gpu(reason="fla's rule natively on CUDA, sm80 and up"), id="joint fla"),
 ]
 """Every release declared, at every site its engine's recording holds."""
 
