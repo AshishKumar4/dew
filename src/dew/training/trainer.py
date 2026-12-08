@@ -105,7 +105,7 @@ from dew.telemetry.instrumentation import StepFlops
 from dew.telemetry.profile import region
 from dew.telemetry.records import AxisLink, DataRestarted, FitStarted, Record, StepCompiled
 from dew.training import faults, streaming
-from dew.training._candidates import RunShape, Stepping, StepSettings, as_placed, prepared_for
+from dew.training._candidates import RunShape, Stepping, StepSettings, as_placed, owning, prepared_for
 from dew.training._fit import (
     Emptied,
     FitArguments,
@@ -485,11 +485,11 @@ class Trainer(Generic[Loss, Effects]):
         key = self.key if key is None else request_key(key)
         if not self.host_master and jax_core.trace_state_clean():
             # One program of this body (`drawn_once`), kept by the class only over the objective's own
-            # initializer, the one its key states (rows 8985, 9092).
+            # initializer, the one its key states (rows 8985, 9092), never by one owning it (row 16003).
             own = jax.tree.structure(initializer) == jax.tree.structure(self.objective.initializer)
             stated = self._step_key(self.objective, self._compiler) if own else None
             return drawn_once(self._fresh_state, initializer, key, HELD_APART,
-                              kept=stated and (stated, type(self), "fresh"))
+                              kept=stated and not owning(stated) and (stated, type(self), "fresh"))
         return self._fresh_state(initializer, key)
 
     def _fresh_state(self, initializer: Initializer, key: jax.Array) -> TrainState:

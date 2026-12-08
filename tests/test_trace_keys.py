@@ -336,7 +336,7 @@ def test_a_step_keyed_by_an_optimizer_it_holds_keeps_no_trace_past_its_lowering(
     """A step keyed by an Optax transformation given built (a tuple, which its key holds strongly: `Held`)
     keeps no trace once its lowering is let go, so a refit in the same process traces it again: the kept
     key would keep the transformation, and every array its functions own (its `init`'s, which the step's
-    trace never names), alive past its trainer (`_candidates._owning`)."""
+    trace never names), alive past its trainer (`_candidates.owning`)."""
     import jax.numpy as jnp
     import optax
 
@@ -364,6 +364,43 @@ def test_a_step_keyed_by_an_optimizer_it_holds_keeps_no_trace_past_its_lowering(
         _candidates.forget_unplanned(
             [kept.candidate.lowered for kept in list(_candidates._CANDIDATES.values())], None)
     assert (traced[0] > 0, traced[1] > 0) == (True, True), traced
+
+
+@pytest.mark.mesh(devices=4)
+def test_a_fresh_state_drawn_for_an_optimizer_it_holds_keeps_none_of_it():
+    """A trainer's fresh state, drawn once for its step key (`drawn_once`), is kept by no key holding an
+    Optax transformation given built (a tuple: row 16003): once its trainer goes, nothing the
+    transformation's functions own outlives it, where a draw kept under that key held them while kept."""
+    import gc
+    import weakref
+
+    import optax
+
+    from dew.training import Trainer
+
+    class Owned:
+        """What the transformation's `init` owns, which no trace names."""
+
+    class Init:
+        """An Optax `init` owning an object."""
+
+        def __init__(self):
+            self.owned = Owned()
+
+        def __call__(self, params):
+            return optax.EmptyState()
+
+    def update(updates, state, params=None):
+        return updates, state
+
+    init = Init()
+    gone = weakref.ref(init.owned)
+    trainer = Trainer(LMObjective(tiny(max_seq_len=16), 16), optax.GradientTransformation(init, update),
+                      key=jax.random.key(0))
+    trainer.initial_state()
+    del trainer, init
+    gc.collect()
+    assert gone() is None
 
 
 def walk_programs(jaxpr) -> list:

@@ -266,25 +266,26 @@ def _dropped(key: Hashable, *, lowerable: bool = False) -> None:
     if not keys:
         _BY_PROGRAM.pop(program, None)
     _BY_LOWERING.pop(id(candidate.lowered), None)
-    if lowerable and traced is not None and not _owning(key):
+    if lowerable and traced is not None and not owning(key):
         _LOWERABLE[key] = (dataclasses.replace(candidate, program=None),
                            traced._replace(traced=_detached(traced.traced)))
         while len(_LOWERABLE) > KEPT_CANDIDATES:
             _LOWERABLE.popitem(last=False)
 
 
-def _owning(key: Hashable) -> bool:
+def owning(key: Hashable) -> bool:
     """Whether `key` holds an object strongly (`Held`, of one no weak reference takes: an Optax
     transformation given built, a tuple), whose functions may own device arrays its step's trace never
-    names (its `init`'s): kept past its step's release (`_LOWERABLE`), the key would keep them alive past
-    their trainer, so a step so keyed leaves no trace."""
+    names (its `init`'s): kept past its step's release (`_LOWERABLE`) or its trainer's (a fresh state's
+    draw, `Trainer.initial_state`, row 16003), the key would keep them alive past their trainer, so
+    nothing so keyed is kept past either."""
     if isinstance(key, Held):
         try:
             weakref.ref(key.value)
         except TypeError:
             return key.value is not None
         return False
-    return isinstance(key, tuple) and any(map(_owning, key))
+    return isinstance(key, tuple) and any(map(owning, key))
 
 
 def _detached(traced: jax.stages.Traced) -> jax.stages.Traced:
