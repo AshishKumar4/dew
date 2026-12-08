@@ -1475,7 +1475,7 @@ def resident(model: nn.Module, variables: Variables, *, split: bool = False) -> 
     call (row 14219: 47 concatenates a step at `LM_HYBRID`'s first eight layers). A host store's runs stack
     on the host, and the devices hold the one copy placed. A borrowed store already on the devices (a jitted
     init's) keeps every array its caller holds: its runs' banks are the returned store's own, beside the rows
-    they stack, a copy that each scanned step otherwise made and dropped again (row 14305, M-IG-32: 3.26
+    they stack, a copy that each scanned step otherwise made and dropped again (row 14305: 3.26
     times the step, its concatenates of every run 5.8 ms of each Qwen3-30B-A3B-layer step), no more memory
     than one such step held, now held as long as the returned store (a task's `placed`); its other leaves
     are read where they lie. A server reloaded with a caller's layers stacks banks of its own

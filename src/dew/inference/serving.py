@@ -626,10 +626,10 @@ def _unserved_modes(model: nn.Module, *, paged: bool = False, chunked: bool = Fa
 PAGE_SIZE = 64
 """The slots a page holds where a server's requests share prompts and neither its caller nor the model's
 layout names a page size (`Server.from_task`'s 'shared'). A served GRPO batch of 8 prompts x 8 samples at
-Qwen3-0.6B's config on a GH200 (M-IG-11, 64 new tokens, medians of 5 rounds, each arm alone): pages of 64
+Qwen3-0.6B's config on a GH200 (64 new tokens, medians of 5 rounds, each arm alone): pages of 64
 took 0.453 s at 512-token prompts and 0.615 s at 2048 against a dense cache's 0.439 and 1.154, and pages of
 16 0.509 and 0.703. Over prompts no two of which share, pages of 64 drew 13 to 21% fewer output tokens a
-second than whole rows on an A100 at that config, 256- and 512-token prompts at 32 to 128 slots (M-IG-12);
+second than whole rows on an A100 at that config, 256- and 512-token prompts at 32 to 128 slots;
 a server pages by itself from `SHARED_PAGES_FROM`, or where its caller or the model's layout says so."""
 
 
@@ -2061,8 +2061,8 @@ SHARED_PAGES_FROM = 2048
 """The row capacity from which a server pages its rows by itself (`PagedKV.shared`), where neither its
 caller (a stated prefix cache or host pages) nor the model's layout chooses pages (`_measured`): its
 measured workload's crossover. A GH200 serving Qwen3-0.6B's groups of 8 samples a prompt took 0.453 s paged
-against 0.439 s whole at 512-token prompts and 0.615 s against 1.154 s at 2048 (M-IG-11, row 7420); over
-prompts no two of which share (M-IG-12, an A100 and a GH200), pages of 64 drew 13-30% fewer output tokens a
+against 0.439 s whole at 512-token prompts and 0.615 s against 1.154 s at 2048 (row 7420); over
+prompts no two of which share (an A100 and a GH200), pages of 64 drew 13-30% fewer output tokens a
 second at 256-512, and at 2048 the GH200 +1.1/+8.3/-3.2% at 32/64/128 slots, the A100 -11.0/-4.4% at 32/64.
 A heuristic of that workload: matched sweeps by device, concurrency, context and sharing would place it
 better."""
