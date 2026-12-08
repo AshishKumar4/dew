@@ -405,6 +405,25 @@ def _layer(x, w):
     return jnp.tanh(x @ w) + x
 
 
+def test_a_programs_range_proofs_read_for_some_values_are_its_whole_walks_for_them():
+    """The range proofs a program's windows read (`fusion.proven_ranges` over their values alone, the walk's
+    slice of what they read) are the whole walk's for those values: a softmax's normalized weights (a
+    proof the walk carries across its max, exponential and sum), a value beside it and an output, each
+    sliced apart."""
+    from dew.algebra import fusion
+
+    def program(x, y):
+        weights = jnp.exp(x - jnp.max(x, axis=-1, keepdims=True))
+        normalized = weights / jnp.sum(weights, axis=-1, keepdims=True)
+        return normalized * 2.0, jnp.tanh(y) * 3.0
+
+    closed = jax.make_jaxpr(program)(*rows(3, (4, 8), (4, 8)))
+    held, apart = terms.proven(closed)
+    for target in [equation.outvars[0] for equation in closed.eqns] + list(closed.outvars):
+        sliced_held, sliced_apart = fusion.proven_ranges(closed, {target})
+        assert (sliced_held[target], sliced_apart[target]) == (held[target], apart[target]), target
+
+
 def test_a_body_shared_by_its_call_sites_stays_shared():
     """A model calling one jitted layer eight times, nothing to rewrite: with the pass on the model compiles
     as many programs as it does with the pass off (`dew.telemetry.compiles`), so a model's layers lower and

@@ -47,7 +47,7 @@ import contextlib
 import contextvars
 import dataclasses
 import weakref
-from collections.abc import Callable, Hashable, Iterator, Sequence
+from collections.abc import Callable, Collection, Hashable, Iterator, Sequence
 from typing import TYPE_CHECKING, NamedTuple
 
 import jax
@@ -304,14 +304,19 @@ def _analysis_of(jaxpr: jcore.Jaxpr) -> _BodyAnalysis:
     return _BodyAnalysis() if scope is None else scope.of(jaxpr.jaxpr)
 
 
-def proven_ranges(jaxpr: jcore.Jaxpr) -> _Ranges:
-    """Range proofs with all body constants treated as formal inputs, never read from a rung's values."""
+def proven_ranges(jaxpr: jcore.Jaxpr, targets: Collection[jcore.Var] | None = None) -> _Ranges:
+    """Range proofs with all body constants treated as formal inputs, never read from a rung's values: of
+    every value, or with `targets` of those values and what they read alone (`terms.proven`'s slice, each
+    value's facts its operands', so a target's are the whole walk's), where a fit holds no whole walk of the
+    program already (a step's windows read a few hundred of its thousands of values)."""
     from dew.algebra import terms
 
     if _FIT.get() is None:
-        return terms.proven(jaxpr)
+        return terms.proven(jaxpr, targets=None if targets is None else list(targets))
     analysis = _analysis_of(jaxpr)
     if analysis.ranges is None:
+        if targets is not None:
+            return terms.proven(jaxpr, targets=list(targets))
         analysis.ranges = terms.proven(jaxpr)
     return analysis.ranges
 
