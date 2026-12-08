@@ -102,8 +102,8 @@ def test_a_scanned_decoders_gradient_stacks_no_copy_of_a_layers_weight():
     dense product (`gemm.gemm`): its forward scan reads each layer's weights a step at a time and its
     reverse pass reads them as the scan holds them, no stacked output of any scan a copy of a stacked weight.
     A dense matrix given its one group outside the launch's derivative (`w[None]`) was a value the step made,
-    which the derivative kept: the scan stacked a grouped copy of every layer's weights, 6.6 GiB of a cold
-    Qwen3.5-4B start's peak on a GH200 (row 14192)."""
+    which the derivative kept: the scan stacked a grouped copy of every layer's weights, a large share of a
+    cold Qwen3.5-4B start's peak on a GH200 (row 14192)."""
     jaxpr, routes = _decoder_gradient()
     launched = [route for route in routes if route.choice == generation.Choice.GROUPED_MATMUL]
     assert any(route.kernel != "xla" for route in launched), routes

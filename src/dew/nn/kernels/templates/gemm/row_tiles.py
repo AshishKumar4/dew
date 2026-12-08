@@ -85,7 +85,7 @@ class GroupInfo:
         `rows` long: cp.async's, a TPU core's; a tile's at least and whole `unit`s, `mosaic_gpu._walked_rows`
         extending a shorter one), the tile's window of rows (`block_start`) ends within them, its group's rows
         where they were (`actual_start`, `actual_end`), so the operand is read where it lies rather than
-        copied a tile longer (row 14309: an A100's 8-group 4096 x 2048 x 768 forward copied its 16 MiB of
+        copied a tile longer (row 14309: an A100's 8-group 4096 x 2048 x 768 forward copied its
         rows)."""
         if rows is not None and (rows < tile or rows % unit):
             raise ValueError(f"a {tile}-row tile's window within {rows} rows takes a tile's at least, in "

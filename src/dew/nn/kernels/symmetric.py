@@ -58,8 +58,8 @@ SYRK: selection.Op[SyrkCase] = selection.Op(generation.Choice.SYRK, (
             "automatic mesh axes keep XLA's dot outside per-shard launch", SYRK_ROW),
         selection.Requirement(
             'measured', lambda case: case.measured, "no receipt has Mosaic SYRK beat XLA's batched dot at "
-            "this product's generation, dtype and shape class (`syrk.measured`: M-NG-45 and M-NG-5 admit "
-            "whole-tile bf16 Grams and polynomials on sm80 and sm90)", SYRK_ROW, kind='measured'),
+            "this product's generation, dtype and shape class (`syrk.measured`: whole-tile "
+            "bf16 Grams and polynomials on sm80 and sm90)", SYRK_ROW, kind='measured'),
         selection.Requirement(
             'launch', lambda case: case.call.eligible('mosaic'),
             "no legal square super-tile holds this symmetric product on the target", SYRK_ROW))),
@@ -143,8 +143,7 @@ def _syrk_select(operand: jax.Array, coeffs: jax.Array | None = None, *, transpo
     """Run `SYRK` kernel selection once without emitting jaxpr equations, resolving committed operand
     placement first so CUDA-committed inputs under `default_device(cpu)` see their device (row 12026); a
     polynomial's (its `coeffs`) admitted unnamed only where its caller states its operand `symmetric`, a
-    Gram always; whole where its launch reads the operand and the coefficients whole (`launched_whole`,
-    train 1407's review)."""
+    Gram always; whole where its launch reads the operand and the coefficients whole (`launched_whole`)."""
     has_poly = coeffs is not None
     from .templates import base
     from .templates.gemm import syrk as syrk_mod

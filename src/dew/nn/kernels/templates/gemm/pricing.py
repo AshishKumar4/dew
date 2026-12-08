@@ -526,8 +526,8 @@ def handoff_steps(tiles: "Tiles", target, itemsizes: tuple[int, int], *, issued)
 def best_splits(walk: "SplitWalk | None", stages: int) -> int:
     """The split count `walk` prices least among whole-step shares keeping at least `stages + 1` steps whose
     partials the launch holds within the reference's workspace (`SplitWalk.holds`: an A100's 2048 x 2048
-    kernel gradient at 4,096 rows split two ways held 32 MiB of fp32 partials where cuBLAS holds 4, a
-    four-layer step's peak 80 MiB against XLA's 64, row 12850)."""
+    kernel gradient at 4,096 rows split two ways held fp32 partials past cuBLAS's workspace, and a four-layer
+    step's peak past XLA's, row 12850)."""
     if walk is None:
         return 1
     steps = walk.steps
