@@ -1461,7 +1461,7 @@ def _consumed_by(phase: _Staged, pipeline: Pipeline, records: int, key: _OrderKe
     before left it."""
     consumed: dict[str, _Trained] = dict(after)
     if not _reorders(phase.train):
-        _delivered(phase.train, pipeline, records, dict(after), consumed, key)
+        _delivered(phase.train, pipeline, records, after, consumed, key)
         return consumed
     written = dict(_placed(pipeline))
     order = _drawn_order(phase.build, phase.train)
@@ -2284,7 +2284,9 @@ def _endless(chain: Pipeline) -> Pipeline:
     end, each other phase repeats at the place the chain's own repeat takes, its share of the chain's stages
     before the batch moved into it; a mixture whose members all read on is read as it is."""
     source = chain.source
-    if not isinstance(source, Phases) or _repeats(chain):
+    if _repeats(chain):
+        return chain
+    if not isinstance(source, Phases):
         return _repeated_before_batch(chain, unbatched=True)
     source = dataclasses.replace(source, pipelines=tuple(
         _repeated_before_batch(phase, unbatched=False) for phase in source.pipelines))
@@ -2301,8 +2303,10 @@ def _repeated_before_batch(chain: Pipeline, *, unbatched: bool) -> Pipeline:
     """`chain` read on with an endless repeat before its first batch, where it states no repeat and its read
     can end (`_repeats`); one that batches nowhere repeats after its stages where `unbatched`, and is read
     as it is otherwise (a phase the chain that reads it batches)."""
+    if _repeats(chain):
+        return chain
     at = _until(chain.stages, (BatchStage, TokenBudget))
-    if _repeats(chain) or (at == len(chain.stages) and not unbatched):
+    if at == len(chain.stages) and not unbatched:
         return chain
     return dataclasses.replace(chain, stages=(*chain.stages[:at], Repeat(None), *chain.stages[at:]))
 
