@@ -149,13 +149,14 @@ _AMPERE = Architecture(('mma.sync',), {'16bit': 2048, 'tf32': 1024},
                        # backwards under ncu (sm__inst_executed a multiprocessor a clock over the warps each
                        # scheduler held), the template's at one warp a scheduler and FA2's at two alike, d64
                        # 6.9 and 6.6, d128 9.1 and 8.0, d256 12.0 and 11.0: their geometric mean, the
-                       # interval growing with the head width's mix. Its resident programs are priced at one
-                       # program's warps, a pricing policy pending M-FS-93 (row 5274), which separates
-                       # residency from issue: two decode walks a multiprocessor ran 1.54x the interval priced
-                       # over both programs' warps, where one program's warps priced right (M-NA-27c-a100:
-                       # B1/K32768/d128 at one program 113.7 us walked, 108.9 priced; at two 140.3, 91.2).
+                       # interval growing with the head width's mix. Another resident program's warps hide
+                       # about a sixth of a program's intervals, where its own would hide them whole: a
+                       # coefficient calibrated on the d256 attention dQ's issue rate at one resident program
+                       # and at two (ncu); two decode walks a multiprocessor likewise ran 1.54x the interval
+                       # priced over both programs' warps (M-NA-27c-a100: B1/K32768/d128 at one program 113.7
+                       # us walked, 108.9 priced; at two 140.3, 91.2).
                        Multiprocessor(resident_threads=2048, resident_blocks=32, register_raises=None,
-                                      issue_interval=8.7, programs_hide_issue=False),
+                                      issue_interval=8.7, resident_issue_share=0.17),
                        vector_per_clock=128, exponentials_per_clock=CUDA_EXPONENTIALS,
                        integer_per_clock=INTEGER_PER_CLOCK, integer_multiply_adds_per_clock=INTEGER_PER_CLOCK,
                        global_reduction_requests_per_clock=3.0 / 16)
