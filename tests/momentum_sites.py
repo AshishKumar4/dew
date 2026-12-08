@@ -98,29 +98,3 @@ def token_by_token(given: Chunk) -> tuple:
 def sites() -> dict[str, Site]:
     """Every recorded site by name."""
     return {"momentum/bf16": Site(functools.partial(_drawn, dtype=jnp.bfloat16))}
-
-
-def the_chunks_are_as_exact_as_fla(rule: Callable[[Chunk], tuple], site: str) -> None:
-    """`rule` (a chunked call) on par from float64 with recorded fla-core at `site`'s declared seeds (check
-    1), the truth the recurrence a token at a time in float64, which the recorder held to fla's own reference
-    at every seed."""
-    from reference_error import as_given, assert_as_exact, declared_seeds, indexed_recording, recording
-
-    seeds, leaves = declared_seeds(RECORDED)[site], sites()[site].leaves
-    draw, reference, truth = indexed_recording(
-        recording(RECORDED), site, seeds, inputs_of=sites()[site].arrays, leaves=leaves,
-        truth_fn=jax.jit(lambda arrays: ruled(token_by_token, arrays, leaves)))
-
-    def run(index, arrays):
-        del index
-        return ruled(rule, arrays, leaves)
-
-    assert_as_exact(run, as_given(reference), draw, f"the chunked momentum against fla, {site}", seeds=seeds,
-                    truth_fn=as_given(truth))
-
-
-def dew_chunks(given: Chunk) -> tuple:
-    """The chunked op under the sites' hooks (`HOOKS`) in fla's chunks of 64 tokens."""
-    from dew.nn.kernels.recurrence_chunk import chunk
-
-    return chunk(HOOKS, given, chunk_size=64)
