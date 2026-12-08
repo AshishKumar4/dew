@@ -23,7 +23,7 @@ from jax._src.pallas.mosaic_gpu import core as plgpu_core
 from jax._src.state import types as state_types
 from jax.experimental import pallas as pl
 from jax.experimental.mosaic import gpu as mgpu
-from jax.experimental.mosaic.gpu import utils as mgpu_utils
+from jax.experimental.mosaic.gpu import fragmented_array as mgpu_fragments, utils as mgpu_utils
 from jax.experimental.pallas import mosaic_gpu as plgpu
 from jax.extend.mlir import ir
 
@@ -46,11 +46,18 @@ from dew.nn.kernels.templates import (
 from dew.nn.kernels.templates.cost import Stated
 from dew.nn.kernels.templates.product import Support
 
+ADDED_TILE = (8, 8)
+"""An add staging's tile (`CpAsync.added`): a staging in 8 x 8 tiles of fp32 (`plgpu.TilingTransform`) takes
+its accumulator's fragment stores, 4 rows by 8 floats a warp a phase, into one tile's 128 contiguous bytes,
+each bank once, where a plain staging's rows a multiple of 32 floats long put the 4 rows on the same banks;
+its reread a warp's 4 rows by 8 floats (`_added_layout`), the same bytes."""
+
+
 ADDED_ROWS = 16
-"""The rows of a staged chunk an add rereads at a time (`CpAsync.added`): each of a warpgroup's threads holds
-an eighth of a row's floats beside the accumulator its value still holds, where a whole chunk's reread
-held as many floats a thread again as the chunk's fragments (a recurrence's sums kernel, rereading its whole
-chunk at once, spilled on sm86 and sm89)."""
+"""The rows of a staged chunk an add rereads at a time (`CpAsync.added`), a tiled reread's warpgroup step:
+each of a warpgroup's threads holds an eighth of a row's floats beside the accumulator its value still holds,
+where a whole chunk's reread held as many floats a thread again as the chunk's fragments (a recurrence's
+sums kernel, rereading its whole chunk at once, spilled on sm86 and sm89)."""
 
 
 def _stages_adds(staging, value: jax.Array) -> bool:
@@ -65,11 +72,23 @@ def _stages_adds(staging, value: jax.Array) -> bool:
             and rows % ADDED_ROWS == 0 and ADDED_ROWS * width % mgpu_utils.WARPGROUP_SIZE == 0)
 
 
-def _added_layout(shape: tuple[int, ...]) -> plgpu_core.SomeLayout:
-    """A staged chunk's layout for its atomic adds (`CpAsync.added`): row-major over the warpgroup's threads,
-    a float a lane, so a warp's 32 lanes add 32 consecutive floats of a row, whole 32-byte sectors (each
-    lane's `red.global.add.f32` its own word at sm80, which takes no vector: 4 floats a lane would spread a
-    warp's add over 16 sectors)."""
+def _tiled(staging) -> bool:
+    """Whether `staging` lies in `ADDED_TILE`s of its elements, as its allocation staged it
+    (`swizzling.staging_of`)."""
+    return any(isinstance(transform, plgpu_core.UntilingTransform) and transform.tiling == ADDED_TILE
+               for transform in swizzling.staging_of(staging))
+
+
+def _added_layout(staging, shape: tuple[int, ...]) -> plgpu_core.SomeLayout:
+    """A staged chunk's layout for its atomic adds (`CpAsync.added`), a float a lane (each lane's
+    `red.global.add.f32` its own word at sm80, which takes no vector: 4 floats a lane would spread a warp's
+    add over 16 sectors), a warp's add 4 whole 32-byte sectors: from a tiled staging (`ADDED_TILE`) each
+    warp's 4 rows of 8 floats, half a tile, its 32 lanes' reads 32 banks; from a plain one row-major over the
+    warpgroup's threads, a warp's 32 consecutive floats of a row."""
+    if _tiled(staging):
+        # A warpgroup's 16 rows by 8 columns at a time, a warp's 4 rows by 8 columns, a float a lane.
+        return plgpu.Layout.TILED(mgpu_fragments.Tiling(((16, 8), (4, 8), (1,))), warp_dims=(-5,),
+                                  lane_dims=(-3, -2), vector_dim=-1)
     return plgpu.Layout.WG_STRIDED(tuple(shape), vec_size=1)
 
 
@@ -1181,10 +1200,11 @@ def _tf32_product(ctx, acc, left, right):
 
 
 def _reread_added(chunk, place, block, carry):
-    """`CpAsync.added`'s `block`-th `ADDED_ROWS` rows of a staged `chunk` reread a row's consecutive floats a
-    warp (`_added_layout`) and added into `place`'s, a `lax.fori_loop` body."""
+    """`CpAsync.added`'s `block`-th `ADDED_ROWS` rows of a staged `chunk` reread a warp's 4 whole sectors
+    (`_added_layout`) and added into `place`'s, a `lax.fori_loop` body."""
     rows = pl.ds(pl.multiple_of(block * ADDED_ROWS, ADDED_ROWS), ADDED_ROWS)
-    reread = plgpu.load(chunk.at[rows], layout=_added_layout((ADDED_ROWS, chunk.shape[1])), optimized=False)
+    reread = plgpu.load(chunk.at[rows], layout=_added_layout(chunk, (ADDED_ROWS, chunk.shape[1])),
+                        optimized=False)
     plgpu.atomic_add(place.at[rows], reread, optimized=False)
     return carry
 
