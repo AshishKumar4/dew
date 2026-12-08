@@ -2,6 +2,7 @@
 interpreted as a GPU on a CPU (its training step compiled within resources and under remat:
 tests/test_gemm_formed.py), and its selector's call site in `GatedMLP`."""
 
+import dataclasses
 
 import jax
 import jax.numpy as jnp
@@ -557,10 +558,10 @@ def test_keeps_tile_counts_grouped_waves_and_honors_legal_pins():
 
 @pytest.mark.parametrize("generation_name", generations("sm90", "sm100"))
 def test_grouped_gated_experts_selector_defaults_apart_and_honors_named_and_handoff_gates(generation_name):
-    """Grouped expert MLPs (`gated_mlp.fuses_grouped`, row 12847) key their own `(dtype, 'grouped')` cell on
-    `GATED_MLP`, default to `'apart'` without a receipt, run `'fused'` when named on supported 3D expert
-    kernels (both under the default grouped selector and under `grouped_matmul='mosaic'`), and hand off
-    cleanly to `'apart'` when `paired`, `down_prologue`, `hook`, `whole`, or `launched` fails."""
+    """Grouped expert MLPs (`gated_mlp.fuses_grouped`, row 12847) default to `'apart'` without a receipt,
+    run `'fused'` when named on supported 3D expert kernels (both under the default grouped selector and
+    under `grouped_matmul='mosaic'`), and hand off cleanly to `'apart'` when `paired`, `down_prologue`,
+    `hook`, `whole`, or `launched` fails."""
     from dew.nn import gated_mlp
 
     rows = jax.ShapeDtypeStruct((256, 128), jnp.bfloat16)
@@ -602,3 +603,47 @@ def test_grouped_gated_experts_selector_defaults_apart_and_honors_named_and_hand
             with jax.enable_x64():
                 wide_rows = jax.ShapeDtypeStruct((256, 128), jnp.float64)
                 assert not gated_mlp.fuses_grouped(wide_rows, (gate, down), None, hook)
+
+
+def test_a_grouped_mlps_cell_is_its_own_geometry_alone():
+    """A grouped gated expert MLP keys its own cell (`GatedCase.cell`, the key a receipt declares in
+    `FUSED_CELLS`): its device, dtype, the extents of the tables its launches gather the rows and scatter
+    their output by, whether its gathered rows are scaled, its rows, its expert banks and its rung, its gated
+    product an unclamped SwiGLU. So a receipt for one call is read by no other: not the call gathering where
+    the receipt's read sorted rows, not other rows, not the same tokens routed to more experts each, not its
+    rows scaled, not inside another rung, and never a dense MLP's; a clamped gated product, or one under a
+    default matmul precision, keys no cell."""
+    from dew.nn import gated_mlp
+    from dew.nn.residuals import recomputing
+
+    sorted_rows = jax.ShapeDtypeStruct((256, 128), jnp.bfloat16)
+    tokens = jax.ShapeDtypeStruct((128, 128), jnp.bfloat16)
+    gate = jax.ShapeDtypeStruct((4, 128, 256), jnp.bfloat16)
+    down = jax.ShapeDtypeStruct((4, 256, 128), jnp.bfloat16)
+    slots = {top_k: jax.ShapeDtypeStruct((128 * top_k,), jnp.int32) for top_k in (2, 4)}
+    hook = activations.gated_hook("swiglu")
+    calls = {"sorted": {}, "more rows": {"rows": jax.ShapeDtypeStruct((512, 128), jnp.bfloat16)},
+             **{f"gathered, top {top_k}": {"rows": tokens, "gather": table, "scatter": table}
+                for top_k, table in slots.items()},
+             "gathered, top 2, scaled": {"rows": tokens, "gather": slots[2], "scatter": slots[2],
+                                         "scaled_rows": True}}
+
+    def cell(rows=sorted_rows, **given):
+        return gated_mlp.grouped_case(rows, (gate, down), None, hook,
+                                      **{"unclamped_swiglu": True, **given}).cell[1]
+
+    # A dense MLP of the sorted call's rows and one expert's widths.
+    dense = dataclasses.replace(
+        gated_mlp.grouped_case(sorted_rows, (gate, down), None, hook, unclamped_swiglu=True), grouped=False,
+        kernels=tuple(jax.ShapeDtypeStruct(bank.shape[1:], bank.dtype) for bank in (gate, down)))
+    with generation.assumed("sm90"):
+        assert cell() is None, "a default matmul precision (the suite's) keys no cell"
+        # A cell is measured at the products' own precision.
+        with jax.default_matmul_precision(None):
+            cells = {name: cell(**given) for name, given in calls.items()}
+            assert None not in cells.values() and len(set(cells.values())) == len(calls), cells
+            assert cell(**calls["sorted"]) == cells["sorted"]
+            assert cell(unclamped_swiglu=False) is None
+            with recomputing(()):
+                assert cell() is not None and cell() not in cells.values()
+            assert dense.cell[1] is not None and dense.cell[1] not in cells.values()

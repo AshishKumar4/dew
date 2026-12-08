@@ -59,7 +59,7 @@ class GatedCase:
     unavailable), whether a launch sees the rows and kernels whole (`whole`: no automatic mesh axis splits
     them), the products' `precision`, the gated product's elementwise `hook` (None where the activation has
     none, e.g. `Situ`), whether the call is grouped (`grouped`: expert-sorted rows in `moe.gated_experts`,
-    measured in its own `(dtype, 'grouped')` cell), whether the gate and up projections pair (`paired`), and
+    measured in a cell of its own, `cell`), whether the gate and up projections pair (`paired`), and
     whether the down projection accepts a prologue (`down_prologue`)."""
 
     projections: Projections
@@ -81,6 +81,9 @@ class GatedCase:
     layer: jax.ShapeDtypeStruct | None = None
     names: tuple[str, str, str] | None = None
     unclamped_swiglu: bool = False
+    scaled_rows: bool = False
+    """Whether a grouped call's gathered rows are each scaled by its slot's weight in the products' prologue
+    (`moe.Gathered.scales`), a form its cell keys apart."""
     placement: tuple[jax.sharding.PartitionSpec, dict, jax.ShapeDtypeStruct] | None = dataclasses.field(
         default=None, compare=False)
 
@@ -91,14 +94,19 @@ class GatedCase:
 
     @property
     def cell(self) -> tuple[str, tuple | None]:
-        """The whole-MLP comparison: per-device geometry, exact SKU, compute mode and installed rung."""
+        """The whole-MLP comparison: per-device geometry, exact SKU, compute mode and installed rung; a
+        grouped call's (`moe.gated_experts`) its expert banks', the extents of the tables its launches gather
+        the rows and scatter their output by (the slots, top k a token), and whether its rows are scaled
+        (`scaled_rows`), a cell no dense call reads."""
         target = device_generation()
-        if (self.grouped or not self.unclamped_swiglu or self.kernels is None
+        if (not self.unclamped_swiglu or self.kernels is None
                 or self.precision is not None or jax.config.jax_default_matmul_precision is not None):
             return target, None
         gate, down = self.kernels
-        return target, (gpu_target().device_kind, self.dtype, self.rows.shape, gate.shape, down.shape,
-                        RECOMPUTED.value, RETAINED.value)
+        tables = tuple(None if table is None else table.shape for table in (self.gather, self.scatter))
+        grouped = ('grouped', *tables, self.scaled_rows) if self.grouped else ()
+        return target, (gpu_target().device_kind, self.dtype, *grouped, self.rows.shape, gate.shape,
+                        down.shape, RECOMPUTED.value, RETAINED.value)
 
     def launched(self) -> bool:
         """Check the paired gate/up and down launches themselves, not the two plain products.
@@ -436,13 +444,16 @@ def grouped_case(rows: jax.Array | jax.ShapeDtypeStruct,
                  group_sizes: jax.Array | jax.ShapeDtypeStruct | None = None,
                  gather: jax.Array | jax.ShapeDtypeStruct | None = None,
                  scatter: jax.Array | jax.ShapeDtypeStruct | None = None,
-                 layer: int | jax.Array | jax.ShapeDtypeStruct | None = None) -> GatedCase:
+                 layer: int | jax.Array | jax.ShapeDtypeStruct | None = None,
+                 unclamped_swiglu: bool = False, scaled_rows: bool = False) -> GatedCase:
     """The `GatedCase` of a grouped gated expert MLP (`moe.gated_experts`, row 12847) over `rows` in its
     compute dtype and `(gate, down)` expert kernel shapes (`[experts, in, hidden]` / `[experts, hidden, out]`
     or stacked `[layers, experts, ...]` with `layer`, None where unavailable), plus optional `group_sizes`,
     `gather`, `scatter`, and `layer` launch descriptors. `whole`, whether the launches read their operands
     whole on every device (`launched_whole`); unnamed, as these describe them, which a caller holding the
-    operands themselves names from theirs (`moe.gated_experts`)."""
+    operands themselves names from theirs (`moe.gated_experts`). `unclamped_swiglu`, whether its gated
+    product is SwiGLU's with no limit, the one a cell is measured for (`GatedCase.cell`); `scaled_rows`,
+    whether its gathered rows are scaled in the products' prologue (`moe.Gathered.scales`)."""
     dtype = jnp.dtype(rows.dtype)
     flat_rows = jax.ShapeDtypeStruct((math.prod(rows.shape[:-1]), rows.shape[-1]), dtype)
     typed_kernels = (None if kernels is None else (
@@ -463,7 +474,9 @@ def grouped_case(rows: jax.Array | jax.ShapeDtypeStruct,
         group_sizes=_shape_struct(group_sizes, jnp.int32),
         gather=_shape_struct(gather, jnp.int32),
         scatter=_shape_struct(scatter, jnp.int32),
-        layer=None if layer is None else jax.ShapeDtypeStruct((), jnp.int32))
+        layer=None if layer is None else jax.ShapeDtypeStruct((), jnp.int32),
+        unclamped_swiglu=unclamped_swiglu,
+        scaled_rows=scaled_rows)
 
 
 def fuses_grouped(rows: jax.Array | jax.ShapeDtypeStruct,
@@ -475,12 +488,14 @@ def fuses_grouped(rows: jax.Array | jax.ShapeDtypeStruct,
                   group_sizes: jax.Array | jax.ShapeDtypeStruct | None = None,
                   gather: jax.Array | jax.ShapeDtypeStruct | None = None,
                   scatter: jax.Array | jax.ShapeDtypeStruct | None = None,
-                  layer: int | jax.Array | jax.ShapeDtypeStruct | None = None) -> bool:
+                  layer: int | jax.Array | jax.ShapeDtypeStruct | None = None,
+                  unclamped_swiglu: bool = False, scaled_rows: bool = False) -> bool:
     """Whether a grouped gated expert MLP (`moe.gated_experts`) runs fused on the GEMM template's hooks, as
     `GATED_MLP` selects it."""
     return select(GATED_MLP, grouped_case(
         rows, kernels, precision, hook, paired=paired, down_prologue=down_prologue, whole=whole,
-        group_sizes=group_sizes, gather=gather, scatter=scatter, layer=layer)).kernel == 'fused'
+        group_sizes=group_sizes, gather=gather, scatter=scatter, layer=layer,
+        unclamped_swiglu=unclamped_swiglu, scaled_rows=scaled_rows)).kernel == 'fused'
 
 
 def gated_mlp(x: jax.Array, projections_: Sequence[nn.Module], activation: str, *,
