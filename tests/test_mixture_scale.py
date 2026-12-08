@@ -114,20 +114,17 @@ def test_a_thousand_sources_compile_and_step_without_a_cost_per_source(by, recor
     """A user's packed mixture, the default packer and loading (`packed`), steps once it has read from every
     source at no cost per source: a thousand sources' step reads the records it packs and nothing of the
     sources it does not draw, holds the threads ten do (its members read under their share of the
-    loading, one after another on the thread that draws from them), and keeps no block a step, and
-    compiling them costs memory linear in their count (row 4079: each document's capture asked and copied
-    every member's position and counts, and each member's shard read on sixteen threads of its own), its
-    steps allocating at their most what ten's do, the positions a document's capture copies among it (row
-    4805). A step's time is recorded beside them (`step_ms`), a measurement, not a verdict (A33)."""
+    loading, one after another on the thread that draws from them), and keeps no block a step (row 4079:
+    each document's capture asked and copied every member's position and counts, and each member's shard
+    read on sixteen threads of its own), its steps allocating at their most what ten's do, the positions a
+    document's capture copies among it (row 4805). Its compile's and a step's times are recorded beside
+    them (`compile_s`, `step_ms`), measurements, not verdicts (A33)."""
     measured = {}
     for count in (10, SOURCES):
         gc.collect()
-        tracemalloc.start()
         began = time.perf_counter()
         data = packed(count, by=by)
         built = time.perf_counter() - began
-        _, peak = tracemalloc.get_traced_memory()
-        tracemalloc.stop()
         stream = data.train(DataPartition())
         try:
             # Traced from the read's start, so what a step frees of what the read held is counted freed: each
@@ -159,7 +156,7 @@ def test_a_thousand_sources_compile_and_step_without_a_cost_per_source(by, recor
             threads = threading.active_count()
         finally:
             stream.close()
-        measured[count] = {"compile_s": built, "compile_peak_mib": peak / 2**20, "step_ms": 1e3 * stepped,
+        measured[count] = {"compile_s": built, "step_ms": 1e3 * stepped,
                            "reads_per_step": reads / 64, "threads": threads, "blocks_kept_per_step": kept,
                            "step_peak_kib": allocated / 2**10}
         record_property(f"sources_{count}", measured[count])
