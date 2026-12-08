@@ -86,6 +86,15 @@ def test_a_preference_dataset_trains_as_the_preference_config_does():
                               read="memory", loading=Loading(workers=0))))
 
 
+DPO_VALUE_HEADS = 8
+"""The packed-pairs hybrid's delta nets' value heads: eight. At two their few-element leaves (A_log and
+dt_bias, a head's one each) held a per-draw error of a handful of roundings, heavy-tailed on AMD hosts past
+what more draws resolve; more heads pool it."""
+DPO_SEEDS = 512
+"""Check 1's declared draws of the packed pairs against each pair a row, sized by `seeds_for` paired on an
+AMD host, the most a host asked."""
+
+
 @pytest.mark.parametrize("share", [True, False], ids=["shared", "whole"])
 def test_packed_pairs_train_as_each_pair_a_row(share):
     """Pairs packed into windows (`preferences.windows`: several pairs a window, a pair's shared prompt once
@@ -106,7 +115,7 @@ def test_packed_pairs_train_as_each_pair_a_row(share):
         vocab_size=VOCAB, emb_features=16, num_layers=2, num_heads=2, head_dim=8, mlp_features=32,
         max_seq_len=2 * half, dtype="float32", layer_types=("linear_attention", "full_attention"),
         kinds={"linear_attention": {"mixer": {"class": "gated_delta_net", "fields": {
-            "linear_num_key_heads": 2, "linear_num_value_heads": 2, "linear_key_head_dim": 8,
+            "linear_num_key_heads": 2, "linear_num_value_heads": DPO_VALUE_HEADS, "linear_key_head_dim": 8,
             "linear_value_head_dim": 8}}}})
     rng = np.random.default_rng(5)
     rows = []
@@ -168,4 +177,4 @@ def test_packed_pairs_train_as_each_pair_a_row(share):
         return initialized(jax.random.key(seed)), initialized(jax.random.fold_in(jax.random.key(seed), 1))
 
     assert_as_exact(packed(objective), each_row(model), draw, "DPO over packed pairs, gated delta net hybrid",
-                    seeds=48, truth_fn=truth_fn)
+                    seeds=DPO_SEEDS, truth_fn=truth_fn)
