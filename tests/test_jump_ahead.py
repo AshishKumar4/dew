@@ -151,7 +151,10 @@ def test_a_roomy_looped_start_reads_its_block_gathered_within_two_compiles(tmp_p
 def test_a_plan_reading_its_block_gathered_runs_the_program_a_run_stating_it_runs(tmp_path, monkeypatch):
     """The program a roomy looped start's plan admits, its block read gathered by its search, reduces as a
     run that states its loop gathered reduces, fewer times than the snug start's sharded one, which reduces
-    each pass's gradient (row 15418: the plan's gathering is the program it runs, not its label)."""
+    each pass's gradient (row 15418: the plan's gathering is the program it runs, not its label). The snug
+    start, on H100s whose allocators hold its sharded step and a quarter of what reading its block gathered
+    adds, fits at its one compile and its headroom holds no gathered copy, so it asks no second, its plan
+    sharded (row 15418)."""
     monkeypatch.setenv("DEW_RUNG_RECORDS", str(tmp_path))
     roomy, chosen = reducing(*looped_decoder(ROOMY))
     sharded, gathered = roomy["probes"]
@@ -159,19 +162,8 @@ def test_a_plan_reading_its_block_gathered_runs_the_program_a_run_stating_it_run
     snug, kept = reducing(*looped_decoder(room))
     _, stated = reducing(*looped_decoder(ROOMY, gathered=True))
     assert read(roomy)[-1] == (True, True) and read(snug) == [(True, False)], (roomy, snug)
+    assert "loop_gathered" not in snug, snug
     assert chosen == stated < kept, (chosen, stated, kept)
-
-
-def test_a_snug_looped_start_keeps_its_block_sharded_where_its_headroom_holds_no_gathered_copy(
-        tmp_path, monkeypatch):
-    """The looped decoder on H100s whose allocators hold its sharded step and a quarter of what reading its
-    block gathered adds: its start fits at its one compile and its headroom holds no gathered copy, so it
-    asks no second, its plan sharded (row 15418)."""
-    monkeypatch.setenv("DEW_RUNG_RECORDS", str(tmp_path))
-    sharded, gathered = planned(*looped_decoder(ROOMY))["probes"]
-    room = ROOMY - sharded["headroom"] + (gathered["temp"] - sharded["temp"]) // 4
-    plan = planned(*looped_decoder(room))
-    assert read(plan) == [(True, False)] and "loop_gathered" not in plan, plan
 
 
 def test_a_tight_looped_start_compiles_its_jump_sharded_where_the_place_holds_no_gathered_copy(
