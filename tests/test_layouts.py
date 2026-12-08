@@ -4,6 +4,7 @@ itself (`source_layout`)."""
 
 
 import pytest
+from model_support import Doubled, Shifted
 
 from dew.interop import PretrainedDecoder
 from dew.interop.decoder_parts import ExportRefused
@@ -29,5 +30,26 @@ def test_a_model_its_layout_cannot_hold_is_unwritable_with_its_reason():
     for model in (decoder.clone(cross_attention=CrossAttention((1,), 4)), gated_gptj, nn.Dense(4)):
         layout = source_layout(model)
         assert not layout and layout.reason
+        with pytest.raises(ExportRefused):
+            PretrainedDecoder.from_model(model, {})
+
+
+def test_a_decoder_subclass_is_unwritable_whether_or_not_it_declares_fields_of_its_own():
+    """A subclass of the decoder computes as its own code does, which no family's config states: one that
+    declares a field of its own (`Shifted`) and one that declares none (`Doubled`) are each `Unwritable`
+    with its reason (`source_layout`), as a decision release's format reads its backbone
+    (`format_unstated`, `Decide.unstated`'s), and a bundle of either is refused, never an error reading the
+    subclass's fields off the class its config builds (row 15940); the decoder they extend writes."""
+    from dew.decision.formats import format_unstated
+    from dew.interop.layouts import Unwritable
+    from dew.nn.backbones.causal_transformer import CausalTransformer
+
+    fields = {"vocab_size": 32, "emb_features": 16, "num_layers": 2, "num_heads": 2, "num_kv_heads": 2,
+              "head_dim": 8, "mlp_features": 32, "max_seq_len": 16}
+    assert source_layout(CausalTransformer(**fields))
+    for model in (Shifted(**fields, shift=1.0), Doubled(**fields)):
+        layout = source_layout(model)
+        assert not layout and layout.reason
+        assert isinstance(format_unstated("joint", model), Unwritable)
         with pytest.raises(ExportRefused):
             PretrainedDecoder.from_model(model, {})

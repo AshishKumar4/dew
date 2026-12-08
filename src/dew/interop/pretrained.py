@@ -421,7 +421,15 @@ class Pretrained(decoders.ReleaseRecord):
         # A run over a source's own processor records its source, and the bundle writes its files.
         processor = None if task is None or task.processor is None else load_processor(task.processor, model)
         trained = models[model_config.name]
-        if trained is CausalTransformer or isinstance(model, MediaWrapper):
+        try:
+            # A wrapper, or a decoder as its record builds it (`from_record`, which witnesses the class): a
+            # subclass of either, an adapter's or a quantization's class over one, is one too.
+            laid, unlaid = (from_record(MultimodalTransformer, model) if isinstance(model, MediaWrapper)
+                            else from_record(CausalTransformer, model)), None
+        except ValueError as error:
+            # Neither: a block decoder's run (below), or one no bundle holds, refused saying what it builds.
+            laid, unlaid = None, error
+        if laid is not None:
             # A wrapper's bundle is its family's release layout, a decoder's its family's. A run's
             # cross-attention is its source's extension, which no family writes: the bundle is its
             # source's, carrying the run's model, as `with_cross_attention` attaches it, and `save`
@@ -433,8 +441,6 @@ class Pretrained(decoders.ReleaseRecord):
                           else None)
             from dew.interop.layouts import source_layout
 
-            kind = MultimodalTransformer if isinstance(model, MediaWrapper) else CausalTransformer
-            laid = from_record(kind, model)
             crossing = laid.cross_attention is not None
             stated = source_layout(laid.with_cross_attention(None) if crossing else laid)
             if isinstance(stated, Unwritable):
@@ -471,7 +477,7 @@ class Pretrained(decoders.ReleaseRecord):
                 export_adapter=diffusion_gemma.export_weights, tokenizer=tokenizer)
         else:
             raise TypeError(f"{type(model).__name__} has no maintained exported bundle layout; "
-                            "load diffusion runs with TextToImage.from_run")
+                            "load diffusion runs with TextToImage.from_run") from unlaid
         if not isinstance(bundle, cls):
             raise TypeError(f"{run.directory} is a {type(bundle).__name__} source, not a {cls.__name__}; "
                             f"load it with {type(bundle).__name__}.from_run or Pretrained.from_run")

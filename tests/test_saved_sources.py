@@ -11,7 +11,7 @@ from pathlib import Path
 import jax
 import numpy as np
 import pytest
-from model_support import attending
+from model_support import Doubled, Shifted, attending
 from run_kinds import SEQ, captioned, decision, diffusion, lm, pictures, trained
 from saved_run_kinds import over, windows
 from token_support import write_token_corpus
@@ -300,6 +300,44 @@ def test_a_language_model_run_starts_from_a_saved_run_no_familys_layout_writes(t
     second, _ = trained(run, tmp_path, "second", trainer={"checkpoint_final": True})
     assert int(second.step) == 1
     assert LMRunConfig.load(str(tmp_path / "runs" / "second")).pretrained == str(source)
+
+
+@attending("xla")
+@pytest.mark.mesh(devices=8)
+def test_a_language_model_run_of_a_decoder_subclass_loads_as_its_native_release(tmp_path, monkeypatch):
+    """A language model run of a decoder subclass, one declaring a field of its own (`Shifted`) and one
+    declaring none whose code computes otherwise (`Doubled`), has no family's layout (`source_layout`), so it
+    loads (`Pretrained.load(run)`) as its native release: its model the subclass, its parameters the run's
+    final ones, its own export refused; a run training an adapter over the subclass loads so too, its
+    adapter carried (row 15940: the export's check read the subclass's fields off the class its config
+    builds and raised, and the native release's load took no decoder but the registered class itself)."""
+    from dew.inference.tasks import saved_model
+    from dew.interop import Pretrained
+    from dew.interop.decoder_parts import ExportRefused
+    from dew.interop.layouts import source_layout
+
+    monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "cache"))
+    run = lm(tmp_path, drawn=False)
+    for subclass, own in ((Shifted, {"shift": 1.0}), (Doubled, {})):
+        model = ModelConfig(functools.partial(subclass, emb_features=16, num_layers=1, num_heads=2,
+                                              dtype="float32", **own))
+        name = subclass.__name__.lower()
+        state, _ = trained(dataclasses.replace(run, model=model), tmp_path, name,
+                           trainer={"checkpoint_final": True})
+        source = str(tmp_path / "runs" / name)
+        assert not source_layout(saved_model(SavedRun.pinned(source).record, None).build())
+        loaded = Pretrained.load(source)
+        assert type(loaded.model) is subclass
+        leaves_alike(loaded.variables["params"], state.variables["params"])
+        with pytest.raises(ExportRefused):
+            loaded.export()
+    # The last subclass's run again, training an adapter over it.
+    trained(dataclasses.replace(run, model=model), tmp_path, "adapted", trainer={"checkpoint_final": True},
+            lora=LoRA(rank=2, modules=("q_proj",)))
+    adapted = Pretrained.load(str(tmp_path / "runs" / "adapted"))
+    assert isinstance(adapted.model, Doubled) and adapted.adapter is not None
+    with pytest.raises(ExportRefused):
+        adapted.export()
 
 
 def test_a_run_whose_step_declares_no_model_resumes_from_its_source(tmp_path):

@@ -31,6 +31,20 @@ TINY_DECODER = {"emb_features": 32, "num_layers": 2, "num_heads": 4, "mlp_featur
 its own vocabulary and any field its claim turns on."""
 
 
+class Shifted(CausalTransformer):
+    """A user's decoder that declares a field of its own, which no family's config states."""
+
+    shift: float = 0.0
+
+
+class Doubled(CausalTransformer):
+    """A user's decoder that declares no field of its own and computes otherwise: its first layer reads its
+    embeddings scaled twice."""
+
+    def scaled_embeddings(self, x):
+        return 2 * super().scaled_embeddings(x)
+
+
 class Decorator(Protocol):
     """A function's decorator that keeps its signature."""
 

@@ -203,8 +203,8 @@ def _text(layout: WrapperLayout, wrapper: MultimodalTransformer) -> tuple[Causal
 
 def refuse_lossy_wrapper(wrapper: nn.Module, config: Mapping[str, object]) -> None:
     """Refuse a wrapper config that reads back as another computation than `wrapper`: translated again as
-    a load translates it, its language model compared field by field (`refuse_rebuilt`) and the rest by
-    their records."""
+    a load translates it, as another class (`refuse_another_class`), its language model compared field by
+    field (`refuse_rebuilt`) and the rest by their records."""
 
     from dew.interop import hf_decoders
     from dew.interop.pretrained import _wrapper_model, _wrapper_text_fields
@@ -219,6 +219,7 @@ def refuse_lossy_wrapper(wrapper: nn.Module, config: Mapping[str, object]) -> No
     except (KeyError, ValueError) as error:
         raise ExportRefused(f"the {wrapper.family} config written for this model does not read back: "
                             f"{error}") from error
+    hf_decoders.refuse_another_class(wrapper, rebuilt, wrapper.family)
     hf_decoders.refuse_rebuilt(wrapper.language_model, language, wrapper.family)
     _refuse_parts_changed(wrapper, _parts_computation(rebuilt), wrapper.family)
 
