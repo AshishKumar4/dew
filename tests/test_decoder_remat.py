@@ -319,6 +319,25 @@ def test_the_all_but_delta_memory_policy_trains_the_same_model_as_full():
     assert_policy_trains_the_same_model_as_full(*WEIGHED_POLICY, conditioning=POLICY_CONDITIONING)
 
 
+def test_a_rungs_recomputed_names_key_the_traces_that_read_them():
+    """A jitted callable that reads its rung's recomputed and retained names as it traces
+    (`residuals.recomputing`) traces again under another rung, never replaying the trace JAX cached under
+    the first: both are contexts JAX keys its traces on, as the gathered weights' are."""
+    from dew.nn.residuals import RETAINED, Residual, recomputed_memory, recomputing
+
+    traced = []
+
+    @jax.jit
+    def read(x):
+        traced.append((recomputed_memory(), RETAINED.value))
+        return x
+
+    for names, retained in [((Residual.DELTA_MEMORY,), ()), (None, ()), (None, (Residual.CONV,))]:
+        with recomputing(names, retained=retained):
+            read(jnp.ones(()))
+    assert traced == [(True, ()), (False, ()), (False, (Residual.CONV,))], traced
+
+
 def assert_policy_trains_the_same_model_as_full(policy, scan, *, conditioning=None):
     """Saved and offloaded residuals feed the backward pass the values the
     recomputation would have produced, dropout and MTP included: over drawn
