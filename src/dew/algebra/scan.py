@@ -70,8 +70,7 @@ from dew.algebra import (
 from dew.algebra.forms import Derived, Refused, aval, lazily, scalar_case_batch
 from dew.nn import float_bits, sharding
 from dew.nn.derivative_kinds import Protected
-from dew.nn.derivatives import contracted, declared_tangent
-from dew.nn.kernels.generation import symbolic_tangent
+from dew.nn.derivatives import Realization, Statement, bind, contracted, declared_tangent
 from dew.nn.nested import nested
 from dew.nn.precision import (
     EXACT_FLOAT32,
@@ -1444,7 +1443,7 @@ def _laid_factors(left, right, decay, after):
     """One group's factors (`_pair_factors`) laid as every group's of a call of several (`_exact_pairs`):
     its first decay whole `[K, ..., i, j]` and its second `[K, ..., 1, j]`, one where the group's pairs
     decay by one factor alone (exactly: the sum holds every factor's product until it lands). A value's
-    layout alone: a derivative takes each group's own factors (`_portable_pair_jvp`), whose broadcast axes
+    layout alone: a derivative takes each group's own factors (`_exact_groups`), whose broadcast axes
     the ratio's transpose reduces before landing."""
     left, right, *factors, active = _pair_factors(left, right, decay, after)
     second = factors[1] if after is not None else jnp.ones_like(right)
@@ -1476,15 +1475,14 @@ def _ordinary_pairs(left, right, decay, after) -> tuple[jax.Array, jax.Array]:
     return contraction.portable_einsum("...ik,...jk->...ij", leading, trailing), tiny
 
 
-def _portable_pair_jvp(primals, tangents):
-    """Each group's tangent its own exact sum's at its own factors (`_pair_factors`), whose transpose sums the
-    earlier blocks' row decay's cotangents over the key positions before they land, a group none of whose
-    operands moves a symbolic zero (`generation.symbolic_tangent`): laid with the others' (`_laid_factors`),
-    that row-side decay landed a cotangent a key in fp32 first (two cancelling 2^130 landed as two
-    infinities), and a held group's zero tangent met an infinite factor as NaN (row 14108)."""
-    value = _portable_pairs(*primals)
-    return value, tuple(symbolic_tangent(_exact_group, group, directions, pairs)
-                        for group, directions, pairs in zip(primals, tangents, value, strict=True))
+def _exact_groups(*groups) -> tuple:
+    """The pairs' meaning: each group's exact sum at its own factors (`_exact_group`), whose derivative's
+    transpose sums the earlier blocks' row decay's cotangents over the key positions before they land, a
+    leaf no direction moves held and a group none moves a symbolic zero (`derivatives.held_tangent`): laid
+    with the others' (`_laid_factors`), that row-side decay landed a cotangent a key in fp32 first (two
+    cancelling 2^130 landed as two infinities), and a held group's zero tangent met an infinite factor as
+    NaN (row 14108)."""
+    return tuple(_exact_group(*group) for group in groups)
 
 
 def _exact_group(left, right, decay, after):
@@ -1505,12 +1503,12 @@ def _pair_dispatch(*groups):
 _pair_dispatch.def_vmap(functools.partial(scalar_case_batch, _pair_dispatch))
 
 
-_portable_pairs = contracted("test_a_decayed_pair_holds_its_derivatives")(
-    declared_tangent(Protected(), _pair_dispatch, _portable_pair_jvp, symbolic_zeros=True))
+_portable_pairs = bind(Statement("test_a_decayed_pair_holds_its_derivatives", meaning=_exact_groups),
+                       Realization(_pair_dispatch))
 """Pairs `sum_k left_ik right_jk decay_ijk` (or `left_ik decay_ik right_jk after_jk` where `after` is
 given) of each of its groups `(left, right, decay, after)`, a tuple of each group's: a dot of the decayed
 factors, or where any group's flushes a decayed factor or ends nonfinite, every group's exact sum in one
-(`_exact_pairs`); each group's tangent its own exact sum's (`_portable_pair_jvp`)."""
+(`_exact_pairs`); each group's tangent its own exact sum's (`_exact_groups`)."""
 
 
 def _factored(left, right, between, joined, issue: Callable, role: str, *, back: bool = False,
@@ -1731,21 +1729,19 @@ def _below(square):
 
 @functools.cache
 def _lowered_rule() -> Callable:
-    """`_doubled` differentiated at every order (`generation.linear_tangent`): reverse mode by its inverse's
-    own transpose (`_lowered`'s), forward mode and every order above it by the doubling's tangent, so a
-    `jax.jvp` of the derived forms runs where a custom VJP alone refused it."""
-    from dew.nn.kernels import generation
-
+    """`_doubled` differentiated at every order (`derivatives.bind`, a stated reverse): reverse mode by its
+    inverse's own transpose (`_lowered`'s), forward mode and every order above it by the doubling's tangent,
+    so a `jax.jvp` of the derived forms runs where a custom VJP alone refused it."""
     def forward(overlaps):
         lower = _doubled(overlaps)
         return lower, lower
 
-    def backward(lower, operands, d_lower):
+    def pulled(lower, operands, d_lower, live):
         del operands
-        return (_inverse_cotangent(lower, d_lower),)
+        return (_inverse_cotangent(lower, d_lower),) if live else ()
 
-    return contracted("test_the_derived_delta_rule_chunks_hold_their_orders")(
-        generation.linear_tangent(forward, backward, _doubled, kind=Protected()))
+    return bind(Statement("test_the_derived_delta_rule_chunks_hold_their_orders", meaning=_doubled),
+                Realization(_doubled, pulled=pulled, forward=forward))
 
 
 @functools.partial(nested, static_argnames=("axis", "reverse", "wrap", "chunk"), inline=True)
@@ -2268,7 +2264,7 @@ def vanished(exponents, base2: bool = False) -> tuple[jax.Array, jax.Array]:
     loses a later -1 to its rounding). The one reading of the threshold: a walk's chunk (`_walked`), a
     chunk's spans (`_decays_value`) and a turned call's turns' gradient (`templates.recurrence.turned`) go
     through it, where three copies of it left the turned gradient's prefixes summing vanished tokens (row
-    8426, audit KPM-02)."""
+    8426)."""
     cut = exponents <= vanishing(exponents.dtype, base2)
     return jnp.where(cut, 0.0, exponents), cut
 
@@ -2366,22 +2362,22 @@ def _decays_of(exponents, base2: bool) -> _Decays:
 
 @functools.cache
 def _decays_rule(base2: bool) -> Callable:
-    """`_decays_value` differentiated at every order (`generation.linear_tangent`): reverse mode by
+    """`_decays_value` differentiated at every order (`derivatives.bind`, a stated reverse): reverse mode by
     `_decays_backward`, forward mode and every order above it by the decays' own tangent, so a `jax.jvp` of
     the derived forms runs where a custom VJP alone refused it."""
-    from dew.nn.kernels import generation
+    value = functools.partial(_decays_value, base2=base2)
 
     def forward(exponents):
-        decays = _decays_value(exponents, base2)
+        decays = value(exponents)
         return decays, decays
 
-    def backward(decays, operands, cotangents):
+    def pulled(decays, operands, cotangents, live):
         del operands
-        return _decays_backward(base2, decays, cotangents)
+        whole = jax.tree.leaves(_decays_backward(base2, decays, cotangents))
+        return tuple(whole[index] for index in live)
 
-    return contracted("test_the_derived_delta_rule_chunks_hold_their_orders")(
-        generation.linear_tangent(forward, backward, functools.partial(_decays_value, base2=base2),
-                                  kind=Protected()))
+    return bind(Statement("test_the_derived_delta_rule_chunks_hold_their_orders", meaning=value),
+                Realization(value, pulled=pulled, forward=forward))
 
 
 def _decays_backward(base2: bool, decays: _Decays, cotangents: _Decays):

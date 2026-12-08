@@ -21,11 +21,13 @@ from dew.algebra import bits
 from dew.mesh import mesh_axes, spec_axes
 from dew.nn.derivative_kinds import KernelGlue, Protected, Surrogate
 from dew.nn.derivatives import (
+    Realization,
+    Statement,
+    bind,
     contracted,
     declared_derivative,
     declared_tangent,
     marked,
-    portable_formed,
     with_gradients_formed,
 )
 from dew.nn.kernels import generation, selection
@@ -832,7 +834,15 @@ def dot_general(xla, path: tuple | None = None, columns: Callable[[jax.Array], j
         elif (nonempty and not kwargs and lhs.dtype == rhs.dtype and batch[0] and not automatic_axes()
               and (out := _grouped_product(lhs, rhs, dimension_numbers, out_dtype, precision)) is not None):
             return added(out)
-        taken = _in_layer_product(xla, dimension_numbers, precision, preferred_element_type, **kwargs)
+        # The kernel's gradient placed where the layout places the kernel (`shard_placement`), the bias's as
+        # formed: the whole kernel's product alone, the layout's placement read at its stored shape; a kernel
+        # held whole for the backward (`held_whole`) leaves as its constraint's transpose leaves it, and kept
+        # columns (`kept_columns`, a packed layer's members apart) as formed.
+        placeable = plain and path is not None and columns is None and not keeps_gathered()
+        placement = shard_placement(lhs, (rhs,), (path,)) if placeable else None
+        kernel = None if placement is None else placement[1][1]
+        placed = () if kernel is None else (kernel, *(() if bias is None else (None,)))
+        taken = _in_layer_product(xla, dimension_numbers, precision, preferred_element_type, placed, **kwargs)
         return taken(lhs, (rhs,) if bias is None else (rhs, bias))
 
     return product
@@ -905,19 +915,24 @@ def _grouped_product(lhs, rhs, dimension_numbers, out_dtype, precision) -> jax.A
     return gemm(rows, matrices, sizes, out_dtype=out_dtype, precision=precision).reshape(shape)
 
 
-def _in_layer_product(xla, dimension_numbers, precision, preferred_element_type, **kwargs):
+def _in_layer_product(xla, dimension_numbers, precision, preferred_element_type,
+                      placed: tuple[jax.sharding.PartitionSpec | None, ...] = (), **kwargs):
     """A projection's product no launch takes, XLA's own (`xla`, any of its forms: a batched one's, DeepSeek
     V4's grouped `o_a_proj`), of its rows and its parameters, its kernel and its bias where it has one
-    (added as `precision.biased` adds it, a span the algebra pass keeps as that one is), through the rule as
-    the template's is (`derivatives.portable_formed`): the input's cotangent returned only with the
-    parameters' gradients formed, one barrier for both."""
+    (added as `precision.biased` adds it, a span the algebra pass keeps as that one is), through the rule
+    as the template's is (`derivatives.portable_formed`'s launch, bound here with its placements,
+    `Realization.placed`): the input's cotangent returned only with the parameters' gradients formed, one
+    barrier for both, each gradient formed where `placed` places its parameter (the kernel where the layout
+    places it, `shard_placement`), so the partitioner reduce-scatters it there as a map's gather's
+    transpose does (`on_shards`), never summing it whole on every device first (row 15877)."""
     def portable(lhs, parameters):
         rhs, *bias = parameters
         out = xla(lhs, rhs, dimension_numbers, precision=precision,
                   preferred_element_type=preferred_element_type, **kwargs)
         return marked(Protected(), biased_value)(out, *bias) if bias else out
 
-    return portable_formed(portable)
+    return bind(Statement("test_a_portable_formed_rule_holds_every_order", meaning=portable),
+                Realization(portable, launch=True, placed=placed))
 
 
 def rows_split(lhs: jax.Array) -> jax.sharding.PartitionSpec | None:

@@ -1504,6 +1504,46 @@ def test_a_launch_stating_its_own_pullback_takes_it_in_the_wide_pullbacks_place(
         Realization(lambda x, w: x * w, launch=True, forward=forward)
 
 
+def test_a_launchs_forward_is_told_the_leaves_a_derivative_reaches():
+    """A launch bound with `Realization.live_forward` (its levels not nested, as `linear_tangent` takes
+    it): its forward is told the leaves a derivative reaches (`live`), a weight the gradient holds still
+    absent, its gradient its pullback's, and undifferentiated it runs its realization's value; a launch's
+    policy on a realization that is no launch, and a live forward nested, are refused."""
+    from dew.nn.derivatives import Realization, Statement, bind
+
+    told = []
+
+    def forward(x, w, *, live):
+        told.append(tuple(live))
+        return x * w, ()
+
+    def pulled(saved, operands, cotangent, live):
+        del saved
+        x, w = operands
+        (arrived,) = jax.tree.leaves(cotangent)
+        found = {0: arrived * w, 1: (arrived * x).sum()}
+        return tuple(found[index] for index in live)
+
+    statement = Statement("test_a_launch_bound_to_its_twin_holds_every_order", meaning=lambda x, w: x * w)
+    launched = bind(statement, Realization(lambda x, w: x * w, launch=True, pulled=pulled, forward=forward,
+                                           nested=False, live_forward=True))
+    x, w = jnp.arange(1.0, 4.0), jnp.asarray(2.0)
+    np.testing.assert_array_equal(np.asarray(jax.grad(lambda x: launched(x, w).sum())(x)),
+                                  np.full(3, 2.0, np.float32))
+    assert told and told[-1] == (0,), told
+    # Undifferentiated, it runs its realization's value: no live leaves to tell a forward.
+    count = len(told)
+    np.testing.assert_array_equal(np.asarray(launched(x, w)), np.asarray(x * w))
+    assert len(told) == count, told
+    for policy in ({"live_forward": True}, {"traced": True}):
+        with pytest.raises(ValueError):
+            Realization(lambda x, w: x * w, **policy)
+    with pytest.raises(ValueError):
+        Realization(lambda x, w: x * w, launch=True, pulled=pulled, forward=forward, live_forward=True)
+    with pytest.raises(ValueError):
+        Realization(lambda x, w: x * w, launch=True, nested=False, live_forward=True)
+
+
 def _gathered_twice(tokens, matrix):
     """A meaning reading `tokens`' first row by two routes (a gather) into an fp32 product by `matrix`."""
     rows = tokens[jnp.asarray([0, 0])]
@@ -1678,6 +1718,55 @@ def test_a_launchs_collective_route_stays_typed_beside_a_local_route():
                     if equation.primitive in widening.COLLECTIVES for atom in equation.invars
                     if isinstance(atom.aval, ShapedArray) and jnp.issubdtype(atom.aval.dtype, jnp.floating)]
     assert communicated and set(communicated) == {"bfloat16"}, communicated
+
+
+@pytest.mark.mesh(devices=2)
+def test_a_launchs_placed_parameter_gradient_is_constrained_where_its_formation_reads_it():
+    """A launch of `x w` bound by its meaning, its rows split over a data axis as fully sharded data
+    parallelism splits them and its weight split over it as its layout places it, stating that placement
+    (`Realization.placed`): the weight's gradient, a sum over the split rows, is constrained to that
+    placement before the gradients' formation tie reads it (row 15877; the compiled step a projection's
+    caller gates, `test_projection_shards`); unplaced, no constraint meets the tie. A placement of another
+    count of parameter leaves is refused."""
+    from jax.extend import core as jcore
+    from jax.sharding import AxisType, NamedSharding, PartitionSpec
+
+    from dew.nn.derivatives import Realization, Statement, bind
+
+    mesh = jax.make_mesh((2,), ("data",), axis_types=(AxisType.Auto,), devices=jax.devices()[:2])
+    split = NamedSharding(mesh, PartitionSpec("data"))
+
+    def product(x, w):
+        return jnp.dot(x, w, preferred_element_type=jnp.float32)
+
+    x = jax.ShapeDtypeStruct((8, 16), jnp.float32, sharding=split)
+    w = jax.ShapeDtypeStruct((16, 4), jnp.float32, sharding=split)
+
+    def gradient(placed):
+        launched = bind(Statement("test_a_portable_formed_rule_holds_every_order", meaning=product),
+                        Realization(product, launch=True, placed=placed))
+        return lambda x, w: jax.grad(lambda w: launched(x, w).sum())(w)
+
+    def constrained_into_formation(placed) -> bool:
+        # A placement constraint whose result the formation's barrier reads, in any body of the program.
+        def held(jaxpr) -> bool:
+            constrained = {var for equation in jaxpr.eqns if equation.primitive.name == "sharding_constraint"
+                           for var in equation.outvars}
+            return any(equation.primitive is jax.lax.optimization_barrier_p
+                       and constrained & set(equation.invars) for equation in jaxpr.eqns) or any(
+                held(inner) for inner in jcore.subjaxprs(jaxpr))
+
+        with jax.set_mesh(mesh):
+            return held(jax.make_jaxpr(gradient(placed))(x, w).jaxpr)
+
+    assert constrained_into_formation((PartitionSpec("data"),)) and not constrained_into_formation(())
+    with pytest.raises(ValueError):
+        constrained_into_formation((PartitionSpec("data"), None))
+    # Refused with the parameter held still too: the input's cotangent alone is formed.
+    launched = bind(Statement("test_a_portable_formed_rule_holds_every_order", meaning=product),
+                    Realization(product, launch=True, placed=(PartitionSpec("data"), None)))
+    with pytest.raises(ValueError):
+        jax.grad(lambda x: launched(x, jnp.ones((16, 4))).sum())(jnp.ones((8, 16)))
 
 
 @pytest.mark.mesh(devices=2)
