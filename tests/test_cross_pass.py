@@ -630,6 +630,12 @@ def test_a_merge_is_its_formula(spec):
                     truth_fn=by_hand(jnp.float64))
 
 
+ZERO_GATES_TOKENS = (4, 24)
+"""Each zero-gates draw's rows of tokens: four of 24. At two of 12 a hybrid's few-element leaves (its delta
+nets' A_log and dt_bias, a head's one each) held a per-draw error of a handful of roundings, heavy-tailed on
+AMD hosts past what more draws resolve; larger draws pool it."""
+
+
 @attending("reference")
 @pytest.mark.parametrize("form", ["attention", "hybrid", "depth", "one pass gaining messages"])
 @pytest.mark.parametrize("steps", [1, 2, 3])
@@ -649,7 +655,7 @@ def test_at_its_gates_draw_a_loop_passing_messages_computes_the_decoder_it_repea
             return
     else:
         plain, looped = decoder(form), decoder(form, steps=steps)
-    draw = with_logit_cotangent(model_draw(looped, (2, 12), VOCAB), VOCAB, 0xC401 + steps)
+    draw = with_logit_cotangent(model_draw(looped, ZERO_GATES_TOKENS, VOCAB), VOCAB, 0xC401 + steps)
     if steps == 1:
         variables, ids, _ = draw(0)
         np.testing.assert_array_equal(

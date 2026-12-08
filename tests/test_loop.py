@@ -362,6 +362,10 @@ def test_an_implicit_loop_at_drawn_theta_takes_the_theta_method(name, steps, loo
 RULE_SEEDS = 8
 """Check 1's declared seeds for an implicit loop under a later pass's rule against its method unrolled
 here."""
+RULE_TOKENS = (8, 32)
+"""Each draw's rows of tokens: eight of 32. At eight of 16 Qwen 3.5's few-element delta-net leaves (A_log and
+dt_bias, a head's one each) held a per-draw error of a handful of roundings, heavy-tailed on AMD hosts past
+what more draws resolve; larger draws pool it."""
 
 
 def _ruled(steps: int, **loop):
@@ -410,7 +414,7 @@ def test_an_implicit_loop_under_a_rule_takes_its_method(name, steps, loop):
     ruled = _ruled(steps, **loop)
     vocab, width = ruled.vocab_size, ruled.emb_features
     rows = () if ruled.loop.theta_passes is None else (ruled.loop.theta_passes - 1,)
-    drawn = with_logit_cotangent(model_draw(ruled, (8, 16), vocab), vocab, 0x15375 + steps)
+    drawn = with_logit_cotangent(model_draw(ruled, RULE_TOKENS, vocab), vocab, 0x15375 + steps)
 
     def draw(seed):
         variables, ids, cotangent = drawn(seed)
