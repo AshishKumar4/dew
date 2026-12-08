@@ -685,11 +685,11 @@ class Planned:
     def fits(self, mesh: Mesh, held: int, built: int = 0, *, sampled: bool = True) -> tuple[bool, int | None]:
         """`step_fits` of every program the plan runs, `held` bytes beside each, `built` of them among its
         arguments: its step, its sampled step where `sampled` and it samples, and its commit (row 15985). The
-        headroom is the last check's: the commit's where it commits apart, else the sampled step's."""
+        headroom is the last check's."""
         fit, headroom = step_fits(self.executable, mesh, held, built)
-        for apart in (self.sampled if sampled else None, self.commit):
-            if fit and apart is not None:
-                fit, headroom = step_fits(apart.executable, mesh, held, built)
+        for program in (self.sampled if sampled else None, self.commit):
+            if fit and program is not None:
+                fit, headroom = step_fits(program.executable, mesh, held, built)
         return fit, headroom
 
     def record(self) -> dict[str, JSON]:

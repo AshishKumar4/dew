@@ -53,7 +53,7 @@ from dew.training.memory import (
     recompute_more,
     step_fits,
 )
-from dew.training.planning import SEARCHED, PlanRefused, Trials
+from dew.training.planning import SEARCHED, CommitStep, PlanRefused, SampledStep, Trials
 
 ROWS, SEQ = 32, 16
 BATCH = {"text": jnp.asarray((np.arange(ROWS * (SEQ + 1)).reshape(ROWS, SEQ + 1) * 7) % 64, jnp.int32)}
@@ -1125,17 +1125,14 @@ class Seen(Trials):
 
 def profiled_plan(monkeypatch, trainer):
     """The plan `trainer` compiles for BATCH on its owned trials under AutoPGLE, its mesh, its placed state
-    and the bytes a device needs for each executable (`step_fits` with all of LIMIT free) beside the state."""
+    and the bytes a device needs for its step (`step_fits` with all of LIMIT free) beside the state."""
     free(monkeypatch, LIMIT)
     state, _, _ = trainer.place()
     trials = Seen(state, BATCH)
     with autopgle(2):
         trainer.compile(state, BATCH, trials)
     ((planned, mesh),) = trials.seen
-
-    def need(executable) -> int:
-        return LIMIT - (step_fits(executable, mesh, planned.candidate.held)[1] or 0)
-
+    need = LIMIT - (step_fits(planned.executable, mesh, planned.candidate.held)[1] or 0)
     return planned, mesh, trials.state, need
 
 
@@ -1148,24 +1145,15 @@ def test_a_borrowed_trial_holds_room_for_the_programs_it_runs_beside_the_copy(mo
     """A trial a compile given none borrows steps a copy of the state beside the caller's, running the
     step and its window's commit, never its sampled step (`Trials.profiled`, row 15985). With room for the
     step and the copy, it is refused where its commit and the copy overflow it; a sampled step that would
-    overflow it beside the copy, which the trial never runs, refuses nothing."""
-    from dew.training.inspection import Inspection
-
+    overflow it, which the trial never runs, refuses nothing. Each is a program of 64 MiB of outputs in the
+    plan's own, which no room for the step holds."""
+    planned, mesh, state, need = profiled_plan(monkeypatch, lm())
+    wide = jax.jit(lambda: jnp.ones((4096, 4096), jnp.float32)).lower().compile()
     if program == "commit":
-        trainer = lm(accumulation=2, width=64, optimizer=optax.adam(1e-3))
+        planned = dataclasses.replace(planned, commit=CommitStep(None, wide))
     else:
-        model = CausalTransformer(vocab_size=64, emb_features=16, num_layers=1, num_heads=2, mlp_features=32,
-                                  max_seq_len=SEQ)
-        trainer = one_device(Trainer(LMObjective(model, seq_len=SEQ), optax.sgd(1e-2), key=jax.random.key(0),
-                                     split="auto", remat="auto",
-                                     advanced=TrainerAdvanced(inspection=Inspection(every=2))))
-    planned, mesh, state, need = profiled_plan(monkeypatch, trainer)
-    apart_step = planned.commit if program == "commit" else planned.sampled
-    assert apart_step is not None
-    copy = placed_bytes(apart(state)[0])
-    step, other = need(planned.executable), need(apart_step.executable)
-    assert other > step, (step, other)
-    free(monkeypatch, other + copy - 1)
+        planned = dataclasses.replace(planned, sampled=SampledStep(None, wide))
+    free(monkeypatch, need + placed_bytes(apart(state)[0]))
     with pytest.raises(RuntimeError if program == "commit" else Stepped):
         Trials(state, BATCH, owned=False).profiled(raise_stepped, planned, mesh, 2)
 
