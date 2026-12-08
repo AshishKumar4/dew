@@ -505,7 +505,8 @@ def _built_named(name: str) -> tuple:
     (case,) = [case for case in RECOMPUTED if case.name == name]
     model = models.build(case.architecture, **case.config)
     inputs = _inputs(case)
-    return model, nn.unbox(model.init(jax.random.key(0), *inputs)), inputs
+    # One program, where an initialization run op by op compiled each of its primitives apart.
+    return model, nn.unbox(jax.jit(model.init)(jax.random.key(0), *inputs)), inputs
 
 
 COVERED = [case for case in RECOMPUTED if case.name in GRADIENT_SEEDS]
