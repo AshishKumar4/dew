@@ -61,11 +61,12 @@ INTERPRETED = interprets()
 a GPU tier part's prepare states it as the node's GPU runs it (`generation_support.interprets`)."""
 
 
-SHAPES = {"interpreted": (1, 70, 256, 16), "planned": (1, 512, 128, 16),
+SHAPES = {"interpreted": (1, 70, 256, 16), "planned": (1, 512, 128, 4),
           "falcon-mamba-7b": (2, 2048, 8192, 16)}
 """Each case's rows, tokens, channels and states: a ragged chunk over two channel blocks, a channel block of
-512 tokens whose backward blocks the tuner's token counts set apart (`PLANNED_VARIANTS`), and Falcon Mamba
-7B's widths."""
+512 tokens whose backward blocks the tuner's token counts set apart (`PLANNED_VARIANTS`) at four states, the
+fewest whose rows the forward's bulk copies take whole (a variant's tiles set which thread and block take a
+token, never a state), and Falcon Mamba 7B's widths."""
 
 
 ATOMIC = "the selective scan's B and C gradients sum by atomic adds (4448)"
@@ -1514,12 +1515,12 @@ def test_unforked_blocked_forward_preserves_held_state_and_skip_edge_cases():
     dy = jnp.zeros_like(x).at[:, -1, 0].set(1.0)
     dfinal = jnp.zeros_like(h0)
 
+    # One compiled program for both routed calls below, whose operands differ in value alone.
+    routed = jax.jit(lambda *args: with_gradients(_routed_selective)(*args[:-1], args[-1]))
     # Public routed single-token log_d = -128 at token 0 with entering state 2^120 (exp(-128) == 0 in fp32).
     dt_one = jnp.zeros((rows, length, channels), jnp.float32).at[:, 0, :].set(1.0)
     a_one = jnp.full((channels, states), -128.0, jnp.float32)
-    (y_one, final_one), *grads_one = jax.jit(
-        lambda *args: with_gradients(_routed_selective)(*args[:-1], args[-1])
-    )(x, dt_one, a_one, b, c, d, h0, (dy, dfinal))
+    (y_one, final_one), *grads_one = routed(x, dt_one, a_one, b, c, d, h0, (dy, dfinal))
     expected_deep = np.float64(np.float32(2.0 ** 120)) * np.exp(np.float64(-128.0))
     assert np.all(np.isfinite(np.asarray(y_one))) and np.all(np.asarray(y_one) != 0)
     assert np.all(np.isfinite(np.asarray(final_one))) and np.all(np.asarray(final_one[:, :, 0]) != 0)
@@ -1534,9 +1535,7 @@ def test_unforked_blocked_forward_preserves_held_state_and_skip_edge_cases():
                                 length)
 
     # Multi-token control (32 x -4) through public route + direct chunk=48 divisibility control.
-    (y, final), *grads = jax.jit(
-        lambda *args: with_gradients(_routed_selective)(*args[:-1], args[-1])
-    )(x, dt, a, b, c, d, h0, (dy, dfinal))
+    (y, final), *grads = routed(x, dt, a, b, c, d, h0, (dy, dfinal))
     assert np.all(np.isfinite(np.asarray(y))) and np.all(np.asarray(y[:, -1, :]) != 0)
     assert np.all(np.isfinite(np.asarray(final))) and np.all(np.asarray(final[:, :, 0]) != 0)
     assert np.isfinite(float(np.asarray(grads[4])[0, -1, 0])) and float(np.asarray(grads[4])[0, -1, 0]) > 0.0
