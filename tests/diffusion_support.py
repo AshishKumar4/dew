@@ -3,7 +3,6 @@ and its batch, a student stepped once and saved as a run, and a trainer's update
 objective's gradient by check 1 (`moved_weights`, `applied`, `objective_gradient`)."""
 
 
-import dataclasses
 import functools
 from collections.abc import Mapping
 from typing import NamedTuple
@@ -68,25 +67,6 @@ def flaxdiff_times(seed: int) -> dict[str, np.ndarray]:
     each seed to reach that end."""
     drawn = np.random.default_rng(seed).uniform(0, 1, FLAXDIFF_TIMES)
     return {"t": np.concatenate([np.linspace(0, 1, 33), drawn]).astype(np.float32)}
-
-
-def apg_walked(case, label, x_T):
-    """A `tools/guidance_reference.py` APG case walked by Dew: `case["steps"]` Euler steps of the linear
-    path over `ConditionalSourceOracle` at `label`, APG guiding the guider's steps
-    [int(start N), int(stop N)), which is `interval=(first / N, (after - 1) / N)`."""
-    from dew.diffusion import FlowMatchingScheduler, FlowMatchPredictionTransform, Process
-    from dew.sampling import APG, Euler
-
-    steps = case["steps"]
-    first, after = int(case["start"] * steps), int(case["stop"] * steps)
-    rows = x_T.shape[0]
-    process = Process(FlowMatchingScheduler(), FlowMatchPredictionTransform())
-    denoise = process.denoiser(ConditionalSourceOracle(), {}, {"label": jnp.full((rows,), label)},
-                               {"label": jnp.zeros((rows,))})
-    guidance = APG(case["scale"], eta=case["eta"], norm_threshold=case["norm_threshold"],
-                   momentum=case["momentum"], interval=(first / steps, (after - 1) / steps))
-    return sample(denoise, x_T, steps + 1, solver=Euler(), guidance=guidance, key=jax.random.PRNGKey(0),
-                  final_denoise=False)
 
 
 def source_final(schedule, process, times, rescale, label, scale):
@@ -405,22 +385,6 @@ def _saved_run(config, task, state, step: int, directory) -> None:
     config.save(str(directory))
 
 
-def saved_unstepped(config, directory):
-    """`config`'s task at the state its run starts from (`Trainer.place`), its trained weights each moved
-    by a draw so its zero-initialized layers hold weights too (`moved`), saved as a run in `directory` with
-    the record its inference reads: a saved run that compiles no step. Returns the task and that state."""
-    import optax
-
-    from dew.training import Trainer
-
-    task = config.build()
-    state, _, _ = Trainer(task, optax.adam(1e-2), key=jax.random.PRNGKey(3)).place()
-    state = dataclasses.replace(state, variables={
-        **state.variables, "params": moved(state.variables["params"], jax.random.key(3), 0.02)})
-    _saved_run(config, task, state, 0, directory)
-    return task, state
-
-
 def moved_weights(variables):
     """Check 1's `draw(seed)` over a trainer's `variables`: each trained leaf moved by the seed's draw,
     so zero-initialized layers take a gradient too. A draw's weights stay where `variables` are, so the
@@ -458,18 +422,6 @@ def as_a_step(trainer, variables, micro, gradient):
     # Compiled here with the step's own options, so the gate runs it as given: a jit nested in another
     # with compiler options of its own is refused (row 1800).
     return as_given(jax.jit(gradient, compiler_options=options))
-
-
-def float32_update(gradient):
-    """The update a trainer's sgd(1) step is held to (`applied`): `gradient(variables)`, the objective's
-    own, applied in float32 as the trainer applies it."""
-    @as_given
-    def update(variables):
-        grads = jax.tree.map(np.asarray, gradient(variables))
-        return jax.tree.map(lambda before, grad: applied(before, (before - grad).astype(np.float32)),
-                            variables["params"], grads)
-
-    return update
 
 
 def float64_gradient(twin, step):
