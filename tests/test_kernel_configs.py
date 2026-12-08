@@ -1261,8 +1261,8 @@ def test_a_b200s_dense_kernel_gradient_runs_no_rewriting_role():
     B200 derives a tile legal for its call (a pair's among its candidates, `mosaic_sm100.PAIR`), and its
     kernel runs the threads its planning prices for a stage read as loaded
     (`grouped_matmul._Mosaic.unstaged`): its producer's and its derived tile's consumers' warpgroups
-    (`.maxntid`), no further warpgroup rewriting each step (a third, 384 threads, many times cuBLAS's
-    instructions in that role's predicated LDSM, PRMT and SEL), compiled within its resources."""
+    (`.maxntid`), no further warpgroup rewriting each step (an extra rewriting warpgroup issued many times
+    cuBLAS's instructions in that role's predicated LDSM, PRMT and SEL), compiled within its resources."""
     import kernel_compile as kc
 
     from dew.nn.kernels import gemm
@@ -2129,8 +2129,8 @@ def test_a_compile_that_runs_past_its_interval_is_named_each_interval_with_every
     """A compile XLA runs (`compiling.xla_compiled`, Dew's one native compile) is named each interval it runs
     past one, its program, every kernel XLA compiles of it (one no run reaches too: a hang may sit in it,
     row 15392) and its options, and one ended within an interval never: a compile that never
-    returns names itself, whichever thread waits on it (row 15392: two A100 processes waited hours in XLA,
-    silent)."""
+    returns names itself, whichever thread waits on it (row 15392: compilations hung in XLA without
+    diagnostics)."""
     from dew.nn.kernels.templates import compiling
 
     lowered, options = _unrun_kernels_program(), {"xla_gpu_autotune_level": 0}
