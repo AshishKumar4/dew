@@ -36,8 +36,8 @@ from dew.nn.precision import at_least_fp32
 __all__ = ["brier", "cross_entropy", "entropy", "group_divergence", "kl_divergence", "label_derivative",
            "label_entry", "label_logit", "label_terms", "log_probs", "partition", "probabilities",
            "ranked_probability", "rescaled", "segment_log_partition", "segment_partition", "smoothed",
-           "soft_cross_entropy", "supported_likelihoods",
-           "softmax_tangent", "spherical", "tangent_at_logits", "target_loss", "token_log_probs"]
+           "soft_cross_entropy", "softmax_tangent", "spherical", "supported_likelihoods", "tangent_at_logits",
+           "target_loss", "token_log_probs"]
 
 
 def widened(logits: jax.Array, where: jax.Array | None = None) -> jax.Array:
