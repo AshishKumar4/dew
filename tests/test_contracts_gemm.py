@@ -1605,6 +1605,49 @@ def test_a_launchs_second_order_sums_its_gathered_routes_wide_and_leaves_the_res
                                   np.asarray(_second_order(apart, rows, matrix)))
 
 
+@pytest.mark.parametrize("outputs", ["a structural None", "a second output"])
+def test_a_launchs_second_order_reads_its_cotangents_by_its_outputs(outputs):
+    """Forward over reverse through a launch bound by its meaning (`derivatives.portable_formed`) whose
+    meaning returns a structural None beside its value, or a second output the loss never reads: the
+    gradient's tangent is the value's own (`2 dx` of `x^2`), its pullback reading one cotangent an array
+    output (`widening.wide_pullback`, row 15871: a structural None read as a leaf gave one output two)."""
+    from dew.nn.derivatives import portable_formed
+
+    meanings = {"a structural None": lambda x: (x * x, None), "a second output": lambda x: (x * x, x + 1.0)}
+    launch = portable_formed(meanings[outputs])
+    x, dx = jnp.asarray([1.5, -2.0], jnp.float32), jnp.asarray([0.25, 1.0], jnp.float32)
+    _, second = jax.jvp(jax.grad(lambda x: jnp.sum(launch(x)[0])), (x,), (dx,))
+    np.testing.assert_array_equal(np.asarray(second), np.asarray(2 * dx))
+
+
+@pytest.mark.parametrize("wide", [True, False], ids=["wide", "typed"])
+def test_a_launchs_second_order_pulls_an_output_no_pass_reached_back_as_zeros(wide):
+    """A launch whose own pullback takes an output no reverse pass reached as None (`zero_cotangents`), its
+    meaning a structural None beside two outputs, the loss reading the first alone: its gradient's tangent is
+    `2 dx`, the unreached output's cotangent zeros of its type, the structural None none, whether its higher
+    order's pullback sums its routes wide (`wide_orders`) or is JAX's own (row 15871)."""
+    from dew.nn.derivative_kinds import KernelGlue
+    from dew.nn.kernels import generation
+
+    def portable(x):
+        return x * x, None, x + 1.0
+
+    def forward(x):
+        return portable(x), ()
+
+    def backward(saved, operands, cotangent, live):
+        del saved, live
+        (x,) = operands
+        square, _, shifted = cotangent
+        return (2 * x * square if shifted is None else 2 * x * square + shifted,)
+
+    launch = generation.linear_tangent(forward, backward, portable, kind=KernelGlue(), live_cotangents=True,
+                                       zero_cotangents=True, wide_orders=wide)
+    x, dx = jnp.asarray([1.5, -2.0], jnp.float32), jnp.asarray([0.25, 1.0], jnp.float32)
+    _, second = jax.jvp(jax.grad(lambda x: jnp.sum(launch(x)[0])), (x,), (dx,))
+    np.testing.assert_array_equal(np.asarray(second), np.asarray(2 * dx))
+
+
 def test_a_launchs_routes_sum_wide_through_a_declared_tangents_rule():
     """A launch whose meaning reads one bf16 token's row by two routes into the portable grouped projection
     (`xla_products.portable_projection`, a declared tangent whose rule, a marked span, rounds each route's
