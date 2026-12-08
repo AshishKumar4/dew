@@ -494,7 +494,8 @@ EPILOGUED_TIMED = ("a GH200, CUPTI medians interleaved, check 1 on 8 seeds again
 
 AL_EPILOGUED = ("a GH200, CUPTI medians: the product with its epilogue in the template's launch against "
                 "XLA's dot with that epilogue fused into its GEMM fusion, over the faster of XLA's arm and "
-                "its A/A; check 1 on 8 seeds against float64 truth at the cells admitted here")
+                "its A/A; check 1 on 8 seeds against float64 truth at the cells selected for the accuracy "
+                "check")
 
 EPILOGUED_GH200 = (
     (12288, CONVERTED, (2560, 64), 0.759), (12288, CONVERTED, (2560, 8192), 0.979),
