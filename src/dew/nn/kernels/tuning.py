@@ -2281,7 +2281,7 @@ def _settle(found: Sequence[Observed], *, measurer: Measurer | None) -> int:
                 _TIMINGS.setdefault((identity, kind), _Picks())[key] = timings
                 # Stored at the placement they were measured at, its derivation theirs.
                 with _placed_in(timing.placed):
-                    timed[(identity, key)] = _described(timing.keyed, timing.admission), fresh
+                    timed[_launch_key(ba)] = _described(timing.keyed, timing.admission), fresh
                 fastest = _usable(timings, group)
             if fastest is None:
                 continue

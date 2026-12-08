@@ -368,9 +368,8 @@ def _attributed(rows: list, step: str, steps: int, ops: dict[str, HloInstruction
         found.by_part_kind[part][kind] += us
         # The compiled FLOPs over the measured time: the work done, counted from the op itself as the
         # step's FLOP count counts it, None where that count leaves it unsized. XProf's own rates are no
-        # measure of it: its model rate put a Qwen3.5-0.8B cuBLAS weight-gradient GEMM on an A100 at
-        # several times its work, and its normalized rate guesses each op's precision (a later step's
-        # GEMMs past the device's peak).
+        # measure of it: its model rate counts a cuBLAS weight-gradient GEMM at several times its work, and
+        # its normalized rate guesses each op's precision (a step's GEMMs read past the device's peak).
         flops, calls = (None, 0.0) if known is None else (known.flops, runs * known.runs)
         if flops is None:
             found.unsized[kind] += 1

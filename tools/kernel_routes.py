@@ -245,7 +245,7 @@ def _tracing(name: str) -> None:
     """Begins the cells of the family `name`: where the process traced another family's last, JAX's
     tracing caches and the shapes held for it (`_held`) are released, as no other family's trace reads
     them. Kept, they grew the census's process with every cell, each full garbage collection over them
-    taking seconds past a thousand cells, at no gain to a later family's trace."""
+    slower, at no gain to a later family's trace."""
     import jax
 
     if _TRACING and _TRACING[0] != name:
