@@ -1076,7 +1076,7 @@ def _plain(name: str, left, right):
     from takes them (`_chunk`): a mainloop's forms issue every product themselves (its roles); where none
     issues it, the portable walk's, the split's evaluator takes the product at the precision this trace
     states (`walks.evaluator`'s `float32_dot_general`), the portable math's (`_portable`): stated nowhere,
-    the walk's state products ran at JAX's configured precision, TF32 on an A100 (M-JS-96). `float32_matmul`
+    the walk's state products ran at JAX's configured precision, TF32 on an A100. `float32_matmul`
     here traced a float64 run's product inside a protected span the language cannot read, and the split
     refused the state it read (Kimi Linear's float64 truth)."""
     del name
@@ -2005,8 +2005,8 @@ def _scaled_exp_tangent(primals, tangents):
     row 5426's envelope, `tests/contract_support.assert_contract`, finite wherever the plain formula is). A
     value the decay keeps normal holds the product in range (2^127 by 2^127 under `e^-90` or `e^-150`); one
     it underflows reads zero (1 under `e^-120` by 2^120). The range-exact product of the three, each term
-    decayed as a scaled value's, took a GH200's log-linear bf16 training step 8.6 to 15.3 ms against this
-    form's 4.4 (M-JS-307, 310, 312c, 314b). A symbolic zero tangent moves nothing (an overflowed value's zero
+    decayed as a scaled value's, ran a GH200's log-linear bf16 training step slower than this form. A
+    symbolic zero tangent moves nothing (an overflowed value's zero
     tangent times it NaN)."""
     value, exponent = primals
     # The declared function again, so a derivative of this one meets this rule, no factor's product.

@@ -613,13 +613,11 @@ def _plain():
         name="plain walked")
 
 
-_DECOUPLED_RECEIPT = ("docs/design/algebra.md §6.9; tests/test_algebra_derive.py; measured M-IE-1 "
-                      "(the derived attention forward against the hand forms it replaced, GH200: "
-                      "at parity, 0.986x to 1.008x, and bitwise)")
+_DECOUPLED_RECEIPT = ("docs/design/algebra.md §6.9; tests/test_algebra_derive.py; measured on the derived "
+                      "attention forward against the hand forms it replaced (GH200): at parity, and bitwise")
 _DECOUPLED_RESCALED_RECEIPT = ("docs/design/algebra.md §6.9; tests/test_algebra_derive.py; "
-                               "measured M-ET-80 (the accurate form's derived training step on the "
-                               "route, GH200) and M-ET-76 (its kernels at the stability entries, "
-                               "A100 and GH200)")
+                               "measured on the accurate form's derived training step on the route "
+                               "(GH200) and on its kernels at the stability entries (A100 and GH200)")
 
 
 class _DerivationSchedule(NamedTuple):
