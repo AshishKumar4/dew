@@ -11,13 +11,14 @@ import functools
 import jax
 import jax.numpy as jnp
 import numpy as np
-from jax._src import dispatch
+from jax._src import ad_util, dispatch
+from jax.extend.mlir import ir
 from jax.interpreters import ad, batching, mlir
 
 from dew.nn.binades import over_denominator, stood_in
 from dew.nn.derivative_kinds import Protected
 from dew.nn.derivatives import bound_span, contracted
-from dew.nn.division_primitive import correctly_rounded_divide_p
+from dew.nn.division_primitive import EXACTLY_DIVIDED, correctly_rounded_divide_p, exactly_divided_p
 from dew.nn.float_bits import (
     _widened_bits,
     exact_power2,
@@ -375,6 +376,67 @@ ad.defjvp2(correctly_rounded_divide_p,
            lambda tangent, quotient, numerator, denominator: -over_denominator(
                tangent, quotient, numerator, denominator))
 ad.primitive_transposes[correctly_rounded_divide_p] = _divide_transpose
+
+
+def _exactly_divided_lowering(ctx, numerator, denominator):
+    """XLA's division of the broadcast operands, marked (`EXACTLY_DIVIDED`) for the compile that reads it."""
+    (quotient,) = mlir.lower_fun(lambda n, d: jax.lax.div(*jnp.broadcast_arrays(n, d)),
+                                 multiple_results=False)(ctx, numerator, denominator)
+    quotient.owner.operation.attributes["mhlo.frontend_attributes"] = ir.DictAttr.get(
+        {EXACTLY_DIVIDED: ir.StringAttr.get("true")})
+    return [quotient]
+
+
+exactly_divided_p.def_impl(functools.partial(dispatch.apply_primitive, exactly_divided_p))
+exactly_divided_p.def_effectful_abstract_eval(jax.lax.div_p.abstract_eval)
+mlir.register_lowering(exactly_divided_p, _exactly_divided_lowering)
+batching.defbroadcasting(exactly_divided_p)
+register_entrywise(exactly_divided_p)
+UNROUNDED[exactly_divided_p] = jnp.divide
+
+
+def divided_exactly(numerator: jax.typing.ArrayLike, denominator: jax.typing.ArrayLike) -> jax.Array:
+    """`numerator / denominator` rounded to the nearest float by a CUDA GPU's own divider, as a CPU and the
+    references Dew is held to divide (`exactly_divided_p`): a program holding one that Dew's compile point
+    compiles (`compiling.targeted`) compiles with fp32 division rounded to nearest, every other division
+    in it alike; a plain `jax.jit` or an eager call compiles as the process does, and any other backend
+    gives the quotient its own division gives. A division by a constant XLA may still take as a product
+    with its reciprocal (openxla/xla#51148), which `divided`'s does not."""
+    dtype = jnp.result_type(numerator, denominator)
+    dtype = dtype if jnp.issubdtype(dtype, jnp.inexact) else jnp.result_type(dtype, float)
+    numerator, denominator = jnp.broadcast_arrays(jnp.asarray(numerator, dtype),
+                                                  jnp.asarray(denominator, dtype))
+    return exactly_divided_p.bind(numerator, denominator)
+
+
+def _exactly_divided_transpose(cotangent, numerator, denominator):
+    """The exact division's transpose in its numerator, the one operand it is linear in."""
+    if not ad.is_undefined_primal(numerator) or ad.is_undefined_primal(denominator):
+        raise TypeError("an exact division is linear in its numerator alone")
+    if type(cotangent) is ad.Zero:
+        return [ad.Zero(numerator.aval), None]
+    from dew.nn.sharding import unbroadcast
+
+    return [unbroadcast(exactly_divided_p.bind(cotangent, denominator), numerator.aval.shape), None]
+
+
+def _exactly_divided_jvp(primals, tangents):
+    """JAX's own division's tangent (`lax._div_jvp`), each of its divisions this one's: `(dn - q dd) / d`, one
+    division both tangents share, so neither divides apart past the range their difference keeps, and no
+    product of the quotient with a tangent the denominator has not divided first where one tangent is
+    zero."""
+    (numerator, denominator), (dn, dd) = primals, tangents
+    quotient = exactly_divided_p.bind(numerator, denominator)
+    if isinstance(dn, ad.Zero):
+        return quotient, (ad_util.p2tz(quotient) if isinstance(dd, ad.Zero)
+                          else quotient * -divided_exactly(dd, denominator))
+    if isinstance(dd, ad.Zero):
+        return quotient, divided_exactly(dn, denominator)
+    return quotient, divided_exactly(dn - quotient * dd, denominator)
+
+
+ad.primitive_jvps[exactly_divided_p] = _exactly_divided_jvp
+ad.primitive_transposes[exactly_divided_p] = _exactly_divided_transpose
 
 
 def divided(numerator, rate):
