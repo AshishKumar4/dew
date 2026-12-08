@@ -249,23 +249,25 @@ def _symmetric_poly_bwd(precision: PrecisionLike, a: jax.Array, coeffs: jax.Arra
 
 def _scaled_square_pullback(scale: jax.Array, dy: jax.Array, a: jax.Array, dims: tuple,
                             precision: PrecisionLike) -> jax.Array:
-    """`scale (dy a^T + a^T dy)`, the square's term of the pullback, each entry in the order whose sums are
-    normal: the products formed first and then scaled, which keeps a large scale off the cotangent
-    (`2^100` under a `2^40` cotangent); else, where those sums overflow or fall below the least normal,
-    the products of the cotangent the scale brought into range first (a `2^100` cotangent against a
-    `2^40` matrix scaled by `2^-100`, or `2^-80` against `2^-80` scaled by `2^100`). No one order holds
-    both ends, as `precision.twice_scaled` says of two scales. The comparisons hold no derivative: each
-    higher order is the meaning's (`_launched_polynomial`)."""
+    """`scale (dy a^T + a^T dy)`, the square's term of the pullback, each entry the products formed first and
+    then scaled, which keeps a large scale off the cotangent (`2^100` under a `2^40` cotangent), but where
+    those sums overflow or fall below the least normal and the products of the cotangent the scale
+    brought into range first are finite: a `2^100` cotangent against a `2^40` matrix scaled by `2^-100`,
+    or `2^-80` against `2^-80` scaled by `2^100`. A sum of zero is ambiguous (none, or one flushed), so
+    it too takes the scaled products where they are finite, and its own zero where a scaled entry of the
+    cotangent overflowed (an infinity times a zero is NaN in every sum it reaches). No one order holds both
+    ends, as `precision.twice_scaled` says of two scales. The comparisons hold no derivative: each higher
+    order is the meaning's (`_launched_polynomial`)."""
     at = jnp.swapaxes(a, -1, -2)
 
     def summed(cotangent):
         return (jax.lax.dot_general(cotangent, at, dims, precision=precision)
                 + jax.lax.dot_general(at, cotangent, dims, precision=precision))
 
-    products = summed(dy)
+    products, rescued = summed(dy), summed(scale * dy)
     magnitude = jnp.abs(products)
     normal = (magnitude < np.inf) & (magnitude >= jnp.finfo(products.dtype).tiny)
-    return jnp.where(normal, scale * products, summed(scale * dy))
+    return jnp.where(normal | ~(jnp.abs(rescued) < np.inf), scale * products, rescued)
 
 
 def _launched_polynomial(precision: PrecisionLike, out_dtype, interpret_on_cpu: bool):
