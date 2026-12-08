@@ -560,46 +560,11 @@ def _key_of_path(path: Path) -> str:
     return '/'.join(parts)
 
 
-STORE_IDENTITY = "%store-id"
-"""Physical marker outside `_path_of_key`'s image ('%' is outside r2.json's key alphabet and not '%dot' or '*%v')."""
-_STORE_ID_RE = re.compile(r"[0-9a-f]{32}")
-
-
-def _link_once(target: Path, body: bytes) -> bool:
-    """Publish `body` at `target` without replacing an existing file; returns True iff this call linked it."""
-    target.parent.mkdir(parents=True, exist_ok=True)
-    temporary = target.parent / f"%tmp-{uuid.uuid4().hex}"
-    with open(temporary, "xb") as written:
-        written.write(body)
-        written.flush()
-        os.fsync(written.fileno())
-    try:
-        os.link(temporary, target)
-    except FileExistsError:
-        return False
-    finally:
-        temporary.unlink()
-    return True
-
-
 @dataclass(frozen=True)
 class FileStore:
     """The store rooted at `root`, a directory every node shares. Immutable, so threads share one."""
 
     root: Path
-
-    def identity(self) -> str:
-        """Persistent identity of this store root, created atomically once on first read."""
-        marker = self.root / STORE_IDENTITY
-        if not marker.is_file():
-            _link_once(marker, uuid.uuid4().hex.encode())
-        try:
-            found = marker.read_text().strip()
-        except OSError as error:
-            raise Unavailable(f"{marker}: unread store identity: {error}") from error
-        if not _STORE_ID_RE.fullmatch(found):
-            raise Unavailable(f"{marker}: invalid store identity")
-        return found
 
     def versions(self, key: str) -> Path:
         path=self.root/_path_of_key(key)
@@ -649,12 +614,29 @@ class FileStore:
         """`body` made version `version` of `key` where that version is free (`os.link`, which fails where
         another took it). Published generations remain immutable until the idle trim."""
         directory = self.versions(key)
-        if not _link_once(directory / f"{version:0{WIDTH}d}", body):
+        directory.mkdir(parents=True, exist_ok=True)
+
+        # Standalone stdlib-only file (`r2.py` runs via `git show` in dew-ops without `dew._files`).
+        def _link(target: Path, data: bytes) -> bool:
+            temporary = directory / f".{uuid.uuid4().hex}"
+            with open(temporary, "xb") as written:
+                written.write(data)
+                written.flush()
+                os.fsync(written.fileno())
+            try:
+                os.link(temporary, target)
+            except FileExistsError:
+                return False
+            finally:
+                temporary.unlink()
+            return True
+
+        if not _link(directory / f"{version:0{WIDTH}d}", body):
             return False
         if version > 1:
             # Written AFTER publication: this timestamp never predates supersession.
             marker = directory / f"{version - 1:0{WIDTH}d}.superseded"
-            if not _link_once(marker, str(time.time_ns()).encode()) and not marker.is_file():
+            if not _link(marker, str(time.time_ns()).encode()) and not marker.is_file():
                 raise FileExistsError(marker)
         return True
 

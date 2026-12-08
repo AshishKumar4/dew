@@ -295,15 +295,22 @@ def test_a_red_run_of_a_row_revokes_its_earlier_green_runs_by_any_set_token_or_t
 def test_planner_hashes_an_exact_green_once_and_strict_cpu_classes_isolate_reuse(
         ci, tmp_path, monkeypatch, cache_worker):
     """`reusable` proves an exact green's key once per planner snapshot without re-hashing through
-    `exact_hit`/`fresh`, still rejects mismatched row identity, and enforces exact `DEW_CPU_CLASSES`
-    admission across both planner lookup and worker reuse."""
+    `exact_hit`/`fresh`, still rejects mismatched row identity, isolates nested tests from an outer
+    worker's `DEW_CPU_CLASSES`, and enforces exact `DEW_CPU_CLASSES` admission across planner and worker."""
+    from armada_support import apart
+
     _, stored, _ = cache_worker
+    # Outer strict Modal worker `DEW_CPU_CLASSES` must be cleared by `apart`/`loaded` so nested
+    # `cached_checkout` tests faking GenuineIntel-6-143 do not inherit an AMD worker's class filter.
+    monkeypatch.setenv("DEW_CPU_CLASSES", "AuthenticAMD-25-1")
+    apart(monkeypatch)
     verdict = cached_checkout(ci, tmp_path, monkeypatch, cache_worker)
     written(tmp_path, {"test_a.py": "def test_a(): assert True\n"})
     monkeypatch.setenv(ci.READ_TOKEN, "token")
-    monkeypatch.setenv("DEW_CPU_CLASSES", "GenuineIntel-6-143")
     armada_task(ci, monkeypatch, verdict)
     common = ci.shared("3.12")
+    assert ci.reused("3.12", "tests/test_a.py", "", common) is not None
+    monkeypatch.setenv("DEW_CPU_CLASSES", "GenuineIntel-6-143")
 
     calls = 0
     real_key_parts = ci.run_keys.key_parts
