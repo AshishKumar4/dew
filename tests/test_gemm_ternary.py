@@ -27,7 +27,8 @@ from dew.nn.kernels.templates.gemm import factored, packed
 
 def test_ternary_weights_pack_decode_and_stage_match_bitwise():
     """`formats.TernaryWeights` packs 16 2-bit codes per uint32 word (`0->0`, `1->+1`, `2->-1`, `3->0`),
-    matches `packed.stage_decoded_ternary` bitwise, and validates form version & scale shapes (row 1464)."""
+    matches a stage's decode (`packed.stage_decoded_words`) bitwise, and validates form version & scale
+    shapes (row 1464)."""
     rng = np.random.default_rng(1464)
     w = jnp.asarray(rng.standard_normal((256, 64)), jnp.float32)
     packed_w = formats.TernaryWeights.of(w)
@@ -37,7 +38,8 @@ def test_ternary_weights_pack_decode_and_stage_match_bitwise():
     assert set(np.unique(vals)).issubset({-1.0, 0.0, 1.0})
 
     out = StageRef(np.zeros((64, 256), dtype=jnp.bfloat16))
-    packed.stage_decoded_ternary([StageRef(packed_w.words)], out, interpret=True)
+    packed.stage_decoded_words([StageRef(packed_w.words)], out, packed.weight_format("ternary"),
+                               interpret=True)
     np.testing.assert_array_equal(np.asarray(out.arr.T, np.float32), vals)
 
     # Code 3 (0b11) decodes cleanly to 0.0.

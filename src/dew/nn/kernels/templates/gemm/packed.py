@@ -567,8 +567,3 @@ def stage_decoded_words(words, out, desc: PackedWeightFormat, interpret: bool, *
     """Decode a stage of word-packed weight groups (`desc`) into `out` (`[columns, depth]` bfloat16)."""
     _stored(out, ((desc.group_depth * group + 16 * code, lane)
                   for group, code, lane in packed_lanes(words, desc, interpret, layout=layout, meta=meta)))
-
-
-def stage_decoded_ternary(words, out, interpret: bool, *, layout=None) -> None:
-    """Decode a stage of 2-bit packed BitNet b1.58 ternary words into `out` (row 1464)."""
-    stage_decoded_words(words, out, weight_format("ternary"), interpret, layout=layout)
