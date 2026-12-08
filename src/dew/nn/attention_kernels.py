@@ -1103,15 +1103,11 @@ _FP32_DECODE = ("jax.nn's xla attention measured faster than the decode kernel a
                 "decode at every fp32 decode shape timed, its products IEEE fp32 as theirs (`highest`; wall "
                 "a step over 50 steps in one loop, interleaved rounds, 1 to 128 rows over 4096 and 32768 "
                 "keys, 32 or 16 query heads over 8, 128 or 64 wide): {}")
-DECODE_XLA = XLA
-"""A decode step's xla attention (the folded attention, `folded_attention`): attention's xla kernel (`XLA`),
-its needs its own, so a range-safe step is handed on as a whole call is (`_RANGE_SAFE`: its unscaled
-products formed first read a query of `2^127` against a key of 4 as infinity)."""
 
 DECODE_DECLARED: dict[tuple[str | None, CallKind], tuple[Kernel[AttentionCase], str]] = {
-    ('sm80', CallKind.of(jnp.float32, decode=True)): (DECODE_XLA, _FP32_DECODE.format(
+    ('sm80', CallKind.of(jnp.float32, decode=True)): (XLA, _FP32_DECODE.format(
         "on an A100, faster than the decode kernel and the template at every shape")),
-    ('sm90', CallKind.of(jnp.float32, decode=True)): (DECODE_XLA, _FP32_DECODE.format(
+    ('sm90', CallKind.of(jnp.float32, decode=True)): (XLA, _FP32_DECODE.format(
         "on an H100, faster than the decode kernel and the template at every shape")),
 }
 """The decode selector's declared cells (`Op.declared`), by (device generation, kind of call), each an old
@@ -1123,7 +1119,7 @@ timed."""
 DECODE = Op[AttentionCase](Choice.DECODE, (
     Kernel[AttentionCase]('decode', (_FAST, _WHOLE_PRODUCTS, _HEAD_SINKS, *decode_attention.SUPPORTS)),
     Kernel[AttentionCase]('cudnn', (*CUDNN_NEEDS, decode_attention.PRODUCTS), reverse_only=True),
-    DECODE_XLA,
+    XLA,
     Kernel[AttentionCase]('template', (*TEMPLATE_SUPPORTS, decode_attention.PRODUCTS)),
     Kernel[AttentionCase]('reference', (), generic=True),
 ), _decode_preferred, unlowered, DECODE_DECLARED)

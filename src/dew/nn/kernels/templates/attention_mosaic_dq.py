@@ -2,7 +2,6 @@
 walked over the key tiles it reads, its dQ, and the row sums `dq_finish` refines between the two launches."""
 
 import functools
-from collections.abc import Callable
 
 import jax
 import jax.numpy as jnp
@@ -58,12 +57,12 @@ from dew.nn.kernels.templates.attention_mosaic_scores import (
 from dew.nn.kernels.templates.hooks import Side
 
 DQ_ROWS = ("residual", "mass", "keyed_mass", "keyed_shift")
-DQ_KERNEL = "attention_dq"
-"""The dQ launch's kernels' name, each of its columns' a suffix of it: what a price of the backward's launches
-reads a kernel's launch by (`MosaicBackward.price_config`)."""
 """The row sums a dQ launch writes (`gradient.DqSums`' fields, `[B, H, Qp]` fp32 each, in the order of its
 rows array), after them each summed dQ parameter's gradient (`DqSums.grads`) and then its weights' pullback
 (`DqSums.weighed`): `dq_rows` lays a pass's sums out so, `dq_sums` reads them back."""
+DQ_KERNEL = "attention_dq"
+"""The dQ launch's kernels' name, each of its columns' a suffix of it: what a price of the backward's launches
+reads a kernel's launch by (`MosaicBackward.price_config`)."""
 
 
 def dq_rows(named: dict, grads: tuple, weighed: tuple, summed: tuple, *, mass_only: bool) -> tuple:
@@ -120,15 +119,6 @@ def _dq_allocations(family: mosaic.Family, config: BackwardTiles, width: int, va
     if once:
         streams = {**streams, **family.streams(once, 1, consumers, swizzles=swizzles)}
     return scoped, streams, after
-
-def _dq_step_of(walk: _Backward, operands: tuple, stats: tuple, coords_of, params_of, whole, share, tile,
-                *, placed_coords) -> Callable:
-    """A dQ consumer's step (`_dq_step`), or a compute warpgroup's where its family places the products on a
-    role (`_placed_dq_step`, its tiles' coordinates `placed_coords`), each step's key tile its index but where
-    the walk is indexed (`tile`, `_Program.tile_of`)."""
-    if walk.program.family.places_on_role:
-        return functools.partial(_placed_dq_step, walk, stats, placed_coords, tile)
-    return functools.partial(_dq_step, walk, operands, stats, coords_of, params_of, whole, share, tile)
 
 
 def _dq_step(walk: _Backward, operands: tuple, stats: tuple, coords_of, params_of, whole, share, tile, index,
@@ -247,18 +237,6 @@ def _placed_dq_step(walk: _Backward, stats: tuple, coords_of, tile, index, slots
     return (residual, mass, grads, weighed, keyed_mass, keyed_shift), accumulators
 
 
-def _queries_first_issued(streams, reached: Callable, walked: placed.Tcgen05Walked, *, first, resident: tuple,
-                          share: tuple) -> None:
-    """A walk's issuer where it is placed queries first (`placed.Tcgen05Walked.issuing`): its products
-    (`QUERIES_FIRST`) over the query tile's reach (`reached()`'s first two, formed in the issuer's role), a
-    step ahead of the compute warpgroup that reads them, its resident queries and output cotangents
-    (`resident`, their tiles and their loads' barriers) their lefts once in, dQ's `share` of its columns."""
-    q_smem, do_smem, q_loaded, do_loaded = resident
-    walked.issuing(streams, QUERIES_FIRST, *reached()[:2], first=first,
-                   lefts=({"queries": q_smem.at[0], "douts": do_smem.at[0]},),
-                   ready=(q_loaded.at[0], do_loaded.at[0]), shares={placed.DQ: share})
-
-
 def _dq_launch(query, key, value, dout, peak, prior, anchor, delta, key_index, spans: _Spans | None,
                score_params: tuple, drop: Dropout | None, *, walk: _Backward):
     """`_dq_columns`' launch of each of the config's `columns`, its share of dQ's (and the keyed sums')
@@ -288,11 +266,9 @@ def _dq_columns(query, key, value, dout, peak, prior, anchor, delta, key_index, 
     the keyed sums (None in the fast form) and the rows."""
     batch, queries, heads, width = query.shape
     kv_heads, value_width = key.shape[2], value.shape[-1]
-    program, consumers, kinds = walk.program, walk.consumers, walk.kinds
-    family = program.family
+    program, consumers, kinds, family = walk.program, walk.consumers, walk.kinds, walk.program.family
     block_q, block_k = program.tiles.block_q, program.tiles.block_k
-    pair = consumers * block_q
-    summed = walk.summed
+    pair, summed = consumers * block_q, walk.summed
     mass_only = walk.query_only and not walk.accurate
     rows_count = 1 if mass_only else len(DQ_ROWS) + 2 * sum(summed)
     leaves, treedef = jax.tree.flatten((spans, score_params, drop))
@@ -321,21 +297,22 @@ def _dq_columns(query, key, value, dout, peak, prior, anchor, delta, key_index, 
             lo, hi, whole = program.reach(first, spans_of, row)
             nothing = family.zeros((block_q,))
             operands = family.held(q_smem.at[index]), family.held(do_smem.at[index])
-            shape = (block_q, block_k)
             # The tile's places formed a step, not held across the walk beside its sums (`_coords`).
-            coords_of = functools.partial(_coords, family, spans_of, row, first, shape=shape,
-                                          draw=None if drop_of is None else drop_of.draw(row, head))
+            base_coords = functools.partial(
+                _coords, family, spans_of, row, first,
+                draw=None if drop_of is None else drop_of.draw(row, head))
             # The query tile's parameters held across the walk, read once (`held_params`), each tile's of the
             # keys' stream its step's (`_score_params`).
             params_of = functools.partial(
                 _score_params, family, score_refs, kinds, row, head, first,
                 held=held_params(family, score_refs, kinds, row, head, first, block_q),
                 streamed=riding(family, kinds, "keys"), at=(index * block_q, 0))
-            step = _dq_step_of(_relayed(walk, relay, index), operands, stats, coords_of, params_of, whole,
-                               share, program.tile_of(first, spans_of, row),
-                               placed_coords=functools.partial(
-                                   _coords, family, spans_of, row, first,
-                                   draw=None if drop_of is None else drop_of.draw(row, head)))
+            relayed, tile = _relayed(walk, relay, index), program.tile_of(first, spans_of, row)
+            step = (functools.partial(_placed_dq_step, relayed, stats, base_coords, tile)
+                    if family.places_on_role else functools.partial(
+                        _dq_step, relayed, operands, stats,
+                        functools.partial(base_coords, shape=(block_q, block_k)),
+                        params_of, whole, share, tile))
             start = (nothing, nothing, (nothing,) * len(kinds), (nothing,) * len(kinds), nothing,
                      nothing + gradient.NO_SHIFT)
             run = program.forward_whole_run(first, spans_of) if not family.budgets_registers else None
@@ -348,9 +325,8 @@ def _dq_columns(query, key, value, dout, peak, prior, anchor, delta, key_index, 
                     walk.interpret, first=counted))
             dq, *keyed = accumulated
             rows = head_slice(family, row, head, pl.ds(first, block_q), dq_ref.dtype, width=dq.shape[1])
-            written = [(dq, dq_ref.at[rows])]
-            if keyed_ref is not None:
-                written.append((keyed[0], keyed_ref.at[rows]))
+            written = [(dq, dq_ref.at[rows]),
+                       *([] if keyed_ref is None else [(keyed[0], keyed_ref.at[rows])])]
             staged_after(after, out_smem, index,
                          lambda stage: family.stored(*zip(*written, strict=True), smem=stage))
             # Each row in a row's layout whatever its own (a call without a hook's keyed mass is a constant).
@@ -360,15 +336,15 @@ def _dq_columns(query, key, value, dout, peak, prior, anchor, delta, key_index, 
                           tuple(rows_ref.at[place, row, head, pl.ds(first, block_q)]
                                 for place in range(rows_count)),
                           smem=None if row_smem is None else row_smem.at[index])
-        def producer():
-            family.stream(streams, views, *streamed)
-        scheduled_roles(family, consumers, consumer, producer, functools.partial(
-            _queries_first_issued, streams, functools.partial(program.reach, pair_first, spans_of, row),
-            first=streamed[0], resident=(q_smem, do_smem, q_loaded, do_loaded), share=share))
+        def issued(walked: placed.Tcgen05Walked) -> None:
+            walked.issuing(streams, QUERIES_FIRST, *program.reach(pair_first, spans_of, row)[:2],
+                           first=streamed[0], lefts=({"queries": q_smem.at[0], "douts": do_smem.at[0]},),
+                           ready=(q_loaded.at[0], do_loaded.at[0]), shares={placed.DQ: share})
+        scheduled_roles(family, consumers, consumer,
+                        functools.partial(family.stream, streams, views, *streamed), issued)
 
     scoped, rings, after = _dq_allocations(family, program.tiles, width, value_width, query.dtype,
-                                           program.stages,
-                                           params=param_types(map(Side, score_params, kinds)))
+                                           program.stages, params=param_types(map(Side, score_params, kinds)))
     products = placed_scratch(family, block_k, query.dtype, (), (share[1],))
     def entry(*refs):
         family.scoped(functools.partial(body, *refs), *scoped, streams=rings, after_walks=tuple(after),

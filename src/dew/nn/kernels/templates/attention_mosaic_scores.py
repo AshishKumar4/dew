@@ -451,15 +451,16 @@ def _query_program(program: _Program, streams, k_ref, v_ref, spans, *, score: tu
 
 
 def _query_tile_loaded(family: mosaic.Family, refs: tuple, smem: tuple, loaded: tuple, place: tuple, first,
-                       index) -> None:
-    """Consumer `index`'s query tile from `first` and its output cotangents, each `(ref, smem)` of `refs`
-    and `smem` loaded whole against its `loaded` barrier at the program's batch row and head (`place`)."""
+                       index, *, issued=True) -> None:
+    """Consumer or holder `index`'s resident tile from `first`, each `(ref, smem)` of `refs` and `smem`
+    loaded whole against its `loaded` barrier at the program's batch row and head (`place`), the copies
+    issued where `issued` (one consumer's when multiple consumers share a tile)."""
     row, head = place
     family.loaded(tuple(
         (ref.at[head_slice(family, row, head, pl.ds(first, stage.shape[1]), ref.dtype,
                            width=stage.shape[-1])],
          stage.at[index], barrier.at[index])
-        for ref, stage, barrier in zip(refs, smem, loaded, strict=True)))
+        for ref, stage, barrier in zip(refs, smem, loaded, strict=True)), issued=issued)
 
 
 def _peak_live_tiles(jaxpr: jax_core.Jaxpr, tile: tuple[int, int]) -> int:

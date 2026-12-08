@@ -1584,7 +1584,10 @@ def _split_tile(keys: Keys, p: jax.Array, dtype, anchor: Argmax, multiplier: jax
             summed = others.astype(jnp.float32).sum(axis=-1)
             return summed if small is None else summed + taken_back(small.sum(axis=-1), float(-SMALL_SHIFT))
         taken = kept_parts(jnp.where(at_anchor, 0.0, p), jnp.ones_like(p), reach, dtype)
-        return functools.reduce(jnp.add, map(_summed_row, taken)) * np.float32(1 / reach)
+        parts = [taken_back(part.value.astype(jnp.float32).sum(axis=-1), part.exponent)
+                 if isinstance(part, product.Scaled) else part.astype(jnp.float32).sum(axis=-1)
+                 for part in taken]
+        return functools.reduce(jnp.add, parts) * np.float32(1 / reach)
     if multiplier is None or keys.coords.drop is None:
         return (others, *lowered), rest, own_tile, anchor
     apart = jnp.where(at_anchor, 0.0, p)
@@ -1746,14 +1749,6 @@ def anchor_split(p: jax.Array, at_anchor: jax.Array, dtype) -> tuple[jax.Array, 
     return (narrow(jnp.where(at_anchor, 0.0, p), dtype), jnp.where(at_anchor, p, 0.0).sum(axis=-1))
 
 
-def _summed_row(part: jax.Array | product.Scaled) -> jax.Array:
-    """A product's part's rows' sums `[bq]`, fp32, a scaled one's taken back by its rows' powers of two
-    (`[bq]`, `weights_parts`)."""
-    if isinstance(part, product.Scaled):
-        return taken_back(part.value.astype(jnp.float32).sum(axis=-1), part.exponent)
-    return part.astype(jnp.float32).sum(axis=-1)
-
-
 def split_term(own: jax.Array, moved: jax.Array, old_value: jax.Array,
                old_multiplier: jax.Array | None = None, power: float = 1.0) -> jax.Array:
     """The old anchor's term a training step's split sums join where the anchor moved (`moved` `[bq]`): its
@@ -1798,9 +1793,34 @@ def split_output(others: jax.Array, own: jax.Array, anchor_value: jax.Array) -> 
 def merge(spec: Forward, first: Partial, second: Partial) -> Partial:
     """Two states over disjoint keys as one, `first`'s keys before `second`'s: each taken to the larger
     maximum and summed, in that order. Either may hold no key whatever the call (a slice past a row's
-    keys), so `empty` is its identity under every spec. The derived forms' (`_derived_merge`), a scaled
-    state's join of its sums the template's (`_scaled_merge`) over the factors they evaluate."""
-    return _derived_merge(spec, first, second)
+    keys), so `empty` is its identity under every spec. Evaluated by the derived forms (`_stated`'s) over
+    the states' rows whatever their leading axes (`_rows`), joining scaled states via `_scaled_merge`."""
+    # A state's maximum at the forms' floor (`LEAST`): a residual's row of no key gives it back -inf
+    # (`finished_rows`), the forms' arithmetic NaN from it, as `resumed` takes an initial state's.
+    floored = [state._replace(m=jnp.maximum(state.m, LEAST).astype(state.m.dtype))
+               for state in (first, second)]
+    flat, other = _rows(floored[0]), _rows(floored[1])
+    key, shapes = _stated(spec, flat)
+    fields = _slotted(key, shapes)
+    joined: list[Partial] = []
+
+    def own(firsts, seconds, parts):
+        del firsts, seconds
+        factor = dict(zip(fields, parts, strict=True))["total"]
+        assert isinstance(factor, Merged)
+        m = jnp.maximum(flat.m, other.m)
+        joined.append(_scaled_merge(flat, other, m, (factor.first, factor.second)))
+        return tuple(getattr(joined[0], field) if field in ("acc", "total") else None for field in fields)
+
+    scaled = first.scale is not None or second.scale is not None
+    merged = derived_forms(*key).merge(tuple(getattr(flat, field) for field in fields),
+                                       tuple(getattr(other, field) for field in fields), shapes=shapes,
+                                       merged=own if scaled else None)
+    found = Partial(**dict(zip(fields, merged, strict=True)))
+    if joined:
+        found = found._replace(scale=joined[0].scale)
+    leading = first.m.shape
+    return jax.tree.map(lambda part: part.reshape(*leading, *part.shape[1:]), found)
 
 
 def _scaled_merge(first: Partial, second: Partial, m: jax.Array, factors: tuple[jax.Array, jax.Array]
@@ -1829,7 +1849,7 @@ def scale_of(state: Partial) -> Scale:
 
 def merged(spec: Forward, stacked: Partial, axis: int) -> Partial:
     """States over disjoint keys stacked on `axis` (a split launch's slices, `imported`) merged pairwise into
-    one (`_derived_merge` over their rows whatever their leading axes), so `n` slices trace about `log2(n)`
+    one (`merge` over their rows whatever their leading axes), so `n` slices trace about `log2(n)`
     merges rather than `n - 1`. The derived merge is associative (`tests/test_algebra_laws.py`), so any tree
     of merges matches the fold. A level of an odd count carries its last slice to the next, an empty slice
     (maximum `-inf`) adds nothing, and scaled slices join at their joined scale."""
@@ -1838,7 +1858,7 @@ def merged(spec: Forward, stacked: Partial, axis: int) -> Partial:
 
     while (count := stacked.m.shape[axis]) > 1:
         pairs = 2 * (count // 2)
-        level = _derived_merge(spec, taken(stacked, 0, pairs, 2), taken(stacked, 1, pairs, 2))
+        level = merge(spec, taken(stacked, 0, pairs, 2), taken(stacked, 1, pairs, 2))
         if count % 2:
             level = jax.tree.map(lambda merged, last: jnp.concatenate([merged, last], axis), level,
                                  taken(stacked, pairs, count))
@@ -2411,38 +2431,6 @@ def _rows(state: Partial) -> Partial:
     rows."""
     leading = state.m.ndim
     return jax.tree.map(lambda part: part.reshape(-1, *part.shape[leading:]), state)
-
-
-def _derived_merge(spec: Forward, first: Partial, second: Partial) -> Partial:
-    """`merge` by the derived forms (`_stated`'s), over the states' rows whatever their leading axes
-    (`_rows`): a scaled state's sums joined as the template joins them (`_scaled_merge`) over the factors
-    the forms evaluate, through the forms' merge hook."""
-    # A state's maximum at the forms' floor (`LEAST`): a residual's row of no key gives it back -inf
-    # (`finished_rows`), the forms' arithmetic NaN from it, as `resumed` takes an initial state's.
-    floored = [state._replace(m=jnp.maximum(state.m, LEAST).astype(state.m.dtype))
-               for state in (first, second)]
-    flat, other = _rows(floored[0]), _rows(floored[1])
-    key, shapes = _stated(spec, flat)
-    fields = _slotted(key, shapes)
-    joined: list[Partial] = []
-
-    def own(firsts, seconds, parts):
-        del firsts, seconds
-        factor = dict(zip(fields, parts, strict=True))["total"]
-        assert isinstance(factor, Merged)
-        m = jnp.maximum(flat.m, other.m)
-        joined.append(_scaled_merge(flat, other, m, (factor.first, factor.second)))
-        return tuple(getattr(joined[0], field) if field in ("acc", "total") else None for field in fields)
-
-    scaled = first.scale is not None or second.scale is not None
-    merged = derived_forms(*key).merge(tuple(getattr(flat, field) for field in fields),
-                                       tuple(getattr(other, field) for field in fields), shapes=shapes,
-                                       merged=own if scaled else None)
-    found = Partial(**dict(zip(fields, merged, strict=True)))
-    if joined:
-        found = found._replace(scale=joined[0].scale)
-    leading = first.m.shape
-    return jax.tree.map(lambda part: part.reshape(*leading, *part.shape[1:]), found)
 
 
 def _derived_output(spec: Forward, state: Partial) -> jax.Array:

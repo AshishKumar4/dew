@@ -1663,14 +1663,15 @@ def attention_kernel(query, key, value, dtype=None, precision=None,
     on the kernel it resolved to. A query row that sees no key comes back zero whichever kernel ran
     (`visible_rows`), inside a sequence exchange too; under a `mask_fill` it reads what the fill gives it
     (`_filled`). `range_safe` asks its logits range-safe (`AttentionCase.range_safe`, the reference path's
-    and the template's); a given `route` runs as it is, and `deciding` collects it (`_routed`); `prologues`
-    as `_prologues_kept` keeps them.
+    and the template's); a given `route` runs as it is, and `deciding` collects it (`dispatched_route`);
+    `prologues` as `_prologues_kept` keeps them.
     """
     if sliding_window is not None and sliding_window < 1:
         raise ValueError(f"sliding_window must be positive, got {sliding_window}")
-    if key_value_seq_lengths is not None and _grouped_step(
-            query, key, causal, sliding_window, mask, bias, sinks, segment_ids, dropout_seed, key_valid,
-            key_runs, block_groups, image_groups, places):
+    if (key_value_seq_lengths is not None and query.shape[-3] == 1 and not causal and sliding_window is None
+            and query.shape[-2] > key.shape[-2] and query.shape[-2] % key.shape[-2] == 0
+            and all(x is None for x in (mask, bias, sinks, segment_ids, dropout_seed, key_valid, key_runs,
+                                        block_groups, image_groups, places))):
         query, key, prologues, in_key = _prologues_kept(query, key, prologues, keep=False, in_key=in_key)
         # The grouped call carries key lengths and starts alone, so a call masking its keys otherwise
         # (key validity, runs, block or image groups, counted places) takes the whole path.
@@ -1683,7 +1684,10 @@ def attention_kernel(query, key, value, dtype=None, precision=None,
             key_value_seq_starts=key_value_seq_starts, wide_logits=wide_logits, scale_logits=scale_logits,
             mask_fill=mask_fill, in_key=in_key, range_safe=range_safe, route=route, deciding=deciding),
             query, key, value)
-    lengths, starts, masked = _key_bounds(mask, key_value_seq_lengths, key_value_seq_starts, key.shape[-3])
+    lengths = None if key_value_seq_lengths is None else jnp.asarray(key_value_seq_lengths, jnp.int32)
+    starts = None if key_value_seq_starts is None else jnp.asarray(key_value_seq_starts, jnp.int32)
+    masked = with_key_starts(
+        mask if lengths is None else with_key_lengths(mask, lengths, key.shape[-3]), starts, key.shape[-3])
     facts = {"dtype": dtype, "precision": precision, "force_fp32_for_softmax": force_fp32_for_softmax,
              "softcap": softcap, "sinks": sinks, "causal": causal, "sliding_window": sliding_window,
              "mask": mask, "bias": bias, "segment_ids": segment_ids, "max_segments": max_segments,
@@ -1691,8 +1695,14 @@ def attention_kernel(query, key, value, dtype=None, precision=None,
              "image_groups": image_groups, "key_valid": key_valid, "key_runs": key_runs, "places": places,
              "query_slots": query_slots, "dropout": dropout_seed is not None, "wide_logits": wide_logits,
              "range_safe": range_safe}
-    if (resolved := _routed(implementation, query, key, value, facts, route, deciding)) is None:
+    if route is None:
+        route = resolve_implementation(implementation, query, key, published=deciding is None, **facts)
+    elif deciding is None:
+        generation.published(route)
+    if deciding is not None:
+        deciding.append(route)
         return varying_like(jnp.zeros((*query.shape[:-1], value.shape[-1]), query.dtype), query, key, value)
+    resolved = route.kernel
     query, key, prologues, in_key = _prologues_kept(query, key, prologues, resolved, causal=causal,
                                                     fill=mask_fill, in_key=in_key)
     bias = (dense_bias(bias, key.shape[-3]) if resolved != 'template' or _cache.FORWARD_MODE_ATTENTION.value
@@ -1750,32 +1760,6 @@ def attention_kernel(query, key, value, dtype=None, precision=None,
                    precision=precision, dropping=dropout_seed is not None)
 
 
-def _grouped_step(query, key, causal, sliding_window, *masks) -> bool:
-    """Whether `attention_kernel` takes a call over key lengths as grouped query heads: a decode step of
-    more query heads than key heads, a multiple of them, that masks its keys by nothing else (`masks`: its
-    mask, bias, sinks, segment ids, dropout seed, key validity, runs, block and image groups and counted
-    places, each None)."""
-    return (query.shape[-3] == 1 and not causal and sliding_window is None and all(x is None for x in masks)
-            and query.shape[-2] > key.shape[-2] and query.shape[-2] % key.shape[-2] == 0)
-
-
-def _routed(implementation: AttentionImpl, query, key, value, facts: dict, route: Route | None,
-            deciding: list[Route] | None) -> str | None:
-    """The kernel `attention_kernel` runs: a given `route` as it is, reported (`generation.published`),
-    else the one it resolves and reports (`resolve_implementation`). With `deciding`, the decision is
-    collected there, reported nowhere, and None returned: the call stages no kernel, its output of its
-    type alone, which no program keeps (`dispatched_route`, at a sequence exchange's instance's geometry)."""
-    del value
-    if route is None:
-        route = resolve_implementation(implementation, query, key, published=deciding is None, **facts)
-    elif deciding is None:
-        generation.published(route)
-    if deciding is None:
-        return route.kernel
-    deciding.append(route)
-    return None
-
-
 def _prologues_kept(query, key, prologues: tuple[Hook | None, Hook | None] | None,
                     resolved: str | None = None, *, causal: bool = False, fill: float | None = None,
                     keep: bool | None = None, in_key: bool = False):
@@ -1831,14 +1815,6 @@ def _documents_of(segment_ids, key_segment_ids):
     if segment_ids is None:
         raise ValueError("key_segment_ids are the keys' documents beside the queries' segment_ids")
     return CrossDocuments(segment_ids, key_segment_ids)
-
-
-def _key_bounds(mask, lengths, starts, keys: int) -> tuple:
-    """A call's key `lengths` and `starts` as int32 (None where not given), and `mask` with both in it."""
-    lengths = None if lengths is None else jnp.asarray(lengths, jnp.int32)
-    starts = None if starts is None else jnp.asarray(starts, jnp.int32)
-    masked = mask if lengths is None else with_key_lengths(mask, lengths, keys)
-    return lengths, starts, with_key_starts(masked, starts, keys)
 
 
 # A kernel's launch this host lowers for no GPU of the target, staged as its output's shapes alone and

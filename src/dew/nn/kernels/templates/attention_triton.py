@@ -1054,8 +1054,12 @@ class TritonBackward(AttentionLaunch, Template[BackwardTiles]):
                    _dkv_staging(ba, config, target, self.score_kinds).bytes)
 
     def registers(self, ba: tokamax.BoundArguments, config: BackwardTiles) -> int:
-        """The larger of its two launches' registers a thread (`_backward_registers`)."""
-        return max(_backward_registers(ba, config, dq=True), _backward_registers(ba, config, dq=False))
+        """The larger of the two launches' live fp32 words a thread across the walk: gradient accumulators
+        and three `block_q` by `block_k` score/weight/cotangent tiles."""
+        width, value_width = ba.arguments["query"].shape[-1], ba.arguments["value"].shape[-1]
+        tile = 3 * config.block_q * config.block_k
+        return max((config.block_q * width + tile) // (32 * config.dq_warps),
+                   (config.block_k * (width + value_width) + tile) // (32 * config.dkv_warps))
 
     def eligible(self, ba: tokamax.BoundArguments, target: targets.GpuTarget) -> bool:
         return _eligible(ba, target)
@@ -1129,17 +1133,6 @@ def _dkv_staging(ba: tokamax.BoundArguments, config: BackwardTiles, target: targ
                  for kind in score_kinds)
     whole |= any(kind in (Kind.KEY, *TILED) for kind in score_kinds)
     return Staging(elements * size + extra, whole)
-
-
-def _backward_registers(ba: tokamax.BoundArguments, config: BackwardTiles, *, dq: bool) -> int:
-    """The fp32 words a thread of a backward launch's program holds live across its walk, the program's
-    spread over its threads: its gradient accumulators (dQ's `[block_q, D]`, or dK's and dV's) and three
-    `block_q` by `block_k` tiles of the walk (the logits' weights, dP and dS)."""
-    width, value_width = ba.arguments["query"].shape[-1], ba.arguments["value"].shape[-1]
-    tile = 3 * config.block_q * config.block_k
-    if dq:
-        return (config.block_q * width + tile) // (32 * config.dq_warps)
-    return (config.block_k * (width + value_width) + tile) // (32 * config.dkv_warps)
 
 
 def _per_row(query: jax.Array, param: jax.Array) -> outputs.Output:

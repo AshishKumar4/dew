@@ -1036,7 +1036,7 @@ class CausalSelfAttention(nn.Module):
         bias = self._logit_bias(x, masking, positions, places, counted, attention_metadata, decode, indexed)
         taken = (gate if (gate is not None and self.ctx.dex is None and self.ctx.ngpt is None
                           and not (self.exclusive_self_attention and own_value is not None)) else None)
-        attention = self._attended(masking, positions, append, sinks, train, bias=bias, hidden=x,
+        attention = self._attended(masking, positions, append, sinks, train, bias=bias,
                                    prologues=prologues, gate=taken)
         return self._output(attention, None if taken is not None else gate, B, S, own_value, progress)
 
@@ -1509,9 +1509,8 @@ class CausalSelfAttention(nn.Module):
         return self.ctx.attention_chunk is not None or self.alibi
 
     def _attended(self, masking: _Masking, positions, append, sinks, train: bool, *, bias=None,
-                  hidden=None, prologues: tuple[Hook, Hook] | None = None, gate=None):
+                  prologues: tuple[Hook, Hook] | None = None, gate=None):
         """Run paged/decode-step or general attention (`scaled_dot_product_attention`) and optional QK sow."""
-        del hidden
         query_prologue, key_prologue = (None, None) if prologues is None else prologues
         output_hook = None
         if gate is not None:
