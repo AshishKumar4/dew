@@ -116,9 +116,9 @@ def _key_scores_back(scores, do, corrected, taken, call: Call):
     tiles = stream_blocks(scores=((chunk, chunk), held), out=((chunk, value_width), given),
                           corrected=((chunk, value_width), held))
     # The scores' gradient summed over the value blocks, then held beside each block's local product.
-    # The local products' results beside the scores' sum: three `[C, C]` warpgroup accumulators live at once
-    # (fewer stated, an H100's launch needed more registers than it was given), a tensor memory read's
-    # beside them, and mma.sync's two (one stated, an A100 claimed 3 programs whose cap spilled).
+    # The local products' results beside the scores' sum: three `[C, C]` warpgroup accumulators live at once,
+    # a tensor memory read's beside them, and mma.sync's two (fewer stated, the planner claims a residency
+    # whose cap spills).
     accumulators = {"fragments": 2, "registers": 2, "tensor": 3}[product_results(call)]
     # The output's gradient against the corrected values read transposed ('values_ds'); then the scores
     # (read transposed) against it ('local_dv', `algebra.key_scores_back`).
@@ -294,10 +294,9 @@ def _key_memory_tiles(call: Call, *, reads: bool = False) -> tuple[int, int]:
     value blocks dividing the values' (`whole_blocks`), widest first, and at each the key blocks
     (`mainloop.key_blocks`), widest first, the first whose launch fits the GPU (`mainloop.launch_fits`: its
     registers a thread's, its streams, staging and landing a block's shared memory); the narrowest key block
-    at a whole row where none does, which the launch then refuses. A value row whole where it fits (Kimi
-    Linear's 128 on a 99 KB part, sm86 and sm120); at 192 there, whole rows took 129024 bytes of its 101376,
-    the output's, corrected values' and their gradient's `[C, Dv]` and the memories' `[keys, Dv]` one deep
-    (row 12192). `reads` where the launch streams reads beside its keys."""
+    at a whole row where none does, which the launch then refuses. A value row whole where it fits; a
+    192-wide row's output, corrected values and their gradient `[C, Dv]` and memories `[keys, Dv]` one deep
+    overflow a 99 KB part (row 12192). `reads` where the launch streams reads beside its keys."""
     pairs = [(keys, values) for values in whole_blocks(call.value_width, call.value_block)
              for keys in key_blocks(call)]
     return next((pair for pair in pairs if launch_fits(call, _key_memory_held(call, *pair, reads=reads),
@@ -343,11 +342,9 @@ def _key_values_back(dv, v, a, beta, d_system, taken, call: Call):
     `d_system` (`_key_memory_back`'s), a program a chunk and value head (persistent); `dv`, the values'
     gradient whole, in `finished_form`'s form, the rest fp32. Apart from the memory launch's walk: held
     beside the walk's carries, its last step's product spills. Persistent where its products read their
-    operands from shared memory (warpgroup MMA's,
-    tcgen05's), not where they read registers (`Family.operands_in_registers`, mma.sync's): there the
-    persistent loop's registers held it at 255 on an A100 and spilled on an sm86 and an sm89, where a
-    program a chunk compiled spilling none, as the doubling solve's (`mainloop.solve_persistent`, row
-    9637).
+    operands from shared memory (warpgroup MMA's, tcgen05's), not where they read registers
+    (`Family.operands_in_registers`, mma.sync's), whose persistent loop's registers spill it, as the doubling
+    solve's (`mainloop.solve_persistent`, row 9637).
 
     A step a value row's columns (`_key_values_walked`): the row whole where it fits, else walked a few value
     blocks a step, the system's and the write gates' sums carried across the steps (`_carried_summed`), the
@@ -359,9 +356,8 @@ def _key_values_back(dv, v, a, beta, d_system, taken, call: Call):
     value_width, family = call.value_width, call.family
     held, given, grads, square = call.held, call.given, _value_grads(call), fp32_operand(call)
     # The widest whole number of 16 columns dividing `Call.value_block` whose register model fits a
-    # consumer thread's (`mainloop.fitting_block`): an RTX PRO 6000's fed mma.sync, 20 registers a thread
-    # held past mma.sync's 40 (`bundles.MmaFed.HELD_ON`), took Kimi Linear's at 64 past its 255 and refused
-    # its fast backward (row 10153).
+    # consumer thread's (`mainloop.fitting_block`), a fed mma.sync's held registers among them
+    # (`bundles.MmaFed.HELD_ON`; row 10153).
     vb = fitting_block(call, functools.partial(_key_values_held, call),
                        functools.partial(_key_values_staged, call), call.value_block, 16)
     values = _key_values_walked(call, vb)
@@ -437,9 +433,7 @@ def _key_values_walked(call: Call, vb: int) -> int:
     """`_key_values_back`'s value columns a step at value block `vb`: of the widths a whole number of value
     blocks dividing the values' (`whole_blocks`), widest first, the first whose launch fits the GPU
     (`mainloop.launch_fits`); the row whole where none does (a walk fits no better), which the launch then
-    refuses. A value row whole
-    where it fits; at 192 on a 99 KB part, whole rows took 116736 bytes of its 101376, the corrected values'
-    gradient and the values `[C, Dv]` one deep beside the inverse and the system's square (row 12192)."""
+    refuses. A value row whole where it fits (a 192-wide row's overflows a 99 KB part, row 12192)."""
     widths = whole_blocks(call.value_width, vb)
     return next((values for values in widths
                  if launch_fits(call, _key_values_held(call, vb, walked=values < call.value_width),
@@ -510,8 +504,8 @@ def _key_memory_held(call: Call, keys: int, values: int, *, reads: bool = False)
     walked = values < call.value_width
     apart = [] if walked else sums
     fresh = [f32(chunk, keys)] if walked and product_results(call) != "fragments" else []
-    # The system's update a second square around the merge where warpgroup accumulators hold it
-    # (one stated, an H100's launch needed more registers than it was given).
+    # The system's update a second square around the merge where warpgroup accumulators hold it (one stated
+    # understates its need).
     merged = 2 if product_results(call) == "registers" else 1
     from dew.nn.kernels.templates.recurrence.mainloop_backward import _value_grads
 
@@ -562,8 +556,8 @@ def _key_pairs_back(q, k, prefix, beta, d_scores, d_system, taken, call: Call, *
 
         def pairs_gradients():
             """Each pairs' gradient, the same every key block, read once from the program's chunk and staged
-            once in its parts, the scores' scaled as their pairs were: streamed and staged every key block,
-            two `[C, C]` fp32 tiles took two of the ring's slots and their split into parts each step."""
+            once in its parts, the scores' scaled as their pairs were, not streamed and split every key
+            block."""
             d_pairs = []
             with family.staged_together():
                 for (ref, scaled), buffers in zip(((ds_ref, scale), (da_ref, 1.0)), squares, strict=True):
@@ -664,8 +658,7 @@ def _key_pairs_staged(call: Call, keys: int) -> tuple:
     chunk = call.chunk
     parted = _parted(call)
     # The squares' and gated rows' sub-chunk products contract `algebra.SUB` rows, which tcgen05 issues in
-    # whole swizzles: their swizzle fits that depth, where inference's 128 bytes refused the launch on an
-    # sm100 ('K must be a multiple of 64').
+    # whole swizzles: their swizzle fits that depth (inference's 128 bytes: 'K must be a multiple of 64').
     transforms = swizzling.swizzle_transforms(parted.stored,
                                               swizzling.swizzle_for(parted.stored, algebra.SUB))
 

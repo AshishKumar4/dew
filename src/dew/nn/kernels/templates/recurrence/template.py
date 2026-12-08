@@ -50,12 +50,9 @@ def _rate_schedule(ba, training) -> tuple[Literal['both', 'entered'], bool]:
     entered memories alone in two limbs ('entered'), the rate's gradient reading both of each boundary's
     (`mainloop.Call.gradient_memories`), and its dB/dC read group-major over the state planes in place
     (`ssd_grouped`, where its kernels take the call's widths, `mainloop_backward._grouped_takes`); every
-    other call both limbs, no grouped read. On par with mamba_ssm wherever timed, every leaf and dA as both
-    limbs' (Nemotron-H 4B and 30B, A100 and GH200), a property of the call's form, not of a device or a
-    shape (a template keeps a call unless a measurement shows it slower than its reference). The grouped
-    read brought Nemotron-H 30B's training on a GH200 and an A100 to mamba_ssm's time, its live bytes a little
-    over entered alone's and far under mamba_ssm's own training peak (kernel-templates.md's bar: time and
-    peak against the best existing kernel)."""
+    other call both limbs, no grouped read. A property of the call's form, not of a device or a shape: on par
+    with mamba_ssm, every leaf and dA as both limbs', its live bytes under mamba_ssm's own training peak
+    (kernel-templates.md's bar: time and peak against the best existing kernel)."""
     args = ba.arguments
     if (not training or _dtype(ba) != jnp.bfloat16 or args.get('delta', True)
             or not args.get('rounded') or args.get('apart') or args.get('values_gated')
@@ -70,9 +67,8 @@ def _local_score_head(ba, training) -> bool:
     """Whether a training call's tiles fuse its scores' gradient into its local backward
     (`Tiles.local_scores`, `mainloop.Call.fuse_scores`): a lightning head's, its decay a constant of the
     layer (no gradient reaches it), each head one slope (`dew.nn.mixers.lightning`'s full rows), bf16 under
-    the fast forms, a full readout without the delta rule. MiniMax-Text-01's heads took training from behind
-    fla's to on par on an A100 and ahead on a GH200, at lower peaks; a call whose fused launches do not hold
-    takes the unfused ones (`Mosaic._staged`)."""
+    the fast forms, a full readout without the delta rule; a call whose fused launches do not hold takes the
+    unfused ones (`Mosaic._staged`)."""
     a = ba.arguments
     q, v = a['query'], a['value']
     return (training and _dtype(ba) == jnp.bfloat16 and q.shape == v.shape and a['g'].ndim == 1
@@ -95,9 +91,7 @@ def chunk_of(ba: tokamax.BoundArguments, family: mosaic.Family, target: targets.
     them (`mainloop.limbed`). Without blocks and limbs the least price is the closed form's optimum,
     `sqrt((traffic / memory rate) / (work / tensor rate))`, rounded in log2. A family whose products read
     their operands from registers (mma.sync's, `Family.operands_in_registers`) walks no paired chunk past
-    its role's rows: at 128 tokens an A100's SSD training spilled in its scores' backward and query/key
-    launch at 255 registers, past its plan's stated counts, and refused the call where the 40 GB A100's
-    slower memory priced 128 (a CPU's ptxas spilled them alike)."""
+    its role's rows, where its scores' backward and query/key launch spill past their stated counts."""
     rows = family.role_rows
     key_width, value_width, dtype = _widths(ba, family)
     tensor, memory = cost.rates(target, device=True).tensor, target.memory_rate
@@ -154,8 +148,8 @@ def planned(q, k, v, g, beta, h0=None, *, tiles: mainloop.Tiles, family: mosaic.
     not built (`mainloop.launch_kernel`): a forward without a gradient's (`chunk_forward.forward`'s); with
     `backward`, the forward a fast backward takes (`chunk_forward.kept_forward`'s) and that backward's
     (`mainloop_backward.gradients`); `training_forward`, that forward alone, a training call's. A `wide`
-    call's output lands in fp32 (`chunk_forward.forward`'s): planned in the operands' dtype, the SSD's output
-    launch asked 16 KB past its plan (204800 bytes against 188544 on an H100's compile, the resource gate's).
+    call's output lands in fp32 (`chunk_forward.forward`'s), which a plan in the operands' dtype would
+    undercount.
     A `skip` (`[HV]`, its shape) fused into the output and reverse walk is planned with them: its reverse walk
     holds a tile more. A forked call's table (`forked`, `chunk_forward.ForkedTable`) is planned with its
     walks: its landing tiles theirs. Reads the keys erase along (`reads`, `chunk_forward.forward`'s) are
@@ -259,11 +253,9 @@ def _planned(shapes: tuple, tiles: mainloop.Tiles, family: mosaic.Family, target
     bundle on `target`, cached by the facts a plan reads of it (two targets of one family share no plan: an
     sm87's and an sm80's multiprocessors and shared memory differ), `PLANS_KEPT` of them. A ring's depth
     (`Tiles.stages`) moves only the launches whose ring is the tiles' (`mainloop.Launch.ring`): the call is
-    traced once at one stage and those launches planned at the tiles' depth (`Launch.deepened`). Traced at
-    each depth, the derivation took seconds of a CPU's time for Kimi Linear's delta attention on sm100, a
-    trace a depth; each depth's launches are kept beside the trace's, as a
-    derivation asks one tiles' plan again for every rule it reads (replanned at each ask, 1.6 million rings
-    deepened over a refusal walk's 296 derivations, 461 of its 842 profiled seconds, row 6551)."""
+    traced once at one stage and those launches planned at the tiles' depth (`Launch.deepened`), not a trace a
+    depth; each depth's launches are kept beside the trace's, as a derivation asks one tiles' plan again for
+    every rule it reads (row 6551)."""
     facts = (target.generation, target.device_kind, target.shared_limit, target.multiprocessors)
     # A backward's plan holds the training call's forward: one key for it.
     training_forward = training_forward and not backward
@@ -432,8 +424,8 @@ def mosaic_rule(query, key, value, g, beta, state=None, *, tiles, starts=None,
                     f"{'key dimension' if g.ndim == 4 else 'head'}")
             raise NotImplementedError(
                 f"the recurrence template's fast backward takes no gradient of this call ({form}, or its "
-                "launches past the device's at these tiles): the delta rule's selector gives a training call it "
-                "refuses the port or the portable math (`MOSAIC_SUPPORTS`' 'backward')")
+                "launches past the device's at these tiles): the delta rule's selector gives a training call "
+                "it refuses the port or the portable math (`MOSAIC_SUPPORTS`' 'backward')")
         with report.relaunched(launch):
             *grads, dh0, dskip, dentries, dreads = mainloop_backward.gradients(
                 query, key, value, g, beta, state, out_grad, final_grad, starts=starts, firsts=firsts,
@@ -473,8 +465,7 @@ def walk_roles(family: mosaic.Family) -> int:
     """The consumer roles a walk program of `family` takes (`Tiles.walkers`): its consumers beside a producer
     (`Family.warpgroups`), each its own value blocks, else one, where a family without one runs its
     consumers over one pipeline together, whose scoped allocations the walks do not make collective
-    (mma.sync's two consumers failed to lower the walks on an A100: test_lowering and the compile gate
-    red); at most two, a third (wgmma's attention forward's) unmeasured on a
+    (two mma.sync consumers lower no walk); at most two, a third (wgmma's attention forward's) unmeasured on a
     walk."""
     return min(family.consumers, 2) if family.warpgroups(1) > 1 else 1
 
@@ -506,19 +497,15 @@ def _states_launch(launches: tuple[mainloop.Launch, ...]) -> mainloop.Launch:
 def _running(states: mainloop.Launch, target: targets.GpuTarget) -> int:
     """The programs of a states launch `states` a multiprocessor of `target` runs at once: those it holds
     (`Launch.resident`), but no more than its programs spread over the device's multiprocessors
-    (`_spread`). A residency past them hides nothing: on an A100 Qwen3-Next's 128 programs 32 wide held three
-    a multiprocessor one deep and two two deep, and ran two a multiprocessor either way, the forward a little
-    faster two deep (the 27B's alike), where the one deep ring narrowed the block to 16, slower still."""
+    (`_spread`): a residency past them hides nothing, where a deeper ring still does."""
     return _spread(states.resident, states.programs, target)
 
 
 def _output_hides(launches: tuple[mainloop.Launch, ...], target: targets.GpuTarget) -> bool:
     """Whether the output launch of one product's forward `launches` (`Mosaic._product_launches`) hides any
     latency on `target`: more than one program a multiprocessor running at once (`_spread`) or a ring more
-    than one deep. One program one deep, the widest legal block held Kimi Linear's output on an A100
-    latency-bound, slower in its training than a block of 64 at two programs (the 27B gated delta net's
-    alike); on a GH200 the 27B's one program two deep at 128 ran a little faster than 64's two one deep, a
-    narrower block hiding no more."""
+    than one deep: one program one deep leaves the widest legal block latency-bound, where a narrower block
+    at two programs, or one program two deep, hides it."""
     [output] = [launch for launch in launches if launch.name.split("__")[0].endswith("output")]
     return _spread(output.resident, output.programs, target) > 1 or output.stages > 1
 
@@ -560,8 +547,7 @@ class Mosaic(base.Template[mainloop.Tiles]):
         interpreted target's (`generation.interpreted_target`): an assumed device's as it states it, so an
         interpreted check of its route derives its tiles; with none assumed, its multiprocessors unstated:
         an interpreter runs a launch's programs one after another, no wave of them to fill, so the
-        derivation takes the widest tiles that hold (`derived`; packed documents' interpreted gradient took
-        21 s a draw at the one-wave rule's 16-wide value block and 14 at 32, row 1850)."""
+        derivation takes the widest tiles that hold (`derived`; row 1850)."""
         target = generation.gpu_target()
         if bundle(target) is not None:
             return target
@@ -675,19 +661,15 @@ class Mosaic(base.Template[mainloop.Tiles]):
         launch it spilled so at other tiles plans at `tiles` as it did there but its grid (`_spilled`): the
         same kernel at the same registers, shared memory, ring, roles and residency, which a compile spills
         again along the same ladder. Read at its ladder's last rung, a launch that moves registers was never
-        read as spilled, its base's raise answering it. Asked a tiles at a time, lightning
-        attention's reverse walk on an H100 took every rung of its ladder again at each of its tiles' eight
-        ring depths, whose ring it does not read, and its training step raised Unfitted after 3,107 s (row
-        6816); on an A100 its prefill certified its output walk fifteen times, fourteen spilling 336 bytes at
-        255 registers stated alike, and the gated delta net's training call its scores' backward 32 times,
-        each 8 bytes at 255 stated alike. Asked for one product (`training`: a training call's, else a
+        read as spilled, its base's raise answering it. Asked a tiles at a time, a launch takes every rung of
+        its ladder again at each ring depth it does not read, and certifies alike-stated walks again and again
+        (row 6816). Asked for one product (`training`: a training call's, else a
         forward alone's), its own kernels' refusals alone (`mainloop.ran_alone`), so a spill of one leaves
         the other's tiles as they are (row 10559)."""
         if self._exhausted(ba, tiles, target, training=training):
             return True
         # Planned only against a spilled launch's plans: where no compile spilled one, every first derivation
-        # and every identity unit, its plans' traces read nothing (row 9697: a third of a derivation's plan
-        # traces).
+        # and every identity unit, its plans' traces read nothing (row 9697).
         spilled = {(name, plan) for name, plan in self._spilled(ba, target) if _of(name, training)}
         return bool(spilled) and not spilled.isdisjoint(self._plans(ba, tiles, target).items())
 
@@ -696,8 +678,7 @@ class Mosaic(base.Template[mainloop.Tiles]):
         """Each launch a compile spilled at every rung of its ladder from its base (`_spent`), by name with
         its plans at the ladder's base tiles but their grids in each product that runs it (`_plans`): kept by
         what its derivation reads (`report.derivation_inputs`: the call's identity, the target and its
-        refusals), so a derivation's checks of its tiles read it once a refusal (planned at each, a refusal
-        walk's 355 derivations took 148 s)."""
+        refusals), so a derivation's checks of its tiles read it once a refusal, not planned at each."""
         key = report.derivation_inputs(self, ba, target)
         _, _, refusals, _ = key
 
@@ -740,7 +721,7 @@ class Mosaic(base.Template[mainloop.Tiles]):
         (`_stepped`: a producer raised, a program fewer, a key block narrowed). Read apart from the ladder,
         a launch that moves no registers, with no producer to raise, was exhausted at its first refusal
         before its program fewer was asked, and its derivation took the next ring depth, planning the launch
-        alike, down to no tiles (Kimi's key-scores backward on an sm90 under JAX 0.12.1, row 14169)."""
+        alike, down to no tiles (row 14169)."""
         spilled = frozenset(kernel for kernel in report.refused_at(self, ba, tiles, target)
                             if _of(kernel, training))
         return bool(spilled) and self._stepped(ba, tiles, spilled, target) is None
@@ -772,27 +753,19 @@ class Mosaic(base.Template[mainloop.Tiles]):
           states launch, a program a value block, sequence and value head walking its sequence's chunks in
           turn, still runs in one wave of the programs the device's multiprocessors hold at once
           (`states_held`), else that widest one with walk roles (`_walked`): a wave's time is its walk's,
-          whose steps wait on their loads, about as long a program 16 wide as 32 (an H100's, the 27B's and
-          Qwen3-Next's), so one wave of the most programs (fla's chunk_fwd_h runs the 27B gated delta net's
-          192 programs a 32-wide block on an A100's 108, where 64 wide its 96 left twelve idle the whole
-          walk), and past one
-          wave the fewest programs; the widest where the device's multiprocessors are unknown. Narrower in
-          one wave only while the states ring holds one stage: a narrower program reloads the chunk's keys
-          and weights whole, which a ring two deep hides at the wider block, so of one wave the widest two
-          deep (keys and values 256 wide over 8 heads, one row: the states launch faster 32 wide two deep
-          than 16 wide on an H100 and an A100, and slower 64 wide one deep);
+          whose steps wait on their loads, about as long a program narrow as wide, so one wave of the most
+          programs (as fla's chunk_fwd_h fills a device), and past one wave the fewest programs; the widest
+          where the device's multiprocessors are unknown. Narrower in one wave only while the states ring
+          holds one stage: a narrower program reloads the chunk's keys and weights whole, which a ring two
+          deep hides at the wider block, so of one wave the widest two deep;
         - output block: the widest legal beside it (`_staged`), the output launch's registers apart from the
-          states launch's: on an A100 the output launch holds 264 registers 32 wide, where the states
-          launch's 384 programs 16 wide took two waves;
+          states launch's;
         - stages: the ring of the states launch's steps whose plan hides the most latency, its programs a
           multiprocessor running at once (`_running`) and its depth one choice (`_staged`,
           `resources.hidden`).
         - a forward without a gradient: the same rules without the fast backward's (`Tiles.forward`), where
-          they run the states launch in one wave and the training call's do not: on an H100 the 27B gated
-          delta net's forward ran slower at the training call's 32-wide block, its states launch's 192
-          programs two waves, than at 64 wide, one wave of 96, where it met fla's port; past one wave either
-          way the training call's, as keys 128 and values 256 wide over 16 heads of 8 rows ran the states
-          launch faster 32 wide five deep than 64 wide three deep.
+          they run the states launch in one wave and the training call's do not; past one wave either way
+          the training call's.
         None where no block is legal: the launch refuses the call.
 
         A compile that refused the joined tiles (`report.refused_at`: kernels of the launch spilled) refuses
@@ -835,8 +808,7 @@ class Mosaic(base.Template[mainloop.Tiles]):
                 alone = None
             elif alone is None and not serves:
                 # No tiles at this chunk hold a forward alone, the training call's neither: none serve the
-                # call (a forked Nemotron-H 4B SSD forward on sm100 at the training call's 96-wide block asked
-                # 304,316 bytes of shared memory, its scan holding no program).
+                # call.
                 return None
             forward = trained if alone in (None, trained) else alone
             joined = self._settled(ba, trained if forward is trained
@@ -845,9 +817,8 @@ class Mosaic(base.Template[mainloop.Tiles]):
                 return joined
             # Each product's tiles refused where a kernel it runs spilled past the last raise: the training
             # call's launches at its tiles, a forward alone's at its own (`Tiles.forward`, the training call's
-            # where None). A refusal of the joined tiles is no refusal of either's (`legal`'s), so a forked
-            # forward's spilling scan once refused its whole value block where a shallower ring held
-            # (Nemotron-H 4B's on sm100).
+            # where None). A refusal of the joined tiles is no refusal of either's (`legal`'s): a spilling
+            # scan refuses its ring's depth, not its whole value block.
             # A forward alone's launches are named apart from a training call's (`mainloop.Call.alone`), so a
             # refused kernel's name says which product ran it: each product steps its own tiles.
             spilled = report.refused_at(self, ba, joined, target)
@@ -872,9 +843,8 @@ class Mosaic(base.Template[mainloop.Tiles]):
         giving its consumers a step more: where the statement falls short, the assembler finds a producer's
         registers. A spill at the top is the consumers', the producer holding there all it may; a rung below
         holds wherever the producer's need and the consumers' meet. Tiles still spilling at the ladder's foot
-        their derivation refuses (`_chunked`). The 4B training forward's output walk took ten
-        certifications of an H100's start to its share from the top down, two from the least through its
-        statement's share (row 6743). Past its ladder's foot, a launch takes a program fewer a
+        their derivation refuses (`_chunked`). The statement's share first, not the top down, takes the fewest
+        certifications (row 6743). Past its ladder's foot, a launch takes a program fewer a
         multiprocessor, its producer at the least and its ladder run again there (`_stepped`). The walk
         `rungs` takes a compile at a time (`_ladder`), here whole."""
         return [tiles, *self._ladder(ba, tiles, target)][-1]
@@ -884,11 +854,8 @@ class Mosaic(base.Template[mainloop.Tiles]):
         """Each rung from `tiles` while a compile refused the one before it (`_refused_kernels`), the kernels
         it refused stepped (`_stepped`), read as each rung is asked for: the one refusal walk `_settled`
         takes whole and `rungs` a compile at a time, a rung's refusals recorded before the next is asked
-        (`tuning.KernelOp._climbed`). Stepped by its base's spilled kernels at every rung, the 4B's training
-        step on an sm100 under JAX 0.12.1.post4, its output launch alone refused at its producers' 104
-        registers, stepped its reverse launch's producer too, up a ladder of six configs no earlier process
-        had certified, where `_settled` took the output launch a program fewer (the post4 pin's warm
-        start)."""
+        (`tuning.KernelOp._climbed`), not by its base's spilled kernels at every rung, which steps launches no
+        rung refused."""
         while (spilled := _refused_kernels(self, ba, tiles, target)) and (
                 stepped := self._stepped(ba, tiles, spilled, target)) is not None:
             tiles = stepped
@@ -937,8 +904,7 @@ class Mosaic(base.Template[mainloop.Tiles]):
         (`report.spilled_in`, the training call's and its forward alone's) with its launch's producer at its
         consumers' statement's share, or at its least where it states none (`_stated_caps`): every rung its
         ladder has left raises the producer, giving the consumers less, which a program fewer gives more (row
-        6744: a write-gated H100 scores' backward spilled 16 bytes in its consumers at the least, and its
-        ladder compiled a hundred rungs from the top down, each spilling more, before the program fewer)."""
+        6744)."""
         roles = report.spilled_in(self, ba, joined, target) | (
             report.spilled_in(self, ba, joined.forward, target) if joined.forward else {})
         if any(roles.get(kernel) != (sass.CONSUMERS,) for kernel in spilled):
@@ -958,9 +924,7 @@ class Mosaic(base.Template[mainloop.Tiles]):
         a launch takes a larger share there, where the assembler may hold what no rung of its producer's
         ladder gave its consumers (row 6718). A launch that moves no registers has no producer's ladder: held
         to fewer programs, its compile takes the larger share its residency gives every thread
-        (`mainloop.launch_kernel`'s `min_blocks_per_sm`), where Kimi's key-scores backward on an sm90, three
-        `[C, C]` accumulators within 128 registers at two programs, spilled 176 bytes under JAX 0.12.1's
-        lowering and 0.12.0's held, and with no rung its training derived no tiles (row 14169). Each launch
+        (`mainloop.launch_kernel`'s `min_blocks_per_sm`; row 14169). Each launch
         steps on its own: one already at one program leaves the others' rungs to them."""
         launches = (*self.launches(ba, joined, target, backward=True),
                     *self.launches(ba, joined.forward or joined, target, backward=False))
@@ -983,11 +947,9 @@ class Mosaic(base.Template[mainloop.Tiles]):
         """`joined` with each of its `spilled` launches that walks a narrowable block (`Launch.block`, each
         kernel's own launch, `_owners`) past the narrowest a staged operand block takes
         (`Family.narrowest_columns`) at half the block it walks now (`mainloop.Keys.halved`), their producers
-        and residents as they are; None where none can narrow further. The gated delta net's keys' backward
-        at Qwen3.5-27B's packed training on an sm120 spilled 8 bytes at 255 registers (row 13064), and the
-        seeded bf16 SSD's query-key backward on an sm80 spilled 24 bytes at 255 registers at a 64-wide value
-        block while holding spill-free at 32 (rows 14261, 14264); their families' products read operands from
-        registers and move none, so no producer or residency rung answered them."""
+        and residents as they are; None where none can narrow further: a family whose products read operands
+        from registers moves none, so no producer or residency rung answers a spill there (rows 13064, 14261,
+        14264)."""
         family = bundle(target, _dtype(ba))
         assert family is not None
         launches = self.launches(ba, joined, target, backward=True)
@@ -1064,9 +1026,8 @@ class Mosaic(base.Template[mainloop.Tiles]):
 
         if not one_wave(chosen):
             held = self.states_held(ba, chosen, target, training=training)
-            # The waves its programs take, a part wave counted whole: Lightning attention's 256 states
-            # programs on a GH200's 132 multiprocessors, one a multiprocessor, ran two waves ungrouped, each
-            # reading its head's keys apart, well behind fla's chunk_fwd_h.
+            # The waves its programs take, a part wave counted whole: past one wave ungrouped, each program
+            # reads its head's keys apart.
             programs = self._programs(ba, chosen, target, training=training)
             waves = -(-programs // (target.multiprocessors * held))
             walked = self._walked(ba, chosen, target, waves, training=training, refused=refused)
@@ -1091,9 +1052,8 @@ class Mosaic(base.Template[mainloop.Tiles]):
         wave or run on a family whose consumers hide their latency by resident warps (mma.sync, no producer:
         `resources.hidden`), and no compile `refused` the split (each `_chunked` round's, which then takes
         the unsplit tiles its derivation allowed rather than offering the split again, row 15746); `tiles`
-        else. Measured: Nemotron-H 30B's SSD forward faster split in one wave on a GH200 and past it on an
-        A100; 4B's faster past it on an A100, its walk's multi-wave branch, but slower past it on a GH200,
-        whose producer holds its loads in flight across its whole-head walk (row 15695)."""
+        else. Past one wave on a family with a producer, the unsplit walk holds its loads in flight across its
+        whole head (row 15695)."""
         split = dataclasses.replace(tiles, split_keys=True)
         more = (self._programs(ba, split, target, training=training)
                 > self._programs(ba, tiles, target, training=training))
@@ -1212,7 +1172,7 @@ class Mosaic(base.Template[mainloop.Tiles]):
         widest = shallowest = None
         boundary, grouped = _rate_schedule(ba, training)
         # An accurate call's three-part products by order, an accumulator an order (`Tiles.grouped_terms`):
-        # six fresh sums a product held an fp32 output's registers past its cap on an H100 (row 15347).
+        # six fresh sums a product hold an fp32 output's registers past its cap (row 15347).
         terms = not ba.arguments.get('rounded', False)
         # A fused scores' gradient where its launches hold at some width, else the unfused launches.
         for local_scores in (True, False) if _local_score_head(ba, training) else (False,):
@@ -1288,9 +1248,8 @@ class Mosaic(base.Template[mainloop.Tiles]):
         target's family, the tensor rate its cost model reads, and a config whose launches the device holds
         at the call's widths (`fits`: their shared memory and registers; for a training call's launch where a
         device certifies, `holds`, the config its certification takes, none where every config its
-        derivation offers spilled: the gated delta net's
-        scores' backward on an A100 spilled 8 bytes at 255 registers at each, and its training step raised
-        Unfitted from inside the call, row 6816). Off a GPU (a CPU's), where the rule
+        derivation offers spilled, which would raise from inside the call, row 6816). Off a GPU (a CPU's),
+        where the rule
         runs its bundle interpreted, the target is the interpreted bundle's generation (`launched`)."""
         if generation.backend() == "cpu" and bundle(target) is None:
             target = self.launch_target()
@@ -1312,8 +1271,8 @@ class Mosaic(base.Template[mainloop.Tiles]):
             return False
         # A training call's launch, selected as reverse mode runs it (`recurrence_chunk._per_product`), holds
         # where its certification takes a config (`holds`), as the call's own certification then reads it
-        # back. A forward alone is certified as its call runs it: selected beside a training call's, which a
-        # step runs instead, it asked a compile of a launch no step ran. A gradient the fast
+        # back. A forward alone is certified as its call runs it, not beside a training call's, which a step
+        # runs instead. A gradient the fast
         # backward does not take (`trains`) is the route's backward requirement's to refuse
         # (`recurrence_chunk.TEMPLATE_SUPPORTS`): a certification of its pullback raises in the rule's
         # gradient (`mosaic_rule`).

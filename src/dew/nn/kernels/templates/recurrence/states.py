@@ -79,9 +79,8 @@ def _prefetched(call: Call, prefix: tuple, beta_ref, head, n) -> tuple:
 def _prefetched_ends(call: Call, prefix: tuple, head, n) -> tuple:
     """`_states`' chunk `n`'s prefix under a decay a key dimension: its last token's halves for each key
     slice, as the memory's rows' vectors (`Call.block`: the memory's decay across the chunk,
-    `_gated_write`), loaded a step ahead (`sequence_walk`'s `prefetch`). Read in the step, after the
-    memory's stores, their load was a large share of a GH200's Kimi Linear states launch's stalls, the next
-    instruction waiting on it."""
+    `_gated_write`), loaded a step ahead (`sequence_walk`'s `prefetch`): read in the step after the memory's
+    stores, the next instruction waits on its load."""
     family, last = call.family, n * call.chunk + call.chunk - 1
     return tuple(tuple(family.rows_of(ref.at[last, pl.ds(head * call.width + i * call.block, call.block)])
                        for ref in prefix) for i in range(call.width // call.block))
@@ -133,9 +132,8 @@ def _last_write(call: Call, keys: Operand, k_ref, row, final_token, key_columns,
     token's key slices as rows' vectors (its parts' rows summed, exactly, from `key_columns` on), its gated
     write's row as a column's (`columns`, `column_sums`), and its row, held to the fp32 recurrence outside the
     write product, as the portable math peels it (`_peeled_chunk_inputs`). A chunk past its document's end
-    holds zeros after its tokens: its last slot's write left the last real one in the product, 2.0 times the
-    portable math's final memory from float64 under a steep decay (interpreted and on an
-    H100)."""
+    holds zeros after its tokens: its last slot's write would leave the last real one in the product, which
+    loses the final memory's precision under a steep decay."""
     family = call.family
 
     def key_rows(i):
@@ -160,8 +158,7 @@ def _states_held(call: Call, values: Operand, keys: Operand, bv: int) -> Held:
         gated = call.write_keys
         # The write's gate on the keys' rows (`algebra.keys_gated_carried`): a key block in fp32 and formed
         # for its product, beside the values' block as they are, and the product's own fp32 sum `[K_i, BV]`
-        # before it joins the decayed memory slice: without it the model held a 128-wide value block that
-        # spilled 520 bytes on an H100 (the resource gate's Nemotron-H 4B SSD forward alone).
+        # before it joins the decayed memory slice (unstated, a 128-wide value block spills).
         return Held(carried=carried, phases=([
             f32(pair, call.block), f32(call.block, bv), *held_tile(gated, pair, call.block),
             *held_tile(values, pair, bv),
@@ -170,8 +167,8 @@ def _states_held(call: Call, values: Operand, keys: Operand, bv: int) -> Held:
     # As the lowered peak counts it: the corrected and written values, the values' block,
     # a memory slice for the product, its fragments, the product's sums (a key block's, every block's where
     # a family's products overlap), and in parts (an fp32 call's) the split's remainder, the peeled last
-    # write's row and column; under a decay a key dimension, its prefix and decay rows. Their row vectors
-    # unstated, 63 registers against an H100's need of 96 on Nemotron-H 4B's fp32 forward.
+    # write's row and column; under a decay a key dimension, its prefix and decay rows (their row vectors
+    # unstated understate the need).
     rows = 0 if call.per_key else (2 if call.delta else 3)
     carried = [f32(call.width, bv)] + [f32(chunk, 4)] * rows
     if call.per_key:
@@ -187,9 +184,7 @@ def _states_held(call: Call, values: Operand, keys: Operand, bv: int) -> Held:
                 if call.delta else written)
     # The products' sums: a key block's, every block's where a family's products overlap, and where accurate
     # three-part products issue apart each term's fresh sum (`Issuer.apart`), as the output launch states
-    # its: the lowered peak of an H100's fp32 write gate holds six (96 registers a 32-wide value block,
-    # where two key blocks' were stated; ptxas took 180 against 158 stated, and at two walk roles 168
-    # spilling 28 bytes, row 6233).
+    # its: an fp32 write gate's lowered peak holds six (row 6233).
     apart = call.family.products_overlap and max(keys.parts, held.parts) > 2
     sums = (product.accumulators(keys.parts, held.parts, grouped=call.grouped_terms) if apart
             else 1 if call.per_key or not call.family.products_overlap else call.width // call.block)
@@ -207,9 +202,8 @@ def _split_keys(call: Call, tiles: Tiles) -> bool:
     rule, its values held as given in one part (a 16-bit call's under the fast forms), and either gated on its
     values (the identity inverse of `algebra.weighted`; each program's corrected values the same, its first
     key block's program storing them) or on its keys (`Call.gated_keys`, Mamba-2's SSD) where its tiles split
-    them (`Tiles.split_keys`, the derivation's choice: split unconditionally, Nemotron-H 30B's forward ran
-    faster on a GH200 but 4B's slower, its grid regrouped 96 to 960 programs);
-    each key block's memory its own, as an ungated write's."""
+    them (`Tiles.split_keys`, the derivation's choice: a split's grid regrouped speeds some shapes and slows
+    others); each key block's memory its own, as an ungated write's."""
     return (not call.delta and not call.per_key and call.held == call.given and call.held.parts == 1
             and (not call.gated_keys or tiles.split_keys))
 

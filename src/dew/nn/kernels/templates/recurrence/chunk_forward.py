@@ -72,8 +72,8 @@ def resets(starts, length: int, chunk: int, *, decays: bool, forked: bool) -> bo
     decay a token's own (`decays`, a decay a head given a token: a decay a key dimension's own pairs factor
     their decays, which a reset's would overflow, `intra`), and no forked table, which loads and stores its
     documents' memories at chunks' edges (`chunked_launch.ForkedChunks`). Laid from each document's chunk
-    edge, Qwen3.5-9B's rows of 12,288 tokens took 225 chunks for 192 (+17%) and gathered every operand in
-    and out, 28 ms of an 8xB300 step (row 15426)."""
+    edge instead, its rows take more chunks than their tokens fill and gather every operand in and out (row
+    15426)."""
     return starts is not None and decays and not forked and length % chunk == 0
 
 
@@ -541,12 +541,11 @@ def prepared(q, k, v, g, beta, h0, *, starts, max_segments, scale, delta, tiles,
     # port is its reference). Without it, a `rounded` call's (the SSD's under the run's fast forms, which its
     # route resolves, `recurrence_chunk.fast_rounding`) in the operands' dtype too, as mamba_ssm rounds its
     # scores and entered memories for its products (`_chunk_scan_fwd`'s `cb` and `prev_states`), its memory
-    # summed and passed in fp32, a training call's boundaries in two limbs (`Call.limbed`): on an H100
-    # Nemotron-H 4B's and 30B's SSD forwards kept the port's pace, which fp32's three parts, three products
-    # a term, lost; and fla's simple GLA's, its write gated on the
+    # summed and passed in fp32, a training call's boundaries in two limbs (`Call.limbed`), the port's pace
+    # where fp32's three parts, three products a term, lose it; and fla's simple GLA's, its write gated on the
     # values (`values_gated`, `Call.values_gated`). Else, and under the accurate forms, fp32's three parts, as
-    # the portable math holds them (a 16-bit call's rounded put the output 1.7 times and the final memory up
-    # to 540 times the portable math's distance from float64).
+    # the portable math holds them (a 16-bit call's rounded loses the output's and the final memory's
+    # precision).
     held = given if delta or rounded else Operand(rows, product.bf16_part_count(), jnp.dtype(jnp.float32),
                                                   stacked=family.copies_in_pieces)
     if apart and (delta or per_key or tiles.chunk % apart):

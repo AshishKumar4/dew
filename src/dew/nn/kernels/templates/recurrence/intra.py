@@ -95,9 +95,8 @@ def sub_chunked(call: Call) -> Call:
     """`call` on the bundle whose products take a sub-chunk's rows (`bundles.layouts` at `algebra.SUB`
     rows: mma.sync's on every target, an H100's and a B200's among them, as a decode step's 8 rows take it),
     the intra walk's: a sub-chunk's row of pairs a product, fla_kda's inter-sub-chunk blocks
-    (chunk_kda_fwd_kernel_inter_solve_fused). On warpgroup MMA's 64 rows each sub-chunk's product took a
-    whole chunk's rows masked to its own, several times fla's inter-sub-chunk launch on a GH200 and Dew's
-    port of it on a B200."""
+    (chunk_kda_fwd_kernel_inter_solve_fused), not warpgroup MMA's 64 rows, each a whole chunk's rows masked
+    to a sub-chunk's own."""
     family = pairs_family(call.target.generation, call.given.dtype) or call.family
     if family.rows <= algebra.SUB:
         # Its warps along a sub-chunk's row of pairs' columns, its sums' layout `[SUB, C]`'s (`specialized`).
@@ -121,14 +120,13 @@ def _named(launch: str, products: tuple[str, ...]) -> str:
     """The name of `launch`'s walk of `products`: its own where it walks every output (the scores and the
     system), else `<launch>_<output>`, so a walk of one output is a kernel of its own name beside the walk of
     both, which a training call's backward and forward each launch (a kernel's name is its identity,
-    `report.named`: Kimi's sm90 training call ran two `recurrence_intra` bodies under one name)."""
+    `report.named`: two bodies under one name are read as one)."""
     return launch if len(products) > 1 else "_".join((launch, *products))
 
 
 def _scan_zeroed(call: Call, scanned, keys: int) -> None:
     """`scanned`'s `C` zero rows of each half, below the rows the scan writes (`_intra_prefix`), which its
-    shifts read and nothing writes again: once a program, before its walk. Stored every key block, they
-    repeated stores no read needed in a B200's Kimi Linear intra walk."""
+    shifts read and nothing writes again: once a program, before its walk, not every key block."""
     for half in (0, 1):
         plgpu.store(scanned.at[half, pl.ds(0, call.chunk)], call.family.zeros((call.chunk, keys)),
                     optimized=False)
@@ -139,8 +137,8 @@ def _intra_prefix(call: Call, scanned, decays: jax.Array, keys: int) -> tuple:
     (each half's `C` zero rows, `_scan_zeroed`'s, then its running pair, which the shifts read), left there at
     rows `C` on and returned in the accumulator's layout. The scan's steps run in a row-major layout, each
     thread's columns consecutive, whose transfers at any row offset touch every bank once: in the
-    accumulator's, a fragment's 8 rows `keys` words apart shared 8 banks (bank conflicts on most loads of a
-    GH200's Kimi Linear intra launch); the decay laid in and the prefix out once each."""
+    accumulator's, a fragment's 8 rows `keys` words apart share 8 banks; the decay laid in and the prefix out
+    once each."""
     chunk = call.chunk
     def half_at(half, rows):
         return scanned.at[half, rows]
@@ -239,8 +237,8 @@ def _prefix(g, taken, call: Call):
                 _scan_zeroed(call, rows, keys)
                 found = _intra_prefix(call, rows, floored(tile.value()), keys)
             for i, ref in enumerate(prefix_refs):
-                # A running sum's halves read as each is stored, one tile held at a time: both at once
-                # spilled the program's 128 registers at two programs a multiprocessor. Row-major,
+                # A running sum's halves read as each is stored, one tile held at a time (both at once
+                # spill at two programs a multiprocessor). Row-major,
                 # as a step's rows are fewer than a warpgroup accumulator's tile takes, and stored through
                 # their own plain rows (fp32, the gates' form: a family's swizzled slot took no row-major
                 # tile, an sm100's); the doubling's through their own landings.
@@ -262,23 +260,22 @@ def _prefix(g, taken, call: Call):
                          grid_names=("chunks", "heads", "blocks"), blocks=blocks, stages=1,
                          live=chunk_liveness(1), steps=steps, model=chunk * keys, held=held,
                          staging=_prefix_staging(chunk, keys, running=running), landing=landing,
-                         # A program a tile: persistent (its prologue each tile's, `mosaic.Walk.persisted`) it
-                         # slowed an A100's Kimi forward and shortened no GH200's.
+                         # A program a tile: persistent (its prologue each tile's, `mosaic.Walk.persisted`) is
+                         # no faster.
                          issues=False, swizzles=_plain_decays(running=running))(g, taken)
 
 
 def _plain_decays(*, running: bool) -> dict[str, int] | None:
     """The running sum's decays' slot unswizzled (`swizzling.UNSWIZZLED`): its rows read into registers alone,
-    a step's fewer than a warpgroup accumulator's tile, which a family's swizzled slot took in no layout (an
-    sm80's and an sm100's); the doubling's the family's own."""
+    a step's fewer than a warpgroup accumulator's tile, which a family's swizzled slot takes in no layout;
+    the doubling's the family's own."""
     return {"decays0": swizzling.UNSWIZZLED} if running else None
 
 
 def _running_rows(chunk: int) -> int:
     """The rows `_prefix`'s running sum takes a step: half a chunk's, a whole number of sub-chunks,
-    its running pairs carried between. A chunk's rows at once staged 98 KB a program, two programs an
-    emulated GH200's multiprocessor, the launch latency-bound (its warps mostly on a long scoreboard, its
-    memory far from busy), one an A100's."""
+    its running pairs carried between: a chunk's rows at once stage a program too large for the residency
+    that hides the walk's latency."""
     return max(algebra.SUB, chunk // 2)
 
 
@@ -287,7 +284,7 @@ def _running(call: Call) -> bool:
     the warpgroup's threads' worth of keys and the program's shared memory as its launch lays it (its
     decays' ring slot, which a TMA store lands through, else a landing of its own, the two halves' rows and
     their barriers, `shared_allocation`) fits the target's, else the doubling scan at two sub-chunks' worth of
-    keys: an sm120's 99 KB holds no 128 KB program, and the call derived no tiles."""
+    keys (a 99 KB part's block holds no whole-width program)."""
     if call.width % scan.THREADS:
         return False
     chunk, keys, gates = call.chunk, scan.THREADS, call.gates
@@ -315,9 +312,8 @@ def _running_prefix(call: Call, rows, running, decays: jax.Array, keys: int) -> 
     token's term (`algebra.prefix_terms`) formed a sub-chunk's rows at a time in a row-major layout over them
     (`_rows_of`), then each row's pair added to the running one, a thread's own words
     (`scan.compensated_columns`; interpreted, `compensated_add` a row at a time), the halves left there.
-    The doubling scan staged each of its six steps' pairs through shared memory, more thread instructions an
-    element than this walk, and several times fla's cumsum in an emulated GH200's Kimi Linear forward, its
-    stores each a bank conflict; a position here takes 63 compensated adds where the doubling took 12, within
+    The doubling scan stages each of its steps' pairs through shared memory, more thread instructions an
+    element than this walk, its stores bank conflicts; a position here takes more compensated adds, within
     the prefix's bound either way (the witness's `EXPONENT_BOUND`). The terms staged, and the threads met,
     before they are summed: a product held in registers into a sum was contracted into an FMA, its rounding
     counted twice (`algebra.scanned_prefix`)."""
@@ -437,10 +433,9 @@ def _sub_chunk_walk(q, k, prefix, beta, taken, own: tuple, call: Call, *, scale:
 
     blocks = pair_streams(call, keys, queries=scored, reads=reading)
     # Each stream its widest swizzle at `keys` columns, or unswizzled where an fp32 call takes mma.sync's
-    # products (`mosaic_sm80.MmaIssuer`, an A100's and a consumer Blackwell's alike): Mosaic GPU synthesizes
-    # no shared-memory transfer from a 128-byte swizzled fp32 tile into the register layout a TF32 product's
-    # operand takes, so an A100's fast fp32 Kimi delta attention lowered no intra launch (row 12647). The
-    # walk serves a decay a key dimension alone, so no term of it states one (row 12853).
+    # products (`mosaic_sm80.MmaIssuer`): Mosaic GPU synthesizes no shared-memory transfer from a 128-byte
+    # swizzled fp32 tile into the register layout a TF32 product's operand takes (row 12647). The walk serves
+    # a decay a key dimension alone, so no term of it states one (row 12853).
     plain = isinstance(call.family, mosaic_sm80.MmaIssuer) and call.given.stored == jnp.float32
     swizzles = {name: swizzling.UNSWIZZLED if plain else resources.widest_swizzle(dtype, keys)
                 for name, (_, dtype) in blocks.items()}
@@ -474,8 +469,7 @@ def _read_out(call: Call, products: tuple[str, ...], totals, own_refs: Sequence,
     (base global refs, indexed at `row` and `head * SUB`) are read into their tiles at once, each thread its
     run of words (`own_loaded`): every sub-chunk's own scores in its columns of one row block's tile, which
     each row block reads its columns of. Each row block's stores stay in flight past it, its landing's reads
-    waited for before the next writes it (`Family.store_wait`): a copy a sub-chunk and its stores waited out
-    each were an H100's Kimi Linear intra launch's longest stalls past its walk."""
+    waited for before the next writes it (`Family.store_wait`), not each waited out where it is issued."""
     sub, chunk, family = algebra.SUB, call.chunk, call.family
     wide, own_tiles = solve[:2]
     rows_of = jax.lax.broadcasted_iota(jnp.int32, (sub, chunk), 0)
@@ -483,9 +477,9 @@ def _read_out(call: Call, products: tuple[str, ...], totals, own_refs: Sequence,
 
     def identity(b):
         """The identity's rows of sub-chunk `b` `[SUB, C]`, laid as the sums are (`Family.as_tile`): where no
-        sum meets them (the scores alone, `recurrence_intra_scores`), their indices took no layout the
-        exact operand's staging and the product reading it both hold (sm80, "Failed to infer a possible set
-        of layouts")."""
+        sum meets them (the scores alone, `recurrence_intra_scores`), their indices take no layout the
+        exact operand's staging and the product reading it both hold ("Failed to infer a possible set of
+        layouts")."""
         return family.as_tile(jnp.where(columns_of == rows_of + b * sub, 1.0, 0.0))
 
     def stored(name, block, b):
@@ -726,8 +720,7 @@ def _read_out_staged(call: Call, products: tuple[str, ...]) -> tuple:
     `after_walks`, in their own scope where the family scopes its walks apart): a row block's tile the own
     scores are copied into, plain, as a thread's copy addresses it; and solving, the own inverses' tiles
     (`own_loaded`, a part each, plain), the substitution's left and right operands and its rows of blocks,
-    in the merges' form. Beside the walk's staging they held an A100's Kimi Linear intra launch at one
-    program a multiprocessor, 108,544 bytes, the walk's rings 32 KB of them and these 30 KB (row 13507)."""
+    in the merges' form, scoped apart from the walk's staging so the two share no bytes (row 13507)."""
     chunk, sub = call.chunk, algebra.SUB
     inverted = inverse_form(call)
     wide = swizzling.plain((sub, chunk), placed_form(call).stored)
@@ -752,9 +745,8 @@ def pairing_parts(held: int) -> int:
     """The parts the factored pairs' fp32 operands take to their products (`algebra.key_block_pairs`) in a
     call holding its values in `held` parts: in a 16-bit call two bf16 parts, 16 of their bits, in the bytes
     one fp32 value stages in; an fp32 call's three. One TF32 part a pair, as fla's sub-chunk products take
-    it, put Kimi delta attention's outputs under tiny gates at the floor far past fla's distance from
-    float64 at a sub-chunk's first tokens, where pairs across its edge cancel (on a GH200's mma.sync, as an
-    A100's, row 10382; the TF32 rounding interpreted gave the same digits, two parts well within fla's)."""
+    it, loses the outputs under tiny gates at the floor at a sub-chunk's first tokens, where pairs across its
+    edge cancel; two parts hold them (row 10382)."""
     return product.bf16_part_count(jnp.float32, accurate=True) if held > 1 else 2
 
 
