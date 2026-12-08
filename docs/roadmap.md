@@ -8,9 +8,9 @@ This page groups open public references under theme subjects or, when unthemed, 
 
 ## Kernels and performance
 
-- GEMM cells at parity: the template the default on every NVIDIA cell. [1295, 153, 2109, 5363, 5623, 5634, 5666, 13557, 13588, 13743, 13751, 15242, 15848, 15869]
+- GEMM cells at parity: the template the default on every NVIDIA cell. [1295, 153, 2109, 5363, 5623, 5634, 5666, 13557, 13743, 13751, 15242, 15869]
 - One recurrence algebra, the template for every form and product, and port retirement. [2076, 3426, 3427]
-- Family toolkit: resources derived and checked against ptxas, one planner, one traversal. [2987, 6010, 14179, 14189, 14190, 14210, 14311, 14370, 14493]
+- Family toolkit: resources derived and checked against ptxas, one planner, one traversal. [2987, 6010, 14179, 14189, 14190, 14210, 14311, 14493]
 - The kernel challenge's lessons in the templates. [5271]
 - Carried JAX fixes upstream. [5486, 10742]
 - P0 findings. [14606]
@@ -18,20 +18,19 @@ This page groups open public references under theme subjects or, when unthemed, 
 - Low-precision and decode-size GEMMs. [483, 4518, 4519, 5387]
 - Performance measurements. [569, 1378]
 - One attention algebra: state, visibility, hooks. [1293]
-- The template beats FA2 and FA3, its resources the model's. [1299, 13509, 15336, 15337, 15338, 5284, 5285, 5293]
+- The template beats FA2 and FA3, its resources the model's. [1299, 13509, 15336, 5284, 5285, 5293]
 - Inference through the templates. [3424, 2031, 3602, 4044, 4045, 5385]
 - Attention tests to the testing spec's rules and native qualification. [5250, 15147, 15238, 15239, 15243, 15246, 15265, 15276]
 - P1 findings. [5665, 13064, 15342, 15345, 15667]
-- The recurrence suite's wall: every case within CI's group target. [15232, 15233, 15249, 15261]
-- Hand the frameworks what they do well: JAX, Flax, XLA, Optax, Orbax, Grain, cuDNN and cuBLAS. [15444, 15446, 15448, 15449, 15464]
+- The recurrence suite's wall: every case within CI's group target. [15232, 15249, 15261]
 - Model consumers fused through the template's hooks. [1376, 3422, 3428, 822, 14084]
 - Further attention variants. [1461, 1462, 1465, 1317, 1466]
 - Native TPU GEMM dispatch. [1560]
 - The JAX fork, releases and installs. [3569, 4092]
-- P2 findings. [4860, 6267, 6301, 7190, 13508, 14191, 14297, 15127, 15380, 15431, 15488, 15664, 15665, 15666, 15788, 15796, 15808]
+- P2 findings. [4860, 6267, 6301, 7190, 13508, 14191, 14297, 15127, 15380, 15808]
 - Attention stability: check 1 on the accurate form, finiteness on the default, everywhere. [14611, 5327]
 - Recurrent layers on the template's hooks, decode and conv on the toolkit, and entering memory. [14093, 14095]
-- Every hand-declared derivative derived by the algebra's one binder. [15663]
+- Hand the frameworks what they do well: JAX, Flax, XLA, Optax, Orbax, Grain, cuDNN and cuBLAS. [15448, 15464]
 - P3 findings. [6318, 12687, 12692, 12699, 12889]
 - Exact on every path, every edge and every derivative order. [2656, 15315]
 - MoE transport, role-aware low precision and observability. [4515]
@@ -48,7 +47,6 @@ This page groups open public references under theme subjects or, when unthemed, 
 - Formats read and written. [871, 2548, 2534, 2535]
 - Looped residuals: InfiLoop on Dory. [1314]
 - Every nn and interop primitive, seam, contract and derivative has one owner. [5625]
-- Other findings. [15676]
 
 ## Training and parallelism
 
@@ -60,7 +58,7 @@ This page groups open public references under theme subjects or, when unthemed, 
 - P1 findings. [15240, 15257]
 - Distributed and memory training modes. [156, 873, 1306, 617]
 - The first compile fits. [4090]
-- P2 findings. [6646, 6698, 15537]
+- P2 findings. [6646, 6698]
 - Diffusion solvers on par with their sources under check 1. [13657]
 - P3 findings. [6638, 8527]
 - Other findings. [12300]
@@ -83,7 +81,6 @@ This page groups open public references under theme subjects or, when unthemed, 
 
 - P0 findings. [15741]
 - One assertion generation: every float site on check 1, the one-draw rules and floor judges deleted. [4813, 1305, 1569, 5234, 5235, 5239]
-- P1 findings. [15799]
 - Released checkpoints judged on GPUs. [1703, 1549, 11674]
 - Dew's CI, test cache and compile-ahead tests. [5670, 14356]
 - P2 findings. [15694]
