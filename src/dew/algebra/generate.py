@@ -404,9 +404,17 @@ def admits(function: Callable, operands: tuple[jax.ShapeDtypeStruct, ...], cases
     # What no candidate changes at a draw, its values, its reference's and its truth's, computed once for
     # every candidate held against that reference (`error.choose` asks of each in turn).
     fixed: dict[tuple[Callable, str, int], tuple] = {}
+    # Each form compiled once, however many forms it is held against or held as the reference of: under
+    # the accurate numerics `error.choose` holds each admitted candidate against every other.
+    compiled: dict[Callable, Callable] = {}
+
+    def program(form: Callable) -> Callable:
+        if (held := compiled.get(form)) is None:
+            held = compiled[form] = options.owned_program(form)
+        return held
 
     def admitted(candidate: Callable, reference: Callable) -> bool:
-        ours, theirs = options.owned_program(candidate), options.owned_program(reference)
+        ours, theirs = program(candidate), program(reference)
 
         # Each form computed as it is: the pass off, as the gate holds it for a reference and the truth.
         def judged(family: str, drawn: Draw) -> Callable[[int], tuple]:
@@ -822,15 +830,22 @@ class _TangentCase:
                          truth=tangents.with_transpose(self.truth, len(self.primals), len(self.values)))
         wide = any(jnp.dtype(operand.dtype) == jnp.float64 for operand in self.operands)
 
+        # Each candidate's transpose and its transposability read once, however many forms it is held
+        # against: the gate compiles a form once by the function it is given (`admits`).
+        both = functools.cache(self.both)
+
+        @functools.cache
+        def transposes(candidate: Callable) -> bool:
+            return self.transposable(candidate, policy, label)
+
         def gate(candidate: Callable, reference: Callable) -> bool:
-            return (self.transposable(candidate, policy, label)
-                    and checked(self.both(candidate), self.both(reference)))
+            return transposes(candidate) and checked(both(candidate), both(reference))
 
         def own(candidate: Callable, held: Callable) -> bool:
             # A candidate reading the site it derives (a logistic's tangent through Dew's logistic)
             # differentiates as itself; one JAX cannot transpose is none, so no reference a range filter
             # leaves is one either.
-            if not self.transposable(candidate, policy, label):
+            if not transposes(candidate):
                 return False
             candidate = tangents.sliced(candidate, self.count)
             with self.standing(policy, candidate):
