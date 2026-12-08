@@ -13,6 +13,7 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
+from arm_arithmetic import products_held
 from forks_support import LAYOUTS, assert_forks_as_own_rows
 from reference_error import assert_as_exact, assert_rounds_where_the_reference_does, with_gradients
 from test_recurrence_chunk import ROUTES, on_route
@@ -184,17 +185,20 @@ def computes_causal_conv1d(dtype, out, shape, parts, taps, bias, valid, packed):
     if wide:
         return
     # Each arm and the truth one program (`jax.jit`): run op by op, a draw's pieces and gradients compiled
-    # every primitive of each apart, most of a 16-bit case's compiles.
+    # every primitive of each apart, most of a 16-bit case's compiles. Each float product behind a barrier
+    # (`products_held`), as op-by-op dispatch rounded it, so no fusion sums a tap's product unrounded into its
+    # total (an FMA) where the rounding check reads the reference's bits.
     x, weights, shift, grads = drawn(0)
 
     def ran(conv):
-        return jax.jit(lambda *drawn: run(conv, *drawn[:3], kept, parts, out, drawn[3], segments=segments))
+        return jax.jit(products_held(lambda *drawn: run(conv, *drawn[:3], kept, parts, out, drawn[3],
+                                                        segments=segments)))
 
     got, got_grads = ran(kernel_conv)(x, weights, shift, grads)
     want, want_grads = ran(xla_conv1d)(x, weights, shift, grads)
     with jax.enable_x64(new_val=True):
-        exact_pieces, exact_grads = jax.jit(lambda *drawn: truth(*drawn[:3], kept, parts, drawn[3],
-                                                                 segments=segments))(x, weights, shift, grads)
+        exact_pieces, exact_grads = jax.jit(products_held(lambda *drawn: truth(
+            *drawn[:3], kept, parts, drawn[3], segments=segments)))(x, weights, shift, grads)
     for number, (piece, reference, value) in enumerate(zip(got, want, exact_pieces, strict=True)):
         assert piece.dtype == jnp.dtype(out)
         assert_rounds_where_the_reference_does(piece, reference, value, f"piece {number}")
