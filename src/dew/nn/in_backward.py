@@ -33,6 +33,7 @@ import numpy as np
 from jax.core import ShapedArray
 
 from dew import _cache
+from dew._records import scoped
 from dew.nn.derivative_kinds import Surrogate, marked_call_p
 from dew.nn.derivatives import contracted, declared_derivative, unheld_while, with_gradients_formed
 from dew.nn.finite import zeroed_unless
@@ -227,14 +228,9 @@ executables, or its tracers (row 12980); and within which no marked span is held
 trace may read them."""
 
 
-@contextlib.contextmanager
-def planned(plan: InBackward) -> Iterator[None]:
+def planned(plan: InBackward) -> contextlib.AbstractContextManager[None]:
     """Open `plan` for the forward a step traces in it."""
-    token = _PLAN.set(plan)
-    try:
-        yield
-    finally:
-        _PLAN.reset(token)
+    return scoped(_PLAN, plan)
 
 
 @contextlib.contextmanager

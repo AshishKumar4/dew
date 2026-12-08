@@ -11,12 +11,13 @@ modules read it (a looped decoder keeping its scan where masks are drawn) withou
 
 import contextlib
 import contextvars
-from collections.abc import Iterator
 
 import flax.linen as nn
 import jax
 import jax.numpy as jnp
 from jax import lax
+
+from dew._records import scoped
 
 _ADAPTER: contextvars.ContextVar[float] = contextvars.ContextVar("dew_adapter_dropout", default=0.0)
 
@@ -27,16 +28,11 @@ def adapter_dropout() -> float:
     return _ADAPTER.get()
 
 
-@contextlib.contextmanager
-def adapter_dropping(rate: float) -> Iterator[None]:
+def adapter_dropping(rate: float) -> contextlib.AbstractContextManager[None]:
     """`rate` as the running adapted model's branches' dropout (`adapter_dropout`), entered by its `apply`
     and `init` around the call, which any module of the model reads at any depth (a decoder inside an
     adapted wrapper among them)."""
-    token = _ADAPTER.set(rate)
-    try:
-        yield
-    finally:
-        _ADAPTER.reset(token)
+    return scoped(_ADAPTER, rate)
 
 
 def kept(rng: jax.Array, keep: float, shape) -> jax.Array:
