@@ -390,7 +390,7 @@ def product_form(equation: jcore.JaxprEqn) -> Form | None:
     operands, no batch axes; None for any other equation (an integer product is XLA's own,
     `fused_gemm.product`), and of one dtype: the template casts its right operand to its left's
     (`gemm.gemm`), so a product of two dtypes stays JAX's, which multiplies each as it is (a float16 of 2^-8
-    by a bfloat16 of 2^16 cast to float16 was infinite: base review 7754e5fde F1)."""
+    by a bfloat16 of 2^16 cast to float16 is infinite)."""
     primitive = equation.primitive
     if primitive not in PRODUCTS:
         return None
@@ -777,7 +777,7 @@ Dew's under an eager transformation or within another trace), which a `jax.jvp` 
 in forward mode. A kernel that defines its reverse-mode derivative alone (`attention_kernels.reverse_only`:
 cuDNN's, the TPU's) replaces a program's own call only where it is set, or where Dew's call supplies the
 kernel's JVP (`attention.forward_mode_attention`): elsewhere the replacement would refuse a JVP the program as
-written takes (train 1515's P8-F1). Set, it is a context variable every held decision's key reads
+written takes. Set, it is a context variable every held decision's key reads
 (`options.trace_context`)."""
 
 
@@ -839,7 +839,7 @@ def _xla_whatever_its_prologue(launch) -> bool:
     not enter: the call's naming XLA's. A cell's measurement is no such reason: a product's cell is keyed by
     whether its prologue forms its operand (`grouped_matmul`'s formed cells), so the product without it may
     be another cell's, the template's (a 4B normed projection's on an H100: its formed call XLA's, the call
-    without its prologue FOUR_B's Mosaic, train 977's F1)."""
+    without its prologue FOUR_B's Mosaic)."""
     return launch is not None and launch.kernel == "xla" and launch.forced == "xla"
 
 
@@ -848,7 +848,7 @@ class Recorded(NamedTuple):
     (each its op and keyed arguments, and the config it took, `tuning.Seen.held`). A program written from
     that trace again, never traced again, reports them again (`replay`), so a report around the program
     that writes it holds them as one around the trace did; the facts the trace read go with its held value
-    (`_cache.holding`, their one owner: Train 1205's review F1)."""
+    (`_cache.holding`, their one owner)."""
 
     routes: tuple
     launches: tuning.Seen

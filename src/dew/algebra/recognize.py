@@ -312,8 +312,8 @@ def _read_as(equation: jcore.JaxprEqn) -> jcore.Primitive | None:
     derivative whose primal is a single span of the kind the binder binds Dew's logistic in
     (`activations.LOGISTIC_KIND`, `derivatives.bound_kind`), whose rule is no barrier (`BARRIERS`): the call
     written in its place differentiates it alike (`precision.logistic_and_slope`). None for any other
-    equation, one declared with another rule among them: a fused call would drop that rule. Train 1026's
-    review: Dew's silu hid a SwiGLU's sigmoid from its anchor and barred its region."""
+    equation, one declared with another rule among them: a fused call would drop that rule. Read otherwise,
+    Dew's silu hid a SwiGLU's sigmoid from its anchor and barred its region."""
     if (stated := normal_form.stated_primitive(equation)) is not None:
         return stated
     span = forms.dews_logistic(equation)

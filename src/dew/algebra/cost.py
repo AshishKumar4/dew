@@ -142,7 +142,7 @@ def _product(left: tuple[int, ...], right: tuple[int, ...], params, product,
     and passes it multiplies in on `on`, the price's target), and its result's elements: the
     batch, the left's free axes, the right's free axes, its operands at their dtypes and its result at the
     one it makes (`terms.Product.made`, JAX's own rule: a bfloat16 by a float16 product is bfloat16, which
-    NumPy's promotion refused, base review 0b8b7ed98 F1)."""
+    NumPy's promotion refuses)."""
     (contracted, right_contracted), (batch, right_batch) = params["dimension_numbers"]
     extents = (*(left[axis] for axis in batch),
                *(size for axis, size in enumerate(left) if axis not in (*contracted, *batch)),

@@ -340,7 +340,7 @@ def test_a_plain_programs_attention_differentiated_forward_takes_no_reverse_only
     (`generation.assumed`'s portable target, where cuDNN does not lower), which defines its reverse-mode
     derivative alone (`attention_kernels.reverse_only`): the program is rewritten as it traces, a forward-mode
     derivative taken past it, so cuDNN takes no call of it and its JVP traces as the program's as written does
-    (train 1515's P8-F1; 72 queries over a causal window the rectangular case), before and after the same jit
+    (72 queries over a causal window the rectangular case), before and after the same jit
     is traced under `forward_mode_attention`, where Dew's call supplies cuDNN's JVP and takes it, and at its
     compile point (`trace`), past which nothing differentiates; and of a `dew.jit` around a `jax.jit` of the
     program its own compile point's program shares, after that compile point."""
@@ -373,8 +373,8 @@ def a_plain_programs_forward_mode_attention_on_cudnn_is_on_par() -> None:
     """On this GPU, its calls naming cuDNN: `jax.jvp` of a retained `dew.jit(unbiased)` in both orders, and of
     a `dew.jit` around a `jax.jit(unbiased)` whose compile point's program ran first, outside
     `forward_mode_attention` (the program as written, cuDNN taking none of it) and inside it (cuDNN's value,
-    the reference's JVP): its primal and tangent on par with the written program's JVP (check 1; train 1515's
-    P8-F1, cuDNN loading on no CPU host)."""
+    the reference's JVP): its primal and tangent on par with the written program's JVP (check 1; cuDNN
+    loading on no CPU host)."""
     from contract_support import normal_drawn
     from reference_error import assert_as_exact
 
@@ -720,7 +720,7 @@ NORM_FORMS = {
 def test_a_plain_programs_norms_run_the_kernel_dews_own_call_takes(form):
     """A plain program's RMSNorm (Flax's, a plain one, Gemma's offset weight after the cast, a residual
     stream's read on after it, Qwen3-Next's gated one) or SwiGLU (two projections, its sigmoid Dew's one
-    logistic too, which train 1026's review found no anchor read, or one packed one's halves), compiled
+    logistic too, which no anchor read before, or one packed one's halves), compiled
     through `dew.jit` on an H100, runs the kernel Dew's own call routes it to (none where
     that is XLA's arithmetic), where the program as written runs XLA's; on this host, its output and
     gradients on par with the program as written (check 1)."""
@@ -854,7 +854,7 @@ WRITTEN_AS_PROGRAMS = {
     "a statistic of the elements in another order": (_permuted_statistic, 0),
 }
 """Programs the compile point writes, each with the norms it writes in it: the same structure apart only
-in which result is normed or in a constant it closes over, each weighed for its own (row 4783's review)."""
+in which result is normed or in a constant it closes over, each weighed for its own (row 4783)."""
 
 
 @pytest.mark.parametrize("name", list(WRITTEN_AS_PROGRAMS))
@@ -1041,8 +1041,8 @@ def _no_tangent(primals, tangents):
 
 def held_logistics_swiglu(a, b):
     """A SwiGLU whose sigmoid states Dew's one logistic's operation (`Protected.computes`) but is declared
-    with a rule of its own, no tangent: one a fused call written in its place would not keep (train 1026's
-    F6 review: the primal alone read as Dew's logistic would have fused it)."""
+    with a rule of its own, no tangent: one a fused call written in its place would not keep (the primal
+    alone read as Dew's logistic would have fused it)."""
     from dew.nn.derivative_kinds import Protected
     from dew.nn.derivatives import declared_tangent
     from dew.nn.precision import logistic_value

@@ -106,8 +106,8 @@ def _joint_tangent(subscripts: str, scale: float | np.floating, scale_dtype: np.
     `directions`: one contraction of its two terms (each a direction in its operand's place, the other operand
     held) laid side by side along a label of their own, so their products sum once, where each term's own
     contraction rounded apart and their sum cancelled (a replay's read of its state where both its reader and
-    the state move: Mamba-3's chunked forward mode 1.54 to 1.56 times its token recurrence's error under the
-    gate's unfused compile, the 0.12.1 pin). The side-by-side contraction is `scaled_contract`'s own, so its
+    the state move: Mamba-3's chunked forward mode past its token recurrence's error under the gate's
+    unfused compile, the 0.12.1 pin). The side-by-side contraction is `scaled_contract`'s own, so its
     scalar meets the first operand before its products. Its own derivative is its terms' taken apart
     (`generation.symbolic_tangent`), so a held operand's zero direction never meets an infinite factor. Terms
     an Explicit mesh places apart at one operand (a direction split where its operand is whole) are taken

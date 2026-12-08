@@ -386,7 +386,7 @@ def test_a_program_the_rules_cannot_rewrite_is_kept_as_traced():
     """A program whose math no rule's left side reads (no sum of two reductions, products or contractions,
     no reduction of a product), in its own body or in a scan's, is left as traced: none of its regions is
     saturated or recorded, and it computes what it traced, so a program of many such bodies pays the pass
-    nothing (row 3279's rollout pool paid 20 to 40 ms a region)."""
+    nothing (row 3279: a rollout pool paid for every region)."""
     def stepped(x):
         return jax.lax.scan(lambda carry, row: (jnp.tanh(carry + row), carry * 2.0), x[0], x)[1]
 
@@ -460,28 +460,22 @@ SHAPES_MARKED = ((8, 48), (8, 48), (8, 48))
 def test_a_template_walks_span_is_priced_at_its_gpus_kernel_step(generation_name):
     """A template's tile walk prices its span, a chain of dependent steps each reading the last, at its GPU's
     in-kernel step (one dependent reduction of a tile within a program, measured as the slope over 1,024 to
-    16,384 steps, FS-STEP-SECONDS1's kernel path), so a walk of 10,000 such steps and little work costs
-    10,000 times a walk of one, and no walk is free (row 4080)."""
+    16,384 steps), so a walk of 10,000 such steps and little work costs 10,000 times a walk of one, and no
+    walk is free (row 4080)."""
     target = generation.gpu_target(generation_name)
     step = kernel_cost.walked(kernel_cost.Work(flops=1.0, span=1), target)
     assert kernel_cost.walked(kernel_cost.Work(flops=1.0, span=10_000), target) == 10_000 * step > 0
 
 
-GH200_LATENCIES = {"product": (20.6e-9, 1.156e-9), "barrier": 85.0e-9, "copy": (464.5e-9, 5.17e-12)}
-"""A GH200's step latencies as M-FS-19 measured them (FS-4123-LATENCIES2-gh200, clock locked at 1.98 GHz,
-two rounds within 0.5%): a waited 64 x N product's fixed seconds and seconds a column, a two-warpgroup
-barrier's round trip, a tile copy's from device memory past an L2 eviction, fixed and a byte."""
-
-
 def test_a_template_walks_chain_is_priced_at_its_parts_measured_latencies():
     """A tile walk's dependent path (`Chain`) waits on its products, its warpgroups' barriers and its cold
-    tile copies, each at the part's measured latency (M-FS-19's receipt, `GH200_LATENCIES`, independent of
-    the part's own record): a recurrence chunk step waiting on four products of 128 columns and two round
-    trips costs their sum, where its span alone priced one reduction (row 4123: a states launch's chunk step
-    measured 13 times one), and one waiting on a 32 KiB tile copied cold, waited whole, the copy's fixed
-    seconds and its slope's (the review of pricing-5 146aadb571f, row 12371)."""
+    tile copies, each at the latency the part measured (`GpuTarget.product_latency`, `barrier_seconds`,
+    `copy_latency`): a recurrence chunk step waiting on four products of 128 columns and two round trips
+    costs their sum, where its span alone priced one reduction (row 4123), and one waiting on a 32 KiB tile
+    copied cold, waited whole, the copy's fixed seconds and its slope's (row 12371)."""
     target = generation.gpu_target("NVIDIA GH200 480GB")
-    (fixed, per_column), barrier = GH200_LATENCIES["product"], GH200_LATENCIES["barrier"]
+    assert target.product_latency and target.barrier_seconds and target.copy_latency, "a GH200's latencies"
+    (fixed, per_column), barrier = target.product_latency, target.barrier_seconds
     chain = kernel_cost.Chain(span=1, products=4, columns=4 * 128, barriers=2)
     chained = kernel_cost.walked(kernel_cost.Work(flops=1.0, chains=(chain,)), target)
     spanned = kernel_cost.walked(kernel_cost.Work(flops=1.0, span=1), target)
@@ -489,7 +483,7 @@ def test_a_template_walks_chain_is_priced_at_its_parts_measured_latencies():
     expected = (target.kernel_step_seconds or 0.0) + 4 * fixed + 512 * per_column + 2 * barrier
     assert_computes_the_oracle(np.float64(chained), np.float64(expected), "the chain's seconds", roundings=8)
     assert chained > 4 * spanned
-    copied, per_byte = GH200_LATENCIES["copy"]
+    copied, per_byte = target.copy_latency
     cold = kernel_cost.Chain(span=1, products=4, columns=4 * 128, barriers=2, whole_copies=1,
                              whole_copy_bytes=32768)
     waited = kernel_cost.walked(kernel_cost.Work(flops=1.0, chains=(cold,)), target)
@@ -503,7 +497,7 @@ def test_a_copy_waited_whole_before_a_rings_walk_leaves_the_rings_stages_to_its_
     `Chain.whole_copies`) then on a walk's 256 copies through a ring of three stages waits the first copy
     whole and the ring's copies past what its stages hide, the order of the two alike, whether its events or
     its ring's copies bound it; a ring's copies at one stage, which read such a path's ring as one stage, are
-    refused (row 14308: a GH200 forward's 64-key tiles priced 5.64 ms where they ran 1.66); and copies waited
+    refused (row 14308: a GH200 forward's 64-key tiles priced far past what they ran); and copies waited
     whole fewer than none (a walk's end trips' correction) wait none, as a ring's do."""
     target = generation.gpu_target("NVIDIA GH200 480GB")
     copied, per_byte = target.copy_latency
@@ -528,7 +522,7 @@ def test_a_copy_waited_whole_before_a_rings_walk_leaves_the_rings_stages_to_its_
 def test_a_rings_stages_hide_a_tile_copy_its_steps_outlast():
     """A step's tile copy through a ring of S stages is waited on only past what S - 1 steps ahead hide: a
     step of C seconds takes max(C, (L + C) / S) for a copy of L seconds, so a 4-stage ring hides a copy of
-    1.5 of a step's 663 ns and a 2-stage ring of the same copy waits on part of it (row 4123)."""
+    1.5 steps and a 2-stage ring of the same copy waits on part of it (row 4123)."""
     target = generation.gpu_target("NVIDIA GH200 480GB")
     copy = dataclasses.replace(target.part, copy=(1000e-9, 0.0))
     target = dataclasses.replace(target, measured={target.device_kind: copy})
@@ -545,8 +539,7 @@ def test_a_rings_stages_hide_a_tile_copy_its_steps_outlast():
 def test_the_exact_extractor_reads_a_walks_longest_path_as_the_greedy_price_does():
     """The algebra's walk schedule's peak (`Walk.spanned`, what the exact extractor reads) is the longest
     dependent path the greedy price takes (`templates.cost.walked`): on a GH200 a form of one reduction and
-    four barrier round trips (463 ns) costs more than one of two reductions (285 ns), where its span alone
-    read 143 ns (base review 1e0a501f0 F1)."""
+    four barrier round trips costs more than one of two reductions, where its span alone read less."""
     target = generation.gpu_target("NVIDIA GH200 480GB")
     schedule = cost.walk(target)
     waits = kernel_cost.Work(chains=(kernel_cost.Chain(span=1, barriers=4),))
@@ -653,7 +646,7 @@ def test_a_functions_work_is_the_units_the_kernels_counter_names(function, expon
     """A region's elementwise function is priced on the units the kernels' counter states it issues on
     (`operation_work.SPECIAL_FUNCTIONS`, `cost.work`): an exp and a square root on the special-function
     units, an erf and an expm1 on the CUDA cores (XLA's polynomial; CUDA's expm1f, FMAs alone), where the
-    algebra's own table charged all four as exponentials (base review 05bd9f77b F2)."""
+    algebra's own table charged all four as exponentials."""
     region = terms.region(jax.make_jaxpr(function)(jnp.ones((64, 64), jnp.float32)))
     price = written_price(region, cost.fused(setting.target("sm90")))
     assert price.work.exponentials == exponentials, price.work
@@ -682,7 +675,7 @@ def test_a_branch_a_pass_writes_an_ordered_effect_into_compiles_and_runs_both_wa
     `with_equations`), lowered as jit lowers a rewritten program, never traced again (`program.traced_as`),
     and run down both branches: the conditional and the program holding it state the effect, so its lowering
     threads the effect's token, where they kept the effects they were traced with and the lowering raised a
-    `KeyError` on the effect (an interpreted launch's `OrderedIOEffect`, row 12217; the models review)."""
+    `KeyError` on the effect (an interpreted launch's `OrderedIOEffect`, row 12217)."""
     def branched(p, x):
         return jax.lax.cond(p, lambda x: x + 1, lambda x: x * 2, x)
 
@@ -730,8 +723,8 @@ def test_a_held_body_rewritten_under_another_tile_pin_takes_that_pin():
         assert [(config.block_n, config.stages) for config in taken if isinstance(config, tiling.Tiles)] == [
             (tile.block_n, tile.stages)], taken
     # Pins of two kinds named in either order are one set of pins, one trace context: a program jitted under
-    # one order runs under the other without tracing again (the head review: a tuple's order keyed two
-    # contexts, two traces and two rewrites of one body).
+    # one order runs under the other without tracing again (a tuple's order keyed two contexts, two traces
+    # and two rewrites of one body).
     traces = []
 
     def counted(x):
@@ -766,7 +759,7 @@ def _mapped_over_rows(program, specs, devices: int = 2):
 def test_a_mapped_bodys_sums_take_their_cheaper_form_varying_as_the_values_they_replace():
     """Two sums a manual mesh's body joins (`two_sums`, every input split along their rows): the cheaper
     form, traced over the window's inputs as the body types them (their manual axes among them,
-    `forms.typed`), varies as the values it replaces do, so it is spliced (row 6578's review, F5: traced
+    `forms.typed`), varies as the values it replaces do, so it is spliced (row 6578: traced
     over unsplit types, its values varied over nothing and the output-type gate discarded it), and the
     program computes what it computes (check 1)."""
     mapped = _mapped_over_rows(two_sums, (("data",), ("data",), ("data",)))
@@ -791,7 +784,7 @@ def test_a_mapped_body_whose_rewrite_holds_a_constant_binds_it_as_an_operand():
     """A manual mesh's body holding an Algebra span that closes over an array (`cumsum(sin(x * held))`,
     nothing the rules lower) beside two sums the pass joins (`two_sums`): the join is spliced and the span,
     its array a constant of its own, is rewritten within its call, so no constant reaches the map's body,
-    which JAX's lowering binds none of (row 6578's review, F1: opened, its array was the body's and the
+    which JAX's lowering binds none of (row 6578: opened, its array was the body's and the
     map's lowering refused it), and the program computes what it computes."""
     from jax.sharding import Mesh, PartitionSpec
 
@@ -809,7 +802,7 @@ def test_a_checkpoints_body_holding_a_span_of_a_constant_lowers_as_written():
     """A checkpoint (`jax.checkpoint`) whose body holds an Algebra span that closes over an array beside two
     sums the pass joins: the join is spliced and the span, its array a constant of its own, is rewritten
     within its call, so no constant reaches the checkpoint's body, which JAX stages and lowers with none
-    (row 6578's review: opened, its array was the body's and the checkpoint's lowering refused it), and the
+    (row 6578: opened, its array was the body's and the checkpoint's lowering refused it), and the
     program computes what it computes."""
     both = jax.checkpoint(_span_of_a_constant_beside_joined_sums)
     assert cheaper_spliced(both, *rows(20, *SHAPES_MARKED))

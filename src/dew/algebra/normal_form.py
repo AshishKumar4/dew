@@ -201,8 +201,8 @@ a program placed on a mesh among them, whose eager run needs devices a trace has
 def _admitted(primitive: jcore.Primitive, operands: list) -> bool:
     """Whether `_evaluated` computes `primitive` over constant `operands` where they are made: over scalars,
     each arithmetic the shared fold computes (`dew.nn.programs.SCALAR_FOLDED`: a shift, a remainder and an XOR
-    among them, so `1 << 2` is the literal `4` it computes, where a list of its own kept it an equation: base
-    review bb25f261d's F2); over arrays, those a mask, a divisor or a table is built from (`FOLDED`)."""
+    among them, so `1 << 2` is the literal `4` it computes, where a list of its own kept it an equation);
+    over arrays, those a mask, a divisor or a table is built from (`FOLDED`)."""
     if primitive in SCALAR_FOLDED and not any(map(np.ndim, operands)):
         return True
     return primitive in FOLDED

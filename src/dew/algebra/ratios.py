@@ -48,15 +48,15 @@ class Ratio:
     is summed too over `over`, further axes of the operands' domain, each term over its own extent there (a
     term of none counted once), the result one along them: a transpose's cotangent summed over the axes its
     operand is broadcast along before it lands (opposite channels' `+-2^130` landed apart and summed were
-    NaN where the sum is 0, the base review's F1). Its quotients, each its numerator's over its own
+    NaN where the sum is 0). Its quotients, each its numerator's over its own
     denominator, are summed `across` further axes before they land, the result one along them: a
     transpose's along the axes its operand is broadcast along where its denominator varies (`sum_c N_c /
-    D_c`: `2^126 / 0.25 - 2^127 / 0.5` landed apart and summed was NaN where it is 0, the merge P0's base
-    review F1). Its denominator's sum is raised to `power`. Its numerator is, where `products` names one, a
+    D_c`: `2^126 / 0.25 - 2^127 / 0.5` landed apart and summed was NaN where it is 0). Its denominator's
+    sum is raised to `power`. Its numerator is, where `products` names one, a
     sum of products of sums, `sum_t c_t prod_j S_tj` (`products`: each `(c_t, (S_t1, ...))`, each `S_tj` a
     `Summed`), its `numerator` then none: a derivative's whose denominator moves, `(dP D - q P dD) / D^(q+1)`
     (`_ratio_jvp`), each sum formed once, unlanded, so no quotient is landed apart from the terms it cancels
-    against (the merge P0's base review 9, F2: a landed quotient of 2^-156 lost the derivative's -2^-66).
+    against (a landed quotient of 2^-156 lost the derivative's -2^-66).
     With track_directions, a single affine direction is streamed with its coefficients. Independent
     directional sums keep their dyadic bands until all products have met the final reduction.
     A plain product sum can retain IEEE nonfinite terms rather than annihilate them with zero
@@ -353,7 +353,7 @@ def _products_summed(operands, form: Ratio):
         return products[0], denominator
     # The products summed as a sum's terms are (`_quotients_summed`, banded and compensated), each unlanded:
     # joined in turn, a product beneath its neighbours' binade was lost before they cancelled ([2^127,
-    # 2^-126, -2^127] summed to 0; the merge P0's base review 10, F5).
+    # 2^-126, -2^127] summed to 0).
     shape = np.broadcast_shapes(*(np.shape(part) for product in products for part in product))
     stacked = tuple(jnp.stack([jnp.broadcast_to(product[place], shape) for product in products], axis=-1)
                     for place in range(3))
@@ -492,8 +492,8 @@ def _derived(term, tangent_of: dict[int, int]) -> list:
 def _compacted(operands: list, form: Ratio):
     """`operands` and `form` with every operand no term reads dropped, the terms' indices renumbered, but one
     that spans the operands' domain where those read do not: a derivative's operands, its tangents', keep the
-    domain its primal sums run over, their states' extent among it (the merge P0's base review 9, F3: of
-    `sum(x + y)` over `x [1, 1]` and `y [2, 3]`, the derivative along `x` alone, `y` dropped, was `[1]`
+    domain its primal sums run over, their states' extent among it (of `sum(x + y)` over `x [1, 1]` and
+    `y [2, 3]`, the derivative along `x` alone, `y` dropped, was `[1]`
     where it is `[2, 2, 2]`)."""
     terms = [*form.numerator, *form.denominator,
              *(term for _, sums in form.products for each in sums for term in each.terms)]
@@ -510,7 +510,7 @@ def _compacted(operands: list, form: Ratio):
             read.add(index)
     # And its rank: an operand of the domain's rank where none read holds it (of `sum(x + y)` over `x` of
     # shape [1, 1] and a scalar `y`, the derivative along `y` alone kept the scalar, and its states' axis
-    # was none: the merge P0's base review 10, F3).
+    # was none).
     if read and max(operands[index].ndim for index in read) < rank:
         read.add(next(index for index, operand in enumerate(operands) if operand.ndim == rank))
     renumbered = {old: new for new, old in enumerate(sorted(read))}
@@ -541,8 +541,8 @@ def _ratio_jvp(primals, tangents, *, form: Ratio):
     products of sums, `Ratio.products`), `dP / D^q` where its denominator holds still, else the quotient's
     closed rule `(dP D - q P dD) / D^(q+1)`, each `d` of a sum its terms' (`_derived`), `dP` the products'
     rule (each sum in turn by its derivative): products of sums again, each sum formed once and unlanded,
-    so no quotient, and no tangent, is a float formed apart from the terms it cancels against (the merge
-    P0's base reviews 4 and 9, F2: a landed quotient, or a tangent of one, past the format or beneath it).
+    so no quotient, and no tangent, is a float formed apart from the terms it cancels against (a landed
+    quotient, or a tangent of one, past the format or beneath it).
     Every term of it holds one tangent, so it is linear in them, and its transpose is a ratio again
     (`_ratio_transpose`): closed at every order, forward and reverse, each sum's work its states' (no grid
     of them)."""
@@ -565,8 +565,8 @@ def _ratio_jvp(primals, tangents, *, form: Ratio):
         if moved:
             products.append((-form.power * coefficient, (*sums, Summed(moved, reduced=True))))
     # Its products written once (`_canonical`), where they may cancel whole: `sum(x) / sum(x)`'s two are one
-    # product of opposite coefficients, an empty numerator, its tangent zero (the merge P0's base review 11,
-    # F2: the empty numerator reached its sum's bits).
+    # product of opposite coefficients, an empty numerator, its tangent zero (an empty numerator reached its
+    # sum's bits).
     products = _canonical(products)
     if not products:
         return value, ad.Zero(jax.typeof(value).to_tangent_aval())
@@ -581,12 +581,12 @@ def _ratio_transpose(cotangent, *operands, form: Ratio):
     (`Ratio.products`; one sum alone the law's own forms, `_products`), each product holding them in one of
     its sums, each term of that sum one of them, the denominator none: each one's cotangent the ratio, a
     state at a time, of each such product with that sum's terms holding it, it replaced by the cotangent
-    (laid across the operands' domain, so an operand that alone carried an extent keeps it, the review's
-    F5), its other sums and the denominator as they are, summed over the axes the operand is broadcast
+    (laid across the operands' domain, so an operand that alone carried an extent keeps it), its other
+    sums and the denominator as they are, summed over the axes the operand is broadcast
     along: within the replaced sum along an axis where the denominator and every other sum of each product
-    holding the operand are one (`Summed.over`, a channel's terms summed over one denominator, the base
-    review's F1), else its quotients across it (`Ratio.across`: landed apart, opposite quotients past the
-    format were NaN, the merge P0's base review F1), landed once; one product of one sum is written as that
+    holding the operand are one (`Summed.over`, a channel's terms summed over one denominator), else its
+    quotients across it (`Ratio.across`: landed apart, opposite quotients past the format were NaN),
+    landed once; one product of one sum is written as that
     sum (`_classic`), its form the law's own."""
     linear = [ad.is_undefined_primal(operand) for operand in operands]
 
@@ -652,8 +652,8 @@ def _cotangent_of(index: int, aval, form: Ratio, full: list, held: int, rank: in
     # The axes the sums holding the operand sum it over (`Summed.over`): the cotangent and every factor
     # outside those sums (each product's other sums, the denominator) read the ratio's positions along them,
     # the operand's own positions apart, so they are taken to fresh axes and summed across there (of
-    # `sum_k x_k sum_d y_id z_ic`, `y_id`'s cotangent `sum_c t_ic (sum_k x_k) z_ic`, the same at every `d`:
-    # the merge P0's base review 13, F1).
+    # `sum_k x_k sum_d y_id z_ic`, `y_id`'s cotangent `sum_c t_ic (sum_k x_k) z_ic`, the same at every
+    # `d`).
     reduced = {sums[place].over for _, sums, place in holding}
     if len(reduced) != 1:
         raise TypeError("a ratio's operand is summed over other axes in one product than in another")
@@ -680,9 +680,9 @@ def _cotangent_of(index: int, aval, form: Ratio, full: list, held: int, rank: in
                   for spot, each in enumerate(sums) if spot != place]
         if folding:
             # Their further axes, over which the product of their sums is one sum of their terms' products
-            # (of `sum_k x_k sum_c y_ic`, `x`'s cotangent `sum_i t_i sum_c y_ic`: the merge P0's base review
-            # 10, F4), each sum's own fresh axes (`_apart_axes`), apart from one another's and from every
-            # axis a factor beside them or the cotangent keeps (base reviews 11 F3, 12 F1).
+            # (of `sum_k x_k sum_c y_ic`, `x`'s cotangent `sum_i t_i sum_c y_ic`), each sum's own fresh axes
+            # (`_apart_axes`), apart from one another's and from every axis a factor beside them or the
+            # cotangent keeps.
             apart = _apart_axes([each for each in others if not each.reduced], full, rank + len(fresh))
             folded = Summed(tuple(
                 (math.prod(term for term, _ in combination),
@@ -737,10 +737,9 @@ def _apart_axes(sums: list[Summed], full: list, rank: int) -> list[Summed]:
     appended to `full`, its extent along the axis moved there), so the product of the sums, with the
     factors beside them and the cotangent along the axes those keep, is one sum of their terms' products over
     all their axes (`_ratio_transpose`'s folded sum): two sums over one channel are their product (of
-    `sum_k x_k sum_c y_ic sum_c z_ic`, `x`'s cotangent `sum_i t_i (sum_c y_ic)(sum_c z_ic)`: the merge P0's
-    base review 11, F3), and a channel sum beside a factor that keeps the channel is its product with that
-    factor, not their contraction (of `sum_k x_k sum_d y_id z_ic`, `x`'s cotangent `sum_ic t_ic (sum_d y_id)
-    z_ic`: base review 12, F1)."""
+    `sum_k x_k sum_c y_ic sum_c z_ic`, `x`'s cotangent `sum_i t_i (sum_c y_ic)(sum_c z_ic)`), and a channel
+    sum beside a factor that keeps the channel is its product with that factor, not their contraction (of
+    `sum_k x_k sum_d y_id z_ic`, `x`'s cotangent `sum_ic t_ic (sum_d y_id) z_ic`)."""
     made, top = [], rank - 1
     for each in sums:
         if not each.over:

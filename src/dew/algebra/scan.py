@@ -26,7 +26,7 @@ and every difference of two partials from both parts: a plain prefix loses about
 the chunk walked token by token by the affine map's parts from the state
 entering it and differentiated, each token's state cotangent erased before its decay's is formed, where the
 forms' derivative cancelled independently rounded inverse, decay and readout paths (row 1966: an aligned
-key's decay gradient 2.04 times the token scan's error, its exact zero lost, NaNs near float32's largest).
+key's decay gradient past the token scan's error, its exact zero lost, NaNs near float32's largest).
 A token a reset marks (`Scan.reset`, a packed document's first) takes the exponent `RESET_DECAY` in place of
 its own, so every decay spanning it is zero and every other its own: the forms, their merge and their
 adjoint unchanged, the exponent its reset replaced given no gradient.
@@ -127,7 +127,7 @@ class Scan:
     group of one): Mamba-3's ranks (`group` the MIMO rank R, a token's R ranks the walked axis's R entries,
     mamba_ssm's tilelang mamba3_mimo_fwd excluding a token's whole R x R block), whose own block a model adds
     itself. A rank reading a lower rank of its own token at its gate and taking the gate's part back off
-    cancelled catastrophically (one row 13 times its reference in 48 seeds, row 7402). A correction reads
+    cancelled catastrophically (one row far past its reference, row 7402). A correction reads
     apart from a group of one alone: each token reads the state after its decay, before its own corrected
     write, its pairs with the chunk's earlier tokens' corrected writes (row 7608); a group past one beside a
     correction is refused, its tokens' writes correcting the state its group's earlier writes left.
@@ -356,7 +356,7 @@ def _apart(declaration: Scan, affine, tokens: int) -> int:
     """The tokens of the group a readout reads apart from (`Scan.group`, 0 where it reads after its write or
     before its token): refused where its tokens correct the state in a group past one (`Scan.reads`), a chunk
     of `tokens` cuts a group (its memory would hold its own group's earlier writes), or a group of more than
-    one token is declared beside another readout, which reads none of it (train 1004's review F3), or its
+    one token is declared beside another readout, which reads none of it, or its
     update decays the state along its values too (`linear_scan.Parts.across`), whose apart state no form
     decays along them; and an erase along a vector of its own (`linear_scan.Parts.erase`) beside a readout
     along the values or apart from its writes, which no form takes: refused here, which preparing and
@@ -538,8 +538,7 @@ def _replayed(declaration: Scan, names: Sequence[str], affine, chunk: Mapping, h
     before the step's products, never after them, which near float32's largest overflowed (row 5426).
     The chunk's shared operands (`every`) are laid a copy a token, so their cotangents leave the scan a
     token each and are summed outside it, as fla sums RWKV6's bonus gradient (chunk_rwkv6's du): closed
-    over, the scan's reverse added them a token at a time in its carry, 1.67 times fla's error from
-    float64.
+    over, the scan's reverse added them a token at a time in its carry, past fla's error from float64.
 
     A walk's own hooks (`walked`, `(before, after, carried)`) take part in the tokens' steps:
     The before hook supplies the entering state, token operands and walk-owned carry in compatible
@@ -630,8 +629,8 @@ def _replay_step(h, b, u, strength, c, erase, entered, decay, factors, affine, s
         # write less its erase (along its own vector, `linear_scan.Parts.erase`, where it has one, else
         # its write's), is read apart from the state it enters, whose decay a read along the keys takes
         # on the query, as the decode step reads them (`dew.nn.kernels.recurrence.update`): read through
-        # the decayed state's own rounding, a packed additive erase's worst gradient row was 2.7 times
-        # the decode step's (jsf-assoc3).
+        # the decayed state's own rounding, a packed additive erase's worst gradient row was past the
+        # decode step's.
         correction = jnp.sum(c[:, None] * entered, axis=0)
         erased = (erase if affine.erase is not None else b)[:, None] * (strength * correction)[None, :]
         update = b[:, None] * u[None, :] - erased
@@ -654,7 +653,7 @@ def _replay_step(h, b, u, strength, c, erase, entered, decay, factors, affine, s
             transition = h - b[:, None] * (strength * correction)[None, :]
         # The scalar decay as a product of no contraction: the same multiply forward, its decay's cotangent
         # one contraction over the state where a reduction of rounded products took a turned call's
-        # forked log decay gradient to 1.59 times the token walk's (a read of the decayed reader instead
+        # forked log decay gradient past the token walk's (a read of the decayed reader instead
         # underflows a reader the state's magnitude rescues); exact float32, as the multiply it stands for.
         transitioned = (_scaled(transition, factors) if split_read else
                         lax.dot_general(transition, decay[0].astype(transition.dtype), (((), ()), ((), ())),
@@ -675,11 +674,10 @@ def _replayed_strided(declaration: Scan, names: Sequence[str], affine, chunk: Ma
                       walked=None) -> tuple:
     """`_replayed` for `Scan.readout_stride > 1` (row 9715): updates `stride` times per logical token, each
     group's substeps written out in its step (`stride` is static), as the token walk's: a nested scan of the
-    substeps took their decay gradients at twice the token walk's error from float64 (a stride-3 forked
-    walk's 1.62 times the unstrided form's over check 1's 40 draws, the excess at the substeps alone). A
-    walk's `before` hook takes each substep's update operands, and at a group's emitting row its readout
-    operands beside them, the operands it returns that row's update's and readout's both, as `_replayed`'s
-    hook takes each token's."""
+    substeps took their decay gradients past the token walk's error from float64 (a stride-3 forked walk's
+    past the unstrided form's under check 1, the excess at the substeps alone). A walk's `before` hook takes
+    each substep's update operands, and at a group's emitting row its readout operands beside them, the
+    operands it returns that row's update's and readout's both, as `_replayed`'s hook takes each token's."""
     update_along, readout_only, dead_along, every, placeholders, _, count = _split_walked(
         declaration, names, affine, chunk)
     stride = declaration.readout_stride  # `_split_walked` refuses one its chunk cannot take
@@ -797,7 +795,7 @@ def within_pi(turns):
     `templates.recurrence.turned.frames`): itself where it is, else read back from its rotation (`atan2` of
     its sine and cosine, their backend's full-range reduction), so a prefix of them stays within its `n pi`
     however far a turn reaches. Summed whole, a turn of 2^26 left every later prefix 2.4e-7 radians off, a
-    double float's precision there (the chunk's final state 6 times the token scan's worst row); taken off
+    double float's precision there (the chunk's final state past the token scan's worst row); taken off
     by 2 pi's float32 pair, a turn of 2^127 overflowed its product's split (NaN), and one of 2^50 drifted
     7.7 radians by the pair's own rounding."""
     return jnp.where(jnp.abs(turns) <= np.pi, turns, jnp.arctan2(jnp.sin(turns), jnp.cos(turns)))
@@ -1390,8 +1388,8 @@ def _paired(left, right, between, issue: Callable | None = None, role: str = "sc
     """Each pair's decayed contraction over keys, `sum_k left_ik right_jk between_ijk` `[C, C]`: a decay a
     key dimension's over the pairs' every key; a scalar decay's (`between` `[C, C, 1]`) the keys'
     product decayed after it, `(left right^T) between`, which spans no `[C, C, K]` tensor (Qwen3.5-27B's
-    derived forward took 66 ms on an H100 spanning it, derived-cells-h100-6d105a908). A per-key decay's
-    pairs factor around each sub-chunk's reference (`_factored`): a product of the rows decayed to it by the
+    derived forward paid for spanning it on an H100). A per-key decay's pairs factor around each sub-chunk's
+    reference (`_factored`): a product of the rows decayed to it by the
     keys decayed from it, the diagonal sub-chunks' alone elementwise. A pair no decay joins (`between` zero,
     a token's future) is zero, selected, not multiplied: its product, or its cotangent, may be infinite near
     float32's largest (a future corrected write's), whose product by a zero decay is NaN in every query's
@@ -1399,7 +1397,7 @@ def _paired(left, right, between, issue: Callable | None = None, role: str = "sc
     `apart` by groups of that many tokens pairs no two of one group (`j // apart < i // apart`: a gram's own
     token, a group of one; a readout's group, `Scan.group`). A pair is out where its decay is crossed
     (`_crossed`), not where it rounds to zero: a live pair's that underflows reads a NaN as the recurrence
-    does (train 1079's review F1), and any other product as zero (`_kept`). Decays a token `back`
+    does, and any other product as zero (`_kept`). Decays a token `back`
     (`_Decays.between_before`) factor as `_factored` states."""
     joined = between
     if apart:
@@ -1485,7 +1483,7 @@ def _portable_pair_jvp(primals, tangents):
     earlier blocks' row decay's cotangents over the key positions before they land, a group none of whose
     operands moves a symbolic zero (`generation.symbolic_tangent`): laid with the others' (`_laid_factors`),
     that row-side decay landed a cotangent a key in fp32 first (two cancelling 2^130 landed as two
-    infinities), and a held group's zero tangent met an infinite factor as NaN (head review of row 14108)."""
+    infinities), and a held group's zero tangent met an infinite factor as NaN (row 14108)."""
     value = _portable_pairs(*primals)
     return value, tuple(symbolic_tangent(_exact_group, group, directions, pairs)
                         for group, directions, pairs in zip(primals, tangents, value, strict=True))
@@ -1605,7 +1603,7 @@ def spread(readers, values, keys, between, *, weights=None, issue: Callable | No
     A read that overflows, formed before its decay (the token order's, row 5426's contract), reads zero
     through a decay that underflows to zero, each key's by the pair's whole decay at that key (`_kept`): the
     term the recurrence decays to its range there, which float32's scores-then-decay order cannot form,
-    where infinity times that zero was NaN (rows 9547, 9631 and train 1079's review F1). A NaN read reads
+    where infinity times that zero was NaN (rows 9547 and 9631). A NaN read reads
     NaN."""
     issue = issue or _issued
     active, scalar = jnp.any(~_crossed(between), axis=-1), between.shape[-1] == 1
@@ -1653,7 +1651,7 @@ def _summed_pairs(reads, rows, decays):
     whose intermediate is a normal float32 (`precision.twice_scaled`): its read times its row, or times its
     decay first, so a pair's term overflows only where it does. Its rows read and summed first, two reads of
     2^127 under a decay of 1/4 to the reader summed past the largest before it, where each pair's term is
-    2^125 (row 9029's head review)."""
+    2^125 (row 9029)."""
     return jnp.sum(twice_scaled(reads, rows[None], decays), axis=1)
 
 
@@ -1662,9 +1660,9 @@ def _kept(reads, between, dropped):
     decay (`between` `[R, C, K]`, a scalar decay's `K` one) is zero, selected before the decay multiplies it:
     a live pair's decay that underflows (`_crossed`'s positive zero) weighs its read to zero, which, formed
     before that decay, may overflow, infinity times zero (a query's and a key's 2^70 under decays of
-    exp(-160), head review of 512810acf F7). A scalar decay's pairs drop every read but a NaN, which reads NaN
-    as the recurrence's (train 1079's review F1); a decay a key's the overflowed reads alone, each key's other
-    reads its factors' product, which its whole decay loses (row 9549), across a sub-chunk too, where a read
+    exp(-160)). A scalar decay's pairs drop every read but a NaN, which reads NaN as the recurrence's; a
+    decay a key's the overflowed reads alone, each key's other reads its factors' product, which its whole
+    decay loses (row 9549), across a sub-chunk too, where a read
     zeroed only at a decay zero at every key was NaN at a key whose decay alone was (row 9631)."""
     return jnp.where(dropped[..., None] & (between == 0), 0.0, reads[..., None])
 
@@ -1697,7 +1695,7 @@ def _issued(name: str, left, right):
     among them (`recurrence_algebra.doubled`'s issuer); `transfer_decay` a transfer's columns scaled,
     `right * left`; a readout (`carry.EMIT_ROLES`) the portable math's (`recurrence_algebra.remembered` by
     its issuer), its gradient in what it reads summed from the chunk's last token (row 4466: from the first,
-    the entering memory's gradient 1.9 times the portable math's distance from float64)."""
+    the entering memory's gradient past the portable math's distance from float64)."""
     if name == "transfer_decay":
         return right * left[None, :]
     if name in carry.EMIT_ROLES:
@@ -1767,7 +1765,7 @@ def compensated(values, *, low=None, axis: int = 0, reverse: bool = False, resta
     sum among them. `wrap`, where given, maps each sum of two pairs to an equal one modulo its period (an
     angle less its whole turns, `templates.recurrence.turned`'s frames). `chunk`, where given, walks the
     prefixes in chunks of that many elements (`_chunk_walked`), every element read once, where an associative
-    scan reads each at every level (Mamba-3's frames took a step 13% past its kernels on a GH200 so, row
+    scan reads each at every level (Mamba-3's frames took a step past its kernels on a GH200 so, row
     7402): prefixes alone, a reverse scan's none."""
     low = jnp.zeros_like(values) if low is None else low
     # Each value read as one where it is made (`uncontracted`, or its additions marked to round alone), once:
@@ -2028,10 +2026,9 @@ def _times_decayed_value(exponent, value, *factors):
     """`value` decayed by `exp(exponent)` (`scaled_exp`), then times each of `factors` in turn: the decay
     applied before any factor meets the value, and the product zero where a factor is (an overflowed
     decayed value times a zero cotangent or direction, `inf * 0`, was NaN: a reset's zero cotangent met
-    an overflowed read's decay, train 1455's review)."""
+    an overflowed read's decay)."""
     product = functools.reduce(jnp.multiply, factors, _scaled_exp(value, exponent))
-    # A factor storing a zero (`float_bits.stored_zero`, a complex direction's both parts: train 1466's
-    # review).
+    # A factor storing a zero (`float_bits.stored_zero`, a complex direction's both parts).
     vanishing = functools.reduce(jnp.logical_or, map(float_bits.stored_zero, factors), jnp.zeros((), bool))
     return jnp.where(vanishing, jnp.zeros_like(product), product)
 
@@ -2042,7 +2039,7 @@ def _times_decayed_tangent(primals, tangents):
     decayed and landed once as a scaled value's), so no grouping of two directions and a factor, nor a sum of
     terms, leaves the range where the whole is in it (a cotangent and a direction of 2^100 met before
     `e^-60`, `2^200`; a value of 2^100 and a direction of 2^100 before a cotangent of `2^-100`, in either
-    order of differentiation; head reviews)."""
+    order of differentiation)."""
     exponent, value, *factors = primals
     out = _times_decayed(exponent, value, *factors)
     return out, _decayed_terms_linear((tuple(range(1 + len(factors))),), primals, tangents, out)
@@ -2069,7 +2066,7 @@ def _linear_tangent(primals, tangents, out, moved, pulled, joined=None):
     # it and its cotangent leaves in it, narrowed once outside, so a batch's or a mesh's sum of a broadcast
     # operand's cotangent (the map's transpose under `vmap`, a manual axis's) is taken in it: fp32 values
     # 256 and -255.5 under a shared bf16 exponent summed in bf16 read 0, not 0.5, and float64 values 2^130
-    # and -2^130 + 2^126 summed in fp32 read inf less inf, not 2^126 (train 1398's and a head review).
+    # and -2^130 + 2^126 summed in fp32 read inf less inf, not 2^126.
     work = jnp.promote_types(jnp.result_type(*primals), jnp.float32)
     x64 = _facts.x64()
 
@@ -2143,7 +2140,7 @@ def _decayed_terms_value(terms, exponent, *operands):
     whose operands is zero is zero, whatever the others (`_times_decayed_value`'s rule at every order)."""
     used = sorted({index for term in terms for index in term})
     # The decomposition and the sum stay wide: in fp16 the decay's base-two split doubled -10 and its
-    # two-product splitter (4097) overflowed (train 1398's review of 9b6609de0).
+    # two-product splitter (4097) overflowed.
     work = exponent.dtype
     exponent, *operands = sharding.placed_alike([exponent, *operands], broadcast=True)
     form = scaled.format_of(work)
@@ -2163,7 +2160,7 @@ def _decayed_terms_value(terms, exponent, *operands):
     parts = {index: scaled.scaled(operands[index]) for index in used}
     # Each term zero where one of its factors stores a zero (its scaled significand's, read from its bits: a
     # subnormal a flushing comparison reads as zero is no zero), whatever the others (an overflowed value
-    # times a zero cotangent, `inf * 0`, at any order of `_times_decayed`'s derivatives; train 1455's review).
+    # times a zero cotangent, `inf * 0`, at any order of `_times_decayed`'s derivatives).
     zeros = [functools.reduce(jnp.logical_or, [parts[index].significand == 0 for index in term])
              for term in terms]
 
@@ -2203,7 +2200,7 @@ def _decayed_terms_linear(terms, primals, tangents, out):
     largest overflowed (`2^0.5` times a decayed product of `-3.2e38` where float64's tangent is
     `-1.6e38`), and over `out`'s shape and placement (`_broadcast_to`): the derived terms alone lost a
     dimension a term without a moving operand gave (a scalar `c`'s tangent in `(a b + c) e^0` over `a` and
-    `b` of two; a head review)."""
+    `b` of two)."""
 
     def derivative(index, by):
         return tuple((*term, by) for term in terms) if index == 0 else _replaced(terms, index - 1, by)
@@ -2406,8 +2403,7 @@ def _decays_backward(base2: bool, decays: _Decays, cotangents: _Decays):
     if between.shape[-1] > 1:
         # A decay a key's pairs' terms `[C, C, K]` formed once, ahead of their scans: fused into the first,
         # XLA:CPU formed them again in its every step, Kimi delta attention's derived forward and backward
-        # 14.7 s against 1.24 at 2 x 1024 tokens, 4 heads of 128 (row 1966's probe at ea6a839c5ba, a CPU
-        # host); a decay a head's, its pairs a key's alone, ran 147 ms fused against 161 so.
+        # many times slower (row 1966); a decay a head's, its pairs a key's alone, is no slower fused.
         between = lax.optimization_barrier(between)
     from_on = _scanned(entering, reverse=True)
     before = _earlier(_scanned(to_last))
@@ -2441,7 +2437,7 @@ def _scanned(values, *, reverse: bool = False) -> jax.Array:
 def _exp(base2: bool, x):
     """A scan's decays, `2^x` or `e^x`, to fp32's rounding under every form, not the run's
     (`numerics.Numerics.forms`, `precision.accurate_exp`): the default path must meet its upstream's bound,
-    and a v5e's default fp32 exp, 1.5e-6 from float64, held Mamba-2's portable scan at 12.8 times its float32
-    on a CPU and its layer cell past transformers' bound, where accurate the scan is 1.25 times (row 7062); a
-    CPU's default is as accurate."""
+    and a v5e's default fp32 exp held Mamba-2's portable scan far past its float32 on a CPU and its layer
+    cell past transformers' bound, where accurate the scan is near it (row 7062); a CPU's default is as
+    accurate."""
     return accurate_exp(x, base2=base2)

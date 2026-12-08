@@ -17,8 +17,8 @@ Receipts:
 - contracted: docs/design/algebra.md §6.5; the scaled softmax's maximum, ledger 3721; measured on four
   diffusion training steps (GH200) and on six GPU flows' training and decode programs and a DPO step (GH200
   and A100): within each cell's A/A
-- stable: docs/design/algebra.md §1.5; the log-sum-exp fold, feat/attention-derived 12f9398ba; a dev-time
-  set, each form it proposes measured from the float64 truth before it is taken (dew.algebra.error.choose)
+- stable: docs/design/algebra.md §1.5; the log-sum-exp fold; a dev-time set, each form it proposes measured
+  from the float64 truth before it is taken (dew.algebra.error.choose)
 - linear: docs/design/algebra.md §1; ledger 1308; measured on six GPU flows' training and decode programs
   (GH200 and A100): within each cell's A/A
 - reuse: docs/design/algebra.md §1.4; a suite's divisions often share a divisor, each reciprocal guarded by

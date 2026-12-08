@@ -453,7 +453,7 @@ def _instantiations(matched, conditions, symbolic: bool, shapes=SHAPES, candidat
         for chosen in itertools.product(*(candidates[roles[n]] for n in param_names)):
             params = dict(zip(param_names, chosen, strict=True))
             # Pre-filter admissibility in NumPy before constructing/evaluating SymPy arrays (row 12909):
-            # every condition and shape check agrees across NumPy and SymPy, rejecting ~95% of combos in us.
+            # every condition and shape check agrees across NumPy and SymPy, and rejects most combinations.
             num_eval = Evaluated(num_arrays, params, symbolic=False)
             try:
                 num_value = num_eval.value(pattern)

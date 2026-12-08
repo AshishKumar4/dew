@@ -328,8 +328,8 @@ def _windowed(jaxpr: jcore.Jaxpr, accurate: bool, saturation: engine.Saturation,
 
 WINDOWS_HELD = 4096
 """The windows' derivations a process keeps (`_derived`), its least recently read dropped past them: the
-distinct windows of the steps it compiles (161 of the 2,799 a UNet's planner traced over its compiles, each
-33 ms on average to derive again; row 3764)."""
+distinct windows of the steps it compiles (a UNet's planner traced far more windows than it held distinct,
+each dear to derive again; row 3764)."""
 
 _DERIVED: collections.OrderedDict[Hashable, Held[Rewrite]] = collections.OrderedDict()
 """Each window's rewrite by what derived it (`_derived`, held through `_cache.holding`), the least recently
@@ -1046,7 +1046,7 @@ def _opening(equation: jcore.JaxprEqn) -> jcore.Jaxpr | None:
     # A span whose body holds constants (an array it closes over) opens not: inlined, they would be the
     # enclosing program's, which a manual mesh's body and a checkpoint's bind none of (JAX stages both without
     # constants, and their replay and lowering pass none), and a form reading them is no splice's
-    # (`_splices`); it is rewritten within its call, as any other marked span (row 6578's review, F1).
+    # (`_splices`); it is rewritten within its call, as any other marked span (row 6578).
     return body if body is not None and not body.consts else None
 
 

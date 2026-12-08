@@ -280,8 +280,8 @@ class Skeleton:
     constructor's name, its operands' skeletons and its other arguments), equal exactly where the terms are
     (`region`'s `forms`). What the pass reads of a window to decide whether a rule may fire in it
     (`rules.reorderable`), and of a whole program to bound its windows' inputs (`dew.algebra.program._held`),
-    at a fraction of its terms' cost: a Dory-4B training step's 1018 windows, every one refused, spent most of
-    the pass building their terms (FS-OVERHEAD-DORY-ON-P3).
+    at a fraction of its terms' cost: a Dory-4B training step's windows, every one refused, spent most of the
+    pass building their terms.
 
     Hash-consed: a skeleton is made once for its form (`made`, the process's table of the skeletons alive), so
     two equal skeletons are one object, compared by identity and hashed by it, in constant time. A program's
@@ -517,9 +517,8 @@ class Product(NamedTuple):
     """A product's dtypes (`Region.products`): its operands' (None where one is no array), which key its
     mode (`cost.work`), and the one it makes as traced, which its operands' dtypes and parameters fix, kept
     apart from its parameters, which the region replays as they were traced (a product of two dtypes'
-    unset preferred type stays so, base review 3232beb7c): never another library's promotion of its
-    operands' (NumPy's refuses a bfloat16 beside a float16, base review 0b8b7ed98 F1), nor a trace of a
-    product made for it (base review 7754e5fde F3)."""
+    unset preferred type stays so): never another library's promotion of its operands' (NumPy's refuses a
+    bfloat16 beside a float16), nor a trace of a product made for it."""
 
     operands: tuple[np.dtype | None, ...]
     made: np.dtype
@@ -2283,8 +2282,8 @@ _VECTOR = made_by(Vec[i64](i64(0)))
 
 def integers(argument: Vec[i64]) -> tuple[int, ...]:
     """A `Vec[i64]` literal's values, read off its declaration (`expr_parts`): egglog's `.value` builds an
-    expression of each element first, 80 µs a vector against one (4% of a cold derivation's seconds, an
-    extraction asking each e-class's shape, `cost.shape_of`)."""
+    expression of each element first, dear across a cold derivation (an extraction asks each e-class's
+    shape, `cost.shape_of`)."""
     declared = expr_parts(argument).expr
     if isinstance(declared, CallDecl) and declared.callable == _VECTOR:
         values: list[int] = []

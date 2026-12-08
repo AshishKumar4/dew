@@ -67,8 +67,8 @@ traces each surrogate's written bodies, not its pilot's generated functions.
   its variance checked as the map checks it), each traced value typed by the manual axes it varies over, and
   nothing moves across it. No constant reaches its body: JAX stages a map's body, as a checkpoint's, without
   constants, and their replay and lowering pass none, so a form whose program holds one is not spliced
-  (`program._splices`) and an `Algebra` span closing over one is rewritten within its call (row 6578, its
-  review's F1; rows 10692, 10720).
+  (`program._splices`) and an `Algebra` span closing over one is rewritten within its call (rows 6578, 10692,
+  10720).
 - **Marked regions** (§6.10): Dew brackets a span of a computation with a marker primitive whose JVP and
   transpose rules bracket the span's tangent and cotangent too, so a span keeps its marker through autodiff. A
   marker carries its kind as an object, never a name string:
@@ -100,8 +100,8 @@ traces each surrogate's written bodies, not its pilot's generated functions.
   fixed. Nothing moves across a body boundary or a loop carry.
 
 Reassociation would cancel exactly the residual the error-free transforms exist to keep: `compensated_add`'s low
-word, or the compensated sum that holds Mamba's D gradient inside check 1 (a plain sum puts it at 1.60 times the
-reference's error, past the gate's 1.5).
+word, or the compensated sum that holds Mamba's D gradient inside check 1 (a plain sum puts it past the gate's
+bound).
 
 ### 1.3 Custom derivatives and surrogate gradients
 
@@ -267,12 +267,12 @@ as Herbie weighs error against cost for floating-point expressions:
 - **At compile time no candidate is measured;** admission is by rounding class alone (§1.4).
 - **Stable rewrites** come mostly from dev time: `log(1 + x)` to `log1p(x)`, a KL in log space, a compensated or
   widened sum, `a − b` rearranged where `a` and `b` are near-equal sums. Two equal forms whose choice is decided by
-  error alone, from the derived attention backward (feat/attention-derived 12f9398ba, check 1 against float64):
-  - a scale moved through a contraction: normalizing before the contraction put causal queries-first dV at 1.64
-    times the oracle's error, past 1.5, and the other side passes;
-  - log-sum-exp folding: `exp(s − lse)` rounds `log(total)` into a value as large as the logits (1.6–1.7 times on
-    mapped dK and dQ), while `exp(s − m) / total` is on par. The quotient is the bounded form where the total
-    is at least one, as a softmax's is (it holds its maximum's unit weight); under a smaller total
+  error alone, from the derived attention backward (check 1 against float64):
+  - a scale moved through a contraction: normalizing before the contraction put causal queries-first dV past
+    check 1's bound, and the other side passes;
+  - log-sum-exp folding: `exp(s − lse)` rounds `log(total)` into a value as large as the logits (past check 1's
+    bound on mapped dK and dQ), while `exp(s − m) / total` is on par. The quotient is the bounded form where the
+    total is at least one, as a softmax's is (it holds its maximum's unit weight); under a smaller total
     `exp(s − m)` falls below float32's normal range where the folded exponent does not.
 
   They are the generator's first acceptance cases, declared in `dew.algebra.acceptance` and generated beside it
@@ -1761,7 +1761,7 @@ its place beside larger ones (a least-normal output beside a pair of `+-2^127` t
 each split by one scalar, so each channel keeps its own exponent but rounds each split's product and each
 partial sum, and XLA:CPU flushes its subnormal products; the law keeps every bit it keeps. A power shared by
 a row's channels, or taken from its coefficients alone, would not: at eight and sixteen equal-LSE splits, a
-channel near the least normal beside one near the largest lost 20 to 30% of itself, its terms left subnormal
+channel near the least normal beside one near the largest lost much of itself, its terms left subnormal
 (tests/test_algebra_scaled.py's edge witnesses hold each channel to one rounding, jitted and as written).
 The real terms' sum is the mean, within the outputs' hull, so `S` lies
 within the hull widened by
