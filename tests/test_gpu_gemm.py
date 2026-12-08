@@ -160,54 +160,48 @@ def native_hopper_cluster2_balanced_tail_holds_check_1():
     """Native Hopper `cluster=2` dense forward with a verified nonempty balanced `Tail` holds check 1
     against XLA dot_general from float64 truth at Qwen3.5-4B q dX outlier shape (row 10151), its tail's
     first partials a slot a tail tile (`tail.slots`)."""
-    from dew.nn.kernels import gemm, grouped_matmul, tuning
-    tile = tiling.Tiles(128, 256, 64, 4, 8, warpgroups=2, cluster=2, family="wgmma")
-    target = generation.gpu_target()
-    launch = grouped_matmul.MosaicGmm()
-    bf16 = functools.partial(jax.ShapeDtypeStruct, dtype=jnp.bfloat16)
-    ba = launch.bind(bf16((2048, 8192)), bf16((1, 8192, 2560)), jax.ShapeDtypeStruct((1,), jnp.int32),
-                     out_dtype="bfloat16", trans_rhs=False, interpret=False, dense=True)
-    assert launch.legal(ba, tile, target) and launch._tail(ba, tile, target)[1] is not None
-    def draw(seed):
-        rng = np.random.default_rng(10151 + seed)
-        return _bf16_normal(rng, (2048, 8192), 8192 ** -0.5), _bf16_normal(rng, (8192, 2560), 8192 ** -0.5)
+    _cluster2_tail_holds_check_1(2048, 8192, 2560, transpose_rhs=False, seed=10151, rows_scale=8192 ** -0.5,
+                                 label="hopper cluster=2 balanced tail 2048x8192x2560")
 
-    def dew_fn(x, w):
-        with generation.chosen(grouped_matmul="mosaic"), tuning.pinned({grouped_matmul.MosaicGmm: tile}):
-            return gemm.gemm(x, w, out_dtype=jnp.bfloat16)
-
-    def plain(x, w, *, wide=jnp.float32, out=jnp.bfloat16):
-        return jax.lax.dot(x.astype(wide), w.astype(wide), preferred_element_type=wide).astype(out)
-
-    assert_as_exact(jax.jit(dew_fn), jax.jit(plain), draw, "hopper cluster=2 balanced tail 2048x8192x2560",
-                    seeds=8, truth_fn=functools.partial(plain, wide=jnp.float64, out=jnp.float64))
 
 def native_hopper_cluster2_multiwave_input_gradient_tail_holds_check_1():
     """Native Hopper `cluster=2` dense input gradient at Qwen3.5-4B's MLP gate width, 12288 rows of 9216
     into 2560: 480 tiles of 128 x 256 over the GPU's pairs, its last wave split alike by its own wave count
     (`pricing._split_alike`, row 15736), check 1 against XLA's from float64 truth."""
+    _cluster2_tail_holds_check_1(12288, 9216, 2560, transpose_rhs=True, seed=15736, rows_scale=1.0,
+                                 label="hopper cluster=2 multi-wave tail 12288x9216x2560")
+
+
+def _cluster2_tail_holds_check_1(rows: int, depth: int, width: int, *, transpose_rhs: bool, seed: int,
+                                 rows_scale: float, label: str) -> None:
+    """A dense bf16 product of `rows` x `depth` rows into `width` (its matrix K-major where `transpose_rhs`)
+    at a pinned Hopper `cluster=2` 128 x 256 tile whose launch takes a nonempty tail: check 1 against XLA's
+    from float64 truth, the matrix's entries scaled by its depth's inverse square root."""
     from dew.nn.kernels import gemm, grouped_matmul, tuning
     tile = tiling.Tiles(128, 256, 64, 4, 8, warpgroups=2, cluster=2, family="wgmma")
-    target = generation.gpu_target()
     launch = grouped_matmul.MosaicGmm()
     bf16 = functools.partial(jax.ShapeDtypeStruct, dtype=jnp.bfloat16)
-    ba = launch.bind(bf16((12288, 9216)), bf16((1, 2560, 9216)), jax.ShapeDtypeStruct((1,), jnp.int32),
-                     out_dtype="bfloat16", trans_rhs=True, interpret=False, dense=True)
+    matrix = (width, depth) if transpose_rhs else (depth, width)
+    ba = launch.bind(bf16((rows, depth)), bf16((1, *matrix)), jax.ShapeDtypeStruct((1,), jnp.int32),
+                     out_dtype="bfloat16", trans_rhs=transpose_rhs, interpret=False, dense=True)
+    target = generation.gpu_target()
     assert launch.legal(ba, tile, target) and launch._tail(ba, tile, target)[1] is not None
 
-    def draw(seed):
-        rng = np.random.default_rng(15736 + seed)
-        return _bf16_normal(rng, (12288, 9216)), _bf16_normal(rng, (2560, 9216), 9216 ** -0.5)
+    def draw(seed_offset):
+        rng = np.random.default_rng(seed + seed_offset)
+        return _bf16_normal(rng, (rows, depth), rows_scale), _bf16_normal(rng, matrix, depth ** -0.5)
 
-    def dew_fn(dy, w):
+    def dew_fn(x, w):
         with generation.chosen(grouped_matmul="mosaic"), tuning.pinned({grouped_matmul.MosaicGmm: tile}):
-            return gemm.gemm(dy, w, transpose_rhs=True, out_dtype=jnp.bfloat16)
+            return gemm.gemm(x, w, transpose_rhs=transpose_rhs, out_dtype=jnp.bfloat16)
 
-    def plain(dy, w, *, wide=jnp.float32, out=jnp.bfloat16):
-        return jax.lax.dot(dy.astype(wide), w.astype(wide).T, preferred_element_type=wide).astype(out)
+    def plain(x, w, *, wide=jnp.float32, out=jnp.bfloat16):
+        w = w.astype(wide)
+        product = jax.lax.dot(x.astype(wide), w.T if transpose_rhs else w, preferred_element_type=wide)
+        return product.astype(out)
 
-    assert_as_exact(jax.jit(dew_fn), jax.jit(plain), draw, "hopper cluster=2 multi-wave tail 12288x9216x2560",
-                    seeds=8, truth_fn=functools.partial(plain, wide=jnp.float64, out=jnp.float64))
+    assert_as_exact(jax.jit(dew_fn), jax.jit(plain), draw, label, seeds=8,
+                    truth_fn=functools.partial(plain, wide=jnp.float64, out=jnp.float64))
 
 
 def native_hopper_cluster2_balanced_tail_kernel_gradient_holds_check_1():
