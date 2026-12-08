@@ -501,9 +501,13 @@ def _entry(ba: tokamax.BoundArguments, timings: Timings) -> dict[str, JSON]:
     return {**_described(ba), "timings": _timings_json(timings)}
 
 
-def _described(ba: tokamax.BoundArguments) -> dict[str, JSON]:
-    """A launch as its stored entry states it, its timings aside: the launch and its derived config, read at
-    the placement its caller holds (`_placed_in`)."""
+def _described(ba: tokamax.BoundArguments, admission: tuning_evidence.Admission | None = None
+               ) -> dict[str, JSON]:
+    """A launch as its stored entry states it, its timings aside: the launch and its derived config, its
+    `admission`'s where its candidates were admitted (`Observed.admission`), else read at the placement its
+    caller holds (`_placed_in`)."""
+    if admission is not None:
+        return {**_launch_json(ba), "derived": encoded(admission.derived)}
     config = ba.heuristics_config
     knobs = ba.op.tuning_config(config) if isinstance(ba.op, KernelOp) else config
     return {**_launch_json(ba), "derived": encoded(knobs)}
@@ -806,8 +810,7 @@ class KernelOp(tokamax.Op):
         seen = set()
         while config not in seen and (spilling := report.certified(self, ba, config)):
             seen.add(config)
-            report.refuse_launch(self, ba, config, {binary.kernel for binary in spilling},
-                                 {binary.kernel: binary.spilled_in for binary in spilling})
+            report.refuse_launch(self, ba, config, report.spilled(spilling))
             # Each refused config stepped to the next refused one; the last, to its held rung or the offer.
             climbed, held = self._climbed(ba, config, spilling, seen)
             refused = [(config, spilling), *climbed]
@@ -856,8 +859,7 @@ class KernelOp(tokamax.Op):
             return []
         for rung, kernels in ((last, found), *((rung, spilling) for rung in rungs[:-1])):
             seen.add(rung)
-            report.refuse_launch(self, ba, rung, {binary.kernel for binary in kernels},
-                                 {binary.kernel: binary.spilled_in for binary in kernels})
+            report.refuse_launch(self, ba, rung, report.spilled(kernels))
         return [(last, found)]
 
     def remaining(self, ba: tokamax.BoundArguments) -> Hashable | None:
@@ -918,8 +920,7 @@ class KernelOp(tokamax.Op):
             if found == ():
                 return refused, rung
             seen.add(rung)
-            report.refuse_launch(self, ba, rung, {binary.kernel for binary in found} if found else named,
-                                 {binary.kernel: binary.spilled_in for binary in found or ()})
+            report.refuse_launch(self, ba, rung, report.spilled(found) if found else named)
             refused.append((rung, found or ()))
         return refused, None
 
@@ -1611,8 +1612,8 @@ def _kernel_launches(launches: Keyed):
     """`launches`' launches of Dew's kernels, each `(op, key, timings)`: every config of it that ran, so a
     settlement takes the fastest each of its calls takes (`_usable`), its launch the fastest of all."""
     for (op, key), (_, timings) in launches.items():
-        if isinstance(op, KernelOp) and timings.prune_errors():
-            yield op, key, timings.prune_errors()
+        if isinstance(op, KernelOp) and (ran := timings.prune_errors()):
+            yield op, key, ran
 
 
 def _read(path: str) -> tuple[Keyed, list]:
@@ -1707,7 +1708,7 @@ _VERDICTS: dict[tuple[str, str], tuple[str, _records.JSON]] = {}
 
 ACCEPTED, REFUSED, PRICED = "accepted", "refused", "priced"
 """The kinds of the per-key records (`_record_path`): a certification verdict accepting a launch's kernels,
-one refusing any (`_refuses`), and a derived choice (`store_choice`)."""
+one refusing any (`store_verdict`), and a derived choice (`store_choice`)."""
 
 
 _KEPT_IN: contextvars.ContextVar[str | None] = _cache.untraced(
@@ -1803,21 +1804,6 @@ def _verdict(directory: str, key: str) -> _records.JSON:
     return found[1]
 
 
-def _refuses(payload: _records.JSON) -> bool:
-    """Whether a stored verdict (`store_verdict`'s `encoded` kernels) refuses any of its kernels; False where
-    there is none or this checkout cannot rebuild it (`decoded`)."""
-    if payload is None:
-        return False
-    try:
-        verdict = decoded(payload)
-    except (Unreadable, RecursionError):
-        return False
-    if not isinstance(verdict, dict):
-        return False
-    return any(isinstance(kept, tuple) and len(kept) == 2 and isinstance(kept[1], assembled.Binary)
-               and kept[1].refused for kept in verdict.values())
-
-
 def stored_verdict(target: str, key: str) -> Rebuilt | None:
     """Certification's verdict of the launch `key` names, its kernels assembled for `target`
     (`report.certified`), an accepted config's or a refused one's, as stored (`_verdict`) and rebuilt
@@ -1833,14 +1819,13 @@ def stored_verdict(target: str, key: str) -> Rebuilt | None:
 
 def store_verdict(target: str, key: str, verdict: dict[str, tuple[str, assembled.Binary]]) -> dict:
     """`verdict` stored for the launch `key` names, its kernels assembled for `target` (`_records_dir`), as
-    the picks are (`encoded`), as a record of its kind, accepted or refused (`_refuses`), and the verdict the
-    store holds for it then (`_verdict`): another writer's refusal over this acceptance, the first writer's
-    record of a kind. A store that cannot be written or read keeps this one's."""
-    payload = encoded(verdict)
-    directory = _records_dir(target)
+    the picks are (`encoded`), as a record of its kind, refused where any kernel is (`Binary.refused`), and
+    the verdict the store holds for it then (`_verdict`): another writer's refusal over this acceptance, the
+    first writer's record of a kind. A store that cannot be written or read keeps this one's."""
+    kind = REFUSED if any(binary.refused for _, binary in verdict.values()) else ACCEPTED
+    payload, directory = encoded(verdict), _records_dir(target)
     try:
-        _write_record(directory, REFUSED if _refuses(payload) else ACCEPTED, key, "certified", "verdict",
-                      payload)
+        _write_record(directory, kind, key, "certified", "verdict", payload)
         selected = _verdict(directory, key)
     except (OSError, Unreadable) as unwritten:
         _log.warning("a certification verdict for %s could not be stored in %s: %s", target, directory,
@@ -1967,15 +1952,14 @@ class Observed(NamedTuple):
 
 _CALL_SCOPED: contextvars.ContextVar[dict | None] = _cache.untraced(
     contextvars.ContextVar("call_scoped", default=None))
-"""What a kernel call's making has read once (`one_call`, `call_scoped`): a call's own, which no trace reads
+"""What a kernel call's making has read once (`one_call`, `once_a_call`): a call's own, which no trace reads
 to make its program (`_cache.untraced`), so no trace kept past the call is keyed by it."""
 
 
 def one_call[**P, R](function: Callable[P, R]) -> Callable[P, R]:
     """`function`, a kernel call's whole making (its route's choice, its config's derivation and pricing,
-    its launch's emission), within which `call_scoped` is one table: a hook a launch reads traced once
-    across them, where each traced it (train 1452's and 1461's reviews), nothing of it held past the
-    outermost call."""
+    its launch's emission), within which one table holds what `once_a_call` builds: a hook a launch reads
+    traced once across them, where each traced it, nothing of it held past the outermost call."""
     @functools.wraps(function)
     def within(*args: P.args, **kwargs: P.kwargs) -> R:
         outer = _CALL_SCOPED.get()
@@ -1988,11 +1972,6 @@ def one_call[**P, R](function: Callable[P, R]) -> Callable[P, R]:
     return within
 
 
-def call_scoped() -> dict | None:
-    """The table of the kernel call being made (`one_call`), None outside one."""
-    return _CALL_SCOPED.get()
-
-
 def once_a_call[R](held, key: tuple, build: Callable[[], R]) -> R:
     """`build()` once a kernel call's making (`one_call`) for the object `held` (a hook, or a prepared
     hook's source), its `key` and the trace's context (`jax_config.trace_context()`: the assumption and the
@@ -2001,7 +1980,7 @@ def once_a_call[R](held, key: tuple, build: Callable[[], R]) -> R:
     holds everything `build` reads besides `held` and the context (the site, the operands' kinds, dtypes and
     tile): a key missing one replays a build made for another (K-F5: an output hook's program keyed without
     the context replayed one assumption's trace under another)."""
-    call = call_scoped()
+    call = _CALL_SCOPED.get()
     if call is None:
         return build()
     place = (id(held), key, jax_config.trace_context())
@@ -2296,12 +2275,6 @@ def _legal(call: Observed, config: Hashable) -> bool:
         return call.op.pinnable(call.arguments, call.op.completed(call.arguments, config))
 
 
-def _description(call: Observed) -> dict[str, JSON]:
-    if call.admission is None:
-        return _described(call.keyed)
-    return {**_launch_json(call.keyed), "derived": encoded(call.admission.derived)}
-
-
 def _effective(call: Observed) -> Hashable | None:
     """The pick `call` takes at its placement, as `KernelOp.taken` reads one (`_pick`, legal by its own
     arguments); None where it takes its own derivation."""
@@ -2415,13 +2388,14 @@ def _settle(found: Sequence[Observed], *, measurer: Measurer | None) -> int:
                 _TIMINGS.setdefault((identity, kind), _Picks())[key] = timings
                 # Stored at the placement they were measured at, its derivation theirs.
                 with _placed_in(timing.placed):
-                    timed[_launch_key(ba)] = _description(timing), fresh
+                    timed[_launch_key(ba)] = _described(timing.keyed, timing.admission), fresh
                 fastest = _usable(timings, group)
             if fastest is None:
                 continue
             # Each entry made at its launch's placement, the derived config it carries its GPU's (`_entry`).
             with _placed_in(observed.placed):
-                decisions.append({**_description(observed), "timings": _timings_json(fastest)})
+                decisions.append({**_described(observed.keyed, observed.admission),
+                                  "timings": _timings_json(fastest)})
         if timed and measuring is not None:
             measuring.store(kind, timed)
         return _picks_json(kind, decisions)

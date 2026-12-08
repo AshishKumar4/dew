@@ -886,10 +886,10 @@ class OuterProgram:
         settle before it is lowered, the program traced afresh past a refused config by a jit of its own,
         past JAX's trace cache (`_jitted`; `report.settled_trace`), so it lowers once; a program traced
         within another's (a launch's own, as its capture traces it) settles nothing mid-trace. Beside its
-        trace, the jit that made it and the launches refused as it traced (`held`'s, a settle's own retrace's,
-        or, where its settle refused only configs their derivations offer again, the refusals after it; with
-        those its derivations refused and stepped past as they took their configs, `report.refusals_read`),
-        and the program its jit traced, before the pass reads it (the one JAX's trace cache
+        trace, the jit that made it and the launches refused as it traced (`held`'s or a settle's own
+        retrace's, or the refusals after it where each added is kept or its own and launched nowhere in its
+        program, `report.refusals_held`), and the program its jit traced, before the pass
+        reads it (the one JAX's trace cache
         answers that jit with again, `_stable_trace`). Each trace reads those refusals alone and its own
         (`report.reading`), never another thread's recorded as it traces, so the program a jit's trace cache
         keeps is the one they make; `held`'s, where it is a held jit (`frozen`), none of its own, its cache
@@ -914,14 +914,8 @@ class OuterProgram:
         try:
             trace = functools.partial(traced_by, held, frozen=frozen)
             traced = report.settled_trace(trace, retraced) if outermost else trace()
-            if made is held and (after := report.kept_since(held[1])) is not None:
-                # Its settle refused only configs their derivations offer again (`report.keep_refusal`): the
-                # trace is the one a trace under those refusals makes, its jit made under them.
-                made = (held[0], after)
-            elif (stepped := report.refusals_read(reads[-1], traced.jaxpr)) is not None:
-                # Its derivations stepped past refusals of their own as they took their configs: the trace is
-                # the one a trace under them makes, raced by no other thread's (`_stable_trace`).
-                made = (made[0], stepped)
+            if (after := report.refusals_held(made[1], reads[-1], traced.jaxpr)) is not None:
+                made = (made[0], after)
             rewritten = algebra.rewritten_program(traced.jaxpr)
             if rewritten is traced.jaxpr:
                 return traced, made, traced.jaxpr
@@ -1830,7 +1824,8 @@ def _outputs(out_info, weak_types: tuple[bool, ...]):
     """The results' shapes a program's `out_info` states, each with its trace's weak type (`_weak_types`):
     what a pass over shapes returns, so a later call over them keys as one over its arrays does."""
     shapes = shapes_of(out_info)
-    leaves = [jax.ShapeDtypeStruct(shape.shape, shape.dtype, sharding=shape.sharding, weak_type=weak)
+    # Its whole format kept (`update`), a stated layout among it, as a call over its arrays keys it.
+    leaves = [shape.update(weak_type=weak)
               for shape, weak in zip(jax.tree.leaves(shapes), weak_types, strict=True)]
     return jax.tree.unflatten(jax.tree.structure(shapes), leaves)
 

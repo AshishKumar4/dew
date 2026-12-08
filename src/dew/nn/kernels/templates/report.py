@@ -240,9 +240,6 @@ class Reading:
     refused: dict[tuple[str, Hashable], frozenset[Refused]]
     frozen: bool = False
     by_launch: dict[str, frozenset] = dataclasses.field(default_factory=dict)
-    begun: frozenset[tuple[str, Hashable]] = frozenset()
-    """The refusals in effect as it began, each launch's identity and config: the rest of `refused` its
-    own."""
 
 
 class ReadingRefused(BaseException):
@@ -268,7 +265,7 @@ def reading(entries: tuple, *, frozen: bool = False) -> Iterator[Reading]:
     outer = _READING.get()
     frozen = frozen or (outer is not None and outer.frozen)
     refused = {(identity, config): kernels for identity, config, kernels in entries}
-    held = Reading(refused, frozen, begun=frozenset(refused))
+    held = Reading(refused, frozen)
     token = _READING.set(held)
     try:
         yield held
@@ -615,22 +612,28 @@ def spilled_in(op, arguments: "tokamax.BoundArguments", config: Hashable,
     return {kernel: roles for kernel, roles in found if roles is not None}
 
 
-def refuse_launch(op, arguments: "tokamax.BoundArguments", config: Hashable, kernels,
-                  spilled_in: Mapping[str, tuple[str, ...] | None] | None = None) -> None:
+Spilled = Iterable[str] | Mapping[str, tuple[str, ...] | None]
+"""The kernels a refusal names (`refuse_launch`): their names, or each name with the roles its spill stood in
+where its compile read them (`spilled`: `Binary.spilled_in`), kept with it (`Refused`) for its ladder."""
+
+
+def spilled(binaries: Iterable["Binary"]) -> dict[str, tuple[str, ...] | None]:
+    """The refused `binaries` as a refusal names them (`Spilled`): each kernel's name and roles."""
+    return {binary.kernel: binary.spilled_in for binary in binaries}
+
+
+def refuse_launch(op, arguments: "tokamax.BoundArguments", config: Hashable, kernels: Spilled) -> None:
     """`op`'s launch of `arguments` at `config` refused in this context as a compile that found `kernels`
     spilling refuses it (`settled`), so its derivation takes the next config: a compile gate's, which
-    compiles a launch apart from `compiled`, stepping as a run's compile steps (row 4727). `spilled_in`, the
-    roles each kernel's spill stood in where the compile read them (`Binary.spilled_in`), kept with it
-    (`Refused`) for its ladder (`spilled_in`)."""
-    _refused_launch(_identity(op, arguments, generation.gpu_target()), config, kernels, spilled_in)
+    compiles a launch apart from `compiled`, stepping as a run's compile steps (row 4727)."""
+    _refused_launch(_identity(op, arguments, generation.gpu_target()), config, kernels)
 
 
-def _refused_launch(identity: str, config: Hashable, kernels,
-                    spilled_in: Mapping[str, tuple[str, ...] | None] | None) -> None:
+def _refused_launch(identity: str, config: Hashable, kernels: Spilled) -> None:
     """The launch of `identity` (`_identity`: its op, arguments and target) refused at `config`, as
     `refuse_launch` refuses it: what a settle of launches certified aside records by the identity it queued
     each under, whatever GPU is in effect as it drains (row 12031)."""
-    roles = spilled_in or {}
+    roles = kernels if isinstance(kernels, Mapping) else {}
     _record((identity, config), None, frozenset((kernel, roles.get(kernel)) for kernel in kernels))
 
 
@@ -653,15 +656,6 @@ def _kept() -> frozenset[tuple[str, Hashable]]:
     """The refusals this context's registry keeps (`keep_refusal`)."""
     with _GUARD:
         return frozenset(_registry().kept)
-
-
-def kept_since(snapshot: tuple) -> tuple | None:
-    """This context's refusals (`refusal_snapshot`) where it holds some `snapshot` does not and each of them
-    is kept (`keep_refusal`): a trace that read `snapshot` makes the program one under them makes. None
-    where it holds none more, or one more that is not kept."""
-    now, kept = refusal_snapshot(), _kept()
-    added = set(now) - set(snapshot)
-    return now if added and all((identity, config) in kept for identity, config, _ in added) else None
 
 
 _CERTIFYING: contextvars.ContextVar = contextvars.ContextVar("certifying_device", default=None)
@@ -929,8 +923,7 @@ def _settled_captures(aside: Aside, captured: list[tuple[tuple, _AsideLaunch]], 
             for reporting in scopes:
                 # Refused in each scope its call was taken in, whatever scope drains it.
                 with _reported_in(reporting):
-                    _refused_launch(key[0], each.config, {binary.kernel for binary in spilling},
-                                    {binary.kernel: binary.spilled_in for binary in spilling})
+                    _refused_launch(key[0], each.config, spilled(spilling))
                     kept = _offered_again(key[0], each) and kept
                 # Held by the settle (`settling`) until a retry, under its own context, steps past it (row
                 # 11786).
@@ -1657,21 +1650,26 @@ def refusal_snapshot() -> tuple[tuple[str, Hashable, frozenset[Refused]], ...]:
         return _ordered((_READING.get() or _registry()).refused)
 
 
-def refusals_read(read: Reading, program: "jax_core.Jaxpr"
+def refusals_held(begun: tuple, read: Reading, program: "jax_core.Jaxpr"
                   ) -> tuple[tuple[str, Hashable, frozenset[Refused]], ...] | None:
-    """The refusals `read` holds, as `refusal_snapshot` orders them, where its trace recorded some of its own
-    and its `program` launches none of their configs (`_launched_in`): a launch it certified inline refused
-    a config and its derivation stepped past it as it took one (`tuning.KernelOp._certified`), so the
-    program is the one a trace under them makes, kept rather than traced again
-    (`options.OuterProgram._stable_trace`: a dense step's prepare traced its step twice for one launch's
-    verdict). None where it recorded none, or the program launches one: a call that took the config before
-    its refusal (one certified aside, a launch at a config it was given)."""
-    with _GUARD:
-        refused = dict(read.refused)
-    own = refused.keys() - read.begun
-    if not own or own & _launched_in(program):
+    """This context's refusals (`refusal_snapshot`) where they hold all of `begun`, those the trace of
+    `program` that `read` read began under, and more, each more one its launch's derivation offers again
+    past it (`keep_refusal`) or one the trace recorded itself and `program` launches nowhere
+    (`_launched_in`): its own step past a launch it certified inline (`tuning.KernelOp._certified`). The
+    program is then the one a trace under them makes, kept rather than traced again
+    (`options.OuterProgram._traced`). None where none was added, one of `begun` is gone, or one is another
+    thread's not kept: a refusal a trace read may choose its path without the program launching its config
+    (a fusion read off a plain launch's legality), so only a fresh trace answers it."""
+    now, kept = refusal_snapshot(), _kept()
+    added = set(now) - set(begun)
+    if not added or not set(begun) <= set(now):
         return None
-    return _ordered(refused)
+    with _GUARD:
+        own = set(_ordered(read.refused)) - set(begun)
+    if {(identity, config) for identity, config, _ in added - own} - kept:
+        return None
+    launched = {(identity, config) for identity, config, _ in own} - kept
+    return None if launched and launched & _launched_in(program) else now
 
 
 def _launched_in(program: "jax_core.Jaxpr") -> set[tuple[str, Hashable]]:

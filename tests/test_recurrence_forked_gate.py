@@ -142,7 +142,9 @@ def _forked_ladder(target: str, name: str, training: bool, build: str) -> None:
                                                                           backward=training))
         # The roles each spill stood in, as the build's certification states them, its ladder's steps.
         with generation.assumed(facts):
-            report.refuse_launch(template.MOSAIC, bound, tiles, spilling, spill_roles(found))
+            roles = spill_roles(found)
+            report.refuse_launch(template.MOSAIC, bound, tiles,
+                                 {kernel: roles.get(kernel) for kernel in spilling})
     assert mosaic_failures(found) == [], build
 
 

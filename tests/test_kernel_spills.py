@@ -6,12 +6,14 @@ then. A program with no template launch compiles as jit compiles it."""
 
 
 import collections
+import contextvars
 import dataclasses
 import functools
 import gc
 import os
 import subprocess
 import tempfile
+import threading
 import time
 import weakref
 
@@ -533,6 +535,26 @@ def test_a_program_donates_its_state_and_places_it_by_a_tree_of_formats():
 
 
 @ALIKE_ON_EVERY_BACKEND
+def test_a_pass_over_shapes_hands_a_consumer_the_layout_its_producer_states():
+    """A producer placing its result column-major (`out_shardings`, a format) answers a pass over shapes
+    (`options.collecting`) with that result's shape in its layout (`options._outputs`), so a consumer
+    prepared over the shape, stating no placement of its own, is the program a run of both takes on the
+    producer's array: the run compiles nothing. Handed back in the default layout, the consumer's prepared
+    program was keyed for another array, and the run compiled it again."""
+    from dew.nn.kernels.options import collecting
+
+    sharding = jax.sharding.make_single_device_sharding(jax.devices()[0])
+    producer = program(lambda x: x * 2.0, out_shardings=Format(Layout((0, 1)), sharding))
+    consumer = program(lambda y: y + 1.0)
+    with collecting():
+        consumer(producer(jax.ShapeDtypeStruct((8, 128), jnp.float32, sharding=sharding)))
+    with Compiles(None) as run:
+        result = consumer(producer(jax.device_put(jnp.ones((8, 128), jnp.float32), sharding)))
+    assert [each.kind for each in run.programs if each.kind in ("compiled", "lowered")] == [], run.programs
+    np.testing.assert_array_equal(np.asarray(result), np.full((8, 128), 3.0))
+
+
+@ALIKE_ON_EVERY_BACKEND
 def test_a_program_is_its_jit_within_another_trace_and_keys_its_statics_as_jit_does():
     """Within `jax.grad`, `jax.vmap` or an enclosing jit a program is its jit, traced into theirs, its
     tracers its arguments or ones its function closes over, and under `jax.disable_jit` Python; called
@@ -1028,7 +1050,7 @@ def test_a_trace_stepping_past_its_own_launchs_refusal_is_traced_once_unless_it_
     compile point (`options.owned_program`), then traced again within a refusals scope of its own: the
     second trace reads the first's verdict as its launch takes the tile (`report.certified`), refuses it and
     steps past it in place, so the program it made is the one its refusals make, and its function is traced
-    once (`report.refusals_read`); taken for another thread's refusal as it traced, it was traced again (a
+    once (`report.refusals_held`); taken for another thread's refusal as it traced, it was traced again (a
     dense step's prepare traced its step twice for one launch's verdict), a Pallas call beside it of no
     launch read as naming none. A program that launched the tile before, given it as its config, launches
     the refused tile: it is traced again, where the call given the tile now refuses it (`Unpinnable`)."""
@@ -1074,6 +1096,37 @@ def test_a_trace_stepping_past_its_own_launchs_refusal_is_traced_once_unless_it_
             refused = report.refusal_snapshot()
     # The second trace's own refusal of the first tile: one trace where its program launches it nowhere.
     assert len(refused) == 1 and len(traced) == (2 if given else 1), (refused, traced)
+
+
+@ALIKE_ON_EVERY_BACKEND
+def test_a_refusal_another_thread_records_as_a_trace_reads_it_retraces_the_program_though_it_launches_none():
+    """A program whose trace reads a launch's refusals to choose its path (`report.refusals_of`, as a fusion
+    reads a plain launch's legality) and launches nothing of that launch, while another thread refuses one
+    of its configs, is traced again under that refusal and runs the path the refusal chooses: a refusal
+    read may choose a path the program launches nothing of, so only a trace answers it
+    (`report.refusals_held`). Kept as traced, it ran the path the refusal no longer chooses."""
+    identity = "a launch the program reads and never launches"
+    traced, asked, refused = [], threading.Event(), threading.Event()
+
+    def other(context):
+        asked.wait()
+        context.run(report._refused_launch, identity, "tile", {"kernel"})
+        refused.set()
+
+    def stepped(x):
+        traced.append(1)
+        chosen = bool(report.refusals_of(identity))
+        if not asked.is_set():
+            asked.set()
+            refused.wait()
+        return x + 1.0 if chosen else x * 2.0
+
+    with report.refusals():
+        thread = threading.Thread(target=other, args=(contextvars.copy_context(),))
+        thread.start()
+        result = owned_program(stepped)(jnp.full(4, 3.0, jnp.float32))
+        thread.join()
+    assert (len(traced), float(result[0])) == (2, 4.0), (traced, result)
 
 
 class TwoKernels(grouped_matmul.MosaicGmm):

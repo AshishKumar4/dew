@@ -1475,7 +1475,9 @@ def stepped_down(target: str, group: tuple, plans: dict, refused: list, apart: d
         with generation.assumed(generation.gpu_target(target)):
             for name, kernels in spilling.items():
                 bound, tiles = launched[name]
-                report.refuse_launch(template.MOSAIC, bound, tiles, kernels, spill_roles([by_name[name]]))
+                roles = spill_roles([by_name[name]])
+                report.refuse_launch(template.MOSAIC, bound, tiles,
+                                     {kernel: roles.get(kernel) for kernel in kernels})
         plans.clear()
         apart.clear()
         launched.clear()
