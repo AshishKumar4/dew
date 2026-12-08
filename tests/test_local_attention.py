@@ -190,9 +190,8 @@ def packed_windowed_bf16_attention_runs_its_band_on_par(without_deterministic_op
     assert_as_exact(band("auto"), band("xla"), draw, "packed windowed band", seeds=FEWEST_SEEDS, terms=terms)
 
 
-@pytest.mark.parametrize("implementation", ["xla", "template"])
 @pytest.mark.parametrize("span", [{"window": 5}, {"chunk": 4}, {"window": 16}, {"chunk": 16}])
-def test_packed_documents_restart_their_windows_and_chunks(span, implementation):
+def test_packed_documents_restart_their_windows_and_chunks(span):
     """Chunks count each document's tokens from its first, as it would alone;
     windows count the tokens inside the document; an invalid slot among them
     counts in neither, as the cache counts them. Padding keys (segment 0 and
@@ -218,20 +217,24 @@ def test_packed_documents_restart_their_windows_and_chunks(span, implementation)
     keep = keep & valid[:, None, :]
     segment_ids = jnp.broadcast_to(segments, (2, length))
     real = (segments != 0) & valid & keep.any(-1)
+    reference = jax.jit(masked(keep, real))
+    draw = drawn(length)
 
-    def band(q, k, v):
-        places = counted_places(segment_ids, jnp.asarray(valid))
-        return on_rows(local_attention(q, k, v, **span, places=places, segment_ids=segment_ids,
-                                       valid=jnp.asarray(valid), implementation=implementation), real)
+    def band_for(implementation: str):
+        def band(q, k, v):
+            places = counted_places(segment_ids, jnp.asarray(valid))
+            return on_rows(local_attention(q, k, v, **span, places=places, segment_ids=segment_ids,
+                                           valid=jnp.asarray(valid), implementation=implementation), real)
+        return jax.jit(band)
 
-    assert_as_exact(jax.jit(band), jax.jit(masked(keep, real)), drawn(length),
-                    f"{implementation} packed {span}", seeds=SEEDS['packed'])
+    for implementation in ("xla", "template"):
+        assert_as_exact(band_for(implementation), reference, draw, f"{implementation} packed {span}",
+                        seeds=SEEDS['packed'])
 
 
-@pytest.mark.parametrize("implementation", ["xla", "template"])
 @pytest.mark.parametrize("given", ["origin", "repeated", "wide", "narrow"])
 @pytest.mark.parametrize("length", [12, 8], ids=["banded", "dense"])
-def test_chunks_count_tokens_from_the_place_a_caller_gives_their_first(given, length, implementation):
+def test_chunks_count_tokens_from_the_place_a_caller_gives_their_first(given, length):
     """A chunk is cut at each token's place counted from the place its
     document's first token is given (`counted_places`): places given from 2
     put the first boundary after two tokens, as a continuation's whole pass
@@ -247,25 +250,28 @@ def test_chunks_count_tokens_from_the_place_a_caller_gives_their_first(given, le
     rows = np.arange(length)
     places = rows + origin if given in ("origin", "wide") else rows
     keep = (rows[None, :] <= rows[:, None]) & (places[:, None] // chunk == places[None, :] // chunk)
+    reference = jax.jit(masked(np.broadcast_to(keep, (2, length, length))))
+    draw = drawn(length)
 
-    def band(q, k, v):
-        if given == "narrow":
-            return local_attention(q, k, v, chunk=chunk, places=jnp.arange(length, dtype=jnp.int8),
-                                   implementation=implementation)
-        positions = (jnp.arange(length) + origin if given in ("origin", "wide")
-                     else jnp.zeros((length,), jnp.int32))
-        places = counted_places(positions=positions)
-        return local_attention(q, k, v, chunk=chunk, places=places, implementation=implementation)
+    def band_for(implementation: str):
+        def band(q, k, v):
+            if given == "narrow":
+                return local_attention(q, k, v, chunk=chunk, places=jnp.arange(length, dtype=jnp.int8),
+                                       implementation=implementation)
+            positions = (jnp.arange(length) + origin if given in ("origin", "wide")
+                         else jnp.zeros((length,), jnp.int32))
+            places = counted_places(positions=positions)
+            return local_attention(q, k, v, chunk=chunk, places=places, implementation=implementation)
+        return jax.jit(band)
 
     with jax.enable_x64(given == "wide"):
-        assert_as_exact(jax.jit(band), jax.jit(masked(np.broadcast_to(keep, (2, length, length)))),
-                        drawn(length), f"{implementation} {given} places over {length}",
-                        seeds=SEEDS['given places'])
+        for implementation in ("xla", "template"):
+            assert_as_exact(band_for(implementation), reference, draw,
+                            f"{implementation} {given} places over {length}", seeds=SEEDS['given places'])
 
 
-@pytest.mark.parametrize("implementation", ["xla", "template"])
 @pytest.mark.parametrize("span", [{"window": 6}, {"chunk": 8}])
-def test_gradients_match_the_dense_masked_kernel(span, implementation):
+def test_gradients_match_the_dense_masked_kernel(span):
     """The band's output and its gradients under a drawn readout, its cotangent, for the query, key and
     value, on par with the dense masked kernel's (check 1)."""
     length = 40
@@ -284,9 +290,12 @@ def test_gradients_match_the_dense_masked_kernel(span, implementation):
     def gradients(fn):
         return jax.jit(with_gradients(fn))
 
-    def band(q, k, v):
-        return local_attention(q, k, v, **span, implementation=implementation)
+    def band_for(implementation: str):
+        def band(q, k, v):
+            return local_attention(q, k, v, **span, implementation=implementation)
+        return gradients(band)
 
-    assert_as_exact(gradients(band),
-                    gradients(masked(np.broadcast_to(keep, (2, length, length)))), draw,
-                    f"{implementation} {span} gradients", seeds=SEEDS['gradients'])
+    reference = gradients(masked(np.broadcast_to(keep, (2, length, length))))
+    for implementation in ("xla", "template"):
+        assert_as_exact(band_for(implementation), reference, draw, f"{implementation} {span} gradients",
+                        seeds=SEEDS['gradients'])
