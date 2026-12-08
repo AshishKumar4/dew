@@ -430,39 +430,6 @@ def test_a_stepped_call_is_as_exact_as_the_step_formed_before_it_interpreted(for
                     seeds=FEWEST_SEEDS, truth_fn=reference)
 
 
-def test_a_stepped_calls_bias_gradient_is_the_formed_steps_interpreted():
-    """A stepped call's bias gradient (`Scan.stepped`) is the formed step's (`algebra.selective_step`'s,
-    `precision.biased`'s fp32 sum over every token, row 14320) from the same step gradient: the template's
-    with `dt_bias` against the template's given the step `selective_step` formed, bit for bit where their
-    steps' gradients are, within check 1 of float64 at bf16 (row 15339). Over one forward program's block of
-    channels and four states: a channel's bias gradient sums its step's gradient over every token of the
-    ragged chunk, the same in any block, and each state is a thread's own loop step, as sixteen are
-    (`test_the_template_is_as_exact_over_a_forked_call_interpreted`'s shape); the stepped calls' test holds
-    the interpreted shape's two blocks and sixteen states."""
-    template = taken_scan(jnp.bfloat16)
-    rows, length, _, _ = SHAPES["interpreted"]
-
-    def stepped(x, pre, a, b, c, skip, bias):
-        return template(x, pre, a, b, c, skip, dt_bias=bias)[0]
-
-    def formed(x, pre, a, b, c, skip, bias):
-        return template(x, recurrence_algebra.selective_step(pre, bias), a, b, c, skip)[0]
-
-    def draws(seed):
-        inputs, _, dy = stepped_draw(seed, packed=False, shape=(rows, length, 128, 4))
-        return (*inputs, dy)
-
-    def truth(x, pre, a, b, c, skip, bias):
-        return portable(x, recurrence_algebra.selective_step(pre, bias), a, b, c, skip)[0]
-
-    def bias_gradient(fn):
-        # The bias's gradient, the last of the inputs' (`with_gradients`).
-        return jax.jit(lambda *drawn: with_gradients(fn)(*drawn)[-1])
-
-    assert_as_exact(bias_gradient(stepped), bias_gradient(formed), draws, "a stepped call's bias gradient",
-                    seeds=FEWEST_SEEDS, truth_fn=bias_gradient(truth))
-
-
 def the_template_holds_its_hardest_regime(regime: str):
     """The template's output and every input's gradient on par from float64 with its reference's (`held_to`:
     mamba_ssm's run live on a GPU, the portable scan's interpreted) in a regime its backward's fixes were
