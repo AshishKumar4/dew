@@ -9,7 +9,7 @@ equation by equation to the ratio's contract by check 2 of the gate (`certified.
 `certified._ratio_holds`: the exact ratio within the compensated sum's bound); its formulas are held at
 drawn states by tests/test_algebra_scaled.py's float64 truths. A merged total's sums cancel nothing, so it is
 its exact value landed once, bit for bit. A scaled operand is read as it is, a subnormal from its bits, where
-XLA:CPU's arithmetic flushes one (the merge P0's head review, F2), and a plain float `applied` multiplies as
+XLA:CPU's arithmetic flushes one, and a plain float `applied` multiplies as
 that multiply reads it; a subnormal result lands as zero, as XLA:CPU flushes one."""
 
 import functools
@@ -43,13 +43,12 @@ def test_a_finished_rows_gradient_past_the_format_sums_its_quotients_before_they
     """A finished state's accumulated row `[[1]]` broadcast across totals 0.25 and 0.5 (`means.finished`),
     pulled back by `2^126` and `-2^127`: its gradient `2^126 / 0.25 - 2^127 / 0.5` is exactly 0, its
     quotients past the format summed before they land (`Ratio.across`), each pulled-back ratio within its
-    contract (check 2); landed apart they were `+-inf`, and their sum NaN (the merge P0's base review F1).
+    contract (check 2); landed apart they were `+-inf`, and their sum NaN.
     Its derivative along the totals, at a cotangent of ones, is each quotient's own, `-(1 / 0.25^2 + 1 /
     0.5^2)` = -20, never the summed quotient's; past the format, along totals `[x, 2x]`, which keep the
     cancellation at every order, its first three derivatives are exactly 0, each a ratio of its own closed
     form within its contract (check 2): landed, `+-2^128` were infinite operands of its first derivative, and
-    the tangents of quotients held in [1, 2) overflowed at its second (the merge P0's base reviews 3 and 4,
-    F1)."""
+    the tangents of quotients held in [1, 2) overflowed at its second."""
     totals = np.asarray([0.25, 0.5], np.float32)
 
     def pulled(accumulated, totals, cotangent):

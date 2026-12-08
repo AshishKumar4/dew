@@ -3,11 +3,11 @@ backward, each equal to its alternative in the reals, whose choice is decided by
 (`dew.algebra.generate`). Each declared here and generated beside this module (`acceptance_derived.py`).
 
 - The probabilities through a saved log-sum-exp, `exp(s - (m + log t))`: `log t` rounded into a value as
-  large as the logits (1.6 to 1.7 times the reference's error on mapped dK and dQ), where `exp(s - m) / t`
-  is on par, bounded where the total is at least one, as a softmax's is.
+  large as the logits (past the reference's error on mapped dK and dQ), where `exp(s - m) / t` is on par,
+  bounded where the total is at least one, as a softmax's is.
 - dV's normalization along its contraction, `(e / t)^T dO`: before the contraction or moved onto the
-  cotangent, `e^T (dO / t)` (causal queries-first dV at 1.64 times the oracle's error the one way, on par
-  the other)."""
+  cotangent, `e^T (dO / t)` (causal queries-first dV past the oracle's error the one way, on par the
+  other)."""
 
 from __future__ import annotations
 

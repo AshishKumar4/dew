@@ -77,7 +77,7 @@ def _weighed(totals, anchors, axis):
     holding mass, held: the law is the same at any anchor). A total of zero is kept as it is, its own (the
     sum of the masses moves along it, a derivative's), a negative or non-finite one zero, and an empty
     walk's (its anchor not finite) moves nothing; an anchor its own where finite (a zero total's factor its
-    own, the derivative along its total, base review F2), else the joined one (an empty walk's, -inf, its
+    own, the derivative along its total), else the joined one (an empty walk's, -inf, its
     factor 1 beside its total of none)."""
     return _weights(totals, anchors, _settled(_unsettled(totals, anchors, axis)))
 
@@ -98,7 +98,7 @@ def _joined_anchor(massive: jax.Array, finite: jax.Array) -> jax.Array:
     anchor of its states holding mass (`massive`), and of a row none holds mass in, the largest of its
     states' finite anchors (`finite`), the anchor its walk's start holds; -inf where none is finite. Chosen
     outside the law, an empty row's mass and tangent were taken at one anchor and the row returned at
-    another (the merge P0's base review 10, F1: -exp(2) for -exp(1))."""
+    another (-exp(2) for -exp(1))."""
     return jnp.where(jnp.isfinite(massive), massive, finite)
 
 
@@ -128,8 +128,8 @@ def _mass(totals: jax.Array) -> tuple[jax.Array, jax.Array]:
     bits, a zero's +0), a normal float a comparison reads whole. The total compared itself on a lane that
     flushes a subnormal operand (XLA's CPU) reads as a zero of its sign, so `total > 0` dropped a subnormal
     mass (a finished state of total `2^-149` divided by one) and `total >= 0` weighed a negative subnormal
-    one, which the split reads as negative (`2^-125` beside `-2^-127` merged to `3 2^-127`: the merge P0's
-    head review 2, both); its stored bits compared within a fused program, XLA:CPU's LLVM folds into that
+    one, which the split reads as negative (`2^-125` beside `-2^-127` merged to `3 2^-127`); its stored
+    bits compared within a fused program, XLA:CPU's LLVM folds into that
     same comparison. The one reading of a state's mass: the law's weights (`_weights`), its joined anchor
     (`_unsettled`), a chunked merge's (`merged_state_chunked`) and a finished state's (`finished`)."""
     # A predicate, no value's derivative: the split carries no derivative rule (`scaled`'s account).
@@ -200,7 +200,7 @@ def merged_total(totals: jax.Array, anchors: jax.Array, units: Units,
     passes by and one (`_landing`), the total each mass's factor to it summed (`ratio_p`), the state's
     meaning kept (its output the same at any anchor). The caller takes the anchor as it is: one moved by
     the powers of two at its own anchor's spacing rounded to none (an anchor of 2^30, its neighbours 128
-    apart), the total lost half its mass (base review F2). Neither anchor moves with an operand: the total's
+    apart), the total lost half its mass. Neither anchor moves with an operand: the total's
     derivative is its own at the landed anchor. An anchor whose spacing alone, in its units, passes the
     format's range (about 180 natural units in float32, an anchor past 2^31 at a scale of one) lands the
     total past the format's least, as no anchor of the format holds it."""
@@ -210,7 +210,7 @@ def merged_total(totals: jax.Array, anchors: jax.Array, units: Units,
     form = _total_form(axis, units)
     # The masses' sum at the joined anchor as the total sums and lands it (`_ratio_sum`), the one sum the
     # landing reads: a sequential rounded sum lost three masses of 2^102 beside the format's largest the
-    # ratio keeps, which then landed past it (the law's review).
+    # ratio keeps, which then landed past it.
     masses = _ratio_sum(list(jax.lax.stop_gradient((totals, anchors, joined))), form)
     landing = jax.lax.stop_gradient(_landing(units, joined, masses, axis))
     total = _in_domain(ratio([totals, anchors, landing], form), masses, landing, joined, axis)
@@ -224,7 +224,7 @@ def _in_domain(total, masses, landing, joined, axis: int):
     total landed beneath the format's normals though its states hold mass (`masses`, at the joined anchor),
     the anchor's next value farther than the move it needed (two totals of 2^127 at an anchor of 2^31: the
     next, 256 past it, flushed their mass to zero). So a run's finiteness checks catch it, never a finite
-    wrong mass (the base review's F2)."""
+    wrong mass."""
     moved = jnp.squeeze(landing != joined, axis)
     lost = moved & (jnp.reshape(masses[0], total.shape) != 0) & (jnp.abs(total) < jnp.finfo(total.dtype).tiny)
     return jnp.where(lost, jnp.inf, total)
@@ -239,13 +239,13 @@ def _total_form(axis: int, units: Units) -> Ratio:
 def _landing(units: Units, joined: jax.Array, masses, axis: int) -> jax.Array:
     """The anchor a merged total at `joined` lands at (`merged_total`), its masses' sum there unlanded
     (`masses`, `_ratio_sum`'s): `joined` where it lands within the format (a total of 2^127 at an anchor of
-    2^31 kept there: a move by its spacing, 256, landed it at 0, base review F1); else past `joined + (shift
+    2^31 kept there: a move by its spacing, 256, landed it at 0); else past `joined + (shift
     + 1) ln 2 / s` (`shift` the powers of two the sum passes the format's largest by, `s` the units' scale)
     by one place of its format, so the total lands below the format's largest; and where that anchor passes
     the format, the least that holds the mass, `joined + ln(sum / largest) / s` read from the unlanded sum
     (its significand's logarithm and its power of two's) and a margin of `2^-16`, by a place of its format:
     32 totals of 2^127 at a scale of 2^-126 moved by `6 ln 2 / s` to an infinite anchor where `3 2^126` holds
-    them (the merge P0's base review 9, F4). Infinity only where no anchor of the format holds the mass."""
+    them. Infinity only where no anchor of the format holds the mass."""
     if units.scale == 0:
         # Every factor one: no anchor holds the total within the format where the joined one does not.
         return joined
@@ -265,7 +265,7 @@ def _landing(units: Units, joined: jax.Array, masses, axis: int) -> jax.Array:
     # together in the units' own scale (`s` times an anchor) as one exact double float (`two_product`,
     # `two_sum`), its quotient by `s` stepped one place up where an exact product shows it short: formed
     # apart, a move past the format overflowed beside an anchor far beneath it (64 totals of 2^127 at
-    # -2^127, a scale of 2^-126: +2^127 holds them; the merge P0's base review 10, F2), and an anchor at 2^30
+    # -2^127, a scale of 2^-126: +2^127 holds them), and an anchor at 2^30
     # moves one place, 128, as its sum needs (any further, its mass underflowed).
     coefficient, power = _units_scale(units, dtype)
     scale = np.asarray(coefficient, dtype)
@@ -434,7 +434,7 @@ def merged_state(outputs: jax.Array, totals: jax.Array, anchors: jax.Array, unit
     `merged_total`), as one operation (`merged_state_p`), which a template may run as one kernel. Its
     operands bound in the layout the law weighs them in, so each result's type is its value's: anchors
     common to the states, or totals shared by a batch, laid as each other, and the outputs' rows along them
-    (the merge P0's base review F3: totals `[1, 2]` beside anchors `[2, 2]` declared a total of one row
+    (totals `[1, 2]` beside anchors `[2, 2]` declared a total of one row
     where its value held two, which lowering refused)."""
     totals, anchors = (jnp.asarray(x, outputs.dtype) for x in (totals, anchors))
     layout = jnp.broadcast_shapes(totals.shape, anchors.shape)

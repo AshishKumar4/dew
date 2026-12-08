@@ -9,8 +9,7 @@ import jax.numpy as jnp
 from jax._src import core as jax_core
 from jax.core import ShapedArray
 
-from dew.nn.derivative_kinds import Protected
-from dew.nn.derivatives import contracted, declared_tangent
+from dew.nn.derivatives import Realization, Statement, bind
 
 
 def case_of(operands: Sequence) -> tuple:
@@ -121,13 +120,13 @@ def _added_words(left, right):
     return precision.two_sum(left, right)
 
 
-def _added_words_jvp(primals, tangents):
-    words = added_words(*primals)
-    left, right = tangents
+def _added_meaning(left, right):
+    """The compensated sum's meaning: its high words' sum, and a residual that restores a primal rounding,
+    no path for a cotangent (a constant zero)."""
     if isinstance(left, tuple):
         left, right = left[0], right[0]
-    # The residual restores a primal rounding. Its low word is not another path for a cotangent.
-    return words, (left + right, jnp.zeros_like(words[1]))
+    total = left + right
+    return total, jnp.zeros_like(total)
 
 
 def _multiplied_words(left, right):
@@ -137,14 +136,13 @@ def _multiplied_words(left, right):
     return precision.two_product(left, right, bit_split=True)
 
 
-def _multiplied_words_jvp(primals, tangents):
-    left, right = primals
-    dleft, dright = tangents
-    words = multiplied_words(left, right)
-    return words, (dleft * right + left * dright, jnp.zeros_like(words[1]))
+def _multiplied_meaning(left, right):
+    """The compensated product's meaning: the product, and a residual no path for a cotangent."""
+    product = left * right
+    return product, jnp.zeros_like(product)
 
 
-added_words = contracted("test_generated_compensated_words_hold_every_order")(
-    declared_tangent(Protected(), _added_words, _added_words_jvp))
-multiplied_words = contracted("test_generated_compensated_words_hold_every_order")(
-    declared_tangent(Protected(), _multiplied_words, _multiplied_words_jvp))
+added_words = bind(Statement("test_generated_compensated_words_hold_every_order", meaning=_added_meaning),
+                   Realization(_added_words))
+multiplied_words = bind(Statement("test_generated_compensated_words_hold_every_order",
+                                  meaning=_multiplied_meaning), Realization(_multiplied_words))

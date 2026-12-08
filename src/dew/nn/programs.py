@@ -156,6 +156,17 @@ def computed(value) -> TypeGuard[jcore.Var]:
     return isinstance(value, jcore.Var) and not isinstance(value, jcore.Literal)
 
 
+def shape_of(atom) -> tuple[int, ...]:
+    """A program's value's shape, as its abstract value states it (an array's, a kernel's ref's); () where it
+    states none (a token's)."""
+    return tuple(getattr(atom.aval, "shape", ()))
+
+
+def dtype_of(atom) -> np.dtype | None:
+    """A program's value's dtype, as its abstract value states it; None where it states none (a token's)."""
+    return getattr(atom.aval, "dtype", None)
+
+
 class RaggedLayout(enum.Enum):
     """A grouped product's layout as `jax.lax.ragged_dot_general` states it (`ragged_layout`)."""
 

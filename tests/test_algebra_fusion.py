@@ -120,7 +120,7 @@ def scaled_by_its_first_bias(x, w, bias, other):
 def formed_and_added_back(x, w, bias, other):
     """Rows formed before a square projection (its prologue), its product scaled by a scalar after it (an
     epilogue the template refuses) and the rows added back: the region without its epilogue keeps the rows
-    its restored consumer reads (row 8996's head review: it removed them)."""
+    its restored consumer reads (row 8996)."""
     del x, w
     rows = other * jnp.bfloat16(2)
     return (rows @ other) * bias[0] + rows
@@ -129,7 +129,7 @@ def formed_and_added_back(x, w, bias, other):
 def formed_and_returned(x, w, bias, other):
     """Rows formed before a projection and returned beside it, its product scaled by a scalar after it: a
     prologue the region replays though the program keeps it, whose operand the region without its epilogue
-    reads (row 8996's head review: its inputs missed it)."""
+    reads (row 8996)."""
     del other
     rows = x * jnp.bfloat16(2)
     return (rows @ w) * bias[0], rows
@@ -594,9 +594,9 @@ def test_a_product_of_two_16_bit_formats_is_jaxs_own_through_dew_jit(order):
     """A product of a float16 and a bfloat16 matrix, no preferred type stated, in either order: through
     `dew.jit` (the algebra's pass, which prices it) its value is `512 2^-8 2^16 = 2^17` exactly, every product
     and partial sum a power of two; under the pass on an H100 whose template a call names, it is no launch of
-    the template, which casts its right operand to its left's dtype (a bfloat16 `2^16` an infinite float16:
-    base review 7754e5fde F1), but JAX's own product, which multiplies each as it is. Pricing it, NumPy's
-    promotion of the pair raised (base review 0b8b7ed98 F1)."""
+    the template, which casts its right operand to its left's dtype (a bfloat16 `2^16` an infinite
+    float16), but JAX's own product, which multiplies each as it is. Pricing it, NumPy's promotion of the
+    pair raised."""
     import dew
 
     small, large = np.full((256, 512), 2.0 ** -8, np.float16), np.full((512, 256), 2.0 ** 16, jnp.bfloat16)
@@ -620,8 +620,8 @@ def test_a_product_of_two_16_bit_formats_is_jaxs_own_through_dew_jit(order):
 def test_a_product_of_two_16_bit_formats_through_dew_jit_naming_mosaic_holds_check_1(order):
     """A product of a float16 and a bfloat16 matrix in either order, through `dew.jit` on an H100 whose
     grouped products' template a call names (Mosaic's): no launch of the template (its route unreported),
-    and its value on par with JAX's own product from float64 (check 1), drawn over the formats' range (base
-    review 3232beb7c: the CPU witness traced it under the pass and never ran it through `dew.jit` there)."""
+    and its value on par with JAX's own product from float64 (check 1), drawn over the formats' range: the
+    CPU witness traces it under the pass and never runs it through `dew.jit` there."""
     from reference_error import as_given, assert_as_exact
 
     import dew
@@ -688,7 +688,7 @@ def test_a_mapped_products_written_casts_are_replayed_as_written():
     """A manual mesh's product of row-split operands by a scale and a weight the program cast to vary itself
     (`pcast`, JAX writing no cast of its own: `jax_auto_pcast` off) under the pass on an H100 whose template
     a call names: the fusion analysis's replay of the region binds each operand as the program typed it, the
-    casts' results among them (row 6578's review, F2: a cast replayed as the value it cast, the multiply's
+    casts' results among them (row 6578: a cast replayed as the value it cast, the multiply's
     operands varied apart and JAX refused it), its product the template's launch per shard, and the program
     computes as written."""
     from jax._src import config as jax_config
@@ -796,8 +796,7 @@ def test_a_neighbour_costing_a_selected_launch_a_program_stays_outside_it():
 
 def four_float32_terms(x, w, a, b, c, d):
     """A projection whose consumers read four float32 arrays of its product's shape: on an A100 its epilogue's
-    side tiles derive the launch at one program a multiprocessor, where the product alone takes two
-    (FS-HOOKED-RES)."""
+    side tiles derive the launch at one program a multiprocessor, where the product alone takes two."""
     return ((x @ w).astype(jnp.float32) * a + b * c + d).astype(jnp.bfloat16)
 
 

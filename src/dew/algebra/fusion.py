@@ -47,7 +47,7 @@ import contextlib
 import contextvars
 import dataclasses
 import weakref
-from collections.abc import Callable, Hashable, Iterator, Sequence
+from collections.abc import Callable, Collection, Hashable, Iterator, Sequence
 from typing import TYPE_CHECKING, NamedTuple
 
 import jax
@@ -63,7 +63,7 @@ from dew.algebra import forms
 from dew.nn import derivative_kinds
 from dew.nn.kernels import generation
 from dew.nn.nested import nested
-from dew.nn.programs import RaggedLayout, entrywise, ragged_layout, with_equations
+from dew.nn.programs import RaggedLayout, bound, entrywise, ragged_layout, shape_of, with_equations
 
 if TYPE_CHECKING:
     from dew.algebra import terms
@@ -304,14 +304,19 @@ def _analysis_of(jaxpr: jcore.Jaxpr) -> _BodyAnalysis:
     return _BodyAnalysis() if scope is None else scope.of(jaxpr.jaxpr)
 
 
-def proven_ranges(jaxpr: jcore.Jaxpr) -> _Ranges:
-    """Range proofs with all body constants treated as formal inputs, never read from a rung's values."""
+def proven_ranges(jaxpr: jcore.Jaxpr, targets: Collection[jcore.Var] | None = None) -> _Ranges:
+    """Range proofs with all body constants treated as formal inputs, never read from a rung's values: of
+    every value, or with `targets` of those values and what they read alone (`terms.proven`'s slice, each
+    value's facts its operands', so a target's are the whole walk's), where a fit holds no whole walk of the
+    program already (a step's windows read a few hundred of its thousands of values)."""
     from dew.algebra import terms
 
     if _FIT.get() is None:
-        return terms.proven(jaxpr)
+        return terms.proven(jaxpr, targets=None if targets is None else list(targets))
     analysis = _analysis_of(jaxpr)
     if analysis.ranges is None:
+        if targets is not None:
+            return terms.proven(jaxpr, targets=list(targets))
         analysis.ranges = terms.proven(jaxpr)
     return analysis.ranges
 
@@ -390,7 +395,7 @@ def product_form(equation: jcore.JaxprEqn) -> Form | None:
     operands, no batch axes; None for any other equation (an integer product is XLA's own,
     `fused_gemm.product`), and of one dtype: the template casts its right operand to its left's
     (`gemm.gemm`), so a product of two dtypes stays JAX's, which multiplies each as it is (a float16 of 2^-8
-    by a bfloat16 of 2^16 cast to float16 was infinite: base review 7754e5fde F1)."""
+    by a bfloat16 of 2^16 cast to float16 is infinite)."""
     primitive = equation.primitive
     if primitive not in PRODUCTS:
         return None
@@ -399,17 +404,12 @@ def product_form(equation: jcore.JaxprEqn) -> Form | None:
         return None
     if primitive is jax.lax.dot_general_p:
         (left, right), batch = equation.params["dimension_numbers"]
-        if batch != ((), ()) or any(len(_shape(var)) != 2 for var in equation.invars):
+        if batch != ((), ()) or any(len(shape_of(var)) != 2 for var in equation.invars):
             return None
         return DENSE_FORMS.get((tuple(left), tuple(right)))
-    layout = ragged_layout(len(_shape(equation.invars[0])), len(_shape(equation.invars[1])),
+    layout = ragged_layout(len(shape_of(equation.invars[0])), len(shape_of(equation.invars[1])),
                            equation.params["ragged_dot_dimension_numbers"])
     return None if layout is None else GROUPED_FORMS[layout]
-
-
-def _shape(atom) -> tuple[int, ...]:
-    """An equation's operand's or result's shape; () for a value of no array's type (a token's)."""
-    return tuple(atom.aval.shape) if isinstance(atom.aval, ShapedArray) else ()
 
 
 def _follows(operand: tuple[int, ...], shape: tuple[int, ...]) -> bool:
@@ -423,8 +423,8 @@ def _elementwise(equation: jcore.JaxprEqn, shape: tuple[int, ...]) -> bool:
     """Whether `equation` computes each entry of a value of `shape` from the same entry of its operands, each
     following its tiles (`_follows`): a member of a product's prologue or epilogue."""
     return (entrywise(equation.primitive) and not equation.effects
-            and all(_shape(var) == shape for var in equation.outvars)
-            and all(_follows(_shape(var), shape) for var in equation.invars))
+            and all(shape_of(var) == shape for var in equation.outvars)
+            and all(_follows(shape_of(var), shape) for var in equation.invars))
 
 
 def _entrywise_called(equation: jcore.JaxprEqn, shape: tuple[int, ...]) -> bool:
@@ -439,8 +439,8 @@ def _entrywise_called(equation: jcore.JaxprEqn, shape: tuple[int, ...]) -> bool:
         return False
     return (all(entrywise(inner.primitive) and not inner.effects and _plain(inner) for inner in body.eqns)
             and all(isinstance(var.aval, ShapedArray) for var in (*body.invars, *body.outvars))
-            and all(_shape(var) == shape for var in equation.outvars)
-            and all(_follows(_shape(var), shape) for var in equation.invars))
+            and all(shape_of(var) == shape for var in equation.outvars)
+            and all(_follows(shape_of(var), shape) for var in equation.invars))
 
 
 def _called_body(equation: jcore.JaxprEqn) -> jcore.Jaxpr | None:
@@ -483,7 +483,7 @@ def _named_value(equation: jcore.JaxprEqn, shape: tuple[int, ...]) -> bool:
     """Whether `equation` is a remat name (`checkpoint_name`) on a value of `shape`: an epilogue's member
     (`_regions`), its name lifted off the launch's consumer as a residual (`fused_gemm._named`)."""
     return (equation.primitive is jcore.primitives.name_p
-            and all(_shape(var) == shape for var in (*equation.invars, *equation.outvars)))
+            and all(shape_of(var) == shape for var in (*equation.invars, *equation.outvars)))
 
 
 def activation_name(equation: jcore.JaxprEqn, shape: tuple[int, ...] | None = None) -> str | None:
@@ -493,8 +493,8 @@ def activation_name(equation: jcore.JaxprEqn, shape: tuple[int, ...] | None = No
     if isinstance(kind, derivative_kinds.Activation) and kind.gated and len(equation.invars) == 2:
         if shape is None:
             (out,) = equation.outvars
-            shape = _shape(out)
-        if all(_shape(var) == shape for var in (*equation.invars, *equation.outvars)):
+            shape = shape_of(out)
+        if all(shape_of(var) == shape for var in (*equation.invars, *equation.outvars)):
             return kind.name
     return None
 
@@ -529,7 +529,7 @@ def _prologue(index: Index, start: int, claimed: set[int], form: Form) -> tuple[
     lhs = jaxpr.eqns[start].invars[0]
     if form.transpose_lhs or not isinstance(lhs, jcore.Var):
         return ()
-    shape, members, frontier = _shape(lhs), set(), [lhs]
+    shape, members, frontier = shape_of(lhs), set(), [lhs]
     while frontier:
         place = producer.get(frontier.pop())
         if place is None or place in members or place in claimed:
@@ -626,7 +626,7 @@ def _regions(index: Index) -> list[Region]:
         if (form := product_form(equation)) is None or start in claimed:
             continue
         prologue = _prologue(index, start, claimed, form)
-        shape = _shape(equation.outvars[0])
+        shape = shape_of(equation.outvars[0])
         places, made, at = [start], set(equation.outvars), len(jaxpr.eqns)
         for place in range(start + 1, len(jaxpr.eqns)):
             later = jaxpr.eqns[place]
@@ -709,12 +709,9 @@ def _replayed(jaxpr: jcore.Jaxpr, region: Region, fused_gemm):
             else:
                 # As written, a manual mesh's casts among them (`pvary`, its axes the program's): on whole
                 # arrays a cast is the program's own, and a kernel's tile reads it as the value it casts (the
-                # Pallas fuser's rule for it). Its parameters as its primitive binds them
-                # (`get_bind_params`, as `jax.core.eval_jaxpr` binds: a declared derivative's rule rebuilt
-                # from its programs, Dew's logistic's).
-                primitive = equation.primitive
-                bound = primitive.bind(*operands, **primitive.get_bind_params(equation.params))
-                made = list(bound) if primitive.multiple_results else [bound]
+                # Pallas fuser's rule for it). Bound as `jax.core.eval_jaxpr` binds it (`bound`: a declared
+                # derivative's rule rebuilt from its programs, Dew's logistic's).
+                made = bound(equation, operands)
             values.update(zip(equation.outvars, made, strict=True))
         return tuple(values[var] for var in region.outputs)
 
@@ -780,7 +777,7 @@ Dew's under an eager transformation or within another trace), which a `jax.jvp` 
 in forward mode. A kernel that defines its reverse-mode derivative alone (`attention_kernels.reverse_only`:
 cuDNN's, the TPU's) replaces a program's own call only where it is set, or where Dew's call supplies the
 kernel's JVP (`attention.forward_mode_attention`): elsewhere the replacement would refuse a JVP the program as
-written takes (train 1515's P8-F1). Set, it is a context variable every held decision's key reads
+written takes. Set, it is a context variable every held decision's key reads
 (`options.trace_context`)."""
 
 
@@ -842,7 +839,7 @@ def _xla_whatever_its_prologue(launch) -> bool:
     not enter: the call's naming XLA's. A cell's measurement is no such reason: a product's cell is keyed by
     whether its prologue forms its operand (`grouped_matmul`'s formed cells), so the product without it may
     be another cell's, the template's (a 4B normed projection's on an H100: its formed call XLA's, the call
-    without its prologue FOUR_B's Mosaic, train 977's F1)."""
+    without its prologue FOUR_B's Mosaic)."""
     return launch is not None and launch.kernel == "xla" and launch.forced == "xla"
 
 
@@ -851,7 +848,7 @@ class Recorded(NamedTuple):
     (each its op and keyed arguments, and the config it took, `tuning.Seen.held`). A program written from
     that trace again, never traced again, reports them again (`replay`), so a report around the program
     that writes it holds them as one around the trace did; the facts the trace read go with its held value
-    (`_cache.holding`, their one owner: Train 1205's review F1)."""
+    (`_cache.holding`, their one owner)."""
 
     routes: tuple
     launches: tuning.Seen

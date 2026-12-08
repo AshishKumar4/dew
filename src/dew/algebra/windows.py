@@ -39,7 +39,7 @@ FLOOR = -(1 << 16)
 """The least power of two a factor is held exactly above: below `2^FLOOR` it is zero. A factor held at a
 floor of positive value weighed a negligible state with mass a large output made observable (2^-378, the
 floor before: outputs 0 and 2^127, totals 2^-126 and 2^127, anchors 0 and -1000 merged to 4, their mean
-2^-1063, base review F1); one below `2^FLOOR` weighs a state, its total at most the format's largest beside
+2^-1063); one below `2^FLOOR` weighs a state, its total at most the format's largest beside
 the joined state's of at least its least subnormal (a ratio of 2^277 in float32), its output and any
 derivative's tangent and output gap each at most 2^129, its units' scale `s`, at under `2^(FLOOR + 534) s`
 a derivative order: none any order under a hundred reads beside a result's least subnormal. Its exponent
@@ -50,7 +50,7 @@ CEILING = 1 << 22
 of a state beyond its reach. Only a state of no total has a factor past one (its anchor above the joined
 one, `_weighed`), and only its total's derivative reads it; two such states' factors keep their distinct
 exponents through the cancellation between them (anchors 100000 and 100001: `e^100000 - e^100001`, not the
-zero that clamping both at one power gave, the review's F6)."""
+zero that clamping both at one power gave)."""
 
 _FACTOR_REACH = max(-FLOOR, CEILING) + 1
 """A factor's exponent bound (`Scaled.reach`): within `2^CEILING`, a term's few other factors' hundreds of
@@ -75,8 +75,8 @@ def _factors_value(anchors: jax.Array, joined: jax.Array, *, units: Units):
     above `2^FLOOR` (V6: an anchor 100 below the joined one, its mass of 2^-24 kept); one below it zero.
     Anchors whose difference passes the format, its scaled value within it (`+-2^127` at a scale of
     `2^-120`: -256), are taken at half each, exact, their scaled difference doubled after: the same bits
-    wherever the difference is finite, a power of two moving no rounding (the base review's F2: merged to 0
-    where float64's merge is 1629.34)."""
+    wherever the difference is finite, a power of two moving no rounding (taken whole, merged to 0 where
+    float64's merge is 1629.34)."""
     dtype = at_least_fp32(anchors.dtype)
     anchors, joined = anchors.astype(dtype), joined.astype(dtype)
     scale, shift = _units_scale(units, dtype)
@@ -149,7 +149,7 @@ def _product(term, value: Callable[[tuple], Scaled], dtype):
     real value but for its factors' own roundings (an exponential's, `_factors_value`). A subnormal operand
     is read from its bits (`scaled.scaled`); a zero term's exponent is zero. A term with a zero factor is
     zero whatever its others: a state of no mass contributes none, its exponential past its reach (NaN)
-    included (the base review's F3: NaN where the merge is 1); a term of its derivative without that factor
+    included (else NaN where the merge is 1); a term of its derivative without that factor
     keeps its own."""
     coefficient, factors = term
     # A single unit-coefficient factor is already normalized into [1, 2) or +0 at exponent 0 (`value`):
@@ -179,7 +179,7 @@ def _product(term, value: Callable[[tuple], Scaled], dtype):
 _HELD = 64
 """The factors a term's product takes before it is renormalized (`_product`): each significand under 2, its
 high part stays under `2^64`, which the exact product's split (Dekker's, a multiply by `2^12 + 1`) keeps
-within float32 (a term of 128 factors just under 2 overflowed it to NaN, the law's review)."""
+within float32 (a term of 128 factors just under 2 overflowed it to NaN)."""
 
 
 def _renormalized(high, low, exponent, dtype):
@@ -337,7 +337,7 @@ def _summing(summands, axes, top, ceiling, form: scaled.Format, carry):
     compensated (`two_sum`, its errors plainly), their low parts with them; and the largest exponent of those
     that placement puts beneath the normals (`below`), the next window's, none of them rounded here: summed
     in the window, a pair's half-ulp rounded away before its larger term's opposite cancelled it
-    (`2^-102 + 2^-126 - 2^-102` was 0, the merge P0's base review 11, F1)."""
+    (`2^-102 + 2^-126 - 2^-102` was 0)."""
     held, error, low, below = carry
     placement = form.largest - 1
     present = [(exponent != _NONE) & (exponent < ceiling) for _, _, exponent in summands]
@@ -370,7 +370,7 @@ def _windows(summands_of, chunks: int | jax.Array, axes: list[tuple[int, ...]], 
     (`joined`). Another window follows wherever summands lie beneath it within a double float's reach of
     the sum so far (`bits`: their count's headroom), or the sum so far is zero, so a band that cancels never
     drops the bands beneath it, however far (`[1, -1, 1, -1, 1]` at anchors `[1000, 1000, 200, 200, 0]` sums
-    to `1`, the merge P0's base review 13, F2: two bands, it was 0). A row the windows have resolved takes
+    to `1`; at two bands it was 0). A row the windows have resolved takes
     those that follow for the others, which add nothing it holds or beneath its double float's reach."""
     form = scaled.format_of(dtype)
     placement, reach = form.largest - 1, form.least + form.mantissa + 1
@@ -406,7 +406,7 @@ def _windows(summands_of, chunks: int | jax.Array, axes: list[tuple[int, ...]], 
             below.append(under)
         # A sum's ceiling only falls: one whose window found no summand beneath it keeps its own, where its
         # empty window's top raised it and a window after read the summands it had summed again (`2^-120`
-        # for `2^-121` beside a sum still windowing, the merge P0's head review, F1).
+        # for `2^-121` beside a sum still windowing).
         lowered = [jnp.where(found == _NONE, ceiling, jnp.minimum(ceiling, top - placement + reach))
                    for (found, _), top, ceiling in zip(placed, tops, ceilings, strict=True)]
         return made, lowered, below
@@ -420,7 +420,7 @@ def _windows(summands_of, chunks: int | jax.Array, axes: list[tuple[int, ...]], 
 
     # The first window taken by the loop itself, its start a zero sum with summands beneath every ceiling
     # (`below` past `_NONE`): one window's program in the loop, where the first called before it compiled
-    # every sum's two passes twice (a merged state's file past 10 GiB of compile memory).
+    # every sum's two passes twice (a merged state's file past a CI container's compile memory).
     start = ([(zero.astype(dtype), zero.astype(dtype), zero) for zero in zeros],
              [zero + _CEILING for zero in zeros], list(zeros))
     totals, _, _ = jax.lax.while_loop(unresolved, window, start)
@@ -655,7 +655,7 @@ def _binary_landed(high, low, exponent, dtype):
 
 def _landed(summed, dtype, *, store_subnormal: bool = False) -> jax.Array:
     """A ratio's value before it lands (`_ratio_sum`'s) landed once into `dtype`, its residual with it (a
-    quotient's `1 / (1 + 2^-24)`, the review's F3), a zero as +0."""
+    quotient's `1 / (1 + 2^-24)`), a zero as +0."""
     high, low, exponent = summed
     if high.dtype == jnp.float32 and (dtype in (jnp.float16, jnp.bfloat16) or store_subnormal):
         return _binary_landed(high, low, exponent, dtype)
@@ -672,8 +672,8 @@ def _binade(summed, axis: int) -> jax.Array:
 
 def _without_axis(operand, axis: int):
     """`operand`'s type without its states' `axis` (its shape and its sharding's spec), its dtype, weak type,
-    memory and manual axes (`shard_map`'s varying ones) its own: a merged result's (base review F3: a spec
-    kept whole beside a shape without the axis is refused under an explicit mesh)."""
+    memory and manual axes (`shard_map`'s varying ones) its own: a merged result's (a spec kept whole
+    beside a shape without the axis is refused under an explicit mesh)."""
     spec = (*operand.sharding.spec, *(None,) * (operand.ndim - len(operand.sharding.spec)))
     kept = PartitionSpec(*spec[:axis], *spec[axis + 1:])
     return operand.update(shape=tuple(size for place, size in enumerate(operand.shape) if place != axis),

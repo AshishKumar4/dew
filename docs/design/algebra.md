@@ -67,8 +67,8 @@ traces each surrogate's written bodies, not its pilot's generated functions.
   its variance checked as the map checks it), each traced value typed by the manual axes it varies over, and
   nothing moves across it. No constant reaches its body: JAX stages a map's body, as a checkpoint's, without
   constants, and their replay and lowering pass none, so a form whose program holds one is not spliced
-  (`program._splices`) and an `Algebra` span closing over one is rewritten within its call (row 6578, its
-  review's F1; rows 10692, 10720).
+  (`program._splices`) and an `Algebra` span closing over one is rewritten within its call (rows 6578, 10692,
+  10720).
 - **Marked regions** (§6.10): Dew brackets a span of a computation with a marker primitive whose JVP and
   transpose rules bracket the span's tangent and cotangent too, so a span keeps its marker through autodiff. A
   marker carries its kind as an object, never a name string:
@@ -100,8 +100,8 @@ traces each surrogate's written bodies, not its pilot's generated functions.
   fixed. Nothing moves across a body boundary or a loop carry.
 
 Reassociation would cancel exactly the residual the error-free transforms exist to keep: `compensated_add`'s low
-word, or the compensated sum that holds Mamba's D gradient inside check 1 (a plain sum puts it at 1.60 times the
-reference's error, past the gate's 1.5).
+word, or the compensated sum that holds Mamba's D gradient inside check 1 (a plain sum puts it past the gate's
+bound).
 
 ### 1.3 Custom derivatives and surrogate gradients
 
@@ -267,12 +267,12 @@ as Herbie weighs error against cost for floating-point expressions:
 - **At compile time no candidate is measured;** admission is by rounding class alone (§1.4).
 - **Stable rewrites** come mostly from dev time: `log(1 + x)` to `log1p(x)`, a KL in log space, a compensated or
   widened sum, `a − b` rearranged where `a` and `b` are near-equal sums. Two equal forms whose choice is decided by
-  error alone, from the derived attention backward (feat/attention-derived 12f9398ba, check 1 against float64):
-  - a scale moved through a contraction: normalizing before the contraction put causal queries-first dV at 1.64
-    times the oracle's error, past 1.5, and the other side passes;
-  - log-sum-exp folding: `exp(s − lse)` rounds `log(total)` into a value as large as the logits (1.6–1.7 times on
-    mapped dK and dQ), while `exp(s − m) / total` is on par. The quotient is the bounded form where the total
-    is at least one, as a softmax's is (it holds its maximum's unit weight); under a smaller total
+  error alone, from the derived attention backward (check 1 against float64):
+  - a scale moved through a contraction: normalizing before the contraction put causal queries-first dV past
+    check 1's bound, and the other side passes;
+  - log-sum-exp folding: `exp(s − lse)` rounds `log(total)` into a value as large as the logits (past check 1's
+    bound on mapped dK and dQ), while `exp(s − m) / total` is on par. The quotient is the bounded form where the
+    total is at least one, as a softmax's is (it holds its maximum's unit weight); under a smaller total
     `exp(s − m)` falls below float32's normal range where the folded exponent does not.
 
   They are the generator's first acceptance cases, declared in `dew.algebra.acceptance` and generated beside it
@@ -475,9 +475,9 @@ All accuracy checks are the [accuracy gate](testing.md)'s, with no tolerance of 
   invariance under what differs, not the rewrite, and runs under the rewrite as the candidate does, so one
   function at one shape is one program; the rewrite is held by the sites whose references are written apart.
   Only a site whose claim is invariance (Dew's model run two ways) may declare its reference so: a declaration
-  anywhere else drops the reference's independence, and the head review checks each declaring site against
-  that. The gate cannot derive it: the same function passed as both arms is the rewrite's own check, its
-  reference unrewritten, and an invariance site's arms are different programs (a packed run and a host loop
+  anywhere else drops the reference's independence, and review checks each declaring site against that. The
+  gate cannot derive it: the same function passed as both arms is the rewrite's own check, its reference
+  unrewritten, and an invariance site's arms are different programs (a packed run and a host loop
   over rows) that call one function inside. The pass prices for the named target's facts (the generation
   the gate's lowering traces for), so a CPU lane checks the form a GPU of that target extracts.
 - **Rewritten backwards:** `rewritten(jax.grad(fn))` under check 1 against `jax.grad(fn)`: a rule that only
@@ -1702,7 +1702,7 @@ the split walk's and the decode's merge), whose every total is a softmax denomin
 `exp(s (x - m)) <= 1` over its keys, at most their count, so a merge's mass is at most a sequence's length,
 far inside the format at any anchor. Outside the domain (two totals of `2^127` at an anchor of `2^31`, whose
 next float 256 past it flushes their mass) the merged total lands infinite, never a finite wrong mass, so a
-run's finiteness checks catch it (`_in_domain`, the base review's F2); a caller whose mass could pass it
+run's finiteness checks catch it (`_in_domain`); a caller whose mass could pass it
 carries an exponent of its own beside the total. A ratio's numerator is in general a sum of products of sums,
 `P = sum_t c_t prod_j S_tj` (`Ratio.products`, each sum a `Summed` over the states or a state at a time), over
 its denominator's sum raised, `D^q`; one sum alone is the law's own forms. Its derivative is a ratio again, over
@@ -1715,8 +1715,8 @@ each term's derivative its product rule's (an exponential's `s f` times its anch
 factor of its own so its powers multiply exactly), each sum formed once and unlanded (`_products_summed`: a
 double float at its power of two, the products multiplied and joined so, `_times`). The work of an ordinary
 product of sums is linear in their states. No quotient, nor a tangent of one, is landed apart from the
-terms it cancels against (a quotient of `2^-156`, landed, lost a derivative of `-2^-66`; the merge P0's base reviews 4
-and 9). Every term of it holds one tangent, so it is linear in them and its transpose is a ratio again
+terms it cancels against (a quotient of `2^-156`, landed, lost a derivative of `-2^-66`). Every term of it
+holds one tangent, so it is linear in them and its transpose is a ratio again
 (`_ratio_jvp`, `_ratio_transpose`), its tangent's sum taken a state at a time, summed over the axes its operand
 is broadcast along and landed once: within that sum where the form sums its terms each over its own extent
 (`Ratio.over`, every other factor one along them), else its quotients' sum, `sum_c N_c / D_c`, each quotient
@@ -1761,7 +1761,7 @@ its place beside larger ones (a least-normal output beside a pair of `+-2^127` t
 each split by one scalar, so each channel keeps its own exponent but rounds each split's product and each
 partial sum, and XLA:CPU flushes its subnormal products; the law keeps every bit it keeps. A power shared by
 a row's channels, or taken from its coefficients alone, would not: at eight and sixteen equal-LSE splits, a
-channel near the least normal beside one near the largest lost 20 to 30% of itself, its terms left subnormal
+channel near the least normal beside one near the largest lost much of itself, its terms left subnormal
 (tests/test_algebra_scaled.py's edge witnesses hold each channel to one rounding, jitted and as written).
 The real terms' sum is the mean, within the outputs' hull, so `S` lies
 within the hull widened by
@@ -1773,13 +1773,13 @@ itself in any order, V4's `t / 3` beside `+-L / 3` kept within `gamma_(K+5)` of 
 own place beneath the pair's, by the band summed apart: `+-2^127 (1 + 2^-23)` beside `3 2^-126` merge to
 `2^-126`, tests/test_algebra_scaled_edges.py's cancelling states); where more errors meet, their plain sum
 rounds, and the others' sum is held within the compensated sum's bound alone (`[2^100, 1, 2^-30, -1, -2^100,
--2^-30]` sums to `-2^-30`, the law's review of row 7980). Terms that cancel without being exactly opposite keep their residual within `B`, as
+-2^-30]` sums to `-2^-30`, row 7980). Terms that cancel without being exactly opposite keep their residual within `B`, as
 any arithmetic that rounds its terms does. Each order of the derivative is exact at its stated inputs (its
 operands, its factors as formed, and the order beneath it as landed) to within `u^2` of its terms before its
 one landing: so within `u |d| + gamma_n u sum |terms| / |W|` of that, plus `u |R| |dW / W|` an order where the
 order beneath it is read as landed (`R`). A landing below the least normal is read as zero where XLA:CPU
 flushes it, op by op: within `K 2^-126` of the bound. tests/test_algebra_scaled.py holds the
-merge's review cases (V1-V8, D1-D13), jitted and op by op, forward and reverse: each finite and within its
+merge's edge cases (V1-V8, D1-D13), jitted and op by op, forward and reverse: each finite and within its
 outputs' hull, and the cases with an exact law (a finished or resumed state past the range, a cancelling
 compensated sum) to it; any drawn merge finite and within its hull. tests/test_algebra_scaled_edges.py holds
 each of the law's operations at its degenerate inputs (zero, minus zero, a subnormal, the least normal, the

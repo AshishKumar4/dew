@@ -84,7 +84,6 @@ from dew.algebra._proofs import (
     _NormTrack,
     _power_apart,
     _reduced,
-    _shape,
     _shared_sign,
     _side_matches,
     _SoftmaxTrack,
@@ -280,8 +279,8 @@ class Skeleton:
     constructor's name, its operands' skeletons and its other arguments), equal exactly where the terms are
     (`region`'s `forms`). What the pass reads of a window to decide whether a rule may fire in it
     (`rules.reorderable`), and of a whole program to bound its windows' inputs (`dew.algebra.program._held`),
-    at a fraction of its terms' cost: a Dory-4B training step's 1018 windows, every one refused, spent most of
-    the pass building their terms (FS-OVERHEAD-DORY-ON-P3).
+    at a fraction of its terms' cost: a Dory-4B training step's windows, every one refused, spent most of the
+    pass building their terms.
 
     Hash-consed: a skeleton is made once for its form (`made`, the process's table of the skeletons alive), so
     two equal skeletons are one object, compared by identity and hashed by it, in constant time. A program's
@@ -517,9 +516,8 @@ class Product(NamedTuple):
     """A product's dtypes (`Region.products`): its operands' (None where one is no array), which key its
     mode (`cost.work`), and the one it makes as traced, which its operands' dtypes and parameters fix, kept
     apart from its parameters, which the region replays as they were traced (a product of two dtypes'
-    unset preferred type stays so, base review 3232beb7c): never another library's promotion of its
-    operands' (NumPy's refuses a bfloat16 beside a float16, base review 0b8b7ed98 F1), nor a trace of a
-    product made for it (base review 7754e5fde F3)."""
+    unset preferred type stays so): never another library's promotion of its operands' (NumPy's refuses a
+    bfloat16 beside a float16), nor a trace of a product made for it."""
 
     operands: tuple[np.dtype | None, ...]
     made: np.dtype
@@ -1376,7 +1374,7 @@ def _region[Node: (Term, Skeleton)](closed: jcore.Jaxpr, ranges: Ranges,
         if isinstance(var.aval, ShapedArray)}
     for var, magnitude in zip([*jaxpr.constvars, *jaxpr.invars], given, strict=True):
         env[var] = forms.leaf(leaves)
-        shapes.append((env[var], _shape(var)))
+        shapes.append((env[var], programs.shape_of(var)))
         _typed(dtypes, magnitudes, env[var], var, magnitude)
         leaves += 1
 
@@ -1405,7 +1403,7 @@ def _region[Node: (Term, Skeleton)](closed: jcore.Jaxpr, ranges: Ranges,
             origin, params_ = composed
             out = equation.outvars[0]
             env[out] = read(origin).shaped("broadcast_in_dim", param(equation.primitive, params_))
-            shapes.append((env[out], _shape(out)))
+            shapes.append((env[out], programs.shape_of(out)))
             bound, proved = softmax.step(equation, *facts, apart_of)
             bound, apart[out] = _merge_proven(out, bound, proved, declared.get(n_invars + eq_idx))
             _typed(dtypes, magnitudes, env[out], out, bound)
@@ -1415,7 +1413,7 @@ def _region[Node: (Term, Skeleton)](closed: jcore.Jaxpr, ranges: Ranges,
             term = _term(equation, operation, read, param)
             out = equation.outvars[0]
             env[out] = term
-            shapes.append((term, _shape(out)))
+            shapes.append((term, programs.shape_of(out)))
             bound, proved = softmax.step(equation, *facts, apart_of)
             bound, apart[out] = _merge_proven(out, bound, proved, declared.get(n_invars + eq_idx))
             _typed(dtypes, magnitudes, term, out, bound)
@@ -1431,7 +1429,7 @@ def _region[Node: (Term, Skeleton)](closed: jcore.Jaxpr, ranges: Ranges,
         outputs = []
         for var in equation.outvars:
             env[var] = forms.leaf(leaves)
-            shapes.append((env[var], _shape(var)))
+            shapes.append((env[var], programs.shape_of(var)))
             if is_stop:
                 src = equation.invars[0]
                 apart[var] = apart_of(src)
@@ -2039,7 +2037,7 @@ def _real_bound(equation: jcore.JaxprEqn, name: str, operands: list[Magnitude | 
     if name == "log1p" and _side_matches(apart[0], given[0], 1):
         return given[0] if given[0] == NOTHING else given[0] + 1
     if name == "reduce_sum":
-        shape = _shape(equation.invars[0])
+        shape = programs.shape_of(equation.invars[0])
         return given[0] + _log2(math.prod(shape[axis] for axis in equation.params["axes"]))
     if name == "dot_general":
         left, right = (atom.aval.dtype for atom in equation.invars if isinstance(atom.aval, ShapedArray))
@@ -2047,7 +2045,7 @@ def _real_bound(equation: jcore.JaxprEqn, name: str, operands: list[Magnitude | 
         if slack is None:
             return None
         (contracted, _), _ = equation.params["dimension_numbers"]
-        shape = _shape(equation.invars[0])
+        shape = programs.shape_of(equation.invars[0])
         return given[0] + given[1] + _log2(math.prod(shape[axis] for axis in contracted)) + slack
     return None
 
@@ -2175,7 +2173,7 @@ def _literals[Node: (Term, Skeleton)](forms: type[Node], literals: list, shapes:
             index[named] = len(literals)
             literals.append(_held(atom.val))
         term = forms.literal(index[named])
-        shapes.append((term, _shape(atom)))
+        shapes.append((term, programs.shape_of(atom)))
         _typed(dtypes, magnitudes, term, atom, _magnitude(atom.val))
         return term
 
@@ -2283,8 +2281,8 @@ _VECTOR = made_by(Vec[i64](i64(0)))
 
 def integers(argument: Vec[i64]) -> tuple[int, ...]:
     """A `Vec[i64]` literal's values, read off its declaration (`expr_parts`): egglog's `.value` builds an
-    expression of each element first, 80 µs a vector against one (4% of a cold derivation's seconds, an
-    extraction asking each e-class's shape, `cost.shape_of`)."""
+    expression of each element first, dear across a cold derivation (an extraction asks each e-class's
+    shape, `cost.shape_of`)."""
     declared = expr_parts(argument).expr
     if isinstance(declared, CallDecl) and declared.callable == _VECTOR:
         values: list[int] = []

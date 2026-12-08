@@ -849,12 +849,12 @@ def _identities(corrects: bool, scalar: bool, values_read: bool = False, apart: 
                 across: bool = False, before: bool = False, erased: bool = False, readout_stride: int = 1):
     """The identities of the module's account, `wy` where tokens correct the state. A `scalar` decay's
     memory is read and then decayed, `(Q h) exp(G)`, as the template's output (`recurrence_algebra.
-    chunk_output`): a memory past fp32's range reads finite, within 2.5 times the fp32 recurrence's distance
-    from float64 (1.50e-1 at 2^124 against its 6.1e-2), where its queries decayed first read six times it
-    (ledger 2344, 12e501086c8). A decay a key's decays each key before the read. A readout along the state's
-    `values_read` takes each output along the keys: the entering state read and decayed along them, and each
-    earlier write's keys decayed to the token, scaled by its values' read (`spread`). A readout `apart` from
-    its group's writes (`scan.Scan.group`) pairs each token with the earlier groups' writes alone. A decay
+    chunk_output`): a memory past fp32's range reads finite, near the fp32 recurrence's distance from
+    float64, where its queries decayed first read several times further (ledger 2344). A decay a key's
+    decays each key before the read. A readout along the state's `values_read` takes each output along the
+    keys: the entering state read and decayed along them, and each earlier write's keys decayed to the token,
+    scaled by its values' read (`spread`). A readout `apart` from its group's writes (`scan.Scan.group`)
+    pairs each token with the earlier groups' writes alone. A decay
     `across` the state's values (`Parts.across`) decays each read pair's values to the reader along them
     (`weighed`), the entering state's reads and the state left along its values too (`columns`). Corrections
     reading the state a token enters, `before` its decay (`Parts.before`), read each earlier write and the

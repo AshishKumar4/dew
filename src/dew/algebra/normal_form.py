@@ -23,7 +23,7 @@ from jax.extend import core as jcore
 from jax.extend.core import primitives
 
 from dew.algebra import terms
-from dew.algebra.forms import aval, meshed, softmax_stopped, typed
+from dew.algebra.forms import aval, interpreted, meshed, softmax_stopped, typed
 from dew.nn.derivative_kinds import marked_call_p, stated_operation
 from dew.nn.float_bits import dtype_lossless_in
 from dew.nn.programs import SCALAR_FOLDED, bound, called, entrywise, host_evaluated, live, on_host, own_preset
@@ -115,47 +115,39 @@ def _evaluated(jaxpr: jcore.Jaxpr, consts: Sequence, *values, forms: _Forms | No
     """`jaxpr` run over `values` with every call's program (`dew.nn.programs.called`) but a marked span's run
     in place, each equation in the form recognition compares (`_normal`): under a trace its equations each
     bind once, a value of constants alone computed where it is made."""
-    env: dict[jcore.Var, object] = dict(zip(jaxpr.constvars, consts, strict=True))
-    env.update(zip(jaxpr.invars, values, strict=True))
     forms = forms or _Forms(_Made(), _Made(), _Made(), _Made())
     widened, laid, squeezed, entrywise_of = forms
 
-    def read(atom):
-        return atom.val if isinstance(atom, jcore.Literal) else env[atom]
-
-    for equation in jaxpr.eqns:
-        operands = [read(atom) for atom in equation.invars]
+    def normalized(equation: jcore.JaxprEqn, operands: list) -> Sequence:
         # A marked span stays as written: a boundary the algebra reads by its kind
         # (`dew.nn.derivatives.marked`, a protected span's inside no rule touches), so no region crosses it;
         # one that states the operation it computes is that operation (`_computed`).
         body = None if equation.primitive is marked_call_p else softmax_stopped(equation) or called(equation)
         made = _computed(equation, operands)
         if made is not None:
-            outputs = made
-        elif body is not None:
+            return made
+        if body is not None:
             # What the call computes, the primal of a custom derivative's: its own derivative rule bars its
             # region (`BARRIERS`); a declaration's is the call's, kept where the call is written. JAX's
             # softmax as JAX computed it before its custom derivative (`forms.softmax_stopped`).
-            outputs = _evaluated(body, body.consts, *operands, forms=forms)
-        else:
-            # A value of constants alone is computed where it is made, so the program and a declaration
-            # hold one constant (a mean of zeros, a mask of iotas) however each built it: of the equations
-            # such a constant is built from (`FOLDED`), on this host, never one that places a program on a
-            # mesh, which binds as traced. An equation over a traced value stays traced; the constants its
-            # normal form builds beside it (a broadcast divisor) are computed.
-            traced = any(isinstance(value, jax_core.Tracer) for value in operands)
-            folded = None if traced or not _admitted(equation.primitive, operands) else _folded(
-                equation, operands)
+            return _evaluated(body, body.consts, *operands, forms=forms)
+        # A value of constants alone is computed where it is made, so the program and a declaration hold one
+        # constant (a mean of zeros, a mask of iotas) however each built it: of the equations such a constant
+        # is built from (`FOLDED`), on this host, never one that places a program on a mesh, which binds as
+        # traced. An equation over a traced value stays traced; the constants its normal form builds beside
+        # it (a broadcast divisor) are computed.
+        traced = any(isinstance(value, jax_core.Tracer) for value in operands)
+        if not traced and _admitted(equation.primitive, operands):
+            folded = _folded(equation, operands)
             if folded is not None:
-                outputs = folded
-            else:
-                # A value this host cannot compute (one it cannot read whole, a key) stays an equation.
-                with jax.ensure_compile_time_eval() if traced else contextlib.nullcontext():
-                    outputs = (_unit_round_trip(equation, operands, squeezed)
-                               or _erased(equation, operands, widened, laid, squeezed, entrywise_of)
-                               or _normal(equation, operands, widened, laid, entrywise_of))
-        env.update(zip(equation.outvars, outputs, strict=True))
-    return [read(atom) for atom in jaxpr.outvars]
+                return folded
+        # A value this host cannot compute (one it cannot read whole, a key) stays an equation.
+        with jax.ensure_compile_time_eval() if traced else contextlib.nullcontext():
+            return (_unit_round_trip(equation, operands, squeezed)
+                    or _erased(equation, operands, widened, laid, squeezed, entrywise_of)
+                    or _normal(equation, operands, widened, laid, entrywise_of))
+
+    return interpreted(jaxpr, consts, values, normalized)
 
 
 def stated_primitive(equation: jcore.JaxprEqn) -> jcore.Primitive | None:
@@ -201,8 +193,8 @@ a program placed on a mesh among them, whose eager run needs devices a trace has
 def _admitted(primitive: jcore.Primitive, operands: list) -> bool:
     """Whether `_evaluated` computes `primitive` over constant `operands` where they are made: over scalars,
     each arithmetic the shared fold computes (`dew.nn.programs.SCALAR_FOLDED`: a shift, a remainder and an XOR
-    among them, so `1 << 2` is the literal `4` it computes, where a list of its own kept it an equation: base
-    review bb25f261d's F2); over arrays, those a mask, a divisor or a table is built from (`FOLDED`)."""
+    among them, so `1 << 2` is the literal `4` it computes, where a list of its own kept it an equation);
+    over arrays, those a mask, a divisor or a table is built from (`FOLDED`)."""
     if primitive in SCALAR_FOLDED and not any(map(np.ndim, operands)):
         return True
     return primitive in FOLDED
@@ -280,12 +272,12 @@ def _normal_arith(equation: jcore.JaxprEqn, operands: list, widened: _Made,
             if any(jnp.shape(value) == shape for value in scalars):
                 return _normal(equation, scalars, widened, laid, entrywise_of)
     if primitive is jax.lax.dot_general_p:
-        return [equation.primitive.bind(*operands, **_stated(equation.params, operands))]
+        return bound(equation, operands, _stated(equation.params, operands))
     out = aval(equation.outvars[0]).dtype if len(equation.outvars) == 1 else None
     if (primitive in ROUNDED_ONCE and out in NARROW
             and all(jnp.result_type(value) == out for value in operands)):
         wide = [_converted(value, jnp.float32, widened) for value in operands]
-        return [_converted(equation.primitive.bind(*wide, **equation.params), out, widened)]
+        return [_converted(bound(equation, wide)[0], out, widened)]
     return None
 
 
@@ -418,7 +410,7 @@ def _erased(equation: jcore.JaxprEqn, operands: list, widened: _Made, laid: _Mad
                  for value in operands]
     # Its erased value's type, its sharding's spec of that value's rank (an Explicit mesh's: the whole
     # result's spec on it raised).
-    core = jax.eval_shape(lambda *values: equation.primitive.bind(*values, **params), *inner)
+    core = jax.eval_shape(lambda *values: bound(equation, values, params)[0], *inner)
     inner_equation = equation.replace(params=params, outvars=[jcore.Var(out.update(shape=core.shape,
                                                                                   sharding=core.sharding))])
     core = _normal(inner_equation, inner, widened, laid, entrywise_of)[0]
@@ -527,7 +519,7 @@ def _laid(equation: jcore.JaxprEqn, value, laid: _Made):
         ordered = equation.params.get("dimensions") is None
         dimensions = _unit_axes(jnp.shape(value), shape) if ordered else None
         if dimensions is None:
-            return equation.primitive.bind(value, **equation.params)
+            return bound(equation, [value])[0]
     else:
         dimensions = tuple(equation.params["broadcast_dimensions"])
     out = aval(equation.outvars[0])
@@ -592,7 +584,7 @@ def _push_transpose(value, perm: tuple[int, ...], inv: tuple[int, ...],
         return made
     inner_eqn, inner_ops = entrywise_of[value]
     pushed = [_push_transpose(op, perm, inv, widened, laid, entrywise_of, memo) for op in inner_ops]
-    core = jax.eval_shape(lambda *vs: inner_eqn.primitive.bind(*vs, **inner_eqn.params), *pushed)
+    core = jax.eval_shape(lambda *vs: bound(inner_eqn, vs)[0], *pushed)
     rebuilt = inner_eqn.replace(outvars=[jcore.Var(aval(inner_eqn.outvars[0]).update(
         shape=core.shape, sharding=core.sharding))])
     made = _normal(rebuilt, pushed, widened, laid, entrywise_of)[0]

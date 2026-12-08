@@ -130,7 +130,7 @@ def _split_value(x: jax.Array) -> tuple[jax.Array, jax.Array]:
     read from its bits (`float_bits.raw_fields`), its fraction field (a normal float of the format, exactly)
     times the least subnormal's power, so its exponent lies beneath the least normal's (within its format's
     `reach`) and a process whose float arithmetic flushes a subnormal operand (XLA's CPU) keeps its value
-    (outputs `2^-127` and `2^-125` merged to `2^-126`, the first dropped, the merge P0's head review, F2); a
+    (outputs `2^-127` and `2^-125` merged to `2^-126`, the first dropped); a
     zero's +0 at exponent 0, and a non-finite value its own significand. Only `frexp`, a bitcast and integer
     shifts and masks, which every lowering of the construct's operations takes (a Triton kernel's,
     `merged`)."""
@@ -168,8 +168,7 @@ class _Primitive(core.Primitive):
     """A primitive of the construct's (`primitive`), its parameters each a value (`_valued`), held at bind:
     JAX keys an eager call's compiled program and a trace's caches on a primitive's parameters, so a
     parameter made fresh at each call (a partial of the call's own state) compiles every call again and
-    holds every executable (eager merges measured 2026-11-16: 8 MiB and 5.6 s a call, armada's
-    containers killed at 12 GiB)."""
+    holds every executable (eager merges grew without bound, until CI's containers ran out of memory)."""
 
     def bind(self, *arguments, **parameters):
         made = [name for name, parameter in parameters.items() if not _valued(parameter)]
@@ -221,8 +220,8 @@ def _alike(value: Callable) -> Callable:
     vary along every manual axis (`jax.shard_map`'s) any of them varies along (`jax.lax.pcast`), as JAX's own
     operations do before they compute, so the operations its computation binds see operands that vary
     alike, as its result type states (`varying`). Under `shard_map`, a quotient of a replicated value by
-    each device's own was refused as it lowered (the merge P0's base review 8, F1: "div requires varying
-    manual axes to match"); outside one, every operand varies along none, and nothing changes. The union is
+    each device's own was refused as it lowered ("div requires varying manual axes to match"); outside
+    one, every operand varies along none, and nothing changes. The union is
     `dew.nn.sharding`'s, as every value's that varies alike (`varied_alike`, row 10571)."""
     def computed(*operands, **params):
         held = varied_alike(operands)
@@ -423,8 +422,8 @@ def entrywise(x, *others, integers=()):
     """An entrywise operation's result type over operands of `x`'s rank (`applied_p`'s), float operands
     `others` and integer ones `integers` (an exponent): their broadcast shape (a batch leaves an operand it
     does not map of unit axes, `batching.defbroadcasting`), `x`'s dtype, sharding and memory, varying along
-    every manual axis any operand varies along, an exponent's among them (`varying`: the merge P0's base
-    review 9, F1, a product of replicated values by each device's own exponent typed as replicated), weak
+    every manual axis any operand varies along, an exponent's among them (`varying`: a product of
+    replicated values by each device's own exponent was typed as replicated), weak
     where every float operand is, as JAX's own entrywise operations type theirs."""
     typed = x.update(shape=jnp.broadcast_shapes(*(operand.shape for operand in (x, *others, *integers))),
                      weak_type=all(operand.weak_type for operand in (x, *others)))
@@ -435,7 +434,7 @@ def varying(typed, *read):
     """`typed`, a result's type, varying along every manual axis (`jax.shard_map`'s) any operand it `read`s
     varies along: as JAX's own operations make an operand that does not vary vary before they compute
     (`pvary`), the value of an operation of the construct's own varies along their union, which its type
-    states (the merge P0's base review 8, F1: a merge's result typed by its outputs alone dropped its totals'
+    states (a merge's result typed by its outputs alone dropped its totals'
     varying axis, and a scan carrying it was refused). A result typed by an operand of no mesh (a constant its
     program closes over) takes the mesh its varying operands lie on, as JAX's own operations read their
     operands' one mesh."""

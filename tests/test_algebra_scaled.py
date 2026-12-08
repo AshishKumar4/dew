@@ -1,10 +1,10 @@
 """The scaled value and the convex mean over it (docs/design/algebra.md §6.12), by what each holds exactly:
 the construct's arithmetic lands the float the reals' result is where its intermediates pass fp32's range; the
-merge of finished states at fp32's edges (the cases of the five review rounds)
-stays within its outputs' hull and finite where its value is, keeps what exactly
-opposite terms leave, and its second derivative is the law's own, jitted and op by op. Its accuracy against
-float64 is held through the gate (check 1: the finished merge's cells of tests/test_attention_algebra.py) and
-every order's finiteness by its contract (tests/test_contracts_algebra.py)."""
+merge of finished states at fp32's edges stays within its outputs' hull and finite where its value is, keeps
+what exactly opposite terms leave, and its second derivative is the law's own, jitted and op by op. Its
+accuracy against float64 is held through the gate (check 1: the finished merge's cells of
+tests/test_attention_algebra.py) and every order's finiteness by its contract
+(tests/test_contracts_algebra.py)."""
 
 import functools
 
@@ -111,7 +111,7 @@ def test_the_derivatives_of_the_merges_gradient_are_the_laws(case, way):
     reverse and reverse over reverse, the law's (`merged_p`, its derivative and its terms' primitives of
     their own, which a reverse pass keeps): at a zero gap 1/4 where a reverse pass that inlined the
     derivative's primal differentiated its frexp to 2; a state of no mass moved by its own total and gap
-    (-1, and the Hessian's product 1 and 3); a subnormal gap finite (train 943's review)."""
+    (-1, and the Hessian's product 1 and 3); a subnormal gap finite."""
     outputs, totals, along_outputs, along_masses, mixed, hessian = (np.asarray(x, np.float32)
                                                                     for x in GRADIENTS[case])
     along_o, forward, reverse = (np.asarray(x) for x in _ways(
@@ -142,8 +142,7 @@ def _state(axis: int):
 def test_a_float64_merge_keeps_what_float64_holds(way):
     """A merge of float64 states (a truth's) sums its terms placed beneath float64's largest power, not
     float32's: outputs 2^900, -2^900 and 2^-900 at unit totals and one anchor merge to 2^-900 / 3, bit for
-    bit, which a sum placed by float32's range shifted beneath float64's least, to zero (the law's
-    review)."""
+    bit, which a sum placed by float32's range shifted beneath float64's least, to zero."""
     with jax.enable_x64(new_val=True):
         outputs = np.asarray([[2.0 ** 900], [-(2.0 ** 900)], [2.0 ** -900]])
         merged = _ways(_merge, "a float64 merge")[way](outputs, np.ones(3), np.zeros(3))

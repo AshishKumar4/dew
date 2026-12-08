@@ -365,7 +365,7 @@ class Verdict(NamedTuple):
 def verdict(name: str, width: int) -> Verdict:
     """The oracle's verdict `name` as `keep_verdict` wrote it, its optimum and its `width` variables' values,
     and whether a file its read found was refused: all of one read, so a verdict another process keeps after
-    it found none never reads as refused (row 15830's review)."""
+    it found none never reads as refused (row 15830)."""
     try:
         with open(_verdict_path(name), "rb") as file:
             text = file.read()
@@ -494,7 +494,7 @@ class _Writer:
             return ["f", terms.real(argument).hex()]
         if (axes := get_callable_args(argument, Vec[i64])) is not None:
             # egglog writes a vector typed or not, each a term of its own: kept as written, told by its
-            # declaration (its text is black's formatting of it, 3% of a cold derivation's seconds).
+            # declaration (its text is black's formatting of it, dear across a cold derivation).
             typed = terms.key(argument) == terms.key(Vec[i64](*axes))
             return ["v" if typed else "u", [self._argument(axis) for axis in axes]]
         raise Unstated(f"an argument of no stored kind: {str(argument)[:80]}")
