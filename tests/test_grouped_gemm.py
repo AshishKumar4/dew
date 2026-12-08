@@ -381,7 +381,7 @@ def test_tritons_tile_counts_every_stage_where_its_mma_reads_shared_memory_async
     """Pallas Triton's pipeline holds all its stages where the MMA reads shared memory asynchronously
     (Hopper's wgmma, Blackwell's tcgen05), so the dense fp32 product of the exact-sums cell (64 rows, depth
     4096, 128 columns, at the highest precision) derives a tile whose `stages` steps fit the device's shared
-    memory: a B200 refused 262,160 bytes for the tile counted at `stages - 1` (row 4449)."""
+    memory: a B200 refused the tile counted at `stages - 1` (row 4449)."""
     launch = grouped_triton.Gmm()
     f32 = functools.partial(jax.ShapeDtypeStruct, dtype=jnp.float32)
     with generation.assumed(generation_name):

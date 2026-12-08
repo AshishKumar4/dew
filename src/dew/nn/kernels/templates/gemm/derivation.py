@@ -379,22 +379,27 @@ def _ring_staged(tile: Tiles, layout: mosaic.Family, outputs: tuple, *, candidat
 def _best_width(widths: list[tuple[int, int]], held_tile: Callable, side: int, *,
                 price_of: Callable, walked: bool = False) -> tuple[Tiles | None, bool]:
     """Pick the least-priced busy tile across `widths` under the shared cost model (`_tile_cost`), or the
-    first balanced busy tile where the target states no tensor rate; balanced where it is the widest width's
-    tile at its balanced rows or, priced by the launch's walk (`walked`), one whose walk prices less than that
-    tile's (a narrower tile filling the waves the widest leaves short)."""
+    first balanced busy tile where the target states no tensor rate; balanced where it is the widest held
+    width's tile at its balanced rows or, priced by the launch's walk (`walked`), one whose walk prices less
+    than that tile's (a narrower tile filling the waves the widest leaves short). The widest held width is
+    the widest the call's tile takes at all, not the widest its registers hold: an exactly summed tcgen05
+    call's turns and running sums take three times its columns of tensor memory, so 128 columns, not the
+    256 its accumulator area holds (row 15674: its 128-column tile read as unbalanced, a narrower one at
+    more programs taken)."""
     busy_at, fallback = None, None
     best: tuple[tuple[float, float], Tiles] | None = None
-    balanced_price = None
+    balanced_price, widest = None, None
     for block_n, held_rows in widths:
         tile, staged = held_tile(block_n, held_rows)
+        widest = block_n if widest is None and tile is not None else widest
         if tile is not None and staged:
             price = price_of(tile)
             if price is None:
                 if tile.block_m >= min(held_rows, side):
-                    return tile, block_n == widths[0][0]
+                    return tile, block_n == widest
                 busy_at = busy_at or tile
                 continue
-            if block_n == widths[0][0] and tile.block_m >= min(held_rows, side):
+            if block_n == widest and tile.block_m >= min(held_rows, side):
                 balanced_price = price
             if best is None or price < best[0]:
                 best = (price, tile)
