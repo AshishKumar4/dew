@@ -1784,7 +1784,7 @@ class Transport[Allocated, Opened](abc.ABC):
     def streams(self, blocks: dict, stages: int, consumers: int,
                 multicast: tuple[str, ...] = (), swizzles: dict[str, int] | None = None,
                 copies: dict[str, int] | None = None, gathered: tuple[str, ...] = (),
-                joined: tuple[str, ...] = ()) -> Allocated:
+                joined: tuple[str, ...] = (), depths: dict[str, int] | None = None) -> Allocated:
         """The scoped allocations of a stream of each `blocks[name]` `(shape, dtype)` in `stages` slots read
         by `consumers` (`opened` once scoped), each stream `multicast` names one the programs of a cluster
         share, loaded once between them (`kernel`'s `cluster`), each `swizzles` names staged at its swizzle
@@ -1793,7 +1793,7 @@ class Transport[Allocated, Opened](abc.ABC):
         family that gathers rows alone, `gathers_rows`), and the streams `joined` names one barrier pair
         between them where a family's producer loads them by TMA a step at a time (`rings.joined`: sm90's);
         a family loading otherwise (cp.async's, a TPU's DMAs, tcgen05's rings its products release) holds a
-        pair a stream."""
+        pair a stream; a stream `depths` names in that many slots instead (sm90's, else `rings.one_depth`)."""
 
     @abc.abstractmethod
     def opened(self, allocated: Allocated, views: dict | None = None) -> Opened:
