@@ -5,13 +5,16 @@ Bindings, shape buckets and cache pause/gather are Dew policies; Transformers or
 
 import functools
 from dataclasses import replace
+from pathlib import Path
 
 import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
 import torch
-from model_support import decoder
+from arm_arithmetic import summed_as_run
+from model_support import decoder, float64_twin
+from reference_error import as_given, assert_as_exact, widened
 from transformers.generation.logits_process import (
     EpsilonLogitsWarper,
     MinPLogitsWarper,
@@ -23,6 +26,7 @@ from transformers.generation.logits_process import (
 )
 
 from dew.inference import TextGeneration, tasks
+from dew.interop.pretrained import PretrainedDecoder
 from dew.nn.inputs import ModelInputs
 from dew.sampling import Sampling
 from dew.sampling.text import generate
@@ -50,7 +54,9 @@ def ramp(width):
 
 
 def warped(logits, sampling):
-    scores = torch.FloatTensor(np.asarray(logits).copy())
+    """`sampling`'s filtered log probabilities of `logits` as transformers 5.16.1's warpers filter them, in
+    temperature/top-k/top-p/min-p order, in the logits' own dtype."""
+    scores = torch.from_numpy(np.asarray(logits).copy())
     inputs = torch.LongTensor(np.zeros((scores.shape[0], 1), dtype=np.int64))
     scores = TemperatureLogitsWarper(sampling.temperature)(inputs, scores)
     if sampling.top_k is not None:
@@ -82,45 +88,80 @@ def source_warped(prefix, logits) -> np.ndarray:
     return scores.log_softmax(-1).numpy()
 
 
-@pytest.mark.parametrize("sampling", [
-    Sampling(temperature=0.7, top_p=0.6),
-    Sampling(temperature=1.3, min_p=0.4),
-    Sampling(temperature=0.8, top_k=9, top_p=0.8, min_p=0.35),
-    None,
-])
-def test_cached_generation_records_the_transformers_filtered_distribution(task, sampling):
-    """Transformers 5.16.1 filters in temperature/top-k/top-p/min-p order.
-    The selected action's raw and filtered log probabilities agree to 3e-6.
-    None is a source whose generation config names controls beyond the
-    common ones (`SOURCE_CHAIN`): it draws from its own chain
-    (`PretrainedDecoder.text_generation`) as transformers' chain built from
-    that config filters (`source_warped`), every draw in its support
-    (row 4410).
-    """
-    from pathlib import Path
+POLICIES = {"top-p": Sampling(temperature=0.7, top_p=0.6), "min-p": Sampling(temperature=1.3, min_p=0.4),
+            "chained": Sampling(temperature=0.8, top_k=9, top_p=0.8, min_p=0.35), "source": None}
+"""The policies a cached generation draws by: three of `Sampling`'s, and a source's own chain
+(`SOURCE_CHAIN`, None)."""
+POLICY_SEEDS = {"top-p": 16, "min-p": 32, "chained": 64, "source": 16}
+"""Each policy's declared draws of prompts and keys for check 1 of the likelihoods its generation records,
+sized by `seeds_for` paired with the recorded arm on an AMD host."""
+STEPS = 4
+"""The tokens each draw generates after its prompt of two."""
 
-    from dew.interop.pretrained import PretrainedDecoder
 
-    inputs = jnp.array([[1, 2], [4, 5]])
-    if sampling is None:
-        source = PretrainedDecoder(task.model, task.variables, None, {}, Path("."), {},
-                                   generation_config=SOURCE_CHAIN)
-        generation = source.text_generation()
-    else:
-        generation = functools.partial(task, sampling=sampling)
-    actual = generation(inputs, 4, key=jax.random.key(1))
-    for step in range(4):
-        prefix = actual.tokens[:, :2 + step]
-        logits = task.model.apply(task.variables, prefix)[:, -1]
-        filtered = source_warped(prefix, logits) if sampling is None else warped(logits, sampling)
-        selected = np.asarray(actual.tokens[:, 2 + step])
-        expected = filtered[np.arange(2), selected]
-        assert np.all(np.isfinite(expected))
-        np.testing.assert_allclose(actual.behavior_log_probs[:, step], expected, atol=3e-6, rtol=0)
-        raw = torch.tensor(np.asarray(logits).copy()).log_softmax(-1).numpy()[np.arange(2), selected]
-        np.testing.assert_allclose(actual.raw_log_probs[:, step], raw, atol=3e-6, rtol=0)
-    repeated = generation(inputs, 4, key=jax.random.key(1))
-    np.testing.assert_array_equal(repeated.tokens, actual.tokens)
+def recorded(generation, vocab: int):
+    """`generation`'s draw and its arm (check 1): eight prompts of two ids drawn below `vocab` and a key,
+    beside the tokens `generation` draws from them over `STEPS` steps, drawn in the arithmetic the arm replays
+    them in (`summed_as_run`); the arm, the raw and filtered likelihoods the generation records of those
+    tokens, drawn again bit for bit."""
+    def draw(seed):
+        prompt = np.random.default_rng([4410, seed]).integers(1, vocab, (8, 2)).astype(np.int32)
+        key = np.asarray(jax.random.key_data(jax.random.key(seed)))
+        with summed_as_run():
+            tokens = np.asarray(generation(prompt, STEPS, key=jax.random.wrap_key_data(key)).tokens)
+        return prompt, key, tokens
+
+    @as_given
+    def run(prompt, key, tokens):
+        result = generation(prompt, STEPS, key=jax.random.wrap_key_data(key))
+        np.testing.assert_array_equal(result.tokens, tokens)
+        return {"behavior": result.behavior_log_probs, "raw": result.raw_log_probs}
+    return draw, run
+
+
+def scored(model, variables, filtered, *, wide: bool = False):
+    """Each drawn token's raw and filtered log probability (`filtered(prefix, logits)`, transformers' chain),
+    from a full forward over its prompt and the tokens drawn before it, a forward a step at the width that
+    step reads: in fp32, or `wide` the decoder's float64 twin over its variables widened, the filtering in
+    float64 too, the truth."""
+    if wide:
+        with jax.enable_x64(new_val=True):
+            model, variables = float64_twin(model), widened(variables)
+    forward = jax.jit(model.apply)
+
+    @as_given
+    def run(prompt, _key, tokens):
+        rows, found = np.arange(len(tokens)), {"behavior": [], "raw": []}
+        for step in range(STEPS):
+            prefix, selected = tokens[:, :prompt.shape[1] + step], tokens[:, prompt.shape[1] + step]
+            with jax.enable_x64(new_val=wide):
+                logits = np.asarray(forward(variables, jnp.asarray(prefix))[:, -1])
+            found["behavior"].append(filtered(prefix, logits)[rows, selected])
+            found["raw"].append(torch.from_numpy(logits).log_softmax(-1).numpy()[rows, selected])
+        return {name: np.stack(values, axis=1) for name, values in found.items()}
+    return run
+
+
+@pytest.mark.parametrize("policy", sorted(POLICIES))
+def test_cached_generation_records_the_transformers_filtered_distribution(task, policy):
+    """A cached generation records each drawn token's raw and filtered log probability on par with
+    transformers' chain over full forwards (check 1, from the decoder's float64 twin filtered in float64),
+    over drawn prompts and keys: transformers 5.16.1 filters in temperature/top-k/top-p/min-p order. The
+    source is one whose generation config names controls beyond the common ones (`SOURCE_CHAIN`): it draws
+    from its own chain (`PretrainedDecoder.text_generation`) as transformers' chain built from that config
+    filters (`source_warped`), every draw in its support (row 4410)."""
+    sampling = POLICIES[policy]
+    generation = (functools.partial(task, sampling=sampling) if sampling is not None else
+                  PretrainedDecoder(task.model, task.variables, None, {}, Path("."), {},
+                                    generation_config=SOURCE_CHAIN).text_generation())
+
+    def filtered(prefix, logits):
+        return source_warped(prefix, logits) if sampling is None else warped(logits, sampling)
+
+    draw, ours = recorded(generation, task.model.vocab_size)
+    assert_as_exact(ours, scored(task.model, task.variables, filtered), draw,
+                    f"a cached generation's {policy} likelihoods", seeds=POLICY_SEEDS[policy],
+                    truth_fn=scored(task.model, task.variables, filtered, wide=True))
 
 
 def test_a_source_binds_a_chain_only_for_controls_its_policy_lacks(task):
@@ -128,13 +169,9 @@ def test_a_source_binds_a_chain_only_for_controls_its_policy_lacks(task):
     policy does not carry (epsilon sampling) binds the complete chain,
     built in the reference's order with the policy's own transforms in it.
     An explicit policy replaces both, while the row count stays the source's."""
-    from pathlib import Path
-
-    from dew.interop.pretrained import PretrainedDecoder
-
     source = PretrainedDecoder(task.model, task.variables, None, {}, Path("."), {},
-                        generation_config={"do_sample": True, "temperature": 0.7, "top_p": 0.4,
-                                           "min_p": 0.1, "num_return_sequences": 2})
+                               generation_config={"do_sample": True, "temperature": 0.7, "top_p": 0.4,
+                                                  "min_p": 0.1, "num_return_sequences": 2})
     altered = replace(source, generation_config={**source.generation_config,
                                                  "repetition_penalty": 2.0, "typical_p": 0.9})
     bound = altered.text_generation()

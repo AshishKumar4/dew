@@ -443,11 +443,17 @@ def remote_code_site(source, site: str, *, wide: bool = False) -> Callable[[dict
 
 
 def prediction_logits(model, variables, tokens):
-    """A causal transformer's multi-token prediction logits for `tokens`: its prediction depth's first, read
-    from the depth's own input (`CausalTransformer.hidden_and_mtp_inputs`: the final states, or DeepSeek
-    V4's uncollapsed streams) by `CausalTransformer.mtp_logits`."""
-    _, inputs = model.apply(variables, tokens, method=CausalTransformer.hidden_and_mtp_inputs)
-    return model.apply(variables, inputs, tokens, method=CausalTransformer.mtp_logits)[0]
+    """A causal transformer's multi-token prediction logits for `tokens` under `variables` (`predicted`)."""
+    return model.apply(variables, tokens, method=predicted)
+
+
+def predicted(model: CausalTransformer, tokens):
+    """Within a bound causal transformer's own apply, its multi-token prediction logits for `tokens`: its
+    prediction depth's first, read from the depth's own input (`CausalTransformer.hidden_and_mtp_inputs`:
+    the final states, or DeepSeek V4's uncollapsed streams) by `CausalTransformer.mtp_logits`; the method a
+    capture of the trunk's and the depth's selections runs (`interop_support.clearing_selections`)."""
+    _, inputs = model.hidden_and_mtp_inputs(tokens)
+    return model.mtp_logits(inputs, tokens)[0]
 
 
 def stepped_decode(model, variables, ids):

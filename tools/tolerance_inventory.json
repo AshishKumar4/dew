@@ -53,10 +53,6 @@
    "comparisons": 2,
    "lane": "Training"
   },
-  "tests/test_decoder_export.py": {
-   "comparisons": 2,
-   "lane": "Models, Serving & RL"
-  },
   "tests/test_decoding_components.py": {
    "comparisons": 1,
    "lane": "Training"
@@ -82,19 +78,11 @@
    "lane": "Accuracy Gate"
   },
   "tests/test_hf_decoder_moe.py": {
-   "comparisons": 3,
+   "comparisons": 1,
    "lane": "Models, Serving & RL"
   },
   "tests/test_hf_decoders.py": {
    "comparisons": 1,
-   "lane": "Models, Serving & RL"
-  },
-  "tests/test_host_training.py": {
-   "comparisons": 2,
-   "lane": "Models, Serving & RL"
-  },
-  "tests/test_inference_sampling.py": {
-   "comparisons": 2,
    "lane": "Models, Serving & RL"
   },
   "tests/test_lora.py": {
@@ -151,10 +139,6 @@
   },
   "tests/test_vae_16ch.py": {
    "comparisons": 1,
-   "lane": "Models, Serving & RL"
-  },
-  "tests/test_wrappers.py": {
-   "comparisons": 2,
    "lane": "Models, Serving & RL"
   },
   "tools/benchmark_depthwise.py": {

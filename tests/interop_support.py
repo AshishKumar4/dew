@@ -503,19 +503,20 @@ def nvfp4_qdq_case(kind: str) -> tuple[Path, dict[str, np.ndarray]]:
 
 
 def clearing_selections(loaded, draw, label: str, *, stable: bool = True, tries: int = 64,
-                        margin: float | None = None):
+                        margin: float | None = None, method=None):
     """`draw`, for a decoder that selects discontinuously (a mixture's routing, a lightning indexer's
     top-k, Gemma 3n's gaussian top-k), redrawn until its selections clear `margin` (float32 runs'
     `selection_margins.MARGIN` where None), so the narrow runs and the float64 run select alike
-    (`selection_margins.clearing`, at most `tries` draws a seed); `draw` itself otherwise. A selection the
-    compared runs could break a tie of differently clears none where one of them is not `stable` (torch's
-    `topk`, `selection_margins.margin`)."""
+    (`selection_margins.clearing`, at most `tries` draws a seed); `draw` itself otherwise. The selections
+    are its forward's, or those of its `method` of the draw's ids (a prediction depth's over its trunk's,
+    `model_support.predicted`). A selection the compared runs could break a tie of differently clears none
+    where one of them is not `stable` (torch's `topk`, `selection_margins.margin`)."""
     import jax.numpy as jnp
     import selection_margins
 
     if not selection_margins.selects(loaded.model_config):
         return draw
-    captured = selection_margins.capture(loaded.model)
+    captured = selection_margins.capture(loaded.model, method)
     least = selection_margins.MARGIN if margin is None else margin
 
     # A float64 model selects in float64, under x64 (outside it its float64 would be float32).
