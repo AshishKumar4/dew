@@ -35,7 +35,7 @@ def derived(layouts: tuple, *, rows: int, depth: int | None, width: int, dtype, 
             units: tuple[int, int, int] = (1, 1, 1), dense: bool = False,
             programs: int | None = None, outputs: tuple = (), hooked: bool = False,
             operands: Callable | None = None, walked_rows: int | None = None,
-            walk: Callable | None = None, depth_major: bool = False) -> Tiles | None:
+            walk: Callable | None = None, narrower: bool = False) -> Tiles | None:
     """The one tile a GEMM mainloop runs on an instruction family's `layouts` (`bundles.layouts`, its bundles
     in preference order, which share its facts but their loaders and registers) for a call whose output has
     `rows` rows (a group's, on average, where `grouped`: a product's rows split among its groups) and `width`
@@ -55,7 +55,7 @@ def derived(layouts: tuple, *, rows: int, depth: int | None, width: int, dtype, 
     launch's operands' bytes and decoded forms its tiles are priced by (`_tile_cost`), else `dtype`'s;
     `walked_rows`, the rows its launch walks where fewer than `rows` (`linear_ce`'s), which its band reads;
     `walk(tile)`, a dense call's walk's seconds (`pricing.SplitWalk`), ranks a ping-pong family's tiles alone,
-    a depth-major matrix's (`depth_major`: an input gradient's) at staged widths too (`_derived_columns`).
+    at staged widths too where the launch stages them whole (`narrower`, `_derived_columns`).
 
     - Layout: at each shape and step, the first layout whose planner holds it (`resources.placed`): a
       producer's where its consumers' registers hold the tile, else one whose first consumer issues the
@@ -107,7 +107,7 @@ def derived(layouts: tuple, *, rows: int, depth: int | None, width: int, dtype, 
     # The facts the layouts share (their instruction family's); each layout's registers bound the shapes.
     family = layouts[0]
     walk = walk if any(layout.takes_pingpong for layout in layouts) else None  # mma.sync's: row 15790
-    columns = _derived_columns(family, width, dtype, units[1], staged=walk is not None and depth_major)
+    columns = _derived_columns(family, width, dtype, units[1], staged=walk is not None and narrower)
     steps = _steps(family, depths, depth, dtype, units[2])
     if not steps:
         return None  # no step the call's depth takes, so no tile (a 64-deep NVFP4 product on tcgen05's 256)
@@ -217,8 +217,9 @@ def _derived_columns(family: mosaic.Family, width: int, dtype, unit_of_call: int
     A100's 160-wide forward tiles, staged at a 64-byte swizzle, ran slower than its 128-wide ones where the
     reads favoured them); a narrower call (a swapped decode product's few rows) at its column unit; each a
     whole number of the call's own unit (`unit_of_call`, its side vectors'). `staged`, where the launch's
-    walk ranks the widths (`derived`'s `walk`) of a right operand whose blocks lie depth-major (`derived`'s
-    `depth_major`: each block's swizzle along its depth, which no width narrows), the widths its family
+    walk ranks the widths (`derived`'s `walk`) of a right operand it stages at any of them whole (`derived`'s
+    `narrower`: blocks lying depth-major, each block's swizzle along its depth, which no width narrows; a
+    Hopper kernel gradient's cotangent in parts, `allocations.cotangent_parts`), the widths its family
     stages at a narrower step besides (`Family.staged_column_unit`): a GH200's input gradient into 2,560
     columns at 160, two 64 x 160 accumulators a consumer and 256 rows a tile. A width an odd number of the
     widest swizzle's rows, on a family whose products read registers (`Issuer.operands_in_registers`, its

@@ -539,15 +539,15 @@ def _tgmm_finished(wg, tile: tuple, summed, store, *, active, family: mosaic.Fam
 def _tgmm_allocated(family: mosaic.Family, tiles: Tiles, operands: tuple, prologue: tuple, *, out_dtype,
                     m: int, interpret: bool, unstaged: bool, k_major: bool, plain: bool,
                     scaled: bool) -> tuple:
-    """Dew: a streamed `tgmm`'s allocations (`tgmm_allocations`) and its cotangent's column parts (`_parts`,
-    None where staged whole): parts where its stages are read as loaded (`unstaged`) in its columns' order
-    and its walk is otherwise `plain` (summed by the tensor cores, unscaled, stored once each, no cotangents
-    beside), its operands ungathered. `operands` its rows', cotangent's and gather tables, `prologue` its
-    operands and axes."""
+    """Dew: a streamed `tgmm`'s allocations (`tgmm_allocations`) and its cotangent's column parts
+    (`staged_parts`, None where staged whole): parts where its stages are read as loaded (`unstaged`) in its
+    columns' order and its walk is otherwise `plain` (summed by the tensor cores, unscaled, stored once
+    each, no cotangents beside), its operands ungathered. `operands` its rows', cotangent's and gather
+    tables, `prologue` its operands and axes."""
     lhs, rhs, tables = operands[0], operands[1], tuple(operands[2:])
     prologue_operands, prologue_axes = prologue
-    parts = _parts(family, tiles, rhs.dtype, plain=plain and unstaged and not k_major
-                   and all(table is None for table in tables))
+    parts = staged_parts(family, tiles, rhs.dtype, plain=plain and unstaged and not k_major
+                         and all(table is None for table in tables))
     return tgmm_allocations(tiles, family, lhs_dtype=lhs.dtype, rhs_dtype=rhs.dtype,
                             gathered=tuple(table is not None for table in tables), interpret=interpret,
                             prologue_axes=prologue_axes, unstaged=unstaged,
@@ -556,15 +556,22 @@ def _tgmm_allocated(family: mosaic.Family, tiles: Tiles, operands: tuple, prolog
                             parts=parts), parts
 
 
-def _parts(family: mosaic.Family, tiles: Tiles, dtype, *, plain: bool) -> tuple[int, int] | None:
+def staged_parts(family: mosaic.Family, tiles: Tiles, dtype, *, plain: bool) -> tuple[int, int] | None:
     """Dew: the column parts a `tgmm` tile stages its cotangent in (`cotangent_parts`), where it is `plain`
     (its stages read as loaded, summed by the tensor cores, stored once each, ungathered: the one walk whose
     step is a product a part) and its output's chunks divide each part (`stores.staged_chunks`' `within`
-    stores a part from its first chunk on); None where it stages it whole."""
+    stores a part from its first chunk on; `chunked`, the staging that does); None where it stages it
+    whole. The launch's planner reads it too (`grouped_mosaic.MosaicTgmm._parts`)."""
     parts = cotangent_parts(family, tiles.block_n, dtype) if plain else None
     if parts is None or tiles.staging is None or any(part % tiles.staging[0] for part in parts):
         return None
     return parts
+
+
+def chunked(parts: tuple[int, int], buffers: int = 2) -> tuple[int, int]:
+    """Dew: an output staging (`Tiles.staging`) whose chunks divide each of a tile's column `parts`
+    (`staged_parts`): their greatest common width a chunk, in `buffers` buffers."""
+    return math.gcd(*parts), buffers
 
 
 def ragged_rows(m: int, *, prologue, k_major: bool) -> bool:

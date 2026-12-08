@@ -366,6 +366,12 @@ class _Mosaic(tiling.TilesTemplate, _GroupedLaunch[tiling.Tiles]):
         """Whether the matrix's blocks lie transposed, `[width, depth]` (`trans_rhs`)."""
         return bool(ba.arguments.get('trans_rhs'))
 
+    def _stages_narrower(self, ba) -> bool:
+        """Whether the launch stages its right operand's narrower widths whole (`derivation.derived`'s
+        `narrower`): a matrix whose blocks lie depth-major (`_matrix_transposed`), each block's swizzle along
+        its depth."""
+        return self._matrix_transposed(ba)
+
     def _fp8(self, ba, dtype, family: mosaic.Family) -> bool:
         """Whether an FP8 call (`product_modes.eight`) runs here: a forward product on warpgroup MMA, its
         matrix streamed K-major (`_streamed_matrix`: as Hopper's FP8 tensor cores read both operands), with
@@ -673,7 +679,7 @@ class _Mosaic(tiling.TilesTemplate, _GroupedLaunch[tiling.Tiles]):
                                       hooked=(hooks.column_local(ba.arguments['hooks'].epilogue)
                                               and not ba.arguments['hooks'].out_forms),
                                       operands=self._priced_operands(ba) if operands is None else operands,
-                                      walk=quoted, depth_major=self._matrix_transposed(ba))
+                                      walk=quoted, narrower=self._stages_narrower(ba))
             if tile is not None:
                 return formed(tile)
         return None
@@ -1915,7 +1921,79 @@ class MosaicTgmm(_Mosaic):
         # A dense walk whose last wave leaves a multiprocessor idle: the least walk of its smaller tiles'
         # that fill them (`_filling`).
         smaller = self._filling(ba, target, tile, lambda admits: self._split_tile(ba, target, admits))
-        return min((tile, *smaller), key=lambda each: self._walk_seconds(ba, each, target))
+        # Where the derived tile's waves leave multiprocessors idle (`_idles`), its swapped tile besides.
+        swapped = (self._swapped_tile(ba, target)
+                   if self._swapped(ba, target) is not None and self._idles(ba, tile, target) else None)
+        return min((tile, *smaller, *(() if swapped is None else (swapped,))),
+                   key=lambda each: self._walk_seconds(ba, each, target))
+
+    def _idles(self, ba, tile: tiling.Tiles, target) -> bool:
+        """Whether the launch at `tile`, unsplit and unbalanced, leaves a wave's share of its multiprocessors
+        idle (`pricing.SplitWalk.idles`): its only wave short, or its last."""
+        if tile.splits > 1 or self.balanced(ba, tile, target):
+            return False
+        walk = self._priced(ba, tile, target)
+        return walk is not None and walk.idles(tile.splits)
+
+    def _swapped(self, ba, target):
+        """The dense kernel gradient `ba` as its swapped tile runs it (`Tiles.swapped`: `(dy.T x).T`, the
+        cotangent its rows' operand and its rows the cotangent's, its output transposed after, `_fwd`),
+        where its output's tiles fill its waves otherwise: a GH200's key kernel gradient, 2560 x 1024, takes
+        nvjet's 128 x 160 over its 1024 x 2560 swapped, one wave of 128 tiles, where unswapped 160 divides no
+        1024 (row 15790). On WGMMA alone, whose cotangent takes parts (`mosaic_tgmm.staged_parts`). None
+        where it runs as it is: grouped, hooked, gathered, scaled or exactly summed, cotangents side by side,
+        rows-contiguous operands, or a split's runs."""
+        from .templates import mosaic_sm90
+
+        call = ba.arguments
+        families = self._families(ba, target)
+        if (not families or not all(isinstance(family, mosaic_sm90.WgmmaIssuer) for family in families)
+                or self.K_MAJOR or self._scaled or not call.get('dense') or call.get('whole_steps')
+                or call.get('exact_sums') or call['hooks'] != NO_HOOKS or call.get('beside')
+                or call.get('gather') is not None or call.get('prologue_operands')):
+            return None
+        return self.bind(call['cotangent'], call['tokens'], call['sizes'], out_dtype=call['out_dtype'],
+                         interpret=call['interpret'], dense=True)
+
+    def _swapped_tile(self, ba, target) -> tiling.Tiles | None:
+        """The tile `ba` runs swapped (`_swapped`), derived as the swapped call's own, unsplit, of those not
+        refused on the call as bound (`_refused`, where its launch's faults are recorded); None where it runs
+        as it is."""
+        swapped = self._swapped(ba, target)
+        if swapped is None:
+            return None
+
+        def unrefused(tile: tiling.Tiles) -> bool:
+            # On WGMMA (`_swaps_at`), and as its launch runs and records it: staged as the swapped call's
+            # (`_staged`), swapped.
+            staged = dataclasses.replace(self._staged(swapped, tile, target), swapped=True)
+            return self._swaps_at(ba, tile, target) and not self._refused(ba, staged, target)
+
+        tile = self._derived(swapped, target, unrefused)
+        return None if tile is None else dataclasses.replace(tile, swapped=True)
+
+    def _swaps_at(self, ba, tile: tiling.Tiles, target) -> bool:
+        """Whether `tile` runs swapped on its own family (`Tiles.family`, a pin's or a fallback issuer's):
+        WGMMA's alone (`_swapped`)."""
+        from .templates import mosaic_sm90
+        from .templates.gemm import pricing
+
+        family = pricing.family_of(tile, ba.arguments['tokens'].dtype, target)
+        return isinstance(family, mosaic_sm90.WgmmaIssuer)
+
+    def _walk_seconds(self, ba, tile: tiling.Tiles, target) -> float:
+        # A swapped tile's walk is the swapped call's at the tile unswapped and its output's transpose after
+        # (`_fwd`): one pass reading and writing the output, its own launch.
+        if not tile.swapped:
+            return super()._walk_seconds(ba, tile, target)
+        swapped = self._swapped(ba, target)
+        if swapped is None or target.memory_rate is None:
+            return math.inf
+        depth, _, width = self._generated_extents(ba)
+        stored = jnp.dtype(ba.arguments['out_dtype']).itemsize
+        moved = 2 * ba.arguments['sizes'].shape[0] * depth * width * stored
+        return (super()._walk_seconds(swapped, dataclasses.replace(tile, swapped=False), target)
+                + moved / target.memory_rate + (target.launch_seconds or 0.0))
 
     def _split_tile(self, ba, target, admits: Callable | None = None) -> tiling.Tiles | None:
         """The derived tile for `ba` at `target` (of those `admits` takes, where given), split across depth
@@ -1981,8 +2059,30 @@ class MosaicTgmm(_Mosaic):
         return self.bind(*ba.args, **{**ba.kwargs, 'out_dtype': 'float32', 'dense': False,
                                       'whole_steps': bool(ba.arguments.get('dense'))})
 
+    def _stages_narrower(self, ba) -> bool:
+        # A plain dense walk's cotangent in parts (`_parts`): its widths at the family's staged unit whole.
+        return self._plain(ba) and bool(ba.arguments.get('dense'))
+
+    def _staged(self, ba, tile: tiling.Tiles, target) -> tiling.Tiles:
+        # A tile whose cotangent takes parts at a staging that chunks them (`mosaic_tgmm.chunked`): its
+        # stores then stage each part whole (`_parts`), where its own staging would chunk them across.
+        from .templates.gemm import allocations, mosaic_tgmm, pricing
+
+        tile = super()._staged(ba, tile, target)
+        family = pricing.family_of(tile, ba.arguments['tokens'].dtype, target)
+        parts = allocations.cotangent_parts(family, tile.block_n, ba.arguments['cotangent'].dtype)
+        if parts is None or not self._plain(ba) or self._parts(ba, tile, target) is not None:
+            return tile
+        chunked = dataclasses.replace(tile, staging=mosaic_tgmm.chunked(parts))
+        # A swapped tile's judged at the tile unswapped, as its launch runs the swapped call (`_ran`).
+        return chunked if self.candidate(ba, dataclasses.replace(chunked, swapped=False), target) else tile
+
     def _ran(self, ba, config: tiling.Tiles, target) -> tuple:
-        """The call and tile a launch at `config` runs (`_aligned`): a split one's fp32 partials, unsplit."""
+        """The call and tile a launch at `config` runs (`_aligned`): a split one's fp32 partials, unsplit; a
+        swapped one's swapped call (`_swapped`) at the tile unswapped."""
+        # A swapped tile of a call that runs none stays swapped, refused as a candidate (`candidate`).
+        if config.swapped and (swapped := self._swapped(ba, target)) is not None:
+            return self._ran(swapped, dataclasses.replace(config, swapped=False), target)
         ba = self._aligned(ba, target, config=config)
         if config.splits == 1:
             return ba, config
@@ -2014,6 +2114,12 @@ class MosaicTgmm(_Mosaic):
     def _legal(self, ba, config: tiling.Tiles, target) -> bool:
         from .templates.gemm import pricing
 
+        # A swapped tile only a swappable call's (`_swapped`), unsplit, and not refused on the call as bound
+        # (`_refused`: its launch's faults recorded under it, not under the swapped call it runs).
+        if config.swapped and (config.splits > 1 or self._swapped(ba, target) is None
+                               or not self._swaps_at(ba, config, target)
+                               or self._refused(ba, config, target)):
+            return False
         # A split judged as its unsplit runs (`_ran`), so refused here what those cannot see: a
         # rows-contiguous call's, a pair's products', cotangents side by side (`beside.refusal`), past the
         # workspace budget.
@@ -2076,6 +2182,13 @@ class MosaicTgmm(_Mosaic):
         # `beside`, cotangents side by side, an output each (their widths whole column tiles, unpadded).
         from .templates.gemm import mosaic_tgmm
 
+        if config.swapped:
+            # Swapped (`_swapped`): the cotangent the rows' operand and the rows the cotangent's, at the tile
+            # unswapped, its output transposed back.
+            out, _ = self._fwd(cotangent, tokens, sizes, out_dtype=out_dtype, interpret=interpret, dense=True,
+                               config=dataclasses.replace(config, swapped=False))
+            assert not isinstance(out, tuple)  # one gradient: no cotangents side by side swap
+            return jnp.swapaxes(out, 1, 2), None
         target = generation.gpu_target()
         depth, width = tokens.shape[1], cotangent.shape[1]
         # Its launch's statement read from the call as bound (`_stated` aligns it as the planner does): a
