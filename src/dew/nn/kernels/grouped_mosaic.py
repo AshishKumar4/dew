@@ -193,7 +193,8 @@ class _Mosaic(tiling.TilesTemplate, _GroupedLaunch[tiling.Tiles]):
         return pricing.dense_tail(config, dtype, (-(-m // unit) * unit, n, k), itemsizes, target,
                                   self._tail_programs(ran, config, target), dense=dense, stored=stored,
                                   gradient=self.STAGED_ROWS, called=called,
-                                  plain=self.unstaged(ran) and not call.get('exact_sums'))
+                                  plain=(self.unstaged(ran) if self.STAGED_ROWS
+                                         else call['hooks'].prologue is None) and not call.get('exact_sums'))
 
     def _holds(self, ba, config: tiling.Tiles, registers: int | None, target=None) -> bool:
         """Whether a consumer thread's `registers` hold at `config`, the call as it runs (`_ran`), as its

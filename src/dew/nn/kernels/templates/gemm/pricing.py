@@ -425,6 +425,22 @@ def _timed_tail(tiles: "Tiles", dtype, called: tuple[int, int, int], target, pai
              timed.tile) == launch), None)
 
 
+def _split_alike(rem: int, pairs: int, steps: int, gradient: bool, plain: bool) -> int | None:
+    """A product's multi-wave cluster launch's last wave split alike by its own wave count where no receipt
+    timed it (`TIMED_TAILS`): its `rem` tail tiles, no more than half the `pairs` a wave holds, each tile's
+    depth in the largest equal split the pairs and its steps hold (`min(pairs // rem, steps)`, a step a part
+    at least: `tail._partitions`' bound, a part of no step leaving its tile a walker that never arrives),
+    some pairs idle where `rem` divides them unevenly; None for a kernel gradient (its
+    tails by receipt alone), a call that is no plain launch, a last wave more than half full, or a tile too
+    shallow to split in two. A 4B step's
+    2560-wide input gradients ran 7.27 waves of 128 x 256 cluster tiles over a GH200's 66 pairs, their last
+    wave walked by 18, slower a FLOP than the widths filling theirs (row 15736)."""
+    split = min(pairs // rem, steps) if 0 < rem <= pairs // 2 else 0
+    if gradient or not plain or split < 2:
+        return None
+    return split * rem
+
+
 def dense_tail(tiles: "Tiles", dtype, extents: tuple[int, int, int], itemsizes: tuple[int, int],
                target, programs: int, *, stored: float, dense: bool = True, gradient: bool = False,
                plain: bool = False, called: tuple[int, int, int] | None = None) -> tail_of.Quote | None:
@@ -433,8 +449,8 @@ def dense_tail(tiles: "Tiles", dtype, extents: tuple[int, int, int], itemsizes: 
     geometry alone): shared by planner (`grouped_matmul._Mosaic`) and kernel
     (`mosaic_gpu._dense_tail`, row 11945); `stored`, the bytes its outputs store an element of its `(m, n)`
     output, as its launch declares them (padded); `gradient` and `plain`, whether it is a kernel gradient
-    and one whose rows are read as loaded and summed by the tensor cores, and `called`, its extents as its
-    call states them where its launch aligned them (`TIMED_TAILS`' launches)."""
+    and one whose rows no prologue forms (a kernel gradient's read as loaded) and the tensor cores sum, and
+    `called`, its extents as its call states them where its launch aligned them (`TIMED_TAILS`' launches)."""
     if not merges(tiles, dtype, dense=dense, target=target):
         return None
     family = family_of(tiles, dtype, target)
@@ -443,23 +459,26 @@ def dense_tail(tiles: "Tiles", dtype, extents: tuple[int, int, int], itemsizes: 
     pairs = programs // tiles.cluster
     if pairs <= 0:
         return None
-    # A cluster's multi-wave launch, or one whose last wave is more than half full, takes no balanced tail
-    # but one a receipt timed (`TIMED_TAILS`). The rule's basis (a GH200) timed stream-K tails
-    # slower on forwards and gradients alike, most on waves >= 3, every program a range, before a tail's
-    # tiles could be split alike; the timed split-alike tails ran faster on two multi-wave
-    # kernel gradients. It stands until the tail's price meets its absolute time.
+    # A cluster's multi-wave launch, or one whose last wave is more than half full, takes no priced balanced
+    # tail: a kernel gradient's but one a receipt timed (`TIMED_TAILS`), a product's split alike by its own
+    # wave count (`_split_alike`). The rule's basis: on a GH200 stream-K tails, every program a range, ran
+    # slower than none on such launches, most at three waves and more, before a tail's tiles could be split
+    # alike, and split-alike tails ran faster on two multi-wave kernel gradients (row 15736). It stands until
+    # the tail's price meets its absolute time.
     waves, rem = divmod(grid[0] * grid[1], pairs)
     steps = -(-k // tiles.block_k)
-    timed = None
+    partitions = None
     if tiles.cluster > 1 and (waves > 1 or rem > pairs // 2):
         timed = _timed_tail(tiles, dtype, extents if called is None else called, target, pairs,
                             stored=stored, gradient=gradient, plain=plain)
-        if timed is None or not rem:
+        partitions = (timed.partitions if timed is not None
+                      else _split_alike(rem, pairs, steps, gradient, plain))
+        if partitions is None or not rem:
             return None
     # Its partials' workspace is the launch's beside its operands and output, within its budget
     # (`within_budget`): the output it writes, as stored, the bound past the reference's 32 MiB that a
     # GH200's 128 x 256 tiles' tail reaches (held to cuBLAS's, they ran slower).
-    quote = (tail_of.Quote(tail_of.Tail(waves, rem * steps, timed.partitions, steps)) if timed is not None
+    quote = (tail_of.Quote(tail_of.Tail(waves, rem * steps, partitions, steps)) if partitions is not None
              else balanced_tail(tiles, grid, steps, itemsizes, target, programs, dtype=dtype))
     held = None if quote is None else math.prod(tail_workspace(tiles, family, programs, quote.tail)) * 4
     if held is None or not within_budget(target, held, m * n * stored):

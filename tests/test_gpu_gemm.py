@@ -182,6 +182,34 @@ def native_hopper_cluster2_balanced_tail_holds_check_1():
     assert_as_exact(jax.jit(dew_fn), jax.jit(plain), draw, "hopper cluster=2 balanced tail 2048x8192x2560",
                     seeds=8, truth_fn=functools.partial(plain, wide=jnp.float64, out=jnp.float64))
 
+def native_hopper_cluster2_multiwave_input_gradient_tail_holds_check_1():
+    """Native Hopper `cluster=2` dense input gradient at Qwen3.5-4B's MLP gate width, 12288 rows of 9216
+    into 2560: 480 tiles of 128 x 256 over the GPU's pairs, its last wave split alike by its own wave count
+    (`pricing._split_alike`, row 15736), check 1 against XLA's from float64 truth."""
+    from dew.nn.kernels import gemm, grouped_matmul, tuning
+    tile = tiling.Tiles(128, 256, 64, 4, 8, warpgroups=2, cluster=2, family="wgmma")
+    target = generation.gpu_target()
+    launch = grouped_matmul.MosaicGmm()
+    bf16 = functools.partial(jax.ShapeDtypeStruct, dtype=jnp.bfloat16)
+    ba = launch.bind(bf16((12288, 9216)), bf16((1, 2560, 9216)), jax.ShapeDtypeStruct((1,), jnp.int32),
+                     out_dtype="bfloat16", trans_rhs=True, interpret=False, dense=True)
+    assert launch.legal(ba, tile, target) and launch._tail(ba, tile, target)[1] is not None
+
+    def draw(seed):
+        rng = np.random.default_rng(15736 + seed)
+        return _bf16_normal(rng, (12288, 9216)), _bf16_normal(rng, (2560, 9216), 9216 ** -0.5)
+
+    def dew_fn(dy, w):
+        with generation.chosen(grouped_matmul="mosaic"), tuning.pinned({grouped_matmul.MosaicGmm: tile}):
+            return gemm.gemm(dy, w, transpose_rhs=True, out_dtype=jnp.bfloat16)
+
+    def plain(dy, w, *, wide=jnp.float32, out=jnp.bfloat16):
+        return jax.lax.dot(dy.astype(wide), w.astype(wide).T, preferred_element_type=wide).astype(out)
+
+    assert_as_exact(jax.jit(dew_fn), jax.jit(plain), draw, "hopper cluster=2 multi-wave tail 12288x9216x2560",
+                    seeds=8, truth_fn=functools.partial(plain, wide=jnp.float64, out=jnp.float64))
+
+
 def native_hopper_cluster2_balanced_tail_kernel_gradient_holds_check_1():
     """The Qwen3.5-4B q outlier's kernel gradient (8192 rows, 2560 by 2048: 80 tiles over a GH200's 66
     pairs, 14 of them a balanced tail) into bf16, as a bf16 model's weights take it, at a pinned 128 x 256
@@ -344,6 +372,9 @@ def _syrk_and_tail_cells():
         Cell("native Hopper cluster=2 balanced tail holds check 1",
              native_hopper_cluster2_balanced_tail_holds_check_1, "sm90", fault=BALANCED_TAIL,
              native={"launch": "cluster2 tail", "pass": "forward"}),
+        Cell("native Hopper cluster=2 multi-wave input gradient's tail holds check 1",
+             native_hopper_cluster2_multiwave_input_gradient_tail_holds_check_1, "sm90", fault=BALANCED_TAIL,
+             native={"launch": "cluster2 tail", "pass": "input gradient"}),
         Cell("native Hopper cluster=2 balanced tail's kernel gradient holds check 1",
              native_hopper_cluster2_balanced_tail_kernel_gradient_holds_check_1, "sm90", fault=BALANCED_TAIL,
              native={"launch": "cluster2 tail", "pass": "kernel gradient"}),
