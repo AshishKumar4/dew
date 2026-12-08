@@ -10,7 +10,7 @@ import dataclasses
 import functools
 import math
 from collections.abc import Callable, Hashable, Sequence, Set
-from typing import ClassVar, Literal, overload
+from typing import ClassVar, Literal, NamedTuple, overload
 
 import jax
 import jax.numpy as jnp
@@ -1680,6 +1680,15 @@ def producer_raised(family: mosaic.Family, target: targets.GpuTarget) -> bool:
         return family.registers(family.consumers) > resources.entry_registers(held)
 
 
+class _LaunchScope(NamedTuple):
+    """One backward launch's role (`dq` vs `dkv`), layout, effective tiles, and shared-memory scope."""
+
+    dq: bool
+    layout: mosaic.Family
+    tiles: BackwardTiles
+    scope: resources.Scope
+
+
 @dataclasses.dataclass(frozen=True)
 class MosaicBackward(_Mainloop[BackwardTiles]):
     """The template's backward on this mainloop (`gradients`) over the call's own arrays (`backward` gives
@@ -2101,18 +2110,14 @@ class MosaicBackward(_Mainloop[BackwardTiles]):
         its own tiles (`BackwardTiles.dkv`, the fused launch's too, whose layout may be its own, `dkv_apart`):
         its tiles, the registers a consumer holds (`_launch_registers`), and its register model at them and
         its own shared memory (`resources.register_model`, each term `target`'s whatever GPU is in effect)."""
-        dtype = ba.arguments["query"].dtype
-        dq, dkv = self._launch_registers(ba, config, target=target)
-        # `_scopes` lists the dK/dV launch's program first, then the dQ launch's.
-        staged = ([resources.shared_bytes(layout, scope)
-                   for layout, _, scope in self._scopes(ba, config, target)]
-                  if target.shared_limit else [None, None])
-        launches = (((config, dq, staged[0]),) if self.query_only else
-                    ((config.dkv, dkv, staged[0]),) if config.fused else
-                    ((config, dq, staged[1]), (config.dkv, dkv, staged[0])))
-        return tuple((tiles, registers, resources.register_model(
-            bundle_of(tiles, dtype, target=target), tiles.consumers, registers, target=target, shared=shared))
-            for tiles, registers, shared in launches)
+        dq_regs, dkv_regs = self._launch_registers(ba, config, target=target)
+        by_role = sorted(self._scopes(ba, config, target), key=lambda entry: not entry.dq)
+        return tuple(
+            (entry.tiles, dq_regs if entry.dq else dkv_regs, resources.register_model(
+                entry.layout, entry.tiles.consumers, dq_regs if entry.dq else dkv_regs, target=target,
+                shared=(resources.shared_bytes(entry.layout, entry.scope)
+                        if target.shared_limit else None)))
+            for entry in by_role)
 
     def _deepened(self, ba: tokamax.BoundArguments, config: BackwardTiles,
                   target: targets.GpuTarget) -> BackwardTiles:
@@ -2156,13 +2161,13 @@ class MosaicBackward(_Mainloop[BackwardTiles]):
                 want -= 1
         base_scopes = self._scopes(ba, config, target)
         dq_regs, dkv_regs = self._launch_registers(ba, config, target=target)
-        launch_regs = (dq_regs,) if self.query_only else (dkv_regs,) if config.fused else (dkv_regs, dq_regs)
         planned = min(
-            _planned_stages(layout, lambda s, i=i: self._scopes(
-                ba, dataclasses.replace(config, stages=s), target)[i][2],
-                target, consumers=consumers, registers=regs, floor=config.stages, most=want,
-                resident=base_resident)
-            for i, ((layout, consumers, _), regs) in enumerate(zip(base_scopes, launch_regs, strict=True)))
+            _planned_stages(entry.layout, lambda s, role=entry.dq: next(
+                candidate.scope for candidate in self._scopes(
+                    ba, dataclasses.replace(config, stages=s), target) if candidate.dq == role),
+                target, consumers=entry.tiles.consumers, registers=dq_regs if entry.dq else dkv_regs,
+                floor=config.stages, most=want, resident=base_resident)
+            for entry in base_scopes)
         for stages in range(planned, config.stages, -1):
             candidate = dataclasses.replace(config, stages=stages)
             if self.takes(ba, candidate, target) and self.resident(ba, candidate, target) == base_resident:
@@ -2236,7 +2241,7 @@ class MosaicBackward(_Mainloop[BackwardTiles]):
         return None
 
     def _scopes(self, ba: tokamax.BoundArguments, config: BackwardTiles,
-                target: targets.GpuTarget) -> list[tuple[mosaic.Family, int, resources.Scope]]:
+                target: targets.GpuTarget) -> list[_LaunchScope]:
         family = bundle_of(config, ba.arguments["query"].dtype, target=target)
         query, key, value = (ba.arguments[name] for name in ("query", "key", "value"))
         dtype = query.dtype
@@ -2247,9 +2252,7 @@ class MosaicBackward(_Mainloop[BackwardTiles]):
         q_stages = min(config.stages, padded_q // config.block_q)
         if config.queries_first:
             # The fused launch reduces across no warps but a score hook's and fp16's running scale's
-            # (`reducing`), its statistics and D its operands and its sums its products' (an A100's at
-            # 64 x 64 reserves no reduction scratch, its lowering's 114,688 bytes the model's without it,
-            # et-fused80).
+            # (`reducing`), its statistics and D its operands and its sums its products'.
             # The fused launch resolves its staging plan once against `target` (`fused_staging`).
             reduced = reducing(family, config.consumers, self.score_reduces, scaled=staged_parts(dtype) > 1)
             if config.shared_keys:
@@ -2263,7 +2266,7 @@ class MosaicBackward(_Mainloop[BackwardTiles]):
                                        target=target, keys=bounding_keys(self.form, self.keys)).allocations
             reduces = (fused_reduces(family, reduced)
                        if not config.shared_keys or family.operands_in_registers else True)
-            launches = [(family, config, allocs, reduces, False, True, ())]
+            launches = [(False, family, config, allocs, reduces, False, True, ())]
         elif self.query_only:
             launches = []
         else:
@@ -2271,14 +2274,14 @@ class MosaicBackward(_Mainloop[BackwardTiles]):
             summed = _dkv_summed_allocations(
                 dkv_family, config.dkv, width, value_width, columns=config.columns,
                 key_grads=sum(kind == Kind.KEY for kind in self.score_kinds))
-            launches = [(dkv_family, config.dkv, _dkv_allocations(
+            launches = [(False, dkv_family, config.dkv, _dkv_allocations(
                 dkv_family, config.dkv, width, value_width, dtype, stages=dkv_stages, columns=config.columns,
                 tiled=any(kind in TILED for kind in self.score_kinds), params=self.score_types), True, True,
                          config.fused, summed)]
         if not config.fused:
-            launches.append((family, config, _dq_allocations(family, config, width, value_width, dtype,
-                                                             min(config.stages, padded_k // config.block_k),
-                                                             params=self.score_types),
+            dq_stages = min(config.stages, padded_k // config.block_k)
+            launches.append((True, family, config, _dq_allocations(
+                family, config, width, value_width, dtype, dq_stages, params=self.score_types),
                              True, False, False, ()))
         # The fused launch's warpgroups reserve fp16's running scale's reduction scratch too, as it launches
         # (`reducing`'s `scaled`: `_fused_launch`'s and `_coop_launch`'s).
@@ -2286,7 +2289,7 @@ class MosaicBackward(_Mainloop[BackwardTiles]):
         spec = self._spec(query.shape[1], key.shape[1], ids=ba.arguments.get("query_ids") is not None,
                           initial=ba.arguments.get("initial") is not None, config=config)
         start = ba.arguments["start"]
-        return [(layout, tiles.consumers, _dkv_sibling_scope(launch_scope(
+        return [_LaunchScope(is_dq, layout, tiles, _dkv_sibling_scope(launch_scope(
             layout, allocations, reducing(layout, tiles.consumers, self.score_reduces, scaled=scaled),
             reduces=reduces, values=(None if layout.budgets_registers else (
                 {"queries": ((tiles.block_q, width), dtype), "keys": ((tiles.block_k, width), dtype),
@@ -2300,14 +2303,14 @@ class MosaicBackward(_Mainloop[BackwardTiles]):
                                   spec=spec, keys_first=keys_first, fused=is_fused,
                                   runs=(start.shape[-1] if start is not None and start.ndim == 3
                                         else 1)))))), siblings))
-            for layout, tiles, allocations, reduces, keys_first, is_fused, siblings in launches]
+            for is_dq, layout, tiles, allocations, reduces, keys_first, is_fused, siblings in launches]
 
     def staged_bytes(self, ba: tokamax.BoundArguments, config: BackwardTiles,
                      target: targets.GpuTarget) -> int:
         """The larger of its launches' programs' shared memory (`_dq_allocations`, `_dkv_allocations`,
         `resources.shared_bytes`); a fused backward's dK/dV program's alone."""
-        return max(resources.shared_bytes(layout, scope)
-                   for layout, _, scope in self._scopes(ba, config, target))
+        return max(resources.shared_bytes(entry.layout, entry.scope)
+                   for entry in self._scopes(ba, config, target))
     def registers(self, ba: tokamax.BoundArguments, config: BackwardTiles, *,
                   target: targets.GpuTarget | None = None) -> int | None:
         # None on a family that budgets none (`Family.budgets_registers`), which holds every config.

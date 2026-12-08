@@ -124,9 +124,9 @@ class Forward:
     row 1955) does not feel."""
     dropped: float = 1.0
     """A dropping call's multiplier `1 / (1 - rate)` (`Dropout.bound`), 1 where no call drops: its sums hold
-    `units`, each kept weight taken by them exactly before its narrowing (`kept`, `tile_parts`; the whole
-    multiplier rounded a weight apiece, 4/3 to 1.3359 in bf16, row 8652; none flushed fp16's e^-18 at a rate
-    of 1 - 2^-14, the base review of 56a716c95, F1), the rest in the division (`dropped_total`)."""
+    `units`, each kept weight taken by them exactly before its narrowing (`kept`, `tile_parts`; scaling by
+    the full multiplier rounds each weight, while unscaled fp16 weights near `e^-18` flush at high drop
+    rates), the rest in the division (`dropped_total`)."""
     units: float = 1.0
     """What a dropping call's sums hold its kept weights by (`sums_units`); 1 where no call drops."""
     largest: DTypeLike | None = None
@@ -293,9 +293,9 @@ def finite(x: jax.Array) -> jax.Array:
 def largest_of(value_dtype: DTypeLike, hooks: Hooks) -> DTypeLike | None:
     """`Forward.largest` of a call over values of `value_dtype` under `hooks`: the values' dtype where its
     output is a mean of them, of zeros beside them where it starts from a valueless state (a sink's,
-    `Initial.valueless`; the base review of 545370f65, F2); else None: a dropping call's (its multiplier's),
-    a resumed partial's (whose mean may pass the values' largest), and a quantized call's, whose codes'
-    product is no mean (`Hooks.rounds`: 127 x 1024 held at 65504, of 545370f65, F1)."""
+    `Initial.valueless`); else None: a dropping call's (its multiplier's), a resumed partial's (whose mean
+    may pass the values' largest), and a quantized call's, whose codes' product is no mean
+    (`Hooks.rounds`)."""
     stated = hooks.initial is None or hooks.initial.valueless
     return value_dtype if hooks.drop is None and hooks.rounds is None and stated else None
 
@@ -338,8 +338,8 @@ class Coords(NamedTuple):
     key_start: jax.Array | None = None
     """Where given, `k_pos` as `key_start + key_offsets`: a start each thread holds across a row (its first
     key and the key bits its lane decides) and offsets its registers decide, constants the compiler folds
-    into each compare, so a row's bound takes the start once (`seen`; FA3's causal mask, against a key place
-    formed whole per entry: 36 bit operations a diagonal tile's trip at width 128 on an H100)."""
+    into each compare, so a row's bound takes the start once (`seen`, avoiding per-entry coordinate
+    reconstruction on diagonal tiles)."""
     key_offsets: jax.Array | None = None
     drop_at: tuple[jax.Array, jax.Array] | None = None
     """Where given, the global places its draw takes its queries and keys at (`DropPlaces`: a sequence
@@ -581,8 +581,8 @@ def walked[C: (Partial, tuple), O](spec: Forward, walk: Callable[[Forward], C],
     """A program's walk and its outputs under the fold's guard: `walk(form)` its walk in `form` (its carry a
     `Partial` or a tuple led by one), `finished(form, carry)` its outputs, a row's along their leading axis.
     Folded, a row whose maximum passes `FOLD_REACH` takes the natural form's walk's outputs (`unfolded`),
-    every other row its fold's, as a masked launch's rows (`walked_launches`; MSA's teacher reads them a row
-    at a time, train 1440's review). Ordinary inputs take the one walk, their bits and cost unchanged but
+    every other row its fold's, as a masked launch's rows (`walked_launches`). Ordinary inputs take the one
+    walk, their bits and cost unchanged but
     for this check. A walk's sums are held at each row's scale where they could pass fp32's largest
     (`SCALED_WALK`), no guard."""
     carry = walk(spec)
@@ -653,12 +653,11 @@ def initial_state(spec: Forward | windows.Units, initial: Partial, *,
     (`slice_state`): normalized where it holds mass, its maximum in `spec`'s units, saturated where a raw
     fold's passes fp32's largest (`raw_maximum`, as `resumed` takes it: a finite maximum of 1e38 at a scale
     of 1/8 was infinite, and its merge's mass NaN). Where it holds mass the law's reading says
-    (`means.holding`: a subnormal total's too, which a comparison on a lane that flushes it read as none
-    while the law's merge weighed it, an output of 1 merged to 2/3, the merge P0's head review 3). A
-    `normalized` state's output is its `acc` as it is (`Initial.normalized`)."""
+    (`means.holding`: a subnormal total's too, which a comparison on a lane that flushes it reads as none
+    while the law's merge weighs it). A `normalized` state's output is its `acc` as it is
+    (`Initial.normalized`)."""
     held = means.holding(initial.total)
-    # The law's finish (`means.finished`): a division by a broadcast total flushed past 2^126 (a total of
-    # 1.5 x 2^126 left its output 0, train 931's review).
+    # The law's finish (`means.finished`): a direct division by a broadcast total flushes past 2^126.
     laid_held = held if initial.acc.ndim == held.ndim else held[..., None]
     out = jnp.where(laid_held, initial.acc if normalized else means.finished(initial.acc, initial.total), 0.0)
     raw = spec.scale if isinstance(spec, Forward) and spec.raw else raw_scale
@@ -735,9 +734,8 @@ def rewalks(spec: Forward, maxima: jax.Array, rows: jax.Array | None = None) -> 
     (`rewalked_form`): those of the call's queries whose maximum passes `FOLD_REACH` (`reached`: a row that
     reads nothing, as a slice's of no keys). A query past a full or causal call's own (`padded_queries`, a
     padded tile's) walks nothing again: it sees no key, which `reached` reads, where every row sees one, as a
-    row whose products all passed fp32 below zero (a GH200's causal forward at 2048 queries over a 2112-row
-    padding rewalked its last tile in the natural form every call, a third of its time, LF-PROF-sm90). A
-    launch's programs state them so of their own rows."""
+    row whose products all passed fp32 below zero, which would otherwise trigger an unnecessary natural
+    rewalk on padded trailing tiles. A launch's programs state them so of their own rows."""
     walked = reached(maxima, unseen=spec.form == "spans") >= FOLD_REACH
     if spec.queries is not None:
         rows = jax.lax.broadcasted_iota(jnp.int32, maxima.shape, maxima.ndim - 1) if rows is None else rows
@@ -789,7 +787,7 @@ def walked_launches[O, F](spec: Forward, launch: Launch[O, F], *,
 def once[C](taken: jax.Array, body: Callable[[C], C], carried: C) -> C:
     """`body(carried)` where `taken`, else `carried`: a loop of at most one trip, whose carry XLA keeps in its
     operand's buffer, the rare side of a branch (`walked_launches`' rare walks) with no copy on the common
-    one, whose identity a branch copies into its result (ET-MEMCPY-h100). Its trips counted from 0 below 1,
+    one, whose identity a branch copies into its result. Its trips counted from 0 below 1,
     beside `taken`, so a step's FLOP count bounds its body as it bounds a branch's (`instrumentation`'s
     counted trips)."""
     def trip(state):
@@ -812,7 +810,7 @@ def natural_exp(x: jax.Array, scale: float = 1.0, offset: jax.Array | None = Non
     (jax-ml/jax 2d3744395). The joined exponent lies within an ulp of the conversion of [-1/2, 1/2] and
     rounds at its own ulp, at most 2^-25 there, a quarter of the weight's ulp: its error about the base-2
     exponential's there, as libdevice's `exp` reduces its argument, where a correction added after it
-    rounded once more (1.55 times the reference's error on an A100's and an H100's edge weights). A state's
+    rounded once more. A state's
     factors take it too (`Forward.power`); the backward's weights keep `jnp.exp`, as the reference does."""
     # Normalize the factor before splitting: at a tiny raw scale its residual would be subnormal.
     factor, exponent = np.frexp(scale * LOG2E)
@@ -827,7 +825,7 @@ def natural_exp(x: jax.Array, scale: float = 1.0, offset: jax.Array | None = Non
     # sees, -inf) stays 0: exact, a small weight's exponent at most -62 and its offset a whole number at most
     # 63, so the sum is nearer zero on the same ulp's grid. It joins past the clip, never the product: a GPU's
     # compile contracts a product's add into one fused multiply-add, whose sum holds the product's rounding,
-    # which the residual `error` then counts again (the recurrence's prefix scan, M-MC-8/9).
+    # which the residual `error` then counts again.
     shift = 0.0 if offset is None else offset
     bounded = jnp.clip(hi, -150.0 - shift, 128.0 - shift)
     if offset is not None:
@@ -852,19 +850,16 @@ def headroom(dtype) -> bool:
 def compensates(dtype) -> bool:
     """Whether a walk over values of `dtype` keeps what its running sums' additions drop
     (`Forward.compensated`): fp32's, whose products round at fp32's own precision, so where a row holds many
-    comparable terms the order of their sum leads the output's error, and a chain of them errs past the
-    reference's, which sums a row as a tree (jax's attention on an A100 and an H100: 1.7 to 2.1 times its
-    error over equal weights, whose products are exact, a tile's chain of 32 keys then the tiles' chain). A
-    16-bit dtype's weights round to it first, as the reference's do, an error beside which the sums' order
-    is nothing."""
+    comparable terms the order of their sum leads the output's error, and a linear chain of sums drifts past
+    the reference's tree reduction. A 16-bit dtype's weights round to it first, as the reference's do, an
+    error beside which the sums' order is nothing."""
     return jnp.dtype(dtype) == jnp.float32
 
 
 CHUNK = 16
 """The keys a compensated walk sums in one chain (`products_of`): the fewest a Triton dot takes, a chain of
-fused multiply-adds, each chunk's product then added with its rounding kept (`kept_in_turn`). Against jax's
-attention on an A100 over 40 seeds of the three equal-weight fp32 families: 1.20, 1.32 and 1.23 times its
-error, where chunks of 8 keys would give 0.82 to 1.01 and the tile's one chain 2.08, 1.67 and 1.86."""
+fused multiply-adds, each chunk's product then added with its rounding kept (`kept_in_turn`), keeping
+equal-weight fp32 error close to a tree reduction rather than a single tile-wide chain."""
 
 
 RAW_SCALES = (2.0 ** -120, 2.0 ** 100)
@@ -1060,7 +1055,7 @@ def seen(spec: Forward, coords: Coords, like: jax.Array) -> jax.Array | None:
         ids = None if coords.ids is None else (coords.queries(coords.ids[0], like),
                                                coords.keys(coords.ids[1], like))
         runs = [within(coords.k_pos, coords.queries(start, like), coords.queries(end, like), ids)
-                for start, end in coords.spans]  # counted, not or-ed: one select an entry (FS-6766-MAIN1)
+                for start, end in coords.spans]  # counted, not or-ed: one select an entry
         visible = runs[0] if len(runs) == 1 else jnp.asarray(sum(r.astype(jnp.int32) for r in runs)) > 0
     elif spec.form == "causal":
         visible = _keys_before(coords, coords.q_pos + 1)
@@ -1130,18 +1125,19 @@ def natural_carried(m: jax.Array, safe: jax.Array, *, raw: bool, scale: float) -
     """The accurate form's rescale `exp(m - safe)` (`carried`; the derived forms' declared rescale,
     `declaration`), its exponent compensated: of raw products (`Forward.raw`) at their `scale`, else of
     scaled logits."""
-    power = functools.partial(natural_exp, scale=scale) if raw else natural_exp
     # TwoSum: m - safe is difference + error exactly; raw, the scale's product with it is split exactly too
     # (TwoProduct over truncated halves, whose products are exact, so a compiler's contraction of any of
     # them into a fused multiply-add changes no bit); exp's derivative is itself.
     difference, error = two_sum(m, -safe)
-    alpha = power(difference)
     if raw:
         product, rounding = two_product(difference, np.float32(scale), bit_split=True)
         alpha = natural_exp(product)
         error = rounding + error * scale
+        fallback = natural_exp(difference, scale=scale)
+    else:
+        alpha = fallback = natural_exp(difference)
     corrected = alpha * (1.0 + error)
-    return jnp.where(finite(corrected), corrected, power(difference))
+    return jnp.where(finite(corrected), corrected, fallback)
 
 
 def weights(spec: Forward, s: jax.Array, m: jax.Array, coords: Coords | None = None) -> jax.Array:
@@ -1293,12 +1289,10 @@ def tile_parts(p: jax.Array, held: "Scaled | None", dtype, multiplier: jax.Array
 def kept_parts(p: jax.Array, multiplier: jax.Array | None, reach: float, dtype) -> Parts:
     """Weights `p` as the parts of their product with values of `dtype`, a dropout draw's (`multiplier`) kept
     keys' alone taken by its `reach` before the narrowing, past the dtype's largest binade at their row's
-    power of two (at a power below, e^-17.34 at 256/129 and e^-28 at 2^17 rounded to 0, the base reviews of
-    4e2eb287e and a648b3279, F1, F3). fp16's take two parts at one scale (`split_parts`), 22 bits, whose
-    products issue into one accumulator: a dropping call's output is no mean of its values, so one rounding
-    of a weight, up to 2^-11 of it, carried it past fp16's largest where the exact output is within it (a
-    weight rounded up to 2, 65526.93 where the float64 output is 65513.82, the base review of 70c1aa096, F1;
-    row 9505)."""
+    power of two (below that power, small weights round to 0 before scaling). fp16's take two parts at one
+    scale (`split_parts`), 22 bits, whose products issue into one accumulator: a dropping call's output is
+    no mean of its values, so one rounding of a weight, up to 2^-11 of it, can carry an output past fp16's
+    largest where the exact output stays within it (row 9505)."""
     if multiplier is None or jnp.dtype(dtype) != jnp.dtype(jnp.float16):
         return (narrow(kept(p, multiplier, reach), dtype),)
     if drops_in_place(dtype, reach):
@@ -1381,8 +1375,8 @@ def rescaled(state: Partial, factor: jax.Array, weighed: Callable[[], jax.Array]
         bound = factor * before.bound + term
         return Scale(jnp.maximum(before.exponent, exponent_of(bound)), bound)
     # The bound in the reach's units, its binades added to the exponent, so a bound the reach takes past
-    # fp32's largest takes its exponent still (values of 2^126 at a reach of 2^66 overflowed it and took none,
-    # the range audit of row 8652, #3); held at fp32's largest past it, as finite as a bound need be.
+    # fp32's largest still takes its exponent (row 8652); held at fp32's largest past it, as finite as a
+    # bound need be.
     binades = math.log2(drop.reach)
     # Static power-of-two host constants via `taken_back` (row 10161): exact on every backend (no `exp2`
     # approximation) and builds no rank-0 scalar bitcast in Mosaic GPU (row 9810).
@@ -1698,9 +1692,8 @@ def anchored_step(spec: Forward, carry: Carry, keys: Keys) -> Carry:
         parts, rest, own_tile, anchor = _split_tile(keys, taken, value.dtype, arg, multiplier, held,
                                                     spec.reach)
         # The tile's fp32 weights' sum and its other keys' narrowed weights' sum taken before its products,
-        # so neither the weights nor their narrowed copies widened back hold registers through them: taken
-        # after, an H100's 64 x 128 training forward at width 128 spilled 12 bytes, 233 registers live at its
-        # peak, 74 of them defined by IMAD.U32's widening (row 14325).
+        # so neither the weights nor their narrowed copies widened back stay live across them and cause
+        # register spills (row 14325).
         if held is None:
             total, others = state.total + p.sum(axis=-1), others_total + rest()
             accumulate = keys.accumulate
@@ -1759,9 +1752,8 @@ def anchor_split(p: jax.Array, at_anchor: jax.Array, dtype) -> tuple[jax.Array, 
     """A tile's weights `p` (fp32) split at the anchor key (`at_anchor`): the others narrowed to `dtype`, the
     left operand of the product that adds to `B = sum_{j != c} e_j v_j`, and the anchor's own weight `[bq]`
     as it is, fp32, which enters no product, only the output's join (`joined`) and D (`split_delta`), so no
-    narrowing loses it: rounded to fp16, an anchor's e^-18 beside a sink was 0 before a dropping call's
-    multiplier of 2^14 took it, and with it an output of 8.18 (the base review of 70c1aa096, F2; row
-    9506)."""
+    narrowing loses it: rounded to fp16, a tiny anchor weight beside a sink flushes to 0 before a dropping
+    call's multiplier scales it (row 9506)."""
     return (narrow(jnp.where(at_anchor, 0.0, p), dtype), jnp.where(at_anchor, p, 0.0).sum(axis=-1))
 
 
@@ -1945,8 +1937,8 @@ def finish(spec: Forward, state: Partial, *, initial: bool, output_mod: Callable
 
 def dropped_total(spec: Forward, acc: jax.Array, total: jax.Array) -> tuple[jax.Array, jax.Array]:
     """`acc` and `total` with the rest of a dropping call's multiplier (`dropped` over `units`) in the one
-    division (after it, 2.27e38 passed fp32's largest, the base review of a648b3279, F1): the total's, or
-    where that passes fp32's largest (a state's 3 2^126 at a rate of 1/4) the sums'."""
+    division (applying the multiplier after division can overflow fp32's largest): the total's, or where
+    that passes fp32's largest the sums'."""
     if spec.dropped == 1.0:
         return acc, total
     rest = np.float32(spec.units / spec.dropped)
@@ -1963,9 +1955,8 @@ def narrowed_of(dtype: DTypeLike) -> DTypeLike | None:
 def midpoint_settled(out: jax.Array, acc: jax.Array, divisor: jax.Array, dtype: DTypeLike) -> jax.Array:
     """`narrowing_settled` at `dtype`'s overflow midpoint alone (its largest and half an ulp, the one tie
     whose narrowing turns a finite output to inf), at a row's cost, where a whole tile's settle costs
-    registers: a Mosaic forward's epilogue settling its tile per element took an H100's bf16 forward to
-    168 registers and a 328-byte frame, an sm120's 128-wide inference forward 16 bytes spilled. The exact
-    quotient is below the midpoint where `|acc|` is below the midpoint times `divisor`: the row's divisor
+    extra live registers and causes epilogue spills. The exact quotient is below the midpoint where `|acc|`
+    is below the midpoint times `divisor`: the row's divisor
     taken to [1/2, 1) by a power of two from its bits, exactly, the midpoint's product with it formed exact
     once a row (`two_product`'s bit split, its residual normal however small the divisor, its rounded part
     within fp32's range at bf16's midpoint), and `|acc|` taken by the same power, an element's one product,
@@ -2030,7 +2021,7 @@ def _scaled(x: jax.Array, rows: bool = False) -> tuple[jax.Array, jax.Array]:
     power a row (its exponents `[rows]`), which a product of the rows (`a @ b`) takes back a row of its own
     (`restored`). A tile's whole largest is its rows' largest reduced again, two reductions of one axis
     each, which Mosaic GPU lowers in every family's accumulator layout where one reduction of both axes
-    does not ("Scalars must be represented by non-vector types", ET-EDGE16D's tile arm; FS-REDUCESCALAR5)."""
+    does not ("Scalars must be represented by non-vector types")."""
     largest = jnp.max(jnp.abs(x), axis=-1)
     top = largest if rows else jnp.max(largest)
     exponent = jnp.where(top > 0, jnp.ceil(jnp.log2(jnp.where(top > 0, top, 1.0))), 0.0)
@@ -2089,8 +2080,7 @@ def split_parts(x: jax.Array, dtype=jnp.float16) -> tuple[jax.Array, jax.Array]:
 def running_restored(value: jax.Array, exponent: jax.Array) -> jax.Array:
     """A product of `running_parts`' parts, or an accumulator of them, at the walk's scale taken back:
     `value` times `2^(exponent - 14)` (`scalar_power2`); itself where no tile moved the exponent, every part
-    then zero. No select of a scalar's condition over the tile: Mosaic GPU broadcasts none implicitly
-    (et-fp16lower)."""
+    then zero. No select of a scalar's condition over the tile: Mosaic GPU broadcasts none implicitly."""
     return scalar_power2(value, jnp.where(exponent == -jnp.inf, 0.0, exponent - 14.0))
 
 
@@ -2120,12 +2110,11 @@ def cotangent_parts(cotangents: jax.Array, dtype, *, accurate: bool) -> Parts:
     reference's finite), the stability rule's breach. The accurate form takes them to fp32's accuracy, as the
     reference differentiates (its score cotangents are fp32), so a key's or a query's gradient whose
     cotangents cancel across the other axis loses no more than the reference's fp32 product does, where one
-    16-bit product loses every bit the cancellation exposes (bf16 small weights on large values: dK's worst
-    row 3700x the reference's). A bf16 operand takes three bf16 products, the cotangents split exactly into
-    three bf16 parts (each what the parts before it lost, rounded), 24 bits in all, with no scaling: bf16
-    holds fp32's range, so no part leaves it (measured on the H100: 28% over one product, where a scaled
-    bf16-and-fp16 pair cost 3x). An fp16 one takes two fp16 products at power-of-two scales that keep each
-    part in its range: the cotangents' largest at 2^14, and what their rounding lost likewise, 21 bits."""
+    16-bit product loses bits exposed by cancellation. A bf16 operand takes three bf16 products, the
+    cotangents split exactly into three bf16 parts (each what the parts before it lost, rounded), 24 bits in
+    all, with no scaling: bf16 holds fp32's range, so no part leaves it, avoiding the overhead of dynamic
+    per-part rescaling. An fp16 one takes two fp16 products at power-of-two scales that keep each part in its
+    range: the cotangents' largest at 2^14, and what their rounding lost likewise, 21 bits."""
     return tuple(formed_parts(cotangents, dtype, accurate=accurate))
 
 
@@ -2219,7 +2208,7 @@ def value_parts(weights: jax.Array, dtype) -> Parts:
 
 def softmax_of(logits: jax.Array, values: jax.Array, *, base2: bool, keys_first: bool = False,
                held: bool = False, raw: float | None = None, guarded: bool = True) -> jax.Array:
-    """Attention's math on a template's formed tiles, whole (theme A's declaration, `declaration`): each
+    """Attention's math on a template's formed tiles, whole (`declaration`): each
     query's softmax over its `logits` (scaled, in the exponent's base, -inf at each key it does not see, as
     `modify` forms them; `[rows, keys]`, or `[keys, rows]` where the tile holds its keys first, a decode
     program's `K Qᵀ`), its weights at the values' dtype (the reference's, as `narrow` takes them), summed over
@@ -2251,11 +2240,11 @@ def softmax_of(logits: jax.Array, values: jax.Array, *, base2: bool, keys_first:
 
 def declaration(*, base2: bool, keys_first: bool = False, factor: float | None = None, natural: bool = False,
                 raw: float | None = None, guarded: bool = True):
-    """Attention's forward as theme A's declaration (`dew.algebra.derive.Reduction`): `softmax_of` over the
+    """Attention's forward declaration (`dew.algebra.derive.Reduction`): `softmax_of` over the
     template's formed tiles, walked along the keys, its exponent the base the template folds (`folds`: 2
     where it folds `log2(e)` into its logits), its tile keys first where the mainloop holds it so; over the
     tile's raw products times `factor` where the mainloop gives them (`Keys.products`, `logits_of`), the
-    fast form's maximum raw and scaled once a row (`rules.UNDIFFERENTIATED`, M-NA-95b), each exponent one
+    fast form's maximum raw and scaled once a row (`rules.UNDIFFERENTIATED`), each exponent one
     fused multiply-add. Its forms compute the walk (`plain_step`, `merge`, `finish`), on par with XLA's.
     For the accurate form (`natural`, `Forward.natural`), the derivation evaluates its exponential
     (`natural_exp`) and compensated rescale (`natural_carried`) as written. Over scaled logits it holds
@@ -2388,7 +2377,7 @@ def plain_step(spec: Forward, state: Partial, keys: Keys) -> Partial:
         def step(held: Scaled | None) -> Partial:
             if plain and held_by is not None:
                 # The denominator from the forms' terms before the product so the tile's fp32 weights die
-                # when narrowed (FS-4324-PEAK1); the weighted values' sums the mainloop's accumulators hold.
+                # when narrowed; the weighted values' sums the mainloop's accumulators hold.
                 weighed = added.terms.sum(axis=axis)
                 total = (states[fields.index("total")] * added.factor + weighed if held is None
                          else denominator_after(states[fields.index("total")], added.factor, weighed, held))
