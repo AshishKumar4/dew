@@ -39,7 +39,7 @@ from dew.nn.precision import (
     compensated_sum,
     exact_float32,
     float32_einsum,
-    float32_matmul,
+    float64_summed,
     power2,
     renormalized_add,
     rounding_alone,
@@ -66,13 +66,16 @@ an emitter by its shape, and its CPU's elemental emitter takes no named algorith
 
 
 def portable(name: str, left, right):
-    """XLA's product, the portable math's issuer: `left @ right` at `STATE_PRECISION`, summed as Dew sums a
-    CPU's float32 products (`float32_matmul`, which `accumulated`); the portable math takes its operands in
-    at least float32 (`recurrence_chunk.xla_mainloop`), a `Transposed` one transposed."""
+    """XLA's product, the portable math's issuer: `left @ right` at `STATE_PRECISION`, a CPU's float32
+    products summed in float64 and rounded once in every process (`float64_summed`); the portable math takes
+    its operands in at least float32 (`recurrence_chunk.xla_mainloop`), a `Transposed` one transposed.
+    Summed in XLA:CPU's float32 order, its state and readout contractions put the delta rule's final memory
+    under aligned keys past check 1's bound from the token recurrence's error on an AVX2 CPU, where no
+    blocked or tree order of float32 sums held it (row 15976). Every accelerator takes the one product."""
     del name
     left, right = (jnp.swapaxes(x.value, -1, -2) if isinstance(x, Transposed) else
                    x.value if isinstance(x, Exact) else x for x in (left, right))
-    return float32_matmul(left, right, STATE_PRECISION)
+    return float64_summed(functools.partial(jnp.matmul, precision=STATE_PRECISION), left, right)
 
 
 def portable_einsum(subscripts: str, *operands):

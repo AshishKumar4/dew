@@ -403,7 +403,9 @@ def _stepped(state, prepared: Prepared, issue=None):
     carries its transfer, the chunk's transition composed on it; a single state keeps nothing (None)."""
     decay, h = state[:2]
     natural, values = prepared.values
-    (leaving,) = prepared.split.carry(values, h, issue)
+    # Dew's products where no mainloop issues them (`_issued`): the portable math's, as the chunk's prepared
+    # values and its outputs take theirs.
+    (leaving,) = prepared.split.carry(values, h, issue or _issued)
     decay = _held(decay + natural.astype(decay.dtype))
     if not isinstance(state, Walk):
         return (decay, leaving), None
@@ -902,7 +904,7 @@ def _transition(prepared: Prepared, h: jax.Array) -> jax.Array:
     state `h`, the carry affine in it) over the identity's columns a state's width at a time, Dew's products,
     prepared for every chunk at once."""
     keys, width = h.shape
-    _, linear = jax.linearize(lambda state: prepared.split.carry(prepared.values[1], state)[0], h)
+    _, linear = jax.linearize(lambda state: prepared.split.carry(prepared.values[1], state, _issued)[0], h)
     blocks = -(-keys // width)
     padded = jnp.pad(jnp.eye(keys, dtype=h.dtype), ((0, 0), (0, blocks * width - keys)))
     columns = jax.vmap(linear, in_axes=1, out_axes=1)(padded.reshape(keys, blocks, width))
