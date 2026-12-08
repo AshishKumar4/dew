@@ -500,8 +500,8 @@ def in_range(function: Callable, operands: tuple[jax.ShapeDtypeStruct, ...], cas
 
     def held(candidate: Callable) -> bool:
         ours = options.owned_program(candidate)
-        # Its second order compiled once, not run op by op at every draw (287 s of the regeneration's 701 on a
-        # CI worker went to JAX's per-operation dispatch of 27,043 such calls), and compiled as written
+        # Its second order compiled once, not run op by op at every draw (JAX's per-operation dispatch of each
+        # such call took much of the regeneration on a CI worker), and compiled as written
         # (`_as_written`): each operation rounds where op-by-op execution rounds it, so a product that
         # overflows before its sum is refused here as there, never contracted into a finite multiply-add.
         second = (None if primals is None else options.owned_program(

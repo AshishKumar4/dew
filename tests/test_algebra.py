@@ -225,7 +225,7 @@ def test_an_exact_extractions_verdict_is_read_by_another_process_never_across_it
     and read by another process keeping the store in the same place, which solves no program and takes the
     first's form at its price; a process whose solves set another option (a time limit) solves the programs
     again (`extract.oracle`), and one keeping its store elsewhere solves them again too. Row 15743: models'
-    tests under the oracle solved the same programs again in every test, 47.6 s of a 77.8 s session."""
+    tests under the oracle solved the same programs again in every test, most of a session's time."""
     programs, form, price = _extracted_in_a_process(tmp_path / "shared")
     assert programs, "the extraction solved no program"
     assert _extracted_in_a_process(tmp_path / "shared") == [[], form, price]
