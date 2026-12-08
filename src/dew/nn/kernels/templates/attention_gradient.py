@@ -112,8 +112,12 @@ def pulled(cotangents, slopes, seen, kinds: tuple[Kind, ...],
     logits = where_seen(seen, cotangents * slopes[0], 0.0)
     pieces = []
     for slope, kind in zip(slopes[1:], kinds, strict=True):
-        entries = where_seen(seen, cotangents * slope, 0.0)
-        pieces.append(entries if kind in TILED else sums[kind](entries) if kind in sums else None)
+        if kind in TILED:
+            pieces.append(where_seen(seen, cotangents * slope, 0.0))
+        elif kind in sums:
+            pieces.append(sums[kind](where_seen(seen, cotangents * slope, 0.0)))
+        else:
+            pieces.append(None)
     return logits, tuple(pieces)
 
 
@@ -259,9 +263,8 @@ def split_delta(others: jax.Array, own: jax.Array, others_total: jax.Array, tota
     8652). Each row's product with dO is `rows`' (`off_anchor_delta`'s), of the sums as dO reads them
     (`read`). With `together` (XLA's glue around a launch, whose `rows` takes any rows first), the three
     numerators that read `B` are one product over a stack of them, each row's its own over its last axis as
-    apart, so XLA's one reduction reads `B` once: three products each reading it, XLA priced recomputing `B`
-    over its total in each at no gain and left it apart, 537 MB written and read again a d256 GH200 step
-    (~295 us, M-NA-67, row 5272); a kernel's body takes them apart."""
+    apart, so XLA's one reduction reads `B` once: three separate products each reading `B` over its total
+    cause XLA to materialize the division instead of fusing one reduction; a kernel takes them apart."""
     multiplier = np.float32(dropped)
     over = jnp.where(normalized_rows(shift), 1.0, inverse(power2(total, -shift)))
     # The state's weight in one division: past 2^126 a total's inverse is subnormal, which flushes to 0,
@@ -273,8 +276,8 @@ def split_delta(others: jax.Array, own: jax.Array, others_total: jax.Array, tota
 
     def centred(others: jax.Array, unit) -> tuple[jax.Array, jax.Array, jax.Array]:
         # D's centre and numerators about it and about 0, each term in the units `unit` of `others`, the
-        # anchor's product scaled on whichever factor cannot overflow `unit` (row 9096: 2^80 * 2^53 -> inf
-        # before a zero or tiny dO, while 2^-126 * 2^-40 rounded to 0 before 2^53, 6a57b66de F1).
+        # anchor's product scaled on whichever factor cannot overflow `unit` (2^80 * 2^53 -> inf before a zero
+        # or tiny dO, while 2^-126 * 2^-40 rounded to 0 before 2^53).
         own_held, others_held = own * over * unit, others_total * over * unit
         if isinstance(unit, float):
             anchor = rows(read(anchor_value, cotangent), cotangent)
@@ -304,10 +307,10 @@ def split_delta(others: jax.Array, own: jax.Array, others_total: jax.Array, tota
         return nearer_centre(*centred(mean, 1.0), key_index)
     # A dropping call's: in the units its sums hold (its power, `algebra.Forward.units`; a normalized row's,
     # an output's, the multiplier), contracted with dO before they come out, so a mean they take below fp32's
-    # least subnormal keeps its bits (2^-126 at a weight of e^-22 and a power of 2^53, dQ 0 where it is
-    # -2.79e-10, the base review of eb3ab2670, F1; a normalized row's divided by 2^53 first, the range audit
-    # of row 8652, #1); where those pass fp32's largest, the units taken out first, after the total where the
-    # mean is finite, else in one division with it (18 2^126 over 4, the base review of e2b671ce9, F2).
+    # least subnormal keeps its bits (2^-126 at a weight of e^-22 and a power of 2^53, where dQ would round
+    # to 0 instead of -2.79e-10; a normalized row's divided by 2^53 first); where those pass fp32's largest,
+    # the units taken out first, after the total where the mean is finite, else in one division with it
+    # (18 * 2^126 over 4).
     held = jnp.where(normalized_rows(shift), multiplier, np.float32(power))
     divisor = jnp.where(normalized_rows(shift), multiplier, power2(total, -shift) * np.float32(power))
     divided = others / expand(jnp.where(finite(divisor) & (divisor > 0), divisor, 1.0), others)
@@ -392,29 +395,20 @@ def exponent_product(mantissa: jax.Array, exponent: jax.Array) -> jax.Array:
 
 
 def dq_rows(sums: DqSums, weights: jax.Array, cotangents: jax.Array, slopes, seen: jax.Array | None, *,
-             kinds: tuple, summed: tuple) -> tuple[DqSums, jax.Array]:
-    """A dQ tile's row sums (`dq_issued`): the HEAD and QUERY parameters' pullbacks of the cotangents and of
-    the weights, the cotangents' and the weights' sums; and the weights pulled through the score hook."""
-    _, pieces = pulled(cotangents, slopes, seen, kinds)
-    grads = tuple(grad + piece if row else grad for grad, row, piece in zip(sums.grads, summed, pieces,
-                                                                           strict=True))
-    pulled_weights, pieces = pulled(weights, slopes, seen, kinds)
-    weighed = sums.weighed
-    if any(summed):
-        weighed = tuple(total + piece if row else total
-                        for total, row, piece in zip(sums.weighed, summed, pieces, strict=True))
+            kinds: tuple, summed: tuple) -> DqSums:
+    """A dQ tile's row sums (`dq_issued`): the HEAD and QUERY parameters' pullbacks of the cotangents and
+    of the weights, and the cotangents' and weights' sums."""
+    def summed_rows(values: jax.Array, totals: tuple[jax.Array, ...]) -> tuple[jax.Array, ...]:
+        if slopes is None or not any(summed):
+            return totals
+        return tuple(
+            total + ROW_SUMS[kind](where_seen(seen, values * slope, 0.0)) if row else total
+            for total, row, slope, kind in zip(totals, summed, slopes[1:], kinds, strict=True))
+
+    grads = summed_rows(cotangents, sums.grads)
+    weighed = summed_rows(weights, sums.weighed)
     residual, mass = sums.residual + cotangents.sum(axis=-1), sums.mass + weights.sum(axis=-1)
-    return sums._replace(residual=residual, mass=mass, grads=grads, weighed=weighed), pulled_weights
-
-
-def dq_terms(sums: DqSums, weights: jax.Array, cotangents: jax.Array, slopes, seen: jax.Array | None, *,
-             scale: float, kinds: tuple, summed: tuple) -> tuple[DqSums, jax.Array]:
-    """`dq_issued`'s row sums after a tile and dQ's score cotangents pulled and scaled, whose parts
-    (`cotangent_parts`, `formed_parts`) a mainloop adds to dQ, into its accumulator in place where it can: the
-    whole of the fast form's step, and the accurate form's with `keyed_terms` where it takes no score
-    hook."""
-    terms, _ = dq_rows(sums, weights, cotangents, slopes, seen, kinds=kinds, summed=summed)
-    return terms, pulled(cotangents, slopes, seen, kinds)[0] * scale
+    return sums._replace(residual=residual, mass=mass, grads=grads, weighed=weighed)
 
 
 def keyed_terms(sums: DqSums, weights: jax.Array, prior: jax.Array, *, scale: float, dtype,
@@ -443,15 +437,14 @@ def dq_issued(sums: DqSums, weights: jax.Array, cotangents: jax.Array, slopes, s
     fast form. Every mainloop issues these products (`attention_program.dq_sums`, the Mosaic dQ launch), in
     place or by its own dot. dQ's come as its scaled cotangents, whose parts a mainloop forms
     (`cotangent_parts`) or forms a part at a time (`formed_parts`)."""
-    if not accurate or slopes is None:
-        terms, parts = dq_terms(sums, weights, cotangents, slopes, seen, scale=scale, kinds=kinds,
-                                summed=summed)
-        if not accurate:
-            return terms, parts, None
+    terms = dq_rows(sums, weights, cotangents, slopes, seen, kinds=kinds, summed=summed)
+    parts = (cotangents if slopes is None else where_seen(seen, cotangents * slopes[0], 0.0)) * scale
+    if not accurate:
+        return terms, parts, None
+    if slopes is None:
         terms, keyed = keyed_terms(terms, weights, prior, scale=scale, dtype=dtype, rows=rows)
         return terms, parts, (None, keyed)
-    terms, pulled_weights = dq_rows(sums, weights, cotangents, slopes, seen, kinds=kinds, summed=summed)
-    parts = pulled(cotangents, slopes, seen, kinds)[0] * scale
+    pulled_weights = where_seen(seen, weights * slopes[0], 0.0)
     # The tile's coefficients against the keys, `pulled weight · scale / prior`, joined into the running
     # mean as a softmax's sums are joined under a running maximum. Each is held at its row's power of two,
     # never formed whole where it would overflow (a hook's slope near fp32's largest): the row's largest
@@ -519,8 +512,7 @@ def dq_finish(sums: DqSums, prior: jax.Array, state_total: jax.Array, peak0: jax
 def safe_peak(peak: jax.Array) -> jax.Array:
     """A query's forward maximum as `exponent` reads it unclamped (`safe`): +inf where it saw no key (its
     -inf), so each of its weights is exp(-inf) = 0 whatever its logit, a row's select in place of each
-    entry's clamp (the fast backward's dQ launch: FMNMX 128 to 64 of 2080 instructions, its dK/dV's 48 to
-    32, at Qwen3-8B's widths, ptxas 12.9 sm90a)."""
+    entry's clamp, cutting per-entry min/max instructions in the backward loops."""
     return jnp.where(peak == -jnp.inf, jnp.inf, peak)
 
 
@@ -608,8 +600,8 @@ def centre_step(state: Centre, weights: jax.Array, products: jax.Array, seen: ja
     `2^exponent`, about the row's anchor's and about zero, before any sum, so no difference or sum overflows
     and a power of two is exact where the product is normal. About a lighter key's product the heaviest's
     term rounded at the scale of the products (a product near 2^123 against a key near 2^30 made dQ infinite
-    where it is 1e-127, row 8652), and about the first tile's heaviest a later tile's dominant one was lost
-    (the base review of 4e2eb287e, F4). The sums run as the loop's running sums (`added_to`), each tile's
+    where it is 1e-127), and about the first tile's heaviest a later tile's dominant one was lost. The sums
+    run as the loop's running sums (`added_to`), each tile's
     rows summed compensated where loops are (`compensates_loops`). The anchor's own centred product is
     zero, as in the score cotangents, even when the separate row and tile contractions round it
     differently."""
@@ -636,7 +628,7 @@ def centre_finish(state: Centre, state_total: jax.Array, initial: jax.Array, exp
     way, at the scale, the keys' sum and the state's share each over the total before they add (the state's
     weight over the total at most 1), taken back where finite; 0 where a row saw no key and has no initial
     state. D less the centre is passed apart, never added back into it: a residual of 3.9e-9 beside a centre
-    of 4/3 was lost (the base review of a648b3279, F4)."""
+    of 4/3 would otherwise be lost."""
     k = jnp.asarray(exponent, jnp.float32)
     total = running_total(state.mass) + state_total
     divisor = jnp.where(total > 0, total, 1.0)
