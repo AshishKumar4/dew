@@ -2,7 +2,7 @@
 it lands in; a thread's shared-memory reads and writes, and cp.async groups waited together."""
 
 import math
-from collections.abc import Container, Hashable, Mapping, Sequence
+from collections.abc import Hashable, Mapping, Sequence
 
 import numpy as np
 from jax._src import core as jax_core
@@ -28,16 +28,16 @@ def staged(ref: jax_core.Var) -> bool:
     return isinstance(aval, state_types.AbstractRef) and aval.memory_space == gpu_core.SMEM
 
 
-def accessed(equation, threads: int, used: Container) -> Work:
+def accessed(equation, threads: int, used: Sequence[bool]) -> Work:
     """A read of a ref in shared memory into registers or a write out of them (`ACCESSES`), a swap both where
-    the program reads its old value (one of `used`; `ref[...] = value` reads it nowhere), over `threads`
-    threads: each value's bytes through shared memory (an mma.sync operand's fragments as ldmatrix reads
-    them, a relay's or an epilogue's stores), and each thread's instructions, `ACCESS_BYTES` of its share of
-    a value at most an instruction (`Work.control`). A tensor core's reads of its operands are its products'
-    own."""
+    the program reads its old value (`used`: whether past it each output is read; `ref[...] = value` reads
+    it nowhere), over `threads` threads: each value's bytes through shared memory (an mma.sync operand's
+    fragments as ldmatrix reads them, a relay's or an epilogue's stores), and each thread's instructions,
+    `ACCESS_BYTES` of its share of a value at most an instruction (`Work.control`). A tensor core's reads of
+    its operands are its products' own."""
     reading = equation.primitive in (state.get_p, gpu.load_p)
     moved = (*equation.outvars,) if reading else (equation.invars[1], *(
-        var for var in equation.outvars if var in used))
+        var for var, read in zip(equation.outvars, used, strict=True) if read))
     sizes = [math.prod(var.aval.shape) * var.aval.dtype.itemsize for var in moved]
     return Work(shared_bytes=sum(sizes),
                 control=sum(threads * math.ceil(size / threads / ACCESS_BYTES) for size in sizes))

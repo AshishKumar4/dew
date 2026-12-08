@@ -17,7 +17,7 @@ import math
 import operator
 import threading
 import weakref
-from collections.abc import Callable, Container, Hashable, Mapping, Sequence
+from collections.abc import Callable, Hashable, Mapping, Sequence
 from types import MappingProxyType
 from typing import NamedTuple
 
@@ -678,9 +678,6 @@ class _Counting:
         self.places, self.shared, self.scope = places, shared, scope
         # The body of the innermost loop it counts a trip of, whose landings its waits read first.
         self.leaving = leaving
-        # What a later equation of the jaxpr it runs reads (`run`'s), as `transfer_work.accessed` asks of a
-        # swap's old value.
-        self.used: Container = frozenset()
         # The registers a thread holds around the equation being counted: its enclosing bodies' values live
         # at it, its operands among them, held through the bodies it runs (`run`); the most it held at once
         # (`peak`); and how many of the next body's last inputs it allocates (`allocated`, a scope's refs),
@@ -972,7 +969,7 @@ class _Counting:
             # A value its views outlive held here, none of it handed to a body or written over in place.
             freed = dying - views.backing(dying, last, at)
             self.handing, handed_words = self.handed(equation, freed, owner, words)
-            self.around, self.used = around + holding - handed_words, last
+            self.around = around + holding - handed_words
             if enclosing.regions:
                 self.scope = enclosing.regions.get(id(equation), enclosing)
             try:
