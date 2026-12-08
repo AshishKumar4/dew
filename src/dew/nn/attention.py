@@ -765,9 +765,11 @@ def range_safe(product: Callable[[jax.Array, jax.Array], jax.Array], query: jax.
     own (a NaN key's, an infinite one's). The prescaled products are formed only where some raw one is not
     finite (`lax.cond`).
 
-    Its tangent each bilinear term's own logits so formed, through this form again, so every forward order
-    meets the rule (a zero query moving along `2^127` against a key of -4 forms -2^127, and a key's tangent
-    of -4 against a query of 2^125, moved along 2^127, -2^127). Its transpose the cotangent taken by the
+    Its tangent sums the raw bilinear terms before the scale wherever that sum is finite, matching jax.nn's
+    grouping bit for bit, and recovers any non-finite entry through the rule per term; that two-term sum is
+    itself a bilinear surrogate whose own tangent meets the rule again, so every forward order stays finite
+    (a zero query moving along `2^127` against a key of -4 forms -2^127, and a key's tangent of -4 against a
+    query of 2^125, moved along 2^127, forms -2^127). Its transpose the cotangent taken by the
     whole scale before the raw product's pullback, each cotangent entry its own wherever that is finite (a
     tiny query's bits kept in its key's cotangent beside a recovered logit); an entry it is not, the query
     rows split: a row none of whose logits is raw (a query a narrowing dot makes infinite) through the
@@ -801,37 +803,20 @@ def range_safe(product: Callable[[jax.Array, jax.Array], jax.Array], query: jax.
         return jax.lax.cond(jnp.all(finite), lambda: raw,
                             lambda: jnp.where(finite, raw, prescaled(query, key)))
 
+    def safe_sum(a, b, c, d):
+        raw = jax.jvp(product, (c, b), (a, d))[1] * scale
+        finite = jnp.isfinite(raw)
+        return jax.lax.cond(jnp.all(finite), lambda: raw,
+                            lambda: jnp.where(finite, raw, safe(a, b) + safe(c, d)))
+
+    def sum_tangent(primals, tangents):
+        return _bilinear_tangent(rule, summed, backward, primals, tangents, summed(*primals))
+
+    summed = contracted("test_jax_nns_range_safe_form_holds_every_order")(
+        declared_tangent(Protected(), safe_sum, sum_tangent, symbolic_zeros=True))
+
     def tangent(primals, tangents):
-        # Each bilinear term through the whole rule (`linear_tangent`'s), so a forward-over-forward derivative
-        # meets this tangent again, behind one linear map whose transpose is the rule's own (`backward`), so
-        # reverse mode over it never transposes the rule's primal, a conditional (train 1440's review: a
-        # gradient of a JVP's primal); its primal the rule's own value too, so a derivative of this tangent's
-        # primal, at any depth, meets the rule again (two nested levels stripped it to `safe`). Only the live
-        # directions move it: a symbolic zero's term is never formed (train 1455's review).
-        from jax.custom_derivatives import SymbolicZero
-
-        query, key = primals
-        value = portable(query, key)
-        live = tuple(index for index, direction in enumerate(tangents)
-                     if not isinstance(direction, SymbolicZero))
-        if not live:
-            return value, jnp.zeros_like(value)
-
-        def apply(residuals, moving):
-            # Each live direction in its operand's place, the other operand as it is, each term through the
-            # rule, so every higher order meets it (its terms summed after their scale: a raw sum before it
-            # differentiated plainly at the next order, train 1461's review's P2 left so, row 14102).
-            terms = [rule(*(direction if place == index else operand
-                            for place, operand in enumerate(residuals)))
-                     for index, direction in zip(live, moving, strict=True)]
-            return functools.reduce(jnp.add, terms)
-
-        def pullback(residuals, cotangent):
-            pulled = backward((), residuals, cotangent)
-            return tuple(pulled[index] for index in live)
-
-        moving = tuple(tangents[index] for index in live)
-        return value, generation.linear_map(apply, pullback, (query, key), moving)
+        return _bilinear_tangent(rule, summed, backward, primals, tangents, portable(*primals))
 
     portable = contracted("test_jax_nns_range_safe_form_holds_every_order")(
         declared_tangent(Protected(), safe, tangent, symbolic_zeros=True))
@@ -855,6 +840,36 @@ def range_safe(product: Callable[[jax.Array, jax.Array], jax.Array], query: jax.
     rule = contracted("test_jax_nns_range_safe_form_holds_every_order")(
         generation.linear_tangent(forward, backward, portable, kind=Protected(), primal=safe, traced=True))
     return rule(query, key)
+
+
+def _bilinear_tangent(rule: Callable, summed: Callable, backward: Callable, primals: tuple, tangents: tuple,
+                      value: jax.Array) -> tuple[jax.Array, jax.Array]:
+    """`range_safe`'s and its two-term surrogate's JVP: pairs of live bilinear terms go through `summed`
+    (summing raw before scaling wherever finite), and a lone term through `rule`, behind one linear map whose
+    transpose is `backward` so reverse mode never transposes a conditional. Symbolic zeros are omitted."""
+    from jax.custom_derivatives import SymbolicZero
+
+    live = tuple(index for index, direction in enumerate(tangents) if not isinstance(direction, SymbolicZero))
+    if not live:
+        return value, jnp.zeros_like(value)
+
+    def apply(residuals, moving):
+        pairs = [((direction, residuals[index + 1]) if index % 2 == 0 else (residuals[index - 1], direction))
+                 for index, direction in zip(live, moving, strict=True)]
+        terms = [summed(*pairs[i], *pairs[i + 1]) if i + 1 < len(pairs) else rule(*pairs[i])
+                 for i in range(0, len(pairs), 2)]
+        return functools.reduce(jnp.add, terms)
+
+    def pullback(residuals, cotangent):
+        pulled: dict[int, jax.Array] = {}
+        for term in range(0, len(residuals), 2):
+            if term in live or term + 1 in live:
+                pulled[term], pulled[term + 1] = backward((), (residuals[term], residuals[term + 1]),
+                                                          cotangent)
+        return tuple(pulled[index] for index in live)
+
+    moving = tuple(tangents[index] for index in live)
+    return value, generation.linear_map(apply, pullback, primals, moving)
 
 
 def _range_safe_pullback(product: Callable, query: jax.Array, key: jax.Array, taken: jax.Array,
