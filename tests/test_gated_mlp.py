@@ -196,12 +196,27 @@ def test_wide_mlp_under_minimal_remat_through_xla_holds_check_1_as_one_program_o
     Mosaic's interpreter emits an ordered effect remat refuses, so the template's launches are held apart,
     below) is one program on sm80, sm90 and sm100, its value, gradients and forward-over-reverse alike, so
     it holds check 1 once for all three."""
+    from jax.extend.core import ClosedJaxpr
+
+    from dew.nn.programs import equations
+
+    def constants(closed: ClosedJaxpr) -> list[tuple]:
+        """Every constant `closed` and the programs it calls capture, by value: what lowering hoists into
+        the executable's arguments rather than writes out."""
+        held = list(closed.consts)
+        for equation in equations(closed.jaxpr):
+            for value in equation.params.values():
+                held += [const for each in (value if isinstance(value, (tuple, list)) else (value,))
+                         if isinstance(each, ClosedJaxpr) for const in each.consts]
+        return [(str(array.dtype), array.shape, array.tobytes()) for array in map(np.asarray, held)]
+
     drawn = _draw(0)
     programs = {}
     for name in ("sm80", "sm90", "sm100"):
-        # As lowered, every constant's value written out, no source location.
+        # As lowered (no source location) with the constants it captures.
         with generation.assumed(name), generation.chosen(grouped_matmul="xla"):
-            programs[name] = tuple(jax.jit(fn).lower(*drawn).as_text(debug_info=False)
+            programs[name] = tuple((jax.jit(fn).lower(*drawn).as_text(debug_info=False),
+                                    constants(jax.make_jaxpr(fn)(*drawn)))
                                    for fn in (with_gradients(_wide_rematted), _hvp(_wide_rematted)))
     assert programs["sm90"] == programs["sm80"] == programs["sm100"]
     with generation.assumed("sm90"), generation.chosen(grouped_matmul="xla"):
