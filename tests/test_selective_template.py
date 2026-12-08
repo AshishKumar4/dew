@@ -389,10 +389,11 @@ STEPPED = {"walk": None, "split": selective.Tiles(selective.CHUNK, 8, 3, blocked
 over token blocks with its blocked backward."""
 
 
-def stepped_draw(seed: int, packed: bool):
+def stepped_draw(seed: int, packed: bool, shape: tuple = SHAPES["interpreted"]):
     """`draw`'s inputs with the step's bf16 pre-activation and its fp32 bias `[D]` in the step's place, last
-    among them (`algebra.selective_step`), at the interpreted shape: steps about softplus(N(-3, 1))."""
-    (x, _, a, b, c, skip), starts, dy = draw(jnp.bfloat16, seed, *SHAPES["interpreted"], packed)
+    among them (`algebra.selective_step`), at `shape` (rows, tokens, channels, states; the interpreted
+    shape's by default): steps about softplus(N(-3, 1))."""
+    (x, _, a, b, c, skip), starts, dy = draw(jnp.bfloat16, seed, *shape, packed)
     rng = np.random.default_rng([15339, seed])
     pre = rng.standard_normal(x.shape).astype(np.float32).astype(jnp.bfloat16)
     bias = (rng.standard_normal(x.shape[-1]) - 3.0).astype(np.float32)
@@ -434,8 +435,13 @@ def test_a_stepped_calls_bias_gradient_is_the_formed_steps_interpreted():
     """A stepped call's bias gradient (`Scan.stepped`) is the formed step's (`algebra.selective_step`'s,
     `precision.biased`'s fp32 sum over every token, row 14320) from the same step gradient: the template's
     with `dt_bias` against the template's given the step `selective_step` formed, bit for bit where their
-    steps' gradients are, within check 1 of float64 at bf16 (row 15339)."""
+    steps' gradients are, within check 1 of float64 at bf16 (row 15339). Over one forward program's block of
+    channels and four states: a channel's bias gradient sums its step's gradient over every token of the
+    ragged chunk, the same in any block, and each state is a thread's own loop step, as sixteen are
+    (`test_the_template_is_as_exact_over_a_forked_call_interpreted`'s shape); the stepped calls' test holds
+    the interpreted shape's two blocks and sixteen states."""
     template = taken_scan(jnp.bfloat16)
+    rows, length, _, _ = SHAPES["interpreted"]
 
     def stepped(x, pre, a, b, c, skip, bias):
         return template(x, pre, a, b, c, skip, dt_bias=bias)[0]
@@ -444,7 +450,7 @@ def test_a_stepped_calls_bias_gradient_is_the_formed_steps_interpreted():
         return template(x, recurrence_algebra.selective_step(pre, bias), a, b, c, skip)[0]
 
     def draws(seed):
-        inputs, _, dy = stepped_draw(seed, packed=False)
+        inputs, _, dy = stepped_draw(seed, packed=False, shape=(rows, length, 128, 4))
         return (*inputs, dy)
 
     def truth(x, pre, a, b, c, skip, bias):
