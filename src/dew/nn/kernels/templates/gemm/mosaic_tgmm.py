@@ -234,8 +234,8 @@ def _tgmm_split(lhs, rhs, group_sizes, shape: tuple, *, tiles: Tiles, out_dtype,
         for side, side_axes in zip(prologue_operands, prologue_axes, strict=True))
     # A dense call's runs are whole steps from its first row, so no step holds two runs' rows: read as
     # loaded, as the call's own planning prices them (`grouped_matmul._Mosaic.unstaged`), not rewritten by
-    # a role zeroing neighbours no step has (em35d: the 4B's up kernel gradient issued 6.7x cuBLAS's
-    # instructions at 384 threads, its rewriting role's predicated LDSM, PRMT and SEL each step).
+    # a role zeroing neighbours no step has (the 4B's up kernel gradient issued far more instructions than
+    # cuBLAS's at 384 threads, its rewriting role's predicated LDSM, PRMT and SEL each step).
     partials = tgmm(
         lhs, rhs, sliced, tiles=dataclasses.replace(tiles, splits=1), out_dtype=jnp.float32,
         multiprocessors=multiprocessors, interpret=interpret, prologue=prologue,
@@ -314,8 +314,8 @@ def _gradient_unrolled(family: mosaic.Family, *, unstaged: bool, exact_sums: boo
     cores or by its family's persist (`mosaic.Family.sums_in_persist`). Not a stage its consumers zero
     (`_staged_halves`), nor a step's partial summed apart or a window's (`_walked_gradient`), nor a
     step-scaled one (`_unrolled`): wgmma's exact gradient, its windows' ends known at an unrolled rotation's
-    slots, spilled 1028 to 2892 bytes at 128 x 128 x 64 (six stages), 128 x 192 x 64 and 64 x 192 x 64 (four),
-    dense or grouped, where walked a step a trip it spills none (the GEMM compile gate, EM-G1, EM-G1-r2)."""
+    slots, spilled at 128 x 128 x 64 (six stages), 128 x 192 x 64 and 64 x 192 x 64 (four),
+    dense or grouped, where walked a step a trip it spills none (the GEMM compile gate)."""
     return unstaged and not scaled and (not exact_sums or family.sums_in_persist)
 
 
@@ -700,11 +700,10 @@ def _segmented(tail: tail_of.Tail | None, index, programs: int, tiles: int, orde
     gatherer's end (`Tail.segment`). Where nothing balances, a tile a program a round of the programs:
     the groups' tiles longest first (`order`, a group's tiles its steps each) and every other round taken
     by the programs in reverse, so each program's tiles sum to its share of the steps however the rows are
-    routed: under qwen3-30b-a3b's gate gradient, groups as skewed as a gamma of CV 0.6 ran 1.143 of a
-    uniform routing's time walked group by group in index order, 1.060 longest first (row 3614,
-    FS-3614-SKEW2-h100), the alternating rounds bringing the slowest program's predicted share from 1.034
-    of an even split to 1.014. A group's tiles stay a run of the walk, so a wave shares its rows in the
-    L2."""
+    routed: under qwen3-30b-a3b's gate gradient, groups as skewed as a gamma of CV 0.6 ran behind a
+    uniform routing walked group by group in index order, nearer it longest first (row 3614), the alternating
+    rounds bringing the slowest program's predicted share nearer an even split. A group's tiles stay a run
+    of the walk, so a wave shares its rows in the L2."""
     if tail is not None:
         return 0, *tail.segment(index, programs, tiles)
     (step,) = index
@@ -746,7 +745,7 @@ def _staged_halves(family: mosaic.Family, stages: list, group: tuple, mine: tupl
         # A core holding its values in scratch memory (`Family.budgets_registers` off: a TPU's VMEM, one
         # consumer) zeroes each stage whole, a slab of its layout's rows at a time (`zero_neighbours_of`'s
         # `slab`), no column share's view of it: selected whole, a 512 x 512 x 1024 grouped kernel gradient
-        # held 0.48 MiB past its statement, a slab a column share 0.25 (row 14327, probe/gemm-41d).
+        # held its stage past its statement, a slab a column share a quarter of it (row 14327).
         shares, slab = [(rows_stage.at[:, mine_depth], None), (cotangent_stage, None)], functools.partial(
             row_unit, family)
     step, first, start, end, steps, block_k = group

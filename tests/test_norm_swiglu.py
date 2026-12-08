@@ -223,8 +223,8 @@ def test_rms_weight_gradient_accumulates_a_full_step_of_rows(dtype, rows):
     step's draws. Repeated rows give the output and input gradient one row's evidence a draw, so the same
     launch holds all three over a third of a step of distinct rows too (8192, its weight gradient's sum
     thousands of rows long; the full step's sum is the repeated case's to hold). Each is its own case, so
-    each fits its group's 120 s: both in one ran 129 s, and the full step of distinct rows alone 121-162 s
-    (row 4458, NS4458-1)."""
+    each fits its group's time bound, which both in one and the full step of distinct rows alone ran past
+    (row 4458)."""
     functions = norm_functions(dtype, offset=True, after_cast=True)
 
     if rows == "repeated":

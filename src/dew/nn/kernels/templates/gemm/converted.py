@@ -144,8 +144,8 @@ FP8_CODES: selection.Op[gemm.WordPackedCase] = selection.Op(generation.Choice.GR
             "automatic mesh axes keep XLA's widened product outside a per-shard launch", FP8_CODES_ROW),
         selection.Requirement(
             'measured', lambda case: False,
-            "no receipt yet has the template's converted FP8 stages beat XLA's widened product (pending "
-            "M-NG-42)", FP8_CODES_ROW, kind='measured'),
+            "no receipt yet has the template's converted FP8 stages beat XLA's widened product",
+            FP8_CODES_ROW, kind='measured'),
         selection.Requirement(
             'launch', lambda case: case.tile is not None,
             "no converting tile holds this shape on the target", FP8_CODES_ROW),

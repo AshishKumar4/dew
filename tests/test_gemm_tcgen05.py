@@ -35,7 +35,7 @@ gate-2738-gemm-b200, row 4449)."""
 DEEP = (tiling.Tiles(128, 128, 64, 6, 1, family='tcgen05'),
         tiling.Tiles(128, 64, 64, 8, 1, family='tcgen05'))
 """The compile-ahead step's two spilling pins (row 5358): the deepest ring a 128-column tile's shared memory
-holds, which spilled 56 bytes at 248 registers while its epilogue read every tensor-memory chunk at once, and
+holds, which spilled while its epilogue read every tensor-memory chunk at once, and
 an eight-slot ring, whose kernel gradient spilled the predicate file (P2R, STL) holding a predicate a slot
 past a thread's seven (`test_an_eight_slot_kernel_gradient_compiles_within_its_predicates`)."""
 
@@ -336,8 +336,8 @@ def test_a_gated_mlps_rounded_swiglu_at_two_chunks_compiles_for_a_b200_within_it
     """The 4B's gated MLP as one paired product on one CTA at 128 x 128, its SwiGLU rounded as a gated MLP
     rounds it (`test_gemm_paired.swiglu`) and declared column-local as `activations.gated_hook` is, read out
     32 columns at a time (`pricing.hook_staging`), compiled by Mosaic for a compile-only B200 through ptxas:
-    within its shared and tensor memory, no register spilled, where read out 64 at a time it spilled 28
-    bytes under JAX 0.12.1.post4 (probe/gemm-pin5)."""
+    within its shared and tensor memory, no register spilled, where read out 64 at a time it spilled
+    under JAX 0.12.1.post4."""
     from kernel_compile import compile_mosaic_kernels, mosaic_failures
     from test_gemm_paired import swiglu
 

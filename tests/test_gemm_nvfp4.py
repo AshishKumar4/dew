@@ -322,7 +322,7 @@ def test_an_nvfp4_banks_grouped_product_is_its_values_product(generation_name, k
     the bank decoded once a call;
     exactly the float64 product of the values, small integer rows making every product and sum exact in
     fp32; the bank takes no gradient. A hang dumps every thread's stack (the packed walk was suspected of
-    one on an empty group; NSPROBE-PK1 found it walks)."""
+    one on an empty group; it walks)."""
     faulthandler.dump_traceback_later(240, exit=True)
     bank, values = nvfp4_bank(11, 4, 512, 128)
     sizes = np.asarray(sizes)
@@ -380,7 +380,7 @@ def test_nvfp4_members_side_by_side_are_their_products_apart(kernel, grouped):
 def test_a_columned_nvfp4_linear_binds_as_a_dense_kernel():
     """A Linear's NVFP4 kernel whose tensor scale is one a column (`NvFp4.columned`, row 13743) binds by its
     matrix's rank as a dense kernel (`quantized_loads.with_banks`: transposed from the source's `[out, in]`),
-    not as a bank by its scale's (train 1390's review); a packed matrix of another rank is refused by name."""
+    not as a bank by its scale's; a packed matrix of another rank is refused by name."""
     from dew.interop.quantized_loads import with_banks
     from dew.interop.streaming import WeightLayout
     from dew.quantization import QUANTIZATION
@@ -419,7 +419,7 @@ def test_an_nvfp4_banks_gathered_rows_gradient_cancels_across_column_scales(kern
     unit block scales, and the output's cotangents 2^126, 2^125 and 1 there, through `kernel` on an H100
     (interpreted; the decoded arm's inner product XLA's), as a bank of one expert read by duplicate gather
     routes: the rows' gradient at that depth is 2^128 - 2^128 + 1 = 1 a route, a token's its routes' sum,
-    each product scaled apart overflowing (train 1390's review of row 13743: the column factor's transpose
+    each product scaled apart overflowing (row 13743: the column factor's transpose
     bypassed `factored`'s range-safe one; its dense case is `RESCUED`'s). And a token's two routes through
     one +1 code at a tensor scale of 2^-8 (2^-8 decoded), cotangents 256 and -255.5: they sum to 2^-9 before
     the token's gradient rounds, where each route rounded to bf16 first (1 and -1) sums to 0 (row 1464's
@@ -459,7 +459,7 @@ def test_an_nvfp4_banks_gathered_rows_gradient_cancels_across_column_scales(kern
 def test_an_nvfp4_bank_of_no_experts_multiplies_no_rows(columned):
     """A bank of no experts (`[0, depth, width]`), its tensor scales `[0]` or one a column `[0, width]`
     (`NvFp4.columned`): its product of no rows is `[0, width]` and pulls back an empty gradient, each row
-    taking its group's scale where there is none (`factored`'s `groups`; train 1403's review: the factor
+    taking its group's scale where there is none (`factored`'s `groups`; the factor
     reshaped to `[0, -1]` raised)."""
     scale = jnp.zeros((0, 128) if columned else (0,), jnp.float32)
     bank = formats.NvFp4(jnp.zeros((0, 128, 64), jnp.uint32), jnp.zeros((0, 128, 32), jnp.float8_e4m3fn),
@@ -481,7 +481,7 @@ def test_an_nvfp4_column_scale_of_2_122_keeps_its_product_and_gradient_finite(ke
     through `kernel` on an H100 (interpreted; the decoded arm's inner product XLA's), as one matrix and as
     a bank of two experts whose large columns differ: the product of small integer rows and their gradient
     under a small integer cotangent are the float64 ones exactly, finite, where the decode's owed 2^8 folded
-    into the scale (2^130) was infinite (train 1403's review)."""
+    into the scale (2^130) was infinite."""
     from dew.quantization import packed_values
 
     experts, depth, width = (2 if grouped else 1), 256, 64
@@ -519,7 +519,7 @@ def test_an_owed_product_is_its_exact_value_rounded_once_into_float32(left_dtype
     subnormal's, both signs) times powers of two owed either way, jitted on this CPU, whose float32
     arithmetic flushes subnormals: each the float64 product, exact, rounded once into float32 by numpy, bit
     for bit, a subnormal or an overflow's infinity included (the one rule GEMM's factored products and a
-    stored decode's values share, train 1437's review)."""
+    stored decode's values share)."""
     from dew.nn.float_bits import owed_product
 
     rng = np.random.default_rng(14372)
@@ -537,8 +537,8 @@ def test_an_owed_product_is_its_exact_value_rounded_once_into_float32(left_dtype
 
 def test_a_scaled_products_subnormal_operand_keeps_its_products_every_bit():
     """`factored.scaled_exactly` of the least subnormal, 2^-149, times (1 + 2^-23) 2^126, on this CPU whose
-    float32 arithmetic flushes subnormals: 2^-23 + 2^-46 exactly, its last bit kept (train 1437's review:
-    the subnormal's short significand, multiplied unnormalized, lost it to the product's cut), and an owed
+    float32 arithmetic flushes subnormals: 2^-23 + 2^-46 exactly, its last bit kept (the subnormal's short
+    significand, multiplied unnormalized, lost it to the product's cut), and an owed
     exponent past every place holds at its edge, not wrapping: 1 times 2^28 lowered by 2^31 - 1 is zero."""
     from dew.nn.kernels.templates.gemm.factored import lowered_product, scaled_exactly
 
@@ -551,7 +551,7 @@ def test_a_scaled_products_subnormal_operand_keeps_its_products_every_bit():
 
 def test_an_owed_products_reverse_mode_in_its_factor_is_the_product_owed():
     """`factored.owed_exactly(1, scale, 8)`'s gradient in its scale is the owed power of two, 256, its
-    derivative in the factor a linear map of its own (train 1426's review: it ran through the value's bit
+    derivative in the factor a linear map of its own (it ran through the value's bit
     reading, which reverse mode cannot transpose)."""
     from dew.nn.kernels.templates.gemm.factored import owed_exactly
 
@@ -563,8 +563,7 @@ def test_an_owed_power_past_float32s_is_owed_exactly_natively_and_in_software():
     """An owed power of two past fp32's largest is owed exactly by `factored.owed_native` (the fold a
     platform keeping subnormals takes, CUDA's) and `owed_exactly` (this CPU's, in integer arithmetic)
     alike: 2^-100 times 1 owed 2^128 is 2^28, 2^-120 times 2^-20 owed 2^160 is 2^20, 1.5 2^-126 times
-    2^-10 owed 2^130 is 1.5 2^-6, where the native fold's float32 power of 2^128 was infinite (train
-    1450's review)."""
+    2^-10 owed 2^130 is 1.5 2^-6, where the native fold's float32 power of 2^128 was infinite."""
     from dew.nn.kernels.templates.gemm.factored import owed_exactly, owed_native
 
     cases = ((2.0 ** -100, 1.0, 128, 2.0 ** 28), (2.0 ** -120, 2.0 ** -20, 160, 2.0 ** 20),
@@ -581,7 +580,7 @@ def an_owed_products_native_fold_rounds_once_below_the_normals():
     subnormal product past a factor whose folded
     multiplier overflows, rounding once: 2^-149 times 2.5 owed 2^127 is 5 2^-23, the product raised by the
     power before the factor's one rounding, where its product with the factor first, rounded on the
-    subnormal grid, gave 2^-21 (train 1450's review). Run by tests/test_gpu_gemm.py's cells: this CPU
+    subnormal grid, gave 2^-21. Run by tests/test_gpu_gemm.py's cells: this CPU
     flushes the subnormal operand."""
     from dew.nn.kernels.templates.gemm.factored import owed_exactly, owed_native
 
@@ -596,7 +595,7 @@ def test_an_owed_products_scale_gradient_over_a_column_split_product_runs_outsid
     """`factored.owed_exactly`'s sum over a product of ones an Explicit axis splits by its columns, times
     one replicated scale owed 2^8, differentiated in the scale and jitted outside the mesh's context: the
     scale's gradient is 256 times the product's 2 x 128 entries, its transpose placed as the scale's
-    direction by its own sharding (train 1426's review: resharded by a bare spec, which needs the
+    direction by its own sharding (resharded by a bare spec, which needs the
     context)."""
     from jax.sharding import AxisType, NamedSharding, PartitionSpec
 
@@ -621,7 +620,7 @@ def test_an_nvfp4_products_owed_power_of_two_keeps_its_subnormals(kernel, scale,
     subnormal scale (2^-140) makes a normal one (codes of 4 at block scale 256 over 256 depths: 2^-122),
     through `kernel` on an H100 (interpreted; the decoded arm's inner product XLA's): each output is that
     value, bit for bit, on this CPU whose float32 arithmetic flushes subnormals, the owed power of two the
-    product's one rounding's (`factored.owed_exactly`; train 1403's review: a runtime multiply by one
+    product's one rounding's (`factored.owed_exactly`; a runtime multiply by one
     flushed the first, the scale raised by 2^8 the second)."""
     depth, width = 256, 64
     codes = np.zeros((depth, width), np.float32)
@@ -647,10 +646,10 @@ RESCUED = (
 )
 """The exact rescue's cases of an NVFP4 product's rows gradient (`factored`'s range-safe transpose): a case's
 codes at block scale `block` in columns of its own, those columns' tensor scales (`NvFp4.columned`), its
-output cotangents there and the rows' gradient it reads, each a defect a review found: a column factor's
-transpose that overflowed where its sum is 1 (train 1390's review of row 13743); a cancelling pair whose
-significands' product rounded in fp32, reading 0 for -2^82 (train 1426's review); and products the plain
-transpose lost below its range (train 1409's review): 128 routes' 2^-134 summing to the normal 2^-125, a
+output cotangents there and the rows' gradient it reads, each a past defect: a column factor's
+transpose that overflowed where its sum is 1 (row 13743); a cancelling pair whose
+significands' product rounded in fp32, reading 0 for -2^82; and products the plain
+transpose lost below its range: 128 routes' 2^-134 summing to the normal 2^-125, a
 cancelling pair's subnormal residual 2^-141, and 2^-150, which rounds to zero alone, times 7, 2^-147."""
 
 
@@ -689,7 +688,7 @@ def test_an_nvfp4_pullbacks_derivative_keeps_a_cancelling_directions_remainder(k
     """Codes +1, -1, +1 at one depth of three columns whose tensor scales are 4, 8 and 1, unit block scales,
     through `kernel` on an H100 (interpreted): the rows' pullback's derivative at a zero cotangent along
     2^126, 2^125 and 1 is the range-safe transpose of that direction, 2^128 - 2^128 + 1 = 1 at the depth
-    (train 1409's review: the derivative's terms pulled back plainly, two infinities, read NaN), and reverse
+    (the derivative's terms pulled back plainly, two infinities, read NaN), and reverse
     mode over the pullback reads the product's own transpose, each column's value (4, -8, 1)."""
     depth, width = 256, 128
     matrix = _cancelling_columns(depth, width)
@@ -741,7 +740,7 @@ def test_a_stack_of_nvfp4_banks_is_read_at_its_layer_as_that_layers_bank(kernel,
 
     with generation.assumed("sm90"), generation.chosen(nvfp4=kernel), generation.routes() as routes:
         # One program for the stack at a traced layer and one for a bank, each run at every layer: three eager
-        # traces of the interpreted kernel a layer took 160 s, past a group's 120 s target (row 12471's file).
+        # traces of the interpreted kernel a layer ran past a group's target (row 12471's file).
         stacked = jax.jit(lambda layer: pulled(rows, stack, layer))
         alone = jax.jit(lambda bank: pulled(rows, bank))
         for layer, bank in enumerate(banks):
@@ -805,7 +804,7 @@ def test_gemm_takes_an_nvfp4_bank_as_its_matrix(kernel):
 
 
 def test_an_nvfp4_products_input_gradient_keeps_its_cotangents_precision():
-    """The packed NVFP4 product's input gradient (audit A2) multiplies the cotangent at its own precision:
+    """The packed NVFP4 product's input gradient multiplies the cotangent at its own precision:
     a cotangent row of 1 and -511/512 against a matrix of equal values sums to the 1/512 their difference
     is, where the cotangent narrowed to bfloat16 first (-511/512 rounding to -1) summed to 0."""
     matrix = formats.NvFp4.quantized(jnp.ones((256, 128), jnp.float32))
@@ -986,8 +985,8 @@ def test_a_quantize_epilogue_compiles_for_an_a100(minifloat):
     """`quantized.gemm_quantized` compiles for a compile-only A100 (Mosaic GPU through the plugin's LLVM
     NVPTX code generation and ptxas, on this CPU) with its FP8 and MXFP8 epilogues: its codes and scales cross
     the launch as their bytes and are viewed as their float8 dtypes past it, where a kernel storing them as
-    float8 died compiling (SIGSEGV in the plugin's `GpuModuleToAssemblyPass`, main's A100 tier and
-    M-NG-82b-a100, row 14235); the bytes are what the GPU cells (tests/test_gpu_gemm.py's encode cells)
+    float8 died compiling (SIGSEGV in the plugin's `GpuModuleToAssemblyPass`, main's A100 tier, row
+    14235); the bytes are what the GPU cells (tests/test_gpu_gemm.py's encode cells)
     read."""
     from kernel_compile import lowered_for
 
@@ -1013,7 +1012,7 @@ def a_packed_nvfp4_call_placed_on_its_hosts_cpu_keeps_a_subnormal_scale():
     """On a GPU process, a packed NVFP4 prefill (named packed, its tensor scale one a column) whose operands
     are committed to the host's CPU, interpretation asked: it runs on the CPU as the plain launch
     interpreted, `factored`'s exact finish after it, never the GPU's hooked launch interpreted there, whose
-    epilogue's product by 2^8 flushed a column scale of 2^-127 to zero (the review of row 13743's restack):
+    epilogue's product by 2^8 flushed a column scale of 2^-127 to zero (row 13743):
     two experts of 256-deep ones over 256 rows of ones, each value 2^-119. Run by tests/test_gpu_gemm.py's
     cells: a CPU process plans no hooked launch."""
     cpu = jax.devices("cpu")[0]
@@ -1033,7 +1032,7 @@ def a_packed_nvfp4_prefills_finish_is_its_products_finished_apart():
     and 2^121 (finite, its product by 2^8 past float32's largest) by turns and each expert's its own: its
     launch's finish (`gemm._packed_finish`, the scale and the owed 2^8 in the epilogue) is bitwise its
     products finished apart (XLA's decoded product, `factored`'s one rounding after it) and the float64
-    truth, over small integer codes and rows (train 1474's review: the finish was lowered and run on the
+    truth, over small integer codes and rows (the finish was lowered and run on the
     host, never natively against the finish apart). Run by tests/test_gpu_gemm.py's cells."""
     rng = np.random.default_rng(13743)
     # Codes of E2M1's half steps and rows of units: every sum small, so 2^121 times it stays finite.
@@ -1053,7 +1052,7 @@ def a_packed_nvfp4_prefills_finish_is_its_products_finished_apart():
     truth = np.concatenate([rows[group * 128:(group + 1) * 128].astype(np.float64) @ codes[group]
                             * scale[group].astype(np.float64) for group in range(2)]).astype(np.float32)
     (finished, hooked), (apart, _) = product("packed"), product("xla")
-    # The packed call's launch took the finish in its epilogue (its review: else the finish was XLA's).
+    # The packed call's launch took the finish in its epilogue (else the finish was XLA's).
     assert hooked and all(epilogue is not None for epilogue in hooked), hooked
     assert np.isfinite(truth).all()
     np.testing.assert_array_equal(apart.view(np.uint32), truth.view(np.uint32))
@@ -1071,8 +1070,8 @@ def test_a_packed_nvfp4_call_finishes_its_scale_in_its_launch_where_it_varies_by
     """An NVFP4 product named packed on an H100 whose tensor scale is one a column, as a bank of two experts
     and as a matrix: a bank's prefill launch takes the scale and the decode's owed 2^8 in its epilogue
     (`gemm._packed_finish`, row 13743), no row's expert's scales gathered after it; a matrix's takes none,
-    its one scale XLA's in the output's conversion, which the epilogue's finish only slowed (M-NG-68t4,
-    GH200); a decode's 16 rows (swapped or not) take none, as its receipts timed it; interpreted on this CPU
+    its one scale XLA's in the output's conversion, which the epilogue's finish only slowed on a
+    GH200; a decode's 16 rows (swapped or not) take none, as its receipts timed it; interpreted on this CPU
     (whose float32 flushes the subnormals `factored`'s own rounding keeps) no launch takes it either."""
 
     def epilogues(rows, *, interpret):
@@ -1096,7 +1095,7 @@ def test_a_packed_nvfp4_pin_its_finish_cannot_take_keeps_the_plain_launch(interp
     CPU), its finished launch's tile refused by a compile (`report.refuse_launch`, as a spill refuses it)
     while another finished tile still derives, and that tile pinned, which the plain launch takes: the call
     keeps the plain launch at the pin, the factor XLA's after it, where the finish's refused pin would have
-    raised (`gemm._packed_finish`: the optional finish bound as its native launch is, row 13743's review)."""
+    raised (`gemm._packed_finish`: the optional finish bound as its native launch is, row 13743)."""
     from dew.nn.kernels.templates import report
 
     spec, matrix, sizes = _columned_case(256, grouped=True)
@@ -1155,7 +1154,7 @@ def test_a_hooks_admission_traces_its_epilogue_in_its_issuing_bundles_layout():
     """A hook asked whether a launch takes it (`hooks.hook_lowers`) is traced in the accumulator register
     layout its launch's issuing bundle holds it in (`quantized.epilogue_register_layout`, which an encoding
     epilogue lowers by): an H100's wgmma bundle's, an A100's mma.sync bundle's, and a TPU core's none (row
-    12038; Train 1529's review, K-F2: the bundle resolved once)."""
+    12038; the bundle resolved once)."""
     from dew.nn.kernels.templates import bundles
     from dew.nn.kernels.templates.gemm import hooks, quantized
 
@@ -1244,7 +1243,7 @@ def test_a_block_whose_ratio_is_subnormal_takes_the_least_scale_in_both_routes()
     """A block of values at fp32's least normal under a tensor scale of 1, its ratio over 6 below the
     normals, takes e4m3's least subnormal scale (0x01), the least at or above its ratio, its codes zero, in
     `formats.NvFp4Block.quantized` and the GEMM epilogue (`quantized.gemm_quantized`) alike on this CPU, whose
-    flushing comparison read the ratio as zero and gave the block a scale of zero (row 14083's review:
+    flushing comparison read the ratio as zero and gave the block a scale of zero (row 14083:
     `bits.scales_rounded_up` compares words)."""
     x = jnp.eye(64, dtype=jnp.bfloat16)
     w = np.ones((64, 64), np.float32)
@@ -1263,7 +1262,7 @@ def test_a_block_whose_ratio_is_subnormal_takes_the_least_scale_in_both_routes()
 
 def test_every_route_codes_a_blocks_scale_alike_at_its_edges():
     """Each route quantizing an NVFP4 operand codes the same block scales on this CPU, whose float32
-    arithmetic flushes subnormals (row 14083's review): a block whose largest accumulator is subnormal
+    arithmetic flushes subnormals (row 14083): a block whose largest accumulator is subnormal
     (2^-140) at a tensor scale of 1, through the GEMM epilogue outside a kernel and `NvFp4Block.quantized`,
     both its least subnormal scale 0x01, and at a negative, negative-zero or NaN scale every block's scale
     e4m3's NaN, 0x7F (`bits.scales_rounded_up`); at float32 width and a float64
@@ -1324,7 +1323,7 @@ def test_ternary_weights_checkpoint_restore_verifies_form_and_scale(tmp_path):
     beside a concrete bank the checkpoint holds none of, kept as supplied; and refuses one stored under
     another form version, read into this Dew's template (the digest it read refused, not its template's), one
     of an invalid scale shape (row 12161), and a supplied concrete bank of another form or an invalid scale
-    shape, which the restore checks as it checks a read one (train 1390's review)."""
+    shape, which the restore checks as it checks a read one."""
     from dew.checkpoints import Checkpoints
 
     where = jax.sharding.make_single_device_sharding(jax.devices()[0])
@@ -1571,7 +1570,7 @@ def test_a_depth_split_nvfp4_projection_decodes_and_pulls_back_on_an_explicit_me
     unsplit matrix's, and its projection of rows split by that depth, forward and the rows' gradient, the
     product written plainly over its values, exactly over small integers. Each group's staged order is
     undone where it lies, the devices that cut a group gathered off its words while it is (row 14097: a
-    gather across the split depth had no placement; train 1466's review: the four-way split met a reshape
+    gather across the split depth had no placement; the four-way split met a reshape
     of two groups, which JAX refused)."""
     from jax.sharding import AxisType, PartitionSpec
 
@@ -1611,7 +1610,7 @@ def test_a_staged_order_no_transposition_states_is_refused_its_portable_decode()
     """The portable decode undoes a staged order by transposing each group's words and codes
     (`formats._unstaging`), so a declaration that no such transposition states is refused at the depth it
     decodes, not decoded wrong: NVFP4's own order with words 0 and 1 of code 0 exchanged in the third group
-    alone, which the first two groups' strides cannot show (the review of row 14097's respin)."""
+    alone, which the first two groups' strides cannot show (row 14097)."""
     from dew.nn.kernels.templates.gemm import packed
 
     def exchanged(group, word, code):
@@ -1643,8 +1642,8 @@ def test_a_column_split_nvfp4_projections_input_gradient_runs_on_an_explicit_mes
     scales' leading axis), over replicated rows, jitted: its forward and its rows' gradient, the cotangent
     split by the same columns, are the product written plainly over its values (`packed_values`), exactly over
     small integers. The input gradient contracts the columns both its operands split, which JAX asks to be
-    told where it lands (`xla_products.xla_dot` through `sharding.contracted_alike`, row 12225; train 1403's
-    review: the placed call's XLA product raised)."""
+    told where it lands (`xla_products.xla_dot` through `sharding.contracted_alike`, row 12225; the placed
+    call's XLA product raised)."""
     from jax.sharding import AxisType, PartitionSpec
 
     matrix, values, rows, cotangent = _small_integer_projection(14031)
@@ -1671,7 +1670,7 @@ def test_a_factored_product_split_three_ways_by_its_depth_runs_on_an_explicit_me
     matrix's depth and the rows' three ways, jitted: its forward and its rows' gradient are the product
     written plainly, exactly over small integers. The exact rescue its pullback traces beside the plain one
     chunks the depth whole on every device (`depth_chunk`) and places each class's counts as the classes
-    it updates (train 1455's review: 64 of a depth split three ways sliced no device's share whole, and
+    it updates (64 of a depth split three ways sliced no device's share whole, and
     the counts' split met whole classes; each trace raised)."""
     from jax.sharding import AxisType, PartitionSpec
 
@@ -1757,7 +1756,7 @@ def test_an_expert_split_nvfp4_banks_column_scales_run_on_an_explicit_mesh():
     expert, jitted: its forward and its rows' gradient are the product written plainly over each expert's
     values (`packed_values`) in float64, exactly over small integers, the rows' gradient rounded once to
     their bfloat16; each row reads its expert's column scales where an Explicit axis splits the experts
-    (`axes.at_rows`, train 1409's review: the repeat along a split axis raised)."""
+    (`axes.at_rows`: the repeat along a split axis raised)."""
     from jax.sharding import AxisType, PartitionSpec
 
     from dew.quantization import packed_values
@@ -1805,7 +1804,7 @@ def test_a_replicated_group_side_read_at_rows_its_split_group_sizes_count_is_its
     """`axes.at_rows` of a replicated `[4, 128]` group side over group sizes of one row each that an
     Explicit axis splits over two devices, jitted outside the mesh's context: each row its group's value
     and its gradient each group's row's cotangent, as the unsplit repeat reads them, exactly over small
-    integers (train 1437's review: the split sizes repeated the side by each device's half, which raised)."""
+    integers (the split sizes repeated the side by each device's half, which raised)."""
     from jax.sharding import AxisType, NamedSharding, PartitionSpec
 
     rng = np.random.default_rng(14371)
@@ -1831,8 +1830,8 @@ def test_a_group_side_read_at_its_rows_across_an_explicit_groups_split_is_its_re
     another does, over groups of 3 and 5 rows and 2 rows past them, jitted: each row its group's value (a
     row past the groups the last's), as the unsplit repeat reads them, placed whole along the rows with its
     columns' split kept, and its gradient under each row's cotangent each group's rows summed, as the
-    repeat's transpose sums them, placed as the side is, exactly over small integers (train 1409's review:
-    the repeat along a split axis raised)."""
+    repeat's transpose sums them, placed as the side is, exactly over small integers (the repeat along a split
+    axis raised)."""
     from jax.sharding import AxisType, NamedSharding, PartitionSpec
 
     rng = np.random.default_rng(14092)
@@ -1859,8 +1858,8 @@ def test_an_nvfp4_pullback_over_a_matrix_split_by_its_columns_alone_runs_outside
     """A dense NVFP4 projection whose matrix alone an Explicit 'tensor' axis splits by its columns, its rows,
     tensor scale and cotangent unplaced, jitted outside the mesh's context (the matrix's type carrying it):
     its rows' gradient is the product written plainly over its values (`packed_values`), exactly over small
-    integers, the exact rescue (traced in every pullback) placing its sums on the matrix's mesh (train
-    1426's review: meshless sums beside a GEMM on the matrix's)."""
+    integers, the exact rescue (traced in every pullback) placing its sums on the matrix's mesh (meshless sums
+    beside a GEMM on the matrix's)."""
     from jax.sharding import AxisType, NamedSharding, PartitionSpec
 
     matrix, values, rows, cotangent = _small_integer_projection(14263)
@@ -2126,7 +2125,7 @@ def test_an_amax_history_is_a_whole_number_of_steps(history):
 @pytest.mark.parametrize("generation_name", ["sm80", "sm90"])
 def test_a_grouped_nvfp4_product_of_no_depth_is_zero(generation_name):
     """A grouped NVFP4 product of rows of no depth and a bank of one empty matrix `[1, 0, 64]` is zeros,
-    its launch priced by its format's bytes a value (a bank of no values, row 5387's review: a byte count
+    its launch priced by its format's bytes a value (a bank of no values, row 5387: a byte count
     divided by its size raised before its route was chosen)."""
     matrix = formats.NvFp4.of(np.zeros((1, 0, 64), np.float32), np.zeros((1, 0, 64), ml_dtypes.float8_e4m3fn),
                               np.ones((1,), np.float32))
@@ -2139,15 +2138,15 @@ def test_a_grouped_nvfp4_product_of_no_depth_is_zero(generation_name):
 def test_a_packed_steps_price_counts_its_decodes_integer_pipes():
     """A step whose NVFP4 operand its consumers decode (`pricing.step_seconds`, the form's work in its
     `Decoded`, row 14106): on the tile an H100's planner takes for an 8-token call (its forms the launch's
-    own, `_operand_bytes`; theme 21's review K-F7) the shared bytes outlast the decode, so its price
+    own, `_operand_bytes`) the shared bytes outlast the decode, so its price
     stands, and a decode of sixty-four times its work outlasts them, the step priced past them; and two
-    operands' decodes on one pipe add, not overlap, each pipe's work summed before the busiest is read (its
-    review: a 64x64x256 step's two decodes 384 clocks, not 192)."""
+    operands' decodes on one pipe add, not overlap, each pipe's work summed before the busiest is read (a
+    64x64x256 step's two decodes 384 clocks, not 192)."""
     from dew.nn.kernels.templates import cost
     from dew.nn.kernels.templates.gemm import pricing
 
-    # The forms the packed launch itself prices a decode call's step by (`_operand_bytes`, its review's
-    # K-F7: not built by hand beside it), of an 8-token call through it.
+    # The forms the packed launch itself prices a decode call's step by (`_operand_bytes`,
+    # not built by hand beside it), of an 8-token call through it.
     spec, matrix, _ = _columned_case(8, grouped=False)
     launch = grouped_quantized.MosaicPackedGmm()
     with generation.assumed("sm90"), generation.chosen(nvfp4="packed"), tuning.seen() as launched:

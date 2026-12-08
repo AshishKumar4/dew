@@ -70,8 +70,8 @@ def encode_tile(x: jax.Array, minifloat: bits.Minifloat) -> jax.Array:
 def _block_max(acc: jax.Array, block: int) -> jax.Array:
     """Per-row maximum of `|acc|` over each `block`-column group, broadcast back to `acc.shape`, each
     block's largest magnitude read on its words as every quantizer reads it (`float_bits.magnitude_words`):
-    a subnormal, an infinity and a NaN alike on every platform, in a kernel or out (train 1484's review: the
-    kernel's arm had reduced float magnitudes). Within a kernel (or for a tile of no whole blocks, a launch
+    a subnormal, an infinity and a NaN alike on every platform, in a kernel or out (a kernel's arm that
+    reduced float magnitudes did not). Within a kernel (or for a tile of no whole blocks, a launch
     identity's probe of a narrower one) one row reduction a block (`_blocks_reduced`), elsewhere one
     reduction of the blocks' view (`float_bits.largest_magnitude`)."""
     rows, columns = acc.shape
@@ -95,7 +95,7 @@ def _blocks_reduced(values: jax.Array, block: int, fill: jax.Array) -> list[jax.
     """Each `block`-column group's row maxima of `values` (`[rows, columns]`): one row reduction a group, its
     columns selected by their group (`_block_ids`), the others `fill`, the form Mosaic GPU lowers in a
     warpgroup's accumulator layouts (tcgen05's and WGMMA's), where a reshape to the blocks and its transpose
-    has no lowering (witness/b2-blockmax-1, row 12721); one group's, its row reduction alone."""
+    has no lowering (row 12721); one group's, its row reduction alone."""
     groups = values.shape[1] // block
     if groups == 1:
         return [jnp.max(values, axis=1)]
@@ -404,7 +404,7 @@ def reduced(buffer, piece: jax.Array) -> None:
     epilogue, into `buffer` (`[blocks, rows]`, transposed: `forms_refusal`) as each row's maximum over each
     block, a buffer row a block: one row reduction a block of the accumulator's layout (`_blocks_reduced`),
     which Mosaic GPU lowers where a strided read of every `divisor`-th column, or a reshape to the blocks and
-    its transpose, does not (witness/packing-1, sm90; witness/b2-blockmax-1, sm90 and sm100). A chunk of
+    its transpose, does not (on sm90 and sm100). A chunk of
     tcgen05's 64 columns holds four NVFP4 blocks (row 12721), a Hopper one a block."""
     blocks = buffer.shape[0]
     maxima = _blocks_reduced(piece.astype(jnp.float32), piece.shape[1] // blocks, jnp.float32(-jnp.inf))

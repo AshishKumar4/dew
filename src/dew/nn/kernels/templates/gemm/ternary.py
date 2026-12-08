@@ -29,7 +29,7 @@ class MosaicTernaryPackedGmm(grouped_quantized.MosaicWordPackedGmm):
     DEFAULT_FMT: ClassVar[str] = "ternary"
 
 
-TERNARY_WEIGHT = gemm.word_packed_op("ternary", TERNARY_WEIGHT_ROW, "M-NG-8")
+TERNARY_WEIGHT = gemm.word_packed_op("ternary", TERNARY_WEIGHT_ROW)
 
 
 def _quantize_activations_peak(x: jax.Array) -> tuple[jax.Array, jax.Array, jax.Array]:
@@ -87,7 +87,7 @@ def ternary_weight_product(lhs: jax.Array, weights: TernaryWeights, group_sizes:
                         dense=dense, exact_sums=False)
     with xla_products.interpreted_context(interpret_on_cpu):
         # Whole as its launch reads its operands, the rows and the words: the scale multiplies its product
-        # after it (`factored`), placed as it is (train 1407's review).
+        # after it (`factored`), placed as it is.
         case = gemm.WordPackedCase(functools.partial(gemm._planned, launch, bound),
                                    launched_whole(lhs, words, sizes))
         mosaic = selection.select(TERNARY_WEIGHT, case).kernel == "mosaic"

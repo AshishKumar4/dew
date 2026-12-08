@@ -30,7 +30,7 @@ def _cutlass_call(target: int, out: jax.ShapeDtypeStruct, *operands, **attribute
     checked `shard_map` its operands vary alike and its result varies as they do (`sharding.varied_alike`,
     `sharding.computed_from`): an FFI call requires the first and states its result's type as given, so a
     layer's matrices sliced at each device's own layer (`CutlassGmm._fwd`) were typed the same on every
-    device (#3976's review P0). It carries the digest of the launch tracing it (`instrumentation.LAUNCH`),
+    device. It carries the digest of the launch tracing it (`instrumentation.LAUNCH`),
     which a tuning run reads its reach by (`tuning.reach`)."""
     name = importlib.import_module('dew_cutlass').TARGETS[target]
     call = jax.ffi.ffi_call(name, sharding.computed_from(out, *operands), vmap_method='sequential')
@@ -125,11 +125,11 @@ def _formed(tokens: jax.Array, prologue_operands: tuple, hooks: Hooks) -> jax.Ar
     """The rows a CUTLASS launch multiplies: `tokens` through the call's prologue where it has one, formed by
     XLA before the call in the tokens' dtype, as `gemm`'s portable program forms them (the copy a call naming
     CUTLASS takes where the template forms them tile by tile: an input-scaled MoE's rows times their routing
-    weights, models-28's review). Rows read through tables hand on before a CUTLASS launch
+    weights). Rows read through tables hand on before a CUTLASS launch
     (`grouped_matmul`'s 'tables' need). Its side operands' dimensions of one the launch squeezed out
     (`Hooks.prologue_broadcast`) come back as dimensions of one, the arrays the call was given, where a
     kernel's tile broadcasts them across its own (`Hooks.before`): a `[rows, 1]` side a hook reduces along
-    its singleton reads one value a row, as the portable program's (#3985's review). As that program, it
+    its singleton reads one value a row, as the portable program's. As that program, it
     forms the whole array at once, every row through the hook (`gemm`'s hooks act on each row's values)."""
     prologue = hooks.prologue
     if prologue is None:
@@ -163,7 +163,7 @@ class CutlassGmm(_Cutlass):
         if first is not None:
             # A stacked layer's call (a scanned stack's, `gemm._grouped`) reads its groups' matrices from the
             # stack's `first`: the library takes one array of them, so it gets the layer's as a slice, the
-            # copy a stack read whole made before the scanned default (row 4074's review).
+            # copy a stack read whole made before the scanned default (row 4074).
             kernel = jax.lax.dynamic_slice_in_dim(kernel, first, sizes.shape[0])
         importlib.import_module('dew_cutlass').registered()
         width = kernel.shape[1] if trans_rhs else kernel.shape[2]

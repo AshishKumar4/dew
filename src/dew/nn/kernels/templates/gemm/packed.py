@@ -376,8 +376,8 @@ def shared_decode(tiles, *, interpret) -> bool:
     """Dew: whether a packed matrix's consumers share its decoded stages, each decoding its share of the
     columns (`Decoding`): compiled (they meet at a named barrier, lane-level code the interpreter does not
     run), on two consumers or more, each share whole 64-column fragments (the decode's register layout,
-    `stage_decoded`'s). Each decoding the whole stage, an H100 ran the packed kernel 5.2-5.3x the matrix
-    decoded once a call at 4096 rows (W7-gh200-8-M-NS-8-h100), its decode unhidden under the products."""
+    `stage_decoded`'s). Each decoding the whole stage, an H100 ran the packed kernel far behind the matrix
+    decoded once a call at 4096 rows, its decode unhidden under the products."""
     share = tiles.block_n // tiles.warpgroups
     return not interpret and tiles.warpgroups > 1 and share % 64 == 0
 
@@ -539,9 +539,9 @@ def _nvfp4_lanes(words: jax.Array) -> list[jax.Array]:
     first), each restored by the form's one decoded-value rule (`bits.restored`), so `0.0`, `0.5` and each
     normal code come out exact. The registers are the form's traced reading (`BitForm.traced`), compiled
     and interpreted alike: its PTX inline (`inline_forms.registers`) ran slower on both GPUs measured, each
-    form its own process and the output bits equal (row 3733): Llama-3-8B's up projection 1.138x at 64 rows
-    and 1.069x at 4096 on a GH200 (M-FS-88), 1.006x to 1.037x on an A100 (M-EM-17), the inline form issuing
-    more of the ALU's instructions at the same stalls."""
+    form its own process and the output bits equal (row 3733), on Llama-3-8B's up projection at 64 and 4096
+    rows on a GH200 and an A100, the inline form issuing more of the ALU's instructions at the same
+    stalls."""
     decoded = bits.NVFP4_BFLOAT16_FORM.traced(words)
     return [bits.restored(half) for register in decoded
             for half in (register & jnp.uint32(0xFFFF), register >> jnp.uint32(16))]

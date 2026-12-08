@@ -306,8 +306,8 @@ def _joined_refused(joined, lhs, paired, *, parts: tuple, transpose_lhs: bool, p
     rows.
     Joined, each step multiplies `lhs`'s block by `rhs`'s and `joined`'s by `paired`'s, each into its own
     accumulator, the two added at the finish and rounded once (`joined_sum`): no partial of one product
-    meets the other's before either is whole, so each sum stays as finite as the product's alone (base
-    review F2), and each product's promotion window is its own: a paired product's input gradient, the
+    meets the other's before either is whole, so each sum stays as finite as the product's alone, and
+    each product's promotion window is its own: a paired product's input gradient, the
     gate's and the up projection's cotangents through their matrices, one launch (row 6783)."""
 
     if joined is None:
@@ -352,14 +352,13 @@ def launched(family: mosaic.Family, multiprocessors: int, walked: int,
     tile where each walk scopes its streams apart (`mosaic.Family.walks_scoped`: cp.async's pipeline,
     filled and drained a tile), which the block scheduler starts in the walk's order as multiprocessors free
     up. A static persistent walk's programs drift apart over many rounds, where the scheduler keeps the
-    running tiles a window of the walk's order: on an A100, a program a tile ran 0.37x and 0.43x the
-    persistent walk's time on Mixtral-8x7B's down and DeepSeek-V3's gate input gradients, 0.80x and 0.90x
-    on Mixtral's and Qwen3-30B-A3B's gate forwards, 0.88-0.95x on four grouped kernel gradients and 0.63x on
-    Qwen3-32B's gate_up input gradient (a 51200-deep walk), and 0.99-1.03x on three shorter dense rows, the
-    outputs bitwise equal (NS-P8-WALK-a100, NS-P8-WALK2-a100). A persistent walk of fewer tiles than its
+    running tiles a window of the walk's order: on an A100, a program a tile ran faster than the persistent
+    walk on Mixtral-8x7B's down and DeepSeek-V3's gate input gradients, Mixtral's and Qwen3-30B-A3B's gate
+    forwards, four grouped kernel gradients and Qwen3-32B's gate_up input gradient (a 51200-deep walk), and
+    alike on three shorter dense rows, the outputs bitwise equal. A persistent walk of fewer tiles than its
     residency holds programs launches a program a tile, no more: its idle programs, resident beside the
-    walking ones, ran a GH200's 32 x 768 -> 3072 product's 48 tiles at three programs a multiprocessor in
-    21-40 us where 132 programs ran them in 9-11 (row 14225, M-NG-80c-gh200)."""
+    walking ones, ran a GH200's 32 x 768 -> 3072 product's 48 tiles at three programs a multiprocessor far
+    behind 132 programs (row 14225)."""
     if tail is not None:
         return multiprocessors
     return min(multiprocessors, max(walked, 1)) if not family.walks_scoped else max(walked, 1)
@@ -630,7 +629,7 @@ def _prefetched(tiles: Tiles, grid: tuple, depth: int, transpose_rhs: bool, inte
     """Dew: a dense `gmm`'s matrix prefetched into L2 before its launch's wait for the one before it
     (`bodies.dependent`'s `prefetched`, `bodies.waits`): each program's first tile's matrix blocks of its
     first stages, so its first loads hit L2 rather than wait on memory under the previous launch's tail
-    (M-FS-12: a decode GEMM's prologue exposed 3-5%; row 3601), of the steps over its `depth` whose block lies
+    (a decode GEMM's prologue exposed; row 3601), of the steps over its `depth` whose block lies
     whole in the matrix (a partial last step's, `partial_runs`, would read past it). A plain dense product's
     alone (no tail, scales, gathered rows or flags it is walked by: `parts` all None; a guarded walk loads
     nothing for a tile its flags skip), whose first tile a program's index states (its persistent walk's
@@ -667,7 +666,7 @@ def _declared(lhs, rhs, gather, shape: tuple[int, int, int | None], splits: int,
     (`[splits, rows, n]`), stated as its operands' axes (`outputs.output`): its rows `lhs`'s (a gathered
     product's table's, `gather`), its columns `rhs`'s width (each as its transpose lays it). A
     scattered product declares its stored rows alone, which its table's entries land on, each once: its padded
-    rows land nowhere, so rows past them would be declared and never written (NSNAN-2); that count is its
+    rows land nowhere, so rows past them would be declared and never written; that count is its
     call's, no operand axis of the launch, so its outputs state their shapes alone. Matrices side by side
     declare each one's own (`Beside.declared`), `beside_matrices` those past `rhs`. An output a form
     reduces (`forms`, `quantized.forms_of`) is `[rows, n // divisor]`, `[n // divisor, rows]` transposed."""
@@ -699,7 +698,7 @@ def _gmm_finished(accs: tuple, tile: tuple, wg, store, *, family: mosaic.Family,
     the other programs' are added (`mosaic.Family.fixed_up`); with `flags` (`chained.flags_declared`'s, the
     pair and the consumers sharing a tile's rows, `Tiles.sharing`), its row share's written at its table
     entry (`chained.flag_row`): a ping-pong consumer's whole tile's the one slot, as it alone finishes the
-    tile (`persistent`'s ping-pong walk; 3b97e20f F5); with `whole`, each share's whole rows (a transposed
+    tile (`persistent`'s ping-pong walk); with `whole`, each share's whole rows (a transposed
     output's, `stores.transposed_rows`, the tensor's bound clipping those past its last; a launch whose every
     store is a whole tile, `Allocations.whole`, the one decision its staging read); `narrowed`, each
     output's divisor where its epilogue computes it narrower than the tile (`quantized.Form.narrowed`), its
@@ -826,8 +825,8 @@ def _finished(*accs, family: mosaic.Family, wg, epilogue, o_gmems: tuple, store,
     `place`, its column the chunk's (`mosaic.Family.persist`'s `store`), in its output's dtype; with
     `nonfinite` (a one-entry int32 ref, `flags_declared`), whether any value the share stores is non-finite
     written there: the stored value's, converted once, as a finite fp32 sum can overflow its output's dtype
-    (base review b1ab251ac F1: 65536, the joined sum where the products' was 65504, an fp16 infinity), of its
-    stored rows alone: another group's, by this entry's matrix, may overflow (base review d0bc7dee6 F3); a
+    (65536, the joined sum where the products' was 65504, an fp16 infinity), of its
+    stored rows alone: another group's, by this entry's matrix, may overflow; a
     depth split's run's where its value times its `runs` and their merge's rounding (an fp32 add's relative
     error, 2^-24 each) is: a superset of the tiles whose ordered merge of `runs` partials can overflow (row
     13740). An
@@ -885,17 +884,15 @@ def _gmm_scheduled(index, *, table_gmem, lhs_gmem, matrix_gmems: dict, prologue_
                    packed_rows: bool = False, when_gmem=None, chained_gmems: tuple | None = None,
                    bounded: "Chained | None" = None, packed_format: str | None = None) -> tuple:
     """Dew: `gmm`'s tile at the persistent walk's `index` (`mosaic.Family.persist`'s schedule; its first row
-    a multiple of its family's `row_unit`): whether it
-    tile: its pair's but for this multiprocessor's row block; in a balanced tail, the first of the tile's
-    steps its program walks and how many, its partials' gatherer and its program (`tail.Tail.segment`);
-    with `splits`, its depth's run: the walk every tile's first run, then every
-    tile's second (as many launches of a run each would walk them), each run a share of the steps, the
-    last's the rest; `traced`,
-    its steps a count the compiler cannot see (`rings.opaque`), which a walk takes as a loop's bound (an
-    exactly summed walk's: cp.async's pipeline unrolled a static walk's drain, each drain step's fresh
-    product its own, and at five stages the A100 forward's 128 x 128 x 64 tile spilled 40 bytes beside the
-    running sum; an opaque count's drain, a loop, spilled none, and a merely traced constant left ptxas
-    spilling 32 bytes at the input gradient's 64 x 160 x 32 at five stages, NSDBG-5, NSDBG-DR1).
+    a multiple of its family's `row_unit`): whether it multiplies any row, its steps, its streams' views
+    (`_gmm_views`) and its group, row block and column tile: its pair's but for this multiprocessor's row
+    block; in a balanced tail, the first of the tile's steps its program walks and how many, its partials'
+    gatherer and its program (`tail.Tail.segment`); with `splits`, its depth's run: the walk every tile's
+    first run, then every tile's second (as many launches of a run each would walk them), each run a share
+    of the steps, the last's the rest; `traced`, its steps a count the compiler cannot see (`rings.opaque`),
+    which a walk takes as a loop's bound (an exactly summed walk's: cp.async's pipeline unrolled a static
+    walk's drain, each drain step's fresh product its own, which spilled beside the running sum where an
+    opaque count's drain, a loop, spilled none, and a merely traced constant left ptxas spilling still).
     `shape` is the padded rows, the steps and the groups. A `bounded` walk (`guarded_walk`'s) walks a tile
     where any share of its pair's row tiles at the flagged walk's column tile holding it (`Chained.narrowed`)
     is flagged (`when_gmem`)."""
@@ -936,7 +933,7 @@ def _gmm_scheduled(index, *, table_gmem, lhs_gmem, matrix_gmems: dict, prologue_
         flagged = (when_gmem[flag_row(mi, pair, member), flagged_column, share] for member in range(pair)
                    for share in range(tiles.sharing))
         # A flagged tile is rare (a running sum gone non-finite), so the launch states its common walk's work:
-        # no tile walked (row 15428: a 20 us replay stated a chained product's 3.09 TFLOP).
+        # no tile walked (row 15428: a replay had stated a chained product's whole work).
         active = after_walk.rare(active & (functools.reduce(jnp.maximum, flagged) > 0))
     return active, count, views, (group, row_start, ni, start, gathered, index[-1], split, mi)
 
@@ -1128,18 +1125,16 @@ def _walked_rows(lhs, gather, scatter, tiles: Tiles, *, transpose_lhs: bool, den
     (TMA's) the operands stay as they are. Elsewhere (cp.async's loads, a TPU core's DMAs, the interpreter's
     slices, which clamp rather than read zeros) a grouped tile's window ends within its rows (`windowed`),
     so they are extended to a tile at most (an operand shorter than one), where they had been copied a
-    tile's rows longer each call (an A100's 8-group 4096 x 2048 x 768 forward's 16 MiB of rows, the 6 MiB
-    its peak held past Triton's: row 14309, M-FS-103). A dense
-    call's tiles start at whole row tiles, so it reads to its last tile's end alone, no copy where its rows
-    fill whole tiles: on an A100 that copy was 0.094 ms of Llama 3 8B o's 1.52 ms forward
-    (BC-A100-EXTENT-AB1). A gathered or scattered call's table takes the extent: its gather table is
+    tile's rows longer each call (an A100's 8-group 4096 x 2048 x 768 forward's rows, its peak held past
+    Triton's: row 14309). A dense call's tiles start at whole row tiles, so it reads to its last tile's end
+    alone, no copy where its rows fill whole tiles (on an A100 that copy was a visible share of Llama 3 8B
+    o's forward). A gathered or scattered call's table takes the extent: its gather table is
     normalized and extended to it (`_row_table`), a pad reading row 0 of the tokens, its scatter table
     extended with rows stored nowhere (`stores.Scattered`), so every step's plain loads of their entries lie
     within them (a 128-row lhs of groups [120, 8] at 64-row tiles read rows 120 to 183 unpredicated on an
     A100, cp.async's loads), and a scattered call's rows too where its loads past them read no zeros (row
     14177: an MoE decode's down projection copied its 8 rows to 64 on a TMA family before); an in-lane clamp
-    of each entry instead spilled an H100 gathered input gradient's producer past setmaxnreg's least (theme
-    26's withdrawn 24f6ebfbc8)."""
+    of each entry instead spilled an H100 gathered input gradient's producer past setmaxnreg's least."""
     row_axis = 1 if transpose_lhs else 0
     walked, axis = (lhs, row_axis) if gather is None else (gather, 0)
     m, unit = output_rows(walked.shape[axis], tiles, family, dtype), row_unit(family, dtype)
@@ -1158,7 +1153,7 @@ def _walked_rows(lhs, gather, scatter, tiles: Tiles, *, transpose_lhs: bool, den
 
 
 def _row_table(table: jax.Array, rows: int, extent: int) -> jax.Array:
-    """A gather table of `rows` tokens as a launch reads it, `gmm`'s and `tgmm`'s alike (train 1509's K-F2):
+    """A gather table of `rows` tokens as a launch reads it, `gmm`'s and `tgmm`'s alike:
     its signed entries normalized to `[0, rows - 1]` as `lhs[gather]` reads them (a negative one from the
     end, every one clipped) before native row loads (`gathered.row_copies` sign-extends int32 indices to
     int64, row 5391), and extended to `extent` entries, each pad reading the first token, so every step's
@@ -1320,10 +1315,9 @@ def _unrolled(prologue, packed_rows: bool, exact_sums: bool) -> bool:
     """Dew: whether a `gmm` walk takes a rotation of its ring a trip (`rings.stepping`): where its step is
     its products and its waits, small enough that a rotation unrolled takes fewer instructions an HGMMA;
     not a step that rewrites its rows (a `prologue`'s, a packed matrix's decode, `packed_rows`), nor an
-    exactly
-    summed step (its product apart, its IEEE add beside the running
-    sum), a rotation of which spilled as the ring deepened (row 3620: FP8 at 128 x 128 x 128 spilled 152
-    bytes at five stages and 424 at six, 34% slower than at four, FS-3620-SERIAL2, FS-3620-STAGES1-h100)."""
+    exactly summed step (its product apart, its IEEE add beside the running sum), a rotation of which
+    spilled as the ring deepened (row 3620: FP8 at 128 x 128 x 128 spilled at five stages and more at six,
+    slower than at four)."""
     return prologue is None and not packed_rows and not exact_sums
 
 
@@ -1534,7 +1528,7 @@ def _gmm_step(index, slots, nothing, accumulators, *, family: mosaic.Family, pro
     apart into its accumulator, the running sum (`_walked_products`' exact sums,
     `mosaic.Issuer.summed_apart`). The prologue's value stays in registers, where the products take it as
     their left operand (warpgroup MMA's register operand A, mma.sync's fragments): rewritten into the stage
-    and read back, the gated prologue of a Llama-3-8B gate_up ran at 8.3x its plain product on an H100 (row
+    and read back, the gated prologue of a Llama-3-8B gate_up ran far behind its plain product on an H100 (row
     1336). With `decoded` (a packed matrix's, `packed.Decoding`), the step decodes its stage of words and
     scales, or its share of them, into the stage's buffer (`packed.stage_decoded`), published and met before
     its products read it as the matrix's stage. With `packed_rows`, its rows' slots hold a packed matrix's
@@ -1679,7 +1673,7 @@ def prologue_rewritten(family: mosaic.Family, prologue) -> bool:
     products reading the stage as rewritten, where its consumers issue no products to take the prologue's
     value in registers (mma.sync's fragments), or where its family's producer rewrites it behind its loads
     for consumers that would (`rewrite_producer`: wgmma's, whose register operand ran an H100's
-    Llama-3-8B qkv at 1.44x its plain product, FS-PRENORM4). The one decision: the kernel's role and its
+    Llama-3-8B qkv behind its plain product). The one decision: the kernel's role and its
     planning's (`grouped_matmul._Mosaic.rewritten`)."""
     return prologue is not None and (family.rewrites_in_persist or family.rewrite_producer is not None)
 

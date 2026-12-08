@@ -32,7 +32,7 @@ def started(op, ba, config: tiling.Tiles, target=None) -> tiling.Tiles:
     gradients spilled there, the tokens' 80 bytes), and at the top none did, its consumers' registers no
     accumulator's. Where the consumers hold theirs in registers (a warpgroup MMA's) a raise takes registers
     they hold, and the producer starts at the least: an H100's gathered kernel gradient at its entry share
-    left its consumers 168 registers, which spilled, and certified at its sixth compile (train 952 F2)."""
+    left its consumers too few registers, which spilled, and certified at its sixth compile."""
     target = op.launch_target() if target is None else target
     with generation.as_target(target):
         top = _top(op, ba, config, target)

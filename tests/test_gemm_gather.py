@@ -39,19 +39,20 @@ def a_gathered_product_is_on_par(interpret: bool = False, *, paired: bool = Fals
     gather), or interpreted (`interpret`); `paired`, a second matrix's product beside it; `scattered`, each
     row stored at its entry of a permutation (`gmm`'s `scatter`: the MoE's un-permute fused into the stores).
     Called through `mosaic_gpu.gmm` itself, the tile summed its products in the tensor cores' running sum
-    whatever the precision asked: 1.658x the reference at the suite's highest precision on a GH200 (M-EM-19),
+    whatever the precision asked: past the reference's error at the suite's highest precision on a GH200,
     as summed through gemm.gemm its error is the reference's. `cublas`, at the default precision on a Hopper
     (a user's process's cells): the template's default form, warpgroup MMA's running sum as cuBLAS's own, is
     held to cuBLAS on the same inputs by the library arm (testing.md's library arm, row 5491:
     parity with cuBLAS), within 1.5 of the larger of the reference's error and
-    cuBLAS's: XLA's default product there is a Triton fusion on mma.sync, whose running sum the template's
-    read 1.658 times the error of (M-EM-19c), where cuBLAS's equals the template's."""
+    cuBLAS's: XLA's default product there is a Triton fusion on mma.sync, whose running sum's error the
+    template's
+    exceeds, where cuBLAS's equals the template's."""
     tiles = tiling.Tiles(128, 128, 64, 2, 1, warpgroups=2, family='wgmma')
     # NumPy's, formed on no device: a GPU tier's prepare computes on none (its default a compile-only GPU's).
     sizes, depth = np.asarray([70, 0, 129, 51], np.int32), 128
     # A pair summed apart (into fp32 above the default precision) carries four accumulators, which the
-    # cooperative 128 x 128 tile's threads spill (the compile gate's "paired forward exact fp32"; 324 bytes
-    # on a GH200, M-EM-19c): a pin of it is refused, and its 128 x 64 holds them.
+    # cooperative 128 x 128 tile's threads spill (the compile gate's "paired forward exact fp32" on a
+    # GH200): a pin of it is refused, and its 128 x 64 holds them.
     apart = paired and product.declared(jnp.bfloat16, None, outputs=(jnp.float32,)).promoted
     refused, tiles = (tiles, dataclasses.replace(tiles, block_n=64)) if apart else (None, tiles)
 
@@ -147,8 +148,8 @@ def a_gathered_ring_reads_a_strided_tables_entries() -> None:
     rows `[0, 1]` and the second's `[1, 0]` (a view of stride two, `_strided_gathers`): the first step
     gathers token 0's rows, the second token 1's. Two steps of 64 gathered rows times a plain block, on par
     with the product of its rows gathered first (check 1); entries read at stride one gather the other token's
-    for half the rows (base review ae8a242ed F1), and the first step's entries read again for the second
-    gather token 0's (base review 51d5c0f0a F2). On this GPU (test_gpu_gemm's Blackwell cell): its load
+    for half the rows, and the first step's entries read again for the second
+    gather token 0's. On this GPU (test_gpu_gemm's Blackwell cell): its load
     warps' code runs on none other."""
     (height, width), steps, rows = STRIDED_BLOCK, 2, 128
     table = np.concatenate([np.tile([0, 1], (height, 1)), np.tile([1, 0], (height, 1))]).astype(np.int32)
@@ -267,7 +268,7 @@ def test_a_gathered_products_table_covers_every_tile_its_schedule_walks():
     """A gathered product's table, on a family whose loads past the rows are bounded (wgmma's TMA, compiled),
     still extends to every row its schedule's tiles walk (`row_tiles.row_extent`): the producer's threads
     read a tile's entries by plain loads, which no TMA bounds; read past it, a GH200 faulted
-    (CUDA_ERROR_ILLEGAL_ADDRESS, FS-4346-base-sm90)."""
+    (CUDA_ERROR_ILLEGAL_ADDRESS)."""
     tiles = tiling.Tiles(128, 128, 64, 2, 1, warpgroups=2, family='wgmma')
     table = jnp.zeros((256,), jnp.int32)
     tokens = jnp.zeros((200, 128), jnp.bfloat16)
@@ -305,7 +306,7 @@ def test_gathered_prologued_paired_stacked_layer_runs_fused(gpu: str, request):
     """A gathered, prologued, paired, stacked-layer grouped GEMM (`#5391`: scanned MoE gate|up over a
     normalized/scaled token stream) runs inside the one Mosaic mainloop on Hopper `sm90` and Blackwell
     `sm100`, interpreted, and holds check 1 forward + VJP. Its draws run in map tasks of 4: with the compile
-    below in one test they took 126 s on sm100, past the group target (row 12639)."""
+    below in one test they ran past the group target on sm100 (row 12639)."""
     sizes = jnp.asarray(_LAYER_SIZES, jnp.int32)
     rows = sum(_LAYER_SIZES)
 
@@ -355,7 +356,7 @@ def test_a_refused_gathered_tile_leaves_its_launch_a_config_it_takes(depth):
     experts, its gated epilogue's three outputs) whose tile a compile refused spilling, and the first rungs of
     its producer's ladder too (`producers.rungs`), each modelled past its consumers' budget: the launch still
     offers a config no compile refused and its launch takes, the tile refused where its ladder settles on a
-    rung it does not take, at a depth its tiles divide and at one they pad (train 1286, row 12972: the
+    rung it does not take, at a depth its tiles divide and at one they pad (row 12972: the
     refused tile offered again, its offer refused, the call Exhausted)."""
     from dew.nn.activations import gated_hook, rounded_gated
     from dew.nn.kernels.templates import report
@@ -400,7 +401,7 @@ def _routed(rows, matrix, *, routes=2, **options):
 
 
 def test_a_gathered_calls_tangent_is_its_typed_programs():
-    """A gathered bf16 call's forward-mode tangent is its typed program's (rows 13588, 15757's review): a
+    """A gathered bf16 call's forward-mode tangent is its typed program's (rows 13588, 15757): a
     prologue reading its operand's dtype differentiated at the compute dtype the forward calls it in (x times
     2 in bf16, 3 in any other: 2); an fp32 master matrix of 1 + 2^-9 rounded to bf16 as the forward
     multiplies it (1); the rows' and the matrix's terms summed before one rounding into a bf16 output (a row

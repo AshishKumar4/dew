@@ -99,7 +99,7 @@ class GroupInfo:
         actual_start = jnp.maximum(entry.group_start, block_start)
         # No rows where its group ends before the tile's first (the unrouted rows' where the sizes reach
         # them, `_one_tile`), and such a tile at row 0, as a slot no group reaches: an empty tile's finish
-        # reads its side rows from its origin unmasked on an A100 (head review of afa1aedcd8).
+        # reads its side rows from its origin unmasked on an A100.
         actual_end = jnp.maximum(jnp.minimum(entry.group_end, block_start + tile), actual_start)
         empty = actual_end == actual_start
         if last is not None:
@@ -204,9 +204,8 @@ def _ceil_divided(values: jax.Array | np.ndarray, divisor: int) -> jax.Array | n
 def prefix_sums(values: jax.Array | np.ndarray) -> jax.Array | np.ndarray:
     """`values`' inclusive prefix sums, as one sum over a lower-triangular mask: a group count's square is
     a few hundred thousand integers at most, which XLA fuses into the table's own kernels, where
-    `jnp.cumsum` lowers to reduce-window kernels of its own. The table so took 6.4 to 7.2 us against 18 to
-    20 at 129 and 257 groups, decode to training rows (row 3622, FS-3622-TABLE1-h100), the same table. On
-    the host (`static`), NumPy's running sum."""
+    `jnp.cumsum` lowers to reduce-window kernels of its own, slower for the same table at 129 and 257
+    groups, decode to training rows (row 3622). On the host (`static`), NumPy's running sum."""
     if static(values):
         return np.cumsum(values, dtype=values.dtype)
     count = values.shape[0]
@@ -217,8 +216,8 @@ def prefix_sums(values: jax.Array | np.ndarray) -> jax.Array | np.ndarray:
 def static(values) -> bool:
     """Whether a call's group sizes are known as it traces (a dense call's one group of every row,
     `mosaic_tgmm.tgmm`), so their tables are computed on the host, constants of the launch: traced, a dense
-    split's three runs' tables took a sort and a fused reduction of 2.4 us beside its 62 us kernel on a GH200
-    (the 4B key projection's kernel gradient, M-NG-90)."""
+    split's three runs' tables took a sort and a fused reduction of their own beside its kernel on a GH200
+    (the 4B key projection's kernel gradient)."""
     return isinstance(values, np.ndarray)
 
 

@@ -77,7 +77,7 @@ def test_a_depth_split_ternary_matrix_decodes_on_an_explicit_mesh(devices):
     """A 512-deep ternary matrix whose depth an Explicit 'tensor' axis splits (its words' last axis: two
     devices each a whole 256-deep group, or four each half a group), jitted: its codes are the unsplit
     matrix's, placed by the same depth. Each group's staged order is undone where it lies, as an NVFP4
-    matrix's (`formats._unstaged`; row 14097's class, train 1466's review: a gather across the split depth
+    matrix's (`formats._unstaged`; row 14097's class: a gather across the split depth
     had no placement)."""
     from jax.sharding import AxisType, PartitionSpec
 
@@ -200,7 +200,7 @@ def test_a_packed_products_derivative_at_a_subnormal_scale_keeps_its_values(orde
                          ids=["rounds up to the least normal", "rounds to the largest subnormal"])
 def test_a_scalings_tangent_rounds_once_at_the_least_normal(direction, scale):
     """`factored.scaled_exactly`'s tangent along a product direction at a subnormal scale is the exact
-    product rounded once, on either side of fp32's least normal (row 13703's review: a product rounded in
+    product rounded once, on either side of fp32's least normal (row 13703: a product rounded in
     two multiplies met the same value from both sides); its exact product a float64's, rounded by the host."""
     def tangent(product, scale, direction):
         # The scale held (its tangent a symbolic zero), so no term of its adds to, and flushes, a subnormal.
@@ -213,8 +213,8 @@ def test_a_scalings_tangent_rounds_once_at_the_least_normal(direction, scale):
 
 def test_a_scalings_tangent_keeps_its_derivative_in_the_scale():
     """The derivative in the scale of `factored.scaled_exactly`'s tangent along a unit product direction, at a
-    product of 1 and a normal scale of 2, is 1, the mixed derivative of `product * scale` (row 13703's
-    review: a tangent formed from the scale's bits held it constant)."""
+    product of 1 and a normal scale of 2, is 1, the mixed derivative of `product * scale` (row 13703: a
+    tangent formed from the scale's bits held it constant)."""
     def tangent(scale):
         unit = jnp.float32(1)
         return jax.jvp(factored.scaled_exactly, (unit, scale), (unit, jnp.zeros_like(scale)))[1]
@@ -227,7 +227,7 @@ def test_a_scalings_tangent_sums_a_device_local_scale_in_a_checked_map():
     """Reverse mode through `factored.scaled_exactly`'s tangent rule in a `shard_map` that checks the axes
     its values vary over, a replicated product and each device its own scale (2 and 3): the product's
     gradient is the devices' scales summed, 5, its cotangent summed over the axis the scale alone varies
-    over (row 13703's review: the rule's transpose handed it back varying)."""
+    over (row 13703: the rule's transpose handed it back varying)."""
     mesh = jax.sharding.Mesh(np.asarray(jax.devices()[:2]), ("data",))
     data, whole = jax.sharding.PartitionSpec("data"), jax.sharding.PartitionSpec()
 
@@ -244,7 +244,7 @@ def test_a_scalings_tangent_sums_a_device_local_scale_in_a_checked_map():
 def test_a_scalings_tangent_places_a_replicated_products_gradient_on_an_explicit_mesh():
     """Reverse mode through `factored.scaled_exactly`'s tangent rule on an Explicit two-device mesh, a
     replicated product and a scale split over the devices (2 and 3): the product's gradient is the scales,
-    placed replicated as the product is (row 13703's review: its pullback handed back the scale's split)."""
+    placed replicated as the product is (row 13703: its pullback handed back the scale's split)."""
     from jax.sharding import AxisType, NamedSharding, PartitionSpec
 
     mesh = jax.make_mesh((2,), ("data",), axis_types=(AxisType.Explicit,), devices=jax.devices()[:2])
@@ -260,8 +260,7 @@ def test_a_scalings_tangent_places_a_replicated_products_gradient_on_an_explicit
 def test_a_scalings_bf16_product_sums_its_broadcast_cotangents_wide():
     """Reverse mode through `factored.scaled_exactly` of a bf16 scalar product over fp32 factors
     `[256, -255.5]` at an output cotangent of ones: the product's cotangent is their fp32 sum 0.5, rounded
-    once to bf16, where each broadcast term rounded to bf16 first (256 and -256) summed 0 (train 1362's
-    review of row 13703)."""
+    once to bf16, where each broadcast term rounded to bf16 first (256 and -256) summed 0 (row 13703)."""
     def summed(product, factors):
         return jnp.sum(factored.scaled_exactly(product, factors))
 
@@ -311,7 +310,7 @@ def test_a_ternary_product_at_its_ranges_edges_keeps_ieees_value(quantize, entri
 def an_int8_rows_finish_rounds_once_below_the_normals():
     """An int8-row ternary product's finish (`factored.int8_epilogue`) at a product of 1, a raised peak of
     `(1 + 2^-23) 2^-87`, a scale of `(1 + 4 2^-23) 2^-8` and a shift of 32: the subnormal result rounded once,
-    `0x00400003`, where a multiply rounded before its lowering gave `0x00400002` (row 14172's review). Run by
+    `0x00400003`, where a multiply rounded before its lowering gave `0x00400002` (row 14172). Run by
     tests/test_gpu_gemm.py's cells too, where a GPU's multiply had finished it."""
     from dew.nn.kernels.templates.gemm import factored
 
@@ -409,8 +408,8 @@ def test_a_column_split_ternary_pullback_over_an_odd_half_width_runs_on_an_expli
     devices splits by those columns, its cotangent placed as its output is and unplaced, jitted under its
     mesh and outside its context (the placed arguments' types carrying it): its rows' gradient is the unsplit
     one's, exactly over small integers, the exact rescue (traced in every pullback) cutting its column chunks
-    whole on each device for every operand it cuts and its sums placed on that mesh, its rows whole (train
-    1426's review: a chunk of 3073 columns was unplaceable, sized by the cotangent alone; its sums meshless
+    whole on each device for every operand it cuts and its sums placed on that mesh, its rows whole (a chunk
+    of 3073 columns was unplaceable, sized by the cotangent alone; its sums meshless
     beside the columns' split)."""
     from jax.sharding import AxisType, NamedSharding, PartitionSpec
 
@@ -445,7 +444,7 @@ def test_an_eager_ternary_pullback_of_explicitly_split_rows_runs_outside_its_mes
     """A ternary product of rows an Explicit axis splits by their rows, pulled back eagerly (no `jit`)
     outside its mesh's context, the cotangent placed as the product is and unplaced: the rows' gradient is
     the unsplit one's, exactly over small integers, the pullback's seed made on the rows' own devices
-    (train 1426's review: an eager allocation at an abstract mesh had no devices)."""
+    (an eager allocation at an abstract mesh had no devices)."""
     from jax.sharding import AxisType, NamedSharding, PartitionSpec
 
     rng = np.random.default_rng(14264)
@@ -472,7 +471,7 @@ def test_a_broadcasts_transpose_sums_a_split_cotangent_keeping_its_placement():
     to each operand shape broadcast to it (a rank-changing `[1, 64]` under a batch axis, a widened `[8, 1,
     64]`, a trailing `[64]`, a scalar), jitted under its mesh and outside its context: the sum JAX's own
     broadcast pullback gives of the plain cotangent, exactly over small integers, its placement the split
-    cotangent's sum's where its rows remain (train 1437's review: a pullback traced from plain zeros refused
+    cotangent's sum's where its rows remain (a pullback traced from plain zeros refused
     the split cotangent)."""
     from jax.sharding import AxisType, NamedSharding, PartitionSpec
 
@@ -500,7 +499,7 @@ def test_an_expert_split_ternary_banks_column_scales_run_on_an_explicit_mesh():
     """A grouped ternary product of two experts whose per-group column scales (`[2, 1, 128]`) an Explicit
     'expert' axis splits, over replicated rows one an expert, jitted under its mesh: its product is the
     unsplit one's, exactly over small integers, each row reading its group's scales by the one placed
-    group-to-row mapping (`templates.axes.at_rows`; train 1426's review: a repeat along the split axis)."""
+    group-to-row mapping (`templates.axes.at_rows`; a repeat along the split axis)."""
     from jax.sharding import AxisType, NamedSharding, PartitionSpec
 
     rng = np.random.default_rng(14262)
@@ -938,7 +937,7 @@ def test_a_named_ternary_launch_takes_whole_rows_and_words_beside_a_split_scale(
     """A ternary product named Mosaic's (interpreted on this CPU) whose rows and codes are whole on two
     devices and whose per-column scale alone an Explicit axis splits, jitted outside the mesh's context: its
     launch reads the rows and the words (the scale multiplies its product after it, `factored`), so it
-    runs, each column its codes' product times its scale (train 1407's review: its admission read the
+    runs, each column its codes' product times its scale (its admission read the
     scale and refused the named launch)."""
     from jax.sharding import AxisType, NamedSharding, PartitionSpec
 
@@ -974,8 +973,8 @@ def _rows_pullback(codes: jax.Array, cotangent: jax.Array, scale: jax.Array) -> 
 def test_a_packed_pullbacks_cotangent_and_scale_terms_meet_in_one_exact_sum():
     """A ternary row's pullback (+1 codes in five columns at a scale of 0.5, cotangents 2^126 in four and 0)
     differentiated along a cotangent direction of 2^127 in four and 2 and a scale direction of -1: its two
-    terms, each past fp32's largest alone (2^128 and -2^128), meet in one exact sum, 1 (train 1409's
-    review: each term pulled back alone, inf - inf, read NaN)."""
+    terms, each past fp32's largest alone (2^128 and -2^128), meet in one exact sum, 1 (each term pulled back
+    alone, inf - inf, read NaN)."""
     codes = jnp.zeros((256, 64), jnp.float32).at[0, :5].set(1.0)
     cotangent = jnp.zeros((16, 64), jnp.float32).at[0, :4].set(2.0 ** 126)
     direction = jnp.zeros((16, 64), jnp.float32).at[0, :4].set(2.0 ** 127).at[0, 4].set(2.0)
@@ -993,7 +992,7 @@ def test_a_packed_pullbacks_mixed_second_derivative_reaches_its_rescue_declared(
     """A ternary +1 at a scale of 2^-110: the rows' pullback differentiated along a unit cotangent direction
     reads 2^-110 there, a product below what the plain transpose holds, so its exact transpose; that
     derivative differentiated along a unit scale direction is 1, each order's derivative declared, not the
-    exact transpose's integer slices differentiated (train 1409's review: 0)."""
+    exact transpose's integer slices differentiated (0)."""
     codes = jnp.zeros((256, 64), jnp.float32).at[0, 0].set(1.0)
     unit = jnp.zeros((16, 64), jnp.float32).at[0, 0].set(1.0)
 
@@ -1012,7 +1011,7 @@ def test_a_packed_pullbacks_joint_higher_derivative_meets_in_one_exact_sum():
     """The ternary row's pullback (+1 codes in five columns at a scale of 0.5) differentiated along its
     cotangent at zero, a function of that direction and the scale, differentiated once more moving both:
     at a direction of 2^126 in four columns, along 2^127 in four and 2 and a scale direction of -1, its two
-    terms, each past fp32's largest alone, meet in one exact sum, 1 (train 1409's review: the map's moving
+    terms, each past fp32's largest alone, meet in one exact sum, 1 (the map's moving
     and residual terms rounded apart, inf - inf, read NaN)."""
     codes = jnp.zeros((256, 64), jnp.float32).at[0, :5].set(1.0)
     at = jnp.zeros((16, 64), jnp.float32).at[0, :4].set(2.0 ** 126)
@@ -1035,7 +1034,7 @@ def test_reverse_mode_over_a_packed_pullback_takes_its_scales_gradient_placed_as
     its rows and their cotangent split over two devices (an Explicit axis's placement, jitted in its mesh's
     context and outside it, and a checked `shard_map`'s varying rows), its scale every device's (one, or a
     bank's one a group, `[2, 1, 1]`, read at each row): the scale's gradient is the unsplit one's, typed and
-    placed as the scale (train 1409's review: the transpose's adjoint kept the rows' variation and
+    placed as the scale (the transpose's adjoint kept the rows' variation and
     placement, which JAX refused for the replicated scale)."""
     from jax.sharding import AxisType, NamedSharding, PartitionSpec
 
@@ -1182,7 +1181,7 @@ def test_a_dense_layer_serves_a_packed_ternary_kernel_as_its_ternary_product(use
 
 def test_a_dense_layer_of_no_depth_serves_its_packed_ternary_kernel():
     """A Dense layer over inputs of no width and a packed ternary kernel of no depth (`[0, 64]`) is its
-    bias: the empty contraction's zeros (row 1464's review: its rows inferred from no width failed)."""
+    bias: the empty contraction's zeros (row 1464: its rows inferred from no width failed)."""
     from dew.nn.dense import QUANTIZATION, Dense
 
     weights = formats.TernaryWeights.of(jnp.zeros((0, 64), jnp.float32))

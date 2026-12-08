@@ -458,7 +458,7 @@ LINEAR_CE_OP: selection.Op[LinearCECase] = selection.Op(generation.Choice.LINEAR
             "precision does not match bf16/fp16 exact fp32 accumulation", LINEAR_CE_ROW),
         selection.Requirement(
             "measured", lambda case: False,
-            "no receipt yet has Mosaic linear-CE beat chunked XLA (pending M-NG-6)",
+            "no receipt yet has Mosaic linear-CE beat chunked XLA",
             LINEAR_CE_ROW, kind="measured"),
         selection.Requirement(
             "launch", lambda case: case.tile is not None,

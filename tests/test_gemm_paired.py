@@ -111,7 +111,7 @@ def test_projections_side_by_side_are_on_par_with_their_gradients(kernel, dense,
     its launch Mosaic GPU's one side-by-side launch or XLA's products, fp32 outputs: the outputs, the rows'
     gradient (the three cotangents' products chained in one accumulator) and each matrix's on par with
     XLA's products apart against float64, a dense call's and a grouped call's (row 6794). Its draws run in map
-    tasks of 4: the grouped template's took 130 s in one, past the group target (row 12637)."""
+    tasks of 4: the grouped template's in one ran past the group target (row 12637)."""
     sizes = (200,) if dense else (70, 0, 130)
     group_sizes = None if dense else jnp.asarray(sizes, jnp.int32)
     draw = _side_by_side_draw(dense, 200, sizes)
@@ -146,7 +146,7 @@ def _chained_overflow(dtype=jnp.bfloat16) -> tuple:
     first columns: the value's products (the transpose order's first) +2^126 at feature 0's two first
     columns, 2^127 in all; the key's +2^126 there and -2^126 two columns into its second 64-step, 0 in
     all; the query's none. Each product's own sums and the total (2^127) lie in float32's range; one running
-    sum over the joined contraction meets 2^128 at the key's first step (base review 0711d5f57 F2). Host
+    sum over the joined contraction meets 2^128 at the key's first step. Host
     arrays, NumPy's, in `dtype`: a GPU tier's prepare computes on no device."""
     big = 2.0 ** 63
     matrices = [np.zeros((FEATURES, width), np.float32) for width in CHAINED]
@@ -189,14 +189,14 @@ def _chained_taken() -> Iterator[None]:
     """Within the block, the launches its gradient arms bind recorded (`tuning.seen`: where a GPU tier's
     prepare traces them in its target's scope, and where its run replays the records of the programs it
     prepared, `truths_ahead.CompiledTruths.ran`), their input gradient's products one chained call
-    (`gemm_route._one_launch`), not the products apart, on leaving it (base review d0bc7dee6 F2; 68e1f210f
-    F1: a trace before the prepare's scope saw no GPU generation)."""
+    (`gemm_route._one_launch`), not the products apart, on leaving it (a trace before the prepare's scope saw
+    no GPU generation)."""
     from dew.nn.kernels import tuning
 
     with tuning.seen() as launches:
         yield
     # Every input-gradient launch one of the three products with the other two chained to it: a product
-    # run apart beside a chain of two passed where its sum cancelled (base review 5028c8148 F1).
+    # run apart beside a chain of two passed where its sum cancelled.
     transposed = [observed.arguments for observed in launches
                   if observed.arguments.arguments.get("trans_rhs")]
     assert transposed and all(len(bound.arguments.get("chained") or ()) == 2 for bound in transposed), (
@@ -207,7 +207,7 @@ CHAINED_CASES = ("projections", "unequal scales", "cancelling")
 """The chained input gradient's check 1 draws (`a_chained_input_gradient_holds_check_1`): q, k and v's
 cotangents at one scale; at scales 2^10 apart, so one product's sum dwarfs another's in the one accumulator;
 and k's product cancelling q's across their boundary (k's matrix q's negated, its cotangent q's plus 2^-6 of
-noise), so the joined sum carries q's partials into k's cancellation (base review c3b97e20f F1, F7)."""
+noise), so the joined sum carries q's partials into k's cancellation."""
 
 
 def _chained_draw(case: str):
@@ -236,7 +236,7 @@ def a_chained_input_gradient_holds_check_1(case: str, interpret: bool = False) -
     """Three projections side by side (`gemm.gemm`'s `beside`), their input gradient one launch over their
     joined depths (`gemm_route._one_launch`, the template named), on par from float64 with the plain program's
     (each projection apart, its cotangent through its matrix, their products added in its reverse pass's
-    order: XLA's), over `CHAINED_CASES`' draws (check 1; base review c3b97e20f F7): on this GPU (the GEMM
+    order: XLA's), over `CHAINED_CASES`' draws (check 1): on this GPU (the GEMM
     flows' Hopper and Blackwell cells), or interpreted (`interpret`). The chained launch's contract is a
     GEMM's over the joined depth (`chained.guarded_walk`), held here."""
     with _chained_taken():
@@ -250,7 +250,7 @@ def a_chained_input_gradient_is_as_finite_as_its_products_sum(interpret: bool = 
     float32's largest while each product's own sum and the total lie within it (`_chained_overflow`), the
     launch flags the tile and walks it again with its sums bounded (`mosaic_gpu.guarded_walk`): the gradient
     is the plain program's, 2^127 at feature 0 and zero elsewhere, where one running sum gave infinities
-    (row 8282). On this GPU (the GEMM flows' Hopper and Blackwell cells, base review d0bc7dee6 F2), each
+    (row 8282). On this GPU (the GEMM flows' Hopper and Blackwell cells), each
     arm compiled ahead (`ahead_arm`), or interpreted (`interpret`)."""
     rows, matrices, cotangents = _chained_overflow()
     operands = (rows, *matrices, *cotangents)
@@ -272,7 +272,7 @@ def test_a_ping_pong_chained_launch_flags_its_tiles():
     """The overflow witness's three products through one chained launch on a Hopper's ping-pong tile
     (`Tiles.pingpong`: each consumer a whole tile in turn), interpreted: its one finishing consumer writes its
     tile's one flag (`Tiles.sharing`), the flagged tile walked again, the plain program's 2^127 at feature 0
-    (base review c3b97e20f F5: flags written by consumer left a tile's other slot unwritten)."""
+    (flags written by consumer left a tile's other slot unwritten)."""
     _, matrices, cotangents = _chained_overflow(jnp.float32)
     products = [(np.asarray(d), np.asarray(w)[None]) for d, w in zip(cotangents[::-1], matrices[::-1],
                                                                        strict=True)]
@@ -290,8 +290,7 @@ def _chained_call(products: list, sizes, dtype, tiles=None, *, interpret=grouped
     first the call's own) over `multiprocessors`, interpreted as `interpret` says, at `tiles` (the template's
     128 x 256 tile where None: three products' replay a quarter of it, whole column units,
     `chained.replay_tile`), its groups' rows `sizes` (None: dense), in `dtype`: the launch, a function of its
-    operands, and those operands, each pair's in turn; the one fixture of a chained launch its checks vary
-    (base review 3150e8dfc F3)."""
+    operands, and those operands, each pair's in turn; the one fixture of a chained launch its checks vary."""
     tiles = tiles or tiling.Tiles(128, 256, 64, 2, 1, warpgroups=2, family="wgmma")
     group_sizes = None if sizes is None else jnp.asarray(sizes, jnp.int32)
 
@@ -333,7 +332,7 @@ def test_a_flagged_tile_is_its_own_whatever_shares_its_rows(sizes):
     products on the first 64 rows, zeros elsewhere) where another tile of the same rows stays finite (a
     second group's at the same row tile, or the table's unused entry finishing zeros): each tile's flag is its
     table entry's own (`chained.flag_row`), so the overflowing tile is walked again and gives the plain sum,
-    2^127 at feature 0; one flag a row tile let the finite tile's clear it (237e8e558 F1)."""
+    2^127 at feature 0; one flag a row tile let the finite tile's clear it."""
     _, matrices, cotangents = _chained_overflow(jnp.float32)
     products = []
     for d, w in zip(cotangents, matrices, strict=True):
@@ -352,8 +351,7 @@ def test_a_tiles_flag_reads_only_the_rows_it_stores():
     product's cotangent 2^15 at a column on group 1's rows, group 0's matrix 2^15 there, so group 0's table
     entry multiplies rows it never stores into fp16's infinity, while every row it stores, and group 1's, is
     finite (group 1's matrix one there). The launch's per-tile flags (its int32 output) are all clear, no tile
-    walked again, and its gradient is the plain program's; flagging the discarded rows set group 0's (base
-    review d0bc7dee6 F3)."""
+    walked again, and its gradient is the plain program's; flagging the discarded rows set group 0's."""
     from kernel_outputs import launched_outputs
 
     products = [(np.zeros((128, width), np.float32), np.zeros((2, FEATURES, width), np.float32))
@@ -376,7 +374,7 @@ def test_a_flagged_tiles_walk_keeps_its_operands_least_values():
     """A dense fp16 chained launch of three products whose tile is flagged by an infinite cotangent entry
     (row 0's), another row of it the least fp16 value (2^-24) times 2^15: the bounded walk sums each product
     over its own depth on its operands as given, so that row's gradient is 2^-9, as the plain program's; rows
-    scaled down in their own dtype lost it to zero (237e8e558 F2)."""
+    scaled down in their own dtype lost it to zero."""
     widths = (256, 128, 128)
     products = [(np.zeros((128, width), np.float32), np.zeros((1, FEATURES, width), np.float32))
                 for width in widths]
@@ -393,8 +391,7 @@ def test_a_chained_sum_overflowing_its_output_dtype_is_walked_again():
     """A dense fp16 chained launch whose products' own sums are 65504, then 2^30 and -2^30 in two steps (0),
     then 0: the plain program's total, 65504, is fp16's largest, where the joined fp32 sum ends at a finite
     65536 (2^30 + 65504 rounds to 2^30 + 65536), an fp16 infinity once stored. The launch flags its tile by
-    the value it stores, not its fp32 sum, so the bounded walk gives the plain program's 65504 (base review
-    b1ab251ac F1)."""
+    the value it stores, not its fp32 sum, so the bounded walk gives the plain program's 65504."""
     products = [(np.zeros((128, width), np.float32), np.zeros((1, FEATURES, width), np.float32))
                 for width in (64, 128, 64)]
     products[0][0][0, 0], products[0][1][0, 0, 0] = 65504.0, 1.0
@@ -410,8 +407,8 @@ def test_a_chained_launchs_bounded_walk_states_its_common_walk():
     """A chained launch's bounded walk walks the tiles its flagged walk flags alone (`chained.guarded_walk`),
     a running sum gone non-finite, which is rare: its launch states its common walk, no tile walked, so no
     FLOP and only its flags' and groups' table's bytes, where the flagged launch states its products. Row
-    15428: a 20 us replay stated a chained product's 3.09 TFLOP, which XLA's scheduler read. The tiles its
-    data flags are no count, so Dew's FLOP count leaves the replay's work unsized, never exact at zero
+    15428: a short replay stated a chained product's whole FLOP count, which XLA's scheduler read. The tiles
+    its data flags are no count, so Dew's FLOP count leaves the replay's work unsized, never exact at zero
     (`instrumentation.UNSIZED`), the flagged launch's counted."""
     from jax.core import ShapedArray
 

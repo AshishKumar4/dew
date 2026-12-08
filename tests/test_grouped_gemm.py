@@ -179,7 +179,7 @@ def test_the_hopper_grouped_matmuls_lower_for_an_h100_at_their_tile_and_a_narrow
 
 def test_a_gh200_sums_exactly_only_the_grouped_forms_its_ab_qualified():
     """A GH200's launch sums a bf16 call's fp32 output exactly where its exactly summed walk prices no slower
-    (row 15359), on the forms its paired A/B qualified alone (GEMM-H52: a grouped call's one product into one
+    (row 15359), on the forms its paired A/B qualified alone (a grouped call's one product into one
     output). At that A/B's cell (six groups of 0, 70, 1, 129, 100 and 0 rows, 128 deep into 128 columns),
     traced on this CPU, its plain call sums exactly, and the same call paired with a second matrix or beside
     one sums as its tensor cores do: their walks, priced for the first output alone, were never qualified
@@ -199,8 +199,8 @@ def test_a_16_bit_products_stated_dot_algorithm_reaches_xla():
     """A dense float16 product through Dew's selector's portable arm (`gemm.gemm`, `grouped_matmul` chosen
     `xla`, on this CPU) stating an explicit dot algorithm multiplies by it, as XLA's own dot does, where a
     precision level on 16-bit operands is the default product's: one XLA:CPU lacks (`F16_F16_F16`, its
-    float16 accumulator) is refused as XLA's own dot refuses it, not run as the default product (audit
-    K2-7), and one it has (`BF16_BF16_F32` on bfloat16 operands) is XLA's own dot with it."""
+    float16 accumulator) is refused as XLA's own dot refuses it, not run as the default product, and
+    one it has (`BF16_BF16_F32` on bfloat16 operands) is XLA's own dot with it."""
     preset = jax.lax.DotAlgorithmPreset
 
     def through_dew(x, w, algorithm, out_dtype):
@@ -234,10 +234,9 @@ def cutlass_runs_the_projection_as_exactly_as_xla_where_chosen(sizes, stacked=Fa
     gradients through CUTLASS's launches, chosen by name and the forward's kernel pinned, are as exact as
     XLA's ragged dot from float64, unrouted rows and empty groups included. `stacked`, its matrices the
     second layer of a stack the call reads from its layer's first (a scanned stack's, `gemm._grouped`),
-    which a pinned CUTLASS launch takes as a slice of the stack (row 4074's review). `prologued`, its rows
+    which a pinned CUTLASS launch takes as a slice of the stack (row 4074). `prologued`, its rows
     scaled by a side of one value a row, `[rows, 1]` (an input-scaled MoE's routing weights), which a
-    CUTLASS launch forms in XLA before its call (`grouped_cutlass._formed`), its gradient compared too
-    (#3985's review)."""
+    CUTLASS launch forms in XLA before its call (`grouped_cutlass._formed`), its gradient compared too."""
     # The wheel is optional: a process without it, or whose wheel holds no kernel for its GPU, runs the
     # template's launches, which the suite checks apart.
     here = generation.gpu_target().generation
@@ -294,8 +293,8 @@ def the_template_sums_16_bit_products_into_fp32_as_exactly_as_xla(depth):
     """On this GPU the template's grouped product of bfloat16 rows and matrices into an fp32 output (its
     route named, `mosaic_gpu`), forward and both gradients, is as exact as XLA's ragged dot from float64 at a
     `depth`-deep contraction: at the default precision its sums the tensor cores' own, as XLA's (cuBLAS's)
-    are, which held a dense kernel gradient within 0.98-1.00 of cuBLAS's error from float64 on an A100 and an
-    H100 at depths of 128 to 2048 (M-EM-3; row 4331's 1.661x at depth 128 did not reproduce)."""
+    are, which held a dense kernel gradient at cuBLAS's error from float64 on an A100 and an
+    H100 at depths of 128 to 2048 (row 4331)."""
     group_sizes = np.asarray([70, 66], np.int32)
 
     def draw(seed):
@@ -591,7 +590,7 @@ def test_a_gathered_projections_reverse_pass_reads_its_rows_where_they_lie(scatt
     the same."""
     rng = np.random.default_rng(5)
     # 64 deep and wide, one step and one column tile a launch: every path the cell names at a quarter of
-    # the interpreter's work at 128 (row 8942: 130 s past its group's 120).
+    # the interpreter's work at 128 (row 8942: past its group's target).
     tokens = jnp.asarray(rng.integers(-3, 4, size=(40, 64)), jnp.bfloat16)
     stacked = (3,) if layered else ()
     matrices = jnp.asarray(rng.integers(-3, 4, size=(2, *stacked, 3, 64, 64)), jnp.bfloat16)
@@ -807,7 +806,7 @@ def test_an_amperes_transposed_walk_prefetches_where_its_panels_hold_in_l2():
     transposed matrix (an input gradient) and on a dense kernel gradient only where the tile's operand
     panels over the walk's depth take at most half an L2 partition (`pricing.prefetch_held`): an A100's input
     gradients to 10,240 deep ran faster with it and those from 24,576 deep slower, its kernel gradients at
-    8192 rows faster (row 14427); its forward prefetches at any depth, each with its +16 registers at 32-deep
+    8192 rows faster (row 14427); its forward prefetches at any depth, each with its registers at 32-deep
     steps (row 5271), and an interpreted kernel gradient none."""
     from dew.nn.kernels.templates.gemm import pricing
 

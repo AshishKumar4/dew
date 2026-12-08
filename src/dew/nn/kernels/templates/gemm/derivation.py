@@ -67,8 +67,8 @@ def derived(layouts: tuple, *, rows: int, depth: int | None, width: int, dtype, 
       `_padded_side`); the columns the widest dividing the call's width in its column unit, at most the
       family's one product's (`Family.widest_product`), that A holds at those rows; the rows then the most its
       registers hold at those columns (`resources.held_rows`). mma.sync's one consumer so takes 128 x 128
-      where it took 64 x 256, whose four warps, splitting its rows, each read the columns' block whole: 1.7x
-      the shared memory a FLOP (SHAPE1-a100: 0.887 of its time). A tile its registers or a block cannot stage
+      where it took 64 x 256, whose four warps, splitting its rows, each read the columns' block whole,
+      far more of the shared memory a FLOP. A tile its registers or a block cannot stage
       busy at its balanced rows (`holds`, `resources.tile_registers`) gives way to the next narrower one, and
       where none does, to shorter rows.
     - Consumers: the most the family takes (`Family.consumers`, at most `CONSUMERS`), a warpgroup each,
@@ -80,8 +80,8 @@ def derived(layouts: tuple, *, rows: int, depth: int | None, width: int, dtype, 
       stages the balanced tile busy (`tiled`'s balanced pass); where no count does, the most whose share
       holds a tile, one at least; a wave is all of them. Fewer programs before a smaller tile: programs
       share the multiprocessor's tensor rate (`pricing.SplitWalk.walk`), so a second one adds overlap, never a
-      product's rate, where a halved share halves the tile and doubles its reads a FLOP (M-FS-9: an RTX
-      PRO 6000's 64 x 64 tiles at two programs ran 1.72-3.00x cuBLASLt's time, where 128 x 64 stages busy).
+      product's rate, where a halved share halves the tile and doubles its reads a FLOP (an RTX PRO 6000's
+      64 x 64 tiles at two programs ran behind 128 x 64, whose stages stay busy).
     - Rows: no more than the call's rows rounded up to a role's or, where grouped, half a group's in
       whole roles, at least one role (each group takes a partial tile more, so at half its rows that tile
       adds at most a third of its work).
@@ -96,7 +96,7 @@ def derived(layouts: tuple, *, rows: int, depth: int | None, width: int, dtype, 
     - Cluster: where the call's rows (a group's on average, a kernel gradient's output rows) hold a tile's
       on a family whose cluster takes a pair (`Family.cluster`), a pair of multiprocessors whose row tiles
       load the block they share once (a matrix, a kernel gradient's cotangent: cuBLASLt's cluster on the
-      4B's up dW read 35% less from device memory, its tensor pipe 98.7% busy against 82.4%, M-EM-48),
+      4B's up dW read far less from device memory, its tensor pipe busier),
       each multiprocessor's tile as alone. On layouts whose products span a pair (tcgen05's 2-SM MMA,
       tried first where the rows hold its two row tiles, `paired_first`), every tile the pair's.
     - Band: the planar snake's column tiles a band (`resources.band`), the rows' and the columns' blocks
@@ -132,7 +132,7 @@ def derived(layouts: tuple, *, rows: int, depth: int | None, width: int, dtype, 
                                       target=target, programs=programs, price_of=price_of,
                                       outputs=outputs, hooked=hooked)
         # Qwen3-8B's gate/up so takes 128 x 128, its 192-wide tile's rows shortened to 64 by its stages
-        # (64 x 192 ran 1.21-1.30x XLA's time against 128 x 128's 1.10-1.14, FSA100POST32). Where no width
+        # (64 x 192 ran slower than 128 x 128). Where no width
         # stages busy at its balance, the widest staging busy at all, then the widest that holds.
         side = _side(layouts, consumers, role, most_rows, columns, rows, target, dtype, steps, padded=padded,
                      operands=operands, sharing=sharing)
@@ -142,11 +142,11 @@ def derived(layouts: tuple, *, rows: int, depth: int | None, width: int, dtype, 
     scheduled = functools.partial(_scheduled, tiled, layouts, priced=None if walk is None else price_of)
     # whose groups average fewer rows than one role (a decode step's experts, a few routed rows each), whose
     # further consumers would compute padding alone; where groups average a role's rows, a routing's groups
-    # past it keep the further consumers' rows real. Row 3622, H100 (FS-3622-AB1/AB2-h100): one consumer ran
-    # 0.73 to 0.999 of the cooperative tile's time at 1 to 32 rows a group, and 1.13 to 1.26 of it at 64.
+    # past it keep the further consumers' rows real. Row 3622, H100: one consumer ran faster than the
+    # cooperative tile at 1 to 32 rows a group, and slower at 64.
     most = min(family.consumers, CONSUMERS)
     whole = rows >= family.role_rows if grouped else ragged or rows % (family.role_rows * most) == 0
-    # balanced side, and with it each operand's reads a FLOP, at least one consumer's (CUTLASS's split, 2-7%
+    # balanced side, and with it each operand's reads a FLOP, at least one consumer's (CUTLASS's split,
     # faster on every H100 scoreboard row); where no tile of theirs holds, one. Each at the most programs
     with generation.as_target(target):
         return _first_held(scheduled, family, dict.fromkeys((most if whole else 1, 1)), programs)
@@ -199,11 +199,10 @@ def paired_first(layouts: tuple, rows: int) -> tuple[tuple, ...]:
     (`mosaic.Transport.pairs_product`, tcgen05's 2-SM MMA) apart and first, where the call's rows hold a
     pair's two row tiles (each CTA's role), then the rest; each its own derivation, the first that holds a
     tile taken. A pair's product reads each CTA's half of the right operand's block, so a step stages half
-    its columns a CTA. Measured: the 4B's dense products on a B200 ran 0.49-0.61 of the MMA's rate on one
-    CTA's 128 x 128 and 128 x 192 tiles (M-EM-35). A hypothesis, not yet measured (M-EM-35's pinned pair arm
-    and its ncu, rows 5671 and 5363): that one CTA's step is shared memory's, its operands passing it twice
-    (staged, then read) at 128 bytes a clock, 0.50 and 0.60 of the MMA's rate, which the pair halves for the
-    right operand."""
+    its columns a CTA. Measured: the 4B's dense products on a B200 ran well below the MMA's rate on one
+    CTA's 128 x 128 and 128 x 192 tiles. A hypothesis, not yet measured (rows 5671 and 5363): that one CTA's
+    step is shared memory's, its operands passing it twice (staged, then read) at 128 bytes a clock, which
+    the pair halves for the right operand."""
     paired = tuple(layout for layout in layouts if layout.pairs_product)
     alone = tuple(layout for layout in layouts if not layout.pairs_product)
     if not paired or rows < 2 * paired[0].role_rows:
@@ -302,9 +301,9 @@ def _held_tile(block_n: int, held_rows: int, *, role: int, steps: list[int], sha
                 # sides, row 1958), or one its consumers feed at its least busy depth on a synchronous issuer
                 # (mma.sync's, row 5634's input gradient), deepened by a smaller staging of its outputs. An
                 # epilogue read out whole is not (the lightning flow's paired gate/up, three outputs at
-                # 128 x 128 staged (64, 1), spilled 64 bytes at 168 registers); nor a fed ring whose products
-                # stay in flight (warpgroup MMA's: a swapped NVFP4 decode at 128 x 64 x 256 ran 1.65x slower
-                # at four stages staged (32, 1) than at three unstaged on a GH200, M-FS-89c/d, row 5874).
+                # 128 x 128 staged (64, 1), spilled); nor a fed ring whose products
+                # stay in flight (warpgroup MMA's: a swapped NVFP4 decode at 128 x 64 x 256 ran slower at
+                # four stages staged (32, 1) than at three unstaged on a GH200, row 5874).
                 least = mosaic.HOOK_COLUMNS if tile.stages < busy else mosaic.ACCUMULATOR_COLUMNS
                 tile = _ring_staged(tile, layout, outputs, candidate=candidate, launch_of=launch_of,
                                     target=target, programs=programs, least=least)
@@ -335,11 +334,11 @@ def _ring_staged(tile: Tiles, layout: mosaic.Family, outputs: tuple, *, candidat
     (`resources.plan`) and no compile of this process refused (`candidate`). Its loading consumer issues a
     step's loads between its own products, no producer running ahead, so a ring at its least busy depth
     leaves a load's latency no slack: an RTX PRO 6000's input gradient at 128 x 256 x 32, two stages beside
-    32 KB of output staging, slept on its full barriers in 14.4% of its samples (M-NG-1's ncu). The ring
+    32 KB of output staging, slept on its full barriers in many of its samples. The ring
     serves every step and the staging a tile's store once, CUTLASS's order (StageCountAutoCarveout: the
     epilogue's shared memory carved out first, the ring the rest). One buffer first: sm120's three-stage
-    128 x 256 forward compiled spill-free at (64, 1) and (32, 1), 227-229 registers, where CUDA 12.9's
-    allocator took (32, 2) to 255 and spilled 148 bytes, its live values no more (row 12667). The tile as
+    128 x 256 forward compiled spill-free at (64, 1) and (32, 1), where CUDA 12.9's
+    allocator spilled at (32, 2), its live values no more (row 12667). The tile as
     it was where no smaller staging deepens it. Its chunks no narrower than `least` columns: a hooked
     epilogue's short ring no narrower than a hook's chunk (`mosaic.HOOK_COLUMNS`), where an 8-column
     staging deepened a row-scaled forward's ring past the registers its schedule left a consumer."""
@@ -470,9 +469,8 @@ def _padded_side(layouts: tuple, consumers: int, role: int, most_rows: int, colu
     more, where a step its shared memory bounds keeps the balanced side's fewer reads. An A100's mma.sync
     prices 64 x 256 and 128 x 128 alike a FLOP, its warps split to read their operands fewest times
     (`mosaic_sm80` `specialized`: 64 x 256 one warp a row block, 832 elements read a step of depth one
-    against 768), so its groups' padding takes 64 rows: M-EM-69 ran its grouped forwards so 1.5-7.9%
-    faster than 128 x 128 at Qwen3-30B-A3B's and GPT-OSS-20B's routings (SHAPE1-a100's 64 x 256 at 1.13x
-    predates that split, its four warps each reading the columns' block whole). The balanced side
+    against 768), so its groups' padding takes 64 rows: its grouped forwards so ran faster than 128 x 128
+    at Qwen3-30B-A3B's and GPT-OSS-20B's routings. The balanced side
     (`_balanced_side`) where the target states no tensor rate."""
     balanced = _balanced_side(layouts, consumers, role, most_rows, sharing=consumers)
     area = max(resources.held_area(layout, consumers) for layout in layouts)

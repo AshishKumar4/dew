@@ -259,8 +259,8 @@ def summed_seconds(tiles: "Tiles", target) -> float:
     its family waits on them before their partial's add (`mosaic.Issuer.serial_sums`): the waited product's
     fixed latency (`GpuTarget.product_latency`) and the add of every accumulator element, an fp32 instruction
     a lane (`Rates.cuda`); none on any other family. No stream hides it (`SplitWalk.serial`): a GH200's
-    kernel gradients of the failing cell's six groups at one tile ran 1.09x and 1.06x their tensor-core sums'
-    time (H50), which a wait hidden under the operands' stream priced equal."""
+    kernel gradients of the failing cell's six groups at one tile ran behind their tensor-core sums',
+    which a wait hidden under the operands' stream priced equal."""
     family = family_of(tiles, jnp.bfloat16, target)
     if not family.serial_sums:
         return 0.0
@@ -306,8 +306,8 @@ def step_shared_bytes(tiles: "Tiles", family: mosaic.Family, itemsizes: tuple[fl
     reads an instruction), each consumer sharing the tile its share of the rows and the matrix's block (a
     ping-pong consumer the whole tile's, `Tiles.sharing`, read by no other). A pair's CTA's half of
     the matrix is counted read by both CTAs' products (`Transport.pairs_product`): an assumption of this
-    model, not a measured fact, which M-EM-35's pinned one-CTA arm against the derived pair tests (rows
-    5671, 5363). An operand whose stage is decoded (`decoded`, each operand's `Decoded` form, its
+    model, not a measured fact, which a pinned one-CTA arm against the derived pair tests (rows 5671,
+    5363). An operand whose stage is decoded (`decoded`, each operand's `Decoded` form, its
     decode `packed.lanes`) is read from its stage by its decoders, `copies` times whole (`packed.decoding`:
     once where its consumers share the decode, `shared_decode`, each its columns; each consumer the whole
     stage where not), then written as `copies` stages of the decoded `itemsize` the products read (an NVFP4
@@ -392,33 +392,32 @@ class TimedTail(NamedTuple):
     evidence: str
 
 
-M_NG_87 = ("M-NG-87 (a GH200, theme/gemm-41 313c23da65, receipt M-NG-87-88-90b-gh200/20261130T145553Z, CUPTI "
-           "medians of 5 rounds)")
+TAILS_TIMED = "a GH200's receipt, CUPTI medians"
 _GH200_DW = Tiles(128, 256, 64, 4, 8, warpgroups=2, cluster=2, family="wgmma")
 TIMED_TAILS = (
     TimedTail("NVIDIA GH200 480GB", 66, gradient=True, extents=(2560, 9216, 8192), dtype="bfloat16",
               stored=4, tile=_GH200_DW, partitions=60,
-              evidence=f"{M_NG_87}: Qwen3.5-4B's up projection's kernel gradient at 8192 tokens into fp32, "
-              "5 waves and 30 tiles over 66 pairs, its tail's tiles split in two 474.0 us against 501.3 "
-              "walked, XLA's 490.9"),
+              evidence=f"{TAILS_TIMED}: Qwen3.5-4B's up projection's kernel gradient at 8192 tokens into "
+              "fp32, 5 waves and 30 tiles over 66 pairs, its tail's tiles split in two 0.946x walked, 0.966x "
+              "XLA's"),
     TimedTail("NVIDIA GH200 480GB", 66, gradient=True, extents=(5120, 10240, 8192), dtype="bfloat16",
               stored=4, tile=_GH200_DW, partitions=64,
-              evidence=f"{M_NG_87}: Qwen3-32B's query-key-value projection's kernel gradient at 8192 tokens "
-              "into fp32, 12 waves and 8 tiles, its tail's tiles split in eight 1218.1 us against 1271.8 "
-              "walked, XLA's 1167.8"),
+              evidence=f"{TAILS_TIMED}: Qwen3-32B's query-key-value projection's kernel gradient at 8192 "
+              "tokens into fp32, 12 waves and 8 tiles, its tail's tiles split in eight 0.958x walked, 1.043x "
+              "XLA's"),
 )
 """The dense launches whose split-alike tails a receipt timed against their last waves walked, each
 past `dense_tail`'s cluster rule (`TimedTail`); until a balanced tail's price meets its absolute time
-(M-NG-87: its saving within 3-17%, its time 1.4-2.3x short of the measured, the partials' exchange on each
-tile's critical path, `mosaic.Family.fixed_up`) no other launch takes one by its price."""
+(its saving within reach, its time well short of the measured, the partials' exchange on each tile's
+critical path, `mosaic.Family.fixed_up`) no other launch takes one by its price."""
 
 
 def _timed_tail(tiles: "Tiles", dtype, called: tuple[int, int, int], target, pairs: int, *, stored: float,
                 gradient: bool, plain: bool) -> TimedTail | None:
     """The receipt that timed this launch's split-alike tail (`TIMED_TAILS`), if one did: its part, the
     product it makes, its extents as called and its arithmetic, its whole tile, and a plain launch as it
-    ran (train 1540's review F1-F2: an H100 of as many pairs, a width aligned to the receipt's or another
-    staging is no timed launch)."""
+    ran (an H100 of as many pairs, a width aligned to the receipt's or another staging is no timed
+    launch)."""
     launch = (target.device_kind, pairs, gradient, tuple(called), jnp.dtype(dtype).name, stored, tiles)
     return None if not plain else next(
         (timed for timed in TIMED_TAILS
@@ -445,11 +444,10 @@ def dense_tail(tiles: "Tiles", dtype, extents: tuple[int, int, int], itemsizes: 
     if pairs <= 0:
         return None
     # A cluster's multi-wave launch, or one whose last wave is more than half full, takes no balanced tail
-    # but one a receipt timed (`TIMED_TAILS`). The rule's basis, M-NG-45b (a GH200, b71af0d11b, 2026-11-23:
-    # F/dX/dW +3.5/+5.1/+3.8% geomean, up to +10.3% on waves >= 3), timed stream-K tails, every program a
-    # range, before a tail's tiles could be split alike (d577e34eb2, 2026-11-26); M-NG-87's split-alike tails
-    # ran 4.1-5.4% faster on two multi-wave kernel gradients. It stands until the tail's price meets its
-    # absolute time.
+    # but one a receipt timed (`TIMED_TAILS`). The rule's basis (a GH200) timed stream-K tails
+    # slower on forwards and gradients alike, most on waves >= 3, every program a range, before a tail's
+    # tiles could be split alike; the timed split-alike tails ran faster on two multi-wave
+    # kernel gradients. It stands until the tail's price meets its absolute time.
     waves, rem = divmod(grid[0] * grid[1], pairs)
     steps = -(-k // tiles.block_k)
     timed = None
@@ -460,7 +458,7 @@ def dense_tail(tiles: "Tiles", dtype, extents: tuple[int, int, int], itemsizes: 
             return None
     # Its partials' workspace is the launch's beside its operands and output, within its budget
     # (`within_budget`): the output it writes, as stored, the bound past the reference's 32 MiB that a
-    # GH200's 128 x 256 tiles' 33 MiB tail reaches (M-NG-29: 14.4% and 11.7% slower held to cuBLAS's).
+    # GH200's 128 x 256 tiles' tail reaches (held to cuBLAS's, they ran slower).
     quote = (tail_of.Quote(tail_of.Tail(waves, rem * steps, timed.partitions, steps)) if timed is not None
              else balanced_tail(tiles, grid, steps, itemsizes, target, programs, dtype=dtype))
     held = None if quote is None else math.prod(tail_workspace(tiles, family, programs, quote.tail)) * 4
@@ -477,7 +475,7 @@ def tail_workspace(tiles: "Tiles", family: mosaic.Family, programs: int,
     (`tail.Tail.tiles`), its first program's partial of it (`Family.fixed_up`'s `firsts`), each a consumer's
     share of the tile's rows by its columns (a tail's tile is no ping-pong one, `fixes_up`): a slot a tile,
     not a second one a program, where the tail's tiles are fewer than its programs (a GH200's 128 x 256
-    outlier's 66 pairs and 14 tiles: 21 MiB where two a program held 33, past cuBLAS's 32, NG29)."""
+    outlier's 66 pairs and 14 tiles: two slots a program held more than cuBLAS's workspace)."""
     return (tiles.cluster, programs // tiles.cluster + tail.tiles, tiles.warpgroups, tiles.share,
             tile_columns(tiles, family))
 
@@ -527,9 +525,8 @@ def hook_staging(tiles: "Tiles", family: mosaic.Family, held: int,
     its buffers the tile's (`stores.OUTPUT_BUFFERS` where it states none); None where its read-out holds
     them whole, the tile states no wider chunk, or an output's form takes no such chunk (`read_holds`).
     Under JAX 0.12.1.post4 a B200's gated NVFP4 up projection (its product beside its gate's tile, the
-    activation quantized in its epilogue) spilled 248 bytes at its 248 registers read out 64 columns at a
-    time, and a paired SwiGLU at 128 x 128 28 bytes, each none read out 32 at a time (probe/gemm-pin5,
-    compile-only sm100)."""
+    activation quantized in its epilogue) spilled read out 64 columns at a time, and
+    a paired SwiGLU at 128 x 128 too, each none read out 32 at a time (compile-only sm100)."""
     from dew.nn.kernels.templates import stores
 
     columns = tile_columns(tiles, family)
@@ -643,11 +640,10 @@ def gemm_consumers(family: mosaic.Family) -> int:
     """The compute roles a GEMM tile may name a program (`Tiles.warpgroups`, at most `CONSUMERS`), which its
     launch then names: the most its family runs where a launch names them (`Family.shared_consumers`:
     mma.sync's two over one collective cp.async pipeline on an A100), held legal so a tile pinned there runs
-    (M-NG-97's two-consumer arms: cuBLAS's 256 x 128 tiles two warpgroups each, M-NG-96-a100; one program
-    at one warpgroup ran its tensor pipe 57% active against two programs' 86%, M-NG-94-a100). A derivation
-    picks among its family's own (`Family.consumers`, `derivation.derived`), which stays one on an A100 until
-    a receipt times the two (its price ties them, every A100 cell's derivation moving to two untimed,
-    probe/gemm-44h)."""
+    (cuBLAS's 256 x 128 tiles two warpgroups each; one program at one warpgroup ran its tensor pipe far
+    less active than two programs'). A derivation picks among its family's own (`Family.consumers`,
+    `derivation.derived`), which stays one on an A100 until a receipt times the two (its price ties them,
+    every A100 cell's derivation moving to two untimed)."""
     from dew.nn.kernels.templates.gemm.tiling import CONSUMERS
 
     return min(family.shared_consumers, CONSUMERS)
@@ -815,11 +811,10 @@ class SplitWalk:
         more programs than multiprocessors but not twice them streams two shares on some. Priced at a rate
         shared by programs instead, an A100's 2048 x 2048 decode product at 16 rows took a seven-way split of
         its 16 tiles (112 programs on 108 multiprocessors) over the six-way swapped walk (96 programs), which
-        ran 0.88x its kernel time at the same DRAM bytes, 0.79x its call's (M-EM-45b-a100; the split count's
-        own share of that, M-EM-45c). Priced at the whole rate, two programs a multiprocessor read as twice
-        the part's peak: an RTX PRO 6000's dense 64 x 64 walks at two programs priced 0.21-0.23 of their
-        measured time (M-FS-9), where an underfilled wave, one program a multiprocessor, runs at the whole
-        rate."""
+        ran faster in kernel and call at the same DRAM bytes. Priced at the whole rate, two programs a
+        multiprocessor read as twice the part's peak: an RTX PRO 6000's dense 64 x 64 walks at two programs
+        priced a fraction of their measured time, where an underfilled wave, one program a multiprocessor,
+        runs at the whole rate."""
         return max(self._walked(splits))
 
     def busiest(self, splits: int) -> int:
@@ -843,8 +838,8 @@ class SplitWalk:
         output after its products (`stored`: a consumer stores its tile once its products are done), and,
         split, its partials' 2s passes over the output and their sum's launch. Priced at its walk alone, a
         GH200's input gradient of three 1024- and 4096-deep products chained through their fp32 output
-        (each adding the last's in its epilogue) took 1.145 ms against the 0.955 its walks priced, where one
-        6144-deep product, its output stored once, took the 0.855 its walk's 0.790 priced (M-EM-70d). Where
+        (each adding the last's in its epilogue) took longer than its walks priced, where one 6144-deep
+        product, its output stored once, took near its walk's price. Where
         its tiles take two accumulator turns (`turns`) and a program walks several (more than one wave),
         unsplit, each tile is stored while the next one's products fill the other turn: its products and its
         last wave's stores after them (150 tiles over 148 multiprocessors drain two tiles). All stores

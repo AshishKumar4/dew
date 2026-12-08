@@ -119,16 +119,16 @@ def as_multiplied(tokens: jax.Array, kernel: jax.Array, precision: PrecisionLike
     every level the same exact products; a dot algorithm the product is declared with (`lax.DotAlgorithm`,
     `DotAlgorithmPreset`: its accumulator among it), the call's or, where it states none, the run's
     (`precision.stated_algorithm`), reaches XLA as stated, run or refused by the backend, never another
-    computation (audit K2-7)."""
+    computation."""
     if any(eight(operand.dtype) for operand in (tokens, kernel)):
         # FP8 codes are each exact in bfloat16: the product is theirs there, summed in the preferred type
         # (the FP8 contract's reference arm, testing.md, FP8 products). XLA's GPU compiler rewrites no
         # ragged dot of widened FP8 codes into its narrower-summing FP8 GEMM (sm90's lowering of this
-        # product holds no F8 GEMM, FS-1625-HLO, row 1625).
+        # product holds no F8 GEMM, row 1625).
         return tokens.astype(jnp.bfloat16), kernel.astype(jnp.bfloat16), jax.lax.Precision.DEFAULT
     if all(jnp.finfo(operand.dtype).bits == 16 for operand in (tokens, kernel)):
         # The algorithm the product is declared with, the call's or the run's (an omitted precision under a
-        # run's algorithm is that algorithm, row 13686's review), passed explicitly; a level, the default's.
+        # run's algorithm is that algorithm, row 13686), passed explicitly; a level, the default's.
         algorithm = stated_algorithm(precision)
         return tokens, kernel, jax.lax.Precision.DEFAULT if algorithm is None else algorithm
     if tokens.dtype != kernel.dtype:
@@ -370,7 +370,7 @@ def _block_walk(lhs: jax.Array, kernel: jax.Array, group_sizes: jax.Array, depth
 
     rows, groups, width = lhs.shape[0], kernel.shape[0], kernel.shape[2]
     placed = ragged_placement(((lhs, 0), (kernel, kernel.ndim - 1)))
-    # Made where a product of the operands runs (`sharding.placed_zeros`, train 1493's K-F2), eagerly too.
+    # Made where a product of the operands runs (`sharding.placed_zeros`), eagerly too.
     zeros = placed_zeros((rows, width), dtype, placed, lhs, kernel)
 
     def aligned(value: jax.Array) -> jax.Array:

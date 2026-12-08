@@ -371,9 +371,9 @@ def test_a_decode_steps_dense_product_runs_swapped_and_holds_check_1(generation_
                                                                     width):
     """A dense product of fewer rows than a role's (a decode step's 4 rows by 256 by 384, or by 2048 by 1024,
     whose depth the derivation may split over the wave, `_decode_split`: unsplit, a GH200's 4096 x 4096
-    decode ran 16 programs on 132 multiprocessors at 4.3x XLA's time, M-EM-38) derives a swapped tile on
+    decode ran 16 programs on 132 multiprocessors, behind XLA's) derives a swapped tile on
     mma.sync (its matrix the MMA's rows, the rows its narrow columns, row 1762) and its own on warpgroup
-    MMA, whose swapped tile ran slower (NS-SWAP2-h100), and the Mosaic product interpreted at it holds check
+    MMA, whose swapped tile ran slower, and the Mosaic product interpreted at it holds check
     1 against the plain program over the draws, the matrix stored either way (read transposed where it lies
     `[depth, width]`)."""
     rows = 4
@@ -494,7 +494,7 @@ def test_a_head_keeps_its_own_products_fp32_result(policy):
     """A bf16 projection whose product states a policy of its own, a DiT's prediction head
     (`fp32_result_dot_general`, `PatchSequenceOutput`'s) and a vocabulary head (`head_dot_general`), where a
     launch takes the dense products: its prediction and its gradients stay its own product's, the prediction
-    fp32 (train 252's review: the template's bf16 product rounded the prediction before the loss)."""
+    fp32 (the template's bf16 product rounded the prediction before the loss)."""
     from dew.nn.dense import Dense
     from dew.nn.precision import fp32_result_dot_general, head_dot_general
 
@@ -885,8 +885,8 @@ def test_a_band_walks_every_tile_once_and_a_grouped_walk_reads_each_row_block_on
     """`resources.band` over Qwen3-30B-A3B's H100 gate forward's facts (132 multiprocessors in pairs, 256-row
     cluster tiles, 128 x 128 tiles): the band is one to every column tile, and the planar snake at it walks
     every output tile once; a dense walk's band is a power of two (its snake's division by another count
-    spilled a 128 x 256 kernel gradient, NS4053-1); a grouped walk's band is every column tile, so each
-    row tile's columns are one band and no band walks a group's rows again (M-EM-68: a narrower band read
+    spilled a 128 x 256 kernel gradient); a grouped walk's band is every column tile, so each
+    row tile's columns are one band and no band walks a group's rows again (a narrower band read
     a grouped product's rows again)."""
     rows = 6
     band = resources.band(132, 256, 128, columns, row_tiles=rows, grouped=grouped, cluster=2)
@@ -1058,7 +1058,7 @@ def test_a_hoppers_dense_product_of_two_outputs_runs_the_tile_its_walk_priced():
 def test_a_product_declares_its_promotion_and_the_kernels_refusal(compute, precision, outputs, promoted,
                                                                    refused):
     """A precision above the default promotes each depth step's partial where an output is fp32, 16-bit
-    operands at the default precision summing on the tensor cores (M-EM-3), and an FP8 product always
+    operands at the default precision summing on the tensor cores, and an FP8 product always
     (testing.md, FP8 products); the kernels refuse
     fp32 products above the default (they multiply in TF32), a dtype they do not multiply in, and a
     declared dot algorithm whose products are not the operands' whole ones (TF32's, bf16 parts of an fp32

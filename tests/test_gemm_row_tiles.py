@@ -39,7 +39,7 @@ def test_no_row_tile_reads_past_its_operands_allocation(sizes, row_tile, first):
     reads within the rows its operands are allocated to (`row_tiles.row_extent`): its first row plus the
     tile's rows, unpredicated on an A100, stay inside the extent (row 1866 K3: groups [120, 8] at 64-row
     tiles read rows 120 to 183 of a 128-row lhs); an empty slot's too, whose finish reads its side rows from
-    its origin (an empty unrouted tail's at row 0: the head review of afa1aedcd8)."""
+    its origin (an empty unrouted tail's at row 0)."""
     rows, _, infos, _ = _table_tiles(sizes, row_tile, first)
     reads = max(int(info.block_start) + row_tile for info in infos)
     assert reads <= row_tiles.row_extent(rows, row_tile)

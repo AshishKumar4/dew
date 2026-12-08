@@ -21,14 +21,14 @@ def step_origin(family: mosaic.Family, unit: int, block_k: int, *, whole: bool, 
     family's loads read zeros past an operand (`Family.bounded_loads`), so a step holds fewer than that of the
     group before it, its last step alone running past its end, and a multiple of 16 bytes of each side operand
     with rows (`sides`, by `sides_axes`), whose copies' first element starts there (a uint8 vector's 16 rows:
-    8 put its copy at byte 8, head review of theme 39's first cut); a whole step elsewhere (the block grid),
+    8 put its copy at byte 8); a whole step elsewhere (the block grid),
     whose loads past the operand's whole steps would read past its rows, where those multiples divide no step,
     and in a call stepping `whole` (a rows-contiguous one, whose groups are whole steps; one whose step scales
     are a step's rows each). A tensor core takes a step's depth in whole swizzled groups (Mosaic's wgmma and
     tcgen05: 64 bf16 rows), so no product skips a group's rows within a step: on a GH200, DeepSeek-V3's
     up-projection kernel gradient (256 groups, 131072 x 7168 by 2048, 64-row steps) at a routing of CV 0.6
-    issued 12.3% more tensor work than uniform, two block-aligned steps a group boundary each walked whole
-    (M-FS-22, row 3614), half of which a step from the group's first row takes back."""
+    issued more tensor work than uniform, two block-aligned steps a group boundary each walked whole (row
+    3614), half of which a step from the group's first row takes back."""
     if whole or not family.bounded_loads:
         return block_k
     origin = math.lcm(unit, *(
@@ -88,14 +88,13 @@ def zero_neighbours_of(family: mosaic.Issuer, refs: list, step, bounds: tuple, s
     `bounds` are its first step's first row (`step_origin`'s multiple) and the group's first and
     past-last rows; stated ones whose rows fill the steps whole zero nothing (False). With `aligned_skip` (a
     one-consumer tile), a step the group starts or ends at its edge holds no neighbour's rows and is left as
-    loaded: GPT-OSS-120B's 256-row groups at 64-row steps zeroed two of their four (3.18 ms against 2.52,
-    DBG2295-BAND1). Two consumers zero as before: their zeroing is
-    where they meet, and skipping it at aligned edges ran slower on DeepSeek-V3's and Kimi Linear's kernel
-    gradients (DBG2295-FACTOR1), for a reason not established. With `slab` (the rows of a ref's dtype its
-    layout's tile holds, `row_tiles.row_unit`: a core holding its values in scratch memory, Mosaic TPU's
-    VMEM), each ref is zeroed a slab of those rows at a time over the slabs the neighbour's rows reach, so its
-    rows' indices, mask and selection are a slab's: selected whole, a TPU's 512 x 512 x 1024 grouped kernel
-    gradient held up to 0.48 MiB of them past its statement (row 14327, probe/gemm-40-v4)."""
+    loaded: GPT-OSS-120B's 256-row groups at 64-row steps zeroed two of their four, slower than skipping
+    them. Two consumers zero as before: their zeroing is where they meet, and skipping it at aligned edges
+    ran slower on DeepSeek-V3's and Kimi Linear's kernel gradients, for a reason not established. With
+    `slab` (the rows of a ref's dtype its layout's tile holds, `row_tiles.row_unit`: a core holding its
+    values in scratch memory, Mosaic TPU's VMEM), each ref is zeroed a slab of those rows at a time over the
+    slabs the neighbour's rows reach, so its rows' indices, mask and selection are a slab's: selected whole,
+    a TPU's 512 x 512 x 1024 grouped kernel gradient held them past its statement (row 14327)."""
     first_row, start, end = bounds
     first, last = step == 0, step == steps - 1
     # The group's first row in its first step, and its last row in its last.

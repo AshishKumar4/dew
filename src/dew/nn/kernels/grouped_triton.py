@@ -34,9 +34,8 @@ class _Triton(_GroupedLaunch[Tile]):
         two loading ahead of the one consumed, else two; and the most stages that step's block holds
         (`staged_bytes`). A dense call takes the first such tile dividing its depth and width where one
         does: the kernel pads to one that does not. On an A100 a product's tile is 128 x 256 a step of 64
-        at four stages: at that step three stages took 0.790 (forward) and 0.793 (input gradient) of two's
-        time, a geomean over 6 grouped and 4 dense rows, where the ranked set's 128-deep step held two
-        (PINS2-triton); PINS3 times the rule's tiles against the ranked set's."""
+        at four stages: at that step three stages ran faster than two, forward and input gradient,
+        over grouped and dense rows, where the ranked set's 128-deep step held two."""
         rows, columns = 128, 256
         shapes = [(rows, columns)]
         while rows > 16 or columns > 16:
@@ -60,10 +59,9 @@ class _Triton(_GroupedLaunch[Tile]):
     def legal(self, ba, config: Tile, target) -> bool:
         """`Template.legal`, its accumulator (two with exact sums) in its threads' registers, an exactly
         summed step at most `EXACT_STEP` deep (a step's own MMA chain truncates its adds; exact sums
-        promote between steps: H100's 128-row step left 1.55x IEEE's error, a 64-row one 1.03x,
-        GMMGATE-h100-5), and on Hopper each warpgroup's share of the rows a multiple of wgmma's 64 (a
-        32-row share falls back to Ampere's MMA, and an accumulator of 256 registers a thread spills: 1.2 to
-        8.5 times slower on an H100, GMM-h100-2)."""
+        promote between steps: H100's 128-row step left more than IEEE's error, a 64-row one about IEEE's),
+        and on Hopper each warpgroup's share of the rows a multiple of wgmma's 64 (a 32-row share falls back
+        to Ampere's MMA, and an accumulator of 256 registers a thread spills, far slower on an H100)."""
         rows, columns = self.output(config)
         accumulators = 2 if ba.arguments.get('exact_sums') else 1
         held = accumulators * rows * columns // (32 * config.warps) < target.multiprocessor.thread_registers
@@ -126,8 +124,8 @@ class _Triton(_GroupedLaunch[Tile]):
             ba.arguments['prologue_operands'], ba.arguments['hooks'].prologue_axes, self.extents(config))
         # A contraction of one step has no loop whose dead stages the output's layout conversion reuses:
         # it takes a 16-bit output tile beside them (an L4 refused 114688 bytes for a 64 x 128 tile's
-        # 98304 at a depth of one step, either output dtype, GEN6-gpu-l4; at four steps it asked the
-        # stages' alone, TSMEM-l4).
+        # 98304 at a depth of one step, either output dtype; at four steps it asked the
+        # stages' alone).
         contracted = self._contracted(ba)
         single = contracted is not None and contracted <= self.contraction(config)
         rows, columns = self.output(config)
@@ -191,8 +189,7 @@ class Gmm(_Triton):
     @staticmethod
     def steps(ba) -> tuple[int, ...]:
         # The deepest first: a dense depth, read a step at a time, synchronizes its pipeline fewer times a
-        # tile the deeper the step (at 128 x 256 on an H100, a step of 64 took 1.56 ms where 32 took 1.78,
-        # GMM-h100-2).
+        # tile the deeper the step (at 128 x 256 on an H100, a step of 64 ran faster than 32).
         del ba
         return 128, 64, 32, 16
 

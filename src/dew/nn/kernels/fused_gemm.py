@@ -198,7 +198,7 @@ class Analysis:
     (`selection.KernelRefused`); None where nothing named refuses."""
     resident: bool = True
     """Whether the region's launch keeps, with its hooks, the residency the product's own launch takes
-    (`Region.resident`): a pass fuses a neighbour only where it does (KERNEL-TEMPLATES-13)."""
+    (`Region.resident`): a pass fuses a neighbour only where it does."""
 
 
 def analysis(region, *inputs) -> Analysis:
@@ -583,7 +583,7 @@ def _rewritten_consumer(consumer, values, acc) -> tuple[Callable, Callable, jax_
     epilogue runs on each tile (`_tiled`, pulled at the whole product), as the producer's stage is (`_split`).
     That flat program is also the one whose work a launch prices (`Region.consumers`, a fused multiply-add
     across a call one) and whose form its epilogue states (`hooks.consumer_form`), returned third: never
-    traced again (train 1526's review F2) nor opened twice (train 1536's review F4)."""
+    traced again nor opened twice."""
 
     closed, shapes = jax.make_jaxpr(algebra.rewritten(consumer), return_shape=True)(values, acc)
     structure = jax.tree.structure(shapes)
@@ -592,7 +592,7 @@ def _rewritten_consumer(consumer, values, acc) -> tuple[Callable, Callable, jax_
         return jax.tree.unflatten(structure, jax_core.jaxpr_as_fun(closed)(*jax.tree.leaves((values, acc))))
 
     # Its calls opened once (`programs.flattened`): the program its epilogue evaluates and its launch prices
-    # (train 1536's review F4: a second opener of its own walked the same calls again).
+    # (a second opener of its own walked the same calls again).
     flat = programs.flattened(closed.jaxpr)[0]
 
     def inlined(values, acc):
@@ -607,7 +607,7 @@ def _declared(tiled, written, treedef, out_treedef, whole: jax.ShapeDtypeStruct)
     derivative the consumer's as written (`written`, each call kept), bound as its meaning
     (`derivatives.bind`): a marked span's declared tangent, Dew's one logistic's in a gated product, where the
     arithmetic's own derivative is no number past exp's overflow (a gated product's gate and rows gradients
-    not finite at 1.6% of a draw's entries). The launch's glue (`gemm`'s `KernelGlue`) as the prologue's
+    not finite at some of a draw's entries). The launch's glue (`gemm`'s `KernelGlue`) as the prologue's
     derivative is (`gemm._prologued`)."""
     def as_written(acc, *tiles):
         outs = jax.tree.leaves(written(jax.tree.unflatten(treedef, list(tiles)), acc.astype(whole.dtype)))
@@ -904,7 +904,7 @@ def _prologue_tile(whole, types: tuple, axes: tuple, tile, *side_tiles):
     """The producer's kernel stage on one loaded tile of its base and its side arrays' tiles beside it,
     each side tile given back the dimensions of one the template squeezed (`_split`), by a broadcast:
     Mosaic GPU's layout inference finds a layout for a broadcast's dimension of one, and none for a
-    reshape's (FUSEDNORM-h100). Its block spec pulled at the tile, read as `_on_tiles` reads it."""
+    reshape's. Its block spec pulled at the tile, read as `_on_tiles` reads it."""
     shaped = [jax.lax.broadcast_in_dim(
         side, tuple(1 if axis is None else tile.shape[PROLOGUE_AXES.index(axis)] for axis in side_axes),
         tuple(index for index, axis in enumerate(side_axes) if axis is not None))
@@ -1058,7 +1058,7 @@ def hooked_resident(hooked: Sequence[tuple[base.Call, str]],
     """Whether a product's Mosaic launch with its hooks keeps the residency the same launch takes without
     them, each the last call `grouped_matmul.weighed` collected, `unhooked`'s weighed only where
     `hooked`'s is a Mosaic launch (kernel-templates §4: a neighbour joins the kernel where the kernel with
-    it still holds its residency and stays spill-free; KERNEL-TEMPLATES-13, row 9032): the programs a
+    it still holds its residency and stays spill-free; row 9032): the programs a
     multiprocessor of the tile it derives (`Template.derived`, its plan's: the residency
     `mosaic.Family.kernel` launches at, its registers within the family's budget) at least those of the
     tile it derives for the product unhooked, whatever launch that call selects. A hooked launch that

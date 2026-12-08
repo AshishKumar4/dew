@@ -27,12 +27,12 @@ class MosaicWindowPackedGmm(grouped_quantized.MosaicWordPackedGmm):
     DEFAULT_FMT: ClassVar[str] = "window"
 
 
-WINDOW = gemm.word_packed_op("window", WINDOW_ROW, "M-NG-49")
+WINDOW = gemm.word_packed_op("window", WINDOW_ROW)
 
 WINDOW_COLUMNS = 64
 """The column unit a `MosaicWindowPackedGmm` tile takes whole: a window of a multiple of it takes the launch,
 one of no whole multiple no legal Mosaic window-packed tile holds (widths 64, 128, 192 and 256 taken, 96 and
-160 refused, run-tests/ig13-win-d540dba6e on an interpreted H100), its partial tile not padded."""
+160 refused on an interpreted H100), its partial tile not padded."""
 
 
 def takes_width(width: int) -> bool:

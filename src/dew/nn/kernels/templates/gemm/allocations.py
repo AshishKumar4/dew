@@ -73,8 +73,8 @@ class Allocations:
     """Whether a core holding its values in scratch memory holds a step's product beside its accumulators
     (`Issuer.value_scratch`'s `summed`), not added into them in place: a kernel gradient whose stages its
     walk rewrites (not read as loaded, `mosaic_tgmm.rows_unstaged`), which on a v6e held one fp32 tile more
-    than one read as loaded at every tile, 1.0 MiB at 512 x 512, 2.0 at 1024 x 512, 0.25 at 256 x 256, its
-    step count traced alike in both (row 14327, probe/gemm-41g), for a reason not established."""
+    than one read as loaded at every tile, its step count traced alike in both (row 14327), for a reason not
+    established."""
 
     @property
     def held(self) -> tuple:
@@ -277,9 +277,8 @@ def operand_streams(rewritten: bool) -> tuple[str, ...]:
     """Dew: the streams of a product's operands, one barrier pair between them (`Family.streams`' `joined`,
     CUTLASS's PipelineTmaAsync for A and B): `gmm`'s rows and matrices, `tgmm`'s rows (`ring_0`) and cotangent
     (`ring_1`); a step's loads of them awaited once and their slots given back once, where two pairs a step
-    took the consumers two waits and two arrivals (row 5666: a GH200's grouped forward issued 391M
-    instructions to CUTLASS's 265M at equal HGMMA; a dense kernel gradient's two waits and arrivals a step,
-    M-NG-87); none where a role of the family's own `rewritten` rewrites a slot, its release its own."""
+    took the consumers two waits and two arrivals (row 5666); none where a role of the family's own
+    `rewritten` rewrites a slot, its release its own."""
     return () if rewritten else ('rows', JOINED, 'matrix', 'paired', 'ring_0', 'ring_1')
 
 

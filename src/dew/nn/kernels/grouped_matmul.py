@@ -18,8 +18,7 @@ explicit request interprets them on the CPU, as the CPU suite checks them.
 
 Each launch's config is the one it derives for the GPU from facts, the same on every run; nothing ranks
 configs. JAX's one tile for every shape left a wide expert's products at half an A100's cuBLAS
-rate (a 4096 by 14336 expert's forward 10.4 ms where 5.3 ms is the derived tile's, the kernel gradient 18.3
-against 8.4).
+rate, its forward and kernel gradient each far behind the derived tile's.
 """
 
 from __future__ import annotations
@@ -173,8 +172,7 @@ DECLARED_ONLY = _Need('declared', lambda case: DECLARED.get(case.cell, (None,))[
 """Keeps CUTLASS off non-declared cells (kernel-templates.md §7)."""
 
 DENSE_MEASURED = _Need('dense', lambda case: not case.kind.dense,
-                      "Triton's dense launches measured slower than XLA's dot on every generation timed "
-                      "(DENSE1, 10 projections at 8192 tokens: A100 1.735x to 1.947x, H100 1.149x to 1.738x)",
+                      "Triton's dense launches measured slower than XLA's dot on every generation timed",
                       row='measured: the fastest measured route (kernel-templates.md §7)', kind='measured')
 """Keeps Triton off dense products where XLA dot is faster."""
 
@@ -311,9 +309,9 @@ def grouped_case(launches, arguments, options, *, product: Product, whole: bool)
     extents = _extents_of(launches, arguments, options)
     rows = extents[0]
     # A left operand a prologue forms (a norm's, fused by the algebra's recognition) is a cell of its own
-    # where a receipt timed it formed, and an output an epilogue writes where one timed it so (M-AL-7);
-    # elsewhere it is its matrix's cell as any call's (train 977 F1: the 4B's normed projections keep the
-    # template FOUR_B's receipts measured).
+    # where a receipt timed it formed, and an output an epilogue writes where one timed it so; elsewhere it
+    # is its matrix's cell as any call's (the 4B's normed projections keep the template FOUR_B's receipts
+    # measured).
     name = call.target.generation
 
     arithmetic = jnp.dtype(arguments[0].dtype).name
@@ -344,7 +342,7 @@ def grouped_case(launches, arguments, options, *, product: Product, whole: bool)
                     and hooks.prologue is None
                     and compound is None and product.compute == jnp.dtype(jnp.bfloat16) else None)
     if together is not None:
-        # Of the arithmetic the receipt timed: its operands' dtype too (base review b68fc2382 F4: an fp16
+        # Of the arithmetic the receipt timed: its operands' dtype too (an fp16
         # chain inherited the bf16 win).
         found = next((receipt.timed for receipt in TOGETHER if receipt.timed.holds(together, rows, arithmetic)
                       and (receipt.generation, receipt.made) == (name, made)), None)
@@ -384,8 +382,8 @@ def _together(compound: tuple[str, tuple] | None, matrix: tuple[int, int] | None
     """Where a call is products side by side or chained (`compound`, `_compound`'s), their geometry as a
     receipt keys it (`TOGETHER`): the launch's form (`beside`, matrices side by side; `chained`, products over
     joined depths), the first's `matrix`'s shared extent (`_matrix_of`: `[in, out]`; 0 where it is no dense
-    product's) and each product's own width in the launch's order, the replay's widths reading them so (base
-    review a1ad2b4ca F4: a sum of widths aliased two products and three); else None (a pair's is one
+    product's) and each product's own width in the launch's order, the replay's widths reading them so (a sum
+    of widths aliased two products and three); else None (a pair's is one
     product's cell)."""
     if compound is None or compound[0] == 'paired':
         return None

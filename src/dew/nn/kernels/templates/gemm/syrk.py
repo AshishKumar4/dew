@@ -669,10 +669,9 @@ MOSAIC_SYRK = MosaicSyrk()
 
 
 MEASURED_GENERATIONS: frozenset[str] = frozenset({"sm80", "sm90"})
-"""GPU generations where receipts (M-NG-45-a100, M-NG-45b-gh200, M-NG-5; rows 11941, 5972) timed whole-tile
-bf16 symmetric products ahead of XLA's batched dot: the Gram 1.66-1.80x faster on an A100 and 1.52-1.98x on
-a GH200, the polynomial 1.17-1.21x and 1.86-1.96x, across every stacked square and rectangular cell timed
-(the ragged 4 x 150 cells, no whole tile, 1.39-2.53x slower)."""
+"""GPU generations where receipts (rows 11941, 5972) timed whole-tile bf16 symmetric products ahead of
+XLA's batched dot on an A100 and a GH200, the Gram and the polynomial, across every stacked square and
+rectangular cell timed (the ragged 4 x 150 cells, no whole tile, slower)."""
 
 
 def measured(target: targets.GpuTarget, shape: tuple[int, int, int], dtype, *, transpose: bool,

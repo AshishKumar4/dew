@@ -230,7 +230,7 @@ def _unsqueezed(hook, positions: tuple, tiles: int, *arguments):
     """`hook` on its first `tiles` arguments and the side tiles after them with their dimensions of one
     back at `positions`, broadcast across its first tile's extent there (aligned to its trailing axes, as
     the hook's own arithmetic broadcasts them): Mosaic's layout inference lays out a broadcast of a held
-    vector to a tile, as a side by group's (`axes.by_rows`), and no dimension of one (GMMGATE-h100-8)."""
+    vector to a tile, as a side by group's (`axes.by_rows`), and no dimension of one."""
     shape = arguments[0].shape
 
     def restored(side, where):

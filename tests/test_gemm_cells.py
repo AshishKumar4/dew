@@ -14,7 +14,7 @@ from dew.nn.kernels import generation, grouped_cells, grouped_matmul, selection
 
 
 def consumed(tile, *sides):
-    """M-AL-7's epilogues (`grouped_cells.CONVERTED`, `ADDED`): each side added to a product's fp32 sums in
+    """The timed epilogues (`grouped_cells.CONVERTED`, `ADDED`): each side added to a product's fp32 sums in
     turn, then their convert to bf16."""
     for side in sides:
         tile = tile + side
@@ -301,11 +301,11 @@ def test_the_stale_cell_report_counts_the_other_gemm_products_cells(monkeypatch)
 
 RECEIPTS = {f"{matrix[0]}x{matrix[1]} at {timed.fewest}": (timed, matrix)
             for timed in grouped_cells.EPILOGUED for matrix in sorted(timed.matrices)}
-"""Each product M-AL-7 timed with its epilogue fused (`grouped_cells.EPILOGUED`), its receipt and matrix."""
+"""Each product timed with its epilogue fused (`grouped_cells.EPILOGUED`), its receipt and matrix."""
 
 
 def test_an_epilogued_product_runs_its_receipts_winner_or_else_its_bare_products_route():
-    """A GH200's epilogued forwards (sm90): each M-AL-7 and AL-EPILOGUED-CELLS timed with its epilogue,
+    """A GH200's epilogued forwards (sm90): each timed with its epilogue,
     convert or two fp32 residuals' adds then a convert, the route that won its receipt
     (`grouped_cells.EPILOGUED`, `EPILOGUED_GH200`); each no receipt timed with its epilogue, the route its
     bare product takes, whichever cell gives it: the 4B's 2560 -> 1024 at 24,576 tokens its matrix's (FOUR_B,
