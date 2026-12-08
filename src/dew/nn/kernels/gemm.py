@@ -1411,7 +1411,7 @@ def blockwise_fp8_kernel_gradient(lhs_t: jax.Array, rhs_t: jax.Array, group_bloc
 def _abstract(*arrays) -> tuple:
     """Each of `arrays` (None for none) as its shape and dtype, as a launch's planning binds them
     (`_planned`)."""
-    return tuple(None if array is None else jax.ShapeDtypeStruct(jnp.shape(array), jnp.result_type(array))
+    return tuple(None if array is None else jax.ShapeDtypeStruct(array.shape, array.dtype)
                  for array in arrays)
 
 
