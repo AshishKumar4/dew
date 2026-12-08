@@ -1891,9 +1891,10 @@ as written (`_summed_once_meaning`)."""
 def issued_total(partials: Iterable[jax.Array], *, scale_exponent: int = 0) -> jax.Array:
     """A kernel body's partials summed in the order they are issued, each addition's rounding carried
     (`two_sum`) and the carries added once at the end (`compensated_total`), each partial taken at
-    `2^scale_exponent` and the total brought back from it: a power of two, so scaling is exact where a value
-    stays normal, and a negative exponent keeps the running total and TwoSum's difference within fp32's range
-    until a later partial brings them back. A single partial is returned as it is. Apart from `summed_once`,
+    `2^scale_exponent` and the total brought back from it (at exponent zero no multiply at all): a power of
+    two, so scaling is exact where a value stays normal, and a negative exponent keeps the running total and
+    TwoSum's difference within fp32's range until a later partial brings them back. A single partial is
+    returned as it is. Apart from `summed_once`,
     which a traced program's sums take: that orders each pair's operands (`ordered_two_sum`, range-safe with
     no scale), starts its carry at zero, rounds products in, and states its tangent; this is the issued
     partials' own order (TwoSum on the first pair, so a lone carry keeps its sign), in range by its scale,
