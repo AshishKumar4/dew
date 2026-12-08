@@ -1331,3 +1331,242 @@ def test_an_fp32_forwards_parts_are_refused_above_the_default_precision():
     assert refused is not None and refused.code == "dtype"
 
 
+def _host_primitives(jaxpr) -> list:
+    """Primitives in `jaxpr` outside native GPU/TPU kernel bodies (`programs.bodies`), where host
+    `lax.cond` / `lax.while_loop` primitives cause XLA host syncs."""
+    from dew.nn import programs
+
+    found = []
+    for eqn in jaxpr.eqns:
+        found.append(eqn.primitive)
+        for sub in programs.bodies(eqn):
+            found.extend(_host_primitives(sub))
+    return found
+
+
+@pytest.mark.parametrize(("gen", "shape", "residuals", "window", "gated"), [
+    ("sm90", (1, 4096, 16, 4, 256), template.Kept.OUTPUT, 256, False),
+    ("sm90", (1, 4096, 16, 4, 256), template.Kept.OUTPUT, 256, True),
+    ("sm90", (2, 4096, 16, 4, 128), template.Kept.NONE, None, False),
+    ("sm80", (2, 4096, 16, 4, 128), template.Kept.OUTPUT, None, True),
+], ids=["sm90-d256-spans-output", "sm90-d256-spans-gated-output", "sm90-d128-causal-none",
+        "sm80-d128-causal-gated-output"])
+def test_a_mosaic_forward_emits_no_host_sync_cond_for_scaled_guard(gen, shape, residuals, window, gated):
+    """Row 15740: an inference or `Kept.OUTPUT` Mosaic forward (unhooked or with a pointwise output gate)
+    emits no host-level `lax.cond` for `algebra.may_scale` (and no `lax.while_loop` where the target rewalks
+    in place) when the scaled op can overwrite the common walk's padded outputs in place under a device
+    `active` predicate."""
+    rows, tokens, heads, kv_heads, width = shape
+    spans = template.spans(tokens, tokens, rows, causal=window is None, sliding_window=window)
+    q = jax.ShapeDtypeStruct((rows, tokens, heads, width), jnp.bfloat16)
+    k = jax.ShapeDtypeStruct((rows, tokens, kv_heads, width), jnp.bfloat16)
+
+    def forward(query, key, value, gate):
+        hooks = (template.Hooks(output=Hook(lambda out, g: out * jax.nn.sigmoid(g),
+                                            (Side(gate, template.Kind.OUTPUT),)))
+                 if gated else None)
+        return attention_mosaic.forward(query, key, value, spans, hooks, residuals=residuals)
+
+    with generation.assumed(gen):
+        in_place_target = generation.gpu_target().launch_seconds is not None
+        traced = jax.make_jaxpr(forward)(q, k, k, q)
+    primitives = _host_primitives(traced.jaxpr)
+    assert jax.lax.cond_p not in primitives, (gen, gated, primitives)
+    if in_place_target:
+        assert jax.lax.while_p not in primitives, (gen, gated, primitives)
+
+
+@INTERPRETS
+@pytest.mark.parametrize(("residuals", "gated"), [
+    (template.Kept.NONE, False),
+    (template.Kept.OUTPUT, False),
+    (template.Kept.OUTPUT, True),
+], ids=["none", "output", "gated-output"])
+def test_active_guarded_scaled_forward_matches_ordinary_and_extreme_values_interpreted(residuals, gated):
+    """Row 15740: the device-gated in-place scaled launch (including pointwise output hooks across column
+    blocks) leaves ordinary (`may_scale == False`) outputs untouched and overwrites them cleanly when
+    `may_scale == True`, including when folded logits cross `FOLD_REACH` and trigger Pass 2."""
+    queries, keys, width = 64, 128, 128 if gated else 64
+    spans = template.spans(queries, keys, 1, causal=False)
+    streams = jax.random.split(jax.random.key(7), 4)
+    q, k, v, g = (jax.random.normal(stream, (1, count, 2, width), jnp.float32)
+                  for stream, count in zip(streams, (queries, keys, keys, queries), strict=True))
+    q_ord, k_ord, v_ord, g_ord = (arr.astype(jnp.bfloat16) for arr in (q, k, v, g))
+    hooks = (template.Hooks(output=Hook(
+        lambda out, gate: out * jax.nn.sigmoid(gate) * (out.shape[-1] / width),
+        (Side(g_ord, template.Kind.OUTPUT),))) if gated else None)
+    fixed_hooks = (template.Hooks(output=Hook(
+        lambda out, gate: out * jax.nn.sigmoid(gate),
+        (Side(g_ord, template.Kind.OUTPUT),))) if gated else None)
+    tiles = attention_mosaic.Tiles(64, 64, 2, 1, family=WGMMA, columns=64 if gated else None)
+    with _device(interpret=True), _pinned(tiles):
+        ordinary = attention_mosaic.forward(q_ord, k_ord, v_ord, spans, hooks,
+                                            residuals=residuals, interpret=True)
+        # Unscaled forward (`bounded=True`) with the fixed-width equivalent hook must be bit-identical
+        # when `may_scale == False` (also confirming `out.shape[-1] == width` at the whole-tile trace).
+        unscaled = attention_mosaic.forward(q_ord, k_ord, v_ord, spans, fixed_hooks,
+                                            residuals=residuals, interpret=True, bounded=True)
+    ord_out = ordinary[0] if residuals is template.Kept.OUTPUT else ordinary
+    uns_out = unscaled[0] if residuals is template.Kept.OUTPUT else unscaled
+    np.testing.assert_array_equal(np.asarray(ord_out), np.asarray(uns_out))
+    if residuals is template.Kept.OUTPUT:
+        np.testing.assert_array_equal(np.asarray(ordinary[1]), np.asarray(unscaled[1]))
+        np.testing.assert_array_equal(np.asarray(ordinary[2]), np.asarray(unscaled[2]))
+
+    # Extreme values (`may_scale == True`, two equal-weight 3e38 keys overflowing unscaled fp32 sums)
+    # and extreme logits crossing FOLD_REACH (triggering Pass 2):
+    q_ext = q_ord.at[:, :, 0].set(jnp.bfloat16(0.0)).at[:, :, 0, 0].set(jnp.bfloat16(1024.0))
+    k_ext = (k_ord.at[:, :, 0].set(jnp.bfloat16(0.0))
+             .at[:, :2, 0, 0].set(jnp.bfloat16(2048.0)))
+    v_ext = v_ord.at[:, :, 0].set(jnp.bfloat16(0.0)).at[:, :2, 0].set(jnp.bfloat16(3e38))
+    v_small = v_ext * jnp.bfloat16(2.0 ** -64)
+    with _device(interpret=True), _pinned(tiles):
+        ext = attention_mosaic.forward(q_ext, k_ext, v_ext, spans, hooks,
+                                       residuals=residuals, interpret=True)
+        direct_scaled = attention_mosaic.forward(q_ext, k_ext, v_ext, spans, fixed_hooks,
+                                                 residuals=residuals, interpret=True, scaled=True)
+        small = attention_mosaic.forward(q_ext, k_ext, v_small, spans, fixed_hooks,
+                                         residuals=residuals, interpret=True)
+    ext_out = np.asarray((ext[0] if residuals is template.Kept.OUTPUT else ext)[:, :, 0], np.float32)
+    dir_out = np.asarray((direct_scaled[0] if residuals is template.Kept.OUTPUT else direct_scaled)[:, :, 0],
+                         np.float32)
+    small_out = np.asarray((small[0] if residuals is template.Kept.OUTPUT else small)[:, :, 0], np.float32)
+    assert np.all(np.isfinite(ext_out)), ext_out
+    np.testing.assert_array_equal(ext_out, dir_out)
+    np.testing.assert_array_equal(ext_out, small_out * np.float32(2.0 ** 64))
+    if residuals is template.Kept.OUTPUT:
+        np.testing.assert_array_equal(np.asarray(ext[1][:, 0]), np.asarray(direct_scaled[1][:, 0]))
+        np.testing.assert_array_equal(np.asarray(ext[2][:, 0]), np.asarray(direct_scaled[2][:, 0]))
+        np.testing.assert_array_equal(np.asarray(ext[1][:, 0]), np.asarray(small[1][:, 0]))
+        np.testing.assert_array_equal(np.asarray(ext[2][:, 0]), np.asarray(small[2][:, 0]))
+
+
+@INTERPRETS
+def test_mixed_width_column_plan_declines_in_place_and_matches_reference_interpreted():
+    """Row 15740: a manually pinned mixed-width column plan (Dv=128, columns=48 -> 48 + 48 + 32) that fits
+    the scaled op's register model cannot use `_launch`'s uniform block-index encoding in place; both main
+    and relaunch guards decline in-place and the out-of-place fallback writes every column including
+    96..127."""
+    queries, keys, d_k, d_v = 64, 64, 64, 128
+    spans = template.spans(queries, keys, 1, causal=False)
+    streams = jax.random.split(jax.random.key(19), 4)
+    q = jax.random.normal(streams[0], (1, queries, 2, d_k), jnp.float32).astype(jnp.bfloat16)
+    k = jax.random.normal(streams[1], (1, keys, 2, d_k), jnp.float32).astype(jnp.bfloat16)
+    v = jax.random.normal(streams[2], (1, keys, 2, d_v), jnp.float32).astype(jnp.bfloat16)
+    g = jax.random.normal(streams[3], (1, queries, 2, d_v), jnp.float32).astype(jnp.bfloat16)
+    # Column-varying extreme values and gate so any wrong block offset or stale tail columns show up clearly.
+    q_ext = q.at[:, :, 0].set(jnp.bfloat16(0.0)).at[:, :, 0, 0].set(jnp.bfloat16(1024.0))
+    k_ext = k.at[:, :, 0].set(jnp.bfloat16(0.0)).at[:, :2, 0, 0].set(jnp.bfloat16(2048.0))
+    cols = jnp.linspace(1.8, 3.0, d_v, dtype=jnp.float32).astype(jnp.bfloat16)
+    v_ext = v.at[:, :, 0].set(jnp.bfloat16(0.0)).at[:, :2, 0, :].set(cols * jnp.bfloat16(1e38))
+    v_small = v_ext * jnp.bfloat16(2.0 ** -64)
+    hooks = template.Hooks(output=Hook(lambda out, gate: out * jax.nn.sigmoid(gate),
+                                       (Side(g, template.Kind.OUTPUT),)))
+    # 64x64 c1 wgmma on sm90 (which has measured `launch_seconds`, so uniform columns rewalk in place)
+    # fits scaled_op's register model at columns=48 so the mixed-width pin is kept by scaled_op.
+    uniform = attention_mosaic.Tiles(64, 64, 2, 1, family=WGMMA, columns=64)
+    main_mixed = attention_mosaic.Tiles(64, 64, 2, 1, family=WGMMA, columns=48)
+    relaunch_mixed = attention_mosaic.Tiles(64, 64, 2, 1, family=WGMMA, columns=64, relaunch_columns=48)
+    # At production size (where uniform columns rewalk in place on sm90), both main-mixed and relaunch-mixed
+    # pins must decline in-place for the scaled guard (`bounded=False`) and natural rewalk (`bounded=True`).
+    big_spans = template.spans(4096, 4096, 2, causal=False)
+    big_q = jax.ShapeDtypeStruct((2, 4096, 16, d_k), jnp.bfloat16)
+    big_k = jax.ShapeDtypeStruct((2, 4096, 4, d_k), jnp.bfloat16)
+    big_v = jax.ShapeDtypeStruct((2, 4096, 4, d_v), jnp.bfloat16)
+    big_g = jax.ShapeDtypeStruct((2, 4096, 16, d_v), jnp.bfloat16)
+
+    def traced_primitives(tiles, *, bounded: bool):
+        with generation.assumed("sm90"), _pinned(tiles):
+            traced = jax.make_jaxpr(
+                lambda query, key, value, gate: attention_mosaic.forward(
+                    query, key, value, big_spans,
+                    template.Hooks(output=Hook(lambda out, gg: out * jax.nn.sigmoid(gg),
+                                               (Side(gate, template.Kind.OUTPUT),))),
+                    residuals=template.Kept.OUTPUT, bounded=bounded))(big_q, big_k, big_v, big_g)
+        return _host_primitives(traced.jaxpr)
+
+    uniform_prims = traced_primitives(uniform, bounded=False)
+    assert jax.lax.cond_p not in uniform_prims and jax.lax.while_p not in uniform_prims
+    assert jax.lax.while_p not in traced_primitives(uniform, bounded=True)
+    for tiles in (main_mixed, relaunch_mixed):
+        assert jax.lax.cond_p in traced_primitives(tiles, bounded=False), tiles
+        assert jax.lax.while_p in traced_primitives(tiles, bounded=True), tiles
+    with _device(interpret=True), _pinned(main_mixed):
+        ext = attention_mosaic.forward(q_ext, k_ext, v_ext, spans, hooks,
+                                       residuals=template.Kept.OUTPUT, interpret=True)
+        direct_scaled = attention_mosaic.forward(q_ext, k_ext, v_ext, spans, hooks,
+                                                 residuals=template.Kept.OUTPUT, interpret=True, scaled=True)
+        small = attention_mosaic.forward(q_ext, k_ext, v_small, spans, hooks,
+                                         residuals=template.Kept.OUTPUT, interpret=True)
+    ext_out = np.asarray(ext[0][:, :, 0], np.float32)
+    dir_out = np.asarray(direct_scaled[0][:, :, 0], np.float32)
+    small_out = np.asarray(small[0][:, :, 0], np.float32)
+    assert np.all(np.isfinite(ext_out)), ext_out
+    np.testing.assert_array_equal(ext_out, dir_out)
+    np.testing.assert_array_equal(ext_out, small_out * np.float32(2.0 ** 64))
+
+
+def test_causal_gpu_launches_order_tiles_slowest_and_heads_fastest():
+    """Causal non-persistent GPU launches put their tile axis on `grid[0]` (CUDA `gridDim.z`, slowest)
+    and `heads` on `grid[2]` (`gridDim.x`, fastest) across forward, shared-keys, fused, and two-launch
+    backward so longest tiles run in wave 0 and GQA heads share L2; full and spans launches keep
+    `(heads, batch, tiles)` so one head's Q/dO stays warm in L2."""
+    from reference_error import equations
+
+    batch, tokens, heads, kv_heads = 2, 1024, 8, 2
+
+    def grids_of(jaxpr) -> list[tuple[tuple[int, ...], tuple[str, ...]]]:
+        found = []
+        for eqn in equations(jaxpr):
+            if eqn.primitive.name != "mpmd_map":
+                continue
+            for mesh in eqn.params.get("meshes", ()):
+                grid = getattr(mesh, "grid", None)
+                if grid is not None and len(grid) == 3:
+                    found.append((tuple(grid), tuple(mesh.grid_names)))
+        return found
+
+    blocks = jax.ShapeDtypeStruct((batch, tokens), jnp.int32)
+    forms = (
+        ("causal", lambda _b: template.spans(tokens, tokens, batch, causal=True), True),
+        ("full", lambda _b: template.spans(tokens, tokens, batch, causal=False), False),
+        ("spans", lambda b: template.spans(tokens, tokens, batch, causal=True, block_groups=b), False),
+    )
+    with generation.assumed("sm90"):
+        for label, spans_of, expect_tiles_first in forms:
+            for width, accurate in ((128, False), (256, False), (128, True)):
+                q = jax.ShapeDtypeStruct((batch, tokens, heads, width), jnp.bfloat16)
+                k = jax.ShapeDtypeStruct((batch, tokens, kv_heads, width), jnp.bfloat16)
+                row = jax.ShapeDtypeStruct((batch, heads, tokens), jnp.float32)
+                idx = jax.ShapeDtypeStruct((batch, heads, tokens), jnp.int32)
+                split = template.Split(jax.ShapeDtypeStruct((batch, heads, tokens, width), jnp.float32),
+                                       row, row, row)
+                if not accurate and width == 128:
+                    fwd_jaxpr = jax.make_jaxpr(
+                        lambda q, k, v, b, sp=spans_of: attention_mosaic.forward(
+                            q, k, v, sp(b), None, residuals=template.Kept.SPLIT))(q, k, k, blocks).jaxpr
+                    fwd_grids = grids_of(fwd_jaxpr)
+                    assert fwd_grids, f"expected 3D Mosaic GPU forward launch for {label}"
+                    for grid, names in fwd_grids:
+                        if expect_tiles_first:
+                            assert names == ("q_tiles", "batch", "heads") and grid[1:] == (batch, heads), (
+                                label, grid, names)
+                        else:
+                            assert names == ("heads", "batch", "q_tiles") and grid[:2] == (heads, batch), (
+                                label, grid, names)
+                bwd_jaxpr = jax.make_jaxpr(
+                    lambda q, k, v, do, r, b, sp=spans_of, acc=accurate: attention_mosaic.backward(
+                        q, k, v, sp(b), None, do, residuals=r, accurate=acc))(
+                    q, k, k, q, (row, row, idx, split), blocks).jaxpr
+                bwd_grids = grids_of(bwd_jaxpr)
+                assert bwd_grids, (
+                    f"expected 3D Mosaic GPU backward launch for {label} width={width} acc={accurate}")
+                for grid, names in bwd_grids:
+                    tile_name = names[0] if expect_tiles_first else names[2]
+                    assert tile_name in ("q_tiles", "k_tiles"), (label, width, accurate, grid, names)
+                    if expect_tiles_first:
+                        assert names == (tile_name, "batch", "heads") and grid[1:] == (batch, heads), (
+                            label, width, accurate, grid, names)
+                    else:
+                        assert names == ("heads", "batch", tile_name) and grid[:2] == (heads, batch), (
+                            label, width, accurate, grid, names)

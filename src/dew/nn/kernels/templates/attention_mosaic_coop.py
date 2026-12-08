@@ -41,6 +41,7 @@ from dew.nn.kernels.templates.attention_mosaic_scores import (
     _parts_dq,
     _rescaled_parts,
     _tile_scores,
+    launch_grid,
 )
 
 
@@ -264,9 +265,11 @@ def _coop_launch(query, key, value, dout, peak, total, anchor, delta, key_index,
     def entry(*refs):
         family.scoped(functools.partial(body, *refs), *scoped, streams=rings)
 
+    grid, grid_names = launch_grid(family, heads, batch, keys_padded // block_k, "k_tiles",
+                                   causal=walk.spec.form == "causal")
     launch = family.kernel(
-        entry, out_type=(), grid=(heads, batch, keys_padded // block_k),
-        grid_names=("heads", "batch", "k_tiles"), consumers=consumers, interpret=walk.interpret,
+        entry, out_type=(), grid=grid,
+        grid_names=grid_names, consumers=consumers, interpret=walk.interpret,
         approx_math=walk.approx_math, name="attention_dkv_shared",
         registers=walk.registers(dq=False),
         # A score hook's warpgroups reserve their reduction scratch, and fp16's running scale's (`reducing`).

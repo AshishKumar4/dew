@@ -1310,7 +1310,9 @@ def _param(family: mosaic.Family, ref, kind: Kind, row, head, first, like, k_fir
     laid = kind[:2] + kind[2:][::-1] if transposed and not local else kind
     places = {"batch": row, "heads": head, "queries": pl.ds(first, queries), "keys": pl.ds(k_first, keys)}
     if column is not None:
-        places["width"] = pl.ds(column, like.shape[-1])
+        places["width"] = pl.ds(
+            pl.multiple_of(column, like.shape[-1]) if isinstance(column, jax.Array) else column,
+            like.shape[-1])
     block = ref.at[axes.placed(laid, places)]
     if kind in (Kind.TILE, Kind.OUTPUT):
         value = family.tile_of(block)
@@ -2237,26 +2239,21 @@ def output_stage_swizzle(family: mosaic.Family, value_width: int, out_dtype) -> 
 def forward_block_plan(total_v: int, columns: int | None, out_dtype, *, has_output_mod: bool,
                        training: bool, output: tuple | None = None, rows: int | None = None,
                        program: jax_core.Jaxpr | None = None) -> BlockPlan:
-    """A forward's one plan of its output hook and value columns, which its pricing, allocation and emission
-    all read (row 9542): the hook split out of an inference launch of a block of the value columns to run
-    on the joined columns in XLA, else held in the kernel; the block's `out_dtype`; and an in-kernel hook's
-    program, `output` `(hook, kinds, dtypes)`, traced at its launch's tile (`rows` by its value columns)
-    alone, deciding whether it is pointwise, never at a block's columns (train 1375's F5), or `program` as
-    its launch traced it (`output_program`). A launch holding no program of its hook finishes whole."""
-    split = not training and has_output_mod and value_columns(total_v, columns) < total_v
+    """A forward's one plan of its output hook and value columns (row 9542): a non-pointwise output hook on a
+    blocked inference walk splits to XLA (`split=True`, fp32 blocks); a pointwise hook (`_acts_by_entry` at
+    the whole `(rows, total_v)` tile, not a block's columns) runs in-kernel on each block in `out_dtype`."""
+    blocked = value_columns(total_v, columns) < total_v
+    tile = None if rows is None else (rows, total_v)
+    traced = (None if not has_output_mod or output is None or tile is None
+              else output_program(output[0], output[1], output[2], tile) if program is None else program)
+    pointwise = traced is not None and tile is not None and _acts_by_entry(traced.jaxpr, tile)
+    split = not training and has_output_mod and blocked and not pointwise
     held = has_output_mod and not split
     plan = BlockPlan(split, jnp.float32 if split else out_dtype, held)
-    if not held or output is None or rows is None:
-        return plan
-    hook, kinds, dtypes = output
-    tile = (rows, value_columns(total_v, columns))
-    traced = output_program(hook, kinds, dtypes, tile) if program is None else program
-    if traced is None:
+    if not held or traced is None or tile is None:
         return plan
     plan = plan._replace(tile=tile, traced=traced)
-    if not _acts_by_entry(traced.jaxpr, tile):
-        return plan
-    return plan._replace(program=traced)
+    return plan._replace(program=traced) if pointwise else plan
 
 
 def tile_values(values, tile):

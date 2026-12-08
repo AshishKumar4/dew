@@ -53,6 +53,7 @@ from dew.nn.kernels.templates.attention_mosaic_scores import (
     _relayed,
     _score_params,
     _scores,
+    launch_grid,
 )
 from dew.nn.kernels.templates.hooks import Side
 
@@ -378,9 +379,10 @@ def _dq_columns(query, key, value, dout, peak, prior, anchor, delta, key_index, 
                           column_share(query, share[1]))
     stats_shape = outputs.output(jnp.float32, rows_count, rows, heads_of, positions)
     out_type = (sums, sums, stats_shape) if walk.accurate else (sums, stats_shape)
-    grid = (heads, batch, queries // pair)
+    grid, grid_names = launch_grid(family, heads, batch, queries // pair, "q_tiles",
+                                   causal=walk.spec.form == "causal")
     launch = family.kernel(
-        entry, out_type=out_type, grid=grid, grid_names=("heads", "batch", "q_tiles"), consumers=consumers,
+        entry, out_type=out_type, grid=grid, grid_names=grid_names, consumers=consumers,
         interpret=walk.interpret, approx_math=walk.approx_math, name=name,
         reducing_warpgroups=reducing(family, consumers, walk.reduces), registers=walk.registers(dq=True),
         # Its walk's statement, its work its emission's (`stated`); its share of dQ's product the model's it

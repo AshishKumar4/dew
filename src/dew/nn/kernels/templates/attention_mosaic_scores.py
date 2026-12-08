@@ -622,3 +622,21 @@ def step_live_tiles(block_q: int, block_k: int, *, spec: algebra.Forward, backwa
         return ((tile, jnp.float32),) * count
     _STEP_TILE_CACHE[cache_key] = (refs, count)
     return ((tile, jnp.float32),) * count
+
+
+CUDA_GRID_Z_MAX = 65_535
+"""Maximum extent of CUDA `gridDim.z`, where Mosaic GPU maps the leading axis of a 3D `grid`."""
+
+
+def launch_grid(family: mosaic.Family, heads: int, batch: int, tiles: int, tile_name: str, *,
+                causal: bool) -> tuple[tuple[int, int, int], tuple[str, str, str]]:
+    """3D grid and axis names for an attention launch: on causal GPU launches (`family.budgets_registers`
+    and `causal`, matching `_Program.query_tile`'s longest-first reversal and `_persisted`'s tile-major
+    order), place `heads` on the trailing axis (CUDA `gridDim.x`, fastest varying) and `tiles` on the
+    leading axis (`gridDim.z`, slowest) when `tiles` and `batch` fit `CUDA_GRID_Z_MAX`. Longest tiles run
+    in wave 0 and shortest in the tail wave, GQA heads sharing a KV head reuse L2 simultaneously, and fused
+    backward dQ atomics spread across heads. Non-causal and block-spans calls keep `tiles` fastest so one
+    head's Q/dO stays warm in L2."""
+    if causal and family.budgets_registers and tiles <= CUDA_GRID_Z_MAX and batch <= CUDA_GRID_Z_MAX:
+        return (tiles, batch, heads), (tile_name, "batch", "heads")
+    return (heads, batch, tiles), ("heads", "batch", tile_name)

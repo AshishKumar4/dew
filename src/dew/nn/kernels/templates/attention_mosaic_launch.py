@@ -62,6 +62,7 @@ from dew.nn.kernels.templates.attention_mosaic_program import (
     stated,
 )
 from dew.nn.kernels.templates.attention_mosaic_registers import ForwardRegisters
+from dew.nn.kernels.templates.attention_mosaic_scores import launch_grid
 from dew.nn.kernels.templates.cost import estimate
 from dew.nn.kernels.templates.ring_family import RingFamily
 
@@ -117,7 +118,8 @@ def _launch(query, key, value, spans: _Spans | None, hooked: _Hooked, *,
             certified: bool = False, into: tuple | None = None,
             keeping: jax.Array | None = None, flags: bool = False, parts: int = 1,
             registered: ForwardRegisters | None = None, in_key: bool = False, decides: bool = False,
-            tmem_columns: int | None = None, products: tuple | None = None):
+            tmem_columns: int | None = None, products: tuple | None = None,
+            status=None, active: jax.Array | None = None, total_value_width: int | None = None):
     """The forward's launch in `spec`'s form: its rows' status `[B, 1, H, Qp]` fp32, their maxima in the
     walk's units (`algebra.walked_launches`' fold guard), and its output `[B, Qp, H, Dv]` in `out_dtype` (the
     query's by default). In `training`, at the `anchors` a peak walk found, its status and residuals
@@ -168,6 +170,8 @@ def _launch(query, key, value, spans: _Spans | None, hooked: _Hooked, *,
     # kernel (`_key_views`): a static index compiled a kernel a block, four at width 256 (the forward's
     # resource gate's cases 50 to 150 s on a CPU).
     # A value of the keys' columns names its block statically (`_Program.value_columns`), no index read.
+    if column_width is not None and value_columns is None:
+        assert (columns or 0) % column_width == 0, (columns, column_width)
     block = (None if column_width is None or value_columns is not None
              else jnp.full((1,), (columns or 0) // column_width, jnp.int32))
     # An output narrowed to 16 bits settles at its overflow midpoint (`algebra.Forward.narrowed`); an fp32
@@ -176,7 +180,8 @@ def _launch(query, key, value, spans: _Spans | None, hooked: _Hooked, *,
                                else algebra.narrowed_of(out_dtype or query.dtype), registered=True)
     return _launched(query, key, value,
                      fwd._Read(spans, hooked, anchors, None if table is None else table[0],
-                           None if walks is None else walks.blocks, sources, block, into, kept=keeping),
+                           None if walks is None else walks.blocks, sources, block, into, kept=keeping,
+                           status=status, active=active),
                      hooks=jax.tree.map(lambda array: jax.ShapeDtypeStruct(array.shape, array.dtype), hooks),
                      spec=spec, tiles=tiles, family=family, training=training, interpret=interpret,
                      peaks=peaks, out_dtype=None if out_dtype is None else jnp.dtype(out_dtype),
@@ -189,7 +194,7 @@ def _launch(query, key, value, spans: _Spans | None, hooked: _Hooked, *,
                      registers=None if registered is None else registered.at(
                          family, tiles, peaks=peaks, columns=column_width, masked=keeping is not None),
                      value_columns=value_columns, decides=decides, tmem_columns=tmem_columns,
-                     products=products)
+                     products=products, total_value_width=total_value_width)
 
 
 def _extents(query, key, value, read: fwd._Read, *, page: int | None, column_width: int | None, parts: int
@@ -242,14 +247,25 @@ def _entry(program: _Program, layout: fwd._Layout, body: Callable, allocations: 
         program.family.scoped(functools.partial(body, *refs), *scoped, streams=rings, products=products,
                               after_walks=tuple(after), over_rings=True)
 
-    walks = layout.read(refs).walks
-    if walks is None:
+    read = layout.read(refs)
+    walks, active = read.walks, read.active
+    if walks is None and active is None:
         scoped_body()
+    elif walks is None:
+        assert active is not None
+        pl.when(program.family.scalar_of(active) != 0)(scoped_body)
     else:
         assert walk_rows is not None, "a masked launch states its walks' granule"
-        pl.when(fwd._walked_program(program, walks, program.family.program_index("batch"),
-                                program.family.program_index("heads"), queries, walk_rows))(
-            scoped_body)
+
+        def walked():
+            pl.when(fwd._walked_program(program, walks, program.family.program_index("batch"),
+                                        program.family.program_index("heads"), queries, walk_rows))(
+                scoped_body)
+
+        if active is None:
+            walked()
+        else:
+            pl.when(program.family.scalar_of(active) != 0)(walked)
 
 
 def _program_of(family: mosaic.Family, tiles: Tiles, spec: algebra.Forward, read: fwd._Read, key, steps: int,
@@ -342,8 +358,9 @@ def _launch_body(program: _Program, layout, spec: algebra.Forward, hooks: Hooks,
                 return
             written = _written_refs(refs.written, read)
             # A block of the columns writes its own of the output's, the whole call's in place.
-            columns_at = (pl.ds(column * value_width, value_width)
-                          if column is not None and read.into is not None else None)
+            column_offset = (pl.multiple_of(column * value_width, value_width)
+                             if column is not None and read.into is not None else None)
+            columns_at = None if column_offset is None else pl.ds(column_offset, value_width)
             viewed = functools.partial(fwd._written_views, family, written=written,
                                        stages=tuple(stage.at[index] for stage in refs.stages),
                                        heads=heads, training=training, finishes=finishes,
@@ -364,6 +381,7 @@ def _launch_body(program: _Program, layout, spec: algebra.Forward, hooks: Hooks,
                           row if read.sources is None else read.sources[row], lax.div(head, group),
                               tiles.block_k, interpret), value_width=value_width, decided=refs.decided,
                       past_walks=walked, segmented=segmented, walking=walking, reach=reach,
+                      column_offset=column_offset,
                       pingpong=(mosaic.Turns(family, refs.schedule, index, named=not interpret)
                                 if paired and program.deferred else None))
 
@@ -393,14 +411,15 @@ def _launch_body(program: _Program, layout, spec: algebra.Forward, hooks: Hooks,
 @tuning.lowered_once(("hooks", "spec", "tiles", "family", "training", "interpret", "peaks", "out_dtype",
                       "counted", "finishes", "name", "splits", "page", "column_width", "shared_by",
                       "certified", "flags", "walk_rows", "parts", "registers", "value_columns", "decides",
-                      "tmem_columns", "products"))
+                      "tmem_columns", "products", "total_value_width"))
 def _launched(query, key, value, read: fwd._Read, *, hooks: Hooks, spec: algebra.Forward, tiles: Tiles,
               family: mosaic.Family, training: bool, interpret: bool,
               peaks: bool, out_dtype, counted: bool, finishes: bool, name: str, splits: int = 1,
               page: int | None = None, column_width: int | None = None, shared_by: int = 1,
               certified: bool = False, flags: bool = False, walk_rows: int | None = None, parts: int = 1,
               registers: int | None = None, value_columns: int | None = None, decides: bool = False,
-              tmem_columns: int | None = None, products: tuple | None = None):
+              tmem_columns: int | None = None, products: tuple | None = None,
+              total_value_width: int | None = None):
     """`_launch`'s kernel launched on its operands and the arrays its programs read beside them (`read`, the
     hooks' among them, `_Hooked`), its static `hooks` holding their arrays' shapes and dtypes in their place
     (its functions a key's, which `tuning.holdable` reads), lowered once for every call of its static facts
@@ -415,17 +434,19 @@ def _launched(query, key, value, read: fwd._Read, *, hooks: Hooks, spec: algebra
         query, key, value, read, page=page, column_width=column_width, parts=parts)
     group, consumers = heads // kv_heads, tiles.consumers
     block_q, block_k = tiles.block_q, tiles.block_k
-    # The launch's output hook traced once at its walk's tile (`output_program`), which its approximate math
+    # The launch's output hook traced once at the whole tile (`output_program`), which its approximate math
     # and its one plan (`forward_block_plan`, read by its epilogue, `_Program.block_plan`) both read.
+    hook_width = value_width if total_value_width is None else total_value_width
     output = (hooks.output.fn, kinds_of(hooks.output.sides),
               tuple(kept_dtype(side.value.dtype) for side in hooks.output.sides))
-    traced = output_program(*output, (block_q, value_width))
+    traced = output_program(*output, (block_q, hook_width))
     spec = dataclasses.replace(spec, approximate=approximate(
         hooks, (block_q, block_k), value_width, differentiated=False, query=(block_q, width, query.dtype),
         output=traced))
     pair = consumers * block_q
     steps = keys_count // block_k
-    plan = forward_block_plan(value_width, None, query.dtype if out_dtype is None else jnp.dtype(out_dtype),
+    plan = forward_block_plan(hook_width, value_width if value_width < hook_width else None,
+                              query.dtype if out_dtype is None else jnp.dtype(out_dtype),
                               has_output_mod=hooks.output.fn is not None, training=training, output=output,
                               rows=block_q, program=traced)
     program = _program_of(family, tiles, spec, read, key, steps, value_width, query.dtype, splits=splits,
@@ -479,7 +500,8 @@ def _launched(query, key, value, read: fwd._Read, *, hooks: Hooks, spec: algebra
                         joined=joined, segmented=segmented, persistent=programs is not None)
     entry = functools.partial(_entry, program, layout, body, (scoped, rings, after, products),
                               queries=queries, walk_rows=walk_rows)
-    grid, grid_names = (heads, batch, queries // pair * splits), ("heads", "batch", "q_tiles")
+    grid, grid_names = launch_grid(family, heads, batch, queries // pair * splits, "q_tiles",
+                                   causal=spec.form == "causal" and splits == 1)
     if programs is not None:
         grid, grid_names = (min(math.prod(grid), programs),), ("tiles",)
     # Its walk's whole tiles a loop apart from its masked ones where its plain inference walk segments them
@@ -577,7 +599,7 @@ def _written_refs(written: tuple, read: fwd._Read) -> tuple:
     launch's outputs, or the plain launch's held in place where it writes `into` them (its status place None,
     `_Block.status`)."""
     if read.into is not None:
-        return (None, *read.into)
+        return (read.status, *read.into)
     return written
 
 
