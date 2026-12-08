@@ -42,6 +42,7 @@ from dew._facts import Held
 from dew.algebra import SATURATION, engine, forms, fusion, normal_form, rules, terms
 from dew.algebra.forms import aval, meshed, typed
 from dew.nn.derivative_kinds import marked_call_p
+from dew.nn.float_bits import dtype_lossless_in
 from dew.nn.kernels import generation
 from dew.nn.kernels.generation import Choice
 from dew.nn.programs import (
@@ -1294,7 +1295,7 @@ def _state_source_dtype(index: fusion.Index, var: jcore.Var):
                 break
             cur = src
         elif (eq_.primitive is jax.lax.convert_element_type_p
-              and terms.dtype_lossless_in(src.aval.dtype, current)):
+              and dtype_lossless_in(src.aval.dtype, current)):
             current = src.aval.dtype
             if not isinstance(src, jcore.Var):
                 break
@@ -1344,7 +1345,7 @@ def _fla_layout(common) -> _KernelLayout:
 def _lossless_in_layout(src_dtype, inter_dtype, inter_nmant: int, stored_sub_exp: int) -> bool:
     """Whether every finite value of `src_dtype` is exact in a kernel layout `(inter_dtype, inter_nmant,
     stored_sub_exp)`."""
-    if not terms.dtype_lossless_in(src_dtype, inter_dtype):
+    if not dtype_lossless_in(src_dtype, inter_dtype):
         return False
     src = jnp.finfo(src_dtype)
     return int(src.nmant) <= inter_nmant and int(src.minexp) - int(src.nmant) >= stored_sub_exp
