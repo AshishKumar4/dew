@@ -534,12 +534,13 @@ def site_entries(python: str, marked: "Mapping[str, Mapping[str, Mark]]",
             if len(maps) + len(alone) <= ci.costs.MAX_INPUTS:
                 maps += alone
             task = ci.run_keys.site_task(python, name, test)
-            # A judge keeps the veto an inline run of its site measured (`kept_words`).
-            veto = [ci.costs.costed(task, ci.costs.INLINE)]
+            # Keep the site's recorded timings (scalars, measured spans, pace, judged, and any inline veto)
+            # across runs that emit no new judge timings so `costs.recorded()` preserves `told` and `cold_untold`.
+            kept_site = kept_words(task, timings.get("files", {}))
             entries += [*maps, {"name": task, "python": python, "tests": name, "split": test,
                                 "after": [each["name"] for each in maps],
                                 "weight": measured.get(ci.row(python, name, test)) or target,
-                                **({"keep": veto} if veto[0] in timings.get("files", {}) else {})}]
+                                **({"keep": kept_site} if kept_site else {})}]
     return entries
 
 
@@ -603,13 +604,15 @@ def inline_entry(python: str, name: str, test: str, mark: "Mark", rates: "Mappin
             "keep": kept_words(task, files, ci.costs.INLINE)}
 
 
-def kept_words(task: str, files: Mapping[str, float], observed: str) -> list[str]:
-    """The timings of site task `task` among the plan's `files` that its task does not observe (all but its
-    `observed` word), which armada keeps unobserved for it (an entry's `keep`): a run keeps only the timings
-    it reports, so an inline run, timing itself alone, would lose the rates that qualified it, and a run of
-    its map tasks and judge the inline run's veto, and the plans after each would swing between the two."""
+def kept_words(task: str, files: Mapping[str, float], observed: str | None = None) -> list[str]:
+    """The timings of site task `task` among the plan's `files` that its task does not observe (all, or all
+    but its `observed` word), which armada keeps unobserved for it (an entry's `keep`): a run keeps only the
+    timings it reports, so an inline run, timing itself alone, would lose the rates that qualified it, and a
+    cached or failed judge run would lose its site's scalars, spans and inline veto, swinging the next plan
+    between cuts."""
     prefix = ci.costs.costed(task, "")
-    return sorted(key for key in files if key.startswith(prefix) and key != ci.costs.costed(task, observed))
+    excluded = None if observed is None else ci.costs.costed(task, observed)
+    return sorted(key for key in files if key.startswith(prefix) and key != excluded)
 
 
 def execution_seconds(python: str, census: str, rows: list[tuple[str, str]], timings: dict,

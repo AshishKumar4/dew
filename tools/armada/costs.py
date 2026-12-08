@@ -88,14 +88,17 @@ class Cost:
     """A unit's seconds where its draws derived the stored derivations afresh, most of their lookups missing
     the store (`timed`), the slowest of those tasks', kept from the run that told it (`kept_cold`); None where
     no run told it: every unit is priced at it at least (`unit_at`)."""
+    store_observed: bool = True
+    """Whether `lookups` and `cold` came from map tasks' own `SITE_COSTS` records (`recorded`) rather than a
+    fallback fit over row durations alone (`fitted`): a row-only fit never observed whether draws read the
+    algebra's store or ran cold, so `cut` never packs more than `declared` units a task from it."""
 
     @property
     def cold_untold(self) -> bool:
-        """Whether its draws read the algebra's store and no run told what they cost cold (`lookups`,
-        `cold`): its rate is a warm run's, which no cut past its mark's declared count may take (train 1633:
-        test_algebra_laws' forward units cut 50 a task by a warm 13 s a unit, 671 s, drew cold at 28 to 32 s
-        under a change that keyed the store afresh, 1,594 CPU-s)."""
-        return bool(self.lookups) and self.cold is None
+        """Whether its draws read the algebra's store (or never observed store telemetry) and no run told what
+        they cost cold (`lookups`, `cold`, `store_observed`): a warm or row-only fit cannot tell whether the
+        measured rate was warm, so it cannot justify packing more than the mark's declared count per task."""
+        return not self.store_observed or (bool(self.lookups) and self.cold is None)
 
     def unit_at(self, index: int) -> float:
         """Unit `index`'s seconds: the slower of its measured span's and the site's unit (`unit`), so a span
@@ -185,13 +188,13 @@ def fitted(timed: Sequence[tuple[int, float]]) -> Cost | None:
         return None
     sizes, seconds = [count for count, _ in timed], [taken for _, taken in timed]
     if len(set(sizes)) < 2:
-        return Cost(0.0, sum(seconds) / sum(sizes), told=sizes[0] >= 2)
+        return Cost(0.0, sum(seconds) / sum(sizes), told=sizes[0] >= 2, store_observed=False)
     unit, setup = statistics.linear_regression(sizes, seconds)
     if unit < 0:
-        return Cost(statistics.fmean(seconds), 0.0)
+        return Cost(statistics.fmean(seconds), 0.0, store_observed=False)
     # A line through the origin where the fit's setup falls below zero: no task pays less than its draws.
-    return Cost(setup, unit) if setup >= 0 else Cost(
-        0.0, statistics.linear_regression(sizes, seconds, proportional=True).slope)
+    return Cost(setup, unit, store_observed=False) if setup >= 0 else Cost(
+        0.0, statistics.linear_regression(sizes, seconds, proportional=True).slope, store_observed=False)
 
 
 class Drawn(TypedDict):

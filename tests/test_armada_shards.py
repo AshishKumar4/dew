@@ -626,6 +626,16 @@ def test_a_site_whose_draws_read_the_algebras_store_draws_past_its_declared_coun
     assert cut(cold) == [(0, 23), (23, 46), (46, 60)]
     # A warm run after it keeps the cold rate its plan's timings held, and is cut as the cold run was.
     assert cut(ci.costs.kept_cold("site", warm, cold)) == [(0, 23), (23, 46), (46, 60)]
+    # A fallback fit over row durations alone never observed store telemetry (`store_observed=False`),
+    # so it never expands past `declared` while still cutting finer when slow.
+    warm_fit = ci.costs.fitted([(10, 134.0)] * 6)
+    assert warm_fit is not None and warm_fit.cold_untold
+    warm_spans = ci.costs.cut_draws(mark, {False: warm_fit, True: None}, 480.0, 1.0, 675.0)
+    assert warm_spans == ci.costs.evenly(0, 60, 3)
+    slow_fit = ci.costs.fitted([(10, 3500.0)] * 6)
+    assert slow_fit is not None
+    slow_spans = ci.costs.cut_draws(mark, {False: slow_fit, True: None}, 480.0, 1.0, 675.0)
+    assert max(b - a for a, b in slow_spans) == 1
 
 
 def test_a_sites_cost_counts_what_its_draws_paid_once_with_its_setup(ci):
@@ -1063,9 +1073,15 @@ def test_a_site_whose_whole_run_may_not_fit_a_task_keeps_its_map_tasks_and_judge
     entries = site_tasks(ci, timings)
     assert not any(entry.get("inline") for entry in entries)
     [judge] = [entry for entry in entries if entry.get("after")]
-    # A judge keeps an inline run's veto unobserved (`kept_words`), so the next plan still reads it.
+    # A judge keeps all of its site's recorded timings (scalars, measured spans, pace, judged, and any inline
+    # veto) across runs with no new judge timings so `recorded()` preserves `told`, `cold_untold`, and vetoes.
     task = ci.site_task("3.12", "tests/test_site.py", "test_site")
-    assert judge.get("keep") == ([ci.costs.costed(task, ci.costs.INLINE)] if case == "slow-inline" else None)
+    assert judge.get("keep") == ci.planning.kept_words(task, timings["files"])
+    retained = {"files": {word: timings["files"][word] for word in judge["keep"]}}
+    if case == "untold":
+        rec = ci.costs.recorded(task, retained["files"], weighed=False)
+        assert rec is not None and not rec.told
+    assert not any(entry.get("inline") for entry in site_tasks(ci, retained))
 
 
 @pytest.mark.parametrize("test", ["test_on_par", "test_halved", "test_undecided"])
