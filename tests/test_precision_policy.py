@@ -766,6 +766,112 @@ def divides_as_ieee_division_at_its_edges(divider: str = "", divide=None):
                                       err_msg=hex(divisor.view(np.uint32)))
 
 
+def _exactly_divided_inner(x, y):
+    from dew.nn.division import divided_exactly
+
+    return divided_exactly(x, y)
+
+
+_EXACTLY_DIVIDED_INNER = jax.jit(_exactly_divided_inner)
+
+
+def _exactly_divided_forms():
+    from dew.nn.division import divided_exactly
+
+    return {
+        "jit": divided_exactly,
+        # Its nested jit's trace taken before the program's (`test_..._stated_through_every_transformation`),
+        # which JAX's cache answers without running its Python again.
+        "nested jit traced before": lambda x, y: _EXACTLY_DIVIDED_INNER(x, y) * 2.0,
+        "grad": lambda x, y: jax.grad(lambda each: divided_exactly(each, y).sum())(x),
+        "vmap": jax.vmap(divided_exactly),
+        "scan": lambda x, y: jax.lax.scan(lambda total, pair: (total + divided_exactly(*pair).sum(), None),
+                                          0.0, (x, y))[0],
+        "remat": lambda x, y: jax.checkpoint(lambda each: divided_exactly(each, y))(x),
+    }
+
+
+@pytest.mark.parametrize("form", ["jit", "nested jit traced before", "grad", "vmap", "scan", "remat"])
+def test_a_division_asked_to_round_to_nearest_is_stated_through_every_transformation(form):
+    """A division a program asks the GPU to round to nearest (`divided_exactly`) is stated in its lowered
+    program (`compiling.exactly_divided`, its StableHLO division marked), whichever transformation holds it:
+    a nested jit whose trace JAX's cache answers without running its Python, a derivative, a batching, a
+    scan's body, a rematerialization. A flag its trace set would be dropped where the cache answers it; a
+    program's plain division states none."""
+    from dew.nn.kernels.templates import compiling
+
+    x = jax.random.uniform(jax.random.key(1), (4, 8), jnp.float32, 1.0, 2.0)
+    y = jax.random.uniform(jax.random.key(2), (4, 8), jnp.float32, 1.0, 2.0)
+    _EXACTLY_DIVIDED_INNER.trace(x, y)
+    assert compiling.exactly_divided(jax.jit(_exactly_divided_forms()[form]).trace(x, y).lower())
+    assert not compiling.exactly_divided(jax.jit(jnp.divide).trace(x, y).lower())
+
+
+EXACTLY_DIVIDED_COMPILES = """
+import json, pathlib, sys
+import jax
+# The backend opened before Dew is imported, so its import names no backend option (`divide_exactly`).
+jax.devices()
+import jax.numpy as jnp
+from kernel_compile import lowered_for
+from dew.nn.division import divided_exactly
+from dew.nn.kernels.options import BACKEND_OPTIONS
+from dew.nn.kernels.templates import compiling
+
+def plainly(x, y):
+    return x / y
+
+spec = jax.ShapeDtypeStruct((8, 128), jnp.float32)
+found = {}
+for name, divided in (("divided_exactly", divided_exactly), ("plainly", plainly)):
+    lowered = lowered_for(divided, (spec, spec), "sm90")
+    compiling.xla_compiled(lowered, None)
+    options = compiling.targeted(lowered, {BACKEND_OPTIONS: "-held=1"})[BACKEND_OPTIONS]
+    # The PTX XLA dumped for its module (`--xla_dump_to`), its divisions' instructions.
+    dumped = pathlib.Path(sys.argv[1])
+    ptx = "".join(path.read_text() for path in dumped.rglob("*.ptx") if f"jit_{name}" in path.name)
+    found[name] = [options, sorted({each for each in ("div.rn.f32", "div.full.f32") if each in ptx})]
+    # What was dumped, where no PTX names the module: the witness's own diagnosis.
+    found[name] += [] if ptx else [sorted(path.name.split(".", 2)[-1] for path in dumped.rglob("*")
+                                          if path.is_file() and name in path.name)]
+print(json.dumps(found))
+"""
+
+
+def test_a_cuda_program_dividing_exactly_compiles_with_fp32_division_rounded_to_nearest(tmp_path):
+    """A program holding a division it asks the GPU to round to nearest (`divided_exactly`), compiled for a
+    compile-only H100 through Dew's one compile (`compiling.xla_compiled`), compiles with XLA:GPU's fp32
+    division rounded to nearest (`compiling.EXACT_DIVISION` among its backend's options,
+    `compiling.targeted`): its PTX divides by `div.rn.f32`, where one dividing plainly keeps XLA:GPU's
+    own `div.full.f32`, and the backend options it was given stay beside it (`options.merged`). Run in a
+    process whose import of Dew names no backend option, as one will once programs state their
+    division."""
+    from process_support import fresh
+
+    # A cache of its own: one JAX's persistent cache answered would compile nothing to dump.
+    # XLA dumps a module's PTX where its emitters' dumps take it (`--xla_dump_emitter_re`).
+    dumped = tmp_path / "dumped"
+    found = fresh(EXACTLY_DIVIDED_COMPILES, str(dumped), cache_dir=tmp_path / "cache",
+                  flags=f"--xla_dump_to={dumped} --xla_dump_emitter_re=ptx")
+    assert found == {"divided_exactly": ["-held=1,-nvptx-prec-divf32=2", ["div.rn.f32"]],
+                     "plainly": ["-held=1", ["div.full.f32"]]}, found
+
+
+def test_a_division_asked_to_round_to_nearest_differentiates_as_jax_s_own_division():
+    """A division asked to round to nearest (`divided_exactly`) takes JAX's own division's tangent, `(dn - q
+    dd) / d`, one division both tangents share: at 2^-126 over 2^-126 with tangents of 8 each its tangent
+    is 0 (each tangent divided apart, an infinity less an infinity, NaN); in its denominator alone, at 2^127
+    over 2^63 with a tangent of 2^90, -2^91, the denominator dividing its tangent before the quotient
+    multiplies it (the quotient's product first, past fp32's range)."""
+    from dew.nn.division import divided_exactly
+
+    tiny, eight = jnp.float32(2.0**-126), jnp.float32(8.0)
+    _, both = jax.jvp(divided_exactly, (tiny, tiny), (eight, eight))
+    _, alone = jax.jvp(lambda denominator: divided_exactly(jnp.float32(2.0**127), denominator),
+                       (jnp.float32(2.0**63),), (jnp.float32(2.0**90),))
+    assert (float(both), float(alone)) == (0.0, -2.0**91), (both, alone)
+
+
 APPROXIMATE = "--xla_backend_extra_options=-nvptx-prec-divf32=1"
 """XLA:GPU's own fp32 division, approximate (`div.full`), which a run naming its backend options keeps
 (`dew._devices.divide_exactly`)."""

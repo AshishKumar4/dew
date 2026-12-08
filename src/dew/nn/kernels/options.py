@@ -87,19 +87,28 @@ def compiler_options() -> dict[str, Option]:
 DISABLED_PASSES = "xla_disable_hlo_passes"
 """XLA's option naming the passes a program compiles without, a comma-separated list (`merged`)."""
 
+BACKEND_OPTIONS = "xla_backend_extra_options"
+"""XLA's option of its backend's own options, a map of comma-separated `key=value` entries (`merged`), as
+Dew's JAX build applies it per compile: a key it already holds taking the new value."""
+
 
 def merged(*options: Mapping[str, Option] | None) -> dict[str, Option]:
     """`options` in order, a later one's value of an option over an earlier one's, but for the passes a
     program compiles without (`DISABLED_PASSES`), to which each adds its own: a step's
     (`dew.training.memory.COLLECTIVES`' rematerialization) beside the compile seam's (`compiled_with`: the
-    accuracy gate's fusion), neither dropping the other. The union never re-enables a pass: a later option
-    adds passes to those disabled and removes none."""
+    accuracy gate's fusion), neither dropping the other, the union never re-enabling a pass; and for the
+    backend's options (`BACKEND_OPTIONS`), each entry its own, a later one's value of a key over an
+    earlier one's, as XLA merges them."""
     found: dict[str, Option] = {}
     for given in options:
         for name, value in (given or {}).items():
             if name == DISABLED_PASSES and name in found:
                 passes = (*str(found[name]).split(","), *str(value).split(","))
                 value = ",".join(dict.fromkeys(each for each in passes if each))
+            elif name == BACKEND_OPTIONS and name in found:
+                entries = [each.split("=", 1) for each in (*str(found[name]).split(","),
+                                                           *str(value).split(",")) if each]
+                value = ",".join("=".join(entry) for entry in {entry[0]: entry for entry in entries}.values())
             found[name] = value
     return found
 
