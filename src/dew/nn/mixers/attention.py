@@ -126,7 +126,7 @@ def gated(attention: jax.Array, gate: jax.Array, activation: str) -> jax.Array:
 
 @functools.cache
 def _gate_of(activation: str) -> Callable:
-    """`gated` under `activation` as an output hook's function (`CausalSelfAttention._gate_hook`), one an
+    """`gated` under `activation` as an output hook's function (`CausalSelfAttention._attended`), one an
     activation, so a call's hooks compare equal where their arithmetic is one."""
     def gate_hooked(output, gate):
         return gated(output, gate, activation)
@@ -159,10 +159,8 @@ def held_reads(index: jax.Array, positions: jax.Array) -> jax.Array:
     """The keys each row's decode query reads from a paged cache: the row's
     filled slots `index` `[rows]`, or one where its query is padding
     (`positions` -1), as the dense path's per-row key count reads. A freed
-    row keeps its last request's count until the next one is admitted, and
-    the paged kernel reads every key under it: on an A100 at 128 slots and
-    32 requests a second, with 40 to 50 rows decoding, that was 5.1 ms of
-    attention a step against cuDNN's 2.0 over the dense cache."""
+    row keeps its last request's count until the next one is admitted, so
+    clamping padding rows to one key avoids scanning stale pages."""
     return jnp.where(jnp.asarray(positions) >= 0, index, 1)
 
 
@@ -198,7 +196,7 @@ def _keys_valid(metadata: AttentionMetadata | None, batch: int, keys: int) -> ja
 
 class _Groups(NamedTuple):
     """The keys' block and image groups a layer reads, `[B, keys]` each, None where it reads none or the
-    call carries none (`CausalSelfAttention._key_groups`), as `scaled_dot_product_attention` takes them."""
+    call carries none (`CausalSelfAttention._masking`), as `scaled_dot_product_attention` takes them."""
 
     block_groups: jax.Array | None = None
     image_groups: jax.Array | None = None
@@ -753,7 +751,7 @@ class CausalSelfAttention(nn.Module):
     def projections(self) -> dict[str, tuple[int, int]]:
         """The attention's maps as `{name: (inputs, outputs)}`, keys and
         values absent where the layer shares them or the keys are the values, and values where routed
-        experts give them (`_value_expert_flops`):
+        experts give them (`parameter_flops`):
         what setup builds, the count reads and the packed group
         (`_group`) concatenates."""
         # The gate doubles the query projection: the reference chunks its
@@ -1699,7 +1697,7 @@ class CausalSelfAttention(nn.Module):
 
     def _worked(self, store: KVStore, query, index, positions, prompt, slots, starts=None,
                 window: int | None = None) -> jax.Array:
-        """A mixed call's attention as one work list (ledger 3623): its decoding rows' one query each and its
+        """A mixed call's attention as one work list: its decoding rows' one query each and its
         prompt pieces' queries, a batch row each, `[rows + pieces, W]`, through the attention template's
         decode over the cache's rows where they lie (`KVStore.attend_rows`): a decoding row over its row's
         filled slots (`held_reads`) from its window's first key (`starts`), a piece's query over its row's

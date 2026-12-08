@@ -1,4 +1,4 @@
-"""A quantized model's attention on the template (row 4858).
+"""A quantized model's attention on the template.
 
 Under a Qwix rule over activations (`dew.quantization`), the reference path's two products quantize each
 operand by its channels' largest over the contraction (qwix/_src/core/dot_general_qt.py's `dot_general_qt`,
@@ -80,8 +80,7 @@ scale is its channel's largest over it, so its codes round to [-128, 127]."""
 
 PER_BOUND = 1 / BOUND
 """The bound's reciprocal, rounded to float32 where it scales: XLA computes Qwix's division of a scale by the
-bound as the product with it (rows 1402, 1403), so a scale, and the codes it rounds to, are Qwix's written as
-that product."""
+bound as multiplication by this reciprocal, so scales and rounded codes match Qwix exactly."""
 
 
 def codes(x: jax.Array, axis: int) -> tuple[jax.Array, jax.Array]:

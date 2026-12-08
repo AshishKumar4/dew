@@ -1,4 +1,4 @@
-"""PaTH attention (row 1460; fla's `parallel_path_attn`, fla/ops/path_attn): softmax attention whose score
+"""PaTH attention (fla's `parallel_path_attn`, fla/ops/path_attn): softmax attention whose score
 between a query and an earlier key runs through the generalized Householder transforms of the tokens between
 them, plus a forget gate's log decay,
 
@@ -36,8 +36,8 @@ def _attended(scores, value, gate, scale: float, starts):
     the gate's log decay `[B, H, T]` (None for none) added as its running sums' difference and scaled with
     them, a causal softmax within each packed document (`starts`). The running sums are each document's own,
     compensated (`scan.compensated`, restarting at its first token), and a pair's difference is taken from
-    both halves (`compensated_difference`): a whole row's sum after an earlier document's gates of -2^30
-    rounded every later prefix to -2^30, its documents' differences to 0 (row 7609)."""
+    both halves (`compensated_difference`): a whole row's sum after an earlier document's gates of `-2^30`
+    would otherwise round every later prefix to `-2^30` and collapse its documents' differences to 0."""
     if gate is not None:
         restarts = (None if starts is None
                     else jnp.broadcast_to(jnp.asarray(starts, bool)[:, None], gate.shape))

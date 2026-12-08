@@ -1,4 +1,4 @@
-"""The Mosaic GPU lowering of a split walk's merge (`merged.merged_padded`, row 9795): one launch on NVIDIA
+"""The Mosaic GPU lowering of a split walk's merge (`merged.merged_padded`): one launch on NVIDIA
 sm80+ GPUs reading the walk's padded slices in place, a program a (batch, query, key head) row and a block
 of its channels, zero shared memory and no warp shuffles. Its loads, stores and output hooks address each
 row's channels by one geometry (`_thread_col`, `_i64_offset`); the law it runs on them is `merged`'s."""
@@ -35,7 +35,7 @@ def split_extra(extra: Sequence, output_kinds: tuple[Kind, ...]) -> tuple[tuple,
 @functools.lru_cache(maxsize=64)
 def _tile_layouts(tile_block: int):
     """2D slice-by-channel layout (`tile_block >= 64` a power of two: zero SMEM and zero warp shuffles along
-    axis 0, row 9795) and its 1D channel-sharded reduction along the leading slice axis."""
+    axis 0) and its 1D channel-sharded reduction along the leading slice axis."""
     warps = mgpu_fragments.WARPS_IN_WARPGROUP
     lanes = mgpu_fragments.WARP_SIZE
     if tile_block >= THREADS:
@@ -108,7 +108,7 @@ def _columns(tile_block: int, block: int, width: int, c_start, stride: int):
 def _load_chunk_body(chunk: int, block: int, tile_block: int, slices: int, read_width: int,
                      p_spec: tuple[tuple[int, ...], str], s_spec: tuple[tuple[int, ...], str]):
     """Cached `inline_mgpu` body for one `[chunk, tile_block]` slice chunk (gated by each column's place in
-    the block and `read_width` via `_columns`, and by `sl < slices`, row 9795): partitioned by geometry and
+    the block and `read_width` via `_columns`, and by `sl < slices`): partitioned by geometry and
     operand shapes/dtypes so `inline_work.body_work` hits across passes while evicting with `lru_cache`."""
     del p_spec, s_spec
     p_mgpu = _tile_layouts(tile_block)[0].to_mgpu()
@@ -204,7 +204,7 @@ def _load_initial_body(block: int, tile_block: int, width: int, m_spec: tuple[tu
 def _store_finished_body(block: int, tile_block: int, width: int, dest_spec: tuple[tuple[int, ...], str],
                          rank: int):
     """Cached `inline_mgpu` body storing one `[block]` slice of output (`[tile_block]` or row 0 of
-    `[2, tile_block]`, row 9795)."""
+    `[2, tile_block]`)."""
     del dest_spec, rank
 
     def body(ctx, dest_ref, acc_v, b_v, t_v, h_v, c_start_v):
@@ -322,7 +322,7 @@ def _mgpu_load_output_param(param_ref, b, out_t, out_h, c_start, *, kind: Kind, 
                             tile_block: int, width: int, tile_layout):
     """Predicated coalesced GMEM load of one `output_mod` parameter (`Kind.HEAD` as 0D scalar, `Kind.QUERY`
     as `[2, 1]` splat, `Kind.OUTPUT` as `[2, tile_block]` `tile_layout` fragment), widening 16-bit floats to
-    fp32 in registers and preserving signedness for integer and Boolean operands (row 5385)."""
+    fp32 in registers and preserving signedness for integer and Boolean operands."""
     scalar = plgpu.Layout.WG_SPLAT(())
     dtype = jnp.dtype(param_ref.dtype)
     out_dtype = jnp.dtype(jnp.float32) if jnp.issubdtype(dtype, jnp.floating) else dtype
@@ -380,10 +380,10 @@ def launch(padded, stacked, *extra, units: windows.Units, queries: int, width: i
            raw_scale: float | None = None, out_dtype=None, out_heads: int | None = None,
            output_mod: Callable | None = None, output_kinds: tuple[Kind, ...] = (),
            family: str = "mma.sync", normalized: bool = False, massless: bool = False):
-    """`_value` as one Mosaic GPU launch on NVIDIA sm80+ GPUs (row 9795): zero SMEM, zero warp shuffles,
+    """`_value` as one Mosaic GPU launch on NVIDIA sm80+ GPUs: zero SMEM, zero warp shuffles,
     predicated coalesced GMEM loads/stores over arbitrary `width`/`slices`, executing the exact same
     `algebra.finished_merged_chunked` body as `_launch`, a row of no mass NaN where `massless`
-    (`algebra.merged_massless`), with optional fused `output_mod` epilogue (row 5385)."""
+    (`algebra.merged_massless`), with optional fused `output_mod` epilogue."""
     batch, slices, _, heads, read_width = padded.shape
     init_args, _ = split_extra(extra, output_kinds)
     has_initial = bool(init_args)

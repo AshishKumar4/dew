@@ -9,16 +9,12 @@ are cut into (`Split`), and reads only the blocks of the row's span of
 keys, from its first (a sliding window's, where the layer has one) to its
 length, with an online softmax over them: flash decoding. A windowed layer's
 decode had built a mask instead and run jax.nn's xla attention, which
-transposed the whole cache at every step: 5.5 of an H100's 21.8 ms decode
-step of a 4B model with 42 windowed layers at 64 slots. One slice a row
+transposed the whole cache at every step. One slice a row
 writes the output itself; more write each slice's fp32 sums, its running
 maximum and its softmax's total, which XLA combines (`decode_launch._combined`). A decode
 step of a few rows over a long context launches rows x heads programs, two
-for one row of Qwen3.5's attention on a GPU of 108 or 132 multiprocessors;
-slices fill the GPU, as many as its multiprocessors hold (`decode_launch._heuristic`). Six
-of Qwen3.5-0.8B's 256-wide layers at a 384-slot capacity, 128 rows with 16
-drawing, took 0.28 ms against the folded form's 1.12 and jax.nn's 2.40 on an
-RTX 4080, and 0.20 against 0.33 and 0.41 at 32 rows (docs/performance.md).
+for one row of grouped-query attention on a GPU of 108 or 132 multiprocessors;
+slices fill the GPU, as many as its multiprocessors hold (`decode_launch._heuristic`).
 Its body is whole-block arithmetic and dots, so a Mosaic GPU port takes it
 as is.
 
@@ -63,10 +59,8 @@ BLOCK = 32
 """The keys a cache holds whole blocks of, and a page at most (`SUPPORTS`, `PAGED_GEOMETRY`): the least a step
 of the loop reads (`step_keys`)."""
 KEY_STEP_BYTES = 8192
-"""The bytes of keys a step of the loop reads, but a compensated walk's (`step_keys`): 32 keys 128 wide at 16
-bits, 64 at width 64. ET-DBLOCK (H100 SXM and PCIe, A100, 21 decode shapes each, three reversed rounds): at
-width 64 a step of 64 keys against 32 took 0.72 to 0.97 of the time on an H100, 0.76 to 1.01 on a PCIe and
-0.87 to 1.00 on an A100; at width 128, 32 keys held their place, wider steps 1.00 to 1.07."""
+"""The bytes of keys a step of the loop reads, outside a compensated walk (`step_keys`): 32 keys at width
+128 and 64 keys at width 64 in 16-bit dtypes."""
 QUERIES = 16
 """Query positions a program holds: the fewest a tensor-core dot takes."""
 WARPS = 4
@@ -234,7 +228,7 @@ def attend(query: jax.Array, key: jax.Array, value: jax.Array, lengths: jax.Arra
 def _empty(query: jax.Array, value: jax.Array) -> jax.Array:
     """A decode step's output over a cache of no keys, the reference's value product over none, sinks or
     not (`attention_sinks`): zero, `query`'s shape at the values' width, before any launch forms a split
-    config over no steps (audit K6: none fit, an IndexError on an A100 and an H100)."""
+    config over zero steps."""
     return jnp.zeros((*query.shape[:-1], value.shape[-1]), query.dtype)
 
 
@@ -246,14 +240,11 @@ def _row_sinks(sinks: jax.Array, kv_heads: int, positions: int) -> jax.Array:
     return jnp.pad(rows, ((0, 0), (0, QUERIES - rows.shape[1])), constant_values=-jnp.inf)
 
 
-def _paged_geometry(case: "PagedCase") -> bool:
-    return (case.heads % case.kv_heads == 0 and case.heads // case.kv_heads <= QUERIES
-            and _widths(case.head_dim) and case.page_size is not None
-            and case.page_size & (case.page_size - 1) == 0 and case.page_size <= BLOCK)
-
-
-PAGED_GEOMETRY = Requirement["PagedCase"](
-    'geometry', _paged_geometry,
+PAGED_GEOMETRY: Requirement["PagedCase"] = Requirement["PagedCase"](
+    'geometry',
+    lambda case: (case.heads % case.kv_heads == 0 and case.heads // case.kv_heads <= QUERIES
+                  and _widths(case.head_dim) and case.page_size is not None
+                  and case.page_size & (case.page_size - 1) == 0 and case.page_size <= BLOCK),
     "the paged decode kernel reads at most `QUERIES` query heads a key head, a power-of-two width from 16 "
     "to 256 and a power-of-two page of at most `BLOCK` keys", row='roadmap: decode kernel widths')
 """What `attend_paged` needs of a paged decode step (`dew.nn.kv_cache.PagedCase`), which the paged

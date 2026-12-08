@@ -1,5 +1,5 @@
 """The attention template's decode: a few query positions a row over that row's keys, through the template's
-own forward over a work list the step builds (kernel-templates.md §5 and §6; theme A06).
+own forward over a work list the step builds (kernel-templates.md §5 and §6).
 
 A decode step reads, for every row, many keys for a few queries. The template's forward walks a query
 tile's keys with the algebra's online softmax; two builders shape the step for it, and a merge ends it:
@@ -62,7 +62,7 @@ def packable(hooks: Hooks | None) -> bool:
     """Whether a call's query heads can become its rows (`packed`): no score parameter (a packed row's is
     its pair's, not its query's) and no dropout; a score hook reads each row's own query's place
     (`unpacked_places`), a softcap (the scaled logits alone), sinks (an initial state a head), and output
-    hooks admitted by `merged.output_hook_refusal` pack (row 5385)."""
+    hooks admitted by `merged.output_hook_refusal` pack."""
     if hooks is None:
         return True
     if hooks.score.sides or hooks.drop is not None:
@@ -87,7 +87,7 @@ def serves(query: jax.Array, key: jax.Array, hooks: Hooks | None, *, natural: bo
 
 def unpacked_places(score_mod: Callable, group: int, scores, q_pos, k_pos, *params):
     """`score_mod` on a packed step's rows (`packed`) at each row's own query's place: row `t·G + g` is
-    position `t`'s (`grouped_rows`), so the hook reads `q_pos // G` at every traced tile shape (row 13741)."""
+    position `t`'s (`grouped_rows`), so the hook reads `q_pos // G` at every traced tile shape."""
     return score_mod(scores, q_pos // group, k_pos, *params)
 
 
@@ -96,9 +96,8 @@ def packed(query: jax.Array, spans: KeySpans, kv_heads: int, initial: Initial | 
     """`query` `[B, T, H, D]` as `[B, T·G, KV, D]` over its `kv_heads` key heads (`grouped_rows`), and `spans`
     `[B, T]` and `initial` `[B, H, T]` alike: each packed row sees its query's keys and starts from its head's
     state; `ungrouped_rows` takes an output back. A full call's rows a full call's, its form kept, so its
-    launches price it as one (row 8981: packed as spans of a `whole` flag beside them, its price had a second
-    owner); a call of one run's position's interval holds its G rows (`KeySpans.per_span`), read by position
-    in the program; a call of several runs or documents an interval a row."""
+    launches price it as one; a call of one run's position's interval holds its G rows (`KeySpans.per_span`),
+    read by position in the program; a call of several runs or documents an interval a row."""
     batch, positions, heads, _ = query.shape
     group = heads // kv_heads
     rows = grouped_rows(query, kv_heads)
@@ -171,7 +170,7 @@ def plan(query: jax.Array, key: jax.Array, value: jax.Array, spans: KeySpans, ho
     (`MosaicForward.streaming`) and its slices; None where no launch of it derives. Each config is derived
     for the op its launch runs (its walk, its output's dtype and residuals, its slices), so it reads that
     op's refusals (`report.refuse_launch`): a scaled launch ptxas refused steps down at its own config, never
-    at the plain op's, which the pin would hold it to (row 5420).
+    at the plain op's, which a pin would hold it to.
     One where the programs already fill the multiprocessors (a slice's merge would cost and its keys gain
     nothing). Else the count of slices whose step the cost model prices least, walk and merge
     (`_priced_slices`), each slice at least twice its ring's stages of key tiles so prologue loads stay hidden
@@ -190,7 +189,7 @@ def plan(query: jax.Array, key: jax.Array, value: jax.Array, spans: KeySpans, ho
         # A config its caller chooses (a pin or opted-in tuning picks) is retiled, never priced over.
         chosen_by_caller = op.pinned(ba) is not None or tuning.reads_picks()
         # Certify the one-slice config only where the plan takes it (`single`), avoiding compiling an unused
-        # launch when the step splits (row 12697).
+        # launch when the step splits.
         derived = None if chosen_by_caller else op.remaining(ba)
         config = (_certified_stream(op, ba, target) if chosen_by_caller or derived is None
                   else op.streaming(ba, derived, target))
@@ -223,7 +222,11 @@ def plan(query: jax.Array, key: jax.Array, value: jax.Array, spans: KeySpans, ho
         # cap at four programs a multiprocessor so slices do not queue extra waves.
         longest = math.ceil(spans.keys / config.block_k) // (2 * min(config.stages, 2))
         most = min(longest, max(2, 4 * processors // programs))
-        counts = _slice_counts(processors, programs, most)
+        # Powers of two plus wave-filling counts at 1..4 programs per multiprocessor.
+        counts = sorted({count for count in (
+            *(1 << power for power in range(1, most.bit_length())),
+            *(resident * processors // programs for resident in range(1, 5)))
+            if 2 <= count <= most})
         every = priced_spans(query, spans)
         priced = None if chosen_by_caller else _priced_slices(
             query, key, value, every, walked, config, counts, scale=scale, target=target, table=table,
@@ -254,15 +257,6 @@ def plan(query: jax.Array, key: jax.Array, value: jax.Array, spans: KeySpans, ho
                 processors * found[1].streamed(found[2], found[0], target) // programs, longest))
         found = None if slices == 1 else streamed(splits=slices)
         return single() if found is None else planned(*found, slices)
-
-
-def _slice_counts(processors: int, programs: int, most: int) -> list[int]:
-    """The slice counts a decode plan prices (`_priced_slices`), from 2 to `most`: the powers of two, and
-    the counts whose `programs`-a-slice launch fills whole waves of `processors` at one to four programs a
-    multiprocessor."""
-    waves = (resident * processors // programs for resident in range(1, 5))
-    powers = (1 << power for power in range(1, most.bit_length()))
-    return sorted({count for count in (*powers, *waves) if 2 <= count <= most})
 
 
 def _priced_slices(query, key, value, spans: KeySpans, hooks: Hooks | None, single: attention_mosaic.Tiles,
@@ -342,7 +336,7 @@ def launch_programs(rows: jax.Array, config: attention_mosaic.Tiles) -> int:
 def priced_spans(query, spans: KeySpans) -> KeySpans:
     """The spans a step's plan prices its launches over (`plan`'s): every key a row holds (`spans.keys`),
     since data-dependent intervals leave a launch unpriced; a row of no mass read as the call reads it
-    (`excluded`: its merge's finish, `merged.merge_launch`'s `massless`, row 14204)."""
+    (`excluded`: its merge's finish, `merged.merge_launch`'s `massless`)."""
     if spans.form == "full":
         return spans
     return dataclasses.replace(key_spans(query.shape[1], spans.keys, query.shape[0]), excluded=spans.excluded)
@@ -365,7 +359,7 @@ def merge_spec(query, spans: KeySpans, hooks: Hooks | None, *, scale: float | No
     (`attend`'s, its score hook and scale the call's own, no initial state or output hook), finished
     (`algebra.finished_form`)."""
     stateless = Hooks() if hooks is None else dataclasses.replace(hooks, initial=None, output=NO_HOOK)
-    return algebra.finished_form(_spec(query, spans, stateless, scale=scale))
+    return _spec(query, spans, stateless, scale=scale)
 
 
 def merge_launch_for(query, value, spans: KeySpans, hooks: Hooks | None, config: attention_mosaic.Tiles,
@@ -426,8 +420,7 @@ def _certified_stream(op: attention_mosaic.MosaicForward, ba, target: targets.Gp
     decode step's few rows a key head stream at (`MosaicForward.streaming`), that tile certified in turn
     (`KernelOp._certified`): one that spills is refused, which `streaming`'s legality reads, so the launch
     offers its next tile, a held rung of it taken first, else `taken`'s config itself, uncertified here as a
-    pick is. None where certification refuses every config. A pinned raw proposal compiled uncertified (row
-    7259)."""
+    pick is. None where certification refuses every config."""
     config = op.taken(ba)
     if not isinstance(config, attention_mosaic.Tiles):
         return None
@@ -473,7 +466,7 @@ def planned(query: jax.Array, key: jax.Array, value: jax.Array, spans: KeySpans,
         whole = dataclasses.replace(hooks, initial=initial, output=NO_HOOK)
     else:
         # Pack `Kind.OUTPUT` onto grouped rows; `Kind.HEAD` passes through ungrouped (grouped `HEAD` and
-        # `QUERY` defer above to `merged_finished`, row 5385).
+        # `QUERY` defer above to `merged_finished`).
         packed_out = tuple(
             param if param.axes == Kind.HEAD else Side(grouped_rows(param.value, kv_heads), Kind.OUTPUT)
             for param in hooks.output.sides)
@@ -544,7 +537,7 @@ def _planned_step(query: jax.Array, key: jax.Array, value: jax.Array, spans: Key
         branch = merge_branch(at.slices, finished=finished, deferred=defer_merge)
         if branch == "none":
             # A row's walk from the initial state, finished in the query's dtype with any output hook fused
-            # in-kernel, avoiding a separate merge launch and fp32 state round-trip (row 5385).
+            # in-kernel, avoiding a separate merge launch and fp32 state round-trip.
             with tuning.pinned({attention_mosaic.MosaicForward: at.config}):
                 out = launch(rows, key, value, row_spans, whole, residuals=Kept.NONE, scaled=chosen.scaled,
                              bounded=chosen.bounded, masked=hooks.output.fn is None)
@@ -564,13 +557,12 @@ def _planned_step(query: jax.Array, key: jax.Array, value: jax.Array, spans: Key
             out, maximum, total = walked_out[:3]
             padded, stacked = out[:, None], jnp.stack([maximum[:, :, None], total[:, :, None]])
         else:
-            # The slices where the launch wrote them, padded, any output hook fused into the merge's store
-            # (row 5385).
+            # The slices where the launch wrote them, padded, any output hook fused into the merge's store.
             assert isinstance(walked_out, attention_mosaic.SplitOutput)
             padded, stacked = walked_out.padded, walked_out.stacked
         if branch == "finished":
             # A row of no mass NaN where the call reads it so, before the hook the merge fuses
-            # (`merged.merge_launch`'s `massless`, row 14204).
+            # (`merged.merge_launch`'s `massless`).
             return merged.merged_finished(spec, padded, stacked, queries=queries, width=width,
                                           out_dtype=query.dtype, out_heads=heads, initial=initial,
                                           output=hooks.output)
@@ -605,8 +597,8 @@ def _planned_step(query: jax.Array, key: jax.Array, value: jax.Array, spans: Key
 
 def priced_step(target: targets.GpuTarget, *, rows: int, queries: int, keys: int, heads: int,
                 kv_heads: int, width: int, dtype, page_size: int | None = None) -> Work | None:
-    """A decode step's work as `attend` launches it on `target` (a server's choice between a dense and a paged
-    cache, row 7420): `rows` rows of `queries` query positions, `heads` query heads over `kv_heads` key heads
+    """A decode step's work as `attend` launches it on `target` (for choosing between a dense and a paged
+    cache): `rows` rows of `queries` query positions, `heads` query heads over `kv_heads` key heads
     `width` wide in `dtype`, over `keys` keys of a dense cache or, with `page_size`, of a paged pool's pages
     that long. Each Mosaic launch's work as its emission counts it (`emission.work_of`), the launches in
     sequence (their spans summed, their paths one after another), and a split step's native `merged_padded`
@@ -621,7 +613,7 @@ def priced_step(target: targets.GpuTarget, *, rows: int, queries: int, keys: int
     table = None if pages is None else jax.ShapeDtypeStruct((rows, pages), jnp.int32)
 
     def step(q, k, v, t):
-        # Price the common arm alone (never summing exclusive scaled/bounded fallback arms, row 8813).
+        # Price the common arm alone (never summing exclusive scaled/bounded fallback arms).
         _, common = _planned_step(q, k, v, spans, None, scale=None, interpret=False, table=t, sources=None,
                                   scales=None, bounds=None, finished=True, in_key=False)
         return common()
@@ -656,7 +648,7 @@ def priced_step(target: targets.GpuTarget, *, rows: int, queries: int, keys: int
     # The launches one after another: their counters summed, and the step's dependent path theirs added,
     # each launch's priced at its own rings (`cost.path`), in seconds (a launch's rings are its own: one
     # chain of the launches' copies would wait them through the shallowest), whatever in-kernel step the
-    # part measured or did not (row 14183: a GH200's merge wait was lost where its step was unmeasured).
+    # part measured or did not.
     work = dataclasses.replace(sum(all_launches, Work()), span=sum(each.span for each in all_launches))
     return dataclasses.replace(work, chains=(cost.Chain(seconds=sum(cost.path(each, target)
                                                                     for each in all_launches)),))
@@ -691,10 +683,10 @@ def attend(query: jax.Array, key: jax.Array, value: jax.Array, spans: KeySpans, 
     `splits`), the slices merged with the initial state from their fp32 states (`merged.merged_split`),
     and unpacked. Its logits folded where the algebra folds them, the rows the
     fold's reach rewalks walked again natural over those rows alone, with no branch read on the host
-    (`MosaicForward.masked`, row 1978). A quantized cache's keys and values are its codes (int8 or an FP8)
+    (`MosaicForward.masked`). A quantized cache's keys and values are its codes (int8 or an FP8)
     and `scales` their keys' and values' `[B, KV, K]` fp32 in each row's key order (a dense cache's
     head-major scales, a paged pool's gathered by its table), dequantized in the walk
-    (`attention_mosaic.forward`'s `scales`, ledger 3624). `bounds` holds each key's largest value magnitude,
+    (`attention_mosaic.forward`'s `scales`). `bounds` holds each key's largest value magnitude,
     head-major as the scales are (`[R, KV, K]`, `[B, KV, K]` with no `sources`, a pool's `[KV, P, page]`): a
     cache's, which states it as it writes each key, so the call launches the walk its rows need, unscaled
     unless some row can pass fp32's largest (`algebra.bounded_past`, as a training call's `may_scale`),
