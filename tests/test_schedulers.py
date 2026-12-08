@@ -28,6 +28,7 @@ from dew.diffusion import (
     VPredictionTransform,
 )
 from dew.diffusion.schedules import CosineGeneralNoiseScheduler, DiscreteNoiseScheduler
+from dew.nn.kernels.options import owned_program
 from tools.weighting_reference import RECORDED, closed_form, label_of, table_inputs
 
 # Timesteps ascending from low to high noise, in each schedule's own domain:
@@ -64,7 +65,9 @@ def min_snr_weights_are_the_authors(case: str, table: str):
     a zero-terminal table the last step has zero SNR, which the authors weight as one. A GPU numerics cell
     (tests/test_gpu_numerics.py): its SNR and weight are divisions the program asks the GPU to round to
     nearest (`divided_exactly`), the witness of row 15448's process flag's removal, where with the GPU's
-    own fp32 division the weights stood 2.8x the authors' distance from float64."""
+    own fp32 division the weights stood several times the authors' distance from float64. The weight is
+    Dew's own program over the steps as a runtime operand, so its divisions run on the device, compiled
+    as a training step's are."""
     transform, mean, weighting = MIN_SNR_CASES[case]
     options = {"mse_loss_weight_type": weighting}
     label = label_of("min_snr", mean, options, table)
@@ -77,7 +80,7 @@ def min_snr_weights_are_the_authors(case: str, table: str):
     def weighted(index, inputs):
         process = Process(DiscreteNoiseScheduler(np.asarray(inputs["betas"])), transform,
                           weighting=MinSNR(5.0))
-        return {"weight": process.weight(jnp.arange(process.schedule.T))}
+        return {"weight": owned_program(process.weight)(jnp.arange(process.schedule.T))}
 
     assert_as_exact(weighted, recorded, draw, label, seeds=seeds, truth_fn=truth)
 

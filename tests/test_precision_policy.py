@@ -902,7 +902,9 @@ found = {}
 for site, specs in sites.items():
     compiling.xla_compiled(lowered_for(site, specs, "sm90"), None)
     ptx = "".join(path.read_text() for path in dumped.rglob("*.ptx") if f"jit_{site.__name__}" in path.name)
-    found[site.__name__] = sorted(set(re.findall(r"\\b(?:div|rcp)\\.[a-z.]*f32\\b", ptx)))
+    # None where XLA dumped no PTX of the program, so a missing dump never reads as dividing nothing.
+    instructions = re.findall(r"\\b(?:div|rcp)\\.[a-z.]*f32\\b", ptx)
+    found[site.__name__] = sorted(set(instructions)) if ptx else None
 print(json.dumps(found))
 """
 """Each site whose division Dew asks the GPU to round to nearest, compiled for a compile-only H100, by the
@@ -915,15 +917,15 @@ def test_each_division_dew_rounds_to_nearest_compiles_so_in_its_own_program(tmp_
     division's own gradient, compiled for a compile-only H100 in a process whose import of Dew names no
     backend option: each program's PTX divides fp32 and takes fp32 reciprocals rounded to nearest alone
     (`div.rn.f32`, `rcp.rn.f32`), as every division did under the process flag those sites leaned on, so
-    the flag's removal leaves their rounding as it was. The clip divides nothing: XLA takes its quotient by
-    a square root as a product by a reciprocal square root, which no division option reaches."""
+    the flag's removal leaves their rounding as it was; a program whose PTX went undumped fails it."""
     from process_support import fresh
 
     dumped = tmp_path / "dumped"
     found = fresh(ROUNDED_SITES_COMPILE, str(dumped), cache_dir=tmp_path / "cache",
                   flags=f"--xla_dump_to={dumped} --xla_dump_emitter_re=ptx")
-    assert found == {"apg_projection": ["div.rn.f32"], "apg_clip": [], "min_snr_weight": ["div.rn.f32"],
-                     "schedule_snr": ["div.rn.f32"], "divided_gradient": ["div.rn.f32", "rcp.rn.f32"]}, found
+    rounded = ["div.rn.f32"]
+    assert found == {"apg_projection": rounded, "apg_clip": rounded, "min_snr_weight": rounded,
+                     "schedule_snr": rounded, "divided_gradient": ["div.rn.f32", "rcp.rn.f32"]}, found
 
 
 def test_a_division_asked_to_round_to_nearest_differentiates_as_jax_s_own_division():

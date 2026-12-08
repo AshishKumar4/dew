@@ -5,7 +5,6 @@ sampler, interval-limited CFG against Kynkaanniemi et al.'s own sampler
 
 import functools
 
-import jax
 import jax.numpy as jnp
 import numpy as np
 from flax import linen as nn
@@ -57,9 +56,13 @@ def apg_holds_its_projection_at_its_ranges_edges():
     whose arms give zeros, prepares each (the first edge's judgment ended it, the second unprepared)."""
     from reference_error import ahead_arm
 
+    from dew.nn.kernels.options import owned_program
+
     edges = {name: (*(np.asarray([value], np.float32) for value in (conditional, unconditional)), scale)
              for name, (conditional, unconditional, scale) in APG_EDGES.items()}
-    found = {name: np.asarray(ahead_arm(jax.jit(functools.partial(_apg_guided, scale=scale)),
+    # Dew's own program, whose compile takes the divisions it asks to round to nearest
+    # (`divided_exactly`), as a guided walk's does.
+    found = {name: np.asarray(ahead_arm(owned_program(functools.partial(_apg_guided, scale=scale)),
                                         f"APG at {name}")(conditional, unconditional))
              for name, (conditional, unconditional, scale) in edges.items()}
     for name, (conditional, unconditional, scale) in edges.items():
