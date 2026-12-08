@@ -286,9 +286,17 @@ def _launched[Value](meaning: Callable[..., Value], realization: Realization, ki
 
         pulled = widening.narrowed(lambda arrived, *moving: widening.wide_pullback(typed, moving, arrived))(
             arrived, *moving)
-        inputs, formed = with_gradients_formed(
-            tuple(each for index, each in zip(live, pulled, strict=True) if index < first),
-            tuple(each for index, each in zip(live, pulled, strict=True) if index >= first))
+        placed = realization.placed
+        if placed and len(placed) != count - first:
+            raise ValueError(f"a launch's placements state {len(placed)} parameter leaves, its last operand "
+                             f"has {count - first}")
+        inputs, gradients = [], []
+        for index, each in zip(live, pulled, strict=True):
+            if index < first:
+                inputs.append(each)
+            else:
+                gradients.append(_placed_gradient(placed[index - first] if placed else None, each))
+        inputs, formed = with_gradients_formed(tuple(inputs), tuple(gradients))
         return (*inputs, *formed)
 
     # The launch's value, and its primal where it states one, each a span declared with its statement: the
@@ -306,6 +314,18 @@ def _launched[Value](meaning: Callable[..., Value], realization: Realization, ki
         forward, reverse, meaning, kind=KernelGlue(), live_cotangents=True,
         zero_cotangents=realization.zero_cotangents, primal=primal, nested=realization.nested,
         unread=realization.unread, wide_orders=True))
+
+
+def _placed_gradient(spec: jax.sharding.PartitionSpec | None, gradient: jax.Array) -> jax.Array:
+    """A launch's formed gradient of a parameter leaf, constrained to that leaf's placement `spec`
+    (`Realization.placed`'s; None leaves it as formed), before the gradients' formation ties it: a gradient
+    formed unconstrained is summed whole, its slice to the parameter's placement past the tie, which no
+    partitioner joins into one reduce-scatter (row 15877)."""
+    if spec is None:
+        return gradient
+    from dew.nn import sharding  # it imports this module
+
+    return sharding.constrained(gradient, spec)
 
 
 @dataclasses.dataclass(frozen=True)
@@ -367,7 +387,10 @@ class Realization:
     `zero_cotangents` (its own pullback's alone: the wide pullback's outputs no cotangent reaches are zeros
     at every order, `linear_tangent`'s nested derivative taking no structural selection of them), and its
     `unread` operands (positions no derivative reads), `nested` levels and `primal` value, all as
-    `generation.linear_tangent` takes them;
+    `generation.linear_tangent` takes them; `placed` its parameters' placements, a PartitionSpec (or None)
+    for each leaf of its last operand in its leaves' order, each gradient its backward forms constrained to
+    its own (`dew.nn.sharding.constrained`), so the partitioner reduce-scatters it to the parameter's
+    placement rather than summing it whole (row 15877), a launch stating its own pullback placing its own;
     `layout` its operands' layout (`dew.algebra.tangents.tangent`), a rows layout reducing `axes(*static)`
     (every axis where None); `schedule(*tangents)` the operands' tangents as the derivative takes them,
     values unchanged, its reverse mode the dual's (a formation barrier, `with_tangents_formed`);
@@ -387,14 +410,17 @@ class Realization:
     spread, `precision.biased`)."""
     unread: tuple[int, ...] = ()
     nested: bool = True
+    placed: tuple[jax.sharding.PartitionSpec | None, ...] = ()
     primal: Callable | None = None
     pulled: Callable | None = None
     forward: Callable | None = None
     zero_cotangents: bool = False
 
     def __post_init__(self):
-        if not self.launch and (self.unread or not self.nested or self.primal or self.pulled):
-            raise ValueError("a launch's policy (unread, nested, primal, pulled) is a launch's")
+        if not self.launch and (self.unread or not self.nested or self.primal or self.pulled or self.placed):
+            raise ValueError("a launch's policy (unread, nested, primal, pulled, placed) is a launch's")
+        if self.placed and self.pulled is not None:
+            raise ValueError("a launch stating its own pullback (pulled) places its own gradients")
         if self.pulled is None and (self.forward is not None or self.zero_cotangents):
             raise ValueError("a launch's saved values and dropped outputs are its own pullback's (pulled)")
 
