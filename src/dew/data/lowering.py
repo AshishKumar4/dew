@@ -186,7 +186,8 @@ class _Locality(Protocol):
 def _dropping(pipeline: Pipeline, lowering: _Lowering) -> bool:
     """Whether a read can drop records before its batch: a step that drops or expands records, a
     Grain step of the caller's, or a cache read as each input's outputs, in it or in a corpus it mixes."""
-    if lowering.cache is not None and not lowering.one_to_one and not _transparent(pipeline, lowering.cache):
+    cache = lowering.cache
+    if cache is not None and not lowering.one_to_one and not _transparent(pipeline.stages[cache]):
         # A transparent cache drops what the steps it stands for drop, which the stages below count.
         return True
     if any(_dropping(child, analyzed)
@@ -674,16 +675,11 @@ class _ShardSteps:
             rows, functools.partial(passes.made_one, _Rows(self.stages)))
 
 
-def _transparent(pipeline: Pipeline, cache: int) -> bool:
-    """Whether a read takes the cache at `cache` as the steps it stands for read: an automatic cache's,
-    whose steps keep or reject each input, so a position saved with it resumes without it and the
-    reverse, by index and by stream (rows 803, 4217)."""
-    return _automatic_cache(pipeline.stages[cache])
-
-
-def _automatic_cache(stage: Stage) -> bool:
-    """Whether `stage` is a run's automatic cache (`dew.data.compile._automatic`)."""
-    return isinstance(stage, Artifact) and stage.automatic
+def _transparent(cache: Stage) -> bool:
+    """Whether a read takes `cache` as the steps it stands for read: a run's automatic cache
+    (`dew.data.compile._automatic`), whose steps keep or reject each input, so a position saved with it
+    resumes without it and the reverse, by index and by stream (rows 803, 4217)."""
+    return isinstance(cache, Artifact) and cache.automatic
 
 
 def _filled(stage: Artifact) -> Cache:
@@ -1321,7 +1317,7 @@ class _Build:
         an input, as the run without it reads them, so a position either saves resumes in the other."""
         cache = self.lowering.cache
         cached = (cache is not None and not self.lowering.one_to_one
-                  and not _automatic_cache(self.lowering.stages[cache]))
+                  and not _transparent(self.lowering.stages[cache]))
         streams = self.read == "streamed" or cached
         return self.elastic or (self.training and not self.global_order and not streams)
 
@@ -1628,7 +1624,7 @@ class _Build:
         view = self.viewed(self.shared(placed, pipeline, partition), pipeline, partition, cache)
         if self.lowering.one_to_one:
             return view, cache + 1, self.dealt(partition, lambda: len(inputs))
-        if _transparent(pipeline, cache):
+        if _transparent(pipeline.stages[cache]):
             # An automatic cache's maps keep or reject each input, one output an input, a record or its
             # marker, read as the uncached run's rows are read and dropped (`record_stage`), so a position
             # either saves resumes in the other, the cache on or off (row 803); a chain's own cache keeps
@@ -1663,12 +1659,12 @@ class _Build:
         stages = pipeline.stages
         cache, interleave = self.lowering.cache, self.lowering.interleave
         start = 0 if cache is None else cache + 1
-        transparent = cache is not None and _transparent(pipeline, cache)
+        transparent = cache is not None and _transparent(pipeline.stages[cache])
         shards = base.stream_manifest(source, positioned=last >= 0 and (cache is None or last < cache))
         if cache is not None:
             filled, manifest, prefix = _fill(pipeline, source, cache, self.read)
             cut_for = _positioned(shards, partition, self.stream_loading) if 0 <= last < cache else shards
-            # A stream cut finer than its store for its readers fills none (`fills`, row 11948's review).
+            # A stream cut finer than its store for its readers fills none (`fills`, row 11948).
             shards = dataclasses.replace(cut_for, reader=filled.streamed(
                 cut_for.reader, manifest, transform=prefix, pool=prefix.pool, source=source,
                 transparent=transparent, shard_count=len(cut_for.shards), writes=fills(shards, cut_for)))

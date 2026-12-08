@@ -642,8 +642,6 @@ def _generate(model: nn.Module, variables: Variables, inputs: ModelInputs, keys:
     return prompt_major(generated), jnp.any(undefined)
 
 
-
-
 def _blocks(inputs: ModelInputs, block: int) -> tuple[jax.Array, jax.Array]:
     """Each slot's block of `block` places in `inputs`, counted over its document's real tokens from its
     first (`numbered_blocks`, the counting attention and block routing read), -1 on padding; and each

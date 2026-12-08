@@ -201,9 +201,8 @@ why its record cannot rebuild it (`Checkpoints.python_run`)."""
 REPLICA_SLICE_BYTES = 1 << 20
 """The least a replica writes of an array whose copies the save's devices hold (Orbax's
 `min_slice_bytes_for_replica_parallel`); a smaller one is written whole by one replica. Orbax's standard
-handler cuts every replicated array across its replicas however small, a slice program each: on eight
-CPU devices an rCM UNet run wrote its frozen teacher in 10.0 s against 2.5 s with slices of at least
-1 MiB, its first save in 11.7 s against 3.6 s, and ran in 119 s against 90 s (row 3512)."""
+handler cuts every replicated array across its replicas however small, a slice program each, which made a
+run's saves several times slower than slices of at least 1 MiB (row 3512)."""
 
 
 def _types() -> ocp.type_handlers.TypeHandlerRegistry:
@@ -337,7 +336,9 @@ class Kept:
     step: int
     metrics: Metrics
     ranked_by: str | None
+    """The ranking the step is ranked by: its save's primary, else its first."""
     mode: str | None
+    """That ranking's direction, 'min' or 'max'; None where it scored the step nothing."""
     kind: str = 'state'
     """'state' for a train state, 'weights' for a step that holds its model
     alone (a weights-only snapshot, or a step kept for its model past the
@@ -352,9 +353,9 @@ def _kept(step: int, metrics: Mapping[str, float], custom: Mapping, payloads: Se
     kind = ('tree' if custom.get('tree') else
             'weights' if custom.get('weights_only') or (MODEL in payloads and RESUME not in payloads) else
             'profiles' if tuple(payloads) == (PROFILES,) else 'state')
-    return Kept(step=step, metrics=Metrics(metrics),
-                ranked_by=custom.get('primary') or next(iter(rules), None),
-                mode=next(iter(rules.values()), {}).get('mode'), kind=kind, rankings=copy.deepcopy(rules))
+    ranked_by = custom.get('primary') or next(iter(rules), None)
+    return Kept(step=step, metrics=Metrics(metrics), ranked_by=ranked_by,
+                mode=rules.get(ranked_by, {}).get('mode'), kind=kind, rankings=copy.deepcopy(rules))
 
 
 def _step_custom(step_directory: str) -> Mapping[str, object] | None:

@@ -267,7 +267,6 @@ class BlockProcess:
         return replace(generation, rows=plan.rows * n, prompt_width=request.inputs.tokens.shape[1])
 
 
-
 CANVAS_UNDEFINED = "the model left an unfinished canvas position without a distribution to draw from"
 """What a canvas refinement raises when an unfinished row's position holds no distribution."""
 

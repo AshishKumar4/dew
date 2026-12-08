@@ -1,16 +1,15 @@
 """A training step lowered for a CUDA GPU on a host without one.
 
 Dew's Pallas GPU kernels lower to Triton only for a GPU: on a CPU the suite
-interprets them, so a kernel whose Triton lowering fails passes every CPU
-test and fails the run's first compile on the GPU (c58 and c57, an A100 and
-a G4 session, both ended there). `dew.training.ahead.Lowered` names a CUDA
-generation, and the run then builds as it would and lowers its first step as
-on that GPU: every kernel choice and refusal reads the generation
-(`dew.nn.kernels.generation.assumed`), the step traces on an abstract mesh of
-that GPU's devices, the mesh JAX's Pallas lowering reads the GPU from, and
-lowers for CUDA, which runs every Pallas-Triton lowering in the step. XLA's
-own compile of the lowered step, and Triton's of each kernel, still need the
-GPU.
+interprets them, so a kernel whose Triton lowering fails passes every CPU test
+and fails the run's first compile on the GPU. `dew.training.ahead.Lowered`
+names a CUDA generation, and the run then builds as it would and lowers its
+first step as on that GPU: every kernel choice and refusal reads the
+generation (`dew.nn.kernels.generation.assumed`), the step traces on an
+abstract mesh of that GPU's devices, the mesh JAX's Pallas lowering reads the
+GPU from, and lowers for CUDA, which runs every Pallas-Triton lowering in the
+step. XLA's own compile of the lowered step, and Triton's of each kernel,
+still need the GPU.
 
 A choice keyed on the platform reads `generation.backend()`, the assumed
 generation's platform, and takes the GPU's path here. Attention's cuDNN and

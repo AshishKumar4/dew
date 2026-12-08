@@ -732,7 +732,7 @@ def tokenizer_name(tokenizer: str | SavedTokenizer) -> str:
     with tempfile.TemporaryDirectory() as saved:
         tokenizer.save_pretrained(saved)
         # Every file it saved, by its hash, under the name the steps that read it have always carried in
-        # their identities: one digest of each file's path and bytes in order (train 985's review).
+        # their identities: one digest of each file's path and bytes in order.
         paths = sorted(path for path in Path(saved).rglob("*") if path.is_file())
         files = {str(path.relative_to(saved)): hashlib.sha256(path.read_bytes()).hexdigest()
                  for path in paths}

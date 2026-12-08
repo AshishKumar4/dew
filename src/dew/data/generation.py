@@ -140,7 +140,7 @@ def _store_shards_named(source: Source, completions: Mapping[str, object]) -> bo
 
 def _filled_manifest(source: Source, completed: Iterable[str]) -> ShardManifest:
     """The shards a stream's fill of `source` keyed its rows by: those of a stream that numbers its rows
-    where its store states them and they name the fill's (`stream_manifest`, row 9051's review), else the
+    where its store states them and they name the fill's (`stream_manifest`, row 9051), else the
     store's own."""
     named = {row[0] for row in map(json.loads, completed) if isinstance(row, list)}
     positioned = stream_manifest(source, positioned=True)

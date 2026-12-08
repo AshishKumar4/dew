@@ -1,15 +1,14 @@
 """A commit's host-resident fields brought to the device a chunk at a time (row 3526).
 
 A layout that keeps the optimizer state or the EMA in pinned host memory (`Layout.host`) has its step read
-them only as it commits, past its gradient (`Transaction.past`). Fetched whole there, the device held all
-of it at once beside the parameters and the gradient: a whole Qwen3.5-4B's AdamW step on a GH200, its
-moments in host memory, compiled to 37.9 to 55.8 GB of temporaries and never fit the device, where the same
-step with its moments on the device peaked at 63.6 GiB (row 3526's receipts). `staged` runs the rest of the
-step over the fields a chunk at a time instead: a chunk is the leaves that operations of the step read
-together (`chunks`), each fetched once the chunk before it is computed and the one before that is back in
-host memory, so the device holds about two chunks of the fields beside what the step holds anyway. Its
-program is the step's own, each operation bound once in an order its data allows, with optimization
-barriers between the chunks: the same arithmetic in another schedule.
+them only as it commits, past its gradient (`Transaction.past`). Fetched whole there, the device held all of
+it at once beside the parameters and the gradient: in the measured case, fetching all the host-resident
+moments at once exceeded the device's memory where the same step with its moments on the device fit (row
+3526). `staged` runs the rest of the step over the fields a chunk at a time instead: a chunk is the leaves
+that operations of the step read together (`chunks`), each fetched once the chunk before it is computed and
+the one before that is back in host memory, so the device holds about two chunks of the fields beside what
+the step holds anyway. Its program is the step's own, each operation bound once in an order its data allows,
+with optimization barriers between the chunks: the same arithmetic in another schedule.
 """
 
 from __future__ import annotations

@@ -398,8 +398,6 @@ def _stated(value, at: str, known: Mapping[int, JSON], walking: tuple[int, ...])
                         "identity can state")
 
 
-
-
 def _wrapping(value, at: str, again: Callable[..., JSON]) -> JSON | None:
     """A callable wrapping one of the user's functions (`_wrapping_users`), its `__wrapped__` read as stored,
     never through the object's own lookup, which a Flax module's runs its `setup` by (a `__wrapped__` its

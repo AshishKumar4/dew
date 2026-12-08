@@ -84,9 +84,7 @@ class PaddedTokenRegression(TokenRegression):
 def test_a_run_records_where_its_optimizers_split_sent_each_parameter():
     """A run whose optimizer splits by Muon's rule records, as it starts, where the split sent each
     parameter (`FitStarted.groups`, `dew.optim.muon_partition`): the regression's kernel to Muon, its bias
-    to AdamW, each where the optimizer's own dimension numbers send it. A run of an optimizer it was
-    handed built records none (row 2087)."""
-    from dew.optim import muon_weight_dimension_numbers
+    to AdamW. A run of an optimizer it was handed built records none (row 2087)."""
     from dew.telemetry.records import FitStarted
 
     def started(optimizer):
@@ -96,13 +94,12 @@ def test_a_run_records_where_its_optimizers_split_sent_each_parameter():
         return record.groups, state.variables["params"]
 
     groups, params = started(OptimConfig(optimizer=Muon(), lr=1e-2))
-    # Each parameter's dimension numbers whole, or None where Muon takes none.
-    numbers = jax.tree_util.tree_leaves_with_path(muon_weight_dimension_numbers(params),
-                                                  is_leaf=lambda leaf: not isinstance(leaf, Mapping))
     assert groups is not None
-    muon = {jax.tree_util.keystr(path): leaf is not None for path, leaf in numbers}
-    assert muon == {path: placed == "muon" for path, placed in groups.items()}
-    assert sorted(placed == "muon" for placed in groups.values()) == [False, True]
+    # The affine map's kernel and bias, each by its own name.
+    named = {path[-1].key: groups[jax.tree_util.keystr(path)]
+             for path, _ in jax.tree_util.tree_leaves_with_path(params)}
+    assert named.keys() == {"kernel", "bias"}
+    assert named["kernel"] == "muon" and named["bias"].startswith("adamw")
     assert started(None)[0] is None
 
 

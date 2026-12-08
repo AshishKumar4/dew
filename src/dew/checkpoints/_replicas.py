@@ -72,7 +72,6 @@ def _placed_on(mesh: jax.sharding.Mesh) -> tuple[tuple[str, ...], tuple[int, ...
     return tuple(mesh.axis_names), tuple(grid.shape), tuple(device.id for device in grid.flat)
 
 
-
 def _sources(grid: Grid, split: Sequence[str], holders: frozenset[int],
              process: Mapping[int, int] | None = None) -> np.ndarray | None:
     """Which device, in `grid`'s order, gives its shard of an array split over the axes `split` to the

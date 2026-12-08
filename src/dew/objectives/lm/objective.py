@@ -1176,7 +1176,6 @@ class TokenScorer(HeadedObjective[Ratio | RoutedStatistics, Variables]):
         from d on, a filled row's (`rows`) at nothing, through the fused head where `table` is given."""
         scores = []
         for depth, state in enumerate(states, start=1):
-            # The targets this depth scores: depth d's state at p scores the target d further out.
             depth_weights = self._scored(jnp, prepared.tokens, prepared.token_fields, roles, depth)
             depth_weights = depth_weights.astype(dtype)
             if rows is not None:

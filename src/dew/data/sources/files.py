@@ -383,7 +383,7 @@ those files read before states none of (`Files._stale`)."""
 
 def _prepared(url: str, options: Mapping[str, object] | None) -> str:
     """`url` as its storage names it (`Store.resolve`, the filesystem's own URL of its path), which every
-    spelling of it shares: a local file's path and its file:// URL alike (train 1519's P-F1 review)."""
+    spelling of it shares: a local file's path and its file:// URL alike."""
     fs, path = Store(url, options).resolve()
     return fs.unstrip_protocol(path)
 
@@ -713,7 +713,7 @@ class Files(Dataset):
         if not all(self._present(url) for url in self._indexes):
             return False
         # Facts taken before they were found state none (another store of these files provisioned them):
-        # taken again, as a run started over the indexed files takes them (train 1519's P-F1).
+        # taken again, as a run started over the indexed files takes them.
         if self._stale(set(self._indexes)):
             self._reacquired()
         self.__dict__["indexes_present"] = True
@@ -723,10 +723,10 @@ class Files(Dataset):
         """Whether facts it holds were taken before its files were prepared, stating none of what the
         preparation wrote: offset `indexes` it found (`supports`), or by default those of its files and its
         export's manifest this process's preparation wrote since (`_PREPARED`: another store of these files
-        provisioned them, a later phase's copy of a file an earlier phase indexes, its corpus keyed before;
-        train 1519's P-F1). Its files' facts (`_file_facts`, which hold each index found) and what it states
-        of itself (`_metadata`, its rows as an index counts them) name an index; a manifest read as none
-        (`committed`) names no export."""
+        provisioned them, a later phase's copy of a file an earlier phase indexes, its corpus keyed before).
+        Its files' facts (`_file_facts`, which hold each index found) and what it states of itself
+        (`_metadata`, its rows as an index counts them) name an index; a manifest read as none (`committed`)
+        names no export."""
         if indexes is None:
             if (self.__dict__.get("committed", False) is None and isinstance(self.url, str)
                     and _prepared(self.url, self.storage_options) in _PREPARED):

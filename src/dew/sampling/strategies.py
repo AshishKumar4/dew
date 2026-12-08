@@ -68,7 +68,6 @@ class DecoderState:
     (`text.prefill_state`); None for a model of no set."""
 
 
-
 @struct.dataclass
 class Draws:
     """One strategy's output rows: `[rows, budget]` tokens and likelihoods.
@@ -1193,7 +1192,6 @@ def _settled(state: DecoderState, step: StepState, terminated: jax.Array, ops: D
                                     jnp.take_along_axis(again, last[:, None, None], axis=1)[:, 0],
                                     state.logits))
     return Block(following, committed, emitted, behavior, original, keep, terminated, stopped)
-
 
 
 @struct.dataclass
