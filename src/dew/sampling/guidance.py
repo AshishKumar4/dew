@@ -386,9 +386,12 @@ def _row_scaled(vector: jax.Array) -> tuple[jax.Array, jax.Array]:
 def _clipped(vector: jax.Array, threshold: float) -> jax.Array:
     """`vector` with each row's L2 norm over every axis but the first clipped at `threshold`. The norm is
     formed over the row `_row_scaled` and the clip's factor against the threshold scaled alike, so a
-    finite row whose norm passes the dtype's largest is still clipped to its threshold."""
+    finite row whose norm passes the dtype's largest is still clipped to its threshold. The norm reaches
+    the division through a barrier: XLA takes a quotient by a square root as a product with its reciprocal
+    square root, which a GPU rounds approximately, and that rewrite would drop the exact division."""
     scaled, exponent = _row_scaled(vector)
-    norm = jnp.sqrt(jnp.sum(jnp.square(scaled), axis=tuple(range(1, vector.ndim)), keepdims=True))
+    norm = lax.optimization_barrier(
+        jnp.sqrt(jnp.sum(jnp.square(scaled), axis=tuple(range(1, vector.ndim)), keepdims=True)))
     limit = power2(jnp.asarray(threshold, vector.dtype), -exponent)
     return vector * jnp.minimum(1.0, divided_exactly(limit, norm))
 
