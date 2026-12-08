@@ -56,12 +56,8 @@ CHECK1_SHARDS = {
         {'seeds': 8, 'per_task': 4},
     'test_the_templates_forked_documents_are_as_exact_as_each_alone_interpreted[turned]':
         {'seeds': 8, 'per_task': 4},
-    'test_the_templates_documents_adding_a_slot_are_as_exact_as_each_alone_interpreted[gated-delta]':
-        {'seeds': 8, 'per_task': 4},
     'test_the_templates_documents_adding_a_slot_are_as_exact_as_each_alone_interpreted[kimi-delta]':
         {'seeds': 8, 'per_task': 2},
-    'test_the_templates_documents_adding_a_slot_are_as_exact_as_each_alone_interpreted[mamba2-ssd]':
-        {'seeds': 8, 'per_task': 4},
     'test_the_templates_documents_adding_a_slot_are_as_exact_as_each_alone_interpreted[turned]':
         {'seeds': 8, 'per_task': 4},
 }
@@ -80,11 +76,12 @@ def explicit_row_axis_cases() -> list:
             for along_id, along in EXPLICIT_ROW_AXIS_ALONG]
 
 
-def forked_template_cases(test: str) -> list:
-    """`FORKED_TEMPLATE_FORMS` as `test`'s parameters, each marked from `CHECK1_SHARDS`."""
+def forked_template_cases(test: str, forms: tuple[str, ...] | None = None) -> list:
+    """`FORKED_TEMPLATE_FORMS` as `test`'s parameters, those named `forms` where given, each marked from
+    `CHECK1_SHARDS`."""
     return [pytest.param(hooks, id=ident,
                          marks=pytest.mark.check1_shards(**CHECK1_SHARDS[f'{test}[{ident}]']))
-            for ident, hooks in FORKED_TEMPLATE_FORMS]
+            for ident, hooks in FORKED_TEMPLATE_FORMS if forms is None or ident in forms]
 
 
 @pytest.mark.parametrize(('hooks', 'along'), explicit_row_axis_cases())
@@ -137,11 +134,15 @@ def test_the_templates_forked_documents_are_as_exact_as_each_alone_interpreted(h
 
 
 @pytest.mark.parametrize('hooks', forked_template_cases(
-    'test_the_templates_documents_adding_a_slot_are_as_exact_as_each_alone_interpreted'))
+    'test_the_templates_documents_adding_a_slot_are_as_exact_as_each_alone_interpreted',
+    forms=('kimi-delta', 'turned')))
 def test_the_templates_documents_adding_a_slot_are_as_exact_as_each_alone_interpreted(hooks):
     """The template's walks over a forked call whose documents each add a second table slot (`Chunk.adds`,
     `ADDS`): the forward's taking sums both slots (`table.Taking`), the reverse walk returns the memory's
     gradient to both (`table.Returning`, the given slots' sum; Kimi delta attention's and turned calls' taken
     memories, row 8284), interpreted off a GPU (`the_templates_forked_documents_are_as_exact_as_each_alone`),
-    each form of `FORKED_TEMPLATE_FORMS` its own check-1 site (`CHECK1_SHARDS`, row 14446)."""
+    each form its own check-1 site (`CHECK1_SHARDS`, row 14446). The slots' sum and return are the table's
+    alone, whose code turns on a call's turning and on no other form: Kimi delta attention holds them on the
+    unturned walks, a turned call on its own (`turned`); every form's slot reads and keeps are each form's
+    own forked documents' (`test_the_templates_forked_documents_are_as_exact_as_each_alone_interpreted`)."""
     the_templates_forked_documents_are_as_exact_as_each_alone(hooks, added=True)
