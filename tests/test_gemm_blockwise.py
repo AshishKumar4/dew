@@ -428,11 +428,6 @@ def _same_codes(converted, rounded):
                                   np.asarray(rounded)[number].view(np.uint32))
 
 
-def _swiglu(gate, up):
-    """A gated MLP's SwiGLU of its rounded gate and up, in fp32."""
-    return jax.nn.silu(gate.astype(jnp.float32)) * up.astype(jnp.float32)
-
-
 def test_a_dense_step_scaled_kernel_gradient_reads_no_group_sizes():
     """A blockwise FP8 recipe's kernel gradient (`grouped_quantized.MosaicStepScaledTgmm`) called dense, its
     256 rows two 128-row steps on an H100's derivation: its walk is the dense one its planner priced, its
