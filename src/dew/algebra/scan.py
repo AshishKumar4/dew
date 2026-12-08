@@ -1072,12 +1072,12 @@ def _chunk(form: linear_scan.Form, held: tuple, values_read: bool, base2: bool, 
 
 def _plain(name: str, left, right):
     """A chunk's products as the language's plain ones, `dot_general`s, as the trace `carry.split` derives
-    from takes them (`_chunk`): a mainloop's forms issue every product themselves (its roles); where none
-    issues it, the portable walk's, the split's evaluator takes the product at the precision this trace
-    states (`walks.evaluator`'s `float32_dot_general`), the portable math's (`_portable`): stated nowhere,
-    the walk's state products ran at JAX's configured precision, TF32 on an A100. `float32_matmul`
-    here traced a float64 run's product inside a protected span the language cannot read, and the split
-    refused the state it read (Kimi Linear's float64 truth)."""
+    from takes them (`_chunk`): a mainloop's forms issue every product themselves (its roles), and the
+    portable walk's issue theirs through the portable math (`_issued`); this trace's precision is the
+    portable math's (`_portable`), which a product no issuer takes is evaluated at (`walks.evaluator`'s
+    `float32_dot_general`): stated nowhere, the walk's state products ran at JAX's configured precision,
+    TF32 on an A100. `float32_matmul` here traced a float64 run's product inside a protected span the
+    language cannot read, and the split refused the state it read (Kimi Linear's float64 truth)."""
     del name
     from dew.nn.kernels import recurrence_algebra
 
