@@ -18,3 +18,17 @@ a quantizer's scale or a rate's gradient left the reference's by an ulp on a thi
 5277). It is entrywise (`dew.nn.programs.register_entrywise`), which the analyses of a program's entries
 read. Run eagerly it is one dispatch of its lowering, as JAX's own operations are: its software form run
 eagerly was a program for each of its operations (row 14078: 1,964 programs compiled for one eager loss)."""
+
+exactly_divided_p = core.Primitive("exactly_divided")
+"""A division its program asks the GPU's own divider to round to the nearest float (`divided_exactly`): the
+quotient XLA's division gives, its StableHLO division marked (`EXACTLY_DIVIDED`) so that its program
+compiles for a CUDA GPU with fp32 division rounded to nearest (`-nvptx-prec-divf32=2`,
+`templates.compiling.targeted`), where XLA:GPU's own is `div.full`, up to 2 ulps off. The mark rides the
+program's StableHLO, which a nested jit's cached trace, a derivative, a batching, a scan's body and a
+rematerialization each carry, as no flag a trace sets does. Its operands broadcast as a binary operation's
+do (`batching.defbroadcasting`), its tangent and transpose are its own divisions, and it is entrywise
+(`dew.nn.programs.register_entrywise`)."""
+
+EXACTLY_DIVIDED = "dew_exactly_divided"
+"""The frontend attribute marking a StableHLO division `exactly_divided_p` lowered to."""
+

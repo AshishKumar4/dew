@@ -20,7 +20,7 @@ import jax.numpy as jnp
 from jax.extend.mlir import ir
 from jax.extend.mlir.dialects import stablehlo
 
-from dew._devices import deviceless, xla_flag
+from dew._devices import backend_option, deviceless, xla_flag
 from dew.nn.kernels import generation, targets
 
 _log = logging.getLogger("dew.kernels")
@@ -500,12 +500,16 @@ def targeted(lowered: jax.stages.Lowered, options: jax.stages.CompilerOptions | 
     (`xla_gpu_require_complete_aot_autotune_results`; a miss fails as `Untuned`), the executable a device
     compile makes under the same key; one only read for its memory or text (a plan offline, a validation,
     a step compiled into a file, a probe) skips the autotuner (`xla_gpu_autotune_level` 0, its own key,
-    which no device's run reads) and keeps XLA's sorts as they fall back, its memory the same (a frontier
-    search's every probe and rung, 142 s to 99 s on armada, 11-02). A program holding a dot XLA's Triton
-    GEMM computes wrong on the compile's own target (`triton_wrong`) compiles its GEMMs on cuBLAS, on a
-    device or for one alike, read from the program and its device alone, opening no backend. A run's own
-    XLA_FLAGS setting keeps `options` as given. Every program compiled here takes it, a run's step and
-    every program it compiles ahead alike."""
+    which no device's run reads) and keeps XLA's sorts as they fall back, its memory the same. A program
+    holding a dot XLA's Triton GEMM computes wrong on the compile's own target (`triton_wrong`) compiles its
+    GEMMs on cuBLAS, on a device or for one alike, read from the program and its device alone, opening no
+    backend; one holding a division it asks the GPU to round to nearest (`exactly_divided`) compiles for a
+    CUDA GPU with fp32 division so (`EXACT_DIVISION`), the one compile an NVPTX option reaches (a TPU's LLVM
+    exits on one, row 12017). A run's own XLA_FLAGS setting keeps `options` as given. Every program compiled
+    here takes it, a run's step and every program it compiles ahead alike."""
+    from dew.nn.kernels.options import BACKEND_OPTIONS, merged
+    from dew.nn.programs import lowering_platform
+
     devices = target_devices(lowered)
     if devices is None:
         return options
@@ -513,6 +517,9 @@ def targeted(lowered: jax.stages.Lowered, options: jax.stages.CompilerOptions | 
     if (xla_flag("xla_gpu_enable_triton_gemm") is None
             and triton_wrong(lowered, generation.device_target(device))):
         options = {**(options or {}), "xla_gpu_enable_triton_gemm": False}
+    if (backend_option(EXACT_DIVISION[0]) is None and lowering_platform(device) == "cuda"
+            and exactly_divided(lowered)):
+        options = merged(options, {BACKEND_OPTIONS: "=".join(EXACT_DIVISION)})
     if offline(devices):
         return options if xla_flag("xla_gpu_autotune_level") is not None else {
             **(options or {}), "xla_gpu_autotune_level": 0}
@@ -522,6 +529,21 @@ def targeted(lowered: jax.stages.Lowered, options: jax.stages.CompilerOptions | 
         return {**(options or {}), "xla_gpu_experimental_autotune_cache_mode": AUTOTUNE_CACHE_READ,
                 "xla_gpu_require_complete_aot_autotune_results": True}
     return options
+
+
+EXACT_DIVISION = ("-nvptx-prec-divf32", "2")
+"""The NVPTX backend option and value that round XLA:GPU's fp32 division to the nearest float (`div.rn`,
+xla/service/gpu/llvm_gpu_backend/nvptx_backend.cc), where its own is `div.full`, up to 2 ulps off."""
+
+
+def exactly_divided(lowered: jax.stages.Lowered) -> bool:
+    """Whether `lowered` holds a division it asks a GPU to round to nearest
+    (`dew.nn.division.divided_exactly`: its StableHLO division marked `EXACTLY_DIVIDED`), at any depth."""
+    from dew.nn.division_primitive import EXACTLY_DIVIDED
+    from dew.nn.kernels.lowered import frontend_attributes
+
+    return any_op(lowered, lambda op: op.name == "stablehlo.divide"
+                  and EXACTLY_DIVIDED in frontend_attributes(op))
 
 
 def triton_wrong(lowered: jax.stages.Lowered, target: targets.GpuTarget) -> bool:
