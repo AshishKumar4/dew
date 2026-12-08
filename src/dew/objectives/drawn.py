@@ -29,12 +29,11 @@ def drawing() -> Iterator[None]:
     `start_compiling`): on a GPU, JAX's threefry draws as rolled loops over their rounds
     (`jax_threefry_rolled_lowering`, Dew's JAX build's from post100), in place of each draw's twenty rounds
     unrolled. The draws are the same bits; the program is what an init is, a draw for nearly every leaf, and
-    unrolled it is mostly hash arithmetic whose code generation is its compile: a 142M DiT's start compiled
-    on a GH200 in 23.8 s, 4.9 s rolled, and placed its state in 26.7 s where it now takes 7.6 s (a 4x1024
-    MoE decoder's, 26.5 s and 5.4 s; placed in 41.5 s and 20.2 s; M-MC-13, row 6740).
+    unrolled it is mostly hash arithmetic whose code generation is its compile, which rolled draws cut
+    several times over, and the state's placement with it (row 6740).
     Rolled, a draw's rounds no longer fuse into the leaf it makes, which costs one round's state a leaf,
-    partitioned as the leaf is (a 1 GB draw over eight GPUs held one shard of temporaries, and no
-    collective, where JAX's threefry kernel, unpartitioned, held 6.44 GB). The setting is in JAX's trace
+    partitioned as the leaf is: one shard of temporaries a device and no collective, where JAX's threefry
+    kernel, unpartitioned, holds the whole draw's. The setting is in JAX's trace
     context and jit key, so every site of the program enters it alike; a step, whose draws fuse into what
     reads them, keeps JAX's default.
     Within it the draw's forward is a fresh draw's (`fresh_draw`), as its trace and its init's are."""
@@ -159,8 +158,8 @@ def traced_draw[Tree, Built, Rest, Picked](function: Callable[[Tree, jax.Array],
                                            key: jax.Array, parts: Parts[Built, Rest, Picked],
                                            kept: Hashable | None = None) -> TracedDraw[Tree, Built, Rest]:
     """`function(held, key)` traced once (`TracedDraw`): the one trace a fresh state's start reads
-    (`dew.training.distributed.start_build`, `placed_start`) and an eager draw runs (`drawn_once`). A 4B
-    decoder's init traced twice took 41 and 36 s on a B200 host before its first step. Where `kept` states
+    (`dew.training.distributed.start_build`, `placed_start`) and an eager draw runs (`drawn_once`), as a
+    large decoder's init traced twice cost tens of seconds before its first step. Where `kept` states
     what it traces from beside its arguments, the trace its equal made under the same context
     (`held_context`) over arguments of the same paths and shapes in this process is read
     (`dew._cache.holding`, `held_signature`): a trainer's refit traces its start once (PF03)."""

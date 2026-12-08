@@ -291,8 +291,9 @@ def _muon_groups(learning_rate, weight_decay=0.0, adam_weight_decay=None, *, ns_
     NorMuon's neuron-wise normalization of the orthogonal update at that second-moment decay
     (`scale_by_neuron_norm`).
 
-    Its Newton-Schulz runs once an update, whatever its microbatches, so an update that accumulates more of
-    them amortizes that work over more tokens (rows 2637, 2685, 2752; `ns_operands` holds each precision's)."""
+    Its Newton-Schulz runs once an update, whatever its microbatches, so an update that accumulates more
+    of them amortizes that work over more tokens (rows 2637, 2685, 2752; `ns_operands` holds each
+    precision's)."""
     def labels(params):
         return jax.tree.map(lambda numbers: "adam" if numbers is None else "muon",
                             muon_weight_dimension_numbers(params), is_leaf=muon_leaf)

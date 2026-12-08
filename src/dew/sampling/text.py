@@ -114,7 +114,6 @@ ArrayT = TypeVar("ArrayT", bound=jax.Array | np.ndarray, default=jax.Array, cova
 Components = tuple[tuple[LogitsTransform, ...], decoding.Finishing, Strategy]
 
 
-
 # Transformers' `_get_logits_processor` order, by its own control names: the
 # processors, then the sampling warpers. Presence and frequency penalties are
 # vLLM's (and OpenAI's) and sit beside the repetition penalty, where vLLM
@@ -1075,8 +1074,6 @@ def _checked(model: nn.Module, params: Variables, inputs: ModelInputs, keys: jax
 
     return checkify.checkify(run, errors=checkify.user_checks)(
         params, inputs, keys, budget, transforms, stopping, strategy, progress)
-
-
 
 
 _DEFAULT_SAMPLING = Sampling()

@@ -152,7 +152,6 @@ class TunedAutoEncoder(AutoEncoder):
                         "call's variables hold, not by a fixed normalization")
 
 
-
 class PatchDiscriminator(nn.Module):
     """pix2pix's PatchGAN, written as taming-transformers' `NLayerDiscriminator`, which REPA-E copies.
 
