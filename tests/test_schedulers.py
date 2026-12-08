@@ -28,7 +28,7 @@ from dew.diffusion import (
     VPredictionTransform,
 )
 from dew.diffusion.schedules import CosineGeneralNoiseScheduler, DiscreteNoiseScheduler
-from tools.weighting_reference import RECORDED, closed_form, label_of, table_inputs
+from tools.weighting_reference import RECORDED, TABLES, closed_form, label_of, table_inputs
 
 # Timesteps ascending from low to high noise, in each schedule's own domain:
 # an index into the beta table for the discrete schedules, [0, 1] for the
