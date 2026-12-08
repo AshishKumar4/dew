@@ -1,15 +1,8 @@
-"""A launch's work by emission (row 5895): its kernel body's jaxpr, each equation priced in Dew's units
-(`cost.Work`) as each of a program's warpgroups runs it, its roles' branches resolved by its warpgroup's index
-(`handoffs.Schedule.run`'s conditionals and switch on `lax.axis_index`), an equation its lowering drops (a
-pure one nothing reads, `_emitted_equations`) none. A loop of trips its jaxpr states (`scan`) counts each
-trip as it runs, where it stands. The outermost loop whose trips its data decides (`while`) and that runs its
-walk's steps (`derivative_kinds.WalkStep` marks, `mosaic.stepped`) counts one step of its walk
-(`Emitted.stepped`), a trip's work over the steps the trip runs, which the launch's statement of its walk's
-steps multiplies; any other such loop its body once. A tensor-core product counts its logical operands'
-shapes (its refs' transforms applied), by its operands' precision; an exponential, a conversion and each
-other operation of the CUDA cores its output's elements; a copy between memories its bytes, in device memory
-and in shared memory. A primitive no rule here prices raises (`Unpriced`): the count states every
-instruction a kernel emits."""
+"""A launch's work by emission: its kernel body's jaxpr, each equation priced in `cost.Work` per warpgroup,
+roles' branches resolved by warpgroup index, an equation its lowering drops (`_emitted_equations`) none. A
+stated-trip loop counts each trip; the outermost data-decided loop stepping its walk one step
+(`Emitted.stepped`), which the launch's stated steps multiply; any other such loop its body once. A
+primitive no rule here prices raises (`Unpriced`): the count states every instruction."""
 
 import collections
 import concurrent.futures
@@ -95,10 +88,8 @@ class Unpriced(ValueError):
 def priced(jaxpr: jax_core.Jaxpr, forms: Mapping | None) -> bool:
     """Whether `emitted` prices every operation of `jaxpr`, a hook's as its launch's body runs it, its
     special functions in the launch's `forms` (`forms_of` its family's compiler parameters): what admits a
-    hook to a launch whose cost its body's count states (`hooks.lowers`), so no launch admits an operation its
-    count then refuses (the review of Train 1517: an epilogue's `tan`) or leaves unpriced (Train 1520's
-    review, F4: an fp32 `sin` a GEMM's accurate forms state none of, which no forms counted as an
-    exponential)."""
+    hook to a launch whose cost its body's count states (`hooks.lowers`), so no launch admits an operation
+    its count then refuses or leaves unpriced."""
     try:
         counted = emitted(jaxpr, 1, None, forms=forms)
     except Unpriced:
@@ -112,22 +103,17 @@ def emitted(body: jax_core.Jaxpr, warpgroups: int, axis: str | None, *, device: 
             forms: Mapping | None = None, issued: float = 1.0,
             cluster: Mapping[str, int] = MappingProxyType({}),
             segments: tuple[float, ...] | None = None, threads: int = resources.THREADS) -> Emitted:
-    """`body`, a kernel's jaxpr (its `mpmd_map`'s or its `pallas_call`'s), as each of a program's
-    `warpgroups` warpgroups along `axis` runs it (`Emitted`; a program of one, no axis, a TPU's or an
-    mma.sync family's). Its operands at the indices `device` are refs in device memory, each read and write
-    of them its bytes' device traffic (a Triton launch's blocks, which its loads and stores move: the decode
-    merge's, `merged._channel_block`). Its special functions in `forms` where given (a Mosaic GPU kernel's,
-    `forms_of`), else one MUFU an element each (`operation_work`). A wait on a barrier no landing of its own
-    answers waits for what another warpgroup or an earlier trip of a loop lands on it (a producer's copies, a
-    pipelined walk's next step's, `_Arrivals`), its roles counted again where a first count found any (row
-    4123). The work a consumer's share issues only where it meets its group's rows (`derivative_kinds.Issued`)
-    counts at `issued`, the share of its steps whose share does (`Stated.issued`'s, `_Counting.cond`). A
-    program of a `cluster` (its CTAs along each of its axes, a core map's) counts each CTA's warpgroups at
-    its place in the cluster, its roles the cluster's (`Emitted.ctas`): what one CTA alone issues (a pair's
-    leader's products) counted once, what each issues (its rows' finish) each's (row 14275). A walking
-    warpgroup's loops step at the `segments` of its walk's steps it states (`Stated.segments`, an equal run of
-    its loops a segment), their mean where None; segments its loops do not divide into are refused
-    (`ValueError`). A role's body runs over `threads` threads: a warpgroup's, a Triton program's warps'."""
+    """`body`, a kernel's jaxpr, as each of a program's `warpgroups` warpgroups along `axis` runs it
+    (`Emitted`). Operands at indices `device` are device-memory refs, each read and write its bytes' device
+    traffic; special functions in `forms` where given (`forms_of`), else one MUFU an element each. A barrier
+    wait no landing of its own answers waits for another warpgroup's or an earlier loop trip's landing, its
+    roles recounted where a first count found any. Work a consumer's share issues only where it meets its
+    group's rows (`derivative_kinds.Issued`) counts at `issued`, the share of its steps whose share does
+    (`Stated.issued`). A `cluster` program (CTAs along each axis) counts each CTA's warpgroups at its place
+    in it, its roles the cluster's (`Emitted.ctas`): what one CTA alone issues counted once, what each issues
+    each's. A walking warpgroup's loops step at its stated `segments` of its walk's steps (`Stated.segments`,
+    an equal run of its loops a segment), their mean where None; segments its loops do not divide into raise
+    `ValueError`. A role's body runs over `threads` threads: a warpgroup's, a Triton program's warps'."""
     values = [_DEVICE if at in device else _barrier(var) or _buffer(var, at)
               for at, var in enumerate(body.invars)]
     kernel = forms in KERNEL_FORMS.values()
@@ -166,7 +152,7 @@ _DEVICE = object()
 
 @dataclasses.dataclass(frozen=True)
 class _Barrier:
-    """A barrier array a kernel allocates (an operand of its own or its scope's, `run_scoped`), as every
+    """A barrier array a kernel allocates (its own operand or its scope's, `run_scoped`), as every
     warpgroup's count holds it: one allocation however each role's branch names it, so what one warpgroup
     lands on it another's wait reads (`_Arrivals`)."""
 
@@ -193,9 +179,9 @@ class _Buffer:
 
 
 def _buffer(var: jax_core.Var, at: int) -> _Buffer | None:
-    """`var` at `at` as a count holds it where it is a ref of data (`_Buffer`): a GPU's in its device memory,
-    a TPU core's in its HBM or its scalar memory, as its call places it; None for any other (a semaphore's, a
-    barrier's, a value)."""
+    """`var` at `at` as a count holds it where it is a ref of data (`_Buffer`): a GPU's in device memory,
+    a TPU core's in HBM or scalar memory, as its call places it; None for any other (a semaphore's,
+    a barrier's, a value)."""
     inner = var.aval.inner_aval if isinstance(var.aval, state_types.AbstractRef) else None
     held = isinstance(inner, jax_core.ShapedArray) and not jnp.issubdtype(inner.dtype, jax.dtypes.extended)
     return _Buffer(at) if held else None
@@ -214,12 +200,9 @@ def _barrier(var: jax_core.Var) -> _Barrier | None:
 
 class _Arrivals:
     """What a loop's trips land on each barrier a kernel allocates (`_Barrier`) that their count never waits
-    on: a producer warpgroup's copies, a pipelined walk's next step's, collected as a count of the kernel's
-    roles runs (`left`); and read as the next count prices a wait no landing of its own answers
-    (`arriving`): its paths, each one no other outlasts (`Work.__add__`). What lands outside a loop's trip
-    arrives for none, its wait a round trip as before: a program's one load onto a barrier of one slot held a
-    walk's whole path to one stage, and a scan's trips, counted in one count, chained their copies into one
-    arrival (a gated delta net's states launch and KDA's weighted one priced well past their times)."""
+    on, collected as a count of the kernel's roles runs (`left`); and read as the next count prices a wait
+    no landing of its own answers (`arriving`): its paths, each one no other outlasts (`Work.__add__`). What
+    lands outside a loop's trip arrives for none, its wait a round trip."""
 
     def __init__(self):
         self.landed: dict[tuple[_Barrier | _Groups, jax_core.Jaxpr | None], tuple[Chain, ...]] = {}
@@ -252,13 +235,11 @@ class _Arrivals:
 
 @dataclasses.dataclass(frozen=True)
 class _Shared:
-    """What every count of one body shares (`emitted`, each warpgroup's and each region's within it): its
-    special functions' forms (`forms_of`), what lands on its barriers (`_Arrivals`), its integers'
-    residues (`congruent`), the share of a walk's steps whose
-    consumer's share issues its products (`Stated.issued`'s, `_Counting.cond`), each expanded equation's
-    expansion as first traced (`_Counting.expanded`), the buffers its accesses take (`Emitted.touched`),
-    and the cluster its program is (each axis's CTAs, `emitted`'s: a multicast load's sharers,
-    `transfer_work.multicast`)."""
+    """What every count of one body (`emitted`, each warpgroup's and region's within it) shares: its special
+    functions' forms (`forms_of`), barrier arrivals (`_Arrivals`), integer residues (`congruent`), the share
+    of a walk's steps whose consumer's share issues its products (`Stated.issued`'s, `_Counting.cond`), each
+    expanded equation's first-traced expansion (`_Counting.expanded`), accessed buffers (`Emitted.touched`),
+    and `emitted`'s cluster (each axis's CTAs: a multicast load's sharers, `transfer_work.multicast`)."""
 
     forms: Mapping | None
     arrivals: _Arrivals
@@ -311,7 +292,7 @@ class _Numbering:
     def operation(self, equation, given: Sequence["Number"]) -> int:
         """A static equation's number: its primitive, its parameters' structural key (`terms.parameter_key`)
         and its operands' numbers, as the compile's CSE keys it; a constant where its operands are, which
-        the compile folds (an A100's SASS of a helper's work on a literal: none, row 15676)."""
+        the compile folds."""
         # The algebra reads this module's counts as it is imported (`expanded`).
         from dew.algebra import terms
 
@@ -335,7 +316,7 @@ TRITON_FORMS: Mapping = {**{function: Work(exponentials=1) for function in APPRO
                          correctly_rounded_divide_p: IEEE_DIVISION}
 """A Pallas Triton kernel's forms (`forms_of`): each special function one exponential an element, as a
 kernel of no measured forms; a correctly rounded fp32 division its native `div.rn.f32`
-(`division.triton_lowerings`, `IEEE_DIVISION`; row 12886)."""
+(`division.triton_lowerings`, `IEEE_DIVISION`)."""
 _FORMS_BY_KIND: Mapping = {**KERNEL_FORMS, "triton": TRITON_FORMS}
 """Each kernel forms table by its kind (`forms_of`'s), the name a count's key reads it by (`_count_key`)."""
 
@@ -348,9 +329,8 @@ _COPIES = frozenset({gpu.copy_gmem_to_smem_p, gpu.copy_smem_to_gmem_p})
 
 _ALIASES = frozenset({pjit.reshard_p, jax_core.pvary_p, jax_core.reduced_vary_cast_p,
                       lax.optimization_barrier_p})
-"""What hands back its operands' own registers, each output its operand's (a type cast along manual mesh axes,
-a reshard of a manual value, a barrier that orders and keeps its values): a live set holds one array for
-both (`_Counting.run`; row 14187: a forward's scores and their reshard read as two 64-register arrays)."""
+"""Primitives that hand back their operands' own registers, each output its operand's: a live set holds one
+array for both (`_Counting.run`)."""
 
 _CONTROLS = frozenset({gpu.barrier_wait_p, gpu.barrier_arrive_p, gpu.barrier_arrive_and_wait_p,
                        gpu.wgmma_wait_p, gpu.wgmma_accumulator_deref_p, gpu.wgmma_accumulator_store_p,
@@ -377,10 +357,9 @@ def _unread(work: Work) -> Work:
 def _folded(equation, operands: list) -> list:
     """`equation` over its concrete integer and boolean scalar operands, each admitted at its atom's dtype
     (`programs.admitted`), as its primitive computes it on the GPU (`programs.scalar_folded`): a width's wrap,
-    a quotient's truncation and a remainder's sign the program's own; unknown where it computes none, a
-    quotient or remainder by zero or of the least integer by -1 among them, which the GPU leaves undefined
-    (LLVM's `sdiv` and `srem`, which Mosaic GPU's integer division lowers to), and where Mosaic GPU types it
-    otherwise than XLA (`_typed_alike`)."""
+    a quotient's truncation and a remainder's sign the program's own; unknown where it computes none, for a
+    quotient or remainder by zero or of the least integer by -1, undefined in LLVM's `sdiv` and `srem`
+    (Mosaic GPU's integer division), and where Mosaic GPU types it otherwise than XLA (`_typed_alike`)."""
     if not _typed_alike(equation):
         return [None]
     if equation.primitive in (lax.div_p, lax.rem_p) and _undefined(*operands):
@@ -399,19 +378,18 @@ operand's width (base review bb25f261d F1)."""
 
 def _typed_alike(equation) -> bool:
     """Whether `equation`'s operands hold one type and it states no output dtype apart from it: where Mosaic
-    GPU's lowerings compute it as XLA does. Mosaic GPU types any other by rules of its own (Lane at its first
-    operand's type whatever dtype it states, a weak literal materialized at its partner's), which the fold
-    declines rather than restates (base reviews 117cc9088 F2 and 7e470364e F1-F3)."""
+    GPU's lowerings compute it as XLA does. Mosaic GPU types any other by rules of its own, which the fold
+    declines rather than restates."""
     types = {np.dtype(atom.aval.dtype) for atom in equation.invars}
     stated = equation.params.get("out_dtype")
     return len(types) <= 1 and (stated is None or {np.dtype(stated)} == types)
 
 
 def _undefined(dividend: np.generic | np.ndarray, divisor: np.generic | np.ndarray) -> bool:
-    """Whether an integer quotient or remainder is undefined where a Mosaic GPU kernel computes it, its
-    division lowered to MLIR's `divsi` and `remsi` (LLVM's `sdiv` and `srem`) or `divui` and `remui`: by
-    zero, or a signed least integer by -1. The host's XLA guards both and defines them
-    (`programs.scalar_folded` folds them its way), so a kernel's fold refuses them here."""
+    """Whether an integer quotient or remainder is undefined in a Mosaic GPU kernel, whose division
+    lowers to MLIR's `divsi` and `remsi` (LLVM's `sdiv` and `srem`) or `divui` and `remui`: by zero, or a
+    signed least integer by -1. The host's XLA guards and defines both (`programs.scalar_folded` folds them
+    its way), so a kernel's fold refuses them here."""
     if divisor == 0:
         return True
     return divisor == -1 and dividend == jnp.iinfo(dividend.dtype).min
@@ -429,15 +407,11 @@ def _bytes(aval) -> int:
 
 
 def _in_place(equation, dying: set, words: Callable, laid: Mapping) -> int:
-    """The registers `equation`'s outputs take of operands it reads for the last time (`dying`), which its
-    lowering writes in place: an element-wise operation's output an operand's of its shape, a register at a
-    time as Mosaic GPU's fragmented arrays compute it (each register read before its own is written, so a
-    chain of them holds one array, row 14187: a forward's scaled logits and their centred copy, 128
-    registers a thread each at 64 x 256, read as both held); an mma.sync product's its accumulator's (row
-    14187: an sm80 d128 forward's scores product read beside its accumulator); a layout cast's where its
-    operand already holds the layout (`laid`: `to_layout` returns its fragments; a relayout, a
-    transposition's shuffles, holds both while it moves them); a warpgroup accumulator's read its ref's own
-    registers (`wgmma_accumulator_deref`: the fragments its products wrote, handed back)."""
+    """The registers `equation`'s outputs take of operands it last reads (`dying`), written in place by its
+    lowering: an element-wise output an operand's of its shape (fragmented arrays compute it a register at a
+    time, each read before its own is written); an mma.sync product its accumulator's; a layout cast's where
+    its operand already holds the layout (`laid`: `to_layout` returns its fragments; a relayout holds both);
+    a warpgroup accumulator's read its ref's own (`wgmma_accumulator_deref`: its products' fragments)."""
     primitive = equation.primitive
     last = [atom for atom in equation.invars if isinstance(atom, jax_core.Var) and atom in dying]
     if primitive is gpu.wgmma_accumulator_deref_p:
@@ -449,7 +423,7 @@ def _in_place(equation, dying: set, words: Callable, laid: Mapping) -> int:
         return words(accumulator) if accumulator in last else 0
     if primitive is gpu_core.layout_cast_p:
         # A cast to the layout its operand already holds is the operand (`to_layout` returns its fragments);
-        # a relayout (a transposition's shuffles) holds both while it moves them.
+        # a relayout holds both while it moves them.
         (operand,), (output,) = equation.invars, equation.outvars
         layout = laid.get(output)
         same = layout is not None and isinstance(operand, jax_core.Var) and laid.get(operand) == layout
@@ -473,12 +447,11 @@ class _View(NamedTuple):
 
 
 def _view(ref: state_types.AbstractRef, transforms, residue: Callable) -> _View | None:
-    """The view `transforms` (their leaves atoms) take of a device buffer `ref` (its own shape row-major, a
-    kernel's operand): each index a slice keeps its axis (its size, its stride the buffer's times its step)
-    and a scalar drops it; its origin each index's start times its stride, whose residues each start's
-    (`residue`: an atom's `(offset, step)`, `congruences`) give its byte offsets within a sector. None for
-    any other transform (a gather's array index, a reshape, a bitcast), whose lanes' places no rule here
-    reads."""
+    """The view `transforms` (their leaves atoms) take of a device buffer `ref` (its own shape row-major):
+    each index a slice keeps its axis (its size, its stride the buffer's times its step) and a scalar drops
+    it; its origin each index's start times its stride, whose residues each start's (`residue`: an atom's
+    `(offset, step)`, `congruences`) give its byte offsets within a sector. None for any other transform,
+    whose lanes' places no rule here reads."""
     inner = ref.inner_aval
     assert isinstance(inner, jax_core.ShapedArray), inner
     shape = tuple(inner.shape)
@@ -539,9 +512,8 @@ def _logical(aval, tree, leaves: Sequence) -> tuple[int, ...]:
 def _product(equation) -> Work:
     """A tensor-core product's work, `2 m n k` in its operands' mode (`_shape`), and a warpgroup product's
     instructions (`wgmma`: 64 rows, at most 256 columns and 32 bytes of its depth each, PTX ISA's
-    `wgmma.mma_async` shapes), each of its warpgroup's warps issuing each (`Work.control`: M-NA-41's executed
-    SASS, 16 HGMMAs a warp a step of a 64 by 128 tile at width 128, as counted); a `tcgen05.mma`'s, one
-    thread's, unmeasured."""
+    `wgmma.mma_async` shapes), each of its warpgroup's warps issuing each (`Work.control`);
+    a `tcgen05.mma`'s, one thread's."""
     m, n, k = _shape(equation)
     dtype = equation.invars[1].aval.dtype
     work = _tensor(dtype, 2 * m * n * k)
@@ -553,9 +525,9 @@ def _product(equation) -> Work:
 
 def _mma(acc, lhs, rows: int | None) -> Work:
     """An mma.sync product's work (`plgpu.mma`), `2 m n k` in its operands' mode, and its warps' instructions
-    (`Work.control`): an `mma.sync` a 16 by 8 tile of 32 bytes of its depth, 8 of fp64's (Mosaic GPU's
-    `k_tile`: m16n8k16 for 16-bit operands), each issued by a warp's 32 threads; where it is bounded by
-    `rows` it holds, its 16-row blocks before them alone, every one where the bound is unknown."""
+    (`Work.control`): an `mma.sync` per 16 by 8 tile per 32 bytes of its depth (8 of fp64's; Mosaic GPU's
+    `k_tile`), each issued by a warp's 32 threads; where bounded by `rows`, only its 16-row blocks before
+    them, every one where the bound is unknown."""
     (m, n), k, dtype = acc.shape, lhs.shape[1], jnp.dtype(lhs.dtype)
     if rows is not None:
         m = min(m, max(0, -(-int(rows) // 16) * 16))
@@ -604,11 +576,10 @@ def _transforms(equation) -> tuple[dict, dict]:
 
 def _called(equation, control: multiprocessor.Control, picked: Callable[[Sequence], bool]) -> float:
     """A warpgroup product's call's instructions a warp past its own (`Control.product`) and its tensor
-    instructions (`_product`): each operand it reads from shared memory (a ref; a register operand none) its
-    step to each of the call's further instructions (`Control.advance`) and, where a ring's slot a walk's
-    counter picks holds it (`picked` of its transforms' leaves), its descriptor formed (`Control.descriptor`;
-    one a walk holds whole is formed once, outside its loop); a call 256 columns wide its assembler's no-ops
-    (`Control.wide`)."""
+    instructions (`_product`): each shared-memory operand (a ref) its step to each of the call's further
+    instructions (`Control.advance`) and, where a ring's slot a walk's counter picks holds it (`picked`
+    of its transforms' leaves), its descriptor formed (`Control.descriptor`; one a walk holds whole is
+    formed once, outside its loop); a call 256 columns wide its assembler's no-ops (`Control.wide`)."""
     _, n, k = _shape(equation)
     _, split = _transforms(equation)
     dtype = equation.invars[1].aval.dtype
@@ -623,9 +594,9 @@ def _called(equation, control: multiprocessor.Control, picked: Callable[[Sequenc
 
 
 def _copied(equation) -> int:
-    """A copy's bytes between memories: its shared-memory side's, as its transforms slice it (a ring's slot,
-    a tile's rows), the operands after its source and destination its barrier (`has_barrier`), then its
-    source's and its destination's transforms' leaves."""
+    """A copy's bytes between memories: its shared-memory side's, as its transforms slice it; the operands
+    after its source and destination are its barrier (`has_barrier`), then its source's and its destination's
+    transforms' leaves."""
     params, avals = equation.params, [variable.aval for variable in equation.invars]
     at = 2 + bool(params.get("has_barrier"))
     sources = params["src_transforms_treedef"].num_leaves
@@ -726,15 +697,15 @@ class _Counting:
         # whose copies' reads count none (`Work.device_reads`, a bound on a launch's rereads).
         self.guaranteed = guaranteed
         # Static work inside a loop, by its site: computed once outside every loop, as the compiler hoists
-        # it, whichever trip or arm of whichever trial reaches it (`hoist`, row 12767), so every count within
-        # that loop shares it; a conditional's arm outside every loop hoists into its own, its arm's (the
-        # review of lane/toolkit 55ba7911d). A site is its call path, the equations being counted within
-        # (`sites`) and its own, so a cached body's two calls are two sites.
+        # it, whichever trip or arm of whichever trial reaches it (`hoist`), so every count within that loop
+        # shares it; a conditional's arm outside every loop hoists into its own, its arm's. A site is its
+        # call path, the equations being counted within (`sites`) and its own, so a cached body's two calls
+        # are two sites.
         self.hoisted = {} if hoisted is None else hoisted
-        # The value numbers of the static work it counted (`hoist`): an equation computing one again, the
-        # same operation of the same static values (a helper's second call on them, nested or inline), as
-        # the compile computes once (A100 SASS, row 15676), where every count it dominates shares it (a
-        # loop's trips, a call's body; a conditional's arm outside every loop its own).
+        # Value numbers of the static work it counted (`hoist`): an equation computing one again (the same
+        # operation of the same static values) counts once, as the compile computes it once (row 15676);
+        # every count it dominates shares it (a loop's trips, a call's body; a conditional's arm outside
+        # every loop its own).
         self.numbered = set() if numbered is None else numbered
         self.sites = list(sites)
         # The warp of its warpgroup whose 32 lanes run its body where a warp mesh's role runs it
@@ -789,11 +760,10 @@ class _Counting:
 
     def waited(self, equation, values: list) -> None:
         """A wait the warpgroup's path runs through: products drained (`wgmma_wait`, the oldest past the `n`
-        it lets fly), a barrier's phase (its committed products, its copies; else what another warpgroup or
-        an earlier trip lands on it, `_Arrivals`; else another warpgroup's arrival, a round trip); what lands
-        on a barrier recorded as it is committed or copied to it, by its allocation (`_Barrier`, `values`'s).
-        A product waited a trip after it issued (a pipelined walk's) waits no path here: its trip's work hid
-        it."""
+        it lets fly), or a barrier's phase (its committed products and copies; else what another warpgroup
+        or an earlier trip lands on it, `_Arrivals`; else another warpgroup's arrival, a round trip). What
+        lands on a barrier is recorded at commit or copy, by its allocation (`_Barrier`, `values`'s). A
+        product waited a trip after it issued waits no path here: its trip's work hid it."""
 
         def barrier(at: int):
             return values[at] if isinstance(values[at], _Barrier) else equation.invars[at]
@@ -842,11 +812,10 @@ class _Counting:
     def committed(self, committed: list[tuple[Chain, Work | None]], tails: list[dict] | None,
                   taken: Callable) -> None:
         """A conditional's arms' cp.async groups (`committed`: each committing arm's, with its work since its
-        commit) its warpgroup's past it (a walk's refill under `pl.when`), so a wait after it drains them: one
-        arm's with its work past it, several arms' the most bytes through the shallowest ring with none
-        (which arm ran, none tells). Each group in flight before it credited its arms' work only where they
-        are a share's (`_ISSUED`, `tails` each arm's), its walk's expected work (`taken`); where its data
-        decides, none of it, as an arm a copy outlasts may be the one that ran."""
+        commit) its warpgroup's past it, so a wait after it drains them: one arm's with its work past it,
+        several arms' the most bytes through the shallowest ring with none. Each group in flight before it
+        credited its arms' work only where they are a share's (`_ISSUED`, `tails` each arm's), its walk's
+        expected work (`taken`); where its data decides, none, as an arm a copy outlasts may have run."""
         groups = self.groups
         if tails is not None:
             self.tails = {held: taken([each.get(held, work) for each in tails])
@@ -865,12 +834,11 @@ class _Counting:
                 for held, chain in self.landing.items()}
 
     def exposed(self, groups: _Groups, landed: Chain) -> Chain:
-        """`landed`, the copies of `groups` in flight, waited past the work issued since their commit
-        (`tails`): a one-slot ring's copies run under its products, adds and issue (a walk refilling its one
-        slot as its step releases its last stream, before the step's last products, `rings.ReleasedSlots`),
-        so they wait out only what their latency outlasts that work's tensor and issue seconds by
-        (`Chain.exposed`; one warpgroup's work, which its block's others' adds to). Whole where nothing was
-        issued since, or the part measured no copy's latency; a ring's as they are."""
+        """`landed` (copies of `groups` in flight) waited past the work issued since their commit (`tails`):
+        a one-slot ring's copies run under its products, adds and issue (its slot refilled before the step's
+        last products, `rings.ReleasedSlots`), so they wait out only their latency's excess over that work's
+        tensor and issue seconds (`Chain.exposed`; one warpgroup's work plus its block's others' adds). Whole
+        where nothing was issued since or the part measured no copy's latency; a ring's as they are."""
         tail, target = self.tails.pop(groups, None), generation.gpu_target()
         if tail is None or not landed.whole_copies or target.copy_latency is None:
             return landed
@@ -884,10 +852,9 @@ class _Counting:
     def drained(self, pending: int) -> None:
         """A wait for the thread's cp.async groups but the latest `pending` (`plgpu.wait_gmem_to_smem`, or
         `gathered.WaitGroup` where a walk's consumers meet past it): where none stays pending, every group
-        this count committed (a ring's slots ahead, or its one slot's copy waited whole), else what an earlier
-        trip of its walk left in flight, none where nothing is (a wait closing a walk's scope past its drain).
+        this count committed, else what an earlier trip of its walk left in flight, none where nothing is.
         Where some stay, none priced and the ledger cleared: one merged landing tells a prefetching walk's
-        `pending` newest groups from the rest by nothing (row 4123's walks unpriced as before)."""
+        `pending` newest groups from the rest by nothing."""
         groups = self.groups
         landed = self.landing.pop(groups, None)
         if pending:
@@ -923,13 +890,12 @@ class _Counting:
     def run(self, jaxpr: jax_core.Jaxpr, values: list, constants: Sequence = (),
             static: Sequence[Number] = (), constant_static: Sequence[Number] = (),
             used: Sequence[bool] | None = None) -> list:
-        """Count `jaxpr` given its inputs' concrete `values` (None where unknown) and which of them are
-        `static` (none where not given), and its constants' (`constvars`) where its caller binds them (a
-        scoped body's, `run_scoped`'s operands, `constant_static` theirs); its outputs' concrete values, and
-        which of them are static (`returned`). A value is static where the program's own constants alone
-        decide it (`_static`), whatever the count holds of it: a trip's place the count holds concretely is
-        none (`ranges.Place`). Its outputs `used` (each where None) alone are read past it: what reaches none
-        of them its lowering drops, as a call inlined into its caller drops what the caller reads none of."""
+        """Count `jaxpr` given its inputs' concrete `values` (None where unknown), which are `static` (none
+        where not given), and its constants' (`constvars`) where its caller binds them (a scoped body's,
+        `run_scoped`'s operands, `constant_static` theirs); its outputs' concrete values and which are static
+        (`returned`). A value is static where the program's own constants alone decide it (`_static`),
+        whatever the count holds of it: a trip's place the count holds concretely is none (`ranges.Place`).
+        Only outputs `used` (each where None) are read past it: its lowering drops what reaches none."""
         held = dict(zip(jaxpr.invars, values, strict=True))
         if constants:
             held.update(zip(jaxpr.constvars, constants, strict=True))
@@ -937,7 +903,7 @@ class _Counting:
 
         def read(atom):
             if isinstance(atom, jax_core.Literal):
-                # A literal's value is a host array (`literals.TypedNdArray`), a scalar's of no dimension,
+                # A literal's value is a host array (`literals.TypedNdArray`), 0-d for a scalar,
                 # held at its own dtype as the program computes with it.
                 return np.asarray(atom.val)[()] if np.ndim(atom.val) == 0 else atom.val
             return held.get(atom)
@@ -950,13 +916,13 @@ class _Counting:
         live = collections.Counter(atom for atoms in (*(equation.invars for equation in equations),
                                                       returned)
                                    for atom in atoms if isinstance(atom, jax_core.Var))
-        # Each value whose registers another's are (`root`: an alias's output its operand's, `_ALIASES`, and a
-        # scope's or a call's that its body returns as it was given, `liveness.passed`; a reduction repeating
-        # an earlier one's outputs the earlier one's, as the lowering's CSE merges them, `_computes`),
-        # resolved before any lifetime is read, so a value lives to the last reader of any name it goes by and
-        # is released once.
-        # Its inputs its caller's operands, held there through it (`around`), but the refs it allocates and
-        # those its caller hands it (`owned`), one value where the caller hands one value at several names.
+        # Each value whose registers are another's (`root`: an alias's output its operand's, `_ALIASES`; a
+        # scope's or call's that its body returns as it was given, `liveness.passed`; a reduction repeating
+        # an earlier one's outputs the earlier one's, merged by the lowering's CSE, `_computes`) resolved
+        # before any lifetime is read, so a value lives to the last reader of any name it goes by and is
+        # released once. Its inputs its caller's operands, held there through it (`around`), but the refs
+        # it allocates and those its caller hands it (`owned`), one value where the caller hands one value
+        # at several names.
         allocated, self.allocated = self.allocated, 0
         own, root = self.owned(jaxpr, allocated)
         # The repeated reductions the lowering merges, which read nothing of their own.
@@ -1015,8 +981,8 @@ class _Counting:
                 self.scope = enclosing
                 self.sites.pop()
                 self.around, self.handing, self.handed_constants = around, (), ()
-            # Its outputs but aliases' and a store's old value no equation reads, whose load the lowering
-            # drops (a ref's `swap`: row 14187, every store read as a tile beside the one it stores).
+            # Its outputs but aliases' and a store's old value no equation reads (a ref's `swap`), whose
+            # load the lowering drops.
             made = sum(words(variable) for variable in equation.outvars
                        if not isinstance(variable, jax_core.DropVar) and variable not in root
                        and variable not in views
@@ -1080,13 +1046,11 @@ class _Counting:
             self.numbers.pop(variable, None)
 
     def fused(self, equation, outputs: list, live: collections.Counter, products: set) -> None:
-        """A floating multiply the count issued (its value unknown, not of the program's constants) whose
-        output one equation alone reads (`live`) is kept in `products`; an add or a subtract the count issued
-        reading one of its own shape, an element each, fuses with it into one instruction an element (the
-        assembler's FFMA, ptxas's --fmad, its default): its operations, just counted, become adds fused
-        (`Work.fused_multiply_adds`) in the same count, however many of its operands are products. A scalar
-        product added to a row's every element is one multiply for many adds, none fused (the review of
-        lane/toolkit 5cbbe66c586). A target whose assembler fuses none (a TPU's, `fuses`) counts both."""
+        """A counted floating multiply (not a constant) whose output one equation alone reads (`live`)
+        is kept in `products`; a counted add or subtract reading one of its own shape, an element each, fuses
+        with it into one FFMA an element: its counted operations become `Work.fused_multiply_adds` in the
+        same count, however many operands are products. A scalar product added to a row's every element
+        fuses none; a target whose assembler fuses none (`fuses`) counts both."""
         primitive = equation.primitive
         if not self.fuses or primitive not in (lax.mul_p, lax.add_p, lax.sub_p):
             return
@@ -1143,8 +1107,7 @@ class _Counting:
             return [_ISSUED]
         if primitive is lax.convert_element_type_p and equation.invars[0].aval.dtype == params["new_dtype"]:
             # Its own dtype (a weak type made strong, which computes nothing): its operand's place or bound
-            # as it holds it, so a guard reading a weak counter (`index + 1 < trips`, jnp's promotion against
-            # a strong stop) is read at the trip's place (Train 1527's review, K-F3: undecided, both arms).
+            # as it holds it, so a guard on a weak counter (`index + 1 < trips`) is read at the trip's place.
             operand = values[0]
             if isinstance(operand, ranges.Place | ranges.Same):
                 return [operand]
@@ -1207,12 +1170,10 @@ class _Counting:
         elif primitive in transfer_work.ACCESSES and transfer_work.staged(equation.invars[0]):
             self.add(transfer_work.accessed(equation, self.threads, self.used))
         elif primitive is lax.dot_general_p:
-            # A TPU core's product on its MXU: `2 m n k`, its output's elements over its contracted ones,
-            # one pass in its operands' mode. Not `product_mode`'s passes: Mosaic TPU lowers a body's product
-            # at the default precision with no contract precision, its own default, HIGH as `bf16x3` and
-            # HIGHEST as `fp32` (jax/_src/pallas/mosaic/lowering.py, `_dot_general_lowering_rule`, at the
-            # pin), and the passes its default and its fp32 take are unmeasured, where XLA states its own
-            # (`TPU_PASSES`).
+            # A TPU core's MXU product: `2 m n k` (output elements over contracted ones), one pass in its
+            # operands' mode, not `product_mode`'s passes: Mosaic TPU (`_dot_general_lowering_rule`) lowers
+            # a default precision as its own default (no contract precision), HIGH as `bf16x3`, HIGHEST as
+            # `fp32`; the passes its default and fp32 take are unmeasured, unlike XLA's (`TPU_PASSES`).
             (contracted, _), _ = params["dimension_numbers"]
             lhs = equation.invars[0].aval
             self.add(_tensor(lhs.dtype, 2 * elements_of(equation.outvars[0].aval)
@@ -1232,18 +1193,17 @@ class _Counting:
             self.add(self.controlled(equation))
         elif primitive not in FREE:
             raise Unpriced(f"no rule prices {primitive} in a kernel's body")
-        # An access of the launch's buffers (each of its own operations above, a region's run within it): a
-        # copy's either way, a load's, a store's, a ref's read or swap, an atomic update's, a TPU copy's.
+        # An access of the launch's buffers by its own operations or a region run within it: a copy (either
+        # way), load, store, ref read or swap, atomic update or TPU copy.
         self.shared.touched.update(value.at for value in values if isinstance(value, _Buffer))
         return unknown
 
     def controlled(self, equation) -> Work:
         """A control primitive's instructions as its kernel's architecture lowers them (`Control`,
-        `_Shared.control`), every warp of the role issuing them (`Work.control`): a barrier wait's, its
-        ring slot's turn beside it where a walk's counter picks the slot (`picked`); an arrival's; a
-        warpgroup product's wait's or its accumulator's read's; a call's (`_called`) or its accumulator's
-        store's; a store group's commit or wait; a fence of shared memory's writes. None where the
-        architecture states no lowering, or for another primitive."""
+        `_Shared.control`), issued by every warp of the role (`Work.control`): a barrier wait's, with its ring
+        slot's turn where a walk's counter picks it (`picked`); an arrival's; a warpgroup product's wait's
+        or accumulator read's; a call's (`_called`) or accumulator store's; a store group's commit or wait; a
+        shared-memory write fence. None for another primitive or where the architecture states no lowering."""
         control, primitive = self.shared.control, equation.primitive
         if control is None:
             return Work()
@@ -1279,14 +1239,11 @@ class _Counting:
         return any(isinstance(atom, jax_core.Var) and atom not in self.numbers for atom in atoms)
 
     def atomic(self, equation, values: list) -> Work:
-        """An atomic update (an add into a sum other programs or roles add to): into shared memory
-        (`red.shared::cta`) its value's bytes, shared ones; into device memory what Mosaic GPU's store of it
-        emits there (`inline_work.atomic_store_work`: its reductions' L2 requests by their width, its bytes,
-        its instructions), its value in the layout its provenance names (`layouts`), stored into its
-        destination's view (`_view`) at each byte offset within a sector its origin may take, the most
-        requests of them where they count apart (a bound). Unpriced where no provenance names the value's
-        layout, the view is no strided slice of its buffer (a gather's), or the store emits what no rule
-        counts."""
+        """An atomic update: into shared memory (`red.shared::cta`) its value's bytes; into device memory what
+        Mosaic GPU's store emits (`inline_work.atomic_store_work`: L2 requests by width, bytes, instructions)
+        of its value in its provenance's layout (`layouts`) stored to its destination's view (`_view`) at each
+        sector byte offset its origin may take, the most requests (a bound). Unpriced if no provenance names
+        the layout, the view is no strided slice of its buffer, or the store emits what no rule counts."""
         params = equation.params
         ref, transforms, value = params["args_tree"].unflatten([atom.aval for atom in equation.invars])
         if not isinstance(ref, state_types.AbstractRef):
@@ -1336,8 +1293,8 @@ class _Counting:
         issue = (transfer_work.issued(equation, control, sharers, skipped=skipped) * self.threads
                  if control is not None else 0.0)
         if skipped:
-            # A copy its predicate is known to skip moves nothing (the review of K01-90: a disabled TMA
-            # reduction priced). An implicitly committed store still closes its group.
+            # A copy its predicate is known to skip moves nothing; an implicitly committed store still closes
+            # its group.
             return Work(control=issue)
         copied = _copied(equation)
         params = equation.params
@@ -1412,12 +1369,11 @@ class _Counting:
         return self.run(body, [*values, *map(_barrier, allocated)], static=given)
 
     def loop(self, equation, values: list, given: list[Number]) -> None:
-        """A loop whose trips its data decides (a while's): the outermost such loop that runs walk steps
-        (`derivative_kinds.WalkStep` marks along the branches its warpgroup takes) a walk, its steady trip's
-        work over its marks one step of it (`walks`), which the launch's statement of its steps multiplies;
-        any other its trip counted once where it stands, its marks its enclosing loop's. A walk over a range
-        (a `fori_loop`'s, `_ranged`) whose steps guard on their place (`ranges.Place`) is counted at its
-        steady trip, its first and last trips' difference from it once where it stands."""
+        """A data-decided (while) loop: the outermost one running walk steps (`derivative_kinds.WalkStep`
+        marks on branches its warpgroup takes) is a walk, its steady trip's work over its marks one step
+        (`walks`), times the launch's stated steps; any other counts its trip once in place, its marks its
+        enclosing loop's. A range walk (`fori_loop`'s, `_ranged`) whose steps guard on place (`ranges.Place`)
+        counts at its steady trip, its first and last trips' difference from it once in place."""
         params = equation.params
         held = [value if value is not None else ranges.Same(atom)
                 for atom, value in zip(equation.invars, values, strict=True)]
@@ -1470,8 +1426,7 @@ class _Counting:
         # guard read which trip it is (`corrected`, their landings left for the next count's waits).
         corrected = ranged is not None and steady.loops[-1].marks > 0 and not self.loops
         # Each end's trips (`ranges.ENDS`: its first, its last and its one, each at the parities it may
-        # take), where a guard read which trip it is: their accesses touch, which no count of its work takes
-        # (a buffer its first trip alone reads; its odd last trip alone).
+        # take), where a guard read which trip it is: their accesses touch, which no count of its work takes.
         ends = {at: [trip(at, parity, landing=corrected and at != "only")
                      for parity in ranges.parities(at, *ranged[1:3])]
                 for at in ranges.ENDS
@@ -1479,11 +1434,10 @@ class _Counting:
         # Its reads a bound every run makes (`Work.device_reads`): each buffer's least over every trip it may
         # take, its place's and parity's as they decide (one trip may be every place at once); none where it
         # may never run (a loop no walk marks counts its one trip where it stands, which may run none where
-        # its data decides its trips). A walk nested in a trip that read its place reads none (every read of
-        # such a trip had counted none).
-        # Each trip's reads over the steps it marks (or the tiles it visits), as `ended` divides the steady
-        # trip's by its own, so a trip marking more steps bounds a step at its share; a trip marking none
-        # bounds none.
+        # its data decides its trips). A walk nested in a trip that read its place reads none (such a trip's
+        # every read counted none). Each trip's reads over the steps it marks (or tiles it visits),
+        # as `ended` divides the steady trip's by its own: a trip marking more steps bounds a step at its
+        # share; one marking none bounds none.
         runs = marked or (ranged is not None and ranges.runs(*ranged[1:3]))
         unit = next((name for name in ("marks", "tiles", "streams") if getattr(steady.loops[-1], name)), None)
 
@@ -1514,9 +1468,8 @@ class _Counting:
             # Each end's trip in place of a steady one's, apart from the work outside its walks: a program's
             # walk of two trips or more takes its first and last trips' (`ends`), one of one its one trip's
             # (`only`), as many as its program walks (`Emitted.ended`), its trips following from its steps by
-            # the steps each trip marks (`Ending.trips`: a drain trip marking none);
-            # their paths its work's (`fixed`), as they always were. An end's reads none past every trip's
-            # bound: each trip's counted at the least.
+            # the steps each trip marks (`Ending.trips`: a drain trip marking none); their paths its work's
+            # (`fixed`). An end's reads none past every trip's bound: each trip's counted at the least.
             def marks_at(at: str) -> float:
                 taken = ends.get(at)
                 return (sum(each.loops[-1].marks for each in taken) / len(taken) if taken
@@ -1539,11 +1492,10 @@ class _Counting:
             self.endings.append(Ending(ends, only, trips, walk))
 
     def warps(self, equation, values: list, given: list[Number]) -> None:
-        """A warpgroup's warps each running its role (`plgpu.warp_map`'s `mpmd_map`: tcgen05's load and
-        product warps): each warp's body counted with its warp's index concrete, so its role's branch is the
-        one it takes; the warpgroup's work theirs together, a step of its walk each warp's step summed, and
-        the steps its warps take together its enclosing loop's (the most any warp marks). The barriers its
-        body takes are allocations every warp's count holds alike (`_Barrier`)."""
+        """A warpgroup's warps each running its role (`plgpu.warp_map`'s `mpmd_map`): each warp's body
+        counted with its warp's index concrete, so it takes its role's branch; the warpgroup's work theirs
+        together, a step of its walk each warp's step summed, its enclosing loop's steps the most any warp
+        marks; the barriers its body takes are allocations every warp's count holds alike (`_Barrier`)."""
         del given
         (mesh,), (inner,) = equation.params["meshes"], equation.params["jaxprs"]
         ((name, count),) = mesh.shape.items()
@@ -1591,9 +1543,9 @@ class _Counting:
             self.loops[-1].exact &= exact and len(marked - {0}) <= 1
 
     def scanned(self, equation, values: list, given: list[Number]) -> list:
-        """A loop of the trips its jaxpr states (a scan's), each trip counted as it runs, its carry's
-        concrete values carried to the next (a walk's step index, so a step's guard on it takes its
-        branch): its work where it stands, its marks its enclosing loop's; its outputs' concrete carry."""
+        """A scan's loop of the trips its jaxpr states, each trip counted as it runs, its carry's concrete
+        values carried to the next (so a step's guard on a walk's step index takes its branch): its work
+        where it stands, its marks its enclosing loop's; its outputs' concrete carry."""
         params = equation.params
         body, length = params["jaxpr"], params["length"]
         consts, carried, xs = map(list, params["ft_in"].update(values).unpack())
@@ -1648,9 +1600,9 @@ class _Counting:
         return total
 
     def expanded(self, equation) -> tuple[jax_core.Jaxpr, Sequence, Sequence[int] | None] | None:
-        """`equation`'s expansion (`_expanded`), traced once for the count: a loop's trips and trials visit
-        one, so its equations' sites (`hoist`) are one across them (the review of lane/toolkit 55ba7911d). The
-        equation is held beside it, so its identity names it for the count's length."""
+        """`equation`'s expansion (`_expanded`), traced once for the count: a loop's trips and trials
+        visit one, so its equations' sites (`hoist`) are one across them. The equation is held beside it, so
+        its identity names it for the count's length."""
         expansions = self.shared.expansions
         if id(equation) not in expansions:
             expansions[id(equation)] = (equation, _expanded(equation))
@@ -1659,8 +1611,8 @@ class _Counting:
     def owned(self, jaxpr: jax_core.Jaxpr, allocated: int) -> tuple[list, dict]:
         """A body's inputs it holds itself (`run`'s): the refs its scope allocates (its last `allocated`
         inputs) and those its caller hands it to free (`handing`, taken here, `handed`), and each handed
-        input its caller handed as one value under another name, by that name (a call's `f(x, x)`: one
-        value, live to the last reading of either, `run`'s `root`)."""
+        input its caller handed as one value under another name, by that name (one value, live to the last
+        reading of either, `run`'s `root`)."""
         handed, self.handing = self.handing, ()
         constants, self.handed_constants = self.handed_constants, ()
         names = [*((jaxpr.invars[at] for at in group) for group in handed),
@@ -1683,7 +1635,7 @@ class _Counting:
         if self.expanded(equation) is None and not scope and carries is None:
             return (), 0
         # Each dying owner handed once, at its first position: an operand and its alias (`x` and a barrier
-        # of it) are one value's registers, which the body holds once (the review of K01-97).
+        # of it) are one value's registers, which the body holds once.
         positions: dict = collections.defaultdict(list)
         for position, atom in enumerate(equation.invars):
             if isinstance(atom, jax_core.Var):
@@ -1695,8 +1647,7 @@ class _Counting:
                      if held in dying and all(position in carries for position in at)]
             return tuple((at,) for at in carries), sum(map(words, freed))
         # Each dying owner handed once, at all its names: an operand and its alias (`x` and a barrier of it)
-        # are one value's registers, which the body holds once, live to the last reading of either (the
-        # reviews of K01-97 and K01-99).
+        # are one value's registers, which the body holds once, live to the last reading of either.
         groups = tuple(tuple(at) for held, at in positions.items() if held in dying)
         return groups, sum(words(owner(equation.invars[group[0]])) for group in groups)
 
@@ -1715,10 +1666,10 @@ class _Counting:
 
     def hoist(self, work: Work, number: int) -> None:
         """Static work (of the program's constants alone) at the equation being counted: inside a loop, its
-        site's once (`hoisted`, the compiler's hoisting out of every loop, whatever trip or arm reaches it
-        and however often); outside every loop, its path's own, beside the rest of its work (under a
-        conditional's arms' envelope); none where a count it shares already computed the same operation of
-        the same values (`number`, `numbered`), which the compile computes once."""
+        site's once (`hoisted`; the compiler hoists it out of every loop, however often any trip or arm
+        reaches it); outside every loop, its path's own (under a conditional's arms' envelope); none where
+        a count it shares already computed the same operation of the same values (`number`, `numbered`),
+        as the compile computes it once."""
         if number in self.numbered:
             return
         self.numbered.add(number)
@@ -1728,13 +1679,11 @@ class _Counting:
             self.hoisted.setdefault(tuple(self.sites), work)
 
     def cond(self, branches, values: list, given: list[Number]) -> list:
-        """A conditional: its branch where its index is concrete (a role's, by its warpgroup), else every
-        branch's envelope, unit by unit (the most of each any branch issues, as the custom call's FLOP count
-        takes a conditional), its steps' marks likewise; the walks its branches hold their loops one by one
-        where every branch walks as many, else one walk, a step of it the most of each unit any branch's walks
-        take a step (their mean, `_mean`). A conditional on
-        whether a consumer's share issues its products (`_ISSUED`) takes its arms at their shares of the
-        walk's steps instead (`_shared`: row 14227, a share past its group's rows issuing none)."""
+        """A conditional: its branch at a concrete index, else every branch's envelope per unit (the most any
+        branch issues), its steps' marks likewise; its branches' walks hold their loops one by one where
+        every branch walks as many, else one walk stepping per unit the most of any branch's walks' mean step
+        (`_mean`). On whether a consumer's share issues its products (`_ISSUED`), its arms take their shares
+        of the walk's steps instead (`_shared`; a share past its group's rows issues none)."""
         index, operands = values[0], values[1:]
         if programs.integral_scalar(index):
             taken = self.run(branches[int(index)], operands, static=given[1:])
@@ -1780,9 +1729,8 @@ class _Counting:
                 issued = self.shared.issued
                 self.endings.append(Choice(arms, tuple(held),
                                            None if index is not _ISSUED else (1 - issued, issued)))
-        # Arms walking as many loops each their walk loop by loop, a segment each where their launch states
-        # its walk's segments (two arms of two marked loops each folded to one walk, which their two segments
-        # then refused); else their loops' mean, one walk.
+        # Arms walking as many loops each: their walk loop by loop, a segment each where their launch
+        # states its walk's segments; else their loops' mean, one walk.
         self.ordered &= all(trial.ordered for trial in trials)
         if aligned:
             self.walks.extend(taken([trial.walks[at] for trial in trials]) for at in range(count))
@@ -1814,8 +1762,8 @@ def _inlined(params: Mapping, invars: Sequence, values: Sequence, warp: int | No
     where the count holds them; a device buffer's view its strides (`_view`), unknown where no rule reads
     its transforms."""
     leading = params["pytree_args"].num_leaves
-    # Each ref argument viewed as its body takes it: its view's transforms (a slot's index, a tile's
-    # untiling) applied, as the lowering applies them (`_inline_mgpu_flat_transformed_args`).
+    # Each ref argument viewed as its body takes it: its view's transforms applied, as the lowering
+    # applies them (`_inline_mgpu_flat_transformed_args`).
     tree = params["pytree_ref_transforms"]
     viewed = tree.unflatten([variable.aval for variable in invars[leading:]])
     atoms = tree.unflatten(list(zip(invars[leading:], values[leading:], strict=True)))
@@ -1841,10 +1789,10 @@ def _inlined(params: Mapping, invars: Sequence, values: Sequence, warp: int | No
 
 
 def _ranged(params, values: list) -> tuple[int, ranges.Bound, ranges.Bound, int] | None:
-    """A while loop over a range (`fori_loop`'s: its condition `counter < stop` of two carried integers, the
-    stop carried through unchanged): its counter's place in its carry, its range's start and stop as the count
-    holds them (`ranges.Bound`), and its stop's place; None for any other loop (one over booleans among them,
-    which no range is: the review of K01-91)."""
+    """A while loop over a range (`fori_loop`'s: condition `counter < stop` of two carried integers, the
+    stop carried through unchanged): its counter's place in its carry, its range's start and stop as the
+    count holds them (`ranges.Bound`), and its stop's place; None for any other loop (one over booleans
+    among them: no range is)."""
     condition = params["cond_jaxpr"]
     if len(condition.eqns) != 1 or condition.eqns[0].primitive is not lax.lt_p:
         return None
@@ -1858,9 +1806,8 @@ def _ranged(params, values: list) -> tuple[int, ranges.Bound, ranges.Bound, int]
 
 def _proven(params, ranged, marks: float) -> float | None:
     """The steps a program walks a loop over a range (`_ranged`) whose every trip marks `marks` steps exactly
-    (`_Loop.exact`): its trips, a range of concrete bounds from zero up stepped by one with its stop carried
-    unchanged (`fori_loop`'s), times its marks; None for any other (a bound its data decides, a stride or a
-    stop its body moves, a negative start: the reviews of K01-105)."""
+    (`_Loop.exact`): its trips times `marks` when the range has concrete bounds from zero stepped by one with
+    its stop carried unchanged (`fori_loop`'s); None otherwise."""
     if ranged is None:
         return None
     counter, start, stop, bound = ranged
@@ -1942,10 +1889,9 @@ def _carried(equation) -> range | None:
 def _expanded(equation) -> tuple[jax_core.Jaxpr, Sequence, Sequence[int] | None] | None:
     """The program an equation runs as it lowers, where it is one of JAX's primitives' own, its constants,
     and the equation's operands it takes, in order (None: each): a call's (`programs.called`); a high-level
-    operation's expansion as JAX lowers it (`programs.high_expansion`: a declared tangent's, a contraction
-    whose transpose it states), its literal operands its own values, the others taken; the construct's own
-    operation's value (the algebra's law, `scaled.primitive`, as a kernel's lowering runs it: the decode
-    merge's, `merged`). None for any other."""
+    operation's expansion as JAX lowers it (`programs.high_expansion`), its literal operands its own values,
+    the others taken; the construct's own operation's value (the algebra's law, `scaled.primitive`, as a
+    kernel's lowering runs it). None for any other."""
     # The law's module read here: `dew.algebra` reads this module's counts as it is imported (`cost`).
     from dew.algebra import scaled
 
@@ -1998,8 +1944,8 @@ def _computes(equation) -> tuple | None:
 def _redux(primitive, dtype, capability: tuple[int, int] | None) -> bool:
     """Whether Mosaic GPU lowers a reduction across all of a warp's lanes by `redux.sync`, no shuffle
     (`FragmentedArray.reduce`'s `redux_op`): a 32-bit integer's sum, maximum or minimum, and an fp32 maximum
-    or minimum where the kernel lowers for compute `capability` 10.x (a datacenter Blackwell's, which alone
-    has the float form, `generation.lowering_capability`; a Hopper's shuffles five rounds)."""
+    or minimum where the kernel lowers for compute `capability` 10.x (`generation.lowering_capability`;
+    a datacenter Blackwell alone has the float form)."""
     if np.dtype(dtype).itemsize == 4 and np.issubdtype(dtype, np.integer):
         return primitive in (lax.reduce_sum_p, lax.reduce_max_p, lax.reduce_min_p)
     blackwell = capability is not None and capability[0] == 10
@@ -2008,15 +1954,11 @@ def _redux(primitive, dtype, capability: tuple[int, int] | None) -> bool:
 
 def _laid_reduction(layout: fragments.TiledLayout, value, axes: Sequence[int], threads: int,
                     primitive, capability: tuple[int, int] | None) -> Work | None:
-    """A reduction of `value`, laid out as `layout`, along `axes`, as Mosaic GPU lowers it
-    (`FragmentedArray.reduce`): each thread combines the values its registers hold of each output it keeps
-    (a replicated layout's copies each thread's own), then
-    exchanges them across the lanes the layout spreads `axes` over, log2 of them rounds of a shuffle of each
-    32-bit word and a combine of each value, on each of the role's `threads`; None where the layout states
-    no such lowering here (a scalar's, an axis no tile holds, an exchange across warps, one across all of a
-    warp's lanes `redux.sync` may take, `_redux`). The attention
-    forward's walk issues 12 SHFL a thread a step for its three row reductions of a WGMMA (sm90) or mma.sync
-    (sm80) tile, two rows a thread and two rounds each (FS-REDSHFL4)."""
+    """A reduction of `value`, laid out as `layout`, along `axes`, as Mosaic GPU's `FragmentedArray.reduce`
+    lowers it: each thread combines its registers' values per output it keeps, then exchanges them across the
+    lanes `layout` spreads `axes` over, log2 of them rounds of a shuffle per 32-bit word and a combine per
+    value, on each of the role's `threads`; None where `layout` states no such lowering (a scalar's, an axis
+    no tile holds, an exchange across warps, a full-warp one `redux.sync` may take, `_redux`)."""
     shape = tuple(value.shape)
     untiled = len(shape) - len(layout.base_tile_shape)
     kept = tuple(size for axis, size in enumerate(shape) if axis not in axes)
@@ -2062,10 +2004,7 @@ once: a body runs once a warpgroup and a loop's body once a trial."""
 def _emitted_equations(jaxpr: jax_core.Jaxpr, returned: tuple) -> tuple:
     """`jaxpr`'s equations but those its lowering drops: a pure one (`_PURE`, of no effect) whose outputs no
     equation it emits reads, nor its outputs read past it (`returned`), transitively, as MLIR's
-    canonicalization and LLVM's dead-code elimination drop it (row 14308: a forward's unmasked step formed
-    its queries' and keys' index tiles no mask read and a multiply of its logits no one read, which also kept
-    the multiply the exponent reads from fusing with its subtraction; its executed SASS held none of them), a
-    call's inlined into its caller among them (row 15676: a nested helper's fields its caller reads none of).
+    canonicalization and LLVM's dead-code elimination drop it, a call's inlined into its caller among them.
     A call's outputs alone are pruned so: its operands are read at the call whatever its body reads."""
     found_for = _EMITTED.setdefault(jaxpr, {})
     if (found := found_for.get(key := tuple(map(id, returned)))) is not None:
@@ -2085,14 +2024,9 @@ def _emitted_equations(jaxpr: jax_core.Jaxpr, returned: tuple) -> tuple:
 def _static(equation, given: Sequence[Number]) -> bool:
     """Whether `equation`'s outputs are of the program's constants alone: an iota's (a tile's row and column
     indices), and what a pure operation (`_PURE`) computes of static operands (`given`: literals, and values
-    so computed), the masks a tile's indices make among them; a call's, a scope's or a branch's outputs are
-    as the body the count runs states them (`_Counting.run`). The GPU's
-    compile folds such a value or computes it once outside every loop, so it issues nothing a step: the
-    recurrence solve's masks, priced at 6.1M integer operations a GH200 program (FS-4123-INT3, its launch
-    integer-bound), compile to about a thousand integer instructions a thread a walk's trip, its moves and
-    conversions among them (FS-SOLVE-SASS2), their floor division and its truncating form to one binary
-    (M-JS-258, row 4123). A value the count holds concretely of a thread's place or a trip's (a warpgroup's
-    index, a step's parity, a scan's carry) is none of them."""
+    so computed); a call's, a scope's or a branch's outputs are as the body the count runs states them
+    (`_Counting.run`). The GPU's compile folds such a value or hoists it out of every loop, so it issues
+    nothing a step. A value the count holds concretely of a thread's place or a trip's is none of them."""
     if equation.primitive in (lax.iota_p, control_flow.platform_index_p):
         # An iota's, and the platform its program's compile chooses for (`_platform_branch`).
         return True
@@ -2117,12 +2051,11 @@ def built_with(cost: pl.CostEstimate | Stated | None) -> pl.CostEstimate | None:
 
 
 def costed(launch: Callable, cost: pl.CostEstimate | Stated | None) -> Callable:
-    """`launch` (a family's, `mosaic.Family.kernel`, built `built_with` its `cost`), its kernel's cost (its
-    `pallas_call`'s `cost_estimate`, which XLA and Dew's FLOP count read) counted from its emission where
-    the launch states its walk (`Stated`): traced once, its kernel's estimate filled (`_filled`), then bound
-    as traced, its call declaring that estimate a bound's where its walk is the most its data takes
-    (`Stated.bounded`, `instrumentation.BOUNDED`), and its work its data's where it states its common walk
-    alone (`Stated.common`, `instrumentation.UNSIZED`). Any other cost is the launch's own."""
+    """`launch` (a `mosaic.Family.kernel`, built `built_with` its `cost`), its `pallas_call`'s `cost_estimate`
+    counted from its emission where it states its walk (`Stated`): traced once, its estimate filled
+    (`_filled`), then bound as traced, declaring it a bound where the walk is the most its data takes
+    (`Stated.bounded`, `instrumentation.BOUNDED`), its data's work where only the common walk is stated
+    (`Stated.common`, `instrumentation.UNSIZED`). Any other cost is the launch's own."""
     if not isinstance(cost, Stated):
         return launch
     declared = {**({BOUNDED: "1"} if cost.bounded else {}), **({UNSIZED: "1"} if cost.common else {})}
@@ -2154,9 +2087,8 @@ def _filled(jaxpr: jax_core.Jaxpr, stated: Stated) -> jax_core.Jaxpr:
 
 def _counted_once(kernel, stated: Stated) -> "Launched":
     """A kernel equation's count (`_launched`), once a process for what it reads (`_count_key`): every later
-    trace of the same kernel (a planner's candidates, a step traced again past a refusal or for its compile)
-    reads it (`_COUNTED`), a trace counting it meanwhile on another thread (a replay's) waited for rather than
-    counted again; a count within a count (an emitter tracing a launch) counted on its own, waiting on none,
+    trace of the same kernel reads it (`_COUNTED`), a trace counting it meanwhile on another thread
+    waited for rather than counted again; a count within a count counted on its own, waiting on none,
     so no thread waits on the count it is taking. A kernel `_count_key` cannot key counted afresh."""
     forms, buffers = _effective_forms(kernel), _buffers(kernel)
     key = _count_key(kernel, stated, forms, buffers)
@@ -2189,18 +2121,11 @@ def _counted_once(kernel, stated: Stated) -> "Launched":
 
 
 def _count_key(kernel, stated: Stated, forms: Mapping | None, buffers: Mapping) -> tuple | None:
-    """What a kernel equation's count reads (`_launched`): its kernel by the name `report.named` gave it in
-    this process (`report.named_here`: its launch's identity, the config its emission reads and its form,
-    the one name a kernel's module goes by, which the lowering cache and Mosaic's compile key it by too and
-    `lowered.kernel_bodies` refuses two bodies of), the launch's buffers its operands view (`_buffers`, whole
-    and aliased), its grid, cluster, threads and their axis, its special functions' forms
-    (`_effective_forms`),
-    the platform, the architecture and the target it counts for (`generation.lowering_platform`,
-    `lowering_capability`, `interpreted_target`'s generation, and `gpu_target` whole: its exposed copies
-    read its rates and latencies, `_Counting.exposed`), whether it interprets, and its launch's statement;
-    None for a kernel no launch named here (a body's structure, which would name every kernel, is an object
-    no fresh trace shares: keyed on it, a delta-scanned plan's counts all missed) or a statement holding a
-    traced value."""
+    """What a kernel equation's count reads (`_launched`): its kernel by its `report.named` name in this
+    process (`report.named_here`), its operand buffers (`_buffers`), grid, cluster, threads and their axis,
+    special-function forms (`_effective_forms`), platform, architecture and target counted for (`gpu_target`
+    whole: `_Counting.exposed` reads its rates and latencies), whether it interprets, its launch's statement;
+    None for a kernel no launch named here or a statement holding a traced value."""
     if kernel.primitive is mpmd.mpmd_map_p:
         (mesh,) = kernel.params["meshes"]
         name, threads = mesh.kernel_name, (mesh.num_threads, mesh.thread_name)
@@ -2221,10 +2146,9 @@ def _count_key(kernel, stated: Stated, forms: Mapping | None, buffers: Mapping) 
 
 def _kept(kernel, stated: Stated, key: tuple, forms: Mapping | None, buffers: Mapping) -> "Launched":
     """A named kernel's count (`_launched`) as a start before kept it in the tuning store for what decides it
-    (`_kept_key`, `tuning.stored_choice`), else counted and kept there: a GEMM-heavy model's start counted
-    each of its kernels afresh, 1.8-9.0 s of a cold process's 32-43 s, and a second start all of it again
-    (row 15557, FS-COUNTTIMES). Kept only where the count read no declared fact (`dew._facts.recording`),
-    whose answer no key states; counted each start where no key states what decides it."""
+    (`_kept_key`, `tuning.stored_choice`), else counted and kept there. Kept only where the count read no
+    declared fact (`dew._facts.recording`), whose answer no key states; counted each start where no key
+    states what decides it."""
     from dew import _facts
     from dew.nn.kernels import tuning
 
@@ -2241,13 +2165,11 @@ def _kept(kernel, stated: Stated, key: tuple, forms: Mapping | None, buffers: Ma
 
 
 def _kept_key(kernel, key: tuple) -> str | None:
-    """What decides a named kernel's count across starts (`report.stored_key`): what a process keys it on
-    (`_count_key`), each aval by its type's text, the whole targets it counts for and interprets
-    (`generation.gpu_target`, `interpreted_target`), its body by the lowering cache's structural encoding of
-    it (`_encoded_body`), which identifies every callable the count runs (an inlined Mosaic GPU body's
-    function, `inline_work.body_work`) by its code, state and package, and the counting code (this module's,
-    which imports every part of the count). None where a part has no JSON form (`tuning.encoded`), the
-    body none (`_encoded_body`), or the installation no seal."""
+    """What decides a named kernel's count across starts (`report.stored_key`): process key (`_count_key`),
+    each aval by its type's text, the whole targets it counts for and interprets (`generation.gpu_target`,
+    `interpreted_target`), its body by the lowering cache's structural encoding (`_encoded_body`: every
+    callable it runs, by code, state and package) and this module's counting code, importing every part of the
+    count. None where a part has no JSON form (`tuning.encoded`), the body none, or installation no seal."""
     from dew.nn.kernels import tuning
 
     name, primitive, avals, buffers, grid, cluster, threads, forms, platform, capability, *_, interpreting, \
@@ -2269,10 +2191,9 @@ def _kept_key(kernel, key: tuple) -> str | None:
 def _encoded_body(kernel) -> str | None:
     """The digest of a kernel's body as the Pallas lowering cache encodes it to key the module it lowers
     (`lowering_cache._jaxpr_encoded`, its placement kept): each equation, operand, constant and parameter by
-    its structure, every callable the body holds by its code, what its cells and defaults hold and its
-    package's tree (a declared source's, Dew's, whose globals its code reads; JAX's by the sealed
-    installation), and a body holding what it cannot identify none (`Uncacheable`): a function of a user's,
-    an array a callable holds, a class with no encoding. None for such a body, whose count no start keeps."""
+    its structure, every callable by its code, what its cells and defaults hold and its package's tree
+    (a declared source's, Dew's, whose globals its code reads; JAX's by the sealed installation). None for a
+    body holding what the encoding cannot identify (`Uncacheable`), whose count no start keeps."""
     from jax._src.pallas.mosaic_gpu import lowering_cache, lowering_cache_encoding
 
     try:
@@ -2318,10 +2239,10 @@ def _cluster(kernel) -> dict[str, int]:
 
 def _buffers(kernel) -> dict[int, tuple[int, jax_core.AbstractValue]]:
     """Each input of a kernel equation's body that is a buffer of the launch's, by its place: the buffer it
-    is (its place, an output's aliased to an input its input's, `input_output_aliases`) and its whole aval. A
-    core map's every input whole (`plgpu.kernel` allocates its scratch in its body); a pallas_call's index
+    is (its place; an output aliased to an input, that input's, `input_output_aliases`) and its whole aval.
+    A core map's every input whole (`plgpu.kernel` allocates its scratch in its body); a pallas_call's index
     operands, then its blocks' arrays whole (`BlockMapping.array_aval`: a program's block is a view of its
-    array), its scratch none (the review of k01-86: a blocked call's views priced its blocks)."""
+    array), its scratch none."""
     body = _body(kernel)
     if kernel.primitive is mpmd.mpmd_map_p:
         return {at: (at, var.aval) for at, var in enumerate(body.invars)}
@@ -2337,12 +2258,11 @@ def _buffers(kernel) -> dict[int, tuple[int, jax_core.AbstractValue]]:
 
 def launch_work(kernel, stated: Stated) -> Work:
     """A kernel equation's work from its body's emission, a launch's: each unit's, a step's `stated.steps`
-    times and the rest each program's (`Emitted.issued`), the work under a consumer's share's issue at the
-    share of the steps that issue (`Stated.issued`), its compulsory bytes its device's (those it states,
-    else each buffer it touches once) and the bytes its copies read past each buffer's whole its L2's
-    (`Work.l2_bytes`), its span the steps its longest program walks (`Stated.longest`, else their mean), and
-    one kernel. Its cost estimate's (`_estimate`)
-    and a step's price (`work_of`, `attention_decode.priced_step`) alike."""
+    times and the rest each program's (`Emitted.issued`), under a consumer's share's issue at the share of
+    the steps that issue (`Stated.issued`); compulsory bytes its device's (those it states, else each buffer
+    it touches once), the bytes its copies read past each buffer's whole its L2's (`Work.l2_bytes`); span the
+    steps its longest program walks (`Stated.longest`, else their mean); one kernel. Its cost estimate's
+    (`_estimate`) and a step's price (`work_of`, `attention_decode.priced_step`) alike."""
     return _counted_once(kernel, stated)[0]
 
 
@@ -2374,14 +2294,12 @@ def _launched(kernel, stated: Stated, forms: Mapping | None, buffers: Mapping) -
     # Its buffers its body touches, each once, an output aliased to an input the input's.
     touched = {buffers[at][0]: buffers[at][1] for at in counted.touched if at in buffers}
     # Its compulsory bytes: those it states (a buffer it reads a part of, a laid recurrence's), else each
-    # buffer its body touches whole, once (audit C3, row 14238: a backward stating its arrays left the row
-    # statistics its body reads unpriced).
+    # buffer its body touches whole, once.
     compulsory = stored(*touched.values()) if stated.bytes_accessed is None else stated.bytes_accessed
-    # Its copies' reads of each buffer past the buffer's whole, read again from the L2 (row 14180: a tile's
-    # repeated reads of an operand other programs read): at most its rereads, a first read no reread (an
-    # operand's, an output's read back) nor a store or a reduction, and one buffer's rereads hiding no other's
-    # reads (row 14209; Train 1520's review, F3: a buffer read in part, or in tiles no statement counts). Its
-    # tiles' reads where it states the tiles its programs visit, none where not: a program may visit none.
+    # Its copies' reads of each buffer past the buffer's whole, read again from the L2: at most its rereads,
+    # a first read no reread (an operand's, an output's read back) nor a store or a reduction, and one
+    # buffer's rereads hiding no other's reads (row 14209). Its tiles' reads where it states the tiles its
+    # programs visit, none where not: a program may visit none.
     reads: dict[int, float] = collections.defaultdict(float)
     for at in counted.touched & buffers.keys():
         reads[buffers[at][0]] += counted.read(at, stated, programs)
@@ -2406,10 +2324,9 @@ def _launched(kernel, stated: Stated, forms: Mapping | None, buffers: Mapping) -
 def _warps(counted: Emitted) -> float:
     """The warps a Mosaic GPU program's issue spreads over, from the population its issue slots count
     (`Emitted.issued`: the busiest walking warpgroup's step, the steps they walk together): each warpgroup
-    whose step is of the busiest's scale (at least half its issue slots) its four, weighted by its share of
-    the busiest's, a step of its walk's where any walks, else outside it. A warpgroup issuing a sliver of
-    them (a producer's copies) hides no interval the slots count (the review of lane/toolkit 61dd3c7d2). A
-    program is a CTA's: a cluster's warpgroups (`Emitted.ctas`) its CTAs' together."""
+    whose step has at least half the busiest's issue slots its four, weighted by its share of the busiest's,
+    a step of its walk's where any walks, else outside it; a warpgroup issuing a sliver hides no interval the
+    slots count. A program is a CTA's: a cluster's warpgroups (`Emitted.ctas`) its CTAs' together."""
     stepped = [step for step in counted.stepped if step is not None]
     slots = ([issue_slots(step) for step in stepped] if stepped
              else [issue_slots(role.fixed + role.tiled) for role in counted.roles])
@@ -2422,8 +2339,8 @@ def _warps(counted: Emitted) -> float:
 def _estimate(work: Work) -> pl.CostEstimate:
     """A kernel's cost estimate from its launch's work (`launch_work`): its tensor work (every precision's
     FLOPs), its exponentials and the bytes it states, each the nearest whole count (a share's work at a
-    fraction of its steps no binary fraction states, `Stated.issued`, a hair under its whole: truncated,
-    a unit short, the review of row 14227's GEMM head)."""
+    fraction of its steps no binary fraction states, `Stated.issued`, sits a hair under its whole:
+    truncated, a unit short)."""
     return pl.CostEstimate(flops=round(work.flops + work.tf32_flops + work.fp8_flops),
                            transcendentals=round(work.exponentials), bytes_accessed=round(work.device_bytes))
 
@@ -2444,9 +2361,8 @@ launch's lowering cache holds (`tuning.lowered_once`) answers with the body it t
 
 _COUNTED: "collections.OrderedDict[Hashable, Launched]" = collections.OrderedDict()
 """Each launch-named kernel's count by what it reads (`_count_key`), shared by every trace of the kernel in a
-process (`_counted_once`), the least recently read past `_COUNTED_MOST` dropped: a planner tracing a step's
-candidates counted their same launches afresh each trace (row 5556: 176 counts took 60 s of a delta-scanned
-plan's 868 s and 109 took 59 s of a step-memory case's 213 s, ub9-prof3 at 29c42f3dc)."""
+process (`_counted_once`) so a planner tracing a step's candidates does not recount the same launches; the
+least recently read past `_COUNTED_MOST` dropped."""
 _COUNTED_MOST = 4096
 _COUNTING = threading.Lock()
 """`_COUNTED`'s and `_IN_FLIGHT`'s guard: traces on several threads read and fill them."""
@@ -2458,11 +2374,10 @@ raised), which another trace of the kernel meanwhile waits for."""
 
 
 def forms_of(compiler_params) -> Mapping | None:
-    """The special functions' forms a kernel compiled with `compiler_params` lowers them to (a kernel
-    equation's own, `launch_work`; a launch's family's, `Family.compiled_with`): a Mosaic GPU kernel's
-    approximate forms where they ask `approx_math`, its accurate ones elsewhere; a Pallas Triton kernel's its
-    own (`TRITON_FORMS`), read from the parameters it binds (a `CompilerParams` instance or a mapping of
-    one); None for another backend's (a Mosaic TPU kernel), counted by `operation_work`'s one rule."""
+    """The special functions' forms a kernel compiled with `compiler_params` (a `CompilerParams` instance
+    or a mapping of one) lowers them to: a Mosaic GPU kernel's approximate forms where they ask
+    `approx_math`, its accurate ones elsewhere; a Pallas Triton kernel's own (`TRITON_FORMS`); None for
+    another backend's, counted by `operation_work`'s one rule."""
     held = compiler_params
     if isinstance(compiler_params, Mapping):
         held = compiler_params.get("mosaic_gpu") or compiler_params.get("triton")
@@ -2497,8 +2412,8 @@ def resident_of(kernel) -> int:
 
 def triton_warps(kernel) -> int | None:
     """The warps each program of a Pallas Triton launch runs (its `CompilerParams.num_warps`; Pallas's 4
-    where it names none, jax/_src/pallas/triton/pallas_call_registration.py), every one issuing the
-    program's body over its share of the block; None for another backend's launch."""
+    where it names none), each issuing the program's body over its share of the block; None for another
+    backend's launch."""
     params = None if kernel.primitive is mpmd.mpmd_map_p else kernel.params.get("compiler_params")
     held = params.get("triton") if isinstance(params, Mapping) else params
     if not isinstance(held, triton_core.CompilerParams):
@@ -2511,16 +2426,14 @@ TRITON_WARPS = 4
 
 
 def held_of(kernel, target: targets.GpuTarget) -> int | None:
-    """The programs a multiprocessor of `target` can hold at once of a Mosaic GPU launch as its plan compiled
-    it, by its registers, blocks and threads: as many as its register file holds at the most registers its
-    compile lets a thread take (its `min_blocks_per_sm` programs' share, at most a thread's 255,
-    `resources.thread_share`), at least those, within the blocks and threads a multiprocessor holds
-    (`Multiprocessor.resident_blocks`, `resident_threads`); None for another backend's launch. A launch whose
-    roles raise their registers (setmaxnreg) takes its residency's share whole (`resources.RAISES_HONORED`),
-    so it holds its `min_blocks_per_sm` alone; one of few threads holds more however many registers its
-    compile takes (an A100's 128-thread forward, two at 255 registers a thread). It reads no shared memory,
-    which a caller's plan bounds (`resident_at`). A Pallas Triton launch's at most those its threads, blocks
-    and its count's live registers leave room for (`_triton_held`)."""
+    """The programs a multiprocessor of `target` can hold at once of a Mosaic GPU launch as its plan
+    compiled it: as many as its register file holds at the most registers its compile lets a thread take
+    (its `min_blocks_per_sm` programs' share, at most 255, `resources.thread_share`), at least those, within
+    `Multiprocessor.resident_blocks` and `resident_threads`; one whose roles raise their registers
+    (setmaxnreg) takes its residency's share whole (`resources.RAISES_HONORED`), so holds its
+    `min_blocks_per_sm` alone, and one of few threads holds more whatever its registers. Reads no shared
+    memory, which a caller's plan bounds (`resident_at`). A Pallas Triton launch's: at most those its
+    threads, blocks and live registers leave room for (`_triton_held`); None for another backend's."""
     if (warps := triton_warps(kernel)) is not None:
         return _triton_held(kernel, warps, target)
     if kernel.primitive is not mpmd.mpmd_map_p:
@@ -2537,8 +2450,8 @@ def held_of(kernel, target: targets.GpuTarget) -> int | None:
 def _triton_held(kernel, warps: int, target: targets.GpuTarget) -> int:
     """The programs a multiprocessor of `target` holds at most of a Pallas Triton launch of `warps` warps a
     program: within its resident blocks and threads, and its register file at the registers its count
-    finds a thread holding at once (`Launched.live`, in the allocator's steps), which its compile takes at
-    least: Triton's compile chooses its registers, which no parameter states."""
+    finds a thread holding at once (`Launched.live`, in the allocator's steps), a floor on its compile's:
+    Triton's compile chooses its registers, which no parameter states."""
     threads = warps * inline_work.WARP
     launched = _LAUNCHED.get(_body(kernel))
     live = max(launched.live, default=0) if launched is not None else 0
@@ -2554,19 +2467,16 @@ def _triton_held(kernel, warps: int, target: targets.GpuTarget) -> int:
 def resident_at(kernel, planned: int, target: targets.GpuTarget) -> int:
     """The programs a multiprocessor of `target` runs at once of a kernel equation's launch its plan holds
     `planned` of: at most those its compile can hold (`held_of`), where it compiled for fewer (no
-    attention launch states its plan's residency, row 14308: an H100's d64 forward at 64 x 64, planned at
-    two, compiled 107 to 168 registers a thread over 384 threads, one); `planned` for another backend's."""
+    attention launch states its plan's residency); `planned` for another backend's."""
     held = held_of(kernel, target)
     return planned if held is None else max(1, min(planned, held))
 
 
 def launched_kernels(jaxpr: jax_core.Jaxpr) -> list[tuple[jax_core.JaxprEqn, Launched]] | None:
     """A traced program's native launches in sequence, through the calls it makes (`_expanded`), each with
-    its costed launch (`Launched`: its work and warps as its emission counted them): the one discovery a
-    planner prices a program's launches by (attention's `price_config`s, each by `cost.launch_seconds`).
-    None where any launch's work its emission does not count, or a launch lies under a loop or a branch,
-    whose trips or taken arm no sequence states (the review of lane/toolkit 61dd3c7d2): its price unknown,
-    never 0."""
+    its costed launch (`Launched`: work and warps as its emission counted them): the one discovery a planner
+    prices a program's launches by. None where any launch's work its emission does not count, or a launch
+    lies under a loop or a branch, whose trips or taken arm no sequence states: its price unknown, never 0."""
     found = []
     for equation in jaxpr.eqns:
         if equation.primitive in programs.NATIVE_KERNELS:
