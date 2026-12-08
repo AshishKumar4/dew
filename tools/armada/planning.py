@@ -36,12 +36,22 @@ A10s), as `cpu_class` names them: a row green on any of them is reused on any (a
 library's CI is held by no CPU model), each row still recorded under the class it ran on."""
 
 
+CPU_CLASSES = "DEW_CPU_CLASSES"
+"""Comma-separated CPU classes admitted for result-cache reuse (empty for none), overriding
+`.armada.json` and `CLASSES` when a runner isolates verdicts per host `cpu_class`."""
+
+
 def pinned_classes() -> list[str]:
-    """The CPU classes a row's green run is looked up under: those .armada.json pins its tasks to (task.cpu,
-    one or a list), as `cpu_class` names them, else every class CI's tasks land on (CLASSES); none where the
-    tasks run on a CUDA lane, whose class (`device_class`) the plan cannot know."""
+    """The CPU classes a row's green run is looked up under: `CPU_CLASSES` when explicitly set by the runner,
+    else those .armada.json pins its tasks to (task.cpu, one or a list), as `cpu_class` names them, else every
+    class CI's tasks land on (CLASSES); none where the tasks run on a CUDA lane, whose class (`device_class`)
+    the plan cannot know."""
+    if "cuda" in os.environ.get("JAX_PLATFORMS", "").split(","):
+        return []
+    if (explicit := os.environ.get(CPU_CLASSES)) is not None:
+        return [item.strip() for item in explicit.split(",") if item.strip()]
     config = Path(".armada.json")
-    if not config.is_file() or "cuda" in os.environ.get("JAX_PLATFORMS", "").split(","):
+    if not config.is_file():
         return []
     cpu = json.loads(config.read_text()).get("task", {}).get("cpu")
     if not cpu:
@@ -125,18 +135,12 @@ def reusable(python: str, rows: list[tuple[str, str]], common: str, missed: dict
             found = ci.green_record(python, name, group, common, token, [each], reading, misses.setdefault(
                 each_row, []), changes.setdefault(each_row, []), probes.setdefault(each_row, []),
                 placed=False)
-            # An unplaced lookup returns only the exact current-epoch green that its task will read.
+            # An unplaced lookup proves the exact current-epoch green once on `reading`.
             if found is not None:
                 place, exact = ci.row(python, name, group), found[0]
-                if ci.prepared_row(place) and not (
-                        exact_hit(exact, name, place, common, exact["key"], exact.get("epoch"), reading,
-                                  inline=False)
-                        and ci.run_keys.has_prepare_baseline(python, place, each, exact["row"], token)):
+                if ci.prepared_row(place) and not ci.run_keys.has_prepare_baseline(
+                        python, place, each, exact["row"], token):
                     misses[each_row].insert(0, "this commit needs its own prepare baseline")
-                    continue
-                if not ci.prepared_row(place) and not exact_hit(
-                        exact, name, place, common, exact["key"], exact.get("epoch"), reading, inline=False):
-                    misses[each_row].insert(0, ci.records.MISSED["kept"])
                     continue
                 if coverage is not None and not ci.invocation.SITE.fullmatch(group):
                     coverage.observe(exact.get("parts"))
@@ -287,11 +291,12 @@ def green_record(python: str, name: str, split: str, common: str, token: str, cl
                 probed.append(miss)
         if key is not None:
             if (placed and os.environ.get("DEW_PUBLISH_RESULT_POINTERS") != "1"
-                    and found["key"] is not None and found["key"] == key and ci.standing(found, current)):
+                    and _valid_green(found, place, key, current, placed=placed, inline=inline)):
                 return found, each
             kept = ci.recorded(ci.green_key(python, place, each, key), token)
-            if (usable_record(kept, placed=placed, inline=inline) and kept["key"] == key
-                    and ci.standing(kept, current)):
+            if (_valid_green(kept, place, key, current, placed=placed, inline=inline)
+                    and (kept["depends"] == recorded_set
+                         or ci.run_keys.cache_key(common, name, split, kept["depends"], reading) == key)):
                 return kept, each
         # A direct-main gate has no result of its own yet. Its last graded ancestor is the lookup hint;
         # the epoch, executed inputs and key still decide the hit. Prepare baselines keep their own mainline.
@@ -300,9 +305,8 @@ def green_record(python: str, name: str, split: str, common: str, token: str, cl
         named = {} if base is None else ci.recorded(ci.main_key(base, python, place, each), token) or {}
         main_run = None if not named else ci.recorded(ci.green_key(python, place, each, named["key"]), token)
         if (usable_record(main_run, placed=placed, inline=inline, why=why, epoch=current)
-                and main_run["key"] == named["key"]
-                and ci.run_keys.cache_key(common, name, split, main_run["depends"], reading) == named["key"]
-                and ci.standing(main_run, current)):
+                and _valid_green(main_run, place, named["key"], current, placed=placed, inline=inline)
+                and ci.run_keys.cache_key(common, name, split, main_run["depends"], reading) == named["key"]):
             return main_run, each
     return None
 
@@ -310,18 +314,28 @@ def green_record(python: str, name: str, split: str, common: str, token: str, cl
 def reused_classes(network: bool = False) -> list[str]:
     """The classes whose green rows a task on this host reuses: every class the plan looked rows up under
     (`pinned_classes`), as it counted a row green on any of them reusable (`reusable`), so the task holding
-    the files it kept reuses them wherever it lands; this host's class first where it is none of them."""
+    the files it kept reuses them wherever it lands; this host's class first where it is none of them, or
+    strictly this host's class alone when `CPU_CLASSES` isolates verdicts by host class."""
     own, held = ci.run_keys.device_class(network), ci.pinned_classes()
+    if not network and os.environ.get(CPU_CLASSES) is not None:
+        return [own] if own in held else []
     return held if own in held else [own, *held]
+
+
+def _valid_green(record, place: str, key: str, epoch: str | None, *, placed: bool,
+                 inline: bool) -> TypeGuard[dict]:
+    """Whether `record` is a standing, admitted green for `place` at `key` on `epoch`."""
+    return (isinstance(record, dict) and isinstance(record.get("row"), dict)
+            and usable_record(record, placed=placed, inline=inline) and record.get("key") == key
+            and record["row"].get("name") == place and record["row"].get("exitCode") == 0
+            and ci.standing(record, epoch))
 
 
 def exact_hit(record, name: str, place: str, common: str, key: str, epoch: str | None,
               reading: "Reading | None", *, inline: bool) -> TypeGuard[dict]:
     """The keyed green both the planner and the task are entitled to reuse, on the observed epoch."""
-    return (isinstance(record, dict) and isinstance(record.get("row"), dict)
-            and usable_record(record, placed=False, inline=inline) and record.get("key") == key
-            and record["row"].get("name") == place and record["row"].get("exitCode") == 0
-            and ci.standing(record, epoch) and ci.fresh(record, name, common, reading))
+    return (_valid_green(record, place, key, epoch, placed=False, inline=inline)
+            and ci.fresh(record, name, common, reading))
 
 
 def hit_row(python: str, place: str, record: dict, held: str, token: str,
@@ -352,13 +366,16 @@ def reused(python: str, name: str, split: str, common: str, network: bool = Fals
     place = ci.row(python, name, split)
 
     if kept is not None:
-        found, current = ci.recorded(ci.green_key(python, place, *kept), token), None
-        try:
-            current = ci.epoch(python, place, kept[0], common, token)[0]
-        except ci.Unread:
-            found = None
-        if exact_hit(found, name, place, common, kept[1], current, reading, inline=inline):
-            return hit_row(python, place, found, kept[0], token, named)
+        if os.environ.get(CPU_CLASSES) is None or kept[0] in (
+            ci.reused_classes(network) if replacement else ci.pinned_classes()
+        ):
+            found, current = ci.recorded(ci.green_key(python, place, *kept), token), None
+            try:
+                current = ci.epoch(python, place, kept[0], common, token)[0]
+            except ci.Unread:
+                found = None
+            if exact_hit(found, name, place, common, kept[1], current, reading, inline=inline):
+                return hit_row(python, place, found, kept[0], token, named)
         # The read-only fleet planner resolves the exact, placement-independent token it emitted.
         # A kept task may replace it only with another placement-independent hit. Untagged execution
         # tasks alone check records against the resources of the real run.

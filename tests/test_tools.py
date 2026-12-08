@@ -1147,4 +1147,119 @@ def test_the_data_benchmark_reports_a_steps_uncounted_launches_beside_its_utiliz
     assert measured["model_mfu_bf16_peak"] is None
 
 
+def test_lint_slop_shares_alias_decoding_and_slop009_directs_deletion_first(tmp_path):
+    """SLOP001/SLOP004 decode type/union aliases through one path across TypeAlias, AnnAssign and Assign,
+    and SLOP009 directs removing dead or redundant logic before splitting a module."""
+    lint = load("lint_slop")
+    source = (
+        "from typing import Any, TypeAlias, Union\n"
+        "type Loose = dict[str, Any]\n"
+        "Typed: TypeAlias = list[object]\n"
+        "Assigned = int | Any\n"
+        "Either = int | str\n"
+        "TypedUnion: TypeAlias = Union[int, str]\n"
+        "def narrow(x: Either, y: TypedUnion, z: int) -> int:\n"
+        "    if isinstance(z, int):\n"
+        "        return z\n"
+        "    return x if isinstance(x, int) else (y if isinstance(y, int) else 0)\n"
+    )
+    found = linted(tmp_path, {"src/sparx/aliases.py": source})
+    assert found == [
+        ("src/sparx/aliases.py", 2, "SLOP002"),
+        ("src/sparx/aliases.py", 3, "SLOP001"),
+        ("src/sparx/aliases.py", 4, "SLOP001"),
+        ("src/sparx/aliases.py", 8, "SLOP004"),
+    ]
+    big = tmp_path / "src/sparx/giant.py"
+    big.write_text("X = 1\n" * 2501)
+    size_findings = [f for f in lint.size(next(lint.collect(["src/sparx/giant.py"], tmp_path, "sparx")))
+                     if f.code == "SLOP009"]
+    assert len(size_findings) == 1
+    assert "remove dead or redundant logic first" in size_findings[0].message
+
+
+def test_gemma4_tiny_reference_check_exits_nonzero_on_mismatch_without_writing(tmp_path, monkeypatch):
+    """`tools/gemma4_tiny_reference.py --check` exits 0 on bitwise match and exits nonzero without
+    modifying the committed fixture when weights or logits diverge."""
+    import sys
+
+    import torch
+    from safetensors.numpy import save_file as save_np
+
+    fixture_dir = tmp_path / "gemma4-ple"
+    fixture_dir.mkdir()
+    weights = {"w": torch.tensor([1.0, 2.0], dtype=torch.float32)}
+    logits = np.array([0.5, 1.5], dtype=np.float32)
+    save_np({"w": weights["w"].numpy()}, str(fixture_dir / "model.safetensors"))
+    ids = np.array([[2, 10, 20, 30, 40, 50]], dtype=np.int64)
+    np.save(fixture_dir / "input_ids.npy", ids)
+    np.save(fixture_dir / "logits.npy", logits)
+
+    monkeypatch.syspath_prepend(str(REPO_ROOT / "tools"))
+    tool = load("gemma4_tiny_reference")
+    monkeypatch.setattr(tool, "IDS", ids)
+    monkeypatch.setattr(tool, "fixture", lambda _d: (weights, logits))
+    monkeypatch.setattr(sys, "argv", ["gemma4_tiny_reference.py", "--check", str(fixture_dir)])
+    tool.main()
+
+    # Corrupt logits on disk; --check must exit nonzero and leave the file untouched.
+    bad = np.array([9.0, 9.0], dtype=np.float32)
+    np.save(fixture_dir / "logits.npy", bad)
+    before_bytes = (fixture_dir / "logits.npy").read_bytes()
+    with pytest.raises(SystemExit) as exc:
+        tool.main()
+    assert exc.value.code == 1
+    assert (fixture_dir / "logits.npy").read_bytes() == before_bytes
+
+
+def test_hf_reference_b_overlays_mtp_checkpoint_and_drops_retired_layer_scalars(tmp_path, monkeypatch):
+    """Shared MTP checkpoint overlay preserves per-family prefixing, expert unpacking, and trunk aliases,
+    and the retired layer-scalars retrofit entry is absent."""
+    import torch
+    from safetensors.numpy import load_file as load_np, save_file as save_np
+
+    monkeypatch.syspath_prepend(str(REPO_ROOT / "tools"))
+    tool = load("hf_reference_b")
+    assert "layer-scalars" not in tool.WRITERS
+    assert not hasattr(tool, "add_layer_scalars")
+
+    fixture_dir = tmp_path / "glm-tiny"
+    fixture_dir.mkdir()
+    save_np({
+        "model.embed_tokens.weight": np.array([[1.0, 2.0]], dtype=np.float32),
+        "lm_head.weight": np.array([[3.0, 4.0]], dtype=np.float32),
+    }, str(fixture_dir / "model.safetensors"))
+
+    class TinyExperts(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.gate_up_proj = torch.nn.Parameter(torch.arange(16, dtype=torch.float32).reshape(2, 4, 2))
+            self.down_proj = torch.nn.Parameter(torch.arange(8, dtype=torch.float32).reshape(2, 2, 2))
+
+    class TinyDepth(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.shared_head_norm = torch.nn.Linear(2, 2, bias=False)
+            self.mlp = torch.nn.Module()
+            self.mlp.experts = TinyExperts()
+
+    depth = TinyDepth()
+    count = tool._overlay_mtp_checkpoint(
+        fixture_dir, depth, "model.layers.2.", "mlp.experts.", depth.mlp.experts, "model.layers.2.",
+        rename=lambda name: name.replace("shared_head_norm", "shared_head.norm"),
+        extra={
+            "embed_tokens.weight": "model.embed_tokens.weight",
+            "shared_head.head.weight": "lm_head.weight",
+        },
+    )
+    saved = load_np(str(fixture_dir / "model.safetensors"))
+    assert count == len(saved)
+    assert "model.layers.2.shared_head.norm.weight" in saved
+    assert "model.layers.2.mlp.experts.0.gate_proj.weight" in saved
+    assert "model.layers.2.mlp.experts.1.down_proj.weight" in saved
+    assert not any(k.endswith("gate_up_proj") for k in saved)
+    assert np.array_equal(saved["model.layers.2.embed_tokens.weight"], saved["model.embed_tokens.weight"])
+    assert np.array_equal(saved["model.layers.2.shared_head.head.weight"], saved["lm_head.weight"])
+
+
 # tools/kernel_routes.py

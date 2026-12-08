@@ -290,3 +290,58 @@ def test_a_red_run_of_a_row_revokes_its_earlier_green_runs_by_any_set_token_or_t
     assert ci.main() == 0
     assert len((tmp_path / "runs-a").read_text()) == before + 1
     assert planned() == ["tests/test_a.py tests/test_b.py tests/test_c.py"]
+
+
+def test_planner_hashes_an_exact_green_once_and_strict_cpu_classes_isolate_reuse(
+        ci, tmp_path, monkeypatch, cache_worker):
+    """`reusable` proves an exact green's key once per planner snapshot without re-hashing through
+    `exact_hit`/`fresh`, still rejects mismatched row identity, and enforces exact `DEW_CPU_CLASSES`
+    admission across both planner lookup and worker reuse."""
+    _, stored, _ = cache_worker
+    verdict = cached_checkout(ci, tmp_path, monkeypatch, cache_worker)
+    written(tmp_path, {"test_a.py": "def test_a(): assert True\n"})
+    monkeypatch.setenv(ci.READ_TOKEN, "token")
+    monkeypatch.setenv("DEW_CPU_CLASSES", "GenuineIntel-6-143")
+    armada_task(ci, monkeypatch, verdict)
+    common = ci.shared("3.12")
+
+    calls = 0
+    real_key_parts = ci.run_keys.key_parts
+
+    def counted_key_parts(*args, **kwargs):
+        nonlocal calls
+        calls += 1
+        return real_key_parts(*args, **kwargs)
+
+    monkeypatch.setattr(ci.run_keys, "key_parts", counted_key_parts)
+    kept = ci.reusable("3.12", [("tests/test_a.py", "")], common, {})
+    assert list(kept) == [("tests/test_a.py", "")]
+    assert calls == 1
+    held_cls, held_key = kept[("tests/test_a.py", "")].split(":", 1)
+    assert held_cls == "GenuineIntel-6-143"
+
+    # Cross-cpu_class isolation: another class cannot reuse GenuineIntel-6-143 at plan or worker time.
+    monkeypatch.setenv("DEW_CPU_CLASSES", "AuthenticAMD-25-17")
+    assert ci.pinned_classes() == ["AuthenticAMD-25-17"]
+    assert not ci.reusable("3.12", [("tests/test_a.py", "")], common, {})
+    assert ci.reused("3.12", "tests/test_a.py", "", common, kept=(held_cls, held_key)) is None
+    assert ci.reused(
+        "3.12", "tests/test_a.py", "", common, kept=(held_cls, held_key), replacement=True
+    ) is None
+    assert ci.reused("3.12", "tests/test_a.py", "", common) is None
+
+    # Empty DEW_CPU_CLASSES disables reuse altogether.
+    monkeypatch.setenv("DEW_CPU_CLASSES", "")
+    assert ci.pinned_classes() == []
+    assert ci.reused_classes() == []
+    assert not ci.reusable("3.12", [("tests/test_a.py", "")], common, {})
+
+    # Back on the matching class: corrupting the stored green's row identity must still miss.
+    monkeypatch.setenv("DEW_CPU_CLASSES", "GenuineIntel-6-143")
+    assert ci.reused("3.12", "tests/test_a.py", "", common, kept=(held_cls, held_key)) is not None
+    stored_key = "/" + ci.green_key("3.12", "3.12:tests/test_a.py", held_cls, held_key)
+    corrupt = dict(json.loads(stored[stored_key]))
+    corrupt["row"] = {**corrupt["row"], "name": "3.12:tests/test_other.py"}
+    stored[stored_key] = json.dumps(corrupt).encode()
+    assert not ci.reusable("3.12", [("tests/test_a.py", "")], common, {})
+    assert ci.reused("3.12", "tests/test_a.py", "", common, kept=(held_cls, held_key)) is None
