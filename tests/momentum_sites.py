@@ -21,8 +21,8 @@ from dew.nn.kernels.recurrence_chunk import Chunk
 ROWS, LENGTH, HEADS, KEYS, VALUES = 4, 288, 4, 32, 16
 """Four whole chunks of fla's 64 tokens and a part one, keys wider than values, over four rows and four
 heads: at two rows of 160 tokens over two heads, fla's reference against itself resolved no RMS ratio
-within 512 seeds at the write gates', the log decays', the entering pair's and the keys' gradients (its
-recorder's seed sizing, M-JS-265b on an A100)."""
+within the recorder's seed budget at the write gates', the log decays', the entering pair's and the keys'
+gradients."""
 
 LEAVES = ("out", "final", "dq", "dk", "dv", "dp", "dg", "dmu", "dbeta", "dh0")
 """A site's leaves: the output and final pair, then each operand's gradient."""
