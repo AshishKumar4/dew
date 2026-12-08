@@ -32,6 +32,7 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
+from arm_store import ShapedAlike
 from port_support import row_names_port
 from reference_error import assert_as_exact, with_gradients
 from ssd_support import mamba_side
@@ -554,6 +555,9 @@ def the_ssd_port_stays_finite_and_exact_where_chunked_forms_break(regime):
     hooks = SITES['rated']
     draws, seeds = functools.partial(stressed, hooks, regime, value_heads=RATED_HEADS), PORT_SEEDS[regime]
     upstream, drawn = _mamba_ssm(regime, draws, seeds, gradients=False)
+    # A regime's draws its tokens and heads at every seed (`stressed`): a prepare learns their shapes from
+    # the first seed's (`ShapedAlike`).
+    drawn = ShapedAlike(drawn)
     assert_finite_and_on_par(functools.partial(ssd_port, hooks, chunk_size=CHUNK, **bounded(regime)),
                              functools.partial(token_by_token, hooks), drawn, f'the SSD port under {regime}',
                              seeds=seeds, upstream=upstream)
@@ -566,6 +570,7 @@ def the_ssd_ports_gradient_is_as_exact_as_the_recurrences(regime):
     hooks = SITES['rated']
     draws, seeds = functools.partial(cotangents, hooks, regime), PORT_GRADIENT_SEEDS[regime]
     upstream, drawn = _mamba_ssm(regime, draws, seeds, gradients=True)
+    drawn = ShapedAlike(drawn)  # as the forward's (`the_ssd_port_stays_finite_and_exact_...`)
     assert_finite_and_on_par(
         with_gradients(restarting(
             functools.partial(ssd_port, hooks, chunk_size=CHUNK, **bounded(regime)), regime)),
