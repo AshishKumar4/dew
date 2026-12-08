@@ -666,7 +666,7 @@ def _split(producer, values):
     closed = jax.make_jaxpr(functools.partial(_inlined, source))(*leaves)
     jaxpr = closed.jaxpr
     [out] = jaxpr.outvars
-    shape = tuple(getattr(out.aval, 'shape', ()))
+    shape = programs.shape_of(out)
     if len(shape) != 2 or not isinstance(out, jax_core.Var) or not jaxpr.eqns:
         return Refusal('no_producer', "the operand is an array as given")
     stage, inputs = _tile_stage(jaxpr, out, shape)
