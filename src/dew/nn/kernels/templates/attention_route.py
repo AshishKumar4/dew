@@ -128,11 +128,9 @@ def walked_logits(spec: "algebra.Forward", products: jax.Array, seen: jax.Array)
     product kept whole, `two_product`), then taken to natural units, so no logit rounds at its magnitude
     (logits rounded there first read a gap of `2^-9` as one ulp of `2^15`, `2^-8`, where the walk's
     multiply-add keeps it; train 1440's review); a row whose folded maximum reaches past
-    `algebra.FOLD_REACH` the natural rewalk's scaled logits (`algebra.reached`), a row at a time as a
-    portable program and a masked launch rewalk theirs (`algebra.walked`, `walked_launches`' `in_place`;
-    a whole launch walks every row again once one reaches, a row below the reach then natural where its
-    teacher folds, which differ by the fold's rounding alone, under `2^-8` in an exponent by `FOLD_REACH`'s
-    own bound: in contract, row 14087); a natural form's scaled logits.
+    `algebra.FOLD_REACH` the natural rewalk's scaled logits (`algebra.reached`), a row at a time across both
+    portable programs and kernel launches (`algebra.walked`, `algebra.walked_launches`, row 14087); a natural
+    form's scaled logits.
     What a computation reading the weights the template gives reads (MSA's teacher,
     `block_sparse.msa_scores`), the template's policy stated once (train 1440's review)."""
     from dew.nn.kernels.templates import attention_algebra as algebra

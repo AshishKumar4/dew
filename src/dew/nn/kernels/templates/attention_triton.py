@@ -483,7 +483,12 @@ class TritonForward(AttentionLaunch, Template[Tiles]):
             return tuple(out), maxima, None
 
         if spec.reaches:
-            out = algebra.walked_launches(spec, launched)
+            def select(mask: jax.Array, natural: tuple, folded: tuple) -> tuple:
+                return (algebra.select_row(mask, natural[0], folded[0], (0, 2, 1)),
+                        *(algebra.select_row(mask, n, f, (0, 1, 2))
+                          for n, f in zip(natural[1:], folded[1:], strict=True)))
+
+            out = algebra.walked_launches(spec, launched, select=select)
         else:
             out = launch(functools.partial(kernel, spec=spec, maxima=False), in_specs=in_specs,
                          out_specs=out_specs, out_shape=out_shape, name=named(spec))(*arrays)

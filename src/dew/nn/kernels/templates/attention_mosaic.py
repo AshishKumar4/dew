@@ -535,15 +535,16 @@ class MosaicForward(_Mainloop[Tiles]):
 
     def _walk_dispatch(self, query, key, value, spans, hooks, *, residuals: Kept, family, products, form,
                        scaled: bool, decides: bool, table, sources, scales):
-        """Single residual-dispatch owner returning `(spec, launch, finished, in_place)` for both
+        """Single residual-dispatch owner returning `(spec, launch, finished, in_place, select)` for both
         `_main_launch` and `_fwd` (row 10677)."""
         match residuals:
             case Kept.SPLIT:
                 if scales is not None:
                     raise NotImplementedError("a quantized cache's keys are read by inference alone")
-                spec, launch, finished = _training_walk(query, key, value, spans, hooks, scaled=scaled,
-                                                        out_dtype=self.out_dtype or query.dtype, **form)
-                return spec, launch, finished, False
+                spec, launch, finished, select = _training_walk(
+                    query, key, value, spans, hooks, scaled=scaled,
+                    out_dtype=self.out_dtype or query.dtype, **form)
+                return spec, launch, finished, False, select
             case Kept.NONE | Kept.OUTPUT:
                 return _plain_walk(query, key, value, spans, hooks, rows=residuals is Kept.OUTPUT,
                                    out_dtype=self.out_dtype, masked=self.masked, splits=self.splits,
@@ -560,9 +561,9 @@ class MosaicForward(_Mainloop[Tiles]):
             query, key, value, start, end, query_ids, key_ids, score_params, output_params, initial, drop,
             table, sources, scales, query_params, residuals=residuals, interpret=interpret, config=config,
             pricing=pricing)
-        spec, launch, _, _ = self._walk_dispatch(query, key, value, spans, hooks, residuals=residuals,
-                                                 family=family, products=products, form=form, scaled=scaled,
-                                                 decides=decides, table=table, sources=sources, scales=scales)
+        spec, launch, *_ = self._walk_dispatch(query, key, value, spans, hooks, residuals=residuals,
+                                               family=family, products=products, form=form, scaled=scaled,
+                                               decides=decides, table=table, sources=sources, scales=scales)
         return launch(spec, None)
 
     def _fwd(self, query, key, value, start, end, query_ids, key_ids, score_params, output_params, initial,
@@ -583,9 +584,9 @@ class MosaicForward(_Mainloop[Tiles]):
                 form=form, scaled=scaled, decides=decides, table=table, sources=sources, scales=scales)
 
         if scaled or decides or self.bounded or hooks.rounds is not None or not algebra.headroom(value.dtype):
-            spec, launch, finished, in_place = dispatched()
+            spec, launch, finished, in_place, select = dispatched()
             return finished(algebra.walked_launches(spec, launch, in_place=in_place, into=into_raw,
-                                                    active=active)), None
+                                                    active=active, select=select)), None
         may = algebra.may_scale(product.joined(value, self.parts), keys_axis=1,
                                 initial=None if initial is None else initial.acc,
                                 amplified=1.0 if drop is None else drop.reach)

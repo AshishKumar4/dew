@@ -779,3 +779,82 @@ def test_backward_hoisted_row_stats_preserve_subnormals_and_leave_no_kernel_floa
                 np.testing.assert_array_equal(np.asarray(actual), np.asarray(expected))
 
 
+def test_walked_launches_keeps_below_reach_rows_folded_per_row():
+    """When one query row passes `FOLD_REACH` in a non-in-place `walked_launches` forward (Mosaic plain,
+    Mosaic `Kept.SPLIT`, Mosaic `scaled_forward` `into_raw` with `in_place=False`, Mosaic `splits > 1`, and
+    Triton `Kept.OUTPUT`), only that row takes the natural rewalk; every below-reach row keeps its exact
+    folded bits in both output and residuals (row 14087)."""
+    from dew.nn.kernels import generation, tuning
+    from dew.nn.kernels.templates import attention_mosaic, attention_triton
+
+    queries, keys, width = 16, 16, 32
+    scale = float(width ** -0.5)
+    streams = jax.random.split(jax.random.key(14087), 3)
+    q_below = (200.0 * jax.random.normal(streams[0], (1, queries, 1, width), jnp.bfloat16)
+               ).at[:, :, :, 0].set(jnp.bfloat16(2000.0))
+    q_mixed = q_below.at[:, 0, :, 0].set(jnp.bfloat16(500000.0))
+    q_all_high = jnp.broadcast_to(q_mixed[:, :1], q_mixed.shape)
+    k = (0.01 * jax.random.normal(streams[1], (1, keys, 1, width), jnp.bfloat16)
+         ).at[:, :, :, 0].set(jnp.bfloat16(1.0))
+    v = (0.5 + 0.25 * jax.random.uniform(streams[2], (1, keys, 1, width), jnp.bfloat16, -1.0, 1.0))
+    v_scaled = v * jnp.bfloat16(2.0 ** 123)
+    k_split = jnp.concatenate([k] * 8, axis=1).at[:, 64:, :, 0].set(jnp.bfloat16(0.01))
+    v_split = jnp.concatenate([v] * 8, axis=1)
+    spans = template.spans(queries, keys, 1)
+    spans_split = template.spans(queries, 128, 1)
+    mosaic_tiles = attention_mosaic.Tiles(64, 64, 2, 1, family="mma.sync")
+    triton_tiles = attention_triton.Tiles(16, 16, 4, 2)
+
+    def check_rows(alone, natural, mixed, rewalked_row0, *, split_output: bool = False):
+        alone_leaves = jax.tree.leaves(alone)
+        nat_leaves = jax.tree.leaves(natural)
+        mixed_leaves = jax.tree.leaves(mixed)
+        high_leaves = jax.tree.leaves(rewalked_row0)
+        if split_output:
+            assert not np.array_equal(np.asarray(alone.padded[:, :, 1:queries]),
+                                      np.asarray(natural.padded[:, :, 1:queries]))
+            np.testing.assert_array_equal(np.asarray(mixed.padded[:, :, 1:queries]),
+                                          np.asarray(alone.padded[:, :, 1:queries]))
+            np.testing.assert_array_equal(np.asarray(mixed.stacked[:, :, :, :, 1:queries]),
+                                          np.asarray(alone.stacked[:, :, :, :, 1:queries]))
+            np.testing.assert_array_equal(np.asarray(mixed.padded[:, :, 0]),
+                                          np.asarray(rewalked_row0.padded[:, :, 0]))
+            np.testing.assert_array_equal(np.asarray(mixed.stacked[:, :, :, :, 0]),
+                                          np.asarray(rewalked_row0.stacked[:, :, :, :, 0]))
+            return
+        assert not np.array_equal(np.asarray(alone_leaves[0][:, 1:]), np.asarray(nat_leaves[0][:, 1:]))
+        for idx, (a, m, h) in enumerate(zip(alone_leaves, mixed_leaves, high_leaves, strict=True)):
+            q_axis = 1 if idx == 0 else 2
+            np.testing.assert_array_equal(np.take(np.asarray(m), range(1, queries), axis=q_axis),
+                                          np.take(np.asarray(a), range(1, queries), axis=q_axis))
+            np.testing.assert_array_equal(np.take(np.asarray(m), [0], axis=q_axis),
+                                          np.take(np.asarray(h), [0], axis=q_axis))
+
+    with generation.assumed("sm80"), tuning.pinned({attention_mosaic.MosaicForward: mosaic_tiles}):
+        for residuals, key_arr, val_arr, call_spans, splits in (
+            (template.Kept.NONE, k, v, spans, 1),
+            (template.Kept.SPLIT, k, v, spans, 1),
+            (template.Kept.OUTPUT, k, v_scaled, spans, 1),
+            (template.Kept.OUTPUT, k_split, v_split, spans_split, 2),
+        ):
+            def run_mosaic(q, *, natural: bool, res=residuals, ka=key_arr, va=val_arr,
+                           cs=call_spans, sp=splits):
+                return attention_mosaic.forward(q, ka, va, cs, scale=scale, natural=natural,
+                                                residuals=res, out_dtype=jnp.float32, splits=sp,
+                                                interpret=True)
+
+            check_rows(run_mosaic(q_below, natural=False), run_mosaic(q_below, natural=True),
+                       run_mosaic(q_mixed, natural=False), run_mosaic(q_all_high, natural=False),
+                       split_output=splits > 1)
+
+    with tuning.pinned({attention_triton.TritonForward: triton_tiles}):
+        def run_triton(q, *, natural: bool):
+            return attention_triton.forward(q, k, v, spans, scale=scale, natural=natural,
+                                            residuals=template.Kept.OUTPUT, out_dtype=jnp.float32,
+                                            interpret=True)
+
+        check_rows(run_triton(q_below, natural=False), run_triton(q_below, natural=True),
+                   run_triton(q_mixed, natural=False), run_triton(q_all_high, natural=False))
+
+
+

@@ -601,10 +601,12 @@ def walked[C: (Partial, tuple), O](spec: Forward, walk: Callable[[Forward], C],
     return jax.lax.cond(jnp.any(rows), rewalked, lambda: finished(spec, carry))
 
 
-def reach_of(maxima: jax.Array, *, unseen: bool) -> jax.Array:
-    """How far a folded walk's row `maxima` reach (`walked`, against `FOLD_REACH`): the largest of their
-    reaches (`reached`)."""
-    return jnp.max(reached(maxima, unseen=unseen))
+def select_row(mask: jax.Array, natural: jax.Array, folded: jax.Array,
+               axes: tuple[int, ...]) -> jax.Array:
+    """Select `natural` where `mask` holds and `folded` elsewhere, placing `mask`'s axes at `axes`."""
+    placed = jnp.transpose(mask, sorted(range(len(axes)), key=axes.__getitem__))
+    dims = dict(zip(axes, mask.shape, strict=True))
+    return jnp.where(placed.reshape([dims.get(i, 1) for i in range(natural.ndim)]), natural, folded)
 
 
 def reached(maxima: jax.Array, *, unseen: bool) -> jax.Array:
@@ -756,15 +758,16 @@ def rewalked_form(spec: Forward) -> Forward:
     return unfolded(spec)
 
 
-def walked_launches[O, F](spec: Forward, launch: Launch[O, F], *, in_place: bool = False,
+def walked_launches[O, F](spec: Forward, launch: Launch[O, F], *,
+                          select: Callable[[jax.Array, O, O], O], in_place: bool = False,
                           into: O | None = None, active: jax.Array | None = None) -> O:
     """`walked`'s fold guard over whole launches, for a mainloop whose program walks its keys once:
     `launch(form, live)` runs the call in `form` and returns its outputs and row maxima `[..., Q]` (or
     per-row rewalk flags). Where `Forward.reaches` holds and any row passes `FOLD_REACH`, the call walks
-    again in `unfolded(spec)`. `in_place` runs a masked second launch into the first launch's outputs without
-    a host-sync branch. With `into` and a device `active` predicate (row 15740), Pass 1 writes into `into`
-    only when `active != 0` and Pass 2 rewalks into `into` masked (`in_place`) or device-gated on
-    `(active != 0) & (reach >= FOLD_REACH)`. Elsewhere the rare walk runs via `once`."""
+    again in `unfolded(spec)`, keeping below-reach rows' folded results via `in_place` masking or `select`
+    (row 14087). With `into` and a device `active` predicate (row 15740), Pass 1 writes into `into` when
+    `active != 0` and Pass 2 rewalks under `active` (masked into `into` when `in_place`, else unmasked
+    selected per row). Elsewhere the rare walk runs via `once`."""
     held = None if into is None else jax.tree.map(jax.new_ref, into)
     plain = launch(spec, None) if held is None else launch(spec, None, into=held, active=active)
     outputs = plain[0]
@@ -777,15 +780,14 @@ def walked_launches[O, F](spec: Forward, launch: Launch[O, F], *, in_place: bool
         return jax.tree.map(jax.freeze, target)
     maxima = plain[1]
     assert maxima is not None, "a launch states its rows' rewalk flags in a masked walk alone"
-    reach = reach_of(maxima if spec.queries is None else maxima[..., :spec.queries],
-                     unseen=spec.form == "spans")
+    live, natural = rewalks(spec, maxima)
     if held is not None:
-        triggered = reach >= FOLD_REACH
-        rewalk = (triggered[None] if active is None else (active != 0) & triggered).astype(jnp.int32)
-        launch(unfolded(spec), None, into=held, active=rewalk)
-        return jax.tree.map(jax.freeze, held)
-    natural = unfolded(spec)
-    return once(reach >= FOLD_REACH, lambda folded: launch(natural, None)[0], outputs)
+        row_live = live if active is None else live & (active[0] != 0)
+        folded = jax.tree.map(jax.freeze, held)
+        fresh = jax.tree.map(lambda a: jax.new_ref(jnp.zeros_like(a)), folded)
+        launch(natural, None, into=fresh, active=jnp.any(row_live)[None].astype(jnp.int32))
+        return select(row_live, jax.tree.map(jax.freeze, fresh), folded)
+    return once(jnp.any(live), lambda folded: select(live, launch(natural, None)[0], folded), outputs)
 
 
 def once[C](taken: jax.Array, body: Callable[[C], C], carried: C) -> C:

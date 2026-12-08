@@ -395,8 +395,8 @@ def _output_spec(hooks: Hooks) -> tuple | None:
 
 def _plain_walk(query: jax.Array, key: jax.Array, value: jax.Array, spans: KeySpans, hooks: Hooks, *,
                 masked: bool = False, **walk):
-    """Return `(spec, launch, finished, in_place)` for an inference forward walk (`_inference_walk`), the one
-    owner of the `in_place` rewalk rule shared by `_fwd` and `_main_launch` (row 10677)."""
+    """Return `(spec, launch, finished, in_place, select)` for an inference forward walk (`_inference_walk`),
+    the one owner of the `in_place` rewalk rule shared by `_fwd` and `_main_launch` (row 10677)."""
     if masked and hooks.output.fn is not None:
         raise ValueError("a masked walk rewalks in place, which an output hook formed past its launch does "
                          "not take")
@@ -411,9 +411,9 @@ def _plain_walk(query: jax.Array, key: jax.Array, value: jax.Array, spans: KeySp
     in_place = (mode[1] if mode is not None else rewalks_in_place(
         family, query, value, masked=masked, has_output_mod=hooks.output.fn is not None,
         in_key=bool(walk.get("in_key")), pointwise_output=pointwise, tiles=walk["tiles"]))
-    spec, launch, finished = _inference_walk(query, key, value, spans, hooks, masked=masked, flagged=in_place,
-                                             **walk)
-    return spec, launch, finished, in_place
+    spec, launch, finished, select = _inference_walk(query, key, value, spans, hooks, masked=masked,
+                                                     flagged=in_place, **walk)
+    return spec, launch, finished, in_place, select
 
 
 class _WalkPlan(NamedTuple):
@@ -503,8 +503,8 @@ def scaled_forward(scaled_op, scaled_ba, arguments: tuple, *, residuals: Kept, i
             scaled_config = (taken.completed(scaled_ba, taken.config) if taken.config is not None
                              else taken.taken(scaled_ba))
             if scaled_config is not None:
-                spec, launch, finished, in_place = dispatched()
-                raw = algebra.walked_launches(spec, launch, in_place=in_place)
+                spec, launch, finished, in_place, select = dispatched()
+                raw = algebra.walked_launches(spec, launch, in_place=in_place, select=select)
                 configured = taken.replace(config=scaled_config)
                 if scales_into(scaled_op, scaled_config, query, key, value, spans, hooks, scales, raw,
                                rows=residuals is Kept.OUTPUT, target=target):
@@ -519,8 +519,8 @@ def scaled_forward(scaled_op, scaled_ba, arguments: tuple, *, residuals: Kept, i
             return taken(*arguments, residuals=residuals, interpret=interpret)
 
     def launched():
-        spec, launch, finished, in_place = dispatched()
-        return finished(algebra.walked_launches(spec, launch, in_place=in_place))
+        spec, launch, finished, in_place, select = dispatched()
+        return finished(algebra.walked_launches(spec, launch, in_place=in_place, select=select))
 
     return jax.lax.cond(may, rare, launched)
 
@@ -626,8 +626,18 @@ def _inference_walk(query: jax.Array, key: jax.Array, value: jax.Array, spans: K
                               decides, tmem_columns, products)
         return _plain_launches(walk, q, form, at, at_spans, flags, in_place, stated=stated, into=into,
                                active=active)
+    def select(mask: jax.Array, natural: tuple, folded: tuple) -> tuple:
+        row_mask = (jnp.broadcast_to(jnp.any(mask, axis=2, keepdims=True), mask.shape)
+                    .reshape(*mask.shape[:2], -1) if splits > 1 else mask)
+        nat_out = head_unlayout(family, natural[0], query.shape[2])
+        fld_out = head_unlayout(family, folded[0], query.shape[2])
+        out = head_layout(family, algebra.select_row(row_mask, nat_out, fld_out, (0, 2, 1)))
+        return (out, *(algebra.select_row(row_mask, n, f, (0, 2, 3))
+                       for n, f in zip(natural[1:], folded[1:], strict=True)))
+
     return (spec, launch, functools.partial(_walked_outputs, queries=call.queries, heads=query.shape[2],
-                                            width=value.shape[3], rows=rows, splits=splits, family=family))
+                                            width=value.shape[3], rows=rows, splits=splits, family=family),
+            select)
 
 
 class _InferenceWalk(NamedTuple):
@@ -850,7 +860,7 @@ def _training_walk(query: jax.Array, key: jax.Array, value: jax.Array, spans: Ke
     denominator (`algebra.split_output`, `output_of`), its value row gathered in XLA. A `scaled` walk's
     sums are at each row's scale (`algebra.SCALED_WALK`, the op a call some row of which can be scaled
     launches, `MosaicForward.scaled`), the split sums and rows' weights of its column blocks joined at the
-    largest of their rows' shifts. Returns `(spec, launch, finished)` as `_inference_walk` does."""
+    largest of their rows' shifts. Returns `(spec, launch, finished, select)` as `_inference_walk` does."""
     family = bundle_of(tiles, query.dtype)
     call, spec, (raw, k, v), (spans_of, hooked), taken, hooks = _prepared(
         query, key, value, spans, hooks, scale=scale, natural=natural, tiles=tiles, family=family,
@@ -921,7 +931,13 @@ def _training_walk(query: jax.Array, key: jax.Array, value: jax.Array, spans: Ke
         return (out[:, :queries, :, :value_width], maximum[:, :, :queries], total[:, :, :queries],
                 anchors[:, :, :queries], split)
 
-    return spec, launch, finished
+    def select(mask: jax.Array, natural: tuple, folded: tuple) -> tuple:
+        out = algebra.select_row(mask, natural[0], folded[0], (0, 2, 1))
+        rest = jax.tree.map(lambda n, f: algebra.select_row(mask, n, f, (0, 1, 2)),
+                            natural[1:], folded[1:])
+        return (out, *rest)
+
+    return spec, launch, finished, select
 
 
 def _prepared(query: jax.Array, key: jax.Array, value: jax.Array, spans: KeySpans, hooks: Hooks, *,
@@ -948,7 +964,7 @@ def _prepared(query: jax.Array, key: jax.Array, value: jax.Array, spans: KeySpan
     # in fp32's normal range), no pass of XLA's over the queries before it (0.046 ms of Qwen3-8B's 0.66 ms
     # causal forward, ET-GQA1-h100). Its raw products can pass fp32 where the prescaled query's do not: a
     # row of them all past it below zero reads as a -inf maximum, which such a call's rows take as past the
-    # fold's reach (`reach_of`), so it walks again natural on the query taken by the power (`_rewalked`). A
+    # fold's reach (`rewalks`), so it walks again natural on the query taken by the power (`_rewalked`). A
     # subtracted fold's (a decode step's, its full call's rows packed too, `attention_decode.packed`) scales
     # its own raw products, its query taken by nothing (row 8981).
     unit = family.column_unit(query.dtype)
