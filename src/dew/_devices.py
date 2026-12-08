@@ -821,7 +821,8 @@ def runtime_probe(call: str, device: "Device", element: str
     solve of a float type (cuBLAS's own call wherever a product is cuBLASLt's: a GH200's every product is,
     with it off, row 15870, where a step solving a triangular system calls cuBLAS); or a convolution. Which
     call XLA lowers each to is its own choice of the type and the GPU: a probe that calls none of `call`'s
-    family (`runtime_call`) makes none of its handle (`runtime_started`)."""
+    family (`runtime_call`) is never run (`runtime_started`), as it would make none of its handle, or
+    another's."""
     import contextlib
 
     import jax
@@ -853,9 +854,12 @@ def runtime_started(devices: Sequence["Device"],
     call (`RUNTIME_CALLS`) or those `calls()` names (a program's own, read only where one is not yet made,
     each with the element types its calls read, `program_calls`): cuBLAS's, cuBLASLt's and cuDNN's, each by
     a program of its own that calls it run once (`probe`), tried in the program's own types and then in
-    `PROBED_TYPES` until one calls it, which
-    take their bytes outside XLA's pool from then on, so every later reading of a GPU's free memory
-    (`gpu_free_bytes`) counts them. XLA makes them as a GPU's first program calling each runs: a step's
+    `PROBED_TYPES` until one calls it, read before it runs, so no probe lowered to another call or to none
+    runs (a cuBLASLt handle made where only cuBLAS's was asked). The handles take their bytes outside
+    XLA's pool from then on, so every later reading of a GPU's free memory (`gpu_free_bytes`) counts them.
+    Each probe is settled as it completes, or as one never run (`dew.communicators.probed`): its admission
+    charges no later one, the next probe's included, and the handle its run made is never measured as
+    what loading it took. XLA makes the handles as a GPU's first program calling each runs: a step's
     first run, past the check that admitted it on what was free before them (`dew.communicators.admit`; row
     15870: a first run with too little free outside the pool refused cuBLASLt's). `ready_process` makes every
     one; each program's admission, the ones it calls (a process readied under a trace, an abstract initial
@@ -865,6 +869,8 @@ def runtime_started(devices: Sequence["Device"],
     again at the next."""
     import jax
     from jax._src import core as jax_core
+
+    from dew.communicators import probed
 
     if _MAKING.on or not jax_core.trace_state_clean():
         return {}
@@ -886,8 +892,11 @@ def runtime_started(devices: Sequence["Device"],
                          if each in _PROBE_DTYPES]
                 for element in types if call != "__cudnn$conv" else types[:1]:
                     compiled, operands = probe(call, device, element)
-                    jax.block_until_ready(compiled(*operands))
-                    if call in program_calls(compiled):
+                    calling = call in program_calls(compiled)
+                    if calling:
+                        jax.block_until_ready(compiled(*operands))
+                    probed(compiled)
+                    if calling:
                         made.add(call)
                         break
             if missing := frozenset(wanted - made):

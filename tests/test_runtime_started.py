@@ -6,7 +6,9 @@ room there than loading it."""
 import json
 import subprocess
 import sys
+from types import SimpleNamespace
 
+import jax
 import pytest
 
 # A fresh process readied first under a trace (an abstract initial state's, whose arrays are tracers), then
@@ -143,6 +145,68 @@ ENTRY main {
 """
     assert program_calls(module) == {"__cublas$gemm": ("f32", "f64"),
                                      "__cublas$lt$matmul": ("bf16", "f8e4m3fn"), "__cudnn$conv": ("f32",)}
+
+
+def _probed(monkeypatch, lowered: dict[str, str | None]) -> tuple[dict, list[str], list[int], int]:
+    """`runtime_started` on a GPU of this process whose handles none were made, asked for cuBLASLt's, each
+    probe a program of the element type whose module calls `lowered[element]` (no library where None),
+    admitted as Dew's compile point admits a program on a GPU (`Resident.admit`) into a ledger of its own:
+    the calls it left unmade, the element types whose probes ran, the load every other program admitted and
+    not run charged each probe's admission, and what one after them all is charged."""
+    from dew import _devices, communicators
+    from dew.communicators import Collectives, Loaded, Needs, Resident
+
+    resident, gpu = Resident(), 0
+    monkeypatch.setattr(communicators, "_RESIDENT", resident)
+    monkeypatch.setattr(_devices, "_MADE", {})
+    roomy = Needs(collective={}, exchanged={}, permuted={}, connections={}, runtime={gpu: 0}, seconds=1.0)
+    runs: list[str] = []
+    charged: list[int] = []
+    # Each probe held for the test, so no admitted one's identity is another's.
+    held = []
+
+    class Probe(str):
+        """A probe's program as its module's text, which `program_calls` reads, its runs recorded."""
+
+        element: str
+
+        def __call__(self, *operands):
+            runs.append(self.element)
+            return operands
+
+    def probe(call: str, device, element: str):
+        target = lowered[element]
+        root = (f"ROOT p = ({element}[8,4]{{1,0}}, s8[1024]{{0}}) custom-call(x, w), "
+                f'custom_call_target="{target}"' if target else f"ROOT p = {element}[8,16]{{1,0}} negate(x)")
+        program = Probe(f"HloModule probe\n\nENTRY main {{\n  x = {element}[8,16]{{1,0}} parameter(0)\n"
+                        f"  w = {element}[16,4]{{1,0}} parameter(1)\n  {root}\n}}\n")
+        program.element = element
+        held.append(program)
+        charged.append(resident.ahead((gpu,), None)[1][gpu])
+        resident.admit(Collectives(), roomy, {gpu: 1 << 40}, lambda _: 1 << 40, Loaded((gpu,), id(program)))
+        return program, ()
+
+    device = SimpleNamespace(platform="gpu", process_index=jax.process_index(), id=gpu)
+    unmade = _devices.runtime_started([device], lambda: {"__cublas$lt$matmul": ()}, probe)
+    return unmade, runs, charged, resident.ahead((gpu,), None)[1][gpu]
+
+
+def test_a_probe_lowered_to_another_library_call_is_never_run(monkeypatch):
+    """A probe for cuBLASLt's handle whose bfloat16 program XLA lowered to cuBLAS's call never runs, so it
+    makes no handle no program asked for; the float32 one, which calls cuBLASLt, runs and makes its handle
+    (`runtime_started` reads each probe's calls before it runs it)."""
+    unmade, runs, _, _ = _probed(monkeypatch, {"bf16": "__cublas$gemm", "f32": "__cublas$lt$matmul"})
+    assert (unmade, runs) == ({}, ["f32"])
+
+
+def test_a_probe_is_charged_to_no_admission_once_settled(monkeypatch):
+    """Each probe of the runtime's handles is settled as it completes, or as one never run
+    (`communicators.probed`): the float32 probe's admission is charged no load for the bfloat16 one before
+    it, which calls no library, and an admission after both none for either, as a later program's on a GPU
+    of little room free outside XLA's pool is (a probe left admitted and not run is charged a program's
+    load to every admission on its GPU while its executable lives)."""
+    _, _, charged, after = _probed(monkeypatch, {"bf16": None, "f32": "__cublas$lt$matmul"})
+    assert (charged, after) == ([0, 0], 0)
 
 
 # A fresh process holding a sizing: a program solving a triangular system, compiled as Dew compiles it,
