@@ -82,10 +82,14 @@ def _decoder_gradient(**overrides):
     model = models.build("causal_transformer", **fields, dtype="bfloat16")
     tokens = jnp.zeros((2, length), jnp.int32)
     with generation.chosen(layer_scan="scanned"), nn.logical_axis_rules(DEFAULT_RULES):
-        params = nn.unbox(model.init(jax.random.key(0), tokens))["params"]
-        params = jax.tree.map(lambda leaf: leaf.astype(jnp.bfloat16) if leaf.ndim >= 2 else leaf, params)
-        [site] = model.stage_sites({"params": params}, 1)
-        params = site.view.stage_form("params", params, stacked_rows)
+        def staged(key):
+            params = nn.unbox(model.init(key, tokens))["params"]
+            params = jax.tree.map(lambda leaf: leaf.astype(jnp.bfloat16) if leaf.ndim >= 2 else leaf, params)
+            [site] = model.stage_sites({"params": params}, 1)
+            return site.view.stage_form("params", params, stacked_rows)
+
+        # The weights' shapes alone: the gradient is traced, never run, so no initializer runs op by op.
+        params = jax.eval_shape(staged, jax.random.key(0))
 
         def loss(params, tokens):
             return jnp.sum(jnp.asarray(model.apply({"params": params}, tokens), jnp.float32))
