@@ -41,6 +41,7 @@ from dew.nn.kernels.templates.rings import (
     publish_barriers as rings_published,
     released,
     released_once,
+    rotation as rings_rotation,
     stepping,
     streamed,
 )
@@ -184,15 +185,20 @@ class RingFamily[Accumulator](Family[dict, dict[str, Ring], Accumulator]):
 
     def streams(self, blocks: dict, stages: int, consumers: int, multicast: tuple[str, ...] = (),
                 swizzles: dict[str, int] | None = None, copies: dict[str, int] | None = None,
-                gathered: tuple[str, ...] = (), joined: tuple[str, ...] = ()) -> dict:
+                gathered: tuple[str, ...] = (), joined: tuple[str, ...] = (),
+                depths: dict[str, int] | None = None) -> dict:
         from dew.nn.kernels.templates import gathered as gathered_rows  # it builds on `Ring`
         from dew.nn.kernels.templates.rings import joined as joined_rings, ring
 
-        allocated = {name: gathered_rows.ring(shape, dtype, stages, consumers=consumers) if name in gathered
-                     else ring(shape, dtype, stages, consumers=consumers, multicast=name in multicast,
-                               swizzle=(swizzles or {}).get(name, None if swizzles else
-                                                            _staged_swizzle(shape, dtype, consumers)),
-                               copies=(copies or {}).get(name, 1))
+        # Each stream's ring `stages` deep, or as deep as `depths` names it: a walk turns each at its own
+        # depth (`rings.Turn.within`), and its producer loads each at its own turn (`rings.streamed`).
+        depth = {name: (depths or {}).get(name, stages) for name in blocks}
+        allocated = {name: gathered_rows.ring(shape, dtype, depth[name], consumers=consumers)
+                     if name in gathered else
+                     ring(shape, dtype, depth[name], consumers=consumers, multicast=name in multicast,
+                          swizzle=(swizzles or {}).get(name, None if swizzles else
+                                                       _staged_swizzle(shape, dtype, consumers)),
+                          copies=(copies or {}).get(name, 1))
                      for name, (shape, dtype) in blocks.items()}
         # The streams `joined` names, one barrier pair between them (`rings.joined`), in the place of its
         # first: each step's loads of them awaited once and their slots given back once.
@@ -460,13 +466,17 @@ class RingFamily[Accumulator](Family[dict, dict[str, Ring], Accumulator]):
         no guard: a walk deferred takes at least one step, its segments contiguous."""
         segments = stepped(segments)
         ahead = tuple(dict.fromkeys((*ahead_streams(products), *reads_ahead)))
-        stages = min((ring.stages for ring in streams.values()), default=1)
+        # The walk turns over its deepest ring's slots (`rings.rotation`), each ring at its own turn of it;
+        # what a step holds past it, every ring holds.
+        stages, rotation = min((ring.stages for ring in streams.values()), default=1), rings_rotation(streams)
         if not 0 <= in_flight < stages:
             raise ValueError(f"a walk keeps fewer steps' products in flight than its rings' {stages} slots, "
                              f"none or some, not {in_flight}")
-        if ahead and stages < 2:
-            raise ValueError(f"a walk reading {ahead} a step ahead holds two steps' slots of rings of "
-                             f"{stages}")
+        # A stream read ahead, or deferred, holds two steps' slots of its ring at once: two at least.
+        held = {name: streams[name].stages for name in (*ahead, *deferred) if name in streams}
+        if min(held.values(), default=2) < 2:
+            raise ValueError(f"a walk reading a step ahead or deferring holds two steps' slots of each of "
+                             f"those rings, not {held}")
         if reads_ahead and in_flight:
             raise ValueError(f"a walk rewriting {reads_ahead} a step ahead keeps no step's products in "
                              f"flight past it, not {in_flight}")
@@ -485,12 +495,12 @@ class RingFamily[Accumulator](Family[dict, dict[str, Ring], Accumulator]):
             # `turn`'s slots given back (`release`: here, a step its products ran past, but the streams it
             # read ahead, given back by the step), then `freed`.
             if release:
-                released(streams, turn, ahead)
+                released(streams, turn, rotation, ahead)
             if freed is not None:
                 freed(turn.counter)
 
         def turned(step, lo, hi, index, turn: Turn, carry, accumulators, *, before: int = 0):
-            slots = Slots(streams, turn, ahead, more=index + 1 < hi, first=index == lo,
+            slots = Slots(streams, turn, rotation, ahead, more=index + 1 < hi, first=index == lo,
                           deferred=tuple(deferred), preceded=index > walked_from)
             groups = counted()
             carry, accumulators = step(index, slots, carry, accumulators)
@@ -510,9 +520,9 @@ class RingFamily[Accumulator](Family[dict, dict[str, Ring], Accumulator]):
             self.settled(in_flight * groups)
             if before >= in_flight:
                 # The step `in_flight` back is the range's too: a rotation's, past its first steps.
-                given(turn.back(in_flight, stages), release=True)
+                given(turn.back(in_flight, rotation), release=True)
             else:
-                pl.when(index >= lo + in_flight)(lambda: given(turn.back(in_flight, stages), release=True))
+                pl.when(index >= lo + in_flight)(lambda: given(turn.back(in_flight, rotation), release=True))
             return carry, accumulators
 
         def drained(lo, hi) -> Callable[[], None]:
@@ -521,7 +531,7 @@ class RingFamily[Accumulator](Family[dict, dict[str, Ring], Accumulator]):
             def drain():
                 self.settled()
                 for back in reversed(range(in_flight)):
-                    pl.when(hi - back > lo)(lambda back=back: given(Turn.of(hi - 1 - back - first, stages),
+                    pl.when(hi - back > lo)(lambda back=back: given(Turn.of(hi - 1 - back - first, rotation),
                                                                     release=True))
 
             return drain
@@ -529,18 +539,20 @@ class RingFamily[Accumulator](Family[dict, dict[str, Ring], Accumulator]):
         def drained_deferred(hi, drain: Callable):
             def finish(carry, accumulators):
                 # The step after the last's slots: `previous` the last step's, awaited by it.
-                turn = Turn.of(hi - first, stages)
-                slots = Slots(streams, turn, (), first=False, deferred=tuple(deferred), preceded=True)
+                turn = Turn.of(hi - first, rotation)
+                slots = Slots(streams, turn, rotation, (), first=False, deferred=tuple(deferred),
+                              preceded=True)
                 carry, accumulators = drain(slots, carry, accumulators)
                 self.settled()
                 for name in deferred:
-                    streams[name].release(turn.back(1, stages))
+                    streams[name].release(turn.back(1, rotation).within(rotation, streams[name].stages))
                 return carry, accumulators
             return finish
 
         loops: list[Loop] = []
         for at, (step, lo, hi) in enumerate(segments):
-            run = stepping(functools.partial(turned, step, lo, hi), lo, hi, first, stages, unrolled=unrolled)
+            run = stepping(functools.partial(turned, step, lo, hi), lo, hi, first, rotation,
+                           unrolled=unrolled)
             last = run[-1]._replace(then=drained(lo, hi) if in_flight else None)
             if drain is not None and at == len(segments) - 1:
                 last = last._replace(finish=drained_deferred(hi, drain))
@@ -661,15 +673,23 @@ class RingFamily[Accumulator](Family[dict, dict[str, Ring], Accumulator]):
             return
         # A TMA reduce from `smem` a chunk of its columns at a time (`chunked`), rank-2 as the one-buffer
         # case of a rank-3 `(buffers, rows, cols)` stage (`stores.buffer_waits`, row 5272), with `pending`
-        # earlier adds reading their own buffers folded into chunk 0's wait. A buffer's store takes none of
-        # the auto barriers around it: the wait before it and the commit after it each end on a warpgroup
-        # barrier of their own.
+        # earlier adds reading their own buffers folded into chunk 0's wait. A chunk's wait no group in
+        # flight can exceed is none: the groups in flight are at most the last wait's count and the chunks
+        # committed since (`in_flight`), so a wait counting that many retires nothing its last did not (a
+        # chunk past the first writing a buffer whose reader chunk 0's wait retired). A buffer's store takes
+        # none of the auto barriers around it: the wait that retired its reader and the commit after it each
+        # end on a warpgroup barrier of their own.
         buffers = tuple(smem.at[i] for i in range(smem.shape[0])) if smem.ndim == 3 else (smem,)
         chunks = chunked(value, view, buffers[0])
         waits = stores.buffer_waits(len(chunks), len(buffers))
+        in_flight = None
         for index, ((piece, place), wait) in enumerate(zip(chunks, waits, strict=True)):
             buf = buffers[index % len(buffers)]
-            plgpu.wait_smem_to_gmem(wait + pending if index == 0 else wait, wait_read_only=True)
+            count = wait + pending if index == 0 else wait
+            if in_flight is None or count < in_flight:
+                plgpu.wait_smem_to_gmem(count, wait_read_only=True)
+                in_flight = count
             plgpu.store(buf, piece, unsafe_no_auto_barrier=True)
             plgpu.commit_smem()
             plgpu.copy_smem_to_gmem(buf, place, reduction_op="add")
+            in_flight += 1
