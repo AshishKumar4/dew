@@ -359,7 +359,7 @@ def decoder(kind: str = "attention") -> CausalTransformer:
 def initialized_decoder(kind: str = "attention", length: int = 2) -> tuple[CausalTransformer, dict]:
     """`decoder(kind)` and its parameters, initialized from key 0 over `length` tokens."""
     module = decoder(kind)
-    return module, nn.unbox(module.init(jax.random.key(0), jnp.ones((1, length), jnp.int32)))
+    return module, nn.unbox(jax.jit(module.init)(jax.random.key(0), jnp.ones((1, length), jnp.int32)))
 
 
 class Digits:
@@ -375,7 +375,7 @@ _DEFAULT_TASK_SAMPLING = Sampling(temperature=0, eos_token_ids=12)
 
 def serving_task(sampling: Sampling = _DEFAULT_TASK_SAMPLING, capacity: int = 128) -> TextGeneration:
     model = decoder().clone(max_seq_len=capacity)
-    params = nn.unbox(model.init(jax.random.key(0), jnp.ones((1, 2), jnp.int32)))
+    params = nn.unbox(jax.jit(model.init)(jax.random.key(0), jnp.ones((1, 2), jnp.int32)))
     return TextGeneration(model, params, RunProcessor(Digits()), sampling=sampling)
 
 
