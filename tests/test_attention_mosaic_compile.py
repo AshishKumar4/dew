@@ -1488,6 +1488,34 @@ def test_a_packed_d256_backward_derives_its_one_shared_keys_launch_spill_free_on
 
 
 @COMPILES_ON_CPU
+def test_a_causal_d256_shared_keys_backward_compiles_spill_free_at_64x64_on_an_a100():
+    """A 256-wide causal bf16 shared-keys backward at 64x64 s1 on an A100 compiles spill-free across every
+    judged build: running consumers in one shared walk without `per_role` duplication keeps each
+    cross-consumer barrier at one site instead of duplicating whole and masked copies per role (row 15721)."""
+    tokens, width = 1024, 256
+    spans = template.spans(tokens, tokens, 1, causal=True)
+    query = jax.ShapeDtypeStruct((1, tokens, 16, width), jnp.bfloat16)
+    key = jax.ShapeDtypeStruct((1, tokens, 4, width), jnp.bfloat16)
+    shapes = jax.tree.map(lambda leaf: jax.ShapeDtypeStruct(leaf.shape, leaf.dtype), _residuals(query.shape))
+    config = attention_mosaic.BackwardTiles(64, 64, 1, 2, fused=True, shared_keys=True, family="mma.sync")
+
+    def backward(query, key, value, dout, residuals):
+        with _pinned(backward=config):
+            grads = attention_mosaic.backward(query, key, value, spans, None, dout, residuals=residuals,
+                                              accurate=False)
+        return grads.query, grads.key, grads.value
+
+    with generation.assumed("sm80"):
+        found = compile_mosaic_kernels(
+            [KernelCase("causal-64x64s1", lambda: (backward, (query, key, key, query, shapes)))], "sm80")
+    failed = mosaic_failures(found)
+    assert not failed, "\n".join(failed)
+    for run in runs(found):
+        carried = [binary["kernel"] for binary in run.get("binaries", ())]
+        assert "attention_dkv_shared" in carried, (run["build"], carried)
+
+
+@COMPILES_ON_CPU
 def test_a_wide_fp32_output_forward_derives_whole_width_spill_free_on_an_h100():
     """A 256-wide bf16 forward writing float32 output with Kept.OUTPUT residuals (the widened output an
     external output hook reads on a training step) derives a single whole-width two-consumer launch on an

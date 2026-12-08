@@ -88,8 +88,8 @@ def _coop_allocations(family: mosaic.Family, config: BackwardTiles, width: int, 
     return scoped, family.streams(blocks, stages, consumers, joined=tuple(blocks))
 
 
-def _share_scores(walk: _Backward, share: int, resident: tuple, rows_of, coords_of, whole, index, slots, *,
-                  masked: bool | None, whole_operands: bool = False) -> tuple:
+def _share_scores(walk: _Backward, share: int | jax.Array, resident: tuple, rows_of, coords_of, whole,
+                  index, slots, *, masked: bool | None, whole_operands: bool = False) -> tuple:
     """Consumer `share`'s scores of query tile `index` over its share of the resident keys and values
     (`_tile_scores`, `[bq, bk / consumers]`, `whole_operands` as it takes them), and the shares it reads
     and writes: its keys' `pl.ds` of the block, its columns' of the head, and the tile's first query."""
@@ -105,9 +105,9 @@ def _share_scores(walk: _Backward, share: int, resident: tuple, rows_of, coords_
     return scores, own, pl.ds(share * columns, columns), q_first
 
 
-def _coop_step(walk: _Backward, share: int, resident: tuple, exchanged, rows_of, coords_of, whole, add_dq,
-               exchange: mosaic.Exchange, release_names: tuple[str, ...], index, slots, carry, accumulators,
-               *, masked: bool | None = None):
+def _coop_step(walk: _Backward, share: int | jax.Array, resident: tuple, exchanged, rows_of, coords_of,
+               whole, add_dq, exchange: mosaic.Exchange, release_names: tuple[str, ...], index, slots, carry,
+               accumulators, *, masked: bool | None = None):
     """Consumer `share`'s query tile `index` over the program's resident keys and values (`resident`):
     its share of the keys' logits and score cotangents (`_scores`, `[bq, bk / consumers]`) from the query
     and output-cotangent slots, under the tile's queries' statistics (`rows_of`) and coordinates
@@ -155,9 +155,9 @@ def _coop_step(walk: _Backward, share: int, resident: tuple, exchanged, rows_of,
     return carry, accumulators
 
 
-def _sixteen_step(walk: _Backward, share: int, resident: tuple, exchanged, exponents, rows_of, coords_of,
-                  whole, add_dq, exchange: mosaic.Exchange, release_names: tuple[str, ...], index, slots,
-                  carry, accumulators, *, masked: bool | None = None):
+def _sixteen_step(walk: _Backward, share: int | jax.Array, resident: tuple, exchanged, exponents, rows_of,
+                  coords_of, whole, add_dq, exchange: mosaic.Exchange, release_names: tuple[str, ...], index,
+                  slots, carry, accumulators, *, masked: bool | None = None):
     """`_coop_step`'s for fp16 operands, whose fp32 weights and score cotangents (`_tile_scores`'
     `whole_operands`) pass fp16's range. Every consumer stages its share's exponent of each
     (`algebra.tile_exponent`, a row of it in `exponents`) and publishes it; the walk's running scale of each,
@@ -205,7 +205,7 @@ def _sixteen_step(walk: _Backward, share: int, resident: tuple, exchanged, expon
 
 
 def _load_shared_kv(family: mosaic.Family, k_ref, v_ref, k_smem, v_smem, loads, exchange: mosaic.Exchange,
-                    row, k_first, key_head, block_k: int, share: int, consumers: int) -> None:
+                    row, k_first, key_head, block_k: int, share: int | jax.Array, consumers: int) -> None:
     """Load a shared-keys program's key and value tiles into shared memory: each consumer copies its own
     slice on CpAsync (where `loaded` takes no shared TMA barrier, published via `exchange`), else consumer 0
     issues one whole TMA load on `loads` for every ring family (including `MmaFed`)."""
@@ -261,15 +261,16 @@ def _coop_launch(query, key, value, dout, peak, total, anchor, delta, key_index,
         lo, hi, whole = program.readers(k_first, q_steps, spans_of, row)
         streamed = _streamed([(lo, hi)] * consumers, walked=family.walks_streamed and spans is not None)
         run = program.whole_run(k_first, q_steps, spans_of)
-        def cooperate(share: int, index):
-            # Each consumer's columns its own, so each slices its tiles at offsets it holds statically.
+        def consumer(index):
+            # One walk across consumers: every consumer shares the same loop and barrier sites while slicing
+            # its own keys and head columns by `index`.
             own_k = block_k // consumers
             _load_shared_kv(family, k_ref, v_ref, k_smem, v_smem, loads, exchange,
-                            row, k_first, key_head, block_k, share, consumers)
-            coords_of = functools.partial(_coords, family, spans_of, row, k_first=k_first + share * own_k,
+                            row, k_first, key_head, block_k, index, consumers)
+            coords_of = functools.partial(_coords, family, spans_of, row, k_first=k_first + index * own_k,
                                           shape=(block_q, own_k), tile_keys=block_k)
-            mine = pl.ds(share * columns, columns)
-            smem = out_smem.at[share]
+            mine = pl.ds(index * columns, columns)
+            smem = out_smem.at[index]
             dq_smem = smem.at[pl.ds(0, block_q)]
             dkv_smem = smem.at[pl.ds(0, block_k)]
 
@@ -281,11 +282,11 @@ def _coop_launch(query, key, value, dout, peak, total, anchor, delta, key_index,
                 ("queries", "douts", *streamed_statistics_order(stats_streamed, anchored=False))
                 if isinstance(family, mosaic_sm80.CpAsync) and stages == 1 else ())
             if exponents:
-                step = functools.partial(_sixteen_step, walk, share, (k_smem, v_smem), exchanged,
+                step = functools.partial(_sixteen_step, walk, index, (k_smem, v_smem), exchanged,
                                          exponents[0], rows_of, coords_of, whole, add_dq, exchange,
                                          release_names)
             else:
-                step = functools.partial(_coop_step, walk, share, (k_smem, v_smem), exchanged, rows_of,
+                step = functools.partial(_coop_step, walk, index, (k_smem, v_smem), exchanged, rows_of,
                                          coords_of, whole, add_dq, exchange, release_names)
 
             segments = functools.partial(program.segmented, step, run)
@@ -298,9 +299,6 @@ def _coop_launch(query, key, value, dout, peak, total, anchor, delta, key_index,
             for value, ref in ((dk, dk_ref), (dv, dv_ref)):
                 family.added(value, ref.at[row, pl.ds(k_first, block_k), key_head, mine], walk.interpret,
                              smem=dkv_smem)
-
-        def consumer(index):
-            mosaic.per_role(index, consumers, cooperate)
 
         def producer():
             family.stream(streams, views, *streamed)
