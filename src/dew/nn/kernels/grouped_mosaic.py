@@ -677,7 +677,7 @@ class _Mosaic(tiling.TilesTemplate, _GroupedLaunch[tiling.Tiles]):
                                       hooked=(hooks.column_local(ba.arguments['hooks'].epilogue)
                                               and not ba.arguments['hooks'].out_forms),
                                       operands=self._priced_operands(ba) if operands is None else operands,
-                                      walk=quoted)
+                                      walk=quoted, depth_major=self._matrix_transposed(ba))
             if tile is not None:
                 return formed(tile)
         return None

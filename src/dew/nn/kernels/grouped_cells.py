@@ -610,16 +610,19 @@ GH200_DENSE: dict[Made, dict[tuple[int, int], tuple[int, ...]]] = {
     },
 }
 """The GH200's dense products re-timed at `GH200_BUILD` (`GH200_EVIDENCE`): by what the product makes and its
-matrix `[in, out]`, the rows timed, each a cell of those rows, the faster route's (the template's where it is
-no slower, as `FOUR_B_CELLS`' are): XLA's dot at every one but `GH200_TEMPLATE_WON`. Where two receipts timed
-one product, the template takes it only if it won in both. The template's walk ran behind cuBLAS's (row
-15790), these cells XLA's until it wins them back (kernel-templates.md §7). Its kinds' routes are
-`GH200_KINDS`'."""
+matrix `[in, out]`, the rows timed, each a cell of those rows: the template's where it is no slower than
+XLA's dot or at parity with it (within `generation.PARITY`), XLA's dot elsewhere, so XLA's at every one but
+`GH200_TEMPLATE_WON`. Where two receipts timed one product, the template takes it only if both hold it at
+parity. The template's walk ran behind cuBLAS's (row 15790), these cells XLA's until it wins them back
+(kernel-templates.md §7). Its kinds' routes are `GH200_KINDS`'."""
 GH200_TEMPLATE_WON = frozenset({
     (Made.FORWARD, (2560, 1024), 8192), (Made.FORWARD, (14336, 4096), 8192),
     (Made.FORWARD, (25600, 5120), 8192), (Made.KERNEL_GRADIENT, (4096, 6144), 8192),
-    (Made.KERNEL_GRADIENT, (5120, 51200), 8192)})
-"""The `GH200_DENSE` products the template was no slower at than XLA's dot, each at its rows."""
+    (Made.KERNEL_GRADIENT, (5120, 51200), 8192), (Made.INPUT_GRADIENT, (2560, 9216), 12288),
+    (Made.INPUT_GRADIENT, (2560, 8192), 12288)})
+"""The `GH200_DENSE` products the template was no slower at than XLA's dot, or at parity with it (within
+`generation.PARITY`), each at its rows: Qwen3.5-4B's up and qkv input gradients at 12,288 rows at parity
+once their derivation took 256 x 160, in a pinned and a derived timing both."""
 
 GH200_KINDS: dict[Made, str] = dict.fromkeys(
     (Made.FORWARD, Made.INPUT_GRADIENT, Made.KERNEL_GRADIENT),
