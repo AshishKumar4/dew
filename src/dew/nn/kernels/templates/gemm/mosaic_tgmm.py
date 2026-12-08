@@ -235,7 +235,7 @@ def _tgmm_split(lhs, rhs, group_sizes, shape: tuple, *, tiles: Tiles, out_dtype,
     # A dense call's runs are whole steps from its first row, so no step holds two runs' rows: read as
     # loaded, as the call's own planning prices them (`grouped_matmul._Mosaic.unstaged`), not rewritten by
     # a role zeroing neighbours no step has (the 4B's up kernel gradient issued far more instructions than
-    # cuBLAS's at 384 threads, its rewriting role's predicated LDSM, PRMT and SEL each step).
+    # cuBLAS's with an extra rewriting warpgroup, its predicated LDSM, PRMT and SEL each step).
     partials = tgmm(
         lhs, rhs, sliced, tiles=dataclasses.replace(tiles, splits=1), out_dtype=jnp.float32,
         multiprocessors=multiprocessors, interpret=interpret, prologue=prologue,
