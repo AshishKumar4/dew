@@ -105,9 +105,15 @@ class Case:
     accumulation: int = 1
     """Microbatches of `batch_size` rows the trainer pools into one optimizer
     step; a timed step is one microbatch."""
-    optimizer: Literal["adam", "adamw"] = "adam"
-    """The optimizer the case's trainer steps by its name (`dew.registry.optimizers`): Adam, or AdamW a full
-    fine-tune's."""
+    optimizer: str = "adam"
+    """The optimizer the case's trainer steps by its name (`dew.registry.optimizers`): Adam, AdamW, Muon,
+    or any registered optimizer."""
+    optimizer_options: dict[str, object] = field(default_factory=dict)
+    """Further keywords of the case's optimizer (`dew.registry.optimizers[optimizer]`), such as Muon's
+    `weight_decay`, `ns_steps` or `state_dtype`."""
+    loop: dict[str, object] | None = None
+    """A `dew.nn.backbones.decoder_stack.Loop` record applied to a decoder trunk (`trunk_fields`), such as
+    `{"steps": 4, "layers": [4, 28], "implicit": True, "step_norm": False}`."""
     mesh: dict[str, int] = field(default_factory=dict)
     """`MeshSpec` fields, `{"fsdp": 2, "tensor": 2}`; the empty record is
     data parallelism over every device."""
@@ -146,12 +152,13 @@ class Case:
     objective: dict[str, object] = field(default_factory=dict)
     """For language models, further keywords of the decoder's objective, such as LMObjective's `balance`
     (an `ExpertBalance` record), or of a canvas's BlockDiffusionObjective, such as `encoder_loss_weight`."""
-    decoder_objective: Literal["lm", "sft", "dpo", "grpo", "mdlm"] = "lm"
+    decoder_objective: Literal["lm", "sft", "dpo", "grpo", "mdlm", "decision"] = "lm"
     """For language models, what the decoder trains: next-token cross entropy
     ("lm"), the same over the assistant's turns only ("sft"), DPO over
     preference pairs ("dpo"), GRPO's clipped surrogate over rollouts
-    ("grpo"), or masked diffusion's negative ELBO over a bidirectional
-    decoder ("mdlm", MDLM's process)."""
+    ("grpo"), masked diffusion's negative ELBO over a bidirectional
+    decoder ("mdlm", MDLM's process), or labelled questions through
+    `dew.decision.DecisionObjective` ("decision")."""
     fsdp_min_param_size: int = 2 ** 16
 
     @property
@@ -163,33 +170,47 @@ class Case:
 
     def trunk_fields(self) -> dict[str, object]:
         """The fields `trunk` is built from: the checkpoint's (`checkpoint_fields`) where the case names one
-        (`hf_config`), at the layers `config` states (`first_layers`), `config`'s fields over them."""
+        (`hf_config`), at the layers `config` states (`first_layers`), `config`'s fields over them, plus
+        `loop` where stated."""
         if self.hf_config is None:
-            return dict(self.config)
-        from dew.interop.sources import SourceReference
+            fields = dict(self.config)
+        else:
+            from dew.interop.sources import SourceReference
 
-        # A checkpoint's config.json names the directory holding it; no other file names a checkpoint.
-        named = Path(self.hf_config)
-        if named.is_file() and named.name != "config.json":
-            raise ValueError(f"{self.hf_config} is no checkpoint's config.json; name its checkpoint's "
-                             f"directory, or a Hub repo")
-        source = SourceReference.parse(str(named.parent) if named.is_file() else self.hf_config)
-        return {**first_layers(checkpoint_fields(source), self.config.get("num_layers")), **self.config}
+            # A checkpoint's config.json names the directory holding it; no other file names a checkpoint.
+            named = Path(self.hf_config)
+            if named.is_file() and named.name != "config.json":
+                raise ValueError(f"{self.hf_config} is no checkpoint's config.json; name its checkpoint's "
+                                 f"directory, or a Hub repo")
+            source = SourceReference.parse(str(named.parent) if named.is_file() else self.hf_config)
+            fields = {**first_layers(checkpoint_fields(source), self.config.get("num_layers")), **self.config}
+        if self.loop is not None:
+            if "loop" in fields:
+                raise ValueError(f"{self.label} states a loop in both Case.loop and Case.config['loop']")
+            fields["loop"] = self.loop
+        return fields
 
     def resolved(self) -> "Case":
-        """The case with its checkpoint's fields in `config` (`trunk_fields`), naming no checkpoint: what a
-        cache of its results is keyed by, whatever the checkpoint's file holds later."""
-        return dataclasses.replace(self, config=self.trunk_fields(), hf_config=None)
+        """The case with its checkpoint's fields and `loop` in `config` (`trunk_fields`), naming no
+        checkpoint: what a cache of its results is keyed by, whatever the checkpoint's file holds later."""
+        return dataclasses.replace(self, config=self.trunk_fields(), hf_config=None, loop=None)
 
     def record(self) -> "dict[str, JSON]":
         """The case as the JSON object `benchmark_step.cases_from_json` reads back: each field as it is but
-        `config`, whose values are written as the records of the fields `trunk` declares
-        (`dew.registry.argument_records`): a translated config's records and its values already built
+        `config`, `optimizer_options` and `loop`, whose values are written as the records of their declared
+        fields (`dew.registry.argument_records`): a translated config's records and its values already built
         (a family's mixer) alike, which `dataclasses.asdict` cannot write."""
-        from dew.registry import argument_records, models
+        from dew.nn.backbones.decoder_stack import Loop
+        from dew.registry import argument_records, models, optimizers
 
         fields = {name.name: getattr(self, name.name) for name in dataclasses.fields(self)}
-        return {**fields, "config": argument_records(models[self.trunk], self.config)}
+        loop = None if self.loop is None else argument_records(Loop, self.loop)
+        return {
+            **fields,
+            "config": argument_records(models[self.trunk], self.config),
+            "optimizer_options": argument_records(optimizers[self.optimizer], self.optimizer_options),
+            "loop": loop,
+        }
 
     @property
     def is_jepa(self) -> bool:
@@ -206,7 +227,7 @@ class Case:
         geometry, a media row is what a processor emitted, and pairs,
         rollouts and a masked-diffusion row have their own columns."""
         return (self.is_lm and self.canvas is None and self.media is None
-                and self.decoder_objective in ("lm", "sft"))
+                and self.decoder_objective in ("lm", "sft", "decision"))
 
     @property
     def sample_shape(self) -> tuple[int, ...]:
@@ -217,12 +238,18 @@ class Case:
     def label(self) -> str:
         mixture = self.config.get("mixture")
         experts = f" x{mixture['experts']}experts" if isinstance(mixture, dict) else ""
+        loop_spec = self.loop if self.loop is not None else self.config.get("loop")
+        loop_steps = (loop_spec.get("steps") if isinstance(loop_spec, Mapping)
+                      else getattr(loop_spec, "steps", None))
+        looped = f" x{loop_steps}loop" if loop_steps else ""
         canvases = f" x{canvas_split(self)[2]}canvas" if self.canvas else ""
         images = f" x{images_per_row(self)}img" if self.media else ""
+        kind = " decision" if self.decoder_objective == "decision" else ""
+        opt = "" if self.optimizer == "adam" else f" {self.optimizer}"
         order = "" if self.device_order is None else " order" + "".join(map(str, self.device_order))
         pooled = "" if self.accumulation == 1 else f" x{self.accumulation}acc"
-        return (f"{self.architecture}{experts}{canvases}{images} b{self.batch_size}{pooled} "
-                f"{mesh_label(self.mesh)}{order}")
+        return (f"{self.architecture}{experts}{looped}{canvases}{images}{kind}{opt} "
+                f"b{self.batch_size}{pooled} {mesh_label(self.mesh)}{order}")
 
 
 def checkpoint_fields(source: "SourceReference") -> dict[str, object]:

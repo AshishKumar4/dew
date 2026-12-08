@@ -7,6 +7,7 @@ directly, without `fit`, so every cpu-smoke case runs here, end to end, on
 every suite run.
 """
 
+import dataclasses
 import json
 import os
 import subprocess
@@ -257,3 +258,125 @@ def test_a_benchmarks_rows_reach_a_tracker_after_its_cases_one_step_a_case(tmp_p
     assert LocalTracker(tmp_path).scalars() == [
         (0, {"simple_dit/ms_per_step": 12.5, "simple_dit/mfu": 0.31}),
         (1, {"unet/ms_per_step": 30.0, "unet/devices": 1.0})]
+
+
+def test_decision_case_with_muon_and_loop_measures_and_compiles_ahead_through_the_trainer(
+    tmp_path, monkeypatch,
+):
+    """A decision case with Muon and a looped decoder round-trips through JSON, steps finitely through
+    `Trainer` with real packed decision batches and looped training FLOPs, and compiles ahead in prepare
+    (`--compile-ahead`) like LM cases (row 15437)."""
+    from dew.training.ahead import AheadOfTime
+
+    tool = load("benchmark_step")
+    monkeypatch.syspath_prepend(str(REPO_ROOT / "tools"))
+    import benchmark_models as models
+
+    trunk = {"vocab_size": 256, "emb_features": 32, "num_layers": 4, "num_heads": 2,
+             "mlp_features": 48, "max_seq_len": 160}
+    case = tool.Case(
+        "causal_transformer", trunk, dtype="float32", batch_size=8, seq_len=160,
+        packed_documents=2, decoder_objective="decision",
+        optimizer="muon", optimizer_options={"weight_decay": 0.01, "ns_steps": 3},
+        loop={"steps": 2, "layers": [1, 3], "implicit": True, "step_norm": False},
+        objective={"pass_weights": "mean"},
+    )
+    [roundtripped] = tool.cases_from_json(tool.cases_to_json([case]))
+    assert roundtripped.optimizer == "muon"
+    assert roundtripped.optimizer_options["ns_steps"] == 3
+    assert roundtripped.decoder_objective == "decision"
+    assert roundtripped.loop is not None and roundtripped.loop["steps"] == 2
+    resolved = roundtripped.resolved()
+    assert resolved.loop is None and resolved.config["loop"] == roundtripped.loop
+
+    with pytest.raises(ValueError):
+        tool.Case("causal_transformer", {**trunk, "loop": {"steps": 2}}, loop={"steps": 2}).trunk_fields()
+
+    batch = models.global_batch(roundtripped)
+    assert int(np.asarray(batch["segments"]).max()) == 2
+    assert tuple(np.asarray(batch["tokens"]).shape) == (8, 160)
+
+    config = tool.BenchmarkConfig(cases=[roundtripped], warmup=1, steps=2, dtype="float32", attention="xla")
+    with tool.attended(config):
+        row = tool.measure(roundtripped, config)
+    assert row["finite"] and np.isfinite(row["loss"])
+    assert row["optimizer"] == "muon" and row["decoder_objective"] == "decision"
+    expected_flops = models.build_objective(roundtripped).training_flops(None, batch)
+    assert row["training_flops"] == expected_flops and expected_flops > 0
+
+    plain = tool.Case("causal_transformer", trunk, dtype="float32", batch_size=8, seq_len=160,
+                      packed_documents=2, decoder_objective="decision", optimizer="muon")
+    plain_flops = models.build_objective(plain).training_flops(None, models.global_batch(plain))
+    assert expected_flops > plain_flops
+
+    ahead_dir = tmp_path / "ahead"
+    prepare = tool.BenchmarkConfig(cases=[roundtripped], dtype="float32", attention="xla",
+                                   compile_ahead=str(ahead_dir), generation="sm90", capacity_gib=80)
+    tool.main(prepare)
+    artifact = ahead_dir / tool.ahead_name(roundtripped)
+    assert artifact.is_file()
+    loaded = AheadOfTime.load(artifact)
+    assert loaded.devices == 1
+
+
+def test_decision_measure_reports_actual_batch_geometry_and_refuses_media_or_conflicting_packing(
+    monkeypatch,
+):
+    """A decision measurement reports actual window width, packed rows, and non-padding scored tokens/s under
+    layout/segments overrides and padding, and refuses media or conflicting packing declarations."""
+    from dew.decision.layout import Layout, SegmentLayout
+    from dew.registry import to_record
+
+    tool = load("benchmark_step")
+    monkeypatch.syspath_prepend(str(REPO_ROOT / "tools"))
+    import benchmark_models as models
+
+    trunk = {"vocab_size": 256, "emb_features": 32, "num_layers": 2, "num_heads": 2,
+             "mlp_features": 48, "max_seq_len": 200}
+
+    mm = next(c for c in cpu_smoke_cases() if c.architecture == "multimodal_transformer")
+    bad_media = dataclasses.replace(mm, seq_len=160, decoder_objective="decision", dtype="float32")
+    with pytest.raises(ValueError):
+        models.build_objective(bad_media)
+    with pytest.raises(ValueError):
+        models.global_batch(bad_media)
+
+    for segments in (3, None):
+        bad_pack = tool.Case(
+            "causal_transformer", trunk, dtype="float32", batch_size=8, seq_len=160,
+            packed_documents=2, decoder_objective="decision", objective={"segments": segments},
+        )
+        with pytest.raises(ValueError):
+            models.build_objective(bad_pack)
+
+    overridden = tool.Case(
+        "causal_transformer", trunk, dtype="float32", batch_size=8, seq_len=200,
+        packed_documents=0, decoder_objective="decision",
+        objective={
+            "layout": to_record(SegmentLayout.state_first_row(max_len=160), Layout),
+            "segments": 2,
+            "none_of_the_above": 0.5,
+        },
+    )
+    batch = models.global_batch(overridden)
+    scored = int(np.sum(models.build_objective(overridden).scored_tokens(batch)))
+    assert tuple(np.asarray(batch["tokens"]).shape) == (8, 160)
+    assert 0 < scored < 8 * 160
+    recorded_elapsed: list[float] = []
+    real_window = tool.timed_window
+
+    def spy_window(*args, **kwargs):
+        result = real_window(*args, **kwargs)
+        recorded_elapsed.append(sum(seconds for _, seconds, _ in result[3]))
+        return result
+
+    monkeypatch.setattr(tool, "timed_window", spy_window)
+    config = tool.BenchmarkConfig(cases=[overridden], warmup=1, steps=2, dtype="float32", attention="xla")
+    with tool.attended(config):
+        row = tool.measure(overridden, config)
+    assert row["finite"] and np.isfinite(row["loss"])
+    assert row["sample_shape"] == [160]
+    assert row["packed_documents"] == 2
+    step_time = recorded_elapsed[0] / config.steps
+    assert row["tokens_per_sec"] == round(scored / step_time, 1)
+    assert row["tokens_per_sec"] < round(8 * 160 / step_time, 1)
