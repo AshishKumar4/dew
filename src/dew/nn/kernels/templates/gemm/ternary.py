@@ -11,6 +11,7 @@ from typing import ClassVar
 
 import jax
 import jax.numpy as jnp
+import numpy as np
 
 from dew.nn import float_bits, precision
 from dew.nn.derivatives import contracted, surrogate
@@ -75,7 +76,9 @@ def ternary_weight_product(lhs: jax.Array, weights: TernaryWeights, group_sizes:
     # derivative rule closes over no differentiated value.
     codes = (dataclasses.replace(weights, scale=jnp.ones((), jnp.float32)), group_sizes)
     if mosaic:
-        one = jnp.ones((), jnp.float32)
+        # The scale the launch reads is a host constant, one: its rules close over no array a trace makes
+        # (a closure's arrays key its bound spans, `derivatives.bind`).
+        one = np.ones((), np.float32)
         product = gemm.word_packed_product(launch, lambda w: bank(w, one), interpret_on_cpu,
                                            dense=dense,
                                            contract="test_a_ternary_weight_product_holds_every_order")
