@@ -819,6 +819,31 @@ class WholeSlots:
         """Every slot acquired: the step's blocks are its whole."""
 
 
+class ReleasedSlots(WholeSlots):
+    """A one-slot walk's step's slots (`WholeSlots`') whose walk refills them for its next trip once the step
+    has released every stream (`refill`, called at the last release), so the next trip's copies run under
+    the rest of the step's body; a step releasing fewer has them refilled past its body. A released stream's
+    slot is read no more in the step. Each release is the step's own, in the trace the slots were made in:
+    one under a branch or a loop of the step's would count on every path, and a path that skipped it could
+    read its stream's slot past the refill."""
+
+    def __init__(self, refs: dict, refill: Callable[[], None]):
+        super().__init__(refs)
+        self._refill = refill
+        self._trace = jax_core.trace_ctx.trace
+        self._released: set[str] = set()
+
+    def release(self, name: str) -> None:
+        if jax_core.trace_ctx.trace is not self._trace:
+            raise ValueError(f"a one-slot walk's step releases {name!r} under a branch or a loop of its own: "
+                             "its slot's refill would follow paths that read it")
+        if name in self._released:
+            return
+        self._released.add(name)
+        if self._released == set(self._refs):
+            self._refill()
+
+
 class Beside:
     """A step's slots (`Slots`) beside its walk's once streams' (`Walk.once`), by stream name: a once
     stream's the slot every step reads, which the walk gives back, every other the step's own."""
