@@ -17,6 +17,7 @@ from dew.nn.kernels.templates.operands import Issuer, Parts
 from dew.nn.kernels.templates.recurrence.mainloop import (
     Call,
     Held,
+    Rows,
     Tiles,
     addressed,
     building,
@@ -72,8 +73,8 @@ def _output_streams(call: Call, bv: int) -> tuple[dict, tuple]:
     scores, and each key block's gated queries staged, their queries and prefix read from global memory at the
     first step alone (`_gated_queries`), no stream's slots held for the walk: streamed, the queries' and two
     fp32 prefixes' slots (a compensated prefix's halves) staged Kimi delta attention's output at 147,456 bytes
-    at every value block, past a 99 KB part's block (an sm86's, sm89's and sm120's: its call the port's there,
-    jsf-kda-derive)."""
+    at every value block, past a 99 KB part's block (an sm86's, sm89's and sm120's: its call the port's
+    there)."""
     chunk = call.chunk
     width, held, memories = call.width, call.held, call.entered
     queries = {} if call.per_key else {"queries": ((chunk, width), call.given)}
@@ -92,6 +93,20 @@ def _output_streams(call: Call, bv: int) -> tuple[dict, tuple]:
     return blocks, staging
 
 
+def _output_once(call: Call, steps: int) -> tuple[str, ...]:
+    """`output_launch`'s streams loaded once a tile (`mosaic.Walk.once`): the blocks every value block's step
+    reads alike, a decay a head's queries and keys, a decay a key dimension's scores, where the walk takes
+    more than one step and its family holds once streams apart (`Family.walks_once`); none else. Streamed,
+    each step loaded them again through the ring, a chunk's queries and keys for every value block of a head:
+    at Nemotron-H 4B's narrow output block its SSD forward alone's output launch was bound by its L2 traffic,
+    behind mamba_ssm's chunk scan on a GH200."""
+    if steps == 1 or not call.family.walks_once:
+        return ()
+    if call.per_key:
+        return dataclasses.replace(call.held, rows=call.rows).parted("scores").names
+    return (*call.given.parted("queries").names, *call.given.parted("keys").names)
+
+
 def _gated_queries(call: Call, refs: tuple, row, h, scale: float, staged, *, memory_scale=None) -> None:
     """Each key block's queries gated by their decays to the chunk's start and scaled (`algebra.key_gated`)
     into its staging tile of `staged`, a decay a key dimension's at the first step: the queries and the
@@ -108,7 +123,7 @@ def _gated_queries(call: Call, refs: tuple, row, h, scale: float, staged, *, mem
         return tiles[0] if len(tiles) == 1 else product.whole(tiles)
 
     # Every key block's reads issued before any is gated and staged, so their latencies overlap: a block at a
-    # time, each waited on its own, 15% of a GH200's Kimi Linear output launch's samples (M-JS-272).
+    # time, each waited on its own, a large share of a GH200's Kimi Linear output launch's stalls.
     read_blocks = [(read(call.given, q_ref, h // call.group * width + c * call.block),
                     tuple(read(call.gates, ref, h * width + c * call.block) for ref in prefix_refs))
                    for c in range(len(staged))]
@@ -195,7 +210,7 @@ def _output_held(call: Call, bv: int, swizzle: int | None = None, *, normed: Nor
                             *_normed_phases(chunk, bv, normed)))
     # Accurate three-part products each take a fresh accumulator (`Issuer.apart`), the memory's output
     # beside the local product's sums: two stated, an unrounded fp32 write gate's output was admitted where
-    # ptxas serialized its warpgroup MMAs (C7512, sm90; armada output-values-fresh-sums). Two parts issue
+    # ptxas serialized its warpgroup MMAs (C7512, sm90). Two parts issue
     # into one accumulator a product (`Issuer.__call__`), each key block's memory product its own beside
     # the local product's, all in flight at once (`algebra.chunk_output`): two stated, a 192-wide value
     # head's output stated 248 registers where its three accumulators alone held 288 and ptxas serialized
@@ -210,9 +225,9 @@ def _output_held(call: Call, bv: int, swizzle: int | None = None, *, normed: Nor
     # The prologue's high and low prefixes as a row's vectors, read by the first step's scores and by every
     # value block's output (`algebra.chunk_output`'s decay), held across the walk: unstated, a 192-wide value
     # head's output stated 248 registers, its budget, where ptxas took 254 and serialized its warpgroup MMAs
-    # (C7512; the resource gate's training forward, FS-GATEFWD-908471231). An fp32 call's, a column's too,
+    # (C7512; the resource gate's training forward). An fp32 call's, a column's too,
     # across the first step's envelope where products overlap: unstated, Qwen3.5's fp32 forward claimed 2
-    # programs an H100 at 204 registers, whose cap spilled 16 bytes (jsf-owncap).
+    # programs an H100 at 204 registers, whose cap spilled.
     split = family.products_overlap and held.parts > 1
     prefixes = [f32(rows, 4)] * 2 + ([f32(32, rows)] * 2 if split else [])
     # A write gate on the keys' side scales the scores' columns (`chunk_scores`' `column_scale`): its vector
@@ -262,8 +277,8 @@ def _normed_step(normed: Normed, family, out, index, carry, *, steps: int, bv: i
     if steps == 1:
         return sums, wide
     # Each block its own `[chunk, bv]` tile staged as layout inference stages a landing's (`swizzling.staged`
-    # unstated): a product layout's store into a plain tile has no transfer plan on a Hopper (M-JS-324c2's
-    # GH200 lowering).
+    # unstated): a product layout's store into a plain tile has no transfer plan on a Hopper (a GH200's
+    # lowering refused it).
     rows.at[index][...] = read
     return (sums,)
 
@@ -303,13 +318,16 @@ def _sides(normed: Normed, family, refs: tuple, place: tuple, block, bv: int,
 
 
 def _output_walk(normed: Normed | None, family, views: dict, produced, *, prologue, chunk: int, steps: int,
-                 bv: int, refs: tuple, rows, columns, place: tuple, landing, blocks: int = 1) -> mosaic.Walk:
+                 bv: int, refs: tuple, rows, columns, place: tuple, landing, blocks: int = 1,
+                 once: dict | None = None) -> mosaic.Walk:
     """`output_launch`'s walk of its `steps` value blocks, each step's output `produced(index, slots,
     loaded)` stored at its block's columns (`columns`, `refs`' first, `_output_refs`); under an epilogue
     (`normed`) its rows' sums of squares carried across the steps, zero as the chunk starts, with a row of
     one block itself (`_normed_step`), and the rows normalized past the walk (`_normed_read`,
     `mosaic.Walk.read`); an emitting one's (`Normed.emits`) each of the chunk's `blocks` blocks of rows
-    (`Call.pair`) stored as produced, its rows' sums carried a block each and emitted past the walk."""
+    (`Call.pair`) stored as produced, its rows' sums carried a block each and emitted past the walk. `once`
+    the views of the streams it loads once a tile (`mosaic.Walk.once`)."""
+    once = once or {}
     if normed is None:
         def step(index, slots, carry, accumulators, loaded=None):
             def store(rows, out):
@@ -319,7 +337,7 @@ def _output_walk(normed: Normed | None, family, views: dict, produced, *, prolog
             produced(index, slots, loaded, store)
             return carry, accumulators
 
-        return mosaic.Walk(views, step, steps=steps, prologue=prologue)
+        return mosaic.Walk(views, step, steps=steps, prologue=prologue, once=once)
     norm = normed
     if norm.emits:
         pair = chunk // blocks
@@ -347,7 +365,7 @@ def _output_walk(normed: Normed | None, family, views: dict, produced, *, prolog
 
         return mosaic.Walk(views, emitting_step, steps=steps, prologue=prologue,
                            carry=tuple(family.as_row(family.zeros((pair,))) for _ in range(blocks)),
-                           read=emitted)
+                           read=emitted, once=once)
     epilogue = {"steps": steps, "bv": bv, "refs": refs, "rows": rows, "place": place}
 
     def normed_step(index, slots, carry, accumulators, loaded=None):
@@ -359,7 +377,7 @@ def _output_walk(normed: Normed | None, family, views: dict, produced, *, prolog
         return _normed_step(norm, family, out, index, carry, **epilogue), accumulators
 
     carry = (family.as_row(family.zeros((chunk,))), *((family.zeros((chunk, bv)),) if steps == 1 else ()))
-    return mosaic.Walk(views, normed_step, steps=steps, prologue=prologue, carry=carry,
+    return mosaic.Walk(views, normed_step, steps=steps, prologue=prologue, carry=carry, once=once,
                        read=lambda carry, sums: _normed_read(norm, family, carry, columns=columns,
                                                              landing=landing, **epilogue))
 
@@ -395,7 +413,7 @@ def _output_types(call: Call, bv: int, out_dtype, normed: Normed | None) -> tupl
     """`output_launch`'s outputs' types and its stores' landing tiles: the output `[R, HV * Dv]` in
     `out_dtype`, landed a block of `Call.pair` rows and a value block at a time, and an emitting epilogue's
     rows' totals `[HV, R]` fp32 (`Normed.emits`), landed a block of rows at a time."""
-    out_type = jax.ShapeDtypeStruct((call.rows, call.heads * call.value_width), out_dtype)
+    out_type = Rows(call.rows, call.heads * call.value_width, jnp.dtype(out_dtype))
     landing = {"out": ((call.pair, bv), out_dtype)}
     if normed is None or not normed.emits:
         return out_type, landing
@@ -486,6 +504,9 @@ def output_launch(q, k, h, corrected, prefix: tuple, taken, beta, call: Call, ti
         views = {**stream_views(lambda i: (0, 0), **given),
                  **stream_views(lambda i: (0, i), entered=entering,
                                 values=held.views(v_ref, first, chunk, h * value_width, value_width))}
+        # The blocks every value block's step reads alike loaded once a tile (`_output_once`).
+        once_views = {name: view for name, view in views.items() if name in once}
+        views = {name: view for name, view in views.items() if name not in once}
         # A decay a head's prefix a block of rows at a time (`mainloop.prefix_reader`), from global memory:
         # streamed, four more rings' bookkeeping spilled a value block 64 wide's output (388 bytes on an
         # H100's, 0a261aae0).
@@ -520,11 +541,14 @@ def output_launch(q, k, h, corrected, prefix: tuple, taken, beta, call: Call, ti
                 stream_tile(slots, "values", held), Issuer(call, {"local": local}).summed))
 
         return _output_walk(normed, family, views, produced, prologue=prologue, chunk=chunk, steps=steps,
-                            bv=bv, refs=outputs, rows=rows[0] if rows else None,
+                            bv=bv, refs=outputs, rows=rows[0] if rows else None, once=once_views,
                             columns=functools.partial(_columns, span, h * value_width, bv), place=(span, h),
                             landing=landing, blocks=call.pair_blocks)
 
     streamed, staging = _output_streams(call, bv)
+    once = _output_once(call, steps)
+    walked, held_once = ({name: block for name, block in streamed.items() if (name in once) == loaded}
+                         for loaded in (False, True))
     out_type, landing = _output_types(call, bv, out_dtype, normed)
     # The chunk's scores once (the intra launch's under a decay a key dimension), then each value block's
     # memory and local products, a decay a head's a block of pairs each up to the diagonal: the model's.
@@ -538,8 +562,9 @@ def output_launch(q, k, h, corrected, prefix: tuple, taken, beta, call: Call, ti
     # launch for the function its program is defined in, here `output_launch`).
     inputs = (q, k if scores is None else scores, h, corrected, *prefixes, taken)
     # The memories charged as it streams them (`Call.entered`): a limbed call's leading limb alone.
-    return launch_kernel(program, call, out_type=out_type, grid=(call.chunks, call.heads),
-                         name="recurrence_output", grid_names=("chunks", "heads"), blocks=streamed, stages=1,
+    return launch_kernel(program, call, rows=0, out_type=out_type, grid=(call.chunks, call.heads),
+                         name="recurrence_output", grid_names=("chunks", "heads"), blocks=walked,
+                         once=held_once or None, stages=1,
                          live=chunk_liveness(len(inputs) - 1), steps=steps, model=model,
                          held=_output_held(call, bv, swizzle, normed=normed), staging=staging,
                         landing=landing,

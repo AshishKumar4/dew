@@ -127,7 +127,7 @@ def _key_scores_back(scores, do, corrected, taken, call: Call):
         + product_fragments(call, (given, chunk, vb), (held, vb, chunk), rhs_transposed=True),
         [f32(chunk, vb)] * accumulators + held_tile(grads, chunk, vb)
         + product_fragments(call, (held, chunk, chunk), (given, chunk, vb))))
-    return launch_kernel(program, call,
+    return launch_kernel(program, call, rows=1,
                          out_type=(square.shape(call.heads * chunk), grads.shape(call.heads * value_width)),
                          grid=(call.chunks, call.heads), grid_names=("chunks", "heads"), blocks=tiles,
                          stages=1,
@@ -253,7 +253,7 @@ def _key_memory_back(q, k, prefix, do, corrected, dv, memory, dh, a, beta, taken
                 jax.ShapeDtypeStruct((call.heads, call.rows), jnp.float32))
     products = 2 * 3 * chunk * width * value_width + 2 * 2 * chunk * chunk * width
     inputs = (q, k, *((reads,) if reading else ()), *prefix, do, corrected, dv, memory, dh, a, beta, taken)
-    return launch_kernel(program, call, out_type=out_type, grid=(call.chunks, call.heads),
+    return launch_kernel(program, call, rows=0, out_type=out_type, grid=(call.chunks, call.heads),
                          grid_names=("chunks", "heads"),
                          blocks=_key_memory_streams(call, keys, values, reads=reading),
                          stages=(1, 2), live=chunk_liveness(len(inputs) - 1), steps=steps, model=products,
@@ -408,7 +408,7 @@ def _key_values_back(dv, v, a, beta, d_system, taken, call: Call):
     # The values' two products a value block, then the system's two: the model's.
     model = 2 * 2 * chunk * chunk * value_width + 2 * 2 * chunk ** 3
     staging, landing = _key_values_staged(call, vb)
-    return launch_kernel(program, call, out_type=out_type, grid=(call.chunks, call.heads),
+    return launch_kernel(program, call, rows=1, out_type=out_type, grid=(call.chunks, call.heads),
                          grid_names=("chunks", "heads"), blocks=_key_values_streams(call, values), stages=1,
                          live=chunk_liveness(5), steps=steps, model=model,
                          held=_key_values_held(call, vb, walked=walked), staging=staging, landing=landing,
@@ -657,7 +657,7 @@ def _key_pairs_back(q, k, prefix, beta, d_scores, d_system, taken, call: Call, *
                 jax.ShapeDtypeStruct((call.heads, call.rows), jnp.float32))
     products = 2 * 2 * 2 * chunk * chunk * keys * (chunk // algebra.SUB) * steps
     inputs = (q, k, *((reads,) if reading else ()), *prefix, beta, d_scores, d_system, taken)
-    return launch_kernel(program, call, out_type=out_type, grid=(call.chunks, call.heads),
+    return launch_kernel(program, call, rows=0, out_type=out_type, grid=(call.chunks, call.heads),
                          grid_names=("chunks", "heads"), blocks=tiles, stages=(1, 2),
                          live=chunk_liveness(len(inputs) - 1), steps=steps, model=products,
                          held=_key_pairs_held(call, keys, reads=reading), staging=staging, landing=landing,

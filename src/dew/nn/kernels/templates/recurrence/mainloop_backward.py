@@ -26,6 +26,7 @@ from dew.nn.kernels.templates.recurrence.mainloop import (
     Call,
     Held,
     Operand,
+    Rows,
     Tiles,
     Walked,
     block_stored,
@@ -465,7 +466,7 @@ def _local_back_held(call: Call, vb: int) -> Held:
     ptxas needed 136, an A100's 280 against 160. Where it forms the values' gradient whole
     (`Call.walks_values` false), each value block's local part then held beside the keys' product with the
     memory's gradient, then beside the values its gate reads: in one phase with the local product, an A100's
-    Nemotron-H 4B SSD stated 256 registers past its 255 where ptxas held 245 (M-JS-342's refusal)."""
+    Nemotron-H 4B SSD stated past its 255 registers where ptxas held fewer, and was refused."""
     pair, blocks = call.pair, call.pair_blocks
     held, given = dataclasses.replace(call.held, rows=call.rows), call.given
     narrow = [*held_tile(held, pair, pair)] * blocks
@@ -639,7 +640,7 @@ def _local_back(q, k, do, hi, lo, taken, call: Call, *, scale: float, dh=None, v
     grid = {'chunks': call.chunks, 'heads': call.heads}
     if slab < value_width:
         grid['values'] = value_width // slab
-    launched = launch_kernel(program, call, out_type=out_type, grid=tuple(grid.values()),
+    launched = launch_kernel(program, call, rows=0, out_type=out_type, grid=tuple(grid.values()),
                              grid_names=tuple(grid), blocks=tiles, stages=1, live=chunk_liveness(7),
                              steps=1, model=model, held=_local_back_held(call, vb), staging=staged,
                              landing=lands, persistent=True)(*inputs)
@@ -666,7 +667,7 @@ def _gate_back(run, call: Call, dv2, gated: list, laid_do, skip) -> tuple:
         dbeta, *skipped = gated
         # The skip's terms summed over the call's tokens alone: the walk visits the chunks of the rows'
         # sequences and leaves a laid chunk no sequence takes unwritten (non-finite where a packed call's
-        # table holds one, the SSD's skip gradient on every draw, M-JS-63).
+        # table holds one, the SSD's skip gradient on every draw).
         if skipped:
             unlaid = run.unlaid(jnp.moveaxis(skipped[0], 2, 0))
             dskip = _sum_skip_bands(unlaid[:, :, 0::2, :], unlaid[:, :, 1::2, :], (0, 1, 2))
@@ -928,7 +929,7 @@ def _reverse_launched(program, call: Call, tiles: Tiles, batch: int, sequences: 
     final_landing, after = final_memory_landing(call, bv)
     # A sequence and head's value blocks adjacent in the launch's order, reading its keys while L2 holds them
     # (`states._states_launched`).
-    return launch_kernel(program, call, out_type=out_type, grid=(sequences, call.heads,
+    return launch_kernel(program, call, rows=0, out_type=out_type, grid=(sequences, call.heads,
                                                                  value_width // walked_width),
                          # Two deep where the block holds both, else one: fp32's two parts and 256-wide keys
                          # took 237920 and 282848 bytes, past an H100's 232448 (fp32-plan-sm90, cdcd620ef).
@@ -1274,7 +1275,7 @@ def _query_key_split(call: Call) -> tuple[int, int]:
     landing). Compiled as interpreted: the weights' gradient a split once landed zero natively, `-dw` read
     from its accumulator, because CUDA 12.9's ptxas folded the read's sign flip (an xor) so that the
     product's HGMMA wrote the zero register, not the split (row 4346: the JAX fork's float-sign-ops
-    lowering, post66; M-JS-22q native as interpreted)."""
+    lowering; native as interpreted since)."""
     blocks = _query_key_blocks(call)
     return next(((vq, vb) for vq in whole_blocks(call.value_width, call.value_block)
                  for vb in blocks if _query_key_fits(call, vq, vb, holds=False)),
@@ -1317,7 +1318,7 @@ def _query_key_held(call: Call, vq: int, vb: int, *, holds: bool) -> Held:
     An accumulator a value block, the SSD's spilled 168 bytes a thread on an A100, where one needed 249
     registers (gateqk at c2808ebbe). Where it `holds` its sums (`_query_key_holds`), a sum's tile read back
     beside the gradient it adds (`_summed_into`): unstated, the scalar write's training at 16-wide value
-    tiles spilled at 255 registers on an A100 against a stated 232 (M-JS-191). Its products step over value
+    tiles spilled at 255 registers on an A100 against a lower stated count. Its products step over value
     blocks `vb` wide (`_query_key_blocks`), a block of the chunk's rows' (`Call.pair`)."""
     chunk = call.pair
     held, memories, given = call.held, call.memories, call.given
@@ -1342,7 +1343,7 @@ def _query_key_held(call: Call, vq: int, vb: int, *, holds: bool) -> Held:
               if call.family.operands_in_registers else [f32(call.block, vb)] * 2)
     # An fp32 call's products overlapping (warpgroup MMA's) keep its row results `after` and `leaving`
     # beside them: unstated, Qwen3.5's fp32 training claimed 3 programs an H100 at 136 registers, whose cap
-    # spilled 36 bytes (jsf-owncap).
+    # spilled.
     # Without a decay gradient (`Call.decayed`) no range terms and no trace.
     rows = [f32(chunk, 4)] * 2 if call.family.products_overlap and held.parts > 1 and call.decayed else []
     gradients = ([f32(chunk, call.block)] * (4 + holds) + rows
@@ -1360,7 +1361,7 @@ def _query_key_landing(call: Call, splits: int, summed: jnp.dtype) -> dict:
     (`_sums_stored`): fp32 where its family's stores go through registers, whose row copies round each
     row block to the sums' dtype `summed` (`swizzling.narrowed`), else in it (`_query_key_summed`), as a TMA
     copy converts none. Rounded whole before its landing, the 16-bit sums' tile took Nemotron-H 4B's 16-wide
-    query_key on an A100 past 255 registers (M-JS-207)."""
+    query_key on an A100 past 255 registers."""
     chunk = call.pair
     held = dataclasses.replace(call.held, rows=call.rows)
     weights = held.landing(chunk, call.block) if splits == 1 else ((chunk, call.block), jnp.float32)
@@ -1395,8 +1396,8 @@ def _query_key_holds(call: Call, vq: int, vb: int) -> bool:
     (`_query_key_staging`): where
     its block's shared memory and its registers fit them beside its streams, as `_query_key_split` fits
     those. Else each value head's added into the output in turn (`Family.added`), the same fp32 sums in the
-    same order: held, an A100's element-wise global atomics each value head (26% of query_key's stall
-    samples, its tensor pipe under 10% busy, M-JS-183) are one store a key head; an sm86's 100 KB block held
+    same order: held, an A100's element-wise global atomics each value head (a large share of query_key's
+    stalls, its tensor pipe mostly idle) are one store a key head; an sm86's 100 KB block held
     no Qwen3.5-27B's two more tiles. Where its family's stores and adds go through registers alone
     (`Family.stores_through_registers`): a family's TMA reduction adds a tile from shared memory in one copy,
     which held sums only take residency from (an H100's small Mamba-2 query-key walk certified at its default
@@ -1440,10 +1441,10 @@ def _query_key_outputs(call: Call, vq: int, summed: jnp.dtype) -> tuple:
     `_query_key_summed`'s)."""
     width, held = call.width, call.held
     splits = call.value_width // vq
-    keyed_out = jax.ShapeDtypeStruct((call.rows, splits * call.heads // call.group * width), summed)
+    keyed_out = Rows(call.rows, splits * call.heads // call.group * width, jnp.dtype(summed))
     terms = jax.ShapeDtypeStruct((splits * width // call.block, call.heads, call.rows), jnp.float32)
     weights = (dataclasses.replace(held, rows=call.rows).shape(call.heads * width) if splits == 1
-               else jax.ShapeDtypeStruct((call.rows, splits * call.heads * width), jnp.float32))
+               else Rows(call.rows, splits * call.heads * width, jnp.dtype(jnp.float32)))
     # The decay's terms where a gradient reaches it (`Call.decayed`).
     decayed = (terms, terms, jax.ShapeDtypeStruct((splits * width // call.block, call.heads,
                                                    call.chunks * call.block), jnp.float32))
@@ -1547,11 +1548,11 @@ def _query_key(q, k, corrected, do, dv, h, dh, ds, hi, lo, taken, beta, call: Ca
     summed = _query_key_summed(call, splits, holds)
     tiles, once = _walked_once(call, _query_key_streams(call, vq))
     # Persistent, but without the delta rule where products read registers (a forked 4B SSD's sm80 training
-    # spilled at every rung, scratch jsf-fgspill): a program a tile paid each tile's setup, most of a modelled
-    # B200's CTA (44.3k cycles for three tiles against a persistent one's 11.6k a tile).
+    # spilled at every rung): a program a tile paid each tile's setup, most of a modelled B200's CTA against
+    # a persistent one's.
     # Two deep (30B's A100 560 -> 516 us), a tile's walk past no steps, a persistent ring's the next tile's.
     dq, dk, *rest = launch_kernel(
-        program, call, out_type=_query_key_outputs(call, vq, summed), stages=(1, min(2, call.group)),
+        program, call, rows=0, out_type=_query_key_outputs(call, vq, summed), stages=(1, min(2, call.group)),
         grid=(splits, width // call.block, call.chunks, call.heads // group),
         live=chunk_liveness(10 if ds is not None else 9),
         grid_names=("values", "blocks", "chunks", "heads"), blocks=tiles, once=once or None, steps=call.group,
@@ -1719,8 +1720,8 @@ def _grouped_scores(ds: jax.Array, call: Call) -> jax.Array:
     in `_score_grads`' form, compensated and rounded once (`precision.compensated_sum`): near-zero decays
     leave a token's own ds dominant, its 64 heads cancelling to 4e-4 from terms of order 100 (seed 117), so
     a plain sum lost a quarter of dq/dk (row 2066). Summed in the launch, a program a chunk and key head
-    stepping its value heads, Kimi's log-linear levels' 64 heads ran 64 programs a level, 330 us of a GH200
-    (M-JS-146ll), and its running pair held sm120's consumer-fed thread past 255 registers (row 10522)."""
+    stepping its value heads, Kimi's log-linear levels' 64 heads ran 64 programs a level, a long launch on a
+    GH200, and its running pair held sm120's consumer-fed thread past 255 registers (row 10522)."""
     if call.delta or call.group == 1:
         return ds
     summed = compensated_sum(ds.reshape(ds.shape[0], call.heads // call.group, call.group, call.chunk), (2,))
@@ -1736,7 +1737,7 @@ def _scores_back_held(call: Call, grads: Operand) -> Held:
     remainder each part after the first is formed from (`product.formed`): without it the model stated 232
     registers where ptxas spilled 32 bytes past 255 on an H100 (back-need2 at 170dd3a22). Stored fp32 (a key
     head's group's terms, `_head_grads`), the fp32 tile is stored as it is, no narrow copy (sm120's 208
-    registers to ptxas at Kimi's log-linear level, jsf-llc120d)."""
+    registers to ptxas at Kimi's log-linear level)."""
     chunk, given, held = call.pair, call.given, dataclasses.replace(call.held, rows=call.rows)
     # A block of the chunk's pairs at a time (`Call.pair`), each block's row sums carried to the next.
     narrow = [] if grads.stored == jnp.float32 else held_tile(grads, chunk, chunk)
@@ -1852,7 +1853,7 @@ def _scores_back(q, k, corrected, do, hi, lo, taken, beta, call: Call, *, scale:
     # The scores' gradient, scores and pairs' sums a block of pairs each up to the diagonal, each value
     # head's: the model's.
     model = pair * pair * blocks * (blocks + 1) * (value_width + (width + pair) * call.decayed)
-    ds, *decay = launch_kernel(program, call, out_type=out_type, grid=(call.chunks, call.heads),
+    ds, *decay = launch_kernel(program, call, rows=0, out_type=out_type, grid=(call.chunks, call.heads),
                                grid_names=("chunks", "heads"), blocks=tiles, stages=1, live=chunk_liveness(8),
                                steps=1, model=model, held=_scores_back_held(call, grads),
                                staging=summing_staging(call) if call.decayed else (),
@@ -1942,7 +1943,7 @@ def _system_back(a, k, v, dw, du, hi, lo, beta, taken, call: Call):
             product_fragments(call, (held, chunk, chunk), (held, chunk, chunk), rhs_transposed=True,
                               lhs_staged=True),
             product_fragments(call, (held, chunk, chunk), (held, chunk, chunk), rhs_staged=True))))
-    return launch_kernel(program, call, out_type=held.shape(call.heads * chunk),
+    return launch_kernel(program, call, rows=1, out_type=held.shape(call.heads * chunk),
                          grid=(call.chunks, call.heads),
                          grid_names=("chunks", "heads"), blocks=tiles, stages=1, live=chunk_liveness(10),
                          steps=1, model=model,
@@ -1994,7 +1995,7 @@ def _values_back(a, v, du, beta, taken, call: Call):
     # A value block's gradient in fp32 and narrow, its product through the inverse, and the values in fp32;
     # where products overlap (warpgroup MMA's), the write gates' and their gradient's rows, and past two value
     # blocks the next block's values loaded beside them (unstated, 192-wide values claimed 3 programs an H100
-    # at 120 registers, whose cap spilled 32 bytes, jsf-owncap).
+    # at 120 registers, whose cap spilled).
     overlapping = ((held_tile(call.given, chunk, vb) if value_width // vb > 2 else []) + [f32(chunk, 4)] * 2
                    if call.family.products_overlap else [])
     held_tiles = Held(phases=(
@@ -2002,7 +2003,7 @@ def _values_back(a, v, du, beta, taken, call: Call):
         # The inverse read transposed against a value block's gradient ('inverse_t',
         # `algebra.values_gradient`).
         + product_fragments(call, (held, chunk, chunk), (held, chunk, vb)),))
-    return launch_kernel(program, call, out_type=out_type, grid=(call.chunks, call.heads),
+    return launch_kernel(program, call, rows=1, out_type=out_type, grid=(call.chunks, call.heads),
                          grid_names=("chunks", "heads"), blocks=tiles, stages=1, live=chunk_liveness(4),
                          steps=1, model=model,
                          held=held_tiles, staging=staging_tiles(held, (chunk, vb)),
@@ -2109,7 +2110,7 @@ def _keys_back(a, k, dw, dl, hi, lo, beta, taken, call: Call, reads=None):
     pair_phase = held_tile(held, chunk, chunk) + [f32(chunk, chunk)] * 4 + masks(chunk, chunk)
     held_tiles = Held(phases=(first_phase, pair_phase) if call.decayed else (first_phase,))
     if held.parts > 1 and product_results(call) == "registers":
-        # An fp32 call's on warpgroup MMA (jsf-three-back: 211 registers against an H100's need of 248): its
+        # An fp32 call's on warpgroup MMA (its stated registers short of an H100's need): its
         # row outputs kept beside the gradient's phase, and the pair sums' three-part operand, its exact bf16
         # triangle and their partial sums.
         rows = f32(chunk, 4)
@@ -2118,7 +2119,7 @@ def _keys_back(a, k, dw, dl, hi, lo, beta, taken, call: Call, reads=None):
                      + held_tile(Operand(call.rows, 1, jnp.dtype(jnp.bfloat16)), chunk, chunk)
                      + [f32(chunk, chunk)] * 4 + masks(chunk, chunk) + [rows] * 2)
         held_tiles = Held(phases=(first_fp32, pair_fp32) if call.decayed else (first_fp32,))
-    return launch_kernel(program, call, out_type=out_type, grid=(blocks, call.chunks, call.heads),
+    return launch_kernel(program, call, rows=1, out_type=out_type, grid=(blocks, call.chunks, call.heads),
                          grid_names=("blocks", "chunks", "heads"), blocks=tiles, stages=1,
                          live=chunk_liveness(7),
                          steps=1, model=model, held=held_tiles,
