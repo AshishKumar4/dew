@@ -1054,14 +1054,13 @@ def nvfp4_product(lhs: jax.Array, matrix: NvFp4, group_sizes: jax.Array | None =
     count = rows.shape[0] if gather is None else gather.shape[0]
     sizes = jnp.asarray([count], jnp.int32) if group_sizes is None else group_sizes.astype(jnp.int32)
     first = None if layer is None else jnp.asarray(layer, jnp.int32) * sizes.shape[0]
-    def spec(array):
-        return None if array is None else jax.ShapeDtypeStruct(jnp.shape(array), jnp.result_type(array))
     # The launch's matrix: the bank grouped as it lies (`NvFp4`, each factor deferred to the epilogue).
     unit = jax.ShapeDtypeStruct(grouped_shape(words.shape)[:1], jnp.float32)
     banked = jax.tree.unflatten(jax.tree.structure(matrix), [grouped_spec(words), grouped_spec(scales), unit])
-    bound = launch.bind(spec(rows), banked, spec(sizes), (), (), None,
-                        spec(first), spec(gather), out_dtype='float32', trans_rhs=False,
-                        interpret=interpret_on_cpu, dense=group_sizes is None, exact_sums=True)
+    rows_spec, sizes_spec, first_spec, gather_spec = _abstract(rows, sizes, first, gather)
+    bound = launch.bind(rows_spec, banked, sizes_spec, (), (), None, first_spec, gather_spec,
+                        out_dtype='float32', trans_rhs=False, interpret=interpret_on_cpu,
+                        dense=group_sizes is None, exact_sums=True)
     tile = _planned(launch, bound)
     case = PackedCase(tile, count, whole=launched_whole(rows, words, scales, sizes, gather, first))
     if selection.select(NVFP4, case).kernel == 'packed':
@@ -1410,8 +1409,10 @@ def blockwise_fp8_kernel_gradient(lhs_t: jax.Array, rhs_t: jax.Array, group_bloc
 
 
 def _abstract(*arrays) -> tuple:
-    """Each of `arrays` as its shape and dtype, as a launch's planning binds them (`_planned`)."""
-    return tuple(jax.ShapeDtypeStruct(array.shape, array.dtype) for array in arrays)
+    """Each of `arrays` (None for none) as its shape and dtype, as a launch's planning binds them
+    (`_planned`)."""
+    return tuple(None if array is None else jax.ShapeDtypeStruct(jnp.shape(array), jnp.result_type(array))
+                 for array in arrays)
 
 
 def _scaled_case(launch, tile, product, bound):
