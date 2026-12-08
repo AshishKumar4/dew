@@ -32,9 +32,9 @@ if TYPE_CHECKING:
 CONTROL_REGISTERS = 16
 """The registers a consumer thread keeps for its walk's control (indices, barrier phases, addresses) beside
 its accumulators where no step's operand descriptors are live: in an epilogue, or between a step's scoped
-products. The relocatable compile's needs at sm90 (FS-K01 model2 and CAUSE-VECTOR, ptxas's least spill-free
-cap): a plain mainloop the accumulator and 32 (its step's descriptors too), exact sums two accumulators and
-16, an epilogue with a column vector the accumulator, the vector and 16."""
+products. The relocatable compile's needs at sm90 (ptxas's least spill-free cap): a plain mainloop the
+accumulator and 32 (its step's descriptors too), exact sums two accumulators and 16, an epilogue with a column
+vector the accumulator, the vector and 16."""
 
 def facts() -> Multiprocessor:
     """The resources of the multiprocessor the launches derive for (`multiprocessor.Multiprocessor`): the
@@ -47,9 +47,9 @@ def producer_floor() -> int:
     setmaxnreg's least (`Multiprocessor.register_raises`, 24), beside two consumers' raise 240 (FlashAttention
     3's). A producer's rule is the least of setmaxnreg's steps that holds its issue loop's live set, which the
     assembler alone knows: what a jaxpr holds live is alike where ptxas's need is not (the B200's natural d256
-    forward's producer holds 39 words at 4,096 and 12,288 tokens, and spills at 40 at the first alone,
-    FS-LIVE1, row 6010). So a launch's producer starts at the least and its derivation raises it where a
-    compile found it spilling there (`Producers`)."""
+    forward's producer holds the same live words at 4,096 and 12,288 tokens and spills at the first alone,
+    row 6010). So a launch's producer starts at the least and its derivation raises it where a compile found
+    it spilling there (`Producers`)."""
     return facts().raises().lowest
 
 
@@ -240,7 +240,7 @@ def operand_fragments(family: "Family", rows: int, depth: int, columns: int, lhs
     # A right operand loaded an instruction's depth at a time that this product alone reads (`alone`) feeds
     # its instructions a few columns at once (`Issuer.fed_columns`); one another product reads, or loaded
     # deeper than an instruction (a granule the next instructions read too), is live over every column
-    # (ET-CENSUS80: a 64 x 192 forward's keys at the widest swizzle held 162 of its 291 registers).
+    # (a 64 x 192 forward's keys at the widest swizzle held over half of its registers).
     fed = (right_issuer.fed_columns(rows, columns)
            if rhs.alone and not rhs.retained and right_loaded <= right_issuer.fragment_depth(depth)
            else columns)
@@ -407,21 +407,20 @@ def band(multiprocessors: int, rows: int, columns: int, column_tiles: int, *, ro
     blocks in the L2 (`grid_block_n`). A grouped walk's every column tile: each row tile's columns walked
     by one wave reads each block of a group's rows from the device once, as a ragged group's rows are read
     by no other group's tiles, where a narrower band walks every row tile again a band (Mixtral's down on a
-    GH200, M-EM-68: its device reads 9.70, 8.45, 7.49, 7.40 and 6.73 GB at bands 1, 2, 4, 8 and every
-    column tile, 16; its forward 1.037x CUTLASS's at the band of 8 a wave's balance gave, 0.997x at every
-    column tile; row 4053's H100 forward's three or six column tiles read its tokens twice in bands of
-    two or four, 1.39x CUTLASS's bytes, M-NS-3). A dense walk's the power of two, at most `column_tiles`,
-    nearest below the band that reads each operand fewest times, the rows' and the columns' blocks
-    balanced (a wave as near a square of output tiles as their sides allow: √(programs · rows / columns)).
-    A wave that already spans every one of the walk's `row_tiles` (programs over them) reads each row
-    block once whatever the band, so its band takes the columns a wave reaches (a decode step's one row
-    tile: Llama-3-8B's NVFP4 projections on a GH200 ran 2x slower at the balanced band of 8 than at 64 or
-    128, their tile alike, M-FS-89c/d, row 5874). The band is a power of two, as its snake's division by
-    another count took the registers a 128 x 256 kernel gradient had left (ptxas 240 and 44 bytes spilled
-    at a band of three, NS4053-1), which the register model does not see. `rows` and `columns` are a
-    cluster tile's extents (`gemm.pricing.cluster_rows`, `gemm.pricing.cluster_columns`), `row_tiles` and
-    `column_tiles` its walk's counts of them; `cluster`, the multiprocessors a cluster's one program spans,
-    which divides the wave's `multiprocessors` into its programs."""
+    GH200 read fewer device bytes at each wider band, through every column tile, and its forward ran
+    within a few percent of CUTLASS's at either; row 4053's H100 forward's three or six column tiles read
+    its tokens twice in bands of two or four, more bytes than CUTLASS's). A dense walk's the power of two,
+    at most `column_tiles`, nearest below the band that reads each operand fewest times, the rows' and the
+    columns' blocks balanced (a wave as near a square of output tiles as their sides allow: √(programs ·
+    rows / columns)). A wave that already spans every one of the walk's `row_tiles` (programs over them)
+    reads each row block once whatever the band, so its band takes the columns a wave reaches (a decode
+    step's one row tile: Llama-3-8B's NVFP4 projections on a GH200 measured slower at the balanced band of
+    8 than at 64 or 128, their tile alike, row 5874). The band is a power of two, as its snake's division
+    by another count took the registers a 128 x 256 kernel gradient had left (it spilled at a band of
+    three), which the register model does not see. `rows` and `columns` are a cluster tile's extents
+    (`gemm.pricing.cluster_rows`, `gemm.pricing.cluster_columns`), `row_tiles` and `column_tiles` its
+    walk's counts of them; `cluster`, the multiprocessors a cluster's one program spans, which divides the
+    wave's `multiprocessors` into its programs."""
     if grouped:
         return column_tiles
     programs = multiprocessors // cluster
@@ -435,10 +434,9 @@ RAISES_HONORED = True
 """Whether the GPU's compile of a Mosaic GPU kernel honors its warpgroups' register raises (setmaxnreg): Dew's
 JAX build from 0.12.0.1.post43 compiles each kernel whole in its PJRT plugin (Mosaic GPU's nvJitLink off,
 jax-ml/jax f365a65e3a, issue 42094), so a raise holds; post42's stock PJRT compiled relocatably, where ptxas
-ignores it (ET-HONOR3-h100: the raised D256 forward's C7504, 168 registers and 476 bytes spilled;
-SAMECOMPILE1-h100). Under post44 a program launches with its raises' pool: a one-consumer launch raised to
-the whole multiprocessor's share held one program where its 127 registers had held two (Nemotron-H 30B's
-SSD query/key launch, 161 us at two, 216 to 226 at one, FS-WHY3-h100), so a raise is its residency's share
+ignores it (the raised D256 forward spilled). Under post44 a program launches with its raises' pool: a
+one-consumer launch raised to the whole multiprocessor's share held one program where it had held two
+(Nemotron-H 30B's SSD query/key launch, measured slower at one), so a raise is its residency's share
 (`raised_registers`)."""
 
 
@@ -462,8 +460,7 @@ def raise_ceiling() -> int:
     """The most a consumer's registers are raised to: the largest of setmaxnreg's steps within the registers a
     thread addresses (`Multiprocessor.register_raises`, `thread_registers`: 248 of 255), not the instruction's
     256, which ptxas plans past those it can use: the 27B gated delta net's packed output launch, one consumer
-    at one program, spilled a 64-bit address at a raise of 256 and none at any of 192 to 248
-    (FS-LT-OUTPUT-CAPS1, its PTX otherwise the same)."""
+    at one program, spilled at a raise of 256 and not at the lower steps."""
     held = facts()
     return held.raises().below(held.thread_registers)
 
@@ -698,10 +695,10 @@ def register_programs(family: "Family", consumers: int, registers: int | None = 
     each consumer thread holding `registers` (None: the family's budget at one program, `Family.registers`):
     the most at whose share (`Family.registers` at that residency, a raise's where the family's roles raise)
     its consumers hold them, beside its producer's where its layout has one. A launch's own need sets its
-    residency: two programs of a one-consumer launch at 127 registers ran its walk 1.35 times as fast as one
-    (FS-WHY3-h100). A core whose family budgets no registers (a TPU's, `Family.budgets_registers`) runs
-    one. Its producer lowers to `producer` (`producer_floor` where None); its `joined` roles
-    (`Family.role_schedule`'s) take their share beside its consumers."""
+    residency: two programs of a one-consumer launch ran its walk measured faster than one. A core whose
+    family budgets no registers (a TPU's, `Family.budgets_registers`) runs one. Its producer lowers to
+    `producer` (`producer_floor` where None); its `joined` roles (`Family.role_schedule`'s) take their share
+    beside its consumers."""
     if not family.budgets_registers:
         return 1
     warpgroups = family.warpgroups(consumers, joined=joined)
@@ -874,16 +871,14 @@ def hidden(family: "Family", consumers: int) -> Callable[[int, int], tuple[int, 
     A family whose producer issues a program's loads and whose products run asynchronously to its consumers'
     warps (warpgroup MMA beside a TMA producer) hides its loads' latency by the bytes it holds in flight, its
     programs times its stages (a stage's bytes are the launch's own at every plan): an H100 ran the 27B gated
-    delta net's states launch one program five deep (184 KiB in flight), where its most programs, two one
-    deep (74 KiB), slowed the forward 1.4 to 1.5 times (FS-RESIDENT-WINDOW1-h100, FS-INFLIGHT1); Nemotron-H
-    30B's SSD query/key launch, one stage, two programs at 1.35 times one's rate (FS-SSD-RESIDENT1-h100). At
-    as many bytes in flight it takes more programs, whose warps hide the issue latency a deeper ring does not:
-    a B200's 27B gated delta training launches at two programs one deep against one two deep, 1.884 to 1.743
-    ms, its solve 211 to 135 us, Kimi delta attention's output 161 to 99 us, each launch latency-bound (12.5%
-    of its warps active, M-JS-112, row 5720). A family whose consumers issue their own loads and synchronous
-    products (mma.sync, no producer) hides their issue latency by its resident warps, its programs first, then
-    its ring: an A100 held its states launch at three programs where its deepest ring alone held one
-    (SE-family-a100-8c5b5b16a)."""
+    delta net's states launch one program five deep, where its most programs, two one deep, measured slower
+    on the forward; Nemotron-H 30B's SSD query/key launch, one stage, ran faster at two programs than at one.
+    At as many bytes in flight it takes more programs, whose warps hide the issue latency a deeper ring does
+    not: a B200's 27B gated delta training launches at two programs one deep against one two deep, its solve
+    and Kimi delta attention's output measured faster, each launch latency-bound (row 5720). A family whose
+    consumers issue their own loads and synchronous products (mma.sync, no producer) hides their issue
+    latency by its resident warps, its programs first, then its ring: an A100 held its states launch at three
+    programs where its deepest ring alone held one."""
     if family.warpgroups(consumers) > consumers:
         return lambda programs, stages: (programs * stages, programs)
     return lambda programs, stages: (programs, stages)

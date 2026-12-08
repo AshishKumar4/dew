@@ -63,8 +63,8 @@ def test_a_kernel_counts_a_special_function_in_the_form_its_approx_math_lowers_i
     """A kernel's special function counts as its compile lowers it: the hardware's approximate form where
     the kernel asks `approx_math` (an exp one MUFU beside its scaling multiply), and the accurate form
     elsewhere, every GEMM launch's (an exp the MUFU beside seven fp32 instructions, a saturating convert and
-    a shift; a log a polynomial with no MUFU; row 10824, FS-APPROX-FORMS3, sm90 and sm100 alike). The
-    accurate form issues more fp32 work an element than the approximate one."""
+    a shift; a log a polynomial with no MUFU; row 10824, sm90 and sm100 alike). The accurate form issues
+    more fp32 work an element than the approximate one."""
     def work(*, approx: bool):
         def body(row, out, staged):
             staged[...] = operation(row[...])
@@ -322,9 +322,9 @@ def test_a_one_slot_block_its_consumers_copy_in_shares_waits_out_each_share_whol
                          [("NVIDIA GH200 480GB", False), ("NVIDIA A100-SXM4-40GB", True)])
 def test_a_serial_launchs_programs_overlap_their_turns_only_on_a_die_that_measured_it(part, overlapped):
     """A serial launch (its products and its issue in turn) prices two programs held on a multiprocessor below
-    the same two one at a time only on a die that measured their overlap (`Clocked.copy`, M-NA-154 on an
-    A100); elsewhere each its turns as before (the head review of fd38c0da6a9: a Hopper's WGMMA forward at two
-    resident programs priced at half its floor, unmeasured)."""
+    the same two one at a time only on a die that measured their overlap (`Clocked.copy`, on an A100);
+    elsewhere each its turns as before (a Hopper's WGMMA forward at two resident programs priced at half its
+    floor, unmeasured)."""
     from dew.nn.kernels.templates import cost
 
     target = generation.gpu_target(part)
@@ -343,9 +343,9 @@ def _read_twice(product, z):
 def test_an_attention_forwards_walk_issues_its_row_reductions_butterflies():
     """The attention forward's walk, traced for an H100 at 64 x 128 tiles with two consumers and for an A100
     at 64 x 64 (its scaled kernel, the one each compiles), issues 12 shuffles a thread a step, as their SASS
-    does (FS-REDSHFL4): three distinct row reductions of a product's accumulator (WGMMA's or mma.sync's
-    layout, by provenance), two rows a thread, two rounds each, the scaled kernel's repeated max and sum
-    merged as the lowering's CSE merges them."""
+    does: three distinct row reductions of a product's accumulator (WGMMA's or mma.sync's layout, by
+    provenance), two rows a thread, two rounds each, the scaled kernel's repeated max and sum merged as the
+    lowering's CSE merges them."""
     from dew.nn.attention import scaled_dot_product_attention
     from dew.nn.kernels import tuning
     from dew.nn.kernels.templates import attention_mosaic

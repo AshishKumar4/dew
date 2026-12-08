@@ -116,8 +116,8 @@ def _cross_compiled(value: Assumption | None) -> contextlib.AbstractContextManag
     """tokamax's kernels lowered for an assumed GPU on any host: tokamax checks the device a kernel runs on
     against this host's (its Triton attention raised "Not supported on cpu" for a step traced for a
     compile-only sm90 on a CPU, which with its check of the host set aside, `tokamax.config.cross_compile`,
-    lowered and compiled for that GPU, FS-HOSTED). Nothing where no GPU is assumed or its kernels run
-    interpreted on this host's platform."""
+    lowered and compiled for that GPU). Nothing where no GPU is assumed or its kernels run interpreted on
+    this host's platform."""
     if value is None or value.interpreted or capability(value.generation) is None:
         return contextlib.nullcontext()
     import tokamax
@@ -220,8 +220,8 @@ def drawing() -> Iterator[None]:
     runs for the variables its modules make, and none of its values reaches the variables drawn, so every
     selector takes its op's generic program and reports no route (`selection.select`): no launch is derived,
     traced or certified at the draw's shapes, a dummy batch no step runs (row 11803: an every-template
-    decoder's ahead compile certified its one-row draw's kernels, 29% of its main thread). JAX keys its
-    trace and compile caches on it (`dew._cache.DRAWING`)."""
+    decoder's ahead compile certified its one-row draw's kernels, a large share of its main thread). JAX keys
+    its trace and compile caches on it (`dew._cache.DRAWING`)."""
     from dew import _cache
 
     with _cache.DRAWING(1):
@@ -766,7 +766,7 @@ def withdrawn(marks: tuple[tuple[_Routes, int], ...]) -> None:
 def reported(found: Sequence[Route]) -> None:
     """Report `found`, routes a trace's dispatches reported, again, each as its dispatch did (`published`): a
     trace held and reused (`dew.algebra.fusion`'s regions, a decision cached by its key) reports the routes it
-    took where its program is written (train 1095's review F1: a second appender beside `published`)."""
+    took where its program is written."""
     for each in found:
         published(each)
 
@@ -806,7 +806,7 @@ def published(found: Route) -> Route:
     preferred kernel is logged once a process for each kernel and refusal at INFO, naming both and the
     refusal's reason; one that runs the preferred kernel logs nothing. A draw's dispatch (`drawing`) is none
     of the run's: reported nowhere, whoever publishes it (`selection.select`, a route decided ahead of its
-    dispatch, `dew.nn.attention.dispatched_route`; train 1440's review)."""
+    dispatch, `dew.nn.attention.dispatched_route`)."""
     from dew import _cache
 
     if draws():
@@ -1092,8 +1092,7 @@ def _linear_primitive() -> type:
             accums = jax.tree.leaves(moving, is_leaf=lambda leaf: isinstance(leaf, hijax.GradAccum))
             # Each cotangent summed to its accumulator's type, which JAX's own check reads, once, here: a
             # pullback reading residuals a checked map splits gives each device its partial of a replicated
-            # operand's, which the accumulator refuses unsummed (train 1511's K-F2: Parallax's second
-            # products replicated beside split values).
+            # operand's, which the accumulator refuses unsummed.
             for accum, value in zip(accums, jax.tree.leaves(pulled), strict=True):
                 if isinstance(accum, hijax.GradAccum):
                     accum.accum(summed_to(value, accum.aval))
@@ -1156,9 +1155,9 @@ def bf16_dot_runs() -> bool:
 
 
 LAUNCHED_TRIPS = ('cuda', 'rocm')
-"""The lowering platforms whose XLA loops run each trip's kernels as launches of their own (a GPU's: a binary
-search's log2(K) trips cost a speculative verify 284 us beside its 22 us attention, M-DD-10), so a loop
-unrolled into one program saves a launch a trip; a CPU's and a TPU's loop runs within its one program."""
+"""The lowering platforms whose XLA loops run each trip's kernels as launches of their own (a GPU's: a
+binary search's log2(K) trips cost a speculative verify far more than its attention), so a loop unrolled into
+one program saves a launch a trip; a CPU's and a TPU's loop runs within its one program."""
 
 
 def by_trips[T](branch: Callable[..., Callable[[], T]]) -> T:
@@ -1250,7 +1249,7 @@ def host_memory_share() -> int:
     memory, its control groups' limits (`_cgroups.memory_limits`: a container's, a service's) and its address
     space's (`RLIMIT_AS`), over the process's CPU devices, which share it (a forced count of them). Read once
     a process, which none of them changes in, where every attention call a trace sized read the files again
-    (a U-Net layout cell's draws, 15 s of 178)."""
+    (a measurable share of a U-Net layout cell's draws)."""
     import resource
 
     import jax

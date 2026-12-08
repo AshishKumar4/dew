@@ -192,12 +192,11 @@ def _filled(pipeline: "Pipeline", sources: dict, slots: dict, slot, trip, interp
     the block's rows (whole 8-row tiles of each of a warpgroup's four warps; a vector's whole 16-byte
     chunks), or of a block too short for that its columns (whole swizzled rows), where several run the walk
     (the calling one's read where it copies, held live no longer); interpreted, loaded and stored by one
-    consumer alone, so no two write one row. Each
-    read inside its operand: the launch extends every operand its rows read past (`bounded_loads`,
-    `mosaic_gpu._walked_rows`), so each copy is promised in bounds, unchecked. `guarded`, each copy behind
-    a warpgroup barrier (a slot another thread may still read, `_copied`); unguarded where the walk's own
-    meeting orders those reads first: an A100's two-consumer GEMM met at three barriers a step, two of them
-    its copies', where cuBLAS meets at one (M-NG-104)."""
+    consumer alone, so no two write one row. Each read inside its operand: the launch extends every operand
+    its rows read past (`bounded_loads`, `mosaic_gpu._walked_rows`), so each copy is promised in bounds,
+    unchecked. `guarded`, each copy behind a warpgroup barrier (a slot another thread may still read,
+    `_copied`); unguarded where the walk's own meeting orders those reads first: guarded, an A100's
+    two-consumer GEMM met at more barriers a step than cuBLAS, which meets at one."""
     for name, (shape, _) in pipeline.blocks.items():
         ref, index_map = sources[name]
         source = axes.blocked(ref, shape, index_map(trip))
@@ -335,8 +334,8 @@ class _Walk:
     def meet(self) -> None:
         """The consumers' rendezvous: on a GPU their named hardware barrier (`plgpu.CtaBarrier`, one
         BAR.SYNC); interpreted, the two shared barriers in turn. As shared-memory barriers an A100 lowered
-        each to a phase load, a fence, an atomic arrival and a polling loop, four a step taking 23% of a
-        two-consumer GEMM's samples where cuBLAS meets once on BAR.SYNC (M-NG-97, row 14427)."""
+        each to a phase load, a fence, an atomic arrival and a polling loop, which took a large share of a
+        two-consumer GEMM's samples where cuBLAS meets once on BAR.SYNC (row 14427)."""
         if self.meets is None:
             return
         if not self.interpret:
@@ -501,8 +500,8 @@ class _Walk:
         # every consumer's reads of its slots done before any reuses their memory. A step fetching ahead of
         # its body needs no meeting past it: its slot is refilled a step later, past the next meeting (its
         # wait's, or its boundary's), which no consumer reaches before its reads of the slot (CUTLASS's one
-        # barrier a step; a meeting at every step's end took a third of an A100 two-consumer GEMM's barrier
-        # stalls, M-NG-98).
+        # barrier a step; a meeting at every step's end took a large share of an A100 two-consumer GEMM's
+        # barrier stalls).
         if not self.interpret:
             plgpu.wait_gmem_to_smem(0)
         if self.lead and not self.own:
@@ -512,19 +511,17 @@ class _Walk:
     @property
     def rotates(self) -> bool:
         """Whether the walk's steady steps take a rotation of its ring a trip (`rotations`): its trips known,
-        two consumers walking a ring of at most three slots, where it measured a gain (q32 gate_up dX at 256 x
-        128 x 64, 3 stages: 24.79 to 21.60 ms on an A100, FS-GEMM-ROT); one consumer's five-slot walk (128 x
-        128 x 32, two programs) took 27.48 to 36.92 ms rotated, its code five steps a trip."""
+        two consumers walking a ring of at most three slots, where it measured a gain; one consumer's
+        five-slot walk (128 x 128 x 32, two programs) measured slower rotated, its code five steps a trip."""
         return self.known and self.pipeline.consumers == 2 and self.stages <= 3
 
     def rotations(self, body: Callable, state, steps: int, *, wait: int):
         """The walk's first `steps` steps from `state` (`run`'s, at its first step), each waiting at `wait`: a
         rotation of the ring a trip, each step at its slot and its fill's a constant, so its fragment loads'
         and its copies' addresses take them as immediates (`rings.stepping`'s unrolled rotation, a GEMM's:
-        a slot carried through the loop and wrapped each step cost an A100's 256 x 128 x 64 GEMM 21 integer
-        instructions a trip of 128 products against cuBLAS's per-stage constants, FS-GEMM-A100-MIX6); the
-        fewer than `stages` past the whole rotations a step each. Returns the state past them, its slots
-        constants."""
+        a slot carried through the loop and wrapped each step cost an A100's 256 x 128 x 64 GEMM integer
+        instructions against cuBLAS's per-stage constants); the fewer than `stages` past the whole rotations
+        a step each. Returns the state past them, its slots constants."""
         stages, lead = self.stages, self.lead
         step = functools.partial(self.step, body, wait=wait, next_wait=wait)
 
@@ -570,7 +567,7 @@ def swizzled(shape: tuple[int, ...], dtype) -> tuple:
 
 def _depth_granule(ref, axis: int, instruction: int) -> int:
     """The depth slice a ref's staging allows: one MMA, or a whole swizzle along its tiled columns (no
-    narrower slice of a swizzled tile lowers, FS-NARROW-LOWER1), its staging and views as it reads them
+    narrower slice of a swizzled tile lowers), its staging and views as it reads them
     (`swizzling.staging_of`: JAX 0.12.1's refs state none of their staging as they trace)."""
     transforms = swizzling.staging_of(ref)
     if not transforms:
@@ -636,8 +633,7 @@ class MmaIssuer(mosaic.Issuer[jax.Array]):
     def published(self) -> None:
         """Nothing to publish: its products read shared memory through ldmatrix, the warpgroup's own loads,
         which the stores' barriers order, on any movement (cp.async's, TMA rings a consumer or a producer
-        fills); an async proxy's fence would order no reader (a Kimi intra walk's three a step on a GH200,
-        M-JS-272)."""
+        fills); an async proxy's fence would order no reader."""
 
     row_bound: Any = None
     """The tile's rows its products issue before, an int32 (`bounded`): each warp's 16-row blocks at or past
@@ -658,14 +654,13 @@ class MmaIssuer(mosaic.Issuer[jax.Array]):
     held_registers = 40
     """The registers a consumer thread holds beside its accumulator and operand fragments (addresses,
     indices, the walk's carry), a measured whole (`scalars_whole`): CUTLASS's cooperative sm90 kernel's 168
-    less its accumulator's 128; an A100's attention dQ holds 13 to 43 integers live at its peaks, places and
-    addresses together. Its derivations need it: without it the GEMM's gate picks on sm80, sm86, sm89 and
-    sm120 spill 36 to 784 bytes, where its operands' fragments share the registers (FS-HELDREG). A
-    pre-lowering prior, which certification overrules (`report.certified`): the count a lowering holds is
-    not derived from the traced kernel, whose shared-memory tile addresses and loop carries predicted the
-    lowered peak's scalars no better than a family's constant over 260 sm80 GEMM and recurrence kernels
-    (FS-DERIVED-HELD2-sm80, row 8377: correlation 0.49 and 0.39; a recurrence's peak 4 to 97 scalars, two to
-    five times its traced count, the lowering's shared-memory addresses and swizzles)."""
+    less its accumulator's 128; an A100's attention dQ holds integers live at its peaks, places and addresses
+    together. Its derivations need it: without it the GEMM's gate picks on sm80, sm86, sm89 and sm120 spill,
+    where its operands' fragments share the registers. A pre-lowering prior, which certification overrules
+    (`report.certified`): the count a lowering holds is not derived from the traced kernel, whose
+    shared-memory tile addresses and loop carries predicted the lowered peak's scalars no better than a
+    family's constant over sm80 GEMM and recurrence kernels (row 8377: a recurrence's peak several times its
+    traced count, the lowering's shared-memory addresses and swizzles)."""
 
     scalars_whole = True
 
@@ -738,8 +733,7 @@ class MmaIssuer(mosaic.Issuer[jax.Array]):
     def transposed_rows(self) -> int:
         # The transposed stage casts to the products' left-operand layout in whole row atoms, `m_warps`
         # warps of 16 rows: a 32-row step at two row warps lowers, where the 64-row role it was held to
-        # left an A100's dense kernel gradients 18 to 29% slower (BC-A100-DW-AB2: Llama 3 8B o's 1.680 to
-        # 1.378 ms, gate_up's 10.95 to 7.80).
+        # left an A100's dense kernel gradients measured slower.
         return self.m_warps * 16
 
     @property
@@ -762,11 +756,11 @@ class MmaIssuer(mosaic.Issuer[jax.Array]):
         # (`ldmatrix`'s four 8 x 8 matrices of 16-bit rows; a 32-bit operand's own loads one), beside the
         # loads ahead of it (`operand_steps_ahead`), and ptxas sinks each load to its instruction, so a
         # k-step's loads over many columns are never live at once: the column warps' atom
-        # (`atom_columns`, an n8 tile each) that many times. An sm120 forward 256 wide at 64 x 32 held 237
-        # registers, 9 past its accumulator's growth from width 128, where its values' fragments over every
-        # column priced 260 and refused its one launch (FS-14113-CENSUS2, row 14113). A warp of more rows
-        # reads each fragment once a row tile and holds them over every column: a grouped GEMM 2880 wide so
-        # priced took 64 x 320 tiles (one row warp) that spilled 112 to 3,732 bytes.
+        # (`atom_columns`, an n8 tile each) that many times. An sm120 forward 256 wide at 64 x 32 held
+        # registers only a little past its accumulator's growth from width 128, where its values' fragments
+        # over every column priced past the limit and refused its one launch (row 14113). A warp of more
+        # rows reads each fragment once a row tile and holds them over every column: a grouped GEMM 2880
+        # wide so priced took 64 x 320 tiles (one row warp) that spilled.
         if rows > self.m_warps * self.rows:
             return columns
         per_load = 2 if self._matrix_loads else 1
@@ -783,11 +777,10 @@ class MmaIssuer(mosaic.Issuer[jax.Array]):
                            transposed: bool = False) -> int:
         # A transposed granule read once (not `retained`) that is its step's whole depth at two
         # instructions dies a slice at a time as its products issue: one instruction's live, an ordinary
-        # one's lookahead (a transposed matrix's input gradient held as its forward is at a 32-deep step,
-        # FS-5634-DX-sm80/-sm86). Deeper granules keep the rule below: a 64-deep step's input gradient ran
-        # 24-40 registers past its forward, and a recurrence backward's 64-deep transposed reads compiled
-        # spill-free at it (FS-5634-RECUR). A retained one is read again by a later product and keeps its
-        # whole granule (`_query_key_held`).
+        # one's lookahead (a transposed matrix's input gradient held as its forward is at a 32-deep step).
+        # Deeper granules keep the rule below: a 64-deep step's input gradient ran well past its forward
+        # in registers, and a recurrence backward's 64-deep transposed reads compiled spill-free at it. A
+        # retained one is read again by a later product and keeps its whole granule (`_query_key_held`).
         instruction = self.fragment_depth(depth)
         if transposed and not retained and loaded == depth == 2 * instruction:
             return instruction
@@ -795,8 +788,8 @@ class MmaIssuer(mosaic.Issuer[jax.Array]):
 
     def lhs_fragment_depth(self, depth: int, *, swizzle: int | None = None) -> int:
         # A whole tile of the swizzle its stage takes: one instruction's depth where it is staged plain or
-        # narrowest, as a D128 attention forward's queries are, which held 64 deep spilled the 16 registers
-        # of its 128 x 64 tile (FS-4324-NARROW2).
+        # narrowest, as a D128 attention forward's queries are, which held 64 deep spilled the registers
+        # of its 128 x 64 tile.
         return self._staged_depth(depth, swizzle)
 
     def _staged_depth(self, depth: int, swizzle: int | None = None) -> int:
@@ -818,8 +811,8 @@ class MmaIssuer(mosaic.Issuer[jax.Array]):
 
     def written(self, smem, value: jax.Array) -> None:
         # Its accumulator's layout at one or two row warps takes no optimized register-to-shared transfer
-        # (FS-T1-ROWS2: a 32-row tile on TMA rings found no layout, "Failed to infer a possible set of
-        # layouts"; written unoptimized it lowers at 8 to 64 rows, FS-T1-ROWS3), as its own stores take it.
+        # (a tile on TMA rings found no layout, "Failed to infer a possible set of layouts"; written
+        # unoptimized it lowers), as its own stores take it.
         plgpu.store(smem, value.astype(smem.dtype), optimized=False)
 
 
@@ -981,12 +974,12 @@ class MmaIssuer(mosaic.Issuer[jax.Array]):
         and right slices instruction 0 reads, read (`first_fragments`), those `seeded` gives already read
         (`products_across`). The left operand loads a whole swizzle tile of its depth at a time
         (`lhs_fragment_depth`), as a transposed left operand loaded in instruction slices took the A100's
-        kernel gradient 7% slower (FS-DENSE-AB1); the right loads only the fragments the next instructions
-        consume, as narrow as its staging allows (`_depth_granule`), which took its input gradient 12%
-        faster. A register operand (an accumulator's value) is cast once and sliced. Each instruction's
-        fragments load before the product ahead of it issues, CUTLASS's warp-level double buffering: every
-        dense kernel gradient on an A100 took 12 to 14% less time, its outputs bitwise the same, the forward
-        and input gradient unchanged (FS-C1-NARROW1-a100)."""
+        kernel gradient measured slower; the right loads only the fragments the next instructions consume,
+        as narrow as its staging allows (`_depth_granule`), which took its input gradient measured faster. A
+        register operand (an accumulator's value) is cast once and sliced. Each instruction's fragments load
+        before the product ahead of it issues, CUTLASS's warp-level double buffering: every dense kernel
+        gradient on an A100 took less time, its outputs bitwise the same, the forward and input gradient
+        unchanged."""
         instruction = self.fragment_depth(int(rhs.shape[0]))
         lhs_depth = max(_depth_granule(lhs, 1, instruction),
                         self.lhs_fragment_depth(int(lhs.shape[1]), swizzle=swizzling.swizzle_of(lhs)))
@@ -1087,8 +1080,8 @@ class MmaIssuer(mosaic.Issuer[jax.Array]):
         # so no step's products issue before the last step's add. Its products are values, independent of
         # the running sum, so the compiler otherwise issued an unrolled walk's steps at once
         # (`_streamed`'s drain), a whole accumulator live each: at five stages three beside the running
-        # sum, 616 bytes spilled at the A100 forward's 128 x 128 tile; a traced grid's walk, its drain not
-        # unrolled, spilled none (NSDBG-5).
+        # sum, which spilled at the A100 forward's 128 x 128 tile; a traced grid's walk, its drain not
+        # unrolled, spilled none.
         running, fresh = lax.optimization_barrier((running, self.zeros(running.shape)))
         fresh = self.products(fresh, lhs, rhs)
         # `scale(start, columns, partial)` scales the partial itself (`Issuer.summed_apart`, row 13257).
@@ -1110,8 +1103,8 @@ class MmaIssuer(mosaic.Issuer[jax.Array]):
         instruction issued where a term of the support falls in its tile and depth (`Support.tiles` on
         `term_tile`), each slice of either operand loaded where one reads it, none of a depth none takes. The
         doubling's merges hold their terms in its blocks (`recurrence_algebra.doubled`): whole, an RTX PRO
-        6000's gated delta net solve issued 544 TF32 instructions and loaded and rounded 1408 operand words a
-        thread, 2.8 times fla's solve (M-JS-275)."""
+        6000's gated delta net solve issued several times fla's solve's TF32 instructions and loaded and
+        rounded operand words a thread."""
         if jnp.dtype(lhs.dtype) != self.dtype:
             return self.for_dtype(lhs.dtype)._supported(acc, lhs, rhs, support)
         depth = self.fragment_depth(int(rhs.shape[0]))
@@ -1223,8 +1216,8 @@ class CpAsync(mosaic.Family[Pipeline, Streams, jax.Array]):
     bounded_loads = False
 
     # A step loading ahead of the one consumed leaves cp.async's latency unhidden: two steps 64 deep stalled
-    # on barriers 1.1-1.5 an issue against XLA's 0.3-0.7 (FS-NCU-DW2-a100), and 32-deep steps three
-    # deep took dense products 4-8% less time than 64 deep two (FS-DENSE-STEPS1-a100).
+    # on barriers far more per issue than XLA's, and 32-deep steps three deep took dense products measured
+    # less time than 64 deep two.
     loads_ahead = 2
 
     stores_through_registers = True
@@ -1403,11 +1396,10 @@ class CpAsync(mosaic.Family[Pipeline, Streams, jax.Array]):
 
         def walking(counter, scheduled: persistent.Scheduled, done):
             # Its pipeline a tile's own, each tile's steps counted from its first. Two consumers walk a tile's
-            # whole range together (`walk_own`'s agreement; Train 1530's review F1: unagreed, several
-            # segments were refused): segments whose bounds are constants are every consumer's alike (one
-            # trace runs each consumer's role), each a pipeline of its own as one consumer's are (`common`);
-            # bounds a consumer's place may move (a cut at `wg`) run the range's one pipeline, each consumer's
-            # step its own segment's (`_dispatched`), so their meets pair (the review of K01-89).
+            # whole range together (`walk_own`'s agreement): segments whose bounds are constants are every
+            # consumer's alike (one trace runs each consumer's role), each a pipeline of its own as one
+            # consumer's are (`common`); bounds a consumer's place may move (a cut at `wg`) run the range's
+            # one pipeline, each consumer's step its own segment's (`_dispatched`), so their meets pair.
             del counter, done
             steps = (0, scheduled.steps)
 
@@ -1596,8 +1588,8 @@ class Mma(MmaIssuer, CpAsync):
     name = "mma.sync"
 
     # One consumer warpgroup a program where a derivation picks its own (`consumers`, what every derivation
-    # reads): two hung on an A100 at the attention forward (FS-C2HANG-a100, M-ET-15) and spilled where the
-    # forward derived them. A launch asks for two by name (`shared_consumers`).
+    # reads): two hung on an A100 at the attention forward and spilled where the forward derived them. A
+    # launch asks for two by name (`shared_consumers`).
     consumers = 1
 
     def output_staging(self, outputs: tuple, consumers: int, chunks: tuple[int, int] | None = None, *,
@@ -1622,8 +1614,7 @@ class Mma(MmaIssuer, CpAsync):
         the widest on a tie. A warp stores mma.sync's accumulator fragment an 8-row slab by 8 columns at a
         time, lane `l` two adjacent elements of row `l // 4` at column `2 (l % 4)`: plain, 64 16-bit columns
         put a slab's 8 rows in the same banks, 8 passes a store, where a 128-byte swizzle gives each row's
-        piece its own banks, one pass (row 5271: the A100's dense kernel gradient's 4x cuBLAS's bank
-        conflicts, FS-DW-NCU2)."""
+        piece its own banks, one pass (row 5271)."""
         rows, columns = shape
         return _stored_swizzle(rows, columns, jnp.dtype(dtype).itemsize)
 
@@ -1631,8 +1622,8 @@ class Mma(MmaIssuer, CpAsync):
 @functools.cache
 def _stored_swizzle(rows: int, columns: int, itemsize: int) -> int:
     """`Mma.stored_swizzle` of a `rows` x `columns` tile of `itemsize`-byte elements, once a tile's shape: a
-    derivation asks it of the same few tiles at every candidate (an sm80 GEMM's derivation spent 33 of its
-    42 s here, 20.9M staged addresses: GEMM's profile of a compile-gate cell, probe/gemm-52a)."""
+    derivation asks it of the same few tiles at every candidate (an sm80 GEMM's derivation spent most of its
+    time here)."""
     stagings = [swizzle for swizzle in (swizzling.SWIZZLE_BYTES, 64, swizzling.NARROWEST_SWIZZLE_BYTES)
                 if (columns * itemsize) % swizzle == 0 and rows % swizzling.TILE_ROWS == 0]
     stagings.append(swizzling.UNSWIZZLED)

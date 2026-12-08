@@ -34,10 +34,10 @@ class Scattered:
 
 STAGED_BYTES = 128
 """The widest row, in bytes, a consumer stages an output in at a time: a swizzle's row. A consumer's 256
-bf16 columns written to shared memory as one 512-byte row conflicted on its banks 195 times as often as in
-two 256-byte halves (ncu, Qwen3's down projection forward: 18.3M conflicts against 94K, the kernel 16%
-slower); 128-byte chunks, two of them buffered (`output_staging`), stage a 256-column bf16 tile in half its
-width, which leaves the ring a stage more (unmeasured for conflicts at 128 bytes)."""
+bf16 columns written to shared memory as one 512-byte row conflicted on its banks far more often than in
+two 256-byte halves, the kernel measured slower; 128-byte chunks, two of them buffered (`output_staging`),
+stage a 256-column bf16 tile in half its width, which leaves the ring a stage more (unmeasured for
+conflicts at 128 bytes)."""
 
 OUTPUT_BUFFERS = 2
 """The chunk buffers a consumer stages an output tile through: one written while the last one's store
@@ -127,8 +127,8 @@ def output_staging(columns: int, dtypes, staging: tuple[int, int] | None = None,
     buffers) where a launch states them: the tile's output staged in its chunks' shared memory rather than
     its whole width, CUTLASS's sub-tiled epilogue, which leaves the mainloop's ring the rest of the block
     (its StageCountAutoCarveout). Fewer buffers or narrower chunks leave the ring a stage more where the
-    block falls a stage short (an sm120 GEMM's 128 x 256 tile, row 5634, M-FS-62). Refused where it holds
-    no staging (`staging_refusal`). The chunk is in tile columns; an output stored packed (`packed`,
+    block falls a stage short (an sm120 GEMM's 128 x 256 tile, row 5634). Refused where it holds no
+    staging (`staging_refusal`). The chunk is in tile columns; an output stored packed (`packed`,
     `Output.divisor`) holds its chunk's stored columns."""
     if (refusal := staging_refusal(columns, dtypes, staging, piece=piece, packed=packed)) is not None:
         raise ValueError(refusal)
@@ -151,9 +151,9 @@ def staging_refusal(columns: int, dtypes, staging: tuple[int, int] | None = None
     derived, stores no whole rows of them (`_packed_refusal`): a 128-column tile's NVFP4 scales. Stored from
     a first row known only as it runs (`first` None: a grouped tile's group), a chunk whose rows of any
     output are no whole 128-byte units is refused (`row_starts_aligned`): its copies would start its shared
-    rows off a tensor copy's address (row 14182: an RTX PRO 6000 faults, M-FS-115). Over an output of
-    `extent` rows (None: unknown), a transposed output's chunk of one stored column is refused where its
-    last share passes the rows' end (`into_next_column`), as its stores would be (row 14312)."""
+    rows off a tensor copy's address (row 14182: an RTX PRO 6000 faults). Over an output of `extent` rows
+    (None: unknown), a transposed output's chunk of one stored column is refused where its last share passes
+    the rows' end (`into_next_column`), as its stores would be (row 14312)."""
     chunk, buffers = ((staged_columns(columns, dtypes, packed=packed, piece=piece), OUTPUT_BUFFERS)
                       if staging is None else staging)
     if chunk < 1 or columns % chunk or (piece or columns) % chunk or buffers < 1:
@@ -203,16 +203,15 @@ def buffer_waits(chunks: int, buffers: int) -> tuple[int, ...]:
     chunk's buffer is written again (`plgpu.wait_smem_to_gmem`'s count): the fewest groups any run issues
     after that buffer's last store, each chunk at least one group (`staged_rows`: a group a copy its rows
     take; a share storing no rows stages no chunk, `staged_chunks`). Before a buffer is rewritten its last
-    group is older than those, so it has been read; another output's groups between
-    them only make it older. A chunk past the first `buffers` (c >= buffers) wrote its buffer `buffers`
-    chunks before, `buffers - 1` groups since; one of the first rewrites the buffer the tile before last
-    stored, at its chunk L (the last of that buffer's, `L % buffers == c`), `chunks - 1 - L` of that tile's
-    groups and this tile's `c` since. Every tile of a launch stages the same chunks (its value's static
-    width: a ragged last tile's rows and columns clipped by TMA, not fewer chunks), and a tile that stores
-    nothing (an inactive one, or a share of no rows) stages no chunk and issues no group, so the tile before
-    is the last that stored. Waiting for none
-    (each chunk's count 0) drained both buffers before every write: a pair of 32-column chunks of an
-    emulated B200's gathered kernel gradient waited on the other buffer's store too (M-EM-71, em71)."""
+    group is older than those, so it has been read; another output's groups between them only make it older. A
+    chunk past the first `buffers` (c >= buffers) wrote its buffer `buffers` chunks before, `buffers - 1`
+    groups since; one of the first rewrites the buffer the tile before last stored, at its chunk L (the last
+    of that buffer's, `L % buffers == c`), `chunks - 1 - L` of that tile's groups and this tile's `c` since.
+    Every tile of a launch stages the same chunks (its value's static width: a ragged last tile's rows and
+    columns clipped by TMA, not fewer chunks), and a tile that stores nothing (an inactive one, or a share of
+    no rows) stages no chunk and issues no group, so the tile before is the last that stored. Waiting for none
+    (each chunk's count 0) drained both buffers before every write: a pair of 32-column chunks of an emulated
+    B200's gathered kernel gradient waited on the other buffer's store too."""
     waits = []
     for chunk in range(chunks):
         if chunk >= buffers:
@@ -303,12 +302,11 @@ def exchanged_staging(staging, consumers: int, rows: int):
     with the fp32 partial's exchange chunks (`plgpu.RefUnion`: an exchange and its consumer's stores never
     live at once, the exchange done before its tile's stores and after its last tile's), where a consumer's
     staging is exactly a consumer's chunks' bytes, so each consumer's exchange lies in its own staging, not a
-    neighbour's (the review of K01-96: a pinned wider staging put consumer 1's chunks in consumer 0's), and
-    its shared memory is as its planner sized it; None where it is not (the partials then moved by the
-    threads' loads and stores)."""
+    neighbour's, and its shared memory is as its planner sized it; None where it is not (the partials then
+    moved by the threads' loads and stores)."""
     chunks = plgpu.SMEM((consumers, 2, rows, EXCHANGED_COLUMNS), jnp.float32,
                         transforms=swizzling.swizzle_transforms(jnp.float32, 128))
-    # A packed dtype's bytes as its allocator counts them (two 4-bit elements a byte, the review of K01-96).
+    # A packed dtype's bytes as its allocator counts them (two 4-bit elements a byte).
     held = math.prod(staging.shape[1:]) * jax.dtypes.itemsize_bits(staging.dtype) // 8
     if staging.shape[0] != consumers or held != 2 * rows * EXCHANGED_COLUMNS * 4:
         return None
@@ -428,13 +426,13 @@ def row_starts_aligned(row_bytes: int, first: int | None, least: int = 1, most: 
     """Whether every copy of a chunk's row ladder (`store_rows`, its `rungs`) from row `first` (None where
     known only as it runs, a grouped tile's group) starts its shared source at a `copies.SHARED_ALIGNMENT`-
     byte address: a bulk tensor copy's (the CUDA Programming Guide's asynchronous copies, Tables 26 and 28;
-    a store from another faults on an RTX PRO 6000, M-FS-115), every rung held to it, a one-row rung too
-    (Mosaic GPU copies one linearly only where its source is unswizzled and contiguous, which a ladder's
-    staging does not state). With `stored`, the rows known as it traces, the copies its bits take (each rung
-    at `first` plus the larger rungs taken); else every count's, a rung below the largest starting at
-    `first` plus a multiple of twice its rows. From an unknown first row, only where its rows are whole units
-    (row 14182: a grouped tile's 32-column bf16 chunk started a copy 64 bytes into a row). A derivation reads
-    it to derive no tile whose store a trace refuses (`_aligned_ladder`, `staging_refusal`)."""
+    a store from another faults on an RTX PRO 6000), every rung held to it, a one-row rung too (Mosaic GPU
+    copies one linearly only where its source is unswizzled and contiguous, which a ladder's staging does
+    not state). With `stored`, the rows known as it traces, the copies its bits take (each rung at `first`
+    plus the larger rungs taken); else every count's, a rung below the largest starting at `first` plus a
+    multiple of twice its rows. From an unknown first row, only where its rows are whole units (row 14182: a
+    grouped tile's 32-column bf16 chunk started a copy 64 bytes into a row). A derivation reads it to derive
+    no tile whose store a trace refuses (`_aligned_ladder`, `staging_refusal`)."""
     unit = copies.SHARED_ALIGNMENT
     if row_bytes % unit == 0:
         return True

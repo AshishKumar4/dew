@@ -83,20 +83,20 @@ class Architecture:
     """Whether the device computes in float16: a v5e does not, so its Mosaic lowers no float16 load a TPU
     kernel issues (a sublane-masked load, or a one-head slice, of a 16-bit (8,128)(2,1)-tiled block), where
     bf16 at the same shapes compiles (rows 6993, 7227). Measured False on a v5e (those rows) and True on a
-    v6e (control runs of the same cells, colab7062); the default True is the path every device took before
-    the v5e refused it, unmeasured on v2, v3, v4, v5p and the GPUs."""
+    v6e (control runs of the same cells); the default True is the path every device took before the v5e
+    refused it, unmeasured on v2, v3, v4, v5p and the GPUs."""
     fp32_by_bf16_precise: bool = True
     """Whether its matrix unit takes an fp32 by bf16 product at fp32 precision, which a default matmul
     precision of 'highest' asks of a kernel's fp32 weights and bf16 values: neither a v5e's nor a v6e's MXU
     does (`paged_attention` at 'highest' fails Mosaic lowering with `Bad rhs type: 128, 128` on v5e, rows
-    6994, 7228, and `Bad rhs type: 256, 256` on v6e, NA-PROBE-12040, row 12040). Measured False on both v5e
+    6994, 7228, and `Bad rhs type: 256, 256` on v6e, row 12040). Measured False on both v5e
     and v6e; the default True unmeasured elsewhere."""
     accurate_exp: bool = True
     """Whether its default fp32 exp is within fp32's rounding, as the recurrences' decays need
-    (`dew.nn.precision.accurate_exp`, row 7375): a v5e's is 1.6e-6 from float64, its exp of a reduced
-    argument alike, measured False (M-JS-135, M-JS-138); a GH200's default is `AccuracyMode.HIGHEST`'s bit
-    for bit (M-JS-135), a CPU's float32 exp alike. Unmeasured on a v6e, stated False as the v5e's, as every
-    TPU no rule states takes it (`GpuTarget.accurate_exp`)."""
+    (`dew.nn.precision.accurate_exp`, row 7375): a v5e's is measured outside it, its exp of a reduced
+    argument alike, measured False; a GH200's default is `AccuracyMode.HIGHEST`'s bit for bit, a CPU's
+    float32 exp alike. Unmeasured on a v6e, stated False as the v5e's, as every TPU no rule states takes it
+    (`GpuTarget.accurate_exp`)."""
 
     @property
     def family(self) -> str | None:
@@ -126,15 +126,14 @@ class Architecture:
 # tensor instructions take them: Ada's and consumer Blackwell's mma.sync (L4 242.5 TF over 58 SMs x
 # 2040 MHz -> 2048), Hopper's warpgroup MMA (H100 SXM 1979 -> 8192) and Blackwell's tcgen05 (B200 4500 ->
 # 16384). Hopper's mma.sync takes none (an m16n8k32 e4m3 assembles to F2FP unpacks and HMMA.16816 on
-# sm_90a; the kernel challenge's judge-facts.md:127), nor does Ampere's: there an FP8 product runs as a
-# 16-bit one.
+# sm_90a), nor does Ampere's: there an FP8 product runs as a 16-bit one.
 # Resident blocks and threads a multiprocessor holds are the CUDA C++ Programming Guide's (§5.1, Table 33):
 # 7.5 16 and 1024, 8.0 32 and 2048, 8.6 16 and 1536, 8.9 24 and 1536, 9.0 and 10.0 32 and 2048, 12.x 24 and
 # 1536; setmaxnreg is sm_90a's, sm_100f's and sm_120f's (PTX ISA, `SETMAXNREG`).
 CUDA_EXPONENTIALS = 16
 """The base-2 exponentials a CUDA multiprocessor's special-function units return a clock, every compute
 capability from 7.5 to 12.x alike (the CUDA C++ Best Practices Guide 13's §12.1.1 Table 5, `lg2.approx.f32`'s
-row, where CUDA 13 moved the throughput table; 15.97 measured on an H200, the kernel challenge's MUFU.EX2)."""
+row, where CUDA 13 moved the throughput table; matches the measured MUFU.EX2 rate on an H200)."""
 
 
 INTEGER_PER_CLOCK = 64
@@ -183,48 +182,42 @@ _TURING = Architecture((), {'16bit': 1024}, Multiprocessor(resident_threads=1024
 # Hopper issues wgmma (sm_90a) and mma.sync, its TMA multicast to a pair of multiprocessors a cluster (the
 # pair CUTLASS's grouped GEMM and cuBLASLt take on an H100).
 _HOPPER = Architecture(('wgmma', 'mma.sync'), {'16bit': 4096, 'tf32': 2048, '8bit': 8192},
-                       # A warp's issue interval in a walk, 4.6 clocks on a GH200: M-NA-21's decode walk
-                       # (Q16/K128, three stages, one warpgroup a program and one resident, one warp a
-                       # scheduler) 345.1 us over its 75.66 us of issue slots, 4.56; M-FS-70's KDA intra
-                       # launch at two warps a scheduler 57% not issued, 2 / 0.43 = 4.65. Not a serial walk's
-                       # at two warps a scheduler or more (row 14308): the d64 forward's six arms of M-FS-121b
-                       # (64 x 64, 64 x 128 on three consumers and 64 x 256, causal and full; ncu) took their
-                       # tensor pipe's active cycles plus 1.21 to 1.29 clocks an instruction a scheduler,
-                       # which its serial price orders as measured, where this interval over two warps (2.3
-                       # slots an instruction) priced the causal 64 x 256 walk above 64 x 128's, which ran 16%
-                       # slower.
+                       # A warp's issue interval in a walk, 4.6 clocks on a GH200, as measured on a
+                       # decode walk (Q16/K128, three stages, one warpgroup a program and one resident,
+                       # one warp a scheduler) and on a KDA intra launch at two warps a scheduler. Not a
+                       # serial walk's at two warps a scheduler or more (row 14308): the d64 forward's six
+                       # arms (64 x 64, 64 x 128 on three consumers and 64 x 256, causal and full; ncu)
+                       # took their tensor pipe's active cycles plus a little over a clock an instruction
+                       # a scheduler, which its serial price orders as measured, where this interval over
+                       # two warps (2.3 slots an instruction) priced the causal 64 x 256 walk above 64 x
+                       # 128's, which ran slower.
                        Multiprocessor(resident_threads=2048, resident_blocks=32, issue_interval=4.6),
                        vector_per_clock=256, exponentials_per_clock=CUDA_EXPONENTIALS,
                        integer_per_clock=INTEGER_PER_CLOCK, integer_multiply_adds_per_clock=INTEGER_PER_CLOCK,
                        # Element-wise reductions: scalar `red.global.add.f32` of a wgmma accumulator's layout
                        # (two lanes' adjacent columns half a sector each, eight sectors a warp's instruction),
-                       # 2.23G sectors at L2's reduction input for 35.7 GB of payload in 33.2 ms on a GH200's
-                       # 132 multiprocessors at 1.83 GHz, 0.278 requests a clock, a whole kernel's fit as
-                       # Ampere's is (M-NA-66r-gh200: attention_dkv_shared at width 256, bound by its
-                       # load-store unit's throttle, not by L2).
+                       # 2.23G sectors at L2's reduction input in 33.2 ms on a GH200's 132 multiprocessors
+                       # at 1.83 GHz, a whole kernel's fit as Ampere's is (attention_dkv_shared at width 256,
+                       # bound by its load-store unit's throttle, not by L2).
                        global_reduction_requests_per_clock=2.23e9 / (33.2e-3 * 132 * 1.83e9),
-                       # The same kernel's adds two words a lane (`red.global.add.v2.f32`, fork post5): one
-                       # request a sector, whole sectors, eight a warp's instruction, 1.116G of them over
-                       # 35.76M cycles on each of its 132 multiprocessors, 0.236 a clock (M-NA-68p-gh200, ncu
-                       # at 1.83 GHz, lg_throttle its first stall).
+                       # The same kernel's adds two words a lane (`red.global.add.v2.f32`): one request a
+                       # sector, whole sectors, eight a warp's instruction, 1.116G of them over 35.76M cycles
+                       # on each of its 132 multiprocessors, lg_throttle its first stall.
                        pair_reduction_requests_per_clock=1.1157e9 / (35.76e6 * 132),
-                       # TMA reductions: L2's reduction input at its peak, whole 32-byte sectors, 163.6 a
-                       # nanosecond at 1.824 GHz over 132 multiprocessors (M-NA-67-gh200, ncu
-                       # lts__t_sectors_srcunit_tex_op_red); a whole kernel's TMA reduce ran 44% of it.
+                       # TMA reductions: L2's reduction input at its peak, whole 32-byte sectors, a
+                       # multiprocessor a clock; a whole kernel's TMA reduce ran well below it.
                        l2_reduction_bytes_per_clock=21.7,
-                       # Hopper's, from a GH200's executed SASS at Dew's 0.12.1 build (M-FS-123-gh200
-                       # 20261130T052515Z, M-FS-123b 20261130T061947Z, M-FS-121b 20261130T055557Z; ncu source
-                       # counts, each loop's address group): the attention forward's consumer step at 64 x 64,
-                       # 64 x 128 and 64 x 256 (66, 69 and 83 instructions a warp past its arithmetic and
-                       # HGMMAs: four waits on ring slots and their four arrivals, two calls and an
-                       # accumulator's store, three waits and two accumulator reads, the keys' and values'
-                       # descriptors and their 9, 13 and 21 advances, the queries' formed once), the dense
-                       # GEMM's at 64 x 128 (85: three calls of both operands from slots, 18 advances) and 128
-                       # x 256 and the grouped forward's (both 3 no-ops a 256-wide call); a ring slot's
-                       # address and parity 6 a wait in both kernels (24 and 26 instructions of their groups
-                       # no other primitive issues). Each tiled load issues the coordinate workaround's
-                       # two votes, bit reverse, first-set-bit and subtract; the lane ID both copies read
-                       # is shared. Descriptor and coordinate register moves vary even at one rank.
+                       # Hopper's, from a GH200's executed SASS at Dew's 0.12.1 build (ncu source counts, each
+                       # loop's address group): the attention forward's consumer step at 64 x 64, 64 x 128 and
+                       # 64 x 256 (past its arithmetic and HGMMAs: four waits on ring slots and their four
+                       # arrivals, two calls and an accumulator's store, three waits and two accumulator
+                       # reads, the keys' and values' descriptors and their advances, the queries' formed
+                       # once), the dense GEMM's at 64 x 128 (three calls of both operands from slots) and 128
+                       # x 256 and the grouped forward's (both with no-ops per 256-wide call); a ring slot's
+                       # address and parity per wait in both kernels (instructions of their groups no other
+                       # primitive issues). Each tiled load issues the coordinate workaround's two votes, bit
+                       # reverse, first-set-bit and subtract; the lane ID both copies read is shared.
+                       # Descriptor and coordinate register moves vary even at one rank.
                        control=Control(wait=2, turn=6, arrival=1, retire=1, product=1, descriptor=5.5,
                                        advance=1, wide=3, load_coordinates=5, commit=2, trip=1),
                        tma=True, dependent_launch=True, cluster=2)
@@ -254,25 +247,21 @@ _BLACKWELL_CONSUMER = Architecture(('mma.sync',), {'16bit': 1024, 'tf32': 512, '
 
 # A TPU's: its MXU's FLOPs a clock (v5e 197 TF over 1.5 GHz -> 131072) and the scoped VMEM limit at XLA's
 # default, read from a Mosaic kernel's refusal of a scratch it uses whole (a flag such as
-# --xla_tpu_scoped_vmem_limit_kib moves it): v5e 16 MiB ("limit 16.00M"); v6e 32 MiB ("Scoped allocation with
-# size 32.01M and limit 32.00M", M-EM-37: TPU v6 lite, jax 0.11.2, libtpu 0.0.50, XLA's default flags).
+# --xla_tpu_scoped_vmem_limit_kib moves it): v5e 16 MiB; v6e 32 MiB.
 # v6e: two 256x256 MXUs, 918 TF over its clock -> 524288. T4: 65 TF fp16 summed in fp32 and 8.1 TF fp32
 # over 40 SMs at 1590 MHz -> 1024 and 128.
-# VMEM capacity: v6e 128 MiB from an allocation refusal ("would exceed memory (size=134217728)",
-# GEMMTPU-GRIDSTEP@v6e1); v5e 128 MiB by Google's specification, pending GEMMTPU-VMEM@v5e1's refusal.
+# VMEM capacity: v6e 128 MiB from an allocation refusal; v5e 128 MiB by Google's specification, pending a
+# refusal.
 # Its VPU's fp32 operations and its transcendental unit's exponentials a clock, measured (Google's pages state
 # neither): a Pallas kernel's chain over one VMEM-resident 512 x 1024 fp32 block, the slope of its wall time
-# over 256 to 4096 iterations, each iteration one step or four, over the clock its MXU's peak gives (the
-# tpu_rates script on Colab TPUs, colab7062's rates2 and rates3, two rounds each, at most 1% from the line).
-# An iteration costs the block's VMEM read and write (v5e 0.65 us, v6e 0.28) beside its steps, so a unit's own
-# rate is the four-step iteration's excess over the one-step's, a third of it a step: the VPU's a
-# multiply-add's, two operations an element (v5e 0.627 us a step, 1.67e12 operations a second; v6e 0.370,
-# 2.83e12, where an add alone takes 0.138), and the exponentials an exp2's (v5e 0.341 us, 1.54e12 a second;
-# v6e 0.293, 1.79e12). That read and write is 4 MiB an iteration, 6.5e12 bytes a second on a v5e and 1.5e13
-# on a v6e, which a TPU states no rate of (no shared memory, `templates.cost.rates`): the unit rates hold none
-# of it, and nothing prices a form's VMEM traffic there. A step (`step_seconds`) holds its body's own, once: a
-# substitution row reads its chunk's 64 x 128 fp32 values and writes a row, 33 KiB, 5 ns at that rate of a
-# v5e's 0.89 us step, the rest the chain's latency.
+# over 256 to 4096 iterations, each iteration one step or four, over the clock its MXU's peak gives.
+# An iteration costs the block's VMEM read and write beside its steps, so a unit's own rate is the four-step
+# iteration's excess over the one-step's, a third of it a step: the VPU's a multiply-add's, two operations an
+# element, and the exponentials an exp2's. That read and write is 4 MiB an iteration, which a TPU states no
+# rate of (no shared memory, `templates.cost.rates`): the unit rates hold none of it, and nothing prices a
+# form's VMEM traffic there. A step (`step_seconds`) holds its body's own, once: a substitution row reads its
+# chunk's 64 x 128 fp32 values and writes a row, 33 KiB, a small part of a v5e's step, the rest the chain's
+# latency.
 _TPUS = {'v5e': Architecture(('tpu',), {'16bit': 131072}, None, scoped_vmem=16 * 2 ** 20,
                              vmem_bytes=128 * 2 ** 20, vector_per_clock=1.67e12 / (197e12 / 131072),
                              exponentials_per_clock=1.54e12 / (197e12 / 131072), float16=False,
@@ -287,11 +276,10 @@ _TPUS = {'v5e': Architecture(('tpu',), {'16bit': 131072}, None, scoped_vmem=16 *
          # is one of a chip's two TensorCores (`tpu7x:2x2x1`: eight devices of one core), its MXUs 256 x 256
          # (/tpu/docs/tpu7x, the system architecture page), how many a core no page states: no rate. Read
          # from a compile-only TPU of each (the pinned libtpu): its scoped VMEM from a Mosaic kernel's
-         # refusal of its pipelined blocks ("size 16.50M and limit 16.00M exceeded scoped vmem limit" on a
-         # v5p, as on a v5e; "47.50M and limit 32.00M" on a TPU7x, as on a v6e: FS-9026-VMEM4, VMEM5), its
-         # VMEM from an allocation refusal ("would exceed memory (size=67108864)", VMEM1), its MXU's tile
-         # from its refusal of an fp32-by-bf16 product ("Bad rhs type: 128, 128" and "256, 256") and its
-         # float16 from its refusal of a float16 load ("Invalid vector type for load", FACTS1); its exp
+         # refusal of its pipelined blocks ("limit 16.00M exceeded scoped vmem limit" on a v5p, as on a
+         # v5e; on a TPU7x as on a v6e), its VMEM from an allocation refusal ("would exceed memory"), its
+         # MXU's tile from its refusal of an fp32-by-bf16 product ("Bad rhs type: 128, 128" and "256, 256")
+         # and its float16 from its refusal of a float16 load ("Invalid vector type for load"); its exp
          # unmeasured, the v5e's as every TPU's no rule measures.
          'v5p': Architecture(('tpu',), {'16bit': 2 * 4 * 128 * 128 * 2}, None, scoped_vmem=16 * 2 ** 20,
                              vmem_bytes=64 * 2 ** 20, float16=False, fp32_by_bf16_precise=False,
@@ -374,17 +362,17 @@ class Clocked:
     step: float | None = None
     """The least one step of a form's dependent chain costs on XLA's path (the work-span model's step,
     `templates.cost.Work.span`), each step reading the last: the slope over its iterations of a loop XLA
-    lowers, measured per device (FS-STEP-SECONDS1's script). A span counts dependent steps, a chunk's
-    forward-substitution row (64 rows of 128 values) two of them on every device, its contraction and its set
-    (`dew.algebra.linear_scan`'s `Chunk.substituted`). What bounds a step is the device's: on a GPU each
-    iteration's launch, a one-element loop's launch and predicate; on a TPU, whose iterations launch nothing
-    (a one-element loop's slope zero within 1e-9 s), its body, half the substitution row's slope, a step of
-    two vector operations: a form whose iteration body is longer is priced approximately there until measured
-    as its own. None where none was measured, so a form's span there is priced by no time."""
+    lowers, measured per device. A span counts dependent steps, a chunk's forward-substitution row (64 rows of
+    128 values) two of them on every device, its contraction and its set (`dew.algebra.linear_scan`'s
+    `Chunk.substituted`). What bounds a step is the device's: on a GPU each iteration's launch, a one-element
+    loop's launch and predicate; on a TPU, whose iterations launch nothing (a one-element loop's slope
+    indistinguishable from zero), its body, half the substitution row's slope, a step of two vector
+    operations: a form whose iteration body is longer is priced approximately there until measured as its own.
+    None where none was measured, so a form's span there is priced by no time."""
     kernel_step: float | None = None
     """One dependent step's latency within a kernel: a tile's 128-lane reduction broadcast into the next
     step's operand, in one program, each reading the last (a template walk's span, `templates.cost.walked`),
-    measured as the slope over 1,024 to 16,384 steps (FS-STEP-SECONDS1's kernel path)."""
+    measured as the slope over 1,024 to 16,384 steps."""
     product: tuple[float, float] | None = None
     """A tile walk's warpgroup product waited on (`templates.cost.Chain`, `chained`): its fixed seconds and
     its seconds a column (a 64 x N product of 16-bit operands 64 deep)."""
@@ -765,26 +753,20 @@ class GpuTarget:
 # https://docs.nvidia.com/cuda/hopper-tuning-guide/index.html
 # https://docs.nvidia.com/cuda/blackwell-tuning-guide/index.html
 # Attention and grouped products against tokamax 0.0.15's kernels, bf16, causal 2x4096, 16 query over
-# 8 key heads, fwd/step ms (bench_tokamax.py; float64-gated, every arm within it). A100: width 128,
-# the FA wheel 0.96/4.15, tokamax Triton 1.44/6.73, cuDNN 1.36/5.57; width 64, 0.80/2.44, 0.93/3.55,
-# 0.84/3.44; 8 packed documents, the FA wheel's varlen 0.50/1.44 against tokamax Triton's key ranges
-# 0.52/7.00. H100: width 128, the FA wheel (FA3) 0.30/1.03, tokamax Mosaic 0.37/1.28, Triton
-# 0.55/2.00, cuDNN 0.37/1.28; width 64, 0.25/0.68, 0.30/0.93, 0.40/1.30, 0.30/0.91; packed,
-# 0.17/0.60 against Triton's 0.22/1.88. A10 (sm86), causal 2x2048: width 64, the FA wheel
-# 0.46/1.32, Triton 0.51/1.51, cuDNN 0.58/1.97; width 32, 0.23/0.82, 0.28/0.99, 0.47/1.67. Grouped
-# products, 8192 tokens x 2048 -> 768 over 64 experts: Dew's Pallas grouped matmul 0.60/2.41 on an
-# A100 and 0.27/0.86 on an H100, XLA's ragged dot 7.54/33.99 and 2.62/14.51. tokamax 0.0.15's
-# ragged_dot ships a Triton backend (TritonRaggedDot: plain, transposed and ragged-contracting products,
-# its VJP through them) that needs the triton and jax-triton packages, which Dew's locks do not carry
-# (locks/cuda12.txt, cuda13.txt), so it was not measured here; its Mosaic one's backward takes no mixed
-# dtypes. Requalifying that Triton backend as a comparator is ledger 153. No tokamax implementation is
-# a row's kernel; Dew calls its own through tokamax's Op. Decode (bf16, one query,
-# A100-SXM4-40GB, 2026-10-21, 79d8a3abf, synchronized ms by dew.telemetry.benchmark.samples): Qwen3-0.6B's
-# 16/8 heads of 128 at 1 to 128 rows over 2048 to 131072 keys, the decode kernel 1.57x faster than
-# cuDNN in geometric mean over the 28 shapes, faster in 21, at most 1.19x the fastest arm (cuDNN
-# 2.78 ms and the decode kernel 0.42 at one row of 131072 keys; cuDNN's 7 wins at 4, 16 and 128 rows
-# by 0.7 to 18%, 0.56 ms against 0.47 at 16 rows of 8192); Qwen3.5-0.8B's 8/2 heads of 256,
-# which cuDNN does not take on sm80, the decode kernel at 1.04x the fastest in geometric mean.
+# 8 key heads (float64-gated, every arm within it). On an A100 and an A10 (sm86) the FA wheel measured
+# faster at each width than tokamax's Triton and cuDNN, on an H100 than those and tokamax's Mosaic, and
+# over packed documents on an A100 and an H100 than tokamax Triton's key ranges. Grouped products,
+# 8192 tokens x 2048 -> 768 over 64 experts: Dew's Pallas grouped matmul measured many times faster
+# than XLA's ragged dot on an A100 and an H100. tokamax 0.0.15's ragged_dot ships a Triton backend
+# (TritonRaggedDot: plain, transposed and ragged-contracting products, its VJP through them) that
+# needs the triton and jax-triton packages, which Dew's locks do not carry (locks/cuda12.txt,
+# cuda13.txt), so it was not measured here; its Mosaic one's backward takes no mixed dtypes. No
+# tokamax implementation is a row's kernel; Dew calls its own through tokamax's Op. Decode (bf16, one
+# query, A100-SXM4-40GB, synchronized by dew.telemetry.benchmark.samples): Qwen3-0.6B's 16/8 heads of
+# 128 at 1 to 128 rows over 2048 to 131072 keys, the decode kernel measured faster than cuDNN in
+# geometric mean and in most shapes, widest at one row of 131072 keys, and close behind where cuDNN
+# wins; Qwen3.5-0.8B's 8/2 heads of 256, which cuDNN does not take on sm80, the decode kernel within a
+# few percent of the fastest in geometric mean.
 TARGETS = {target.generation: target for target in (
     # T4: 40 SMs at a 1590 MHz boost, 320 GB/s (the T4 datasheet).
     GpuTarget('sm75', 'Tesla T4', 64 * 1024, dense_peaks={'Tesla T4': {}, 'NVIDIA Tesla T4': {}},
@@ -801,21 +783,18 @@ TARGETS = {target.generation: target for target in (
               l2_bytes=40 * 2 ** 20,
               l2_partitions=2,
               # An A100-SXM4-40GB's steps, its 80 GB part's alike (one GA100 at one 1410 MHz boost): on
-              # XLA's path a loop iteration, 5.96 us (FS-STEP-SECONDS1-a100, its one-element loop's slope over
-              # 64 to 1024 iterations, 0.4% from the line); in-kernel a dependent lane reduction's 225.3 ns
-              # (its two rounds 225.32 and 225.25). A tile one warpgroup copies by cp.async from the L2,
-              # waited on: 41.1 ns and 18.22 ps a byte over 4 to 64 KiB (150, 281, 662 and 1236 ns, the line
-              # within 3.6% at 32 and 64 KiB, 21 to 23% off at 4 and 16; from device memory past an eviction
-              # 535.8 ns and 23.78 ps; two rounds within 0.4%, FS-CPASYNC-LAT-A100/20261206T225129Z). The L2
-              # serves the copies a walk waits on: d256 attention's dQ and dK/dV launches read 99.1% and 98.3%
-              # of their tiles' sectors from it, their DRAM reads 0.6 and 1.0% of their tiles' bytes
-              # (FS-ATTN-L2-A100/20261206T232519Z, NCU).
+              # XLA's path a loop iteration, 5.96 us (its one-element loop's slope over 64 to 1024
+              # iterations, close to the line); in-kernel a dependent lane reduction's 225.3 ns. A tile one
+              # warpgroup copies by cp.async from the L2, waited on: a fixed latency plus a per-byte cost,
+              # the line close at large tiles and well off at small ones; from device memory past an
+              # eviction, a higher latency and per-byte cost. The L2 serves the copies a walk waits on: d256
+              # attention's dQ and dK/dV launches read nearly all of their tiles' sectors from it, their
+              # DRAM reads a small fraction of their tiles' bytes.
               clocked={'NVIDIA A100-SXM4': Clocked(step=5.96e-6, kernel_step=225.3e-9,
                                                    copy=(41.1e-9, 18.22e-12))},
-              # tools/device_facts.py on an A100-SXM4-40GB: its stream FS-DEVICEFACTS2-a100's (1.555 TB/s by
-              # its clocks), its launch FS-DEVICEFACTS4-a100's; its L2's warm read 2.827 TB/s over 256 KiB to
-              # 16 MiB, 5.23 us fixed, 1.9 times its cold stream's 1.492 (M-FS-116-a100, two rounds within
-              # 0.05%).
+              # tools/device_facts.py on an A100-SXM4-40GB: its stream (1.555 TB/s by its clocks), its
+              # launch; its L2's warm read over 256 KiB to 16 MiB, with a fixed cost, well above its cold
+              # stream (two rounds within a few percent).
               measured={'NVIDIA A100-SXM4-40GB': Measured(6.04e-6, 1.486e12, launch=2.11e-6,
                                                           l2_bytes_per_second=2.827e12)},
               # PCIe Gen4 x16, the A100 datasheet's 64 GB/s both ways (SXM4 and PCIe parts alike).
@@ -846,43 +825,30 @@ TARGETS = {target.generation: target for target in (
               # The Hopper Tuning Guide's "Increased L2 Capacity": H100's 50 MB.
               l2_bytes=50 * 2 ** 20,
               # A step whose head takes its gradient in the backward a tile at a time, unfused, compiled for
-              # an H100: Qwen3.5-4B's at 2 x 4096 tokens under 'full' holds 36.6 GiB of temporaries, 29
-              # layers' four [8192, 9216] product operands at its peak and no layer's gradient, its weight
-              # gradients run after the backward; Qwen3.5-0.8B's at 8 x 3072, 32.1. For an A100 they hold
-              # 10.8 and 8.5, each layer's weight gradient run in its backward, and the 0.8B's 8.6 for an
-              # RTX PRO 6000 (row 3341's calibration, compile-only; an L4's attention kernel compiles
-              # for none).
-              # An H100 80GB HBM3's steps: on XLA's path a loop iteration, 4.93 us (FS-STEP-SECONDS1-h100's
-              # second round, 0.3% from the line; its first's 4.80 us lay 17% from it); in-kernel a dependent
-              # lane reduction's 142.7 ns (its two rounds 142.72 and 142.61). A GH200's, its own power
-              # limit's: on XLA's path a one-element loop's iteration, 3.00 us (M-FS-114-gh200's second
-              # round, 1.2% from the line; its first's 3.07 us 1.7%), in-kernel a dependent lane
-              # reduction's 153.7 ns (its two rounds 153.69 and 153.75), its graphics clock locked at 1.98
-              # GHz, its SM clock sampled at 1.83 before and after the rounds; its products 20.6 ns and
-              # 1.156 ns a column over N 64 to 256 and a barrier round trip 85.0 ns, its clock locked at
-              # 1.98 GHz (1.83 GHz at its end; FS-4123-LATENCIES2-gh200, M-FS-19, two rounds within 0.5%;
-              # its first rounds, unlocked: products 12.9 ns and 1.194 ns a column, a barrier 80.1 ns).
+              # an H100: Qwen3.5-4B's at 2 x 4096 tokens under 'full' holds every layer's product operands at
+              # its peak and no layer's gradient, its weight gradients run after the backward. For an A100
+              # each layer's weight gradient runs in its backward (row 3341, compile-only; an L4's attention
+              # kernel compiles for none).
+              # An H100 80GB HBM3's steps: on XLA's path a loop iteration, 4.93 us; in-kernel a dependent lane
+              # reduction's 142.7 ns, both within a few percent across rounds. A GH200's are measured at its
+              # own power limit, its graphics clock locked: on XLA's path a one-element loop's iteration and
+              # in-kernel a dependent lane reduction, its products and a barrier round trip within a few
+              # percent across rounds.
               clocked={'NVIDIA H100 80GB HBM3': Clocked(step=4.93e-6, kernel_step=142.7e-9),
                        'NVIDIA GH200 480GB': Clocked(step=3.00e-6, kernel_step=153.7e-9,
                                                      product=(20.6e-9, 1.156e-9), barrier=85.0e-9)},
-              # tools/device_facts.py on an H100 SXM and a GH200: their streams FS-DEVICEFACTS2-h100's and
-              # -gh200's, their launches and hand-offs FS-DEVICEFACTS4's; the H200's stream the same line
-              # through the kernel challenge's best read at each size, 16.8 MB to 805 MB, cold L2 under graph
-              # replay (judge-facts.md:3-18).
-              # The H100 PCIe's two rounds of tools/device_facts.py agreed to 1% (ET-DEVICEFACTS-h100pcie),
-              # its hand-off 0.695 us in both; its launch fit no line (negative slopes).
+              # tools/device_facts.py on an H100 SXM and a GH200: their streams, launches and hand-offs; the
+              # H200's stream the same line.
+              # The H100 PCIe's two rounds of tools/device_facts.py agreed within a few percent, its hand-off
+              # the same in both; its launch fit no line (negative slopes).
               measured={'NVIDIA H100 80GB HBM3': Measured(1.87e-6, 3.190e12, launch=1.02e-6, handoff=0.78e-6),
                         'NVIDIA H100 PCIe': Measured(2.11e-6, 1.980e12, handoff=0.695e-6),
-                        # Its multiprocessors' clock under a training step's sustained tensor-core load:
-                        # 1.358 GHz, a 10 s back-to-back stream of the 4B's up kernel gradient sampled every
-                        # 50 ms (1357.5 MHz weighted, 1350 to 1590), under the software power cap throughout
-                        # (event 0x4, 636 W mean, 658 W most; M-NG-91-92b-gh200/20261130T170113Z). A short
-                        # launch runs faster before the cap bites: 1.669 GHz under ncu --clock-control none
-                        # (1.664 to 1.674, the same receipt; M-NG-87's 1.630 to 1.723), the clock a receipt's
-                        # few timed rounds meet. M-EM-36-gh200's 1.496 was ncu's base-clock control.
-                        # A tile copied from device memory past an L2 eviction, waited on: 464.5 ns and
-                        # 5.17 ps a byte over 4 to 64 KiB (from L2, 203.1 ns and 5.06 ps;
-                        # FS-4123-LATENCIES2-gh200).
+                        # Its multiprocessors' clock under a training step's sustained tensor-core load is
+                        # held down, a long back-to-back stream of the 4B's up kernel gradient running under
+                        # the software power cap throughout. A short launch runs faster before the cap bites,
+                        # the clock a few timed rounds meet; ncu's base-clock control reads between the two. A
+                        # tile copied from device memory past an L2 eviction, waited on, is latency-bound over
+                        # 4 to 64 KiB, and only somewhat faster from L2.
                         'NVIDIA GH200 480GB': Measured(2.51e-6, 3.812e12, launch=0.86e-6, handoff=0.71e-6,
                                                        loaded_clock=1.358e9, copy=(464.5e-9, 5.17e-12),
                                                        summed_walks=True),
@@ -902,17 +868,16 @@ TARGETS = {target.generation: target for target in (
               # A B200's L2 as its driver states it (cudaDevAttrL2CacheSize, 126.5 MiB).
               l2_bytes=132_644_864,
               # A B200's steps: on XLA's path a loop iteration, 5.41 us (a one-element loop's slope over 64
-              # to 1024 iterations, its second round 1.1% from the line; its first's 5.30 us 1.3%); in-kernel
-              # a dependent lane reduction's 144.0 ns (its two rounds 144.05 and 144.04).
+              # to 1024 iterations, its rounds within a few percent of the line); in-kernel a dependent lane
+              # reduction's 144.0 ns.
               clocked={'NVIDIA B200': Clocked(step=5.41e-6, kernel_step=144.0e-9)},
-              # tools/device_facts.py on a B200: its stream's line over 1 MiB to
-              # 1 GiB, 6.43 TB/s read at 1 GiB, as HS-CAL-b200's dram read of its 1.07 GB (6.40); its
-              # launch HS-CAL-b200's, a kernel after another with no programmatic dependent launch (1.20 us);
-              # its hand-off device_facts' (0.651 us a round trip). Its multiprocessors' clock under a
-              # step's large products: 1.549 GHz, the time-weighted mean of sm__cycles_elapsed.avg.per_second
-              # over the 15 GEMM launches of 0.1 ms or more in the 4B's one-row Muon step under ncu (1.520 to
-              # 1.600; the driver's software power capping counter running at the default 1,000 W limit),
-              # where its idle-sampled 1965 MHz above stands.
+              # tools/device_facts.py on a B200: its stream's line over 1 MiB to 1 GiB, matching the dram
+              # read of its 1 GiB; its launch a kernel after another with no programmatic dependent
+              # launch (1.20 us); its hand-off device_facts' (0.651 us a round trip). Its multiprocessors'
+              # clock under a step's large products: the time-weighted mean of
+              # sm__cycles_elapsed.avg.per_second over the long GEMM launches in the 4B's one-row Muon
+              # step under ncu (the driver's software power capping counter running at the default
+              # 1,000 W limit), where its idle-sampled clock above stands.
               measured={'NVIDIA B200': Measured(4.29e-6, 6.593e12, launch=1.20e-6, handoff=0.651e-6,
                                                 loaded_clock=1.549e9)},
               # HGX B200's PCIe Gen5 x16 a GPU (its datasheet's 128 GB/s both ways); GB200's NVLink-C2C to
@@ -920,10 +885,9 @@ TARGETS = {target.generation: target for target in (
               host_links={'NVIDIA B200': 64e9, 'NVIDIA GB200': 450e9}),
     # Blackwell Ultra, a compile-only sm103 device's facts as the shipping part states them: an HGX B300's
     # "NVIDIA B300 SXM6 AC", CC 10.3, 148 SMs at 2.032 GHz, 7.672 TB/s and 287.4 GB, each of its 8 GPUs'
-    # device attributes alike as its CUDA driver states them (a profile of 2026-12-04), where the full die's
-    # 160 SMs and 8 TB/s ("Inside NVIDIA Blackwell Ultra") overstate it; HGX B300's 2.25/4.5 PF dense
-    # bf16/fp8 a GPU (the HGX table's sparse figures halved over 8 GPUs). A B300 run reads its own
-    # (`runtime_facts`).
+    # device attributes alike as its CUDA driver states them, where the full die's 160 SMs and 8 TB/s
+    # ("Inside NVIDIA Blackwell Ultra") overstate it; HGX B300's 2.25/4.5 PF dense bf16/fp8 a GPU (the HGX
+    # table's sparse figures halved over 8 GPUs). A B300 run reads its own (`runtime_facts`).
     GpuTarget('sm103', 'NVIDIA B300', 227 * 1024,
               dense_peaks={'NVIDIA B300': {'bf16': 2.25e15, 'fp8': 4.5e15}}, multiprocessors=148,
               clock_hz=2032e6, memory_bandwidth=7.67232e12, memory=287428640768,
@@ -938,21 +902,17 @@ TARGETS = {target.generation: target for target in (
               aliases=('gpu:g4', 'g4'), multiprocessors=188, clock_hz=2617e6, memory_bandwidth=1597e9,
               # Its 96 GB of GDDR7 (the Server Edition's datasheet).
               memory=96 * 10 ** 9,
-              # The Server Edition's steps, its clock unlocked at 2.27 to 2.28 GHz, a Workstation part's
-              # clock and power its own: on XLA's path a loop iteration, 3.68 us; in-kernel a dependent lane
-              # reduction's 137.7 ns (FS-STEP-SECONDS1-g4, its two rounds 137.68 and 137.66); the slope of a
-              # chain of 256 to 4,096 waited steps (M-NG-69Lb-g4, tools' latencies chains at main a10579a293):
-              # mma.sync products (64 x 64 by 64 x N, each onto the last's register accumulator) 38.1 ns and
-              # 3.607 ns a column over N 64 to 256, a warpgroup barrier round trip 140.0 ns, every fit within
-              # 2.5%.
+              # The Server Edition's steps, its clock unlocked, a Workstation part's clock and power its own:
+              # on XLA's path a loop iteration; in-kernel a dependent lane reduction; the slope of a chain of
+              # 256 to 4,096 waited steps: mma.sync products (64 x 64 by 64 x N, each onto the last's
+              # register accumulator) and a column over N 64 to 256, a warpgroup barrier round trip, every fit
+              # within a few percent.
               clocked={'NVIDIA RTX PRO 6000 Blackwell Server Edition': Clocked(
                   step=3.68e-6, kernel_step=137.7e-9, product=(38.08e-9, 3.607e-9), barrier=140.0e-9)},
-              # Its memory's: tools/device_facts.py's read stream past an L2 eviction, 2.877 us and 1.535 TB/s
-              # over 1 MiB to 1 GiB, its L2's warm read 6.74 TB/s over 4 to 64 MiB (6.737 and 6.751, each
-              # within 2.5% of its line), its launch 1.19 us and its hand-off 0.50 us (M-FS-113-g4, two rounds
-              # within 0.2%; its copy fit, L2-resident below 128 MiB, is none); a tile copied by TMA from
-              # device memory past an L2 eviction, waited on, 476.5 ns and 12.90 ps a byte over 4 to 64 KiB
-              # (from L2, 199.5 ns and 13.71 ps; M-NG-69Lb-g4).
+              # Its memory's: tools/device_facts.py's read stream past an L2 eviction over 1 MiB to 1 GiB,
+              # its L2's warm read over 4 to 64 MiB, its launch and its hand-off (its copy fit, L2-resident
+              # below 128 MiB, is none); a tile copied by TMA from device memory past an L2 eviction, waited
+              # on, over 4 to 64 KiB, and from L2.
               measured={'NVIDIA RTX PRO 6000 Blackwell Server Edition': Measured(
                   2.877e-6, 1.535e12, launch=1.19e-6, handoff=0.50e-6, l2_bytes_per_second=6.74e12,
                   copy=(476.5e-9, 12.90e-12))},
@@ -970,10 +930,8 @@ TARGETS = {target.generation: target for target in (
               clock_hz=197e12 / 131072, memory_bandwidth=800 * 2 ** 30, host_links={},
               compile_topology='v5e:2x2',
               # A step of a form's chain on XLA's path, 0.89 us: half the substitution row's slope over 64 to
-              # 1024 iterations, a row two steps (FS-STEP-SECONDS1's script on a Colab v5e, colab7062's
-              # steps-v5e1, its two rounds 1.772 and 1.770 us a row, 1.8% from the line); its one-element
-              # loop's slopes +-1e-9 s, zero. In-kernel: a dependent lane reduction's 133.8 ns (its two rounds
-              # 133.78 and 133.70).
+              # 1024 iterations, a row two steps (close to the line); its one-element loop's slopes
+              # indistinguishable from zero. In-kernel: a dependent lane reduction's 133.8 ns.
               clocked={'TPU v5 lite': Clocked(step=1.77e-6 / 2, kernel_step=133.8e-9)},
               # 0.65 us an iteration of 4 MiB (`vmem_rate`).
               vmem_rate=6.5e12),
@@ -988,10 +946,8 @@ TARGETS = {target.generation: target for target in (
     # way.
     GpuTarget('v6e', 'TPU v6 lite', dense_peaks={'TPU v6 lite': {'bf16': 918e12}}, multiprocessors=1,
               clock_hz=918e12 / 524288, memory_bandwidth=1638e9, host_links={'TPU v6 lite': 32e9},
-              # A step of a form's chain on XLA's path, 1.23 us: half the substitution row's slope, a row two
-              # steps (colab7062's steps-v6e1, its two rounds 2.452 and 2.445 us a row); its one-element
-              # loop's slopes 6e-9 and 2e-10 s. In-kernel: a dependent lane reduction's 141.1 ns (its two
-              # rounds 141.12 and 141.07).
+              # A step of a form's chain on XLA's path: half the substitution row's slope, a row two steps.
+              # In-kernel: a dependent lane reduction's 141.1 ns.
               clocked={'TPU v6 lite': Clocked(step=2.45e-6 / 2, kernel_step=141.1e-9)},
               # 0.28 us an iteration of 4 MiB (`vmem_rate`).
               vmem_rate=1.5e13, compile_topology='v6e:2x2'),

@@ -224,7 +224,7 @@ class Work:
     take (no store or reduction, nor a copy under a conditional its data decides), each buffer's at its place
     among the body's inputs (`emission._Buffer`), which a launch's `l2_bytes` reads past that buffer's whole
     (`emission.launch_work`): summed, repeated and taken at their most buffer by buffer, so one buffer's
-    rereads hide no other's reads (Train 1520's review, F3)."""
+    rereads hide no other's reads."""
     shared_bytes: float = 0.0
     tf32_flops: float = 0.0
     span: float = dataclasses.field(default=0.0, metadata=_NOT_ISSUED)
@@ -290,9 +290,8 @@ class Work:
     its warps issuing each (`emission._product`), and its walks' own control, their loops' trips, their
     rings' waits and arrivals, their copies and their products' calls, descriptors and waits, each primitive's
     instructions as its architecture lowers it (`multiprocessor.Control`, `emission._Counting.controlled`; row
-    14322: a GH200 forward's consumer warp issued 66 to 83 of them a step beside its arithmetic and HGMMAs,
-    M-FS-121b's executed SASS), and its reductions into global memory, whose L2 requests are their own unit's
-    (`global_reductions`)."""
+    14322: a GH200 forward's consumer warp issued them each step beside its arithmetic and HGMMAs), and its
+    reductions into global memory, whose L2 requests are their own unit's (`global_reductions`)."""
     chains: tuple[Chain, ...] = dataclasses.field(default=(), metadata=_NOT_ISSUED)
 
     def __add__(self, other: "Work") -> "Work":
@@ -332,10 +331,9 @@ def by_buffer(combined: Callable[[float, float], float], *reads: tuple[float, ..
 
 def _work_of(values: dict) -> Work:
     """The `Work` of `values`, every field's, the dictionary its own, made past the frozen `__init__`'s
-    setattr a field: an extraction's prices add works hundreds of thousands of times (361k in two moments
-    derivations' four, row 14214), 5.8 us an add through `__init__` (armada t6, main 3e92ca8fe) against
-    under 2 made so (t11, 2.0 us with its units read by attribute). `Work` states no `__post_init__` and no
-    slots, which this would pass by (its sum's test holds it so)."""
+    setattr a field: an extraction's prices add works hundreds of thousands of times (row 14214), an add
+    through `__init__` measured slower than one made so. `Work` states no `__post_init__` and no slots,
+    which this would pass by (its sum's test holds it so)."""
     made = object.__new__(Work)
     object.__setattr__(made, "__dict__", values)
     return made
@@ -357,7 +355,7 @@ class Rates(NamedTuple):
     word a lane's, a pair's) and the TMA reductions' bytes into global memory and a multiprocessor's
     schedulers' issue slots, and the adds fused into multiplies (none of a CUDA multiprocessor's time,
     infinite; a TPU's at its vector units'); None where the target states none.
-    Named, so a unit added among them misreads no consumer (the review of train 1074, F5)."""
+    Named, so a unit added among them misreads no consumer."""
 
     tensor: float | None
     tf32: float | None
@@ -386,21 +384,19 @@ def rates(target: targets.GpuTarget, *, device: bool) -> Rates:
     multiprocessor's ALU, `Architecture.integer_per_clock`), its FMA pipe's integer multiply-adds
     (`Architecture.integer_multiply_adds_per_clock`), device memory, the element-wise reductions' requests
     into global memory (`Architecture.global_reduction_requests_per_clock`, a pair's
-    `pair_reduction_requests_per_clock`), the TMA ones' bytes
-    (`Architecture.l2_reduction_bytes_per_clock`) and the instructions its schedulers
-    issue (`Multiprocessor.issue_per_clock`). A CUDA multiprocessor's vector units are its fp32 lanes, an
-    instruction a lane a clock (`Architecture.vector_per_clock` their FLOPs, two a lane). Each is a
-    multiprocessor's at
-    the clock the target holds under a step's tensor-core load (`GpuTarget.loaded_clock_hz`: a B200's
-    measured 1.549 GHz, not its 1.965 GHz boost), or with `device` the whole device's (its multiprocessors at
-    that clock, the tensor cores at its datasheet's dense peak where it states no clock), where a tile walk's
-    device bytes and XLA's fusion's staged bytes cost nothing (infinite), and the issue slots (each kernel of
-    XLA's fusion runs its units in series, `dew.algebra.cost.Fused`, which no slot shares), as on a target of
-    no CUDA multiprocessor. What XLA's fusion keeps on chip is a
-    TPU's VMEM traffic, with `device` at its VMEM rate (`GpuTarget.vmem_rate`), and nothing a GPU's or a tile
-    walk's (infinite); a TPU tile walk's staged bytes are its VMEM's too, at that rate (its shared memory's
-    slot). None for a unit the target states no rate of (a TPU's vector and transcendental units, an
-    unmeasured TPU's VMEM, a datasheet's missing clock, an integer rate unread)."""
+    `pair_reduction_requests_per_clock`), the TMA ones' bytes (`Architecture.l2_reduction_bytes_per_clock`)
+    and the instructions its schedulers issue (`Multiprocessor.issue_per_clock`). A CUDA multiprocessor's
+    vector units are its fp32 lanes, an instruction a lane a clock (`Architecture.vector_per_clock` their
+    FLOPs, two a lane). Each is a multiprocessor's at the clock the target holds under a step's tensor-core
+    load (`GpuTarget.loaded_clock_hz`: a B200's measured clock, not its 1.965 GHz boost), or with `device`
+    the whole device's (its multiprocessors at that clock, the tensor cores at its datasheet's dense peak
+    where it states no clock), where a tile walk's device bytes and XLA's fusion's staged bytes cost nothing
+    (infinite), and the issue slots (each kernel of XLA's fusion runs its units in series,
+    `dew.algebra.cost.Fused`, which no slot shares), as on a target of no CUDA multiprocessor. What XLA's
+    fusion keeps on chip is a TPU's VMEM traffic, with `device` at its VMEM rate (`GpuTarget.vmem_rate`), and
+    nothing a GPU's or a tile walk's (infinite); a TPU tile walk's staged bytes are its VMEM's too, at that
+    rate (its shared memory's slot). None for a unit the target states no rate of (a TPU's vector and
+    transcendental units, an unmeasured TPU's VMEM, a datasheet's missing clock, an integer rate unread)."""
     clock = target.loaded_clock_hz
     if not device:
         each = clock
@@ -519,8 +515,7 @@ def latency_bound(work: Work, at: Rates, target: targets.GpuTarget, *, held: flo
     """`work`'s issue slots (`issued`) at the rate `at` takes them, when a multiprocessor's schedulers hold
     `held` warps issuing it: a warp issues once a `Multiprocessor.issue_interval` clocks, so a scheduler of
     fewer warps than that interval issues that share of its clocks (`issue_interval / warps` the issue
-    slots' seconds over, M-NA-21's one warp a scheduler 4.56); 0 where the target states no interval or no
-    warps are held."""
+    slots' seconds over); 0 where the target states no interval or no warps are held."""
     multiprocessor = target.architecture.multiprocessor
     if (multiprocessor is None or multiprocessor.issue_interval is None or held <= 0
             or at.issue in (None, math.inf)):
@@ -643,8 +638,8 @@ def waved_spans(blocks: int, programs: int, wave: int) -> int:
     least in `spread(programs * s, wave)` waves of `ceil(blocks / s)` blocks each, the fewest programs among
     those. The fewest programs that fill a wave once, rounded up, left a tail wave running each span's walk
     again: a row of Qwen3.5-9B's 12,288 tokens took a B300's short conv backward ten spans of 32 programs
-    for its 296-program wave, a wave and 24 programs over (0.89 TB/s against its forward's 2.9, row 15422);
-    sixty-four, seven waves of three blocks a span, walk it within 2% of the least any split takes."""
+    for its 296-program wave, a wave and 24 programs over (row 15422); sixty-four, seven waves of three
+    blocks a span, walk it within a few percent of the least any split takes."""
     return min(range(1, blocks + 1), key=lambda count: (spread(programs * count, wave) * -(-blocks // count),
                                                          count))
 
@@ -661,8 +656,8 @@ def sharing(programs: int, resident: int, target: targets.GpuTarget) -> int:
 def busiest_programs(programs: int, wave: int, multiprocessors: int) -> int:
     """The programs the busiest of `multiprocessors` runs over a launch of `programs`, `wave` of them at once:
     each wave's share of a full wave (`spread` of `min(n, wave)`), the last priced at a full wave's sharing.
-    Priced at `ceil(n / SMs)` instead, four sm80 kernel gradients' split counts halved and ran 0.6-11.5%
-    slower (M-FS-60, row 10865), where this one's ran as priced (M-EM-45b)."""
+    Priced at `ceil(n / SMs)` instead, four sm80 kernel gradients' split counts halved and ran measured
+    slower (row 10865), where this one's ran as priced."""
     count = max(programs, 1)
     return spread(count, wave) * spread(min(count, wave), multiprocessors)
 
@@ -670,8 +665,7 @@ def busiest_programs(programs: int, wave: int, multiprocessors: int) -> int:
 def streamed(per_program_bytes: float, busiest: int, bandwidth: float, multiprocessors: int) -> float:
     """The seconds the busiest multiprocessor streams its `busiest` programs' `per_program_bytes` each from
     device memory at its share of `bandwidth`, its programs' shares in turn: a launch of fewer programs
-    than multiprocessors streams each at its multiprocessor's share, not the device's whole rate
-    (M-EM-45b-a100: priced at the whole rate, an A100's decode product took a split that ran 1.14x slower)."""
+    than multiprocessors streams each at its multiprocessor's share, not the device's whole rate."""
     return busiest * per_program_bytes * multiprocessors / bandwidth
 
 
