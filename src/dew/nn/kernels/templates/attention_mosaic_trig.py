@@ -23,7 +23,8 @@ from dew.nn.kernels import targets
 from dew.nn.kernels.templates import attention_algebra as algebra
 from dew.nn.kernels.templates.attention import Kept, Kind, Side
 from dew.nn.kernels.templates.attention_mosaic_program import Tiles, _width, bundle_of
-from dew.nn.programs import LAYOUT, bodies, equations, with_bodies
+from dew.nn.programs import bodies, equations, with_bodies
+from dew.nn.widening import LAYOUT
 
 if TYPE_CHECKING:
     from dew.nn.kernels.templates.attention_mosaic import MosaicForward
