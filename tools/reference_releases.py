@@ -47,9 +47,9 @@ RELEASES: Mapping[str, Mapping[str, str]] = {
     "torch": {"torch": "2.14.0"},
     # GPT-OSS's exchange gradients, recorded on torch's CPU build (gpt_oss_reference.write_exchange_cases).
     "gpt-oss-exchange": {"transformers": "5.16.1", "torch": "2.14.0"},
-    # fla's kernels and Qwen3.5's fla path, in their own environment (joint_checkpoint_reference.on_fla): the
-    # fleet's DEW_FLA_PYTHON (torch 2.14.1, past fla #640's Hopper miscompile), whose
-    # 2.8.0 pin no node could record against (M-JS-92's refusal, 11-12).
+    # fla's kernels and Qwen3.5's fla path, in their own environment
+    # (joint_checkpoint_reference.fla_answers): the fleet's DEW_FLA_PYTHON (torch 2.14.1, past fla #640's
+    # Hopper miscompile), whose 2.8.0 pin no node could record against (M-JS-92's refusal, 11-12).
     "fla": {"torch": "2.14.1", "transformers": "5.22.2", "fla-core": "0.5.2"},
     # fla-core 0.6.0's momentum_delta_rule, which 0.5.2 has none of: row 1454's recorded momentum arm
     # (tools/fla_momentum_reference.py), apart from "fla" so its recordings' provenance stays as it is.

@@ -1,4 +1,4 @@
-"""A joint-head release's layout and head against the release's own code, under the float64 rule.
+"""A joint-head release's layout and head against the release's own code.
 
 The release and its commit are tests/fixtures/joint_checkpoint/tiny/source.json's,
 and tools/joint_checkpoint_reference.py wrote the fixtures from its code."""
@@ -16,8 +16,6 @@ import pytest
 from decision_support import decision_rows
 from interop_support import written_tensors
 from model_support import attending
-from one_draw import assert_as_exact_as_the_reference
-from reference_error import upstream_fixture
 
 from dew.checkpoints import Checkpoints
 from dew.data.text import HFTokenizer
@@ -35,7 +33,6 @@ from dew.decision import (
 from dew.decision.calibration import softmax
 from dew.decision.layout import SegmentLayout
 from dew.interop import Pretrained
-from dew.nn.kernels import generation
 from dew.training.trainer import Trainer
 
 FIXTURES = Path(__file__).parent / "fixtures"
@@ -60,48 +57,26 @@ def laid_out(tokenizer: HFTokenizer) -> dict[str, tuple[dict[str, Question], Enc
     return rows
 
 
-def joint_logits(decide) -> np.ndarray:
-    """Dew's logits of every question the cases lay out, in the fixture's order, each case's pass the
-    task's own, as a served request scores it (`Decide.scored`)."""
-    found = []
-    for request in CASES.values():
-        questions = {name: Question.from_wire(wire) for name, wire in request["questions"].items()}
-        [row] = decide.layout.rows(decide.tokenizer, decide.specials, request["state"], questions)
-        [scores] = decide.scored([row])
-        found += [scores[slot, :len(laid.options)] for slot, laid in enumerate(row.questions)]
-    return np.concatenate(found)
-
-
 @attending("xla")
 def test_a_joint_release_answers_as_its_own_model(tmp_path):
     """`Decide.from_pretrained` reads a joint-head release, the Qwen 3.5
-    backbone with the head beside it. Dew's backbone and head together are
-    held to twice the release's own fp32 model's distance from its float64
-    run, and `systemone`, with the release's confidence (the top
-    probability), gives each option the probability the release's fp32
-    logits give it, within the fourth decimal both round to.
-
-    Where the delta rule's selector gives Dew's Gated DeltaNet its port, it
-    runs fla's algorithm, one plain fp32 decay prefix per chunk, not the
-    release's torch math: there the reference is the same release with HF's
-    Qwen 3.5 on fla's own kernels at their default precision (logits_fla.npz,
-    tools/joint_checkpoint_reference.py --fla)."""
+    backbone with the head beside it, and `systemone`, with the release's
+    confidence (the top probability), gives each option the probability the
+    release's fp32 logits give it, within the fourth decimal both round to.
+    Its logits are judged against the release's over drawn requests by check 1
+    (tests/test_release_parity.py: `joint joint`, and `joint fla` where its
+    Gated DeltaNet runs the port, fla's algorithm)."""
     for source in [*BACKBONE.iterdir(), TINY / "joint_head_config.json", TINY / "joint_head.safetensors"]:
         (tmp_path / source.name).symlink_to(source.resolve())
     decide = replace(Decide.from_pretrained(tmp_path), confidence=TopProbability())
     layouts = json.loads((TINY / "layouts.json").read_text())
-    keys, reference, truth = [], [], []
     with np.load(TINY / "logits.npz") as logits:
         for case, request in CASES.items():
             questions = {name: Question.from_wire(wire) for name, wire in request["questions"].items()}
             [row] = decide.layout.rows(decide.tokenizer, decide.specials, request["state"], questions)
             answers = decide.systemone(request)["answers"]
             for laid, kept in zip(row.questions, layouts[case]["questions"], strict=True):
-                key = f"{case}/{laid.name}"
-                keys.append(key)
-                reference.append(logits[key])
-                truth.append(logits[f"{key}/f64"])
-                probabilities = softmax(logits[key].astype(np.float64), 1.0)
+                probabilities = softmax(logits[f"{case}/{laid.name}"].astype(np.float64), 1.0)
                 expected = dict(zip(kept["option_ids"], probabilities, strict=True))
                 answer = answers[laid.name]
                 given = ({"true": answer["noul"]} if answer["type"] == "noul" else answer["probabilities"])
@@ -109,17 +84,6 @@ def test_a_joint_release_answers_as_its_own_model(tmp_path):
                     assert abs(value - expected[option]) <= 1e-4, (case, laid.name, option)
                 if answer["type"] != "noul":
                     assert answer["confidence"] == max(given.values())
-    with generation.routes() as taken:
-        found = joint_logits(decide)
-    kernels = {route.kernel for route in taken if route.choice == generation.Choice.GATED_DELTA_RULE}
-    assert len(kernels) == 1, kernels
-    # Where the delta rule's selector gave its layers the port (`GATED_DELTA`), the reference is fla's own
-    # kernels at their default precision, as the port multiplies.
-    if kernels == {"fla"}:
-        on_fla = upstream_fixture(TINY / "logits_fla.npz")
-        reference = [on_fla[key] for key in keys]
-    assert_as_exact_as_the_reference(found, np.concatenate(reference), np.concatenate(truth),
-                                     "the joint head over Dew's Qwen 3.5")
 
 
 def released(kind: str, directory: Path) -> Path:

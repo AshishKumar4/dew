@@ -165,6 +165,66 @@ def test_a_sites_prepare_draws_each_of_its_seeds_once(tmp_path):
         range(1, staged_units(8)), 1), counts
 
 
+def test_a_sites_prepare_keeps_one_of_its_concrete_draws_of_each_shapes():
+    """A draw that reads a concrete value of what it draws, its shapes decided on the host, is drawn in full
+    at every seed (`ConcreteDraws`), and its prepare keeps one draw of each shapes it finds, as it keeps of
+    any other draw's (row 15598: every such draw was kept, each input tree live through the prepare at
+    once)."""
+    from arm_store import ConcreteDraws, _first_draws
+
+    def draw(seed):
+        drawn = jax.random.normal(jax.random.key(seed), (4,))
+        # Its rows decided by a value it draws: traced abstractly, it reads a concrete one.
+        return jnp.zeros((1 + int(drawn[0] > 0), 3), jnp.float32)
+
+    with pytest.warns(ConcreteDraws):
+        firsts = _first_draws(draw, range(8), "a concrete draw")
+    assert sorted(np.shape(each) for each in firsts) == sorted({np.shape(draw(seed)) for seed in range(8)})
+
+
+def test_a_draw_shaped_alike_is_drawn_at_its_first_seed_alone_to_learn_its_shapes():
+    """A site's prepare learns a draw's shapes from every seed's draw, a NumPy draw run whole each time; a
+    draw declared shaped alike (`ShapedAlike`) from its first seed's alone (row 15937: a recurrence site's
+    616 draws of one shape)."""
+    import collections
+
+    from arm_store import ShapedAlike, _first_draws
+
+    drawn = collections.Counter()
+
+    def draw(seed):
+        drawn[seed] += 1
+        return (np.random.default_rng(seed).standard_normal((4, 8)),)
+
+    for declared in (False, True):
+        drawn.clear()
+        firsts = _first_draws(ShapedAlike(draw) if declared else draw, range(40), "a draw of one shape")
+        assert len(firsts) == 1
+        # Undeclared, its first seed drawn twice (traced for its shapes, then kept); declared, once, kept.
+        assert drawn == ({0: 1} if declared else {0: 2, **dict.fromkeys(range(1, 40), 1)}), drawn
+
+
+def test_a_draw_declared_shaped_alike_wrongly_is_red_at_its_run(tmp_path):
+    """A draw declared shaped alike whose later seeds draw other shapes prepares its first seed's programs
+    alone, and its run, finding no program for a later seed's shapes, is red (`MissingTruth`), never judged
+    on programs it did not prepare."""
+    from arm_arithmetic import drawn_on_the_host
+    from arm_store import ShapedAlike
+    from truths_ahead import MissingTruth
+
+    def draw(seed):
+        rng = np.random.default_rng(seed)
+        rows = 4 if seed == 0 else 5
+        return (jnp.asarray(rng.standard_normal((rows, 8)), jnp.float32),
+                jnp.asarray(rng.standard_normal((8, 3)), jnp.float32))
+
+    declared = ShapedAlike(lambda seed: drawn_on_the_host(draw, seed))
+    with compiled_truths(tmp_path, prepare=True, stamp="alike"):
+        assert_as_exact(jnp.matmul, without_ynn(jnp.matmul), declared, "a product declared alike", seeds=8)
+    with compiled_truths(tmp_path, prepare=False, stamp="alike"), pytest.raises(MissingTruth):
+        assert_as_exact(jnp.matmul, without_ynn(jnp.matmul), declared, "a product declared alike", seeds=8)
+
+
 def test_sites_sharing_their_programs_compile_each_once_in_a_gpu_parts_prepare(tmp_path, monkeypatch):
     """Two check-1 sites of a GPU tier part's prepare whose arms and truth lower to one program each (a
     family's regimes sharing their arms at one shape, each regime's site its own functions) compile each

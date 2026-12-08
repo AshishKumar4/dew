@@ -6,6 +6,7 @@ apart."""
 import contextlib
 import dataclasses
 import functools
+import itertools
 import os
 import warnings
 from collections.abc import Callable, Iterable, Mapping, Sequence
@@ -82,28 +83,54 @@ class ConcreteDraws(UserWarning):
     in full to learn its shapes: its programs are right, its prepare's time spent on those draws."""
 
 
+@dataclasses.dataclass(frozen=True)
+class ShapedAlike:
+    """`draw`, a site's draw, declared to draw at every seed what its first seed draws as programs are named
+    (`truths_ahead.named`): its tree, and each leaf's shape, dtype and weak type. Its prepare compiles its
+    programs for its first seed's draw alone (`_first_draws`), tracing and drawing no other (a NumPy draw runs
+    whole under `jax.eval_shape`: a recurrence site's 616 draws of one shape, a quarter of its family's
+    prepare, row 15937). A seed whose draw differs finds no program its prepare compiled where its run reads
+    the prepared store (`truths_ahead.CompiledTruths.called`), red (`MissingTruth`): the declaration is held,
+    never trusted silently. An arm its run compiles itself (`_stored_arm`, `_unlowered_arm`) reads no
+    prepared program and is unaffected."""
+
+    draw: Callable
+
+    def __call__(self, seed: int):
+        return self.draw(seed)
+
+
 def _first_draws(draw, seeds: Iterable[int], label: str) -> list:
     """The real draw (`drawn_on_the_host`) of each of `seeds` whose shapes no earlier seed's draw had, in seed
     order: each seed's shapes read from its draw traced abstractly (`jax.eval_shape`: no array made), its real
     draw made for a new one alone, so site `label`'s programs are those of these draws, each its first seed's,
     as every draw's would be (row 12431: a Gemma vocabulary's 1,280 draws of a 64 MiB head, all for one
-    program). The seeds drawn in full to learn their shapes are counted, a `ConcreteDraws` warning."""
+    program); a draw `ShapedAlike` its first seed's alone. The seeds drawn in full to learn their shapes are
+    counted, a `ConcreteDraws` warning, and each is kept only where its shapes are new, as any other draw is,
+    so no two kept draws share their shapes."""
+    if isinstance(draw, ShapedAlike):
+        # Its first seed's real draw kept as it is: no trace to learn shapes every seed shares.
+        for seed in itertools.islice(seeds, 1):
+            stop_past_cap()
+            return [drawn_on_the_host(draw, seed)]
+        return []
     firsts, concrete, seen = [], 0, set()
     for seed in seeds:
         # A dry prepare past its cap stops before a draw (`tier_wire.stop_past_cap`).
         stop_past_cap()
+        drawn = None
         try:
             shapes = jax.eval_shape(functools.partial(drawn_on_the_host, draw, seed))
         except _CONCRETE:
             # A draw that reads a concrete value decides its shape on the host: its real draw keys it.
             concrete += 1
-            firsts.append(drawn_on_the_host(draw, seed))
-            continue
+            drawn = drawn_on_the_host(draw, seed)
+            shapes = jax.eval_shape(lambda made: made, drawn)
         leaves, tree = jax.tree.flatten(shapes)
         key = (str(tree), tuple((leaf.shape, str(leaf.dtype), leaf.weak_type) for leaf in leaves))
         if key not in seen:
             seen.add(key)
-            firsts.append(drawn_on_the_host(draw, seed))
+            firsts.append(drawn_on_the_host(draw, seed) if drawn is None else drawn)
     if concrete:
         warnings.warn(f"{label}: {concrete} of its draws read a concrete value of what they draw, each drawn "
                       f"in full to learn its shapes", ConcreteDraws, stacklevel=2)

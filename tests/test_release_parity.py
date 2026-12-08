@@ -48,8 +48,14 @@ RELEASES = [
                     blocks=attention == "block")
       for mode in ("slot_lm", "head") for attention in ("causal", "block")),
     *(ReleaseParity(f"joint {site}", joint_release, JOINT / "parity.npz", site, JOINT / "requests.json",
-                    every_slot=True, attention="xla")
+                    every_slot=True, kernels={"attention": "xla"})
       for site in ("joint", "joint_head", "joint_images")),
+    # Where Dew's Gated DeltaNet runs its port, fla's algorithm, the release is held to the same release on
+    # fla's own rule on CUDA (sm80 and up, the port's native floor), over the requests parity.npz's joint
+    # site laid out.
+    ReleaseParity("joint fla", joint_release, JOINT / "parity_fla.npz", "joint", JOINT / "requests.json",
+                  every_slot=True, kernels={"attention": "xla", "gated_delta_rule": "fla"},
+                  inputs=JOINT / "parity.npz", cuda=(8, 0)),
 ]
 """Every release declared, at every site its engine's recording holds."""
 
@@ -58,5 +64,7 @@ RELEASES = [
 def test_each_release_answers_as_its_own_engine(parity, tmp_path):
     """A release loaded through Dew's public loader lays the recorded requests out as its engine did,
     exactly, and answers them, and the gradients the engine took, as it did (check 1)."""
-    with generation.chosen(attention=parity.attention):
+    if parity.cuda is not None and not generation.cuda_at_least(*parity.cuda):
+        pytest.skip(f"its kernels run natively on CUDA from sm{parity.cuda[0]}{parity.cuda[1]}")
+    with generation.chosen(**parity.kernels):
         assert_answers_as_its_engine(parity, tmp_path)
