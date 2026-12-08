@@ -274,6 +274,51 @@ def _waits(body, *scratch, warpgroups: int = 1) -> tuple:
                                                                  "wg").roles)
 
 
+def _indexed(o_ref, tile):
+    del o_ref
+    tile[...] = tile[...] + 1.0
+
+
+def _loaded(o_ref, tile):
+    del o_ref
+    plgpu.store(tile, plgpu.load(tile) + 1.0)
+
+
+@pytest.mark.parametrize("body", [_indexed, _loaded], ids=["indexed", "loaded"])
+def test_a_kernels_reads_and_writes_of_shared_memory_move_their_bytes_through_it(body):
+    """A warpgroup's read of a shared-memory tile into registers and its write of one back (`tile[...]`,
+    `plgpu.load` and `plgpu.store`: an mma.sync operand's fragments as ldmatrix reads them, a relay's stores)
+    each move the tile's bytes through shared memory (`Work.shared_bytes`), as a copy's do, and issue each
+    thread's instructions, its 4 bytes one (`Work.control`). They moved and issued none: an A100 walk of
+    narrow tiles, bound by its fragment reads and their issue, priced none of them."""
+    kernel = plgpu.kernel(body, out_type=_ROW, num_threads=1, thread_name="wg",
+                          scratch_types=[plgpu.SMEM(_ROW.shape, _ROW.dtype)])
+    (role,) = emission.emitted(jax.make_jaxpr(kernel)(), 1, "wg").roles
+    assert (role.fixed.shared_bytes, role.fixed.control) == (2 * 128 * 4, 2 * 128), role.fixed
+
+
+def test_an_mma_sync_product_issues_its_warps_instructions():
+    """An mma.sync product (`plgpu.mma`) of a 64 x 64 bf16 tile by another issues 128 `mma.sync` m16n8k16
+    instructions over its warpgroup's warps, each its warp's 32 threads' (`Work.control`): a second product
+    on the same operands adds exactly those. Uncounted, an A100 walk issued far fewer instructions than its
+    kernels did, a product each."""
+    def issued(count: int) -> float:
+        def body(o_ref, a, b):
+            del o_ref
+            left, right, acc = a[...], b[...], jnp.zeros((64, 64), jnp.float32)
+            for _ in range(count):
+                acc = plgpu.mma(acc, left, right)
+            a[...] = acc.astype(a.dtype)
+
+        kernel = plgpu.kernel(body, out_type=_ROW, num_threads=1, thread_name="wg",
+                              scratch_types=[plgpu.SMEM((64, 64), jnp.bfloat16)] * 2)
+        with generation.assumed("sm80"):
+            (role,) = emission.emitted(jax.make_jaxpr(kernel)(), 1, "wg").roles
+        return role.fixed.control
+
+    assert issued(2) - issued(1) == 64 * 64 * 64 / (16 * 8 * 16) * 32
+
+
 def test_a_cp_async_wait_prices_the_groups_it_drains_and_a_partial_one_none():
     """A wait for every cp.async group (`plgpu.wait_gmem_to_smem(0)`) waits out its one slot's copy whole,
     its bytes; a wait leaving the newest group in flight (`wait_gmem_to_smem(1)`, a prefetching walk's) prices
@@ -290,6 +335,113 @@ def test_a_cp_async_wait_prices_the_groups_it_drains_and_a_partial_one_none():
     whole = Chain(whole_copies=1, whole_copy_bytes=512)
     assert _waits(drained, plgpu.SMEM((128,), jnp.float32)) == ((whole,),)
     assert _waits(partial, plgpu.SMEM((2, 128), jnp.float32)) == ((),)
+
+
+def _one_slot(body, warpgroups: int = 1) -> tuple:
+    """The paths each warpgroup of a kernel of `body` waits through outside its walks, as an A100 counts them:
+    over a one-slot ring of 16384 floats (its output's size, which a copy refills it from) and two 64 x 64
+    operand tiles."""
+    copied = jax.ShapeDtypeStruct((16384,), jnp.float32)
+    tile = plgpu.SMEM((64, 64), jnp.bfloat16)
+    kernel = plgpu.kernel(body, out_type=copied, num_threads=warpgroups, thread_name="wg",
+                          scratch_types=[plgpu.SMEM(copied.shape, copied.dtype), tile, tile])
+    with generation.assumed("sm80"):
+        # Its kernel's own body, counted at each warpgroup's place along its threads' axis.
+        (launched,) = [equation for equation in programs.equations(jax.make_jaxpr(kernel)().jaxpr)
+                       if equation.primitive in programs.NATIVE_KERNELS]
+        return tuple(role.fixed.chains
+                     for role in emission.emitted(emission._body(launched), warpgroups, "wg").roles)
+
+
+def _producted(a, b, products: int):
+    return lax.fori_loop(0, products, lambda _, acc: plgpu.mma(acc, a[...], b[...]),
+                         jnp.zeros((64, 64), jnp.float32))
+
+
+def _refilled(products: int):
+    """A one-slot ring's copy committed, `products` products issued, then the copy waited: a walk's refill
+    issued as its step releases its last stream, before the step's last products (`rings.ReleasedSlots`)."""
+    def body(o_ref, slot, a, b):
+        plgpu.copy_gmem_to_smem(o_ref, slot, None)
+        acc = _producted(a, b, products)
+        plgpu.wait_gmem_to_smem(0)
+        a[...] = acc.astype(a.dtype)
+    return body
+
+
+def test_a_one_slot_copy_waits_out_only_what_it_outlasts_the_work_issued_before_its_wait():
+    """A one-slot ring's cp.async copy runs under the products the warpgroup issues past its commit, so its
+    wait exposes only what its latency outlasts them by (`Chain.exposed`): an A100's 64 KiB copy past one
+    64 x 64 product some of it, past 64 products none; waited at once, its latency whole. Priced whole past
+    any work, an A100 walk refilling its one slot under its step's last products paid each copy's latency
+    every step, where it waited almost none."""
+    ((one,),), ((many,),) = _one_slot(_refilled(1)), _one_slot(_refilled(64))
+    assert one.exposed > 0 and not one.whole_copies, one
+    assert many == Chain(), many
+
+    def waited(o_ref, slot, a, b):
+        del a, b
+        plgpu.copy_gmem_to_smem(o_ref, slot, None)
+        plgpu.wait_gmem_to_smem(0)
+
+    assert _one_slot(waited) == ((Chain(whole_copies=1, whole_copy_bytes=16384 * 4),),)
+
+
+def test_a_walk_refilling_its_one_slot_waits_its_own_last_copy_and_not_its_prologues():
+    """A walk that waits its one slot's copy atop each trip and refills it under a conditional before the
+    trip's products, after a prologue that fills it (a loop of copies alone, as `mosaic_sm80._Walk.prologue`
+    fills a ring over traced trips): each trip's wait reads its own loop's last copy, which ran under those
+    products, and none of the prologue's, which ran under nothing. Read beside its own, the prologue's fills
+    put every trip's wait on a path of copies waited whole: an A100's walk of one stage priced each step a
+    copy's latency."""
+    def body(o_ref, slot, a, b):
+        def filled(_, carry):
+            plgpu.copy_gmem_to_smem(o_ref, slot, None)
+            return carry
+
+        def step(index, acc):
+            plgpu.wait_gmem_to_smem(0)
+
+            # Refilled where a next trip reads it, as a walk refills its slot (`pl.when`).
+            @pl.when(index + 1 < trips + 8)
+            def _():
+                plgpu.copy_gmem_to_smem(o_ref, slot, None)
+
+            return acc + _producted(a, b, 64)
+
+        # Trips the program reads (its warpgroup's index), so each loop is a while loop's, as a walk over
+        # traced trips is.
+        trips = lax.axis_index("wg")
+        lax.fori_loop(0, trips + 2, filled, 0)
+        a[...] = lax.fori_loop(0, trips + 8, step, jnp.zeros((64, 64), jnp.float32)).astype(a.dtype)
+
+    ((*chains,),) = _one_slot(body)
+    assert all(not chain.whole_copies and not chain.exposed for chain in chains), chains
+
+
+def test_one_warpgroups_wait_drains_none_of_anothers_cp_async_groups():
+    """Two warpgroups walking alike, the first refilling a one-slot ring at each trip's end and waiting it
+    atop the next, the second waiting at the same place and committing none: cp.async groups are a thread's
+    own, so the second's wait drains nothing and waits on no copy, where the first waits on its own. Read
+    as one kernel's groups, the second waited on the first's copies."""
+    def body(o_ref, slot, a, b):
+        del a, b
+
+        def step(_, carry):
+            plgpu.wait_gmem_to_smem(0)
+
+            @pl.when(lax.axis_index("wg") == 0)
+            def _():
+                plgpu.copy_gmem_to_smem(o_ref, slot, None)
+
+            return carry
+
+        # Trips the program reads, as a walk over traced trips does: a while loop's.
+        lax.fori_loop(0, lax.axis_index("wg") + 4, step, 0)
+
+    first, second = _one_slot(body, warpgroups=2)
+    assert any(chain.whole_copies or chain.exposed for chain in first), first
+    assert not any(chain.whole_copies or chain.exposed or chain.copies for chain in second), second
 
 
 def test_a_one_slot_block_its_consumers_copy_in_shares_waits_out_each_share_whole():
@@ -745,35 +897,14 @@ with tuning.verdicts_kept_in(sys.argv[1]), generation.assumed("sm90"):
     traced = jax.make_jaxpr(forward)(operand, operand, operand)
 estimates = sorted(str(equation.params.get("cost_estimate")) for equation in programs.equations(traced.jaxpr)
                    if equation.primitive in programs.NATIVE_KERNELS)
-print(json.dumps({"counted": counted, "estimates": estimates}))
-"""
-"""An H100's attention forward traced in a fresh process over a tuning store held in the directory argv[1]:
-the kernels it counted (`emission._launched`, by name) and the estimates its kernels carry."""
+kept = {"counted": list(counted), "estimates": estimates}
 
-
-def test_a_named_launchs_count_is_kept_for_the_next_start(tmp_path):
-    """The kernels an H100's attention forward names and counts as it traces are kept in the tuning store for
-    what decides each count: a next start, a process of its own over the same store, traces the forward
-    again and reads each count from the store, counting none, its kernels' estimates those the first start
-    counted (row 15557: a GEMM-heavy model's start counted its kernels afresh, 5-9 s a start). Its kernels'
-    bodies hold the Mosaic GPU functions their stores inline, which a count runs."""
-    from process_support import fresh
-
-    first, second = fresh(KEPT_COUNTS, str(tmp_path)), fresh(KEPT_COUNTS, str(tmp_path))
-    assert first["counted"] and first["estimates"], first
-    assert second == {"counted": [], "estimates": first["estimates"]}, second
-
-
-KEPT_ALIKE = """
-import dataclasses, json, sys
-import jax, jax.numpy as jnp
+import dataclasses
 from jax.experimental.mosaic.gpu import utils as mgpu_utils
 from jax.experimental.pallas import mosaic_gpu as plgpu
 from jax.extend.mlir import ir
 from jax.extend.mlir.dialects import arith, memref
-from dew.nn import programs
-from dew.nn.kernels import generation, tuning
-from dew.nn.kernels.templates import emission, report
+from dew.nn.kernels.templates import report
 from dew.nn.kernels.templates.cost import Stated
 
 @dataclasses.dataclass(frozen=True)
@@ -806,22 +937,29 @@ with tuning.verdicts_kept_in(sys.argv[1]), generation.assumed("sm90"):
     for times, found in bodies.items():
         emission._COUNTED.clear()
         works[times] = tuning.encoded(emission._counted_once(found, Stated(steps=0, bytes_accessed=0)).work)
-print(json.dumps(works))
+print(json.dumps({**kept, "alike": works}))
 """
-"""Two kernels of one name and one printed body, each inlining a Mosaic GPU function whose hidden state (a
-field no text shows) multiplies its word once or three times, counted in a fresh process over a tuning
-store held in the directory argv[1], each a first count in its process: the work each counted."""
+"""Counted in a fresh process over a tuning store held in the directory argv[1]: an H100's attention forward
+traced, the kernels it counted (`emission._launched`, by name) and the estimates its kernels carry; then two
+kernels of one name and one printed body, each inlining a Mosaic GPU function whose hidden state (a field no
+text shows) multiplies its word once or three times, each a first count in its process: the work each
+counted (`alike`)."""
 
 
-def test_two_bodies_printed_alike_read_their_own_counts_after_a_restart(tmp_path):
-    """Two kernels whose names and printed bodies agree but whose inlined Mosaic GPU function emits other
-    instructions (a hidden field multiplies its word once or three times) each count their own work, and a
-    next start, a process of its own over the same store, reads each its own: a kept count is keyed on the
-    body's structure and every callable it runs (`emission._kept_key`), refusing to key a callable it cannot
-    identify, never on the body's text, which keyed the second kernel on the first's count (the review of
-    15557's first head)."""
+def test_a_launchs_count_is_kept_for_the_next_start_by_its_bodys_structure(tmp_path):
+    """The kernels an H100's attention forward names and counts as it traces are kept in the tuning store for
+    what decides each count: a next start, a process of its own over the same store, traces the forward
+    again and reads each count from the store, counting none, its kernels' estimates those the first start
+    counted (row 15557: a GEMM-heavy model's start counted its kernels afresh). Its kernels' bodies hold the
+    Mosaic GPU functions their stores inline, which a count runs. Two kernels whose names and printed bodies
+    agree but whose inlined Mosaic GPU function emits other instructions (a hidden field multiplies its word
+    once or three times) each count their own work, and the next start reads each its own: a kept count is
+    keyed on the body's structure and every callable it runs (`emission._kept_key`), never on the body's
+    text, which keyed the second kernel on the first's count. One process pair holds both."""
     from process_support import fresh
 
-    first, second = fresh(KEPT_ALIKE, str(tmp_path)), fresh(KEPT_ALIKE, str(tmp_path))
-    assert first["1"] != first["3"], first
-    assert second == first, (first, second)
+    first, second = fresh(KEPT_COUNTS, str(tmp_path)), fresh(KEPT_COUNTS, str(tmp_path))
+    assert first["counted"] and first["estimates"], first
+    assert (second["counted"], second["estimates"]) == ([], first["estimates"]), second
+    assert first["alike"]["1"] != first["alike"]["3"], first
+    assert second["alike"] == first["alike"], (first, second)
