@@ -90,11 +90,9 @@ from .templates import base, copies, report as launch_report, scan as block_scan
 
 def held_chunk(chunk_size: int, key_width: int) -> int:
     """The delta rule's chunk at `key_width`: `chunk_size`, at most twice the keys' width. A measured
-    sizing policy, not a conditioning bound: over a long sequence (1024 tokens, the decay near one),
-    64-token chunks of 16-wide keys put the final memory 1.7 to 1.8 times the token-by-token
-    recurrence's error from float64 under every delta family, where chunks of 32 and 16 held it, and so
-    did 64-token chunks of 32-, 64- and 128-wide keys (tests/test_recurrence_stability.py, its long
-    sequence)."""
+    sizing policy, not a conditioning bound: over a long sequence with its decay near one, chunks past twice
+    a narrow key's width lose the final memory the token recurrence's precision under every delta family
+    (tests/test_recurrence_stability.py, its long sequence)."""
     return min(chunk_size, 2 * key_width)
 
 
@@ -357,8 +355,7 @@ def chunk(hooks: recurrence.Hooks, operands: Chunk, *, chunk_size: int = recurre
     decode step's (`recurrence.read`), and a rated decay is taken on its declared domain, a contraction.
     A memory entering is read through its chunk's decays at their size while it lies within 2^96 of the
     values: past it, a decay that leaves fp32's normals (a chunk's prefix under 2^-126) reads it as zero, as
-    fla's chunked form does (row 2344: on par at 2^96 through a token's decay of exp2(-124.8), a write gate's
-    output 150 times the recurrence's distance at 2^110). A decay a value takes alone, a chunk's span past
+    fla's chunked form does (row 2344). A decay a value takes alone, a chunk's span past
     fp32's least normal, is kept as normal factors (`dew.algebra.scan._Split`, row 9660), while a
     product's own range is fla's: a term whose factors meet a decay past the least normal one at a time
     reads zero as fla's does. A call names a kernel through `generation.chosen`
@@ -408,8 +405,7 @@ def _on_kernels(hooks: recurrence.Hooks, given: dict, laid: tuple, forked, *, er
     the portable math's, where an epilogue reads it wider than the operands or the caller's dtype is not
     theirs (Mamba-3's fp32 rank terms add to it, `chunk_mamba3`), so the output is rounded once. The
     template's numbers are read once, as the selector reads them: a remat's pullback runs the launch later,
-    under whatever precision its caller set then (a saved fp32 gradient under 'highest' took the accurate
-    forms' three parts, whose solve no sm90 thread holds, past the fast ones the selector gave it). Where
+    under whatever precision its caller set then, which may ask forms the selector did not give it. Where
     `normed` (`hooks.output`), the output leaves through it (`_normed`) in `dtype`, else in `work`. Where a
     call's token is `stride` laid updates (`_laid`), every kernel returns its tokens' outputs alone, each its
     last update's: the portable math reads those alone (`xla_mainloop`'s `readout_stride`, an unforked,
@@ -456,10 +452,9 @@ def _on_kernels(hooks: recurrence.Hooks, given: dict, laid: tuple, forked, *, er
             erase_left, *walked, decayed: bool = True, **fused):
         # Every kernel walks the packed rows, each document from its own memory, its values read once with
         # the skip's (`_read_once`). Without the delta rule the template takes the skip, its values' gradient
-        # summed with the recurrence's before it rounds once (`chunk_forward.forward`): added after, the
-        # template's rounded to the values' dtype apart from the skip's, Mamba2's step gates' values'
-        # gradient's worst row of 40 draws was 2.9e-2 from float64 against the portable math's 3.5e-3
-        # (interpreted). A template run given an epilogue (`fused`) returns its output normed.
+        # summed with the recurrence's before it rounds once (`chunk_forward.forward`), not each rounded to
+        # the values' dtype apart, which loses the values' gradient the portable math's precision. A template
+        # run given an epilogue (`fused`) returns its output normed.
         carried = None if forked is None else forked.carrying(*walked)
         wide, own = _read_once(value, work)
         # A token's reading update its last laid one (`_laid`), which the portable math alone reads where it
@@ -778,8 +773,8 @@ PORT_SUPPORTS: tuple[Requirement[PortCase], ...] = (
 )
 """What the port (`fla_rule`) needs of a rule's call: the gated delta rule, a decay with the delta rule (the
 other forms hand over to the portable math, the call's route reporting it); a GPU Dew's Triton kernels run on,
-any of them (no target's row names it: a GPU no row named took the portable math, 140 to 155 ms a training
-step where the port took 3.1, template review 2026-10-26 P1-1), and every shape, dtype, chunk size and mesh,
+any of them (no target's row names it, so no GPU falls to the portable math's step), and every shape, dtype,
+chunk size and mesh,
 except inside a caller's `shard_map` that checks varying axes over operands that vary, where a Pallas call,
 which states no varying type for its results, cannot run; float64 operands, whose rule is the reference math
 itself; and keys wider than the port takes in their dtype. Packed documents take the port at any bound: it
@@ -1434,8 +1429,8 @@ def _turned_launch(query, key, value, state, turn, starts, forked: Forked | None
     keys a value head's each and in its documents' frames, a forked call's entry keys with them and its load
     rotation its documents' (`Forked.entry`, `Forked.turning`), formed by the functions its launch's
     operands are (`_value_headed`, `turned.bound`) under `jax.eval_shape`, so the call a selector certifies
-    (`template_bind`) is the launch that runs. Restated by hand beside them, the two drifted: the selector
-    certified a launch the step never ran (rows 7976, 12402, 12478)."""
+    (`template_bind`) is the launch that runs, not restated by hand beside them (rows 7976, 12402,
+    12478)."""
     from .templates.recurrence import turned
 
     def bound(query, key, value, state, turn, starts, forked):
@@ -1489,9 +1484,8 @@ def _read_once(value, work) -> tuple[jax.Array, jax.Array]:
     """`value` read once in the working precision `work` and in its own dtype from that one read: where a
     call reads its values twice, its recurrence's kernel and the skip's `D v` (`recurrence.skipped`), their
     gradients sum in `work` and round to the values' dtype once. Each widening a 16-bit value apart, the two
-    rounded apart and added in it: a write gate's value gradient's worst row lay past the token
-    recurrence's on an A100 and a CPU alike, equal to it read once, its forward bitwise the same (row
-    5447)."""
+    rounded apart and added in it loses the values' gradient the token recurrence's precision, its forward
+    bitwise the same either way (row 5447)."""
     wide = value.astype(work)
     return wide, wide.astype(value.dtype)
 
@@ -1532,11 +1526,10 @@ def _per_product(kernel_of: Callable[..., str], run, *operands, parameters: tupl
     def training(*operands, **held):
         # Selected and certified as reverse mode runs it, its forward and pullback (`launch_report.pulled`),
         # which only a gradient calls, so a trace no gradient reaches (a prefill, a generation) certifies no
-        # training launch; selected outside it, eligibility certified the forward alone, took
-        # the A100's gated delta net for its training, and raised Exhausted inside the step's trace (train
-        # 929's F1). The call's numbers and named kernel are its own (`kernel_of`'s, read at the call): a
-        # remat's pullback runs here under its caller's precision and choices. A kernel the call names that
-        # refuses it refuses here, where a gradient is traced, not in a forward alone.
+        # training launch; selected outside it, eligibility would certify the forward alone and a training
+        # step could raise inside its trace. The call's numbers and named kernel are its own (`kernel_of`'s,
+        # read at the call): a remat's pullback runs here under its caller's precision and choices. A kernel
+        # the call names that refuses it refuses here, where a gradient is traced, not in a forward alone.
         with launch_report.pulled():
             return run(kernel_of('training', **held), *operands, **held)
 
@@ -1576,10 +1569,9 @@ def entering_memory(rule, query, key, value, g, beta, starts, *, axis: str, chun
     (`recurrence_algebra.entering`) from the row's `state` (zero where None) on the first shard is the memory
     each enters, `E_r = F_{r-1} E_{r-1} + Z_{r-1}`; a slice that starts a document (its first token's
     `starts`) enters from zero. `rule(query, key, value, g, beta, state, *, starts)` returns `(output, final
-    memory)`; `chunk_size` its chunk, the transfer's too. Taken as `rule`'s final memory from `[0 | I]`
-    with values `[v | 0]` in fp32 operands, the summary cost several times its pass; with the layer's bf16
-    operands instead, its transfer rounded its identity block's products to bf16, past the pass's distance
-    from float64."""
+    memory)`; `chunk_size` its chunk, the transfer's too: not `rule`'s final memory from `[0 | I]` with
+    values `[v | 0]`, which in fp32 operands costs several passes and in the layer's bf16 rounds its identity
+    block's products to bf16."""
     batch, _, heads, columns = value.shape
     width = key.shape[-1]
     wide = at_least_fp32(value.dtype)
@@ -1636,8 +1628,8 @@ def _unit_pairs(hooks: recurrence.Hooks) -> bool:
     `write_bound` declares: `Hooks.inverse_bound`'s contract), queries so (`l2norm`, or as `unit_queries`
     declares), and under the delta rule each system row's write gate at most one (`write_bound`), its rows
     the keys or a read erase's reads, declared so (`unit_reads`). Keys alone bounded, a query of 2^100 times
-    a key of 2^-100 decayed by 2^-60 lost its term, the decayed key 2^-160 rounding to zero (#3703 review);
-    an undeclared read erase takes the portable math (`_transition`)."""
+    a key of 2^-100 decayed by 2^-60 loses its term, the decayed key 2^-160 rounding to zero; an undeclared
+    read erase takes the portable math (`_transition`)."""
     keys = hooks.l2norm or hooks.write_bound is not None
     gates = not hooks.delta or (hooks.write_bound is not None and hooks.write_bound <= 1)
     reads = hooks.erase != 'read' or hooks.unit_reads
@@ -1673,15 +1665,13 @@ def fla_rule(query, key, value, g, beta, state=None, *, starts=None, max_segment
     each document and the row's padding; the memories they keep are not
     (`chunked_launch.Sequences`).
 
-    A known defect (ledger row 1328, its measured ratios and reproduction):
-    fla's arithmetic, which the port is, holds the recurrence less exactly
-    than the portable math, check 1 against the token-by-token reference,
-    under saturated write gates (5.8 to 5.9 times the reference's error from
-    float64, every family), aligned keys under a decay a key dimension
-    (5.4), documents resetting on chunk edges (1.6, every family) and every
-    token at the decay's bound (a row 8e-7 from float64 over its size, a
-    decay a head and a key dimension). Its error grows with the chunk's
-    length, its prefix difference `exp2(gc_s - gc_t)` uncompensated.
+    A known defect (ledger row 1328, its reproduction): fla's arithmetic,
+    which the port is, holds the recurrence less exactly than the portable
+    math, check 1 against the token-by-token reference, under saturated
+    write gates, aligned keys under a decay a key dimension, documents
+    resetting on chunk edges and every token at the decay's bound. Its error
+    grows with the chunk's length, its prefix difference `exp2(gc_s - gc_t)`
+    uncompensated.
 
     The operands go to their common dtype, beta with them, as fla's layer
     holds them. On a mesh the rule runs per shard (`manual_map`): rows where
@@ -1733,9 +1723,8 @@ def template_rule(query, key, value, g, beta, state=None, starts=None, firsts=No
                   forked: Forked | None = None, reads=None, gate=None, weight=None, **options):
     """The recurrence template's op (`templates.recurrence.template.MOSAIC`, its `mosaic_rule`) on each
     shard (`manual_map`), placed as `fla_rule`: its tiles derived from each shard's shapes, its forward and
-    its gradient on each device's own rows. Called on the whole batch, every device of a 2xH100 FSDP run ran
-    its launches on the global batch, layer 0's solve over 4 rows for its 2, beside 40 GB of gathers a
-    microbatch (row 1897). `options` are the op's (`max_segments`, `scale`, `delta`, `wide`, `bound`,
+    its gradient on each device's own rows, not every device on the global batch beside its gathers (row
+    1897). `options` are the op's (`max_segments`, `scale`, `delta`, `wide`, `bound`,
     `rounded`); whether the block's remat rung recomputes the delta rule's memory is resolved as
     the selectors' binds resolve it (`recomputed_memory`). A `forked` call's documents (`Chunk.loads`), its
     table's given memories `state` `[B, S', Hv, Dk, Dv]`, are each shard's rows'; `reads` the keys'; an
@@ -1759,9 +1748,8 @@ def template_bind(query, key, value, g, beta, state=None, starts=None, firsts=No
     its launch on each shard (`_template_launch`): each shard's shapes, its documents' firsts and its
     forked call's carried tables, so the launch its eligibility certifies (`Template.holds`) is the one the
     call runs; and the operands as each shard holds them (`shard_shapes`, the queries, keys and values
-    first), as the ports lay theirs too (`_shard_specs`, `_ssd_ported`), which a declared cell keys on. Bound
-    to the whole batch, without its firsts and with the whole fork, every packed or sharded training step
-    certified a launch it never ran beside the one it did."""
+    first), as the ports lay theirs too (`_shard_specs`, `_ssd_ported`), which a declared cell keys on; not
+    the whole batch, without its firsts and with the whole fork, a launch no step runs."""
     from .templates.recurrence import template
 
     operands, specs, _, bound = _template_launch(query, key, value, g, beta, state, starts, firsts, skip,
@@ -2013,8 +2001,8 @@ def _rated_scan(hooks: recurrence.Hooks, query, key, value, g, beta, given: dict
     geometry; or the portable math, the skip added after. `g` is the log decay the rate and the write gate
     `beta` form (`recurrence.log_gates`), which the port's kernels form themselves. The port and the TPU's
     scan take head and state widths padded with zero columns to powers of two (`_scan_widths`), which change
-    no real output or gradient, the outputs cut back: Nemotron-H 4B's 80-wide heads took the portable math,
-    far behind mamba_ssm's forward. Returns the output in `work`,
+    no real output or gradient, the outputs cut back (an 80-wide head would otherwise take the portable
+    math). Returns the output in `work`,
     rounded to no narrower than `dtype`, the caller's (unrounded where it asks it wide, Mamba-2's mixer for
     the earlier shards' state it adds), and the memory `[B, Hv, Dk, Dv]`; a forked call (`forked`,
     `Chunk.loads`) walks its documents in place on the portable math and the TPU's scan, each taking its
@@ -2026,8 +2014,8 @@ def _rated_scan(hooks: recurrence.Hooks, query, key, value, g, beta, given: dict
     # The skip the template's own and its gradient's (`chunk_forward.forward`, `_local_back`) as mamba_ssm
     # adds it: in its output launch under the fast forms, else after its launches where it holds no 16-bit
     # values ungated (`mainloop.Call.gated_keys`); the output in the operands' dtype where asked and no
-    # epilogue reads it, else wide: added after, the fp32 output's skip and cast took launches of their own
-    # in an H100's forward and its gradient. Decided once, for the call the run makes.
+    # epilogue reads it, else wide, not added after in launches of their own. Decided once, for the call the
+    # run makes.
     operand = jnp.dtype(jnp.result_type(query, key, value))
     fast = fast_rounding(operand)
     narrow = jnp.dtype(dtype) == operand and (hooks.output is None or jnp.dtype(hooks.output.read_in or work)
@@ -2192,20 +2180,14 @@ def chunk_rounding(delta: bool, dtype, *, released: bool = False) -> bool:
     forms' numbers (`fast_rounding`): a form whose upstream release is its bar (docs/design/testing.md) at
     that release's rounding, the delta rule's, fla's (TF32 products in an fp32 call), and fla's simple GLA
     without it (`released`, `simple_gla`): its states and scores bf16 at each product, its sums fp32 (fla
-    0.5.2 ops/common/chunk_h.py:84-151, chunk_o.py:88-139), where held whole in fp32's three parts lightning
-    attention ran several times fla's forward and twice its training on a GH200 (row 6823); under
-    the accurate forms it keeps them whole, its bar the recurrence a token at a time. A form no release
-    holds has no port, its bar the portable math at full fp32: an fp32 call's
-    two bf16 parts put its training step 30 to 69 times the portable math's distance from float64 on every
-    leaf interpreted, and on a GH200 alike (row 184's write gate cell), and its forward
-    57 to 77 times (test_recurrence_mosaic's hooks7, hooks12 and hooks26 and the step-gated packed cell), so
-    it takes three; a 16-bit call's rounded numbers are mamba_ssm's, the SSD's, which its scan's route alone
-    asks (`_rated_scan`). Rounded there, a write gate without the delta rule passed its values between
-    launches in bf16, its final memory 2.1e4 times the portable math's distance from float64 under aligned
-    keys (interpreted; further still on an H100); passed in the fast
-    forms' two bf16 parts, 26 times (the stability suite's scalar write), and Mamba-3's bf16 layer's output
-    and final state 46 and 29 times: no fast form of these is
-    as exact as the portable math, so the fast forms leave them whole."""
+    0.5.2 ops/common/chunk_h.py:84-151, chunk_o.py:88-139), not fp32's three parts whole, which fall far
+    behind fla's (row 6823); under the accurate forms it keeps them whole, its bar the recurrence a token at
+    a time. A form no release holds has no port, its bar the portable math at full fp32, which an fp32
+    call's two bf16 parts miss on every leaf (row 184's write gate cell; test_recurrence_mosaic's hooks7,
+    hooks12 and hooks26 and the step-gated packed cell), so it takes three; a 16-bit call's rounded numbers
+    are mamba_ssm's, the SSD's, which its scan's route alone asks (`_rated_scan`). A write gate without the
+    delta rule, rounded there, or passed in the fast forms' two bf16 parts, and Mamba-3's bf16 layer, miss
+    the portable math too: no fast form of these is as exact, so the fast forms leave them whole."""
     return fast_rounding(dtype) and (delta or released)
 
 
@@ -2303,8 +2285,7 @@ def _selective():
 
 SELECTIVE_STATES = 16
 """The most states a channel of the template's selective scan carries, each three times in a thread's
-registers (its rates, cotangents and the rates' gradients): its backward at Mamba's 16 held within an
-H100's registers."""
+registers (its rates, cotangents and the rates' gradients), within a thread's at Mamba's 16."""
 
 TEMPLATE_DTYPES = (jnp.dtype(jnp.bfloat16), jnp.dtype(jnp.float16), jnp.dtype(jnp.float32))
 """The operand dtypes the selective template takes: its operands' and B's and C's alike."""
@@ -2344,8 +2325,8 @@ SELECTIVE_SUPPORTS: tuple[Requirement[SelectiveCase], ...] = (
 """What the template's selective scan (`templates.recurrence.selective`) needs of a call: no caller's
 `shard_map` that checks varying axes, a GPU of a family its bundles cover, 16-bit or fp32 operands, whole
 blocks of channels, at most `SELECTIVE_STATES` states, a chunk's tokens at least (a decode step hands off
-to the portable math), and the run's fast forms. Off Hopper too: on an A100 it beat the portable scan in
-every cell, forward and training, severalfold (Mamba 130M and 2.8B at 2k and 8k tokens)."""
+to the portable math), and the run's fast forms. Off Hopper too, where it outruns the portable scan in
+every cell, forward and training."""
 
 SELECTIVE: Op[SelectiveCase] = Op(Choice.SELECTIVE_SCAN, (Kernel('mosaic_gpu', SELECTIVE_SUPPORTS),
                                                      Kernel('xla', (), generic=True)))
