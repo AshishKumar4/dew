@@ -587,19 +587,16 @@ def _moment_centered(summed, zero) -> list:
                                (dx.unary(String("integer_pow"), p), (is_square(p),))):
             found.append(rule(eq(pair).to(squared), *guard, centered_fact(dx, x, sx, n, ref, a, sign)).then(
                 pair_fact(pair, sx, sx, n, x, x, ref, a, i64(1))))
-        for s1 in (1, -1):
-            for s2 in (1, -1):
-                found.append(rule(eq(pair).to(mul(dx, dy, p)), centered_fact(dx, x, sx, n, ref, a, i64(s1)),
-                                  centered_fact(dy, y, sy, n, ref, a, i64(s2))).then(
-                    pair_fact(pair, sx, sy, n, x, y, ref, a, i64(s1 * s2))))
+        found.extend(rule(eq(pair).to(mul(dx, dy, p)), centered_fact(dx, x, sx, n, ref, a, i64(s1)),
+                          centered_fact(dy, y, sy, n, ref, a, i64(s2))).then(
+            pair_fact(pair, sx, sy, n, x, y, ref, a, i64(s1 * s2))) for s1 in (1, -1) for s2 in (1, -1))
     # A weighted product of two centered differences in each order its multiplications are written.
-    for s1 in (1, -1):
-        for s2 in (1, -1):
-            for product in (mul(mul(w, dx, q), dy, p), mul(mul(dx, w, q), dy, p), mul(dx, mul(w, dy, q), p),
-                            mul(dx, mul(dy, w, q), p)):
-                found.append(rule(eq(t).to(product), centered(dx, x, sx, n, w, a, i64(s1)),
-                                  centered(dy, y, sy, n, w, a, i64(s2))).then(
-                    weighted_central(t, sx, sy, n, x, y, w, a, i64(s1 * s2))))
+    found.extend(rule(eq(t).to(product), centered(dx, x, sx, n, w, a, i64(s1)),
+                      centered(dy, y, sy, n, w, a, i64(s2))).then(
+        weighted_central(t, sx, sy, n, x, y, w, a, i64(s1 * s2)))
+        for s1 in (1, -1) for s2 in (1, -1)
+        for product in (mul(mul(w, dx, q), dy, p), mul(mul(dx, w, q), dy, p), mul(dx, mul(w, dy, q), p),
+                        mul(dx, mul(dy, w, q), p)))
     found += [
         rule(eq(t).to(w.binary(String("mul"), pair, p)),
              centered_pair(pair, sx, sy, n, x, y, w, a, sign)).then(
@@ -756,13 +753,14 @@ def _moment_ops() -> tuple[dict[str, i64], dict[str, tuple]]:
 
 
 _LITERALS = (
-    ("zero", zero_of, lambda info: 0.0),
-    ("one", one_of, lambda info: 1.0),
-    ("half", half_of, lambda info: 0.5),
-    ("qmax", quarter_max_of, lambda info: np.asarray(info.max, info.dtype) * np.asarray(0.25, info.dtype)),
-    ("fmax", max_of, lambda info: float(info.max)),
-    ("sqmax", sqrt_max_of, lambda info: 0.5 * math.sqrt(float(info.max))),
-    ("rflr", ratio_floor_of, lambda info: min(math.sqrt(float(info.tiny)), 0.25 * float(info.eps))),
+    ("zero", zero_of, lambda limits: 0.0),
+    ("one", one_of, lambda limits: 1.0),
+    ("half", half_of, lambda limits: 0.5),
+    ("qmax", quarter_max_of,
+     lambda limits: np.asarray(limits.max, limits.dtype) * np.asarray(0.25, limits.dtype)),
+    ("fmax", max_of, lambda limits: float(limits.max)),
+    ("sqmax", sqrt_max_of, lambda limits: 0.5 * math.sqrt(float(limits.max))),
+    ("rflr", ratio_floor_of, lambda limits: min(math.sqrt(float(limits.tiny)), 0.25 * float(limits.eps))),
 )
 """Each literal the moment rules read in a reduction's floating dtype, in the order a region holds them
 (`register_moment_resources`): its name, the relation giving its index, and its value from the dtype's
@@ -1660,9 +1658,9 @@ def register_moment_resources(graph: EGraph, region: terms.Region, reductions: t
         dtype = region.dtypes.get(terms.key(reduction))
         if dtype is not None and jnp.issubdtype(dtype, jnp.floating):
             if dtype not in held:
-                info, held[dtype] = jnp.finfo(dtype), []
+                limits, held[dtype] = jnp.finfo(dtype), []
                 for _, _, value in _LITERALS:
-                    region.literals.append(np.asarray(value(info), dtype))
+                    region.literals.append(np.asarray(value(limits), dtype))
                     held[dtype].append(len(region.literals) - 1)
                     literal = Term.literal(i64(held[dtype][-1]))
                     region.shaped(literal, ())
