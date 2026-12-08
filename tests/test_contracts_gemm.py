@@ -1607,14 +1607,12 @@ def test_a_launchs_second_order_sums_its_gathered_routes_wide_and_leaves_the_res
 
 @pytest.mark.parametrize("outputs", ["a structural None", "a second output"])
 def test_a_launchs_second_order_reads_its_cotangents_by_its_outputs(outputs):
-    """Forward over reverse through a launch bound by its meaning (`derivatives.portable_formed`) whose
-    meaning returns a structural None beside its value, or a second output the loss never reads: the
-    gradient's tangent is the value's own (`2 dx` of `x^2`), its pullback reading one cotangent an array
-    output (`widening.wide_pullback`, row 15871: a structural None read as a leaf gave one output two)."""
-    from dew.nn.derivatives import portable_formed
-
+    """Forward over reverse through a launch bound by its meaning (`_launch`) whose meaning returns a
+    structural None beside its value, or a second output the loss never reads: the gradient's tangent is the
+    value's own (`2 dx` of `x^2`), its pullback reading one cotangent an array output
+    (`widening.wide_pullback`, row 15871: a structural None read as a leaf gave one output two)."""
     meanings = {"a structural None": lambda x: (x * x, None), "a second output": lambda x: (x * x, x + 1.0)}
-    launch = portable_formed(meanings[outputs])
+    launch = _launch(meanings[outputs])
     x, dx = jnp.asarray([1.5, -2.0], jnp.float32), jnp.asarray([0.25, 1.0], jnp.float32)
     _, second = jax.jvp(jax.grad(lambda x: jnp.sum(launch(x)[0])), (x,), (dx,))
     np.testing.assert_array_equal(np.asarray(second), np.asarray(2 * dx))
