@@ -10,6 +10,7 @@ import collections
 import contextlib
 import dataclasses
 import functools
+import operator
 import threading
 from collections.abc import Callable, Hashable, Mapping, Sequence
 from typing import TYPE_CHECKING, NamedTuple, Protocol
@@ -26,6 +27,7 @@ from dew.data.dataset import Stage
 from dew.data.pipeline import DeviceStep
 from dew.distributed.batches import PREFETCH_DEPTH, batch_shardings, prefetched_bytes
 from dew.distributed.placement import Placement, Validation, allocated_bytes, placed_bytes, placed_shapes
+from dew.held_updates import holds_back
 from dew.nn.backbones.looping import planned_gathering
 from dew.nn.kernels import tuning
 from dew.nn.kernels.generation import assumed, gpu_mesh
@@ -44,6 +46,7 @@ from dew.objectives.lm.chunked import head_products
 from dew.state import Accumulation, TrainState, apart, taken, together
 from dew.telemetry.instrumentation import Origins, entry_weights
 from dew.training._lowering import Routed, kernel_report, routed
+from dew.training.ahead import stepping_whole, whole_steps
 from dew.training.diloco import group_of, windowed
 from dew.training.distributed import microbatch, microbatch_shapes
 from dew.training.memory import layer_gathers, resident_on, step_options, unlimited
@@ -51,7 +54,7 @@ from dew.training.model_flops import batch_consumed, batch_tokens, model_inputs
 from dew.training.narrow import holds_copies, narrow_copies, narrowed, state_reads
 from dew.training.planning import Candidate, splits
 from dew.training.stages import StageLocal
-from dew.training.transaction import COMMIT_FIELDS, outcome
+from dew.training.transaction import COMMIT_FIELDS, outcome, pooled_by_mean
 
 if TYPE_CHECKING:
     import optax
@@ -173,6 +176,9 @@ class Stepping[LossT, EffectsT]:
     validation: Callable[[TrainState], Validation]
     builds_window: Callable[[TrainState, Candidate, int], bool]
     window_of: Callable[[TrainState, Candidate, int, Accumulation | None], TrainState]
+    commit_body: Callable[..., Callable] | None = None
+    """The commit of a window its step's microbatches pool apart (`commits_apart`,
+    `Transaction.commit_window`); None where a run's step is its own (a custom one's)."""
 
 
 KEPT_CANDIDATES = 32
@@ -316,6 +322,7 @@ def candidate_for[LossT, EffectsT](stepping: Stepping[LossT, EffectsT], state: T
     key = None if stated is None else (
         stated, _shaped(shaped), _shaped(rows), _shaped(placement), replicated, split, narrow,
         stepping.settings.ns_group, stepping.settings.gathered, stepping.settings.loop_gathered, mesh,
+        whole_steps(),
         platforms, stepping.shape.rows,
         stepping.shape.split, stepping.shape.prefetch, stepping.shape.examples, held_context())
     if key is not None:
@@ -326,6 +333,8 @@ def candidate_for[LossT, EffectsT](stepping: Stepping[LossT, EffectsT], state: T
                 spread_over(kept.spread)
                 sampled = _sampled(stepping, kept, batch, placement, replicated, split, platforms)
                 return dataclasses.replace(kept, sampled=sampled, resident=resident,
+                                           commit=_committed(stepping, kept, placement, replicated,
+                                                             split, platforms),
                                            arguments=_arguments(kept, rows, mesh))
     candidate = _candidate(stepping, shaped, rows, schedule, placement, replicated, split, narrow, mesh=mesh,
                            platforms=platforms)
@@ -337,7 +346,7 @@ def candidate_for[LossT, EffectsT](stepping: Stepping[LossT, EffectsT], state: T
             # Registered as it is published, under one lock, so no release clears the cache between them.
             held_until_release(_KEPT)
             _kept(key, dataclasses.replace(candidate, micro=_shapes(candidate.micro), sampled=None,
-                                           spread=spread_axes()))
+                                           commit=None, spread=spread_axes()))
     return candidate
 
 
@@ -385,6 +394,24 @@ def _sampled[LossT, EffectsT](stepping: Stepping[LossT, EffectsT], candidate: Ca
     given = placed_shapes(batch, placement)
     return functools.partial(lambda *arguments: watched.trace(*arguments).lower(lowering_platforms=platforms),
                              *apart(candidate.prepared), given, part)
+
+
+def _committed[LossT, EffectsT](stepping: Stepping[LossT, EffectsT], candidate: Candidate, placement,
+                                replicated, split: int, platforms: tuple[str, ...] | None
+                                ) -> Callable[[], jax.stages.Lowered] | None:
+    """The commit of the window `candidate`'s microbatches pool apart (`Candidate.commit`,
+    `commits_apart`), lowered as the step lowers, over its state and the step's last microbatch's loss and
+    finiteness, for the same platforms; none where the step commits in its own program."""
+    if not commits_apart(stepping, candidate.shapes, candidate.shardings, placement, split):
+        return None
+    committing = commit_program(stepping, candidate.shapes, candidate.copies, candidate.shardings,
+                                replicated, split)
+    # The step's loss and finiteness as its program returns them (its state, loss, metrics, finiteness).
+    loss, finite = (jax.ShapeDtypeStruct(output.shape, output.dtype, sharding=replicated)
+                    for output in operator.itemgetter(1, 3)(candidate.lowered.out_info))
+    return functools.partial(
+        lambda *arguments: committing.trace(*arguments).lower(lowering_platforms=platforms),
+        *apart(candidate.prepared), loss, finite)
 
 
 def _arguments(candidate: Candidate, rows: Batch, mesh: Mesh | AbstractMesh | None) -> dict[Hashable, int]:
@@ -478,7 +505,9 @@ def _candidate[LossT, EffectsT](stepping: Stepping[LossT, EffectsT], state: Trai
                           joined=max(joined, default=0), head_product=products[-1] if products else None,
                           traced=programs[-1] if programs else None, share=_rows_share(given))
     return dataclasses.replace(candidate, sampled=_sampled(stepping, candidate, batch, placement, replicated,
-                                                           split, platforms))
+                                                           split, platforms),
+                               commit=_committed(stepping, candidate, placement, replicated, split,
+                                                 platforms))
 
 
 class Prepared(NamedTuple):
@@ -516,6 +545,28 @@ def prepared_for[LossT, EffectsT](stepping: Stepping[LossT, EffectsT], state: Tr
     return Prepared(shapes, copies, prepared, traced)
 
 
+def commits_apart[LossT, EffectsT](stepping: Stepping[LossT, EffectsT], shapes,
+                                   shardings: Placement[TrainState], placement, split: int,
+                                   sampled: bool = False) -> bool:
+    """Whether a step reading its batch in `split` microbatches commits its window in a program of its own
+    (`commit_program`, `Transaction.apart`), which the host calls after the step's last microbatch, so no
+    conditional of the device's chooses the commit on each microbatch's call (row 15740): a step of the
+    transaction's own (no custom step, no DiLoCo), whose window is its step's microbatches alone (one step an
+    update, read in several), pooled by a shared mean, with no loss scale, no optimizer holding its updates
+    back, no skipped step, no bound in examples (whose batches each may close the window, `CLOSES_WINDOW`,
+    and whose commit reads its progress, `Transaction.progress`), no batch its stream ends inside the window
+    at (`CLOSES_WINDOW`) and nothing
+    inspected (a sampled step commits in its own program), lowered for this process's GPUs and none compiled
+    ahead (`dew.training.ahead.whole_steps`: a step compiled ahead, reproduced from one or lowered for other
+    GPUs is its one program)."""
+    settings = stepping.settings
+    return (split > 1 and not whole_steps() and settings.accumulation == 1 and settings.step is None
+            and settings.diloco is None and stepping.shape.examples is None
+            and not settings.dynamic_scale and not settings.skip_nonfinite and not sampled
+            and stepping.commit_body is not None and CLOSES_WINDOW not in placement
+            and pooled_by_mean(shapes[0]) and not holds_back(shardings.opt_state))
+
+
 def step_program[LossT, EffectsT](stepping: Stepping[LossT, EffectsT], shapes, copies: dict,
                                   shardings: Placement[TrainState], placement, replicated: NamedSharding,
                                   split: int, sampled: bool = False):
@@ -530,7 +581,8 @@ def step_program[LossT, EffectsT](stepping: Stepping[LossT, EffectsT], shapes, c
     # from its start.
     late = () if settings.step is not None else tuple(set(COMMIT_FIELDS) & set(settings.layout.host))
     body = stepping.step_body(shapes, copies, split, {field: getattr(shardings, field) for field in late},
-                              sampled, shardings.variables["params"])
+                              sampled, shardings.variables["params"],
+                              commits_apart(stepping, shapes, shardings, placement, split, sampled))
     body = body if settings.diloco is None else settings.diloco.step(body, settings.device_mesh, split)
     moving, frozen = apart(shardings)
 
@@ -561,6 +613,32 @@ def step_program[LossT, EffectsT](stepping: Stepping[LossT, EffectsT], shapes, c
                          out_shardings=returned, donate_argnums=0)
 
 
+def commit_program[LossT, EffectsT](stepping: Stepping[LossT, EffectsT], shapes, copies: dict,
+                                    shardings: Placement[TrainState], replicated: NamedSharding, split: int):
+    """The commit of the window a step's `split` microbatches pooled apart (`commits_apart`,
+    `Transaction.commit_window`), as the step's program takes the state apart (`step_program`): the moving
+    state, which it donates and returns committed, and the frozen tree, which it reads; with the step's last
+    microbatch's loss and finiteness, the step's own after its commit. Its fields resting in host memory are
+    fetched a chunk at a time as the step's commit fetches them (`Transaction.past`)."""
+    settings = stepping.settings
+    assert stepping.commit_body is not None
+    late = tuple(set(COMMIT_FIELDS) & set(settings.layout.host))
+    commit = stepping.commit_body(shapes, copies, split, {field: getattr(shardings, field) for field in late},
+                                  shardings.variables["params"])
+    moving, frozen = apart(shardings)
+
+    def committing(current, held, loss, finite):
+        with newton_schulz.released(settings.ns_group):
+            current = together(current, held)
+            early = [field for field in settings.layout.host if field not in late]
+            fetched = stepping.fetched(current, shardings, early)
+            advanced, loss, finite, committed = commit(fetched, loss, finite)
+            return apart(advanced)[0], loss, finite, committed
+
+    return owned_program(committing, in_shardings=(moving, frozen, replicated, replicated),
+                         out_shardings=(moving, replicated, replicated, replicated), donate_argnums=0)
+
+
 def lowered_for[LossT, EffectsT](stepping: Stepping[LossT, EffectsT], objective: Objective[LossT, EffectsT],
                                  state: TrainState, batch: Batch, generation: str | GpuTarget, narrow: bool,
                                  xla_defaults: bool = False
@@ -577,7 +655,7 @@ def lowered_for[LossT, EffectsT](stepping: Stepping[LossT, EffectsT], objective:
     under them (`dew.training.ahead._fingerprint`)."""
     settings = stepping.settings
     mesh = gpu_mesh(settings.device_mesh, generation)
-    with assumed(generation), stepping.traced_on(mesh) as schedule:
+    with assumed(generation), stepping.traced_on(mesh) as schedule, stepping_whole():
         state, batch = jax.tree.map(lambda x: jax.ShapeDtypeStruct(x.shape, x.dtype), (state, batch))
         split = splits(stepping.shape.rows, batch, mesh, settings.microbatches, stepping.shape.split)[0]
         placement, replicated = batch_shardings(mesh, batch), NamedSharding(mesh, P())

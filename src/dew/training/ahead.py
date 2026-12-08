@@ -1165,15 +1165,37 @@ def compiled_in(directory: Path) -> list[Path]:
 def handed(ahead: AheadOfTime | None) -> Iterator[None]:
     """Within the block, a run reproduces the step compiled ahead (`ahead`) as its compile made it: the
     kernel launch configs refused are its compiles' alone (`AheadOfTime.refusals`), in a scope of their
-    own (`report.refusals`), whatever this process or its cache refused of other programs, and each
-    launch derives for the GPU it was compiled for (`AheadOfTime.derived_for`), whatever this GPU's own
-    facts. Without one, the process's own refusals and facts."""
+    own (`report.refusals`), whatever this process or its cache refused of other programs, each launch
+    derives for the GPU it was compiled for (`AheadOfTime.derived_for`), whatever this GPU's own facts,
+    and its window commits in its step's program (`stepping_whole`). Without one, the process's own
+    refusals and facts."""
     if ahead is None:
         yield
         return
-    with report.refusals(), assumed(ahead.derived_for(gpu_target())):
+    with report.refusals(), assumed(ahead.derived_for(gpu_target())), stepping_whole():
         report.refuse(ahead.refusals)
         yield
+
+
+_WHOLE: contextvars.ContextVar[bool] = contextvars.ContextVar("stepping_whole", default=False)
+
+
+def whole_steps() -> bool:
+    """Whether a step lowered now commits its window in its own program, never in one of its own beside it
+    (`dew.training._candidates.commits_apart`): one compiled ahead or reproduced from one (`handed`), or
+    lowered for other GPUs (`dew.training._candidates.lowered_for`), whose saved and reported form is its
+    step's one program (row 15740)."""
+    return _WHOLE.get()
+
+
+@contextlib.contextmanager
+def stepping_whole() -> Iterator[None]:
+    """Within the block, every step commits its window in its own program (`whole_steps`)."""
+    token = _WHOLE.set(True)
+    try:
+        yield
+    finally:
+        _WHOLE.reset(token)
 
 
 def target_devices(target: AheadTarget) -> tuple:
@@ -1692,7 +1714,8 @@ def _compiled_ahead[LossT, EffectsT](trainer: Trainer[LossT, EffectsT], batch: B
     from dew.training.distributed import START_PROGRAM
     from dew.training.planning import spending
 
-    with report.recording() as recorded, spending() as spent, Ledger(START_PROGRAM) as start:
+    with (report.recording() as recorded, spending() as spent, Ledger(START_PROGRAM) as start,
+          stepping_whole()):
         ahead = _planned_ahead(trainer, batch, frontier=frontier, plan=plan, topology=topology)
     # The planning's seconds by its parts, which perf_gate reports beside its whole (row 5339): the step's
     # JAX traces, lowerings and compiles (the planner's own reading of them, `spending`), the fresh state's

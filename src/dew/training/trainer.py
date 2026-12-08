@@ -65,7 +65,7 @@ from dew.distributed.batches import (
 )
 from dew.distributed.host import snapshot
 from dew.distributed.placement import Layout, MeshSpec, Placement, Validation, device_mesh, placed_shapes
-from dew.held_updates import holds_back, input_held, waiting
+from dew.held_updates import holds_back, waiting
 from dew.inputs import Field, InputSpec
 from dew.mesh import STAGE_AXIS, LayoutRefused, LogicalAxes
 from dew.nn.dense import NVFP4_HISTORY, NVFP4_PENDING, pending_amax
@@ -183,6 +183,7 @@ from dew.training.planning import Candidate, Planned, Trials, read_whole, releas
 from dew.training.policy import FitPolicy, Remat, UpdateBatch
 from dew.training.profiling import ProfileWindow, owned_capture, pgle_runs, waited_export
 from dew.training.reading import UNTIMED, reopenable, retimed
+from dew.training.restoring import refuse_lost_reference, refuse_lost_waiting, waiting_restored
 from dew.training.rollout import Rollout, _branched, _reported, _rollout_metrics
 from dew.training.runtime import Preempted, PreemptionNotice, ready_process, signal_wake
 from dew.training.selection import Best, rankings
@@ -669,7 +670,8 @@ class Trainer(Generic[Loss, Effects]):
                         bound(self._step_body, objective=objective),
                         bound(fetched_state, layout=self.layout), self._traced_on, self._shape,
                         self._validation, self._builds_window,
-                        bound(self._window_of, objective=objective, device=device))
+                        bound(self._window_of, objective=objective, device=device),
+                        bound(self._commit_body, objective=objective))
 
     @functools.cached_property
     def _staging(self) -> StageLocal:
@@ -920,10 +922,10 @@ class Trainer(Generic[Loss, Effects]):
                 self.objective, abstract.variables,
                 lambda rows, path: jax.ShapeDtypeStruct((len(rows), *rows[0].shape), rows[0].dtype)))
         share = DataPartition.of(self.device_mesh) if positioned else None
-        template = _waiting_restored(self._configured(placed_shapes(abstract, shardings)))
-        _refuse_lost_reference(template, checkpoints, resume)
+        template = waiting_restored(self._configured(placed_shapes(abstract, shardings)))
+        refuse_lost_reference(template, checkpoints, resume)
         state, position = self._staging.restore(checkpoints, template, resume, share)
-        _refuse_lost_waiting(state, checkpoints, resume)
+        refuse_lost_waiting(state, checkpoints, resume)
         state = restored(state, resume, self._shape.examples)
         _rollout_resumed(self.rollout, checkpoints, resume, state.key.sharding)
         self._compiler.resume_rung(checkpoints._rung(resume))
@@ -1043,18 +1045,27 @@ class Trainer(Generic[Loss, Effects]):
                          {} if links is None else links, self._declared()) as schedule:
             yield schedule
 
+    def _transaction(self, shapes, copies, split: int, resting: Mapping[str, object] | None = None,
+                     sampled: bool = False, placed=None, apart: bool = False, *,
+                     objective: Objective[Loss, Effects]) -> Transaction:
+        """The objective transaction over a step's batch read in `split` microbatches (`_step_body`), its
+        window committed in a program of its own where `apart` (`Transaction.apart`)."""
+        return Transaction(objective, self.optimizer, split * self.accumulation, shapes, copies, split=split,
+                           record=self.record, resting=resting, examples=self._shape.examples,
+                           inspection=self.inspection if sampled else None, placed=placed,
+                           skip=self.skip_nonfinite, calls=self.phase_passes.sampled is not None, apart=apart)
+
     def _step_body(self, shapes, copies, split: int, resting: Mapping[str, object] | None = None,
-                   sampled: bool = False, placed=None, *, objective: Objective[Loss, Effects]):
+                   sampled: bool = False, placed=None, apart: bool = False, *,
+                   objective: Objective[Loss, Effects]):
         """The objective transaction over a step's batch read in `split` microbatches, which brings the
         state's fields `resting` places in host memory to the device only once its gradient is ready, a
         chunk at a time (`Transaction.past`), and, `sampled`, summarizes what the run inspects at its
-        commit; or a custom step with no invented commit telemetry, which reads it whole."""
+        commit, its window committed apart where `apart` (`_commit_body`); or a custom step with no
+        invented commit telemetry, which reads it whole."""
         if self.step is None:
-            return Transaction(objective, self.optimizer, split * self.accumulation, shapes, copies,
-                               split=split, record=self.record, resting=resting,
-                               examples=self._shape.examples,
-                               inspection=self.inspection if sampled else None, placed=placed,
-                               skip=self.skip_nonfinite, calls=self.phase_passes.sampled is not None).step()
+            return self._transaction(shapes, copies, split, resting, sampled, placed, apart,
+                                     objective=objective).step()
         # A custom step need not run the objective's loss, which passes a model the run's progress.
         refuse_unpassed_progress(objective, passes=isinstance(self.step, PassesProgress))
         custom = self.step(objective, self.optimizer)
@@ -1063,6 +1074,13 @@ class Trainer(Generic[Loss, Effects]):
             advanced, loss, aux = custom(current, batch)
             return advanced, loss, aux, None
         return run
+
+    def _commit_body(self, shapes, copies, split: int, resting: Mapping[str, object] | None = None,
+                     placed=None, *, objective: Objective[Loss, Effects]) -> Callable:
+        """The commit of a window its step's microbatches pooled apart (`_step_body`'s `apart`,
+        `Transaction.commit_window`)."""
+        return self._transaction(shapes, copies, split, resting, placed=placed, apart=True,
+                                 objective=objective).commit_window
 
     def _warmed(self, plan: FitPlan, run: FitRun, state: TrainState, shardings: Placement[TrainState], *,
                 first: bool) -> None:
@@ -2451,50 +2469,3 @@ class Trainer(Generic[Loss, Effects]):
                 self.tracker.artifact(value, step)
 
         agreed(type(value).__name__, send)
-
-    # ------------------------------------------------------------------ Validation
-    # ------------------------------------------------------------------
-
-
-def _waiting_restored(template: TrainState) -> TrainState:
-    """`template` with what waits to roll into its amax histories (`NVFP4_PENDING`) held as nothing waiting,
-    placed: a checkpoint an earlier Dew wrote holds no such collection, and a restore keeps a leaf the
-    template holds concretely where the checkpoint lacks it (`Checkpoints.restore`); one that holds it
-    restores it over this."""
-    if NVFP4_PENDING not in template.variables:
-        return template
-    nothing = jax.tree.map(lambda leaf: jax.device_put(jnp.full(leaf.shape, -1.0, leaf.dtype), leaf.sharding),
-                           template.variables[NVFP4_PENDING])
-    return dataclasses.replace(template, variables={**template.variables, NVFP4_PENDING: nothing})
-
-
-def _refuse_lost_reference(template: TrainState, checkpoints: Checkpoints, step: int | str) -> None:
-    """Refuse a frozen reference's restore (`Objective.ema_is_reference`) from a checkpoint an earlier Dew
-    wrote, which kept no amax histories of the reference (`NVFP4_HISTORY` under `ema`, row 13057): its start's
-    histories are recorded nowhere, a trained start's among them, which set the reference's scales and so its
-    loss, and no live history stands for them."""
-    if template.ema is None or NVFP4_HISTORY not in template.ema:
-        return
-    if NVFP4_HISTORY not in (checkpoints.stored(step).get("ema") or {}):
-        raise ValueError(
-            f"the checkpoint at step {step} in {checkpoints.directory} holds no amax histories of its "
-            f"frozen reference: the Dew that wrote it kept the reference's delayed-scaling NVFP4 histories "
-            f"nowhere, so its reference cannot be restored as it scaled; resume it with the Dew that wrote "
-            f"it, or start the run again from its weights")
-
-
-def _refuse_lost_waiting(state: TrainState, checkpoints: Checkpoints, step: int | str) -> None:
-    """Refuse a restored state whose checkpoint holds no record of what waits to roll into its amax
-    histories (`NVFP4_PENDING`, which an earlier Dew wrote none of) while its optimizer holds an input it
-    took (an `optax.MultiSteps` window part filled): what that taken call recorded is lost, and no restore
-    can recover it (row 12994). A checkpoint that holds the collection restores it as it was written,
-    nothing waiting among what it may hold."""
-    if NVFP4_PENDING not in state.variables or not bool(input_held(state.opt_state)):
-        return
-    if NVFP4_PENDING not in (checkpoints.stored(step).get("variables") or {}):
-        raise ValueError(
-            f"the checkpoint at step {step} in {checkpoints.directory} was written partway through an "
-            f"update its optimizer holds back, by a Dew that kept no record of the amax its taken calls "
-            f"recorded ({NVFP4_PENDING!r}), so the delayed-scaling NVFP4 histories that update rolls cannot "
-            f"be restored; resume it from a checkpoint written where an update applied, or with the Dew "
-            f"that wrote it")

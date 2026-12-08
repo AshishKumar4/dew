@@ -126,7 +126,7 @@ class Committed:
     committed nothing; None in a step that samples nothing."""
     own: Ratio | jax.Array | float | None = None
     """The microbatch's own loss statistics, which a step read in several pools into its batch's loss
-    (`dew.training.planning.whole_step`) and lets go; None past the step."""
+    (`dew.training.whole_step.whole_step`) and lets go; None past the step."""
     unfinite_layer: jax.Array | None = None
     """The first layer the attempt's backward walk met whose gradient was not finite (`Applied`), -1 for
     none; None in a step that updates no layer in its backward, and past the step."""
@@ -203,7 +203,7 @@ def outcome(current: TrainState, advanced: TrainState, loss: jax.Array, aux: Aux
     where it states none), the microbatch accepted and the window committed. A metric stated as a statistic
     (`Aux.pooled`) is its value where the step is read whole (`split` 1), and its statistic where it is one
     of `split` microbatches, which the step's whole
-    pools (`dew.training.planning.whole_step`). A step of a sampled pass count's `passes` counts the work of
+    pools (`dew.training.whole_step.whole_step`). A step of a sampled pass count's `passes` counts the work of
     its microbatch `part` at its count (`step_counts`)."""
     step, clock, *rest = outcome_of(current.step, current.consumed, current.microstep, advanced.microstep,
                                     loss, aux, committed, batch, stepped, consumed, split=split, part=part,
@@ -849,7 +849,7 @@ class PendingAttempt(Generic[Loss]):
     """What the runs that updated in their backward leave for the commit (`Transaction.planned`)."""
     own: Loss | None = None
     """This microbatch's own statistics, which a step read in several pools into its batch's loss
-    (`dew.training.planning.whole_step`)."""
+    (`dew.training.whole_step.whole_step`)."""
     amax: Variables | None = None
     """The window's largest recorded magnitudes with this microbatch's (`Accumulation.amax`), which the
     commit rolls into the delayed-scaling NVFP4 projections' histories; None in a run that keeps none."""
@@ -989,7 +989,7 @@ class Transaction:
     def __init__(self, objective, optimizer, accumulation: int, shapes, copies=None, split: int = 1,
                  record: bool = False, resting: Mapping[str, object] | None = None,
                  inspection: Inspection | None = None, examples: int | None = None, placed=None,
-                 skip: bool = False, calls: bool = False):
+                 skip: bool = False, calls: bool = False, apart: bool = False):
         """Hold the objective, the optimizer and the shapes a step traces for.
 
         `accumulation` is the microbatches a window pools, and `split` the
@@ -1014,8 +1014,19 @@ class Transaction:
         optimizer the run's progress, the share of them its state has consumed (`TrainState.consumed`),
         which a schedule over the run reads (`dew.optim_schedules.ScheduleBase.progressed`). `calls` folds
         a looped layer's QK calls into the window as one (`compact_qk`), a run's that draws its pass count
-        per microbatch.
+        per microbatch. `apart` commits the window in a program of its own (`commit_window`), which the
+        host calls once the step's last microbatch is pooled: each microbatch's step pools it alone, no
+        microbatch closing the window, so no conditional of the device's chooses the commit, whose predicate
+        a GPU reads back to the host on every call, holding the host's dispatch of the next one behind the
+        device (row 15740). A window of one step's microbatches alone, pooled by a shared mean, with no loss
+        scale, no held updates and no skipped steps (`commits_apart`).
         """
+        if apart and not (accumulation > 1 and pooled_by_mean(shapes[0]) and not skip and inspection is None
+                          and examples is None):
+            raise ValueError("a window committed apart is one of several microbatches pooled by a shared "
+                             "mean, its step skipping none and inspecting nothing, its run bounded in no "
+                             "examples (`commits_apart`)")
+        self.apart = apart
         self.calls = calls
         self.resting = dict(resting or {})
         self.placed = placed
@@ -1089,8 +1100,12 @@ class Transaction:
                 "muonclip's): its attention would train unclipped")
         previous = state.accumulation
         fill = occupancy(previous)
-        due = (fill + 1) == self.size
+        # A window committed apart closes in its own program (`commit_window`), no microbatch here.
+        due = jnp.asarray(a=False) if self.apart else (fill + 1) == self.size
         if closing is not None:
+            if self.apart:
+                raise ValueError("a window committed apart is closed by its step's last microbatch alone, "
+                                 "never by one its stream ends at (`commits_apart`)")
             due = due | closing
         # A step with no loss scale reads its gradient's finiteness by its commit's norm (`commit`), its
         # pooled gradient carrying every microbatch's; one taken whether finite or not (`skip` off) reads
@@ -1484,11 +1499,14 @@ class Transaction:
 
         # A pooled window's gradient sum (a replayed window keeps none) and split batch statistics go
         # round the reset too, the next first microbatch replacing them (`prepare_attempt`).
-        window = jax.lax.cond(
-            pending.due, cleared, retain,
-            dataclasses.replace(candidate, gradient=None, batch_statistics=None))
-        stamp = (None if held_stamp is None
-                 else jnp.where(pending.due, window.statistics_stamp, held_stamp))
+        emptied = dataclasses.replace(candidate, gradient=None, batch_statistics=None)
+        if self.apart:
+            # A window committed apart retains every microbatch, its commit clearing it (`commit_window`).
+            window, stamp = retain(emptied), held_stamp
+        else:
+            window = jax.lax.cond(pending.due, cleared, retain, emptied)
+            stamp = (None if held_stamp is None
+                     else jnp.where(pending.due, window.statistics_stamp, held_stamp))
         return dataclasses.replace(window, gradient=candidate.gradient, batch_statistics=held_stats,
                                    statistics_stamp=stamp)
 
@@ -1558,6 +1576,70 @@ class Transaction:
         return (dataclasses.replace(committed, accumulation=state.accumulation), kept, inspected,
                 native_finite, norm, state_finite, unfinite)
 
+    def _committing(self, pending: PendingAttempt, gradient, effects, qk, attempted: jax.Array | None,
+                    admitted: jax.Array, holding: bool) -> tuple[Callable, Callable]:
+        """The commit of `pending`'s window over a state and its fields resting in host memory
+        (`committed_resting`), and the same rewriting the narrow copies, which a window of several
+        microbatches reads one set of throughout and rewrites only as it commits (`recopied`): the two forms
+        `committed_when` chooses between, for the microbatch closing a window (`finish_attempt`) and for a
+        window committed apart (`commit_window`) alike."""
+        commit = functools.partial(self.committed_resting, gradient=gradient, effects=effects, qk=qk,
+                                   pending=pending, attempted=attempted, admitted=admitted, holding=holding)
+
+        def recopied(operand):
+            current, resting = operand
+            kept, committed, *outputs = commit(current, resting)
+            if committed.compute is not None:
+                committed = dataclasses.replace(committed, compute=narrowed(committed.variables, self.copies))
+            return (committed, kept), *outputs
+
+        return commit, recopied
+
+    def commit_window(self, state: TrainState, loss: jax.Array, finite: jax.Array
+                      ) -> tuple[TrainState, jax.Array, jax.Array, Committed]:
+        """The commit of `state`'s window, every microbatch of its step pooled into it (`apart`), as the
+        microbatch closing it commits in a step that pools and commits in one program (`finish_attempt`):
+        its pooled gradient applied where its statistics have support, the window cleared for the next but
+        for its gradient sum, which the next window's first microbatch replaces. With the step's last
+        microbatch's `loss` and finiteness (`finite`), which its step reports, the step's own: its window's
+        pooled loss where it commits, as the closing microbatch reports it, and that finiteness with its
+        commit's. Every write of the commit reads the fields resting in host memory a chunk at a time, as
+        the committing microbatch's does (`committed_resting`)."""
+        previous = state.accumulation
+        if (not self.apart or previous is None or previous.mass is None or previous.gradient is None
+                or state.scale is not None or holds_back(state.opt_state)):
+            raise ValueError("a window committed apart is pooled by its step's microbatches "
+                             "(`Transaction(apart=True)`), with no loss scale and no held updates")
+        pooled = Ratio(previous.statistics[0], previous.mass)
+        value, active = pooled.mean()
+        gradient = previous.gradient
+        # Taken as formed (`_finiteness`): its loss read alone, its gradient by its commit's norm.
+        admitted = all_finite(value)
+        # Typed as `_committing` reads it, the loss type every window's attempt takes.
+        pending: PendingAttempt = PendingAttempt(
+            occupancy(previous), active, active, value, admitted, jnp.asarray(a=False), pooled,
+            previous.effects, previous.qk_stats, previous, gradient, amax=previous.amax)
+        rest = {field: getattr(state, field) for field in self.resting}
+        numerical = dataclasses.replace(state, **dict.fromkeys(rest))
+        commit, recopied = self._committing(pending, gradient, previous.effects, previous.qk_stats, None,
+                                            admitted, holding=False)
+
+        # A window without support commits nothing (`finish_attempt`'s `due`).
+        numerical, rest, inspected, native_finite, norm, *_ = self.committed_when(
+            active, numerical, rest, commit, recopied, state)
+        advanced = dataclasses.replace(numerical, **rest, accumulation=dataclasses.replace(
+            cleared(dataclasses.replace(previous, gradient=None, batch_statistics=None)),
+            gradient=previous.gradient, batch_statistics=previous.batch_statistics))
+        done = update_applied(state.opt_state, advanced.opt_state)
+        counted = active & done
+        none = jnp.zeros((2,), jnp.uint32)
+        # The real tokens the update trains on: every microbatch's of the window (`_retained_window`).
+        tokens = none if previous.tokens is None else previous.tokens
+        logged = jnp.where(counted, value, loss).astype(loss.dtype)
+        return advanced, logged, finite & admitted & native_finite, Committed(
+            jnp.where(counted, norm, 0.), counted.astype(jnp.int32), jnp.where(counted, tokens, none),
+            stacked(inspected, counted))
+
     def finish_attempt(self, state, batch, aux, pending, gradient, attempt, tokens, probed=None):
         """Commit the window when it is due, then advance the state's clocks.
 
@@ -1582,6 +1664,9 @@ class Transaction:
         scale, previous = state.scale, state.accumulation
         effects, qk, loss = pending.effects, pending.qk, pending.loss
         holding = holds_back(state.opt_state)
+        if self.apart and (scale is not None or holding):
+            raise ValueError("a window committed apart takes its update whole as formed: no loss scale backs "
+                             "it off and no optimizer holds it back (`commits_apart`)")
         gated, taken_as_formed, finite = self._finiteness(scale, holding, pending, aux, gradient)
         # A step with no loss scale is gated in its commit (`commit`), but one whose optimizer holds updates
         # back is rejected whole, its optimizer state kept, as a scaled step's is.
@@ -1601,25 +1686,23 @@ class Transaction:
         # need in test_plan's tight start).
         attempted = all_finite((loss, aux.variables)) if gated else None
 
-        commit = functools.partial(self.committed_resting, gradient=gradient, effects=effects, qk=qk,
-                                   pending=pending, attempted=attempted, admitted=finite, holding=holding)
-
-        def recopied(operand):
-            # A window of several microbatches reads one set of copies
-            # throughout and rewrites them only as it commits.
-            current, resting = operand
-            kept, committed, *outputs = commit(current, resting)
-            if committed.compute is not None:
-                committed = dataclasses.replace(committed, compute=narrowed(committed.variables, self.copies))
-            return (committed, kept), *outputs
+        commit, recopied = self._committing(pending, gradient, effects, qk, attempted, finite, holding)
 
         due = pending.due & pending.active & accepted
         # The microbatch's real tokens (`tokens`, two uint32 words), which its window's commit trains on,
         # the window's accepted ones before it too.
         read = tokens
         held = read if previous is None or previous.tokens is None else TokenCount.add(previous.tokens, read)
-        numerical, rest, inspected, native_finite, norm, state_finite, unfinite = self.committed_when(
-            due, numerical, rest, commit, recopied, state)
+        if self.apart:
+            # Its commit is its own program (`commit_window`): this microbatch pools, as one that does not
+            # close its window does, and reads none of what the commit does.
+            dtype = jnp.result_type(*jax.tree.leaves(state.variables["params"]), jnp.float32)
+            inspected, native_finite, norm, state_finite, unfinite = (
+                {}, jnp.asarray(a=True), jnp.real(jnp.zeros((), dtype)), jnp.asarray(a=True),
+                jnp.asarray([-1, 0], jnp.int32))
+        else:
+            numerical, rest, inspected, native_finite, norm, state_finite, unfinite = self.committed_when(
+                due, numerical, rest, commit, recopied, state)
         inspected = {**inspected, **self.watched_summaries(aux, probed)}
         finite = finite & native_finite
         if gated:

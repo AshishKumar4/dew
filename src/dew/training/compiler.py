@@ -58,6 +58,7 @@ from dew.training._candidates import (
     lowered_for,
 )
 from dew.training._lowering import Lowered, routed
+from dew.training.ahead import stepping_whole
 from dew.training.distributed import (
     link_figure,
     link_figures,
@@ -70,6 +71,7 @@ from dew.training.memory import (
     ceiling_headroom,
     climb_to,
     code_bytes,
+    compiled_if_it_fits,
     layer_gathers,
     local_devices,
     memory_record,
@@ -97,12 +99,12 @@ from dew.training.planning import (
     released,
     settled,
     splits,
-    whole_step_program,
 )
 from dew.training.policy import Remat
 from dew.training.profiling import pgle_runs
 from dew.training.rungs import keep_rung, plan_flops, recorded_rung
 from dew.training.transaction import Transaction, outcome_of
+from dew.training.whole_step import whole_step_program
 
 if TYPE_CHECKING:
     from dew.nn.kernels.options import Compiling
@@ -268,13 +270,16 @@ class Building:
                 released(made)
 
     def _judged(self, planned: Planned, held: int, built: int) -> tuple[bool, int | None]:
-        """`step_fits` of `planned`'s step and, where it samples, its sampled step, `held` bytes beside it,
-        `built` of them among its arguments; its headroom the sampled step's where it samples, which stands
-        for the step as its search's probe read it (`Planned.judged`; row 11832)."""
+        """`step_fits` of `planned`'s step and, where it samples, its sampled step, and where it commits its
+        window apart, its commit, `held` bytes beside it, `built` of them among its arguments; its headroom
+        the sampled step's where it samples, which stands for the step as its search's probe read it
+        (`Planned.judged`; row 11832), else the commit's where that alone does not fit."""
         mesh = self.stepping.settings.device_mesh
         fit, headroom = step_fits(planned.executable, mesh, held, built)
         if fit and planned.sampled is not None:
             fit, headroom = step_fits(planned.sampled.executable, mesh, held, built)
+        if fit and planned.commit is not None:
+            fit, headroom = step_fits(planned.commit.executable, mesh, held, built)
         return fit, headroom
 
 
@@ -1364,10 +1369,13 @@ class StepCompiler[L, E]:
         # A split step's whole from its microbatches' outputs, its loss as an unsplit step logs it.
         whole = self.whole_program()
 
+        commit = self._commit_of(planned)
+
         def run(current, batch, sampled: bool = False):
             # A sampled step summarizes what the run inspects (`Planned.sampled`); every other, the plan's.
             held = (planned.sampled.executable if sampled and planned.sampled is not None
                     else planned.executable)
+            inspecting = held is not planned.executable
             executables = [held] * split
             donor = None
             if current.inner is None and current.window_size is not returned[0]:
@@ -1380,11 +1388,35 @@ class StepCompiler[L, E]:
                     moving, *output = communicators.called(
                         executable, functools.partial(executable, moving, frozen, batch, part))
                     outputs.append(tuple(output))
+                if commit is not None and not inspecting:
+                    # The window its microbatches pooled apart, committed once they all have (row 15740): the
+                    # last microbatch's loss and finiteness the step's after its commit, its telemetry the
+                    # commit's beside that microbatch's own statistics (`Committed.own`).
+                    loss, metrics, finite, accepted, last = outputs[-1]
+                    moving, loss, finite, committed = communicators.called(
+                        commit, functools.partial(commit, moving, frozen, loss, finite))
+                    outputs[-1] = (loss, metrics, finite, accepted, dataclasses.replace(
+                        committed, own=last.own, unfinite_layer=last.unfinite_layer))
                 stepped = together(moving, frozen)
                 returned[0] = stepped.window_size
                 # A split step's metrics through its whole, which pools them and reads each as its value.
                 return (stepped, *(whole(outputs) if split > 1 else outputs[0]))
         return run
+
+    def _commit_of(self, planned: Planned) -> jax.stages.Compiled | None:
+        """The commit of the window `planned`'s microbatches pool apart (`Planned.commit`): compiled with its
+        plan, or, for a plan whose step was compiled ahead with none beside it, here, under its options,
+        refused where it does not fit; None where the step commits in its own program."""
+        if planned.commit is not None:
+            return planned.commit.executable
+        if planned.candidate.commit is None:
+            return None
+        executable = compiled_if_it_fits(planned.candidate.commit(), planned.options, [],
+                                         relower=planned.candidate.commit)
+        if executable is None:
+            raise RuntimeError("the commit of a window its step's microbatches pool apart (row 15740) does "
+                               "not fit beside the step's state; train it read whole or at another split")
+        return executable
 
     def loss_shaped(self, stepping: Stepping, schedule: Schedule) -> Stepping:
         """`stepping` whose loss's shape-only trace (`Trainer._loss_shape`) is made once for what decides
@@ -1563,8 +1595,14 @@ class StepCompiler[L, E]:
         if not (runs := pgle_runs()):
             return planned
         run = self.runner(stepping, planned, mesh)
-        relower = functools.partial(lower, planned.split, planned.at.narrow, planned.at.ns_group,
+        lowered = functools.partial(lower, planned.split, planned.at.narrow, planned.at.ns_group,
                                     planned.at.gathered, planned.at.loop_gathered)
+
+        def relower() -> Candidate:
+            # Lowered again as the plan's step was: its commit in its own program where it has none apart.
+            with stepping_whole() if planned.commit is None else contextlib.nullcontext():
+                return lowered()
+
         unguided, replaced = planned.candidate.lowered, planned.executable
         asked = search.compiled_key(unguided, planned.options)
         planned = planned.guided(trials.profiled(run, planned, mesh, runs), runs, mesh, relower)
