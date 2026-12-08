@@ -294,7 +294,7 @@ SHARDED_ORDINARY = (('vector delta', 'resets on chunk edges'), ('vector delta', 
                     ('scalar delta', 'resets on chunk edges'), ('vector delta', 'saturated gates'))
 """The ordinary regimes' cases past a task whole, each a check-1 site of its own recorded seeds over map
 tasks: Kimi delta attention's 32 seeds of 23 interpreted chunks (its 18 documents laid apart) at 10 s a draw
-(16 before its unit queries' recording, M-JS-233), and its 64 seeds under the decay bound at 2.2 s (179 and
+(16 before its unit queries' recording), and its 64 seeds under the decay bound at 2.2 s (179 and
 146 s whole at CI's rate, train of 2026-11-14 05:20Z); the gated delta net with a decay a head, its 32 draws
 under resets on chunk edges (125 s whole, train 1196's CI, row 11974); and Kimi delta attention's 32
 recorded seeds under saturated gates (its fla recording's, `the_template_is_as_exact_as_fla`; 131 s whole,

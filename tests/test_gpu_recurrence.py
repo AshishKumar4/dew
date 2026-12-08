@@ -270,7 +270,7 @@ interpreted, their gradients' declared draws would take about 22 CPU-hours a run
 a fading memory's are past a task, so the CPU interprets each form's forward in its ordinary regimes alone
 (test_recurrence_template_stability's sharded twins)."""
 
-USERS_PRODUCTS = "the portable math's state products at a user's process's precision (M-JS-96)"
+USERS_PRODUCTS = "the portable math's state products at a user's process's precision"
 """Why the portable backward's cells stay on the GPU, every one: in a user's A100 process its state products,
 stating no precision, ran in TF32, 1823 times the fp32 recurrence's distance from float64, which the
 interpreter, exact, and the suite's process, at 'highest', never show."""
@@ -354,8 +354,8 @@ def selective_cells() -> list[Cell]:
         # A forked call: its documents' states taken from and stored to its table across a program's chunks,
         # each read back by threads other than its writers' (`Family.kept`, `mosaic.synced`), held to the
         # portable scan, as no upstream forks a call; its decays libdevice's expf
-        # (`selective.Scan.approx_math`: the hardware's ex2.approx put its gradients 2.5-2.8x the portable
-        # scan's distance on both, M-JS-332, row 14282). Kept by name on an H100 and an A100, as no
+        # (`selective.Scan.approx_math`: the hardware's ex2.approx put its gradients past the portable
+        # scan's distance on both). Kept by name on an H100 and an A100, as no
         # covering's axis holds a fork.
         *(Cell(f"the selective template is as exact over a forked call on an {target}: {layout}",
                functools.partial(selective_template.the_template_is_as_exact_over_a_forked_call, layout),
@@ -569,8 +569,8 @@ USERS = {"portable", "fp32 template", *FORKED_FAMILIES}
 """The families whose claim is what a user's process computes, run in a process computing as a user's does
 (`users_process`, tests/conftest.py) and not in the suite's, whose JAX_DEFAULT_MATMUL_PRECISION=highest
 (tests/lane_environment.py) gives every product that states no precision IEEE float32: the portable math's
-state products, stating none, ran there exact and in a user's A100 process as TF32, 1823 times the fp32
-recurrence's distance from float64 (M-JS-96), which no cell saw."""
+state products, stating none, ran there exact and in a user's A100 process as TF32, far past the fp32
+recurrence's distance from float64, which no cell saw."""
 
 
 @pytest.mark.parametrize("family", [

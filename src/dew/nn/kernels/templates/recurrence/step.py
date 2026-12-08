@@ -101,9 +101,8 @@ def _plan(key_width: int, programs: int, target: targets.GpuTarget) -> tuple[int
     on each multiprocessor): each half walks half the keys, its sums a subtree of XLA's pairwise order, the
     two joined at its top (`_Halves.joined_sums`), so the sums are the one warpgroup's bit for bit. Past a
     wave the multiprocessors are full at one warpgroup a program and a split only adds its join: at 128
-    rows, Mamba-2's step took 365 us split against 325 whole on an H100 (M-JS-25, row 4864). One
-    warpgroup walking a head's 128 keys alone, a gated delta net's step took an A100's 28 us against the
-    Triton step's 17 at one row (M-JS-20)."""
+    rows, Mamba-2's step was slower split than whole on an H100. One warpgroup walking a head's
+    128 keys alone, a gated delta net's step trailed the Triton step's at one row."""
     whole = key_width & (key_width - 1) == 0 and key_width >= 2 * UNROLLED
     # A GPU whose multiprocessors no fact states is held one wave of its residency.
     wave = cost.wave(target.multiprocessors, _resident(2, target))
@@ -568,8 +567,8 @@ def _stepped(hooks, state_ref, state_out, value, vectors, write, token: _Token, 
 
 UNROLLED = 16
 """The keys a turn of the step's loops reads at once, each turn's state rows loaded before any is used so
-their loads overlap: a key a turn, each row's load latency was the step's, one row's gated delta net token
-0.038 ms on an A100 against the Triton step's 0.016 (M-JS-18). A turn holds a register a key's row."""
+their loads overlap: a key a turn, each row's load latency was the step's, and one row's gated delta net
+token took well over the Triton step's time. A turn holds a register a key's row."""
 
 
 def _summed_keys(key_width: int, read, term, like: jax.Array, count: int = 1):

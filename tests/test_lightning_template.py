@@ -356,7 +356,7 @@ def test_a_lightning_step_with_its_decay_held_is_certified_aside(tmp_path):
     every operand (`templates.replay`), the decay's too, where the step's own derivative held it still: the
     template's rule takes its decay's gradient statically (`template.mosaic_rule`'s `decayed`, from
     `recurrence_chunk._per_product`'s live leaves), so its residuals are alike either way. Set by the decay's
-    perturbation, M-JS-342's A100 run raised `StoreException: Store occupied with not-equal value` there."""
+    perturbation, an A100 run raised `StoreException: Store occupied with not-equal value` there."""
     found = fresh(HELD_DECAY_STEP, platforms="cpu", cache_dir=tmp_path)
     assert not found["refused"], found
     assert found["pulled"] and found["unique_configs"] == found["pulled"], found

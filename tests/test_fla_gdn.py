@@ -56,10 +56,9 @@ def assert_kernel_on_par(kernel, reference, draw, label: str) -> None:
     declared draws (check 1, `KERNEL_SEEDS`), the reference's expression on the inputs widened its truth
     (`support.computed_at`). Interpreted alone, where the kernel's arithmetic is the reference's: natively
     the port takes fla's own, an fp32 call's products one TF32, about 2000 times an exact product's error
-    (row 10860, M-JS-164-gh200), and every call's exponentials Triton's approximate `exp2`, which put a bf16
-    `chunk_bwd_dqkwg` 1.7 times the expression's distance (row 10947); the GPU tier holds the port to fla's
-    own outputs in each dtype instead (`the_port_is_as_exact_as_fla`, `FLA_DTYPES`, bf16 among them:
-    M-JS-180-a100)."""
+    (row 10860), and every call's exponentials Triton's approximate `exp2`, which put a bf16
+    `chunk_bwd_dqkwg` past the expression's distance; the GPU tier holds the port to fla's
+    own outputs in each dtype instead (`the_port_is_as_exact_as_fla`, `FLA_DTYPES`, bf16 among them)."""
     if not INTERPRETED:
         pytest.skip("a kernel's XLA expression holds the interpreted port's arithmetic alone")
 

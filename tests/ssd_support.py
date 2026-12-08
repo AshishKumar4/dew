@@ -458,8 +458,8 @@ def mamba_side(leaves: dict, cotangents: tuple, starts, chunk: int) -> dict:
 _WORKERS: dict[str, tuple[contextlib.ExitStack, reference_worker.Session]] = {}
 """Each interpreter's worker (`MAMBA_WORKER`'s session) and the stack that ends it, started at its first
 request and held until the process exits, so mamba_ssm's autotuned kernels (about 120 Triton configs over its
-scan's forward and backward) tune once a process: a process a call tuned them each time, 13.6 s a call of 16
-draws on an A100 against milliseconds of their work (M-JS-299b)."""
+scan's forward and backward) tune once a process: a process a call tuned them each time, seconds a call
+against milliseconds of their work."""
 
 _ASKING = threading.Lock()
 
