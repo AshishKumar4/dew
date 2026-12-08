@@ -536,3 +536,139 @@ def test_two_quantized_classes_of_one_model_are_never_stated_alike():
         except Unestablished:
             statements.append(None)
     assert statements[0] is None or statements[0] != statements[1], statements
+
+
+DISTRIBUTED = """
+import json, sys
+
+ASKED = [0]
+
+
+def find_distributions(context=None):
+    ASKED[0] += 1
+    return iter(())
+
+
+class Declared:
+    # A finder declaring its own.
+    find_distributions = staticmethod(find_distributions)
+
+
+class Hidden(Declared):
+    # One whose listing leaves it out.
+    def __dir__(self):
+        return []
+
+
+class Proxied:
+    # One handing it through attribute lookup, as a proxy does.
+    def __getattr__(self, name):
+        if name != "find_distributions":
+            raise AttributeError(name)
+        return find_distributions
+
+
+class Handing(type):
+    # A class's metaclass handing it through attribute lookup.
+    def __getattr__(cls, name):
+        if name != "find_distributions":
+            raise AttributeError(name)
+        return find_distributions
+
+
+class ClassProxied(metaclass=Handing):
+    pass
+
+
+class Shadowed:
+    # One whose instance dictionary its class shadows, its own resolver set on it.
+    @property
+    def __dict__(self):
+        return {}
+
+
+class Other:
+    pass
+
+
+class Borrowed:
+    # One whose class holds another class's instance dictionary descriptor, its own resolver set on it.
+    __dict__ = vars(Other)["__dict__"]
+
+
+shadowed, borrowed = Shadowed(), Borrowed()
+shadowed.find_distributions = borrowed.find_distributions = find_distributions
+finders = {"declared": Declared(), "hidden": Hidden(), "proxied": Proxied(), "class": ClassProxied,
+           "shadowed": shadowed, "borrowed": borrowed}
+if sys.argv[1] in finders:
+    sys.meta_path.append(finders[sys.argv[1]])
+sys.path[:0] = sys.argv[2:]
+from dew import _sources
+before = ASKED[0]
+found = _sources.distributed()
+print(json.dumps({**{name: found[name] and sorted(found[name]) if name in found else None
+                     for name in ("dew_witness_package", "dew_zipped")}, "asked": ASKED[0] - before}))
+"""
+"""A fresh process's distributions of the witness's packages (`_sources.distributed`), the entries
+`sys.argv[2:]` searched first, a finder of distributions of its own installed as `sys.argv[1]` names
+('declared', 'hidden' from its listing, 'proxied' by attribute lookup, 'class' by its metaclass's,
+'shadowed' set on it behind its class's own `__dict__`, 'borrowed' behind another class's), and how many
+times reading them asked it ('asked')."""
+
+
+def test_an_installs_distributions_are_read_from_its_record_until_it_changes(tmp_path):
+    """Each process reads the distributions each top-level package belongs to (`_sources.distributed`) from
+    the record of them its install's first reader kept, in place of parsing every distribution's file
+    lists afresh (row 15542), and reads them afresh once a file they are read from changes: a distribution
+    installed beside the one it read, a declaration rewritten in place in its directory, an archive on the
+    path replaced by another; where the install holds what it cannot account for (a finder of
+    distributions of its own, declared, hidden from its listing, handed by attribute lookup, an
+    instance's or a class's metaclass's, or set on it behind a `__dict__` its class declares, its own or
+    another class's), it reads them afresh, asking that finder once, and keeps no record."""
+    import json
+    import zipfile
+
+    site, cache = tmp_path / "site", tmp_path / "cache"
+    archive = tmp_path / "zipped.zip"
+    records = cache / "dew" / "distributions"
+
+    def installed(name: str, package: str = "dew_witness_package") -> Path:
+        held = site / f"{name}-1.0.dist-info"
+        held.mkdir(parents=True, exist_ok=True)
+        (held / "METADATA").write_text(f"Metadata-Version: 2.1\nName: {name}\nVersion: 1.0\n")
+        (held / "top_level.txt").write_text(f"{package}\n")
+        return held
+
+    def zipped(name: str) -> None:
+        with zipfile.ZipFile(archive, "w") as written:
+            written.writestr(f"{name}-1.0.dist-info/METADATA",
+                             f"Metadata-Version: 2.1\nName: {name}\nVersion: 1.0\n")
+            written.writestr(f"{name}-1.0.dist-info/top_level.txt", "dew_zipped\n")
+
+    def read(finder: str = "none") -> dict:
+        found = fresh(DISTRIBUTED, finder, str(site), str(archive), variables={"XDG_CACHE_HOME": str(cache)})
+        assert found.pop("asked") == (finder != "none"), found
+        return found
+
+    first = installed("witness-first")
+    zipped("zipped-first")
+    assert read() == {"dew_witness_package": ["witness-first"], "dew_zipped": ["zipped-first"]}
+    (record,) = records.iterdir()
+    # The next process reads the record its install keeps, whatever it holds.
+    record.write_text(json.dumps({"dew_witness_package": ["as-recorded"]}))
+    assert read() == {"dew_witness_package": ["as-recorded"], "dew_zipped": None}
+    # A distribution installed beside it, its declaration rewritten in place, an archive replaced: afresh.
+    installed("witness-second")
+    both = ["witness-first", "witness-second"]
+    assert read() == {"dew_witness_package": both, "dew_zipped": ["zipped-first"]}
+    (first / "top_level.txt").write_text("dew_elsewhere\n")
+    assert read() == {"dew_witness_package": ["witness-second"], "dew_zipped": ["zipped-first"]}
+    zipped("zipped-second")
+    assert read() == {"dew_witness_package": ["witness-second"], "dew_zipped": ["zipped-second"]}
+    kept = len(list(records.iterdir()))
+    # A finder of distributions of its own beside the path's: read afresh, no record kept.
+    installed("witness-third")
+    third = {"dew_witness_package": ["witness-second", "witness-third"], "dew_zipped": ["zipped-second"]}
+    for finder in ("declared", "hidden", "proxied", "class", "shadowed", "borrowed"):
+        assert read(finder) == third, finder
+    assert len(list(records.iterdir())) == kept
