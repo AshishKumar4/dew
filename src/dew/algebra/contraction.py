@@ -13,7 +13,7 @@ import numpy as np
 
 from dew.algebra import ratios, windows
 from dew.nn.derivative_kinds import Protected
-from dew.nn.derivatives import contracted, declared_tangent
+from dew.nn.derivatives import Realization, Statement, bind, contracted, declared_tangent
 from dew.nn.kernels.templates.axes import laid
 
 
@@ -108,11 +108,10 @@ def _joint_tangent(subscripts: str, scale: float | np.floating, scale_dtype: np.
     contraction rounded apart and their sum cancelled (a replay's read of its state where both its reader and
     the state move: Mamba-3's chunked forward mode past its token recurrence's error under the gate's
     unfused compile, the 0.12.1 pin). The side-by-side contraction is `scaled_contract`'s own, so its
-    scalar meets the first operand before its products. Its own derivative is its terms' taken apart
-    (`generation.symbolic_tangent`), so a held operand's zero direction never meets an infinite factor. Terms
-    an Explicit mesh places apart at one operand (a direction split where its operand is whole) are taken
-    apart as well: laid side by side, the one array would need one placement of them."""
-    from dew.nn.kernels import generation
+    scalar meets the first operand before its products. Its meaning is its terms taken apart, whose
+    derivative is its own (`derivatives.bind`), so a held operand's zero direction never meets an infinite
+    factor. Terms an Explicit mesh places apart at one operand (a direction split where its operand is whole)
+    are taken apart as well: laid side by side, the one array would need one placement of them."""
     from dew.nn.sharding import explicit_placement
 
     inputs, output = subscripts.split("->")
@@ -135,10 +134,6 @@ def _joint_tangent(subscripts: str, scale: float | np.floating, scale_dtype: np.
         # Concatenated, not stacked: under vmap an Explicit split of one term's batch reaches the other's.
         return beside(*(jnp.concatenate([part[..., None] for part in slot], axis=-1) for slot in slots))
 
-    def tangent(primals, tangents):
-        out = joined(*primals)
-        return out, generation.symbolic_tangent(apart, primals, tangents, out)
-
     # The contraction's own contract: every order of the chunked delta rule's reads meets this tangent.
-    return contracted("test_the_chunked_delta_rule_holds_every_order")(
-        declared_tangent(Protected(), joined, tangent, symbolic_zeros=True))
+    return bind(Statement("test_the_chunked_delta_rule_holds_every_order", meaning=apart),
+                Realization(joined))
