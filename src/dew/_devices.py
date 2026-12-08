@@ -328,28 +328,6 @@ def backend_option(name: str) -> str | None:
     return _xla_flags.backend_option(os.environ.get("XLA_FLAGS", ""), name)
 
 
-def divide_exactly() -> None:
-    """Have the GPU divide fp32 to the nearest float, unless the run named
-    XLA's backend options.
-
-    XLA:GPU lowers an fp32 division to PTX `div.full`, up to 2 ulps off
-    (`-nvptx-prec-divf32=1`, xla/service/gpu/llvm_gpu_backend/nvptx_backend.cc),
-    where a CPU and the references Dew is held to round to the nearest
-    (`div.rn`, `-nvptx-prec-divf32=2`). Over a sampler's walk, a schedule's
-    weights or a loss those ulps compound: on an H100 adaptive projected
-    guidance's Euler walk sat 4.6 times Diffusers' distance from float64, the
-    min-SNR weights 2.8 times and a Z-Image flow's forward 5.5e-5 from its
-    source, each within the float64 rule with division rounded. XLA reads
-    the option from `xla_backend_extra_options` when it compiles, so
-    `import dew` sets it before the first computation, as it does
-    `keep_roundings`, unless the run names the option itself (XLA merges every
-    `--xla_backend_extra_options` into one map, so another option of it the run
-    names leaves it to Dew)."""
-    if (not backend_open() and cuda_plugin() and not opens_tpu()
-            and backend_option("-nvptx-prec-divf32") is None):
-        apply_xla_flags("--xla_backend_extra_options=-nvptx-prec-divf32=2")
-
-
 FRACTIONS = ("XLA_CLIENT_MEM_FRACTION", "XLA_PYTHON_CLIENT_MEM_FRACTION")
 """The environment variables JAX reads a GPU pool's share from, its current name first; it refuses a run
 that sets both (jaxlib's `xla_client.generate_pjrt_gpu_plugin_options`)."""

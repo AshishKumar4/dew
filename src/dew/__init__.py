@@ -8,17 +8,17 @@ decoders and datasets load what they need when they are built.
 
 `import dew` does set XLA flags, before anything it imports loads jaxlib, so
 they hold for every XLA runtime the process loads (`dew._devices.flags_hold`):
-two everywhere but a TPU's and, when JAX's CUDA plugin is installed, two more.
+two everywhere but a TPU's and, when JAX's CUDA plugin is installed, one more.
 `--xla_allow_excess_precision=false` makes XLA round values declared in a
 narrow dtype such as bf16 where the program rounds them,
 `--xla_cpu_experimental_ynn_fusion_type=-individual_dot` sums a CPU's single
 dot products with XLA's own dot, not YNNPACK's, which rounds them further
 from exact (not on a TPU, whose libtpu reads XLA_FLAGS too). On CUDA,
 `--xla_gpu_enable_allocator_spatial_partitioning=false` keeps a preallocated
-GPU pool in one piece for a step's temporaries, and
-`--xla_backend_extra_options=-nvptx-prec-divf32=2` divides fp32 to the nearest
-float, as a CPU and the references Dew is held to do (`dew._devices`). If you
-set any of them yourself in XLA_FLAGS, your value is kept.
+GPU pool in one piece for a step's temporaries. If you set any of them yourself
+in XLA_FLAGS, your value is kept. A division whose accuracy needs the GPU to
+round to the nearest float asks it in its own program
+(`dew.nn.division.divided_exactly`), the one program compiled so.
 
 `import dew` leaves XLA's GPU pool at JAX's own 75%. A training process holds it
 to 95% of each GPU (`XLA_PYTHON_CLIENT_MEM_FRACTION=0.95`,
@@ -57,7 +57,6 @@ from typing import TYPE_CHECKING
 
 from dew._devices import (
     connect_at_creation as _connect_at_creation,
-    divide_exactly as _divide_exactly,
     keep_roundings as _keep_roundings,
     ungraph_multi_gpu as _ungraph_multi_gpu,
     unpartition_gpu_pool as _unpartition_gpu_pool,
@@ -65,7 +64,6 @@ from dew._devices import (
 from dew._exports import lookup as _lookup
 
 _keep_roundings()
-_divide_exactly()
 _unpartition_gpu_pool()
 _ungraph_multi_gpu()
 _connect_at_creation()
