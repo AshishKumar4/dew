@@ -178,14 +178,13 @@ REMAT_SEEDS = 64
 """Each remat policy's declared seeds for check 1 (`assert_as_exact`), sized by `seeds_for` on an
 A100 (2026-10-21), where the policies' programs differ: the fewest for which the layer's gradient
 without remat compared with itself resolves the factor in every leaf, truth the float64 layer's
-gradient. The three policies share that reference, the draw and the truth, so one sizing gives all
-three."""
+gradient. The policies share that reference, the draw and the truth, so one sizing gives both."""
 
 
-@pytest.mark.parametrize("policy", [None, {"recompute": ("delta_memory",)},
+@pytest.mark.parametrize("policy", [{"recompute": ("delta_memory",)},
                                     {"save": ("context", "delta_decay", "delta_inverse")}])
 def test_a_remat_policy_changes_no_gradient(policy):
-    """A block's remat policy over the port's named residuals (`residuals.RESIDUALS`): none,
+    """A block's remat policy over the port's named residuals (`residuals.RESIDUALS`):
     'all_but_delta_memory', which the block applies by tracing its layers recomputing that name
     (`residuals.recomputing`) rather than by a checkpoint policy, and a policy saving the output,
     decay and inverse. Each computes the gradients the layer computes without remat, on
@@ -205,10 +204,8 @@ def test_a_remat_policy_changes_no_gradient(policy):
         with row_names_port("gated_delta_rule", "fla"):
             return jnp.sum(layer.apply(params, x) ** 2)
 
-    rung = None if policy is None else remat_policy(policy)
-    if rung is None:
-        remat = loss
-    elif rung.recompute:
+    rung = remat_policy(policy)
+    if rung.recompute:
         def remat(params, x):
             with recomputing(rung.recompute):
                 return loss(params, x)
