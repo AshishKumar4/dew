@@ -1591,10 +1591,11 @@ def test_the_split_scan_walks_a_ragged_lengths_last_token_interpreted():
 
 def _deep_held_state(rate: float = -4.0, length: int = 32):
     """`blocked_forward`'s deep-decay regressions' operands (row 7878): one row of `length` fp32 tokens over
-    128 channels of 16 states, a zero input, its step one, its rates `rate`, its readout the first state's,
+    128 channels of 4 states, a zero input, its step one, its rates `rate`, its readout the first state's,
     its entering state `2^120` in that state, and the last token's cotangent its first channel's;
-    `(x, dt, A, B, C, D, h0)` and the cotangents `(dy, dfinal)`."""
-    rows, channels, states = 1, 128, 16
+    `(x, dt, A, B, C, D, h0)` and the cotangents `(dy, dfinal)`. Its other states hold and read nothing,
+    each a thread's own loop step as sixteen are."""
+    rows, channels, states = 1, 128, 4
     x = jnp.zeros((rows, length, channels), jnp.float32)
     dt = jnp.ones((rows, length, channels), jnp.float32)
     a = jnp.full((channels, states), rate, jnp.float32)
