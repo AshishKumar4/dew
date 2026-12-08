@@ -188,11 +188,12 @@ def test_a_bias_sums_its_gradient_over_every_position_at_fp32(layer, shape):
 def test_a_biased_layers_reverse_mode_holds_its_cotangent_once(layer):
     """A biased projection's reverse mode returns its input's cotangent only with its kernel's and its bias's
     gradients formed, the three through one exit barrier (`projections.dot_general`'s `bias`), where the
-    bias's own rule added its own, each a bound on XLA's fusions (row 6740); and reads its operands only
-    once its cotangent has arrived, the cotangent and every operand through one entry barrier
-    (`derivatives.with_cotangent_arrived`: read ahead of it, they raised a Muon LM's need past what parting
-    its stacks recovered, train 1113). A frozen bias's gradient is formed nowhere, the exit holding the
-    input's and the kernel's; with every parameter frozen, the entry alone holds."""
+    bias's own rule added its own, each a bound on XLA's fusions (row 6740); and reads its parameters only
+    once its cotangent has arrived, the cotangent and every parameter, frozen ones too, through one entry
+    barrier (`derivatives.with_cotangent_arrived`: read ahead of it, they raised a Muon LM's need past what
+    parting its stacks recovered, train 1113), its rows through none (held, they stayed live from the
+    forward to the backward's start: row 15799). A frozen bias's gradient is formed nowhere, the exit
+    holding the input's and the kernel's; with every parameter frozen, the entry alone holds."""
     x = jnp.ones((4, 8), jnp.float32)
     params = layer.init(jax.random.key(0), x)["params"]
     out = jax.eval_shape(lambda x: layer.apply({"params": params}, x), x).size
@@ -220,7 +221,7 @@ def test_a_biased_layers_reverse_mode_holds_its_cotangent_once(layer):
         return entries, exits
 
     kernel, bias = params["kernel"].size, params["bias"].size
-    entry = [sorted([out, x.size, kernel, bias])]
+    entry = [sorted([out, kernel, bias])]
     assert held(("kernel", "bias")) == (entry, [sorted([x.size, kernel, bias])])
     assert held(("kernel",)) == (entry, [sorted([x.size, kernel])])
     assert held(()) == (entry, [])
