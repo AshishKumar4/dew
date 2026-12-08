@@ -1091,7 +1091,10 @@ def _weights(logits: jax.Array, *, mask, mask_fill, skipped, sinks, logit_floor,
         # masks a number, as flax's does, unless `excluded`: its masked keys -inf.
         if mask_fill is None:
             mask_fill = -jnp.inf if sinks is not None or excluded else jnp.finfo(dtype).min
-        logits = jnp.where(mask, logits, mask_fill)
+        # Cast scalar fills at the promoted dtype before `where` so Python floats emit typed constants
+        # rather than an f32-to-bf16 convert (whose non-constant bf16 broadcast aborts LLVM AVX2 codegen
+        # when fused with a widening convert).
+        logits = jnp.where(mask, logits, jnp.asarray(mask_fill, jnp.result_type(logits, mask_fill)))
     if excluded and mask is not None and sinks is None and logit_floor is None and skipped is None:
         # A masked row of no mass, every logit -inf (its keys masked, or a visible one's bias -inf),
         # softmaxed over a dummy row of 0 (finite, its gradient none) and weighed zero after, as the
@@ -1102,7 +1105,8 @@ def _weights(logits: jax.Array, *, mask, mask_fill, skipped, sinks, logit_floor,
         logits = jnp.where(empty, jnp.zeros((), logits.dtype), logits)
     if skipped is not None:
         rows_per_block = length // skipped.shape[-2]
-        logits = jnp.where(jnp.repeat(skipped, rows_per_block, axis=-2), -jnp.inf, logits)
+        logits = jnp.where(jnp.repeat(skipped, rows_per_block, axis=-2),
+                           jnp.asarray(-jnp.inf, logits.dtype), logits)
     walked = logit_floor is not None or skipped is not None
     if sinks is not None and sinks.shape not in ((heads,), (*logits.shape[:-3], logits.shape[-2], heads)):
         raise ValueError(f"sinks hold one logit a query head, or one a query and head, got {sinks.shape}")
