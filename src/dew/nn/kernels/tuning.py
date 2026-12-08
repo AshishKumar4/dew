@@ -1166,6 +1166,9 @@ def lowered_once(static: tuple[str, ...], *, configured: tuple[str, ...] = (), a
                 # (a nested launch's part): this launch's own, held beside it by those names.
                 if found is not None and not made and (now := report.renamed(found.named)) is not None:
                     found = _cache.holding(held, (key, now), making, LAUNCHES_HELD)
+                    if found is not None and not made:
+                        # Its own kernels' models registered on this launch, over the first trace's.
+                        report.renamed(found.named)
                 return calling(given) if found is None else found.bound(metadata)(*leaves)
 
         return called
