@@ -149,56 +149,99 @@ def test_4b_gh200_selects_paired_only_for_its_measured_geometries_and_rungs():
     assert route(precision="highest") == ["apart"]
 
 
+def _minimal_remat():
+    """`minimal` remat's checkpoint policy, the residuals recomputed inside it and those it keeps."""
+    from dew.nn.backbones.decoder_block import REMAT_POLICIES, recomputed_inside
+
+    policy = REMAT_POLICIES["minimal"]
+    return policy, recomputed_inside(policy), (*policy.save, *policy.offload)
+
+
+def _wide_rematted(rows, gate, up, down):
+    """`wide_products` under `minimal` remat through its `jax.checkpoint` boundary, as a decoder runs it."""
+    from dew.nn.residuals import recomputing
+
+    policy, recomp, retained = _minimal_remat()
+
+    def block(r, g, u, d):
+        with recomputing(recomp, retained=retained):
+            return wide_products(r, (g, u, d), "swiglu")
+    return jax.checkpoint(block, policy=policy.checkpoint_policy())(rows, gate, up, down)
+
+
+def _hvp(fn, *, wide: bool = False):
+    """`fn`'s forward-over-reverse along a tangent of its rows, in float64 where `wide`."""
+    def run(r, g, u, d, tangent):
+        if wide:
+            r, g, u, d, tangent = (each.astype(jnp.float64) for each in (r, g, u, d, tangent))
+
+        def loss(x):
+            acc = jnp.float64 if wide else jnp.float32
+            return jnp.sum(fn(x, g, u, d).astype(acc) * tangent.astype(acc))
+
+        return jax.jvp(jax.grad(loss), (r,), (tangent,))
+    return run
+
+
+def _held_to_check_1(fn, label: str) -> None:
+    """`fn`'s value, first-order gradients and forward-over-reverse held to check 1 against the gated MLP
+    apart, float64 the truth."""
+    apart, truth = (with_gradients(_apart("swiglu", None, truth=t)) for t in (False, True))
+    assert_as_exact(with_gradients(fn), jax.jit(apart), _draw, label, seeds=SEEDS, truth_fn=truth)
+    assert_as_exact(_hvp(fn), jax.jit(_hvp(_apart("swiglu", None))), _draw, f"{label} hvp", seeds=SEEDS,
+                    truth_fn=_hvp(_apart("swiglu", None, truth=True), wide=True))
+
+
+def test_wide_mlp_under_minimal_remat_through_xla_holds_check_1_as_one_program_on_every_generation():
+    """Under `minimal` remat with XLA's products, `wide_products` through its `jax.checkpoint` boundary (CPU
+    Mosaic's interpreter emits an ordered effect remat refuses, so the template's launches are held apart,
+    below) is one program on sm80, sm90 and sm100, its value, gradients and forward-over-reverse alike, so
+    it holds check 1 once for all three."""
+    from jax.extend.core import ClosedJaxpr
+
+    from dew.algebra.terms import jaxpr_digest
+    from dew.nn.programs import equations
+
+    def constants(closed: ClosedJaxpr) -> list[tuple]:
+        """Every constant `closed` and the programs it calls capture, by value: what lowering hoists into
+        the executable's arguments rather than writes out."""
+        held = list(closed.consts)
+        for equation in equations(closed.jaxpr):
+            for value in equation.params.values():
+                held += [const for each in (value if isinstance(value, (tuple, list)) else (value,))
+                         if isinstance(each, ClosedJaxpr) for const in each.consts]
+        return [(str(array.dtype), array.shape, array.tobytes()) for array in map(np.asarray, held)]
+
+    drawn = _draw(0)
+    programs = {}
+    for name in ("sm80", "sm90", "sm100"):
+        # Each program's structure (its equations, parameters and nested programs, `jaxpr_digest`'s digest,
+        # which names each trace's own callables by place alone) and the constants it captures by value.
+        with generation.assumed(name), generation.chosen(grouped_matmul="xla"):
+            programs[name] = [(jaxpr_digest(closed)[0], constants(closed)) for closed in (
+                jax.make_jaxpr(fn)(*drawn) for fn in (with_gradients(_wide_rematted), _hvp(_wide_rematted)))]
+    assert programs["sm90"] == programs["sm80"] == programs["sm100"]
+    with generation.assumed("sm90"), generation.chosen(grouped_matmul="xla"):
+        _held_to_check_1(_wide_rematted, "wide swiglu minimal remat checkpoint")
+
+
 @pytest.mark.parametrize("generation_name", generations("sm80", "sm90", "sm100"))
 def test_wide_mlp_under_minimal_remat_holds_check_1_and_saves_wide_residual_only(generation_name):
     """Under `minimal` remat (saving gate/up while recomputing `Residual.GATED_PRODUCT`), `wide_products`
-    holds check 1 on value, all first-order gradients, and forward-over-reverse through the same
-    `jax.checkpoint` boundary while saving only the wide `[rows, 2 * hidden]` residual."""
+    on each generation's template launches holds check 1 on value, all first-order gradients and
+    forward-over-reverse, its checkpoint saving only the wide `[rows, 2 * hidden]` residual."""
     from jax._src.ad_checkpoint import saved_residuals
     from jax.core import ShapedArray
 
-    from dew.nn.backbones.decoder_block import REMAT_POLICIES, recomputed_inside
     from dew.nn.residuals import recomputing
 
-    policy = REMAT_POLICIES["minimal"]
-    recomp = recomputed_inside(policy)
-    retained = (*policy.save, *policy.offload)
-
-    def rematted(rows, gate, up, down):
-        def block(r, g, u, d):
-            with recomputing(recomp, retained=retained):
-                return wide_products(r, (g, u, d), "swiglu")
-        return jax.checkpoint(block, policy=policy.checkpoint_policy())(rows, gate, up, down)
-
+    _, recomp, retained = _minimal_remat()
     rows, gate, up, down, _ = _draw(0)
     with generation.assumed(generation_name), generation.chosen(grouped_matmul="mosaic"):
-        kept = saved_residuals(rematted, rows, gate, up, down)
+        kept = saved_residuals(_wide_rematted, rows, gate, up, down)
     shapes = {aval.shape for aval, _ in kept if isinstance(aval, ShapedArray)}
     assert (rows.shape[0], 2 * gate.shape[-1]) in shapes
     assert (rows.shape[0], gate.shape[-1]) not in shapes
-
-    def hvp(fn, *, wide: bool = False):
-        def run(r, g, u, d, tangent):
-            if wide:
-                r, g, u, d, tangent = (each.astype(jnp.float64) for each in (r, g, u, d, tangent))
-
-            def loss(x):
-                acc = jnp.float64 if wide else jnp.float32
-                return jnp.sum(fn(x, g, u, d).astype(acc) * tangent.astype(acc))
-
-            return jax.jvp(jax.grad(loss), (r,), (tangent,))
-        return run
-
-    # Checkpointed AD (value, gradients, and forward-over-reverse) through the real `jax.checkpoint`
-    # boundary (CPU Mosaic interpreter emits OrderedIOEffect which remat rejects, tested directly below).
-    with generation.assumed(generation_name), generation.chosen(grouped_matmul="xla"):
-        apart, truth = (with_gradients(_apart("swiglu", None, truth=t)) for t in (False, True))
-        assert_as_exact(with_gradients(rematted), jax.jit(apart), _draw,
-                        f"wide swiglu minimal remat checkpoint on {generation_name}", seeds=SEEDS,
-                        truth_fn=truth)
-        assert_as_exact(hvp(rematted), jax.jit(hvp(_apart("swiglu", None))), _draw,
-                        f"wide swiglu minimal remat checkpoint hvp on {generation_name}", seeds=SEEDS,
-                        truth_fn=hvp(_apart("swiglu", None, truth=True), wide=True))
 
     def minimal_wide(r, g, u, d):
         with recomputing(recomp, retained=retained):
@@ -206,12 +249,7 @@ def test_wide_mlp_under_minimal_remat_holds_check_1_and_saves_wide_residual_only
 
     with (generation.assumed(generation_name), generation.chosen(grouped_matmul="mosaic"),
           generation.routes() as routes):
-        assert_as_exact(with_gradients(minimal_wide), jax.jit(apart), _draw,
-                        f"wide swiglu minimal remat mosaic on {generation_name}", seeds=SEEDS,
-                        truth_fn=truth)
-        assert_as_exact(hvp(minimal_wide), jax.jit(hvp(_apart("swiglu", None))), _draw,
-                        f"wide swiglu minimal remat mosaic hvp on {generation_name}", seeds=SEEDS,
-                        truth_fn=hvp(_apart("swiglu", None, truth=True), wide=True))
+        _held_to_check_1(minimal_wide, f"wide swiglu minimal remat mosaic on {generation_name}")
     assert {route.kernel for route in routes if route.choice == "grouped_matmul"} == {"mosaic"}
 
 
