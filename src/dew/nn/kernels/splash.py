@@ -365,26 +365,20 @@ def _shared_operands(
     """The segment ids', the sinks', the partial mask's and the query places' specs and arrays every kernel
     reads, its keys along its lanes (the forward's and the dQ kernel's) or its sublanes (the dK/dV
     kernel's): the specs of the first three, the arrays of the first three, and the last's spec and array."""
+    def seq_operand(array: jax.Array | np.ndarray, seq_len: int, block: int, index_map: Callable,
+                    in_lanes: bool):
+        if in_lanes:
+            return (pl.BlockSpec((block, NUM_LANES), index_map),
+                    jax.lax.broadcast_in_dim(array, (seq_len, NUM_LANES), (0,)))
+        return (pl.BlockSpec((NUM_SUBLANES, block), index_map),
+                jax.lax.broadcast_in_dim(array, (NUM_SUBLANES, seq_len), (1,)))
+
     if segment_ids is None:
         segment_specs, segments = [None, None], [None, None]
-    elif keys_in_lanes:
-        segment_specs = [
-            pl.BlockSpec((bq, NUM_LANES), maps.query_rows),
-            pl.BlockSpec((NUM_SUBLANES, bkv), maps.key_columns),
-        ]
-        segments = [
-            jax.lax.broadcast_in_dim(segment_ids.q, (q_seq_len, NUM_LANES), (0,)),
-            jax.lax.broadcast_in_dim(segment_ids.kv, (NUM_SUBLANES, kv_seq_len), (1,)),
-        ]
     else:
-        segment_specs = [
-            pl.BlockSpec((NUM_SUBLANES, bq), maps.query_rows),
-            pl.BlockSpec((bkv, NUM_LANES), maps.key_columns),
-        ]
-        segments = [
-            jax.lax.broadcast_in_dim(segment_ids.q, (NUM_SUBLANES, q_seq_len), (1,)),
-            jax.lax.broadcast_in_dim(segment_ids.kv, (kv_seq_len, NUM_LANES), (0,)),
-        ]
+        q_spec, q_seg = seq_operand(segment_ids.q, q_seq_len, bq, maps.query_rows, keys_in_lanes)
+        kv_spec, kv_seg = seq_operand(segment_ids.kv, kv_seq_len, bkv, maps.key_columns, not keys_in_lanes)
+        segment_specs, segments = [q_spec, kv_spec], [q_seg, kv_seg]
     sinks_spec = None
     if sinks is not None:
         assert sinks.shape == (heads,)
@@ -394,14 +388,10 @@ def _shared_operands(
     mask_block = (None, bq, bkv) if keys_in_lanes else (None, bkv, bq)
     mask_spec = None if mask_info.partial_mask_blocks is None else pl.BlockSpec(mask_block, maps.mask)
     assert mask_info.partial_mask_blocks is None or mask_info.q_sequence is None
-    q_sequence = q_sequence_spec = None
-    if mask_info.q_sequence is not None:
-        if keys_in_lanes:
-            q_sequence = jax.lax.broadcast_in_dim(mask_info.q_sequence, (q_seq_len, NUM_LANES), (0,))
-            q_sequence_spec = pl.BlockSpec((bq, NUM_LANES), maps.query_rows)
-        else:
-            q_sequence = jax.lax.broadcast_in_dim(mask_info.q_sequence, (NUM_SUBLANES, q_seq_len), (1,))
-            q_sequence_spec = pl.BlockSpec((NUM_SUBLANES, bq), maps.query_rows)
+    q_sequence_spec, q_sequence = (
+        (None, None) if mask_info.q_sequence is None
+        else seq_operand(mask_info.q_sequence, q_seq_len, bq, maps.query_rows, keys_in_lanes)
+    )
     return (
         [*segment_specs, sinks_spec],
         [*segments, sinks],
@@ -1150,7 +1140,7 @@ def _shift(peak: jax.Array) -> jax.Array:
 
 def _dot(lhs: jax.Array, rhs: jax.Array, dimension_numbers, *, rhs_dtype=None,
          interpret: bool) -> jax.Array:
-    """Dew: a kernel's product into fp32 at `dew.algebra.error.mosaic_tpu_dot_precision` (row 11970);
+    """Dew: a kernel's product into fp32 at `dew.algebra.error.mosaic_tpu_dot_precision`;
     interpreted on a CPU, the product its operands declare there issued by the declaration's owner
     (`product.interpreted`), as every interpreted template's is, so its sums are the ones its reference's
     contractions take there."""
@@ -1217,8 +1207,8 @@ def _attention_bwd(blocks: BlockSizes, call: _Call, saved: tuple, operands: tupl
     if sinks is not None:
         # Dew: each query's D is di, the dQ kernel's own sum_k p * dp, not the rounded output's
         # rowsum(o * do).
-        # Dew: summed over its queries once rounded (`compensated_sum`), as the reference's softmax VJP
-        # sums them closer than one float32 reduction (row 1331).
+        # Dew: summed over its queries once rounded (`compensated_sum`), matching the reference's softmax VJP
+        # more closely than a plain float32 reduction.
         sinks_exp = -_weights(sinks[..., None].astype(jnp.float32), peak, inverse)
         dsinks = compensated_sum(sinks_exp * di, (sinks_exp.ndim - 1,)).astype(sinks.dtype)
     (dq, dk, dv), dsinks = with_gradients_formed((dq, dk, dv), dsinks)
@@ -1293,8 +1283,8 @@ def _splash_portable(
     blocks: BlockSizes,
     call: _Call,
 ) -> jax.Array:
-    """Portable XLA equivalent of `_forward` for forward-mode and higher-order differentiation (row 2654):
-    the reference attention (`dew.nn.attention.reference_attention`, row 12848) over the call's dense mask
+    """Portable XLA equivalent of `_forward` for forward-mode and higher-order differentiation:
+    the reference attention (`dew.nn.attention.reference_attention`) over the call's dense mask
     (`_splash_mask`) as `_forward` walks it: its query scaled already, its masked logits `call.mask_value`
     and its walk's starting maximum that value (the sinks where it has them), the tiles it skips never
     visited, its values' product in fp32, and each product at the precision the kernel's own takes it
@@ -1351,33 +1341,6 @@ def _cached_splash_op(blocks: BlockSizes, call: _Call, precision: str | None) ->
     return _build_splash_op(blocks, call, precision)
 
 
-def _attention(
-    fwd_mask_info,
-    dq_mask_info,
-    dkv_mask_info,
-    q,
-    k,
-    v,
-    segment_ids,
-    sinks,
-    blocks: BlockSizes,
-    call: _Call,
-) -> jax.Array:
-    # Mosaic multiplies 16-bit operands at the default precision only (`attention_tpu`); hold `'default'`
-    # on every native 16-bit Splash rule, else keep the caller's configured precision across backward/tangent.
-    precision = (
-        "default"
-        if jnp.finfo(q.dtype).bits == 16 and not call.interpret
-        else jax.config.jax_default_matmul_precision
-    )
-    op = (
-        _cached_splash_op(blocks, call, precision)
-        if call.mask_function is None or tuning.holdable(call.mask_function)
-        else _build_splash_op(blocks, call, precision)
-    )
-    return op(fwd_mask_info, dq_mask_info, dkv_mask_info, q, k, v, segment_ids, sinks)
-
-
 def _collapsed(mask_info: mask_info_lib.MaskInfo) -> mask_info_lib.MaskInfo:
     """`mask_info` with its partial mask blocks' leading dimensions (heads, query blocks, key blocks)
     collapsed into one, as the kernels take them."""
@@ -1401,7 +1364,19 @@ def _splash(
     blocks: BlockSizes,
     call: _Call,
 ) -> jax.Array:
-    return _attention(
+    # Mosaic multiplies 16-bit operands at the default precision only (`attention_tpu`); hold `'default'`
+    # on every native 16-bit Splash rule, else keep the caller's configured precision across backward/tangent.
+    precision = (
+        "default"
+        if jnp.finfo(q.dtype).bits == 16 and not call.interpret
+        else jax.config.jax_default_matmul_precision
+    )
+    op = (
+        _cached_splash_op(blocks, call, precision)
+        if call.mask_function is None or tuning.holdable(call.mask_function)
+        else _build_splash_op(blocks, call, precision)
+    )
+    return op(
         _collapsed(fwd_mask_info),
         _collapsed(dq_mask_info),
         _collapsed(dkv_mask_info),
@@ -1410,8 +1385,6 @@ def _splash(
         v,
         segment_ids,
         sinks,
-        blocks,
-        call,
     )
 
 
@@ -1506,13 +1479,7 @@ def backward_vmem(block_q: int, block_kv: int, width: int, itemsize: int, softca
     kernel's, which its separate dq and dkv kernels each stay within:
     its fp32 logits blocks (two, three with a softcap's derivative), each `block_q` by `block_kv`; its
     query, output-gradient, key and value blocks, each double-buffered in the operands' dtype; and its
-    key and value gradients' fp32 scratch. On a v5e at the 16 MiB default (2026-10-21, 96 configs of
-    widths 64 to 256, both dtypes, a softcap and batches 1 to 8, Dew's own path, and the TPU tier's
-    refused test) it lies past the limit on every config Mosaic refused (16.2 to 22.3 MiB), and within it
-    on all it compiled but eight, which take the next smaller block: a bf16 softcap at width 256 at
-    batches 1 and 2, an f32 softcap at width 128 (which the tier's test run refused at 18.6 MiB), and
-    f32 at width 256 at batch 1. Those calls were causal; a segment ids' or dense mask's blocks are not
-    in the bound."""
+    key and value gradients' fp32 scratch. Segment ids and dense-mask blocks are excluded from the bound."""
     logits = 4 * block_q * block_kv * (3 if softcap else 2)
     blocks = 2 * itemsize * width * 2 * (block_q + block_kv)
     return logits + blocks + 2 * 4 * width * block_kv
@@ -1522,10 +1489,7 @@ def forward_vmem(block_q: int, block_kv: int, width: int, itemsize: int) -> int:
     """A bound on the scoped VMEM splash's forward with its residuals plans, in bytes: its fp32 logits block
     and its weights, each `block_q` by `block_kv`; its query, key and value blocks and its output block,
     each double-buffered in the operands' dtype; its fp32 output accumulator; and its rows' maximum, sum and
-    log-sum-exp, each at 128 lanes in fp32. On a v5e at the 16 MiB default it is 19.0 MiB at fp32 width 256
-    over 1024 blocks, where Mosaic refused 19.3 (rows 6992, 7226's cells), and within it on every config the
-    TPU tier compiled (bf16 width 256 with a softcap 15.0, fp32 width 128 14.5). A segment ids' or dense
-    mask's blocks are not in the bound."""
+    log-sum-exp, each at 128 lanes in fp32. Segment ids and dense-mask blocks are excluded from the bound."""
     logits = 2 * 4 * block_q * block_kv
     blocks = 2 * itemsize * width * (2 * block_q + 2 * block_kv)
     # Its rows' maximum and sum as scratch, its log-sum-exp an output double-buffered.
@@ -1545,13 +1509,10 @@ def block_sizes(q_len: int, kv_len: int, *, width: int, itemsize: int, softcap: 
     0); the sum of its weights cancels there, as the softmax's derivative
     does. It reads each logits block three times where a fused kernel would
     read it once. Every block is set: the kernel takes no default. On a TPU whose scoped
-    VMEM limit is measured (`GpuTarget.scoped_vmem`), past which a kernel fails
-    to compile, they halve together, as measured (half of `SPLASH_BLOCK`
-    compiled on every config), while they stay whole lanes, until its plan fits
-    it (`backward_vmem`); the forward's halve as theirs until its own plan fits
-    (`forward_vmem`: a v5e's fp32 forward at width 256, row 6992). Splash takes no VMEM limit of its own (its
-    kernels set none), so the limit is the target's default, which a TPU does
-    not report: where it is unmeasured the blocks stay whole.
+    VMEM limit is known (`GpuTarget.scoped_vmem`), past which a kernel fails to compile, they halve together
+    while staying whole lanes until its plan fits (`backward_vmem`), and the forward blocks halve until
+    `forward_vmem` fits. Splash takes no VMEM limit of its own (its kernels set none), so where the target
+    limit is unknown the blocks stay whole.
     """
     block_q, block_kv = math.gcd(SPLASH_BLOCK, q_len), math.gcd(SPLASH_BLOCK, kv_len)
     budget = generation.gpu_target().scoped_vmem

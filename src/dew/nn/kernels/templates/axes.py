@@ -90,9 +90,8 @@ def at_rows(array: jax.Array, axes: Sequence[str], group_sizes: jax.Array, rows:
     its gradient is. The one group-to-row mapping: XLA's program's (`templates.gemm.sides.rows`) and a
     launch's of no depth (`mosaic_gpu.gmm`). Where an Explicit axis splits the groups (an expert-sharded
     bank's column scales), the rows are placed as the operand is but whole along them, which JAX asks to be
-    told (train 1409's review); the group sizes are read whole wherever they lie, an Explicit split of them
-    gathered first (train 1437's review: a split `[1, 1, 1, 1]` repeated a replicated side's groups by each
-    device's half)."""
+    told; the group sizes are read whole wherever they lie, an Explicit split of them gathered first (a
+    split `[1, 1, 1, 1]` repeated a replicated side's groups by each device's half)."""
     axis = list(axes).index(GROUPS)
     sizes = whole_along(group_sizes.astype(jnp.int32), 0)
     placed = explicit_spec(array)

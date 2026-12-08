@@ -182,7 +182,7 @@ class Issuer:
         if not isinstance(first, product.Blocks) and isinstance(first[1], product.Scaled):
             # Scaled products (fp16's) each issue in a scope of their own (`Family.summed`): every part formed
             # here, before any, as a part formed in one product's scope (the next taken as it is issued) is
-            # no value of the next's (Mosaic GPU: "captures non-scalar array constants", ET-FP16-h100).
+            # no value of the next's (Mosaic GPU: "captures non-scalar array constants").
             products = iter(list(products))
         family, interpret = self.call.family, self.call.interpret
         if shape is None:

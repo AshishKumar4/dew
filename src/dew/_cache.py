@@ -543,11 +543,10 @@ RETAINED = _context(())
 """The names a block's remat rung saves or offloads (`dew.nn.residuals.recomputing`), keyed on as
 `RECOMPUTED` is."""
 
-REMATTED = _context(None)
-"""The retained residual names of an enclosing block checkpoint (`dew.nn.backbones.decoder_block`'s
-`_rematted`) as a tuple, or None outside block replay, keyed on as `GATHERED` is: attention routing reads
-it as it traces, so a trace cached under one replay or retention state is never replayed under another
-(row 15878)."""
+REMATTED = _context(default_value=False)
+"""Whether an enclosing block checkpoint (`dew.nn.backbones.decoder_block`'s `_rematted`) replays the
+forward in backward, keyed on as `GATHERED` is: attention routing reads it beside `RETAINED` as it traces,
+so a trace cached under one replay or retention state is never replayed under another (row 15878)."""
 
 KERNEL_SEEN = _context(None)
 """The collection a lowering records its kernel launches into as it traces them

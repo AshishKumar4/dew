@@ -142,8 +142,8 @@ def satfinite_bf16(value, layout):
     tcgen05's) rounded to bf16, saturating at bf16's largest finite value, a NaN a NaN: `jnp.clip(value,
     -BF16_LARGEST, BF16_LARGEST).astype(jnp.bfloat16)` bit for bit, as PTX's `cvt.rn.satfinite.bf16x2.f32`
     a pair (sm_80 on, PTX ISA 8.1) rounds and then saturates, BF16_LARGEST itself a bf16. The clip lowered
-    to two clamps an element (`max.NaN`, `min.NaN`) before the pair's conversion: 272 of Kimi delta
-    attention's intra walk's 1552 issues a step, its staged parts' (`product.bf16_parts`, M-JS-272)."""
+    to two clamps an element (`max.NaN`, `min.NaN`) before the pair's conversion: a large share of Kimi
+    delta attention's intra walk's issues a step, its staged parts' (`product.bf16_parts`)."""
     typed = plgpu.ShapeDtypeStruct(value.shape, jnp.dtype(jnp.bfloat16), layout=layout)
     return _inlined(_SATFINITE_BF16, (layout,), (typed,))(value)[0]
 

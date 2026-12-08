@@ -6,7 +6,7 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
-from attention_oracle import attention_terms, kept
+from attention_oracle import kept, traced_attention_terms
 from reference_error import assert_as_exact, with_gradients
 
 from dew.nn.attention import BandBias, scaled_dot_product_attention
@@ -26,20 +26,28 @@ CASES = {"causal": {"causal": True, "extent": 300}, "sliding": {"causal": True, 
 """Each layer a band serves: a causal one whose band is shorter than its keys (Inkling 2's global layers'),
 a sliding one whose window is its band (its sliding layers'), one at Inkling 2's extent, a full one whose
 keys past each query its band holds none of, and one whose rows share the band's values at origins apart
-(two chunks' places, 0 and 2048: a row's values shared and its origins its own, head review)."""
+(two chunks' places, 0 and 2048: a row's values shared and its origins its own)."""
 
 
-def _banded(dense: np.ndarray, extent: int, offset: np.ndarray, rows: int) -> np.ndarray:
-    """A `[B, H, Q, K]` array's entries at each query's band columns (`band.band_origins` from each row's
-    `offset`), zeros past the keys, summed over the rows where the band's values are `rows` (one, shared):
-    the band's shape of a dense bias's terms."""
-    queries, keys = dense.shape[-2:]
-    origins = np.asarray(band.band_origins(np.asarray(offset, np.int32), queries, extent))
-    at = origins[:, None, :, None] + np.arange(band.band_width(extent))
-    inside = (at >= 0) & (at < keys)
-    read = np.take_along_axis(dense, np.clip(at, 0, keys - 1), axis=-1)
-    read = np.where(inside, read, 0.0)
-    return read.sum(axis=0, keepdims=True) if rows == 1 else read
+def _banded_terms(extent: int, offset: jax.Array, rows: int, keep: jax.Array):
+    """Jitted float64 terms of a band-biased attention call, fusing `BandBias.dense`,
+    `traced_attention_terms` and band gather in one XLA program without host-copying the dense bias."""
+    width = band.band_width(extent)
+    origins = band.band_origins(jnp.broadcast_to(offset, (2,)), QUERIES, extent)
+    at = origins[:, None, :, None] + jnp.arange(width, dtype=jnp.int32)
+    inside = (at >= 0) & (at < QUERIES)
+    clipped = jnp.clip(at, 0, QUERIES - 1)
+
+    @jax.jit
+    def terms(query, key, value, values, dout):
+        dense = BandBias(values, offset, extent).dense(QUERIES)
+        output, dq, dk, dv, bias = traced_attention_terms(query, key, value, dout, keep, bias=dense)
+        index = jnp.broadcast_to(clipped, (*bias.shape[:-1], width))
+        read = jnp.where(inside, jnp.take_along_axis(bias, index, axis=-1), 0.0)
+        banded = read.sum(axis=0, keepdims=True) if rows == 1 else read
+        return output, dq, dk, dv, banded
+
+    return terms
 
 
 @pytest.mark.parametrize("case", sorted(CASES))
@@ -57,10 +65,11 @@ def test_a_band_bias_on_the_template_is_on_par_with_its_dense_bias_on_the_refere
     def drawn(seed):
         rng = np.random.default_rng([0x13138, seed])
         query, key, value, cotangent = (
-            jnp.asarray(rng.standard_normal(shape), jnp.bfloat16) for shape in (
+            jnp.asarray(rng.standard_normal(shape, dtype=np.float32), jnp.bfloat16) for shape in (
                 (2, QUERIES, HEADS, WIDTH), (2, QUERIES, KV_HEADS, WIDTH), (2, QUERIES, KV_HEADS, WIDTH),
                 (2, QUERIES, HEADS, WIDTH)))
-        values = jnp.asarray(0.5 * rng.standard_normal((rows, HEADS, QUERIES, width)), jnp.float32)
+        values = jnp.asarray(np.float32(0.5) * rng.standard_normal((rows, HEADS, QUERIES, width),
+                                                                   dtype=np.float32), jnp.float32)
         return query, key, value, values, cotangent
 
     def attended(implementation):
@@ -74,12 +83,7 @@ def test_a_band_bias_on_the_template_is_on_par_with_its_dense_bias_on_the_refere
         return with_gradients(call)
 
     keep = kept(QUERIES, QUERIES, causal=causal, sliding_window=window)
-
-    def terms(query, key, value, values, dout):
-        dense = np.asarray(BandBias(values, offset, extent).dense(QUERIES))
-        output, dq, dk, dv, bias = attention_terms(query, key, value, dout, keep, bias=dense)
-        return output, dq, dk, dv, _banded(bias, extent, np.broadcast_to(np.asarray(offset), (2,)), rows)
-
+    terms = _banded_terms(extent, offset, rows, keep)
     assert_as_exact(jax.jit(attended("template")), jax.jit(attended("reference")), drawn,
                     f"a {case} band of extent {extent} on the template", seeds=SEEDS, terms=terms)
 
@@ -89,8 +93,7 @@ def test_a_band_of_masked_keys_leaves_the_keys_past_it_unbiased(mainloop):
     """A full call over 512 keys whose band (extent 1, origins at key 256) holds -inf at every column, on each
     template mainloop (the portable one through the call, Triton's and Mosaic GPU's interpreted as an
     H100): the keys past the band are biased by nothing, so the output is their values' mean, 1, finite. A
-    tile past the band read its clamped column's -inf and scaled it by zero, NaN, on Mosaic (head
-    review)."""
+    tile past the band would otherwise read its clamped column's -inf and scale it by zero (NaN on Mosaic)."""
     from dew.nn.kernels.templates import attention as template, attention_mosaic, attention_triton
     from dew.nn.kernels.templates.hooks import Hook, Side
 

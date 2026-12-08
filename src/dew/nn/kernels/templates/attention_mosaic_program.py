@@ -73,7 +73,7 @@ from dew.nn.programs import branches, called, equations, is_inlined_call, live, 
 
 def few_rows(family: mosaic.Family, rows: int | None) -> bool:
     """Whether a launch of `rows` rows takes `family` at tiles of fewer rows than a role's products cover: a
-    decode step's few packed rows (row 4042) on a family whose warps then lie along its tiles' columns
+    decode step's few packed rows on a family whose warps then lie along its tiles' columns
     (`Family.specialized`: mma.sync's one warp of 16 rows, the four along its keys), its query tile the
     issuer's rows (`query_rows`)."""
     if rows is None or rows >= family.role_rows:
@@ -136,7 +136,7 @@ def layouts(generation_name: str | None, dtype, rows: int | None = None) -> tupl
 def runs_backward(family: mosaic.Family) -> bool:
     """Whether the attention backward's launches run on `family`: one the mainloop qualifies (`qualified`)
     whose issuer keeps no product scratch a launch scopes (`scopes_products` not: the backward's launches
-    scope none; its tcgen05 form is row 4839's tensor-memory backward). Its dQ launch streams through a
+    scope none; its tcgen05 form uses tensor-memory backward). Its dQ launch streams through a
     producer, which a family whose consumers feed their own rings has not (`split_queries`): there the one
     launch, queries first, alone (`MosaicBackward.legal`)."""
     return qualified(family) and not scopes_products(family)
@@ -195,7 +195,7 @@ def placed_scratch(family: mosaic.Family, walked: int, dtype, fused: tuple[int, 
 def walked_layouts(generation_name: str | None, dtype) -> tuple[mosaic.Family, ...]:
     """The bundles the backward's launches take on a device of `generation_name` for operands of `dtype`
     where their products are placed on a role (`bundles.Launch.walked`: a B200's tcgen05, its dK/dV keys
-    first `placed.KEYS`, its dQ queries first `placed.QUERIES`, FlashAttention 4's backward, row 4839); none
+    first `placed.KEYS`, its dQ queries first `placed.QUERIES`, FlashAttention 4's backward); none
     elsewhere."""
     if generation_name is None:
         return ()
@@ -232,7 +232,7 @@ def bundle_of(tiles: "Tiles | BackwardTiles", dtype, *,
     qualified (an A100's mma.sync, its resource witness) resolves too. A forward's family is arranged for its
     consumer's share, `block_q` x `block_k` (`Issuer.specialized`, as the GEMM's: mma.sync's warps by the
     share, whose default 64-row atom no 32-row consumer's operands cast to); a backward's as
-    `backward_family` arranges it (row 11987)."""
+    `backward_family` arranges it."""
     # Every bundle the device issues the mainloop's launches (a launch of a row each ranks them all,
     # `bundles.layouts`), the backward's dQ launch's producer layout among them (`produced`), and its dK/dV
     # launch's keys first on a role (`walked_layouts`).
@@ -254,19 +254,15 @@ def backward_family(family: mosaic.Family, tiles: "BackwardTiles") -> mosaic.Fam
     dK/dV's its keys): by their smaller side where that is fewer rows than a role's (`fewer_rows`), else as
     the family stands (four warps along a role's rows hold whole rows of the accumulators the products then
     read from registers)."""
-    side = min(tiles.block_q, tiles.block_k)
+    side = min(tiles.block_q, tiles.block_k // tiles.consumers if tiles.shared_keys else tiles.block_k)
     return family.specialized(side, side) if side < family.role_rows else family
-"""The instruction families this mainloop runs on (`targets.family`), each by its bundle: wgmma's. A
-family without one (mma.sync's, until its thin mainloop) takes another mainloop (`MosaicForward.eligible`,
-`MosaicBackward.eligible`)."""
 
 
 def stages_after_walks(family: mosaic.Family) -> bool:
     """Whether a launch stages its outputs (a forward's output or split sums, dQ's sums) after its walks, in
     their slots (`Family.scoped`'s `after_walks`, `staged_after`): where its family scopes its walks apart
-    (`walks_scoped`, cp.async's pipelines), no walk reading them. An A100's forward at width 128 staged its
-    output beside its query's and its rings, 101,392 bytes at 128 x 32, one program a multiprocessor, where
-    FlashAttention 2 runs two (M-ET-48: 6.25% occupancy, 1.39-1.57x its time)."""
+    (`walks_scoped`, cp.async's pipelines), no walk reading them, reusing ring memory so output staging does
+    not reduce shared-memory occupancy."""
     return family.walks_scoped
 
 
@@ -323,22 +319,19 @@ class Tiles:
     natural_form: bool = False
     columns: int | None = None
     narrow: bool = False
-    """Whether its transposed streams stage at the narrowest swizzle (`transposed_swizzles`), its family
-    loading register operands an instruction's depth at a time (ET-CENSUS80: a 64 x 192 forward's keys at the
-    widest held 162 of its 291 registers)."""
+    """Whether its transposed streams stage at the narrowest swizzle (`transposed_swizzles`), shrinking
+    register fragments for register-operand families."""
     shared: tuple[int, int] | None = None
     """A rewalk's parent's query and key multiples (`relaunch`), the operands both walks read padded once."""
     ahead: bool | None = None
     """Its logits issued a step ahead (`logits_ahead`): where they can by default, never where False."""
     turns: bool | None = None
     """Its consumers' turns (`Family.turn`): where it issues none ahead by default, else as pinned; a
-    deferring walk's in pairs unless pinned False (`attention_mosaic_forward.pairs_turns`, FlashAttention 3's
-    warp-scheduler barriers)."""
+    deferring walk runs without paired turns by default and takes them in pairs when pinned True
+    (`attention_mosaic_forward.pairs_turns`)."""
     persistent: bool | None = None
     """A program a multiprocessor walking its query tiles in turn (`attention_mosaic_launch._persisted`)
-    wherever its walk takes it (`attention_mosaic_launch.persists`) by default, never where False: on an H100
-    and a GH200, Qwen3-shaped forwards at widths 64 and 128 ran 0.986 to 1.010 the time of a program a query
-    tile (M-NA-100)."""
+    wherever its walk takes it (`attention_mosaic_launch.persists`) by default, never where False."""
 
     def __post_init__(self):
         if self.stages < 2:
@@ -399,9 +392,8 @@ class BackwardTiles:
     each forms the logits of its share of the keys and holds its share of the head's columns of dK, dV and
     dQ, where a consumer's own keys' whole dK and dV sums pass its registers (width 256's)."""
     narrow: bool = False
-    """Whether its transposed streams stage at the narrowest swizzle (`transposed_swizzles`), its family
-    loading register operands an instruction's depth at a time (ET-CENSUS80: a 64 x 192 forward's keys at the
-    widest held 162 of its 291 registers)."""
+    """Whether its transposed streams stage at the narrowest swizzle (`transposed_swizzles`), shrinking
+    register fragments for register-operand families."""
     dkv_blocks: tuple[int, int] | None = None
     """The dK/dV launch's own query tile and key block where they are not the config's (`dkv`): a walk whose
     products a role issues (`placed.Tcgen05Walked`) holds a block of its issuer's rows, the dK/dV launch's
@@ -452,8 +444,7 @@ def _products(family: mosaic.Family, dtype, *products: resources.Product, narrow
     tile it reads in registers), a left operand already in registers (`held`: the weights, the score
     cotangents) no fragment of its own, a right one read as the transpose of its stored tile (`transposed`:
     the keys of the logits, the values of dP) loaded at its stage's swizzle granule
-    (`Family.rhs_fragment_depth`; mma.sync: ET-CENSUS80, a 64 x 192 forward's keys' fragments 162 of its 291
-    registers at its peak, uncounted), the narrowest where its launch stages them `narrow` (`Tiles.narrow`);
+    (`Family.rhs_fragment_depth`), using the narrowest swizzle where `narrow` (`Tiles.narrow`);
     a left operand in shared memory loaded at its stage's (`lhs_swizzle`: a forward's query block,
     `query_swizzle`; the family's own where None). Products naming one right `source` read one staged
     operand, live through the intervening products too."""
@@ -494,8 +485,8 @@ def issued_pairs(family: mosaic.Family, acc, pairs: Iterable, interpret: bool, *
     """`acc`, or a fresh fp32 accumulator of `shape` where None, with each of `pairs`' products (a left
     operand in registers and a tile in shared memory, each formed as it is taken) issued into it in place,
     in order, none read before the last (`operands.Issuer.summed`): an fp32 call's parts' products
-    (`attention_mosaic_forward._parted_products`), one accumulator where a product apiece copied each in and
-    out (et-fp32regs2: the guarded launch 248 registers and 24 bytes spilled where its bf16 one held 168)."""
+    (`attention_mosaic_forward._parted_products`), using one accumulator to avoid register copies between
+    partial products."""
     issuer = operands.Issuer(_Issuing(family, interpret), {"part": 1}, restored=algebra.restored)
     products = (("part", lhs, operands.Parts((rhs,), rhs.dtype)) for lhs, rhs in pairs)
     return issuer.summed(products, shape) if acc is None else issuer.summed(products, into=acc)
@@ -509,9 +500,8 @@ def _block(config: BackwardTiles) -> int:
 
 def split_queries(family: mosaic.Family) -> bool:
     """Whether the dK/dV program's consumers share one key block and split each slot's queries between them:
-    on a layout whose consumers feed their own rings (`Transport.feeds_itself`), each consumer's step its
-    share of the queries' tiles and per-query statistics (`a05-twoconsumer`); else each consumer its own
-    keys."""
+    on a layout whose consumers feed their own rings (`Transport.feeds_itself`), each consumer's step takes
+    its share of the query tiles and per-query statistics; else each consumer holds its own keys."""
     return family.feeds_itself
 
 
@@ -527,16 +517,14 @@ def dkv_holders(config: BackwardTiles) -> int:
     return holders(bundles.named(dkv.family, jnp.bfloat16, None), dkv.consumers)
 
 
-def _tpu_score_side(param: Side, queries: int, keys: int, value_width: int) -> jax.Array:
-    # Full BF16 score matrices stay in HBM as stored. Every score hook still receives its logical
-    # dtype from params_read. Integer/boolean sides, BANDs and other floating types are unchanged.
-    tile_bf16 = kind_of(param) == Kind.TILE and param.value.dtype == jnp.bfloat16
-    return padded_side(param, queries, keys, value_width, widened=not tile_bf16)
-
-
 def padding_for(family: mosaic.Family) -> Callable:
     if family.copies_tiled_rows:
-        return functools.partial(padded_call, pad_score=_tpu_score_side)
+        def pad_score(param: Side, queries: int, keys: int, value_width: int) -> jax.Array:
+            # Keep full BF16 score tiles in HBM as stored; params_read casts to logical dtype.
+            tile_bf16 = kind_of(param) == Kind.TILE and param.value.dtype == jnp.bfloat16
+            return padded_side(param, queries, keys, value_width, widened=not tile_bf16)
+
+        return functools.partial(padded_call, pad_score=pad_score)
     return padded_call
 
 
@@ -553,7 +541,7 @@ def launch_scope(family: mosaic.Family, allocations: tuple, reducing_warpgroups:
     """A launch's `allocations` (`(scoped, streams)`, `Family.scoped`'s, and those it scopes after its walks
     where it has them, `after_walks`) by lifetime (`Family.lifetimes`), its issuer's product scratch where its
     `products` take one (`Family.product_held`, its tensor memory's addresses `Issuer.product_addresses`), its
-    issuer's scratch values where `values` are given (`Issuer.value_scratch`: TPU VMEM live tiles, row 10965),
+    issuer's scratch values where `values` are given (`Issuer.value_scratch`: TPU VMEM live tiles),
     with the algebra's reductions' scratch where it `reduces` (a launch reducing its scores, weights or
     cotangents across warps) and its `reducing_warpgroups`' scratch (`resources.Scope`)."""
     scoped, streams, *after = allocations
@@ -586,8 +574,7 @@ def extents(family: mosaic.Family, dtype, extent: int) -> tuple[int, ...]:
 def walked_unit(family: mosaic.Family, dtype, parts: int = 1) -> int:
     """The row granule a walked tile steps by on `family` for `dtype` (`walked_extents`, `whole_tiles`):
     a placed family's `walked_rows`, a parted fp32 wgmma forward's 64-byte swizzle columns over its staged
-    bf16 parts (32 keys so width 256's three parts fit Hopper's 232,448-byte block, rows 6508, 10773), else
-    `Family.column_unit`."""
+    bf16 parts (32 keys so width 256's three parts fit Hopper's shared memory), else `Family.column_unit`."""
     if family.places_on_role:
         return family.walked_rows
     staged = jnp.bfloat16 if parts > 1 else dtype
@@ -613,9 +600,8 @@ def _multiples(family: mosaic.Family, unit: int, extent: int) -> tuple[int, ...]
 
 BACKWARD_CONSUMERS = 2
 """The consumers a backward launch takes at most: its exchanges and splits pair them (a dK/dV block's column
-shares, a slot's query shares, `Family.exchange`'s two schedules). A third left a 64-row tile 21 rows a share
-and the accurate form 30 to 290 times the reference's error (045aa11863e). The forward's walk
-takes the family's every consumer (FlashAttention 3's d64 tile: three, 192 rows)."""
+shares, a slot's query shares, `Family.exchange`'s two schedules); more consumers would split tiles unevenly.
+The forward's walk takes the family's every consumer (FlashAttention 3's d64 tile: three, 192 rows)."""
 
 
 def most_consumers(family: mosaic.Family, tiles: "Tiles | BackwardTiles") -> int:
@@ -664,7 +650,7 @@ ROUNDED = Refusal('rounds', "a quantized model's weights round at their row's ma
 
 
 def scaled_drop(dtype, drop, initial) -> bool:
-    """Whether a dropping call's forward products leave in-place accumulation (`_accumulated`, row 9507):
+    """Whether a dropping call's forward products leave in-place accumulation (`_accumulated`):
     weights past `dtype`'s largest binade (traced row-scaled `product.Scaled` parts, `drops_in_place`) or an
     initial state beside a walk of no headroom at a non-power-of-two multiplier (`sums_units`)."""
     if drop is None:
@@ -720,14 +706,13 @@ def refused(dtype, width: int, value_width: int, hooks: Hooks | None, *, backwar
 
 
 def approximate(hooks: Hooks, tile: tuple[int, int], value_width: int, *, differentiated: bool,
-                query: tuple | None = None, output: jax_core.Jaxpr | None = None) -> bool:
+                query: jax_core.Jaxpr | None = None, output: jax_core.Jaxpr | None = None) -> bool:
     """Whether a launch running `hooks` on `tile` takes the hardware's approximate transcendentals
     (`Family.kernel`'s `approx_math`): only where no hook computes one Mosaic GPU approximates
     (`operation_work.APPROXIMATED`), with `differentiated` the score hook's pullback too. The mainloop's own
-    exponentials hold check 1 at ex2.approx; a hook's need not: on an H100 a softcap's tanh.approx (2^-11
-    relative) beside an initial state put the state's sums' gradient at 7.04 times the reference's error from
-    float64, every hook on par with exact math (the hooked backward, HOOKS-FIX-h100). `output` the output
-    hook's program as its launch traced it once (`output_program`), which it reads where given."""
+    exponentials hold check 1 at `ex2.approx`, whereas approximate hook transcendentals such as `tanh.approx`
+    can drift past check 1 beside an initial state. `output` is the output hook's program traced once
+    (`output_program`), reused where given."""
     traced = _hook_jaxprs(hooks, tile, value_width, differentiated=differentiated, query=query, output=output)
     return not any(_primitives(jaxpr) & operation_work.APPROXIMATED for jaxpr in traced)
 
@@ -736,13 +721,12 @@ def reducing(family: mosaic.Family, consumers: int, hooked: bool, *, scaled: boo
              magnitudes: bool = False, joined: tuple = ()) -> int:
     """The warpgroups of a launch of `consumers` whose arithmetic may reduce across warps implicitly, each
     reserving its share of Mosaic GPU's reduction scratch (`Family.kernel`'s `reducing_warpgroups`): a
-    `hooked` launch's hook's (`hook_reduces`: a unit row, which the fork selects by a reduction across warps,
-    ledger 1428; an output hook's, untraced), a `scaled` step's tile reduced to its largest across the warps
-    holding its rows (`algebra.running_parts`, an fp16 fused backward's), or a scaled walk's keys' value
-    `magnitudes`, its value tile's columns reduced across the warps holding them (`Family.keys_read`,
-    `algebra.SCALED_WALK`), so every warpgroup of a launch that runs such a hook or scales; none otherwise.
-    A launch's rows flagged to their block's flag reserve none: the flag is its warpgroup's vote
-    (`attention_mosaic_forward._status_stored`, `bar.red.or.pred`)."""
+    `hooked` launch's hook (`hook_reduces`: unit-row selects reduce across warps; an untraced output hook),
+    a `scaled` step's tile reduced to its largest across warps holding its rows (`algebra.running_parts`, an
+    fp16 fused backward's), or a scaled walk's keys' value `magnitudes`, its value tile's columns reduced
+    across warps holding them (`Family.keys_read`, `algebra.SCALED_WALK`), so every warpgroup of a launch
+    that runs such a hook or scales; none otherwise. A launch's rows flagged to their block's flag reserve
+    none: the flag is its warpgroup's vote (`attention_mosaic_forward._status_stored`, `bar.red.or.pred`)."""
     if scaled or magnitudes or hooked:
         return family.warpgroups(consumers, joined=joined)
     return 0
@@ -758,11 +742,10 @@ def forward_reduces(family: mosaic.Family, reducing_warpgroups: int) -> bool:
 
 def hook_reduces(hooks: Hooks | None) -> bool:
     """Whether the score hook may reduce across warps (`reducing`): traced, never run, on a tile with its
-    pullback, it forms or reads a value but a scalar or a whole tile (a unit row, `k_pos[:1, :]`, ledger
-    1428; a sum along an axis) or nests a computation but a call's (a branch, a loop); a fingerprint (a keyed
-    launch's hook) counted so. Gemma 2's softcap forms none, so its launches reserve no scratch: its
-    backward's one launch 256 wide on an H100 fits beside it (row 3704: 233,568 bytes with it, past the
-    block's 232,448). False without a hook."""
+    pullback, it forms or reads a value other than a scalar or whole tile (e.g. a unit row `k_pos[:1, :]` or
+    an axis sum) or nests a non-call computation (a branch or loop); a fingerprint (a keyed launch's hook)
+    counts as reducing. Pointwise hooks like softcap reserve no reduction scratch, keeping wide backward
+    launches within shared memory. False without a hook."""
     if hooks is None or hooks.score.fn is None:
         return False
     if not callable(hooks.score.fn):
@@ -792,28 +775,15 @@ def _off_tile(jaxpr: jax_core.Jaxpr, tile: tuple[int, int]) -> bool:
     return False
 
 
-def _prologue_tile(param: Side, rows: int, width: int) -> tuple[int, ...]:
-    """A query prologue parameter's shape as a consumer's prologue reads it (`attention_mosaic_forward.
-    _prologued`): a head's scalar, a row's entries at their own columns (`Kind.OUTPUT`), else the tile's."""
-    if param.axes == Kind.HEAD:
-        return ()
-    return (rows, param.value.shape[-1]) if param.axes == Kind.OUTPUT else (rows, width)
-
-
 def _hook_jaxprs(hooks: Hooks, tile: tuple[int, int], value_width: int, *,
-                 differentiated: bool = False, query: tuple | None = None,
+                 differentiated: bool = False, query: jax_core.Jaxpr | None = None,
                  output: jax_core.Jaxpr | None = None) -> list[jax_core.Jaxpr]:
     """`hooks` traced as a launch runs them on `tile`, its outputs `value_width` wide: the score hook (and,
     `differentiated`, its pullback along the logits and its floating parameters), the output hook, and the
-    query prologue where the launch takes it on its query tile, `query`'s `(rows, D, dtype)`
-    (`attention_mosaic_forward._prologued`: its parameters as the tile's entries, each in its own dtype)."""
+    staged query prologue (`staged_prologue_for`) where the launch takes one."""
     traced = []
-    if query is not None and callable(hooks.query.fn):
-        rows, width, dtype = query
-        traced.append(jax.make_jaxpr(hooks.query.fn)(
-            jax.ShapeDtypeStruct((rows, width), dtype), jax.ShapeDtypeStruct((rows, 1), jnp.int32),
-            *(jax.ShapeDtypeStruct(_prologue_tile(param, rows, width), param.value.dtype)
-              for param in hooks.query.sides)).jaxpr)
+    if query is not None:
+        traced.append(query.jaxpr)
     # A keyed launch's hook is its fingerprint (`tuning.program`), whose lowering its live call established.
     if callable(hooks.score.fn):
         traced += _score_jaxprs(hooks.score.fn, tuple((param.axes, param.value.dtype)
@@ -899,14 +869,10 @@ def _live_inputs(jaxpr: jax_core.Jaxpr, live_outputs: list[bool]) -> list[bool]:
 
 def varying_slopes(hooks: Hooks | None, graded: tuple[Kind, ...]) -> int:
     """The tiles a backward launch's score-hook pullback forms that vary with its inputs
-    (`attention_gradient.scored`): its output and its slope along each input it differentiates, the logits and
-    each floating parameter of the kinds whose gradients the launch forms (`graded`, `DQ_GRADS` or
-    `DKV_GRADS`: the dK/dV launch takes no query's or head's slope, an A100's and an H100's dK/dV under a
-    temperature, a softcap with sinks and ALiBi, and ALiBi holding 3, 3 and 2 tiles at 64 x 64 where all their
-    slopes priced 4, 4 and 3), but a constant one (a hook linear in an input slopes 1 along it, which ptxas
-    holds no tile of: the fast dQ under a query's temperature and a head's bias, ET-PINPAD, 224 unspilled
-    where four slopes priced 258); traced, never run, on a tile, each slope along its own input alone, or
-    where the hook takes no forward derivative (a `jax.custom_vjp`'s) counted varying. None without a hook."""
+    (`attention_gradient.scored`): its output and its slope along each input it differentiates (the logits
+    and each floating parameter in `graded`, `DQ_GRADS` or `DKV_GRADS`), excluding constant slopes (a hook
+    linear in an input has constant slope 1 and holds no register tile); traced, never run, on a tile, with
+    inputs reaching a `jax.custom_vjp` counted as varying. None without a hook."""
     if hooks is None or not callable(hooks.score.fn):
         return 0
     params = param_types(hooks.score.sides)
@@ -935,15 +901,9 @@ def _varying_slopes(score_mod, params: tuple, graded: tuple[Kind, ...]) -> int:
     formed = [index for index in floating_params(values) if params[index][0] in graded]
     for place in (0, *(1 + index for index in formed)):
         # A `jax.custom_vjp` the input reaches takes no forward derivative: that slope is counted untraced.
-        reached = _reaches_custom_vjp(traced, {traced.invars[0 if place == 0 else place + 2]})
+        reached = _tangent_reach(traced, {traced.invars[0 if place == 0 else place + 2]})[0]
         count += reached or _varies(functools.partial(slope, place), logits, positions, positions, *values)
     return count
-
-
-def _reaches_custom_vjp(jaxpr: jax_core.Jaxpr, starts: set) -> bool:
-    """Whether any of `starts`, `jaxpr`'s inputs, reaches a `jax.custom_vjp` call along its tangent
-    (`_tangent_reach`)."""
-    return _tangent_reach(jaxpr, starts)[0]
 
 
 def _tangent_reach(jaxpr: jax_core.Jaxpr, starts: set) -> tuple[bool, set]:
@@ -1113,7 +1073,7 @@ def param_types(params: Iterable[Side]) -> tuple:
 
 def streams_operands(family: mosaic.Family) -> bool:
     """Whether a launch on `family` loads its score hook's operands on its streams (the spec's load contract,
-    kernel-templates.md's hooks: a KEY's and a TILE's blocks ride the stream of keys, row 5741): where a
+    kernel-templates.md's hooks: a KEY's and a TILE's blocks ride the stream of keys): where a
     producer role loads the streams (`Family.roles`: sm90's and sm100's rings). A family whose consumer
     issues every load (mma.sync's pipeline, a TPU core's, consumer-fed rings) reads them where its step
     does."""
@@ -1151,19 +1111,10 @@ def dq_shared(family: mosaic.Family, config: "BackwardTiles", width: int, dtype,
     (`BackwardTiles.queries_first`, no `shared_keys`), on a producer's layout whose adds are reductions
     from a stage, at one part a staged tile (`staged_parts`: fp16's running scales are each consumer's
     own), each consumer's keys and its share of the columns whole tiles of the swizzle they stage at
-    (`shared_swizzle`), which the products read sliced. An H100's fused dK/dV at width 128 reduced 17.99
-    GB of dQ where FlashAttention 3's reduced 9.26, at the same L2 reduction rate (73.7 and 71.9 sectors a
-    nanosecond), and ran 1.90 times its time (M-NA-28-gh200; M-NA-66: 0.558G reduced sectors, 53% of L2's
-    peak, in 6.95 ms, row 5272). Its measured implementation's domain, the parent's unshared launch taking
-    every other call: width 128 on an H100's warpgroup MMA, where it ran a GH200's step 7.2% faster causal
-    and 10.0% full (M-NA-70), at a call whose `keys` fill its key pairs (`bounded_by_keys`): a step bounded
-    by the call's keys spilled 24 bytes past its 240 registers (1,664 queries over 1,600 keys at 64 x 64,
-    three stages; the bound's own 16 of them), where its pair-complete calls hold 237. At width 64 it ran
-    flat (M-NA-70) and its derived 128 x 64, two stages, spilled 8 bytes over 1,664 tokens, its parent
-    none; at 256 flat. Those are its implementation's limits, not attention's. Its domain reads the call's
-    own head width (`head`: its queries', keys' and values', which a fused launch holds equal; None where
-    the caller holds none, its launch unshared), its staged tiles the width they pad to (`width`, the
-    family's column unit's: a width of 96 stages 128)."""
+    (`shared_swizzle`), which the products read sliced. Restricted to width 128 on Hopper `wgmma` when keys
+    fill whole key pairs (`not bounded_by_keys`), since key-bound masking adds register pressure past the
+    warpgroup budget. Reads the call's unpadded head width (`head`; None disables sharing), with staged tiles
+    at `width`."""
     consumers = config.consumers
     if head != 128 or family.name != "wgmma" or bounded_by_keys(config, keys):
         return False
@@ -1465,18 +1416,13 @@ def walks(spec: algebra.Forward, tile_walk: TileWalk, *, whole: bool = False) ->
     steps: each tile
     holding a pair its call's form reaches, whole, the first key aligned to the first query, as its program
     reads them (a query block's key tiles up to its diagonal, `_Program.walked`, or a key block's query tiles
-    from it, `_Program.readers`): every padded row's (a padded consumer walks its keys as a real one does), a
-    causal diagonal tile's masked part computed with the rest (on an H100, the tensor pipes' counts of a
-    causal call at 2048 queries and 128-row tiles: 6.25% past its reached pairs, row 3948), and a common
-    walk's every tile its program's holders read in a slice for each holder, one wholly past the keys too
-    (`algebra.Forward.walked_keys`). The work a consumer's step emits (`emitted.Role.step`) times these is
-    its walks' (`cost.Stated.steps`, `emitted.Emitted.issued`). Its longest program's (`cost.Stated.longest`,
-    its span): each slice of a program's walk (`slice_of`, each of its holders' alike) as its producer
-    streams it, the tiles any of them reads (`_streamed`), as the kernel slices and streams them: ten tiles
-    in three slices walk 4, where their mean is 10/3 (row 8844), and a causal pair's second slices of tiles
-    `[1, 3)` and `[2, 4)` stream 3 (the base review of 71686face, F3), its holders' common walk of them 16
-    steps over a causal 256 by 256 call at 64 by 64 tiles where the envelope sliced after was 12 and 2 (of
-    369d0ad7b, F3). None for a spans call."""
+    from it, `_Program.readers`): every padded row's (a padded consumer walks its keys as a real one does),
+    including causal diagonal tiles' masked parts, and a common walk's every tile its program's holders read
+    in a slice for each holder (`algebra.Forward.walked_keys`). The work a consumer's step emits
+    (`emitted.Role.step`) times these is its walks' (`cost.Stated.steps`, `emitted.Emitted.issued`). Its
+    longest program's (`cost.Stated.longest`, its span) slices each holder's walk first (`slice_of`) and then
+    takes the streamed envelope (`_streamed`) matching the kernel: e.g., ten tiles in three slices peak at 4,
+    and a causal pair's second slices `[1, 3)` and `[2, 4)` stream 3. None for a spans call."""
     ranges = _tile_ranges(spec, tile_walk)
     if ranges is None:
         return None
@@ -1568,7 +1514,7 @@ def stated(spec: algebra.Forward, batch: int, heads: int, *, tile_walk: TileWalk
            segmented: bool = False, programs: int | None = None) -> Stated | None:
     """A launch's statement of its cost (`cost.Stated`), its work its kernel's emission's
     (`emission.costed`): the steps its walk takes, every head's, and its longest program's (`walks`), its
-    bytes each buffer its body touches once, which its count finds (audit C3: a backward's row statistics);
+    bytes each buffer its body touches once, which its count finds (including a backward's row statistics);
     where its query blocks walk the tiles they see whole apart from their masked ones (`segmented`:
     `_Program.segmented` of `forward_whole_run`'s run), those two segments' shares of its steps. None for a
     spans call, whose steps no launch knows (`reached`): its cost counts as unsized, never as 0. The model's
@@ -1606,8 +1552,8 @@ def _spans_of(spec: algebra.Forward, call: PaddedCall, block_q: int, block_k: in
               pair: int | None = None) -> _Spans | None:
     """A spans call's `_Spans` at `block_q` by `block_k` tiles over its padded keys (None for a full or
     causal call, whose programs take their tiles from their places), with each key block's query readers
-    where a launch walks key blocks (`readers`: the backward's; computed for no other, two reductions a
-    decode step's forward ran for nothing, ET-DECODE8-h100). A call's runs (`KeySpans`) lie run by
+    where a launch walks key blocks (`readers`: the backward's; skipped by forwards to avoid unused
+    reductions). A call's runs (`KeySpans`) lie run by
     run, `[B, R, Qp]`, so a program reads each run's bounds as a row (`_coords`); its blocks walk their
     runs' envelopes (`attention.block_map`), each tile masked by the union of its queries' runs
     (`algebra.seen`), or where a launch walks query blocks of `pair` queries the tiles their runs select
@@ -1662,12 +1608,15 @@ class _Program[T: (Tiles, BackwardTiles)]:
     block_plan: "BlockPlan | None" = None
     """A forward launch's one plan of its output hook and value columns (`forward_block_plan`), built where
     its kernel is (`attention_mosaic_launch._launched`), which its epilogue reads."""
+    query_program: tuple | None = None
+    """A forward launch's staged query prologue `(program, read)` (`staged_prologue_for`), built once in
+    `attention_mosaic_launch._launched` and shared by `approximate` and `_prologued`."""
     place: tuple | None = None  # a persistent launch's tile's batch row, head and query tile
 
     @property
     def ahead(self) -> bool:
         """Whether it issues its logits a step before its softmax reads them, on a family keeping its products
-        in tensor memory (`attention_mosaic_forward.logits_ahead`, row 5368)."""
+        in tensor memory (`attention_mosaic_forward.logits_ahead`)."""
         return bool(mosaic.ahead_streams(self.products))
 
     def parted(self, tile, rows: int):
@@ -1696,12 +1645,9 @@ class _Program[T: (Tiles, BackwardTiles)]:
         """This program's query tile of the grid's `count`: a causal call's longest first (its last query
         tiles see the most keys), so the grid's tail holds its shortest programs, as FlashAttention-3's
         scheduler orders them; a full call's in order. Its grid coordinate read where it is used where
-        `fresh` (`Family.program_index`). A grid of one tile reads none: read afresh, a decode step's split
-        coordinate was divided into its one tile's address on an A100 and its offsets spilled 32 bytes, a
-        coordinate read as it is folded (row 5466). A causal call's reversal of a power of two tiles is the
-        index's complement (`count - 1 - index`, the same tile), which ptxas forms again where it is used:
-        subtracted, a B200's forward at width 256 held it and spilled 8 bytes, complemented none (row
-        5466)."""
+        `fresh` (`Family.program_index`). A single-tile grid skips coordinate reads so split offsets stay
+        folded, and power-of-two causal reversal uses XOR complement (`count - 1 - index`) so ptxas
+        rematerializes it at use sites instead of holding it across the loop."""
         if self.place is not None or count == 1:
             return self.place[2] if self.place is not None else jnp.int32(0)
         index = self.family.program_index("q_tiles", fresh=fresh)
@@ -1742,7 +1688,8 @@ class _Program[T: (Tiles, BackwardTiles)]:
             return *self._sliced(jnp.int32(0), walked), lambda index: index < count
         if spans.lo is None or spans.hi is None or spans.full_lo is None or spans.full_hi is None:
             # Read by position (`_spans_of`): no block map.
-            return self._positions_reach(first, spans, row)
+            lo, hi, full_lo, full_hi = self._positions_bounds(first, spans, row)
+            return *self._sliced(lo, hi), lambda index: (index >= full_lo) & (index < full_hi)
         block = lax.div(first, self.tiles.block_q)
         at = functools.partial(self._entry, row=row)
         full_lo, full_hi = at(spans.full_lo, block), at(spans.full_hi, block)
@@ -1793,10 +1740,8 @@ class _Program[T: (Tiles, BackwardTiles)]:
         """`carry` through `step(carry, position, start, end, holds)` over the positions a query block from
         `first` holds rows of, in a call whose intervals each hold `per_span` queries (`KeySpans.per_span`):
         each one's index, its interval `[start, end)` (batch row `row`'s) and whether the block holds its
-        rows; as many as the block can hold. A loop, its bounds read a position at a time: read at once,
-        unrolled, their addresses and values held into the walk (a decode prefill's 64-row block held 33
-        positions', ptxas holding its sm89 launch at 248 registers where its walk alone needs 160, row
-        5760)."""
+        rows; as many as the block can hold. Uses a loop so per-position bounds are not unrolled and held
+        live in registers across the walk."""
         positions = spans.start.shape[1]
         held = min(positions, self.tiles.block_q // self.per_span + 1)
         at = lax.div(first, self.per_span)
@@ -1816,7 +1761,7 @@ class _Program[T: (Tiles, BackwardTiles)]:
         `[lo, hi)` covers every visible key, and `[full_lo, full_hi)` covers interior tiles seen whole by
         every real query row in the block. Padding rows (`first + block_q > queries`) only disable whole
         tiles during training/backward; inference decode masks padding rows out of status and decided
-        verdicts instead so interior tiles skip per-element masking (row 4045)."""
+        verdicts instead so interior tiles skip per-element masking."""
         block_k, big = self.tiles.block_k, jnp.iinfo(jnp.int32).max
 
         def step(carry, _, start, end, holds):
@@ -1834,18 +1779,9 @@ class _Program[T: (Tiles, BackwardTiles)]:
             full_hi = jnp.where(self.padded(first), full_lo, full_hi)
         return lo, hi, full_lo, full_hi
 
-    def _positions_reach(self, first, spans: _Spans, row):
-        """`reach`'s for a call whose intervals each hold `per_span` queries (`_positions_bounds`)."""
-        lo, hi, full_lo, full_hi = self._positions_bounds(first, spans, row)
-
-        def whole(index):
-            return (index >= full_lo) & (index < full_hi)
-
-        return *self._sliced(lo, hi), whole
-
     def reach_segmented(self, first, spans: _Spans | None, row):
         """`reach` paired with `forward_whole_run` from one `_positions_bounds` scan on per-position decode
-        spans (`spans.lo is None`, row 4045), avoiding a duplicate span-ref scan."""
+        spans (`spans.lo is None`), avoiding a duplicate span-ref scan."""
         if spans is not None and spans.lo is None:
             lo, hi, full_lo, full_hi = self._positions_bounds(first, spans, row)
 
@@ -1939,10 +1875,8 @@ class _Program[T: (Tiles, BackwardTiles)]:
         of them: a causal call's, from its diagonal to its first tile holding padding rows, and a padded full
         call's, before its first tile holding padding rows, none where the block holds padding keys; None
         for a spans call, whose whole tiles need not run unbroken, and for a full call of whole tiles, every
-        tile whole (ET-SEGS-h100: the run its own segment, 2% slower a full launch at width 64, 7% faster a
-        causal one at Qwen3-8B's). A padded full call's edge tiles take their mask by its run's segments,
-        never chosen at run time: Mosaic GPU's layout inference found no layout for that choice in an RTX
-        5090's (sm120) one-warpgroup fused backward over 333 keys (row 14034); paired holders keep theirs
+        tile whole. Padded full-call edge tiles take their mask via segments rather than runtime selection
+        (which can fail layout inference on single-warpgroup fused backwards); paired holders keep theirs
         (`attention_mosaic_fused._walked_run`). A full call's whole tiles a prefix of its readers, `(None,
         end)` (`segmented`'s two segments, its masked body traced once; `end` 0 where the block holds padding
         keys); a causal call's whose query tiles hold no padding rows to its last reader, `(start, None)`."""
@@ -1958,8 +1892,8 @@ class _Program[T: (Tiles, BackwardTiles)]:
 
     def forward_whole_run(self, first, spans: _Spans | None) -> tuple[jax.Array | None, jax.Array] | None:
         """The key tiles `[0, whole_end)` a causal inference forward/dQ query block from `first` sees whole
-        (`reach`), one unbroken run for `segmented` (rows 10790, 4839); per-position decode interior runs
-        come from `reach_segmented`."""
+        (`reach`), one unbroken run for `segmented`; per-position decode interior runs come from
+        `reach_segmented`."""
         if spans is not None or not self.causal:
             return None
         return None, self.seen_whole(first, self.walked(first))
@@ -2037,17 +1971,12 @@ def _coords(family: mosaic.Family, spans: _Spans | None, row, first, k_first, sh
     query_axis, key_axis = (1, 0) if keys_first else (0, 1)
 
     def places(start, axis: int) -> jax.Array:
-        # A tile's places along `axis` from a row's or a column's vector broadcast: each element's index its
-        # lane's base and an immediate. An iota of the whole tile computes each column's from its place (a
-        # remainder by the tile's width, seven instructions at 192), chains LLVM hoists out of the walk and
-        # ptxas holds across it (the held-term census: 45-127 such integers live at the peak, D64's 64 x 192
-        # forward spilling 344 bytes, D128's training 64 x 64 72); a row's needs no remainder.
+        # Broadcast 1D coordinates along `axis` rather than using a 2D iota whose remainder chains LLVM
+        # hoists across the loop, inflating register pressure.
         return lax.broadcast_in_dim(start + family.iota((shape[axis],), 0), shape, (axis,))
 
-    # Each one's places a vector broadcast where the step reads them (a row's keys first, a column's queries
-    # first); a tile otherwise (Mosaic GPU keeps an unread vector's iota without its layout, which its
-    # inference cannot place, row 2977), and the queries' keys first (a query's column vector beside the
-    # tile finds no layout).
+    # Broadcast 1D coordinates only where read (Mosaic GPU layout inference cannot place an unread vector
+    # iota) and not for keys-first query vectors.
     queries_read, keys_read = read
     if q_pos is None:
         q_pos = (places(first, query_axis) if queries_read and not keys_first
@@ -2078,10 +2007,8 @@ def _coords(family: mosaic.Family, spans: _Spans | None, row, first, k_first, sh
                                                                     shape[query_axis], keys_first=keys_first)
     ids = None
     if query_ids is not None and spans.key_ids is not None:
-        # The keys' ids read where the step reads them, their first key tied to the step's queries
-        # (`lax.optimization_barrier`): a walk of resident keys (queries first) read them loop-invariant, and
-        # its compile held them, a register a column a thread, over every step (row 12844: a packed d256
-        # backward at a thread's every register spilled).
+        # Tie `k_first` to `first` via `lax.optimization_barrier` so resident-key walks read key ids inside
+        # each step instead of hoisting them across the loop and increasing register pressure.
         at, _ = lax.optimization_barrier((k_first, first))
         ids = query_ids, of_keys(spans.key_ids.at[row, pl.ds(at, shape[key_axis])])
     return algebra.Coords(q_pos, k_pos, bounds, ids, draw, keys_first=keys_first, tile_keys=tile_keys,
@@ -2092,8 +2019,7 @@ def _query_bounds(family: mosaic.Family, spans: _Spans, row, first, count: int, 
                   ) -> tuple[tuple, jax.Array | None]:
     """A query block's intervals (one vector of bounds a call's run, `_spans_of`) and its ids, read from the
     spans' arrays: what `_coords` reads a step, which a walk reads once before its loop where its steps
-    share its queries (every load in the loop waits its global latency, ET-DECPROF2-h100: a decode step's
-    walk stalled on its long scoreboard ten times its barrier's)."""
+    share its queries, avoiding repeated global loads inside the loop."""
     rows = pl.ds(first, count)
     of_queries = family.columns_of if keys_first else family.rows_of
 
@@ -2114,14 +2040,14 @@ def _rows(family: mosaic.Family, ref, row, head, first, count: int):
 
 def head_flat(family: mosaic.Family, dtype, width: int) -> bool:
     """Sub-32-bit TPU arrays whose width divides the TPU lane unit (`column_unit`, 128 lanes), bitcast
-    to `[B, S, H * D]` with zero XLA transpose on both v5e and v6e (row 10683)."""
+    to `[B, S, H * D]` with zero XLA transpose on both v5e and v6e."""
     return (family.copies_tiled_rows and jnp.dtype(dtype).itemsize < 4 and width > 0
             and width % family.column_unit(dtype) == 0)
 
 
 def head_first(family: mosaic.Family, dtype, width: int | None = None) -> bool:
     """Sub-32-bit TPU arrays outside `head_flat` (`width % column_unit != 0`), transposed to
-    `[B, H, S, D]` so axis 2 avoids `(2, 1)` bf16 subtile packing (row 10683)."""
+    `[B, H, S, D]` so axis 2 avoids `(2, 1)` bf16 subtile packing."""
     return (family.copies_tiled_rows and jnp.dtype(dtype).itemsize < 4
             and (width is None or not head_flat(family, dtype, width)))
 
@@ -2163,7 +2089,7 @@ def _views_of(family: mosaic.Family, refs: dict, row, head, *, heads: int | None
 
 def powered_in_kernel(family: mosaic.Family, dtype, *, has_query_mod: bool = False,
                       parts: int = 1) -> bool:
-    """Whether consumers apply `spec.prescale` in-kernel in their query stage (rows 5272, 11789)."""
+    """Whether consumers apply `spec.prescale` in-kernel in their query stage."""
     return has_query_mod or (parts == 1 and jnp.dtype(dtype).itemsize == 2 and family.fixes_up
                              and not family.places_on_role)
 
@@ -2172,10 +2098,9 @@ class BlockPlan(NamedTuple):
     """A forward's one plan of its output hook and value columns (`forward_block_plan`), which its pricing,
     allocation and emission read alike: the hook split past the launch, the block's `out_dtype`, the hook
     held in the kernel, and that hook's program at its launch's `tile` where it acts one entry at a time
-    (`entrywise_hook`). The epilogue replays it a chunk of columns at a time (`sliced`). `traced` the
-    held hook's program as its launch traced
-    it once at `tile` (`output_program`), entrywise or not, which a whole-width epilogue replays (`whole`)
-    rather than trace the hook again (train 1444's review)."""
+    (`entrywise_hook`). The epilogue replays it a chunk of columns at a time (`sliced`). `traced` is the
+    held hook's program traced once at `tile` (`output_program`), replayed by whole-width epilogues (`whole`)
+    without retracing."""
     split: bool
     out_dtype: Any
     output_hook: bool
@@ -2190,11 +2115,11 @@ class BlockPlan(NamedTuple):
 
     def sliced(self) -> Callable | None:
         """Its held hook's program replayed on any block of its tile's columns (`programs.on_tile`), None
-        where
-        it holds none."""
+        where it holds none."""
         if self.program is None or self.tile is None:
             return None
-        return _replaying(self.program, self.tile)
+        closed, tile = self.program, self.tile
+        return lambda out, *params: on_tile(closed.jaxpr, closed.consts, tile, out.shape, out, *params)[0]
 
     def whole(self, hook: Callable) -> Callable:
         """Its held `hook` as its launch traced it, its program replayed on an output of its whole tile; the
@@ -2221,12 +2146,12 @@ class BlockPlan(NamedTuple):
 
 
 def finishes_whole(family: mosaic.Family, rows: int, value_width: int) -> bool:
-    """Whether an epilogue finishes its sums whole: each tile within 64 registers a thread (row 5272)."""
+    """Whether an epilogue finishes its sums whole: each tile within 64 registers a thread."""
     return value_width <= 128 if scopes_products(family) else rows * value_width <= 64 * 128
 
 
 def output_stage_swizzle(family: mosaic.Family, value_width: int, out_dtype) -> int | None:
-    """64B swizzle width for wide (>128) 16-bit register forwards (`stores.staged_columns`, row 5272)."""
+    """64B swizzle width for wide (>128) 16-bit register forwards (`stores.staged_columns`)."""
     swizzle = swizzling.SWIZZLE_BYTES // 2
     itemsize = jnp.dtype(out_dtype).itemsize
     if (value_width <= 128 or not family.budgets_registers or not family.adds_through_shared
@@ -2239,7 +2164,7 @@ def output_stage_swizzle(family: mosaic.Family, value_width: int, out_dtype) -> 
 def forward_block_plan(total_v: int, columns: int | None, out_dtype, *, has_output_mod: bool,
                        training: bool, output: tuple | None = None, rows: int | None = None,
                        program: jax_core.Jaxpr | None = None) -> BlockPlan:
-    """A forward's one plan of its output hook and value columns (row 9542): a non-pointwise output hook on a
+    """A forward's one plan of its output hook and value columns: a non-pointwise output hook on a
     blocked inference walk splits to XLA (`split=True`, fp32 blocks); a pointwise hook (`_acts_by_entry` at
     the whole `(rows, total_v)` tile, not a block's columns) runs in-kernel on each block in `out_dtype`."""
     blocked = value_columns(total_v, columns) < total_v
@@ -2301,54 +2226,60 @@ def output_program(hook: Callable | None, kinds: tuple[Kind, ...], dtypes: tuple
                    tile: tuple[int, int]):
     """An output hook's program at a `tile` of fp32 output and its parameters' tiles (a head's a scalar),
     traced once for a launch's every reading of it (`approximate`, `forward_block_plan`); None where it
-    traces at none of this tile. A hook a cache may hold (`tuning.holdable`) held by its identity
-    (`_Identity`), tile and the context a kernel is chosen in (`fusion.choice_context`: its numerics
-    among it), so a hook traced under one run's numerics is never replayed under another's (train 1375's
-    F4); a program that captures an array of JAX's (a tracer of its caller's trace or a device array, a
-    value an ordinary default object holds, `Box(bias)`) never held (`_captures_array`, trains 1427's and
-    1444's reviews); any other traced each call."""
+    traces at none of this tile. A holdable hook (`tuning.holdable`) is cached by identity (`_Identity`),
+    tile, and `fusion.choice_context` (including active numerics), never caching programs that capture a JAX
+    array or tracer (`_captures_array`)."""
     if hook is None or not callable(hook):
         return None
-    # Within a call (`tuning.one_call`), one program a hook's source, tile and trace context: its pricing and
-    # its emission take a prepared hook (`tuning.Prepared`) apart, one wrapper each, its dtypes each as it
-    # names them. Not the held program's whole key (`fusion.choice_context`): a compile's refusal between
-    # the call's pricing and its emission moves its snapshot, and the call's one program would be two.
-    source = hook.source if isinstance(hook, tuning.Prepared) else hook
+    # Within `tuning.one_call`, key by hook source and trace inputs rather than the full `choice_context` so
+    # a compile refusal between pricing and emission does not split one call's program into two.
     named = tuple(jnp.dtype(dtype).name for dtype in dtypes)
-    return tuning.once_a_call(source, ("output_program", kinds, named, tile),
-                              lambda: _held_program(hook, kinds, dtypes, tile))
+
+    def trace():
+        params = [jax.ShapeDtypeStruct(() if kind is Kind.HEAD else tile, kept)
+                  for kind, kept in zip(kinds, dtypes, strict=True)]
+        with contextlib.suppress(TypeError, ValueError):
+            # Fresh lambda keys JAX's tracing cache by identity rather than callable equality.
+            return jax.make_jaxpr(lambda *values: hook(*values))(
+                jax.ShapeDtypeStruct(tile, jnp.float32), *params)
+        return None
+
+    return held_hook_program(hook, ("output_program", kinds, named, tile), trace)
 
 
-def _held_program(hook: Callable, kinds: tuple[Kind, ...], dtypes: tuple[str, ...], tile: tuple[int, int]):
-    """`output_program`'s program of `hook` apart from a launch: held by its identity where a cache may hold
-    it, else traced each call."""
+def held_hook_program(hook: Callable, key: tuple, make: Callable, *,
+                      store: collections.OrderedDict | None = None, cap: int | None = None,
+                      extract: Callable | None = None):
+    """Cache a traced hook program within `tuning.one_call` and, where `tuning.holdable(hook)` and it
+    captures no JAX array or tracer (`_captures_array`), across calls by identity and `choice_context`."""
     from dew.algebra import fusion
 
-    if not tuning.holdable(hook):
-        # A closure or callable object may reach an array its caller's trace made: traced here, held by none.
-        return _traced_output(hook, kinds, dtypes, tile)
-    try:
-        identity = _Identity(hook)
-    except TypeError:
-        return _traced_output(hook, kinds, dtypes, tile)
+    source = hook.source if isinstance(hook, tuning.Prepared) else hook
+    cache = _ENTRYWISE if store is None else store
+    limit = ENTRYWISE_HELD if cap is None else cap
 
-    def made():
-        program = _traced_output(hook, kinds, dtypes, tile)
-        if program is not None and _captures_array(program.jaxpr, program.consts):
-            raise _Captured(program)
-        return program
+    def resolve():
+        if not tuning.holdable(hook):
+            # A closure or callable may reach an array its caller's trace made: never held across calls.
+            return make()
+        try:
+            identity = _Identity(hook)
+        except TypeError:
+            return make()
 
-    try:
-        return _cache.holding(_ENTRYWISE, (identity, kinds, dtypes, tile, fusion.choice_context()), made,
-                              ENTRYWISE_HELD)
-    except _Captured as captured:
-        return captured.program
+        def made():
+            built = make()
+            program = built if extract is None else extract(built)
+            if program is not None and _captures_array(program.jaxpr, program.consts):
+                raise _Captured(built)
+            return built
 
+        try:
+            return _cache.holding(cache, (identity, key, fusion.choice_context()), made, limit)
+        except _Captured as captured:
+            return captured.program
 
-def _deferred(eqn) -> bool:
-    """Whether an equation holds a rule its program does not materialize: a custom derivative's (a callable
-    parameter, `custom_vjp`'s `bwd` and `fwd_jaxpr_thunk`, `custom_jvp`'s `jvp_jaxpr_fun`)."""
-    return "custom" in eqn.primitive.name and any(callable(value) for value in eqn.params.values())
+    return tuning.once_a_call(source, key, resolve)
 
 
 class _Captured(Exception):
@@ -2361,10 +2292,8 @@ class _Captured(Exception):
 
 
 def _captures_array(jaxpr: jax_core.Jaxpr, consts) -> bool:
-    """Whether a program's constants, or a literal it or a program it nests reads or returns, hold an array
-    of JAX's (a tracer of its caller's trace, or a concrete device array, `Box(bias)`'s), or a rule it
-    defers may (`_deferred`): a held program so would keep it resident, or alive past its trace, until
-    evicted (train 1444's reviews)."""
+    """Whether a program's constants, literals, or unmaterialized custom-derivative rules hold a JAX array or
+    tracer, which a cached entry would otherwise keep alive past its trace."""
     def held(value) -> bool:
         return isinstance(value, jax.Array | Tracer)
 
@@ -2373,10 +2302,8 @@ def _captures_array(jaxpr: jax_core.Jaxpr, consts) -> bool:
     for eqn in jaxpr.eqns:
         if any(isinstance(atom, jax_core.Literal) and held(atom.val) for atom in eqn.invars):
             return True
-        if _deferred(eqn):
-            # A custom derivative's rules traced only when differentiated (`custom_vjp`'s `bwd`, its
-            # forward's thunk) may close over an array no materialized program shows: never held (train
-            # 1444's re-review).
+        if "custom" in eqn.primitive.name and any(callable(value) for value in eqn.params.values()):
+            # Deferred custom-derivative rules (`custom_vjp`/`custom_jvp`) may close over arrays.
             return True
         for nested in jax_core.jaxprs_in_params(eqn.params):
             if _captures_array(nested, nested.consts):
@@ -2386,9 +2313,8 @@ def _captures_array(jaxpr: jax_core.Jaxpr, consts) -> bool:
 
 class _Identity:
     """A hook as a cache's key by its identity, held weakly (`_cache.Same` holds its value alive): equal to
-    another of the same live hook alone, never by the hook's own equality (two frozen dataclass hooks whose
-    fields compare alike compute apart, train 1379's K-F5), and a dead hook's key equal to none, so its
-    entry, its place taken by another, is never read."""
+    another of the same live hook alone, never by value equality (two equal-field dataclasses may compute
+    differently), and a dead hook's key compares equal to nothing."""
 
     __slots__ = ("_hash", "_hook")
 
@@ -2410,31 +2336,6 @@ ENTRYWISE_HELD = 256
 identity (`_Identity`), the least recently read dropped first."""
 
 
-def _traced_output(hook: Callable, kinds: tuple[Kind, ...], dtypes: tuple[str, ...], tile: tuple[int, int]):
-    """`output_program` of `hook`, traced at `tile`: None where it traces at none of it."""
-    params = [jax.ShapeDtypeStruct(() if kind is Kind.HEAD else tile, kept)
-              for kind, kept in zip(kinds, dtypes, strict=True)]
-    with contextlib.suppress(TypeError, ValueError):  # a hook of another tile's shape traces at none of this
-        # A fresh function, which JAX's tracing cache keys by identity: it keys a callable by equality.
-        return jax.make_jaxpr(lambda *values: hook(*values))(jax.ShapeDtypeStruct(tile, jnp.float32), *params)
-    return None
-
-
-def _replaying(closed, tile: tuple[int, int]) -> Callable:
-    """An entrywise program at `tile` replayed on any block of its columns (`programs.on_tile`)."""
-    def replay(out, *params):
-        return on_tile(closed.jaxpr, closed.consts, tile, out.shape, out, *params)[0]
-
-    return replay
-
-
-def _aval(var) -> ShapedArray:
-    """A traced value's abstract value, an array's (every value an output hook's program makes)."""
-    aval = var.aval
-    assert isinstance(aval, ShapedArray), aval
-    return aval
-
-
 def _scalar_literals(atoms) -> bool:
     """Whether every literal among `atoms` is a scalar."""
     return all(np.ndim(atom.val) == 0 for atom in atoms if isinstance(atom, jax_core.Literal))
@@ -2451,8 +2352,7 @@ def _acts_by_entry(jaxpr: jax_core.Jaxpr, tile: tuple[int, int]) -> bool:
         return False
     for eqn in jaxpr.eqns:
         if not _scalar_literals(eqn.invars):
-            # A literal array (a closed-over bias the tracer folded in): read whole, not by place, where a
-            # chunk's replay takes a block of its columns (train 1427's review).
+            # A folded array literal is read whole rather than per column block.
             return False
         shapes = [tuple(getattr(var.aval, "shape", ())) for var in (*eqn.invars, *eqn.outvars)]
         if any(shape not in ((), tile) for shape in shapes):
@@ -2489,7 +2389,7 @@ the fused backward launch streams the hottest rows before `anchor` and `chosen`.
 
 def streamed_statistics_order(count: int | None = None, *, anchored: bool = True) -> tuple[str, ...]:
     """The first `count` (or all) per-query statistics streamed in priority order, excluding `chosen` when
-    `not anchored` (row 11710)."""
+    `not anchored`."""
     names = (STATISTICS_STREAM_ORDER if anchored
              else tuple(name for name in STATISTICS_STREAM_ORDER if name != "chosen"))
     return names if count is None else names[:count]

@@ -14,7 +14,7 @@ import dataclasses
 import functools
 import gc
 import weakref
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 
 import jax
 import jax.numpy as jnp
@@ -111,7 +111,8 @@ the keys-first one launch holds width 64 alone (its dK, dV and dQ tiles past a c
 128), the shared keys' consumers 128 and wider (each its share of the columns whole swizzled rows)."""
 
 
-def _backward_form(form: str) -> tuple[bool, attention_mosaic.BackwardTiles | None]:
+def _backward_form(form: str, generation_name: str | None = None
+                   ) -> tuple[bool, attention_mosaic.BackwardTiles | None]:
     """The backward form `form` names, `(accurate, config)`: two launches, the dQ launch one consumer's
     beside a producer and the keys-first dK/dV launch two consumers sharing a key block (`FED`), the
     accurate form's at its derivation's tiles (None) or its sums in two column halves where it is
@@ -121,7 +122,7 @@ def _backward_form(form: str) -> tuple[bool, attention_mosaic.BackwardTiles | No
     on `FED`'s (`fused-keys-first`), each consumer
     64 of a slot's 128 queries, or queries first over keys its two consumers share on `FED`'s layout
     (`fused-shared-keys`); or the fast form at its derivation's tiles (`derived`)."""
-    family = INTERPRETED_ON[_INTERPRETED.get()]
+    family = INTERPRETED_ON[generation_name or _INTERPRETED.get()]
     if family != WGMMA:
         # An A100's forms: its own layout's two launches, the accurate and the derived.
         if form in WGMMA_FORMS:
@@ -244,17 +245,18 @@ def _pinned(forward: attention_mosaic.Tiles | None = None,
     return tuning.pinned({op: config for op, config in pins.items() if config is not None})
 
 
-def _check_forward(call: str, dtype, shape, *, natural: bool, interpret: bool, width: int = 128,
-                   value_width: int = 128, tiles: attention_mosaic.Tiles | None = None,
-                   training: template.Kept = template.Kept.NONE, target: targets.GpuTarget | None = None,
-                   drop: bool = False, query_scale: float = 1.0, sinks: bool = False,
-                   rounds: float | None = None):
-    """The forward, or with `training` (what it keeps, `template.Kept`) the training forward's output, over
-    the call form `call` of `shape`,
-    its query and key heads `width` wide and its value heads `value_width`, at `tiles` (the default when
-    None), with `drop` under probability dropout at `DROP_RATE` (`_dropping`), with `sinks` a sink a query
-    head (`template.sinks`, the initial state), its queries drawn times `query_scale` (a power of two,
-    exact), with `rounds` its weights rounded to a quantized model's codes (`template.Hooks.rounds`)."""
+def _where_name(where: targets.GpuTarget | str) -> str:
+    return where.generation if isinstance(where, targets.GpuTarget) else str(where)
+
+
+def _check_forward_each(call: str, dtype, shape,
+                        arms: Sequence[tuple[targets.GpuTarget | str, template.Kept,
+                                             attention_mosaic.Tiles | None]], *,
+                        natural: bool, interpret: bool, width: int = 128, value_width: int = 128,
+                        drop: bool = False, query_scale: float = 1.0, sinks: bool = False,
+                        rounds: float | None = None):
+    """`_check_forward` across one or more `(target, training, tiles)` arms sharing one reference and float64
+    truth per draw."""
     unscaled = _drawn(shape, dtype, width=width, value_width=value_width)
 
     def draw(seed):
@@ -271,23 +273,46 @@ def _check_forward(call: str, dtype, shape, *, natural: bool, interpret: bool, w
                                                           shape[1], value_width))
         return spans, hooks
 
-    where = target or _INTERPRETED.get()
+    arm_keys = [f"{_where_name(where)}-{training.name.lower()}" for where, training, _ in arms]
 
     def ours(query, key, value, dout):
         del dout
         spans, hooks = setup()
-        with _device_at(interpret, where), _pinned(tiles):
-            out = attention_mosaic.forward(query, key, value, spans, hooks, natural=natural,
-                                           residuals=training, interpret=interpret)
-        return out if training is template.Kept.NONE else out[0]
+        results = {}
+        for key_name, (where, training, tiles) in zip(arm_keys, arms, strict=True):
+            with _device_at(interpret, where), _pinned(tiles):
+                out = attention_mosaic.forward(query, key, value, spans, hooks, natural=natural,
+                                               residuals=training, interpret=interpret)
+            results[key_name] = out if training is template.Kept.NONE else out[0]
+        return results[arm_keys[0]] if len(arms) == 1 else results
 
     def reference(query, key, value, dout):
         del dout
         spans, hooks = setup()
-        return template.reference(query, key, value, spans, hooks)
+        ref = template.reference(query, key, value, spans, hooks)
+        return ref if len(arms) == 1 else dict.fromkeys(arm_keys, ref)
+
+    training_tag = arms[0][1].name.lower() if len(arms) == 1 else "+".join(arm_keys)
     assert_as_exact(jax.jit(ours), jax.jit(reference), draw,
-                    f"mosaic {training.name.lower()} forward {call} {jnp.dtype(dtype).name} "
+                    f"mosaic {training_tag} forward {call} {jnp.dtype(dtype).name} "
                     f"natural {natural} widths {width} {value_width} drop {drop}", seeds=SEEDS)
+
+
+def _check_forward(call: str, dtype, shape, *, natural: bool, interpret: bool, width: int = 128,
+                   value_width: int = 128, tiles: attention_mosaic.Tiles | None = None,
+                   training: template.Kept = template.Kept.NONE, target: targets.GpuTarget | None = None,
+                   drop: bool = False, query_scale: float = 1.0, sinks: bool = False,
+                   rounds: float | None = None):
+    """The forward, or with `training` (what it keeps, `template.Kept`) the training forward's output, over
+    the call form `call` of `shape`,
+    its query and key heads `width` wide and its value heads `value_width`, at `tiles` (the default when
+    None), with `drop` under probability dropout at `DROP_RATE` (`_dropping`), with `sinks` a sink a query
+    head (`template.sinks`, the initial state), its queries drawn times `query_scale` (a power of two,
+    exact), with `rounds` its weights rounded to a quantized model's codes (`template.Hooks.rounds`)."""
+    where = target or _INTERPRETED.get()
+    _check_forward_each(call, dtype, shape, ((where, training, tiles),), natural=natural, interpret=interpret,
+                        width=width, value_width=value_width, drop=drop, query_scale=query_scale,
+                        sinks=sinks, rounds=rounds)
 
 
 DROP_RATE = 0.25
@@ -302,22 +327,14 @@ def _dropping(shape) -> template.Hooks:
         jnp.arange(shape[2], dtype=jnp.int32), DROP_RATE))
 
 
-def _check_spans(label: str, spans: template.KeySpans | Callable[[], template.KeySpans], shape, *,
-                 interpret: bool, backward: bool = False, form: str = "default", score: tuple = (),
-                 gate: bool = False, dtype=jnp.bfloat16, natural: bool = False, seeds: int | None = None,
-                 width: int = 64, param_rows: int | None = None, pins: tuple | None = None,
-                 target: targets.GpuTarget | None = None, routed: bool = True,
-                 keys: int | None = None, precision: str | None = None):
-    """The forward, or the backward in the form `form` names (`_backward_form`), over `spans` at `_form_tiles`
-    (64 wide) under the score hooks `score` (`test_attention_triton.score_hooks`, their parameters and
-    initial state drawn with the operands) and with `gate` an output gate (`hooks_for`), draws of `shape`
-    (rows, queries, query and key heads, four and two under a hook) over the spans' keys in `dtype`, heads
-    `width` wide, the forward's logits `natural` or folded. The backward differentiates the queries, keys,
-    values, the hook's parameters and the initial state, over `seeds` draws where given (the site's own,
-    else the template site's); its launches at the forward's and backward's configs `pins` where given
-    (`_pinned`), interpreted for `target` where given (`_device`), the backward the one the route takes
-    where `routed`, else this mainloop's (a TPU core's, which the route's CUDA facts do not read); the native
-    arm alone at `precision` where given (`jax.default_matmul_precision`), the reference at the suite's."""
+def _check_spans_each(label: str, spans: template.KeySpans | Callable[[], template.KeySpans], shape,
+                      arms: Sequence[tuple[targets.GpuTarget | str, str]], *,
+                      interpret: bool, backward: bool = False, score: tuple = (), gate: bool = False,
+                      dtype=jnp.bfloat16, natural: bool = False, seeds: int | None = None, width: int = 64,
+                      param_rows: int | None = None, pins: tuple | None = None, routed: bool = True,
+                      keys: int | None = None, precision: str | None = None):
+    """`_check_spans` over one or more `(target, form)` arms: shares one `Kept.SPLIT` training forward per
+    target family and one reference, float64 truth, and `_gradient_terms` across all arms."""
     rows, queries, heads, _ = shape
     make_spans = spans if callable(spans) else (lambda: spans)
     if keys is not None:
@@ -337,32 +354,44 @@ def _check_spans(label: str, spans: template.KeySpans | Callable[[], template.Ke
         sides = tuple(Side(value, kind) for value, kind in zip(params, kinds, strict=True))
         return template.Hooks(score=Hook(score_mod, sides), initial=initial, output=output.output)
 
-    accurate, config = _backward_form(form)
-    where = target or _INTERPRETED.get()
-    # The forward at the call forms' tiles 64 wide, else at its derivation's (two consumers' hooked sums 128
-    # wide pass their registers, and a hooked training forward's natural walk theirs 64 wide), resolved
-    # before the arm (`_device_at`).
-    pinned = pins or (_form_tiles() if width == 64 and not (backward and score) else None, config)
+    arm_keys = [f"{_where_name(where)}-{form}" if backward else _where_name(where) for where, form in arms]
+    grouped: dict[targets.GpuTarget | str, list[tuple[str, bool, attention_mosaic.Tiles | None,
+                                                      attention_mosaic.BackwardTiles | None]]] = {}
+    for key_name, (where, form) in zip(arm_keys, arms, strict=True):
+        gen_name = where if isinstance(where, str) and where in INTERPRETED_ON else _INTERPRETED.get()
+        accurate, config = _backward_form(form, gen_name)
+        fwd_pin = (pins[0] if pins is not None
+                   else (_form_tiles(gen_name) if width == 64 and not (backward and score) else None))
+        bwd_pin = pins[1] if pins is not None else config
+        grouped.setdefault(where, []).append((key_name, accurate, fwd_pin, bwd_pin))
 
     def ours(query, key, value, dout, params, initial):
         built_spans = make_spans()
         hooks = hooked(params, initial)
         stated = contextlib.nullcontext() if precision is None else jax.default_matmul_precision(precision)
-        with _device_at(interpret, where), _pinned(*pinned), stated:
-            if not backward:
-                return attention_mosaic.forward(query, key, value, built_spans, hooks, natural=natural,
-                                                interpret=interpret)
-            # The backward from this mainloop's own training forward's residuals.
-            residuals = attention_mosaic.forward(query, key, value, built_spans, hooks, natural=natural,
-                                                 residuals=template.Kept.SPLIT, interpret=interpret)[1:]
-            # On the mainloop the route takes it to (`attention_route.backward`): this one's, else the
-            # Pallas-Triton one's where this one's registers hold no tile of it.
-            pulled = attention_route.backward if routed else attention_mosaic.backward
-            grads = pulled(query, key, value, built_spans, hooks, dout, residuals=residuals,
-                           accurate=accurate, interpret=interpret)
-        return grads.query, grads.key, grads.value, floating(grads.score_params, params), grads.initial
+        results = {}
+        for where, entries in grouped.items():
+            with _device_at(interpret, where), stated:
+                if not backward:
+                    for key_name, _, fwd_pin, bwd_pin in entries:
+                        with _pinned(fwd_pin, bwd_pin):
+                            results[key_name] = attention_mosaic.forward(
+                                query, key, value, built_spans, hooks, natural=natural, interpret=interpret)
+                else:
+                    with _pinned(entries[0][2]):
+                        residuals = attention_mosaic.forward(
+                            query, key, value, built_spans, hooks, natural=natural,
+                            residuals=template.Kept.SPLIT, interpret=interpret)[1:]
+                    pulled = attention_route.backward if routed else attention_mosaic.backward
+                    for key_name, accurate, fwd_pin, bwd_pin in entries:
+                        with _pinned(fwd_pin, bwd_pin):
+                            grads = pulled(query, key, value, built_spans, hooks, dout, residuals=residuals,
+                                           accurate=accurate, interpret=interpret)
+                        results[key_name] = (grads.query, grads.key, grads.value,
+                                             floating(grads.score_params, params), grads.initial)
+        return results[arm_keys[0]] if len(arms) == 1 else results
 
-    def reference(query, key, value, dout, params, initial):
+    def reference_one(query, key, value, dout, params, initial):
         built_spans = make_spans()
         if not backward:
             return template.reference(query, key, value, built_spans, hooked(params, initial))
@@ -374,16 +403,44 @@ def _check_spans(label: str, spans: template.KeySpans | Callable[[], template.Ke
         dq, dk, dv, dparams, dinitial = pull(dout)
         return dq, dk, dv, floating(dparams, params), dinitial
 
+    reference = (reference_one if len(arms) == 1
+                 else (lambda *inputs: dict.fromkeys(arm_keys, reference_one(*inputs))))
+    form_tag = arms[0][1] if len(arms) == 1 else "+".join(arm_keys)
     name = (f"mosaic {'backward' if backward else 'forward'} {label} {score}{' gate' if gate else ''} "
-            f"{jnp.dtype(dtype).name}{f' {form}' if backward else ''}{' natural' if natural else ''}")
+            f"{jnp.dtype(dtype).name}{f' {form_tag}' if backward else ''}{' natural' if natural else ''}")
     if seeds is None:
         seeds = (BACKWARD_SEEDS.get((score, jnp.dtype(dtype).name), SEEDS) if backward
                  else ALL_HOOKS_SEEDS if len(score) + gate > 1 else SEEDS)
-    terms = _gradient_terms(make_spans, hooked, score, jax.jit(reference)) if backward else None
+    terms_one = _gradient_terms(make_spans, hooked, score, jax.jit(reference_one)) if backward else None
+    terms = (None if terms_one is None else terms_one if len(arms) == 1
+             else (lambda *inputs: dict.fromkeys(arm_keys, terms_one(*inputs))))
     assert_as_exact(jax.jit(ours), jax.jit(reference), draw, name, seeds=seeds, terms=terms)
 
 
-def _check_hooks(hooks: str, dtype, natural: bool, *, interpret: bool):
+def _check_spans(label: str, spans: template.KeySpans | Callable[[], template.KeySpans], shape, *,
+                 interpret: bool, backward: bool = False, form: str = "default", score: tuple = (),
+                 gate: bool = False, dtype=jnp.bfloat16, natural: bool = False, seeds: int | None = None,
+                 width: int = 64, param_rows: int | None = None, pins: tuple | None = None,
+                 target: targets.GpuTarget | None = None, routed: bool = True,
+                 keys: int | None = None, precision: str | None = None):
+    """The forward, or the backward in the form `form` names (`_backward_form`), over `spans` at `_form_tiles`
+    (64 wide) under the score hooks `score` (`test_attention_triton.score_hooks`, their parameters and
+    initial state drawn with the operands) and with `gate` an output gate (`hooks_for`), draws of `shape`
+    (rows, queries, query and key heads, four and two under a hook) over the spans' keys in `dtype`, heads
+    `width` wide, the forward's logits `natural` or folded. The backward differentiates the queries, keys,
+    values, the hook's parameters and the initial state, over `seeds` draws where given (the site's own,
+    else the template site's); its launches at the forward's and backward's configs `pins` where given
+    (`_pinned`), interpreted for `target` where given (`_device`), the backward the one the route takes
+    where `routed`, else this mainloop's (a TPU core's, which the route's CUDA facts do not read); the native
+    arm alone at `precision` where given (`jax.default_matmul_precision`), the reference at the suite's."""
+    where = target or _INTERPRETED.get()
+    _check_spans_each(label, spans, shape, ((where, form),), interpret=interpret, backward=backward,
+                      score=score, gate=gate, dtype=dtype, natural=natural, seeds=seeds, width=width,
+                      param_rows=param_rows, pins=pins, routed=routed, keys=keys, precision=precision)
+
+
+def _check_hooks(hooks: str, dtype, natural: bool, *, interpret: bool,
+                 generations: Sequence[str] | None = None):
     """The forward under the hooks `FORWARD_HOOKS[hooks]` over the template core's causal packed documents
     under a window (`test_attention_triton`'s hook site): a single hook over both rows, so each kind of
     parameter is read at a second row; several at once interpreted over the first row alone (its three
@@ -393,9 +450,11 @@ def _check_hooks(hooks: str, dtype, natural: bool, *, interpret: bool):
     queries, keys = core_geometry(case)
     score, gate = FORWARD_HOOKS[hooks]
     rows = 1 if interpret and len(score) + gate > 1 else ROWS
-    _check_spans("causal-documents-window", functools.partial(_document_spans, case, queries, keys, rows),
-                 (rows, queries, 4, 2), interpret=interpret, score=score, gate=gate, dtype=dtype,
-                 natural=natural, keys=keys)
+    targets_ = generations or (_INTERPRETED.get(),)
+    _check_spans_each(
+        "causal-documents-window", functools.partial(_document_spans, case, queries, keys, rows),
+        (rows, queries, 4, 2), [(gen, "default") for gen in targets_], interpret=interpret,
+        score=score, gate=gate, dtype=dtype, natural=natural, keys=keys)
 
 
 def _document_spans(case: dict, queries: int, keys: int, rows: int) -> template.KeySpans:
@@ -444,35 +503,96 @@ grow as heads shrink. The H100 site (`_check_hooked_backward`, compiled) keeps t
 and seeds, at full resolution."""
 
 
-def _check_hooked_backward(hooks: str, *, form: str, interpret: bool, width: int = 64, shared: bool = False,
-                           dtype=jnp.bfloat16):
-    """The backward in the form `form` names (`_backward_form`) under the score hook `SCORE_HOOKS[hooks]` over
-    the template core's causal packed documents under a window (`_check_hooks`' site), heads `width` wide, in
-    `dtype`: the gradients of the queries, keys, values, of the hook's parameters and of the initial state.
-    Interpreted, at the hook's own site (`INTERPRETED_HOOK_SITES`, an fp16 call's `INTERPRETED_FP16_SITES`);
-    with `shared` over two rows, the hook's parameters one every row shares."""
+def _check_hooked_backward(hooks: str, *, form: str = "default", interpret: bool, width: int = 64,
+                           shared: bool = False, dtype=jnp.bfloat16,
+                           arms: Sequence[tuple[str, str]] | None = None):
+    """The backward in the form `form` names (or over `arms` of `(generation, form)`) under the score hook
+    `SCORE_HOOKS[hooks]` over the template core's causal packed documents under a window (`_check_hooks`'
+    site), heads `width` wide, in `dtype`: the gradients of the queries, keys, values, of the hook's
+    parameters and of the initial state. Interpreted, at the hook's own site (`INTERPRETED_HOOK_SITES`, an
+    fp16 call's `INTERPRETED_FP16_SITES`); with `shared` over two rows, the hook's parameters one every row
+    shares."""
     case = CASES["causal-documents-window"]
     queries, keys = core_geometry(case)
     sites = INTERPRETED_FP16_SITES if jnp.dtype(dtype) == jnp.float16 else INTERPRETED_HOOK_SITES
     (rows, heads, kv_heads), seeds = sites[hooks] if interpret else ((ROWS, 4, 2), None)
     rows = 2 if shared else rows
-    _check_spans("causal-documents-window", functools.partial(_document_spans, case, queries, keys, rows),
-                 (rows, queries, heads, kv_heads), interpret=interpret, backward=True, form=form,
-                 score=SCORE_HOOKS[hooks], seeds=seeds, width=width, param_rows=1 if shared else None,
-                 dtype=dtype, keys=keys)
+    chosen = arms or ((_INTERPRETED.get(), form),)
+    _check_spans_each(
+        "causal-documents-window", functools.partial(_document_spans, case, queries, keys, rows),
+        (rows, queries, heads, kv_heads), chosen, interpret=interpret, backward=True,
+        score=SCORE_HOOKS[hooks], seeds=seeds, width=width, param_rows=1 if shared else None,
+        dtype=dtype, keys=keys)
 
 
-def _check_call_form(case: str, *, interpret: bool, backward: bool = False, form: str = "default"):
-    """`_check_spans` over the template core's call form `case` (`test_attention_template.CASES`, or its
-    calls over runs, `RUN_CASES`), two query heads a key head, the backward in the form `form` names: over
-    one key head interpreted (a second took the interpreter's accurate backward 7 s a draw more, past the
-    CPU suite's 120 s target at 8 draws, row 2196; the hooked sinks site keeps two), two compiled."""
+def _check_call_form(case: str, *, interpret: bool, backward: bool = False, form: str = "default",
+                     arms: Sequence[tuple[str, str]] | None = None, width: int | None = None):
+    """`_check_spans_each` over the template core's call form `case` (`test_attention_template.CASES`, or its
+    calls over runs, `RUN_CASES`), two query heads a key head, the backward in the form `form` names (or
+    `arms` of `(generation, form)` sharing forward residuals and reference): over one key head interpreted,
+    two compiled."""
     call = CASES[case] if case in CASES else RUN_CASES[case]
     queries, keys = core_geometry(call)
     heads = (2, 1) if interpret else (4, 2)
-    _check_spans(case, lambda: template.spans(queries, keys, ROWS, **arguments(call)),
-                 (ROWS, queries, *heads), interpret=interpret, backward=backward, form=form,
-                 width=FORM_WIDTHS.get(form, 64), keys=keys)
+    chosen = arms or ((_INTERPRETED.get(), form),)
+    resolved_width = width if width is not None else FORM_WIDTHS.get(chosen[0][1], 64)
+    _check_spans_each(case, lambda: template.spans(queries, keys, ROWS, **arguments(call)),
+                      (ROWS, queries, *heads), chosen, interpret=interpret, backward=backward,
+                      width=resolved_width, keys=keys)
+
+def _check_backward_each(call: str, shape, arms: Sequence[tuple[targets.GpuTarget | str, str | None]], *,
+                         interpret: bool, keys: int | None = None, residuals_from=None,
+                         config: attention_mosaic.BackwardTiles | None = None, width: int = 128,
+                         value_width: int | None = None, spans: template.KeySpans | None = None,
+                         drop: bool = False, kept: template.Kept = template.Kept.SPLIT, dtype=jnp.bfloat16):
+    """`_check_backward` over one or more `(target, form)` arms sharing one forward per target and one
+    reference, float64 truth, and `_gradient_terms` across all arms."""
+    keys = shape[1] if keys is None else keys
+    make_spans = ((lambda: template.spans(shape[1], keys, shape[0], **CALLS[call])) if spans is None
+                  else (lambda: spans))
+    draw = _drawn(shape, dtype, width, keys=keys, value_width=value_width)
+    # Another mainloop's forward keeps its split sums (its `residuals` True).
+    trained = (functools.partial(attention_mosaic.forward, residuals=kept) if residuals_from is None
+               else functools.partial(residuals_from, residuals=True))
+    arm_keys = [f"{_where_name(where)}-{form}" for where, form in arms]
+    grouped: dict[targets.GpuTarget | str, list[tuple[str, bool,
+                                                      attention_mosaic.BackwardTiles | None]]] = {}
+    for key_name, (where, form) in zip(arm_keys, arms, strict=True):
+        gen_name = where if isinstance(where, str) and where in INTERPRETED_ON else _INTERPRETED.get()
+        accurate, bwd_pin = (False, config) if form is None else _backward_form(form, gen_name)
+        grouped.setdefault(where, []).append((key_name, accurate, bwd_pin))
+
+    def ours(query, key, value, dout):
+        built_spans = make_spans()
+        hooks = _dropping(shape) if drop else None
+        results = {}
+        for where, entries in grouped.items():
+            with _device_at(interpret, where):
+                residuals = trained(query, key, value, built_spans, hooks, interpret=interpret)[1:]
+                for key_name, accurate, bwd_pin in entries:
+                    with _pinned(backward=bwd_pin):
+                        grads = attention_mosaic.backward(query, key, value, built_spans, hooks, dout,
+                                                          residuals=residuals, accurate=accurate,
+                                                          interpret=interpret)
+                    results[key_name] = (grads.query, grads.key, grads.value)
+        return results[arm_keys[0]] if len(arms) == 1 else results
+
+    def reference_one(query, key, value, dout):
+        built_spans = make_spans()
+        hooks = _dropping(shape) if drop else None
+        _, pull = jax.vjp(lambda q, k, v: template.reference(q, k, v, built_spans, hooks),
+                          query, key, value)
+        return pull(dout)
+
+    reference = (reference_one if len(arms) == 1
+                 else (lambda *inputs: dict.fromkeys(arm_keys, reference_one(*inputs))))
+    terms_one = _gradient_terms(make_spans)
+    terms = (None if terms_one is None else terms_one if len(arms) == 1
+             else (lambda *inputs: dict.fromkeys(arm_keys, terms_one(*inputs))))
+    form_tag = arms[0][1] if len(arms) == 1 else "+".join(arm_keys)
+    assert_as_exact(jax.jit(ours), jax.jit(reference), draw, f"mosaic backward {call} {form_tag} {kept.name}",
+                    seeds=SEEDS, terms=terms)
+
 
 def _check_backward(call: str, shape, *, form: str | None, interpret: bool, keys: int | None = None,
                     residuals_from=None, target: targets.GpuTarget | None = None,
@@ -486,36 +606,10 @@ def _check_backward(call: str, shape, *, form: str | None, interpret: bool, keys
     `template.Kept.OUTPUT`'s output, check 1 then judging D's rounding a term at a time), or
     `residuals_from`'s (another mainloop's `forward`, as the route feeds the Triton mainloop's), with `drop`
     under probability dropout (`_dropping`), on operands of `dtype`."""
-    keys = shape[1] if keys is None else keys
-    make_spans = ((lambda: template.spans(shape[1], keys, shape[0], **CALLS[call])) if spans is None
-                  else (lambda: spans))
-    draw = _drawn(shape, dtype, width, keys=keys, value_width=value_width)
-    accurate, config = (False, config) if form is None else _backward_form(form)
-    # Another mainloop's forward keeps its split sums (its `residuals` True).
-    trained = (functools.partial(attention_mosaic.forward, residuals=kept) if residuals_from is None
-               else functools.partial(residuals_from, residuals=True))
     where = target or _INTERPRETED.get()
-
-    def ours(query, key, value, dout):
-        built_spans = make_spans()
-        hooks = _dropping(shape) if drop else None
-        with _device_at(interpret, where):
-            residuals = trained(query, key, value, built_spans, hooks, interpret=interpret)[1:]
-            with _pinned(backward=config):
-                grads = attention_mosaic.backward(query, key, value, built_spans, hooks, dout,
-                                                  residuals=residuals, accurate=accurate,
-                                                  interpret=interpret)
-        return grads.query, grads.key, grads.value
-
-    def reference(query, key, value, dout):
-        built_spans = make_spans()
-        hooks = _dropping(shape) if drop else None
-        _, pull = jax.vjp(lambda q, k, v: template.reference(q, k, v, built_spans, hooks),
-                          query, key, value)
-        return pull(dout)
-
-    assert_as_exact(jax.jit(ours), jax.jit(reference), draw, f"mosaic backward {call} {form} {kept.name}",
-                    seeds=SEEDS, terms=_gradient_terms(make_spans))
+    _check_backward_each(call, shape, ((where, form),), interpret=interpret, keys=keys,
+                         residuals_from=residuals_from, config=config, width=width, value_width=value_width,
+                         spans=spans, drop=drop, kept=kept, dtype=dtype)
 
 
 def _gradient_terms(spans: template.KeySpans | Callable[[], template.KeySpans],
@@ -538,34 +632,39 @@ def _gradient_terms(spans: template.KeySpans | Callable[[], template.KeySpans],
     # The parameters' terms over every draw, traced once and its static runs compiled (`float64_terms`).
     traced_terms = None if reference is None else functools.partial(float64_terms, reference)
 
-    def terms(query, key, value, dout, *hooks):
+    @jax.jit
+    def _operand_terms(query, key, value, dout, params, initial):
         keep = template.dense(spans() if callable(spans) else spans)[:, None]
-        params, initial = hooks if hooks else ((), None)
         wide = tuple(jnp.asarray(param, jnp.float64) for param in params)
         # Each head's sink, the state's maximum at any row and query (`template.sinks`).
         sinks = None if initial is None else initial.m[0, :, 0]
         modded = None if hooked is None else (lambda raw: template.score_modded(raw, hooked(wide, None)))
-        found = traced_attention_terms(query, key, value, dout, keep, sinks=sinks, score=modded)
+        return tuple(traced_attention_terms(query, key, value, dout, keep, sinks=sinks, score=modded)[1:4])
+
+    def terms(query, key, value, dout, *hooks):
+        params, initial = hooks if hooks else ((), None)
+        found = _operand_terms(query, key, value, dout, params, initial)
         if not params and initial is None:
             # No hook parameter takes a gradient (a softcap's hook has none): the operands' terms alone, the
             # draw's hooks `((), None)` as they are.
-            return (*found[1:4], *hooks)
+            return (*found, *hooks)
         assert traced_terms is not None, "a hooked call's parameters' terms trace its reference"
         with jax.enable_x64(new_val=True):
             _, traced = traced_terms(query, key, value, dout, *hooks)
-        return (*found[1:4], *traced[3:])
+        return (*found, *traced[3:])
 
     return terms
 
 
 @INTERPRETS
-@on_each_family_for("form", ["default", "fused"])
+@pytest.mark.parametrize("arms", [(("sm90", "default"), ("sm90", "fused")), (("sm80", "default"),)],
+                         ids=["sm90-default+fused", "sm80-default"])
 @pytest.mark.parametrize("call", CALLS)
-def test_the_backward_from_the_kept_output_is_on_par_interpreted(call, form):
+def test_the_backward_from_the_kept_output_is_on_par_interpreted(call, arms):
     """The backward from a training forward that keeps its output for D (`template.Kept.OUTPUT`: the inference
     walk's rows, no anchor, `rowsum(dO ⊙ O)` of the rounded output, as FlashAttention's is), in two launches
     and in one: within check 1 of the reference from float64, its D's rounding judged a term at a time."""
-    _check_backward(call, SHAPES["interpreted"], form=form, interpret=True, kept=template.Kept.OUTPUT)
+    _check_backward_each(call, SHAPES["interpreted"], arms, interpret=True, kept=template.Kept.OUTPUT)
 
 
 @INTERPRETS
@@ -598,51 +697,71 @@ def test_a_tpu_cores_forward_and_backward_are_on_par_under_a_score_hooks_paramet
                  routed=False)
 
 
-@ON_EACH_FAMILY
 @INTERPRETS
 @pytest.mark.parametrize("call", [call for call in CALLS if call != "causal"])
 def test_a_dropping_backward_is_on_par_over_every_call_interpreted(call):
     """The default backward of each call that drops, the dropout multipliers an operand of its derived tile
-    cotangents: on par with the reference (check 1). A causal call's is
-    `test_the_backward_is_on_par_dropping_interpreted`'s default form, the same program over the same
-    draws."""
-    _check_backward(call, SHAPES["interpreted"], form="default", interpret=True, drop=True)
+    cotangents: on par with the reference (check 1) on both families sharing one reference and truth."""
+    _check_backward_each(call, SHAPES["interpreted"], [(gen, "default") for gen in INTERPRETED_ON],
+                         interpret=True, drop=True)
 
 
-@ON_EACH_FAMILY
 @INTERPRETS
 @pytest.mark.parametrize(("width", "value_width"), HEAD_WIDTHS)
 def test_the_backward_is_on_par_at_head_widths_interpreted(width, value_width):
     """The backward in its derived form of query heads `width` wide and value heads `value_width` over a
-    causal call, under the interpreter: dK and dV each at its own head width."""
-    _check_backward("causal", SHAPES["interpreted"], form=None, interpret=True, width=width,
-                    value_width=value_width)
+    causal call, under the interpreter on both families: dK and dV each at its own head width."""
+    _check_backward_each("causal", SHAPES["interpreted"], [(gen, None) for gen in INTERPRETED_ON],
+                         interpret=True, width=width, value_width=value_width)
+
+
+@INTERPRETS
+def test_paired_sm80_fused_backward_strips_wide_dq_across_consumers_interpreted():
+    """Paired two-consumer `mma.sync` fused backward at width 128 strips dQ into two 64-column strips
+    (`dq_strip_width`) and sums/adds each strip across both consumers (`CpAsync.added_across`), matching
+    the float64 reference across signed random inputs on both column strips."""
+    with generation.assumed("sm80"):
+        sm80 = generation.gpu_target()
+    pin = attention_mosaic.BackwardTiles(32, 32, 2, 2, fused=True, family="mma.sync")
+    _check_backward("causal", (1, 96, 2, 1), form=None, interpret=True, width=128, value_width=128,
+                    target=sm80, config=pin)
 
 
 @INTERPRETS
 def test_fast_fused_backward_prescales_ordinary_queries_before_launch():
-    """Fast-form fused backward kernels (`_coop_launch` and `_fused_launch`) prescale bf16 queries ahead of
-    launch for ordinary power-of-two prescales in `[MIN_FUSED_PRESCALE, 1)`, leaving zero bf16 multiplies
-    inside the traced Mosaic GPU kernel body while keeping tiny custom scales on the in-kernel path and
-    staying on par with the float64 reference."""
+    """Fast-form fused backward kernels (`attention_dkv_shared` and `attention_dkv_fused`) prescale bf16
+    queries ahead of launch for ordinary power-of-two prescales in `[MIN_FUSED_PRESCALE, 1)`, leaving zero
+    bf16 multiplies inside the traced Mosaic GPU kernel body while keeping tiny custom scales on the
+    in-kernel path, deriving the Hopper dedicated TMA producer (`wgmma`) on shared-keys d256, staying on par
+    with the float64 reference across separate- and shared-key fused launches (including runtime-masked
+    documents), and preserving extreme subnormal-borderline query dK under `accurate=True`."""
     from reference_error import equations
 
     spans = template.spans(4096, 4096, 1, causal=True)
-    for width, scale, expect_inner_bf16_mul in ((256, None, False), (128, None, False),
-                                                (128, 2.0 ** -16, True)):
+    for width, scale, expect_inner_bf16_mul, expected_name in (
+            (256, None, False, "attention_dkv_shared"),
+            (128, None, False, "attention_dkv_fused"),
+            (128, 2.0 ** -16, True, "attention_dkv_fused")):
         q = jax.ShapeDtypeStruct((1, 4096, 16, width), jnp.bfloat16)
         k = jax.ShapeDtypeStruct((1, 4096, 4, width), jnp.bfloat16)
         row = jax.ShapeDtypeStruct((1, 16, 4096), jnp.float32)
         idx = jax.ShapeDtypeStruct((1, 16, 4096), jnp.int32)
         split = template.Split(jax.ShapeDtypeStruct((1, 16, 4096, width), jnp.float32), row, row, row)
         with generation.assumed("sm90"):
+            if width == 256:
+                op, ba = attention_mosaic.bind_backward(
+                    q, k, k, spans, None, q, residuals=(row, row, idx, split), scale=scale, natural=False,
+                    accurate=False)
+                derived = op.derived(ba, generation.gpu_target())
+                assert derived is not None and derived.shared_keys and derived.family == "wgmma", derived
             jaxpr = jax.make_jaxpr(
                 lambda q, k, v, do, r, s=scale: attention_mosaic.backward(
                     q, k, v, spans, None, do, residuals=r, scale=s, accurate=False))(
                 q, k, k, q, (row, row, idx, split)).jaxpr
         kernels = [eqn for eqn in equations(jaxpr)
                    if eqn.primitive.name in ("pallas_call", "core_map", "mpmd_map")]
-        assert kernels, f"expected a Mosaic GPU kernel for width={width}, scale={scale}"
+        names = [kernel.params.get("name", "") for kernel in kernels]
+        assert any(name.startswith(expected_name) for name in names), (width, scale, names)
         bf16_muls = [
             inner for kernel in kernels for inner in equations(kernel.params)
             if inner.primitive.name == "mul" and inner.outvars[0].aval.dtype == jnp.bfloat16
@@ -652,78 +771,194 @@ def test_fast_fused_backward_prescales_ordinary_queries_before_launch():
         sm90 = generation.gpu_target()
     _check_backward("causal", SHAPES["interpreted"], form="fused", interpret=True, width=64,
                     value_width=64, target=sm90)
+    shared_config = attention_mosaic.BackwardTiles(
+        64, 64, 2, 2, fused=True, shared_keys=True, family="wgmma")
+    doc_spans = template.spans(
+        64, 64, 1, segment_ids=jnp.where(jnp.arange(64) < 32, 0, 1)[None, :])
+    _check_backward("causal", (1, 64, 2, 2), form=None, config=shared_config, interpret=True, width=128,
+                    value_width=128, target=sm90)
+    _check_backward("full", (1, 64, 2, 2), form=None, config=shared_config, interpret=True, width=128,
+                    value_width=128, spans=doc_spans, target=sm90)
+    with generation.assumed("sm80"):
+        sm80 = generation.gpu_target()
+    sm80_shared = attention_mosaic.BackwardTiles(
+        64, 64, 1, 2, fused=True, shared_keys=True, family="mma.sync")
+    _check_backward("causal", (1, 64, 2, 2), form=None, config=sm80_shared, interpret=True, width=256,
+                    value_width=256, target=sm80)
+    # Extreme subnormal-borderline query under scale=2^-8: accurate retains exact normal ±2^-124 dK.
+    edge_spans = template.spans(64, 64, 1, causal=False)
+    edge_q = jnp.zeros((1, 64, 1, 64), jnp.bfloat16).at[0, 0, 0, 0].set(jnp.bfloat16(2.0 ** -126))
+    edge_k = jnp.zeros((1, 64, 1, 64), jnp.bfloat16)
+    signs = jnp.where(jnp.arange(64) % 2 == 0, 1.0, -1.0).astype(jnp.bfloat16)
+    edge_v = jnp.zeros((1, 64, 1, 64), jnp.bfloat16).at[0, :, 0, 0].set(signs)
+    edge_do = jnp.zeros((1, 64, 1, 64), jnp.bfloat16).at[0, 0, 0, 0].set(jnp.bfloat16(2.0 ** 16))
+    with generation.assumed(sm90, interpreted=True):
+        edge_res = attention_mosaic.forward(
+            edge_q, edge_k, edge_v, edge_spans, None, scale=2.0 ** -8, residuals=template.Kept.SPLIT,
+            interpret=True)[1:]
+        edge_grads = attention_mosaic.backward(
+            edge_q, edge_k, edge_v, edge_spans, None, edge_do, residuals=edge_res, scale=2.0 ** -8,
+            accurate=True, interpret=True)
+    expected_dk = jnp.where(jnp.arange(64) % 2 == 0, 2.0 ** -124, -(2.0 ** -124)).astype(jnp.float32)
+    assert jnp.allclose(edge_grads.key[0, :, 0, 0].astype(jnp.float32), expected_dk, rtol=0.0, atol=0.0)
 
 
-DROPPING_FORWARDS = [(call, training, jnp.bfloat16) for call in CALLS
-                     for training in (template.Kept.NONE, template.Kept.SPLIT)]
-DROPPING_FORWARDS += [("causal", training, jnp.float16)
-                      for training in (template.Kept.NONE, template.Kept.SPLIT)]
-"""The dropping forward's cases: each call form, plain and training, over bf16; over fp16 a causal call's,
-whose kept weights enter in two parts (`algebra.kept_parts`), the walk bf16's otherwise."""
-
-
-@ON_EACH_FAMILY
 @INTERPRETS
-@pytest.mark.parametrize(("call", "training", "dtype"), DROPPING_FORWARDS,
-                         ids=[f"{call}-{training.name}-{jnp.dtype(dtype).name}"
-                              for call, training, dtype in DROPPING_FORWARDS])
-def test_the_forward_is_on_par_dropping_interpreted(call, training, dtype):
+def test_shared_keys_ring_family_with_register_operands_uses_single_tma_issuer():
+    """A ring family with register operands (`MmaFed` on sm120) must keep one TMA issuer (`share == 0`) for
+    shared-keys resident K/V loads rather than splitting two half-tile TMA copies onto one 1-arrival
+    mbarrier, and match the float64 reference interpreted."""
+    from ring_protocol import programs as ring_programs
+
+    with generation.assumed("sm120"):
+        sm120 = generation.gpu_target()
+    sm120_shared = attention_mosaic.BackwardTiles(
+        32, 64, 2, 2, fused=True, shared_keys=True, family="mma.sync.fed")
+    fed_spans = template.spans(128, 128, 1, causal=True)
+    fed_q = jax.ShapeDtypeStruct((1, 128, 4, 128), jnp.bfloat16)
+    fed_k = jax.ShapeDtypeStruct((1, 128, 2, 128), jnp.bfloat16)
+    fed_row = jax.ShapeDtypeStruct((1, 4, 128), jnp.float32)
+    fed_idx = jax.ShapeDtypeStruct((1, 4, 128), jnp.int32)
+    fed_split = template.Split(jax.ShapeDtypeStruct((1, 4, 128, 128), jnp.float32), fed_row, fed_row, fed_row)
+
+    def fed_backward(query, key, dout, res):
+        with generation.assumed("sm120"), _pinned(backward=sm120_shared):
+            return attention_mosaic.backward(query, key, key, fed_spans, None, dout, residuals=res,
+                                             accurate=False, interpret=False)
+
+    fed_threads, _ = ring_programs(fed_backward, fed_q, fed_k, fed_q, (fed_row, fed_row, fed_idx, fed_split),
+                                   threads=2)
+    load_issuers: dict[object, set[int]] = {}
+    for consumer, events in enumerate(fed_threads):
+        for event in events:
+            if event.kind == "load" and event.argument is not None:
+                load_issuers.setdefault(event.argument, set()).add(consumer)
+    assert load_issuers and all(len(roles) == 1 for roles in load_issuers.values()), load_issuers
+    _check_backward("causal", (1, 64, 2, 2), form=None, config=sm120_shared, interpret=True, width=128,
+                    value_width=128, target=sm120)
+
+
+@INTERPRETS
+def test_one_slot_sm80_fused_backward_refills_streams_before_dq_adds():
+    """Row 15721: one-slot CpAsync fused backwards (`attention_dkv_shared` and `attention_dkv_fused`) release
+    their streamed query/cotangent/statistics slots right after dV and dK so the next step's cp.async refill
+    issues before dQ's global atomic adds, and match the float64 reference interpreted (bf16 and fp16)."""
+    from jax._src.pallas.mosaic_gpu import primitives as mgpu_prims
+    from reference_error import equations
+
+    spans = template.spans(256, 256, 1, causal=False)
+    q = jax.ShapeDtypeStruct((1, 256, 4, 256), jnp.bfloat16)
+    k = jax.ShapeDtypeStruct((1, 256, 2, 256), jnp.bfloat16)
+    row = jax.ShapeDtypeStruct((1, 4, 256), jnp.float32)
+    idx = jax.ShapeDtypeStruct((1, 4, 256), jnp.int32)
+    split = template.Split(jax.ShapeDtypeStruct((1, 4, 256, 256), jnp.float32), row, row, row)
+    configs = (
+        attention_mosaic.BackwardTiles(64, 64, 1, 2, fused=True, shared_keys=True, family="mma.sync"),
+        attention_mosaic.BackwardTiles(32, 32, 1, 2, fused=True, family="mma.sync"),
+    )
+    with generation.assumed("sm80"):
+        sm80 = generation.gpu_target()
+        for tiles in configs:
+            with _pinned(backward=tiles):
+                jaxpr = jax.make_jaxpr(
+                    lambda query, key, dout, res: attention_mosaic.backward(
+                        query, key, key, spans, None, dout, residuals=res, accurate=False,
+                        interpret=False))(q, k, q, (row, row, idx, split)).jaxpr
+            loops = [eqn for eqn in equations(jaxpr)
+                     if eqn.primitive in (jax.lax.scan_p, jax.lax.while_p)]
+            checked = 0
+            for loop in loops:
+                sub = [inner.primitive for inner in equations(loop.params)
+                       if inner.primitive in (mgpu_prims.copy_gmem_to_smem_p, mgpu_prims.atomic_store_p)]
+                if mgpu_prims.copy_gmem_to_smem_p in sub and mgpu_prims.atomic_store_p in sub:
+                    last_copy = len(sub) - 1 - sub[::-1].index(mgpu_prims.copy_gmem_to_smem_p)
+                    first_add = sub.index(mgpu_prims.atomic_store_p)
+                    assert last_copy < first_add, (tiles, sub)
+                    checked += 1
+            assert checked > 0, tiles
+    for tiles in configs:
+        _check_backward("causal", (1, 128, 2, 2), form=None, config=tiles, interpret=True, width=256,
+                        value_width=256, target=sm80)
+    _check_backward("causal", (1, 128, 2, 2), form=None, config=configs[0], interpret=True, width=128,
+                    value_width=128, dtype=jnp.float16, target=sm80)
+
+
+DROPPING_FORWARDS = [(call, jnp.bfloat16) for call in CALLS] + [("causal", jnp.float16)]
+"""The dropping forward's cases: each call form over bf16, and causal over fp16 (whose kept weights enter in
+two parts, `algebra.kept_parts`), checking both families and plain+training walks in one pass."""
+
+
+@INTERPRETS
+@pytest.mark.parametrize(("call", "dtype"), DROPPING_FORWARDS,
+                         ids=[f"{call}-{jnp.dtype(dtype).name}" for call, dtype in DROPPING_FORWARDS])
+def test_the_forward_is_on_par_dropping_interpreted(call, dtype):
     """The forward and the training forward under probability dropout, its draw the reference's bit for bit
     (`template.Draw`), over bf16 or fp16 operands, the kept weights narrowed exact (fp16's in two parts,
     `algebra.kept_parts`) and summed in place, the draw's multiplier the output's (`attention.kept`,
-    `Forward.dropped`), under the interpreter."""
-    _check_forward(call, dtype, SHAPES["interpreted"], natural=False, interpret=True, training=training,
-                   drop=True)
+    `Forward.dropped`), under the interpreter on both families sharing one reference per draw."""
+    arms = [(gen, kept, None) for gen in INTERPRETED_ON
+            for kept in (template.Kept.NONE, template.Kept.SPLIT)]
+    _check_forward_each(call, dtype, SHAPES["interpreted"], arms, natural=False, interpret=True, drop=True)
+
+
+DROPPING_BACKWARD_BATCHES = [
+    ("sm90-bf16", jnp.bfloat16, (("sm90", "default"), ("sm90", "accurate"), ("sm90", "fused"))),
+    ("sm80-bf16", jnp.bfloat16, (("sm80", "default"), ("sm80", "accurate"))),
+    ("fp16", jnp.float16, (("sm90", "derived"), ("sm80", "derived"))),
+]
 
 
 @INTERPRETS
-@on_each_family_for(("form", "dtype"),
-                    [*((form, jnp.bfloat16) for form in (*HOOKED_FORMS, "fused")), ("derived", jnp.float16)],
-                    ids=lambda value: value if isinstance(value, str) else jnp.dtype(value).name)
-def test_the_backward_is_on_par_dropping_interpreted(form, dtype):
+@pytest.mark.parametrize(("dtype", "arms"), [(dtype, arms) for _, dtype, arms in DROPPING_BACKWARD_BATCHES],
+                         ids=[name for name, _, _ in DROPPING_BACKWARD_BATCHES])
+def test_the_backward_is_on_par_dropping_interpreted(dtype, arms):
     """The backward in each form under probability dropout over a causal call, the fast form's one launch
     too (each consumer's tile its own draw), its D the forward's dropped split sums' about the anchor's
     value as its draw keeps it (`attention.anchor_multipliers`), under the interpreter; over fp16 operands at
     its derivation's tiles."""
-    _check_backward("causal", SHAPES["interpreted"], form=form, interpret=True, drop=True, dtype=dtype)
+    _check_backward_each("causal", SHAPES["interpreted"], arms, interpret=True, drop=True, dtype=dtype)
 
 
-@ON_EACH_FAMILY
 @INTERPRETS
 @pytest.mark.parametrize(("dtype", "natural"), [HOOK_FORMS[form] for form in ("bfloat16", "float16-natural")],
                          ids=["bfloat16", "float16-natural"])
 @pytest.mark.parametrize("hooks", FORWARD_HOOKS)
 def test_the_forward_is_on_par_under_every_hook_interpreted(hooks, dtype, natural):
     """The forward under each hook (`FORWARD_HOOKS`) over causal packed documents under a window, under the
-    interpreter: bf16 on the fold and fp16's natural logits (`HOOK_FORMS`' two ends)."""
-    _check_hooks(hooks, dtype, natural, interpret=True)
+    interpreter on both families sharing one reference: bf16 on the fold and fp16's natural logits."""
+    _check_hooks(hooks, dtype, natural, interpret=True, generations=tuple(INTERPRETED_ON))
 
 
-def _keys_first(spans, *, form: str, scale: float):
-    """The two-launch backward's gradients in the form `form` names, interpreted, from this mainloop's own
-    training forward at `scale`, as a function of the queries, keys, values and output cotangent."""
-    accurate, config = _backward_form(form)
+def _keys_first(spans, *, forms: Sequence[str], generation_name: str, scale: float):
+    """The two-launch backward's gradients across `forms` on `generation_name`, interpreted, sharing one
+    training forward's residuals at `scale`."""
+    resolved = [(form, *_backward_form(form, generation_name)) for form in forms]
+    fwd_tiles = _form_tiles(generation_name)
 
     def gradients(query, key, value, dout):
-        with _device(interpret=True), _pinned(_form_tiles(), config):
-            residuals = attention_mosaic.forward(query, key, value, spans, scale=scale,
-                                                 residuals=template.Kept.SPLIT,
-                                                 interpret=True)[1:]
-            grads = attention_mosaic.backward(query, key, value, spans, None, dout, residuals=residuals,
-                                              scale=scale, accurate=accurate, interpret=True)
-        return grads.query, grads.key, grads.value
+        with generation.assumed(generation_name, interpreted=True):
+            with _pinned(fwd_tiles):
+                residuals = attention_mosaic.forward(query, key, value, spans, scale=scale,
+                                                     residuals=template.Kept.SPLIT, interpret=True)[1:]
+            out = {}
+            for form, accurate, config in resolved:
+                with _pinned(fwd_tiles, config):
+                    grads = attention_mosaic.backward(query, key, value, spans, None, dout,
+                                                      residuals=residuals, scale=scale, accurate=accurate,
+                                                      interpret=True)
+                out[form] = (grads.query, grads.key, grads.value)
+        return out
 
     return gradients
 
 
 @INTERPRETS
-@on_each_family_for("form", HOOKED_FORMS)
-def test_the_keys_first_backward_keeps_the_logits_of_keys_the_power_would_flush_interpreted(form):
+@pytest.mark.parametrize("generation_name", list(INTERPRETED_ON))
+def test_the_keys_first_backward_keeps_the_logits_of_keys_the_power_would_flush_interpreted(generation_name):
     """Queries of 2^126 over keys of 2^-126 and 2^-125 in turn, 64 wide at the scale 2^-10: the forward's
     logits are 1/16 and 1/8, where keys taken by the scale's power would fall below bf16's least subnormal
     and flush to zero. The two-launch backward takes the power on its queries, as the forward does, so its
-    gradients are on par (check 1) with the fp32 reference's from float64, over drawn values and
-    cotangents."""
+    gradients are on par (check 1) with the fp32 reference's from float64 in both forms."""
     tokens, width, scale = 64, 64, 2.0 ** -10
     query = jnp.full((1, tokens, 1, width), 2.0 ** 126, jnp.bfloat16)
     key = jnp.where((jnp.arange(tokens) % 2 == 0)[None, :, None, None], 2.0 ** -126, 2.0 ** -125)
@@ -737,10 +972,12 @@ def test_the_keys_first_backward_keeps_the_logits_of_keys_the_power_would_flush_
 
     def reference(query, key, value, dout):
         _, pull = jax.vjp(lambda q, k, v: template.reference(q, k, v, spans, scale=scale), query, key, value)
-        return pull(dout)
+        return dict.fromkeys(HOOKED_FORMS, pull(dout))
 
-    assert_as_exact(jax.jit(_keys_first(spans, form=form, scale=scale)), jax.jit(reference), draw,
-                    f"keys-first backward {form} over keys the power would flush", seeds=SEEDS)
+    assert_as_exact(jax.jit(_keys_first(spans, forms=HOOKED_FORMS, generation_name=generation_name,
+                                        scale=scale)),
+                    jax.jit(reference), draw,
+                    f"keys-first backward {generation_name} over keys the power would flush", seeds=SEEDS)
 
 
 @INTERPRETS
@@ -950,9 +1187,9 @@ def test_a_gpu_no_one_measured_runs_the_tiles_its_facts_give(unseen):
         op, ba = _forward_call(shape, 128, 128, residuals=template.Kept.SPLIT)
         derived = op.derived(ba, target)
         assert derived is not None and op.legal(ba, derived, target)
-    _check_forward("causal", jnp.bfloat16, shape, natural=False, interpret=True, target=target)
-    _check_forward("causal", jnp.bfloat16, shape, natural=False, interpret=True,
-                   training=template.Kept.SPLIT, target=target)
+    _check_forward_each("causal", jnp.bfloat16, shape,
+                        ((target, template.Kept.NONE, None), (target, template.Kept.SPLIT, None)),
+                        natural=False, interpret=True)
     _check_backward("causal", shape, form=None, interpret=True, target=target)
 
 
@@ -963,14 +1200,23 @@ def _walked(cases, forms) -> list[tuple[str, str]]:
             if form not in WGMMA_FORMS or case in WALKED_CASES]
 
 
+CALL_FORM_BATCHES = [
+    ("sm90-two", 64, (("sm90", "default"), ("sm90", "accurate"))),
+    ("sm90-one", 64, (("sm90", "fused"), ("sm90", "fused-pairs"), ("sm90", "fused-keys-first"))),
+    ("sm90-shared", 128, (("sm90", "fused-shared-keys"),)),
+    ("sm80-two", 64, (("sm80", "default"), ("sm80", "accurate"))),
+]
+
+
 @INTERPRETS
-@on_each_family_for(("case", "form"), _walked(WALKED_CASES, BACKWARD_FORMS), ids=str,
-                    mechanisms_elsewhere="case")
-def test_the_backward_is_on_par_over_every_call_form_interpreted(case, form):
+@pytest.mark.parametrize(("width", "arms"), [(w, arms) for _, w, arms in CALL_FORM_BATCHES],
+                         ids=[name for name, _, _ in CALL_FORM_BATCHES])
+@pytest.mark.parametrize("case", WALKED_CASES)
+def test_the_backward_is_on_par_over_every_call_form_interpreted(case, width, arms):
     """The backward over one call form of each mechanism the block map and masks meet (`WALKED_CASES`; every
     other call form combines them) under the interpreter, in each form: the fast form's two launches, each
-    one-launch walk and the accurate form."""
-    _check_call_form(case, interpret=True, backward=True, form=form)
+    one-launch walk and the accurate form, sharing forward residuals and reference per batch."""
+    _check_call_form(case, interpret=True, backward=True, arms=arms, width=width)
 
 
 def block_selected(tokens: int, block: int) -> np.ndarray:
@@ -988,17 +1234,23 @@ def block_selected(tokens: int, block: int) -> np.ndarray:
     return runs
 
 
+BLOCK_SELECTED_BATCHES = [
+    ("sm90-64", 64, (("sm90", "default"), ("sm90", "fused"))),
+    ("sm80-64", 64, (("sm80", "default"),)),
+    ("128", 128, (("sm90", "default"), ("sm80", "default"))),
+]
+
+
 @INTERPRETS
-@on_each_family_for(("width", "form"), [(64, "default"), (128, "default"), (64, "fused")], ids=str)
-def test_a_block_selected_call_holds_check_1_walking_its_selected_tiles_interpreted(width, form):
+@pytest.mark.parametrize(("width", "arms"), [(w, arms) for _, w, arms in BLOCK_SELECTED_BATCHES],
+                         ids=[name for name, _, _ in BLOCK_SELECTED_BATCHES])
+def test_a_block_selected_call_holds_check_1_walking_its_selected_tiles_interpreted(width, arms):
     """A block-selected causal call over 512 tokens (`block_selected`: each query its own block and two
     earlier blocks of 64, others between them unread), forward and backward under the interpreter at the
-    derived tiles, the backward in the form `form` names, on each GPU's family: on par with the reference
-    (check 1), its query blocks' walks stepping the selected tiles alone, each step's tile read through its
-    ranges (`_Program.tile_of`), which a wrong tile would miss."""
+    derived tiles, on each GPU's family: on par with the reference (check 1)."""
     spans = template.spans(512, 512, 1, causal=True, runs=jnp.asarray(block_selected(512, 64)))
-    _check_spans("block-selected", spans, (1, 512, 2, 1), interpret=True, backward=True, width=width,
-                 form=form)
+    _check_spans_each("block-selected", spans, (1, 512, 2, 1), arms, interpret=True, backward=True,
+                      width=width)
 
 
 @INTERPRETS
@@ -1035,19 +1287,27 @@ def test_a_block_mask_prefill_over_fp8_keys_and_values_is_on_par_interpreted():
                     seeds=SEEDS)
 
 
+RUN_BATCHES = [
+    *((case, False, 64, tuple((gen, "default") for gen in INTERPRETED_ON), f"{case}-forward")
+      for case in RUN_CASES),
+    *((case, True, 64, (("sm90", "default"), ("sm90", "accurate")), f"{case}-sm90-two")
+      for case in RUN_CASES if case not in WALKED_CASES),
+    *((case, True, 64, (("sm90", "fused"), ("sm90", "fused-pairs"), ("sm90", "fused-keys-first")),
+       f"{case}-sm90-one")
+      for case in RUN_CASES if case not in WALKED_CASES),
+    *((case, True, 128, (("sm90", "fused-shared-keys"),), f"{case}-sm90-shared")
+      for case in RUN_CASES if case not in WALKED_CASES),
+]
+
+
 @INTERPRETS
-@on_each_family_for(("case", "form"), [(case, form) for case, form in
-                                       _walked(RUN_CASES, ["forward", *BACKWARD_FORMS])
-                                       if form == "forward" or case not in WALKED_CASES],
-                    ids=str, mechanisms_elsewhere="case")
-def test_a_call_over_runs_is_on_par_interpreted(case, form):
+@pytest.mark.parametrize(("case", "backward", "width", "arms"), [b[:4] for b in RUN_BATCHES],
+                         ids=[b[4] for b in RUN_BATCHES])
+def test_a_call_over_runs_is_on_par_interpreted(case, backward, width, arms):
     """A decision row's runs (`test_attention_template.RUN_CASES`), several key intervals a query, under the
     interpreter: each block walks its runs' envelope (`attention.block_map`), each tile masked by the union
-    of its queries' runs (`algebra.seen`), the forward and the backward in each form. The backward over the
-    runs among `WALKED_CASES` is `test_the_backward_is_on_par_over_every_call_form_interpreted`'s, the same
-    program over the same draws."""
-    backward = form != "forward"
-    _check_call_form(case, interpret=True, backward=backward, form=form if backward else "default")
+    of its queries' runs (`algebra.seen`), the forward and the backward in each form."""
+    _check_call_form(case, interpret=True, backward=backward, arms=arms, width=width)
 
 
 @INTERPRETS
@@ -1063,31 +1323,39 @@ def test_an_fp32_forward_walks_its_operands_bf16_parts_interpreted(call, score):
                  precision="default")
 
 
+BACKWARD_BATCHES = [
+    ("sm90-two", 128, (("sm90", "default"), ("sm90", "accurate"))),
+    ("sm90-one", 128, (("sm90", "fused"), ("sm90", "fused-pairs"), ("sm90", "fused-shared-keys"))),
+    ("sm90-keys-first", 64, (("sm90", "fused-keys-first"),)),
+    ("sm80-two", 128, (("sm80", "default"), ("sm80", "accurate"))),
+]
+
+
 @INTERPRETS
-@on_each_family_for("form", BACKWARD_FORMS)
+@pytest.mark.parametrize(("width", "arms"), [(w, arms) for _, w, arms in BACKWARD_BATCHES],
+                         ids=[name for name, _, _ in BACKWARD_BATCHES])
 @pytest.mark.parametrize("call", CALLS)
-def test_the_backward_is_on_par_interpreted(call, form):
-    """The backward in every form under the interpreter, each at its width (`FORM_WIDTHS`)."""
-    _check_backward(call, SHAPES["interpreted"], form=form, interpret=True, width=FORM_WIDTHS.get(form, 128))
+def test_the_backward_is_on_par_interpreted(call, width, arms):
+    """The backward in every form under the interpreter, each at its width (`FORM_WIDTHS`), sharing forward
+    residuals and reference per batch."""
+    _check_backward_each(call, SHAPES["interpreted"], arms, interpret=True, width=width)
 
 
 @INTERPRETS
-@pytest.mark.parametrize(("width", "training"), [(64, template.Kept.NONE), (64, template.Kept.SPLIT),
-                                                 (256, template.Kept.SPLIT)],
-                         ids=["plain", "training", "training-256"])
+@pytest.mark.parametrize(("width", "kept_modes"),
+                         [(64, (template.Kept.NONE, template.Kept.SPLIT)), (256, (template.Kept.SPLIT,))],
+                         ids=["plain+training", "training-256"])
 @pytest.mark.parametrize("call", ["full", "causal"])
-def test_the_forward_on_tcgen05s_chunks_holds_check_1_interpreted(call, training, width):
-    """The forward and the training forward on a B200's tcgen05 chunks (`mosaic_sm100.CHUNKS`: consumers of
-    64 rows, three a program for the forward and two for the training forward, whose registers three do
-    not hold; each product into its scoped tensor memory, the logits read back into registers, the weights
-    staged into the issuer's tile for the values' product; the forward's sums carried in registers, the
-    training forward's split sums kept in tensor memory across its walk), under the interpreter, which models
-    tensor memory, at width 256 too a training call's one launch over every value column: on par with
-    the reference (check 1)."""
-    consumers = 3 if training == template.Kept.NONE else 2
-    tiles = attention_mosaic.Tiles(64, 64, 2, consumers, family="tcgen05.chunks")
-    _check_forward(call, jnp.bfloat16, (1, 192, 2, 1), natural=False, interpret=True, width=width,
-                   value_width=width, tiles=tiles, training=training, target=generation.gpu_target("sm100"))
+def test_the_forward_on_tcgen05s_chunks_holds_check_1_interpreted(call, width, kept_modes):
+    """The forward and the training forward on a B200's tcgen05 chunks (`mosaic_sm100.CHUNKS`), under the
+    interpreter, which models tensor memory, at width 256 too a training call's one launch over every value
+    column: on par with the reference (check 1)."""
+    sm100 = generation.gpu_target("sm100")
+    arms = [(sm100, training, attention_mosaic.Tiles(64, 64, 2, 3 if training == template.Kept.NONE else 2,
+                                                     family="tcgen05.chunks"))
+            for training in kept_modes]
+    _check_forward_each(call, jnp.bfloat16, (1, 192, 2, 1), arms, natural=False, interpret=True, width=width,
+                        value_width=width)
 
 
 @INTERPRETS
@@ -1110,13 +1378,12 @@ is one value a draw, so check 1 takes 128 draws at any head count (270 to 650 s 
 
 
 @INTERPRETS
-@on_each_family_for("form", ["default", "accurate"])
+@pytest.mark.parametrize("generation_name", list(INTERPRETED_ON))
 @pytest.mark.parametrize("hooks", [hooks for hooks in BACKWARD_HOOKS if hooks not in SHARDED_HOOKS])
-def test_the_backward_is_on_par_under_every_score_hook_interpreted(hooks, form):
-    """The backward in both forms under each score hook over causal packed documents under a window, under
-    the interpreter: the gradients of the queries, keys and values, of each hook parameter and of the initial
-    state."""
-    _check_hooked_backward(hooks, form=form, interpret=True)
+def test_the_backward_is_on_par_under_every_score_hook_interpreted(hooks, generation_name):
+    """The backward in both forms (`default`, `accurate`) under each score hook over causal packed documents
+    under a window, under the interpreter, sharing one training forward and reference per family."""
+    _check_hooked_backward(hooks, interpret=True, arms=[(generation_name, form) for form in HOOKED_FORMS])
 
 
 @INTERPRETS
@@ -1138,14 +1405,14 @@ both forms on both families' walks (armada, 11-11)."""
 
 
 @INTERPRETS
-@on_each_family_for("form", ["default", "accurate"])
+@pytest.mark.parametrize("generation_name", list(INTERPRETED_ON))
 @pytest.mark.parametrize("hooks", list(INTERPRETED_FP16_SITES))
-def test_an_fp16_backward_over_packed_documents_under_its_hooks_is_on_par_interpreted(hooks, form):
+def test_an_fp16_backward_over_packed_documents_under_its_hooks_is_on_par_interpreted(hooks, generation_name):
     """An fp16 call's backward in two launches (row 3497) over causal packed documents under a window,
-    without hooks, under a softcap and with sinks, in both forms, under the interpreter: the fp16 route's
-    packed-documents and sinks-softcap calls (`test_attention_route.an_fp16_call_on_an_h100_is_on_par`),
-    whose H100 cells the GPU tier's covering leaves to the CPU (row 5461)."""
-    _check_hooked_backward(hooks, form=form, interpret=True, dtype=jnp.float16)
+    without hooks, under a softcap and with sinks, in both forms, under the interpreter, sharing one training
+    forward and reference per family."""
+    _check_hooked_backward(hooks, interpret=True, dtype=jnp.float16,
+                           arms=[(generation_name, form) for form in HOOKED_FORMS])
 
 
 @ON_EACH_FAMILY
@@ -1166,7 +1433,6 @@ def test_a_forward_kernel_built_for_its_facts_holds_no_calls_arrays_interpreted(
     assert [ref() is None for ref in refs] == [True] * len(refs)
 
 
-@ON_EACH_FAMILY
 @INTERPRETS
 @pytest.mark.parametrize("sinks", [False, True], ids=["plain", "sinks"])
 @pytest.mark.parametrize("call", ["causal", "full"])
@@ -1175,20 +1441,21 @@ def test_a_training_forward_256_wide_past_the_folds_reach_is_on_par_interpreted(
     queries drawn 2^16 times larger) walks again in the natural form, whose launches take a block of the
     value columns each (`Tiles.relaunch_columns`, row 2526: no tile holds its whole sums), with attention
     sinks each block from its own columns of the initial state's sums (row 2671), its output on par
-    (check 1) with the reference's from float64, under the interpreter."""
-    _check_forward(call, jnp.bfloat16, SHAPES["interpreted"], natural=False, interpret=True, width=256,
-                   value_width=256, training=template.Kept.SPLIT, query_scale=2.0 ** 16, sinks=sinks)
+    (check 1) with the reference's from float64 on both families, under the interpreter."""
+    arms = [(gen, template.Kept.SPLIT, None) for gen in INTERPRETED_ON]
+    _check_forward_each(call, jnp.bfloat16, SHAPES["interpreted"], arms, natural=False, interpret=True,
+                        width=256, value_width=256, query_scale=2.0 ** 16, sinks=sinks)
 
 
-@ON_EACH_FAMILY
 @INTERPRETS
 @pytest.mark.parametrize("hooks", ["key-bias", "tile-bias"])
 def test_a_parameter_every_row_shares_takes_each_rows_gradient_interpreted(hooks):
     """A key's or a tile's parameter one for every batch row (`[1, H, ...]`, T5's shared bias): the dK/dV
     programs read it at its shared place (`shared_place`) and write each row's gradient at its own, summed
-    across the rows after (`template.hook_gradient`), every gradient the reference's, under the
-    interpreter."""
-    _check_hooked_backward(hooks, form="default", interpret=True, shared=True)
+    across the rows after (`template.hook_gradient`), every gradient the reference's on both families, under
+    the interpreter."""
+    _check_hooked_backward(hooks, interpret=True, shared=True,
+                           arms=[(gen, "default") for gen in INTERPRETED_ON])
 
 
 @INTERPRETS
@@ -1314,9 +1581,9 @@ def _residuals(shape) -> tuple:
 
 def test_an_fp32_forwards_parts_are_refused_above_the_default_precision():
     """An fp32 inference call's Mosaic forward on an H100 (its operands' bf16 parts, `MosaicForward.parts`)
-    at the default precision is taken, and refused under HIGHEST (row 13498): its parts' products sum in
-    the tensor cores' accumulator, 11.8 to 16.8 times the reference's error there (M-NA-48), which an fp32
-    product above the default precision asks exact (`product.promoted`); another mainloop takes it."""
+    at the default precision is taken, and refused under HIGHEST: its parts' products sum in the tensor cores'
+    accumulator with bf16 rounding, whereas an fp32 product above the default precision asks exact
+    (`product.promoted`), so another mainloop takes it."""
     query = jnp.zeros((1, 128, 2, 64), jnp.float32)
     spans = template.spans(128, 128, 1, causal=True)
     with generation.assumed("sm90"):
@@ -1344,18 +1611,32 @@ def _host_primitives(jaxpr) -> list:
     return found
 
 
+def _unconditional_host_eqns(jaxpr) -> list:
+    """Equations run unconditionally on the host (walking through calls, skipping rare branches/loops and
+    opaque kernel bodies via `programs.bodies`)."""
+    from dew.nn import programs
+
+    found = []
+    for eqn in jaxpr.eqns:
+        found.append(eqn)
+        if eqn.primitive not in (jax.lax.cond_p, jax.lax.while_p):
+            for sub in programs.bodies(eqn):
+                found.extend(_unconditional_host_eqns(sub))
+    return found
+
+
 @pytest.mark.parametrize(("gen", "shape", "residuals", "window", "gated"), [
     ("sm90", (1, 4096, 16, 4, 256), template.Kept.OUTPUT, 256, False),
     ("sm90", (1, 4096, 16, 4, 256), template.Kept.OUTPUT, 256, True),
     ("sm90", (2, 4096, 16, 4, 128), template.Kept.NONE, None, False),
+    ("sm90", (1, 512, 2, 1, 64), template.Kept.OUTPUT, None, False),
     ("sm80", (2, 4096, 16, 4, 128), template.Kept.OUTPUT, None, True),
 ], ids=["sm90-d256-spans-output", "sm90-d256-spans-gated-output", "sm90-d128-causal-none",
-        "sm80-d128-causal-gated-output"])
+        "sm90-small-d64-causal-output", "sm80-d128-causal-gated-output"])
 def test_a_mosaic_forward_emits_no_host_sync_cond_for_scaled_guard(gen, shape, residuals, window, gated):
-    """Row 15740: an inference or `Kept.OUTPUT` Mosaic forward (unhooked or with a pointwise output gate)
-    emits no host-level `lax.cond` for `algebra.may_scale` (and no `lax.while_loop` where the target rewalks
-    in place) when the scaled op can overwrite the common walk's padded outputs in place under a device
-    `active` predicate."""
+    """Row 15740, 15938: an inference or `Kept.OUTPUT` Mosaic forward (unhooked or with a pointwise output
+    gate) emits no host-level `lax.cond` for `algebra.may_scale`, no unconditional full-output `select_n_p`
+    for an inactive scaled rewalk, and no `lax.while_loop` where the target rewalks in place."""
     rows, tokens, heads, kv_heads, width = shape
     spans = template.spans(tokens, tokens, rows, causal=window is None, sliding_window=window)
     q = jax.ShapeDtypeStruct((rows, tokens, heads, width), jnp.bfloat16)
@@ -1368,12 +1649,17 @@ def test_a_mosaic_forward_emits_no_host_sync_cond_for_scaled_guard(gen, shape, r
         return attention_mosaic.forward(query, key, value, spans, hooks, residuals=residuals)
 
     with generation.assumed(gen):
-        in_place_target = generation.gpu_target().launch_seconds is not None
+        target = generation.gpu_target()
+        assert not attention_mosaic.streams(q, target), (gen, shape)
+        in_place_target = target.launch_seconds is not None and tokens >= 4096
         traced = jax.make_jaxpr(forward)(q, k, k, q)
     primitives = _host_primitives(traced.jaxpr)
     assert jax.lax.cond_p not in primitives, (gen, gated, primitives)
-    if in_place_target:
-        assert jax.lax.while_p not in primitives, (gen, gated, primitives)
+    assert (jax.lax.while_p not in primitives) == in_place_target, (gen, shape, gated, primitives)
+    out_selects = [eqn for eqn in _unconditional_host_eqns(traced.jaxpr)
+                   if eqn.primitive is jax.lax.select_n_p
+                   and getattr(eqn.outvars[0].aval, "size", 0) >= rows * tokens * heads * width]
+    assert not out_selects, (gen, shape, out_selects)
 
 
 @INTERPRETS

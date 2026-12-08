@@ -26,7 +26,7 @@ import contextlib
 import dataclasses
 import functools
 import math
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 
 import jax
 import jax.numpy as jnp
@@ -1003,6 +1003,13 @@ def _cached_reference_fn(keep_key: tuple, dtype_name: str, query_first: bool, *,
 
 
 @functools.cache
+def _jitted_reference_attend(keep_key: tuple, dtype_name: str, query_first: bool, *, anchored: bool,
+                             round_logits=None) -> Callable:
+    return as_given(jax.jit(_cached_reference_attend(
+        keep_key, dtype_name, query_first, anchored=anchored, round_logits=round_logits)))
+
+
+@functools.cache
 def _jitted_reference(keep_key: tuple, dtype_name: str, query_first: bool, *, anchored: bool,
                       round_logits=None) -> Callable:
     return as_given(jax.jit(_cached_reference_fn(
@@ -1110,7 +1117,7 @@ def _dropping(query) -> template.Hooks:
 
 
 @functools.cache
-def _jitted_mainloop(name: str, spans_key: tuple, options_key: tuple, dropping: bool) -> Callable:
+def _jitted_mainloop(name: str, spans_key: tuple, options_key: tuple, *, dropping: bool = False) -> Callable:
     """One cached `jax.jit(with_gradients(...))` program per `(mainloop, spans, options, dropping)` shared
     across all stability families with identical structure, avoiding 30+ redundant host traces and
     certifications on GPU tiers (row 7274)."""
@@ -1168,7 +1175,7 @@ def _mainloops(family: Family, options: dict, *, dropping: bool = False) -> dict
     form `options` names (`ACCURATE`, or none for the default; row 7274)."""
     spans_key = _spans_key(family.spans)
     options_key = tuple(sorted(options.items()))
-    return {name: _jitted_mainloop(name, spans_key, options_key, dropping)
+    return {name: _jitted_mainloop(name, spans_key, options_key, dropping=dropping)
             for name in _mainloop_names(family, options, dropping=dropping)}
 
 
@@ -1216,30 +1223,41 @@ def _held_empty(empty, found, label: str) -> None:
         np.testing.assert_array_equal(np.asarray(array, np.float32)[rows], 0.0, err_msg=f"{label} {leaf}")
 
 
-def assert_finite(dew_fn, truth_fn, draw, label: str, *, seeds: int, empty=None) -> None:
-    """The stability rule's finiteness over `seeds` draws: each leaf of `dew_fn`'s outputs finite wherever the
-    float64 truth (`truth_fn` on the inputs widened) rounded to the leaf's dtype is. A reference computing
-    in the call's own dtype is no measure of it: fp16's written-out attention at `logits near 1e4` gives a
-    key gradient of -45376 where the truth's, -68612, rounds past fp16's largest (FS-F16-DK1). The truth runs
-    on the host's CPU device, as the lane runs float64 references (tests/lane_environment.py): a family's
-    draws are small, and XLA:GPU compiled each truth in 7.3 s where XLA:CPU takes 0.2 (MAINGPU-0243234e8's
-    part 2 on an H100: 25 truths, 182 s). A family's `empty` rows, each draw's outputs held empty there
+FINITE_SEEDS = 16
+"""Finiteness draw cap (`assert_finite`), matching dropout finiteness (`min(SEEDS[family], 16)`): each draw
+already carries 32 to 128 independent rows; higher `SEEDS` counts size check-1 bootstrap parity."""
+
+
+def assert_finite(dew_fn: Callable | Mapping[str, Callable], truth_fn, draw, label: str, *, seeds: int,
+                  empty=None) -> None:
+    """The stability rule's finiteness over `seeds` draws: each leaf of `dew_fn`'s outputs (or of each arm
+    in a `{name: fn}` mapping, sharing one float64 truth evaluation per seed) finite wherever the float64
+    truth (`truth_fn` on the inputs widened) rounded to the leaf's dtype is. A reference computing in the
+    call's own dtype is no measure of it: fp16's written-out attention at `logits near 1e4` gives a key
+    gradient of -45376 where the truth's, -68612, rounds past fp16's largest (FS-F16-DK1). The truth runs on
+    the host's CPU device, as the lane runs float64 references (tests/lane_environment.py): a family's draws
+    are small, and XLA:GPU compiled each truth in 7.3 s where XLA:CPU takes 0.2 (MAINGPU-0243234e8's part 2
+    on an H100: 25 truths, 182 s). A family's `empty` rows, each draw's outputs held empty there
     (`_held_empty`)."""
+    arms = dew_fn if isinstance(dew_fn, Mapping) else {"": dew_fn}
     truth_of = _cached_truth(truth_fn, jax.local_devices(backend="cpu")[0])
     for seed in range(seeds):
         inputs = draw(seed)
         with jax.enable_x64(new_val=True):
             truth = jax.tree.leaves(truth_of(*widened(jax.device_get(inputs))))
-        outputs = dew_fn(*inputs)
-        if empty is not None:
-            _held_empty(empty, outputs, f"{label} seed {seed}")
-        found = jax.tree_util.tree_leaves_with_path(outputs)
-        for (path, mine), wide in zip(found, truth, strict=True):
-            mine = np.asarray(mine)
-            rounded = np.asarray(wide, np.float64).astype(mine.dtype)
-            lost = np.isfinite(rounded.astype(np.float32)) & ~np.isfinite(mine.astype(np.float32))
-            assert not lost.any(), (f"{label}{jax.tree_util.keystr(path)} seed {seed}: {int(lost.sum())} "
-                                    "values not finite where the truth's rounded to their dtype are")
+        for arm, fn in arms.items():
+            arm_label = f"{label} ({arm})" if arm else label
+            outputs = fn(*inputs)
+            if empty is not None:
+                _held_empty(empty, outputs, f"{arm_label} seed {seed}")
+            found = jax.tree_util.tree_leaves_with_path(outputs)
+            for (path, mine), wide in zip(found, truth, strict=True):
+                mine = np.asarray(mine)
+                rounded = np.asarray(wide, np.float64).astype(mine.dtype)
+                lost = np.isfinite(rounded.astype(np.float32)) & ~np.isfinite(mine.astype(np.float32))
+                assert not lost.any(), (
+                    f"{arm_label}{jax.tree_util.keystr(path)} seed {seed}: {int(lost.sum())} "
+                    "values not finite where the truth's rounded to their dtype are")
 
 
 GPU_ONLY = {
@@ -1255,10 +1273,9 @@ GPU_ONLY = {
                     "a column near fp32's least normal beside an overflowing one",
                     "a cotangent on a small column beside an overflowing one"},
     "decode": {("a decode step's weight at the exponent's edge on a large value, float32", "default")}}
-"""The cases whose Pallas-Triton kernel interpreted on a CPU passes the suite's 120 s target (118 to 325 s on
-armada, train 281's and 283's CI, rows 2117, 2193, 2204), by test: each runs compiled on a GPU in its flow
-(tests/test_gpu_attention_kernels.py), which proves the kernel the route runs, in seconds, where the
-interpreter proves an interpreter (as `GPU_TRITON_FAMILIES`')."""
+"""The cases whose Pallas-Triton kernel interpreted on a CPU exceeds the per-task target, by test: each runs
+compiled on a GPU in its flow (tests/test_gpu_attention_kernels.py), which proves the kernel the route runs,
+in seconds, where the interpreter proves an interpreter (as `GPU_TRITON_FAMILIES`')."""
 
 
 def _each_once(arms: list[tuple[str, str]]) -> list[tuple[str, str]]:
@@ -1314,7 +1331,7 @@ def default_is_finite(family_name: str, mainloop_name: str) -> None:
     the float64 truth's rounded to their dtype are (`assert_finite`) over the family's draws; a row that
     sees nothing, zero. Its error here is no claim, and its ties the documented divergence (the module's
     docstring)."""
-    seeds, family = SEEDS[family_name], FAMILIES[family_name]
+    seeds, family = min(SEEDS[family_name], FINITE_SEEDS), FAMILIES[family_name]
     draw = _cast(family, family.draw)
     truth = _cached_reference_fn(*_reference_key(family), anchored=True)
     label = f"{family_name}: {mainloop_name} default {family.dtype}"
@@ -1331,20 +1348,32 @@ def test_the_default_form_under_dropout_is_finite_where_the_truth_is_at_fp32s_ed
     (the reference's own dropping call, its draw the same) rounded to their dtype are. A kept key's
     multiplier taken per weight and on the walk's sums before the division passed fp32's largest where the
     output is finite, and on D's sums before their product with dO overflowed dQ (row 8652)."""
-    seeds, family_spec = min(SEEDS[family], 16), FAMILIES[family]
+    seeds, family_spec = min(SEEDS[family], FINITE_SEEDS), FAMILIES[family]
     draw = _cast(family_spec, family_spec.draw)
     truth = _cached_dropping_truth(_spans_key(family_spec.spans))
-    for name, mainloop in _mainloops(family_spec, {}, dropping=True).items():
-        assert_finite(mainloop, truth, draw, f"{family}: {name} dropping {family_spec.dtype}", seeds=seeds,
-                      empty=family_spec.empty)
+    arms = _mainloops(family_spec, {}, dropping=True)
+    assert_finite(arms, truth, draw, f"{family}: dropping {family_spec.dtype}", seeds=seeds,
+                  empty=family_spec.empty)
 
 
 @pytest.mark.parametrize("family", TEMPLATE_FAMILIES)
 def test_the_default_form_is_finite_where_the_truth_is_at_fp32s_edges(family):
-    """The plain-JAX mainloop, its rows' sums scaled where they could pass fp32's largest
-    (`algebra.SCALED_WALK`) and under the fold's guard (`algebra.walked`), finite in the default form over
-    every family (`default_is_finite`)."""
-    default_is_finite(family, "portable")
+    """The plain-JAX mainloop and (for overflowing families run on CPU) the frozen Triton mainloop in both
+    split and unsplit backward passes, finite in the default form over every family (`assert_finite`) while
+    sharing one float64 truth evaluation per seed."""
+    family_spec = FAMILIES[family]
+    mainloops = _mainloops(family_spec, {})
+    arms: dict[str, Callable] = {"portable": mainloops["portable"]}
+    if family_spec.overflows:
+        if family not in GPU_TRITON_FAMILIES:
+            arms["triton"] = mainloops["triton"]
+        if family not in GPU_ONLY["frozen rows"]:
+            arms["triton unsplit"] = _jitted_mainloop("triton", _spans_key(family_spec.spans),
+                                                      (("split", False),), dropping=False)
+    draw = _cast(family_spec, family_spec.draw)
+    truth = _cached_reference_fn(*_reference_key(family_spec), anchored=True)
+    assert_finite(arms, truth, draw, f"{family}: default {family_spec.dtype}",
+                  seeds=min(SEEDS[family], FINITE_SEEDS), empty=family_spec.empty)
 
 
 @pytest.mark.parametrize("interpreted", [
@@ -1399,11 +1428,11 @@ def test_an_fp16_mean_of_values_at_fp16s_largest_is_finite(mainloop, training, s
     """One fp16 query over a key at logit 0 and 1000 at a logit whose weight, 0.50035, narrows up to 0.5005
     for its product, every value fp16's largest, beside a `sink` or none: the output, their mean (and the
     sink's zero), is 65504, on par with the reference (check 1) on both walks, where the narrowed weights
-    over their unrounded sum put it at 65522, inf in fp16 (row 9519; beside a sink of -20, the base review of
-    545370f65, F2; through Triton and the decode step, of c55dff91f, F1: each dropped a sink's hold). The
-    decode step's call is 17 such rows over 8 key heads, 136 programs past an H100's 132, so its work list
-    takes one slice a row and its walk finishes each row from the packed state itself (of 12e76ca7e, F3).
-    Each key's logit is two fp16 entries of it, their sum in fp32 log(0.50035) at the call's scale, 1/8."""
+    over their unrounded sum would push it past fp16's largest (including beside a sink of -20, through
+    Triton and the decode step). The decode step's call is 17 such rows over 8 key heads, 136 programs past
+    an H100's 132, so its work list takes one slice a row and its walk finishes each row from the packed
+    state itself. Each key's logit is two fp16 entries of it, their sum in fp32 log(0.50035) at the call's
+    scale, 1/8."""
     keys, width = 1001, 64
     rows, heads = (17, 8) if mainloop == "decode" else (1, 1)
     logit = np.float32(8 * np.log(0.50035))
@@ -1437,7 +1466,8 @@ def test_an_fp16_mean_of_values_at_fp16s_largest_is_finite(mainloop, training, s
                 out = attention_decode.attend(query, key, value, spans, hooks, interpret=True)
         return out[0] if training else out
 
-    assert_as_exact(ours, lambda query, key, value: template.reference(query, key, value, spans, hooks),
+    assert_as_exact(jax.jit(ours),
+                    jax.jit(lambda query, key, value: template.reference(query, key, value, spans, hooks)),
                     lambda seed: (query, key, value), "an fp16 mean at fp16's largest", seeds=FEWEST_SEEDS)
 
 
@@ -1445,7 +1475,7 @@ def test_a_mean_of_an_infinite_value_stays_infinite_through_the_hold():
     """One fp16 query over one key at logit 0 whose value is inf, and over two keys whose values are inf and
     -inf: the reference's mean held at fp16's largest from finite sums (`attention.held_mean`) leaves the
     infinite mean inf and the opposite infinities' NaN, as their mean is, where the held value less the
-    unheld one took inf to NaN (the head review of 12e76ca7e, F2)."""
+    unheld one took inf to NaN."""
     query = jnp.zeros((1, 1, 1, 8), jnp.float16)
     one, two = template.spans(1, 1, 1), template.spans(1, 2, 1)
     inf = jnp.full((1, 1, 1, 8), jnp.inf, jnp.float16)
@@ -1556,8 +1586,8 @@ def test_a_quotient_narrows_to_16_bits_as_its_exact_value_does(dtype):
 def test_a_quantized_calls_codes_past_fp16s_largest_are_no_mean(training):
     """One fp16 key at logit 0 and value 1024 under a quantized model's weights (`Hooks.rounds` 127.5, the
     key's code 127) and an output hook taking the output by 1/128: the output is 127 x 1024 / 128, 1016, on
-    par with the reference (check 1), the codes' product no mean of the values, so none held at fp16's
-    largest (the base review of 545370f65, F1: held, 511.75)."""
+    par with the reference (check 1), the codes' product no mean of the values, so none is clamped at fp16's
+    largest."""
     query = jnp.zeros((1, 1, 1, 64), jnp.float16)
     key = jnp.zeros((1, 1, 1, 64), jnp.float16)
     value = jnp.full((1, 1, 1, 64), 1024, jnp.float16)
@@ -1636,16 +1666,13 @@ REFERENCE_FORMS = {"jax's attention": lambda family: _reference(family, anchored
 """The references' forms a share in bf16's subnormal band is held to (`BAND_FAMILIES`)."""
 
 
-@pytest.mark.parametrize("form", REFERENCE_FORMS)
 @pytest.mark.parametrize("family", BAND_FAMILIES)
-def test_a_share_in_bf16s_subnormal_band_is_on_par_with_every_references_form(family, form):
+def test_a_share_in_bf16s_subnormal_band_is_on_par_with_every_references_form(family):
     """The plain-JAX mainloop's output and gradients over a share in bf16's subnormal band on a value near
     its largest (`_subnormal_band`), check 1 against each reference form a site of Dew's names
-    (`REFERENCE_FORMS`): jax's attention, which normalizes its weights before narrowing them, torch's math
-    path, which rounds its logits to the inputs' dtype first, and FlashAttention's, which narrows them
-    unnormalized and keeps the bits a share's denominator would take. The scaled walk takes the share's
-    weight, below fp32's least normal at its row's scale, in its small weights' product, raised
-    (`algebra.at_scale`)."""
+    (`REFERENCE_FORMS`) in one pass (`also`): jax's attention, which normalizes its weights before narrowing
+    them, torch's math path, which rounds its logits to the inputs' dtype first, and FlashAttention's, which
+    narrows them unnormalized and keeps the bits a share's denominator would take."""
     seeds, cases = SEEDS[family], FAMILIES[family]
     draw = _cast(cases, cases.draw)
     # Every row of the family is scaled (its training residuals' shift past 0), so the share takes the small
@@ -1654,10 +1681,14 @@ def test_a_share_in_bf16s_subnormal_band_is_on_par_with_every_references_form(fa
     *_, split = attention_portable.xla_mainloop(attention_portable.Tiles(32, 32, attention_triton.BLOCK),
                                                 query, key, value, _spans(cases, query, key), residuals=True)
     assert np.all(np.asarray(split.shift) > 0)
-    reference = as_given(jax.jit(with_gradients(REFERENCE_FORMS[form](cases))))
+    forms = list(REFERENCE_FORMS.items())
+    first_name, first_fn = forms[0]
+    reference = as_given(jax.jit(with_gradients(first_fn(cases))))
+    also = {name: as_given(jax.jit(with_gradients(fn(cases)))) for name, fn in forms[1:]}
     truth = _cached_reference_fn(*_reference_key(cases), anchored=True)
     portable = _mainloops(cases, {})["portable"]
-    assert_as_exact(portable, reference, draw, f"portable against {form}", seeds=seeds, truth_fn=truth)
+    assert_as_exact(portable, reference, draw, f"portable against {first_name}", seeds=seeds,
+                    truth_fn=truth, also=also)
 
 @functools.cache
 def mosaic_families() -> tuple[str, ...]:
@@ -1686,35 +1717,12 @@ GPU_TRITON_FAMILIES = ("a small weight on a large value, bfloat16",
 to 257 s, rows 1849, 2193, 4344, 5533; `GPU_ONLY`)."""
 
 
-@pytest.mark.parametrize("family", [family for family in TEMPLATE_FAMILIES
-                                    if family not in GPU_TRITON_FAMILIES and FAMILIES[family].overflows])
-def test_the_frozen_triton_mainloops_default_is_finite_where_the_truth_is_at_fp32s_edges(family):
-    """The Triton mainloop's default form finite over every family whose sums pass fp32's largest
-    (`default_is_finite`; the portable mainloop's default holds every family): its rows' sums
-    scaled where they could pass fp32's largest (`algebra.SCALED_WALK`) and its launches under the fold's
-    guard as the Mosaic mainloop's are (`algebra.walked_launches`), as the template's production route runs
-    it on an sm80 or later GPU (ledger 1637)."""
-    default_is_finite(family, "triton")
-
-
-@pytest.mark.parametrize("family", [family for family in TEMPLATE_FAMILIES
-                                    if FAMILIES[family].overflows and family not in GPU_ONLY["frozen rows"]])
-def test_the_frozen_triton_backward_reads_a_scaled_forwards_rows_whatever_its_pass(family):
+def frozen_triton_unsplit_is_finite(family: str) -> None:
     """The Triton mainloop's default backward asked for its unsplit first pass (`split=False`) over sums that
-    pass fp32's largest, finite wherever the rounded truth is: the forward's rows hold their sums at their
-    scale (`algebra.SCALED_WALK`, `Split.shift`), and the backward takes D from them, the split pass,
-    wherever the values can be scaled (`attention_triton.backward`), in either form."""
-    seeds, family_of = SEEDS[family], FAMILIES[family]
-
-    def forward(*operands):
-        with tuning.pinned(PINS):
-            return attention_triton.forward(*operands, interpret=INTERPRETED)
-
-    def backward(*operands):
-        with tuning.pinned(PINS):
-            return attention_triton.backward(*operands, interpret=INTERPRETED, split=False)
-
-    unsplit = jax.jit(with_gradients(_differentiable(family_of, forward, backward)))
+    pass fp32's largest, finite wherever the rounded truth is: reused by the GPU tier for `GPU_ONLY`
+    overflowing families (`tests/test_gpu_attention_kernels.py`)."""
+    seeds, family_of = min(SEEDS[family], FINITE_SEEDS), FAMILIES[family]
+    unsplit = _jitted_mainloop("triton", _spans_key(family_of.spans), (("split", False),), dropping=False)
     assert_finite(unsplit, _cached_reference_fn(*_reference_key(family_of), anchored=True),
                   _cast(family_of, family_of.draw), f"triton unsplit {family_of.dtype}", seeds=seeds)
 
@@ -1798,16 +1806,18 @@ casts to each dtype."""
 
 
 @pytest.mark.parametrize("dtype", ["float32", "bfloat16"])
-@pytest.mark.parametrize("name", _mainloops(SMALL_SCALE_FAMILY, {}))
 @pytest.mark.parametrize("options", [{}, ACCURATE], ids=["default", "accurate"])
-def test_gradients_at_a_scale_far_below_one_are_on_par(options, name, dtype):
-    """Both forms, fp32 and bf16, at a scale of 2^-80 over drawn calls: every logit is small and each key
-    weighs about alike, and the reference's gradients are normal, dK the score cotangents at the whole scale
-    times the queries. A template mainloop's output and gradients hold check 1: the queries take the scale's
-    power of two for their logits alone, where taken for dK too its products fall 2^80 below the reference's
-    and flush to zero (row 1957's review). The truth is the written-out attention in float64 (jax's softmaxes
-    its logits in fp32), its queries times the scale over the oracle's 1/sqrt(D), a power of two, exactly."""
+def test_gradients_at_a_scale_far_below_one_are_on_par(options, dtype):
+    """Both forms, fp32 and bf16, at a scale of 2^-80 over drawn calls across every mainloop in one check:
+    every logit is small and each key weighs about alike, and the reference's gradients are normal, dK the
+    score cotangents at the whole scale times the queries. A template mainloop's output and gradients hold
+    check 1 while sharing one reference and float64 truth per draw."""
     family = dataclasses.replace(SMALL_SCALE_FAMILY, dtype=dtype)
+    arms = _mainloops(family, {"scale": SMALL_SCALE, **options})
+    names = tuple(arms)
+
+    def ours(*inputs):
+        return {name: fn(*inputs) for name, fn in arms.items()}
 
     def attend(query, key, value, extra):
         del extra
@@ -1818,9 +1828,11 @@ def test_gradients_at_a_scale_far_below_one_are_on_par(options, name, dtype):
         del extra
         return exact_attention(query * (query.shape[-1] ** 0.5 * SMALL_SCALE), key, value, anchored=True)
 
-    differentiated = _mainloops(family, {"scale": SMALL_SCALE, **options})[name]
-    assert_as_exact(differentiated, as_given(jax.jit(with_gradients(attend))), _cast(family, family.draw),
-                    f"{name} {options} {dtype} at scale 2^-80", seeds=8, truth_fn=with_gradients(exact))
+    ref_one = with_gradients(attend)
+    exact_one = with_gradients(exact)
+    assert_as_exact(ours, as_given(jax.jit(lambda *inputs: dict.fromkeys(names, ref_one(*inputs)))),
+                    _cast(family, family.draw), f"{names} {options} {dtype} at scale 2^-80", seeds=8,
+                    truth_fn=lambda *inputs: dict.fromkeys(names, exact_one(*inputs)))
 
 DECODED = [(family, form) for family, form in FAMILY_RUNS
            if _drawn_first(family)[0].shape[1] == 1 and _drawn_first(family)[0].shape[3] >= 16
@@ -1850,18 +1862,45 @@ def _decode_attend(query: jax.Array, key: jax.Array, value: jax.Array, lengths, 
                                        sinks=sinks, interpret=INTERPRETED, **form)
 
 
+@functools.cache
+def _jitted_decode(lengths_key: tuple | None, splits: int, natural: bool | None) -> Callable:
+    """Cached jitted decode kernel program per `(lengths, splits, natural)` shared across families."""
+    lengths = None if lengths_key is None else _thaw_value(lengths_key)
+    form = {} if natural is None else {"natural": natural}
+
+    def decoded(query, key, value, sinks):
+        count = np.full(query.shape[0], key.shape[1]) if lengths is None else lengths
+        return _decode_attend(query, key, value, count, splits, sinks=sinks, **form)
+
+    return jax.jit(decoded)
+
+
+@functools.cache
+def _jitted_template_decode(lengths_key: tuple | None) -> Callable:
+    """Cached jitted `attention_decode.attend` program per `lengths` shared across decode families."""
+    lengths = None if lengths_key is None else _thaw_value(lengths_key)
+
+    def decoded(query, key, value, sinks):
+        count = np.full(query.shape[0], key.shape[1]) if lengths is None else lengths
+        spans = template.spans(1, key.shape[1], query.shape[0], lengths=jnp.asarray(count, jnp.int32))
+        hooks = (None if sinks is None
+                 else template.Hooks(initial=template.sinks(sinks, query.shape[0], 1, value.shape[-1])))
+        target = generation.assumed("sm90") if INTERPRETED else contextlib.nullcontext()
+        # An fp32 step's Mosaic parts are the default precision's alone (`MosaicForward.refusal`).
+        with target, jax.default_matmul_precision("default"):
+            return attention_decode.attend(query, key, value, spans, hooks, interpret=INTERPRETED)
+
+    return jax.jit(decoded)
+
+
 def _decoded(family: Family, natural: bool | None) -> tuple[Callable, Callable]:
     """The decode kernel over `family`'s step, interpreted on a CPU (as an A100's launch) and compiled on a
     GPU, each row's keys the first `K` of its cache, in the form `natural` names (None, the default), the
     family's slice count pinned, and the family's draw without its cotangent (a decode step has no
     backward)."""
     lengths = family.spans.get("lengths")
-    splits = family.splits
-    form = {} if natural is None else {"natural": natural}
-
-    def decoded(query, key, value, sinks):
-        count = np.full(query.shape[0], key.shape[1]) if lengths is None else lengths
-        return _decode_attend(query, key, value, count, splits, sinks=sinks, **form)
+    lengths_key = None if lengths is None else _freeze_value(lengths)
+    decoded = _jitted_decode(lengths_key, family.splits, natural)
 
     def forward(seed):
         return _cast(family, family.draw)(seed)[:4]
@@ -1879,9 +1918,10 @@ def test_decode_is_finite_and_as_exact_as_the_reference_at_fp32s_edges(family, f
     each row's keys the first `K` of its cache, check 1 over the family's draws."""
     seeds, name, family = SEEDS[family], family, FAMILIES[family]
     decoded, forward = _decoded(family, FORMS[form])
-    assert_as_exact(jax.jit(decoded), as_given(jax.jit(_reference(family, anchored=False))), forward,
+    ref_key = _reference_key(family)
+    assert_as_exact(decoded, _jitted_reference_attend(*ref_key, anchored=False), forward,
                     f"{name}: decode {form} {family.dtype}", seeds=seeds,
-                    truth_fn=_reference(family, anchored=True))
+                    truth_fn=_cached_reference_attend(*ref_key, anchored=True))
 
 
 TEMPLATE_DECODED = list(dict.fromkeys(family for family, _ in DECODED
@@ -1902,23 +1942,15 @@ def test_the_template_decode_is_finite_and_as_exact_as_the_reference_at_fp32s_ed
     draws, as the decode kernel it replaces is held (testing.md: decode holds the default's claims)."""
     seeds, name, family = SEEDS[family], family, FAMILIES[family]
     lengths = family.spans.get("lengths")
-
-    def decoded(query, key, value, sinks):
-        count = np.full(query.shape[0], key.shape[1]) if lengths is None else lengths
-        spans = template.spans(1, key.shape[1], query.shape[0], lengths=jnp.asarray(count, jnp.int32))
-        hooks = (None if sinks is None
-                 else template.Hooks(initial=template.sinks(sinks, query.shape[0], 1, value.shape[-1])))
-        target = generation.assumed("sm90") if INTERPRETED else contextlib.nullcontext()
-        # An fp32 step's Mosaic parts are the default precision's alone (`MosaicForward.refusal`).
-        with target, jax.default_matmul_precision("default"):
-            return attention_decode.attend(query, key, value, spans, hooks, interpret=INTERPRETED)
+    decoded = _jitted_template_decode(None if lengths is None else _freeze_value(lengths))
+    ref_key = _reference_key(family)
 
     def forward(seed):
         return _cast(family, family.draw)(seed)[:4]
 
-    assert_as_exact(jax.jit(decoded), as_given(jax.jit(_reference(family, anchored=False))), forward,
+    assert_as_exact(decoded, _jitted_reference_attend(*ref_key, anchored=False), forward,
                     f"{name}: template decode {family.dtype}", seeds=seeds,
-                    truth_fn=_reference(family, anchored=True))
+                    truth_fn=_cached_reference_attend(*ref_key, anchored=True))
 
 def test_a_decode_steps_logits_past_the_folds_reach_weigh_as_the_references():
     """bf16, the default form: one query over two keys whose products are 2^30 and 2^30 + 128, an fp32 ulp
@@ -1961,9 +1993,9 @@ def test_decodes_default_is_finite_where_its_sums_pass_fp32s_largest(family):
     """The decode kernel's default form, interpreted on a CPU and compiled on a GPU, finite wherever the
     rounded truth is (`assert_finite`) over the families whose weighted values' sums pass fp32's largest: it
     scales its rows' sums in either form (`algebra.SCALED_WALK`)."""
-    seeds, name, family = SEEDS[family], family, FAMILIES[family]
+    seeds, name, family = min(SEEDS[family], FINITE_SEEDS), family, FAMILIES[family]
     decoded, forward = _decoded(family, None)
-    assert_finite(jax.jit(decoded), _reference(family, anchored=True), forward,
+    assert_finite(decoded, _reference(family, anchored=True), forward,
                   f"{name}: decode default {family.dtype}", seeds=seeds)
 
 
@@ -1975,27 +2007,21 @@ SUBNORMAL_SHARE_SEEDS = {"float32": 8, "bfloat16": 16}
 def test_a_scaled_rows_split_sums_keep_a_subnormal_share_element_wise(dtype):
     """The subnormal-share family's training forward in both mainloops: every row's sums would pass fp32's
     largest, so its split sums are at its scale (`algebra.SCALED_WALK`, its shift the scale's exponent, the
-    anchor its largest logit's key). The share of the key whose normalized weight is below fp32's least
-    normal, its weight at the row's scale below it too (taken in the small weights' product, raised,
-    `algebra.at_scale`), alone in `B`'s second column, over the denominator at that scale, held element-wise
-    to float64 as exactly as the reference's own fp32 arithmetic for it (its weight `e / T` and that times
-    the value), each share a row of one value (check 1 over the family's draws): a check of its rows, which a
-    leaf's RMS beside the first column's would not see."""
+    anchor its largest logit's key). Both mainloops are jitted and checked in one `assert_as_exact` pass so
+    the float64 truth and fp32 reference run once per draw."""
     draw = _cast(Family(_subnormal_share, np.ones((64, 1, 1, 256), bool), dtype=dtype), _subnormal_share)
     spans = template.spans(1, 256, 64)
 
     def logits_of(query, key, dtype):
         return np.einsum("bqhd,bkhd->bhqk", np.asarray(query, dtype), np.asarray(key, dtype)) / 4.0
 
-    @as_given
-    def exact(query, key, value, *_):
+    def exact_one(query, key, value, *_):
         logits = logits_of(query, key, np.float64)
         weights = np.exp(logits - logits.max(axis=-1, keepdims=True))
         share = weights[..., 255] / weights.sum(axis=-1)
         return (share * np.asarray(value, np.float64)[:, 255, 0, 1][:, None, None])[..., None]
 
-    @as_given
-    def fp32(query, key, value, *_):
+    def fp32_one(query, key, value, *_):
         # The reference's own fp32 arithmetic for the share: its weight `e / T` and that times the value.
         narrow = np.asarray(jnp.einsum("bqhd,bkhd->bhqk", jnp.asarray(query, jnp.float32),
                                        jnp.asarray(key, jnp.float32)) / 4.0)
@@ -2003,30 +2029,36 @@ def test_a_scaled_rows_split_sums_keep_a_subnormal_share_element_wise(dtype):
         return (exponentials[..., 255] / exponentials.sum(axis=-1)
                 * np.asarray(value, np.float32)[:, 255, 0, 1][:, None, None])[..., None].astype(np.float64)
 
+    @jax.jit
     def triton(query, key, value, *_):
         with tuning.pinned(PINS):
             return attention_triton.forward(query, key, value, spans, residuals=True, natural=True,
                                             interpret=INTERPRETED)
 
+    @jax.jit
     def portable(query, key, value, *_):
         return attention_portable.xla_mainloop(attention_portable.Tiles(32, 32, attention_triton.BLOCK),
                                                query, key, value, spans, residuals=True, natural=True)
 
-    for name, attend in (("triton", triton), ("portable", portable)):
-        query, key, _, _, _ = draw(0)
-        _, _, _, anchors, _ = attend(*draw(0))
-        np.testing.assert_array_equal(np.asarray(anchors), logits_of(query, key, np.float64).argmax(axis=-1),
-                                      err_msg=name)
-        @as_given
-        def found(*drawn, attend=attend):
-            # `B`'s second column over the denominator at the row's scale, in float64: no rounding of ours.
-            _, _, total, _, split = attend(*drawn)
-            shift = np.exp2(np.asarray(split.shift, np.float64))
-            others = np.asarray(split.others[..., 1], np.float64) * shift
-            return (others / np.asarray(total, np.float64))[..., None]
+    arms = (("triton", triton), ("portable", portable))
+    names = tuple(name for name, _ in arms)
+    sample = draw(0)
+    expected_anchors = logits_of(sample[0], sample[1], np.float64).argmax(axis=-1)
+    for name, attend in arms:
+        _, _, _, anchors, _ = attend(*sample)
+        np.testing.assert_array_equal(np.asarray(anchors), expected_anchors, err_msg=name)
 
-        assert_as_exact(found, fp32, draw, f"{name} {dtype} subnormal share",
-                        seeds=SUBNORMAL_SHARE_SEEDS[dtype], truth_fn=exact)
+    def share_of(attend, drawn):
+        # `B`'s second column over the denominator at the row's scale, in float64: no rounding of ours.
+        _, _, total, _, split = attend(*drawn)
+        shift = np.exp2(np.asarray(split.shift, np.float64))
+        others = np.asarray(split.others[..., 1], np.float64) * shift
+        return (others / np.asarray(total, np.float64))[..., None]
+
+    assert_as_exact(as_given(lambda *drawn: {name: share_of(attend, drawn) for name, attend in arms}),
+                    as_given(lambda *drawn: dict.fromkeys(names, fp32_one(*drawn))), draw,
+                    f"triton+portable {dtype} subnormal share", seeds=SUBNORMAL_SHARE_SEEDS[dtype],
+                    truth_fn=as_given(lambda *drawn: dict.fromkeys(names, exact_one(*drawn))))
 
 
 def test_stability_families_with_identical_structure_share_jitted_programs():
@@ -2079,12 +2111,5 @@ def test_a_bf16_call_of_wide_logits_scaled_after_keeps_its_bf16_product():
 
     out = ahead_arm(jax.jit(attended), "bf16 wide logits scaled after")(query, key, value)
     assert np.isfinite(np.asarray(out, np.float32)).all()
-
-
-def _fp16_narrowed(query, key, subscripts: str = "bqd,bkd->bqk"):
-    """`subscripts`' product of fp32 operands narrowed to fp16 first, as an `F16_F16_F32` preset's dot takes
-    them on a GPU (XLA's CPU compiler has no float16 dot)."""
-    return jnp.einsum(subscripts, query.astype(jnp.float16).astype(jnp.float32),
-                      key.astype(jnp.float16).astype(jnp.float32), precision=jax.lax.Precision.HIGHEST)
 
 

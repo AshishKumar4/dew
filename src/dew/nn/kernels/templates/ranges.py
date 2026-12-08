@@ -84,8 +84,8 @@ range of one, each of whose accesses touch (`Emitted.touched`) and whose reads b
 def parities(at: str, start: Bound, stop: Bound) -> tuple[int, ...]:
     """The parities a trip `at` of a range from `start` to `stop` may take (`Place.parity`, its index's): a
     first trip's its start's, a last trip's its stop's less one, a range of one's either, where the count
-    holds that bound; either where it holds none (the review of K01-88: an odd first trip of a range from 0
-    read a buffer no run reads)."""
+    holds that bound; either where it holds none (an odd first trip of a range from 0 read a buffer no run
+    reads)."""
     lo, hi = {"first": (known(start), None), "last": (None, known(stop)),
               "only": (known(start), known(stop))}[at]
     index = lo if lo is not None else None if hi is None else hi - 1

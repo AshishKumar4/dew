@@ -57,7 +57,9 @@ from dew.nn.precision import correctly_rounded_divide
 MIN_FUSED_PRESCALE = 2.0 ** -8
 """Smallest power-of-two `prescale` a fast-form fused launch applies ahead of the kernel
 (`prescaled_queries`): covers standard head-width scales (1/8 at d64/d128, 1/16 at d256, down to 1/256)
-while leaving tiny custom scales on the unscaled-dK path."""
+while leaving tiny custom scales on the unscaled-dK path. Because the cutoff bounds the scale and not
+operand exponents, extreme subnormal-borderline queries (such as `2^-126` under `scale = 2^-8`) flush
+before dK restoration in the fast default; `accurate=True` retains the unscaled dK operand."""
 
 
 def _prepared_rows(peak, total, *, accurate: bool):
@@ -86,15 +88,13 @@ def _launch_backward(query, key, value, dout, peak0, total0, initial_term, maxim
                      query_only: bool = False):
     """`gradients`' launch on this mainloop: D from the forward's split sums, each query's anchor key as the
     first pass chose it. Two launches: the dQ program's sums, their finish (`gradient.dq_finish`) and the
-    dK/dV program under its refined D, whose cotangents sum to 0 where the first pass's do not (a small weight
-    on a large value, bf16: dK's worst row 2.5e1 at the first pass's D, where check 1 allows 1.55e-2), the
-    accurate form's always, and a score hook's parameters', whose gradients need the refined D
-    (`gradient.dq_issued`). The fast form's one launch (`tiles.fused`, a call whose score hook, if any, takes
-    no parameters, an initial state's gradient from the first pass's D): the dK/dV program adding each tile's
-    dQ atomically, under the first pass's D and the forward's denominator, the derived default of such a call
-    (`MosaicBackward.derived`; in deterministic mode a full or causal one's, its adds in turn: 1.05 to 1.4
-    times as fast as two launches, FUSEDFORM-h100; 384 MB of temporaries against 258 at llama-d128 2 x 4096,
-    its dQ fp32); two launches, in a fixed order, otherwise. Returns what `gradients` takes: dQ, the softmax's
+    dK/dV program under its refined D, whose cotangents sum to 0 where the first pass's do not, the accurate
+    form's always, and a score hook's parameters', whose gradients need the refined D (`gradient.dq_issued`).
+    The fast form's one launch (`tiles.fused`, a call whose score hook, if any, takes no parameters, an
+    initial state's gradient from the first pass's D): the dK/dV program adding each tile's dQ atomically,
+    under the first pass's D and the forward's denominator, the derived default of such a call
+    (`MosaicBackward.derived`; in deterministic mode a full or causal one's, its adds in turn); two launches,
+    in a fixed order, otherwise. Returns what `gradients` takes: dQ, the softmax's
     rows, each query's anchor key, the dQ parameters' gradients (`DQ_GRADS`; a head's as per-query sums `[1,
     B, H, 1]`, which `gradients` sums over the batch), then dK, dV and the dK/dV parameters' (`DKV_GRADS`).
     The query arrives the call's own: its logits are those of the query taken by `prescale` (`by_power`) at
@@ -109,8 +109,7 @@ def _launch_backward(query, key, value, dout, peak0, total0, initial_term, maxim
     values = jnp.swapaxes(anchor_value, 1, 2)
     if drop is not None:
         # A dropping call's D from the forward's dropped split sums too, about its anchor's value where its
-        # draw keeps it (`algebra.kept`; its multiplier `split_delta`'s, as the forward's output takes it): no
-        # first pass of its own (row 2252, the centre launch's dropped products recomputed every key tile).
+        # draw keeps it (`algebra.kept`; its multiplier `split_delta`'s, as the forward's output takes it).
         values = kept(values, anchor_multipliers(drop, key_index)[..., None])
     # D's and the anchor's products with dO, summed as the launch's issuer sums dP
     # (`gradient.off_anchor_delta`), the numerators that read the split sums in one product (`together`).
@@ -127,8 +126,8 @@ def _launch_backward(query, key, value, dout, peak0, total0, initial_term, maxim
     program = _Program(family, tiles, steps, min(tiles.stages, steps), spec.keys, spec.form == "causal",
                        spec.queries)
     hooks = Hooks(score=Hook(score_mod, tuple(map(Side, score_params, score_kinds))))
-    # The accurate form's exponentials exact: the hardware's ex2.approx flushes a subnormal weight to zero,
-    # whose product with a large score cotangent the reference keeps (row 2022, ET-SUBFIX2-h100).
+    # The accurate form's exponentials exact: hardware `ex2.approx` flushes subnormal weights to zero,
+    # whose product with a large score cotangent the reference keeps.
     approx_math = not accurate and approximate(hooks, (tiles.block_q, tiles.block_k), value_width,
                                                differentiated=True)
     walk = _Backward(program, spec, accurate, tiles.consumers, interpret, tiles.fused, score_kinds,

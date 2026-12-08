@@ -14,7 +14,6 @@ import functools
 import hypothesis
 import jax
 import jax.numpy as jnp
-import pytest
 from generation_support import INTERPRETS
 from hypothesis import strategies as st
 from reference_error import assert_as_exact
@@ -148,13 +147,20 @@ def _lengths_draw(seed: int):
 
 
 @INTERPRETS
-@pytest.mark.parametrize("slices", [1, 2, 4, 8])
-def test_a_decode_steps_keys_cut_into_any_slice_count_merge_to_its_attention_interpreted(slices):
-    """A decode step's keys cut into `slices` slices a row (`attention_mosaic.forward`'s `splits` at the
+def test_a_decode_steps_keys_cut_into_any_slice_count_merge_to_its_attention_interpreted():
+    """A decode step's keys cut into 1, 2, 4 or 8 slices a row (`attention_mosaic.forward`'s `splits` at the
     decode plan's config, a program a slice), the slices merged after the launch, rows of their own lengths,
     each draw's (`_lengths_draw`): on par with the step walked whole. The lengths an operand, one program
     judges every draw (row 4640: Hypothesis's eight lengths a case, each over eight draws, took the
     eight-slice case 124 s)."""
-    assert_as_exact(functools.partial(_sliced_step, slices=slices), _whole_step, _lengths_draw,
-                    f"decode step cut into {slices} slices", seeds=SEEDS)
+    counts = (1, 2, 4, 8)
+    keys = tuple(f"slices-{count}" for count in counts)
+
+    def ours(query, key, value, lengths):
+        return {f"slices-{count}": _sliced_step(query, key, value, lengths, slices=count) for count in counts}
+
+    def reference(query, key, value, lengths):
+        return dict.fromkeys(keys, _whole_step(query, key, value, lengths))
+
+    assert_as_exact(ours, reference, _lengths_draw, "decode step cut into 1, 2, 4 and 8 slices", seeds=SEEDS)
 

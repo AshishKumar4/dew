@@ -19,9 +19,8 @@ from dew.nn.kernels.templates.attention import (
     gradients,
     key_prologue_taken,
     prologued,
-    prologues_taken,
 )
-from dew.nn.kernels.templates.attention_mosaic import _backward_call, _forward_call
+from dew.nn.kernels.templates.attention_mosaic import _forward_call, bind_backward
 from dew.nn.kernels.templates.attention_mosaic_forward import certified_walk
 from dew.nn.kernels.templates.attention_mosaic_program import BackwardTiles, bundle_of
 from dew.nn.kernels.templates.hooks import NO_HOOK
@@ -73,10 +72,8 @@ def backward_certified(query: jax.Array, key: jax.Array, value: jax.Array, spans
     whether one launch ran or two (`BackwardTiles.fused`). Off in production;
     tests/attention_witness.py holds each gradient to its enclosure from them. A call no config holds raises
     the reason the backward declines it (`MosaicBackward.declined`)."""
-    query, key, hooks = prologues_taken(query, key, hooks)
-    op, args = _backward_call(query, key, value, spans, hooks, dout, residuals, scale=scale, natural=natural,
-                              accurate=accurate, certify=True)
-    ba = op.bind(*args, interpret=interpret)
+    op, ba = bind_backward(query, key, value, spans, hooks, dout, residuals=residuals, interpret=interpret,
+                           scale=scale, natural=natural, accurate=accurate, certify=True)
     target = generation.gpu_target()
     config = op.derived(ba, target)
     if config is None:

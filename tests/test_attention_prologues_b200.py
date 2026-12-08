@@ -3,18 +3,42 @@
 no other GPU's kernels before them, and no cell takes a process of its own again
 (`kernel_compile.compile_mosaic_kernels`; row 12638: one took 127 s beside the H100's cells)."""
 
+import jax
+import jax.numpy as jnp
 import pytest
 from generation_support import COMPILES_ON_CPU
-from test_attention_prologues import PROLOGUES, compiled_spill_free
+from test_attention_prologues import PROLOGUES, hooks
 
-from dew.nn.kernels.templates import attention as template
+from dew.nn.kernels import generation
+from dew.nn.kernels.templates import attention as template, attention_mosaic
 
 
 @COMPILES_ON_CPU
-@pytest.mark.parametrize("prologue", PROLOGUES)
 @pytest.mark.parametrize("kept", [template.Kept.SPLIT, template.Kept.NONE], ids=["training", "inference"])
-def test_a_prologued_forward_compiles_spill_free_at_its_derived_config_on_a_b200(kept, prologue):
+def test_a_prologued_forward_compiles_spill_free_at_its_derived_config_on_a_b200(kept):
     """An attention forward under its query and key prologues over causal tokens at the config its derivation
     gives on a compile-only B200 (16 query heads over 4 key heads, 256 wide, 12,288 tokens): every
-    launch compiled by ptxas spilling nothing (`compiled_spill_free`)."""
-    compiled_spill_free("sm100", (12288, 16, 4, 256), kept, prologue)
+    launch compiled by ptxas spilling nothing (`compile_mosaic_kernels`)."""
+    from fla_gdn_support import KernelCase
+    from kernel_compile import compile_mosaic_kernels, mosaic_failures
+
+    tokens, heads, kv_heads, width = 12288, 16, 4, 256
+    spans = template.spans(tokens, tokens, 1, causal=True)
+    query = jax.ShapeDtypeStruct((1, tokens, heads, width), jnp.bfloat16)
+    key = jax.ShapeDtypeStruct((1, tokens, kv_heads, width), jnp.bfloat16)
+    weight = jax.ShapeDtypeStruct((1, width), jnp.float32)
+
+    def make_case(name: str) -> KernelCase:
+        fn = PROLOGUES[name]
+
+        def forward(query, key, value, query_weight, key_weight):
+            return attention_mosaic.forward(query, key, value, spans,
+                                            hooks(query_weight, key_weight, width, fn), residuals=kept)
+
+        return KernelCase(f"b200 {name} {kept.name.lower()}",
+                          lambda: (forward, (query, key, key, weight, weight)))
+
+    with generation.assumed("sm100"):
+        found = compile_mosaic_kernels([make_case(name) for name in PROLOGUES], "sm100")
+    failed = mosaic_failures(found)
+    assert not failed, "\n".join(failed)

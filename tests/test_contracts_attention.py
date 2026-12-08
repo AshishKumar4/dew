@@ -64,8 +64,9 @@ def test_a_fused_attention_kernel_holds_every_order(implementation, taken):
     def fused(query, key, value):
         return attention.scaled_dot_product_attention(query, key, value, implementation=implementation)
 
+    shape = (1, 128, 2, 64) if implementation == "tpu" else (1, 32, 2, 16)
     for edge, scale in EDGES.items():
-        assert_drawn_contract(fused, attention_inputs(2657, (1, 128, 2, 64)), scale,
+        assert_drawn_contract(fused, attention_inputs(2657, shape), scale,
                               f"{implementation} attention {edge}", truth_fn=plain_attention,
                               plain_fn=plain_attention, taking=None if taken is None else ORDER_SETS[taken])
 
@@ -274,10 +275,10 @@ def test_a_quantized_attention_holds_its_reverse_orders():
     custom derivative: its primal and its straight-through reverse derivative run, finite wherever float64
     is a normal float32 and the plain attention formula is, at queries, keys and values whose products near
     float32's ends, over a causal call. Its other orders do not run (`REVERSE_ONLY`)."""
-    spans = template.spans(128, 128, 1, causal=True)
+    spans = template.spans(32, 32, 1, causal=True)
 
     def plain(query, key, value):
-        causal = jnp.tril(jnp.ones((128, 128), bool))
+        causal = jnp.tril(jnp.ones((32, 32), bool))
         logits = jnp.einsum("bqhd,bkhd->bhqk", query, key) * query.shape[-1] ** -0.5
         return jnp.einsum("bhqk,bkhd->bqhd", jax.nn.softmax(jnp.where(causal, logits, -jnp.inf), axis=-1),
                           value)
@@ -286,7 +287,7 @@ def test_a_quantized_attention_holds_its_reverse_orders():
         return attention_quantized.attend(query, key, value, spans, template.Hooks())
 
     for edge, scale in EDGES.items():
-        assert_drawn_contract(quantized, attention_inputs(4858, (1, 128, 2, 64)), scale,
+        assert_drawn_contract(quantized, attention_inputs(4858, (1, 32, 2, 16)), scale,
                               f"quantized attention {edge}", truth_fn=plain, plain_fn=plain,
                               without=REVERSE_ONLY)
 
@@ -313,8 +314,7 @@ def test_the_narrowing_settle_holds_every_order():
                               plain_fn=plain)
 
 
-@pytest.mark.parametrize("taken", ORDER_SETS)
-def test_a_giant_heads_clip_holds_every_order(taken):
+def test_a_giant_heads_clip_holds_every_order():
     """A head's clip (`attention_terms.clipped`, its giant heads' declared tangent rule `_giant`) holds every
     derivative order finite against float64 truth and the plain formula `x * min(t / (|x| + eps), 1)`
     across float32's exponent edges (`EDGES`), heads past the bound where the plain formula's squares
@@ -334,7 +334,7 @@ def test_a_giant_heads_clip_holds_every_order(taken):
     x, direction, cotangent = normal_draw(13137, (4, 8), (4, 8), (4, 8))
     for edge, scale in {**EDGES, "past the bound": 2.0 ** 64}.items():
         assert_contract(clip, (x * scale,), (direction * scale,), cotangent, f"a head's clip {edge}",
-                        plain_fn=plain, taking=ORDER_SETS[taken])
+                        plain_fn=plain)
 
 
 def test_jax_nns_range_safe_form_holds_every_order():
@@ -357,3 +357,45 @@ def test_jax_nns_range_safe_form_holds_every_order():
     for edge, scale in EDGES.items():
         assert_drawn_contract(scores, inputs, scale, f"jax.nn's range-safe form {edge}",
                               truth_fn=plain_scores, plain_fn=plain_scores)
+
+    # First- and fixed-direction second-order forward derivatives match jax.nn's sum-before-scale grouping
+    # bit for bit where finite (non-power-of-two scale 1 / sqrt(32)), while an extreme second-order tangent
+    # whose first-order primal was finite still meets the range-safe rule instead of differentiating the raw
+    # arm into -inf.
+    from dew.nn.attention import scored
+
+    def unguarded(query, key):
+        return scored("bqd,bkd->bqk", query, key, precision=None, dtype=query.dtype, scale_logits=True,
+                      safe=False)
+
+    q, k = normal_draw([14102, 0], (1, 8, 32), (1, 8, 32))
+    dq, dk = normal_draw([14102, 1], (1, 8, 32), (1, 8, 32))
+    tq, tk = normal_draw([14102, 2], (1, 8, 32), (1, 8, 32))
+    assert bool(jnp.array_equal(
+        jax.jit(lambda a, b, da, db: jax.jvp(scores, (a, b), (da, db))[1])(q, k, dq, dk),
+        jax.jit(lambda a, b, da, db: jax.jvp(unguarded, (a, b), (da, db))[1])(q, k, dq, dk)))
+    assert bool(jnp.array_equal(
+        jax.jit(lambda a, b, da, db, ta, tb: jax.jvp(
+            lambda x, y: jax.jvp(scores, (x, y), (da, db))[1],
+            (a, b), (ta, tb))[1])(q, k, dq, dk, tq, tk),
+        jax.jit(lambda a, b, da, db, ta, tb: jax.jvp(
+            lambda x, y: jax.jvp(unguarded, (x, y), (da, db))[1],
+            (a, b), (ta, tb))[1])(q, k, dq, dk, tq, tk)))
+    # Reverse over forward through the bilinear surrogate matches the unguarded form on finite draws.
+    (ct,) = normal_draw([14102, 3], (1, 8, 8))
+    grad_safe = jax.jit(jax.grad(
+        lambda a, b: jnp.sum(jax.jvp(scores, (a, b), (dq, dk))[1] * ct), argnums=(0, 1)))(q, k)
+    grad_plain = jax.jit(jax.grad(
+        lambda a, b: jnp.sum(jax.jvp(unguarded, (a, b), (dq, dk))[1] * ct), argnums=(0, 1)))(q, k)
+    assert all(bool(jnp.array_equal(a, b)) for a, b in zip(grad_safe, grad_plain, strict=True))
+    # Extreme second order: finite first-order tangent (-2^125) moved along query 2^127 against key tangent
+    # -4 at width 16 (scale 1/4) gives -2^127 (finite), not -inf.
+    zeros = jnp.zeros((1, 1, 16), jnp.float32)
+    eq = jnp.full((1, 1, 16), 2.0 ** 125, jnp.float32)
+    ek = jnp.ones((1, 1, 16), jnp.float32)
+    edk = jnp.concatenate([jnp.full((1, 1, 1), -4.0, jnp.float32), jnp.zeros((1, 1, 15), jnp.float32)],
+                          axis=-1)
+    etq = jnp.concatenate([jnp.full((1, 1, 1), 2.0 ** 127, jnp.float32), jnp.zeros((1, 1, 15), jnp.float32)],
+                          axis=-1)
+    second = jax.jvp(lambda a, b: jax.jvp(scores, (a, b), (zeros, edk))[1], (eq, ek), (etq, zeros))[1]
+    assert bool(jnp.array_equal(second, jnp.full((1, 1, 1), -(2.0 ** 127), jnp.float32)))

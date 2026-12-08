@@ -19,7 +19,6 @@ from attention_oracle import kept, traced_attention_terms
 from reference_error import FEWEST_SEEDS, assert_as_exact, with_gradients
 
 from dew.nn.attention import scaled_dot_product_attention
-from dew.nn.backbones.causal_transformer import CausalTransformer
 from dew.nn.inputs import counted_places
 from dew.nn.kernels import generation
 from dew.nn.kernels.generation import chosen
@@ -29,7 +28,7 @@ from dew.nn.precision import WIDE_CPU_ARITHMETIC
 SEEDS = {'window': 8, 'chunk': 8, 'packed': 8, 'given places': 8, 'gradients': 8, 'shared split': 8,
          'decode': 8, 'holey chunk': 8, 'diagnostic chunk': 8, 'holey window': 16, 'diagnostic window': 16,
          'prefill window': 16, 'padded split': 8}
-"""Check 1's declared seeds for each site of the file, sized by `seeds_for` (on armada and an A100):
+"""Check 1's declared seeds for each site of the file, sized by `seeds_for`:
 the most any of a site's cases took."""
 
 
@@ -47,24 +46,6 @@ def masked(keep, rows=None):
     def dense(q, k, v):
         return on_rows(scaled_dot_product_attention(q, k, v, implementation="reference", mask=mask), rows)
     return dense
-
-
-def model_of(kind: str, **span):
-    """A two-layer decoder whose first layer is `kind`, the local attention kind over `span`."""
-    return CausalTransformer(
-        vocab_size=64, num_layers=2, emb_features=32, num_heads=4, num_kv_heads=2,
-        max_seq_len=24, layer_types=(kind, "full_attention"), kinds={kind: span})
-
-
-def chunked_model(chunk: int):
-    return model_of("chunked_attention", chunk=chunk)
-
-
-def float64_run(model, **call):
-    """`model` in float64 over widened variables, as a function of a draw: the truth of a site that
-    holds two ways of running it to each other."""
-    wide = model.clone(dtype=jnp.float64)
-    return jax.jit(lambda variables, tokens: wide.apply(variables, tokens, **call))
 
 
 def drawn(length, **shape):
@@ -190,9 +171,8 @@ def packed_windowed_bf16_attention_runs_its_band_on_par(without_deterministic_op
     assert_as_exact(band("auto"), band("xla"), draw, "packed windowed band", seeds=FEWEST_SEEDS, terms=terms)
 
 
-@pytest.mark.parametrize("implementation", ["xla", "template"])
 @pytest.mark.parametrize("span", [{"window": 5}, {"chunk": 4}, {"window": 16}, {"chunk": 16}])
-def test_packed_documents_restart_their_windows_and_chunks(span, implementation):
+def test_packed_documents_restart_their_windows_and_chunks(span):
     """Chunks count each document's tokens from its first, as it would alone;
     windows count the tokens inside the document; an invalid slot among them
     counts in neither, as the cache counts them. Padding keys (segment 0 and
@@ -218,20 +198,24 @@ def test_packed_documents_restart_their_windows_and_chunks(span, implementation)
     keep = keep & valid[:, None, :]
     segment_ids = jnp.broadcast_to(segments, (2, length))
     real = (segments != 0) & valid & keep.any(-1)
+    reference = jax.jit(masked(keep, real))
+    draw = drawn(length)
 
-    def band(q, k, v):
-        places = counted_places(segment_ids, jnp.asarray(valid))
-        return on_rows(local_attention(q, k, v, **span, places=places, segment_ids=segment_ids,
-                                       valid=jnp.asarray(valid), implementation=implementation), real)
+    def band_for(implementation: str):
+        def band(q, k, v):
+            places = counted_places(segment_ids, jnp.asarray(valid))
+            return on_rows(local_attention(q, k, v, **span, places=places, segment_ids=segment_ids,
+                                           valid=jnp.asarray(valid), implementation=implementation), real)
+        return jax.jit(band)
 
-    assert_as_exact(jax.jit(band), jax.jit(masked(keep, real)), drawn(length),
-                    f"{implementation} packed {span}", seeds=SEEDS['packed'])
+    for implementation in ("xla", "template"):
+        assert_as_exact(band_for(implementation), reference, draw, f"{implementation} packed {span}",
+                        seeds=SEEDS['packed'])
 
 
-@pytest.mark.parametrize("implementation", ["xla", "template"])
 @pytest.mark.parametrize("given", ["origin", "repeated", "wide", "narrow"])
 @pytest.mark.parametrize("length", [12, 8], ids=["banded", "dense"])
-def test_chunks_count_tokens_from_the_place_a_caller_gives_their_first(given, length, implementation):
+def test_chunks_count_tokens_from_the_place_a_caller_gives_their_first(given, length):
     """A chunk is cut at each token's place counted from the place its
     document's first token is given (`counted_places`): places given from 2
     put the first boundary after two tokens, as a continuation's whole pass
@@ -247,25 +231,28 @@ def test_chunks_count_tokens_from_the_place_a_caller_gives_their_first(given, le
     rows = np.arange(length)
     places = rows + origin if given in ("origin", "wide") else rows
     keep = (rows[None, :] <= rows[:, None]) & (places[:, None] // chunk == places[None, :] // chunk)
+    reference = jax.jit(masked(np.broadcast_to(keep, (2, length, length))))
+    draw = drawn(length)
 
-    def band(q, k, v):
-        if given == "narrow":
-            return local_attention(q, k, v, chunk=chunk, places=jnp.arange(length, dtype=jnp.int8),
-                                   implementation=implementation)
-        positions = (jnp.arange(length) + origin if given in ("origin", "wide")
-                     else jnp.zeros((length,), jnp.int32))
-        places = counted_places(positions=positions)
-        return local_attention(q, k, v, chunk=chunk, places=places, implementation=implementation)
+    def band_for(implementation: str):
+        def band(q, k, v):
+            if given == "narrow":
+                return local_attention(q, k, v, chunk=chunk, places=jnp.arange(length, dtype=jnp.int8),
+                                       implementation=implementation)
+            positions = (jnp.arange(length) + origin if given in ("origin", "wide")
+                         else jnp.zeros((length,), jnp.int32))
+            places = counted_places(positions=positions)
+            return local_attention(q, k, v, chunk=chunk, places=places, implementation=implementation)
+        return jax.jit(band)
 
     with jax.enable_x64(given == "wide"):
-        assert_as_exact(jax.jit(band), jax.jit(masked(np.broadcast_to(keep, (2, length, length)))),
-                        drawn(length), f"{implementation} {given} places over {length}",
-                        seeds=SEEDS['given places'])
+        for implementation in ("xla", "template"):
+            assert_as_exact(band_for(implementation), reference, draw,
+                            f"{implementation} {given} places over {length}", seeds=SEEDS['given places'])
 
 
-@pytest.mark.parametrize("implementation", ["xla", "template"])
 @pytest.mark.parametrize("span", [{"window": 6}, {"chunk": 8}])
-def test_gradients_match_the_dense_masked_kernel(span, implementation):
+def test_gradients_match_the_dense_masked_kernel(span):
     """The band's output and its gradients under a drawn readout, its cotangent, for the query, key and
     value, on par with the dense masked kernel's (check 1)."""
     length = 40
@@ -284,9 +271,12 @@ def test_gradients_match_the_dense_masked_kernel(span, implementation):
     def gradients(fn):
         return jax.jit(with_gradients(fn))
 
-    def band(q, k, v):
-        return local_attention(q, k, v, **span, implementation=implementation)
+    def band_for(implementation: str):
+        def band(q, k, v):
+            return local_attention(q, k, v, **span, implementation=implementation)
+        return gradients(band)
 
-    assert_as_exact(gradients(band),
-                    gradients(masked(np.broadcast_to(keep, (2, length, length)))), draw,
-                    f"{implementation} {span} gradients", seeds=SEEDS['gradients'])
+    reference = gradients(masked(np.broadcast_to(keep, (2, length, length))))
+    for implementation in ("xla", "template"):
+        assert_as_exact(band_for(implementation), reference, draw, f"{implementation} {span} gradients",
+                        seeds=SEEDS['gradients'])
