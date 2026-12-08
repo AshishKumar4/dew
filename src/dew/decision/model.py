@@ -333,8 +333,8 @@ class DecisionModel(HeadedModel):
         from a pass that holds them, the row's where None), and each token whose row `sure` holds sure
         stops there, keeping that pass's state; every other token runs every pass. `sure` maps the option
         logits `[B, Q, K]` to whether each token's row is sure `[B, L]` (a decision task's
-        `dew.decision.task.sure_rows`). Refused for a backbone that loops none of its layers, and where the
-        head pools spans that lie in the context (`DecisionInputs.spans_in_context`) and no `spanned` holds
+        `ConfidenceExit.sure_rows`). Refused for a backbone that loops none of its layers, and where the head
+        pools spans that lie in the context (`DecisionInputs.spans_in_context`) and no `spanned` holds
         them."""
         backbone = self.backbone
         if not isinstance(backbone, Looped) or backbone.loop is None:

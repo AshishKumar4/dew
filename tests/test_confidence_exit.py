@@ -35,7 +35,7 @@ from dew.decision import (
 from dew.decision.head import JointSchemaHead, LabelReadout
 from dew.decision.inputs import DecisionInputs
 from dew.decision.layout import Encoded, SegmentLayout
-from dew.decision.task import PassShape, PassTokens, sure_rows
+from dew.decision.task import PassShape, PassTokens
 from dew.inference.scoring import ScoringServer
 from dew.interop.hf_decoders import translate_config
 from dew.nn.backbones.causal_transformer import CausalTransformer
@@ -240,10 +240,11 @@ def test_a_confidence_exits_rows_stop_apart_and_its_sure_windows_leave_the_later
 
 @attending("xla")
 def test_a_confidence_exits_stopped_pass_traces_once_at_any_threshold():
-    """The stopped pass reads its threshold as an operand (`sure_rows`' bound), so scoring the same rows
-    under two thresholds traces its program once."""
+    """The stopped pass reads its threshold as an operand (`sure_rows`' bound): scoring rows already scored
+    under one threshold traces no program again under another."""
     looped, _ = _tasks("labels", _variables("labels", 0))
     rows = [row for laid in looped.rows(_requests()) for row in laid]
+    looped._pass(rows, confidence_exit=ConfidenceExit(0.61))
     traced = []
 
     def heard(event: str, seconds: float, **fields) -> None:
@@ -253,11 +254,10 @@ def test_a_confidence_exits_stopped_pass_traces_once_at_any_threshold():
 
     jax.monitoring.register_event_duration_secs_listener(heard)
     try:
-        for threshold in (0.6, 0.9):
-            looped._pass(rows, confidence_exit=ConfidenceExit(threshold))
+        looped._pass(rows, confidence_exit=ConfidenceExit(0.73))
     finally:
         jax.monitoring.unregister_event_duration_listener(heard)
-    assert len(traced) == 1
+    assert traced == []
 
 
 @attending("xla")
@@ -425,14 +425,13 @@ def _laid(asked):
 
 
 def _sure(asked, rows, inputs, logits: np.ndarray, threshold: float) -> tuple[list[bool], list[bool]]:
-    """Whether each row stops under a confidence exit at `threshold` (`sure_rows`, read at
+    """Whether each row stops under a confidence exit at `threshold` (`ConfidenceExit.sure_rows`, read at
     its first token), and whether its every answer's served top probability clears `threshold`, as a
     response computes it (`Calibration.probabilities`, at the question's type and option count)."""
     from dew.decision.questions import KINDS
 
     table = SERVED.temperatures.table([kind.kind for kind in KINDS], inputs.options.shape[-1])
-    bound = ConfidenceExit(threshold).rest_bound
-    stops = np.asarray(sure_rows(jnp.asarray(logits), inputs, table, bound))[:, 0]
+    stops = np.asarray(ConfidenceExit(threshold).sure_rows(jnp.asarray(logits), inputs, table))[:, 0]
     served = []
     with np.errstate(all="ignore"):
         for questions, row, held in zip(asked, rows, logits, strict=True):
@@ -445,7 +444,7 @@ def _sure(asked, rows, inputs, logits: np.ndarray, threshold: float) -> tuple[li
 
 @attending("xla")
 def test_a_confidence_exit_stops_a_row_only_where_its_served_probability_provably_clears_the_threshold():
-    """A row stops (`sure_rows`) only where its served top probability clears the threshold
+    """A row stops (`ConfidenceExit.sure_rows`) only where its served top probability clears the threshold
     (`Calibration.probabilities`, float64), and a row at the boundary runs its full passes: under a yes or
     no's temperature of 0.7, at a threshold of 1 a top float32 rounds to 1 and float64 does not ([0, -20])
     runs on, and so does one float64 rounds to 1 ([0, -40], at the boundary); a top of exactly 0.5 ([0, 0])
@@ -475,7 +474,7 @@ def test_a_confidence_exit_stops_a_row_only_where_its_served_probability_provabl
 def test_every_row_a_confidence_exit_stops_clears_its_served_threshold():
     """Over calibrated rows of one to three questions of every type and of one to three options, each
     answer's temperature its type's and option count's, some options masked to logit -inf and the logits'
-    scale drawn from a tenth to thirty, every row that stops (`sure_rows`) has every served
+    scale drawn from a tenth to thirty, every row that stops (`ConfidenceExit.sure_rows`) has every served
     top at or above the threshold (`Calibration.probabilities`), at thresholds drawn at random, at 1, and
     at a row's served least top nudged by parts in 10^9 to 10^6 either side; and at a threshold midway
     across the widest gap between the rows' least served tops, where no row lies at the boundary (the

@@ -224,6 +224,10 @@ class ConfidenceExit:
         held = np.float32(bound)
         return held if held <= bound else np.nextafter(held, np.float32(-np.inf))
 
+    def sure_rows(self, logits: jax.Array, inputs: DecisionInputs, temperatures: jax.Array) -> jax.Array:
+        """Whether each token's row is sure `[B, L]` at this exit's threshold: `sure_rows` at `rest_bound`."""
+        return sure_rows(logits, inputs, temperatures, self.rest_bound)
+
 
 def sure_rows(logits: jax.Array, inputs: DecisionInputs, temperatures: jax.Array, bound: jax.typing.ArrayLike
               ) -> jax.Array:
@@ -1848,8 +1852,9 @@ class PassPlan:
 
 
 def _confident_logits(model: DecisionModel, variables: Variables, inputs: DecisionInputs,
-                      temperatures: jax.Array, repeats: jax.Array | None, after: int, bound: jax.Array, *,
-                      media: ModelInputs | None = None) -> tuple[jax.Array, jax.Array, jax.Array]:
+                      temperatures: jax.Array, repeats: jax.Array | None, after: int,
+                      bound: jax.typing.ArrayLike, *, media: ModelInputs | None = None
+                      ) -> tuple[jax.Array, jax.Array, jax.Array]:
     """`model`'s option logits with each row's passes stopped on its own answers (`ConfidenceExit`, its
     questions' `temperatures` a `Temperatures.table`), every row of a window `repeats` marks `[B]` (one
     repeating another to fill the pass) stopped as a sure row is, each question's 1-based pass and the
