@@ -1689,7 +1689,7 @@ def refuse_lossy_export(model: nn.Module, config: Mapping[str, object]) -> None:
 def refuse_rebuilt(model: nn.Module, rebuilt: nn.Module, model_type: str) -> None:
     """Refuse a decoder whose written config reads back as `rebuilt`, another computation than `model`:
     another class (`refuse_another_class`), or fields that differ, which it names."""
-    refuse_another_class(model, rebuilt, model_type)
+    refuse_another_class(model, type(rebuilt), model_type)
     # Each field that says what the model computes (`registry.computing_fields`), read as `_RESOLVED` does.
     names = computing_fields(type(model))
     ours, theirs = ({name: _RESOLVED.get(name, operator.attrgetter(name))(held) for name in names}
@@ -1705,16 +1705,16 @@ def refuse_rebuilt(model: nn.Module, rebuilt: nn.Module, model_type: str) -> Non
         )
 
 
-def refuse_another_class(model: nn.Module, rebuilt: nn.Module, model_type: str) -> None:
-    """Refuse `model` where the config written for it reads back as another class (`rebuilt`'s) than the
-    one Dew's wrappers of it wrap (an adapter's, a quantization's: `registry.wrapper_layers`): a subclass
+def refuse_another_class(model: nn.Module, built: type, model_type: str) -> None:
+    """Refuse `model` where the config written for it reads back as another class (`built`) than the one
+    Dew's wrappers of it wrap (an adapter's, a quantization's: `registry.wrapper_layers`): a subclass
     computes as its own code does, which no config states, whether or not it declares fields of its own,
-    and its fields are no reading of the class the config builds (row 15940)."""
+    and its fields are no reading of the class the config builds (rows 15940 and 15974)."""
     held = wrapper_layers(type(model))[0]
-    if held is not type(rebuilt):
+    if held is not built:
         raise ExportRefused(
             f"a {held.__name__} would not survive an export as {model_type}: its config reads back a "
-            f"{type(rebuilt).__name__}, which computes as its own code does, not as the {held.__name__}'s; "
+            f"{built.__name__}, which computes as its own code does, not as the {held.__name__}'s; "
             "no exported family carries this computation")
 
 

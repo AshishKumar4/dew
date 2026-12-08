@@ -19,6 +19,7 @@ from flax.traverse_util import flatten_dict, unflatten_dict
 
 from dew.inference import RunProcessor, TextGeneration
 from dew.nn.backbones.causal_transformer import CausalTransformer
+from dew.nn.diffusion_gemma import DiffusionGemma
 from dew.nn.mixers import AttentionMixer
 from dew.nn.mixers.gated_delta_net import GatedDeltaNetMixer
 from dew.nn.mixers.mamba2 import Mamba2Mixer
@@ -43,6 +44,23 @@ class Doubled(CausalTransformer):
 
     def scaled_embeddings(self, x):
         return 2 * super().scaled_embeddings(x)
+
+
+class ScaledBlock(DiffusionGemma):
+    """A user's block decoder that declares a field of its own and computes otherwise: its canvas forward,
+    which a block generation's every step calls, scaled by `factor`."""
+
+    factor: float = 2.0
+
+    def __call__(self, tokens, **fields):
+        return self.factor * super().__call__(tokens, **fields)
+
+
+def as_subclass[ModuleT: nn.Module](model: nn.Module, subclass: type[ModuleT], **fields) -> ModuleT:
+    """`model`'s fields as an instance of `subclass`, beside its own `fields`."""
+    held = {field.name: getattr(model, field.name) for field in dataclasses.fields(model)
+            if field.init and field.name not in ("parent", "name")}
+    return subclass(**held, **fields)
 
 
 class Decorator(Protocol):

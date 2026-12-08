@@ -392,7 +392,8 @@ class Pretrained(decoders.ReleaseRecord):
         record, in the layout of the architecture the record names, computing in `dtype` and stored in
         `param_dtype` where given. A decoder no family's layout writes (`dew.interop.layouts.source_layout`)
         is held in its native layout: the bundle a run starts from, whose `export` refuses with the
-        layout's reason (row 4785)."""
+        layout's reason (row 4785); so too a block decoder its published config does not hold (a subclass
+        of DiffusionGemma, `diffusion_gemma.published_config`, row 15974)."""
         from dew.data.text import ByteTokenizer, tokenizer_for
         from dew.inference.tasks import (
             BlockSettings,
@@ -402,7 +403,6 @@ class Pretrained(decoders.ReleaseRecord):
             saved_model,
             saved_settings,
         )
-        from dew.registry import models
 
         model_config = saved_model(run.record, dtype)
         model = model_config.build()
@@ -420,7 +420,6 @@ class Pretrained(decoders.ReleaseRecord):
         tokenizer = found.name if isinstance(found, ByteTokenizer) else found
         # A run over a source's own processor records its source, and the bundle writes its files.
         processor = None if task is None or task.processor is None else load_processor(task.processor, model)
-        trained = models[model_config.name]
         try:
             # A wrapper, or a decoder as its record builds it (`from_record`, which witnesses the class): a
             # subclass of either, an adapter's or a quantization's class over one, is one too.
@@ -462,22 +461,32 @@ class Pretrained(decoders.ReleaseRecord):
                     bundle.config, bundle.source,
                     bundle.model_config, bundle.generation_config,
                     export_adapter=bundle.export_adapter, tokenizer=bundle.tokenizer)
-        elif trained is models["diffusion_gemma"]:
+        else:
+            try:
+                # A block decoder as its record builds it, a subclass of DiffusionGemma among them.
+                block = from_record(DiffusionGemma, model)
+            except ValueError as error:
+                raise TypeError(f"{type(model).__name__} has no maintained exported bundle layout, neither a "
+                                f"decoder ({unlaid}) nor a block decoder ({error}); load diffusion runs with "
+                                "TextToImage.from_run") from error
             from dew.interop import diffusion_gemma
             if not isinstance(held, BlockSettings):
                 raise TypeError(f"a {model_config.name} run of {run.objective.__name__} records no block "
                                 "process to export")
-            block = from_record(DiffusionGemma, model)
-            published = diffusion_gemma.published_config(block)
             generation = diffusion_gemma.generation_config_of(held.process, max_new_tokens=budget,
                                                               pad_token_id=held.pad_token_id,
                                                               eos_token_ids=held.eos_token_ids)
+            try:
+                published, written = diffusion_gemma.published_config(block), diffusion_gemma.export_weights
+            except ValueError as error:
+                # No published config holds it (a subclass of DiffusionGemma, a text stack its fields do
+                # not spell): the run's own model, in Dew's layout, its export refused stating why, as a
+                # decoder's above (row 15974).
+                published, written = {}, _unwritten(Unwritable(
+                    f"transformers' DiffusionGemmaForBlockDiffusion does not hold this model: {error}"))
             bundle = PretrainedBlockDecoder(
                 block, variables, processor, published, None, model_config.fields, generation,
-                export_adapter=diffusion_gemma.export_weights, tokenizer=tokenizer)
-        else:
-            raise TypeError(f"{type(model).__name__} has no maintained exported bundle layout; "
-                            "load diffusion runs with TextToImage.from_run") from unlaid
+                export_adapter=written, tokenizer=tokenizer)
         if not isinstance(bundle, cls):
             raise TypeError(f"{run.directory} is a {type(bundle).__name__} source, not a {cls.__name__}; "
                             f"load it with {type(bundle).__name__}.from_run or Pretrained.from_run")

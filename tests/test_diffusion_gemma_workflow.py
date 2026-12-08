@@ -275,6 +275,47 @@ def test_a_runs_export_is_its_bundles_published_layout_where_transformers_builds
         np.testing.assert_array_equal(written[name], tensor, err_msg=name)
 
 
+def test_a_block_decoder_subclasss_run_loads_as_its_native_release_and_exports_as_it(tmp_path):
+    """A run of a DiffusionGemma subclass (`ScaledBlock`, a field of its own, its canvas forward scaled)
+    over the published layout's fixture: the published config, which reads back DiffusionGemma itself,
+    refuses it, so its layout is unwritable with that reason (`source_layout`); `Pretrained.load(run)` holds
+    it as its native release, its model the subclass and its parameters the run's, its own export refused;
+    and `dew export` writes the run's native release (row 15974: the load refused a run of no registered
+    block class, and the export wrote it as the published DiffusionGemma, its own computation dropped)."""
+    from etils import epath
+    from model_support import ScaledBlock
+    from test_inference import make_block_run
+
+    from dew.config.release import Release
+    from dew.inference.loading import released_model
+    from dew.inference.tasks import SavedRun
+    from dew.interop.decoder_parts import ExportRefused
+    from dew.interop.diffusion_gemma import published_config
+    from dew.interop.layouts import source_layout
+    from dew.interop.saved_sources import export_run
+
+    run = tmp_path / "run"
+    run.mkdir()
+    _, state = make_block_run(run, scale=0.02, tokenizer=str(FIXTURE), pad_token_id=5,
+                              subclass=ScaledBlock)
+    loaded = Pretrained.load(str(run))
+    assert type(loaded.model) is ScaledBlock
+    for leaf, trained in zip(jax.tree.leaves(jax.device_get(loaded.variables["params"])),
+                             jax.tree.leaves(jax.device_get(state.variables["params"])), strict=True):
+        np.testing.assert_array_equal(np.asarray(leaf), np.asarray(trained), strict=True)
+    with pytest.raises(ExportRefused):
+        published_config(loaded.model)
+    layout = source_layout(loaded.model)
+    assert not layout and layout.reason
+    with pytest.raises(ExportRefused):
+        loaded.export()
+    exported = tmp_path / "exported"
+    export_run(SavedRun.pinned(str(run)), exported)
+    assert released_model(epath.Path(exported))
+    task = Release.load(str(exported)).task
+    assert task is not None and "unstated" in task
+
+
 @attending("xla")
 def test_a_model_the_published_config_cannot_carry_is_refused_by_field():
     """DiffusionGemma's text config fixes the 30 softcap, and transformers
