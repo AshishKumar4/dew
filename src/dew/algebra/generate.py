@@ -564,8 +564,7 @@ def _by_equation(function: Callable, entered: Callable, made: Callable[[tuple], 
             return atom.val if isinstance(atom, jcore.Literal) else held[atom]
 
         for equation in body.eqns:
-            found = equation.primitive.bind(*map(read, equation.invars), **equation.params)
-            found = tuple(found) if equation.primitive.multiple_results else (found,)
+            found = tuple(programs.bound(equation, [read(atom) for atom in equation.invars]))
             held.update(zip(equation.outvars, made(found), strict=True))
         return jax.tree.unflatten(jax.tree.structure(shape), [read(atom) for atom in body.outvars])
 

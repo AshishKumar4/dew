@@ -315,13 +315,15 @@ def softmax_stopped(equation: jcore.JaxprEqn) -> jcore.Jaxpr | None:
     def stopped(*values):
         env = dict(zip(primal.constvars, closed.consts, strict=True))
         env.update(zip(primal.invars, values, strict=True))
+
+        def read(atom):
+            return atom.val if isinstance(atom, jcore.Literal) else env[atom]
+
         for each in primal.eqns:
-            made = each.primitive.bind(*(atom.val if isinstance(atom, jcore.Literal) else env[atom]
-                                          for atom in each.invars), **each.params)
-            made = made if each.primitive.multiple_results else [made]
+            made = programs.bound(each, [read(atom) for atom in each.invars])
             env.update((var, jax.lax.stop_gradient(value) if var in shifts else value)
                        for var, value in zip(each.outvars, made, strict=True))
-        return [atom.val if isinstance(atom, jcore.Literal) else env[atom] for atom in primal.outvars]
+        return [read(atom) for atom in primal.outvars]
 
     held = _STOPPED[closed] = jax.make_jaxpr(stopped)(*(var.aval for var in primal.invars))
     return held

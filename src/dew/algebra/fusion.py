@@ -63,7 +63,7 @@ from dew.algebra import forms
 from dew.nn import derivative_kinds
 from dew.nn.kernels import generation
 from dew.nn.nested import nested
-from dew.nn.programs import RaggedLayout, entrywise, ragged_layout, with_equations
+from dew.nn.programs import RaggedLayout, bound, entrywise, ragged_layout, with_equations
 
 if TYPE_CHECKING:
     from dew.algebra import terms
@@ -709,12 +709,9 @@ def _replayed(jaxpr: jcore.Jaxpr, region: Region, fused_gemm):
             else:
                 # As written, a manual mesh's casts among them (`pvary`, its axes the program's): on whole
                 # arrays a cast is the program's own, and a kernel's tile reads it as the value it casts (the
-                # Pallas fuser's rule for it). Its parameters as its primitive binds them
-                # (`get_bind_params`, as `jax.core.eval_jaxpr` binds: a declared derivative's rule rebuilt
-                # from its programs, Dew's logistic's).
-                primitive = equation.primitive
-                bound = primitive.bind(*operands, **primitive.get_bind_params(equation.params))
-                made = list(bound) if primitive.multiple_results else [bound]
+                # Pallas fuser's rule for it). Bound as `jax.core.eval_jaxpr` binds it (`bound`: a declared
+                # derivative's rule rebuilt from its programs, Dew's logistic's).
+                made = bound(equation, operands)
             values.update(zip(equation.outvars, made, strict=True))
         return tuple(values[var] for var in region.outputs)
 
