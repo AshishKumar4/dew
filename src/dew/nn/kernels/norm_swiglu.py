@@ -1344,42 +1344,32 @@ def _tile_of(gate_ref, block: int, *, packed: bool):
             pl.ds(width + first_column, columns) if packed else gate_columns)
 
 
-def _forward_tile(gate_ref, up_ref, y_ref, tile, *, interpret: bool) -> None:
-    """SwiGLU's forward of one program's `tile` (`_tile_of`'s), its gate and up read where they lie, the
-    product stored at the gate's columns."""
-    rows, columns, mask, up_columns = tile
+def _swiglu_forward(*refs, block: int, interpret: bool, packed: bool):
+    """SwiGLU's forward kernel over its gate's and up's refs and its output's, or, `packed`, the one
+    `[rows, 2 * width]` ref holding both: one program's tile (`_tile_of`), its gate and up read where they
+    lie, the product stored at the gate's columns."""
+    gate_ref, up_ref, y_ref = (refs[0], *refs) if packed else refs
+    rows, columns, mask, up_columns = _tile_of(gate_ref, block, packed=packed)
     gate = plgpu.load(gate_ref.at[rows, columns], mask=mask, other=0).astype(jnp.float32)
     up = plgpu.load(up_ref.at[rows, up_columns], mask=mask, other=0).astype(jnp.float32)
     y = _product(gate, up, gate_ref.dtype, interpret)
     plgpu.store(y_ref.at[rows, columns], y.astype(y_ref.dtype), mask=mask)
 
 
-def _backward_tile(gate_ref, up_ref, dy_ref, dg_ref, du_ref, tile) -> None:
-    """SwiGLU's reverse of one program's `tile`: the gate's and up's gradients stored where each operand
-    lies."""
-    rows, columns, mask, up_columns = tile
+def _swiglu_backward(*refs, block: int, interpret: bool, packed: bool):
+    """SwiGLU's reverse kernel over the gate, up, cotangent and the two gradients' refs, or, `packed`, the
+    packed operand's, the cotangent's and the packed gradient's: one program's tile, the gate's and up's
+    gradients stored where each operand lies."""
+    del interpret
+    gate_ref, up_ref, dy_ref, dg_ref, du_ref = ((refs[0], refs[0], refs[1], refs[2], refs[2]) if packed
+                                                 else refs)
+    rows, columns, mask, up_columns = _tile_of(gate_ref, block, packed=packed)
     gate = plgpu.load(gate_ref.at[rows, columns], mask=mask, other=0).astype(jnp.float32)
     up = plgpu.load(up_ref.at[rows, up_columns], mask=mask, other=0).astype(jnp.float32)
     dy = plgpu.load(dy_ref.at[rows, columns], mask=mask, other=0).astype(jnp.float32)
     dg, du = _gradients(gate, up, dy)
     plgpu.store(dg_ref.at[rows, columns], dg.astype(dg_ref.dtype), mask=mask)
     plgpu.store(du_ref.at[rows, up_columns], du.astype(du_ref.dtype), mask=mask)
-
-
-def _swiglu_forward(*refs, block: int, interpret: bool, packed: bool):
-    """SwiGLU's forward kernel over its gate's and up's refs and its output's, or, `packed`, the one
-    `[rows, 2 * width]` ref holding both (`_tile_of`)."""
-    gate_ref, up_ref, y_ref = (refs[0], *refs) if packed else refs
-    _forward_tile(gate_ref, up_ref, y_ref, _tile_of(gate_ref, block, packed=packed), interpret=interpret)
-
-
-def _swiglu_backward(*refs, block: int, interpret: bool, packed: bool):
-    """SwiGLU's reverse kernel over the gate, up, cotangent and the two gradients' refs, or, `packed`, the
-    packed operand's, the cotangent's and the packed gradient's."""
-    del interpret
-    gate_ref, up_ref, dy_ref, dg_ref, du_ref = ((refs[0], refs[0], refs[1], refs[2], refs[2]) if packed
-                                                 else refs)
-    _backward_tile(gate_ref, up_ref, dy_ref, dg_ref, du_ref, _tile_of(gate_ref, block, packed=packed))
 
 
 @dataclasses.dataclass(frozen=True)
