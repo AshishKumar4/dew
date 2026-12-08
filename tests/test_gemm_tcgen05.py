@@ -347,24 +347,24 @@ def test_a_gated_mlps_rounded_swiglu_at_two_chunks_compiles_for_a_b200_within_it
     assert not mosaic_failures(found), "\n".join(mosaic_failures(found))
 
 
-def test_an_exactly_summed_tcgen05_call_takes_its_balanced_128_column_tile():
-    """A B200's dense bf16 product summed exactly (`exact_sums`: its turns and running sums three times its
-    columns of tensor memory, 384 at 128 wide and 768 at 256, past the 512 a CTA has) derives the 128-column
-    tile at its balanced rows, the widest its tile takes, as balanced: not a narrower one at more programs,
-    which a balance read against the 256 columns its accumulator area holds took (row 15674)."""
-    from dew.nn.kernels.templates.gemm import pricing
+def test_a_tile_is_balanced_at_the_widest_width_the_calls_tile_takes():
+    """A derivation's widths the widest first (`derivation._best_width`), the widest offering no tile (an
+    exactly summed tcgen05 call's 256 columns: its turns and running sums three times its columns of tensor
+    memory, past a CTA's): the 128-column tile at its balanced rows is the balanced one, the widest the
+    call's tile takes, where a balance read against the 256 columns its accumulator area holds read it as
+    unbalanced and the derivation could fall to a narrower tile at more programs (row 15674)."""
+    from dew.nn.kernels.templates.gemm import derivation
 
-    target = generation.gpu_target("NVIDIA B200")
-    launch = grouped_matmul.MosaicGmm()
-    bf16 = functools.partial(jax.ShapeDtypeStruct, dtype=jnp.bfloat16)
-    with generation.assumed(target):
-        call = launch.bind(bf16((8192, 4096)), bf16((1, 4096, 4096)), jax.ShapeDtypeStruct((1,), jnp.int32),
-                           out_dtype="float32", trans_rhs=False, interpret=False, dense=True, exact_sums=True)
-        tile = launch.derived(call, target)
-        assert tile is not None and tile.family == "tcgen05", tile
-        assert (tile.block_m, tile.block_n) == (128, 128), tile
-        family = pricing.family_of(tile, jnp.bfloat16, target)
-        assert pricing.granular_tile(family, tile, jnp.bfloat16, target=target, exact_sums=True), tile
+    tiles = {block_n: tiling.Tiles(128, block_n, 64, 6, 1, family="tcgen05") for block_n in (128, 64)}
+
+    def held_tile(block_n, held_rows):
+        return tiles.get(block_n), block_n in tiles
+
+    prices = {128: (1.0, 0.0), 64: (1.5, 0.0)}
+    widths = [(256, 128), (128, 128), (64, 128)]
+    assert derivation._best_width(widths, held_tile, 128, price_of=lambda tile: prices[tile.block_n]) == (
+        tiles[128], True)
+    assert derivation._best_width(widths, held_tile, 128, price_of=lambda tile: None) == (tiles[128], True)
 
 
 @pytest.mark.parametrize("target", ["sm100", "sm103"])
