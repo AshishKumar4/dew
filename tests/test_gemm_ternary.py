@@ -106,6 +106,18 @@ def test_decoded_ternary_keeps_the_sign_and_bits_of_a_subnormal_scale(dtype):
     np.testing.assert_array_equal(decoded.view(bits), expected.view(bits))
 
 
+def _holds_on_both_routes(rows, weights, quantize: bool, want: np.ndarray) -> None:
+    """`rows` (as bf16) times `weights` in fp32 on the XLA route and the interpreted Mosaic one: each `want`,
+    bit for bit."""
+    for interpret in (False, True):
+        with generation.chosen(grouped_matmul="mosaic") if interpret else contextlib.nullcontext():
+            got = jax.jit(functools.partial(gemm.ternary_weight_product, quantize_activations=quantize,
+                                            out_dtype=jnp.float32, interpret_on_cpu=interpret))(
+                jnp.asarray(rows, jnp.bfloat16), weights)
+        np.testing.assert_array_equal(np.asarray(got, np.float32).view(np.uint32), want.view(np.uint32),
+                                      err_msg=f"interpret={interpret}")
+
+
 @pytest.mark.parametrize("quantize", [True, False], ids=["int8 rows", "bf16 rows"])
 @pytest.mark.parametrize("columns", [False, True], ids=["one scale", "a scale a column"])
 def test_a_ternary_product_at_a_subnormal_scale_keeps_its_values(quantize, columns):
@@ -121,14 +133,7 @@ def test_a_ternary_product_at_a_subnormal_scale_keeps_its_values(quantize, colum
     rows = np.zeros((2, 256), np.float32)
     rows[:, 0] = (1.0, 2.0 ** 126)
     want = np.asarray([[2.0 ** -127, -2.0 ** -127], [0.5, -0.5]], np.float32)
-    for interpret in (False, True):
-        ctx = generation.chosen(grouped_matmul="mosaic") if interpret else contextlib.nullcontext()
-        with ctx:
-            got = jax.jit(functools.partial(gemm.ternary_weight_product, quantize_activations=quantize,
-                                            out_dtype=jnp.float32, interpret_on_cpu=interpret))(
-                jnp.asarray(rows, jnp.bfloat16), weights)
-        np.testing.assert_array_equal(np.asarray(got, np.float32).view(np.uint32), want.view(np.uint32),
-                                      err_msg=f"interpret={interpret}")
+    _holds_on_both_routes(rows, weights, quantize, want)
 
 
 @pytest.mark.parametrize("columns", [False, True], ids=["a-scale-a-matrix", "a-scale-a-column"])
@@ -297,14 +302,7 @@ def test_a_ternary_product_at_its_ranges_edges_keeps_ieees_value(quantize, entri
     rows = np.zeros((1, 256), np.float32)
     rows[0, :len(entries)] = entries
     expected = np.full((1, 2), np.float64(sum(entries)) * np.float64(np.float32(scale))).astype(np.float32)
-    for interpret in (False, True):
-        ctx = generation.chosen(grouped_matmul="mosaic") if interpret else contextlib.nullcontext()
-        with ctx:
-            got = jax.jit(functools.partial(gemm.ternary_weight_product, quantize_activations=quantize,
-                                            out_dtype=jnp.float32, interpret_on_cpu=interpret))(
-                jnp.asarray(rows, jnp.bfloat16), weights)
-        np.testing.assert_array_equal(np.asarray(got, np.float32).view(np.uint32),
-                                      expected.view(np.uint32), err_msg=f"interpret={interpret}")
+    _holds_on_both_routes(rows, weights, quantize, expected)
 
 
 def an_int8_rows_finish_rounds_once_below_the_normals():
