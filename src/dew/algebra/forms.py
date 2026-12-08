@@ -132,14 +132,8 @@ def evaluate(closed, env: dict, needed: set) -> None:
         done = all(out in env for out in equation.outvars)
         if done or not any(out in needed for out in equation.outvars):
             continue
-        env.update(zip(equation.outvars, bound(equation, map(read, equation.invars)), strict=True))
-
-
-def bound(equation: jcore.JaxprEqn, inputs) -> list:
-    """`equation`'s outputs over `inputs`, bound as `jax.core.eval_jaxpr` binds it (a custom derivative's
-    parameters as its primitive takes them, `get_bind_params`)."""
-    outs = equation.primitive.bind(*inputs, **equation.primitive.get_bind_params(equation.params))
-    return outs if equation.primitive.multiple_results else [outs]
+        env.update(zip(equation.outvars, programs.bound(equation, [read(atom) for atom in equation.invars]),
+                       strict=True))
 
 
 def environment(closed, values, known: dict) -> dict:
@@ -359,7 +353,7 @@ def evaluated_inline(jaxpr: jcore.Jaxpr, consts, values, *, given=None) -> list:
         elif stated_operation(equation) is not None:
             # A span stating the operation it computes, bound as itself: its values Dew's arithmetic, which
             # the normal form reads as that operation (`normal_form.canonical`).
-            outs = bound(equation, [read(atom) for atom in equation.invars])
+            outs = programs.bound(equation, [read(atom) for atom in equation.invars])
         elif (called := softmax_stopped(equation) or programs.called(equation)) is not None:
             # A call's program (`dew.nn.programs.called`), its constants with it; JAX's softmax's as JAX
             # computed it before its custom derivative (`softmax_stopped`).
@@ -368,7 +362,7 @@ def evaluated_inline(jaxpr: jcore.Jaxpr, consts, values, *, given=None) -> list:
             # Its values its operands': a tile a walk reads is placed already.
             outs = [read(atom) for atom in equation.invars]
         else:
-            outs = bound(equation, map(read, equation.invars))
+            outs = programs.bound(equation, [read(atom) for atom in equation.invars])
         env.update(zip(equation.outvars, outs, strict=True))
     return [read(atom) for atom in jaxpr.outvars]
 
