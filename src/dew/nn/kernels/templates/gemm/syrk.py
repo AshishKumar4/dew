@@ -145,64 +145,43 @@ def _store_transposed_vec4(base, element, row_stride: int, col_stride: int, dest
     mgpu_llvm.store(packed, mgpu_utils.getelementptr(base, [place], element))
 
 
-def _emit_transposed_16(source, store_vec, warp, c_grp, r_blk, row_start, col_start, *,
-                        rows: int, cols: int, staging: swizzling.TracedStaging, c, i32, byte) -> None:
-    """16-bit transposed drain: 64x8 warp tiles, staggered `dr` loads, barrel-shift + 2x `v4.u32` stores."""
-    n_c = cols // 8
-    total = (rows // 64) * n_c
-    mask_lo, mask_hi = c(0xFFFF), c(0xFFFF0000)
+def _emit_transposed(source, store_vec, warp, c_grp, r_blk, row_start, col_start, *, rows: int, cols: int,
+                     staging: swizzling.TracedStaging, c, i32, byte, itemsize: int) -> None:
+    """The transposed drain of `itemsize`-byte elements: warp tiles of a 16-byte row's `words` elements by
+    eight times as many rows (64x8 at 16 bits, 32x4 at 32), staggered `dr` loads, a barrel shift, and
+    `v4.u32` stores, a 16-bit pair's two columns split into their low and high halves (two stores)."""
+    words = 16 // itemsize
+    n_c = cols // words
+    total = (rows // (8 * words)) * n_c
+    mask_lo, mask_hi = c(0xFFFF), c(0xFFFF0000)  # a 16-bit pair's halves (unused at 32 bits)
 
     @mgpu_utils.fori(c(-(-total // 4)), ())
-    def _turns16(turn, carry):
+    def _turns(turn, carry):
         blk = mgpu_arith.addi(warp, mgpu_arith.muli(turn, c(4)))
         branch = mgpu_scf.IfOp(mgpu_arith.cmpi(mgpu_arith.CmpIPredicate.slt, blk, c(total)))
         with mgpu_ir.InsertionPoint(branch.then_block):
-            r_base = mgpu_arith.muli(mgpu_arith.divui(blk, c(n_c)), c(64))
-            c_base = mgpu_arith.muli(mgpu_arith.remui(blk, c(n_c)), c(8))
-            col = mgpu_arith.addi(c_base, mgpu_arith.shli(c_grp, c(1)))
-            slab = mgpu_arith.addi(r_base, mgpu_arith.shli(r_blk, c(3)))
-            anchor = staging.anchor(slab, mgpu_arith.shli(col, c(1)))
+            r_base = mgpu_arith.muli(mgpu_arith.divui(blk, c(n_c)), c(8 * words))
+            c_base = mgpu_arith.muli(mgpu_arith.remui(blk, c(n_c)), c(words))
+            col = mgpu_arith.addi(c_base, mgpu_arith.shli(c_grp, c(1)) if itemsize == 2 else c_grp)
+            slab = mgpu_arith.addi(r_base, mgpu_arith.shli(r_blk, c(words.bit_length() - 1)))
+            anchor = staging.anchor(slab, mgpu_arith.shli(col, c(itemsize.bit_length() - 1)))
             raw = [mgpu_llvm.load(i32, mgpu_utils.getelementptr(
                 source, [staging.address(anchor, mgpu_arith.andi(
-                    mgpu_arith.addi(c(k), r_blk), c(7)))], byte)) for k in range(8)]
-            for shift in (1, 2, 4):
+                    mgpu_arith.addi(c(k), r_blk), c(words - 1)))], byte)) for k in range(words)]
+            for shift in (1, 2, 4)[:words.bit_length() - 1]:
                 bit = mgpu_arith.cmpi(mgpu_arith.CmpIPredicate.ne, mgpu_arith.andi(r_blk, c(shift)), c(0))
-                raw = [mgpu_arith.select(bit, raw[(d - shift) & 7], raw[d]) for d in range(8)]
-            lo = [mgpu_arith.ori(mgpu_arith.andi(raw[2 * i], mask_lo),
-                                 mgpu_arith.shli(mgpu_arith.andi(raw[2 * i + 1], mask_lo), c(16)))
-                  for i in range(4)]
-            hi = [mgpu_arith.ori(mgpu_arith.shrui(raw[2 * i], c(16)),
-                                 mgpu_arith.andi(raw[2 * i + 1], mask_hi)) for i in range(4)]
-            d_row, d_col = mgpu_arith.addi(col_start, col), mgpu_arith.addi(row_start, slab)
-            store_vec(d_row, d_col, lo)
-            store_vec(mgpu_arith.addi(d_row, c(1)), d_col, hi)
-            mgpu_scf.YieldOp([])
-        return carry
-
-
-def _emit_transposed_32(source, store_vec, warp, c_grp, r_blk, row_start, col_start, *,
-                        rows: int, cols: int, staging: swizzling.TracedStaging, c, i32, byte) -> None:
-    """32-bit transposed drain: 32x4 warp tiles, staggered `dr` loads, barrel-shift + `v4.u32` store."""
-    n_c = cols // 4
-    total = (rows // 32) * n_c
-
-    @mgpu_utils.fori(c(-(-total // 4)), ())
-    def _turns32(turn, carry):
-        blk = mgpu_arith.addi(warp, mgpu_arith.muli(turn, c(4)))
-        branch = mgpu_scf.IfOp(mgpu_arith.cmpi(mgpu_arith.CmpIPredicate.slt, blk, c(total)))
-        with mgpu_ir.InsertionPoint(branch.then_block):
-            r_base = mgpu_arith.muli(mgpu_arith.divui(blk, c(n_c)), c(32))
-            c_base = mgpu_arith.muli(mgpu_arith.remui(blk, c(n_c)), c(4))
-            col = mgpu_arith.addi(c_base, c_grp)
-            slab = mgpu_arith.addi(r_base, mgpu_arith.shli(r_blk, c(2)))
-            anchor = staging.anchor(slab, mgpu_arith.shli(col, c(2)))
-            raw = [mgpu_llvm.load(i32, mgpu_utils.getelementptr(
-                source, [staging.address(anchor, mgpu_arith.andi(
-                    mgpu_arith.addi(c(k), r_blk), c(3)))], byte)) for k in range(4)]
-            for shift in (1, 2):
-                bit = mgpu_arith.cmpi(mgpu_arith.CmpIPredicate.ne, mgpu_arith.andi(r_blk, c(shift)), c(0))
-                raw = [mgpu_arith.select(bit, raw[(d - shift) & 3], raw[d]) for d in range(4)]
-            store_vec(mgpu_arith.addi(col_start, col), mgpu_arith.addi(row_start, slab), raw)
+                raw = [mgpu_arith.select(bit, raw[(d - shift) & (words - 1)], raw[d]) for d in range(words)]
+            if itemsize == 2:
+                lo = [mgpu_arith.ori(mgpu_arith.andi(raw[2 * i], mask_lo),
+                                     mgpu_arith.shli(mgpu_arith.andi(raw[2 * i + 1], mask_lo), c(16)))
+                      for i in range(4)]
+                hi = [mgpu_arith.ori(mgpu_arith.shrui(raw[2 * i], c(16)),
+                                     mgpu_arith.andi(raw[2 * i + 1], mask_hi)) for i in range(4)]
+                d_row, d_col = mgpu_arith.addi(col_start, col), mgpu_arith.addi(row_start, slab)
+                store_vec(d_row, d_col, lo)
+                store_vec(mgpu_arith.addi(d_row, c(1)), d_col, hi)
+            else:
+                store_vec(mgpu_arith.addi(col_start, col), mgpu_arith.addi(row_start, slab), raw)
             mgpu_scf.YieldOp([])
         return carry
 
@@ -239,9 +218,8 @@ def _emit_transposed_pieces(smem, dest, row_start, col_start, *, swizzle: int) -
                                i32=i32, i64=i64)
 
     mgpu_utils.warpgroup_barrier()
-    emitter = _emit_transposed_16 if elem_bits == 16 else _emit_transposed_32
-    emitter(source, store_vec, warp, c_grp, r_blk, row_start, col_start,
-            rows=rows, cols=cols, staging=staging, c=c, i32=i32, byte=byte)
+    _emit_transposed(source, store_vec, warp, c_grp, r_blk, row_start, col_start, rows=rows, cols=cols,
+                     staging=staging, c=c, i32=i32, byte=byte, itemsize=elem_bits // 8)
     mgpu_utils.warpgroup_barrier()
 
 def _write_transposed(smem_t, piece: jax.Array, family: mosaic.Family, tiles: Tiles) -> None:
