@@ -57,8 +57,8 @@ from dew.nn.categorical import (
     segment_log_partition,
     target_loss,
 )
-from dew.nn.derivative_kinds import KernelGlue, Protected
-from dew.nn.derivatives import contracted, with_gradients_formed
+from dew.nn.derivative_kinds import Protected
+from dew.nn.derivatives import Realization, Statement, bind, contracted, with_gradients_formed
 from dew.nn.kernels.generation import linear_tangent
 from dew.nn.precision import (
     added_to,
@@ -584,12 +584,14 @@ def _bounded_head(hidden, table, targets, excluded, chunks: int, tile: tuple[int
                   precision: jax.lax.PrecisionLike, predict: bool, temperature: float, columns: _Columns,
                   picked: bool, group: tuple[str, ...]):
     """`_forward`'s outputs behind a backward that recomputes its logits a tile at a time
-    (`_bounded_head_bwd`), and forward mode through the tiled forward itself (`linear_tangent`)."""
+    (`_bounded_head_bwd`), a launch of the tiled forward itself (`bind`), whose forward mode and higher orders
+    are JAX's of it."""
     statics = (chunks, tile, precision, predict, temperature, picked, group)
-    return contracted("test_the_lm_heads_hold_every_order_of_their_gradient")(
-        linear_tangent(functools.partial(_bounded_head_fwd, *statics),
-                       functools.partial(_bounded_head_bwd, *statics),
-                       functools.partial(_bounded_head_impl, *statics), kind=KernelGlue()))(
+    tiled = functools.partial(_bounded_head_impl, *statics)
+    return bind(Statement("test_the_lm_heads_hold_every_order_of_their_gradient", meaning=tiled),
+                Realization(tiled, launch=True, primal=tiled,
+                            forward=functools.partial(_bounded_head_fwd, *statics),
+                            pulled=functools.partial(_bounded_head_bwd, *statics)))(
         hidden, table, targets, excluded, softcap, columns)
 
 
@@ -610,7 +612,7 @@ def _bounded_head_fwd(chunks, tile, precision, predict, temperature, picked, gro
 
 
 def _bounded_head_bwd(chunks, tile, precision, predict, temperature, picked, group, normalizer, operands,
-                      cotangents):
+                      cotangents, live):
     """Pull the cotangents back through logits recomputed one tile at a time.
 
     The outer loop walks vocabulary tiles carrying `(d_states, d_table,
@@ -703,7 +705,15 @@ def _bounded_head_bwd(chunks, tile, precision, predict, temperature, picked, gro
     d_cap = None if d_cap is None else running_total(d_cap).astype(jnp.asarray(softcap).dtype)
     d_states, (d_table, d_cap, d_columns) = with_gradients_formed(
         d_states.reshape(hidden.shape).astype(hidden.dtype), (d_table, d_cap, d_columns))
-    return d_states, d_table, zero_from_primal(targets), zero_from_primal(excluded), d_cap, d_columns
+    return _live((d_states, d_table, zero_from_primal(targets), zero_from_primal(excluded), d_cap, d_columns),
+                 live)
+
+
+def _live(cotangents, live: tuple[int, ...]) -> tuple:
+    """The cotangents of the operands' leaves at `live` alone, those a reverse pass differentiates, as a
+    launch's own pullback returns them (`Realization.pulled`), a tuple as its higher order's are."""
+    every = jax.tree.leaves(cotangents)
+    return tuple(every[index] for index in live)
 
 
 def _softmax_cotangent(logits, first, excluded, peaks, masses, rests, labels, d_first, d_partition,
@@ -781,6 +791,9 @@ def _whole_head(hidden, table, targets, excluded, softcap, chunks: int, precisio
     logits, and a tangent is that tiled forward's (`linear_tangent`)."""
     statics = (chunks, precision, predict, temperature, picked, group)
     tiled = functools.partial(_whole_head_impl, *statics)
+    # A rule of its own, not a launch (`bind`): a launch's span is kernel glue, which the algebra pass
+    # rewrites as any math, where the whole head's backward keeps its bf16 logits' arithmetic as written
+    # (`Protected`, `_whole_logits`).
     return contracted("test_the_lm_heads_hold_every_order_of_their_gradient")(
         linear_tangent(functools.partial(_whole_head_fwd, *statics),
                        functools.partial(_whole_head_bwd, *statics), tiled, primal=tiled,
@@ -1063,15 +1076,16 @@ def _fused_total(losses, log_z, weights, z_loss: float):
 def _fused(hidden, table, labels, weights, columns, z_loss: float, cap, chunk: int,
            precision: jax.lax.PrecisionLike, predict: bool, temperature: float, excluded: int | None):
     """The weighted sum and each token's terms (`_fused_terms`), the sum's gradients taken in the forward
-    and scaled by its cotangent in reverse (`_fused_bwd`); in forward mode the sum's derivative along the
-    states, the head and the columns, the weights and the per-token terms carrying none, as in reverse
-    (`_fused_moved`, `linear_tangent`)."""
+    and scaled by its cotangent in reverse (`_fused_bwd`), a launch (`bind`) whose forward mode and higher
+    orders are JAX's of the sum with the weights and the per-token terms carrying no derivative, as in
+    reverse (`_fused_moved`)."""
     statics = (z_loss, cap, chunk, precision, predict, temperature, excluded)
-    return contracted("test_the_lm_heads_hold_every_order_of_their_gradient")(
-        linear_tangent(functools.partial(_fused_fwd, *statics), functools.partial(_fused_bwd, *statics),
-                       functools.partial(_fused_moved, *statics),
-                       primal=functools.partial(_fused_impl, *statics),
-                       kind=KernelGlue()))(hidden, table, labels, weights, columns)
+    fused = functools.partial(_fused_impl, *statics)
+    return bind(Statement("test_the_lm_heads_hold_every_order_of_their_gradient",
+                          meaning=functools.partial(_fused_moved, *statics)),
+                Realization(fused, launch=True, primal=fused, forward=functools.partial(_fused_fwd, *statics),
+                            pulled=functools.partial(_fused_bwd, *statics)))(
+        hidden, table, labels, weights, columns)
 
 
 def _fused_impl(z_loss, cap, chunk, precision, predict, temperature, excluded, hidden, table, labels, weights,
@@ -1101,7 +1115,8 @@ def _fused_fwd(z_loss, cap, chunk, precision, predict, temperature, excluded, hi
     return (total, (losses, predicted, log_z)), (d_states, d_table, d_columns)
 
 
-def _fused_bwd(z_loss, cap, chunk, precision, predict, temperature, excluded, saved, operands, cotangents):
+def _fused_bwd(z_loss, cap, chunk, precision, predict, temperature, excluded, saved, operands, cotangents,
+               live):
     """The gradients the forward took, times the total's cotangent; the
     per-token outputs carry none."""
     d_states, d_table, d_columns = saved
@@ -1110,7 +1125,7 @@ def _fused_bwd(z_loss, cap, chunk, precision, predict, temperature, excluded, sa
     d_states, (d_table, d_columns) = with_gradients_formed(
         (scale * d_states).astype(hidden.dtype),
         ((scale * d_table).astype(table.dtype), jax.tree.map(lambda gradient: scale * gradient, d_columns)))
-    return d_states, d_table, zero_from_primal(labels), zero_from_primal(weights), d_columns
+    return _live((d_states, d_table, zero_from_primal(labels), zero_from_primal(weights), d_columns), live)
 
 
 FUSED_LOGIT_BYTES = 2 << 30
