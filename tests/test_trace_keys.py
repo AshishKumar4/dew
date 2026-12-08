@@ -465,7 +465,7 @@ def test_an_owner_reading_others_draws_keeps_its_bound():
         traced_draw(_drawn, jnp.zeros(2), jax.random.key(0), WHOLE, _owned_key(index), other)
     for index in range(len(others)):
         traced_draw(_drawn, jnp.zeros(2), jax.random.key(0), WHOLE, _owned_key(index), reader)
-    assert len(reader) == KEPT_DRAWS
+    assert len(reader.draws) == KEPT_DRAWS
 
 
 def test_owners_drawing_on_many_threads_at_once_each_keep_their_own_draw():
@@ -489,7 +489,7 @@ def test_owners_drawing_on_many_threads_at_once_each_keep_their_own_draw():
                                                     _owned_key(1000 + index), owners[index]), range(128)))
     finally:
         sys.setswitchinterval(switching)
-    assert [len(owner) for owner in owners] == [1] * 128
+    assert [len(owner.draws) for owner in owners] == [1] * 128
 
 
 def walk_programs(jaxpr) -> list:

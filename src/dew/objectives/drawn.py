@@ -131,11 +131,15 @@ _TRACED: collections.OrderedDict[Hashable, Held[TracedDraw]] = collections.Order
 
 
 
-class OwnedDraws(collections.OrderedDict[Hashable, Held[TracedDraw]]):
+@dataclasses.dataclass(eq=False)
+class OwnedDraws:
     """The traced draws an owner keeps for itself (`traced_draw`'s `owner`: a trainer's own), its latest
     `KEPT_DRAWS`, those whose key owns what it holds (`owning`): held by their owner alone, so they go with
     it and nothing they hold keeps it alive from another's keeping, and read by every owner of their keys
-    while they live (`_OWNERS`, row 16003)."""
+    while they live (`_OWNERS`, row 16003). Each is itself, its draws aside (`eq=False`)."""
+
+    draws: collections.OrderedDict[Hashable, Held[TracedDraw]] = dataclasses.field(
+        default_factory=collections.OrderedDict)
 
 
 _OWNERS: weakref.WeakSet[OwnedDraws] = weakref.WeakSet()
@@ -225,17 +229,17 @@ def traced_draw[Tree, Built, Rest, Picked](function: Callable[[Tree, jax.Array],
         return holding(_TRACED, signature, made, KEPT_DRAWS)
     with _OWNING:
         _OWNERS.add(owner)
-        shared = None if signature in owner else next(
-            (found for draws in _OWNERS if (found := draws.get(signature)) is not None), None)
+        shared = None if signature in owner.draws else next(
+            (found for other in _OWNERS if (found := other.draws.get(signature)) is not None), None)
     if shared is None or not still(shared[1]):
-        return holding(owner, signature, made, KEPT_DRAWS)
+        return holding(owner.draws, signature, made, KEPT_DRAWS)
 
     def taken() -> TracedDraw[Tree, Built, Rest]:
         # Another owner's draw of its key (row 8985), the facts its making read read again for this one's.
         replay(shared[1])
         return shared[0]
 
-    return holding(owner, signature, taken, KEPT_DRAWS)
+    return holding(owner.draws, signature, taken, KEPT_DRAWS)
 
 
 def drawn_rest[Tree, Built, Rest, Picked](function: Callable[[Tree, jax.Array], Built],
