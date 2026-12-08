@@ -134,8 +134,7 @@ def _carry(previous, step):
 
 def exact_einsum(spec: str, *operands):
     """`jnp.einsum` at HIGHEST, which the reference states: fp32 products in fp32, where a TPU's default
-    takes one bf16 pass, which hid the kernel's own default-precision matmuls from check 1 (template
-    numerics review 2026-10-26 follow-up, P1-1)."""
+    takes one bf16 pass, which hid the kernel's own default-precision matmuls from check 1."""
     return jnp.einsum(spec, *operands, precision=jax.lax.Precision.HIGHEST)
 
 

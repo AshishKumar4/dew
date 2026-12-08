@@ -97,9 +97,9 @@ CHECK1_SHARDS = {
     "test_a_recurrent_mixer_reads_forks_under_a_sequence_axis_as_on_one_device[mamba3]": {"seeds": 32,
                                                                                          "per_task": 8},
 }
-"""The cells whose draws run as CI's map tasks (`check1_shards`), by node id: Mamba-3's 32 forked draws took
-179 s in one task in train 1186's CI (its forked walk's derivative spans traced and compiled, then 32 draws of
-each order), 8 a task (row 11847)."""
+"""The cells whose draws run as CI's map tasks (`check1_shards`), by node id: Mamba-3's 32 forked draws in one
+task were past a task's budget (its forked walk's derivative spans traced and compiled, then 32 draws of each
+order), 8 a task (row 11847)."""
 
 
 def _fork_mixers() -> list:
@@ -201,7 +201,7 @@ def test_a_recurrent_mixer_split_over_the_sequence_divides_its_heads_work_over_a
     """Under a sequence axis of 2, a tensor axis of 2 beside it divides Mamba-1's channels and Mamba-2's and
     a lightning layer's heads (`linear.over_sequence`'s `Heads`), as it divides a delta rule's: each
     device's compiled forward and backward does under three quarters of the work it does with no tensor
-    axis, where each ran every head (train 1108's F1)."""
+    axis, where each ran every head."""
     module, call = SPLIT_HEADS[name], _called(name)
     assert split_work(module, call, (), tensor=2) < 0.75 * split_work(module, call, (), tensor=1)
 

@@ -442,8 +442,8 @@ CASES = [pytest.param(name, regime, id=f'{name}-{regime}') for name in PORTABLE_
 ACCELERATED = [(name, regime) for name in ('scalar delta', 'vector delta')
                for regime in ('decays near zero', 'aligned keys', 'resets on chunk edges')]
 """The gradient sites an accelerator holds too: the portable backward is a TPU's default and any GPU's past
-its kernels, whose compilers fuse and round its arithmetic as the CPU's do not (template numerics review
-2026-10-26 follow-up: its float64 evidence was the CPU's alone); the delta rule a decay a head and a key
+its kernels, whose compilers fuse and round its arithmetic as the CPU's do not (its float64 evidence was
+the CPU's alone); the delta rule a decay a head and a key
 dimension under the regimes its chunked forms break hardest. A TPU runs them here; a GPU in its flow
 (tests/test_gpu_recurrence.py)."""
 

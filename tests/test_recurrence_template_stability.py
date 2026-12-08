@@ -598,7 +598,7 @@ def test_an_fp32_calls_cancelling_value_blocks_leave_its_key_gradient_zero(produ
     """An fp32 rated call's key gradient where its scores' gradient is a sum of value blocks' products that
     cancel exactly, one lane each of 64-wide blocks: float64's 0, at unit scale and at values scaled by 2^60
     against a query of 2^40, where a residual of the blocks' fp32 sum (the parts' leading products apart, row
-    15301's review; in one accumulator, row 15314) reached -inf."""
+    15301; in one accumulator, row 15314) reached -inf."""
     scale = 2.0 ** 60 if scaled else 1.0
     scaled_products = [(column, grad * scale, read * scale) for column, grad, read in products]
     assert _rated_key_gradient(scaled_products, 2.0 ** 40 if scaled else 1.0) == 0.0

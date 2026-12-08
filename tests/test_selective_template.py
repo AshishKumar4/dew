@@ -930,8 +930,7 @@ def test_a_step_past_float32s_range_times_a_small_rate_decays_as_the_recurrence_
     """A token whose step is `3 2^126` (finite in float32) decaying a live entering state with no write, its
     rates `-2^-126` and 0: each state `exp(-3)` and 1 times what entered, through the template and the
     portable scan alike, on par from float64 with the recurrence stepped by hand (check 1, every draw the
-    same): the step taken to base 2 before its rate, `dt log2(e)` overflowed, decaying to 0 and NaN
-    (mamba1b's review)."""
+    same): the step taken to base 2 before its rate, `dt log2(e)` overflowed, decaying to 0 and NaN."""
     rows, length, channels, states = 1, 32, 128, 16
     rates = np.where(np.arange(channels)[:, None] % 2 == 0, -2.0 ** -126, 0.0) * np.ones((1, states))
 
