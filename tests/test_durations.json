@@ -57894,32 +57894,32 @@ null,
 11.197,
 2436853760
 ],
-"tests/test_warpgroup_scan.py::test_log_linear_scan_lowers_for_each_family[False-sm80]": [
+"tests/test_warpgroup_scan.py::test_log_states_lowers_for_each_family[False-sm80]": [
 2.318,
 null,
 4105482240
 ],
-"tests/test_warpgroup_scan.py::test_log_linear_scan_lowers_for_each_family[False-sm90]": [
+"tests/test_warpgroup_scan.py::test_log_states_lowers_for_each_family[False-sm90]": [
 0.074,
 null,
 4105482240
 ],
-"tests/test_warpgroup_scan.py::test_log_linear_scan_lowers_for_each_family[True-sm80]": [
+"tests/test_warpgroup_scan.py::test_log_states_lowers_for_each_family[True-sm80]": [
 0.074,
 null,
 4105482240
 ],
-"tests/test_warpgroup_scan.py::test_log_linear_scan_lowers_for_each_family[True-sm90]": [
+"tests/test_warpgroup_scan.py::test_log_states_lowers_for_each_family[True-sm90]": [
 0.073,
 null,
 4105482240
 ],
-"tests/test_warpgroup_scan.py::test_log_linear_scan_preserves_deep_decay_and_cancellation[False]": [
+"tests/test_warpgroup_scan.py::test_log_states_preserves_deep_decay_and_cancellation[False]": [
 2.31,
 null,
 4105482240
 ],
-"tests/test_warpgroup_scan.py::test_log_linear_scan_preserves_deep_decay_and_cancellation[True]": [
+"tests/test_warpgroup_scan.py::test_log_states_preserves_deep_decay_and_cancellation[True]": [
 2.366,
 null,
 4105482240

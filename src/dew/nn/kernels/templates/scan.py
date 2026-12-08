@@ -76,7 +76,7 @@ def scratch():
 
 
 def log_scratch():
-    """The shared memory `log_linear_scan`'s warps exchange their aggregates through: a compensated
+    """The shared memory `log_states`'s warps exchange their aggregates through: a compensated
     log-decay pair `(hi, lo)` and a two-bucket write `(small, big)` each warp."""
     return plgpu.SMEM((4, THREADS // WARP), jnp.float32)
 
@@ -117,30 +117,13 @@ def linear_scan(decays: jax.Array, writes: jax.Array, carried: jax.Array, exchan
     return scanned(decays, writes, carried, exchanged)
 
 
-def log_linear_scan(log_decays: jax.Array, writes: jax.Array, carried: jax.Array, exchanged, *,
-                    exclusive: bool = False, interpret: bool = False) -> tuple[jax.Array, jax.Array]:
-    """Range-safe forward `linear_scan` taking per-token natural `log_decays` `g` (`a_t = exp(g_t)`):
-    tracks compensated log decays `(g_hi, g_lo)` and a two-bucket write `(small, big)` scaled by `2^-16`
-    above `2^110` so neither deep decays (`exp(-128)`) nor large cancelling writes (`-2^127 + 2^127 + 2^127`)
-    underflow or overflow across the block (row 7878)."""
-    if interpret:
-        return _log_interpreted(log_decays, writes, carried, exclusive)
-    positions = log_decays.shape[0]
-    layout, scalar = blocked(positions), plgpu.Layout.WG_SPLAT(())
-    scanned: Callable[..., tuple[jax.Array, jax.Array]] = plgpu.inline_mgpu(
-        arg_types=(layout, layout, scalar, plgpu.RefType()),
-        return_type=(plgpu.ShapeDtypeStruct((positions,), jnp.dtype(jnp.float32), layout=layout),
-                     plgpu.ShapeDtypeStruct((), jnp.dtype(jnp.float32), layout=scalar)),
-    )(lambda ctx, g, b, h, ref: _log_scanned(g, b, h, ref, exclusive))
-    return scanned(log_decays, writes, carried, exchanged)
-
-
 def log_states(log_decays, writes, carried, exchanged, *, final_ref=None, exclusive=False, interpret=False):
-    """Per-position log scan without broadcasting its final state to all 128 threads.
-
-    Where given, only the last thread stores the ending value in the caller's shared scalar.
-    The caller synchronizes once before any thread reads it, not once per state dimension.
-    """
+    """Range-safe forward `linear_scan`'s states over per-token natural `log_decays` `g` (`a_t = exp(g_t)`):
+    tracks compensated log decays `(g_hi, g_lo)` and a two-bucket write `(small, big)` scaled by `2^-16`
+    above `2^110` so neither deep decays (`exp(-128)`) nor large cancelling writes (`-2^127 + 2^127 +
+    2^127`) underflow or overflow across the block (row 7878). Where `final_ref` is given, the last thread
+    stores the state past the block in that shared scalar, which the caller synchronizes on once before any
+    thread reads it (`mosaic.synced`), not once per state dimension."""
     if interpret:
         states, last = _log_interpreted(log_decays, writes, carried, exclusive)
         if final_ref is not None:
@@ -152,8 +135,7 @@ def log_states(log_decays, writes, carried, exchanged, *, final_ref=None, exclus
     args = (layout, layout, scalar, plgpu.RefType(), *(plgpu.RefType() for _ in refs))
     returned = plgpu.ShapeDtypeStruct((positions,), jnp.dtype(jnp.float32), layout=layout)
     outlined = plgpu.inline_mgpu(arg_types=args, return_type=returned)(
-        lambda ctx, g, b, h, scratch, *dest: _log_scanned(g, b, h, scratch, exclusive,
-                                                         last_to=dest, broadcast=False))
+        lambda ctx, g, b, h, scratch, *dest: _log_scanned(g, b, h, scratch, exclusive, last_to=dest))
     return outlined(log_decays, writes, carried, exchanged, *refs)
 
 
@@ -737,10 +719,10 @@ def _cross_warp_pair(first, then):
 
 
 def _log_scanned(g: fa.FragmentedArray, b: fa.FragmentedArray, carried: fa.FragmentedArray, exchanged,
-                 exclusive: bool, *, last_to=(), broadcast: bool = True):
-    """`log_linear_scan` in Mosaic GPU's terms: sums compensated log decays and two-bucket writes across
+                 exclusive: bool, *, last_to=()):
+    """`log_states` in Mosaic GPU's terms: sums compensated log decays and two-bucket writes across
     `_warpgroup_prefix` and steps each thread's own positions in the same range-safe two-bucket arithmetic."""
-    f32, i32, index = ir.F32Type.get(), ir.IntegerType.get_signless(32), ir.IndexType.get()
+    f32, i32 = ir.F32Type.get(), ir.IntegerType.get_signless(32)
     [g_vector], [b_vector] = g.registers.flat, b.registers.flat
     count = ir.VectorType(g_vector.type).shape[0]
     zero = arith.constant(f32, 0.0)
@@ -778,18 +760,10 @@ def _log_scanned(g: fa.FragmentedArray, b: fa.FragmentedArray, carried: fa.Fragm
     registers = g.registers.copy()
     registers.flat[0] = vector.from_elements(g_vector.type, states)
     scanned = fa.FragmentedArray(_registers=registers, _layout=g.layout, _is_signed=None)
-    if not broadcast and not last_to:
+    if not last_to:
         return scanned
     final_state = _recombine_mlir(s_state, h_state) if exclusive else states[-1]
     last_thread = arith.cmpi(arith.CmpIPredicate.eq, thread, arith.constant(i32, THREADS - 1))
-    if last_to:
-        with utils.when(last_thread):
-            memref.store(final_state, last_to[0], [])
-        return scanned
-    zero_idx = arith.constant(index, 0)
     with utils.when(last_thread):
-        memref.store(final_state, exchanged, [zero_idx, zero_idx])
-    utils.warpgroup_barrier()
-    last = memref.load(exchanged, [zero_idx, zero_idx])
-    utils.warpgroup_barrier()
-    return scanned, fa.FragmentedArray.splat(last, ())
+        memref.store(final_state, last_to[0], [])
+    return scanned

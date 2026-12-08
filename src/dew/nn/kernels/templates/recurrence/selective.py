@@ -1145,7 +1145,7 @@ def backward(x, dt, b, c, parameters, entered, resets, dy, dfinal, scan: Scan, t
 
 def _block_scans(dts, rate, kept, a, written, read, entering, carried, exchanged, scan: Scan, ranged=None):
     """A state's two scans through a backward block without documents (`DocumentsBack.scans` a forked
-    call's): its states before each token from the block's `entering` one via range-safe `log_linear_scan`,
+    call's): its states before each token from the block's `entering` one via range-safe `log_states`,
     and its cotangents after each from `carried`, the block after's; returns both and the cotangent passed."""
     if scan.blocked:
         log_d = jnp.multiply(dts, rate)
