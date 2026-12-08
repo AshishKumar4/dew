@@ -239,14 +239,33 @@ if mode == "gpu":
         "memory": site_doc["memory"],
         "at_run_memory": mem_doc["memory"],
     }))
-elif mode == "cpu-prepare":
+elif mode in ("cpu-seed", "cpu-prepare", "cpu-plain"):
+    def affine(x):
+        return x * 2.0 + 1.0
+
     cpu_shape = jax.ShapeDtypeStruct((4, 4), jnp.float32)
-    cpu_key = named("step", (cpu_shape,))
-    cpu_programs = {cpu_key: (lambda x: x * 2.0 + 1.0, (cpu_shape,))}
-    cpu_held = {cpu_key: {"constants": (), "tree": jax.tree.structure(cpu_shape)}}
-    with compiled_truths(store_path, prepare=True, stamp="s") as store:
-        store.compile_site("cpu-site", cpu_programs, cpu_held, host=True)
-    print(json.dumps({"hits": sum(e == "/jax/compilation_cache/cache_hits" for e in events)}))
+    placed = jax.sharding.make_single_device_sharding(jax.devices("cpu")[0])
+
+    def counted(event):
+        return sum(e == f"/jax/compilation_cache/{event}" for e in events)
+
+    def plain():
+        # The program a host prepare compiles (`CompiledTruths._compiled`), compiled as any jit is: through
+        # the persistent cache.
+        shape = jax.ShapeDtypeStruct(cpu_shape.shape, cpu_shape.dtype, sharding=placed)
+        jax.jit(affine, out_shardings=placed).lower(shape).compile()
+
+    # Each mode's own compile counted alone, apart from what the process compiled before it, a fresh process
+    # each: a process compiles a program once, its later compiles of it served in memory.
+    before = {event: counted(event) for event in ("cache_hits", "cache_misses")}
+    if mode == "cpu-prepare":
+        cpu_key = named("step", (cpu_shape,))
+        cpu_held = {cpu_key: {"constants": (), "tree": jax.tree.structure(cpu_shape)}}
+        with compiled_truths(store_path, prepare=True, stamp="s") as store:
+            store.compile_site("cpu-site", {cpu_key: (affine, (cpu_shape,))}, cpu_held, host=True)
+    else:
+        plain()
+    print(json.dumps({event: counted(event) - count for event, count in before.items()}))
 else:
     x = np.arange(16, dtype=np.float32).reshape(4, 4)
     with compiled_truths(store_path, prepare=False, stamp="s") as store:
@@ -273,8 +292,15 @@ def test_gpu_target_prepare_reuses_persistent_compilation_cache_and_keeps_cpu_un
     assert first["has_elf"] == {"step": True} and second["has_elf"] == {"step": True}
     assert second["trees"] == first["trees"]
 
-    # Host CPU prepares remain uncached so serialized XLA:CPU executables load and run cleanly.
-    cpu_store = tmp_path / "cpu-store"
-    assert fresh(CACHE_REUSE_WORKER, "cpu-prepare", str(cpu_store), cache_dir=cache)["hits"] == 0
+    # Host CPU prepares remain uncached so serialized XLA:CPU executables load and run cleanly: a cache
+    # holding the prepare's own program (a plain compile of it writes it) is read by none of the prepare's
+    # compiles, and serves a plain compile of the program after it, each a fresh process; a fourth runs the
+    # prepared executable.
+    cpu_store, cpu_cache = tmp_path / "cpu-store", tmp_path / "cpu-cache"
+    seeded = fresh(CACHE_REUSE_WORKER, "cpu-seed", str(cpu_store), cache_dir=cpu_cache)
+    assert seeded["cache_misses"] >= 1, seeded
+    prepared = fresh(CACHE_REUSE_WORKER, "cpu-prepare", str(cpu_store), cache_dir=cpu_cache)
+    assert prepared == {"cache_hits": 0, "cache_misses": 0}, prepared
+    assert fresh(CACHE_REUSE_WORKER, "cpu-plain", str(cpu_store), cache_dir=cpu_cache)["cache_hits"] >= 1
     assert fresh(CACHE_REUSE_WORKER, "cpu-run", str(cpu_store), cache_dir=tmp_path / "other")["ok"]
 
