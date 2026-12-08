@@ -162,8 +162,8 @@ def check_solver(process, solver, steps: int, grid: SourceGrid | None = None) ->
     """Trace a solver's start and step on the objective's actual sampling grid (`sampling_grid`), by their
     shapes alone, the grid read on the host: an objective made runs no program on the default device, so
     one made where that device runs none (a GPU tier's prepare, over compile-only GPUs) is made as anywhere
-    (its MeanFlow arm's, train 1553: an eager zeros and a slice of the grid, compiled for a compile-only
-    GPU, which JAX could not run)."""
+    (a MeanFlow arm's eager zeros and slice of the grid would compile for a compile-only GPU, which JAX
+    cannot run)."""
     if isinstance(solver, str):
         raise TypeError(f"solver={solver!r} names a solver; pass the solver itself, as Euler()")
     x = jax.ShapeDtypeStruct((1, 1), jnp.float32)

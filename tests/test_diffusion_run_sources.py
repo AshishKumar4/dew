@@ -9,7 +9,6 @@ forwards the family tests match against diffusers.
 import dataclasses
 import functools
 import json
-import math
 import shutil
 from pathlib import Path
 
@@ -199,47 +198,6 @@ def test_a_run_fine_tunes_a_published_pipeline_and_rebinds_it_without_weights(
         assert written.dtype == source.dtype and written.tobytes() == source.tobytes(), name
 
 
-_OFFLINE_REBIND = """
-import json, sys
-from dew.interop.pretrained import load_diffusion_source
-
-published = load_diffusion_source(sys.argv[1], dtype="float32", size=(16, 16))
-pipeline = load_diffusion_source("dew/flux-tiny", dtype="float32", size=(16, 16),
-                                 variables=published.variables)
-try:
-    pipeline.save(sys.argv[2])
-except ValueError as refused:
-    print(json.dumps({"saved": False, "refused": str(refused)}))
-else:
-    print(json.dumps({"saved": True}))
-"""
-
-
-_HUB_PIPELINE = ("hf-internal-testing/tiny-flux-pipe", "a98bc4ec6a80c47c477ed22d7e81c79872d9c723")
-
-_ONLINE_PUBLISHED = """
-import sys
-import jax, numpy as np
-from flax import serialization
-from dew.interop.pretrained import load_diffusion_source
-
-published = load_diffusion_source(sys.argv[1], revision=sys.argv[2], dtype="float32", size=(16, 16))
-open(sys.argv[3], "wb").write(serialization.msgpack_serialize(jax.tree.map(np.asarray, published.variables)))
-"""
-
-_REBOUND = """
-import json, sys
-from flax import serialization
-from dew.interop.pretrained import load_diffusion_source
-
-variables = serialization.msgpack_restore(open(sys.argv[3], "rb").read())
-pipeline = load_diffusion_source(sys.argv[1], revision=sys.argv[2], dtype="float32", size=(16, 16),
-                                 variables=variables)
-pipeline.save(sys.argv[4])
-print(json.dumps({"saved": True}))
-"""
-
-
 @attending("xla")
 def test_a_pretrained_pipeline_trains_its_autoencoder_end_to_end(pipelines, tmp_path):
     """A recipe trains the loaded KL posterior and denoiser and publishes the tuned autoencoder,
@@ -323,20 +281,6 @@ def test_a_flow_preset_reproduces_a_diffusers_scripts_default_draw_and_weighting
 
 
 SHIFTS = dict(np.load(FIXTURES / "flow" / "resolution_shift.npz"))
-
-
-def flux_shift(tokens: int, constants: str = "flux") -> float:
-    """exp of Diffusers' Flux `calculate_shift` at `tokens` (tools/flux_shift_reference.py)."""
-    return math.exp(SHIFTS[f"{constants}/mu"][list(SHIFTS["tokens"]).index(tokens)])
-
-
-SHIFT_SEEDS = 16
-"""Check 1's declared seeds for the shifted noise levels, sized by `seeds_for` (2026-10-21, on armada)."""
-
-
-def shift_times(seed: int) -> tuple[np.ndarray]:
-    """99 times in (0, 1), float32, as a schedule's grid holds them."""
-    return (np.random.default_rng(seed).uniform(0.005, 0.995, size=99).astype(np.float32),)
 
 
 @attending("xla")
@@ -543,16 +487,6 @@ def a_256_pixel_diffusion_run_trains_saves_resumes_and_draws(tmp_path):
     assert len(losses) >= 4 and np.all(np.isfinite(losses)), losses
     drawn = np.asarray(TextToImage.from_run(str(run))([""], key=0).host().images)
     assert drawn.shape[-3:] == (256, 256, 3) and np.all(np.isfinite(drawn))
-
-
-class _Unreadable:
-    """A weight whose storage went away: its spec as held, its values unreadable."""
-
-    def __init__(self, held):
-        self.shape, self.dtype = np.shape(held), np.asarray(held).dtype
-
-    def __array__(self, dtype=None, copy=None):
-        raise OSError("the weights' storage went away")
 
 
 @attending("xla")

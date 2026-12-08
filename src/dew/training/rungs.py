@@ -149,8 +149,8 @@ def _code(settings: StepSettings, modules: Sequence[object], step: Callable[...,
     (`dew._code.Unscoped`: an unreviewed import by a computed name), raise Unestablished, and the step keeps
     no record (`rung_key`): its key is never every file of Dew's (row 15198). A run keying a rung on them all
     read all 867 and made every test that trains depend on every file: a byte tokenizer's bound `decode`, a
-    lambda of `dew.batch.under` and a flax `FrozenDict` of layer kinds each sent a run there (train 1598:
-    1,823 rows ran again for one kernel's edit; at 794 files, 22% of the suite's rows)."""
+    lambda of `dew.batch.under` and a flax `FrozenDict` of layer kinds each sent a run there, so one
+    kernel's edit ran a fifth of the suite again."""
     from dew.optim import Optax, OptimConfig, optax_factories
 
     objective = settings.objective

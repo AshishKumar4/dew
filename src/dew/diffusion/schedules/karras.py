@@ -95,8 +95,8 @@ def _rounded_rho_time(low_inv: float, high_inv: float, sigma, rho: int, low: flo
     plain = (inside ** (1 / rho) - low_inv) / (high_inv - low_inv)
     compensated = _compensated_time(low_inv, high_inv, inside, rho, plain)
     # The ends snapped and the time held to [0, 1] in the value alone: the derivative stays the clipped
-    # inverse's there too, its level's one clip (train 1461: snapped outside, a level at sigma_min exactly
-    # differentiated to zero; train 1490's P-F2: a second clip of the time halved it again at an end).
+    # inverse's there too, its level's one clip: snapped outside it, a level at sigma_min exactly would
+    # differentiate to zero, and a second clip of the time would halve it again at an end.
     ended = jnp.where(sigma <= low, jnp.zeros_like(compensated), jnp.clip(compensated, 0.0, 1.0))
     ended = jnp.where(sigma >= high, jnp.ones_like(ended), ended)
     return straight_through(plain, jax.lax.stop_gradient(ended))
@@ -109,8 +109,8 @@ def _compensated_time(low_inv: float, high_inv: float, sigma, rho: int, plain):
     root = safe ** (1 / rho)
     # The Newton step as its relative residual times root / rho, the root's power carried with its binary
     # exponent apart (`_scaled_times`) and sigma brought to its scale exactly: no power or derivative is
-    # formed outside the range, where a root rounded up raises past it (2^16 for 0x1.fffffcp127 at rho 8;
-    # train 1407's P0) or a scaled one underflows (1 at rho 256).
+    # formed outside the range, where a root rounded up raises past it (2^16 for 0x1.fffffcp127 at rho 8)
+    # or a scaled one underflows (1 at rho 256).
     _, unscaled = jnp.frexp(root)
     raised, exponent = _power(_normal((root, jnp.zeros_like(root)), jnp.zeros_like(unscaled)), rho,
                               _scaled_times)
@@ -119,7 +119,7 @@ def _compensated_time(low_inv: float, high_inv: float, sigma, rho: int, plain):
     # The root, its correction and the ends' roots brought to the top end's binade alike, exactly, before
     # the numerator and span are formed: a grid's ends near the least normal leave the root's difference
     # from its low end subnormal, which a device that flushes them reads as zero (2^-127 from 2^-126 to
-    # 4 2^-126 at rho 1; train 1419's P0).
+    # 4 2^-126 at rho 1).
     binade = -math.frexp(high_inv)[1]
     low = _constant(math.ldexp(low_inv, binade), sigma)
     numerator, lost = two_sum(jnp.ldexp(root, binade), -low[0])

@@ -2,7 +2,6 @@
 and its batch, a student stepped once and saved as a run, and a trainer's update held to its
 objective's gradient by check 1 (`moved_weights`, `applied`, `objective_gradient`)."""
 
-
 import functools
 from collections.abc import Mapping
 from typing import NamedTuple
@@ -52,7 +51,6 @@ class ConditionalSourceOracle(nn.Module):
     @nn.compact
     def __call__(self, x, temb, label):
         return SourceOracle()(x, temb) + expand(label, x)
-
 
 
 FLAXDIFF_TIMES = 8192

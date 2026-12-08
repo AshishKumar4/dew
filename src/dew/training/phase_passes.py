@@ -122,8 +122,8 @@ class PhasePasses[L, E]:
     starts (`began`), none for a fresh state, those the checkpoint it resumes recorded (`resumed`), every one
     for a state it was handed, whose training no record states; then those and each its main loop's steps
     took a batch of (`took`), never fewer, so a resume that moves its data back a phase forgets none it
-    trained, and a step crossing two of a token clock's phases at once trains none of the one it skips
-    (reviews of train 1490's P-F3, train 1504's F4); a cooldown's, an ahead compile's or an inspection's
+    trained, and a step crossing two of a token clock's phases at once trains none of the one it skips;
+    a cooldown's, an ahead compile's or an inspection's
     batch none (`at`). Those whose counts a checkpoint records (`training_record`'s `trained`), as its
     data's position holds the run to the phases it read alone (`dew.data.dataset.PhasedStream`)."""
     devices: tuple[tuple[DeviceStep, ...], ...] = ((),)
@@ -245,7 +245,7 @@ class PhasePasses[L, E]:
         runs where the run fixes them (`phase_passes`), whose change computes another step of the phase a
         resume lands in (row 14126), those of the phases `trained` alone where it is given (a checkpoint's,
         its fit's `trained`), each other up to the last of them null: a resume may append phases or change
-        those its run has not trained, as its data's position allows (train 1490's P-F3, train 1504's F4); a
+        those its run has not trained, as its data's position allows; a
         checkpoint records the numerics its programs run under beside it (`numerics_record`, row 13537),
         which a resume compares apart (`numerics_differs`)."""
         return {**objective.training_record(), **self.passes_record(trained=trained)}
@@ -259,8 +259,8 @@ class PhasePasses[L, E]:
                               [count if index in trained else None
                                for index, count in enumerate(self.counts[:max(trained, default=-1) + 1])])
         # A run that fixes its phases' counts always records them, an empty list where its checkpoint trained
-        # no phase, which binds none (`training_differs`; review of P-F3), told from a record a checkpoint
-        # wrote before it recorded them (train 1519's P-F2: such a checkpoint is held to its run's counts).
+        # no phase, which binds none (`training_differs`), told from a record a checkpoint wrote before it
+        # recorded them (such a checkpoint is held to its run's counts).
         fixed: dict[str, JSON] = {"phase_passes": counts} if self.counts and self.sampled is None else {}
         return {**sampled, **fixed}
 

@@ -24,16 +24,6 @@ from tool_support import FIXTURES, REPO_ROOT, linted, load
 CLAIMS = json.loads((FIXTURES / "provenance.json").read_text())["references"]
 
 
-def assert_same_tensors(written: Path, committed: Path) -> None:
-    from safetensors.numpy import load_file
-
-    ours, theirs = load_file(str(written)), load_file(str(committed))
-    assert sorted(ours) == sorted(theirs)
-    for name in theirs:
-        assert ours[name].dtype == theirs[name].dtype, name
-        assert np.array_equal(ours[name], theirs[name]), name
-
-
 # ---------------------------------------------------------------------------
 # tools/moe_reference.py
 # ---------------------------------------------------------------------------
@@ -67,9 +57,6 @@ def assert_same_tensors(written: Path, committed: Path) -> None:
 # ---------------------------------------------------------------------------
 # tools/optimizer_curve.py
 # ---------------------------------------------------------------------------
-
-LINES = [f"line {i}: the quick brown fox jumps over the lazy dog" for i in range(60)]
-
 
 # ---------------------------------------------------------------------------
 # tools/lm_step_parity.py

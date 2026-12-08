@@ -78,7 +78,7 @@ def _dpm_terms(xp, algorithm: str, alpha_s, sigma_s, alpha_t, sigma_t, h):
     psi = xp.expm1(h)
     # sigma_t sqrt(e^2h - 1), as sigma_t e^h sqrt(1 - e^-2h): sigma_t e^h is the source-scaled alpha_t
     # sigma_s / alpha_s, so no exponential of 2h passes the float's range (sigma 2^70 to 1, e^2h 2^140, whose
-    # square root is in range; train 1505's review).
+    # square root is in range).
     noise = alpha_t * sigma_s / alpha_s * xp.sqrt(-xp.expm1(-2.0 * h))
     return (alpha_t / alpha_s, -2.0 * sigma_t * psi, -sigma_t * psi, -2.0 * sigma_t * (psi / h - 1.0), xp.nan,
             noise)
@@ -202,8 +202,7 @@ class DPMSolverMultistep:
         elif order == 3:
             # The oldest point pure noise, its gap infinite: the step's limit there, the history's second
             # difference weighed by none, formed apart (its gap held at one step before any quotient, so
-            # neither a tangent nor a cotangent of the form it replaces meets an infinite gap; train 1505's
-            # review).
+            # neither a tangent nor a cotangent of the form it replaces meets an infinite gap).
             endless = alphas[-3] == 0
             r0 = (lambdas[-1] - lambdas[-2]) / h
             r1 = xp.where(endless, h, lambdas[-2] - lambdas[-3]) / h
