@@ -111,8 +111,8 @@ class _Triton(_GroupedLaunch[Tile]):
         # Pallas Triton's pipeline holds `stages - 1` depth steps where its MMA reads its operands from
         # registers, and `stages` where it reads them from shared memory as it runs (the device's family's
         # issuer, `mosaic.Issuer.operands_in_registers`: Hopper's wgmma, Blackwell's tcgen05), one step read
-        # while the next loads; an A100 and an H100 refuse exactly those bytes, and a B200 refused 262,160
-        # bytes for a dense fp32 tile counted at `stages - 1` (gate-2738-gemm-b200, row 4449). The
+        # while the next loads; an A100 and an H100 refuse exactly those bytes, and a B200 refused a dense
+        # fp32 tile counted at `stages - 1` (row 4449). The
         # prologue's side tiles load in the same steps.
         # A GPU outside every template family (a Turing part) issues no MMA reading shared memory: its
         # operands are registers' too.
@@ -123,15 +123,13 @@ class _Triton(_GroupedLaunch[Tile]):
         step = self.loaded(config) * jnp.dtype(dtype).itemsize + _side_tile_bytes(
             ba.arguments['prologue_operands'], ba.arguments['hooks'].prologue_axes, self.extents(config))
         # A contraction of one step has no loop whose dead stages the output's layout conversion reuses:
-        # it takes a 16-bit output tile beside them (an L4 refused 114688 bytes for a 64 x 128 tile's
-        # 98304 at a depth of one step, either output dtype; at four steps it asked the
-        # stages' alone).
+        # it takes a 16-bit output tile beside them (an L4 refused a 64 x 128 tile counted without it
+        # at a depth of one step, either output dtype; at four steps it asked the stages' alone).
         contracted = self._contracted(ba)
         single = contracted is not None and contracted <= self.contraction(config)
         rows, columns = self.output(config)
         # A hooked call converts its hooks' tiles' layouts through shared memory beside the stages: an A100
-        # refused 181504 bytes for a relu producer's tile counted at 147456 (ALIGNED-gpu-a100), within a
-        # step's more.
+        # refused a relu producer's tile counted without them, by less than a step's more.
         hooked = ba.arguments['hooks'] != NO_HOOKS
         return step * (config.stages - held + hooked) + (2 * rows * columns if single else 0)
 
