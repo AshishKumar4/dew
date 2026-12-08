@@ -31,6 +31,7 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
+from arm_store import ShapedAlike
 from fla_sites import FAINT_CROSS, FLOOR_GATES, LEAVES, the_template_is_as_exact_as_fla
 from generation_support import COMPILES_ON_CPU
 from reference_error import FEWEST_SEEDS, assert_as_exact, widened, with_gradients
@@ -192,14 +193,18 @@ def the_template_stays_finite_and_on_par_where_chunked_forms_break(name, regime,
     which refuses any non-finite leaf on every draw using the prepared executables); a form or gradient it
     refuses is checked refused and skipped."""
     hooks = SITES[name]
+    # A form's draws under a regime its tokens and widths at every seed (`stressed`: a regime's tokens its
+    # own, `LONG` or the draw's), so a prepare learns their shapes from the first seed's (`ShapedAlike`).
     if product == 'forward':
         seeds = SEEDS[name, regime, forms]
 
+        @ShapedAlike
         def draws(seed):
             return (bf16(stressed(hooks, regime, seed)[0], hooks),)
     else:
         seeds = GRADIENT_SEEDS[name, regime]
 
+        @ShapedAlike
         def draws(seed):
             operands, (out, final) = cotangents(hooks, regime, seed)
             return bf16(operands, hooks), (out.astype(jnp.bfloat16), final)

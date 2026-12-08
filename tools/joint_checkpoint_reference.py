@@ -25,19 +25,16 @@ A choice whose criteria are a list is given to the release's code as a
 mapping of each option to None, which is what the list means and what that
 code reads.
 
-With `--fla`, on a CUDA GPU with fla installed, it reads that head back and
-runs each request through the same release with HF's Qwen 3.5 Gated DeltaNet
-on fla's own chunked rule, and writes each question's fp32 logits to
-logits_fla.npz under `<case>/<id>`, with `precision` its matmuls': the
-reference Dew's model is held to where its delta rule runs on its port, fla's
-algorithm (tests/test_decision_joint_checkpoint.py). The upstream runs at its
-own default precision, no switch set (testing.md: a port is held to its
-upstream), fla's Triton dots and its intra-chunk solve taking an fp32 product
-as one TF32 as Dew's port does at the default precision, and the recording
-states that arithmetic (`upstream_precision`; tests/reference_error.py's
-`upstream_fixture` reads it). Its environment is pinned: torch 2.8.0 for CUDA
-12.8, transformers 5.16.1 and fla-core 0.5.2, which `on_fla` checks before it
-runs.
+With `--parity-fla <fla python>`, on a CUDA GPU, it records the release end to end where its Gated DeltaNet
+runs fla's own chunked rule: the reference Dew's model is held to where its delta rule runs on its port,
+fla's algorithm (tests/test_release_parity.py's `joint fla`). That is parity_fla.npz, its site `joint` over
+the requests parity.npz's `joint` site laid out, whose inputs the test reads from there, so it keeps each
+draw's outputs and input digest alone. `<fla python>`, the "fla" cohort's interpreter
+(tools/reference_releases.py), answers each seed (`--fla-answers`): the release's fp32 run on the GPU on
+fla's rule at the upstream's own default precision, no switch set (testing.md: a port is held to its
+upstream; fla's Triton dots and its intra-chunk solve take an fp32 product as one TF32 as Dew's port does at
+the default precision), and its float64 twin on the host on the release's own torch rule. The recording's
+provenance states that arithmetic (`upstream_precision`).
 
 With `--parity`, it reads that head back and records the release over check 1's seeds
 (`recorded_references.record_case`), each seed's requests drawn (`drawn_requests`: states plain or
@@ -50,7 +47,7 @@ option order as `scores`, 0 where a question has no such option (check 1 judges 
 `options` marks the real ones); and requests.json, each seed's wire
 requests, a joint_images seed's with its pictures, the input `images`, besides.
 
-    PYTHONPATH=src:tools python tools/joint_checkpoint_reference.py [--fla | --parity]
+    PYTHONPATH=src:tools python tools/joint_checkpoint_reference.py [--parity | --parity-fla <fla python>]
 """
 
 import json
@@ -162,58 +159,134 @@ def main() -> None:
     np.savez(OUT / "logits.npz", allow_pickle=False, **logits)
 
 
-def on_fla() -> None:
+def fla_answers() -> None:
+    """`--fla-answers <out> <count> <first pilot> <pilots>`, in the "fla" cohort's interpreter on a CUDA GPU:
+    seeds 0 to `count` - 1 of `drawn_requests` and the `pilots` from `first pilot` on (check 1's sizing
+    draws, `dew.parity.SIZING_FROM`), each through the release end to end, its fp32 run on the GPU with HF's
+    Qwen 3.5 Gated DeltaNet on fla's own chunked rule at the upstream's default precision, and its float64
+    twin on the host on the release's own torch rule, which fla does not compute. Written to `out`, stacked
+    over the seeds (`seeds`): each seed's laid-out inputs (`input.<name>`, `laid`), the fp32 run's scores
+    (`reference`) and the twin's (`truth`), beside the run's `precision` (`upstream_precision`) and
+    `device`."""
     import inspect
 
     from reference_releases import require
-    from safetensors.torch import load_file
-    from transformers import AutoTokenizer, Qwen3_5ForConditionalGeneration
+    from transformers import AutoTokenizer
     from transformers.models.qwen3_5 import modeling_qwen3_5
 
+    from _dew_torch.precision import float64
+
+    out, (count, first, pilots) = Path(sys.argv[2]), map(int, sys.argv[3:6])
+    seeds = [*range(count), *range(first, first + pilots)]
     require("fla")
     switched = [name for name in ("TRITON_F32_DEFAULT", "FLA_TRIL_PRECISION") if name in os.environ]
     if switched:
         raise SystemExit(f"unset {', '.join(switched)}: the upstream runs at its own default precision")
     from fla.ops.gated_delta_rule import chunk_gated_delta_rule
 
-    # HF's Qwen 3.5 takes fla's rule only where its kernel lookup resolves it, which it did not in this
-    # environment; its Gated DeltaNet calls the rule by this module name, so it is fla's here, on the
-    # arguments fla's signature takes.
-    accepted, calls = inspect.signature(chunk_gated_delta_rule).parameters, []
+    accepted, ran = inspect.signature(chunk_gated_delta_rule).parameters, {"fla": 0, "torch": 0}
+    # HF's own torch rule, under the kernel lookup that wraps it, which takes fla's for inputs on the host
+    # too where fla imports.
+    own = inspect.unwrap(modeling_qwen3_5.torch_chunk_gated_delta_rule)
+    assert own.__module__ == modeling_qwen3_5.__name__, own
 
-    def on_fla_rule(*args, **kwargs):
-        calls.append(None)
-        taken = {name: value for name, value in kwargs.items() if name in accepted}
-        return chunk_gated_delta_rule(*args, **taken)
+    def rule(query, *args, **kwargs):
+        # HF's Gated DeltaNet calls its chunked rule by this module name: the fp32 run's is fla's, on the
+        # arguments fla's signature takes; the float64 twin's is HF's own torch rule.
+        if query.dtype == torch.float64:
+            assert query.device.type == "cpu", query.device
+            ran["torch"] += 1
+            return own(query, *args, **kwargs)
+        ran["fla"] += 1
+        return chunk_gated_delta_rule(query, *args, **{name: value for name, value in kwargs.items()
+                                                       if name in accepted})
 
-    modeling_qwen3_5.torch_chunk_gated_delta_rule = on_fla_rule
-    device = torch.device("cuda")
-    upstream, _ = upstream_module()
-    tokenizer = AutoTokenizer.from_pretrained(BACKBONE)
-    backbone = Qwen3_5ForConditionalGeneration.from_pretrained(BACKBONE, dtype=torch.float32,
-                                                               attn_implementation="eager")
-    # transformers' `to` wrapper loses its binding to the type checker: called through the class.
-    backbone = Qwen3_5ForConditionalGeneration.to(backbone, device).eval()
-    head = upstream.JointSchemaHead(**json.loads((OUT / "joint_head_config.json").read_text())).eval()
-    head.load_state_dict(load_file(OUT / "joint_head.safetensors"), strict=True)
-    head = head.to(device)
-    cases = json.loads((ROOT / "tests" / "fixtures" / "laya" / "cases.json").read_text())
-    table, text, logits = backbone.lm_head.weight, backbone.model.language_model, {}
-    for case, request in cases.items():
-        encoded = upstream.encode_record(tokenizer, as_upstream(request))
-        batch = upstream.collate_records([encoded], tokenizer.pad_token_id, device)
+    modeling_qwen3_5.torch_chunk_gated_delta_rule = rule
+    torch.set_num_threads(1)
+    tokenizer, (upstream, _, _, model, exact) = AutoTokenizer.from_pretrained(BACKBONE), released()
+    gpu, host, pad = torch.device("cuda"), torch.device("cpu"), tokenizer.pad_token_id
+    model = model.to(gpu)
+    stacked: dict[str, list[np.ndarray]] = {}
+    for seed in seeds:
+        records = [upstream.encode_record(tokenizer, as_upstream(request))
+                   for request in drawn_requests(seed)]
+        before = dict(ran)
         with torch.no_grad():
-            hidden = text(input_ids=batch["input_ids"], attention_mask=batch["attention_mask"],
-                          use_cache=False).last_hidden_state
-            found = head(hidden, batch["input_ids"], batch["attention_mask"], batch["records"], table)[0]
-        for question, fp32 in zip(encoded.questions, found, strict=True):
-            logits[f"{case}/{question.question_id}"] = fp32.cpu().numpy()
-    assert calls, "no layer ran fla's rule"
-    np.savez(OUT / "logits_fla.npz", allow_pickle=False, **logits, precision=upstream_precision())
+            reference = scored(model(upstream.collate_records(records, pad, gpu)))
+        on_fla, between = ran["fla"] > before["fla"] and ran["torch"] == before["torch"], dict(ran)
+        assert on_fla, f"seed {seed}'s fp32 run took the chunked rules {ran} from {before}: not fla's alone"
+        with float64(), torch.no_grad():
+            truth = scored(exact(widened(upstream.collate_records(records, pad, host))))
+        on_torch = ran["torch"] > between["torch"] and ran["fla"] == between["fla"]
+        assert on_torch, f"seed {seed}'s float64 twin took the chunked rules {ran} from {between}"
+        answered = {**{f"input.{name}": value for name, value in laid(records, pad).items()},
+                    "reference": reference, "truth": truth}
+        for name, value in answered.items():
+            stacked.setdefault(name, []).append(value)
+    np.savez(out, allow_pickle=False, **{name: np.stack(values) for name, values in stacked.items()},
+             seeds=np.asarray(seeds, np.int64), precision=upstream_precision(),
+             device=torch.cuda.get_device_name())
+
+
+def fla_parity() -> None:
+    """`--parity-fla <fla python>`: the release where its Gated DeltaNet runs fla's rule, recorded over check
+    1's seeds as parity_fla.npz's site `joint` (`record_case`). A verdict seed's draw is the inputs
+    parity.npz's `joint` site recorded, which the test reads from there (`store_inputs=False`); a sizing
+    draw's, which no test reads, is the fla run's own (as many as a sizing to `MOST_SEEDS` takes, unpaired:
+    four times its count). The answers are `fla_answers`' in `<fla python>`, whose own layout of the verdict
+    seeds' requests is held to parity.npz's inputs."""
+    import subprocess
+    import tempfile
+
+    from recorded_references import provenance, record_case, save
+    from reference_error import recording
+    from reference_source import git_head
+
+    from dew.parity import MOST_SEEDS, SIZING_FROM
+
+    python, prefix = sys.argv[2], "joint.input."
+    drawn = {name.removeprefix(prefix): value for name, value in recording(OUT / "parity.npz").items()
+             if name.startswith(prefix)}
+    count = len(drawn["tokens"])
+    with tempfile.TemporaryDirectory() as scratch:
+        written = Path(scratch) / "answers.npz"
+        subprocess.run([python, str(Path(__file__).resolve()), "--fla-answers", str(written),
+                        *map(str, (count, SIZING_FROM, 4 * MOST_SEEDS))],
+                       check=True, cwd=ROOT, env={**os.environ, "PYTHONPATH": os.pathsep.join(
+                           [str(ROOT / "src"), str(ROOT / "tools")])})
+        with np.load(written) as stored:
+            answers = {name: stored[name] for name in stored.files}
+    row = {int(seed): index for index, seed in enumerate(answers["seeds"])}
+    for name, value in drawn.items():
+        np.testing.assert_array_equal(answers[f"input.{name}"][:count], value,
+                                      err_msg=f"the fla run laid out {name}")
+    current = {}
+
+    def draw(seed: int) -> dict[str, np.ndarray]:
+        if seed not in row:
+            raise IndexError(f"check 1 draws seed {seed}, which the fla run did not answer")
+        current["seed"] = seed
+        if seed < count:
+            return {name: value[seed] for name, value in drawn.items()}
+        return {name: answers[f"input.{name}"][row[seed]] for name in drawn}
+
+    def evaluate(inputs):
+        return ({"scores": answers["reference"][row[current["seed"]]]},
+                {"scores": answers["truth"][row[current["seed"]]]})
+
+    recorded = record_case("joint", draw, evaluate, store_inputs=False)
+    source = json.loads((OUT / "source.json").read_text())
+    recorded["provenance"] = provenance(
+        f"{source['repo']}@{source['revision']}", git_head(ROOT), str(answers["device"]),
+        "PYTHONPATH=src:tools python tools/joint_checkpoint_reference.py --parity-fla <fla python>",
+        backbone=BACKBONE.relative_to(ROOT).as_posix(), precision=str(answers["precision"]),
+        truth="the release's float64 twin on the host, on its own torch rule")
+    save(OUT / "parity_fla.npz", recorded, reference=f"https://huggingface.co/{source['repo']}",
+         license="apache-2.0")
 
 
 def upstream_precision() -> str:
-    """What logits_fla.npz records of its run's matmuls (`recorded_matmuls`), fla's two triangular
+    """What a recording of fla's run records of its matmuls (`recorded_matmuls`), fla's two triangular
     solves among them, under `UPSTREAM_DEFAULT`, the mark of an upstream at its own default precision."""
     from fla.ops.gated_delta_rule import chunk_fwd
     from fla.ops.utils.solve_tril import FLA_TRIL_PRECISION
@@ -227,20 +300,25 @@ def upstream_precision() -> str:
 
 
 def released():
-    """The release read from OUT over its backbone: the release's module, the backbone's processor, the
-    backbone, the joint head, the model they make and its float64 twin (`joint_twin`)."""
+    """The release read from OUT over its backbone: the release's module, the backbone, the joint head, the
+    model they make and its float64 twin (`joint_twin`)."""
     from safetensors.torch import load_file
-    from transformers import AutoProcessor, Qwen3_5ForConditionalGeneration
+    from transformers import Qwen3_5ForConditionalGeneration
 
     upstream, model_class = upstream_module()
-    processor = AutoProcessor.from_pretrained(BACKBONE)
     backbone = Qwen3_5ForConditionalGeneration.from_pretrained(BACKBONE, dtype=torch.float32,
                                                                attn_implementation="eager").eval()
     head_config = json.loads((OUT / "joint_head_config.json").read_text())
     head = upstream.JointSchemaHead(**head_config).eval()
     head.load_state_dict(load_file(OUT / "joint_head.safetensors"), strict=True)
-    return (upstream, processor, backbone, head, model_class(backbone, head).eval(),
+    return (upstream, backbone, head, model_class(backbone, head).eval(),
             joint_twin(model_class, upstream, backbone, head, head_config))
+
+
+def widened(batch: dict) -> dict:
+    """A collated batch as the float64 twin reads it: its media's floating tensors in float64."""
+    return {**batch, "media": {key: value.double() if value.is_floating_point() else value
+                               for key, value in batch["media"].items()}}
 
 
 ROWS, QUESTIONS, OPTIONS, WIDTH = 2, 3, 5, 1536
@@ -316,7 +394,7 @@ def scored(found) -> np.ndarray:
     scores = np.zeros((ROWS, QUESTIONS, OPTIONS))
     for row, questions in enumerate(found):
         for index, logits in enumerate(questions):
-            scores[row, index, :logits.shape[0]] = logits.double().numpy()
+            scores[row, index, :logits.shape[0]] = logits.double().cpu().numpy()
     return scores
 
 
@@ -325,13 +403,14 @@ def parity() -> None:
     from recorded_references import provenance, record_case, save
     from reference_releases import require
     from reference_source import git_head
+    from transformers import AutoProcessor
 
     from _dew_torch.precision import float64
 
     require("transformers")
     torch.set_num_threads(1)
     torch.set_float32_matmul_precision("highest")
-    upstream, processor, backbone, head, model, exact = released()
+    processor, (upstream, backbone, head, model, exact) = AutoProcessor.from_pretrained(BACKBONE), released()
     tokenizer, pad = processor.tokenizer, processor.tokenizer.pad_token_id
     table = backbone.lm_head.weight
     with float64():
@@ -359,12 +438,10 @@ def parity() -> None:
 
         def evaluate(inputs):
             batch = upstream.collate_records(held["records"], pad, cpu)
-            wide = {**batch, "media": {key: value.double() if value.is_floating_point() else value
-                                       for key, value in batch["media"].items()}}
             with torch.no_grad():
                 found = model(batch)
             with float64(), torch.no_grad():
-                truth = exact(wide)
+                truth = exact(widened(batch))
             return {"scores": scored(found)}, {"scores": scored(truth)}
         return draw, evaluate
 
@@ -407,4 +484,5 @@ def parity() -> None:
 
 
 if __name__ == "__main__":
-    {"--fla": on_fla, "--parity": parity}.get(next(iter(sys.argv[1:]), ""), main)()
+    {"--parity": parity, "--parity-fla": fla_parity, "--fla-answers": fla_answers}.get(
+        next(iter(sys.argv[1:]), ""), main)()
