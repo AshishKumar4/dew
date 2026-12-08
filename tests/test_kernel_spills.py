@@ -1016,6 +1016,66 @@ def test_a_launch_whose_derivation_offers_its_refused_tile_again_traces_its_prog
         assert len(traced) > 1 and all(miss.stepped for miss in misses), (traced, misses)
 
 
+class UncountedStepped(Uncounted):
+    """`Uncounted` as a launch of its own identity, certified first by its own test."""
+
+
+@COMPILE_ONLY
+@lowers("sm90")
+@pytest.mark.parametrize("given", [False, True], ids=["derived", "given-then-derived"])
+def test_a_trace_stepping_past_its_own_launchs_refusal_is_traced_once_unless_it_launched_it(given):
+    """A program through a launch whose first tile spills, compiled for a compile-only H100 through Dew's
+    compile point (`options.owned_program`), then traced again within a refusals scope of its own: the
+    second trace reads the first's verdict as its launch takes the tile (`report.certified`), refuses it and
+    steps past it in place, so the program it made is the one its refusals make, and its function is traced
+    once (`report.refusals_read`); taken for another thread's refusal as it traced, it was traced again (a
+    dense step's prepare traced its step twice for one launch's verdict), a Pallas call beside it of no
+    launch read as naming none. A program that launched the tile before, given it as its config, launches
+    the refused tile: it is traced again, where the call given the tile now refuses it (`Unpinnable`)."""
+    from jax.experimental import pallas as pl
+    from jax.experimental.pallas import triton as pltriton
+
+    from dew.nn.kernels import tuning
+    from dew.nn.kernels.generation import compile_only_gpus
+
+    def added(x_ref, o_ref):
+        o_ref[...] = x_ref[...] + 1.0
+
+    op = UncountedStepped()
+    devices, made, operands = _paired(op)
+    traced = []
+
+    with tempfile.TemporaryDirectory() as store, tuning.verdicts_kept_in(store):
+        with (report.refusals(), generation.assumed("sm90"),
+              report.certifying(compile_only_gpus("sm90")[0]),
+              jax.sharding.use_abstract_mesh(generation.gpu_mesh(devices, "sm90"))):
+            owned_program(made()).compiled(*operands)
+            [(_, tile, _)] = report.refusal_snapshot()
+        _, pinned, _ = _paired(op.replace(config=tile))
+
+        def counted(x, gate, up):
+            traced.append(1)
+            # Given the tile first, its call launching it before the derived call reads its verdict; beside
+            # them a Pallas call of no launch, which names none.
+            launched = pinned()(x, gate, up) if given else 0
+            unlaunched = pl.pallas_call(added, out_shape=jax.ShapeDtypeStruct((16, 128), jnp.float32),
+                                        compiler_params=pltriton.CompilerParams(num_warps=1, num_stages=1))(
+                jnp.zeros((16, 128), jnp.float32))
+            return launched + made()(x, gate, up), unlaunched
+
+        with (report.refusals(), generation.assumed("sm90"),
+              report.certifying(compile_only_gpus("sm90")[0]),
+              jax.sharding.use_abstract_mesh(generation.gpu_mesh(devices, "sm90"))):
+            if given:
+                with pytest.raises(tuning.Unpinnable):
+                    owned_program(counted).trace(*operands)
+            else:
+                owned_program(counted).trace(*operands)
+            refused = report.refusal_snapshot()
+    # The second trace's own refusal of the first tile: one trace where its program launches it nowhere.
+    assert len(refused) == 1 and len(traced) == (2 if given else 1), (refused, traced)
+
+
 class TwoKernels(grouped_matmul.MosaicGmm):
     """The grouped forward launching its kernel again over half its rows: one launch of two Mosaic GPU
     kernels of the one name its launch gives them (`report.named`)."""
