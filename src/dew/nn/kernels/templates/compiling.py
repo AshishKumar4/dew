@@ -14,6 +14,7 @@ import threading
 import time
 from collections.abc import Callable, Hashable, Iterator, Sequence
 from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
+from pathlib import Path
 
 import jax
 import jax.numpy as jnp
@@ -123,14 +124,19 @@ class InFlight:
 _IN_FLIGHT = InFlight()
 
 
-def compile_threads() -> int:
+def compile_threads(group: Path | None = None, root: Path | None = None, *,
+                    allowed: int | None = None) -> int:
     """The most programs `compiled_at_once` compiles at once, and launches `certifying_aside` compiles: half
-    the CPUs this process may use (`cgroups.usable_cpus`, its affinity and container quota), a compile
-    threading its LLVM passes over about two (four on an 8-core host took 2.2 times the programs a second of
-    one, each 1.8 times slower than alone, where two took 1.94 times, FS-2440-CONCURRENT2): a 4-vCPU
-    container's two, a 72-core Grace's 36."""
+    the CPUs this process may use (`cgroups.usable_cpus` over its cgroup `group` up to `root`, its own by
+    default, and the CPUs it is `allowed`, its affinity by default), a compile threading its LLVM passes over
+    about two, so more at once only slows each: a 4-vCPU container's two, a 72-core Grace's 36. A process
+    allowed three CPUs or fewer compiles one at a time whatever its quota, which a quota can only lower: its
+    cgroup's files are not read."""
     from dew import _cgroups as cgroups
-    return max(1, cgroups.usable_cpus() // 2)
+    allowed = cgroups.allowed_cpus() if allowed is None else allowed
+    if allowed < 4:
+        return 1
+    return max(1, cgroups.usable_cpus(group, cgroups.ROOT if root is None else root, allowed=allowed) // 2)
 
 
 @dataclasses.dataclass(frozen=True)

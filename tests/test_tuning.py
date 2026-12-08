@@ -475,6 +475,21 @@ def a_launchs_measurement_compiles_its_candidates_in_the_processs_compile_slots(
     assert found["most"] == 1, found
 
 
+def test_a_process_allowed_three_cpus_compiles_one_at_a_time_reading_no_quota(tmp_path):
+    """A process allowed three CPUs or fewer (its affinity, `_cgroups.allowed_cpus`) compiles one program at a
+    time (`compiling.compile_threads`), whatever quota its cgroup states, and reads none: half of at most
+    three is one, which a quota can only lower. Its cgroup's quota there is no quota a read could parse. One
+    allowed more reads its quota: eight CPUs under a quota of four compile two at a time."""
+    from dew.nn.kernels.templates import compiling
+
+    unread, limited = tmp_path / "unread", tmp_path / "limited"
+    for group, quota in ((unread, "unreadable"), (limited, "400000 100000")):
+        group.mkdir()
+        (group / "cpu.max").write_text(quota)
+    assert [compiling.compile_threads(unread, unread, allowed=allowed) for allowed in (1, 2, 3)] == [1, 1, 1]
+    assert compiling.compile_threads(limited, limited, allowed=8) == 2
+
+
 VERSIONED_OP = """
 import dataclasses
 from typing import ClassVar
