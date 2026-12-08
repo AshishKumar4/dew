@@ -43,6 +43,7 @@ from gpu_flow import Cell, covering, isolated, run_cells, when
 
 from dew.nn.kernels import grouped_matmul, grouped_triton, norm_swiglu
 from dew.nn.kernels.generation import triton_runs
+from tools.weighting_reference import TABLES
 
 pytestmark = pytest.mark.gpu(reason="a GPU's own numerics, its kernels' configs and its driver's facts")
 
@@ -83,7 +84,7 @@ def numerics_cells(tmp_path_factory) -> list[Cell]:
              guidance_tests.apg_holds_its_projection_at_its_ranges_edges, fault=OWN),
         *(Cell(f"min-SNR's weights are its authors' on a GPU: {case}, {table}",
                functools.partial(schedulers_tests.min_snr_weights_are_the_authors, case, table), fault=OWN)
-          for case in schedulers_tests.MIN_SNR_CASES for table in schedulers_tests.TABLES),
+          for case in schedulers_tests.MIN_SNR_CASES for table in TABLES),
         Cell("a multiply-add marked to round alone rounds each step on a GPU",
              no_contract.a_marked_multiply_add_rounds_each_step, fault=OWN),
         *(Cell(f"a value read through a reversed view is summed exactly on a GPU: {program}",
