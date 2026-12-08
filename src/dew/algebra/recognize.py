@@ -1524,13 +1524,15 @@ def _recurrence_kernels(call: Callable, operands: Sequence[jcore.Var], options: 
         from dew.nn.kernels.selection import KernelRefused
         from dew.nn.kernels.templates.recurrence import chunk_forward
 
+        def trained(*values):
+            # The forward and its reverse traced once: the pullback of the outputs' zeros, routed by their
+            # types as any cotangent's.
+            out, pull = jax.vjp(call, *values)
+            return pull(jax.tree.map(jnp.zeros_like, out))
+
         with generation.routes(alone=True) as found, chunk_forward.observed() as calls:
             try:
-                out_shapes = jax.eval_shape(call, *shapes)
-                if vjp:
-                    found.clear()
-                    calls.clear()
-                    jax.eval_shape(lambda xs, ct: jax.vjp(call, *xs)[1](ct), shapes, out_shapes)
+                jax.eval_shape(trained if vjp else call, *shapes)
             except KernelRefused:
                 # A kernel named or selected that refuses this call leaves the plain scan intact.
                 return False, frozenset(), None
