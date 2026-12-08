@@ -24,6 +24,14 @@ A cell's `retained` residual names match the decoder rung it represents (empty u
     {"builder": "tools/timing_cases.py:gated", "cells": [{"model": "qwen3.5-4b", "kind": "train"}],
      "arms": [{"name": "fused", "implementation": "fused"}, {"name": "apart", "implementation": "apart"}]}
 
+`experts`: a MoE model's grouped SwiGLU experts (`moe.gated_experts`, `EXPERTS`) with the gated MLP named
+`fused` or `apart`, as `gated`'s arms and within its rung (`retained` likewise): the rows sorted by expert,
+or read where they lie (`gathered`: the tokens, each slot's row gathered by the launch and written back at
+its slot).
+
+    {"builder": "tools/timing_cases.py:experts", "cells": [{"model": "qwen3-30b-a3b", "kind": "train"}],
+     "arms": [{"name": "fused", "implementation": "fused"}, {"name": "apart", "implementation": "apart"}]}
+
 `normed`, `swiglu`, `joined`: a standalone kernel's call at a model's width through its selector named by the
 arm, each against XLA's or the projections apart, the cells a generation's declared ones read
 (norm_swiglu's `NORM_CELLS` and `SWIGLU_CELLS`, joined's `JOINED_FASTER`): the RMS norm's residual seam
@@ -94,6 +102,13 @@ DENSE = {
 }
 """Each projection's width in and width out (its weight's shape)."""
 
+EXPERTS = {
+    "qwen3-30b-a3b": (2048, 768, 128, 8),
+    "qwen3-235b-a22b": (4096, 1536, 128, 8),
+}
+"""Each MoE model's expert layer: its width, an expert's hidden width, its experts and the experts each token
+takes."""
+
 
 def _products(implementation: str) -> dict:
     """Each product's function of (x, w, dy): XLA's dot, or the GEMM template through its launch by name."""
@@ -162,6 +177,47 @@ def gated(cell: dict, implementation: str) -> tuple:
     """The model's dense SwiGLU layer with a named MLP route, compiled at a production width."""
     choices = {"grouped_matmul": "mosaic"} if implementation == "fused" else {}
     return _mlp(cell, "gated_mlp", implementation, {"gated_mlp": implementation, **choices})
+
+
+def experts(cell: dict, implementation: str) -> tuple:
+    """`cell["model"]`'s grouped SwiGLU experts (`EXPERTS`, `moe.gated_experts`) over the cell's tokens
+    (`_rows`), each routed to `top_k` experts drawn apart (seed 0), the slots sorted by expert as the local
+    dispatch sorts them: the tokens' rows sorted so before the timed call, or the tokens read where they lie
+    (`cell["gathered"]`, `moe.Gathered`: each slot's row gathered by the launch, the output written at its
+    slot), the same seeded tokens either way. The gated MLP named `implementation` ("fused": the paired
+    product's epilogue the gated product and the down product's prologue it; "apart"), the arm refused where
+    it takes another route, as `gated`'s; the routing held fixed, so a "train" cell's gradients are its rows'
+    (or tokens') and its three kernel stacks'. Within a decoder's rung, as `gated`'s MLP is: nothing
+    recomputed, the cell's `retained` names kept (`moe.gated_experts` keeps the formed gated product for the
+    down kernel gradient where the rung keeps it, `gated_mlp.kept_gated_product`)."""
+    from dew.nn import moe
+    from dew.nn.residuals import recomputing
+
+    width, hidden, count, top_k = EXPERTS[cell["model"]]
+    rng = np.random.default_rng(0)
+    chosen = np.argsort(rng.random((_rows(cell), count)), axis=-1)[:, :top_k].ravel()
+    order = np.argsort(chosen, kind="stable").astype(np.int32)
+    sizes = jnp.asarray(np.bincount(chosen, minlength=count), jnp.int32)
+    rows = jnp.asarray(order // top_k)
+    keys = jax.random.split(jax.random.key(0), 4)
+    tokens = jax.random.normal(keys[0], (_rows(cell), width), jnp.bfloat16)
+    shapes = ((count, width, hidden), (count, width, hidden), (count, hidden, width))
+    stacks = tuple((jax.random.normal(key, shape) * shape[1] ** -0.5).astype(jnp.bfloat16)
+                   for key, shape in zip(keys[1:], shapes, strict=True))
+    slots = jnp.asarray(order)
+
+    def gathered(x, gate, up, down):
+        return moe.gated_experts(moe.Gathered(x, rows, slots), gate, up, down, sizes, jnp.bfloat16, "auto",
+                                 None, "swiglu", None, scatter=slots)
+
+    def sorted_rows(x, gate, up, down):
+        return moe.gated_experts(x, gate, up, down, sizes, jnp.bfloat16, "auto", None, "swiglu", None)
+
+    layer, x = (gathered, tokens) if cell.get("gathered") else (sorted_rows, tokens[rows])
+    choices = {"grouped_matmul": "mosaic"} if implementation == "fused" else {}
+    with recomputing((), retained=tuple(cell.get("retained", ()))):
+        return _taken(cell, layer, (x, *stacks), rng, "gated_mlp", implementation,
+                      {"gated_mlp": implementation, **choices})
 
 
 def _mlp(cell: dict, choice: str, implementation: str, choices: dict) -> tuple:
