@@ -291,14 +291,9 @@ def _muon_groups(learning_rate, weight_decay=0.0, adam_weight_decay=None, *, ns_
     NorMuon's neuron-wise normalization of the orthogonal update at that second-moment decay
     (`scale_by_neuron_norm`).
 
-    Its Newton-Schulz runs once an update, whatever its microbatches: a Qwen3.5-4B decision fine-tune on
-    one H100 takes each accumulating microbatch of 8192 tokens about as AdamW does (471 ms against 469)
-    and its update's in 860 ms against AdamW's 516 (the bfloat16 iteration), so an update of eight
-    microbatches, 65,536 tokens, takes about 4156 ms against 3797, 9.4% over AdamW, and one of 32,
-    262,144 tokens, 15,529 against 15,145, 2.5%; at 8192 tokens, one microbatch an update, 844 ms against
-    495 (1.71x), the iteration undivided (node jobs LR-h100-muon-2752c at 699d038ca and
-    LR-h100-muon-262144 at 8ac4afe5d; `ns_operands` holds each precision's; ledger 2637, 2685, 2752). A
-    state partitioned over devices (FSDP) is untimed."""
+    Its Newton-Schulz runs once an update, whatever its microbatches, so an update that accumulates more
+    of them amortizes that work over more tokens (rows 2637, 2685, 2752; `ns_operands` holds each
+    precision's)."""
     def labels(params):
         return jax.tree.map(lambda numbers: "adam" if numbers is None else "muon",
                             muon_weight_dimension_numbers(params), is_leaf=muon_leaf)
@@ -558,19 +553,6 @@ def _rescaled(stepped: jax.Array, columns: jax.Array) -> jax.Array:
     return (stepped.astype(at_least_fp32(stepped.dtype)) * columns).astype(stepped.dtype)
 
 
-def _mla_gamma(scale: jax.Array, nope: jax.Array, width: int, *, query: bool) -> jax.Array:
-    """Build the per-head rescale for a latent projection, `[heads, width]`.
-
-    The no-positional-embedding slice takes `sqrt(scale)`, because query and
-    key each carry half the clip. Past it, a query's rotary slice takes the
-    full `scale`, since no key rescales with it, and a key and value
-    projection's value slice keeps 1.0, since no logit passes through it.
-    `nope` stays a traced value, so only the shape is static."""
-    is_nope = jnp.arange(width)[None, :] < nope
-    rest = scale[:, None] if query else jnp.ones((), scale.dtype)
-    return jnp.where(is_nope, jnp.sqrt(scale)[:, None], rest)
-
-
 def _qk_normed(params) -> set[tuple[str, ...]]:
     """The layers whose parameters hold a query or key norm (`q_norm`,
     `k_norm`), read off the tree's paths, a stage-local run's as its stored
@@ -712,8 +694,12 @@ def _leaf_rescale(layer: _ClipLayer, maxima: jax.Array, tau) -> jax.Array:
     heads, last, wide = layer.heads, layer.last, layer.wide
     if layer.per_head:
         scale = _clip_scale(maxima.reshape(heads, -1)[:, 0], tau, layer.guard)
-        gamma = _mla_gamma(scale, layer.latent(), last // heads, query=layer.projection != 'kv_b_proj')
-        return _columns(gamma, heads, last, wide)
+        # Each head's no-positional-embedding slice takes sqrt(scale), query and key each carrying half the
+        # clip; a query's rotary slice the whole scale, since no key rescales with it, and a key's value
+        # slice 1, since no logit passes through it. The slice's width stays traced (`latent`).
+        rest = jnp.ones((), scale.dtype) if layer.projection == 'kv_b_proj' else scale[:, None]
+        nope = jnp.arange(last // heads)[None, :] < layer.latent()
+        return _columns(jnp.where(nope, jnp.sqrt(scale)[:, None], rest), heads, last, wide)
     if layer.projection in ('q_proj', 'q_b_proj'):
         groups, _, head_dim = layer.grouped()
         largest = jax.ops.segment_max(maxima.reshape(heads, -1)[:, 0], groups, num_segments=heads)
@@ -777,8 +763,11 @@ def scale_by_qk_clip(tau: float = 100.0) -> optax.GradientTransformationExtraArg
         raise ValueError(f"the clip threshold bounds positive logits, got {tau}")
 
     def init_fn(params) -> QKClipState:
-        return QKClipState(jnp.zeros([], jnp.int32), _rescales(params, None, tau, None),
-                           _unpooled(params))
+        # No maxima pooled yet: a zero column of each query and key leaf clips nothing (`_clip_scale`), so a
+        # logit's largest taken with it rescales as itself, bit for bit, and the state stays finite.
+        unpooled = {key: jnp.zeros(param.shape[-1], at_least_fp32(param.dtype))
+                    for key, _, param in _clipped(params)}
+        return QKClipState(jnp.zeros([], jnp.int32), _rescales(params, None, tau, None), unpooled)
 
     def update_fn(updates, state, params=None, qk_stats=None, **extra_args):
         del extra_args
@@ -853,14 +842,6 @@ def _rescales(params, qk_stats, tau, pooled) -> dict[str, jax.Array]:
         clip = _ClipLayer.of(qk_stats, normed, layer, param)
         held[key] = _leaf_rescale(clip, jnp.maximum(pooled[key], _leaf_maxima(clip)), tau)
     return held
-
-
-def _unpooled(params) -> dict[str, jax.Array]:
-    """No maxima pooled yet (`QKClipState.pooled`): zero a column of each query and key leaf, which clips
-    nothing, as no maximum at or below zero does (`_clip_scale`), so a logit's largest taken with it rescales
-    as itself, bit for bit, and the state stays finite, as every checkpointed state must."""
-    return {key: jnp.zeros(param.shape[-1], at_least_fp32(param.dtype))
-            for key, _, param in _clipped(params)}
 
 
 POST_STEP = (QKClipState, BoundsState)
@@ -1081,8 +1062,6 @@ def delta_gradient_descent(learning_rate: float | optax.Schedule) -> optax.Gradi
         return stepped_updates, DeltaState(jnp.asarray(optax.safe_increment(state.updates)))
 
     return optax.GradientTransformationExtraArgs(init_fn, update_fn)
-
-
 
 
 def _coupled_decay(solver: optax.GradientTransformation, weight_decay: float,
@@ -2087,7 +2066,6 @@ optax_factories: Aliases[Callable[..., optax.GradientTransformation], optax.Grad
 before it is called, as every import path a record names is (`dew.registry.Aliases`)."""
 
 
-
 def _claims(modules: Sequence[str], leaves: Sequence[str]) -> tuple[str, ...]:
     """The patterns a fresh group claims `modules` (each module's parameters) and `leaves` (each by its own
     path) by, in their order (`OptimConfig.with_fresh`)."""
@@ -2366,14 +2344,49 @@ class OptimConfig:
         that claims them refused. The one place a run's groups take what it draws fresh, which a `Trainer`
         given this config and a configured run's record (`dew.config.RunConfig.grouped`) both read; a
         config that has taken them (a group leading with their patterns) is as it is."""
-        claims = _claims(modules, leaves)
+        return self._claiming(_claims(modules, leaves))
+
+    def resuming(self, recorded: Sequence[ParamGroup]) -> OptimConfig:
+        """This config as a run resuming its own step trains in it where its resumed objective draws nothing
+        fresh beside a loaded base (a decision run resumed from its own step's declaration holds its head and
+        the leaves its loop drew), `recorded` the groups its record holds: its groups claiming what its start
+        drew as its start claimed it (`claiming`), the claims the record holds. Those are the patterns the
+        record holds ahead of each claiming group's own (`ParamGroup.fresh`; none where its start drew
+        nothing), each group at its place under its name; or else those of the one group its start added for
+        them (`fresh_groups`) ahead of its first catch-all, where the start adds it now as the record holds
+        it, its rate and decay as well: an explicit group of the start's that the run no longer names is
+        another recipe. Its groups as they are where the record holds no such claims, which the resume then
+        refuses as another partition (`dew.config.partitioned`)."""
+        named = self.param_groups
+        claiming = [index for index, group in enumerate(named) if group.fresh]
+        if not claiming:
+            at = next((index for index, group in enumerate(named) if "*" in group.patterns), len(named))
+            if len(recorded) != len(named) + 1 or not recorded[at].patterns:
+                return self
+            # Added where none of its groups already leads with them (`_claiming`), as its start added it.
+            claimed = self._claiming(recorded[at].patterns)
+            added = len(claimed.param_groups) == len(recorded)
+            return claimed if added and claimed.param_groups[at] == recorded[at] else self
+        if len(recorded) != len(named):
+            return self
+        claims: set[tuple[str, ...]] = set()
+        for index in claiming:
+            own, held = named[index].patterns, recorded[index]
+            cut = len(held.patterns) - len(own)
+            if held.name != named[index].name or cut < 0 or held.patterns[cut:] != own:
+                return self
+            claims.add(held.patterns[:cut])
+        return self._claiming(claims.pop()) if len(claims) == 1 else self
+
+    def _claiming(self, claims: tuple[str, ...]) -> OptimConfig:
+        """`claiming` by the patterns that claim what the run draws fresh (`_claims`)."""
         if claims and any(not group.fresh and group.patterns[:len(claims)] == claims
                           for group in self.param_groups):
             return self
         groups = self.fresh_groups() if claims else self.param_groups
         # An ungrouped decay's mask moves into the groups it is now (`fresh_groups`).
         masked = None if claims else self.decay_mask
-        return dataclasses.replace(self, param_groups=groups, decay_mask=masked).with_fresh(modules, leaves)
+        return dataclasses.replace(self, param_groups=groups, decay_mask=masked)._with_claims(claims)
 
     def with_fresh(self, modules: Sequence[str], leaves: Sequence[str] = ()) -> OptimConfig:
         """This config with each group that claims the fresh modules (`ParamGroup.fresh`) matching the
@@ -2382,7 +2395,10 @@ class OptimConfig:
         drew fresh (`Pretrained.with_model`), ahead of its own patterns: the groups a run records and trains
         in, what it drew fresh beside a loaded base (`Objective.fresh_modules`). Refused where such a group
         then matches nothing, in a run that draws nothing fresh."""
-        claimed = _claims(modules, leaves)
+        return self._with_claims(_claims(modules, leaves))
+
+    def _with_claims(self, claimed: tuple[str, ...]) -> OptimConfig:
+        """`with_fresh` by the patterns that claim what the run draws fresh (`_claims`)."""
         groups = []
         for group in self.param_groups:
             if group.fresh:
