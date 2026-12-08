@@ -1294,10 +1294,6 @@ def _one_stage(leaf: jax.Array) -> jax.Array:
     return leaf.reshape(leaf.shape[1:])
 
 
-def _rows_on_stages(rows: Sequence[jax.Array], shape: tuple[int, ...]) -> jax.Array:
-    return _on_stage_axis(jnp.asarray(stacked_rows(rows, shape)))
-
-
 def _refuse_unlike(collection: str, trees: Sequence, names: Sequence[str]) -> None:
     """Refuse layers one bank or the pipeline stages' like positions read
     whose `collection` differs in structure, as layers a checkpoint quantizes
@@ -1475,10 +1471,6 @@ class StackView:
             return group_name(first, count)
         return f'{prefix}{first}' if self.stages > 1 else None
 
-    def _outside_names(self, first: int, count: int, prefix: str = 'layers_') -> list[list[str]]:
-        """The stored names of a run's layers, one list per stage."""
-        return self._strided(self.offset + first, self.per_stage, self.stages, count, prefix)
-
     @staticmethod
     def _stacked(collection: str, tree: dict, names: list[list[str]]) -> list | None:
         """The entries `names` holds in `tree`, popped and stacked a list of them each (a single one as
@@ -1502,7 +1494,8 @@ class StackView:
         """Every run the view stacks whole, `(name, layers, count)`: its name inside, its stored layers in
         `stage_form`'s order, and how many of them each stage runs; a periodic run stacks by position
         instead (`_stacked_periods`)."""
-        return [(name, [layer for stage in self._outside_names(first, count, prefix) for layer in stage],
+        return [(name, [layer for stage in self._strided(self.offset + first, self.per_stage, self.stages,
+                                                          count, prefix) for layer in stage],
                  count) for first, count, prefix in self._runs()
                 if (name := self._inside_name(first, count, prefix)) is not None
                 and self._period(first, count) == 1]
@@ -1672,7 +1665,8 @@ class StackView:
                 inside[collection] = tree
                 continue
             if collection not in self.staged:
-                tree = self.stage_form(collection, tree, _rows_on_stages)
+                tree = self.stage_form(collection, tree, lambda rows, shape: _on_stage_axis(
+                    jnp.asarray(stacked_rows(rows, shape))))
             # The layers a pipeline runs outside its stages (`StageSplit`) run beside it, so their
             # entries, a prefix's sown statistics among them, stay out of the stages' scan; the
             # entries the stages write merge back beside them.
@@ -1935,14 +1929,9 @@ class DecoderBank:
 
 
 def _on_stage_axis(leaf):
-    """`leaf`, its leading dimension placed on the stage axis of the mesh in context."""
-    return constrained(leaf, _stage_spec(leaf.ndim))
-
-
-def _stage_spec(ndim: int) -> P:
-    """The leading dimension on the stage axis; the rest as the layout and the
-    batch's placement propagate them."""
-    return P(STAGE_AXIS, *([P.UNCONSTRAINED] * (ndim - 1)))
+    """`leaf`, its leading dimension placed on the stage axis of the mesh in context, the rest as the layout
+    and the batch's placement propagate them."""
+    return constrained(leaf, P(STAGE_AXIS, *([P.UNCONSTRAINED] * (leaf.ndim - 1))))
 
 
 def _whole(value, axis: int):

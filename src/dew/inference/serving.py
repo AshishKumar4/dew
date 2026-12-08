@@ -596,14 +596,6 @@ class PagedRows:
 Rows = DenseRows | PagedRows
 
 
-def _refuse_unserved_modes(model: nn.Module, *, paged: bool = False, chunked: bool = False,
-                           prefix: bool = False) -> None:
-    """Refuse the serving modes that would change what `model` computes (`_unserved_modes`)."""
-    reason = _unserved_modes(model, paged=paged, chunked=chunked, prefix=prefix)
-    if reason is not None:
-        raise ValueError(reason)
-
-
 def _unserved_modes(model: nn.Module, *, paged: bool = False, chunked: bool = False,
                     prefix: bool = False) -> str | None:
     """Why the serving modes asked would change what `model` computes, None where none would: a prompt
@@ -763,9 +755,11 @@ class Server:
             raise ValueError("slots must be a positive number of resident rows")
         # The continuations a request draws (`TextGeneration.n`), each a row of its own.
         self.n = _counted(n)
-        _refuse_unserved_modes(
-            model, paged=isinstance(rows, PagedRows), chunked=rows.chunk is not None,
-            prefix=isinstance(rows, PagedRows) and any(part.prefix_cache for part in rows.pages))
+        # The serving modes that would change what the model computes are refused.
+        if (unserved := _unserved_modes(
+                model, paged=isinstance(rows, PagedRows), chunked=rows.chunk is not None,
+                prefix=isinstance(rows, PagedRows) and any(part.prefix_cache for part in rows.pages))):
+            raise ValueError(unserved)
         if type(decode_steps) is not int or decode_steps < 1:
             raise ValueError("decode_steps must be a positive number of iterations per device call")
         self.mesh = mesh_of(variables)

@@ -627,13 +627,14 @@ def _packed_names(tensors: Mapping[str, Stored]) -> tuple[str, ...]:
     return names
 
 
-def _packed_partners(name: str) -> tuple[str, ...]:
-    return tuple(name.removesuffix('.weight') + suffix for suffix in PACKED_SUFFIXES)
+def _partners(name: str, suffixes: tuple[str, ...] = PACKED_SUFFIXES) -> tuple[str, ...]:
+    """The parts `<m>` with each of `suffixes` that store a packed `<m>.weight` (`_paired`'s inverse)."""
+    return tuple(name.removesuffix('.weight') + suffix for suffix in suffixes)
 
 
 def _decode_packed(tensors: Mapping[str, Stored], name: str) -> Stored:
     """A packed Linear's weight, FP32 `[output, input]`."""
-    packed, scales = (tensors[partner] for partner in _packed_partners(name))
+    packed, scales = (tensors[partner] for partner in _partners(name))
     if (packed.dtype != np.uint8 or scales.dtype != np.uint8 or packed.ndim != 2
             or packed.shape[1] % (GROUP // 2)
             or scales.shape != (packed.shape[0], packed.shape[1] // (GROUP // 2))):
@@ -646,10 +647,10 @@ def _decode_packed(tensors: Mapping[str, Stored], name: str) -> Stored:
 def _encode_packed(name: str, weight: np.ndarray) -> dict[str, np.ndarray]:
     if weight.ndim != 2:
         raise ValueError(f"{name} packs a Linear's [output, input] weight, got {weight.shape}")
-    return dict(zip(_packed_partners(name), quantize_packed_mxfp4(weight), strict=True))
+    return dict(zip(_partners(name), quantize_packed_mxfp4(weight), strict=True))
 
 
-PACKED_MXFP4 = SourceQuantization(_packed_names, _packed_partners, _decode_packed, _encode_packed)
+PACKED_MXFP4 = SourceQuantization(_packed_names, _partners, _decode_packed, _encode_packed)
 """compressed-tensors' `mxfp4-pack-quantized`, `<module>.weight` under its pair."""
 
 
@@ -1334,9 +1335,7 @@ def _packed_format(suffixes: tuple[str, ...], decode, encode, grid: Mapping[str,
     """A packed integer format storing each `<m>.weight` as `<m>` with each of `suffixes`: the packed
     codes first, then the grid (zeros, scales, ...) an encode reuses. `decode` and `encode` take the
     format's `settings` (its bits, its group or its zero convention), the encode `grid` too."""
-    def stored(name: str) -> tuple[str, ...]:
-        return tuple(name.removesuffix('.weight') + suffix for suffix in suffixes)
-
+    stored = partial(_partners, suffixes=suffixes)
     return SourceQuantization(lambda tensors: _paired(tensors, suffixes, '.weight'), stored,
                               partial(decode, **settings), partial(encode, **settings, grid=grid),
                               grid=lambda name: stored(name)[1:])

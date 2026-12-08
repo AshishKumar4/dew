@@ -890,9 +890,7 @@ def test_a_scanned_stack_in_host_memory_reads_and_writes_its_callers_state_as_a_
         """The fixed tokens at seed 0, else tokens drawn uniformly from the vocabulary."""
         if seed == 0:
             return (tokens,)
-        # A JAX array: a draw holding NumPy runs each arm once first (`arm_forms._refuse_numpy_arms`).
-        drawn = np.random.default_rng(seed).integers(0, model.vocab_size, tokens.shape)
-        return (jnp.asarray(drawn, jnp.int32),)
+        return (np.random.default_rng(seed).integers(0, model.vocab_size, tokens.shape).astype(np.int32),)
 
     def run(model, tree, tokens):
         calls = []
