@@ -1498,6 +1498,40 @@ def test_fast_selective_backwards_state_terms_cancel_past_fp32s_range():
     np.testing.assert_array_equal(np.delete(np.asarray(dh)[0], 5, axis=0), 0.)
 
 
+def test_fast_selective_backward_replays_the_blocks_its_forward_flagged():
+    """The fast forms' flags reach the backward (`Scan.native_io`'s stored table): channel 5's rate
+    `A = -3 2^126` passes fp32's range in base 2 (`A log2(e)` is `-inf`), so its forward's ordinary decays
+    `exp2(dt A log2(e))` are NaN at its first token's zero step, the forward flags its block and its repair
+    walks it at `exp(dt A)`. The backward replays that block the same way: decays of 1 at the zero step and
+    `e^-3` at the least normal one `2^-126` after it, every gradient finite (its states held at `1/16`, so the
+    step's, four states' `g h A`, is) and C's, `dy h` with only channel 5's output cotangent, its held state
+    decayed, `e^(-3 t) / 16` at token `t`: positive and falling while it stays normal at the backward's
+    state scale (`selective.STATE_SCALE`). Replayed by the
+    ordinary decays, as an unflagged block is, its first decay was NaN and every later one 0 (row 15666: a
+    witness of zero steps and writes replayed both ways alike)."""
+    rows, length, channels, states = 1, 128, selective.block_scan.THREADS, 4
+    x = jnp.zeros((rows, length, channels), jnp.float32)
+    dt = jnp.full_like(x, 2. ** -126).at[:, 0, :].set(0.)
+    flagged = np.arange(channels) == 5
+    rates = jnp.where(flagged[:, None], np.float32(-3. * 2. ** 126), np.float32(-1.))
+    rates = jnp.broadcast_to(rates, (channels, states))
+    b, c = jnp.zeros((rows, length, states), jnp.float32), jnp.ones((rows, length, states), jnp.float32)
+    h = jnp.full((rows, channels, states), 1 / 16, jnp.float32)
+    dy = jnp.zeros_like(x).at[:, :, 5].set(1.)
+    with generation.run_precision(dataclasses.replace(generation.numerics(), forms='fast')):
+        _, *gradients = jax.jit(
+            lambda *args: with_gradients(functools.partial(_routed_selective, affine=True))(*args[:-1],
+                                                                                           args[-1]))(
+            x, dt, rates, b, c, jnp.zeros(channels), h, (dy, jnp.zeros_like(h)))
+    for gradient in gradients:
+        assert np.all(np.isfinite(gradient)), gradient
+    # The tokens whose decayed state stays normal at the backward's state scale (`e^(-3 t) / 16 2^-32 >=
+    # 2^-126`, t <= 20): a decay of 0 after the first token, the ordinary's, left them 0, one of 1 held them
+    # level.
+    held = np.asarray(gradients[4])[:, :21]
+    assert np.all(held > 0) and np.all(np.diff(held, axis=1) < 0), held
+
+
 def _split_pinned(positions: int):
     """The public route (`recurrence_chunk.selective_scan`) on the template, its split scan pinned at
     `positions` tokens a backward thread (`Tiles(32, positions, 1, blocked=True, affine=True)`)."""
@@ -1563,10 +1597,11 @@ def test_the_split_scan_walks_a_ragged_lengths_last_token_interpreted():
 
 def _deep_held_state(rate: float = -4.0, length: int = 32):
     """`blocked_forward`'s deep-decay regressions' operands (row 7878): one row of `length` fp32 tokens over
-    128 channels of 16 states, a zero input, its step one, its rates `rate`, its readout the first state's,
+    128 channels of 4 states, a zero input, its step one, its rates `rate`, its readout the first state's,
     its entering state `2^120` in that state, and the last token's cotangent its first channel's;
-    `(x, dt, A, B, C, D, h0)` and the cotangents `(dy, dfinal)`."""
-    rows, channels, states = 1, 128, 16
+    `(x, dt, A, B, C, D, h0)` and the cotangents `(dy, dfinal)`. Its other states hold and read nothing,
+    each a thread's own loop step as sixteen are."""
+    rows, channels, states = 1, 128, 4
     x = jnp.zeros((rows, length, channels), jnp.float32)
     dt = jnp.ones((rows, length, channels), jnp.float32)
     a = jnp.full((channels, states), rate, jnp.float32)
