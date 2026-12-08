@@ -10,7 +10,7 @@ from jax.experimental import pallas as pl
 from dew.nn.kernels.templates import handoffs, mosaic, resources
 from dew.nn.kernels.templates.handoffs import Role, Schedule
 from dew.nn.kernels.templates.ring_family import RingFamily
-from dew.nn.kernels.templates.rings import Ring, drain, loaded_once, stepped_in
+from dew.nn.kernels.templates.rings import Ring, drain, loaded_once, one_depth, stepped_in
 
 
 @dataclasses.dataclass(frozen=True)
@@ -39,7 +39,9 @@ class Feed:
     @property
     def stages(self) -> int:
         # A walk whose every operand is a once stream rotates no ring: one step deep, as `_walked` takes it.
-        return min((ring.stages for ring in self.rings.values()), default=1)
+        # Its consumers prime and refill every ring a ring ahead at once, so every ring is one depth.
+        return one_depth(min((ring.stages for ring in self.rings.values()), default=1),
+                         {name: ring.stages for name, ring in self.rings.items()})
 
     def load(self, index) -> None:
         # A joined pair's slot freed once and its members copied into it (`rings.stepped_in`).
