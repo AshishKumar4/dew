@@ -214,10 +214,10 @@ def test_wide_mlp_under_minimal_remat_through_xla_holds_check_1_as_one_program_o
     drawn = _draw(0)
     programs = {}
     for name in ("sm80", "sm90", "sm100"):
-        # Each program's structure (its equations, parameters and nested programs, `jaxpr_digest`) and the
-        # constants it captures by value.
+        # Each program's structure (its equations, parameters and nested programs, `jaxpr_digest`'s digest,
+        # which names each trace's own callables by place alone) and the constants it captures by value.
         with generation.assumed(name), generation.chosen(grouped_matmul="xla"):
-            programs[name] = [(jaxpr_digest(closed), constants(closed)) for closed in (
+            programs[name] = [(jaxpr_digest(closed)[0], constants(closed)) for closed in (
                 jax.make_jaxpr(fn)(*drawn) for fn in (with_gradients(_wide_rematted), _hvp(_wide_rematted)))]
     assert programs["sm90"] == programs["sm80"] == programs["sm100"]
     with generation.assumed("sm90"), generation.chosen(grouped_matmul="xla"):
