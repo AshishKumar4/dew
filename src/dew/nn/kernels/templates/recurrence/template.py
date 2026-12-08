@@ -320,6 +320,16 @@ def _narrowest(*operands) -> jnp.dtype:
     return min((jnp.dtype(x.dtype) for x in operands if x is not None), key=lambda d: float(jnp.finfo(d).max))
 
 
+def _refused_backward(dtype, delta: bool, g) -> NotImplementedError:
+    """The refusal of a call's gradient the fast backward does not take (`mosaic_rule`'s)."""
+    form = (f"{dtype.name}, {'the delta rule' if delta else 'no delta rule'}, a decay a "
+            f"{'key dimension' if g.ndim == 4 else 'head'}")
+    return NotImplementedError(
+        f"the recurrence template's fast backward takes no gradient of this call ({form}, or its launches "
+        "past the device's at these tiles): the delta rule's selector gives a training call it refuses the "
+        "port or the portable math (`MOSAIC_SUPPORTS`' 'backward')")
+
+
 def mosaic_rule(query, key, value, g, beta, state=None, *, tiles, starts=None,
                 max_segments: int | None = None, scale: float | None = None, delta: bool = True,
                 wide: bool = False, family=None, bound: float | None = None,
@@ -420,12 +430,7 @@ def mosaic_rule(query, key, value, g, beta, state=None, *, tiles, starts=None,
         out_grad, final_grad = grads
         query, key, value, g, beta, state, starts, firsts, skip, table, reads = operands[:11]
         if not fast:
-            form = (f"{dtype.name}, {'the delta rule' if delta else 'no delta rule'}, a decay a "
-                    f"{'key dimension' if g.ndim == 4 else 'head'}")
-            raise NotImplementedError(
-                f"the recurrence template's fast backward takes no gradient of this call ({form}, or its "
-                "launches past the device's at these tiles): the delta rule's selector gives a training call "
-                "it refuses the port or the portable math (`MOSAIC_SUPPORTS`' 'backward')")
+            raise _refused_backward(dtype, delta, g)
         with report.relaunched(launch):
             *grads, dh0, dskip, dentries, dreads = mainloop_backward.gradients(
                 query, key, value, g, beta, state, out_grad, final_grad, starts=starts, firsts=firsts,

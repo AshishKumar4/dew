@@ -1899,9 +1899,7 @@ def _weighted(k, v, a, prefix: tuple, beta, taken, call: Call):
     streams apart (`mosaic.Walk.once`), as fla_kda's recompute_w_u forms w and u in one program: the values'
     products formed beside the key walk's first step hold one program a multiprocessor, and a launch of
     their own reads the inverse and the write gates again."""
-    chunk = call.chunk
-    width, value_width, family = call.width, call.value_width, call.family
-    held = call.held
+    chunk, width, value_width, family, held = call.chunk, call.width, call.value_width, call.family, call.held
     # Under a decay a key dimension a walk of the key blocks, the block a multiprocessor holds most programs
     # of (`key_block`): streaming every block at once, its shared memory holds one program.
     keyed = (key_block(call, functools.partial(_weighted_held, call),
@@ -1938,11 +1936,9 @@ def _weighted(k, v, a, prefix: tuple, beta, taken, call: Call):
             """A step: under a decay a key dimension its value block (where `values`) and its key block
             (where `keys`), else every block of both."""
             key_step = call.per_key and keys
-            # The key block's last token's prefix, a column's vector a limb, read from global memory ahead of
-            # the step's slots' wait, its latency the wait's (read after the values' weights, the next
-            # instruction waits on it).
+            # The key block's last token's prefix, read from global memory ahead of the slots' wait.
             ends = pl.ds(h * width + index * keyed, keyed)
-            last = (tuple(call.family.columns_of(ref.at[row + chunk - 1, ends]) for ref in prefix_refs)
+            last = (tuple(family.columns_of(ref.at[row + chunk - 1, ends]) for ref in prefix_refs)
                     if key_step else ())
             # Every slot waited for each step, the values' too, which the first step alone reads: a load no
             # step waits for leaves its barrier's phases unobserved (the interpreter refuses it).
