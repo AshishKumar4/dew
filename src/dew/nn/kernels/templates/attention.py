@@ -40,8 +40,7 @@ from numpy.lib.array_utils import normalize_axis_tuple
 
 from dew._hashing import fmix32
 from dew.nn.aligned import aligned_sum
-from dew.nn.derivative_kinds import Protected
-from dew.nn.derivatives import contracted, straight_through
+from dew.nn.derivatives import Realization, Statement, bind, straight_through
 from dew.nn.float_bits import binade_of, raised_exactly
 from dew.nn.kernels import generation
 from dew.nn.kernels.templates import band, scaled_contraction
@@ -842,17 +841,19 @@ def sinks(values: jax.Array, batch: int, queries: int, width: int) -> Initial:
 @functools.cache
 def _spread_sinks(shape: tuple[int, int, int]) -> Callable:
     """A head's sink, `[H]`, read by every batch row and query of `shape` `[B, H, Q]` (`sinks`),
-    differentiated at every order (`generation.linear_tangent`): reverse mode sums its rows' cotangents in
-    one compensated reduction, rounded once (`compensated_sum`), forward mode takes the broadcast's own
-    tangent. A sink's gradient sums a term a row, which XLA's float32 reduction left 1.4 times as far from
-    float64 as the sum rounded once, beside a reference whose sum YNNPACK's fusions take (row 4524)."""
+    differentiated at every order (`derivatives.bind`, a stated reverse): reverse mode sums its rows'
+    cotangents in one compensated reduction, rounded once (`compensated_sum`), forward mode takes the
+    broadcast's own tangent. A sink's gradient sums a term a row, where XLA's plain float32 reduction
+    drifts farther from float64 than one compensated sum rounded once (row 4524)."""
     def spread(values: jax.Array) -> jax.Array:
         return jnp.broadcast_to(values[None, :, None], shape)
 
-    return contracted("test_a_heads_sinks_hold_every_order")(
-        generation.linear_tangent(lambda values: (spread(values), None),
-                                  lambda saved, operands, cotangent: (compensated_sum(cotangent, (0, 2)),),
-                                  spread, kind=Protected()))
+    def pulled(saved, operands, cotangent, live):
+        del saved, operands
+        return (compensated_sum(cotangent, (0, 2)),) if live else ()
+
+    return bind(Statement("test_a_heads_sinks_hold_every_order", meaning=spread),
+                Realization(spread, pulled=pulled))
 
 
 @dataclasses.dataclass(frozen=True)

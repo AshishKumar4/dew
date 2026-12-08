@@ -26,7 +26,6 @@ from dew.nn.derivatives import (
     bind,
     contracted,
     declared_derivative,
-    declared_tangent,
     marked,
     with_gradients_formed,
 )
@@ -880,24 +879,20 @@ def _once_rounded_value(out_dtype, precision, widened, lhs, rhs, bias) -> jax.Ar
     return _launched_biased(lhs, rhs, bias, out_dtype, precision, rounded_once=True)
 
 
-def _once_rounded_tangent(out_dtype, precision, widened, primals, tangents):
-    """`_once_rounded`'s tangent: the caller's widened product's (`widened`, `dew.nn.dense._widened`: each
-    direction's product in the operands' dtype, widened) with the bias's direction added and rounded to the
-    output's dtype, as the layer's XLA route linearizes it (row 13701); an operand no direction moves held
-    still (`generation.symbolic_tangent`), so a bias's direction alone never meets a held kernel's
-    infinity as a zero times it."""
-    def summed(lhs, rhs, bias):
-        return biased(widened(lhs, rhs), bias).astype(out_dtype)
-
-    value = _once_rounded_value(out_dtype, precision, widened, *primals)
-    return value, generation.symbolic_tangent(summed, primals, tangents, value)
+def _once_rounded_meaning(out_dtype, precision, widened, lhs, rhs, bias) -> jax.Array:
+    """`_once_rounded`'s meaning: the caller's widened product (`widened`, `dew.nn.dense._widened`) with the
+    bias added and rounded to `out_dtype`, as the layer's XLA route linearizes it (row 13701)."""
+    del precision
+    return biased(widened(lhs, rhs), bias).astype(out_dtype)
 
 
 # A 16-bit layer's fp32 bias rounded once with its product in the template launch's epilogue: its value the
 # launch's, its tangent the widened product's, so the layer is linearized as one whichever route computes it.
-_once_rounded = contracted("test_a_once_rounded_biased_layer_holds_every_order")(
-    declared_tangent(KernelGlue(), _once_rounded_value, _once_rounded_tangent, nondiff_argnums=(0, 1, 2),
-                     symbolic_zeros=True))
+_once_rounded = bind(
+    Statement("test_a_once_rounded_biased_layer_holds_every_order", meaning=_once_rounded_meaning,
+              nondiff_argnums=(0, 1, 2)),
+    Realization(_once_rounded_value, kind=KernelGlue()),
+)
 
 
 def _grouped_product(lhs, rhs, dimension_numbers, out_dtype, precision) -> jax.Array | None:

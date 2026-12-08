@@ -59,8 +59,7 @@ from jax.experimental.pallas.ops.tpu.splash_attention import (
 )
 
 from dew.nn.attention_kernels import SPLASH_BLOCK, SPLASH_LANES
-from dew.nn.derivative_kinds import KernelGlue
-from dew.nn.derivatives import contracted, with_gradients_formed
+from dew.nn.derivatives import Realization, Statement, bind, with_gradients_formed
 from dew.nn.kernels import generation, launches, tuning
 from dew.nn.kernels.options import program
 from dew.nn.kernels.templates import attention_algebra, product
@@ -1325,7 +1324,7 @@ def _splash_portable(
 
 def _build_splash_op(blocks: BlockSizes, call: _Call, precision: str | None) -> Callable:
     """One Splash call differentiated at every order through `_splash_portable` while primal and first-order
-    reverse mode run the TPU Pallas kernels (`generation.linear_tangent`, row 2654)."""
+    reverse mode run the TPU Pallas kernels (`derivatives.bind`, row 2654)."""
     def primal(*operands):
         with configured_precision(precision, exact=True):
             return _attending(*operands, blocks=blocks, call=call)
@@ -1334,17 +1333,17 @@ def _build_splash_op(blocks: BlockSizes, call: _Call, precision: str | None) -> 
         with configured_precision(precision, exact=True):
             return _attention_fwd(*operands, blocks=blocks, call=call)
 
-    def backward_rule(saved, operands, do):
+    def backward_rule(saved, operands, do, live):
         with configured_precision(precision, exact=True):
-            return _attention_bwd(blocks, call, saved, operands, do)
+            leaves = jax.tree.leaves(_attention_bwd(blocks, call, saved, operands, do))
+            return tuple(leaves[index] for index in live)
 
     def portable(*operands):
         with configured_precision(precision, exact=True):
             return _splash_portable(*operands, blocks=blocks, call=call)
 
-    return contracted("test_a_fused_attention_kernel_holds_every_order")(
-        generation.linear_tangent(forward, backward_rule, portable, kind=KernelGlue(), primal=primal)
-    )
+    return bind(Statement("test_a_fused_attention_kernel_holds_every_order", meaning=portable),
+                Realization(primal, launch=True, forward=forward, pulled=backward_rule, primal=primal))
 
 
 @functools.lru_cache(maxsize=64)

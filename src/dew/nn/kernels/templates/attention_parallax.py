@@ -80,8 +80,8 @@ from jax.custom_derivatives import zero_from_primal
 
 from dew.algebra import means
 from dew.algebra.windows import Units
-from dew.nn.derivative_kinds import KernelGlue, Protected
-from dew.nn.derivatives import contracted, declared_tangent, surrogate
+from dew.nn.derivative_kinds import Protected
+from dew.nn.derivatives import Realization, Statement, bind, contracted, declared_tangent, surrogate
 from dew.nn.float_bits import raised_exactly
 from dew.nn.kernels import generation
 from dew.nn.kernels.templates.attention import REFERENCE_PRECISION, KeySpans, dense, logit_scale, prescaled
@@ -870,20 +870,22 @@ def attend(query: jax.Array, second: jax.Array, key: jax.Array, second_key: jax.
     def forward(query, second, key, second_key, value, spans):
         return walk(query, second, key, second_key, value, spans, scale=scale)
 
-    def backward(saved, operands, dout):
+    def backward(saved, operands, dout, live):
         query, second, key, second_key, value, spans = operands
         held, powers = saved
         grads = derivative(query, second, key, second_key, value, spans, held, dout, scale=scale,
                            powers=powers)
         primals = (query, second, key, second_key, value)
-        return (*(grad.astype(primal.dtype) for grad, primal in zip(grads, primals, strict=True)),
-                zero_from_primal(spans))
+        leaves = jax.tree.leaves((*(grad.astype(primal.dtype)
+                                    for grad, primal in zip(grads, primals, strict=True)),
+                                  zero_from_primal(spans)))
+        return tuple(leaves[index] for index in live)
 
     def portable(query, second, key, second_key, value, spans):
         return reference(query, second, key, second_key, value, spans, scale=scale)
 
-    rule = contracted("test_parallax_holds_every_order")(
-        generation.linear_tangent(forward, backward, portable, kind=KernelGlue(), primal=primal))
+    rule = bind(Statement("test_parallax_holds_every_order", meaning=portable),
+                Realization(primal, launch=True, forward=forward, pulled=backward, primal=primal))
     return rule(query, second, key, second_key, value, spans)
 
 
