@@ -34,6 +34,16 @@ if TYPE_CHECKING:
 type JSON = None | bool | int | float | str | list['JSON'] | dict[str, 'JSON']
 
 
+@contextlib.contextmanager
+def scoped[Value](variable: contextvars.ContextVar[Value], value: Value) -> Iterator[None]:
+    """Within the block, `variable` holds `value`; past it, whatever it held before, however the block
+    leaves (Python 3.14's tokens are context managers themselves; 3.12's are not)."""
+    token = variable.set(value)
+    try:
+        yield
+    finally:
+        variable.reset(token)
+
 
 def duration(value: str) -> datetime.timedelta:
     """A positive recorded duration, in seconds, minutes or hours."""
@@ -327,18 +337,13 @@ def retired_kernels[V](pins: Mapping[str, V]) -> Mapping[str, V]:
 _SAVED: contextvars.ContextVar[bool] = contextvars.ContextVar("reading_saved", default=False)
 
 
-@contextlib.contextmanager
-def reading_saved(*, saved: bool = True) -> Iterator[None]:
+def reading_saved(*, saved: bool = True) -> contextlib.AbstractContextManager[None]:
     """Within the block, records are read as saved ones (`saved_fields`): a run's (`RunConfig._from_saved`,
     as `RunConfig.load` and a resume's `_saved_as` read one), whose classes may have lost fields since it was
     written; with `saved` False, as live ones (`RunConfig.read`, within a saved one's reading too), the
     enclosing reading's mode back past the block. Outside it, a record's every field is its class's or
     refused, as any live configuration's."""
-    token = _SAVED.set(saved)
-    try:
-        yield
-    finally:
-        _SAVED.reset(token)
+    return scoped(_SAVED, saved)
 
 
 def saved_fields[V](member: type, fields: Mapping[str, V], accepted: Collection[str]) -> Mapping[str, V]:

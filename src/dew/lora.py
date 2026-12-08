@@ -57,7 +57,7 @@ from flax.linen.module import Interceptor
 from flax.nnx import bridge
 
 from dew._cache import INTERCEPTED
-from dew._records import finite
+from dew._records import finite, scoped
 from dew.batch import (
     FROZEN,
     Path,
@@ -858,20 +858,12 @@ _SELECTED: contextvars.ContextVar[jax.Array | None] = contextvars.ContextVar("de
                                                                              default=None)
 
 
-@contextlib.contextmanager
-def _selected_rows(rows: jax.Array | None) -> Iterator[None]:
+def _selected_rows(rows: jax.Array | None) -> contextlib.AbstractContextManager[None]:
     """Each row of a call to an adapter set's model under its own adapter (`AdapterSet`), as the call names
     them (its `adapters`), for the adapted projections the call reaches (`_Branch`): entered by the
     model's `apply` around the call it runs, so the rows are the call's own, traced where it is traced.
     None names none."""
-    if rows is None:
-        yield
-        return
-    token = _SELECTED.set(rows)
-    try:
-        yield
-    finally:
-        _SELECTED.reset(token)
+    return contextlib.nullcontext() if rows is None else scoped(_SELECTED, rows)
 
 
 @dataclass(frozen=True)
@@ -1221,11 +1213,8 @@ class _View:
         held = self.plans.setdefault(layout, [])
         known = next((plan for model, plan in tuple(held) if model == adapted), None)
         if known is None:
-            token = _PLANNING.set(_PLANNING.get() | {self})
-            try:
+            with scoped(_PLANNING, _PLANNING.get() | {self}):
                 cuts = self._cuts(adapted, shapes)
-            finally:
-                _PLANNING.reset(token)
             cut = jax.eval_shape(functools.partial(cut_runs, cuts=cuts), shapes)
             known = _Plan(cuts, targeted_groups(self.model, shapes, self.targeted, held_in=cut,
                                                 planned_from=_bare(shapes)))

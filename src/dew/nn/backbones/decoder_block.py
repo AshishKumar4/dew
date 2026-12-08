@@ -9,7 +9,7 @@ import contextvars
 import dataclasses
 import functools
 import math
-from collections.abc import Callable, Iterator, Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from typing import TYPE_CHECKING, Literal, NamedTuple, Protocol, overload, runtime_checkable
 
 import jax
@@ -18,7 +18,7 @@ from flax import linen as nn
 from flax.typing import Dtype, PrecisionLike
 
 from dew._model_types import LAYER_SCALAR_COLLECTIONS
-from dew._records import JSON
+from dew._records import JSON, scoped
 from dew.nn.dense import Dense
 from dew.nn.dropout import Dropout
 
@@ -558,14 +558,9 @@ _SCANNED_REMAT: contextvars.ContextVar[bool] = contextvars.ContextVar("dew_scann
 (`scanned_remat`), so `nn.remat` may set `prevent_cse=False`."""
 
 
-@contextlib.contextmanager
-def scanned_remat() -> Iterator[None]:
+def scanned_remat() -> contextlib.AbstractContextManager[None]:
     """Trace a scanned run's block with `prevent_cse=False` on its `nn.remat` boundary (`_SCANNED_REMAT`)."""
-    token = _SCANNED_REMAT.set(True)
-    try:
-        yield
-    finally:
-        _SCANNED_REMAT.reset(token)
+    return scoped(_SCANNED_REMAT, value=True)
 
 
 REMAT_POLICIES: Mapping[str, RematPolicy] = {

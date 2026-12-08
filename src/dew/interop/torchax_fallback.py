@@ -52,7 +52,7 @@ from flax.typing import Dtype, PrecisionLike
 from jax.extend.core import Literal, primitives
 
 from dew import _records
-from dew._records import JSON
+from dew._records import JSON, scoped
 from dew.batch import COORDINATES_FIELD, Coordinates, Variables, real_slots, token_coordinates
 from dew.distributed.placement import Layout
 from dew.interop import sources, verify
@@ -336,13 +336,8 @@ class _Probe:
         """Whether the probed forward is traced over abstract weights (`qualified`), so the keys each
         query sees are read off its mask (`_masked`), not its attention's weights."""
 
-    @contextlib.contextmanager
-    def recording(self):
-        token = _PROBING.set(self)
-        try:
-            yield self
-        finally:
-            _PROBING.reset(token)
+    def recording(self) -> contextlib.AbstractContextManager[None]:
+        return scoped(_PROBING, self)
 
     def called(self, module, query, key, attention_mask, scaling, kwargs) -> None:
         self.modules.add(id(module))
@@ -472,14 +467,9 @@ class _Cached:
 _ATTENDING: contextvars.ContextVar[_Attending | None] = contextvars.ContextVar("dew_attending", default=None)
 
 
-@contextlib.contextmanager
-def _attending(call: _Attending):
+def _attending(call: _Attending) -> contextlib.AbstractContextManager[None]:
     """`call` as what Dew's attention reads (`_dew_attention`) while the forward traces."""
-    token = _ATTENDING.set(call)
-    try:
-        yield call
-    finally:
-        _ATTENDING.reset(token)
+    return scoped(_ATTENDING, call)
 
 
 def _documents(laid: Coordinates | None) -> tuple[jax.Array | None, int]:
@@ -908,16 +898,11 @@ _REACH: contextvars.ContextVar[jax.Array | None] = contextvars.ContextVar("dew_r
 """Each token's reach `[B, S]` in the traced call (`_reaching`), which a functional rotary reads."""
 
 
-@contextlib.contextmanager
-def _reaching(reach: jax.Array | None):
+def _reaching(reach: jax.Array | None) -> contextlib.AbstractContextManager[None]:
     """Run a traced call whose tokens reach `reach` `[B, S]`: each token's document's furthest place
     (`dew.nn.inputs.document_reach`) in a laid call, each decoding row's furthest token in a decoding
     one; None for a plain call, whose rows each reach their furthest position."""
-    token = _REACH.set(reach)
-    try:
-        yield
-    finally:
-        _REACH.reset(token)
+    return scoped(_REACH, reach)
 
 
 def _reach_of(position_ids):
@@ -1590,8 +1575,7 @@ class _Seam:
         arguments its first pass took, its attention's dropout its own (`_PASS`)."""
         state, norm = _state_of(output), self.norm
         state = norm(state) if loop.step_norm and norm is not None else state
-        token = _PASS.set(step)
-        try:
+        with scoped(_PASS, step):
             for index in range(self.first, self.end):
                 args, kwargs = self.captured[index]
                 if args:
@@ -1599,8 +1583,6 @@ class _Seam:
                 else:
                     output = self.stack[index](**{**kwargs, 'hidden_states': state})
                 state = _state_of(output)
-        finally:
-            _PASS.reset(token)
         return output
 
 

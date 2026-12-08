@@ -21,6 +21,7 @@ import jax.numpy as jnp
 import numpy as np
 from jax.custom_derivatives import zero_from_primal
 
+from dew._records import scoped
 from dew.batch import PARTS, PROBES
 from dew.nn.backbones.layer_names import any_layer
 from dew.nn.derivative_kinds import Surrogate
@@ -79,17 +80,12 @@ _POSITIONS: contextvars.ContextVar[jax.Array | None] = contextvars.ContextVar("w
                                                                               default=None)
 
 
-@contextlib.contextmanager
-def watched_positions(positions: jax.Array | None) -> Iterator[None]:
+def watched_positions(positions: jax.Array | None) -> contextlib.AbstractContextManager[None]:
     """Within the block, a watched module's summary of an output whose leading axes are `positions`'
     reads its true entries alone: the `[rows, tokens]` real positions of the input the model runs on, a
     scorer's as it prepared them (`dew.objectives.lm.TokenScorer.token_scores`) and a pipeline stage's
     microbatch of them (`dew.nn.backbones.decoder_stack.run_pipeline`). None reads every position."""
-    token = _POSITIONS.set(positions)
-    try:
-        yield
-    finally:
-        _POSITIONS.reset(token)
+    return scoped(_POSITIONS, positions)
 
 
 def current_positions() -> jax.Array | None:
@@ -109,13 +105,10 @@ def current_component() -> tuple[str, ...]:
 def component(name: str) -> Iterator[None]:
     """Within the block, one part of a model applied in parts, each over its own part of the variables
     (a decision run's backbone and head, a PPO run's policy and critic), which its caller nests by its
-    name (`in_parts`): a glob names its modules by their path in the model's variables too (`head/*`,
-    `policy/layers_3/*`), as the log names them."""
-    token = _COMPONENT.set((*_COMPONENT.get(), name))
-    try:
+    name (`in_parts`), under the parts enclosing the block where it is entered: a glob names its modules
+    by their path in the model's variables too (`head/*`, `policy/layers_3/*`), as the log names them."""
+    with scoped(_COMPONENT, (*_COMPONENT.get(), name)):
         yield
-    finally:
-        _COMPONENT.reset(token)
 
 
 def in_parts(trees: Mapping[str, Mapping]) -> dict:
@@ -169,28 +162,18 @@ def unscaling() -> jax.Array | None:
     return _SCALE.get()
 
 
-@contextlib.contextmanager
-def unscaled(scale: jax.Array | None) -> Iterator[None]:
+def unscaled(scale: jax.Array | None) -> contextlib.AbstractContextManager[None]:
     """Within the block, a probe reads its cotangent divided by `scale`, the loss scale the step's backward
     is seeded with (`dew.training.transaction.Transaction.local_reduction`), so its statistics, a
     histogram's decades among them, are the unscaled loss's; None scales nothing."""
-    token = _SCALE.set(scale)
-    try:
-        yield
-    finally:
-        _SCALE.reset(token)
+    return scoped(_SCALE, scale)
 
 
-@contextlib.contextmanager
-def counted(live: jax.Array | None) -> Iterator[None]:
+def counted(live: jax.Array | None) -> contextlib.AbstractContextManager[None]:
     """Within the block, a probe counts its cotangent's entries only where `live`, a boolean the call runs
     under, holds: false for a pipeline stage's bubble iteration, whose output no microbatch keeps, so its
     cotangent, zero, is none of the step's (`dew.nn.backbones.decoder_stack.run_pipeline`)."""
-    token = _LIVE.set(live)
-    try:
-        yield
-    finally:
-        _LIVE.reset(token)
+    return scoped(_LIVE, live)
 
 
 def probe_width(histogram: bool) -> int:
@@ -243,15 +226,10 @@ tapped = contracted("test_a_probes_tap_holds_its_orders")(
     declared_derivative(Surrogate(), _passed, _tapped_forward, _tapped_backward, nondiff_argnums=(4,)))
 
 
-@contextlib.contextmanager
-def discovering() -> Iterator[None]:
+def discovering() -> contextlib.AbstractContextManager[None]:
     """Within the block, a watched module sows a zero probe (`PROBE`) where it would read one, for the
     step to lay its probes out as the objective's model calls nest them (`probes_of`)."""
-    token = _DISCOVERING.set(True)
-    try:
-        yield
-    finally:
-        _DISCOVERING.reset(token)
+    return scoped(_DISCOVERING, value=True)
 
 
 def probes_of(inspected: Mapping) -> dict:
