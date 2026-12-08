@@ -294,6 +294,27 @@ def unpartition_gpu_pool() -> None:
                  "--xla_gpu_enable_allocator_spatial_partitioning=false")
 
 
+ASYNC_DISPATCH = "PJRT_GPU_ENABLE_ASYNC_DISPATCH"
+"""XLA's GPU client's switch, read as it opens: "1" runs each call's work from a thread of the client's own,
+anything else from the calling thread (xla/pjrt/gpu/se_gpu_pjrt_client.cc)."""
+
+
+def dispatch_asynchronously() -> None:
+    """Have XLA's GPU client run each call's work from a thread of its own (`ASYNC_DISPATCH`), unless the run
+    set the switch itself or the backend has opened; only XLA's GPU client reads it.
+
+    From the calling thread, a call returns only once its program has run as far as its last host-synced
+    command (a conditional's predicate, a loop's trip count read back), and a training step's program holds
+    them to its end: its host work between one call and the next (its arrays released, the next call's
+    arguments gathered) then ran with the GPU idle, at each microbatch's start, where from the client's
+    thread it runs while the GPU computes the call before. An error a call's run meets surfaces at the next
+    wait on its outputs: a training step's first run is waited for where it is made (`Trainer`'s, and an
+    admitted executable's, `dew.communicators.called`), another call's where a later one waits. `import dew`
+    sets it before the backend opens, as `unpartition_gpu_pool`."""
+    if not backend_open():
+        os.environ.setdefault(ASYNC_DISPATCH, "1")
+
+
 MULTI_GPU_UNGRAPHED = "--xla_gpu_enable_command_buffer="
 """XLA's commands graphed none: every thunk run from the host (`ungraph_multi_gpu`)."""
 
@@ -333,28 +354,6 @@ def backend_option(name: str) -> str | None:
     """The value XLA's backend option `name` takes in this process's XLA_FLAGS
     (`_xla_flags.backend_option`)."""
     return _xla_flags.backend_option(os.environ.get("XLA_FLAGS", ""), name)
-
-
-def divide_exactly() -> None:
-    """Have the GPU divide fp32 to the nearest float, unless the run named
-    XLA's backend options.
-
-    XLA:GPU lowers an fp32 division to PTX `div.full`, up to 2 ulps off
-    (`-nvptx-prec-divf32=1`, xla/service/gpu/llvm_gpu_backend/nvptx_backend.cc),
-    where a CPU and the references Dew is held to round to the nearest
-    (`div.rn`, `-nvptx-prec-divf32=2`). Over a sampler's walk, a schedule's
-    weights or a loss those ulps compound: on an H100 adaptive projected
-    guidance's Euler walk sat 4.6 times Diffusers' distance from float64, the
-    min-SNR weights 2.8 times and a Z-Image flow's forward 5.5e-5 from its
-    source, each within the float64 rule with division rounded. XLA reads
-    the option from `xla_backend_extra_options` when it compiles, so
-    `import dew` sets it before the first computation, as it does
-    `keep_roundings`, unless the run names the option itself (XLA merges every
-    `--xla_backend_extra_options` into one map, so another option of it the run
-    names leaves it to Dew)."""
-    if (not backend_open() and cuda_plugin() and not opens_tpu()
-            and backend_option("-nvptx-prec-divf32") is None):
-        apply_xla_flags("--xla_backend_extra_options=-nvptx-prec-divf32=2")
 
 
 FRACTIONS = ("XLA_CLIENT_MEM_FRACTION", "XLA_PYTHON_CLIENT_MEM_FRACTION")

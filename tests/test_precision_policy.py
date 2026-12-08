@@ -657,19 +657,23 @@ def test_any_einsum_at_the_bf16_algorithm_multiplies_bf16_operands(subscripts, s
 
 
 def the_gpu_divides_fp32_to_the_nearest_float():
-    """`import dew` has XLA:GPU divide fp32 to the nearest float
-    (`dew._devices.divide_exactly`): over 2^20 quotients of operands
-    from 1e-4 to 10 apart, each is the float64 quotient rounded to fp32, as a
-    CPU's and the references' are. XLA's own `div.full` left 28% of them off
-    by up to 2 ulps on an H100."""
+    """A division a program asks the GPU to round to nearest (`dew.nn.division.divided_exactly`) on XLA:GPU:
+    over 2^20 quotients of operands from 1e-4 to 10 apart, each is the float64 quotient rounded to fp32, as
+    a CPU's and the references' are, where the same program's plain division (XLA's own `div.full`, up to 2
+    ulps off) leaves some off: the program compiles with fp32 division rounded to nearest alone."""
     from reference_error import ahead_arm
+
+    from dew.nn.division import divided_exactly
+    from dew.nn.kernels.options import owned_program
 
     rng = np.random.default_rng(0)
     numerator, denominator = (rng.uniform(1e-4, 10, 1 << 20).astype(np.float32) for _ in range(2))
-    # A program with no check-1 site, prepared as an arm is in a GPU tier part (`ahead_arm`).
-    quotient = np.asarray(ahead_arm(jax.jit(jnp.divide), "the GPU's fp32 division")(numerator, denominator))
+    # Programs with no check-1 site, prepared as an arm is in a GPU tier part (`ahead_arm`).
+    exact = ahead_arm(owned_program(divided_exactly), "the GPU's fp32 division, rounded to nearest")
+    plain = ahead_arm(owned_program(jnp.divide), "the GPU's fp32 division, its own")
     nearest = (numerator.astype(np.float64) / denominator.astype(np.float64)).astype(np.float32)
-    np.testing.assert_array_equal(quotient, nearest)
+    np.testing.assert_array_equal(np.asarray(exact(numerator, denominator)), nearest)
+    assert (np.asarray(plain(numerator, denominator)) != nearest).any()
 
 
 def division_edges() -> tuple[np.ndarray, np.ndarray]:
@@ -810,7 +814,7 @@ def test_a_division_asked_to_round_to_nearest_is_stated_through_every_transforma
 EXACTLY_DIVIDED_COMPILES = """
 import json, pathlib, sys
 import jax
-# The backend opened before Dew is imported, so its import names no backend option (`divide_exactly`).
+# The backend opened before Dew is imported, as a run's may be.
 jax.devices()
 import jax.numpy as jnp
 from kernel_compile import lowered_for
@@ -857,6 +861,75 @@ def test_a_cuda_program_dividing_exactly_compiles_with_fp32_division_rounded_to_
                      "plainly": ["-held=1", ["div.full.f32"]]}, found
 
 
+ROUNDED_SITES_COMPILE = """
+import json, pathlib, re, sys
+import jax
+jax.devices()
+import jax.numpy as jnp
+import numpy as np
+from kernel_compile import lowered_for
+from dew.diffusion import EpsilonPredictionTransform, MinSNR, Process
+from dew.diffusion.schedules import DiscreteNoiseScheduler
+from dew.nn.division import divided_exactly
+from dew.nn.kernels.templates import compiling
+from dew.sampling.guidance import _clipped, _projected_components
+
+process = Process(DiscreteNoiseScheduler(np.linspace(1e-4, 0.02, 1000)), EpsilonPredictionTransform(),
+                  weighting=MinSNR(5.0))
+
+def apg_projection(direction, output):
+    return _projected_components(direction, output)
+
+def apg_clip(vector):
+    return _clipped(vector, 1.0)
+
+def min_snr_weight(t):
+    return process.weight(t)
+
+def schedule_snr(t):
+    return process.schedule.snr(t)
+
+def divided_gradient(x, y):
+    return jax.grad(lambda x, y: divided_exactly(x, y).sum(), argnums=(0, 1))(x, y)
+
+image = jax.ShapeDtypeStruct((2, 4, 8, 8), jnp.float32)
+steps = jax.ShapeDtypeStruct((16,), jnp.int32)
+rows = jax.ShapeDtypeStruct((8, 128), jnp.float32)
+sites = {apg_projection: (image, image), apg_clip: (image,), min_snr_weight: (steps,),
+         schedule_snr: (steps,), divided_gradient: (rows, rows)}
+dumped = pathlib.Path(sys.argv[1])
+found = {}
+for site, specs in sites.items():
+    compiling.xla_compiled(lowered_for(site, specs, "sm90"), None)
+    ptx = "".join(path.read_text() for path in dumped.rglob("*.ptx") if f"jit_{site.__name__}" in path.name)
+    # None where XLA dumped no PTX of the program, so a missing dump never reads as dividing nothing.
+    instructions = re.findall(r"\\b(?:div|rcp|r?sqrt)\\.[a-z.]*f(?:32|64)\\b", ptx)
+    found[site.__name__] = sorted(set(instructions)) if ptx else None
+print(json.dumps(found))
+"""
+"""Each site whose division Dew asks the GPU to round to nearest, compiled for a compile-only H100, by the
+instructions its PTX divides, takes reciprocals and takes square roots with."""
+
+
+def test_each_division_dew_rounds_to_nearest_compiles_so_in_its_own_program(tmp_path):
+    """Each division Dew's numerics ask the GPU to round to nearest (`divided_exactly`): APG's projection and
+    clip (`sampling.guidance`), min-SNR's weight and the schedule's SNR it reads (`diffusion`), and a
+    division's own gradient, compiled for a compile-only H100 in a process whose import of Dew names no
+    backend option: each program's PTX divides fp32 and takes fp32 reciprocals rounded to nearest alone
+    (`div.rn.f32`, `rcp.rn.f32`), the modes every division took under the process flag those sites leaned
+    on; the clip's norm, its square root held apart from the quotient, takes it in float64 rounded to
+    nearest (`sqrt.rn.f64`), never the approximate fp32 root; a program whose PTX went undumped fails it."""
+    from process_support import fresh
+
+    dumped = tmp_path / "dumped"
+    found = fresh(ROUNDED_SITES_COMPILE, str(dumped), cache_dir=tmp_path / "cache",
+                  flags=f"--xla_dump_to={dumped} --xla_dump_emitter_re=ptx")
+    rounded = ["div.rn.f32"]
+    assert found == {"apg_projection": rounded, "apg_clip": [*rounded, "sqrt.rn.f64"],
+                     "min_snr_weight": rounded, "schedule_snr": rounded,
+                     "divided_gradient": [*rounded, "rcp.rn.f32"]}, found
+
+
 def test_a_division_asked_to_round_to_nearest_differentiates_as_jax_s_own_division():
     """A division asked to round to nearest (`divided_exactly`) takes JAX's own division's tangent, `(dn - q
     dd) / d`, one division both tangents share: at 2^-126 over 2^-126 with tangents of 8 each its tangent
@@ -873,8 +946,8 @@ def test_a_division_asked_to_round_to_nearest_differentiates_as_jax_s_own_divisi
 
 
 APPROXIMATE = "--xla_backend_extra_options=-nvptx-prec-divf32=1"
-"""XLA:GPU's own fp32 division, approximate (`div.full`), which a run naming its backend options keeps
-(`dew._devices.divide_exactly`)."""
+"""XLA:GPU's own fp32 division, approximate (`div.full`), named: a run naming the backend option keeps it
+for every program, one asking exact division among them (`compiling.targeted`)."""
 
 
 APPROXIMATELY = ", on an approximate divider"
