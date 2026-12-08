@@ -29,7 +29,8 @@ class MosaicTernaryPackedGmm(grouped_quantized.MosaicWordPackedGmm):
     DEFAULT_FMT: ClassVar[str] = "ternary"
 
 
-TERNARY_WEIGHT = gemm.word_packed_op("ternary", TERNARY_WEIGHT_ROW)
+TERNARY_WEIGHT = gemm.word_packed_op("Mosaic's ternary-decoding stages", "the decoded matrix's XLA product",
+                                      TERNARY_WEIGHT_ROW)
 
 
 def _quantize_activations_peak(x: jax.Array) -> tuple[jax.Array, jax.Array, jax.Array]:

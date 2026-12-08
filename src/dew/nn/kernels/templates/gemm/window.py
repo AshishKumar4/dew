@@ -25,7 +25,8 @@ class MosaicWindowPackedGmm(grouped_quantized.MosaicWordPackedGmm):
     DEFAULT_FMT: ClassVar[str] = "window"
 
 
-WINDOW = gemm.word_packed_op("window", WINDOW_ROW)
+WINDOW = gemm.word_packed_op("Mosaic's window-decoding stages", "the decoded matrix's XLA product",
+                             WINDOW_ROW)
 
 WINDOW_COLUMNS = 64
 """The column unit a `MosaicWindowPackedGmm` tile takes whole: a window of a multiple of it takes the launch,

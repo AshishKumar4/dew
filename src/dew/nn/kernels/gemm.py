@@ -597,23 +597,22 @@ class WordPackedCase:
         return self.plan()
 
 
-def word_packed_op(format_name: str, row: str) -> selection.Op[WordPackedCase]:
-    """The selector of a word-packed matrix's product of `format_name` words (ledger `row`): the Mosaic
-    launch decoding them inline where a measurement found it faster and its tile holds, else the decoded
-    matrix's GEMM."""
+def word_packed_op(stages: str, reference: str, row: str) -> selection.Op[WordPackedCase]:
+    """The selector of a product whose matrix the template's `stages` make in place (a word-packed format's
+    words decoded inline, FP8 codes converted; ledger `row`): that Mosaic launch where a measurement found it
+    faster and its tile holds, else `reference`, XLA's product of the matrix made whole."""
     return selection.Op(generation.Choice.GROUPED_MATMUL, (
         selection.Kernel('mosaic', (
             selection.Requirement(
                 'sharding', lambda case: case.whole,
-                "a mesh axis or its operands' placement splits them: the decoded matrix's XLA product "
-                "partitions them, which a launch reads whole", row),
+                f"a mesh axis or its operands' placement splits them: {reference} partitions them, which a "
+                "launch reads whole", row),
             selection.Requirement(
-                'measured', lambda case: False,
-                f"no receipt yet has Mosaic {format_name}-packed beat decoded GEMM", row,
+                'measured', lambda case: False, f"no receipt yet has {stages} beat {reference}", row,
                 kind='measured'),
             selection.Requirement(
                 'launch', lambda case: case.tile is not None,
-                f"no legal Mosaic {format_name}-packed tile holds this shape on the target", row),
+                f"no legal tile of {stages} holds this shape on the target", row),
         )),
         selection.Kernel('xla', (), generic=True),
     ))
