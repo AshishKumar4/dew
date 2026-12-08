@@ -985,6 +985,9 @@ class Launch:
     """The narrowable block this launch walks (its key block for `_keys_back`, its product value block for
     `_query_key` where products read registers), which `template.Mosaic._narrowed` halves past its residency
     ladder; None where the launch narrows no block of its own."""
+    scope: resources.Scope = dataclasses.field(kw_only=True, compare=False)
+    """Its allocations at its depth (`shared_allocation`'s scope, whose bytes `shared` counts): its walked
+    and once streams as staged, each at its swizzle."""
 
     def deepened(self, stages: int, target: targets.GpuTarget) -> "Launch":
         """This launch as a trace at tiles `stages` deep on `target` records it: its plan at that depth
@@ -997,9 +1000,10 @@ class Launch:
         assert family is not None, "a ringed launch records its bundle"
         with generation.assumed(target):
             found = resources.plan([ring], family, target)
-        plan = found[0] if found else None
-        return dataclasses.replace(self, shared=plan.shared if plan else resources.shared_bytes(
-            family, ring.scope(stages)), stages=stages, resident=plan.programs if plan else 0, ring=ring)
+        plan, laid = (found[0] if found else None), ring.scope(stages)
+        shared = plan.shared if plan else resources.shared_bytes(family, laid)
+        return dataclasses.replace(self, shared=shared, stages=stages, resident=plan.programs if plan else 0,
+                                   ring=ring, scope=laid)
 
 
 PLANNED: contextvars.ContextVar[list | None] = contextvars.ContextVar("planned", default=None)
@@ -1089,7 +1093,12 @@ def shared_allocation(call: Call, blocks: dict, staging: tuple, landing: dict, *
         opened = {"walked": family.streams(blocks, depth, consumers, swizzles=swizzles,
                                            copies=copies(blocks) or None)}
         if once:
-            opened["once"] = family.streams(once, 1, consumers, copies=copies(once) or None)
+            # A stream `swizzles` names staged at its swizzle whether walked or loaded once (the output
+            # launch's keys, either way its products' operand layout); the once streams it names none of
+            # at their own.
+            named = {name: swizzle for name, swizzle in (swizzles or {}).items() if name in once}
+            opened["once"] = family.streams(once, 1, consumers, swizzles=named or None,
+                                            copies=copies(once) or None)
         return opened
 
     def scope(depth: int) -> resources.Scope:
@@ -1334,9 +1343,10 @@ def launch_kernel(program, call: Call, *, out_type, grid, grid_names, blocks: di
     collected = PLANNED.get()
     if collected is not None:
         stepped = sum(math.prod(shape) * jnp.dtype(dtype).itemsize for shape, dtype in blocks.values())
-        record = Launch(name, programs, threads, resources.shared_bytes(family, scope(stages)), registers,
-                        stages, stepped, found.programs if found else 0, consumers, family, producer,
-                        planning if ringed else None, consumers * reducing, block)
+        laid = scope(stages)
+        record = Launch(name, programs, threads, resources.shared_bytes(family, laid), registers, stages,
+                        stepped, found.programs if found else 0, consumers, family, producer,
+                        planning if ringed else None, consumers * reducing, block, scope=laid)
         return functools.partial(_recorded, collected, record, out_type)
 
     # The products' own memory where the family's issuer keeps each (`Family.scoped`'s `products`): a

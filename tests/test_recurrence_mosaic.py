@@ -937,7 +937,8 @@ def test_an_output_launch_loads_the_blocks_each_value_block_reads_alike_once():
     """Nemotron-H 4B's SSD forward alone on an H100's template (8 groups of a state 128 wide, 96 heads of 80
     values): its output launch walks value blocks narrower than its values, and each step streams its value
     block's entered memory and values alone, the chunk's queries and keys loaded once a tile
-    (`output._output_once`); streamed, each step loaded them again, its launch bound by its L2 traffic."""
+    (`output._output_once`), the keys at the swizzle the launch states for them (`output._output_swizzle`);
+    streamed, each step loaded them again, its launch bound by its L2 traffic."""
     shape = jax.ShapeDtypeStruct
     groups, heads, state, width = 8, 96, 128, 80
     keyed = shape((1, 4096, groups, state), jnp.bfloat16)
@@ -957,6 +958,13 @@ def test_an_output_launch_loads_the_blocks_each_value_block_reads_alike_once():
     assert block < width, tiles
     # A step's entered memory `[state, block]` and values `[chunk, block]`, bf16: no queries or keys.
     assert output.step_bytes == 2 * (state + tiles.chunk) * block, (output.step_bytes, tiles)
+    # Loaded once, the keys staged at the launch's stated swizzle (their products' operand layout), the
+    # queries at inference's: of the two `[chunk, state]` blocks, one stated.
+    loaded = [leaf for leaf in jax.tree.leaves((output.scope.program, output.scope.walks))
+              if getattr(leaf, "shape", None) == (1, tiles.chunk, state)
+              and getattr(leaf, "dtype", None) == jnp.bfloat16]
+    assert len(loaded) == 2, loaded
+    assert sorted(bool(leaf.transforms) for leaf in loaded) == [False, True], loaded
 
 
 def test_a_refusal_under_the_remat_rung_reaches_the_route():
