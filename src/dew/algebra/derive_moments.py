@@ -755,20 +755,29 @@ def _moment_ops() -> tuple[dict[str, i64], dict[str, tuple]]:
     return ops, binds
 
 
+_LITERALS = (
+    ("zero", zero_of, lambda info: 0.0),
+    ("one", one_of, lambda info: 1.0),
+    ("half", half_of, lambda info: 0.5),
+    ("qmax", quarter_max_of, lambda info: 0.25 * float(info.max)),
+    ("fmax", max_of, lambda info: float(info.max)),
+    ("sqmax", sqrt_max_of, lambda info: 0.5 * math.sqrt(float(info.max))),
+    ("rflr", ratio_floor_of, lambda info: min(math.sqrt(float(info.tiny)), 0.25 * float(info.eps))),
+)
+"""Each literal the moment rules read in a reduction's floating dtype, in the order a region holds them
+(`register_moment_resources`): its name, the relation giving its index, and its value from the dtype's
+`finfo`."""
+
+
 def _moment_ref_consts(ref: Term) -> tuple[dict[str, i64], dict[str, Term], tuple, dict[str, tuple]]:
     """Scalar literal indices, broadcast constants, and binding clauses keyed by count reduction `ref`."""
     to_n = var("to_n", Vec[i64])
-    fill_n, z_n, o_n, h_n, q_n, m_n, sq_n, r_flr = vars_("fill_n z_n o_n h_n q_n m_n sq_n r_flr", i64)
-    lits = {"zero": z_n, "one": o_n, "half": h_n, "qmax": q_n, "fmax": m_n, "sqmax": sq_n, "rflr": r_flr}
+    fill_n = var("fill_n", i64)
+    lits = {name: var(f"{name}_lit", i64) for name, _, _ in _LITERALS}
     consts = {name: Term.literal(idx).shaped(String("broadcast_in_dim"), fill_n)
               for name, idx in lits.items()}
     fill_bind = (eq(to_n).to(rules.shape(ref)), eq(fill_n).to(filled(to_n)))
-    lit_binds = {
-        "zero": (eq(z_n).to(zero_of(ref)),), "one": (eq(o_n).to(one_of(ref)),),
-        "half": (eq(h_n).to(half_of(ref)),), "qmax": (eq(q_n).to(quarter_max_of(ref)),),
-        "fmax": (eq(m_n).to(max_of(ref)),), "sqmax": (eq(sq_n).to(sqrt_max_of(ref)),),
-        "rflr": (eq(r_flr).to(ratio_floor_of(ref)),),
-    }
+    lit_binds = {name: (eq(lits[name]).to(relation(ref)),) for name, relation, _ in _LITERALS}
     return lits, consts, fill_bind, lit_binds
 
 
@@ -1623,59 +1632,45 @@ def moment_decoupled(slot) -> list:
 def register_moment_resources(graph: EGraph, region: terms.Region, reductions: tuple[Term, ...],
                               walked, bound=None) -> None:
     """Register synthetic ops (`comp_gt`, `comp_ge`, `logic_and`, `logic_or`, `min_op`, `abs_op`),
-    per-reduction literals (`zero_of`, `one_of`, `half_of`, `quarter_max_of`, `max_of`, `ratio_floor_of`),
-    and broadcast/reduction layouts (`filled`, `unreduced`, `reduce_min_on`, `reduce_max_on`) in one batch."""
+    per-reduction literals (`_LITERALS`), and broadcast/reduction layouts (`filled`, `unreduced`,
+    `reduce_min_on`, `reduce_max_on`) in one batch, each parameter slot in the order it is first reached."""
     def ref(term: Term) -> Term:
         return term if bound is None else bound.get(terms.key(term), term)
 
     facts: list = []
-    for primitive, params, setter in (
-        (jax.lax.gt_p, {}, comp_gt), (jax.lax.ge_p, {}, comp_ge),
-        (jax.lax.and_p, {}, logic_and), (jax.lax.or_p, {}, logic_or),
-        (jax.lax.min_p, {}, min_op), (jax.lax.abs_p, {}, abs_op),
-    ):
-        region.params.append((primitive, params))
-        facts.append(set_(setter()).to(i64(len(region.params) - 1)))
-    zeros: dict[np.dtype, int] = {}
-    ones: dict[np.dtype, int] = {}
-    halfs: dict[np.dtype, int] = {}
-    qmaxs: dict[np.dtype, int] = {}
-    fmaxs: dict[np.dtype, int] = {}
-    sqmaxs: dict[np.dtype, int] = {}
-    rflrs: dict[np.dtype, int] = {}
     done_fill: set[tuple[int, ...]] = set()
+
+    def registered(function, primitive, params: dict) -> None:
+        """`function` set to the slot of `primitive` bound with `params`, appended to the region's."""
+        region.params.append((primitive, params))
+        facts.append(set_(function).to(i64(len(region.params) - 1)))
+
+    def fill(to: tuple[int, ...]) -> None:
+        """`filled(to)` once a shape, where a reduction or a walked value first reaches it."""
+        if to not in done_fill:
+            done_fill.add(to)
+            registered(filled(Vec[i64](*map(i64, to))), jax.lax.broadcast_in_dim_p,
+                       {"shape": to, "broadcast_dimensions": (), "sharding": None})
+
+    for primitive, setter in ((jax.lax.gt_p, comp_gt), (jax.lax.ge_p, comp_ge), (jax.lax.and_p, logic_and),
+                              (jax.lax.or_p, logic_or), (jax.lax.min_p, min_op), (jax.lax.abs_p, abs_op)):
+        registered(setter(), primitive, {})
+    held: dict[np.dtype, list[int]] = {}
     for reduction in reductions:
         dtype = region.dtypes.get(terms.key(reduction))
         if dtype is not None and jnp.issubdtype(dtype, jnp.floating):
-            if dtype not in zeros:
-                float_info = jnp.finfo(dtype)
-                fmax_val = np.asarray(float_info.max, dtype)
-                qmax_val = fmax_val * np.asarray(0.25, dtype)
-                sqmax_val = np.asarray(0.5 * math.sqrt(float(float_info.max)), dtype)
-                rflr_val = np.asarray(min(math.sqrt(float(float_info.tiny)),
-                                          0.25 * float(float_info.eps)), dtype)
-                for table, value in ((zeros, 0.0), (ones, 1.0), (halfs, 0.5), (qmaxs, qmax_val),
-                                     (fmaxs, fmax_val), (sqmaxs, sqmax_val), (rflrs, rflr_val)):
-                    region.literals.append(np.asarray(value, dtype))
-                    table[dtype] = len(region.literals) - 1
-                    literal = Term.literal(i64(table[dtype]))
+            if dtype not in held:
+                info, held[dtype] = jnp.finfo(dtype), []
+                for _, _, value in _LITERALS:
+                    region.literals.append(np.asarray(value(info), dtype))
+                    held[dtype].append(len(region.literals) - 1)
+                    literal = Term.literal(i64(held[dtype][-1]))
                     region.shaped(literal, ())
                     facts.append(set_(rules.shape(literal)).to(Vec[i64]()))
             handle = ref(reduction)
-            facts.extend((set_(zero_of(handle)).to(i64(zeros[dtype])),
-                          set_(one_of(handle)).to(i64(ones[dtype])),
-                          set_(half_of(handle)).to(i64(halfs[dtype])),
-                          set_(quarter_max_of(handle)).to(i64(qmaxs[dtype])),
-                          set_(max_of(handle)).to(i64(fmaxs[dtype])),
-                          set_(sqrt_max_of(handle)).to(i64(sqmaxs[dtype])),
-                          set_(ratio_floor_of(handle)).to(i64(rflrs[dtype]))))
-        to = tuple(region.shape(reduction))
-        if to not in done_fill:
-            done_fill.add(to)
-            region.params.append((jax.lax.broadcast_in_dim_p,
-                                  {"shape": to, "broadcast_dimensions": (), "sharding": None}))
-            facts.append(set_(filled(Vec[i64](*(i64(size) for size in to)))).to(
-                i64(len(region.params) - 1)))
+            facts.extend(set_(relation(handle)).to(i64(index))
+                         for (_, relation, _), index in zip(_LITERALS, held[dtype], strict=True))
+        fill(tuple(region.shape(reduction)))
     done_unreduced: set[tuple[tuple[int, ...], int]] = set()
     done_axes: set[int] = set()
     for term, extent in list(region.shapes):
@@ -1686,23 +1681,16 @@ def register_moment_resources(graph: EGraph, region: terms.Region, reductions: t
         to = tuple(extent)
         if axis not in done_axes:
             done_axes.add(axis)
-            region.params.append((jax.lax.reduce_min_p, {"axes": (axis,), "out_sharding": None}))
-            facts.append(set_(reduce_min_on(Vec[i64](i64(axis)))).to(i64(len(region.params) - 1)))
-            region.params.append((jax.lax.reduce_max_p, {"axes": (axis,), "out_sharding": None}))
-            facts.append(set_(reduce_max_on(Vec[i64](i64(axis)))).to(i64(len(region.params) - 1)))
-        if to not in done_fill:
-            done_fill.add(to)
-            region.params.append((jax.lax.broadcast_in_dim_p,
-                                  {"shape": to, "broadcast_dimensions": (), "sharding": None}))
-            facts.append(set_(filled(Vec[i64](*(i64(size) for size in to)))).to(
-                i64(len(region.params) - 1)))
+            registered(reduce_min_on(Vec[i64](i64(axis))), jax.lax.reduce_min_p,
+                       {"axes": (axis,), "out_sharding": None})
+            registered(reduce_max_on(Vec[i64](i64(axis))), jax.lax.reduce_max_p,
+                       {"axes": (axis,), "out_sharding": None})
+        fill(to)
         if (to, axis) in done_unreduced:
             continue
         done_unreduced.add((to, axis))
-        dims = tuple(p for p in range(len(to)) if p != axis)
-        region.params.append((jax.lax.broadcast_in_dim_p,
-                              {"shape": to, "broadcast_dimensions": dims, "sharding": None}))
-        facts.append(set_(unreduced(Vec[i64](*(i64(size) for size in to)), i64(axis))).to(
-            i64(len(region.params) - 1)))
+        registered(unreduced(Vec[i64](*map(i64, to)), i64(axis)), jax.lax.broadcast_in_dim_p,
+                   {"shape": to, "broadcast_dimensions": tuple(p for p in range(len(to)) if p != axis),
+                    "sharding": None})
     if facts:
         graph.register(*facts)
