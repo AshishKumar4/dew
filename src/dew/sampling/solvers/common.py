@@ -219,11 +219,11 @@ def _formed(row: jax.Array, operands: Sequence[Sequence[jax.Array]],
     product left once larger ones cancel keeps its digits (2^100, -2^100 and 2^-100 over unit terms read
     2^-100; a weight below the format's normals keeps its digits; a weight past its top, -2^141 over a zero
     difference, reads 0). A plain float32 sum rounds each term onto the grid of the largest so far, where a
-    shifted difference's rounding is lost (`unipc.default`: its third step erred 1.498 times the reference's
-    summed plainly, 1.434 compensated). A map linear in its operands (`linear_map`): its tangent the same sum
-    of the tangents, its transpose each part's weight times the cotangent summed back to the part's type
-    (`_spread_to`, compensated), so `jax.linear_transpose` reads it (a clean prediction of one pixel beside a
-    sample of two pulled back to its own shape)."""
+    shifted difference's rounding is lost (a UniPC step summed plainly errs more than compensated). A map
+    linear in its operands (`linear_map`): its tangent the same sum of the tangents, its transpose each part's
+    weight times the cotangent summed back to the part's type (`_spread_to`, compensated), so
+    `jax.linear_transpose` reads it (a clean prediction of one pixel beside a sample of two pulled back to its
+    own shape)."""
     columns = tuple(index for index, _ in residuals)
     moving = (tuple(tuple(operand) for operand in operands), tuple(residual for _, residual in residuals))
     return linear_map(functools.partial(_summed, columns=columns),
