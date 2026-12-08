@@ -399,6 +399,24 @@ def _routed(rows, matrix, *, routes=2, **options):
                      gather=jnp.zeros((routes,), jnp.int32), **options)
 
 
+def test_a_gathered_rows_second_derivative_sums_its_routes_wide():
+    """A bf16 row of 2 read by two routes of a gathered projection whose bf16 prologue is 1.5 x^2, their
+    output cotangents 256 and -255.5 times a unit matrix: the gradient's derivative along the row (forward
+    over reverse, a JVP of the gradient) is the routes' curvature summed wide, (256 - 255.5) 3 = 1.5, where a
+    program rounding each route's at its product and its prologue first reads 768 - 768 = 0 (row 13588)."""
+    tokens = jnp.full((1, 64), 2.0, jnp.bfloat16)
+    matrix = jnp.zeros((1, 64, 64), jnp.bfloat16).at[0, 0, 0].set(1.0)
+    cotangent = jnp.zeros((2, 64), jnp.float32).at[:, 0].set(jnp.asarray([256.0, -255.5]))
+    direction = jnp.zeros_like(tokens).at[0, 0].set(1.0)
+
+    def loss(rows):
+        out = _routed(rows, matrix, prologue=Hook(lambda x: x * x * 1.5), compute=jnp.bfloat16,
+                      out_dtype=jnp.float32)
+        return jnp.sum(out * cotangent)
+
+    assert float(jax.jvp(jax.grad(loss), (tokens,), (direction,))[1][0, 0]) == 1.5
+
+
 def test_a_gathered_calls_tangent_is_its_typed_programs():
     """A gathered bf16 call's forward-mode tangent is its typed program's (rows 13588, 15757's review): a
     prologue reading its operand's dtype differentiated at the compute dtype the forward calls it in (x times
