@@ -146,7 +146,9 @@ def step_compiler_options(objective, tokens: float, frozen: bool, devices: int, 
     all-gathers combined up to the `gathered` bytes of its largest layer in
     whole MiB where it gathers its layers (`layer_gathers`, the plan's).
 
-    On a GPU, dots that share an input (q, k and v; gate and up) run separately.
+    On a GPU generation whose steps measured faster without XLA's dot merger, or that none measured
+    (`GpuTarget.dot_merger`: sm80 and sm90 keep it, an A100's and a GH200's steps on par either way), dots
+    that share an input (q, k and v; gate and up) run separately.
     XLA's dot merger would run them as one GEMM over their weights, concatenated
     again every step, which costs 4.0 ms of Qwen3-0.6B's step at 1 x 1024. A step
     next to frozen weights (a LoRA adapter's) with 128 tokens or fewer per device
@@ -182,7 +184,7 @@ def step_compiler_options(objective, tokens: float, frozen: bool, devices: int, 
             options[GATHER_THRESHOLD] = -(-gathered // 2 ** 20) * 2 ** 20
     small = tokens <= 128
     if (backend() == 'gpu' and xla_flag('xla_gpu_dot_merger_threshold_mb') is None
-            and not (frozen and small)):
+            and not gpu_target(generation).dot_merger and not (frozen and small)):
         options['xla_gpu_dot_merger_threshold_mb'] = 0
     modules = [entry.module for entry in objective.program_key()]
     if (not gpu_target(generation).triton_gemm_fusions

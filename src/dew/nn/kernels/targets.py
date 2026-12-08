@@ -522,6 +522,12 @@ class GpuTarget:
     """Whether a training step keeps XLA's Triton GEMM fusions on this GPU (`dew.training.memory`): off
     where a step measured cuBLAS's GEMMs faster with them off, an A100's (26a01bc18), an L4's
     (71966bcea) and an H100's (0fb7f065e), unless a module the step runs keeps them (`TritonGemm`)."""
+    dot_merger: bool = False
+    """Whether a training step keeps XLA's dot merger on this generation (`dew.training.memory`): on for
+    sm80 and sm90, whose training steps measured on par with and without it on an A100 and a GH200 (within
+    0.7% of step time; row 15446), so XLA's default stands there, every part of the generation alike;
+    off, the dots that share an input run apart, where a step measured faster apart (an RTX 4080's, every
+    full step 3.8-4.1%, docs/performance.md) or none was measured."""
     vmem_rate: float | None = None
     """A TPU's VMEM bytes a second, read and written by its vector unit: what XLA's path moves between its
     vector registers and VMEM costs (`templates.cost.Work.kept_bytes`, `templates.cost.rates`), measured as a
@@ -805,7 +811,7 @@ TARGETS = {target.generation: target for target in (
               {'NVIDIA A100': {'bf16': 312e12}}, ('gpu:a100', 'a100'), multiprocessors=108, clock_hz=1410e6,
               # The A100 40 GB's, the least an A100 holds and streams: 1215 MHz HBM2 over 5120 bits, 1555
               # GB/s (the 80 GB part's 2039 priced the fleet's 40 GB A100s 1.31x too fast; their clocks.json).
-              memory_bandwidth=1555e9, memory=40 * 10 ** 9, triton_gemm_fusions=False,
+              memory_bandwidth=1555e9, memory=40 * 10 ** 9, triton_gemm_fusions=False, dot_merger=True,
               # The Ampere Tuning Guide's "Increased L2 Capacity": A100's 40 MB.
               l2_bytes=40 * 2 ** 20,
               l2_partitions=2,
@@ -852,6 +858,7 @@ TARGETS = {target.generation: target for target in (
         'NVIDIA H200 NVL': {'bf16': 835e12, 'fp8': 1670.5e12},
         'NVIDIA GH200': {'bf16': 989e12, 'fp8': 1979e12}}, multiprocessors=132,
               clock_hz=1830e6, memory_bandwidth=3350e9, memory=80 * 10 ** 9, triton_gemm_fusions=False,
+              dot_merger=True,
               # The Hopper Tuning Guide's "Increased L2 Capacity": H100's 50 MB.
               l2_bytes=50 * 2 ** 20,
               # A step whose head takes its gradient in the backward a tile at a time, unfused, compiled for

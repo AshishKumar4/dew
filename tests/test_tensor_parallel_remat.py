@@ -50,3 +50,23 @@ def test_a_tensor_parallel_step_at_its_rooms_edge_gathers_what_it_gathers_with_r
     ahead, executable = compiled(int(1.2 * (roomy.temp_bytes + roomy.argument_bytes)))
     assert ahead.plan["remat"] is None, ahead.plan["remat"]
     assert gathered(executable) == gathered(spared)
+
+
+def test_a_gpu_steps_dots_run_apart_where_measured_faster_or_unmeasured():
+    """A full training step's options on a GPU (`step_compiler_options`) turn XLA's dot merger off, its dots
+    that share an input run apart, where a step measured faster so or none measured (an RTX 4080's, sm89; a
+    B200's, sm100), and leave XLA's default where its steps measured on par either way (an A100's and an
+    H100's, `GpuTarget.dot_merger`, row 15446)."""
+    from dew.training.memory import step_compiler_options
+
+    model = CausalTransformer(vocab_size=64, emb_features=32, num_layers=1, num_heads=2, mlp_features=64,
+                              max_seq_len=16)
+    objective = LMObjective(model, 16)
+
+    def merger(target: str) -> object:
+        with generation.assumed(target):
+            return dict(step_compiler_options(objective, 1024, frozen=False, devices=1) or {}).get(
+                "xla_gpu_dot_merger_threshold_mb")
+
+    assert {target: merger(target) for target in ("sm80", "sm89", "sm90", "sm100")} == {
+        "sm80": None, "sm89": 0, "sm90": None, "sm100": 0}
