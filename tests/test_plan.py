@@ -1102,6 +1102,34 @@ def test_a_borrowed_compile_under_autopgle_profiles_beside_the_state_only_where_
         assert copies(state) == held and not any(leaf.is_deleted() for leaf in jax.tree.leaves(state))
 
 
+def test_a_borrowed_compile_under_autopgle_is_refused_where_its_sampled_step_and_the_copy_overflow(
+        monkeypatch):
+    """Under AutoPGLE a compile given no trials holds every program its plan runs, not its step alone, to
+    room for the copy of the state its trial steps beside the caller's (`Planned.fits`, row 15985): a run
+    inspecting its steps, whose sampled step needs more than its step, is refused with room for the step
+    and the copy but not for the sampled step and the copy."""
+    from dew.training.inspection import Inspection
+
+    def inspecting():
+        model = CausalTransformer(vocab_size=64, emb_features=16, num_layers=1, num_heads=2, mlp_features=32,
+                                  max_seq_len=SEQ)
+        return one_device(Trainer(LMObjective(model, seq_len=SEQ), optax.sgd(1e-2), key=jax.random.key(0),
+                                  split="auto", remat="auto",
+                                  advanced=TrainerAdvanced(inspection=Inspection(every=2))))
+
+    step = needs(monkeypatch, lm())
+    sampled = needs(monkeypatch, inspecting())
+    assert sampled > step
+    state, _, _ = lm().place()
+    copy = placed_bytes(apart(state)[0])
+    free(monkeypatch, sampled + copy - 1)
+    with autopgle(2):
+        borrowed = inspecting()
+        state, _, _ = borrowed.place()
+        with pytest.raises(RuntimeError):
+            borrowed.compile(state, BATCH)
+
+
 def regression_steps(x, *, pgle: bool):
     """The losses of four steps of SGD on `Regression` over `x`'s rows, eight a step, and its weights
     after them, the step compiled ahead and, with `pgle`, guided by a profile of its first runs."""

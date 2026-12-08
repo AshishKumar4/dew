@@ -79,7 +79,6 @@ from dew.training.memory import (
     remat_stated as remat_stated_by,
     remat_topmost,
     rung_record,
-    step_fits,
     step_options,
 )
 from dew.training.model_flops import batch_consumed, batch_tokens, model_batch, model_inputs
@@ -270,17 +269,9 @@ class Building:
                 released(made)
 
     def _judged(self, planned: Planned, held: int, built: int) -> tuple[bool, int | None]:
-        """`step_fits` of `planned`'s step and, where it samples, its sampled step, and where it commits its
-        window apart, its commit, `held` bytes beside it, `built` of them among its arguments; its headroom
-        the sampled step's where it samples, which stands for the step as its search's probe read it
-        (`Planned.judged`; row 11832), else the commit's where that alone does not fit."""
-        mesh = self.stepping.settings.device_mesh
-        fit, headroom = step_fits(planned.executable, mesh, held, built)
-        if fit and planned.sampled is not None:
-            fit, headroom = step_fits(planned.sampled.executable, mesh, held, built)
-        if fit and planned.commit is not None:
-            fit, headroom = step_fits(planned.commit.executable, mesh, held, built)
-        return fit, headroom
+        """`planned`'s every program fit beside `held` bytes, `built` of them among its arguments
+        (`Planned.fits`)."""
+        return planned.fits(self.stepping.settings.device_mesh, held, built)
 
 
 class Plan(NamedTuple):

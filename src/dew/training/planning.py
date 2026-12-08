@@ -1,12 +1,10 @@
-"""The plan of a training step: the microbatches it reads its batch in and
-the rung of the fit ladder it compiles at (`Trainer.compile`).
+"""The plan of a training step: the microbatches it reads its batch in and the rung of the fit ladder it
+compiles at (`Trainer.compile`).
 
-A step that does not fit its devices whole is read in microbatches, an even
-split of every row shard's own rows, before it recomputes anything:
-recomputing costs every token, where a smaller microbatch at the same rung
-costs little (`FitSearch`). Compiles are the measurement, XLA's memory analysis of each candidate against
-each device's free bytes (`dew.training.memory`), and the search bounds how
-many a step takes.
+A step that does not fit its devices whole is read in microbatches, an even split of every row shard's own
+rows, before it recomputes anything: recomputing costs every token, where a smaller microbatch at the same
+rung costs little (`FitSearch`). Compiles are the measurement, XLA's memory analysis of each candidate against
+each device's free bytes (`dew.training.memory`), and the search bounds how many a step takes.
 """
 
 from __future__ import annotations
@@ -102,14 +100,14 @@ _log = logging.getLogger(__name__)
 
 def read_whole(accumulation: int, split: int | None, step: Callable[..., StepFn] | None, layout: Layout,
                rollout: Rollout | None, mesh: MeshSpec | Mesh) -> str | None:
-    """Why every step of a trainer reads its batch whole, or None where a plan may split it (`splits`):
-    a custom `step`, a layout that keeps the variables on the host where the run states no split (no plan
-    splits the host's step: it reads its batch in the split stated, `StepCompiler._compile_host`), a
-    `rollout` or an Explicit mesh axis. Refuses the arguments no Trainer takes together."""
+    """Why every step of a trainer reads its batch whole, or None where a plan may split it (`splits`): a
+    custom `step`, a layout that keeps the variables on the host where the run states no split (no plan splits
+    the host's step: it reads its batch in the split stated, `StepCompiler._compile_host`), a `rollout` or an
+    Explicit mesh axis. Refuses the arguments no Trainer takes together."""
     if accumulation < 1:
         raise ValueError(f"accumulation must be at least 1, got {accumulation}")
-    # Split under an Explicit axis, a step met a cotangent the split typed
-    # float32[16@data,16,16] against its forward's float32[16,16,16].
+    # Split under an Explicit axis, a step met a cotangent the split typed float32[16@data,16,16] against its
+    # forward's float32[16,16,16].
     whole = ("a custom step owns its execution" if step is not None else
              "the layout keeps the variables on the host" if "variables" in layout.host and split is None else
              "a rollout writes a batch of its own" if rollout is not None else
@@ -127,13 +125,11 @@ def read_whole(accumulation: int, split: int | None, step: Callable[..., StepFn]
 
 def splits(rows: Sequence[int] | None, batch: Batch, mesh: Mesh | AbstractMesh, microbatches: int,
            fixed: int | None) -> list[int]:
-    """The splits a plan may read `batch` in on `mesh`, ascending: `fixed`
-    where the run fixes one, else 1, the batch whole, and every count that
-    cuts each batch the run reads, of `rows` (`batch`'s own where None), into
-    microbatches whose rows the mesh's row shards divide (`batch_divisor`),
-    every device holding whole rows of each; a batch of step-wide fields
-    alone is read whole. A fixed split that leaves some device without whole
-    rows is refused."""
+    """The splits a plan may read `batch` in on `mesh`, ascending: `fixed` where the run fixes one, else 1,
+    the batch whole, and every count that cuts each batch the run reads, of `rows` (`batch`'s own where None),
+    into microbatches whose rows the mesh's row shards divide (`batch_divisor`), every device holding whole
+    rows of each; a batch of step-wide fields alone is read whole. A fixed split that leaves some device
+    without whole rows is refused."""
     rows, divisor = rows or (rows_of(batch),), batch_divisor(mesh, microbatches)
     whole = [split for split in range(1, min(rows) // divisor + 1)
              if all(count % (split * divisor) == 0 for count in rows)]
@@ -149,11 +145,10 @@ def splits(rows: Sequence[int] | None, batch: Batch, mesh: Mesh | AbstractMesh, 
 
 @dataclasses.dataclass(frozen=True)
 class Candidate:
-    """A step a plan compiles: the shapes of the microbatch it reads, the
-    loss's shapes, the narrow copies, the state's placement and shapes as it
-    traces them, the bytes held beside it, the program lowered, None once its plan is admitted
-    (`Planned.released`), and its kernel report (`dew.training._lowering.KernelReport`: its dispatches'
-    routes and lowered launches)."""
+    """A step a plan compiles: the shapes of the microbatch it reads, the loss's shapes, the narrow copies,
+    the state's placement and shapes as it traces them, the bytes held beside it, the program lowered, None
+    once its plan is admitted (`Planned.released`), and its kernel report
+    (`dew.training._lowering.KernelReport`: its dispatches' routes and lowered launches)."""
     micro: Batch
     shapes: object
     copies: dict
@@ -177,25 +172,25 @@ class Candidate:
     (`Probe.spent`)."""
     spread: tuple[str, ...] = ()
     """The mesh axes a projection of its step spread over as it traced (`dew.nn.sharding.Link.spread`), which
-    a step kept apart from its trace (`dew.training._candidates.candidate_for`) sets again on the links of
-    the trace that reads it."""
+    a step kept apart from its trace (`dew.training._candidates.candidate_for`) sets again on the links of the
+    trace that reads it."""
     joined: int = 0
     """What the Newton-Schulz stacks of one shape its updates join two or more of where its run states no
-    group hold by count (`dew.newton_schulz.joined_held`), every Muon transform's together, 0 where they
-    join none: an estimate that orders its plan's release (`Parting`) and rules none out."""
+    group hold by count (`dew.newton_schulz.joined_held`), every Muon transform's together, 0 where they join
+    none: an estimate that orders its plan's release (`Parting`) and rules none out."""
     head_product: jax.lax.PrecisionLike | None = None
-    """The product its head took as its step traced (`dew.objectives.lm.chunked.head_products`: the
-    states its table reads, past its projection and input quantizer), by which a tile is priced off its
-    schedule (`FitSearch.tiled`); None where it scored no head through a table, two at other products, or
-    its trace was JAX's cache's."""
+    """The product its head took as its step traced (`dew.objectives.lm.chunked.head_products`: the states its
+    table reads, past its projection and input quantizer), by which a tile is priced off its schedule
+    (`FitSearch.tiled`); None where it scored no head through a table, two at other products, or its trace was
+    JAX's cache's."""
     resident: Mapping[Hashable, int] = dataclasses.field(default_factory=dict)
     """The bytes the state it was lowered from held on each of this process's devices as it was lowered
-    (`resident_on`), read off the placed arrays before their shapes stood for them (`prepared`): the
-    arguments its step reuses where they lie, which its compile's limit gives back (`FitSearch.limited`)."""
+    (`resident_on`), read off the placed arrays before their shapes stood for them (`prepared`): the arguments
+    its step reuses where they lie, which its compile's limit gives back (`FitSearch.limited`)."""
     arguments: Mapping[Hashable, int] = dataclasses.field(default_factory=dict)
-    """The bytes its step's arguments take of each of this process's devices as XLA counts them (its
-    prepared state's trees and its batch, placed), which a search before the state is placed reads its
-    compile's limit by (`FitSearch.limited`)."""
+    """The bytes its step's arguments take of each of this process's devices as XLA counts them (its prepared
+    state's trees and its batch, placed), which a search before the state is placed reads its compile's limit
+    by (`FitSearch.limited`)."""
     traced: jcore.Jaxpr | None = None
     """Its step's own traced program, the last trace, whose names a jump prices keeping beside its place's
     saves (`FitSearch.kept`, `keeping.named_saves`), read only by a jump."""
@@ -210,9 +205,9 @@ class Candidate:
 
 
 class Relowered:
-    """What a compile lowered afresh where a kernel spilled (`report.compiled`'s `relower`): each
-    candidate `lower` gives, the last the one the executable compiled from, its lowering and kernel
-    report the executable's."""
+    """What a compile lowered afresh where a kernel spilled (`report.compiled`'s `relower`): each candidate
+    `lower` gives, the last the one the executable compiled from, its lowering and kernel report the
+    executable's."""
 
     def __init__(self, lower: Callable[[], Candidate]):
         self.lower, self.last = lower, None
@@ -222,17 +217,17 @@ class Relowered:
         return self.last.lowered
 
     def candidate(self, compiled: Candidate) -> Candidate:
-        """The candidate the executable compiled from: `compiled`, the one first lowered, where the
-        compile lowered none afresh."""
+        """The candidate the executable compiled from: `compiled`, the one first lowered, where the compile
+        lowered none afresh."""
         return compiled if self.last is None else self.last
 
 
 class SampledStep(NamedTuple):
-    """A step that also summarizes what the run inspects (`Candidate.sampled`): the program it compiled
-    from (its lowering), which a run compiled ahead names it by (`program_digest`), and its executable.
-    A plan the run steps by lets the lowering go (`Planned.released`): JAX holds every executable
-    compiled from a lowering while the lowering lives, so a kept one held the sampled module resident
-    through the run (base review of 2ffc61c8c, F2)."""
+    """A step that also summarizes what the run inspects (`Candidate.sampled`): the program it compiled from
+    (its lowering), which a run compiled ahead names it by (`program_digest`), and its executable. A plan the
+    run steps by lets the lowering go (`Planned.released`): JAX holds every executable compiled from a
+    lowering while the lowering lives, so a kept one held the sampled module resident through the run (base
+    review of 2ffc61c8c, F2)."""
 
     lowered: jax.stages.Lowered | None
     executable: jax.stages.Compiled
@@ -263,14 +258,13 @@ _THRESHOLDS: list[int] = []
 
 @contextlib.contextmanager
 def held_objects() -> Iterator[None]:
-    """Within the block, the youngest generation of Python's collector collects every
-    `TRACING_COLLECTIONS` allocations: a plan search's traces, compiles and bookkeeping make millions of
-    short-lived objects, and each full collection their collections led to walked the long-lived ones
-    beside them (row 2440: 59 full collections paused a Qwen3.5-4B step's compile_ahead 73 s of 342,
-    FS2440-GC-PLAIN). The process's permanent generation is no part of it: a freeze is the process's own
-    to make and undo (one made before Dew was imported reads as CPython 3.12's own immortal objects do, which
-    each collection returns to it), so the block never freezes nor unfreezes. Nested and concurrent blocks
-    share one threshold; the last to leave restores the process's."""
+    """Within the block, the youngest generation of Python's collector collects every `TRACING_COLLECTIONS`
+    allocations: a plan search's traces, compiles and bookkeeping make millions of short-lived objects, and
+    each full collection their collections led to walked the long-lived ones beside them (row 2440). The
+    process's permanent generation is no part of it: a freeze is the process's own to make and undo (one made
+    before Dew was imported reads as CPython 3.12's own immortal objects do, which each collection returns to
+    it), so the block never freezes nor unfreezes. Nested and concurrent blocks share one threshold; the last
+    to leave restores the process's."""
     global _HELD
     with _HELD_GUARD:
         if not _HELD:
@@ -293,17 +287,16 @@ def walked(candidates: Sequence[int], first: int, fits: Callable[[int], bool],
     `candidates` (ascending: the batch read in that many equal microbatches) fits there.
 
     `fits(split)`, a compile at the rung, is asked of `candidates[first]` first (the batch whole, a plan
-    recorded or one a search before it found); past a miss, of the split that compile computes as the
-    first that can fit (`after`, an index into `candidates`, from what it read: `MemoryMiss`), the finest
-    where they compute none, and so on from each compile that misses, upward, until one fits or the finest
-    misses. A split that fits past one not asked is asked of the split before it, down to one that misses;
-    the split before `first` is taken as missed, by the record the start read or the miss that computed
-    `first`, unless `coarsest` names the coarsest the walk may descend to past a fit at `first` (a place
-    asked first at the split its pricing read, none coarser asked there). XLA fuses and schedules each split's
-    program again, so its temporaries can fall faster than its rows and a coarser split fit that the figures
-    said would not (a phased run's three-pass step fit at two microbatches where its whole batch's figures
-    computed none); no figure bounds what a split frees, and the compile at each is the judge. A tight start
-    at one rung is two compiles where the split computed is the fewest that fit.
+    recorded or one a search before it found); past a miss, of the split that compile computes as the first
+    that can fit (`after`, an index into `candidates`, from what it read: `MemoryMiss`), the finest where they
+    compute none, and so on from each compile that misses, upward, until one fits or the finest misses. A
+    split that fits past one not asked is asked of the split before it, down to one that misses; the split
+    before `first` is taken as missed, by the record the start read or the miss that computed `first`, unless
+    `coarsest` names the coarsest the walk may descend to past a fit at `first` (a place asked first at the
+    split its pricing read, none coarser asked there). XLA fuses and schedules each split's program again, so
+    its temporaries can fall faster than its rows and a coarser split fit that the figures said would not; no
+    figure bounds what a split frees, and the compile at each is the judge. A tight start at one rung is two
+    compiles where the split computed is the fewest that fit.
     """
     index, missed = first, (first if coarsest is None else coarsest) - 1
     while index is not None:
@@ -370,11 +363,10 @@ class Verdict:
 
 @dataclasses.dataclass(frozen=True)
 class Probe:
-    """One compile of a plan's search (`searched`, `walked`): the split, the rows of
-    its microbatch and the rung (`rung_record`) it compiled at, what
-    the fit check read, this process's tightest headroom and XLA's
-    temporaries and arguments and what the step places beside its temporaries (`beside`), None where none
-    were read."""
+    """One compile of a plan's search (`searched`, `walked`): the split, the rows of its microbatch and the
+    rung (`rung_record`) it compiled at, what the fit check read, this process's tightest headroom and XLA's
+    temporaries and arguments and what the step places beside its temporaries (`beside`), None where none were
+    read."""
     split: int
     rows: int
     rung: Mapping[str, JSON]
@@ -391,9 +383,9 @@ class Probe:
     """The seconds JAX recorded of the candidate's work, its traces, lowerings and backend compile by kind
     (`Candidate.spent` and its compile's), which the compiled-step record and the perf gate read."""
     beside: int | None = None
-    """The bytes the fit check placed beside the step's temporaries (`placed_beside`): its outputs that
-    write over no donated argument and what the loop holds outside the step (copies, accumulators, a state
-    not placed yet). None where none were read."""
+    """The bytes the fit check placed beside the step's temporaries (`placed_beside`): its outputs that write
+    over no donated argument and what the loop holds outside the step (copies, accumulators, a state not
+    placed yet). None where none were read."""
     admitted: tuple[int, int, int] | None = None
     """The terms the fit check admitted by (`memory.admission`: resident, beside, temporaries), the
     executable's whose fit it states (the sampled step's where it stands for the step, `FitSearch.measured`);
@@ -441,9 +433,8 @@ class Probe:
 
 
 def unplanned(probes: Sequence[Probe]) -> str:
-    """Why no candidate fits: every candidate the plan compiled, and the
-    closest, the most headroom, with its numbers; where none read any, the
-    last, which XLA refused."""
+    """Why no candidate fits: every candidate the plan compiled, and the closest, the most headroom, with its
+    numbers; where none read any, the last, which XLA refused."""
     gib = 1024 ** 3
     known = [probe for probe in probes if probe.headroom is not None]
     closest = max(known, key=lambda probe: probe.headroom or 0) if known else probes[-1]
@@ -462,10 +453,10 @@ def unplanned(probes: Sequence[Probe]) -> str:
 
 
 class PlanRefused(RuntimeError):
-    """No candidate fits. `probes` holds every program the search compiled, including refusals, so
-    an offline gate reads failed admission evidence as objects rather than parsing the message, and
-    `allocators` what each local device's allocator stated as the search refused (`device_memory`): its
-    limit, its bytes in use, its largest free block and its pool, which the closest's headroom read."""
+    """No candidate fits. `probes` holds every program the search compiled, including refusals, so an offline
+    gate reads failed admission evidence as objects rather than parsing the message, and `allocators` what
+    each local device's allocator stated as the search refused (`device_memory`): its limit, its bytes in use,
+    its largest free block and its pool, which the closest's headroom read."""
 
     def __init__(self, probes: Sequence[Probe], allocators: Sequence[Mapping[str, int]] = (),
                  candidates: Sequence[int] = (), variants: bool = True,
@@ -507,10 +498,10 @@ class Rung:
     """A place on the fit ladder (`FitSearch.ladder`): the modules the objective runs (their remat), its
     head's tile and fusion, whether the step compiles under XLA's defaults (`required` alone) and whether it
     reads narrow copies, all `FitSearch.at` puts the objective and the search at; and whether its step keeps
-    each layer's gathered compute weights for its backward (`gathered`, `StepSettings.gathered`), a place
-    the offline frontier alone asks (`FitSearch.above`); and whether its looped decoder reads its block
-    gathered once (`loop_gathered`, `StepSettings.loop_gathered`), a place the search asks beside the one
-    its ladder names (`FitSearch.gathered_beside`, `FitSearch.jumped`)."""
+    each layer's gathered compute weights for its backward (`gathered`, `StepSettings.gathered`), a place the
+    offline frontier alone asks (`FitSearch.above`); and whether its looped decoder reads its block gathered
+    once (`loop_gathered`, `StepSettings.loop_gathered`), a place the search asks beside the one its ladder
+    names (`FitSearch.gathered_beside`, `FitSearch.jumped`)."""
     modules: tuple[nn.Module, ...]
     tile: tuple[int, int] | None
     fused: bool
@@ -523,9 +514,9 @@ class Rung:
     @staticmethod
     def of(objective, xla_defaults: bool, narrow: bool, ns_group: int | None = None,
            gathered: bool = False, loop_gathered: bool = False) -> Rung:
-        """Where `objective` stands, under XLA's defaults or not, reading narrow copies or not, joining
-        its Newton-Schulz stacks `ns_group` at a time (all where None), keeping its gathered weights or
-        not, and reading its looped block gathered or not."""
+        """Where `objective` stands, under XLA's defaults or not, reading narrow copies or not, joining its
+        Newton-Schulz stacks `ns_group` at a time (all where None), keeping its gathered weights or not, and
+        reading its looped block gathered or not."""
         return Rung(tuple(entry.module for entry in objective.program_key()), head_tile_of(objective),
                     head_fused_of(objective), xla_defaults, narrow, ns_group, gathered, loop_gathered)
 
@@ -545,13 +536,13 @@ def _stated(rung: Rung) -> RecomputeStatement | None:
 
 def kept_at(rung: Rung, start: Rung) -> tuple[Callable[[Held], bool], Callable[[Held], bool]] | None:
     """Which of the buffers the step held at `start` it holds at `rung` (`LiveProfile.peak`'s `kept`), and
-    which of those it does not it recomputes, made by its forward all the same (`recomputed`), each
-    dropped at most once: none of the residuals `rung`'s recomputation drops (`RecomputeStatement`,
-    `Held.residual`), none of its whole head's logits where `rung` tiles a head `start` held whole, fused or
-    not (`HEAD_SCOPE`; what the tile holds in their place is `priced`'s), none of its narrow copies' casts
-    where `rung` reads none (`COPIES_SCOPE`; the copies themselves are arguments, `priced`'s bank). None where
-    `rung` changes what no buffer's name tells: a remat no statement names, another tile or fusion of a
-    tiled head, XLA's other options or another stacks' group."""
+    which of those it does not it recomputes, made by its forward all the same (`recomputed`), each dropped at
+    most once: none of the residuals `rung`'s recomputation drops (`RecomputeStatement`, `Held.residual`),
+    none of its whole head's logits where `rung` tiles a head `start` held whole, fused or not (`HEAD_SCOPE`;
+    what the tile holds in their place is `priced`'s), none of its narrow copies' casts where `rung` reads
+    none (`COPIES_SCOPE`; the copies themselves are arguments, `priced`'s bank). None where `rung` changes
+    what no buffer's name tells: a remat no statement names, another tile or fusion of a tiled head, XLA's
+    other options or another stacks' group."""
     said = None if rung.modules == start.modules else _stated(rung)
     tiles = start.tile is None and rung.tile is not None
     if ((said is None and rung.modules != start.modules) or rung.xla_defaults != start.xla_defaults
@@ -572,24 +563,23 @@ def kept_at(rung: Rung, start: Rung) -> tuple[Callable[[Held], bool], Callable[[
 
 Tiled = Callable[[tuple[int, int], tuple[int, int], bool, int], int | None]
 """The bytes of logits a head tiled at a tile, fused or not, holds at once, given the shape of the whole
-logits a device held and their bytes each (`dew.objectives.lm.head.HeadedObjective.tiled_logits`); None
-where it does not price that move."""
+logits a device held and their bytes each (`dew.objectives.lm.head.HeadedObjective.tiled_logits`); None where
+it does not price that move."""
 
 
 def priced(rung: Rung, start: Rung, profile: LiveProfile, bank: int, tiled: Tiled | None,
            ratio: int = 1) -> int | None:
     """What the step at `rung` frees of the peak it held at `start`, priced over `start`'s whole schedule
-    (`profile`), at `ratio` times the microbatches the profile's compile read (a microbatch's rows' buffers
-    at their share, `LiveProfile.peak`): its peak less the peak of the buffers `rung` keeps (`kept_at`)
-    with the logits each head call `rung` tiles holds at once in their place (`tiled`, from the shape of
-    that call's whole logits, `WHOLE_LOGITS`, over the positions they held: a step's main head and its
-    next-token heads apart), plus the narrow copies' `bank` (their bytes among the step's arguments on a
-    device, in the units the shortfall reads) where `rung` drops them. A buffer `rung` recomputes whose
-    readers made a value its remat saves by name inside their fusions (`Held.fused`: a short convolution
-    fused into its projection's readers at the start, which a rung saving 'conv' makes a buffer of its own)
-    holds that value in its place, made at the buffer's forward's last read and held to the buffer's end, at
-    its share of a finer split where the rows scale it by its own provenance, whole otherwise (row 15547:
-    the conv such a rung keeps was read as no buffer). None where `kept_at` reads none, or
+    (`profile`), at `ratio` times the microbatches the profile's compile read (a microbatch's rows' buffers at
+    their share, `LiveProfile.peak`): its peak less the peak of the buffers `rung` keeps (`kept_at`) with the
+    logits each head call `rung` tiles holds at once in their place (`tiled`, from the shape of that call's
+    whole logits, `WHOLE_LOGITS`, over the positions they held: a step's main head and its next-token heads
+    apart), plus the narrow copies' `bank` (their bytes among the step's arguments on a device, in the units
+    the shortfall reads) where `rung` drops them. A buffer `rung` recomputes whose readers made a value its
+    remat saves by name inside their fusions (`Held.fused`: a short convolution fused into its projection's
+    readers at the start, which a rung saving 'conv' makes a buffer of its own) holds that value in its place,
+    made at the buffer's forward's last read and held to the buffer's end, at its share of a finer split where
+    the rows scale it by its own provenance, whole otherwise (row 15547). None where `kept_at` reads none, or
     where `rung` tiles a head whose whole logits the schedule names no buffer of under the head's scope
     (`HEAD_SCOPE`), or whose tile `tiled` does not price."""
     kept = kept_at(rung, start)
@@ -597,8 +587,8 @@ def priced(rung: Rung, start: Rung, profile: LiveProfile, bank: int, tiled: Tile
         return None
     keeps, recomputed = kept
     said = _stated(rung)
-    # Each value once, however many recomputed buffers its maker reads: made where its forward last reads
-    # the first of them, held as long as that buffer was.
+    # Each value once, however many recomputed buffers its maker reads: made where its forward last reads the
+    # first of them, held as long as that buffer was.
     made: dict[tuple[int, str], tuple[Held, Fused, bool]] = {}
     for buffer in profile.held:
         for value, scaled in buffer.fused if recomputed(buffer) else ():
@@ -628,12 +618,11 @@ def priced(rung: Rung, start: Rung, profile: LiveProfile, bank: int, tiled: Tile
 def predicted_short(rung: Rung, measured: Sequence[tuple[Rung, int]], start: Rung) -> int | None:
     """What `rung`, a place of the ladder past the start's narrow copies (their drop, a head's tile, XLA's
     defaults), is predicted to fall short by from what the search measured (`measured`: each rung asked and
-    the least it fell short by): its remat's shortfall at the start's copies, head and options, less what
-    each way it differs from those frees, as measured at another remat asked both ways. None where any of it
-    is unmeasured: the place is asked as the ladder orders it. A place predicted short is asked after every
-    other (`FitSearch.searched`), never dropped: XLA schedules each place anew, so a prediction orders the
-    search and decides nothing (row 12463: a 4B start's search asked 32 places, each 15-20 s, missing by 14
-    to 158 GiB, after the head's tile and the copies' drop had each been measured to free 26 and 4.5)."""
+    the least it fell short by): its remat's shortfall at the start's copies, head and options, less what each
+    way it differs from those frees, as measured at another remat asked both ways. None where any of it is
+    unmeasured: the place is asked as the ladder orders it. A place predicted short is asked after every other
+    (`FitSearch.searched`), never dropped: XLA schedules each place anew, so a prediction orders the search
+    and decides nothing (row 12463)."""
     def short(at: Rung) -> int | None:
         return next((bytes_ for asked, bytes_ in measured if asked == at), None)
 
@@ -668,11 +657,11 @@ def _changed(rung: Rung, undone: Callable[[Rung], Rung]) -> tuple[tuple[str, JSO
 
 @dataclasses.dataclass(frozen=True)
 class Planned:
-    """A plan `FitSearch` found: the step reading its batch in `split`
-    microbatches, its executable and the options it compiled under, and the rung it compiled at, as a
-    record (`rung`) and as the place on the ladder the objective and its compiler stand at (`at`: its
-    modules, head tile and fusion, XLA's default options or not, narrow copies or not). `profiled` is the
-    runs and the bytes of the profile that guided its executable (`guided`), None where none did."""
+    """A plan `FitSearch` found: the step reading its batch in `split` microbatches, its executable and the
+    options it compiled under, and the rung it compiled at, as a record (`rung`) and as the place on the
+    ladder the objective and its compiler stand at (`at`: its modules, head tile and fusion, XLA's default
+    options or not, narrow copies or not). `profiled` is the runs and the bytes of the profile that guided its
+    executable (`guided`), None where none did."""
     split: int
     candidate: Candidate
     executable: jax.stages.Compiled
@@ -681,8 +670,8 @@ class Planned:
     at: Rung
     profiled: tuple[int, int] | None = None
     sampled: SampledStep | None = None
-    """The step that also summarizes what the run inspects (`Candidate.sampled`), compiled under the
-    plan's options and admitted with it (`FitSearch.measured`); None in a run that inspects nothing."""
+    """The step that also summarizes what the run inspects (`Candidate.sampled`), compiled under the plan's
+    options and admitted with it (`FitSearch.measured`); None in a run that inspects nothing."""
     commit: CommitStep | None = None
     """The commit of the window the step's microbatches pool apart (`Candidate.commit`), compiled under the
     plan's options and admitted with it (`FitSearch.measured`); None where the step commits in its own
@@ -690,9 +679,19 @@ class Planned:
 
     @property
     def judged(self) -> jax.stages.Compiled:
-        """The executable whose memory its fit is read by: its sampled step's where it samples, which must
-        fit where the step does and stands for it (`FitSearch.measured`), else its own."""
+        """The executable whose memory its fit is read by: its sampled step's where it samples, which must fit
+        where the step does and stands for it (`FitSearch.measured`), else its own."""
         return self.executable if self.sampled is None else self.sampled.executable
+
+    def fits(self, mesh: Mesh, held: int, built: int = 0) -> tuple[bool, int | None]:
+        """`step_fits` of every program the plan runs, its step, sampled step and commit, `held` bytes beside
+        each, `built` of them among its arguments (row 15985); the headroom the sampled step's where it
+        samples, which stands for the step (`judged`; row 11832), else the commit's where it alone misses."""
+        fit, headroom = step_fits(self.executable, mesh, held, built)
+        for apart in (self.sampled, self.commit):
+            if fit and apart is not None:
+                fit, headroom = step_fits(apart.executable, mesh, held, built)
+        return fit, headroom
 
     def record(self) -> dict[str, JSON]:
         record: dict[str, JSON] = {"split": self.split, "rows": rows_of(self.candidate.micro), **self.rung}
@@ -706,22 +705,22 @@ class Planned:
         return [jax.device_put(np.int32(part), NamedSharding(mesh, P())) for part in range(self.split)]
 
     def guided(self, profile: bytes, runs: int, mesh: Mesh, relower: Callable[[], Candidate]) -> Planned:
-        """This plan with its program compiled again under the options its executable compiled under,
-        guided by `profile` of `runs` runs (`Trials.profiled`) as JAX's jit guides AutoPGLE's (XLA's
-        feedback-directed `fdo_profile`, which JAX shares across a pool's processes under AutoPGLE), and
-        held to the fit check the plan passed: a schedule the profile guides may keep more alive at once,
-        and one that no longer fits is refused. It compiles through the kernel templates' reports
-        (`report.compiled`), the plan's step lowered afresh where a kernel spills (`relower`, `Relowered`).
-        An empty profile, of a backend XLA profiles none of, leaves the executable as it is. The plan
-        given up holds the executable it replaces, which goes with it and its program (`released`)."""
+        """This plan with its program compiled again under the options its executable compiled under, guided
+        by `profile` of `runs` runs (`Trials.profiled`) as JAX's jit guides AutoPGLE's (XLA's
+        feedback-directed `fdo_profile`, which JAX shares across a pool's processes under AutoPGLE), and held
+        to the fit check the plan passed: a schedule the profile guides may keep more alive at once, and one
+        that no longer fits is refused. It compiles through the kernel templates' reports (`report.compiled`),
+        the plan's step lowered afresh where a kernel spills (`relower`, `Relowered`). An empty profile, of a
+        backend XLA profiles none of, leaves the executable as it is. The plan given up holds the executable
+        it replaces, which goes with it and its program (`released`)."""
         if not profile:
             return dataclasses.replace(self, profiled=(runs, 0))
         relowered = Relowered(relower)
-        # Whole, never stopped at the limit the plan's compile read before its profile ran (`unlimited`):
-        # the fit check below judges it, its runnable binary alone handed on.
+        # Whole, never stopped at the limit the plan's compile read before its profile ran (`unlimited`): the
+        # fit check below judges it, its runnable binary alone handed on.
         executable = guided_compile(self.candidate.lowered, unlimited(self.options), profile, relowered)
         candidate = relowered.candidate(self.candidate)
-        fit, headroom = step_fits(executable, mesh, candidate.held)
+        fit, headroom = dataclasses.replace(self, executable=executable).fits(mesh, candidate.held)
         if not fit:
             raise RuntimeError(f"the step guided by its profile (jax_enable_pgle) needs {-(headroom or 0)} "
                                "bytes more than its tightest device has, where unguided it fits; train it "
@@ -730,11 +729,10 @@ class Planned:
                                    profiled=(runs, len(profile)))
 
     def released(self) -> Planned:
-        """This plan as the run keeps it once admitted: its executables without the programs they were
-        lowered from, the step's and its sampled step's. JAX keeps each executable compiled from a lowering
-        while the lowering lives (its in-memory compilation cache, keyed by the lowered module), so
-        releasing them lets every executable the search or a guided compile made of them go, the ones the
-        run steps alone held."""
+        """This plan as the run keeps it once admitted: its executables without the programs they were lowered
+        from, the step's and its sampled step's. JAX keeps each executable compiled from a lowering while the
+        lowering lives (its in-memory compilation cache, keyed by the lowered module), so releasing them lets
+        every executable the search or a guided compile made of them go, the ones the run steps alone held."""
         sampled = None if self.sampled is None else self.sampled._replace(lowered=None)
         commit = None if self.commit is None else self.commit._replace(lowered=None)
         return dataclasses.replace(self, candidate=dataclasses.replace(self.candidate, program=None),
@@ -743,21 +741,20 @@ class Planned:
 
 def released(trees) -> None:
     """Delete every buffer of `trees`, which nothing reads again: what a step lets go of before the next is
-    planned or built, so the devices hold none of it beside what replaces it. An array already deleted
-    stays so (`Array.delete` returns at once)."""
+    planned or built, so the devices hold none of it beside what replaces it. An array already deleted stays
+    so (`Array.delete` returns at once)."""
     for leaf in jax.tree.leaves(trees):
         leaf.delete()
 
 
 @dataclasses.dataclass
 class Trials:
-    """Trial runs of a plan's steps on `batch` from `state`, each on a copy of the state as it stood
-    (`run`), used to profile the admitted plan under AutoPGLE (`profiled`). A state the
-    trials own (`owned`, `fit`'s) is stepped by the first trial
-    and deleted, each later trial stepping a fresh copy from the host, so the devices hold one state at a
-    time, and `state` is then a copy as it stood, for the run to go on from. One they borrow (a compile
-    given none, `Trainer.compile`) is never stepped and stays `state`: each trial steps a copy beside it,
-    freed as the trial ends, for which the devices must hold room (`profiled`)."""
+    """Trial runs of a plan's steps on `batch` from `state`, each on a copy of the state as it stood (`run`),
+    used to profile the admitted plan under AutoPGLE (`profiled`). A state the trials own (`owned`, `fit`'s)
+    is stepped by the first trial and deleted, each later trial stepping a fresh copy from the host, so the
+    devices hold one state at a time, and `state` is then a copy as it stood, for the run to go on from. One
+    they borrow (a compile given none, `Trainer.compile`) is never stepped and stays `state`: each trial steps
+    a copy beside it, freed as the trial ends, for which the devices must hold room (`profiled`)."""
     state: TrainState
     batch: Batch
     owned: bool = True
@@ -766,36 +763,35 @@ class Trials:
 
     def run[R](self, trial: Callable[[TrainState], R]) -> R:
         """`trial` on a copy of the state as it stood, which it may step and donate."""
-        # The frozen tree is no step's to change or donate, and the objective's held tree shares it: it
-        # is kept as it is, and the moving state alone is copied, freed and restored.
+        # The frozen tree is no step's to change or donate, and the objective's held tree shares it: it is
+        # kept as it is, and the moving state alone is copied, freed and restored.
         moving, frozen = apart(self.state)
         if self.restored is None:
             self.restored = snapshot(moving)
         stepped = moving if self.owned else self.restored()
         outcome = trial(together(stepped, frozen))
-        # What the trial did not donate of the state it stepped is freed too, so nothing holds a
-        # reference to a state handed to a trial, on any backend.
+        # What the trial did not donate of the state it stepped is freed too, so nothing holds a reference to
+        # a state handed to a trial, on any backend.
         released(stepped)
         if self.owned:
             self.state = together(self.restored(), frozen)
         return outcome
 
     def profiled(self, step: Callable, planned: Planned, mesh: Mesh, runs: int) -> bytes:
-        """XLA's profile of `runs` runs of `planned`'s executable, each over the microbatches of `batch`
-        and waited on, as JAX's AutoPGLE waits on the runs it profiles
+        """XLA's profile of `runs` runs of `planned`'s executable, each over the microbatches of `batch` and
+        waited on, as JAX's AutoPGLE waits on the runs it profiles
         (`jax.experimental.profiler.get_profiled_instructions_proto`), on a trial, which `step` steps once
-        first, untraced, so what a step builds at its first call (its window, its narrow copies) is built
-        and the trace holds the executable alone; empty on a backend XLA profiles none of. A process holds
-        one profiling session at a time, so a capture of the caller's own running (`dew.Profiler`) is
-        refused (`PGLE_CAPTURE`), as a fit's window is under AutoPGLE. Borrowed trials first hold the
-        admitted step to room for the copy they step beside the caller's state, refused where there is
-        none."""
+        first, untraced, so what a step builds at its first call (its window, its narrow copies) is built and
+        the trace holds the executable alone; empty on a backend XLA profiles none of. A process holds one
+        profiling session at a time, so a capture of the caller's own running (`dew.Profiler`) is refused
+        (`PGLE_CAPTURE`), as a fit's window is under AutoPGLE. Borrowed trials first hold the admitted step to
+        room for the copy they step beside the caller's state, refused where there is none."""
         if active_profile() is not None:
             raise RuntimeError(PGLE_CAPTURE)
         if not self.owned:
             # The copy a borrowed trial steps sits beside the caller's state, which the plan admitted alone.
             copy = placed_bytes(apart(self.state)[0])
-            fit, headroom = step_fits(planned.executable, mesh, planned.candidate.held + copy)
+            fit, headroom = planned.fits(mesh, planned.candidate.held + copy)
             if not fit:
                 raise RuntimeError(
                     "AutoPGLE (jax_enable_pgle) profiles a step compiled with no trials on a copy of the "
@@ -831,12 +827,12 @@ class Trials:
 
     def profiled_programs(self, step: Callable, runs: int, platform: Callable[[jax.stages.Compiled], bool]
                           ) -> tuple[bytes, list[Ran]]:
-        """XLA's profile of `runs` steps of `step` (a host step, whose programs are each an executable of
-        its own run through Dew's compile point) on a trial (`profile_of`), after one untraced, as
-        `profiled`'s; with each executable those steps ran that `platform` takes (an accelerator's), its
-        program and its lowering, traced as the call traced it (`options.running`), which a guided compile
-        reads (`guided_compile`). One profile serves every program: XLA keys each instruction's cost by its
-        module's fingerprint. A trial borrowed on the host holds its copy in host memory, no device's."""
+        """XLA's profile of `runs` steps of `step` (a host step, whose programs are each an executable of its
+        own run through Dew's compile point) on a trial (`profile_of`), after one untraced, as `profiled`'s;
+        with each executable those steps ran that `platform` takes (an accelerator's), its program and its
+        lowering, traced as the call traced it (`options.running`), which a guided compile reads
+        (`guided_compile`). One profile serves every program: XLA keys each instruction's cost by its module's
+        fingerprint. A trial borrowed on the host holds its copy in host memory, no device's."""
         if active_profile() is not None:
             raise RuntimeError(PGLE_CAPTURE)
         ran: dict[int, Ran] = {}
@@ -844,8 +840,8 @@ class Trials:
         @contextlib.contextmanager
         def recorded(program: OuterProgram, executable: jax.stages.Compiled, args: tuple, kwargs: dict):
             if id(executable) not in ran and platform(executable):
-                # Over its arguments' shapes, which a later lowering (a spill's) reads after the trial
-                # donated them; lowered here, under the contexts the call traced in.
+                # Over its arguments' shapes, which a later lowering (a spill's) reads after the trial donated
+                # them; lowered here, under the contexts the call traced in.
                 shaped, named = jax.tree.map(
                     lambda leaf: shapes_of(leaf) if isinstance(leaf, jax.Array) else leaf, (args, kwargs))
                 lower = functools.partial(program.lower, *shaped, **named)
@@ -874,8 +870,8 @@ lowers it again (a spill's relowering, `report.compiled`)."""
 def profile_of(run: Callable[[], None], runs: int) -> bytes:
     """XLA's profile of `runs` calls of `run`, each waiting on what it ran, as JAX's AutoPGLE waits on the
     runs it profiles, in one profiling session of its own (`jax.experimental.profiler
-    .get_profiled_instructions_proto`): empty on a backend XLA profiles none of. The one place Dew reads
-    JAX's profile of a trial (`Trials`)."""
+    .get_profiled_instructions_proto`): empty on a backend XLA profiles none of. The one place Dew reads JAX's
+    profile of a trial (`Trials`)."""
     with tempfile.TemporaryDirectory() as directory:
         # XLA reads the trace alone, so the capture writes no XProf reports.
         with Profiler(directory, reports=False) as profiler:
@@ -896,8 +892,8 @@ def guided_compile(lowered: jax.stages.Lowered, options: jax.stages.CompilerOpti
 
 
 class ExecutableKey(NamedTuple):
-    """An executable's key among those a run's searches hold (`compiled_key`): its program within this
-    process (`program_key`), its options as text and the devices it loads on."""
+    """An executable's key among those a run's searches hold (`compiled_key`): its program within this process
+    (`program_key`), its options as text and the devices it loads on."""
 
     program: Hashable
     options: str
@@ -906,10 +902,10 @@ class ExecutableKey(NamedTuple):
 
 def compiled_key(lowered: jax.stages.Lowered, options: jax.stages.CompilerOptions | None,
                  devices: Sequence) -> ExecutableKey:
-    """The key of the executable a plan compiles from `lowered` under `options` for `devices`, which a
-    run's searches hold for each other (`FitSearch.executables`): the program within this process
-    (`program_key`), one for a lowering over a state's shapes before it is placed and over the placed state,
-    the options as text, and the devices it loads on."""
+    """The key of the executable a plan compiles from `lowered` under `options` for `devices`, which a run's
+    searches hold for each other (`FitSearch.executables`): the program within this process (`program_key`),
+    one for a lowering over a state's shapes before it is placed and over the placed state, the options as
+    text, and the devices it loads on."""
     return ExecutableKey(program_key(lowered), repr(sorted((options or {}).items())), tuple(devices))
 
 
@@ -946,9 +942,9 @@ def settled(planned: Planned, probes: Sequence[Probe], search: FitSearch,
 
 def pool_record(devices: Sequence) -> dict[str, JSON]:
     """The allocator's limit a plan was made against, its tightest device's (`device_memory`), with the pool's
-    share and its source (`dew._devices.pool_statement`): a plan held to JAX's 75% of the device, its
-    backend opened before Dew sized the pool, is visible as such. Devices this process does not attach
-    plan against the memory stated for them (`compile_only`), at the share their loading run takes."""
+    share and its source (`dew._devices.pool_statement`): a plan held to JAX's 75% of the device, its backend
+    opened before Dew sized the pool, is visible as such. Devices this process does not attach plan against
+    the memory stated for them (`compile_only`), at the share their loading run takes."""
     limits = [limit for device in devices if (limit := device_memory(device).get("bytes_limit")) is not None]
     attached = set(jax.local_devices())
     # Devices this process does not attach plan at the share their loading run states (`stated_share`).
@@ -959,8 +955,7 @@ def pool_record(devices: Sequence) -> dict[str, JSON]:
 
 
 def refusal_record(identity: str, config: Hashable, names: frozenset[str]) -> dict[str, JSON]:
-    """A launch config refused for its kernels' spills (`report.refused_launches`), the config by its
-    text."""
+    """A launch config refused for its kernels' spills (`report.refused_launches`), the config by its text."""
     kernels: list[JSON] = [*sorted(names)]
     return {"launch": identity, "config": repr(config), "kernels": kernels}
 
@@ -968,8 +963,8 @@ def refusal_record(identity: str, config: Hashable, names: frozenset[str]) -> di
 def rewrite_record(made) -> dict[str, JSON]:
     """A region the algebra pass rewrote as a compile traced its program (`dew.algebra.engine.AlgebraReport`,
     `report.rewrites`): its equations, the sets admitted and the matches each fired, its iterations, nodes and
-    limits, its price before and after, its seconds, the roots its splice took, and whether an earlier
-    window of its structure derived it."""
+    limits, its price before and after, its seconds, the roots its splice took, and whether an earlier window
+    of its structure derived it."""
     fired: dict[str, JSON] = dict(made.fired)
     limits: list[JSON] = list(made.limits)
     admitted: list[JSON] = list(made.admitted)
@@ -979,9 +974,9 @@ def rewrite_record(made) -> dict[str, JSON]:
 
 
 def spill_record(miss: report.Miss) -> dict[str, JSON]:
-    """A kernel a compile refused, or a launch whose program's block XLA refused (`report.Miss`): every
-    field the miss holds, read from its declaration so a field it gains is saved with the plan too, its
-    launch's config by its text."""
+    """A kernel a compile refused, or a launch whose program's block XLA refused (`report.Miss`): every field
+    the miss holds, read from its declaration so a field it gains is saved with the plan too, its launch's
+    config by its text."""
     record = {field.name: getattr(miss, field.name) for field in dataclasses.fields(miss)}
     return {**record, "config": None if miss.config is None else repr(miss.config)}
 
@@ -995,16 +990,13 @@ class _NoneFits(Exception):
 class Parting:
     """Where a climb asks a rung with its joined Newton-Schulz stacks parted (`released(1)`), as each rung
     asked joined misses: at once where no process fell short there by more than the stacks hold by count
-    (`estimate`, `dew.newton_schulz.joined_bytes`), else once every rung asked joined has missed
-    (`deferred`, `FitSearch.searched`), as a count orders the asks and rules none out (XLA's buffers can
-    hold more than it counts: a spectral preconditioning's SVD). Each rung's own: one parted leaves the next
-    rung asked joined first, which may fit as it is, and one whose parting freed nothing leaves the next
-    rung's to its own miss (row 12463: a cold start parted its stacks before the remat
-    rung its miss needed, three compiles where two were its contract). A parted rung's miss measures what
-    parting freed (`measured`), which then stands in for the count: parting that freed nothing is asked at
-    no later rung at once, every joined rung asked first, so a climb that fits joined higher up asks no
-    parted step past its start (a cold start had parted every rung of its
-    climb as it went, freeing nothing of its miss)."""
+    (`estimate`, `dew.newton_schulz.joined_bytes`), else once every rung asked joined has missed (`deferred`,
+    `FitSearch.searched`), as a count orders the asks and rules none out (XLA's buffers can hold more than it
+    counts: a spectral preconditioning's SVD). Each rung's own: one parted leaves the next rung asked joined
+    first, which may fit as it is, and one whose parting freed nothing leaves the next rung's to its own miss
+    (row 12463). A parted rung's miss measures what parting freed (`measured`), which then stands in for the
+    count: parting that freed nothing is asked at no later rung at once, every joined rung asked first, so a
+    climb that fits joined higher up asks no parted step past its start."""
     estimate: int
     """What the step's joined stacks free where parted: their count (`joined_bytes`), every process's the
     same, until a parted rung measures it (`measured`); 0 where it joins none."""
@@ -1020,9 +1012,8 @@ class Parting:
         is asked at once: every process's miss measured and within what parting frees, which no parted rung
         measured to free nothing, and which is no more than the miss's peak holds of the update's own values
         (`updating`, `LiveSet.updating`: the stacks are the update's, so a peak in the forward or the backward
-        holds none of them, and parting lowers no such peak; row 12463: a 4B cold start parted its stacks
-        against a 47 GiB miss its layers' residuals made); None where its parted variant is deferred, or
-        where the step joins no stacks or its rung parts them already."""
+        holds none of them, and parting lowers no such peak; row 12463); None where its parted variant is
+        deferred, or where the step joins no stacks or its rung parts them already."""
         if not self.estimate or rung.ns_group is not None:
             return None
         parted = dataclasses.replace(rung, ns_group=1)
@@ -1034,9 +1025,9 @@ class Parting:
 
     def measured(self, joined: int | None, parted: int | None) -> None:
         """A rung's parted variant missed by `parted` where the rung joined missed by `joined` at the same
-        split (None where either measured nothing there): what parting freed, the least any process
-        measured, stands in for the count; none freed on some process makes parting futile; a process that
-        measured nothing leaves both as they were, every process alike."""
+        split (None where either measured nothing there): what parting freed, the least any process measured,
+        stands in for the count; none freed on some process makes parting futile; a process that measured
+        nothing leaves both as they were, every process alike."""
         freed = self.gather(None if joined is None or parted is None else joined - parted)
         if any(value is None for value in freed):
             return
@@ -1059,9 +1050,9 @@ class Jump(NamedTuple):
 
 
 class Lower(Protocol):
-    """A search's step at a split, whether it keeps its narrow copies, the Newton-Schulz stacks it joins at
-    a time (`ns_group`) and whether it keeps its gathered weights (`gathered`), at the objective's rung,
-    lowered (`FitSearch.lower`)."""
+    """A search's step at a split, whether it keeps its narrow copies, the Newton-Schulz stacks it joins at a
+    time (`ns_group`) and whether it keeps its gathered weights (`gathered`), at the objective's rung, lowered
+    (`FitSearch.lower`)."""
 
     def __call__(self, split: int, narrow: bool, ns_group: int | None, gathered: bool = False,
                  loop_gathered: bool = False) -> Candidate: ...
@@ -1079,9 +1070,9 @@ def spending(candidate: Candidate | None = None) -> Iterator[dict[str, float]]:
 
 
 def batch_rows(candidate: Candidate) -> frozenset[tuple[int, int]]:
-    """The (argument, axis) pairs of the batch's rows among `candidate`'s step's arguments (its state's
-    moving and frozen trees, its batch, its part, `step_program`): each batch leaf's leading axis, by its
-    flat index among them."""
+    """The (argument, axis) pairs of the batch's rows among `candidate`'s step's arguments (its state's moving
+    and frozen trees, its batch, its part, `step_program`): each batch leaf's leading axis, by its flat index
+    among them."""
     moving, frozen = apart(candidate.prepared)
     offset = len(jax.tree.leaves(moving)) + len(jax.tree.leaves(frozen))
     return frozenset((offset + index, 0) for index in range(len(jax.tree.leaves(candidate.micro))))
@@ -1094,42 +1085,19 @@ class FitSearch[LossT, EffectsT]:
     `options` or XLA's defaults, the head at the run's tile `base` at each remat rung (`ladder`). It holds
     what it lowered, compiled and measured, and the plan each rung fitted at.
 
-    The rung it starts at (the run's own, a plan recorded or a search's before it) is asked first, its
-    splits walked as each miss's figures leave possible (`walked`): most runs fit there. Each rung asked
-    with the Newton-Schulz stacks its updates join where its run states no group (`Candidate.joined`) is
-    asked again with them parted one at a time (row 5889) as `Parting` orders it: at once where its miss
-    was within what they hold by count, else past every rung asked joined. Past the start, the
-    remat rungs, least recomputation first, each at the run's own head and options with the narrow copies
-    the start held (`recomputing`): a tight start settles in its second compile where the next remat rung
-    holds what its miss was short of (two compiles a tight cold start). Past
-    those, where none fits, the narrow copies' drop, judged by the two misses (where the step without them
-    fell less short, the rungs after keep them dropped; where it fell no less short, a GPU's step casting its
-    weights whole either way, they come back: `freed`), then the whole ladder in its order, each remat rung
-    with its head's rungs under the step's options and XLA's defaults (`ladder`), every rung asked before
-    the search gives up. Each attempt is one compile which, on a GPU, stops after buffer assignment where
+    It asks rungs and splits in `searched`'s order, the rung it starts at first (`walked`: most runs fit
+    there), until one fits. Each attempt is one compile which, on a GPU, stops after buffer assignment where
     the step cannot fit (`LIMIT_EXIT`), so a miss costs its assignment and no code generation, and states its
-    live set (`LiveSet`), from which the split asked next at that rung is computed (`MemoryMiss`). The plan
-    is the first rung of that order that fits, at the coarsest split seen to fit there: a head's tile or
-    XLA's defaults, which recompute nothing, can fit below the remat rung settled, which a run states by
-    its rung (`--trainer.remat`, a head tile) or plans offline at each (`told`). What a rung keeps
-    orders its residuals, not XLA's allocated peak (a scanned delta decoder at four microbatches needed
-    31.71 MB recomputing all but its scans and convolutions and 32.14 MB recomputing them too, a heavier
-    rung needing more), so no rung is passed over for one above or below it on a figure; the log names every
-    rung asked with what it needed.
-    Each compile that misses names the split asked next (`after`); `resumed`, a checkpoint's rung, is
-    warned of where it misses; where nothing fits it raises with the closest candidate's numbers. The
-    objective is left at the plan's rung. A miss read from JAX's persistent cache states its live set as
-    a fresh compile does (`dew.training.live_buffers.peak_live` reads its stored buffer assignment, its
-    argument map from the lowering's kept arguments).
+    live set (`LiveSet`, a miss read from JAX's persistent cache as a fresh compile's:
+    `live_buffers.peak_live`), from which the split asked next is computed (`MemoryMiss`, `after`). What a
+    rung keeps orders its residuals, not XLA's allocated peak, so no rung is passed over on a figure, and the
+    log names every rung asked with what it needed. The plan is the first rung of that order that fits, at the
+    coarsest split seen to fit there; the objective is left at its rung. `resumed`, a checkpoint's rung, is
+    warned of where it misses; where nothing fits the search raises with the closest candidate's numbers.
 
-    The live ladder chooses no host placement. A run places its commit state in pinned host memory by its
-    layout (`Layout.host`), which `Transaction.past` stages; its compiled assignment and its allocator's
-    peak differ, so the two are read apart beside its transfers' time (M-CF-4b on an A100: the allocator's
-    peak 11.606 GB resident against 9.559 GB with the optimizer state on the host, its step 475.35 ms
-    against 641.55; the compiled assignment's static peak 8.427 GB either way, TL-a100-offload-1338-c). A
-    rung whose residuals rest in pinned host memory ('minimal_offloaded') is the offline frontier's
-    alternative to 'full' at a fitting 'full' split (`above`), never a live rung, and a run takes it by its
-    own remat."""
+    The live ladder chooses no host placement: a run places its commit state in pinned host memory by its
+    layout (`Layout.host`, staged by `Transaction.past`), and a rung whose residuals rest there
+    ('minimal_offloaded') is the offline frontier's alternative to 'full' (`above`), never a live rung."""
     lower: Lower
     options: Callable[[Candidate], jax.stages.CompilerOptions | None]
     objective: Objective[LossT, EffectsT]
@@ -1144,8 +1112,8 @@ class FitSearch[LossT, EffectsT]:
     loop_gathered: bool = False
     """Whether the step it lowers reads its looped decoder's block gathered once (`Rung.loop_gathered`)."""
     token_axes: tuple[str, ...] = ()
-    """The mesh axes the run's layout may split a step's tokens over (`looping.stream_axes`), which a
-    gathered loop's passes may hold its block whole over beside FSDP's: what `gathered_copy` prices over."""
+    """The mesh axes the run's layout may split a step's tokens over (`looping.stream_axes`), which a gathered
+    loop's passes may hold its block whole over beside FSDP's: what `gathered_copy` prices over."""
     staged: bool = False
     """Whether the run's state holds a stacked run of the objective's layers on its stages
     (`dew.training.stages.StageLocal.sites`): a gathered loop's passes read its block by its stored layers,
@@ -1164,10 +1132,10 @@ class FitSearch[LossT, EffectsT]:
     alone: dict[int, int] = dataclasses.field(default_factory=dict)
     """What the arguments a step holds whatever it recomputes take past the devices' room at no temporary,
     narrow copy or batch (`held_alone`), by the split it was read at, each split's from its own arguments (a
-    split step holds its update window's sums beside its state, and an objective that keeps each
-    microbatch's records holds more of them the finer its split): a split so ruled out is compiled at no
-    rung (`fits_here`), the whole batch's ruling out every split, which holds at least its state; absent
-    where none was read over."""
+    split step holds its update window's sums beside its state, and an objective that keeps each microbatch's
+    records holds more of them the finer its split): a split so ruled out is compiled at no rung
+    (`fits_here`), the whole batch's ruling out every split, which holds at least its state; absent where none
+    was read over."""
     outcomes: list[dict[str, JSON]] = dataclasses.field(default_factory=list)
     """Each rung its climb asked, its start's first, in the order asked, with what it found there: fitting at
     a split, short by bytes, or refused with no shortfall measured (`said`), which its refusal states
@@ -1178,15 +1146,15 @@ class FitSearch[LossT, EffectsT]:
     whole schedule (`LiveSet.profile`), which its jump prices (`jumped`)."""
     jump: dict[str, JSON] = dataclasses.field(default_factory=dict)
     """What its jump read (`jumped`): the place and split every process read as fitting off the start's
-    schedule, what the start was short by there and what the place frees, or why it read none; empty
-    where its start fit. Its plan records it (`settled`)."""
+    schedule, what the start was short by there and what the place frees, or why it read none; empty where its
+    start fit. Its plan records it (`settled`)."""
     chosen: jax.stages.CompilerOptions | None = None
     fits_at: dict[str, tuple[int, tuple[Candidate, jax.stages.Compiled, jax.stages.CompilerOptions | None],
                              SampledStep | None, CommitStep | None]] = dataclasses.field(default_factory=dict)
-    """Each rung a split fitted at, by its record (`rung`, as `misses` holds a rung: a rung's modules are
-    Flax modules, which need not hash), the last that fitted there (a walk's descent ends at its fewest):
-    the split, its candidate, executable and the options it compiled under, its sampled step and its
-    commit. The plan is the one at the rung `searched` settles on (`found`)."""
+    """Each rung a split fitted at, by its record (`rung`, as `misses` holds a rung: a rung's modules are Flax
+    modules, which need not hash), the last that fitted there (a walk's descent ends at its fewest): the
+    split, its candidate, executable and the options it compiled under, its sampled step and its commit. The
+    plan is the one at the rung `searched` settles on (`found`)."""
     sampled: SampledStep | None = None
     """The last measured candidate's sampled step (`measured`), which summarizes what the run inspects."""
     commit: CommitStep | None = None
@@ -1196,43 +1164,42 @@ class FitSearch[LossT, EffectsT]:
     with its commit in its step's program (`stepping_whole`), a relowering's past a spill among them; another
     rung's (its Newton-Schulz groups, its options) tries its own apart."""
     ahead: AheadOfTime | None = None
-    """A step compiled ahead (`dew.training.ahead`), run in place of the search's first compile where it
-    is that program (`AheadOfTime.taken`), lowered as its own compile lowered it (`handed`: within its
-    refusals, for its GPU, `fits_here`)."""
+    """A step compiled ahead (`dew.training.ahead`), run in place of the search's first compile where it is
+    that program (`AheadOfTime.taken`), lowered as its own compile lowered it (`handed`: within its refusals,
+    for its GPU, `fits_here`)."""
     provisional: bool = False
-    """Whether the search judges devices other than the ones the step runs on as they will stand: before
-    the state is placed (`unplaced`) or off the loop while an earlier phase holds them
-    (`dew.training.ahead.LaterPlans`). It holds every executable it compiles (`executables`),
-    one that missed among them, for the plan made on the devices as they stand to judge again in place of
-    compiling it; a search that is not holds those that fit alone, and drops a held one that misses on its
-    devices, which no plan after it asks for."""
+    """Whether the search judges devices other than the ones the step runs on as they will stand: before the
+    state is placed (`unplaced`) or off the loop while an earlier phase holds them
+    (`dew.training.ahead.LaterPlans`). It holds every executable it compiles (`executables`), one that missed
+    among them, for the plan made on the devices as they stand to judge again in place of compiling it; a
+    search that is not holds those that fit alone, and drops a held one that misses on its devices, which no
+    plan after it asks for."""
     stated_remat: bool | None = None
     """Whether any module the run trains stated its own remat before a saved plan moved it (`remat_stated`),
     read from `objective` as it stands where None."""
     unplaced: int | None = None
     """The bytes a device holds of the state the search plans over that the devices hold none of yet, None
     where they hold it (`dew.training.compiler.StepCompiler.planned_unplaced`): each candidate is judged with
-    them beside it, which its step's first call needs as it needs the copies and accumulators it builds,
-    on the devices' free bytes in all (`memory.available`), not on their allocators' largest block, which
-    placing the state reshapes (a GH200's fresh 4B run, its 52.56 GiB of state read beside the step in the
-    one 38.88 GiB block its pool could give of 70.88 GiB free, 22.41 GiB short, fits). A candidate holds
-    none of them (`Candidate.held`), so one cached for a
-    placed state serves an unplaced one."""
+    them beside it, which its step's first call needs as it needs the copies and accumulators it builds, on
+    the devices' free bytes in all (`memory.available`), not on their allocators' largest block, which placing
+    the state reshapes, so a state its pool's largest block cannot hold beside the step still fits. A
+    candidate holds none of them (`Candidate.held`), so one cached for a placed state serves an unplaced
+    one."""
     parting: Parting | None = None
     """How its search parted its joined Newton-Schulz stacks (`searched`), None before it climbed."""
     jumping: Rung | None = None
     """The place a jump is asking (`asked_jump`), whose miss's whole schedule is read as the start's is."""
     copies: bool = True
-    """Whether a narrow rung's step reads narrow copies at all (`dew.training._candidates.copies_narrow`),
-    the same on every process: where it reads none, a rung and its copy-free form lower one program, and a
+    """Whether a narrow rung's step reads narrow copies at all (`dew.training._candidates.copies_narrow`), the
+    same on every process: where it reads none, a rung and its copy-free form lower one program, and a
     frontier reads one of them (`below`)."""
     frontier: bool = False
     """Whether the search is the offline frontier's (`dew.training.ahead.compile_ahead`), which reads the
     weights each compile gathers (`Probe.weight_gathers`): a module's text read for each, which a run's own
     search spares its start."""
     asked: list[Rung] = dataclasses.field(default_factory=list)
-    """The rungs its search asked past the one it stood on first (`searched`), which a plan made offline
-    asks none of again (`below`)."""
+    """The rungs its search asked past the one it stood on first (`searched`), which a plan made offline asks
+    none of again (`below`)."""
     executables: HeldExecutables = dataclasses.field(default_factory=HeldExecutables)
     """The executables its run's searches hold for each other, by key (`compiled_key`), the run's compiler's
     (`dew.training.compiler.StepCompiler`): a plan of the same program on the same devices, a provisional
@@ -1265,16 +1232,15 @@ class FitSearch[LossT, EffectsT]:
         self.required = compiler_options() or None
 
     def released_unplanned(self, planned: Planned | None, *, settled: bool = False) -> None:
-        """Drop what the search kept of every program it compiled but the plan's, now it settled on
-        `planned`: each executable it held but the plan's step's and its sampled step's (`executables`), and
-        each traced step it kept for a refit but the plan's (`dew.training._candidates.forget_unplanned`),
-        every losing rung's and every frontier rung's (`above`, `below`) among them. A loaded executable holds
-        its device code and, over several GPUs, its collectives' room outside XLA's pool for as long as it
-        lives (row 12131: 24 kept beside a 4B run's step left an all-reduce no room on a 2xH100). A
-        provisional search keeps them, for the plan made on the devices as they stand to take (`provisional`),
-        until a plan is taken in its place (`settled`): its own, or the one a search on the placed devices
-        made, whose programs it then keeps where it compiled them too; none (`planned` None), every one
-        dropped (a later phase's search its run abandoned, `dew.training.ahead.LaterPlans`)."""
+        """Drop what the search kept of every program it compiled but the plan's, now it settled on `planned`:
+        each executable it held but the plan's step's and its sampled step's (`executables`), and each traced
+        step it kept for a refit but the plan's (`dew.training._candidates.forget_unplanned`), every losing
+        rung's and every frontier rung's (`above`, `below`) among them. A loaded executable holds its device
+        code and, over several GPUs, its collectives' room outside XLA's pool for as long as it lives (row
+        12131). A provisional search keeps them, for the plan made on the devices as they stand to take
+        (`provisional`), until a plan is taken in its place (`settled`): its own, or the one a search on the
+        placed devices made, whose programs it then keeps where it compiled them too; none (`planned` None),
+        every one dropped (a later phase's search its run abandoned, `dew.training.ahead.LaterPlans`)."""
         if self.provisional and not settled:
             return
         from dew.training._candidates import forget_unplanned
@@ -1303,8 +1269,8 @@ class FitSearch[LossT, EffectsT]:
     def admitted(self, candidates: Sequence[int], first: int) -> tuple[Planned, tuple[Probe, ...]]:
         """The first fitting plan the split-and-rung search finds (`searched`), and every compile it made:
         each candidate compiled and judged by XLA's memory analysis of it on the devices' allocators
-        (`step_fits`), the ladder walked from its first rung, each compile that misses naming the split
-        asked next (`after`). Once admission succeeds, no optional alternate policy is compiled."""
+        (`step_fits`), the ladder walked from its first rung, each compile that misses naming the split asked
+        next (`after`). Once admission succeeds, no optional alternate policy is compiled."""
         seen, held, traced = len(report.misses()), set(report.refused_launches()), len(report.rewrites())
         passed = len(report.passes())
         # The search's own stored derivations' lookups, in its context alone (`report.recording`): an ahead
@@ -1366,10 +1332,9 @@ class FitSearch[LossT, EffectsT]:
             # Where the plan's compile gathers weights again in its backward, the plan keeping each layer's
             # gathered compute weights for it, at its split and rung: another program, its speed and room its
             # compile's to tell (row 14441), listed where its backward is read to gather less, else holding
-            # more for no fewer gathers. None where the plan keeps them already, whatever it gathers again
-            # (a split vector, which no product names): that sibling is the plan (train 1581's F2). An
-            # unrolled stack's alone: a scanned run's products are the partitioner's, which gather through
-            # no kept copy.
+            # more for no fewer gathers. None where the plan keeps them already, whatever it gathers again (a
+            # split vector, which no product names): that sibling is the plan. An unrolled stack's alone: a
+            # scanned run's products are the partitioner's, which gather through no kept copy.
             self.at(dataclasses.replace(admitted, gathered=True))
             kept = self.probes[-1].regathered() if self.fits_here(split) else None
             if kept is not None and kept < regathered:
@@ -1416,14 +1381,14 @@ class FitSearch[LossT, EffectsT]:
     def forecast(self, candidates: Sequence[int], index: int) -> tuple[int | None, bool]:
         """The index into `candidates` of the split asked after the compile of `candidates[index]` at the
         objective's rung missed: the first above it that compile computes fits (`MemoryMiss.fits_at`), the
-        latest any process computes so every process asks the same; the next above it where the compile
-        read no memory (an executable XLA refused for memory as it compiled, or one whose memory this
-        process states none of); the last where none is computed to fit, XLA's compile the judge of the
-        finest before the rung is left: the figures take every temporary as scaled by a microbatch's rows,
-        and a split's temporaries can fall faster than its rows (`walked`), so they rule no split out; None
-        past the last. Every process gathers at every miss, whatever its own compile read, so their rounds
-        stay in step; beside it, whether every process's compile computes a split above it as fitting, read
-        in the same round."""
+        latest any process computes so every process asks the same; the next above it where the compile read
+        no memory (an executable XLA refused for memory as it compiled, or one whose memory this process
+        states none of); the last where none is computed to fit, XLA's compile the judge of the finest before
+        the rung is left: the figures take every temporary as scaled by a microbatch's rows, and a split's
+        temporaries can fall faster than its rows (`walked`), so they rule no split out; None past the last.
+        Every process gathers at every miss, whatever its own compile read, so their rounds stay in step;
+        beside it, whether every process's compile computes a split above it as fitting, read in the same
+        round."""
         if index + 1 >= len(candidates):
             return None, False
         miss = self.misses.get((self.rung(), candidates[index]))
@@ -1444,23 +1409,22 @@ class FitSearch[LossT, EffectsT]:
         return json.dumps(recompute_record(self.objective), sort_keys=True)
 
     def compiled_options(self, candidate: Candidate) -> jax.stages.CompilerOptions | None:
-        """The options the search compiles `candidate` under: `required` at a rung of XLA's defaults, else
-        the step's own (`options`), so a step whose options are its towers' own is that rung's program
-        (`ladder` asks none such); the compile point adds the target's own (`compiling.targeted`). On a GPU,
-        each compile stops after buffer assignment past the bytes no step fits in (`limited`)."""
+        """The options the search compiles `candidate` under: `required` at a rung of XLA's defaults, else the
+        step's own (`options`), so a step whose options are its towers' own is that rung's program (`ladder`
+        asks none such); the compile point adds the target's own (`compiling.targeted`). On a GPU, each
+        compile stops after buffer assignment past the bytes no step fits in (`limited`)."""
         return self.limited(candidate, self.required if self.xla_defaults else self.options(candidate))
 
     def limited(self, candidate: Candidate, options: jax.stages.CompilerOptions | None
                 ) -> jax.stages.CompilerOptions | None:
         """`options` with the limit past which a GPU compile of `candidate` stops after buffer assignment
-        (`LIMIT_EXIT`, `compile_limit`): an attempt that cannot fit costs its assignment, not its compile.
-        As given where a device states no limit or is no GPU."""
+        (`LIMIT_EXIT`, `compile_limit`): an attempt that cannot fit costs its assignment, not its compile. As
+        given where a device states no limit or is no GPU."""
         devices = local_devices(self.mesh)
         # The fit check's own held and built bytes (`fitting`): the state's unplaced bytes count in both.
         # Before the state is placed its admission reads every argument in use already but those the state
         # places and the step builds (`fitting`): the frozen arrays its build keeps as they are, and the
-        # batch, which an unplaced state's shapes hold none of (row 12882: the limit gave back nothing of
-        # them, 4.1 GiB short where 4 GiB of frozen arrays a device were kept).
+        # batch, which an unplaced state's shapes hold none of (row 12882).
         resident = candidate.resident if self.unplaced is None else {
             device: max(candidate.arguments.get(device, 0) - candidate.built - self.unplaced, 0)
             for device in devices}
@@ -1479,16 +1443,14 @@ class FitSearch[LossT, EffectsT]:
     def measured(self, split: int, candidate: Candidate) -> tuple[
             jax.stages.CompilerOptions | None, Candidate, jax.stages.Compiled | None, Probe,
             jax.stages.Compiled | None]:
-        """`candidate`, the step at `split` at the objective's rung, compiled under the rung's options
-        where it fits the devices, or for the search's first compile the step compiled ahead
-        (`ahead`); the candidate its executable compiled from, lowered afresh where a kernel spilled
-        (`compiled_if_it_fits`, `Relowered`); and the measure of its fit (`Probe`), the search's state
-        else untouched. A run that inspects compiles the candidate's sampled step too
-        (`Candidate.sampled`): at once with the step (`compiling.attempts`) until the search has missed, after
-        which only once the step fits; or takes the one compiled ahead with the step
-        (`AheadOfTime.sampled`), which
-        must fit as the step must, so a rung fits only where both do; it is `sampled` until the next
-        measure."""
+        """`candidate`, the step at `split` at the objective's rung, compiled under the rung's options where
+        it fits the devices, or for the search's first compile the step compiled ahead (`ahead`); the
+        candidate its executable compiled from, lowered afresh where a kernel spilled (`compiled_if_it_fits`,
+        `Relowered`); and the measure of its fit (`Probe`), the search's state else untouched. A run that
+        inspects compiles the candidate's sampled step too (`Candidate.sampled`): at once with the step
+        (`compiling.attempts`) until the search has missed, after which only once the step fits; or takes the
+        one compiled ahead with the step (`AheadOfTime.sampled`), which must fit as the step must, so a rung
+        fits only where both do; it is `sampled` until the next measure."""
         options = self.compiled_options(candidate)
         taken, ahead = self.ahead is not None, self.ahead
         with spending(candidate) as spent:
@@ -1509,8 +1471,7 @@ class FitSearch[LossT, EffectsT]:
                 # (`compiling.attempts`), its compile kept only where the step fits, as the step's own is kept
                 # first: until the search has missed once, past which most of its compiles miss and the
                 # sampled step is lowered and compiled for a step that fits alone (below), where each missed
-                # rung lowered, traced and compiled it for nothing (rows 8411, 10960: half an inspecting
-                # climb's time).
+                # rung lowered, traced and compiled it for nothing (rows 8411, 10960).
                 missed = any(not probe.fits for probe in self.probes)
                 early = None if candidate.sampled is None or missed else candidate.sampled()
                 firsts = compiling.attempts([(candidate.lowered, options)]
@@ -1527,9 +1488,9 @@ class FitSearch[LossT, EffectsT]:
             if (relowered is not None and executable is not None and (fit or self.provisional)
                     and not limit_exited(executable)):
                 # Under the program it compiled: the relowered one past a spill, which a plan after it lowers
-                # directly, the spill's refusal held for the process. One that misses on the devices the
-                # step runs on is no step's, its device code held for nothing; one XLA stopped at its limit
-                # runs nowhere, a provisional search's miss sized alone.
+                # directly, the spill's refusal held for the process. One that misses on the devices the step
+                # runs on is no step's, its device code held for nothing; one XLA stopped at its limit runs
+                # nowhere, a provisional search's miss sized alone.
                 self.executables.hold(key, executable, code_bytes(executable))
                 self.holding.add(key)
             elif kept is not None and executable is kept and not fit and not self.provisional:
@@ -1579,13 +1540,13 @@ class FitSearch[LossT, EffectsT]:
                     # Where its commit apart does not fit beside the state as the devices hold it now, the
                     # step commits in its own program, measured as any other (`stepping_whole`): its fit, its
                     # forecast and a later placement's or rung's search read that program's need, never the
-                    # commit's alone (row 15740's review).
+                    # commit's alone (row 15740).
                     self.whole.add((split, self.rung()))
                     return self.measured(split, self.lowering(split))
                 self.commit = CommitStep(committing, compiled)
         seconds = time.perf_counter() - began
-        # Its memory the executable's whose fit it states, the sampled step's where it stood for the step:
-        # one measurement its refusal, its diagnostics and its splits' forecast all read.
+        # Its memory the executable's whose fit it states, the sampled step's where it stood for the step: one
+        # measurement its refusal, its diagnostics and its splits' forecast all read.
         probe = Probe.read(split, candidate, self.current(), fit, headroom, judged, self.held(candidate),
                            gathers=self.gathers(executable))
         probe = dataclasses.replace(probe, ahead=taken, compile_seconds=seconds, spent=spent,
@@ -1620,9 +1581,9 @@ class FitSearch[LossT, EffectsT]:
                  Verdict.judged(probe, judged, self.refusals[-1] if len(self.refusals) > refused else None))
         if not fit and headroom is not None and probe.temp is not None:
             # The live set of the executable its probe's memory is (`measured`'s `judged`), as its shortfall
-            # (row 11833: the step's own, beside its sampled twin's miss).
-            # The start's whole schedule read beside, which its jump prices (`jumped`), and its jump's,
-            # which prices the places past it where it misses; no later miss's.
+            # (row 11833: the step's own, beside its sampled twin's miss). The start's whole schedule read
+            # beside, which its jump prices (`jumped`), and its jump's, which prices the places past it where
+            # it misses; no later miss's.
             live = None if judged is None else LiveSet.of(
                 judged, batch_rows(candidate), profiled=not self.asked or self.rung_now() == self.jumping)
             # Its temporaries a microbatch's rows scale, as its live set states them, those it states no
@@ -1650,11 +1611,10 @@ class FitSearch[LossT, EffectsT]:
         drop, and no batch), past that device's allocator limit (`bytes_limit`), what it can give a step
         whatever else it holds now: buffers a start frees as it places its state (`Start.freed`) and every
         other reading of the devices aside, so a search before the state is placed rules out only what no
-        later reading can fit. No remat or parting of its stacks frees an argument, so no rung fits at
-        that split, and, read over at the whole batch, at no split (row 15669: a split step short by its
-        arguments alone, compiled again at every rung). Another split holds other arguments, an objective's
-        microbatch records among them, so each is ruled out by its own. Every process reads every miss, so
-        each rules out the same splits."""
+        later reading can fit. No remat or parting of its stacks frees an argument, so no rung fits at that
+        split, and, read over at the whole batch, at no split (row 15669). Another split holds other
+        arguments, an objective's microbatch records among them, so each is ruled out by its own. Every
+        process reads every miss, so each rules out the same splits."""
         over = None
         devices = local_devices(self.mesh)
         limits = [(device, limit) for device in devices
@@ -1674,8 +1634,8 @@ class FitSearch[LossT, EffectsT]:
 
 
     def told(self, admitted: Planned) -> None:
-        """Tell a run that kept the remat it set itself how to learn what else fits: a run compiles its
-        own rung alone (row 2111), and planning it ahead at each policy, with each GPU's memory stated
+        """Tell a run that kept the remat it set itself how to learn what else fits: a run compiles its own
+        rung alone (row 2111), and planning it ahead at each policy, with each GPU's memory stated
         (`--target.capacity-gib`), compiles the others offline."""
         remat = admitted.rung["remat"]
         if self.remat_set and json.dumps(remat, sort_keys=True) == self.started:
@@ -1705,17 +1665,16 @@ class FitSearch[LossT, EffectsT]:
     def ladder(self, start: Rung, narrow: bool, ns_group: int | None, *, remat_set: bool,
                defaults: tuple[bool, ...]) -> list[list[Rung]]:
         """The rungs above `start`, where the search began, by remat rung, least recomputation first: the
-        places the one climb visits from `start` (`recompute_more`: at each remat rung its head's rungs,
-        then the next remat rung with its head back at the run's tile), each under the step's options and
-        then under XLA's defaults where those are another program (`compiled_options`: the Triton GEMM
-        fusions they keep can take fewer temporaries, sm89), each reading the narrow copies where `narrow`
-        and joining its Newton-Schulz stacks `ns_group` at a time.
-        A run that states its remat has its head's rungs alone (docs/design/training.md, every choice can be
-        overridden). The rungs at `start`'s remat and head are left out, asked already; the objective is
-        read from `start` and left there, wherever the search stood before. `remat_set` states whether the
-        run set its remat (`remat_stated`) and `defaults` the options each place is asked under
-        (`own_defaults`): the search's own, or another run's state's where a caller reads the ladder for it
-        (`below`)."""
+        places the one climb visits from `start` (`recompute_more`: at each remat rung its head's rungs, then
+        the next remat rung with its head back at the run's tile), each under the step's options and then
+        under XLA's defaults where those are another program (`compiled_options`: the Triton GEMM fusions they
+        keep can take fewer temporaries, sm89), each reading the narrow copies where `narrow` and joining its
+        Newton-Schulz stacks `ns_group` at a time. A run that states its remat has its head's rungs alone
+        (docs/design/training.md, every choice can be overridden). The rungs at `start`'s remat and head are
+        left out, asked already; the objective is read from `start` and left there, wherever the search stood
+        before. `remat_set` states whether the run set its remat (`remat_stated`) and `defaults` the options
+        each place is asked under (`own_defaults`): the search's own, or another run's state's where a caller
+        reads the ladder for it (`below`)."""
         self.at(start)
         places = [Rung.of(self.objective, xla_defaults=False, narrow=narrow, ns_group=ns_group)]
         while recompute_more(self.objective, self.base) and not self.past_selective():
@@ -1736,25 +1695,15 @@ class FitSearch[LossT, EffectsT]:
 
     def searched(self, candidates: Sequence[int], first: int) -> int | None:
         """The split the step fits at, the objective and the search left at its rung (`FitSearch`), or None
-        where no rung fits: the rung it stands on first, from `candidates[first]` (`walked`, `after`); then
-        each remat rung of the ladder at the
-        run's own head and options, the narrow copies as the start held them, least recomputation first
-        (`recomputing`), the rung every process's miss reads as dropping what it was short of first
-        (`by_shortfall`): a tight start's next compile is the rung that recomputes the activations its miss
-        was short of (a start had asked six head and options rungs and the copies'
-        drop, none freeing what it was short of, before 'minimal' fitted, 8 compiles where two were the
-        start's contract). Past them, where none
-        fits, the rest of the ladder in its order: where its step read narrow copies, the start's rung
-        without them, whose miss and the one before it decide whether the rungs after read them (`freed`),
-        then every rung of the ladder from the batch whole, its head's tiles and XLA's default options
-        among them, until one fits. Where its updates join Newton-Schulz stacks its run states no group for
-        (`Candidate.joined`), each of those rungs that misses is asked again joining them one at a time, its
-        copies released (up to 11.3 GB at a 4B step's peak for 82 ms a step, row 5669; row 5889): at once
-        where its miss was within what they hold by count, else, past every rung asked joined, in the
-        climb's order before the search gives up (`Parting`). The place the start's schedule reads as fitting
-        is asked second (`jumped`): where the start's first miss computes no split that fits, before the
-        start's finer splits (`start_walked`), else past them. No rung is asked twice; every process asks the
-        same."""
+        where no rung fits: the rung it stands on first, from `candidates[first]` (`walked`, `after`); the
+        place the start's schedule reads as fitting second (`jumped`), before the start's finer splits where
+        its first miss computes no split that fits (`start_walked`), else past them; then each remat rung at
+        the run's own head and options, least recomputation first (`recomputing`), the rung every process's
+        miss reads as dropping what it was short of first (`by_shortfall`), so a tight start fits in two
+        compiles; then the rest of the ladder in its order, from the start's rung without its narrow copies
+        (`freed`) to every rung's head tiles and XLA's defaults, until one fits. A rung that misses with its
+        updates' Newton-Schulz stacks joined is asked again parted as `Parting` orders it (rows 5669, 5889).
+        No rung is asked twice; every process asks the same."""
         start = self.rung_now()
         split, resumed = self.start_walked(candidates, first)
         if split is None and start.loop_gathered:
@@ -1818,9 +1767,9 @@ class FitSearch[LossT, EffectsT]:
             return split
 
         # The place the start's whole schedule reads as fitting, at the split it read, asked second (the
-        # fitting place in the second compile), before the start's stacks
-        # parted by their count alone; the climb on past it where it misses, its splits left untried
-        # asked at the search's end (`untried`), and the start's finer splits its first miss left.
+        # fitting place in the second compile), before the start's stacks parted by their count alone; the
+        # climb on past it where it misses, its splits left untried asked at the search's end (`untried`), and
+        # the start's finer splits its first miss left.
         split, jumped = self.jumps(start, narrow, group, candidates, named, ask, parted)
         if split is not None:
             self.said(named)
@@ -1879,11 +1828,10 @@ class FitSearch[LossT, EffectsT]:
               ask: Callable[[Rung, str, int], int | None], parted: Callable[[Rung], int | None]
               ) -> tuple[int | None, list[Rung]]:
         """The split the place `start`'s schedule reads as fitting fits at (`jumped`, `asked_jump`), asked
-        joined and then parted (`parted`), and where it misses, the next place past it that its own
-        schedule reads as fitting, once; with the places asked, the objective left at `start` where both
-        missed. Its compile states the schedule the start's priced, with what it moved, against what it
-        fell short by (#5015: the fused tile, priced off the start as clearing it, missed by 485,888 B on
-        its own heap; past it, the unfused tile, which fitted)."""
+        joined and then parted (`parted`), and where it misses, the next place past it that its own schedule
+        reads as fitting, once; with the places asked, the objective left at `start` where both missed. Its
+        compile states the schedule the start's priced, with what it moved, against what it fell short by
+        (#5015)."""
         jumped: list[Rung] = []
         jump = self.jumped(start, narrow, group, candidates, named[0])
         if jump is None:
@@ -1922,9 +1870,9 @@ class FitSearch[LossT, EffectsT]:
 
     def asked_jump(self, jump: Jump, candidates: Sequence[int], named: list[str],
                    ask: Callable[[Rung, str, int], int | None]) -> int | None:
-        """The split `jump`'s place fits at, asked from the split it was read at (`ask`, `named` naming
-        each rung asked), None where it fits at none; where its own split misses, what its assumption
-        moved, recorded beside it (`moved`, `jump`'s `missed_by`), whatever compile follows."""
+        """The split `jump`'s place fits at, asked from the split it was read at (`ask`, `named` naming each
+        rung asked), None where it fits at none; where its own split misses, what its assumption moved,
+        recorded beside it (`moved`, `jump`'s `missed_by`), whatever compile follows."""
         self.jumping = jump.rung
         split = ask(jump.rung, "the step does not fit the devices; compiling it again at the place its "
                     "schedule reads as fitting, %s", jump.first)
@@ -1939,10 +1887,10 @@ class FitSearch[LossT, EffectsT]:
              ratio: float) -> list[tuple[str, int]]:
         """What `place`, a remat that saves by a list of names, keeps beside its saves within `room` (what a
         measured miss of it reads as left, a device's bytes, `kept_walk`): each name the traced step of
-        `candidate` marks values by (`keeping.named_saves`, `ratio` of its rows at the place's) that the
-        place recomputes, chosen within `room` (`keeping.chosen`), those every process keeps (`gather`, which
-        every process calls), sorted, each process's bytes its own. Empty where the place saves by no list;
-        with no room, its step's names unread, an empty offer still gathered (row 15919)."""
+        `candidate` marks values by (`keeping.named_saves`, `ratio` of its rows at the place's) that the place
+        recomputes, chosen within `room` (`keeping.chosen`), those every process keeps (`gather`, which every
+        process calls), sorted, each process's bytes its own. Empty where the place saves by no list; with no
+        room, its step's names unread, an empty offer still gathered (row 15919)."""
         kept = keeping.saved(place.modules)
         named = ({} if kept is None or candidate is None or candidate.traced is None or room <= 0
                  else keeping.named_saves(candidate.traced, candidate.share, ratio))
@@ -1954,8 +1902,8 @@ class FitSearch[LossT, EffectsT]:
     def kept_walked(self, candidates: Sequence[int], first: int, place: Rung,
                     after: Callable[[int], int | None]) -> int | None:
         """`walked` over `place` (`kept_walk`), the search then put back at the rung its split fitted at: a
-        coarser split's probe past that fit, which missed, leaves another installed (the bare base past a
-        kept fit), where the plan the walk found was not (`found`'s `fits_at`; row 15914)."""
+        coarser split's probe past that fit, which missed, leaves another installed (the bare base past a kept
+        fit), where the plan the walk found was not (`found`'s `fits_at`; row 15914)."""
         won: dict[int, Rung] = {}
         split = walked(candidates, first, self.kept_walk(place, won), after, coarsest=0)
         if split is not None:
@@ -1963,12 +1911,12 @@ class FitSearch[LossT, EffectsT]:
         return split
 
     def kept_walk(self, place: Rung, won: dict[int, Rung]) -> Callable[[int], bool]:
-        """`fits_here` for a walk of `place` (`kept_walked`), each compile's place its evidence alone:
-        `place` first; past a miss, its base keeping what that miss reads room for (`MemoryMiss.room_at`,
-        `kept`: its step's names at the split's rows), chosen before the compile the walk makes, none after a
-        fit (row 15751); a kept program that misses asks its split again as its base. A run's own remat
-        (`remat_set`), which it compiles at alone, is its own base, nothing kept beside it. Each split that
-        fits is noted in `won` with the rung it fitted at."""
+        """`fits_here` for a walk of `place` (`kept_walked`), each compile's place its evidence alone: `place`
+        first; past a miss, its base keeping what that miss reads room for (`MemoryMiss.room_at`, `kept`: its
+        step's names at the split's rows), chosen before the compile the walk makes, none after a fit (row
+        15751); a kept program that misses asks its split again as its base. A run's own remat (`remat_set`),
+        which it compiles at alone, is its own base, nothing kept beside it. Each split that fits is noted in
+        `won` with the rung it fitted at."""
         keeps, missed = not self.remat_set, []
         base = dataclasses.replace(place, modules=keeping.unkept(place.modules)) if keeps else place
 
@@ -1995,15 +1943,14 @@ class FitSearch[LossT, EffectsT]:
 
     def gathered_copy(self, candidate: Candidate) -> int | None:
         """The bytes a device of this process holds more where the step reads its looped decoder's block
-        gathered once (`planned_gathering`: one reduce-scatter of its gradient a layer where each pass
-        reduced its own, row 15418): each parameter of the decoder as the step runs it
-        (`Objective.looped`) that its passes read gathered (`LoopGathering.gathered_reads`), held whole over
-        FSDP and the axes the layout may split the step's tokens over (`token_axes`, at most) as its placement
-        holds it over every other axis, in the dtype the step reads (its narrow copy's where it holds one),
-        and a matrix's gradient's partial sum in its own dtype, past the shard each holds. None where the
-        search may not read it gathered: the run states its gathering, the state holds stacked runs
-        (`staged`), the decoder loops no one block twice or more, or its passes may not gather
-        (`looping.gatherable`)."""
+        gathered once (`planned_gathering`: one reduce-scatter of its gradient a layer where each pass reduced
+        its own, row 15418): each parameter of the decoder as the step runs it (`Objective.looped`) that its
+        passes read gathered (`LoopGathering.gathered_reads`), held whole over FSDP and the axes the layout
+        may split the step's tokens over (`token_axes`, at most) as its placement holds it over every other
+        axis, in the dtype the step reads (its narrow copy's where it holds one), and a matrix's gradient's
+        partial sum in its own dtype, past the shard each holds. None where the search may not read it
+        gathered: the run states its gathering, the state holds stacked runs (`staged`), the decoder loops no
+        one block twice or more, or its passes may not gather (`looping.gatherable`)."""
         from dew.nn.backbones.looping import gatherable, gathered_axes
 
         prepared = candidate.prepared
@@ -2011,8 +1958,8 @@ class FitSearch[LossT, EffectsT]:
         if looped is None:
             return None
         decoder, variables = looped
-        # Read off the stated loop and the store's layout, the decoder unbound: a store an adapter wraps
-        # holds its base apart (frozen), which only the adapted step's view binds.
+        # Read off the stated loop and the store's layout, the decoder unbound: a store an adapter wraps holds
+        # its base apart (frozen), which only the adapted step's view binds.
         if (decoder.loop_gathered() is not False or not isinstance(decoder, Looped) or decoder.loop is None
                 or decoder.loop.steps < 2
                 or not gatherable(decoder.loop, variables, decoder.gathered_span(),
@@ -2022,9 +1969,9 @@ class FitSearch[LossT, EffectsT]:
         reads = {} if read is None else read[1].get("params", {})
         dropped = gathered_axes(tuple(axis for axis in self.token_axes if self.mesh.shape.get(axis, 1) > 1))
         held = 0
-        # The trained parameters and the frozen ones an adapter's store holds apart (its base), which its
-        # view thaws into the parameters the passes read and gather alike (`dew.batch.thaw`): each gathered
-        # copy counted once, a gradient's partial sum only for what trains (row 15766).
+        # The trained parameters and the frozen ones an adapter's store holds apart (its base), which its view
+        # thaws into the parameters the passes read and gather alike (`dew.batch.thaw`): each gathered copy
+        # counted once, a gradient's partial sum only for what trains (row 15766).
         leaves = [(path, leaf, trained) for collection, trained in (("params", True), (FROZEN, False))
                   for path, leaf in jax.tree_util.tree_leaves_with_path(variables.get(collection, {}))]
         for path, leaf, trained in leaves:
@@ -2048,7 +1995,7 @@ class FitSearch[LossT, EffectsT]:
     def sharded(self, start: Rung) -> Rung:
         """`start`, a rung its plan read gathered (a checkpoint's, a saved plan's) that misses here, with its
         block read where it lies, the search put at it to ask it from its first split before any lighter
-        place: the gathered copy a choice of room its plan made where it held more (row 15418's review)."""
+        place: the gathered copy a choice of room its plan made where it held more (row 15418)."""
         place = dataclasses.replace(start, loop_gathered=False)
         self.at(place)
         return place
@@ -2080,13 +2027,13 @@ class FitSearch[LossT, EffectsT]:
     def start_walked(self, candidates: Sequence[int], first: int
                      ) -> tuple[int | None, tuple[int, int] | None]:
         """The split the start's rung fits at from `candidates[first]` (`walked`, `after`), or None and where
-        its walk goes on. The policy: split first, no recomputation before remat. A finer
-        split of the start's rung recomputes nothing (a remat rung pays about a third of a forward again), so
-        where every process's miss computes a split above it as fitting (`MemoryMiss.fits_at`), that split
-        is the next compile, itself a predicted fit; at its first miss that some process computes none so,
-        the walk stops there for the place the start's schedule reads as fitting (`jumped`: its remat, tile
-        and copies priced jointly), its next split (`after`'s) left to ask past that place's miss, with the
-        index that missed; None where it walked every split it reaches."""
+        its walk goes on. The policy: split first, no recomputation before remat. A finer split of the start's
+        rung recomputes nothing (a remat rung pays about a third of a forward again), so where every process's
+        miss computes a split above it as fitting (`MemoryMiss.fits_at`), that split is the next compile,
+        itself a predicted fit; at its first miss that some process computes none so, the walk stops there for
+        the place the start's schedule reads as fitting (`jumped`: its remat, tile and copies priced jointly),
+        its next split (`after`'s) left to ask past that place's miss, with the index that missed; None where
+        it walked every split it reaches."""
         resumed: list[tuple[int, int]] = []
 
         def after(index: int) -> int | None:
@@ -2102,8 +2049,8 @@ class FitSearch[LossT, EffectsT]:
                 ) -> int | None:
         """The split a place the jump asked fits at among the legal splits its walk left untried (`lowered`
         keeps each split a rung was measured at), coarsest first, the objective left at it; None where none
-        fits: XLA schedules each split anew, so a prediction rules none out, and a jump's walk can pass over
-        a split that fits (a forecast from a finer split's miss)."""
+        fits: XLA schedules each split anew, so a prediction rules none out, and a jump's walk can pass over a
+        split that fits (a forecast from a finer split's miss)."""
         for rung in jumped:
             self.at(rung)
             for split in candidates:
@@ -2115,8 +2062,8 @@ class FitSearch[LossT, EffectsT]:
                        parted: Callable[[Rung], int | None]) -> tuple[int | None, bool]:
         """The split the start's rung fits at without its narrow copies, two bytes a parameter held all run
         for 1-2% of a step, where no recomputation fits with them, and whether the climb past it reads them:
-        asked once (the jump may have asked it already, `jumped`'s copy-only release), then parted
-        (`parted`); `named` names each rung asked (`asked`), `ask` asks one."""
+        asked once (the jump may have asked it already, `jumped`'s copy-only release), then parted (`parted`);
+        `named` names each rung asked (`asked`), `ask` asks one."""
         dropped = dataclasses.replace(start, narrow=False)
         split = None if dropped in self.asked else ask(
             dropped, "the step does not fit the devices with its narrow copies; compiling it again without "
@@ -2126,8 +2073,8 @@ class FitSearch[LossT, EffectsT]:
         narrow = not self.freed(named[0], named[self.asked.index(dropped)])
         if narrow:
             # Dropped, the step fell no less short at the split both missed at: on a GPU the step casts its
-            # weights whole either way (a GH200: 68.352 MB without its copies, 68.344 MB with them), so the
-            # copies come back, their 1-2% of a step kept, and the ladder climbs with them.
+            # weights whole either way, so the copies come back, their share of a step kept, and the ladder
+            # climbs with them.
             _log.warning("the step's narrow copies free nothing it needs: it keeps them and climbs on")
         return parted(dropped), narrow
 
@@ -2161,11 +2108,10 @@ class FitSearch[LossT, EffectsT]:
     @staticmethod
     def placed(start: Rung, rungs: Sequence[Rung], copies: bool = True) -> list[Rung]:
         """The places past `start` in the order a search reads them, the jump's (`jumped`) and the frontier's
-        (`below`) alike: the start's copy-only release where it reads narrow copies, then each of `rungs`
-        and, where it reads them, its form without them (train 1409: a frontier ordering fewer places than
-        the jump admits read a copy-free plan as none of its own). Where the step reads no copies
-        (`copies`, `FitSearch.copies`), a rung and its copy-free form lower one program: each is read once,
-        as it stands, and no release of copies none holds (row 14129: priced twice at a cold start)."""
+        (`below`) alike: the start's copy-only release where it reads narrow copies, then each of `rungs` and,
+        where it reads them, its form without them, so a frontier reads a copy-free plan as its own. Where the
+        step reads no copies (`copies`, `FitSearch.copies`), a rung and its copy-free form lower one program:
+        each is read once, as it stands, and no release of copies none holds (row 14129)."""
         if not copies:
             return list(rungs)
         return [*([dataclasses.replace(start, narrow=False)] if start.narrow else []),
@@ -2175,18 +2121,18 @@ class FitSearch[LossT, EffectsT]:
     def below(self, candidates: Sequence[int], origin: Rung, plan: Rung) -> tuple[Probe, ...]:
         """Each rung the ladder reads before the plan's from `origin`, the rung the run was configured at,
         cheapest first, that no search asked (`asked`; a plan taken from its record asked none), at the
-        coarsest of `candidates` it fits at, compiled: the copies' drop at `origin`'s rung, then each rung
-        the one climb visits (`ladder`) before the plan's, a head's tile or XLA's defaults at less
-        recomputation, which a run settled recomputing in its fewest compiles (`searched`) leaves for a plan
-        made offline to tell (`dew.training.ahead.compile_ahead`'s frontier). `plan` is the admitted rung,
-        whatever the frontier above it asked since (`above`). Every rung's twin under XLA's defaults is read,
-        whichever split's options it differs from (`step_options` reads a microbatch's size): where it is the
-        step's own program at its split, its entry states the same figures as the own one's. None where the
-        plan is no rung of that climb (the run's own, or one past a release the climb does not read). Where
-        the step joins Newton-Schulz stacks its run states no group for, each place is read joined and then
-        with them parted (`Parting`), the configured rung's own parted step among them, as the search may
-        settle joined above a parted step that fits (review of row 12463). The objective is left at the last
-        rung read, the run's to restore."""
+        coarsest of `candidates` it fits at, compiled: the copies' drop at `origin`'s rung, then each rung the
+        one climb visits (`ladder`) before the plan's, a head's tile or XLA's defaults at less recomputation,
+        which a run settled recomputing in its fewest compiles (`searched`) leaves for a plan made offline to
+        tell (`dew.training.ahead.compile_ahead`'s frontier). `plan` is the admitted rung, whatever the
+        frontier above it asked since (`above`). Every rung's twin under XLA's defaults is read, whichever
+        split's options it differs from (`step_options` reads a microbatch's size): where it is the step's own
+        program at its split, its entry states the same figures as the own one's. None where the plan is no
+        rung of that climb (the run's own, or one past a release the climb does not read). Where the step
+        joins Newton-Schulz stacks its run states no group for, each place is read joined and then with them
+        parted (`Parting`), the configured rung's own parted step among them, as the search may settle joined
+        above a parted step that fits (row 12463). The objective is left at the last rung read, the run's to
+        restore."""
         self.at(origin)
         # The climb as the configured run reads it: one that set its own remat climbs its head alone, whatever
         # remat a record then moved it to (`stated_remat`, the configured run's where its compiler states it).
@@ -2206,8 +2152,8 @@ class FitSearch[LossT, EffectsT]:
         self.resumed = None
         found = []
         # Where no step copies, a rung and its copy-free form are one program: each read once, by its
-        # copy-free form, none the search asked in either form, and none past the plan's first form, a
-        # warm plan's own among them (row 14072). Compared by equality: a rung's modules need not hash.
+        # copy-free form, none the search asked in either form, and none past the plan's first form, a warm
+        # plan's own among them (row 14072). Compared by equality: a rung's modules need not hash.
         same = (lambda rung: rung) if self.copies else (lambda rung: dataclasses.replace(rung, narrow=False))
         read = [same(rung) for rung in self.asked]
         end = next(index for index, rung in enumerate(order) if same(rung) == same(sharded))
@@ -2224,11 +2170,10 @@ class FitSearch[LossT, EffectsT]:
         return tuple(found)
 
     def unmeasured_lighter(self) -> bool:
-        """Whether a rung the search measured has a lighter form a search on more room may reach that it
-        did not measure, at any split it asked (`PlanRefused.variants`): the rung without its narrow copies
-        where the step reads them, or with its joined Newton-Schulz stacks parted, each rung's own whatever
-        another rung measured (a start had measured every form of its rungs
-        and missed each, and its placed search asked them all again)."""
+        """Whether a rung the search measured has a lighter form a search on more room may reach that it did
+        not measure, at any split it asked (`PlanRefused.variants`): the rung without its narrow copies where
+        the step reads them, or with its joined Newton-Schulz stacks parted, each rung's own whatever another
+        rung measured."""
         measured = {json.dumps(probe.rung, sort_keys=True) for probe in self.probes}
         copies = any(candidate.copies for candidate in self.lowered.values())
         parts = self.parting is not None and (self.parting.estimate > 0 or self.parting.futile)
@@ -2247,30 +2192,29 @@ class FitSearch[LossT, EffectsT]:
 
     def stacks_count(self) -> int:
         """`stacks_held` as every process reads it, the largest any holds (`gather`): a trace JAX's cache
-        answered notes none on its process, so a process's own count is no verdict every process shares,
-        and whether a rung's parted step is asked is one (`Parting`, `below`)."""
+        answered notes none on its process, so a process's own count is no verdict every process shares, and
+        whether a rung's parted step is asked is one (`Parting`, `below`)."""
         return max(self.gather(self.stacks_held()))
 
     def last_shortfall(self, rung: str) -> tuple[int, int | None] | None:
         """The split of the last attempt the search made at `rung` and what it fell short by there
-        (`MemoryMiss.shortfall`, in bytes), None for a miss that measured nothing (an allocation refusal
-        with no figure); None where it attempted none there."""
+        (`MemoryMiss.shortfall`, in bytes), None for a miss that measured nothing (an allocation refusal with
+        no figure); None where it attempted none there."""
         split = next((probe.split for probe in reversed(self.probes)
                       if json.dumps(probe.rung, sort_keys=True) == rung), None)
         return None if split is None else (split, self.shortfall_at(rung, split))
 
     def missed_with_update(self, rung: str) -> tuple[int | None, int | None]:
         """The last miss `rung` measured (`last_shortfall`), and what its miss's peak held of the update's own
-        values (`LiveSet.updating`), each None where it measured none: what a rung's parting is read
-        against (`Parting.after`)."""
+        values (`LiveSet.updating`), each None where it measured none: what a rung's parting is read against
+        (`Parting.after`)."""
         joined = self.last_shortfall(rung)
         if joined is None:
             return None, None
         live = self.live.get((rung, joined[0]))
         # Both a device's bytes: the miss is read per device already (`shortfall_at`), as a live set is.
         # Parting frees temporaries alone, at most what the miss held of them: a miss its arguments made, a
-        # compile XLA stopped holding none, is none of parting's (row 15669: a split step short by its
-        # arguments alone parted its stacks at once).
+        # compile XLA stopped holding none, is none of parting's (row 15669).
         temporaries = next(probe.temp for probe in reversed(self.probes)
                            if json.dumps(probe.rung, sort_keys=True) == rung and probe.split == joined[0])
         held = None if live is None else live.updating()
@@ -2298,22 +2242,20 @@ class FitSearch[LossT, EffectsT]:
 
     def jumped(self, start: Rung, narrow: bool, ns_group: int | None, candidates: Sequence[int],
                begun: str) -> Jump | None:
-        """The first place of the ladder past `start`, and the split, that every process reads as fitting
-        off the start's whole schedules: each split the start (named `begun`) missed at whose compile states
-        its schedule (`LiveSet.profile`, read for the start's misses alone: `fits_here`) prices each place
-        at that split and each finer one (`priced`: each buffer dropped at most once, whichever of the
-        remat, the head's tile and the copies' drop drops it, a microbatch's rows' buffers at their share),
-        the place fitting at a split where what it frees covers what the start fell short by at the
-        profile's. The places are the start's copy-only release, then the ladder's
+        """The first place of the ladder past `start`, and the split, that every process reads as fitting off
+        the start's whole schedules: each split the start (named `begun`) missed at whose compile states its
+        schedule (`LiveSet.profile`, read for the start's misses alone: `fits_here`) prices each place at that
+        split and each finer one (`priced`), the place fitting at a split where what it frees covers what the
+        start fell short by at the profile's. The places are the start's copy-only release, then the ladder's
         (`ladder`, its speed order: least recomputation first, each place reading the narrow copies `narrow`
-        keeps before it drops them). Every process states each place and split it reads as fitting
-        (`gather`), and the jump is the first, by the places' order then the coarsest split, that every one
-        reads so: one process can read a place as fitting that another does not (a tiled head at one, a
-        later remat's whole head at another). None where some process prices none, none is common, or the
-        common one was asked; why is recorded (`jump`). Its compile is the judge (XLA schedules each place
-        anew and recomputes what it drops), the climb going on past a miss."""
-        # A jump asked before this one that missed: its place, quote and miss kept, whatever this one reads
-        # (train 1572 F3: a second jump that read no place recorded none, the first's miss lost).
+        keeps before it drops them). Every process states each place and split it reads as fitting (`gather`),
+        and the jump is the first, by the places' order then the coarsest split, that every one reads so: one
+        process can read a place as fitting that another does not (a tiled head at one, a later remat's whole
+        head at another). None where some process prices none, none is common, or the common one was asked;
+        why is recorded (`jump`). Its compile is the judge (XLA schedules each place anew and recomputes what
+        it drops), the climb going on past a miss."""
+        # A jump asked before this one that missed: its place, quote and miss kept, whatever this one reads,
+        # so a second jump that reads no place keeps the first's miss.
         missed = {"missed": self.jump} if self.jump is not None and self.jump.get("jumped") else {}
         ladder = self.ladder(start, narrow, ns_group, remat_set=self.remat_set, defaults=self.own_defaults())
         # Each place once where the step reads no copies (`placed`, row 14129).
@@ -2333,8 +2275,8 @@ class FitSearch[LossT, EffectsT]:
             # The copies' bank is no temporary, which the shortfall's units scale (`MemoryMiss.shortfall`).
             bank = (0 if candidate is None or candidate.prepared.compute is None
                     else placed_bytes(candidate.prepared.compute) // self.factor)
-            # Each split as fine as the profile's or finer, by the whole times as many microbatches.
-            # None its arguments alone rule out (`ruled_out`).
+            # Each split as fine as the profile's or finer, by the whole times as many microbatches. None its
+            # arguments alone rule out (`ruled_out`).
             finer = [(index, finer // split) for index, finer in enumerate(candidates)
                      if finer >= split and finer % split == 0 and not self.ruled_out(finer)]
             for at, place in enumerate(places):
@@ -2358,15 +2300,15 @@ class FitSearch[LossT, EffectsT]:
             return None
         if start.tile is None:
             # A head's route the run left to the search: among the places of one recomputation (the same
-            # remat, split, copies, options and Newton-Schulz group), the one whose quote clears the
-            # shortfall by most on the process that reads it least first, no compile having told their
-            # speeds apart (#5015: a fused tile cleared it by 88 MB and missed on XLA's heap by 485,888 B
-            # where the unfused one cleared it by 0.85 GB and fitted). Classes stay in the ladder's order.
+            # remat, split, copies, options and Newton-Schulz group), the one whose quote clears the shortfall
+            # by most on the process that reads it least first, no compile having told their speeds apart, as
+            # a tile that clears it barely may miss on XLA's heap where one that clears it widely fits.
+            # Classes stay in the ladder's order.
             least = {pair: min(clear for verdict in read for *read_at, clear in verdict
                                if tuple(read_at) == pair) for pair in common}
             # Each class numbered in the order its first place stands, told apart by equality: a module's
-            # configuration may hold lists, as a checkpoint's config gives a decoder's layer kinds, which
-            # no hash holds.
+            # configuration may hold lists, as a checkpoint's config gives a decoder's layer kinds, which no
+            # hash holds.
             classes: list[tuple] = []
             numbered: dict[tuple[int, int], int] = {}
             for pair in common:
@@ -2382,9 +2324,9 @@ class FitSearch[LossT, EffectsT]:
         jump = places[at]
         self.at(jump)
         frees, priced_at, short = quotes[(at, index)]
-        # Its looped block read gathered where what the place clears the shortfall by holds the copy on
-        # every process, each its own quote against its own copy (`gathered_copy`, temporaries, the
-        # shortfall's units), the copy's room taken from the quote.
+        # Its looped block read gathered where what the place clears the shortfall by holds the copy on every
+        # process, each its own quote against its own copy (`gathered_copy`, temporaries, the shortfall's
+        # units), the copy's room taken from the quote.
         copy = (None if (candidate := self.lowered.get((priced_at, begun))) is None
                 else self.gathered_copy(candidate))
         if all(self.gather(copy is not None and frees - short >= copy)):
@@ -2410,19 +2352,18 @@ class FitSearch[LossT, EffectsT]:
         """`rungs`, least recomputation first, from the first whose statement (`RecomputeStatement`) frees at
         least what the start was short by (`missed`): repriced over the start's whole schedule where its
         compile states it, the values its forward made that the rung drops taken out of every position
-        (`LiveSet.frees`, the second-compile target: the peak they leave is wherever it then falls),
-        else those values' bytes at its peak. The rungs before it, which free less, are asked after the
-        rest, so the climb asks first the one the miss reads as fitting, its compile the judge (XLA schedules
-        each rung anew, and recomputes what it drops). As they are where the miss read no live set or a rung
-        states nothing, on any process (`gather`); with the rung the miss read first, None where it read
-        none."""
+        (`LiveSet.frees`, the second-compile target: the peak they leave is wherever it then falls), else
+        those values' bytes at its peak. The rungs before it, which free less, are asked after the rest, so
+        the climb asks first the one the miss reads as fitting, its compile the judge. As they are where the
+        miss read no live set or a rung states nothing, on any process (`gather`); with the rung the miss read
+        first, None where it read none."""
         stated = [_stated(rung) for rung in rungs]
         dropped = ([] if missed is None or None in stated
                    else [missed[1].frees(said.drops) for said in stated if said is not None])
         local = next((at for at, freed in enumerate(dropped) if missed is not None and freed >= missed[0]),
                      None)
-        # One order on every process: where each reads a rung, the heaviest of them, which covers what
-        # each was short of; where any reads none, the ladder's own.
+        # One order on every process: where each reads a rung, the heaviest of them, which covers what each
+        # was short of; where any reads none, the ladder's own.
         firsts = self.gather(local)
         if None in firsts:
             return rungs, None
@@ -2437,11 +2378,10 @@ class FitSearch[LossT, EffectsT]:
 
     def moved(self, rung: str, split: int | None, predicted: int, short: int) -> None:
         """Say what the miss at `rung` (as `rung` names it), a place the start's miss read as fitting (the
-        jump's at its `split`, `jumped`, or the remat read first at its least miss, `by_shortfall`), moved,
-        a third compile following it: the bytes the start's schedule priced the place to free, what the
-        start fell short by, what the place fell short by and what its own peak holds by checkpoint name
-        where its compile states its live set (which buffer assumption moved whenever a
-        third attempt is needed)."""
+        jump's at its `split`, `jumped`, or the remat read first at its least miss, `by_shortfall`), moved, a
+        third compile following it: the bytes the start's schedule priced the place to free, what the start
+        fell short by, what the place fell short by and what its own peak holds by checkpoint name where its
+        compile states its live set (which buffer assumption moved whenever a third attempt is needed)."""
         if split is None:
             least = self.short(rung)
             missed, live = (None, None) if least is None else least
@@ -2468,9 +2408,9 @@ class FitSearch[LossT, EffectsT]:
     def said(self, named: list[str]) -> None:
         """Record and log every rung the search asked (`named`, as `rung` names each), in the order it asked
         them (`outcomes`): as fitting at the split it fit at (`fits_at`), whatever other splits of it missed;
-        else with the least it was short by (its misses' figures, `misses`); else as refused with no
-        shortfall measured, an admission that refused it (`dew.communicators.CommunicatorRoom`) or a compile
-        that read no memory."""
+        else with the least it was short by (its misses' figures, `misses`); else as refused with no shortfall
+        measured, an admission that refused it (`dew.communicators.CommunicatorRoom`) or a compile that read
+        no memory."""
         def outcome(rung: str) -> dict[str, JSON]:
             if rung in self.fits_at:
                 return {"rung": json.loads(rung), "outcome": "fits", "split": self.fits_at[rung][0]}
@@ -2486,8 +2426,8 @@ class FitSearch[LossT, EffectsT]:
         """Whether a release (the narrow copies dropped, the Newton-Schulz stacks parted) brought the step
         nearer to fitting: at `dropped`, the rung released, at the split it last missed at, it fell less short
         than at `kept`, the rung before it, at that split, what was released and the temporaries its absence
-        changes counted together; True where either compile read no memory. Every process gathers its
-        verdict, as at every miss (`after`), so all keep it or none."""
+        changes counted together; True where either compile read no memory. Every process gathers its verdict,
+        as at every miss (`after`), so all keep it or none."""
         latest = next((miss for (rung, _), miss in reversed(self.misses.items()) if rung == dropped), None)
         before = None if latest is None else self.misses.get((kept, latest.split))
         held = before is not None and latest is not None and latest.shortfall >= before.shortfall
