@@ -336,7 +336,7 @@ def test_a_step_keyed_by_an_optimizer_it_holds_keeps_no_trace_past_its_lowering(
     """A step keyed by an Optax transformation given built (a tuple, which its key holds strongly: `Held`)
     keeps no trace once its lowering is let go, so a refit in the same process traces it again: the kept
     key would keep the transformation, and every array its functions own (its `init`'s, which the step's
-    trace never names), alive past its trainer (`_candidates.owning`)."""
+    trace never names), alive past its trainer (`dew.objectives.drawn.owning`)."""
     import jax.numpy as jnp
     import optax
 
@@ -369,9 +369,9 @@ def test_a_step_keyed_by_an_optimizer_it_holds_keeps_no_trace_past_its_lowering(
 @pytest.mark.mesh(devices=4)
 def test_a_fresh_state_drawn_for_an_optimizer_it_holds_keeps_none_of_it():
     """A trainer's fresh state, drawn once for its step key (`drawn_once`), whose key holds an Optax
-    transformation given built (a tuple), is kept for that trainer alone (`traced_draw`'s `owner`, row
-    16003): once the trainer goes, nothing the transformation's functions own outlives it, where a draw kept
-    for every trainer of its key held them while kept."""
+    transformation given built (a tuple), is kept in the trainer's own draws (`OwnedDraws`, row 16003):
+    once the trainer goes, nothing the transformation's functions own outlives it, where a draw kept for
+    every trainer of its key held them while kept."""
     import gc
     import weakref
 
@@ -402,6 +402,94 @@ def test_a_fresh_state_drawn_for_an_optimizer_it_holds_keeps_none_of_it():
     del trainer, init
     gc.collect()
     assert gone() is None
+
+
+@pytest.mark.mesh(devices=4)
+def test_a_trainer_its_optimizer_holds_goes_with_its_kept_draws():
+    """A trainer whose Optax transformation, given built, holds the trainer (its functions the trainer's
+    own methods) is freed once dropped, its fresh state's draw kept (row 16003): the draw, whose key holds
+    that transformation, is held by the trainer's own draws alone (`OwnedDraws`), where a weak map of its
+    owners' draws kept the trainer alive through its own key."""
+    import gc
+    import weakref
+
+    import optax
+
+    from dew.training import Trainer
+
+    class Bound(Trainer):
+        """A trainer whose transformation's functions are its own methods."""
+
+        def __init__(self):
+            super().__init__(LMObjective(tiny(max_seq_len=16), 16),
+                             optax.GradientTransformation(self.started, self.updated), key=jax.random.key(0))
+
+        def started(self, params):
+            return optax.EmptyState()
+
+        def updated(self, updates, state, params=None):
+            return updates, state
+
+    trainer = Bound()
+    trainer.initial_state()
+    gone = weakref.ref(trainer)
+    del trainer
+    gc.collect()
+    assert gone() is None
+
+
+def _owned_key(index: int):
+    """A draw's key owning what it holds (`owning`): a tuple, which no weak reference takes, and an index."""
+    from dew.objectives.base import Held
+
+    return (Held(_OWNED_TUPLE), index)
+
+
+_OWNED_TUPLE = (np.zeros(1, np.float32),)
+
+
+def _drawn(held, key):
+    return jax.random.normal(key, (2,)) + held
+
+
+def test_an_owner_reading_others_draws_keeps_its_bound():
+    """An owner reading the draws other owners of their keys keep (`OwnedDraws`) holds no more than
+    `KEPT_DRAWS` of them, each taken through the bounded keeping its own draws are (row 16003): its least
+    recently read dropped past the bound."""
+    import jax.numpy as jnp
+
+    from dew.objectives.drawn import KEPT_DRAWS, WHOLE, OwnedDraws, traced_draw
+
+    others, reader = [OwnedDraws() for _ in range(KEPT_DRAWS + 2)], OwnedDraws()
+    for index, other in enumerate(others):
+        traced_draw(_drawn, jnp.zeros(2), jax.random.key(0), WHOLE, _owned_key(index), other)
+    for index in range(len(others)):
+        traced_draw(_drawn, jnp.zeros(2), jax.random.key(0), WHOLE, _owned_key(index), reader)
+    assert len(reader) == KEPT_DRAWS
+
+
+def test_owners_drawing_on_many_threads_at_once_each_keep_their_own_draw():
+    """Owners registering and reading others' draws on many threads at once (`traced_draw`'s `owner`, row
+    16003) each keep their own draw, none refused for another's registering while it reads: a thread
+    switching every microsecond, so a registration lands within another's read where nothing holds them
+    apart."""
+    import sys
+    from concurrent.futures import ThreadPoolExecutor
+
+    import jax.numpy as jnp
+
+    from dew.objectives.drawn import WHOLE, OwnedDraws, traced_draw
+
+    owners = [OwnedDraws() for _ in range(128)]
+    switching = sys.getswitchinterval()
+    sys.setswitchinterval(1e-6)
+    try:
+        with ThreadPoolExecutor(16) as pool:
+            list(pool.map(lambda index: traced_draw(_drawn, jnp.zeros(2), jax.random.key(0), WHOLE,
+                                                    _owned_key(1000 + index), owners[index]), range(128)))
+    finally:
+        sys.setswitchinterval(switching)
+    assert [len(owner) for owner in owners] == [1] * 128
 
 
 def walk_programs(jaxpr) -> list:

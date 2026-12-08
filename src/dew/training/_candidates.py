@@ -12,7 +12,6 @@ import dataclasses
 import functools
 import operator
 import threading
-import weakref
 from collections.abc import Callable, Hashable, Mapping, Sequence
 from typing import TYPE_CHECKING, NamedTuple, Protocol
 
@@ -45,7 +44,7 @@ from dew.nn.kernels.targets import GpuTarget
 from dew.nn.programs import calls_the_host
 from dew.nn.residuals import keeping_gathered
 from dew.nn.sharding import Link, Schedule, spread_axes, spread_over
-from dew.objectives.base import Held
+from dew.objectives.drawn import owning
 from dew.objectives.lm.chunked import head_products
 from dew.state import Accumulation, TrainState, apart, taken, together
 from dew.telemetry.instrumentation import Origins, entry_weights
@@ -271,21 +270,6 @@ def _dropped(key: Hashable, *, lowerable: bool = False) -> None:
                            traced._replace(traced=_detached(traced.traced)))
         while len(_LOWERABLE) > KEPT_CANDIDATES:
             _LOWERABLE.popitem(last=False)
-
-
-def owning(key: Hashable | None) -> bool:
-    """Whether `key` holds an object strongly (`Held`, of one no weak reference takes: an Optax
-    transformation given built, a tuple), whose functions may own device arrays its step's trace never
-    names (its `init`'s): kept past its step's release (`_LOWERABLE`), or for every trainer of its key (a
-    fresh state's draw, `traced_draw`'s `owner`, row 16003), the key would keep them alive past their
-    trainer, so a step so keyed leaves no trace and a draw so keyed is kept by its trainer alone."""
-    if isinstance(key, Held):
-        try:
-            weakref.ref(key.value)
-        except TypeError:
-            return key.value is not None
-        return False
-    return isinstance(key, tuple) and any(map(owning, key))
 
 
 def _detached(traced: jax.stages.Traced) -> jax.stages.Traced:
