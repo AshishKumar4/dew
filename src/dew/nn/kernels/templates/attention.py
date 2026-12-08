@@ -380,14 +380,22 @@ def _by_row(spans: KeySpans, causal: bool, *narrowings) -> KeySpans:
 
 
 def _grouped(start: jax.Array, end: jax.Array, place: jax.Array, own: jax.Array,
-             document: tuple[jax.Array, jax.Array], block_groups, image_groups
-             ) -> tuple[jax.Array, jax.Array]:
-    """A causal call's `[start, end)` widened by its groups (`spans`): the block or image holding a query's
-    own key (`own`, at `place`) runs on to its end, and a whole block (`block_groups`) from its start, each
-    within the query's `document`, its first key and one past its last."""
+             document: tuple[jax.Array, jax.Array] | None, block_groups, image_groups=None, *,
+             runs: jax.Array | None = None) -> tuple[jax.Array, jax.Array]:
+    """Widen `[start, end)` by `block_groups` (both ends) and `image_groups` (end only) for each query whose
+    own key (`own`, at `place`) lies in a group, clamped to `document` (`(floor, bound)`) or, when `runs`
+    `[B, Q, R, 2]` is given, to the run holding `place`."""
     from dew.nn.visibility import block_ends, block_starts
 
-    floor, bound = document
+    if runs is not None:
+        floor, bound = runs[..., 0], runs[..., 1]
+        single = start.ndim == 2
+        if single:
+            start, end = start[..., None], end[..., None]
+    else:
+        assert document is not None
+        floor, bound = document
+        single = False
     for groups, from_start in ((block_groups, True), (image_groups, False)):
         if groups is None:
             continue
@@ -395,11 +403,16 @@ def _grouped(start: jax.Array, end: jax.Array, place: jax.Array, own: jax.Array,
         at = jnp.clip(place, 0, groups.shape[1] - 1)
         inside = own & (jnp.take_along_axis(groups, at, axis=1) >= 0)
         ends = jnp.take_along_axis(block_ends(groups), at, axis=1)
+        if runs is not None:
+            inside = (floor <= place[..., None]) & (place[..., None] < bound) & inside[..., None]
+            ends = ends[..., None]
         end = jnp.where(inside, jnp.maximum(end, jnp.minimum(ends, bound)), end)
         if from_start:
             begins = jnp.take_along_axis(block_starts(groups), at, axis=1)
+            if runs is not None:
+                begins = begins[..., None]
             start = jnp.where(inside, jnp.minimum(start, jnp.maximum(begins, floor)), start)
-    return start, end
+    return (start[..., 0], end[..., 0]) if single else (start, end)
 
 
 def _read_runs(runs: jax.Array, start: jax.Array, end: jax.Array, keys: int, narrowings: tuple,
@@ -407,7 +420,7 @@ def _read_runs(runs: jax.Array, start: jax.Array, end: jax.Array, keys: int, nar
     """`spans`' intervals over its key `runs` (`_within_runs`), each narrowed by places (`narrowings`, the
     spans' `by_places` and a window's sides over the call's `positions`, None for none), then the block
     holding each query's own key whole within its run (`blocks`, `(place, own, block_groups)`,
-    `_whole_blocks`) where the call has block groups. No run a query (R = 0, a selection of nothing) is one
+    `_grouped`) where the call has block groups. No run a query (R = 0, a selection of nothing) is one
     empty run `[0, 0)`, no key, so every path reads one representation of it and no reduction over runs
     (`block_map`'s, the reference's) is over an empty axis."""
     if runs.shape[-2] == 0:
@@ -422,29 +435,7 @@ def _read_runs(runs: jax.Array, start: jax.Array, end: jax.Array, keys: int, nar
     place, own, block_groups = blocks
     if block_groups is None:
         return start, end
-    return _whole_blocks(start, end, jnp.clip(runs, 0, keys), place, own, block_groups)
-
-
-def _whole_blocks(start: jax.Array, end: jax.Array, runs: jax.Array, place: jax.Array, own: jax.Array,
-                  block_groups) -> tuple[jax.Array, jax.Array]:
-    """Each query's runs' `[start, end)` (`_within_runs`'s, `[B, Q, R]`, or `[B, Q]` for one run) with the
-    block holding its own key (`own`, at `place`) read whole within the run holding that key (`runs`
-    `[B, Q, R, 2]`, before any window): a block is read whatever the window, `(window and causal) or
-    block`, and never past the run, a fork's document."""
-    from dew.nn.visibility import block_ends, block_starts
-
-    groups = jnp.asarray(block_groups)
-    at = jnp.clip(place, 0, groups.shape[1] - 1)
-    inside = own & (jnp.take_along_axis(groups, at, axis=1) >= 0)
-    begins = jnp.take_along_axis(block_starts(groups), at, axis=1)[..., None]
-    ends = jnp.take_along_axis(block_ends(groups), at, axis=1)[..., None]
-    lo, hi = runs[..., 0], runs[..., 1]
-    holding = (lo <= place[..., None]) & (place[..., None] < hi) & inside[..., None]
-    single = start.ndim == 2
-    start, end = (start[..., None], end[..., None]) if single else (start, end)
-    start = jnp.where(holding, jnp.minimum(start, jnp.maximum(begins, lo)), start)
-    end = jnp.where(holding, jnp.maximum(end, jnp.minimum(ends, hi)), end)
-    return (start[..., 0], end[..., 0]) if single else (start, end)
+    return _grouped(start, end, place, own, None, block_groups, runs=jnp.clip(runs, 0, keys))
 
 
 def _narrowed(start: jax.Array, end: jax.Array, order: jax.Array, run_lo: jax.Array, run_hi: jax.Array,
@@ -620,10 +611,10 @@ def _block_map(spans: KeySpans, block_q: int, block_k: int) -> BlockMap:
     start, end = (spans.start, spans.end) if runs else (spans.start[..., None], spans.end[..., None])
     start, end = _blocked(start, block_q, 0), _blocked(end, block_q, 0)
     nonempty = end > start
-    # Every bound the map reads of a block's queries in one reduction, their maxima (a minimum the maximum
-    # of its negation): each its own, XLA ran six kernels of a decode step's map (ET-DECODE5-h100). Each
-    # run's first start and last end of the queries reading it, whether any reads it and whether all do,
-    # and the block's latest start and earliest end.
+    # Every bound the map reads of a block's queries in one reduction, their maxima (a minimum as the maximum
+    # of its negation), so the combined reduction avoids extra launches. Each run's first start and last end
+    # of the queries reading it, whether any reads it and whether all do, and the block's latest start and
+    # earliest end.
     read = nonempty.astype(jnp.int32)
     bounds = jnp.stack([jnp.where(nonempty, -start, -big), jnp.where(nonempty, end, 0), read, 1 - read,
                         start, -end], axis=-1)
@@ -654,7 +645,6 @@ def _block_map(spans: KeySpans, block_q: int, block_k: int) -> BlockMap:
 # step's every launch over equal spans reading one map's program (row 6766: 188 traces, 35 s of a
 # block-sparse step's 124 s compile).
 block_map = nested(_block_map, static_argnames=("block_q", "block_k"))
-
 
 
 def _readers(ranges: jax.Array, key_blocks: int) -> tuple[jax.Array, jax.Array]:
@@ -1122,7 +1112,7 @@ def sums_units(drop: "Dropout | None", *, headroom: bool, initial: bool) -> floa
     """`Forward.units`, what a dropping call's sums hold a kept weight by: its multiplier's reach, a state's
     sums taken up into it by less than 2 on a walk whose headroom scales them; beside a state on a walk of
     none, the multiplier, the products taken down to it (`in_units`) and the state's as they are (taken up,
-    3 2^126 overflowed, the base review of a648b3279, F2), which no in-place mainloop takes (`refused`)."""
+    3 * 2^126 overflowed), which no in-place mainloop takes (`refused`)."""
     if drop is None:
         return 1.0
     return drop.bound if initial and not headroom else drop.reach
@@ -1232,7 +1222,7 @@ def prologued(operand: jax.Array, mod: Callable | None, params: tuple[Side, ...]
         return jax.vmap(heads_of, in_axes=(0, 0, None))(operand, jnp.arange(batch), jnp.arange(heads))
 
     # Its intermediates recomputed by a differentiating caller, none kept, as a model's own norm keeps none
-    # (`norms.normalized_in_fp32`): kept, a Qwen3-8B training step's peak passed its eager one's (M-NA-102).
+    # (`norms.normalized_in_fp32`): keeping them raises peak training memory above eager.
     return jax.checkpoint(applied, policy=jax.checkpoint_policies.nothing_saveable)(
         operand, *(param.value for param in params))
 
@@ -1364,9 +1354,8 @@ REFERENCE_PRECISION = exact_float32(None)
 declarations, `attention_algebra.softmax_of` and `attention_backward_algebra.softmax_gradients`): the arm
 every gate holds the template's kernels to, so IEEE float32 (`dew.nn.precision.exact_float32`) whatever JAX's
 configured precision, whose default runs an fp32 product as TF32 on an A100 where its compiler fuses the
-product into Triton (post81 under deterministic ops: the recurrence's portable math 1823 times its fp32
-distance from float64, M-JS-96). The mainloops' own products (`interpreted_dot`, each kernel's) follow the
-run's precision, as every product Dew's runs issue does."""
+product into Triton (drifting far from fp32/float64). The mainloops' own products (`interpreted_dot`, each
+kernel's) follow the run's precision, as every product Dew's runs issue does."""
 
 
 def scores(query: jax.Array, key: jax.Array, spans: KeySpans, hooks: Hooks | None = None, *,
@@ -1481,8 +1470,7 @@ def reference(query: jax.Array, key: jax.Array, value: jax.Array, spans: KeySpan
         # (an fp16 dropping call's reached 8 x 2^15 before the small weight that takes it finite, inf in
         # fp16, row 9506's gradients); where a dropping call's multiplier `bound` can take a weight past
         # fp16's largest, at each row's power of two, as the kernels' scaled parts hold them
-        # (`attention_algebra.weights_parts`): a kept weight of 1 times a multiplier of 2^16 (train 1452's
-        # review).
+        # (`attention_algebra.weights_parts`: a kept weight of 1 times a multiplier of 2^16).
         def product(grouped, operand):
             return float32_einsum("bhgqk,bkhd->bhgqd", grouped, operand, precision=REFERENCE_PRECISION,
                                   preferred_element_type=wide).reshape(batch, heads, queries, value.shape[-1])
@@ -1628,7 +1616,7 @@ def output_hooked(out: jax.Array, output_mod: Callable | None, output_params: tu
     with its parameters as the reference reads them (`_per_head`); `out` itself where there is no hook.
 
     Mapped over the arrays themselves, each side along its batch and head axes where it holds every row and
-    head (`_mapped_axis`), so a batch-sharded output and side stay on their devices: mapped over row and head
+    head, so a batch-sharded output and side stay on their devices: mapped over row and head
     indices, each read a side at a traced index, which the partitioner can only gather whole onto every
     device, an output gate gathered from its batch shard onto every device and its gradient reduce-scattered
     back at every step."""
@@ -1636,13 +1624,29 @@ def output_hooked(out: jax.Array, output_mod: Callable | None, output_params: tu
         return out
 
     def mapped(name: str, inner: Callable) -> Callable:
-        # `inner` over `name`'s axis of the tile and of each side holding it whole, each side handed on at
-        # that axis's extent of one (`_rejoined`), so every axis of its kind stays where its kind names it.
-        def over(tile, *sides):
-            sides = tuple(_within(side, name, tile.shape[0]) for side in sides)
-            axes = tuple(_mapped_axis(side, name) for side in sides)
-            return jax.vmap(lambda tile, *values: inner(tile, *map(_rejoined, sides, values, axes)),
-                            in_axes=(0, *axes))(tile, *(side.value for side in sides))
+        # `inner` over `name`'s axis of the tile and of each side holding it whole, slicing any extra extent
+        # to the call's and re-expanding the mapped axis to 1 inside the vmap so kind axis indices hold.
+        def over(tile, *sides: Side):
+            sliced: list[Side] = []
+            axes: list[int | None] = []
+            for side in sides:
+                if name not in side.axes:
+                    sliced.append(side)
+                    axes.append(None)
+                    continue
+                axis = side.axes.index(name)
+                if side.value.shape[axis] not in (1, tile.shape[0]):
+                    side = dataclasses.replace(
+                        side, value=jax.lax.slice_in_dim(side.value, 0, tile.shape[0], axis=axis))
+                sliced.append(side)
+                axes.append(axis if side.value.shape[axis] > 1 else None)
+            return jax.vmap(
+                lambda tile, *values: inner(
+                    tile,
+                    *(dataclasses.replace(side, value=value if axis is None else jnp.expand_dims(value, axis))
+                      for side, value, axis in zip(sliced, values, axes, strict=True)),
+                ),
+                in_axes=(0, *axes))(tile, *(side.value for side in sliced))
         return over
 
     def one(tile, *sides):
@@ -1651,32 +1655,6 @@ def output_hooked(out: jax.Array, output_mod: Callable | None, output_params: tu
         return output_mod(tile, *(_per_head(side, first, first) for side in sides))
 
     return mapped("batch", mapped("heads", one))(out, *output_params)
-
-
-def _within(side: Side, name: str, extent: int) -> Side:
-    """`side` at a call's `extent` of its `name` axis: one holding more rows or heads than the call reads its
-    first ones, as a read of the call's own indices does (a check-1 site's gate drawn for two rows over a call
-    of its first row alone)."""
-    if name not in side.axes:
-        return side
-    axis = side.axes.index(name)
-    if side.value.shape[axis] in (1, extent):
-        return side
-    return dataclasses.replace(side, value=jax.lax.slice_in_dim(side.value, 0, extent, axis=axis))
-
-
-def _mapped_axis(side: Side, name: str) -> int | None:
-    """The position of `side`'s `name` axis where it holds every row or head of it, None where it shares one
-    (an extent of one, `shared_place`) or has no such axis."""
-    if name not in side.axes:
-        return None
-    axis = side.axes.index(name)
-    return axis if side.value.shape[axis] > 1 else None
-
-
-def _rejoined(side: Side, value: jax.Array, axis: int | None) -> Side:
-    """`side` holding `value`, a mapped slice of its array, its mapped `axis` back at an extent of one."""
-    return dataclasses.replace(side, value=value if axis is None else jnp.expand_dims(value, axis))
 
 
 def output_hooked_rows(out: jax.Array, output_mod: Callable | None, output_params: tuple[Side, ...]
@@ -1688,10 +1666,10 @@ def output_hooked_rows(out: jax.Array, output_mod: Callable | None, output_param
 
 
 LOG2E = 1.4426950408889634
+"""log2(e): a natural exponent times it is a base-2 one."""
 LN2 = math.log(2)
 """ln 2, log2(e)'s reciprocal: a base-2 quantity taken to natural units is multiplied by it, one rounding (a
 division by LOG2E is folded into a product with its rounded reciprocal, the same float32 constant)."""
-"""log2(e): a natural exponent times it is a base-2 one."""
 
 
 NATURAL = False
@@ -1816,9 +1794,9 @@ def padded_side(param: Side, queries: int, keys: int, value_width: int, *, widen
     """A hook parameter at the padded call's shape, in fp32 as the kernels compute a score hook (its gradient
     returns in its own dtype, `kept_value`), in its own where not `widened` (a prologue's, which takes it as
     the reference gives it, `prologued`; an output hook's, which `attention_algebra.finish` widens as it
-    applies the hook, so a 16-bit gate reaches a kernel at its own bytes, no convert before it: 54 us of a
-    d128 gated forward's 679, M-NA-47): zeros past its queries, keys and value width, and a head vector at
-    a power of two. A width parameter's `value_width` the width it pads to, its prologue's operand's."""
+    applies the hook, so a 16-bit gate reaches a kernel at its own width with no convert before it): zeros
+    past its queries, keys and value width, and a head vector at a power of two. A width parameter's
+    `value_width` the width it pads to, its prologue's operand's."""
     value = kept_value(param.value) if widened else param.value
     match kind_of(param):
         case Kind.HEAD:
@@ -1933,15 +1911,10 @@ def padded_call(query: jax.Array, key: jax.Array, value: jax.Array, spans: KeySp
                    tuple(padded_side(param, padded_q, padded_k, padded_dv, widened=False)
                          for param in hooks.output.sides),
                    queries, keys, table, page, spans.per_span,
-                   tuple(padded_side(param, padded_q, padded_k, _prologue_columns(param, padded_d, widths),
-                                     widened=False) for param in hooks.query.sides))
-
-
-def _prologue_columns(param: Side, width: int, widths: Callable[[int], int]) -> int:
-    """The columns a launch loads a query prologue's parameter at (`padded_side`): a row's entries
-    (`Kind.OUTPUT`, a rotation's angles) at their own, padded as a head is (`widths`), so a consumer holds
-    no zeros past them; every other at the query's padded `width`."""
-    return widths(param.value.shape[-1]) if kind_of(param) is Kind.OUTPUT else width
+                   tuple(padded_side(
+                       param, padded_q, padded_k,
+                       widths(param.value.shape[-1]) if kind_of(param) is Kind.OUTPUT else padded_d,
+                       widened=False) for param in hooks.query.sides))
 
 
 def kept_dtype(dtype) -> str:
@@ -2011,10 +1984,10 @@ def takes_output_residuals(hooks: Hooks, dtype, *, accurate: bool) -> bool:
     """Whether a training forward keeps its output for the backward's D (`output_split`, FlashAttention's
     `rowsum(dO ⊙ O)`) in place of its anchor's split sums: a 16-bit call in the fast form with no initial
     state, no dropout and no output hook (D is the attention's own output's). Its forward is the inference
-    walk alone, which writes its rows beside the output (ET-KFPROF2-h100: the anchor's peaks pass, its
-    split-sum walk and D's reductions took 1.07 of the template's 3.81 ms Qwen3-8B causal step); the
-    backward's D is then the rounded output's, as FlashAttention's is, which check 1 judges a term at a time.
-    The accurate form, an initial state (whose anchor keeps a sink's share) and fp32 keep the anchor's."""
+    walk alone, which writes its rows beside the output (avoiding the anchor peaks pass, split-sum walk, and
+    D reductions); the backward's D is then the rounded output's, as FlashAttention's is, which check 1 judges
+    a term at a time. The accurate form, an initial state (whose anchor keeps a sink's share) and fp32 keep
+    the anchor's."""
     return (jnp.dtype(dtype).itemsize == 2 and not accurate and hooks.initial is None and hooks.drop is None
             and hooks.output.fn is None)
 
@@ -2055,7 +2028,6 @@ class BackwardRows(NamedTuple):
     delta: jax.Array
     lost: jax.Array
     denominator: jax.Array
-
 
 
 def launch_cotangent(dout: jax.Array, dtype: DTypeLike, hooks: Hooks, totals: jax.Array) -> jax.Array:
@@ -2334,7 +2306,6 @@ def query_gradient(launch, query, key, value, spans, hooks, dout, residuals, *, 
     return _restored_qk(out[0], shift)[:, :query.shape[1], :, :query.shape[-1]].astype(query.dtype)
 
 
-
 @overload
 def gradients(launch: Callable, query: jax.Array, key: jax.Array, value: jax.Array, spans: KeySpans,
               hooks: Hooks | None, dout: jax.Array, residuals: tuple, *, block: int,
@@ -2411,17 +2382,20 @@ def gradients(launch: Callable, query: jax.Array, key: jax.Array, value: jax.Arr
     for param in hooks.score.sides:
         match kind_of(param):
             case Kind.HEAD:
-                grads.append(hook_gradient(dq_grads.pop(0), shift, param))
+                part = dq_grads.pop(0)
             case Kind.QUERY:
-                grads.append(hook_gradient(dq_grads.pop(0)[:, :, :queries], shift, param))
+                part = dq_grads.pop(0)[:, :, :queries]
             case Kind.TILE:
-                grads.append(hook_gradient(key_grads.pop(0)[:, :, :queries, :keys], shift, param))
+                part = key_grads.pop(0)[:, :, :queries, :keys]
             case Kind.BAND:
-                grads.append(hook_gradient(key_grads.pop(0)[:, :, :queries], shift, param))
+                part = key_grads.pop(0)[:, :, :queries]
             case Kind.KEY:
-                grads.append(hook_gradient(key_grads.pop(0)[:, :, :keys], shift, param))
+                part = key_grads.pop(0)[:, :, :keys]
             case Kind.OUTPUT:
                 raise ValueError("a score hook takes no output parameter")
+            case _:
+                continue
+        grads.append(hook_gradient(part, shift, param))
     initial = None if state is None else _initial_gradients(
         state, starts, peak, total, mass, delta, low, lost, cotangent,
         functools.partial(shifted, shift=shift[:, :, None]))
