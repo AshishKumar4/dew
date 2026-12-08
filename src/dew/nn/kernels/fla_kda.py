@@ -811,7 +811,7 @@ def _bwd_intra_kernel(chunk_ref, q_ref, k_ref, g_ref, beta_ref, daqk_ref, dakk_r
     sub-chunk `i` of a chunk, one head and one block of key columns, as fla's grid runs it. The
     gradients of `Aqk` and `Akk` reach the sub-chunk's queries and keys from the sub-chunks before
     (`dq2`, `dk2`, the decay factored at its first row) and after (`dkt`, factored at its last row),
-    fp32 products at the call's solve precision (`fla_gdn._dot`'s `solve`), and from its own tokens
+    fp32 products at `fla_gdn._dot`'s default precision, fla's, and from its own tokens
     one by one in fp32; every factor's decay of the separated prefix. Then beta's
     gradient, this key block's share, and the decay's gradient through every pair `(s, t)`, its range
     `(t, s]`, summed token by token over the pairs whose range holds it (`dr`): the pairs from the

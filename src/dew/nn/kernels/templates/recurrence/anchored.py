@@ -42,9 +42,10 @@ def anchoring(call: Call, *, reading: bool = False) -> bool:
 def anchors_on(family: mosaic.Issuer) -> bool:
     """Whether a family takes a bounded call's forward own pairs as anchored products (`anchoring`): where
     its products read their operands from shared memory (`mosaic.Issuer.operands_in_registers` False:
-    warpgroup MMA's, tcgen05's), where anchoring outruns each pair its own decay, not where a consumer loads
-    them into its registers (mma.sync's), where it is slower. The anchored block holds fewer programs a
-    multiprocessor on every family, so residency does not decide it."""
+    warpgroup MMA's, tcgen05's), not where a consumer loads them into its registers (mma.sync's): anchored, a
+    GH200's own pairs ran faster and an A100's slower than each pair its own decay (sm100's and the mma.sync
+    families' other than sm80 unmeasured). The anchored block holds fewer programs a multiprocessor on every
+    family, so residency does not decide it."""
     return not family.operands_in_registers
 
 

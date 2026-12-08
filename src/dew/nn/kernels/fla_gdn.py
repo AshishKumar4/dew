@@ -93,8 +93,9 @@ def _dot(a, b, *, exact: bool, ieee: bool = False):
     """`a @ b`, same-dtype operands, with fp32 accumulation, at least as exact as fla's own product
     (`dew.algebra.error.triton_dot_precision`); reject mismatches before any interpreted product, so CPU tests
     catch dots Triton rejects. Each product names its algorithm, so no global `jax_default_matmul_precision`
-    changes the kernel (a global 'highest' would make every fp32 product IEEE), and an fp32 call takes no
-    product more accurate than fla's dots.
+    changes the kernel (a global 'highest' would make every fp32 product IEEE): an fp32 call's products
+    take fla's one TF32 by default, IEEE only where a kernel asks it (`ieee`: the output's,
+    `_o_kernel`, and the masks' exact sums, `_exactly`).
     - interpreted (`exact`): the product as the interpreted template issues it (`product.interpreted`):
       an IEEE one summed in float64 and rounded once, every other one as Dew sums an fp32 contraction
       (`precision.accumulated`), its products exact; XLA's CPU dot, which picks its fp32 accumulation by
@@ -120,7 +121,7 @@ def _kkt_solve_kernel(chunk_ref, k_ref, g_ref, beta_ref, gl_ref, a_ref, *, chunk
     in `sub`-row blocks (fla's BC = 16 of BT = 64). Every lower block of `k k^T` accumulates over the
     key columns `bk` at a time; the gate and beta scale them; forward substitution inverts each
     diagonal block; and neighbouring inverses merge as `-X_i A_ij X_j`, the merge's products at
-    the call's solve precision (`_dot`'s `solve`). The pairs' decays are the separated prefix's
+    `_dot`'s default precision, fla's. The pairs' decays are the separated prefix's
     (`_paired`)."""
     start, taken = _chunk_of(chunk_ref, chunk, aligned)
 
