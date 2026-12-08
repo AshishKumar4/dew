@@ -1724,15 +1724,11 @@ def blocked(depth: int) -> bool:
 
 def _compensated_blocks(lefts: list[jax.Array], rights: list[jax.Array],
                         reduce_block: Callable[[jax.Array, jax.Array], jax.Array]) -> jax.Array:
-    """Sum `reduce_block(left, right)` across `FP32_BLOCK`-deep blocks with TwoSum compensation
-    (`compensated_total`), shared by `kernel_dot` and `kernel_rows`."""
-    from dew.nn.precision import compensated_total, two_sum
+    """Sum `reduce_block(left, right)` across `FP32_BLOCK`-deep blocks in order with TwoSum compensation
+    (`precision.issued_total`), shared by `kernel_dot` and `kernel_rows`."""
+    from dew.nn.precision import issued_total
 
-    total, carried = two_sum(reduce_block(lefts[0], rights[0]), reduce_block(lefts[1], rights[1]))
-    for left, right in zip(lefts[2:], rights[2:], strict=True):
-        total, dropped = two_sum(total, reduce_block(left, right))
-        carried = carried + dropped
-    return compensated_total((total, carried), total)
+    return issued_total(reduce_block(left, right) for left, right in zip(lefts, rights, strict=True))
 
 
 def kernel_dot(a: jax.Array, b: jax.Array, interpret: bool) -> jax.Array:

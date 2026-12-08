@@ -72,7 +72,7 @@ from dew.nn.kernels.templates.recurrence.table import (
     turn_load_scale,
 )
 from dew.nn.kernels.templates.resources import largest_live_set
-from dew.nn.precision import compensated_sum, compensated_total, two_sum
+from dew.nn.precision import compensated_sum, issued_total
 
 
 def fast_backward_form(delta: bool, rounded: bool, dtype, *, per_key: bool = False,
@@ -805,8 +805,8 @@ def _compensated_values(issuer: Issuer, name: str, blocks: list) -> jax.Array:
     """The sum of `blocks`' products `lhs @ rhs` (`algebra.scores_gradient`'s `ds`, operands in bf16 parts)
     compensated across the blocks: each block's smaller parts' products in an accumulator of their own, then
     its leading parts' product in another, each such partial halved and added as it is read to a running total
-    with its rounding carried (TwoSum, as `templates.attention`'s compensated blocks), the total and its carry
-    rounded once and doubled (`precision.compensated_total`). A cancellation among the blocks' products leaves
+    with its rounding carried, the total and its carry rounded once and doubled (`precision.issued_total`, as
+    `templates.attention`'s compensated blocks sum). A cancellation among the blocks' products leaves
     no residual the compensated sum's precision does not (rows 15301, 15314); halved, neither the running
     total nor TwoSum's difference passes fp32's range before a later partial brings it back (a finite score
     near fp32's largest read NaN or inf in fp32's own frame). Within one product the
@@ -823,14 +823,7 @@ def _compensated_values(issuer: Issuer, name: str, blocks: list) -> jax.Array:
                 yield issuer.summed([(name, part(lhs, i), part(rhs, j)) for i, j in smaller])
             yield issuer.summed([(name, part(lhs, lead_left), part(rhs, lead_right))])
 
-    half = jnp.float32(0.5)
-    read = partials()
-    first = next(read)
-    total, carried = first * half, None
-    for partial in read:
-        total, dropped = two_sum(total, partial * half)
-        carried = dropped if carried is None else carried + dropped
-    return first if carried is None else compensated_total((total, carried), total) * 2
+    return issued_total(partials(), scale_exponent=-1)
 
 
 def _reverse_views(call: Call, q_ref, k_ref, w_ref, do_ref, local_ref, h, walked, walked_width: int) -> dict:

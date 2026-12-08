@@ -31,7 +31,7 @@ import contextlib
 import contextvars
 import functools
 import math
-from collections.abc import Callable, Hashable, Sequence
+from collections.abc import Callable, Hashable, Iterable, Sequence
 from typing import Protocol, Self, overload
 
 import jax
@@ -112,6 +112,7 @@ __all__ = [
     "fp32_result_dot_general",
     "head_dot_general",
     "head_product",
+    "issued_total",
     "iteration_dtype",
     "l2_squares",
     "l2norm",
@@ -1885,6 +1886,29 @@ _summed_once = bind(Statement("test_the_precision_seams_hold_every_order", meani
                     Realization(_summed_once_value, intercepted=False))
 """The sum of `values` and `products` rounded once (`_summed_once_value`), its derivatives JAX's of the sum
 as written (`_summed_once_meaning`)."""
+
+
+def issued_total(partials: Iterable[jax.Array], *, scale_exponent: int = 0) -> jax.Array:
+    """A kernel body's partials summed in the order they are issued, each addition's rounding carried
+    (`two_sum`) and the carries added once at the end (`compensated_total`), each partial taken at
+    `2^scale_exponent` and the total brought back from it: a power of two, so scaling is exact where a value
+    stays normal, and a negative exponent keeps the running total and TwoSum's difference within fp32's range
+    until a later partial brings them back. A single partial is returned as it is. Apart from `summed_once`,
+    which a traced program's sums take: that orders each pair's operands (`ordered_two_sum`, range-safe with
+    no scale), starts its carry at zero, rounds products in, and states its tangent; this is the issued
+    partials' own order (TwoSum on the first pair, so a lone carry keeps its sign), in range by its scale,
+    with no tangent of its own, as a Pallas kernel body or a Triton dot's blocks sum (the recurrence
+    template's compensated value blocks, attention's fp32 dot blocks)."""
+    def scaled(value, exponent: int):  # A weak scalar: each partial keeps its dtype; none at exponent zero.
+        return value if exponent == 0 else value * 2.0 ** exponent
+
+    read = iter(partials)
+    first = next(read)
+    total, carried = scaled(first, scale_exponent), None
+    for partial in read:
+        total, dropped = two_sum(total, scaled(partial, scale_exponent))
+        carried = dropped if carried is None else carried + dropped
+    return first if carried is None else scaled(compensated_total((total, carried), total), -scale_exponent)
 
 def _rounded(x: jax.Array, dtype: Dtype) -> jax.Array:
     """The value `x` takes in `dtype`, held in `x`'s own dtype (`rounded_operand`'s value).
