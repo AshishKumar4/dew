@@ -5,6 +5,7 @@ import pytest
 from contract_support import EDGES, ORDER_SETS, assert_contract, normal_draw
 
 from dew.algebra import moments
+from dew.nn.derivatives import Realization, Statement, bind
 
 # Give each first order a task of its own. Keep reverse-over-reverse split at the placement boundary.
 _ORDERS = (
@@ -69,3 +70,26 @@ def test_the_covariance_merge_holds_every_order(orders, placement):
                         f"chunked covariance {edge}", plain_fn=moments.weighted_covariance,
                         truth_fn=moments.weighted_covariance,
                         taking=orders, placement=placement)
+
+
+def _weighted_mean(x, w):
+    """`x`'s mean under one weight `w` for every entry, broadcast over them."""
+    return moments.weighted_moments(x, jnp.broadcast_to(w, x.shape))[0]
+
+
+_LAUNCHED_MEAN = bind(Statement("test_a_launch_of_a_weighted_mean_holds_every_order", meaning=_weighted_mean),
+                      Realization(_weighted_mean, launch=True))
+"""The weighted mean as a launch bound by its meaning (`derivatives.bind`'s launch arm): its value and every
+derivative XLA's of the meaning, a walk of weighted moments under its law (`dew.algebra.forms.WalkLaw`)."""
+
+
+def test_a_launch_of_a_weighted_mean_holds_every_order():
+    """A launch whose meaning walks the weighted moments of a vector under one weight broadcast over it: its
+    reverse sums the weight's cotangent over the vector, so its pullback is widened
+    (`widening.wide_pullback`) and the walk's span bound again with its classification alone, a plain
+    protected span, its law stated of the operands it was bound over (row 15982: the law's kind rebuilt bare
+    raised). Every order, at each edge, finite where the meaning's own derivatives are."""
+    x, dx = normal_draw(15982, (8,), (8,))
+    for edge, scale in EDGES.items():
+        assert_contract(_LAUNCHED_MEAN, (x * scale, jnp.float32(0.75)), (dx * scale, jnp.float32(0.5)),
+                        jnp.float32(1.5), f"a launched weighted mean {edge}", plain_fn=_weighted_mean)
