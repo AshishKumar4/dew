@@ -287,6 +287,27 @@ def unpartition_gpu_pool() -> None:
                  "--xla_gpu_enable_allocator_spatial_partitioning=false")
 
 
+ASYNC_DISPATCH = "PJRT_GPU_ENABLE_ASYNC_DISPATCH"
+"""XLA's GPU client's switch, read as it opens: "1" runs each call's work from a thread of the client's own,
+anything else from the calling thread (xla/pjrt/gpu/se_gpu_pjrt_client.cc)."""
+
+
+def dispatch_asynchronously() -> None:
+    """Have XLA's GPU client run each call's work from a thread of its own (`ASYNC_DISPATCH`), unless the run
+    set the switch itself or the backend has opened; only XLA's GPU client reads it.
+
+    From the calling thread, a call returns only once its program has run as far as its last host-synced
+    command (a conditional's predicate, a loop's trip count read back), and a training step's program holds
+    them to its end: its host work between one call and the next (its arrays released, the next call's
+    arguments gathered) then ran with the GPU idle, at each microbatch's start, where from the client's
+    thread it runs while the GPU computes the call before. An error a call's run meets surfaces at the next
+    wait on its outputs: a training step's first run is waited for where it is made (`Trainer`'s, and an
+    admitted executable's, `dew.communicators.called`), another call's where a later one waits. `import dew`
+    sets it before the backend opens, as `unpartition_gpu_pool`."""
+    if not backend_open():
+        os.environ.setdefault(ASYNC_DISPATCH, "1")
+
+
 MULTI_GPU_UNGRAPHED = "--xla_gpu_enable_command_buffer="
 """XLA's commands graphed none: every thunk run from the host (`ungraph_multi_gpu`)."""
 

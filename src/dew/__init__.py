@@ -20,6 +20,11 @@ in XLA_FLAGS, your value is kept. A division whose accuracy needs the GPU to
 round to the nearest float asks it in its own program
 (`dew.nn.division.divided_exactly`), the one program compiled so.
 
+`import dew` also has XLA's GPU client run each call from a thread of its own
+(`PJRT_GPU_ENABLE_ASYNC_DISPATCH=1`, `dew._devices.dispatch_asynchronously`), so
+a training step's host work between its calls runs while the GPU computes. Set
+`PJRT_GPU_ENABLE_ASYNC_DISPATCH=0` before importing Dew to keep XLA's default.
+
 `import dew` leaves XLA's GPU pool at JAX's own 75%. A training process holds it
 to 95% of each GPU (`XLA_PYTHON_CLIENT_MEM_FRACTION=0.95`,
 `dew._devices.preallocate_gpu_pool`) where it prepares itself before its first
@@ -57,6 +62,7 @@ from typing import TYPE_CHECKING
 
 from dew._devices import (
     connect_at_creation as _connect_at_creation,
+    dispatch_asynchronously as _dispatch_asynchronously,
     keep_roundings as _keep_roundings,
     ungraph_multi_gpu as _ungraph_multi_gpu,
     unpartition_gpu_pool as _unpartition_gpu_pool,
@@ -66,6 +72,7 @@ from dew._exports import lookup as _lookup
 _keep_roundings()
 _unpartition_gpu_pool()
 _ungraph_multi_gpu()
+_dispatch_asynchronously()
 _connect_at_creation()
 
 

@@ -165,6 +165,34 @@ def test_a_process_that_may_open_more_than_one_gpu_graphs_nothing_unless_its_run
 
 
 
+DISPATCH = """
+import json, os
+import dew
+import jax
+jax.devices()
+print(json.dumps(os.environ.get("PJRT_GPU_ENABLE_ASYNC_DISPATCH")))
+"""
+"""A fresh process importing Dew, opening its backend, and telling the GPU client's dispatch switch it opened
+with."""
+
+
+@pytest.mark.parametrize(("given", "opened"), [(None, "1"), ("0", "0")])
+def test_a_process_dispatches_its_gpu_calls_from_the_clients_thread_unless_its_run_set_it(given, opened):
+    """`import dew` has XLA's GPU client run each call from a thread of its own
+    (`dew._devices.dispatch_asynchronously`), where from the calling thread a training step's host work
+    between its microbatch calls ran with the GPU idle (row 15740); a run that set the switch keeps its
+    own."""
+    env = {**os.environ, "PYTHONPATH": os.pathsep.join(filter(None, (str(ROOT / "src"),
+                                                                       os.environ.get("PYTHONPATH"))))}
+    env.pop("PJRT_GPU_ENABLE_ASYNC_DISPATCH", None)
+    if given is not None:
+        env["PJRT_GPU_ENABLE_ASYNC_DISPATCH"] = given
+    done = subprocess.run([sys.executable, "-c", DISPATCH], capture_output=True, text=True, env=env, cwd=ROOT,
+                          check=False)
+    assert done.returncode == 0, done.stderr
+    assert json.loads(done.stdout.strip().splitlines()[-1]) == opened
+
+
 ORDERED = """
 import dew
 from dew._devices import flags_hold
