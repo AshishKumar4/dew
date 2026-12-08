@@ -63,9 +63,9 @@ class Scenario:
     """A scenario's settings axes (the values each takes on the CPU tier) and its cell: one short run at the
     cell's settings under `root`, held to its claims. Its cells are a covering set of the combinations of
     its axes' values its flows admit (`admits`, every one where None; `cells`). Where it trains, its
-    training run at a cell (`trained`), which the resume claim pauses and resumes; where it samples, this
-    module's function that samples a cell (`sampled`), called on the cell and the directory it samples from:
-    the cell's trained run, or the cell's root, where it samples what it writes there itself
+    training run at a cell (`trained`), which the resume claim resumes partway (`pauses`); where it samples,
+    this module's function that samples a cell (`sampled`), called on the cell and the directory it samples
+    from: the cell's trained run, or the cell's root, where it samples what it writes there itself
     (`sampled_from`). Where an axis's values are flows of their own (an RL method, a diffusion LM's
     objective, a way of serving: programs and state none of the others runs), each value's first cell holds
     the claims a run of its own shows (`apart`, `firsts`). Where its runs read the LM data path, the axes
@@ -88,6 +88,12 @@ class Scenario:
     trains: Callable[[Mapping], bool] | None = None
     """Where `run` trains some cells and does more for others, the cells whose run is their training alone
     (`trained`'s, held to nothing past it)."""
+    pauses: bool = False
+    """Whether the resume claim pauses a run of its own, its stop's save the one its resumed run starts from,
+    where every other scenario's starts from the checkpoint its uninterrupted run keeps there
+    (`assert_resumes_onto_its_uninterrupted_run`): one scenario of each state a stop saves, a trainer's
+    (Dense language-model pretraining, which validates at every step) and one holding an average
+    (Representation learning's, `TrainState.ema`)."""
 
     def cells(self) -> list[dict]:
         """The scenario's cells: a covering set of what it admits in which every value of every axis occurs
@@ -696,7 +702,7 @@ SCENARIOS: Mapping[str, Scenario] = {
     "Dense language-model pretraining": Scenario(
         {"precision": PRECISIONS, "rows": ("padded", "packed"), "memory": (None, "full"), "devices": (1, 2),
          "read": ("memory", "indexed", "streamed")}, trained=dense_lm_trained, sampled="generated", laid=(),
-        claims=dense_lm),
+        claims=dense_lm, pauses=True),
     "Pretrained fine-tuning": Scenario(
         {"precision": PRECISIONS, "adapter": ("full", "lora"), "quantization": (None, "qat", "ptq"),
          "devices": (1, 2)}, trained=pretrained_trained, sampled="generated", laid=(), claims=pretrained),
@@ -715,7 +721,7 @@ SCENARIOS: Mapping[str, Scenario] = {
          "devices": (1, 2)}, trained=called("diffusion_trained"), sampled="imaged", claims=diffusion),
     "Representation learning": Scenario(
         {"precision": PRECISIONS, "devices": (1, 2), "read": ("memory", "indexed", "streamed")},
-        trained=called("jepa_trained")),
+        trained=called("jepa_trained"), pauses=True),
     "Online post-training": Scenario(
         {"method": (*LANGUAGE_RL, *DIFFUSION_RL), "precision": PRECISIONS, "devices": (1, 2)},
         trained=online_rl_trained, apart=("method",), claims=online_rl),
@@ -781,7 +787,8 @@ def test_a_scenarios_run_resumed_ends_on_its_uninterrupted_run_from_its_compiled
     scenario = SCENARIOS[name]
     samples = scenario.sampled is not None and scenario.sampled_from == "run"
     with sampling_process(MODULE) if samples else contextlib.nullcontext() as sampling:
-        whole = assert_resumes_onto_its_uninterrupted_run(scenario.trained(cell, tmp_path), tmp_path)
+        whole = assert_resumes_onto_its_uninterrupted_run(scenario.trained(cell, tmp_path), tmp_path,
+                                                          pauses=scenario.pauses)
         if scenario.trains_alone(cell) and scenario.claims is not None:
             scenario.claims(cell, whole)
         if sampling is not None:

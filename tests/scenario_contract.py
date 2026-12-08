@@ -22,7 +22,7 @@ import optax
 from process_support import Primed, device_flags
 
 from dew._cache import enable_compilation_cache
-from dew.checkpoints import Checkpoints
+from dew.checkpoints import Checkpoints, Keep
 from dew.config import TrainerConfig
 from dew.data.dataset import DataPartition
 from dew.objectives.base import Step
@@ -120,28 +120,49 @@ def in_fresh_process(module: str, devices: int, function: str, *arguments, proce
 
 
 PAUSE = 1 / 3
-"""The share of its length the resume claim's interrupted run pauses at (`Pause`)."""
+"""The share of its length the resume claim's interrupted run pauses at (`Pause`), and where its uninterrupted
+run keeps the checkpoint its resumed run starts from in place of a paused run's (`Phase.kept`)."""
+
+KEPT = Keep(every=1)
+"""What a run that keeps its checkpoints (`Phase.kept`) keeps of them: every step it writes."""
 
 
 @dataclass(frozen=True)
 class Phase:
     """A run of a scenario's cell: its name (its run directory's), the persistent cache it compiles into (none
     for a cell's own run, which compiles as its process does), the share of its length it pauses at
-    (`Pause`), and how it resumes (`TrainerConfig.resume`, `TrainerConfig.data_resume`)."""
+    (`Pause`), how it resumes (`TrainerConfig.resume`, `TrainerConfig.data_resume`), and whether it writes a
+    checkpoint at each `PAUSE` of its length and keeps every one (`kept`): the resume claim's uninterrupted
+    run, where its resumed run starts from the first of them (`assert_resumes_onto_its_uninterrupted_run`)."""
 
     name: str = "cell"
     cache: str | None = None
     pause: float | None = None
     resume: str = "auto"
     data_resume: str = "relaxed"
+    kept: bool = False
 
     def settings(self) -> dict[str, object]:
         """The phase's settings by dotted path, as its run's record holds them (`run_kinds.set_record`): its
-        stop as the record of the one stop it is of those the trainer takes (`TrainerConfig.stop`)."""
-        stop = typing.get_type_hints(TrainerConfig, include_extras=True)["stop"]
+        stop as the record of the one stop it is of those the trainer takes (`TrainerConfig.stop`), and where
+        it keeps its checkpoints, their cadence and what of them it keeps (`cadence`, `KEPT`)."""
+        fields = typing.get_type_hints(TrainerConfig, include_extras=True)
         return {"trainer.name": self.name, "trainer.compilation_cache_dir": str(self.cache),
                 "trainer.resume": self.resume, "trainer.data_resume": self.data_resume,
-                **({"trainer.stop": to_record(self.stop, stop)} if self.pause else {})}
+                **({"trainer.stop": to_record(self.stop, fields["stop"])} if self.pause else {}),
+                **{f"trainer.{name}": value for name, value in self.cadence.items()},
+                **({"trainer.keep": to_record(KEPT, fields["keep"])} if self.kept else {})}
+
+    @property
+    def cadence(self) -> dict[str, str]:
+        """The checkpoint cadence a run takes in this phase, as `Trainer.fit` takes it: each `PAUSE` of its
+        length where it keeps its checkpoints (`kept`), else its own (none given)."""
+        return {"checkpoint_every": f"{PAUSE:%}"} if self.kept else {}
+
+    def checkpoints(self, root: Path) -> Checkpoints:
+        """The checkpoints of a run made through Dew's API in this phase under `root`, in its run directory
+        (`Called.trained`): every step it writes kept where it keeps its checkpoints (`kept`, `KEPT`)."""
+        return Checkpoints(str(root / "runs" / self.name), **({"keep": KEPT} if self.kept else {}))
 
     @property
     def stop(self) -> Pause | None:
@@ -170,12 +191,29 @@ CELL = Phase()
 """A cell's own run."""
 
 
-def resumption(root: Path) -> tuple[Phase, Phase, Phase]:
+def resumption(root: Path, *, pauses: bool = True) -> tuple[Phase, Phase, Phase]:
     """The resume claim's runs, compiling into one cache under `root`: the run uninterrupted, a run paused at
-    `PAUSE`, and that run resumed as one that must continue (`require`) on exactly its data (`exact`)."""
+    `PAUSE`, and that run resumed as one that must continue (`require`) on exactly its data (`exact`). Where
+    the claim pauses no run (`pauses` False), the uninterrupted run keeps its checkpoints (`Phase.kept`), the
+    first of which its resumed run starts from (`kept_until`)."""
     cache = str(root / "cache")
-    return (Phase("whole", cache), Phase("resumed", cache, pause=PAUSE),
+    return (Phase("whole", cache, kept=not pauses), Phase("resumed", cache, pause=PAUSE),
             Phase("resumed", cache, resume="require", data_resume="exact"))
+
+
+def kept_until(run: Path, name: str) -> Path:
+    """A copy of `run`, a run that kept its checkpoints (`Phase.kept`), named `name` beside it, every step
+    after the first it kept left out (each step's directory named by its step, `Checkpoints.path`): a
+    directory whose latest step is that first one, which a run resumed in it continues
+    (`assert_resumes_onto_its_uninterrupted_run`)."""
+    later = {str(step) for step in Checkpoints(str(run)).committed()[1:]}
+
+    def left_out(directory: str, names: list[str]) -> set[str]:
+        return later & set(names) if Path(directory) == run else set()
+
+    copy = run.with_name(name)
+    shutil.copytree(run, copy, ignore=left_out)
+    return copy
 
 
 @dataclass(frozen=True)
@@ -259,29 +297,31 @@ def written(cache: Path) -> set[str]:
         else set()
 
 
-def assert_resumes_onto_its_uninterrupted_run(prepared: Recorded | Called, root: Path) -> Path:
+def assert_resumes_onto_its_uninterrupted_run(prepared: Recorded | Called, root: Path, *,
+                                              pauses: bool = True) -> Path:
     """Resume equals the uninterrupted run, and a resumed run reuses its compiled programs (testing.md's
     contracts): `prepared`'s run uninterrupted, then paused at `PAUSE` over the programs the uninterrupted run
-    compiled, then resumed (`resumption`), each in a fresh process compiling into one persistent cache. The
-    run pauses before its end, and resumed ends at the uninterrupted run's step holding everything its final
-    checkpoint holds (`checkpointed`), bit for bit; and its process, to its end (its final validation and
-    checkpoint too), compiles no program the runs before it did not: it writes nothing to the cache
-    (`written`), and found programs there. A checkpoint that holds an average (`TrainState.ema`) restores it
-    from its difference to the weights, a program the save that wrote it compiles
-    (`dew.checkpoints._state_trees.decoded_ahead`): the run resumed a second time from the same pause, its own
-    copy of the paused run in a fresh process beside the first, is held alike, both against the cache the runs
-    before them left, and each ends where the uninterrupted run ends. The uninterrupted run's directory, which
-    a claim of `prepared`'s trained run reads after (a sampling's, `assert_samples_from_its_cached_programs`).
-    The resumed run's process starts beside the runs it resumes (`Recorded.process`), its imports run while
-    they train."""
-    whole_phase, paused_phase, resumed_phase = resumption(root)
+    compiled, then resumed (`resumption`), each in a fresh process compiling into one persistent cache; where
+    it `pauses` no run, resumed from the checkpoint the uninterrupted run kept at `PAUSE` (`kept_until`), the
+    save a step's cadence makes in place of a stop's. The run pauses before its end, and resumed ends at the
+    uninterrupted run's step holding everything its final checkpoint holds (`checkpointed`), bit for bit; and
+    its process, to its end (its final validation and checkpoint too), compiles no program the runs before it
+    did not: it writes nothing to the cache (`written`), and found programs there. A checkpoint that holds an
+    average (`TrainState.ema`) restores it from its difference to the weights, a program the save that wrote
+    it compiles (`dew.checkpoints._state_trees.decoded_ahead`): the run resumed a second time from the same
+    pause, its own copy of the paused run in a fresh process beside the first, is held alike, both against
+    the cache the runs before them left, and each ends where the uninterrupted run ends. The uninterrupted
+    run's directory, which a claim of `prepared`'s trained run reads after (a sampling's,
+    `assert_samples_from_its_cached_programs`). The resumed run's process starts beside the runs it resumes
+    (`Recorded.process`), its imports run while they train."""
+    whole_phase, paused_phase, resumed_phase = resumption(root, pauses=pauses)
     cache = Path(str(resumed_phase.cache))
     with contextlib.ExitStack() as processes:
         resumes = [(resumed_phase, processes.enter_context(prepared.process()))]
-        # Two processes of their own, one after the other: each its own run directory over one cache, the
-        # paused run reading the programs the uninterrupted one compiled.
+        # Processes of their own, one after the other: each its own run directory over one cache, the paused
+        # run reading the programs the uninterrupted one compiled.
         whole, _ = prepared.trained(whole_phase)
-        paused, _ = prepared.trained(paused_phase)
+        paused = prepared.trained(paused_phase)[0] if pauses else kept_until(whole, resumed_phase.name)
         end = Checkpoints(str(whole)).latest
         assert end is not None and 0 < Checkpoints(str(paused)).latest < end
         if Checkpoints(str(paused)).stored().get("ema") is not None:

@@ -18,7 +18,6 @@ from run_kinds import settled
 from scenario_contract import Phase, assert_steps_finite
 
 from dew import registry
-from dew.checkpoints import Checkpoints
 from dew.data import Memory
 from dew.distributed.placement import Layout, MeshSpec
 from dew.nn.kernels.generation import run_precision
@@ -144,7 +143,7 @@ def jepa_trained(cell: Mapping, root: str, phase: Mapping) -> dict[str, float]:
     tracker = RecordingTracker()
     trainer = Trainer(objective, optax.adam(1e-3), key=jax.random.key(0), mesh=MeshSpec(fsdp=cell["devices"]),
                       advanced=TrainerAdvanced(layout=Layout(min_shard=256), data_resume=ran.data_resume),
-                      tracker=tracker, checkpoints=Checkpoints(str(Path(root) / "runs" / ran.name)))
+                      tracker=tracker, checkpoints=ran.checkpoints(Path(root)))
     # The state a fresh run starts from, pure (`Trainer.initial_state`): read before the run, it moves
     # nothing of it. Compiled past the persistent cache (`uncached`), as is the encoding below: a program
     # either wrote there is none the run compiled, and the resumed run's process would read it uncounted
@@ -152,7 +151,7 @@ def jepa_trained(cell: Mapping, root: str, phase: Mapping) -> dict[str, float]:
     start = probed(lambda: jax.tree.map(np.asarray, trainer.initial_state().ema)) if ran.whole else None
     with run_precision(numerics_of(cell["precision"])):
         state = trainer.fit(rows.read(cell["read"]).batch(8), steps=STEPS, log_every=1, stop=ran.stop,
-                            resume=ran.resume)
+                            resume=ran.resume, **ran.cadence)
     assert_steps_finite(tracker.scalars, "JEPA")
     counts = compilation_cache_counts()
     if start is None:
@@ -193,16 +192,16 @@ def quantized_trained(cell: Mapping, root: str, phase: Mapping) -> dict[str, flo
     from dew.objectives.lm import LMObjective
     from dew.telemetry.instrumentation import compilation_cache_counts
 
-    phase = Phase(**phase)
-    phase.entered()
+    ran = Phase(**phase)
+    ran.entered()
     source = quantized_loaded(cell["format"], Path(root))
     tracker = RecordingTracker()
     trainer = Trainer(LMObjective(source.model, 8, variables=jax.device_get(source.variables)),
                       optax.adam(1e-3), key=jax.random.key(0), tracker=tracker,
-                      advanced=TrainerAdvanced(data_resume=phase.data_resume),
-                      checkpoints=Checkpoints(str(Path(root) / "runs" / phase.name)))
+                      advanced=TrainerAdvanced(data_resume=ran.data_resume),
+                      checkpoints=ran.checkpoints(Path(root)))
     rows = np.random.default_rng(1).integers(3, 30, (8, 9)).astype(np.int32)
-    trainer.fit(Memory([{"text": row} for row in rows]).batch(8), steps=STEPS, log_every=1, stop=phase.stop,
-                resume=phase.resume)
+    trainer.fit(Memory([{"text": row} for row in rows]).batch(8), steps=STEPS, log_every=1, stop=ran.stop,
+                resume=ran.resume, **ran.cadence)
     assert_steps_finite(tracker.scalars, f"a {cell['format']} checkpoint")
     return compilation_cache_counts()
