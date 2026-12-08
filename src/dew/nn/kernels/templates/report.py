@@ -16,6 +16,7 @@ import functools
 import hashlib
 import json
 import logging
+import operator
 import re
 import threading
 from collections.abc import Callable, Hashable, Iterable, Iterator, Mapping, Sequence
@@ -46,6 +47,7 @@ from dew.nn.kernels.templates.assembled import (
 
 if TYPE_CHECKING:
     import tokamax
+    from jax.extend import core as jax_core
 
     from dew.nn.kernels.lowered import KernelCall
     from dew.nn.kernels.templates.resources import RegisterModel
@@ -102,6 +104,8 @@ class _Pending:
     digest: str | None = None
     reverse: bool = False
     provenance: Callable[[], frozenset[str] | None] = lambda: None
+    identified: str | None = None
+    """Its identity once asked (`_identity_of`), held for the launch's other askers."""
 
 
 _TRACING: contextvars.ContextVar[_Pending | None] = contextvars.ContextVar("tracing_launch", default=None)
@@ -124,28 +128,29 @@ def naming() -> Iterator[list[tuple[str | None, "RegisterModel | None", str | No
 
 @contextlib.contextmanager
 def replayed() -> Iterator[None]:
-    """Within the block, no launch traces: the state a held trace is kept under (`tuning.lowered_once`),
-    which reads the launch tracing it only as it names its kernels and carries the launch on their calls:
-    its key holds the launch (`launch_metadata`), so a held trace is the launch's own, its names replayed as
-    it is bound (`renamed`)."""
+    """Within the block, no launch traces and none is judged: the state a held trace is kept under
+    (`tuning.lowered_once`), which reads the launch tracing it only as it names its kernels and carries the
+    launch on their calls: its key holds the launch (`launch_identity`), so a held trace is the launch's own,
+    its names replayed as it is bound (`renamed`). A judge (`judging`) steps a launch's derivation, whose
+    config the held trace's key holds already: a compile gate's run of a case, judged anew, takes the traces
+    its earlier runs held (each run's judge apart, none was taken past its run)."""
     tracing, form, naming = _TRACING.set(None), _FORM.set(((), None)), _NAMING.set(None)
     try:
-        yield
+        with _cache.KERNEL_JUDGED(None):
+            yield
     finally:
         _NAMING.reset(naming)
         _FORM.reset(form)
         _TRACING.reset(tracing)
 
 
-def renamed(names: Sequence[tuple[str | None, "RegisterModel | None", str | None]]) -> None:
+def renamed(names: Sequence[tuple[str | None, "RegisterModel | None", str | None]]) -> tuple | None:
     """The kernels a held trace named (`naming`) named again for the launch tracing now, each registered on
-    it as `named` registers a kernel traced afresh: each takes the name it took, as its trace's key holds what
-    its launch was given (`tuning.lowered_once`); one that takes another is refused, its name no digest of
-    what its body read."""
-    for name, model, took in names:
-        if (now := named(name, model=model)) != took:
-            raise ValueError(f"a held kernel named {took} is named {now} for the launch tracing now: its "
-                             "name reads what its launch was not given (`KernelOp.emitted`, `lowered_once`)")
+    it as `named` registers a kernel traced afresh; None where each takes the name it took, else their names
+    now: a kernel taking another reads what the trace's key leaves out (a nested launch's part of its config,
+    `tuning.lowered_once`), so the trace is no body of this launch's."""
+    now = tuple(named(name, model=model) for name, model, _ in names)
+    return None if now == tuple(took for _, _, took in names) else now
 
 
 _FORM: contextvars.ContextVar[tuple[Hashable, Hashable]] = contextvars.ContextVar("kernel_form",
@@ -417,6 +422,57 @@ def named_here(name: str) -> bool:
         return digest is not None and digest in _LAUNCHES
 
 
+def _identity_of(pending: _Pending) -> str:
+    """`pending`'s identity (`_identity`), evaluated once a launch."""
+    if pending.identified is None:
+        pending.identified = pending.identity()
+    return pending.identified
+
+
+def launch_identity() -> bytes:
+    """The launch tracing (`launching`) but its config: its identity and mode, as its digest reads them
+    (`launch_digest`). A held trace of it is kept by this beside the part of its config its kernels read
+    (`tuning.lowered_once`), so launches of configs alike in that part share it; none where no launch
+    traces."""
+    pending = _TRACING.get()
+    if pending is None:
+        return b""
+    return _digest(f"{_identity_of(pending)}{'|reverse' if pending.reverse else ''}").encode()
+
+
+def recalled(jaxpr: "jax_core.Jaxpr", caller: bytes, launched: bytes) -> "jax_core.Jaxpr":
+    """`jaxpr`, a held trace a launch of digest `caller` made (`launch_metadata`), its Mosaic GPU calls
+    carrying the launch `launched` instead (`plgpu.CompilerParams.metadata`, which their binaries name their
+    launch by, `Binary.caller`): a held trace bound for another launch whose kernels read alike (`renamed`),
+    so a kernel of it refused refuses that launch; itself where they are one launch. Its calls within a
+    call's or a loop's program are recalled too; a kernel's own body holds no call."""
+    from jax.experimental.pallas import mosaic_gpu as plgpu
+
+    from dew.nn import programs
+
+    if caller == launched:
+        return jaxpr
+
+    # Each program and call rebuilt only where a call within it is recalled (`programs.with_bodies`), so the
+    # rest stay the held trace's own.
+    def equation(eqn):
+        compiler = eqn.params.get("compiler_params")
+        if isinstance(compiler, plgpu.CompilerParams):
+            if compiler.metadata != caller:
+                return eqn
+            return eqn.replace(params={**eqn.params,
+                                       "compiler_params": dataclasses.replace(compiler, metadata=launched)})
+        params = programs.with_bodies(eqn.params, program)
+        same = all(params[name] is value for name, value in eqn.params.items())
+        return eqn if same else programs.with_bodies_of(eqn, params)
+
+    def program(inner):
+        eqns = [equation(eqn) for eqn in inner.eqns]
+        return inner if all(map(operator.is_, eqns, inner.eqns)) else programs.with_equations(inner, eqns)
+
+    return program(jaxpr)
+
+
 def launch_metadata() -> bytes:
     """The launch tracing (`launching`) as its kernels' calls carry it beside their names (`named`): its
     digest, a Mosaic GPU call's caller metadata (`plgpu.CompilerParams.metadata`, kept in its compiled call's
@@ -458,7 +514,7 @@ def launch_digest() -> str | None:
     if pending is None:
         return None
     if pending.digest is None:
-        identity = pending.identity()
+        identity = _identity_of(pending)
         digest = _launched(identity, pending.config, pending.reverse)
         with _GUARD:
             _LAUNCHES.setdefault(digest, Launch(identity, pending.op, pending.config, pending.padded(),

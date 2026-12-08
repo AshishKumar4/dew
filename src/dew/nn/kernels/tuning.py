@@ -1121,19 +1121,24 @@ class _Held:
     jaxpr: jax_core.Jaxpr
     outputs: _Structure
     named: tuple
+    caller: bytes = b""
+    called: collections.OrderedDict[bytes, Held[Callable]] = dataclasses.field(
+        default_factory=collections.OrderedDict)
 
-    @functools.cached_property
-    def bound(self) -> Callable:
-        """One jit of the held trace, which a model's layers' calls share: its key holds its launch, so its
-        kernels' calls carry the launch they are bound for as they were traced. The trace's own, so a trace
-        its holder lets go of releases its jit with it."""
-        (outputs,) = self.outputs
-        run = jax_core.jaxpr_as_fun(self.jaxpr)
-        return owned_program(lambda *operands: jax.tree.unflatten(outputs, run(*operands)))
+    def bound(self, launched: bytes) -> Callable:
+        """Its jit for the launch `launched`, its kernels' calls carrying it (`report.recalled`); those of the
+        `LAUNCHES_BOUND` launches that took it last kept (`_cache.holding`)."""
+        def made() -> Callable:
+            (outputs,) = self.outputs
+            run = jax_core.jaxpr_as_fun(report.recalled(self.jaxpr, self.caller, launched))
+            return owned_program(lambda *xs: jax.tree.unflatten(outputs, run(*xs)))
+
+        return _cache.holding(self.called, launched, made, LAUNCHES_BOUND)
 
 
-LAUNCHES_HELD = 4096
-"""The traces `lowered_once` holds a launch, the least recently taken dropped past it."""
+LAUNCHES_HELD, LAUNCHES_BOUND = 4096, 8
+"""The traces `lowered_once` holds a launch, and the launches' jits each binds (a config's rungs taking it),
+the least recently taken dropped past them."""
 
 
 def lowered_once(static: tuple[str, ...], *, configured: tuple[str, ...] = (), at: str | None = None,
@@ -1142,10 +1147,9 @@ def lowered_once(static: tuple[str, ...], *, configured: tuple[str, ...] = (), a
     """A kernel launch jitted with the arguments its signature names among `static` static: JAX keys its
     program on them and on its operands' shapes and dtypes, so each configuration is traced and lowered
     once however many layers, passes and recomputations call it, and no operand is held (a model's layers'
-    identical kernels were each lowered again: a 9B step lowered 880 RMS norm calls for 15 programs, row
-    2440). The launch tracing it is a static too (`report.launch_digest`): its kernels' names carry it, so
-    two launches whose statics meet (a GEMM's 4089 and 4096 rows, padded alike) trace apart, each kernel
-    named for its own, and a spill refuses the launch that compiled it (row 2941). A call whose static
+    identical kernels were each lowered again, row 2440). The launch tracing it keys it too, by its identity
+    (`report.launch_identity`): two launches whose statics meet (a GEMM's 4089 and 4096 rows, padded alike)
+    trace apart, and a spill refuses the launch that compiled it (row 2941). A call whose static
     arguments reach a function closing over values (`holdable`), or one `unless` names (a plan tracing
     every call), runs the launch itself: jit's cache would keep the closure, and any array it reaches,
     alive. Its kernels are of the form all its static arguments state but the `configured` ones, those the
@@ -1156,19 +1160,14 @@ def lowered_once(static: tuple[str, ...], *, configured: tuple[str, ...] = (), a
     emitted at, a level of the launch's (a training call's tiles or its forward's), whose part each kernel's
     name reads (`report.forming`'s `at`).
 
-    A launch's trace is held under all it is given and the launch tracing it: its static arguments, its
-    operands' types, the trace state (`options.trace_context`, the launch apart, `report.replayed`) and
-    the launch (`report.launch_metadata`), whose identity and config its kernels' names read
-    (`report.named`), taken where each fact it read answers as it did (`_cache.holding`, made again
-    where one answers otherwise; `LAUNCHES_HELD` of them): a launch given the same traces once however many
-    layers and passes call it, each call binding the trace its launch made, its kernels' calls carrying
-    that launch as they were traced
-    (`mosaic.compiler_params`) and named for it again (`report.renamed`). The `configured` statics are
-    given narrowed to what the kernels the launch builds read of them (`kernels`, the names a launch's
-    builder takes, each config's `at`): a producer's raise leaves every other launch of a config given
-    what it was, its trace held (a ladder's rungs traced each of a launch's kernels again, 114 traces of
-    20 kernels for a 4B decoder's step, FS-EST-REPEATS). A launch naming a kernel it does not say it
-    builds is refused, as it was given none of that kernel's config."""
+    A launch's trace is held under its static arguments, its operands' types, the trace state
+    (`options.trace_context`, as `report.replayed` reads it) and the launch's identity, taken where each fact
+    it read answers as it did (`_cache.holding`; `LAUNCHES_HELD` of them): each call binds it, its kernels
+    named for its launch (`report.renamed`) and their calls carrying it (`_Held.bound`). The `configured`
+    statics are given narrowed to what the kernels the launch builds read of them (`kernels`, each config's
+    `at`): another kernel's residents or a producer's raise leaves a launch given what it was, its trace
+    held (a ladder's rungs traced each of a launch's kernels again). A launch naming a kernel it does not
+    say it builds is refused, as it was given none of its config."""
     def decorate(launch: Callable) -> Callable:
         signature = inspect.signature(launch)
         names = tuple(name for name in static if name in signature.parameters)
@@ -1197,10 +1196,9 @@ def lowered_once(static: tuple[str, ...], *, configured: tuple[str, ...] = (), a
                                                      if name not in statics})
                 with report.replayed():
                     state = options.trace_context()
-                # Its kernels' names read the launch tracing it (`report.named`: its identity and the part
-                # of its config each emission reads), so a trace is held for that launch.
-                metadata = report.launch_metadata()
-                key = (tuple(statics.items()), operands, tuple(map(jax.typeof, leaves)), state, metadata)
+                # Its statics its config's part: a launch apart in another kernel's alone takes it, rebound.
+                metadata, identity = report.launch_metadata(), report.launch_identity()
+                key = (tuple(statics.items()), operands, tuple(map(jax.typeof, leaves)), state, identity)
                 made = []
 
                 def making() -> _Held | None:
@@ -1220,16 +1218,16 @@ def lowered_once(static: tuple[str, ...], *, configured: tuple[str, ...] = (), a
                         # program takes ahead of them: no function of its key, so none is held and each call
                         # runs the launch itself, as a static that may reach an array does.
                         return None
-                    made.append(_Held(program.jaxpr, (jax.tree.structure(program.out_info),), tuple(named)))
+                    made.append(_Held(program.jaxpr, (jax.tree.structure(program.out_info),), tuple(named),
+                                      metadata))
                     return made[-1]
 
                 found = _cache.holding(held, key, making, LAUNCHES_HELD)
-                if found is None:
-                    return calling(given)
-                if not made:
-                    # A held trace taken: its kernels named for this launch again.
-                    report.renamed(found.named)
-                return found.bound(*leaves)
+                # A held trace taken whose kernels this launch names otherwise read what its key leaves out
+                # (a nested launch's part): this launch's own, held beside it by those names.
+                if found is not None and not made and (now := report.renamed(found.named)) is not None:
+                    found = _cache.holding(held, (key, now), making, LAUNCHES_HELD)
+                return calling(given) if found is None else found.bound(metadata)(*leaves)
 
         return called
 

@@ -65,6 +65,7 @@ from test_recurrence_chunk import (
     unit,
 )
 
+from dew.nn import programs
 from dew.nn.kda import KimiDeltaAttention
 from dew.nn.kernels import generation, recurrence, recurrence_chunk, targets
 from dew.nn.kernels.recurrence_chunk import Chunk, chunk, chunk_rounding, fast_rounding, simple_gla
@@ -845,6 +846,54 @@ def test_two_launches_whose_padded_lengths_meet_name_their_own_kernels():
             named.setdefault(call.name, set()).add(call.launched)
     assert named and None not in set().union(*named.values())
     assert all(len(found) == 2 for found in named.values()), named
+
+
+@lowers('sm90')
+def test_two_launches_apart_only_where_neither_builds_trace_once_each_naming_its_own():
+    """The 27B gated delta net's forward launched twice in one program on an H100, at its derived forward's
+    tiles and at those tiles holding a backward kernel neither launch builds to one program (a step-down's
+    cap, `Residents`): each launch is given its kernels' part alike (`Tiles.at`), so the second takes the
+    first's held trace (`tuning.lowered_once`), each kernel's two calls one body, and each launch's kernels
+    still carry its own launch's digest, a spill of one refusing its own config. Held by the whole config,
+    the second traced again: a gate's compile past a step-down traced each of its program's launches
+    again."""
+    target = 'sm90'
+    facts = generation.gpu_target(target)
+    family = template.bundle(facts)
+    operands = resource_operands('qwen3.5-27b-gdn', jnp.bfloat16, 1, 4096)
+    with generation.assumed(facts):
+        bound = template.MOSAIC.bind(*operands, None, max_segments=None, bound=1.0)
+        tiles = _ran(template.MOSAIC.variants(bound)[0], training=False)
+    capped = dataclasses.replace(tiles, residents=tiles.residents.held({'recurrence_key_scores_back': 1}))
+
+    def both(*flat):
+        outputs = []
+        for config in (tiles, capped):
+            with report.launching(template.MOSAIC, bound, config):
+                outputs.append(chunk_forward.forward(*flat, tiles=config, starts=None, max_segments=None,
+                                                     family=family))
+        return outputs
+
+    with generation.assumed(facts):
+        traced = jax.jit(both).trace(*operands)
+
+    def kernels(jaxpr):
+        # Each Mosaic GPU kernel's call (`plgpu.kernel`'s core map), none within a kernel's body.
+        for equation in jaxpr.eqns:
+            if programs.opaque(equation):
+                yield equation
+            for body in programs.bodies(equation):
+                yield from kernels(body)
+
+    calls: dict[str, list] = {}
+    for equation in kernels(traced.jaxpr.jaxpr):
+        (mesh,) = equation.params['meshes']
+        calls.setdefault(mesh.kernel_name, []).append(
+            (equation.params['jaxprs'], equation.params['compiler_params'].metadata))
+    # Each kernel's two calls one body (a trace held, the second launch's taken), each its launch's own.
+    assert calls and all(len(each) == 2 for each in calls.values()), calls
+    assert all(first is second for (first, _), (second, _) in calls.values()), sorted(calls)
+    assert all(one != other for (_, one), (_, other) in calls.values()), calls
 
 
 @pytest.mark.parametrize('kernel', ['recurrence_alone_output', 'recurrence_states', 'recurrence_reverse'],
