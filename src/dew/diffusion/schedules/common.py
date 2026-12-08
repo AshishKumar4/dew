@@ -12,6 +12,7 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 
+from dew.nn.division import divided_exactly
 from dew.nn.precision import at_least_fp32
 
 
@@ -128,7 +129,8 @@ class NoiseScheduler(ByValue, ABC):
 
     def snr(self, t) -> jax.Array:
         alpha, sigma = self.rates(t)
-        return (alpha / sigma) ** 2
+        # Rounded to nearest on a CUDA GPU too, as a weight read off it is (`divided_exactly`, row 15448).
+        return divided_exactly(alpha, sigma) ** 2
 
 
 class ContinuousNoiseScheduler(NoiseScheduler):

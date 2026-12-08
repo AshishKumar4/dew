@@ -46,6 +46,7 @@ from dew.batch import Variables
 from dew.diffusion.process import Denoiser
 from dew.diffusion.schedules import expand
 from dew.nn.derivatives import contracted, surrogate
+from dew.nn.division import divided_exactly
 from dew.nn.precision import at_least_fp32, compensated_add, power2, summed_pairs, two_product
 from dew.sampling.solvers.common import given
 
@@ -348,11 +349,13 @@ def _projected_components(direction, output):
     denominator, denominator_lo = summed(conditioned, conditioned)
     denominator_lo = jnp.where(denominator < floor, 0.0, denominator_lo)
     denominator = jnp.maximum(denominator, floor)
-    quotient = numerator / denominator
+    # Each quotient rounded to nearest, as the reference's float64 projection rounds its own on a CUDA GPU
+    # too (`divided_exactly`, row 15448).
+    quotient = divided_exactly(numerator, denominator)
     product, product_lo = two_product(quotient, denominator)
     residual, residual_lo = compensated_add(
         (numerator, numerator_lo), (-product, -product_lo - quotient * denominator_lo))
-    correction = (residual + residual_lo) / denominator
+    correction = divided_exactly(residual + residual_lo, denominator)
     parallel, parallel_lo = two_product(quotient, conditioned)
     parallel_lo = parallel_lo + correction * conditioned
     orthogonal, orthogonal_lo = compensated_add((vector, jnp.zeros_like(vector)), (-parallel, -parallel_lo))
@@ -383,11 +386,29 @@ def _row_scaled(vector: jax.Array) -> tuple[jax.Array, jax.Array]:
 def _clipped(vector: jax.Array, threshold: float) -> jax.Array:
     """`vector` with each row's L2 norm over every axis but the first clipped at `threshold`. The norm is
     formed over the row `_row_scaled` and the clip's factor against the threshold scaled alike, so a
-    finite row whose norm passes the dtype's largest is still clipped to its threshold."""
+    finite row whose norm passes the dtype's largest is still clipped to its threshold. The norm is its
+    sum of squares' square root rounded to nearest (`_root`), and it reaches the division through a barrier:
+    XLA takes a quotient by a square root as a product with its reciprocal square root, which a GPU rounds
+    approximately, and that rewrite would drop the exact division."""
     scaled, exponent = _row_scaled(vector)
-    norm = jnp.sqrt(jnp.sum(jnp.square(scaled), axis=tuple(range(1, vector.ndim)), keepdims=True))
+    norm = lax.optimization_barrier(
+        _root(jnp.sum(jnp.square(scaled), axis=tuple(range(1, vector.ndim)), keepdims=True)))
     limit = power2(jnp.asarray(threshold, vector.dtype), -exponent)
-    return vector * jnp.minimum(1.0, limit / norm)
+    return vector * jnp.minimum(1.0, divided_exactly(limit, norm))
+
+
+def _root(value: jax.Array) -> jax.Array:
+    """`value`'s square root rounded to the nearest float of its dtype, as a CPU takes it. A CUDA GPU's
+    fp32 square root, as XLA emits it, is approximate (`sqrt.approx.f32`), so there it is taken in
+    float64, which every CUDA GPU roots as IEEE does, then rounded once into the dtype: two roundings of a
+    square root give the one rounding where the wider format holds at least 2p + 2 bits of the narrower's p
+    (53 >= 2 x 24 + 2). Every other platform roots in the dtype."""
+
+    def wide(value: jax.Array) -> jax.Array:
+        with jax.enable_x64(new_val=True):
+            return jnp.sqrt(value.astype(jnp.float64)).astype(value.dtype)
+
+    return lax.platform_dependent(value, cuda=wide, default=jnp.sqrt)
 
 
 @struct.dataclass
