@@ -657,19 +657,23 @@ def test_any_einsum_at_the_bf16_algorithm_multiplies_bf16_operands(subscripts, s
 
 
 def the_gpu_divides_fp32_to_the_nearest_float():
-    """`import dew` has XLA:GPU divide fp32 to the nearest float
-    (`dew._devices.divide_exactly`): over 2^20 quotients of operands
-    from 1e-4 to 10 apart, each is the float64 quotient rounded to fp32, as a
-    CPU's and the references' are. XLA's own `div.full` left 28% of them off
-    by up to 2 ulps on an H100."""
+    """A division a program asks the GPU to round to nearest (`dew.nn.division.divided_exactly`) on XLA:GPU:
+    over 2^20 quotients of operands from 1e-4 to 10 apart, each is the float64 quotient rounded to fp32, as
+    a CPU's and the references' are, where the same program's plain division (XLA's own `div.full`, up to 2
+    ulps off) leaves some off: the program compiles with fp32 division rounded to nearest alone."""
     from reference_error import ahead_arm
+
+    from dew.nn.division import divided_exactly
+    from dew.nn.kernels.options import owned_program
 
     rng = np.random.default_rng(0)
     numerator, denominator = (rng.uniform(1e-4, 10, 1 << 20).astype(np.float32) for _ in range(2))
-    # A program with no check-1 site, prepared as an arm is in a GPU tier part (`ahead_arm`).
-    quotient = np.asarray(ahead_arm(jax.jit(jnp.divide), "the GPU's fp32 division")(numerator, denominator))
+    # Programs with no check-1 site, prepared as an arm is in a GPU tier part (`ahead_arm`).
+    exact = ahead_arm(owned_program(divided_exactly), "the GPU's fp32 division, rounded to nearest")
+    plain = ahead_arm(owned_program(jnp.divide), "the GPU's fp32 division, its own")
     nearest = (numerator.astype(np.float64) / denominator.astype(np.float64)).astype(np.float32)
-    np.testing.assert_array_equal(quotient, nearest)
+    np.testing.assert_array_equal(np.asarray(exact(numerator, denominator)), nearest)
+    assert (np.asarray(plain(numerator, denominator)) != nearest).any()
 
 
 def division_edges() -> tuple[np.ndarray, np.ndarray]:
@@ -810,7 +814,7 @@ def test_a_division_asked_to_round_to_nearest_is_stated_through_every_transforma
 EXACTLY_DIVIDED_COMPILES = """
 import json, pathlib, sys
 import jax
-# The backend opened before Dew is imported, so its import names no backend option (`divide_exactly`).
+# The backend opened before Dew is imported, as a run's may be.
 jax.devices()
 import jax.numpy as jnp
 from kernel_compile import lowered_for
@@ -873,8 +877,8 @@ def test_a_division_asked_to_round_to_nearest_differentiates_as_jax_s_own_divisi
 
 
 APPROXIMATE = "--xla_backend_extra_options=-nvptx-prec-divf32=1"
-"""XLA:GPU's own fp32 division, approximate (`div.full`), which a run naming its backend options keeps
-(`dew._devices.divide_exactly`)."""
+"""XLA:GPU's own fp32 division, approximate (`div.full`), named: a run naming the backend option keeps it
+for every program, one asking exact division among them (`compiling.targeted`)."""
 
 
 APPROXIMATELY = ", on an approximate divider"
