@@ -109,6 +109,7 @@ __all__ = [
     "float32_einsum",
     "float32_matmul",
     "float64_sum",
+    "float64_summed",
     "fp32_result_dot_general",
     "head_dot_general",
     "head_product",
@@ -781,6 +782,16 @@ def widened_reduction(reduction: Callable[..., Sequence[jax.Array]],
 
     return tuple(jax.lax.platform_dependent(*operands, cpu=wide, default=lambda *operands: tuple(
         reduction(*operands))))
+
+
+def float64_summed(product: Callable[..., jax.Array], *operands) -> jax.Array:
+    """`product(*operands)`, a sum of products (a dot, an einsum, a matmul), as `accumulated` takes it under
+    Dew's wide CPU arithmetic in every process: a CPU sums its float32 products in float64 and rounds the sum
+    once, its derivatives the same sums (`_summed_wide`); every accelerator, a wider product and one whose
+    library states its own backward take the plain product. For a product whose float32 sum a CPU must not
+    leave to XLA:CPU's order, whose rounding varies with its instruction set (`recurrence_algebra.portable`:
+    the portable math's state and readout products)."""
+    return _summed_wide(product, None, *operands)
 
 
 def accumulated(product: Callable[..., jax.Array], *operands,
