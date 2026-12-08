@@ -861,6 +861,71 @@ def test_a_cuda_program_dividing_exactly_compiles_with_fp32_division_rounded_to_
                      "plainly": ["-held=1", ["div.full.f32"]]}, found
 
 
+ROUNDED_SITES_COMPILE = """
+import json, pathlib, re, sys
+import jax
+jax.devices()
+import jax.numpy as jnp
+import numpy as np
+from kernel_compile import lowered_for
+from dew.diffusion import EpsilonPredictionTransform, MinSNR, Process
+from dew.diffusion.schedules import DiscreteNoiseScheduler
+from dew.nn.division import divided_exactly
+from dew.nn.kernels.templates import compiling
+from dew.sampling.guidance import _clipped, _projected_components
+
+process = Process(DiscreteNoiseScheduler(np.linspace(1e-4, 0.02, 1000)), EpsilonPredictionTransform(),
+                  weighting=MinSNR(5.0))
+
+def apg_projection(direction, output):
+    return _projected_components(direction, output)
+
+def apg_clip(vector):
+    return _clipped(vector, 1.0)
+
+def min_snr_weight(t):
+    return process.weight(t)
+
+def schedule_snr(t):
+    return process.schedule.snr(t)
+
+def divided_gradient(x, y):
+    return jax.grad(lambda x, y: divided_exactly(x, y).sum(), argnums=(0, 1))(x, y)
+
+image = jax.ShapeDtypeStruct((2, 4, 8, 8), jnp.float32)
+steps = jax.ShapeDtypeStruct((16,), jnp.int32)
+rows = jax.ShapeDtypeStruct((8, 128), jnp.float32)
+sites = {apg_projection: (image, image), apg_clip: (image,), min_snr_weight: (steps,),
+         schedule_snr: (steps,), divided_gradient: (rows, rows)}
+dumped = pathlib.Path(sys.argv[1])
+found = {}
+for site, specs in sites.items():
+    compiling.xla_compiled(lowered_for(site, specs, "sm90"), None)
+    ptx = "".join(path.read_text() for path in dumped.rglob("*.ptx") if f"jit_{site.__name__}" in path.name)
+    found[site.__name__] = sorted(set(re.findall(r"\\b(?:div|rcp)\\.[a-z.]*f32\\b", ptx)))
+print(json.dumps(found))
+"""
+"""Each site whose division Dew asks the GPU to round to nearest, compiled for a compile-only H100, by the
+instructions its PTX divides fp32 or takes an fp32 reciprocal with."""
+
+
+def test_each_division_dew_rounds_to_nearest_compiles_so_in_its_own_program(tmp_path):
+    """Each division Dew's numerics ask the GPU to round to nearest (`divided_exactly`): APG's projection and
+    clip (`sampling.guidance`), min-SNR's weight and the schedule's SNR it reads (`diffusion`), and a
+    division's own gradient, compiled for a compile-only H100 in a process whose import of Dew names no
+    backend option: each program's PTX divides fp32 and takes fp32 reciprocals rounded to nearest alone
+    (`div.rn.f32`, `rcp.rn.f32`), as every division did under the process flag those sites leaned on, so
+    the flag's removal leaves their rounding as it was. The clip divides nothing: XLA takes its quotient by
+    a square root as a product by a reciprocal square root, which no division option reaches."""
+    from process_support import fresh
+
+    dumped = tmp_path / "dumped"
+    found = fresh(ROUNDED_SITES_COMPILE, str(dumped), cache_dir=tmp_path / "cache",
+                  flags=f"--xla_dump_to={dumped} --xla_dump_emitter_re=ptx")
+    assert found == {"apg_projection": ["div.rn.f32"], "apg_clip": [], "min_snr_weight": ["div.rn.f32"],
+                     "schedule_snr": ["div.rn.f32"], "divided_gradient": ["div.rn.f32", "rcp.rn.f32"]}, found
+
+
 def test_a_division_asked_to_round_to_nearest_differentiates_as_jax_s_own_division():
     """A division asked to round to nearest (`divided_exactly`) takes JAX's own division's tangent, `(dn - q
     dd) / d`, one division both tangents share: at 2^-126 over 2^-126 with tangents of 8 each its tangent
