@@ -321,19 +321,21 @@ def _gelu_tanh(power: int):
 def _activations():
     """Each entrywise function of an up projection's fp32 sums before its bf16 convert, and whether a GH200
     receipt timed it fused faster (`grouped_cells.EPILOGUED_FORMS_GH200`): GELU's tanh form, ReLU squared and
-    Dew's logistic's arithmetic (`precision.logistic_value`) as the receipts wrote them, ReLU squared as Dew's
-    activations compute it too (`activations.relu2`); no receipt's GELU at a fifth power, its exponent alone
-    apart, or SiLU, which ran behind."""
+    Dew's logistic's arithmetic (`precision.logistic_value`) as the receipts wrote them, ReLU squared and the
+    logistic as Dew's activations compute them too (`activations.relu2`, `activations.logistic`, its span
+    joining the epilogue as its arithmetic); no receipt's GELU at a fifth power, its exponent alone apart, or
+    SiLU, which ran behind."""
     from dew.nn import activations, precision
 
     return {"gelu tanh": (_gelu_tanh(3), True), "gelu at a fifth power": (_gelu_tanh(5), False),
             "relu squared": (lambda acc: jnp.square(jnp.maximum(acc, 0.0)), True),
             "dew's relu2": (activations.relu2, True), "logistic": (precision.logistic_value, True),
+            "dew's logistic": (activations.logistic, True),
             "silu": (activations.silu, False)}
 
 
 @pytest.mark.parametrize("name", ["gelu tanh", "gelu at a fifth power", "relu squared", "dew's relu2",
-                                  "logistic", "silu"])
+                                  "logistic", "dew's logistic", "silu"])
 def test_a_fused_ups_entrywise_epilogue_runs_the_template_where_its_receipt_timed_it(name):
     """Qwen3.5-4B's MLP up on a GH200 at 12,288 rows, an entrywise function then a bf16 convert written after
     its product (`fused_gemm.fused`): where the epilogue the fused call states is one a receipt declared
