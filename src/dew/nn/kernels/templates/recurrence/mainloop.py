@@ -487,7 +487,7 @@ class Call:
     one, `write_bound`). An own pair's decay may then fold into its key before the row's product
     (`recurrence_algebra.decayed_key`, `key_diagonal_bands`), all it loses below normal in the exact product
     too, as fla's token-parallel diagonal folds it (row 7299); a row of 2^100 against a key of 2^-100
-    across a decay of 2^-60 lost its term so (#3703 review). Else the row times the key first; the
+    across a decay of 2^-60 lost its term so. Else the row times the key first; the
     backward's terms keep theirs either way, a gradient's strip unbounded against a key's decayed product."""
     decay_bound: float | None = None
     """The least log decay a token its layer proves (`recurrence.Hooks.decay_bound`), None where it proves

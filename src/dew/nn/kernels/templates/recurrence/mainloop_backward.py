@@ -1501,7 +1501,7 @@ def _query_key(q, k, corrected, do, dv, h, dh, ds, hi, lo, taken, beta, call: Ca
                 _memory_traced(call, issue, functools.partial(column_tile, call, slots, width=vb), blocks,
                                memory_ref.at[split * key_blocks + c, h, pl.ds(n * call.block, call.block)],
                                memory_scale=load_scale)
-            family.store_wait(0)  # by design: Mosaic GPU waits on no copy at its exit (numerics review 10-26)
+            family.store_wait(0)  # by design: Mosaic GPU waits on no copy at its exit
             return carry, accumulators
 
         # Without the delta rule the scores' products the first step's alone.
