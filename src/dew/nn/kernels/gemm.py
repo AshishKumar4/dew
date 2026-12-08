@@ -639,7 +639,7 @@ def word_packed(op: selection.Op[WordPackedCase], launch: grouped_quantized.Mosa
         return jax.tree.unflatten(structure, [words, second])
 
     bound = launch.bind(jax.ShapeDtypeStruct(lhs.shape, jnp.bfloat16), bank(grouped_spec(words), second),
-                        jax.ShapeDtypeStruct(sizes.shape, sizes.dtype), (), (), None, None, None,
+                        *_abstract(sizes), (), (), None, None, None,
                         out_dtype="float32", trans_rhs=False, interpret=interpret_on_cpu, dense=dense,
                         exact_sums=False)
     with xla_products.interpreted_context(interpret_on_cpu):
