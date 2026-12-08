@@ -130,7 +130,6 @@ LOGITS = 1e-4
 sum in different orders, and that noise grows with the logits. Absolute,
 the same bound fails the untrained qwen3_next fixture (1.18e-4 at max
 |logit| 6.4) with identical code on either side of an unrelated change."""
-MOVEMENT = 1e-4
 # The families whose checkpoint names one tensor per expert, which the load
 # stacks and the export slices back apart, one of each naming. Llama 4 fuses
 # its experts instead and is covered by every other case here.
@@ -327,10 +326,11 @@ def test_a_rotated_expert_index_writes_a_model_that_disagrees(indexed, tmp_path)
 
     assert set(load_shards(export)) == set(trip.source_tensors), (
         "the rotation changed the tensor table, so the difference below is not numerical")
-    theirs = tool.logits(again, again.variables, trip.ids)
-    difference = float(np.max(np.abs(theirs - trip.ours)))
-    scale = float(np.max(np.abs(trip.ours)))
-    assert difference > LOGITS * scale, f"rotating {len(bindings)} experts moved the logits {difference:.3e}"
+    # The unrotated export's reload, read alike: an export that ignored the rotation would leave the two the
+    # same program over the same weights, bit for bit.
+    assert not np.array_equal(tool.logits(again, again.variables, trip.ids),
+                              tool.logits(trip.reloaded, trip.reloaded.variables, trip.ids)), (
+        f"rotating {len(bindings)} experts left the logits as they were")
 
 
 @pytest.mark.shared_setup("models", by=r"[a-z0-9_+]+(?:-[a-z0-9_+]+)*")
@@ -346,9 +346,7 @@ def test_the_mtp_copies_carry_the_trained_embedding_and_head(name, trips):
     for copy, trunk in ((f"{depth}.embed_tokens.weight", "model.embed_tokens.weight"),
                         (f"{depth}.shared_head.head.weight", "lm_head.weight")):
         assert np.array_equal(exported[copy], exported[trunk]), copy
-        moved = float(np.max(np.abs(exported[copy].astype(np.float32)
-                                    - source[copy].astype(np.float32))))
-        assert moved > MOVEMENT, f"{copy} still holds the checkpoint's values"
+        assert not np.array_equal(exported[copy], source[copy]), f"{copy} still holds the checkpoint's values"
 
 
 @pytest.mark.shared_setup("models", by=r"[a-z0-9_+]+(?:-[a-z0-9_+]+)*")
@@ -738,6 +736,11 @@ def glm5_exported(variant: str, directory: Path):
     return model, variables, ids, Pretrained.load(directory, dtype="float32")
 
 
+GLM5_EXPORT_SEEDS = {"released": 16, "native_geometry": 8, "dense": 16}
+"""Each standalone GLM-5 export's declared draws of ids for transformers' read of it (check 1), sized by
+`seeds_for` paired with Dew's logits on an AMD host."""
+
+
 @pytest.fixture(scope="module")
 @attending("reference")
 def glm5_exports(workspace):
@@ -757,17 +760,26 @@ def glm5_exports(workspace):
 @pytest.mark.shared_setup("glm5_standalone", by=r"[a-z_]+")
 @pytest.mark.parametrize("variant", ["released", "native_geometry", "dense"])
 def test_standalone_glm5_export_preserves_native_and_source_computation(variant, glm5_exports):
-    """A GLM-5 decoder written standalone reloads to its own logits and leaves, and transformers reads
-    the export to them; its prediction depths' logits and drafts are the next tests', apart so each fits
-    its group (ledger 4287), the variant's export written once for the three (`glm5_exports`)."""
+    """A GLM-5 decoder written standalone reloads to its own logits and leaves, bit for bit (the same
+    program over the same weights), and transformers' read of the export is on par with its logits over
+    drawn ids (check 1, transformers in float64 the truth); its prediction depths' logits and drafts are
+    the next tests', apart so each fits its group (ledger 4287), the variant's export written once for the
+    three (`glm5_exports`)."""
     import jax.numpy as jnp
 
     model, variables, ids, restored, directory = glm5_exports(variant)
-    expected = np.asarray(jax.jit(model.apply)(variables, jnp.asarray(ids)))
+    forward = jax.jit(model.apply)
+    expected = np.asarray(forward(variables, jnp.asarray(ids)))
     actual = np.asarray(jax.jit(restored.model.apply)(restored.variables, jnp.asarray(ids)))
-    np.testing.assert_allclose(actual, expected, atol=LOGITS, rtol=0)
-    np.testing.assert_allclose(tool.reference_logits(CASES["glm5_next"], directory, ids),
-                               expected, atol=LOGITS, rtol=0)
+    np.testing.assert_array_equal(actual, expected)
+    label = f"GLM-5 {variant} export read by transformers"
+    drawn = token_draw(0x615, int(ids.max()) + 1, ids.shape, low=int(ids.min()))
+    # A routed variant's draws redrawn clear of its routing's ties; the dense one routes nothing to clear.
+    draw = drawn if model.mixture is None else clearing_selections(restored, drawn, label)
+    assert_as_exact(as_given(lambda tokens: np.asarray(forward(variables, tokens), np.float64)),
+                    reference_read(CASES["glm5_next"], directory, wide=False), draw, label,
+                    seeds=GLM5_EXPORT_SEEDS[variant],
+                    truth_fn=reference_read(CASES["glm5_next"], directory, wide=True))
     written = json.loads((directory / "config.json").read_text())
     assert written["index_share_for_mtp_iteration"] == model.index_share_for_mtp_iteration
     for collection in ("params", "moe"):
