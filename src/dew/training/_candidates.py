@@ -273,7 +273,7 @@ def _dropped(key: Hashable, *, lowerable: bool = False) -> None:
             _LOWERABLE.popitem(last=False)
 
 
-def owning(key: object) -> bool:
+def owning(key: Hashable | None) -> bool:
     """Whether `key` holds an object strongly (`Held`, of one no weak reference takes: an Optax
     transformation given built, a tuple), whose functions may own device arrays its step's trace never
     names (its `init`'s): kept past its step's release (`_LOWERABLE`), or for every trainer of its key (a

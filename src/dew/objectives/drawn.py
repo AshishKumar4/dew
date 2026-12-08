@@ -163,7 +163,7 @@ def _plainly(value: Hashable | list[Hashable], *, at: str) -> JSON:
 
 def traced_draw[Tree, Built, Rest, Picked](function: Callable[[Tree, jax.Array], Built], held: Tree,
                                            key: jax.Array, parts: Parts[Built, Rest, Picked],
-                                           kept: Hashable | None = None, owner: object = None,
+                                           kept: Hashable | None = None, owner: Hashable | None = None,
                                            ) -> TracedDraw[Tree, Built, Rest]:
     """`function(held, key)` traced once (`TracedDraw`): the one trace a fresh state's start reads
     (`dew.training.distributed.start_build`, `placed_start`) and an eager draw runs (`drawn_once`). A 4B
@@ -224,7 +224,8 @@ def reassembled[Built, Rest, Picked](parts: Parts[Built, Rest, Picked], other: R
 
 def drawn_once[Tree, Built, Rest, Picked](function: Callable[[Tree, jax.Array], Built], held: Tree,
                                           key: jax.Array, parts: Parts[Built, Rest, Picked], *,
-                                          kept: Hashable | None = None, owner: object = None) -> Built:
+                                          kept: Hashable | None = None, owner: Hashable | None = None,
+                                          ) -> Built:
     """`function(held, key)` for a caller outside any trace, by one program, its draws rolled (`drawing`),
     where run eagerly each operation of a model's draw compiled alone (tens to hundreds a model, row 8682):
     its trace (`traced_draw`, kept by `kept`, for `owner` alone where given) replayed, the held arrays it
