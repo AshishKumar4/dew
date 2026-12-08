@@ -17,6 +17,7 @@ from dew.nn.kernels import launches, targets, tuning
 from dew.nn.kernels.templates import attention_algebra as algebra, mosaic, stacked, stores, swizzling
 from dew.nn.kernels.templates.attention_mosaic_fused import (
     _statistics,
+    double_stage_width,
     dq_and_dkv,
     staged_parts,
     streamed_statistics,
@@ -51,17 +52,22 @@ def _coop_allocations(family: mosaic.Family, config: BackwardTiles, width: int, 
     the keys whole rows of their swizzle, the widest whose row divides it and the products' contractions
     over the tile's queries and keys (`swizzling.swizzle_for`: 64 bytes at a share of 32), fp16's two parts
     each (`staged_parts`); each consumer's fp32 stage of its adds a chunk of its columns at a time
-    (`stores.staged_columns`: width 256's two stages of its 64 x 256 slots fit beside it); the two loads'
-    barriers and the exchange's (`Family.exchange`); fp16's shares' exponents, a row each of the weights'
-    and of the cotangents' (`_sixteen_step`); and its query, output-cotangent, and streamed-statistics
-    streams in `stages` slots (`Family.streams`)."""
+    (`stores.staged_columns`, split into two overlapping half-width buffers via `double_stage_width` when
+    chunked so consecutive TMA reduces overlap via `stores.buffer_waits` at unchanged shared memory); the
+    two loads' barriers and the exchange's (`Family.exchange`); fp16's shares' exponents, a row each of the
+    weights' and of the cotangents' (`_sixteen_step`); and its query, output-cotangent, and
+    streamed-statistics streams in `stages` slots (`Family.streams`)."""
     consumers, block_q, block_k = config.consumers, config.block_q, config.block_k
-    chunk = stores.staged_columns(width // consumers, (jnp.float32,))
+    columns = width // consumers
+    chunk = stores.staged_columns(columns, (jnp.float32,))
+    half = double_stage_width(chunk, columns) if family.adds_through_shared else None
+    out_shape = ((consumers, 2, max(block_q, block_k), half) if half is not None
+                 else (consumers, max(block_q, block_k), chunk))
     swizzle = swizzling.swizzle_for(dtype, block_k // consumers, block_q, block_k)
     parts = staged_parts(dtype)
     scoped = [family.staged_memory((block_k, width), dtype), family.staged_memory((block_k, width), dtype),
               family.staged_memory((2 * parts, block_q, block_k), dtype, swizzle),
-              family.staged_memory((consumers, max(block_q, block_k), chunk), jnp.float32),
+              family.staged_memory(out_shape, jnp.float32),
               family.load_barriers(2), *family.exchange(consumers)]
     if parts > 1:
         scoped.append(family.staged_memory((2, consumers, block_q), jnp.float32))
@@ -212,10 +218,12 @@ def _coop_launch(query, key, value, dout, peak, total, anchor, delta, key_index,
                 block_k // consumers), shape=(block_q, block_k // consumers), tile_keys=block_k)
             mine = pl.ds(share * columns, columns)
             smem = out_smem.at[share]
+            dq_smem = smem.at[:, pl.ds(0, block_q)] if smem.ndim == 3 else smem.at[pl.ds(0, block_q)]
+            dkv_smem = smem.at[:, pl.ds(0, block_k)] if smem.ndim == 3 else smem.at[pl.ds(0, block_k)]
 
             def add_dq(q_first, dq):
                 family.added(dq, dq_ref.at[row, pl.ds(q_first, block_q), head, mine], walk.interpret,
-                             smem=smem.at[pl.ds(0, block_q)])
+                             smem=dq_smem)
 
             if exponents:
                 step = functools.partial(_sixteen_step, walk, share, (k_smem, v_smem), exchanged,
@@ -230,9 +238,11 @@ def _coop_launch(query, key, value, dout, peak, total, anchor, delta, key_index,
             exchange.open()
             dk, dv = walked_sums(walk, streams, views, (lo, hi), streamed, index, segments, shapes,
                                  scaled=bool(exponents))
+            if not walk.interpret:
+                family.store_wait(0)
             for value, ref in ((dk, dk_ref), (dv, dv_ref)):
                 family.added(value, ref.at[row, pl.ds(k_first, block_k), key_head, mine], walk.interpret,
-                             smem=smem.at[pl.ds(0, block_k)])
+                             smem=dkv_smem)
 
         def consumer(index):
             mosaic.per_role(index, consumers, cooperate)

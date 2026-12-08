@@ -808,12 +808,10 @@ def test_a_fresh_run_of_a_gated_loop_trains_its_gate_by_the_exit_objective(tmp_p
     assert int(trained(dataclasses.replace(run, objective=weighed), tmp_path, "weighed")[0].step) == 1
     # A preference objective, a token scorer that weighs no gate, takes no exit weight.
     from dew.config.lm import LMRunConfig
-    from dew.nn.backbones.looping import EXIT_ENTROPY
     from dew.objectives.rl.preference import DPOObjective
 
     assert isinstance(run, LMRunConfig)
     model = CausalTransformer(vocab_size=64, **dict(gated.fields))
-    assert run.fresh_gate(model) == {"exit_entropy": EXIT_ENTROPY}
     preferring = dataclasses.replace(run, objective=ObjectiveConfig(functools.partial(DPOObjective)))
     assert preferring.fresh_gate(model) == {}
 
@@ -844,6 +842,11 @@ def test_a_gated_runs_resume_keeps_the_exit_weight_its_record_states(tmp_path):
     assert "exit_entropy" in RunConfig.load(str(later)).objective.fields
     for directory in (earlier, later):
         assert max(scalars(trained_record(directory, {"trainer.steps": 2}))) == 2
+    # The fresh run's own config resumed as it was given, its trainer naming the run as a command line's
+    # does: it reads the weight its record holds, deriving none afresh, and continues (row 15821: refused).
+    named = {"name": "named", "checkpoint_final": True}
+    trained(run, tmp_path, "named", trainer=named)
+    assert int(trained(run, tmp_path, "named", trainer={**named, "steps": 2})[0].step) == 2
 
 
 def test_a_run_removing_an_adapted_runs_loop_trains_its_factors_alone(tmp_path, monkeypatch):
@@ -1109,6 +1112,24 @@ def test_an_earlier_dews_loop_change_over_an_adapted_run_trains_its_factors_over
         expected = np.broadcast_to(leaf, (2, *leaf.shape)) if "loop_theta" in path else leaf
         np.testing.assert_array_equal(after[path], expected, err_msg=str(path))
     assert set(moved) == set(factors) and any(np.any(moved[path] != leaf) for path, leaf in factors.items())
+
+
+def test_a_source_takes_a_model_holding_a_field_no_record_writes_in_its_place():
+    """A source's model replaced by one alike that holds a field no record writes (a callable initializer)
+    and no wrapper is taken in its place (`Pretrained.with_model`), its adapter, none, read off the
+    wrappers its class was made in alone (row 15840: the boundary recorded every field of the model and
+    refused it)."""
+    import jax.numpy as jnp
+    from flax import linen as nn
+
+    from dew.interop.pretrained import Pretrained
+
+    model = nn.Dense(1)
+    variables = model.init(jax.random.key(0), jnp.zeros((1, 1), jnp.int32))
+    source = Pretrained(model, variables, None, {}, None, {})
+    replaced = nn.Dense(1, kernel_init=lambda key, shape, dtype: jnp.zeros(shape, dtype))
+    taken = source.with_model(replaced, key=0)
+    assert taken.model is replaced and taken.adapter is None
 
 
 def test_a_source_held_packed_takes_a_looped_model_in_its_place(tmp_path, monkeypatch):

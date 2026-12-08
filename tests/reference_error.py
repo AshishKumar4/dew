@@ -120,7 +120,15 @@ from arm_forms import (
     windows as windows,
     without_ynn as without_ynn,
 )
-from check1_judge import SWITCHED as SWITCHED, Verdict, _judged_pooled, _logged, _narrow, _verdicts
+from check1_judge import (
+    SWITCHED as SWITCHED,
+    Verdict,
+    _judged_pooled,
+    _logged,
+    _narrow,
+    _verdicts,
+    stages_log,
+)
 from check1_wire import QUALIFY
 from float64_terms import evaluated_on, float64_terms, lowered, scan_groups
 from map_judge import drawing, host_class, judging, record_units
@@ -609,7 +617,7 @@ def _of_its_inputs(label: str, name: str, fn, inputs, first) -> None:
         return
     if _varies(fn) and jax.default_backend() != "cpu":
         why = next(layer.why for layer in _layers(fn) if isinstance(layer, _RunToRun))
-        _logged(label, 0, f"{name} not repeated: declared to vary from run to run ({why})", [])
+        _logged(stages_log(), label, 0, f"{name} not repeated: declared to vary from run to run ({why})", [])
         return
     if (where := _same_bits(first, fn(*inputs))) is not None:
         raise UnpairedDraw(f"{label}: {name} differs at {where} run again on the same inputs, so its output "

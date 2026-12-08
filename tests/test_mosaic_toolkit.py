@@ -167,6 +167,165 @@ def a_ring_streams_tiles_of_their_own_trip_counts_on_an_h100(consumers):
     np.testing.assert_array_equal(np.asarray(summed), _expected(x))
 
 
+TURNED = {"no active tile": (0, 0, 0), "an odd count": (1, 2, 3), "an inactive tile between": (1, 0, 2, 3)}
+"""Ping-pong's tile patterns (`_turned_tiles`): each tile's step count, 0 an inactive tile's."""
+
+
+def _turned_tiles(steps: tuple[int, ...], *, interpret):
+    """Two consumers taking persistent tiles in turn (`persistent.consumed`'s `turns`, `mosaic.Turns`, named
+    on a GPU), a tile of `steps[t]` steps active where it takes any: each active tile's taker stores its row,
+    `t + 1` plus a thousand times its own index; then both meet at a second barrier of their own (named on a
+    GPU, the kernel's two named-barrier users) and consumer 0 writes the last row, 7."""
+    from dew.nn.kernels.templates import mosaic_sm90, persistent
+
+    family, tiles = mosaic_sm90.WGMMA, len(steps)
+    named = not interpret
+
+    def body(out_gmem, turn_barriers, meeting, smem):
+        def schedule(index):
+            # The tile's steps chosen among scalars: a kernel closes over no array constant.
+            tile, taken = index[0], jnp.int32(0)
+            for at, count in enumerate(steps):
+                taken = jnp.where(tile == at, jnp.int32(count), taken)
+            return taken > 0, taken, {}, tile
+
+        def issue(wg, tile, walk, *, active):
+            del walk, active
+            return (jnp.full((128,), tile + 1 + 1000 * wg, jnp.float32),)
+
+        def finish(wg, tile, accumulators, store, *, active):
+            del store
+            if active is False:
+                return
+            plgpu.wait_smem_to_gmem(0)
+            smem[wg] = accumulators[0]
+            plgpu.commit_smem()
+            plgpu.copy_smem_to_gmem(smem.at[wg], out_gmem.at[tile])
+
+        def consumer(wg):
+            turns = mosaic.Turns(family, turn_barriers, wg, named=named)
+            persistent.consumed(family, (tiles,), schedule, issue, finish, None, wg,
+                                lambda counter, scheduled, done: persistent.unwalked(family), axis="sm",
+                                turns=turns)
+            plgpu.wait_smem_to_gmem(0)
+            if named:
+                plgpu.barrier_arrive_and_wait(meeting)
+            else:
+                plgpu.barrier_arrive(meeting)
+                plgpu.barrier_wait(meeting)
+
+            @pl.when(wg == 0)
+            def _():
+                smem[0] = jnp.full((128,), 7.0, jnp.float32)
+                plgpu.commit_smem()
+                plgpu.copy_smem_to_gmem(smem.at[0], out_gmem.at[tiles])
+                plgpu.wait_smem_to_gmem(0)
+
+        consumer(jax.lax.axis_index("wg"))
+
+    meeting = plgpu.CtaBarrier(num_arrivals=2) if named else plgpu.Barrier(num_arrivals=2)
+    return plgpu.kernel(body, out_type=jax.ShapeDtypeStruct((tiles + 1, 128), jnp.float32), grid=(1,),
+                        grid_names=("sm",), num_threads=2, thread_name="wg",
+                        scratch_types=[family.turn_barriers(2, named=named), meeting,
+                                       plgpu.SMEM((2, 128), jnp.float32)],
+                        compiler_params=mosaic.compiler_params(), interpret=interpret)()
+
+
+def _turned_expected(steps: tuple[int, ...]) -> np.ndarray:
+    """`_turned_tiles`' rows: the k-th active tile's taker consumer k % 2, inactive rows never written (the
+    interpreter's and an untouched output's zeros alike are not read: only active rows and the last)."""
+    rows, taker = np.zeros((len(steps) + 1, 128), np.float32), 0
+    for tile, taken in enumerate(steps):
+        if taken:
+            rows[tile] = tile + 1 + 1000 * taker
+            taker = 1 - taker
+    rows[-1] = 7.0
+    return rows
+
+
+def _turned_rows(steps: tuple[int, ...], got) -> np.ndarray:
+    """`got`'s rows `_turned_expected` states: its active tiles' and its last."""
+    kept = [tile for tile, taken in enumerate(steps) if taken] + [len(steps)]
+    return np.asarray(got)[kept]
+
+
+@INTERPRETS
+@pytest.mark.parametrize("case", sorted(TURNED))
+def test_two_consumers_take_their_tiles_in_turn_whatever_tiles_are_active(case):
+    """Ping-pong's turns (`mosaic.Turns` in `persistent.consumed`) over no active tile, an odd count and an
+    inactive tile between active ones: each active tile its turn's consumer's, alternating over the active
+    tiles alone, every barrier's phases whole at the end (no hang), and a second barrier of the consumers'
+    own met past them."""
+    steps = TURNED[case]
+    got = _turned_tiles(steps, interpret=INTERPRETED)
+    np.testing.assert_array_equal(_turned_rows(steps, got), _turned_rows(steps, _turned_expected(steps)))
+
+
+def two_consumers_take_their_tiles_in_turn_on_an_h100(case):
+    """`_turned_tiles` compiled and run on an H100, its turns and its meeting named hardware barriers the
+    launch's lowering numbers apart, its program compiled in a tier's prepare (`ahead_arm`)."""
+    steps = TURNED[case]
+    got = ahead_arm(jax.jit(functools.partial(_turned_tiles, steps, interpret=False)),
+                    f"two consumers' turns: {case}")()
+    np.testing.assert_array_equal(_turned_rows(steps, got), _turned_rows(steps, _turned_expected(steps)))
+
+
+EXCHANGED_STEPS = 5
+
+
+def _exchanged_steps(*, interpret):
+    """Two consumers exchanging a block a step at a time (`mosaic.Exchange`, named on a GPU: FlashAttention
+    3's P and dS between its MMA warpgroups): each step each claims the block, stages its share, `step * 10 +
+    consumer + 1`, publishes it, reads the whole and releases it; each stores the sum of its reads."""
+    from dew.nn.kernels.templates import mosaic_sm90
+
+    family, named = mosaic_sm90.WGMMA, not interpret
+
+    def body(out_gmem, staged, read, block, smem):
+        consumer = jax.lax.axis_index("wg")
+        exchange = mosaic.Exchange(family, staged, read, 2, named=named)
+        exchange.open()
+
+        def step(index, total):
+            exchange.claim()
+            block[consumer] = jnp.full((128,), 10 * index + consumer + 1, jnp.float32)
+            exchange.publish()
+            total = total + block[0] + block[1]
+            exchange.release()
+            return total
+
+        smem[consumer] = jax.lax.fori_loop(0, EXCHANGED_STEPS, step, jnp.zeros((128,), jnp.float32))
+        plgpu.commit_smem()
+        plgpu.copy_smem_to_gmem(smem.at[consumer], out_gmem.at[consumer])
+        plgpu.wait_smem_to_gmem(0)
+
+    return plgpu.kernel(body, out_type=jax.ShapeDtypeStruct((2, 128), jnp.float32), grid=(1,),
+                        grid_names=("sm",), num_threads=2, thread_name="wg",
+                        scratch_types=[*family.exchange(2, named=named), plgpu.SMEM((2, 128), jnp.float32),
+                                       plgpu.SMEM((2, 128), jnp.float32)],
+                        compiler_params=mosaic.compiler_params(), interpret=interpret)()
+
+
+def _exchanged_expected() -> np.ndarray:
+    """`_exchanged_steps`' rows: each consumer's sum of both shares over every step."""
+    return np.full((2, 128), sum(20 * index + 3 for index in range(EXCHANGED_STEPS)), np.float32)
+
+
+@INTERPRETS
+def test_two_consumers_exchange_a_block_a_step_at_a_time():
+    """Two consumers' exchange of a block (`mosaic.Exchange`) a step at a time: each step's whole block read
+    by both is both shares of that step, never a share of the last step's nor the next's."""
+    np.testing.assert_array_equal(np.asarray(_exchanged_steps(interpret=INTERPRETED)), _exchanged_expected())
+
+
+def two_consumers_exchange_a_block_on_an_h100():
+    """`_exchanged_steps` compiled and run on an H100, its barriers named hardware ones the launch's lowering
+    numbers, its program compiled in a tier's prepare (`ahead_arm`)."""
+    got = ahead_arm(jax.jit(functools.partial(_exchanged_steps, interpret=False)),
+                    "two consumers' named exchange")()
+    np.testing.assert_array_equal(np.asarray(got), _exchanged_expected())
+
+
 def _multiplying(family, lhs: str, rhs: str, interpret):
     """A walk's step that multiplies its `lhs` slot by its `rhs` slot into its one accumulator."""
     def step(index, slots, carry, accumulators):

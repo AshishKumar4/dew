@@ -929,6 +929,24 @@ def test_a_chunk_walks_no_more_padding_than_the_shortest(length):
 
 
 @pytest.mark.parametrize('generation_name', ['sm80', 'sm90'])
+def test_a_short_ragged_inference_call_derives_a_config_it_may_take(generation_name):
+    """An unpinned bf16 inference call of one row over 257 tokens under the fast forms, Mamba-2.8B's
+    channels, derives a config its launch may take (`Selective.legal`): its derived plan's split blocks would
+    hold three tokens a thread (a 384-token opening), which lower nowhere (`SplitBlocks.lowers`), so it walks
+    its channels. Its derivation took the split where it priced below the walk and its sole config was
+    refused, no kernel taking the call (row 15856)."""
+    target = generation.gpu_target(generation_name)
+    operands = (jax.ShapeDtypeStruct((1, 257, 5120), jnp.bfloat16),) * 2 + (
+        jax.ShapeDtypeStruct((5120, 16), jnp.float32),
+        *(jax.ShapeDtypeStruct((1, 257, 16), jnp.bfloat16),) * 2, jax.ShapeDtypeStruct((5120,), jnp.float32))
+    fast = dataclasses.replace(generation.numerics(), forms='fast')
+    with generation.assumed(target), generation.run_precision(fast):
+        bound = selective.SELECTIVE.bind(*operands)
+        tiles = selective.SELECTIVE.derived(bound, target)
+        assert tiles is not None and selective.SELECTIVE.legal(bound, tiles, target), tiles
+
+
+@pytest.mark.parametrize('generation_name', ['sm80', 'sm90'])
 def test_the_forward_chunk_hides_latency_as_its_family_does(generation_name):
     """The forward's derived chunk on each GPU's facts at Mamba-2.8B's 2,048 tokens: on an A100 (mma.sync,
     latency hidden by resident warps) no shorter chunk holds more of its programs a multiprocessor by their
@@ -954,25 +972,6 @@ def test_the_forward_chunk_hides_latency_as_its_family_does(generation_name):
     else:
         assert 2 * tiles.chunk > 128 or longer > targets.shared_budget(target), (tiles, longer)
     assert 2048 % tiles.chunk == 0, tiles
-
-
-@pytest.mark.parametrize('generation_name, rows, split', [('sm80', 1, True), ('sm80', 2, False),
-                                                          ('sm80', 8, False)])
-def test_the_forward_splits_its_tokens_where_it_prices_below_the_channel_walk(generation_name, rows, split):
-    """Mamba-2.8B's bf16 forward under the fast forms at 2,048 tokens takes the split float2 forward where its
-    price is below the channel walk's on the GPU's facts (`Selective._split`), as an A100 timed them: at one
-    row split 0.452 ms against the walk's 0.660, at two 0.860 against 0.659 and at eight 3.559 against 1.319
-    (REC-selective-split-a100-8ebff737). Split at every row, the A100's eight rows ran 1.22x mamba_ssm's
-    2.915 (row 15760)."""
-    target = generation.gpu_target(generation_name)
-    operands = (jax.ShapeDtypeStruct((rows, 2048, 5120), jnp.bfloat16),) * 2 + (
-        jax.ShapeDtypeStruct((5120, 16), jnp.float32),
-        *(jax.ShapeDtypeStruct((rows, 2048, 16), jnp.bfloat16),) * 2,
-        jax.ShapeDtypeStruct((5120,), jnp.float32))
-    fast = dataclasses.replace(generation.numerics(), forms='fast')
-    with generation.assumed(target), generation.run_precision(fast):
-        tiles = selective.SELECTIVE.derived(selective.SELECTIVE.bind(*operands), target)
-    assert tiles.blocked == split, tiles
 
 
 @lowers('sm90')
@@ -1052,6 +1051,81 @@ def _routed_selective(*operands, affine: bool = False):
     """Public `recurrence_chunk.selective_scan` route choosing `mosaic_gpu`, the split pinned."""
     with generation.chosen(selective_scan="mosaic_gpu"), _blocked_plan(affine):
         return recurrence_chunk.selective_scan(*operands, None, portable=portable)
+
+
+def the_channel_walks_backward_holds_fp32s_range() -> None:
+    """The channel walk's backward through the public route (`recurrence_chunk.selective_scan`, the template
+    chosen, its derived training plan) finite and exact where the reference's gradients are, at bf16
+    operands on fp32's edges: (1) four states' `dx` terms each `g B dt = 2^127 2^-16`, whose unscaled sum
+    `g B` over the states (`4 * 2^127`) is past fp32's range where the reference's `dx = 2^113` is not
+    (row 15810); (2) a write `(dt x) B` of `x = 2^-64`, `dt = B = 2^64`, finite (`2^64`) in the forward's
+    order of its product, where `x (B dt)`'s `B dt = 2^128` is not, so `dC` there is `2^64` (row 15809);
+    (3) a skip of `-2^127` against two states' terms of `2^127`, `dx = 2^127`, where the states summed apart
+    from the skip reached `2^128 = inf` before it cancelled, and (5) a skip of `-1` against terms `1` and
+    `2^-24`, `dx = 2^-24`, which the states summed before the skip rounded away (row 15850); (4) a skip of
+    `2^127` against states of `2^127` and `-2^127`, `dx = 2^127`, which the skip and the first state summed
+    at no headroom took to `inf` (row 15860); each `dx` its terms' exact sum rounded once (`aligned_sum`).
+    Runs interpreted on CPU and natively in `test_gpu_recurrence.selective_cells`."""
+    def trained(*values):
+        def scanned(*operands):
+            with generation.chosen(selective_scan="mosaic_gpu"):
+                return recurrence_chunk.selective_scan(*operands, None, portable=portable)
+
+        return with_gradients(scanned)(*values[:-1], values[-1])
+
+    run = jax.jit(trained)
+    # Four states, the fewest whose fp32 rows of B and C a bulk copy takes whole (16 bytes).
+    rows, length, channels, states = 1, 32, 128, 4
+    bf16 = jnp.bfloat16
+    d = jnp.zeros((channels,), jnp.float32)
+    h0 = jnp.zeros((rows, channels, states), jnp.float32)
+    dfinal = jnp.zeros_like(h0)
+    dy = jnp.zeros((rows, length, channels), bf16).at[:, -1, :].set(1.0)
+
+    # (1) Each state's last-token term `g B dt`, `g = C dy = 1`: dx there `4 * 2^127 * 2^-16`.
+    x = jnp.zeros((rows, length, channels), bf16)
+    dt = jnp.full((rows, length, channels), 2.0 ** -16, bf16)
+    a = jnp.full((channels, states), -1.0, jnp.float32)
+    b = jnp.full((rows, length, states), 2.0 ** 127, bf16)
+    c = jnp.ones((rows, length, states), bf16)
+    _, dx, *_ = run(x, dt, a, b, c, d, h0, (dy, dfinal))
+    dx = np.asarray(dx, np.float64)
+    assert np.all(np.isfinite(dx)), dx
+    np.testing.assert_array_equal(dx[:, -1, :], 2.0 ** 113)
+
+    # (2) The first token's write `(dt x) B = 2^64` at a decay `exp(dt A) = e^-1`, its read `dC = dy h`.
+    x = jnp.zeros((rows, length, channels), bf16).at[:, 0, :].set(2.0 ** -64)
+    dt = jnp.zeros((rows, length, channels), bf16).at[:, 0, :].set(2.0 ** 64)
+    a = jnp.full((channels, states), -(2.0 ** -64), jnp.float32)
+    b = jnp.zeros((rows, length, states), bf16).at[:, 0, :].set(2.0 ** 64)
+    dy = jnp.zeros((rows, length, channels), bf16).at[:, 0, 0].set(1.0)
+    *_, dc, _, _ = run(x, dt, a, b, jnp.ones((rows, length, states), bf16), d, h0, (dy, dfinal))
+    dc = np.asarray(dc, np.float64)
+    assert np.all(np.isfinite(dc)), dc
+    np.testing.assert_array_equal(dc[:, 0, :], 2.0 ** 64)
+
+    # (3) to (5): the last token's `dx`, the skip's term `skip dy` and each state's `g B dt` (`g = C dy = 1`,
+    # `dt = 1`), as their exact sum rounds once (`aligned_sum`): its skip against states that cancel it, its
+    # states against each other past a skip of their sign, a term past a cancelling pair.
+    from dew.nn.aligned import aligned_sum
+
+    x = jnp.zeros((rows, length, channels), bf16)
+    dt = jnp.zeros((rows, length, channels), bf16).at[:, -1, :].set(1.0)
+    a = jnp.full((channels, states), -1.0, jnp.float32)
+    dy = jnp.zeros((rows, length, channels), bf16).at[:, -1, :].set(1.0)
+    for skip, written in ((-(2.0 ** 127), (2.0 ** 127, 2.0 ** 127, 0.0, 0.0)),
+                          (2.0 ** 127, (2.0 ** 127, -(2.0 ** 127), 0.0, 0.0)),
+                          (-1.0, (1.0, 2.0 ** -24, 0.0, 0.0))):
+        b = jnp.zeros((rows, length, states), bf16).at[:, -1, :].set(jnp.asarray(written, bf16))
+        _, dx, *_ = run(x, dt, a, b, c, jnp.full((channels,), skip, jnp.float32), h0, (dy, dfinal))
+        one = jnp.float32(1.0)
+        exact = aligned_sum([[jnp.float32(skip), one], *([one, jnp.float32(w), one] for w in written)])
+        np.testing.assert_array_equal(np.asarray(dx, np.float64)[:, -1, :], float(exact))
+
+
+def test_the_channel_walks_backward_holds_fp32s_range_interpreted():
+    """`the_channel_walks_backward_holds_fp32s_range` interpreted on CPU."""
+    the_channel_walks_backward_holds_fp32s_range()
 
 
 def the_unforked_blocked_forward_holds_edge_cases(*, affine: bool = False) -> None:
@@ -1181,6 +1255,69 @@ def test_fast_selective_replays_a_nonfinite_state_sum_inside_its_channel_block()
             jnp.zeros(channels), h)
     np.testing.assert_array_equal(out, np.broadcast_to(np.where(flagged[:, 0], 0., states), out.shape))
     np.testing.assert_array_equal(final, h)
+
+
+def _split_pinned(positions: int):
+    """The public route (`recurrence_chunk.selective_scan`) on the template, its split scan pinned at
+    `positions` tokens a backward thread (`Tiles(32, positions, 1, blocked=True, affine=True)`)."""
+    from dew.nn.kernels import tuning
+
+    def routed(*operands):
+        tiles = selective.Tiles(32, positions, 1, blocked=True, affine=True)
+        with generation.chosen(selective_scan="mosaic_gpu"), tuning.pinned({selective.Selective: tiles}):
+            return recurrence_chunk.selective_scan(*operands, None, portable=portable)
+
+    return routed
+
+
+def _last_token_impulse(length: int):
+    """`(operands, (dy, dfinal))` of a call of 128 channels and 16 states whose last token alone writes
+    (`dt x B = 1`, every other token's `dt` zero), the final state's cotangent one."""
+    rows, channels, states = 1, 128, 16
+    bf16, last = jnp.bfloat16, length - 1
+    x = jnp.zeros((rows, length, channels), bf16).at[:, last, :].set(1.0)
+    b = jnp.zeros((rows, length, states), bf16).at[:, last, :].set(1.0)
+    a = jnp.full((channels, states), -1.0, jnp.float32)
+    c = jnp.ones((rows, length, states), bf16)
+    d = jnp.zeros((channels,), jnp.float32)
+    h0 = jnp.zeros((rows, channels, states), jnp.float32)
+    return (x, x, a, b, c, d, h0), (jnp.zeros((rows, length, channels), bf16), jnp.ones_like(h0))
+
+
+def test_a_split_pin_whose_blocks_lower_nowhere_is_refused_before_any_launch():
+    """The split scan pinned at three tokens a thread over 2,049 tokens, whose blocks hold no power of two
+    of tokens a thread (`selective.SplitBlocks.lowers`, as Mosaic GPU's vectors of them must), is refused
+    before any launch (`tuning.Unpinnable`). Taken, its padding and its forward each derived their own
+    blocks: padded to 2,304 tokens, its forward walked 2,048, the last token lost and the backward reading
+    an entering state and a flag no forward block kept (row 15817)."""
+    from dew.nn.kernels import tuning
+
+    operands, cotangents = _last_token_impulse(2049)
+    with pytest.raises(tuning.Unpinnable):
+        jax.jit(lambda *args: with_gradients(_split_pinned(3))(*args[:-1], args[-1]))(*operands, cotangents)
+
+
+def the_split_scan_walks_a_ragged_lengths_last_token() -> None:
+    """The split scan pinned at eight tokens a thread over 2,049 tokens, its blocks one geometry for its
+    padding, forward, flags and backward (`selective.split_blocks`: padded to 3,072, three blocks of 1,024
+    each), through the public route, with an impulse at the last token alone: its write `dt x B = 1` lands
+    in every state (the final state 1, the last output `C h = 16` over sixteen states), and the final
+    state's pullback reaches it (`dx` there 16, each state's `dB` 128 over its channels; row 15817). Runs
+    interpreted on CPU and natively in `test_gpu_recurrence.selective_cells`."""
+    length = 2049
+    last = length - 1
+    operands, cotangents = _last_token_impulse(length)
+    (y, final), dx, _, _, db, *_ = jax.jit(
+        lambda *args: with_gradients(_split_pinned(8))(*args[:-1], args[-1]))(*operands, cotangents)
+    np.testing.assert_array_equal(np.asarray(final, np.float64), 1.0)
+    np.testing.assert_array_equal(np.asarray(y, np.float64)[:, last, :], 16.0)
+    np.testing.assert_array_equal(np.asarray(dx, np.float64)[:, last, :], 16.0)
+    np.testing.assert_array_equal(np.asarray(db, np.float64)[:, last, :], 128.0)
+
+
+def test_the_split_scan_walks_a_ragged_lengths_last_token_interpreted():
+    """`the_split_scan_walks_a_ragged_lengths_last_token` interpreted on CPU."""
+    the_split_scan_walks_a_ragged_lengths_last_token()
 
 
 def test_unforked_blocked_forward_preserves_held_state_and_skip_edge_cases():

@@ -58,7 +58,7 @@ import re
 import sys
 import textwrap
 from collections.abc import Callable, Mapping, Sequence
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, NamedTuple
 
 import jax
 import numpy as np
@@ -353,24 +353,37 @@ VERDICT_FORMAT = 1
 """The layout of a verdict's record (`keep_verdict`): its optimum and each variable's value."""
 
 
-def verdict(name: str, width: int) -> tuple[float, np.ndarray] | None:
-    """The oracle's verdict `name` as `keep_verdict` wrote it, its optimum and its `width` variables' values;
-    None where none is held, its text is not its own (`_record`) or its record is of another layout or
-    width."""
-    path = _verdict_path(name)
-    if not os.path.isfile(path):
-        return None
+class Verdict(NamedTuple):
+    """The oracle's verdict as one read of the store found it (`verdict`): `held` its optimum and its
+    variables' values, None where it was `missing` (no file) or `refused` (a file whose text is not its own,
+    `_record`, or a record of another layout, width or no finite optimum)."""
+
+    held: tuple[float, np.ndarray] | None
+    refused: bool
+
+
+def verdict(name: str, width: int) -> Verdict:
+    """The oracle's verdict `name` as `keep_verdict` wrote it, its optimum and its `width` variables' values,
+    and whether a file its read found was refused: all of one read, so a verdict another process keeps after
+    it found none never reads as refused (row 15830's review)."""
     try:
-        with open(path, "rb") as file:
-            record = _record(name, file.read(), VERDICT_FORMAT)
-        optimum, chosen = float(record["optimum"]), np.asarray(record["chosen"], float)
-    except (OSError, ValueError, TypeError, KeyError, RecursionError) as error:
+        with open(_verdict_path(name), "rb") as file:
+            text = file.read()
+    except FileNotFoundError:
+        return Verdict(None, refused=False)
+    except OSError as error:
         _log.debug("the oracle's verdict %s not read: %s", name, error)
-        return None
+        return Verdict(None, refused=True)
+    try:
+        record = _record(name, text, VERDICT_FORMAT)
+        optimum, chosen = float(record["optimum"]), np.asarray(record["chosen"], float)
+    except (ValueError, TypeError, KeyError, RecursionError) as error:
+        _log.debug("the oracle's verdict %s not read: %s", name, error)
+        return Verdict(None, refused=True)
     if chosen.shape != (width,) or not math.isfinite(optimum):
         _log.debug("the oracle's verdict %s is of another program's width or holds no finite optimum", name)
-        return None
-    return optimum, chosen
+        return Verdict(None, refused=True)
+    return Verdict((optimum, chosen), refused=False)
 
 
 def keep_verdict(name: str, optimum: float, chosen: np.ndarray) -> None:

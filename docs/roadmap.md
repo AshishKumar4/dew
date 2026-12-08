@@ -8,12 +8,12 @@ This page groups open public references under theme subjects or, when unthemed, 
 
 ## Kernels and performance
 
-- GEMM cells at parity: the template the default on every NVIDIA cell. [1295, 153, 2109, 5363, 5623, 5634, 5666, 13557, 13562, 13588, 13743, 13751, 15242]
+- GEMM cells at parity: the template the default on every NVIDIA cell. [1295, 153, 2109, 5363, 5623, 5634, 5666, 13557, 13562, 13588, 13743, 13751, 15242, 15848, 15869]
 - One recurrence algebra, the template for every form and product, and port retirement. [2076, 3426, 3427]
-- Family toolkit: resources derived and checked against ptxas, one planner, one traversal. [2987, 6010, 14179, 14189, 14190, 14210, 14311, 14370, 14462, 14493]
+- Family toolkit: resources derived and checked against ptxas, one planner, one traversal. [2987, 6010, 14179, 14189, 14190, 14210, 14311, 14370, 14493]
 - The kernel challenge's lessons in the templates. [5271]
-- Carried JAX fixes upstream. [5403, 5486, 10742]
-- P0 findings. [14606, 15407]
+- Carried JAX fixes upstream. [5486, 10742]
+- P0 findings. [14606]
 - Cached and block visibility on the template's spans. [245]
 - Low-precision and decode-size GEMMs. [483, 4518, 4519, 5387]
 - Performance measurements. [569, 1378]
@@ -28,7 +28,7 @@ This page groups open public references under theme subjects or, when unthemed, 
 - Further attention variants. [1461, 1462, 1465, 1317, 1466]
 - Native TPU GEMM dispatch. [1560]
 - The JAX fork, releases and installs. [3569, 4092]
-- P2 findings. [4860, 6267, 6301, 7087, 7190, 13508, 14191, 14297, 15127, 15380, 15431, 15488, 15664, 15665, 15666, 15728, 15775, 15779, 15788, 15796]
+- P2 findings. [4860, 6267, 6301, 7190, 13508, 14191, 14297, 15127, 15380, 15431, 15488, 15664, 15665, 15666, 15788, 15796, 15808]
 - Attention stability: check 1 on the accurate form, finiteness on the default, everywhere. [14611, 5327]
 - Recurrent layers on the template's hooks, decode and conv on the toolkit, and entering memory. [14093, 14095]
 - Every hand-declared derivative derived by the algebra's one binder. [15663]
@@ -84,10 +84,10 @@ This page groups open public references under theme subjects or, when unthemed, 
 
 - P0 findings. [15741]
 - One assertion generation: every float site on check 1, the one-draw rules and floor judges deleted. [4813, 1305, 1569, 5234, 5235, 5239]
-- P1 findings. [15264, 15799]
+- P1 findings. [15799]
 - Released checkpoints judged on GPUs. [1703, 1549, 11674]
 - Dew's CI, test cache and compile-ahead tests. [5670, 14356]
-- P2 findings. [15659, 15694]
+- P2 findings. [15694]
 - Other findings. [638]
 - Qwix's quantized convolution from its fork alone. [783]
 - The monograph's transformer pieces as configurations of the shared seams. [1404]

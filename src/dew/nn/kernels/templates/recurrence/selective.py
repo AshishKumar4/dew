@@ -16,7 +16,7 @@ import dataclasses
 import functools
 import math
 from collections.abc import Callable
-from typing import Any, ClassVar
+from typing import Any, ClassVar, NamedTuple
 
 import jax
 import jax.numpy as jnp
@@ -570,16 +570,17 @@ def _blocked_walk(walk: _BlockedChannel, blocks: int, *, repair: bool) -> None:
 def blocked_forward(x, dt, b, c, parameters, state, resets, scan: Scan, ranges=None):
     """Unforked selective scan forward over channels-leading operands, as mamba_ssm's selective_scan_fwd
     takes them (`x`, `dt` `[R, D, T]`, `b`, `c` `[R, N, T]`, `parameters` `[N + PARAMETER_ROWS, D]` fp32,
-    `state` `[R, N, D]` fp32, `resets` `[R, T]` int8), `T` a multiple of `block_positions(T, scan.positions)`:
+    `state` `[R, N, D]` fp32, `resets` `[R, T]` int8), `T` padded to its blocks (`split_blocks`):
     one warpgroup per `(row, channel)`, its threads each a run of consecutive tokens, to match `backward`'s
     layout and fill every SM (row 7878). Under the fast forms (`scan.native_io`) the ordinary program holds
     the float2 scan alone and flags each block whose output is not finite; a repair program
     (`REPAIRED`) walks the flagged channels again in the exceptional log form, in place. Returns `(y [R, D,
     T], final [R, N, D] fp32, entered [R, blocks, N, D] fp32 or None, flags [R, D, blocks] int8 or None)`."""
     rows, channels, length, states = scan.rows, scan.channels, scan.length, scan.states
-    opening = block_positions(length, scan.positions)
-    positions = min(length, 16 * block_scan.THREADS) if scan.affine else opening
-    blocks, opens = length // positions, positions // opening
+    split = split_blocks(length, scan.positions, affine=scan.affine)
+    assert split.padded == length, (split, length)
+    positions, opening, opens = split.forward, split.opening, split.opens
+    blocks = length // positions
     repaired = math.gcd(channels, REPAIRED)
     interpret = scan.interpret
     layout = block_scan.blocked(positions)
@@ -681,6 +682,13 @@ across the warp, three warpgroup barriers, a shared store and load of the warps'
 them, and the apply to the thread's tokens. The backward runs two a state, forward and reverse."""
 
 
+def dx_sum_scale(states: int) -> float:
+    """The power of two the backward sums dx's `states + 1` terms at (the skip's and each state's), each
+    finite: one over the least power of two at or past their count, so no partial sum in any order leaves
+    fp32's range, and every term's significand kept (a power of two scales it exactly in range)."""
+    return 2.0 ** -states.bit_length()
+
+
 def backward_registers(positions: int, *, forked: bool = False) -> int:
     """The registers a backward thread holds at `positions` tokens: its token vectors (`BACKWARD_CARRIED`,
     `BACKWARD_STATE`, and a `forked` call's `BACKWARD_FORKED`), each `positions` fp32 words, its scalars
@@ -753,6 +761,47 @@ def block_positions(length: int, positions: int) -> int:
     the length is long enough, else the fewest whole tokens a thread covering it."""
     threads = block_scan.THREADS
     return min(threads * positions, whole(length, threads))
+
+
+class SplitBlocks(NamedTuple):
+    """The token blocks of a split selective scan, one geometry the padding, the forward, its repair, its
+    flags and the backward all read (`split_blocks`)."""
+
+    opening: int
+    """A backward block's tokens (`block_positions`), which a kept entering state opens."""
+    forward: int
+    """A forward block's tokens, a whole number of openings; at most a thread's 16 tokens a block."""
+    padded: int
+    """The scan's length padded to whole openings, a whole number of forward blocks."""
+
+    @property
+    def opens(self) -> int:
+        """The openings a forward block holds, each one's entering state kept."""
+        return self.forward // self.opening
+
+    @property
+    def lowers(self) -> bool:
+        """Whether a thread's tokens in both blocks are a power of two, as Mosaic GPU's vectors of them
+        must be (a thread's nine fp32 tokens, 288 bits, did not lower)."""
+        return all(not (n & (n - 1)) for n in (self.opening // block_scan.THREADS,
+                                                self.forward // block_scan.THREADS))
+
+
+def split_blocks(length: int, positions: int, *, affine: bool) -> SplitBlocks:
+    """A split scan's blocks over `length` tokens at the backward's `positions` a thread: its openings
+    (`block_positions`), the length padded to whole ones, and its forward block, the affine forward's the
+    most openings, a power of two of them, that divide the padded length within a thread's 16 tokens (else
+    one opening). The same at the padded length, so a launch reads it again from its scan. Derived apart, the
+    padding rounded a forward block past 16 tokens a thread the forward then capped: at 2,049 tokens and
+    three tokens a thread it padded to 2,304 and walked 2,048, the last token lost and the backward's sixth
+    block reading a fifth forward checkpoint that was never written (row 15817)."""
+    opening = block_positions(length, positions)
+    padded = whole(length, opening)
+    units, most = padded // opening, max(1, 16 * block_scan.THREADS // opening)
+    joined = 1
+    while affine and 2 * joined <= min(units, most) and units % (2 * joined) == 0:
+        joined *= 2
+    return SplitBlocks(opening, opening * joined, padded)
 
 
 @dataclasses.dataclass(frozen=True)
@@ -962,7 +1011,8 @@ def backward(x, dt, b, c, parameters, entered, resets, dy, dfinal, scan: Scan, t
     sum over the channels in global memory, each program's added into one of `PARTIALS` buffers, which XLA
     sums (`_added`)."""
     _, channels, length = x.shape
-    states, positions = b.shape[1], block_positions(length, scan.positions)
+    split = split_blocks(length, scan.positions, affine=scan.affine)
+    states, positions = b.shape[1], split.opening
     blocks = length // positions
     interpret = scan.interpret
     layout = block_scan.blocked(positions)
@@ -992,9 +1042,19 @@ def backward(x, dt, b, c, parameters, entered, resets, dy, dfinal, scan: Scan, t
                                  (walked(channel), load(resets_ref.at[row, span])))
 
             skip = parameters_ref[states, channel]
+            # dx summed from the skip's term, each state's term added in turn at its step's scale
+            # (`selective_dx_scale`), so the skip cancels a state's term before a smaller one is added, every
+            # term at the sum's headroom (`dx_sum_scale`), a power of two, so no partial sum of its
+            # `states + 1` finite terms leaves fp32's range in either order they cancel in: summed apart and
+            # the skip added past them, an A100's `-2^127` skip against two `2^127` terms overflowed to `inf`
+            # and a `2^-24` term past a cancelling pair rounded away (row 15850); summed from the skip at no
+            # headroom, a `2^127` skip and a `2^127` term reached `inf` before a `-2^127` one cancelled them
+            # (row 15860).
+            room = jnp.float32(dx_sum_scale(states))
             dx_init, dx_step, dx_inv = algebra.selective_dx_scale(skip, dys, dts)
+            dx_init, dx_step = dx_init * room, dx_step * room
             ranged = (None if flags_ref is None else
-                      flags_ref[row, channel, k // (min(scan.length, 16 * block_scan.THREADS) // positions)])
+                      flags_ref[row, channel, k // split.opens])
 
             def state(n, sums):
                 # Rolled: unrolled, the states spilled 12 KB/thread (scanbwd-ptxas-sm90 at 5de7abaa0).
@@ -1025,7 +1085,9 @@ def backward(x, dt, b, c, parameters, entered, resets, dy, dfinal, scan: Scan, t
                 added(dbc_ref.at[1, partial, row, n, span], d_c)
                 return dx + d_value, ddt + d_step
             dx, ddt = lax.fori_loop(0, states, state, (dx_init, jnp.zeros((positions,), jnp.float32)))
-            dx = dx * dx_inv
+            # The headroom undone before the step's scale: the step-scaled sum is in range where the gradient
+            # is (`selective_dx_scale` lifts only a step and skip that stay in range).
+            dx = dx * (1 / room) * dx_inv
             plgpu.store(dx_ref.at[row, channel, span], dx.astype(dx_ref.dtype), optimized=False)
             plgpu.store(ddt_ref.at[row, channel, span], ddt.astype(ddt_ref.dtype), optimized=False)
             return d_skip + block_scan.summed(dys * xs, exchanged, interpret=interpret)
@@ -1185,10 +1247,10 @@ def selective_scan(x, dt, A, B, C, D, state=None, starts=None, *, family: mosaic
     if blocked:
         if forked is not None:
             raise ValueError('a token-blocked selective scan cannot walk a fork table')
-        # Unforked calls transpose and pad once to backward's `[R, D/N, T]` layout (row 7878).
-        block_len = block_positions(length, positions)
-        forward_len = whole(min(length, 16 * block_scan.THREADS), block_len) if affine else block_len
-        padded = whole(length, forward_len)
+        # Unforked calls transpose and pad once to backward's `[R, D/N, T]` layout (row 7878), to the blocks
+        # every launch of the scan reads (`split_blocks`).
+        split = split_blocks(length, positions, affine=affine)
+        forward_len, padded = split.forward, split.padded
 
         native_io = affine and generation.numerics().forms != 'accurate'
 
@@ -1419,7 +1481,10 @@ class Selective(base.Template[Tiles]):
         # forward spill leaves no config.
         split = self._split(ba, facts, Tiles(chunk, *plans[0]), training=self.pulled)
         for positions, resident in plans:
-            tiles = Tiles(chunk, positions, resident, blocked=split, affine=split)
+            # A plan whose split blocks lower nowhere walks its channels (`SplitBlocks.lowers`, which `legal`
+            # refuses): taken split, a short ragged call's sole config was refused and no kernel ran it.
+            blocked = split and split_blocks(self._length(ba), positions, affine=True).lowers
+            tiles = Tiles(chunk, positions, resident, blocked=blocked, affine=blocked)
             spilled = report.refused_at(self, ba, tiles, target)
             if not spilled:
                 return tiles
@@ -1457,6 +1522,9 @@ class Selective(base.Template[Tiles]):
         0.74 (REC-P0-M1-default-a100-6b9a913b)."""
         if not splits(ba.arguments["x"].dtype, target, forked=ba.arguments.get("forked") is not None,
                       training=training):
+            return False
+        # Neither form traced where the split's blocks lower nowhere (`SplitBlocks.lowers`).
+        if not split_blocks(self._length(ba), walked.positions, affine=True).lowers:
             return False
         walk, split = (self._forward_seconds(ba, target, dataclasses.replace(walked, blocked=form,
                                                                               affine=form))
@@ -1533,6 +1601,12 @@ class Selective(base.Template[Tiles]):
     def legal(self, ba: tokamax.BoundArguments, config: Tiles, target: targets.GpuTarget) -> bool:
         forked = ba.arguments.get('forked') is not None
         if (config.affine and not config.blocked) or (config.blocked and forked):
+            return False
+        # A split scan whose blocks hold no power of two of tokens a thread lowers nowhere
+        # (`SplitBlocks.lowers`): refused before any launch, where it was taken and its blocks derived
+        # apart (row 15817).
+        split = split_blocks(self._length(ba), config.positions, affine=config.affine)
+        if config.blocked and not split.lowers:
             return False
         return super().legal(ba, config, self._facts(ba, target))
 

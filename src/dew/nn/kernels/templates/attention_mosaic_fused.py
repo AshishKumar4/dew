@@ -148,15 +148,25 @@ def _fit_streamed[A: tuple](family: mosaic.Family, limit: int | None, reduced: i
     return 0, allocate(0)
 
 
+def double_stage_width(chunk: int, columns: int) -> int | None:
+    """Half of a chunked fp32 add stage's `chunk` columns when it still meets the 64-byte TMA swizzle
+    minimum (16 fp32 columns), splitting one buffer into two overlapping buffers at unchanged shared
+    memory (`RingFamily.added`, `stores.buffer_waits`); None when unchunked or narrower than 64 bytes."""
+    half = chunk // 2
+    if chunk < columns and half >= swizzling.swizzle_columns(jnp.float32, 64):
+        return half
+    return None
+
+
 def fused_staging(family: mosaic.Family, config: BackwardTiles, width: int, dtype, stages: int, *,
                   head: int | None, reduced: int, grouped: bool, rounded: bool, anchored: bool = True,
                   target: targets.GpuTarget | None = None, keys: int | None = None) -> FusedStaging:
     """Resolve the fused launch's staging plan once against `target`'s `shared_limit` (defaulting to
-    `generation.gpu_target()`): double-buffered chunked dQ add stage when all active streamed statistics
-    still fit, else the most streamed statistics that fit at single-buffered staging, and typed dK/dV
-    stores when ungrouped, rounded, and fitting within the same limit (rows 5272, 11996); its consumers
-    sharing dQ where the call of `keys` and its own head width (`head`; `width` the one it stages) admits it
-    (`dq_shared`)."""
+    `generation.gpu_target()`): double-buffered chunked dQ add stage (full chunk width, else half width at
+    unchanged shared memory via `double_stage_width`) when all active streamed statistics still fit, else
+    the most streamed statistics that fit at single-buffered staging, and typed dK/dV stores when ungrouped,
+    rounded, and fitting within the same limit (rows 5272, 11996); its consumers sharing dQ where the call
+    of `keys` and its own head width (`head`; `width` the one it stages) admits it (`dq_shared`)."""
     limit = (generation.gpu_target() if target is None else target).shared_limit
     reduces = fused_reduces(family, reduced)
 
@@ -170,23 +180,30 @@ def fused_staging(family: mosaic.Family, config: BackwardTiles, width: int, dtyp
     shared = dq_shared(family, config, width, dtype, head=head, keys=keys)
     added = width // config.consumers if shared else width
     can_double = held and stage_width < added and max(config.block_q, config.block_k) == config.block_q
-    buffers = 1
+    buffers, chosen_width = 1, stage_width
     allocs: tuple[list, dict, list] | None = None
     streamed = 0
     if can_double:
-        trial = _fused_allocations(family, config, width, dtype, stages, shared=shared,
-                                   streamed=len(active), typed=False, anchored=anchored, buffers=2)
-        if fits(trial):
-            buffers, streamed, allocs = 2, len(active), trial
+        half = double_stage_width(stage_width, added)
+        candidates = (stage_width, half) if half is not None else (stage_width,)
+        for candidate in candidates:
+            trial = _fused_allocations(family, config, width, dtype, stages, shared=shared,
+                                       streamed=len(active), typed=False, anchored=anchored, buffers=2,
+                                       stage_width=candidate)
+            if fits(trial):
+                buffers, chosen_width, streamed, allocs = 2, candidate, len(active), trial
+                break
     if allocs is None:
         streamed, allocs = _fit_streamed(
             family, limit, reduced, len(active),
             lambda count: _fused_allocations(family, config, width, dtype, stages, shared=shared,
-                                             streamed=count, typed=False, anchored=anchored, buffers=1))
+                                             streamed=count, typed=False, anchored=anchored, buffers=1,
+                                             stage_width=stage_width))
     typed = False
     if not grouped and rounded:
         typed_allocs = _fused_allocations(family, config, width, dtype, stages, shared=shared,
-                                          streamed=streamed, typed=True, anchored=anchored, buffers=buffers)
+                                          streamed=streamed, typed=True, anchored=anchored, buffers=buffers,
+                                          stage_width=chosen_width)
         if fits(typed_allocs):
             typed, allocs = True, typed_allocs
     return FusedStaging(buffers=buffers, streamed=streamed, typed=typed, allocations=allocs, shared=shared)
@@ -242,8 +259,8 @@ def walked_sums(walk: _Backward, streams, views, reach: tuple, streamed: tuple, 
 
 
 def _fused_allocations(family: mosaic.Family, config: BackwardTiles, width: int, dtype, stages: int, *,
-                       shared: bool, streamed: int = 0, typed: bool = False, anchored: bool = True,
-                       buffers: int = 1) -> tuple[list, dict, list]:
+                       shared: bool, stage_width: int, streamed: int = 0, typed: bool = False,
+                       anchored: bool = True, buffers: int = 1) -> tuple[list, dict, list]:
     """The fused launch's allocations as `Family.scoped` takes them, in `_fused_launch`'s order: its
     consumers' resident keys and values; a tile's weights and score cotangents staged for the transposed
     products' left operands and dQ's (fp16's two parts each, `_sixteen_step`); dK's and dV's output stage
@@ -265,10 +282,10 @@ def _fused_allocations(family: mosaic.Family, config: BackwardTiles, width: int,
     barriers (`Family.exchange`, the last); the bytes the same."""
     consumers, block_q, block_k = config.consumers, config.block_q, config.block_k
     held = family.adds_through_shared
-    # Double-buffer held chunked fp32 add stages (`stores.staged_columns`: 2 x 32 cols = 32 KB at d128) when
-    # `fused_staging` budgets `buffers == 2`, so `RingFamily.added` overlaps consecutive chunks' TMA reduces
-    # via `stores.buffer_waits` without `wait_smem_to_gmem(0)` stalls (row 5272).
-    stage_width = stores.staged_columns(width, (jnp.float32,)) if held and width <= 128 else width
+    # Double-buffer held chunked fp32 add stages (`stores.staged_columns`, or half-width via
+    # `double_stage_width`) when `fused_staging` budgets `buffers == 2`, so `RingFamily.added` overlaps
+    # consecutive chunks' TMA reduces via `stores.buffer_waits` without `wait_smem_to_gmem(0)` stalls
+    # (row 5272).
     rows = max(block_q, block_k)
     # The stage at the family's swizzle: at the narrowest one its wgmma accumulator's stores took no select a
     # register pair (8% fewer instructions, 9 registers), but the stores' shared-memory bank conflicts rose

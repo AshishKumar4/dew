@@ -41,7 +41,6 @@ from dew import _cache
 from dew._facts import Held
 from dew.algebra import SATURATION, engine, forms, fusion, normal_form, rules, terms
 from dew.algebra.forms import aval, meshed, typed
-from dew.nn.derivative_kinds import marked_call_p
 from dew.nn.kernels import generation
 from dew.nn.kernels.generation import Choice
 from dew.nn.programs import (
@@ -316,17 +315,8 @@ def _read_as(equation: jcore.JaxprEqn) -> jcore.Primitive | None:
     review: Dew's silu hid a SwiGLU's sigmoid from its anchor and barred its region."""
     if (stated := normal_form.stated_primitive(equation)) is not None:
         return stated
-    if equation.primitive is not jcore.primitives.custom_jvp_call_p:
-        return None
-    primal = equation.params["call_jaxpr"].jaxpr
-    if len(primal.eqns) != 1 or list(primal.outvars) != list(primal.eqns[0].outvars):
-        return None
-    from dew.nn.activations import LOGISTIC_KIND
-
-    (span,) = primal.eqns
-    if span.primitive is not marked_call_p or span.params["kind"] != LOGISTIC_KIND:
-        return None
-    return normal_form.stated_primitive(span)
+    span = forms.dews_logistic(equation)
+    return None if span is None else normal_form.stated_primitive(span)
 
 
 def _bound(jaxpr: jcore.Jaxpr) -> frozenset[jcore.Primitive]:
@@ -1314,7 +1304,8 @@ _KernelLayout = tuple[jnp.dtype, int, int, int]
 
 _RECURRENCE_ROUTES: collections.OrderedDict[
     Hashable, Held[tuple[bool, frozenset[str], _KernelLayout | None]]] = collections.OrderedDict()
-"""Selected forward/training recurrence kernels and captured Mosaic layout by `(kind, shapes, opts, ctx)`."""
+"""Selected forward/training recurrence kernels and captured Mosaic layout by `(kind, typed operands, opts,
+ctx)` (`_recurrence_kernels`)."""
 
 
 def _operand_precision(operand) -> tuple[jnp.dtype, int, int]:
@@ -1514,9 +1505,10 @@ def _recurrence_kernels(call: Callable, operands: Sequence[jcore.Var], options: 
     non-portable kernel takes it) or training (`vjp=True`, admitted whenever VJP succeeds without
     `KernelRefused`), capturing the dispatched Mosaic `Call.held` and `Call.chunk` directly from the same
     forward or `launch_report.pulled()` training probe via `chunk_forward.observed()`."""
+    # Asked once by the types its probes trace at, each operand's placement and manual variance among them
+    # (`forms.typed`), as `_attention_taken` asks: a scan's replicated and varying operands probe apart.
     shapes = tuple(typed(var) for var in operands)
-    key = ("recurrence_vjp" if vjp else "recurrence_fwd",
-           tuple((aval(var).shape, aval(var).dtype) for var in operands), options, fusion.choice_context())
+    key = ("recurrence_vjp" if vjp else "recurrence_fwd", shapes, options, fusion.choice_context())
 
     def probe() -> tuple[bool, frozenset[str], _KernelLayout | None]:
         from dew.nn.kernels.selection import KernelRefused

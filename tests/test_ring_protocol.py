@@ -16,6 +16,7 @@ import pytest
 import ring_protocol
 from gathered_walks import gathered_kernel, tile_value
 from jax.experimental import pallas as pl
+from jax.experimental.pallas import mosaic_gpu as plgpu
 from ring_protocol import Event, Violation, _Splat, explore, programs
 from test_mosaic_toolkit import _multiplying
 
@@ -347,6 +348,74 @@ def test_a_walk_deferring_a_streams_products_holds_every_property_in_every_inter
     step."""
     threads, arrivals = walked(**case, deferred=True)
     assert sum(event.kind == "load" for event in threads[-1]) == 3 * sum(case["tiles"])
+    assert explore(threads, arrivals) > 0
+
+
+GATED_STEPS = 4
+"""A gated deferred walk's steps (`gated_deferred`)."""
+
+
+@functools.cache
+def gated_deferred(stages: int):
+    """One consumer's walk deferring its products of its one stream a step (`Family.walk`'s `deferred`, the
+    last step's drained after it), each step reading the step before's slot (`Slots.previous`), and a
+    producer loading each step past the first only once the consumer has read the step before's: a gate the
+    consumer arrives at past that read, which the producer waits at before the load."""
+    family = mosaic_sm90.WGMMA
+
+    def body(x_gmem, out_gmem):
+        def scope(gate, *, streams):
+            opened = family.opened(streams)
+            ring = opened["v"]
+
+            def step(index, slots, carry, accumulators):
+                slots.previous("v")[0, 0]
+
+                def read() -> None:
+                    plgpu.barrier_arrive(gate)
+
+                pl.when(index > 0)(read)
+                return carry, accumulators
+
+            def drain(slots, carry, accumulators):
+                slots.previous("v")[0, 0]
+                return carry, accumulators
+
+            def consumer(wg):
+                del wg  # one consumer
+                family.walk(opened, ((step, 0, GATED_STEPS),), None, (), interpret=False, deferred=("v",),
+                            drain=drain)
+
+            def producer():
+                @pl.loop(0, GATED_STEPS)
+                def _(index):
+                    def gated() -> None:
+                        plgpu.barrier_wait(gate, phase=index - 1)
+
+                    pl.when(index > 0)(gated)
+                    ring.load(ring.turn(index), x_gmem.at[pl.ds(index * BLOCK[0], BLOCK[0])])
+
+                rings.drain((ring,), GATED_STEPS)
+
+            family.scheduled(1, consumer, producer)
+
+        family.scoped(scope, plgpu.Barrier(num_arrivals=1),
+                      streams=family.streams({"v": (BLOCK, jnp.bfloat16)}, stages, 1))
+
+    kernel = family.kernel(body, out_type=jax.ShapeDtypeStruct((8, 8), jnp.float32), grid=(1,),
+                           grid_names=("programs",), consumers=1, interpret=False,
+                           name="gated_deferred_model")
+    return programs(kernel, jnp.zeros((GATED_STEPS * BLOCK[0], BLOCK[1]), jnp.bfloat16), threads=2)
+
+
+@pytest.mark.parametrize("stages", [2, 3])
+def test_a_deferred_step_reads_the_step_befores_slot_waiting_for_no_load_of_its_own(stages):
+    """A walk deferring its products of a stream a step reads the step before's slot before its own load
+    lands, awaiting that load past the step's products (`rings.Slots.done`), the last step's slot read by
+    the drain: with its producer loading each step only once the consumer has read the step before's, every
+    interleaving explored ends, each property held, where a step awaiting its own load first deadlocks."""
+    threads, arrivals = gated_deferred(stages)
+    assert sum(event.kind == "load" for event in threads[-1]) == GATED_STEPS
     assert explore(threads, arrivals) > 0
 
 

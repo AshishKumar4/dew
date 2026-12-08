@@ -2229,18 +2229,15 @@ SCAN: Op[ScanCase] = Op(Choice.SSD, (Kernel('mosaic_gpu', (*SSD_SUPPORTS[:3], *T
 """The rated scan's selector: the first of its kernels that takes the call, by what each takes (no table of
 GPUs or cells): the recurrence template at its derived tiles (`TEMPLATE_SUPPORTS`, under the port's trace and
 placement), Dew's port of mamba_ssm's kernels (`mamba_ssd.ssd_scan`) on any GPU Dew's Triton kernels run on,
-the TPU's Pallas scan where its tiling covers the geometry, else the portable math (a GPU no row named took
-it, 103 ms a training step of Nemotron-H 30B's where the port took 2.58, template review 2026-10-26 P1-1).
-The template is faster than the port on every GPU timed: on an A100 Nemotron-H 4B's bf16 training with a
-wide output, the port's last cell, 3.928 ms against the port's 4.907 and its forward 0.983 against 1.573
-(REC-15657-wide2-a100-47da146b, one session, ABBA three rounds); 30B's training 1.898 against 2.052
-(M-JS-271b-a100); on a GH200 4B's training 1.475 against 2.065 (LF-REC4-gh200). It trains the rated scan's
-bf16 calls under either forms, its intermediates in fp32's three parts under the accurate ones, and an fp32
-call under the fast forms (`mainloop_backward.fast_backward_form`); an fp32 call under the accurate ones it
-does not, by its refusal: at the default precision the port then trains it, its products one TF32 as
-mamba_ssm's, and at a precision above it (`dew.nn.numerics.ACCURATE`) the port declines too
-(`_port_precision`) and the portable math trains it. An fp16 call's gradient the template refuses alike, so
-the port, the next kernel that takes it, trains it on a GPU (row 5739)."""
+the TPU's Pallas scan where its tiling covers the geometry, else the portable math, which a GPU that names
+no kernel would otherwise reach at tens of times the port's step. The template precedes the port because
+it trained and ran forward faster than the port on every GPU and shape timed against it. It trains the
+rated scan's bf16 calls under either forms, its intermediates in fp32's three parts under the accurate ones,
+and an fp32 call under the fast forms (`mainloop_backward.fast_backward_form`); an fp32 call under the
+accurate ones it does not, by its refusal: at the default precision the port then trains it, its products
+one TF32 as mamba_ssm's, and at a precision above it (`dew.nn.numerics.ACCURATE`) the port declines too
+(`_port_precision`) and the portable math trains it. An fp16 call's gradient the template refuses alike,
+so the port, the next kernel that takes it, trains it on a GPU (row 5739)."""
 
 
 def _ssd_ported(x, dt, A, B, C, D, state, chunk_size: int, starts):

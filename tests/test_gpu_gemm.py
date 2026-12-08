@@ -408,6 +408,13 @@ def _toolkit_cells() -> list[Cell]:
                functools.partial(mosaic_toolkit.a_ring_streams_tiles_of_their_own_trip_counts_on_an_h100,
                                  consumers), "sm90", fault=RING)
           for consumers in (1, 2)),
+        *(Cell(f"two consumers take their tiles in turn: {case}",
+               functools.partial(mosaic_toolkit.two_consumers_take_their_tiles_in_turn_on_an_h100, case),
+               "sm90", fault="ping-pong's turns on named barriers, a hang or a tile taken out of turn")
+          for case in mosaic_toolkit.TURNED),
+        Cell("two consumers exchange a block on named barriers",
+             mosaic_toolkit.two_consumers_exchange_a_block_on_an_h100, "sm90",
+             fault="an exchange's named barriers, a hang or a share read across steps"),
         *(Cell(f"every warpgroup read lands its products: {path}",
                functools.partial(mosaic_toolkit.every_warpgroup_read_lands_its_products_on_an_h100, path),
                "sm90", fault="ptxas's fold of a read path's sign op (row 4346)")

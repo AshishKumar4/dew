@@ -25,7 +25,8 @@ CUTLASS's only by name) where it lowers for its target's platform, interpreted o
 `interpret_on_cpu` asks, and XLA's ragged dot with the hooks applied around it everywhere else, for a
 product no launch takes (the route says why), or where `generation.chosen` names XLA; a launch it
 names that does not take the call raises (`selection.KernelRefused`).
-`gemm` is differentiable at every order (`generation.linear_tangent`): its reverse mode runs the
+`gemm` is differentiable at every order, bound by its meaning, the portable program
+(`derivatives.bind`, its launch the realization stating its own pullback): its reverse mode runs the
 template's own launches with the arithmetic of the portable program's derivative, the products'
 cotangents through `gemm` and `gemm_t` and the hooks' through their VJPs in XLA, recomputing the
 accumulator only where the epilogue's VJP reads it.
@@ -53,7 +54,14 @@ from dew import _cache
 from dew._facts import Held
 from dew.algebra import bits
 from dew.nn.derivative_kinds import KernelGlue
-from dew.nn.derivatives import contracted, declared_tangent, with_gradients_formed
+from dew.nn.derivatives import (
+    Realization,
+    Statement,
+    bind,
+    contracted,
+    declared_tangent,
+    with_gradients_formed,
+)
 from dew.nn.kernels import generation, selection, targets, xla_products
 from dew.nn.kernels.formats import (
     PACKED_FORMATS,
@@ -239,12 +247,12 @@ def gemm(lhs: jax.Array, rhs: jax.Array | NvFp4 | TernaryWeights | Bf16Window,
 
     primal = (functools.partial(selected_value, epilogue=after.unsaved(), dtypes=dtypes[residuals:])
               if isinstance(after, Residualized) and residuals else None)
-    # A named residual is the forward's as it ran, a remat policy's to keep (`linear_tangent`'s `nested`).
-    differentiable = contracted("test_a_grouped_gemm_holds_every_order")(
-        generation.linear_tangent(forward, _grouped_bound(backward), portable,
-                                   live_cotangents=True, zero_cotangents=True,
-                                   unread=(9,) if retained is None else (),
-                                   kind=KernelGlue(), nested=not any(named), primal=primal))
+    # Bound by its meaning, the portable program, its launch the realization stating its own pullback (the
+    # templates' products, `_pulled`) and the forward it saves from; a named residual is the forward's as it
+    # ran, a remat policy's to keep (`Realization.nested`).
+    differentiable = bind(Statement("test_a_grouped_gemm_holds_every_order", meaning=portable), Realization(
+        selected_value, launch=True, forward=forward, pulled=_grouped_bound(backward), zero_cotangents=True,
+        unread=(9,) if retained is None else (), nested=not any(named), primal=primal))
     return differentiable(lhs, rhs, group_sizes, prologue_arrays, epilogue_arrays, paired, first, gather,
                           scatter, _held_applied(applied, retained), beside)
 
@@ -342,8 +350,8 @@ class _Call:
 
 
 def _pulled(call: _Call, operands, cotangent, live, saved: tuple = ()) -> tuple:
-    """`gemm`'s reverse mode at `call`: the cotangents of the operands' leaves at `live` (`linear_tangent`'s
-    `live_cotangents`), from the outputs' `cotangent`, None for an output no reverse pass reaches."""
+    """`gemm`'s reverse mode at `call` (its launch's `Realization.pulled`): the cotangents of the operands'
+    leaves at `live`, from the outputs' `cotangent`, None for an output no reverse pass reaches."""
     prologue, prologue_axes, epilogue, epilogue_axes = (call.prologue, call.prologue_axes, call.epilogue,
                                                         call.epilogue_axes)
     dtypes, several, compute, plain = call.dtypes, call.several, call.compute, call.plain
@@ -366,7 +374,7 @@ def _pulled(call: _Call, operands, cotangent, live, saved: tuple = ()) -> tuple:
     matrices = (rhs, *(() if paired is None else (paired,)), *beside)
     after = 3 + len(prologue_arrays) + len(epilogue_arrays)
     places = (1, *range(after, after + len(matrices) - 1))
-    # An output no reverse pass reaches has no cotangent (None: `linear_tangent`'s `zero_cotangents`).
+    # An output no reverse pass reaches has no cotangent (None: `Realization.zero_cotangents`).
     cotangents = cotangent if several else (cotangent,)
     acc_shape = ((tokens if gather is None else gather).shape[0], rhs.shape[1 if transpose_rhs else 2])
     d_accs, d_epilogue, narrow = _cotangents(tokens.astype(compute), matrices, group_sizes, prologue,
@@ -607,10 +615,11 @@ def word_packed_op(format_name: str, row: str, receipt: str) -> selection.Op[Wor
 
 def _packed_weight_rules(launch: grouped_quantized.MosaicWordPackedGmm, make_bank,
                          interpret: bool, *, dense: bool, finite: bool = True):
-    """Build `(forward, backward, portable)` rules for an inline-decoding packed weight product
-    (`ternary_weight_product`, `window_product`) of operands `(rows, words, sizes, *rest)`, its bank
-    `make_bank(words, *rest)` (a window's meta among `rest`), held as given, grouped by the launch alone
-    (`as_groups`, row 14220); callers wrap `linear_tangent` with `contracted(...)`. Its rows' cotangent is
+    """`(value, pulled, portable)` of an inline-decoding packed weight product (`ternary_weight_product`,
+    `window_product`) of operands `(rows, words, sizes, *rest)`, its bank `make_bank(words, *rest)` (a
+    window's meta among `rest`), held as given, grouped by the launch alone (`as_groups`, row 14220), which
+    callers bind by its meaning (`derivatives.bind`: `portable`, its launch `value` stating its own pullback
+    `pulled`). Its rows' cotangent is
     the decoded matrix's products of the cotangent's bfloat16 parts where its weights are `finite` (a
     ternary code's), else its portable product's own transpose (XLA's, the cotangent whole at the configured
     precision: a window's infinity times a part's zero would be NaN where one transpose reads it whole)."""
@@ -625,11 +634,11 @@ def _packed_weight_rules(launch: grouped_quantized.MosaicWordPackedGmm, make_ban
     def portable(r: jax.Array, w: jax.Array, s: jax.Array, *rest) -> jax.Array:
         return xla_products.decoded_dot(r, decoded(w, *rest), None if dense else s)
 
-    def forward(r: jax.Array, w: jax.Array, s: jax.Array, *rest):
+    def value(r: jax.Array, w: jax.Array, s: jax.Array, *rest):
         if _UNBUILT.get():
-            return portable(r, w, s, *rest), ()
+            return portable(r, w, s, *rest)
         with xla_products.interpreted_context(interpret):
-            return xla_products.dispatched(kernel, portable, interpret, r, w, s, *rest), ()
+            return xla_products.dispatched(kernel, portable, interpret, r, w, s, *rest)
 
     def backward(saved, operands, cotangent, live):
         del saved
@@ -645,7 +654,7 @@ def _packed_weight_rules(launch: grouped_quantized.MosaicWordPackedGmm, make_ban
                 [d_rows] = jax.vjp(lambda rows: portable(rows, w, s, *rest), r)[1](cotangent)
         leaves = (d_rows.astype(r.dtype), *(zero_from_primal(each) for each in (w, s, *rest)))
         return tuple(leaves[index] for index in live)
-    return forward, backward, portable
+    return value, backward, portable
 
 def decoded_matrix(matrix) -> jax.Array:
     """A packed matrix (`TernaryWeights` its codes unscaled, `NvFp4`, `Bf16Window`) decoded to bf16."""
@@ -845,18 +854,17 @@ def _gemm_t(lhs, rhs, group_sizes, prologue, prologue_arrays, prologue_axes, *, 
 
 
 def _differentiable_gemm_t(call, portable, lhs, rhs, group_sizes, prologue_arrays, tables) -> jax.Array:
-    """Wrap `_gemm_t`'s `custom_vmap` dispatch in `linear_tangent` so reverse-mode higher orders
-    differentiate `portable` without linearizing `custom_vmap_p` (row 6104)."""
-    def forward(*operands):
-        return call(*operands), ()
-
-    def backward(saved, operands, cotangent):
+    """`_gemm_t`'s `custom_vmap` dispatch bound by its meaning, `portable`, so reverse-mode higher orders
+    differentiate `portable` without linearizing `custom_vmap_p` (row 6104): its reverse mode `portable`'s
+    VJP at the leaves a reverse pass differentiates (`Realization.pulled`)."""
+    def pulled(saved, operands, cotangent, live):
         del saved
         _, pull = jax.vjp(portable, *operands)
-        return pull(cotangent)
+        leaves = jax.tree.leaves(pull(cotangent))
+        return tuple(leaves[index] for index in live)
 
-    differentiable = contracted("test_a_grouped_gemm_holds_every_order")(
-        generation.linear_tangent(forward, backward, portable, kind=KernelGlue()))
+    differentiable = bind(Statement("test_a_grouped_gemm_holds_every_order", meaning=portable),
+                          Realization(call, launch=True, pulled=pulled))
     return differentiable(lhs, rhs, group_sizes, prologue_arrays, tables)
 
 NVFP4_ROW = 'ledger 3621'
@@ -1062,23 +1070,23 @@ def _packed(rows: jax.Array, words: jax.Array, scales: jax.Array, sizes: jax.Arr
     their group axis, `sizes` each group's rows, `gather` the rows of `rows` they are where given, `first`
     the matrix of a stack the first group reads where given, `gmm`'s): the
     template's mainloop, each stage of `words` and `scales` decoded in place (`mosaic_gpu.gmm`'s `scales`),
-    differentiable at every order as `gemm` is (`generation.linear_tangent`): its tangent the decoded
-    product's in XLA, its reverse mode the rows' gradient through the decoded values, summed back into the
-    rows a gather read (the frozen words, scales, sizes and table taking none). It runs through `launch`
-    (`grouped_quantized.MosaicPackedGmm`), whose config a pin or a stored pick may name."""
+    differentiable at every order as `gemm` is (bound by its meaning, `derivatives.bind`): its tangent the
+    decoded product's in XLA, its reverse mode the rows' gradient through the decoded values, summed back
+    into the rows a gather read (the frozen words, scales, sizes and table taking none). It runs through
+    `launch` (`grouped_quantized.MosaicPackedGmm`), whose config a pin or a stored pick may name."""
 
     if _UNBUILT.get():
         return _packed_portable(rows, words, scales, sizes, gather, first)
 
     kernel = functools.partial(_packed_launch, launch, dense=dense)
 
-    def forward(rows, words, scales, sizes, gather, first):
+    def value(rows, words, scales, sizes, gather, first):
         # The launch where the call lowers for CUDA, interpreted on a CPU where asked, the decoded values'
         # product elsewhere (`_dispatched`; `portable`, the tangent's too), as every launch of gemm's: a CPU
         # process's call lowered the launch for its CPU uninterpreted (row 8492: "Only interpret mode is
         # supported on CPU backend").
         return xla_products.dispatched(kernel, portable, interpret, rows, words, scales, sizes, gather,
-                                       first), ()
+                                       first)
 
     def backward(saved, operands, cotangent, live):
         # The cotangent at its own precision times the decoded values' transpose, rounded once to the rows',
@@ -1101,8 +1109,8 @@ def _packed(rows: jax.Array, words: jax.Array, scales: jax.Array, sizes: jax.Arr
 
     portable = _packed_portable
 
-    differentiable = contracted("test_an_nvfp4_products_kernels_hold_every_order")(
-        generation.linear_tangent(forward, backward, portable, live_cotangents=True, kind=KernelGlue()))
+    differentiable = bind(Statement("test_an_nvfp4_products_kernels_hold_every_order", meaning=portable),
+                          Realization(value, launch=True, pulled=backward))
     return differentiable(rows, words, scales, sizes, gather, first)
 
 

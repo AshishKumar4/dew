@@ -1,9 +1,9 @@
 """A looped decision model's scoring that stops each row's passes on its own answers (`ConfidenceExit`,
-`DecisionModel.row_stop`, `looping.RowStop`): it answers every row as its first pass does where that pass is
-sure and as its last does where not, which is asking every request at one pass and then the unsure ones at
-every pass (check 1, against those two passes in float64); rows packed into one window stop apart, a window
-of sure rows and the windows repeating others to fill the pass leave the later passes' batch, and a loop that
-drives its own passes (`Loop.drive`) runs and stops alike."""
+`DecisionModel.row_stop`, `loop_stopping.RowStop`): it answers every row as its first pass does where that
+pass is sure and as its last does where not, which is asking every request at one pass and then the unsure
+ones at every pass (check 1, against those two passes in float64); rows packed into one window stop apart, a
+window of sure rows and the windows repeating others to fill the pass leave the later passes' batch, and a
+loop that drives its own passes (`Loop.drive`) runs and stops alike."""
 
 import collections
 import dataclasses
@@ -16,19 +16,32 @@ import jax.numpy as jnp
 import numpy as np
 import pytest
 from model_support import TINY_DECODER, attending, model_draw
+from PIL import Image
 from reference_error import as_given, assert_as_exact, dew_path
 from test_decision_packing import LABELS, PACKED, SEVERITY, SPECIALS, TEAM, TOKENIZER, URGENT
 
-from dew.decision import Calibration, Choice, ConfidenceExit, Decide, DecisionObjective, Temperatures
+from dew.batch import unboxed
+from dew.decision import (
+    Calibration,
+    Choice,
+    ConfidenceExit,
+    Decide,
+    DecisionObjective,
+    Schema,
+    State,
+    Temperatures,
+    Text,
+)
 from dew.decision.head import JointSchemaHead, LabelReadout
 from dew.decision.inputs import DecisionInputs
-from dew.decision.layout import SegmentLayout
-from dew.decision.task import PassTokens
+from dew.decision.layout import Encoded, SegmentLayout
+from dew.decision.task import PassShape, PassTokens
 from dew.inference.scoring import ScoringServer
 from dew.interop.hf_decoders import translate_config
 from dew.nn.backbones.causal_transformer import CausalTransformer
 from dew.nn.backbones.decoder_stack import Loop
-from dew.nn.backbones.looping import RowStop
+from dew.nn.backbones.loop_stopping import RowStop
+from dew.nn.cross_attention import CrossAttention
 from dew.nn.protocols import EXIT_PASSES, EXITS
 
 FIXTURES = Path(__file__).with_name("fixtures") / "hf"
@@ -63,9 +76,16 @@ ARMS = {
     "joint": (SegmentLayout.joint_row(max_len=1536), CausalTransformer,
               lambda: JointSchemaHead(32, width=32, routing_layers=1, layers=1, heads=2, feedforward=64)),
     "driven": (PACKED, _Damped, lambda: LabelReadout(32, LABELS.ids(TOKENIZER, 3))),
+    "context": (SegmentLayout.joint_row(max_len=1536, segments=(Text("STATE:\n"), State(),
+                                                               Schema(stream="context"), Text("\n"))),
+                functools.partial(CausalTransformer, cross_attention=CrossAttention((0, 1), 1536)),
+                lambda: JointSchemaHead(32, width=32, routing_layers=1, layers=1, heads=2, feedforward=64)),
 }
 """A request's every question in one row, each read under its labels at its own cue; a joint schema head,
-which pools each question's span; and the labels over a loop that drives its own passes."""
+which pools each question's span; the labels over a loop that drives its own passes, each judged by check 1;
+and a joint schema read as its row's context, in a pass of the backbone's own its cross-attention reads, the
+head pooling each question's span from that pass, which a server answers
+(`test_a_served_confidence_exit_answers_a_joint_schema_read_as_its_context`)."""
 
 
 def _objective(arm: str, dtype) -> DecisionObjective:
@@ -143,7 +163,7 @@ def _candidates(least: np.ndarray) -> list[float]:
 
 
 @attending("xla")
-@pytest.mark.parametrize("arm", list(ARMS))
+@pytest.mark.parametrize("arm", ["labels", "joint", "driven"])
 def test_a_confidence_exit_answers_each_row_at_its_first_pass_where_sure_and_its_last_where_not(arm):
     """Scoring under a confidence exit answers each row as the loop's first pass does where every answer of
     that pass is at least the threshold sure, and as its last pass does where not: its logits on par with
@@ -248,6 +268,26 @@ def test_a_served_confidence_exit_reads_each_request_at_one_pass_and_the_unsure_
     assert later == (STEPS - 1) * sum(value for name, value in metrics.items() if name.endswith("/passes"))
 
 
+@attending("xla")
+def test_a_served_confidence_exit_answers_a_joint_schema_read_as_its_context():
+    """A server under a confidence exit over a looped backbone whose joint rows read their schemas as their
+    contexts (`Schema(stream="context")`), its head pooling each question's span from the context's pass,
+    warms and answers each request: at its first pass under a threshold every answer meets, at its last
+    under one none does (row 15822: the stop was bound before the context's pass, which its head pools the
+    spans from, and refused, the server's warm-up raising)."""
+    # Its weights as they enter Dew (`dew.batch.unboxed`), as a server holds them.
+    looped, _ = _tasks("context", unboxed(_variables("context", 0)))
+    bodies = [{"state": state, "questions": {name: question.wire() for name, question in questions.items()}}
+              for state, questions in _requests(4)]
+    for threshold, passes in ((1e-6, 1), (1.0, STEPS)):
+        server = ScoringServer(*looped.scoring(confidence_exit=ConfidenceExit(threshold)))
+        futures = [server.submit(body) for body in bodies]
+        server.run()
+        responses: list[dict] = [future.result() for future in futures]
+        assert all({answer["exit_pass"] for answer in response["answers"].values()} == {passes}
+                   for response in responses)
+
+
 def _sharing(kind, **loop) -> CausalTransformer:
     """Gemma 4's tiny release sharing its keys and values (its layers 2 and 3 read layers 0 and 1's), its
     block [1, 3) looped `STEPS` times with no norm between passes as `loop` says beside: layer 3, after the
@@ -300,8 +340,8 @@ def test_a_stopped_row_keeps_the_exit_its_stop_read_in_its_passs_own_publication
     block reads what a layer in it publishes. The loop gates its block's output with no threshold, whose
     exits hand on block states a threshold chooses but not a call's own stop; or it drives its own passes
     (`Loop.drive`), carrying each pass's publications. Its later passes run over the rows still looping
-    alone, or over every row where the call writes beside its exit passes (`looping.compacted`), the rows
-    stopped writing on with the rest."""
+    alone, or over every row where the call writes beside its exit passes (`loop_stopping.compacted`), the
+    rows stopped writing on with the rest."""
     model = (_Damped(**_sharing(dict)) if driven
              else _sharing(CausalTransformer, exit_gate=True, exit_at="block"))
     opened = [EXIT_PASSES] if compacted else [EXIT_PASSES, "intermediates"]
@@ -450,6 +490,23 @@ def test_every_row_a_confidence_exit_stops_clears_its_served_threshold():
     assert stopped, "some row stops"
 
 
+def test_a_servers_passes_alike_in_windows_and_length_are_counted_together():
+    """A server's metrics name a pass shape by its windows and their length (`PassTokens.metrics`): passes
+    alike in those, whatever question and option slots each collated (an image pass's own, `_seen_pass`),
+    count their passes, their tokens and their later passes' windows together, none overwriting another's
+    (row 15802's review)."""
+    row = Encoded(tokens=(1, 2, 3), questions=(), positions=None, slots=None, state_tokens=3, state_kept=3)
+    counted = PassTokens()
+    for options, widths in ((2, [1, 0]), (4, [1, 1])):
+        shape = PassShape(length=4, rows=1, questions=1, options=options)
+        counted.add(shape, 1, [row])
+        counted.looped(shape, np.asarray(widths))
+    named = "served/passes/1x4"
+    assert counted.metrics() == {"served/real_token_share": 6 / 8, f"{named}/real_token_share": 6 / 8,
+                                 f"{named}/passes": 2.0, f"{named}/loop_width/0": 1.0,
+                                 f"{named}/loop_width/1": 3.0}
+
+
 @attending("xla")
 def test_a_multimodal_backbones_rows_stop_through_its_language_model(tmp_path):
     """A released decision task over a multimodal backbone (`MultimodalTransformer`: Qwen 3.8's tiny
@@ -457,7 +514,8 @@ def test_a_multimodal_backbones_rows_stop_through_its_language_model(tmp_path):
     through the wrapper, which hands the stop to the language model: at a threshold every answer meets each
     row answers at its first pass and no later pass runs, at one none meets each answers at the last and
     every later pass runs over the smallest of the batch's halvings holding the request's windows, the
-    windows repeating them to fill the pass left out."""
+    windows repeating them to fill the pass left out; a server's pass of rows holding images records the
+    windows its later passes ran as a text pass does."""
     from dew.nn.multimodal import MultimodalTransformer
 
     fixtures = Path(__file__).with_name("fixtures")
@@ -483,6 +541,23 @@ def test_a_multimodal_backbones_rows_stop_through_its_language_model(tmp_path):
         assert [held.exit_passes.tolist() for held in stopped] == [[passes] * len(held.logits)
                                                                    for held in stopped]
         assert list(counted.widths.values()) == [collections.Counter({width: STEPS - 1})]
+    # A server's pass of rows holding images (`Decide._seen_pass`) records its shape and the windows each
+    # later pass ran, as a text pass does (row 15802: an image pass's were dropped). Under a threshold no
+    # answer meets, every later pass runs over every row of the pass.
+    pictures = [Image.fromarray(array) for array in np.load(fixtures / "hf" / "qwen38-dense-tiny" /
+                                                            "images.npy")][:2]
+    server = ScoringServer(*decide.scoring(confidence_exit=ConfidenceExit(1.0)))
+    futures = [server.submit({"state": "the card was charged twice", "questions": {"team": TEAM.wire()},
+                              "images": [picture]}) for picture in pictures]
+    server.run()
+    responses: list[dict] = [future.result() for future in futures]
+    assert all({answer["exit_pass"] for answer in response["answers"].values()} == {STEPS}
+               for response in responses)
+    metrics = server.metrics()
+    passes = sum(value for name, value in metrics.items() if name.endswith("/passes"))
+    widths = {name.rsplit("/", 1)[1]: value for name, value in metrics.items() if "/loop_width/" in name}
+    assert passes and sum(widths.values()) == (STEPS - 1) * passes
+    assert all(int(width) > 0 for width in widths)
 
 
 @attending("xla")

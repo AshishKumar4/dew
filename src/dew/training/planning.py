@@ -1045,12 +1045,12 @@ class Parting:
     (`deferred`, `FitSearch.searched`), as a count orders the asks and rules none out (XLA's buffers can
     hold more than it counts: a spectral preconditioning's SVD). Each rung's own: one parted leaves the next
     rung asked joined first, which may fit as it is, and one whose parting freed nothing leaves the next
-    rung's to its own miss (row 12463: a 4B cold start parted its stacks before the remat
+    rung's to its own miss (row 12463: a cold start parted its stacks before the remat
     rung its miss needed, three compiles where two were its contract). A parted rung's miss measures what
     parting freed (`measured`), which then stands in for the count: parting that freed nothing is asked at
     no later rung at once, every joined rung asked first, so a climb that fits joined higher up asks no
-    parted step past its start (a 4B cold start on two H100s parted every rung of its
-    climb as it went, freeing 0 bytes of its 10.98 GiB miss)."""
+    parted step past its start (a cold start had parted every rung of its
+    climb as it went, freeing nothing of its miss)."""
     estimate: int
     """What the step's joined stacks free where parted: their count (`joined_bytes`), every process's the
     same, until a parted rung measures it (`measured`); 0 where it joins none."""
@@ -1757,9 +1757,9 @@ class FitSearch[LossT, EffectsT]:
         run's own head and options, the narrow copies as the start held them, least recomputation first
         (`recomputing`), the rung every process's miss reads as dropping what it was short of first
         (`by_shortfall`): a tight start's next compile is the rung that recomputes the activations its miss
-        was short of (a GH200's 4B step asked six head and options rungs and the copies'
-        drop, none freeing its 0.47 GiB, before 'minimal' fitted, 8 compiles where two were the start's
-        contract). Past them, where none
+        was short of (a start had asked six head and options rungs and the copies'
+        drop, none freeing what it was short of, before 'minimal' fitted, 8 compiles where two were the
+        start's contract). Past them, where none
         fits, the rest of the ladder in its order: where its step read narrow copies, the start's rung
         without them, whose miss and the one before it decide whether the rungs after read them (`freed`),
         then every rung of the ladder from the batch whole, its head's tiles and XLA's default options
@@ -1807,7 +1807,7 @@ class FitSearch[LossT, EffectsT]:
             self.at(rung)
             named.append(self.rung())
             _log.warning(said, json.dumps(self.current(), sort_keys=True))
-            return walked(candidates, first, self.fits_here, after, coarsest=0)
+            return walked(candidates, first, self.kept_walk(rung), after, coarsest=0)
 
         narrow, group = self.narrow, self.ns_group
         # What its joined Newton-Schulz stacks hold by count, every process's the same (0: it joins none, or
@@ -1953,22 +1953,44 @@ class FitSearch[LossT, EffectsT]:
 
     def kept(self, place: Rung, candidate: Candidate | None, room: int,
              ratio: float) -> list[tuple[str, int]]:
-        """What `place`, a remat that saves by a list of names, keeps beside its saves within `room` (what
-        its quote clears the shortfall by, a device's bytes): each name its step's forward marks values by
-        (`keeping.named_saves` of the step its quote priced, `ratio` of its rows at the place's) that the
-        place recomputes, chosen within `room` (`keeping.chosen`), as every process reads them (`gather`:
-        those every one keeps), in one order every process installs (sorted), each process's bytes its own
-        to charge. Its compile is the judge, one compile with the place's own (row 15751: a jump priced its
-        place to clear a step's miss with room to spare and kept none of the norm, gate and attention values
-        its backward then made again). Empty where the place saves by no list, or the step's trace names
-        nothing more it can price."""
+        """What `place`, a remat that saves by a list of names, keeps beside its saves within `room` (what a
+        measured miss of it reads as left, a device's bytes, `kept_walk`): each name the traced step of
+        `candidate` marks values by (`keeping.named_saves`, `ratio` of its rows at the place's) that the
+        place recomputes, chosen within `room` (`keeping.chosen`), those every process keeps (`gather`, which
+        every process calls), sorted, each process's bytes its own. Empty where the place saves by no list."""
         kept = keeping.saved(place.modules)
         named = {} if kept is None or candidate is None or candidate.traced is None else keeping.named_saves(
-            candidate.traced, jax.tree.leaves(candidate.micro)[0].shape[0], candidate.share)
+            candidate.traced, candidate.share)
         taken = keeping.chosen([(name, int(held * ratio), made) for name, (held, made) in named.items()
-                                if name not in (kept or ()) and held > 0], room)
+                                if name not in (kept or ())], room)
         common = set.intersection(*(set(each) for each in self.gather([name for name, _ in taken])))
         return sorted((name, held) for name, held in taken if name in common)
+
+    def kept_walk(self, place: Rung) -> Callable[[int], bool]:
+        """`fits_here` for a walk of `place` (`climbed`'s `ask`), each compile's place its evidence alone:
+        `place` first; past a miss, its base keeping what that miss reads room for (`MemoryMiss.room_at`,
+        `kept`: its step's names at the split's rows), chosen before the compile the walk makes, none after a
+        fit (row 15751); a kept program that misses asks its split again as its base. A run's own remat
+        (`remat_set`), which it compiles at alone, is its own base, nothing kept beside it."""
+        keeps, missed = not self.remat_set, []
+        base = dataclasses.replace(place, modules=keeping.unkept(place.modules)) if keeps else place
+
+        def fits(split: int) -> bool:
+            last, kept = next(((at, name) for at, name in reversed(missed) if at < split), None), []
+            if last is not None and keeps:  # each process gathers (`kept`); one with no miss read offers none
+                miss = self.misses.get(last[::-1])
+                room = 0 if miss is None else miss.room_at(split) // self.factor
+                kept = [name for name, _ in self.kept(base, self.lowered.get(last), room, last[0] / split)]
+            self.at(place if last is None else base if not kept else
+                    dataclasses.replace(base, modules=keeping.saving(base.modules, kept)))
+            fit = self.fits_here(split)
+            if not fit and kept:
+                self.at(base)
+                fit = self.fits_here(split)
+            if not fit:
+                missed.append((split, self.rung()))
+            return fit
+        return fits
 
     def gathered_copy(self, candidate: Candidate) -> int | None:
         """The bytes a device of this process holds more where the step reads its looped decoder's block
@@ -2204,8 +2226,8 @@ class FitSearch[LossT, EffectsT]:
         """Whether a rung the search measured has a lighter form a search on more room may reach that it
         did not measure, at any split it asked (`PlanRefused.variants`): the rung without its narrow copies
         where the step reads them, or with its joined Newton-Schulz stacks parted, each rung's own whatever
-        another rung measured (a 4B start on two H100s measured every form of its rungs
-        and missed each by 10.98 GiB, and its placed search asked them all again)."""
+        another rung measured (a start had measured every form of its rungs
+        and missed each, and its placed search asked them all again)."""
         measured = {json.dumps(probe.rung, sort_keys=True) for probe in self.probes}
         copies = any(candidate.copies for candidate in self.lowered.values())
         parts = self.parting is not None and (self.parting.estimate > 0 or self.parting.futile)
@@ -2367,16 +2389,11 @@ class FitSearch[LossT, EffectsT]:
         if all(self.gather(copy is not None and frees - short >= copy)):
             jump, frees = dataclasses.replace(jump, loop_gathered=True), frees - (copy or 0)
             self.at(jump)
-        # What the place keeps beside its saves within what its quote clears the shortfall by (`kept`), the
-        # same one compile: no keep is asked apart from it.
-        kept = self.kept(jump, candidate, frees - short, priced_at / candidates[index])
-        if kept:
-            jump = dataclasses.replace(jump, modules=keeping.saving(jump.modules, [name for name, _ in kept]))
-            frees -= sum(held for _, held in kept)
-            self.at(jump)
+        # A jump keeps nothing beside its place's saves: its quote, a forecast off another program's schedule,
+        # overprices the place's frees by the buffers it cannot name, and a keep spent from it can cost the
+        # place its fit. A walk keeps what a measured miss of the same place reads room for (`kept_walk`).
         self.jump = {"jumped": jump not in self.asked, "rung": self.current(), "split": candidates[index],
-                     "priced_at": priced_at, "short": short, "freed": frees,
-                     **({"kept": dict(kept)} if kept else {}), **missed}
+                     "priced_at": priced_at, "short": short, "freed": frees, **missed}
         self.at(start)
         if jump in self.asked:
             self.jump["why"] = "asked already"

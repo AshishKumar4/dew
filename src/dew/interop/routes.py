@@ -4,13 +4,14 @@ decoder a registered family's convention computes (tier 2) or transformers' own 
 
 from __future__ import annotations
 
+import copy
 import dataclasses
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Collection, Mapping
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, NamedTuple
 
 from dew import _records
-from dew.interop import decoder_parts, hf_decoders as decoders, sources, verify
+from dew.interop import decoder_parts, hf_decoders as decoders, mamba2, sources, verify
 from dew.interop.codecs import source_quantization
 
 if TYPE_CHECKING:
@@ -148,3 +149,119 @@ def media_wrapper(config: Mapping[str, object]) -> bool:
     family = config.get("model_type")
     return family != "diffusion_gemma" and (decoders.bundles(config) if family in decoders.families()
                                             else decoders.carries_text(config))
+
+
+def with_overrides(config: Mapping[str, object],
+                   overrides: Mapping[str, object] | None) -> Mapping[str, object]:
+    """`config` with `overrides`, a `modeling_overrides` record, over the source's own: each attention
+    kind it names takes its mode, the others keep the source's. The decoder translation reads and
+    checks the result (`decoder_parts.modeling_overrides`), and a composite's description what it
+    derives from it (`SourceKind.describe`)."""
+    if overrides is None:
+        return config
+    own = _records.record(config.get("modeling_overrides", {}), "modeling_overrides")
+    given = _records.record(overrides, "modeling_overrides")
+    merged = {**own, **given}
+    if "attention" in own and "attention" in given:
+        merged["attention"] = {**_records.record(own["attention"], "modeling_overrides.attention"),
+                               **_records.record(given["attention"], "modeling_overrides.attention")}
+    return {**config, "modeling_overrides": merged}
+
+
+def unread_overrides(overrides: Mapping[str, object] | None, route: str) -> None:
+    """Refuse `overrides` on a route whose model no override reaches, rather than load without them."""
+    if overrides is not None:
+        raise ValueError(f"modeling_overrides reach a model Dew translates; {route} reads none")
+
+
+def native_config(config: Mapping[str, object],
+                  overrides: Mapping[str, object] | None) -> Mapping[str, object]:
+    """The config a native load builds from a source's own: a mamba_ssm one's normalized to transformers'
+    Mamba-2 fields, with the load's `overrides` over it (`with_overrides`)."""
+    if mamba2.is_mamba_ssm(config):
+        config = mamba2.config_from_mamba_ssm(config)
+    return with_overrides(config, overrides)
+
+
+class RoutedSource(NamedTuple):
+    """A native source's config, its route and its wrapper fields where a wrapper's language model is
+    taken alone (`routed_source`), and then the release's own config, whose lineage the load records
+    (`decoders.ReleaseRecord.lineage`); `released` None where the config is the release's."""
+
+    config: Mapping[str, object]
+    route: SourceRoute
+    language: decoder_parts.WrapperFields | None
+    released: Mapping[str, object] | None
+
+
+def routed_source(config: Mapping[str, object], *, remote: Path | None,
+                  pinned: sources.SourceReference | None, text_only: bool,
+                  overrides: Mapping[str, object] | None, prediction_depths: int | None = None,
+                  inventory: Callable[[], Collection[str] | None] = lambda: None) -> RoutedSource:
+    """A native source's config, its route and, where `text_only` takes a wrapper's language model
+    alone, that model's wrapper fields, decided before any weight downloads, on the config alone: a
+    format the codec cannot read, a family's refusal, an unregistered decoder checked against
+    transformers (tiers 2 and 3). The language model reads as its text family's checkpoint
+    (`decoders.decoder_config`); a route that reads no `overrides` refuses them. `remote` and
+    `pinned` are `source_route`'s. Where `prediction_depths` is given, the config is the checkpoint's
+    of that many depths (`_kept_depths`), which the load reads and saves. `inventory` gives the
+    checkpoint's tensor names from their headers, which a quantized wrapper's selection patterns are
+    resolved over (`decoders.language_model_quantization`), None where none can be read so early."""
+    if prediction_depths is not None:
+        config = _kept_depths(config, prediction_depths)
+    route = source_route(config, remote=remote, pinned=pinned)
+    language = route.wrapper if text_only and isinstance(route, WrapperRoute) else None
+    released = None
+    if language is not None and decoders.bundles(config):
+        # A bundle its own family reads whole: its family's decoder, as its text checkpoint states it
+        # (`bundle_text_config`), over the source's own tensors, the towers' retained by name and written
+        # back with the config that names them (Kimi K2.5's under `language_model.`, MiMo-V2.6's at the
+        # root).
+        route = DecoderRoute(decoders.translate_config(decoders.bundle_text_config(config)))
+        language = None
+    elif language is not None:
+        # The language model's config as its decoder reads it (`decoders.decoder_config`), a quantized
+        # wrapper's module selection renamed with its tensors; the release's own kept for its lineage
+        # (row 15675: a verified lineage's release names one, its language model's view none).
+        released = config
+        config = decoders.decoder_config(config, inventory)
+        route = source_route(config, remote=remote, pinned=pinned)
+    elif isinstance(route, WrapperRoute):
+        # Before any weight downloads, as the routing of the wrapper's names would (`_wrapper_sources`).
+        decoders.refuse_unported(route.wrapper)
+    elif text_only and isinstance(route, DiffusionGemmaRoute):
+        raise ValueError(decoders.WHOLE_DECODER)
+    if isinstance(route, TorchRoute | DiffusionGemmaRoute):
+        unread_overrides(overrides, "the transformers forward" if isinstance(route, TorchRoute)
+                         else "a diffusion Gemma's text tower")
+    return RoutedSource(config, route, language, released)
+
+
+def _scopes(config: dict) -> list[dict]:
+    """The scopes a decoder's fields are stated in: `config`'s top, then its `text_config` if any."""
+    text = config.get("text_config")
+    return [config, *([text] if isinstance(text, dict) else [])]
+
+
+def _kept_depths(config: Mapping[str, object], kept: int) -> dict:
+    """`config` as the config of a checkpoint holding its first `kept` prediction depths alone: each of
+    its scopes (its top, its `text_config`) as its family keeps them (`DecoderFamily.kept_depths`: its
+    own count fields at most `kept`, a DSpark drafter whole or not at all), a wrapper's text by the type
+    the wrapper declares for it (`typed_part`), else by the wrapper's family; a scope no
+    decoder family reads holds no depths a load builds. A load reads, builds and saves the source this
+    config states (`Pretrained.load(prediction_depths=)`)."""
+    written = copy.deepcopy(dict(config))
+    families = decoders.families()
+
+    def family_of(scope: Mapping[str, object]):
+        model_type = scope.get("model_type")
+        return families.get(model_type) if isinstance(model_type, str) else None
+
+    top = family_of(written)
+    for scope in _scopes(written):
+        # A wrapper's text config typed as the wrapper declares it where it names no type (`typed_part`).
+        typed = scope if scope is written else decoders.typed_part(written, scope, "text")
+        family = family_of(typed) or top
+        if family is not None:
+            scope.update(family.kept_depths(scope, kept))
+    return written

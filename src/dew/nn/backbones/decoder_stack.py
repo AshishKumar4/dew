@@ -71,7 +71,7 @@ from .layer_names import (
 from .layer_plan import LayerSpec, run_period
 
 if TYPE_CHECKING:
-    from .looping import RowStop
+    from .loop_stopping import RowStop
 
 Block = Callable[[int, str], DecoderBlock]
 """Layer `index`'s block under a module name: what the stack and its stages
@@ -274,7 +274,7 @@ class Loop:
     Under `exit_threshold` scoring (no cache, no training) stops its passes
     once every real token has exited (`looping._Passes.stopping`), its output
     unchanged, and under `exit_by='row'` it runs each later pass over the rows
-    still looping alone, gathered into a smaller batch (`looping.compacted`).
+    still looping alone, gathered into a smaller batch (`loop_stopping.compacted`).
     A cached call of one token a row skips passes only under `shared_cache`
     and `exit_at='block'`, each row's cache its token's exiting pass's writes
     and the coda's cache its one run's; a call of several tokens, and a loop
@@ -450,16 +450,16 @@ class Loop:
         opens it and every pass exits (`exiting`), as `run_loop`'s passes do. It runs no exit gate, and keeps
         no cache a pass of its own: it decodes over one pass alone.
 
-        Under `stop` (`looping.RowStop`: an inference call's own, uncached) the tokens it stops after each
-        pass it reads keep that pass's exit state, the coda run on it, and each later pass runs only where
-        some real token has not stopped, over the batch rows still looping alone (`looping.compacted`).
-        `later` and `state` then run row-wise. Each reads the module and the rows it is handed, never the
-        call's: Flax binds the module afresh inside the switch over the rows still looping
-        (`looping._sown_switch`) and refuses one closed over from outside it, and the rows are the bucket's.
-        A row's next carry is a function of its own carry, its own `a` and its own rows of `stack` alone (no
-        statistic over the batch, no draw across rows), and every array of the carry holds the rows first
-        and the tokens second `[B, S, ...]`: a carry or an input holding its rows alone runs every row
-        (`looping._token_aligned`)."""
+        Under `stop` (`loop_stopping.RowStop`: an inference call's own, uncached) the tokens it stops after
+        each pass it reads keep that pass's exit state, the coda run on it, and each later pass runs only
+        where some real token has not stopped, over the batch rows still looping alone
+        (`loop_stopping.compacted`). `later` and `state` then run row-wise. Each reads the module and the rows
+        it is handed, never the call's: Flax binds the module afresh inside the switch over the rows still
+        looping (`loop_stopping.sown_switch`) and refuses one closed over from outside it, and the rows are
+        the bucket's. A row's next carry is a function of its own carry, its own `a` and its own rows of
+        `stack` alone (no statistic over the batch, no draw across rows), and every array of the carry holds
+        the rows first and the tokens second `[B, S, ...]`: a carry or an input holding its rows alone runs
+        every row (`loop_stopping.compactable`)."""
         from .looping import _driven
 
         return _driven(self, model, x, stack, first=first, later=later, state=state, stop=stop)
