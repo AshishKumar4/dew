@@ -526,9 +526,9 @@ def accurate_exp(x, *, base2: bool = False) -> jax.Array:
     its upstream's bound. The backend's own where it is so (a GPU's and a CPU's default, a GH200's that of
     `jax.lax.AccuracyMode.HIGHEST` bit for bit); on a device whose exp is not
     (`GpuTarget.accurate_exp`, every TPU's) below float64, Dew's own on the vector unit's adds and
-    multiplies (`_exp_value`): a TPU's default fp32 exp, of a reduced argument alike, loses Mamba-2's layer
-    cell its CPU float32's precision, and its HIGHEST mode slows the cell's training step in its scan's
-    decays; Dew's own polynomial holds the precision at the default's pace."""
+    multiplies (`_exp_value`): a TPU's default fp32 exp, of a reduced argument alike, held Mamba-2's layer
+    cell farther from float64 than its CPU float32, and its HIGHEST mode slows the cell's training step in
+    its scan's decays; Dew's own polynomial holds the precision at the default's pace."""
     from dew.nn.kernels.generation import gpu_target
 
     x = jnp.asarray(x)
@@ -2101,8 +2101,8 @@ def bf16_dot_general(lhs: jax.Array, rhs: jax.Array, dimension_numbers) -> jax.A
         it tying its kernel's gradient (`projections.dot_general`). A vocabulary head's (`head_product`,
         `head_dot_general`) takes none: XLA forms its table's gradient beside the states' with nothing put
         off (a stack under a bf16 head: its temporaries trained are its held ones plus the gradient), and the
-        rule's portable reverse mode (`portable_formed`) would
-        recompute the logits through their rounding's barrier."""
+        rule's portable reverse mode (`portable_formed`) would recompute the logits through their rounding's
+        barrier."""
         from .sharding import explicit_spec, holds_sum
 
         del saved
