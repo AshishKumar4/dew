@@ -147,7 +147,7 @@ print(json.dumps({"before": before, "after": after, "size": size, "rise": peak.r
 """
 
 
-def test_resident_memory_reads_the_kernel_fields_in_bytes_and_sees_an_allocation():
+def test_resident_memory_reads_the_kernel_fields_in_bytes_and_sees_an_allocation(tmp_path):
     """Each of the kernel's page-counted memory fields in bytes under its own name: 64 MiB of new pages
     written through raise the anonymous resident memory by all of it, read exactly however many CPUs the
     writer ran on (where the kernel's running counters lagged by a batch a CPU), even in a process whose
@@ -156,10 +156,14 @@ def test_resident_memory_reads_the_kernel_fields_in_bytes_and_sees_an_allocation
     the reading after they are unmapped no longer does. Over the bytes the allocator holds allocated
     (`allocated_memory`), a region's peak rises by such an array, served from the freed block, by all of
     it (rows 5266, 5562: a tree held home after an identical one was freed rose by under a fiftieth of
-    itself in resident pages)."""
+    itself in resident pages). Where /proc/self/smaps_rollup is absent, the /proc/self/smaps fallback sums
+    additive VMA counters over raw-byte headers (including non-UTF-8 mapped paths) without fabricating
+    per-VMA page sizes."""
     import json
     import subprocess
     import sys
+
+    from dew.telemetry.benchmark import resident_memory
 
     measured = json.loads(subprocess.run([sys.executable, "-c", NEIGHBOURED], check=True, capture_output=True,
                                          text=True).stdout.splitlines()[-1])
@@ -169,6 +173,20 @@ def test_resident_memory_reads_the_kernel_fields_in_bytes_and_sees_an_allocation
     assert after["Rss"] >= after["Anonymous"]
     assert measured["rise"] >= size > measured["ended"]
     assert measured["allocated"] >= size
+
+    (tmp_path / "smaps").write_bytes(
+        b"7f0000000000-7f0000010000 r--p 00000000 00:00 0 /tmp/nonutf8-\xff\xfe: 99 kB\n"
+        b"Rss:                  16 kB\n"
+        b"Anonymous:            12 kB\n"
+        b"KernelPageSize:        4 kB\n"
+        b"MMUPageSize:           4 kB\n"
+        b"7f0000010000-7f0000020000 rw-p 00000000 00:00 0 [anon]\n"
+        b"Rss:                  24 kB\n"
+        b"Anonymous:            20 kB\n"
+        b"KernelPageSize:        4 kB\n"
+        b"MMUPageSize:           4 kB\n"
+    )
+    assert resident_memory(tmp_path) == {"Rss": 40 * 1024, "Anonymous": 32 * 1024}
 
 
 DEVICE_TIMED = """

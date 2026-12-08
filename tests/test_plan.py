@@ -828,11 +828,24 @@ trainer.fit(Loader(lambda partition: rows, None, None, {ROWS}), steps=3)
                                  stdout=subprocess.PIPE, text=True)
     try:
         neighbour.stdout.readline()
+        # Some container kernels (e.g. gVisor) count RLIMIT_NPROC per UID across user namespaces;
+        # keep the 300-thread neighbour alive only where CLONE_NEWUSER actually isolates it.
+        isolated = subprocess.run([sys.executable, "-c",
+            "import os, resource, threading\n"
+            "uid = os.getuid(); os.unshare(os.CLONE_NEWUSER)\n"
+            "open('/proc/self/uid_map', 'w').write(f'{uid} {uid} 1\\n')\n"
+            "resource.setrlimit(resource.RLIMIT_NPROC, (256, 256))\n"
+            "t = threading.Thread(target=lambda: None); t.start(); t.join()\n"],
+            capture_output=True).returncode == 0
+        if not isolated:
+            neighbour.kill()
+            neighbour.wait()
         subprocess.run([sys.executable, "-"], input=script, text=True, check=True,
                        env={**os.environ, "PYTHONPATH": path})
     finally:
-        neighbour.kill()
-        neighbour.wait()
+        if neighbour.poll() is None:
+            neighbour.kill()
+            neighbour.wait()
     (capture,) = (tmp_path / "trace").glob("capture-*")
     record = json.loads((capture / "manifest.json").read_text())
     assert record["capture_status"] == record["export_status"] == "completed"

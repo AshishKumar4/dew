@@ -104,19 +104,35 @@ class Benchmark[T]:
         return self.table()
 
 
-def resident_memory() -> dict[str, int]:
+_SMAPS_NON_ADDITIVE = frozenset({b"KernelPageSize", b"MMUPageSize"})
+
+
+def resident_memory(proc: Path | None = None) -> dict[str, int]:
     """This process's resident memory as the kernel counts it page by page, /proc/self/smaps_rollup's
-    fields (Rss, Anonymous, Pss_File, Swap, ...), each in bytes under the kernel's names: a walk of its
-    page tables, exact where /proc/self/status's running counters (VmRSS, RssAnon) lag the pages just
-    written, since Linux 6.2 by a batch for each CPU the writing threads ran on, on a machine of many CPUs
-    tens of MiB (a 31 MB tree held home read as 9 MB, train 742). A benchmark keeps the fields and unit
-    it reports; the most a region holds is `resident_peak`'s."""
-    fields = {}
-    for line in Path("/proc/self/smaps_rollup").read_text().splitlines():
-        name, _, value = line.partition(":")
+    fields (Rss, Anonymous, Pss_File, Swap, ...), falling back to summing /proc/self/smaps' additive
+    counters where smaps_rollup is absent (omitting per-VMA page sizes and rollup-only Pss_* breakdowns),
+    each in bytes under the kernel's names: a walk of its page tables, exact where /proc/self/status's
+    running counters (VmRSS, RssAnon) lag the pages just written, since Linux 6.2 by a batch for each
+    CPU the writing threads ran on, on a machine of many CPUs tens of MiB (a 31 MB tree held home read
+    as 9 MB, train 742). A benchmark keeps the fields and unit it reports; the most a region holds is
+    `resident_peak`'s."""
+    try:
+        smaps_bytes = (Path("/proc/self/smaps_rollup").read_bytes() if proc is None
+                       else (proc / "smaps_rollup").read_bytes())
+        skipped: frozenset[bytes] = frozenset()
+    except FileNotFoundError:
+        smaps_bytes = (Path("/proc/self/smaps").read_bytes() if proc is None
+                       else (proc / "smaps").read_bytes())
+        skipped = _SMAPS_NON_ADDITIVE
+    fields: dict[str, int] = {}
+    for line in smaps_bytes.splitlines():
+        name, sep, value = line.partition(b":")
+        if not sep or not name[:1].isalpha() or b" " in name or not name.isascii() or name in skipped:
+            continue
         match value.split():
-            case [amount, "kB"]:
-                fields[name] = int(amount) * 1024
+            case [amount, b"kB"] if amount.isdigit():
+                key = name.decode("ascii")
+                fields[key] = fields.get(key, 0) + int(amount) * 1024
     return fields
 
 

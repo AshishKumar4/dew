@@ -15,8 +15,9 @@ observer = CompileAccounting(Path(sys.argv[1]))
 from dew._cache import enable_compilation_cache, default_compilation_cache_dir
 enable_compilation_cache(default_compilation_cache_dir())
 assert jax.config.jax_compilation_cache_max_size == -1
-compiled = jax.jit(lambda x: x * 3 + 7).lower(jax.ShapeDtypeStruct((), 'float32')).compile()
-assert float(compiled(2.0)) == 13
+for k in range(1, 17):
+    compiled = jax.jit(lambda x, k=k: x * k + 7).lower(jax.ShapeDtypeStruct((), 'float32')).compile()
+    assert float(compiled(2.0)) == 2 * k + 7
 enable_compilation_cache(str(Path(sys.argv[1]) / 'local'))
 assert jax.config.jax_compilation_cache_max_size == 256
 observer.finish()

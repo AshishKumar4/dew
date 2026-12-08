@@ -80,7 +80,9 @@ def exchange(sequence: int, mine: object, base: int = EXCHANGE) -> list:
 def _gathered(port: int, mine: object) -> list:
     """Rank 0's side of `exchange`, at `port`."""
     parts, acknowledged, asking = {0: mine}, {0}, []
-    with socket.create_server(("0.0.0.0", port)) as server:
+    listener = (socket.create_server(("", port), family=socket.AF_INET6, dualstack_ipv6=True)
+                if socket.has_dualstack_ipv6() else socket.create_server(("0.0.0.0", port)))
+    with listener as server:
         server.settimeout(900)
         while len(acknowledged) < WORLD:
             try:

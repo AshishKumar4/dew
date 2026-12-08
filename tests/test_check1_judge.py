@@ -222,7 +222,7 @@ def test_a_ruled_worst_row_read_past_leaves_a_deferring_site_undecided(tmp_path,
     from check1_judge import Verdict, _judged_pooled
     from check1_wire import DRAWS, POOL, RECORDS
 
-    from dew.parity import ELEMENT, Inconclusive
+    from dew.parity import ELEMENT, Inconclusive, row_factor
 
     def site():
         assert_as_exact(jnp.matmul, jnp.matmul, a_product_draw, "ruled past", seeds=16)
@@ -234,9 +234,16 @@ def test_a_ruled_worst_row_read_past_leaves_a_deferring_site_undecided(tmp_path,
     monkeypatch.delenv(DRAWS)
     monkeypatch.delenv(RECORDS)
 
+    their_max = max(
+        float(np.max(draws.worst[:, 0, 1]))
+        for path in tmp_path.rglob("*.pkl")
+        if ".manifest." not in path.name
+        for draws in pickle.loads(path.read_bytes())["payload"]["draws"]
+    )
+
     def ruled(draws):
         worst, shares = draws.worst.copy(), draws.held_shares().copy()
-        worst[0, 0, 0] = float(np.max(draws.worst[:, 0, 1])) + float(np.log(10.0))
+        worst[0, 0, 0] = their_max + float(np.log(row_factor(1) * 2.0))
         shares[0, 0, ELEMENT, 0] = 1.0
         return dataclasses.replace(draws, worst=worst, shares=shares)
 

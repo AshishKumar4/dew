@@ -113,7 +113,8 @@ def memory_limits(root: Path = ROOT, membership: Path = MEMBERSHIP) -> Iterator[
     container's, whose own group is its mount's root) states its limit at that root, an ancestor that does.
     The one walk of them a CPU call's memory share (`dew.nn.kernels.generation`), a data host's sizing
     (`dew.data.dataset.Host`) and CI's limit key (tools/armada/host.py) take."""
-    for controllers, path in _memberships(membership):
+    memberships = _memberships(membership)
+    for controllers, path in memberships:
         hierarchy = next((controller for controller in ("", "memory")
                           if controller == controllers or controller in controllers.split(",")), None)
         if hierarchy is None:
@@ -124,6 +125,9 @@ def memory_limits(root: Path = ROOT, membership: Path = MEMBERSHIP) -> Iterator[
             level = root.joinpath(mount, *parts[:depth])
             if (limit := _limit(level / name)) is not None:
                 yield level, limit
+    if (not any(controllers == "" for controllers, _ in memberships)
+            and (limit := _limit(root / "memory.max")) is not None):
+        yield root, limit
 
 
 def memory_peak(level: Path) -> int | None:
