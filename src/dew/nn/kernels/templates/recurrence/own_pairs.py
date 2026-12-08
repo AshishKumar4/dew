@@ -226,21 +226,28 @@ def _own_span(row_words, staged, bands_ref, short, long, p, columns, leader, one
     (keyed_ref, decayed_ref), widened = staged, _widened
 
     def placed(step):
-        """A step's row, its pair's lag `e`, whether it is the row's own pair, and its reads' rows: token
-        `i - e`'s keys and token `i - e + 1`'s own decay (any of the chunk's at a row's own pair)."""
+        """A step's row, whether it is the short row, its pair's lag `e`, whether it is the row's own pair,
+        and its reads' rows: token `i - e`'s keys and token `i - e + 1`'s own decay (any of the chunk's at a
+        row's own pair)."""
         on_short = arith.cmpi(arith.CmpIPredicate.sle, step, p)
         row = arith.select(on_short, short, long)
         e = arith.select(on_short, step, arith.subi(arith.subi(step, const(1)), p))
         first = arith.cmpi(arith.CmpIPredicate.eq, e, const(0))
         source = arith.subi(arith.addi(row, const(pad)), e)
-        return row, e, first, source, arith.select(first, source, arith.addi(source, const(1)))
+        return row, on_short, e, first, source, arith.select(first, source, arith.addi(source, const(1)))
 
     def read(step) -> list:
-        """A step's words: its keys, its factors and each output's row, a run of the quad's columns each."""
-        row, _, _, source, own = placed(step)
+        """A step's words: its keys and its factors, a run of the quad's columns each."""
+        *_, source, own = placed(step)
         return ([widened(memref.load(keyed_ref, at(source, column))) for column in columns]
-                + [memref.load(decayed_ref, at(own, column)) for column in columns]
-                + [word for name in products for word in row_words(name, row, columns)])
+                + [memref.load(decayed_ref, at(own, column)) for column in columns])
+
+    # Each output's words of both rows, read once a span and held, a step selecting its row's: a row's words
+    # are the same at every step of its pairs, and read a step ahead with the keys they were read again at
+    # each (`p + 1` times the short row's, `SUB - p` the long's), as many shared reads a step for two
+    # outputs as the keys' and factors' together.
+    held_short, held_long = ([word for name in products for word in row_words(name, row, columns)]
+                             for row in (short, long))
 
     # The steps a loop, carrying the pair's decay, one for every output, and the next step's words, read a
     # step ahead of the terms that take them: unrolled, ptxas held later steps' reads across earlier ones
@@ -255,7 +262,7 @@ def _own_span(row_words, staged, bands_ref, short, long, p, columns, leader, one
         before, words = carried[:state], carried[state:]
         # The next step's words, the last step reading its own again.
         ahead = read(arith.minsi(arith.addi(step, const(1)), const(sub)))
-        row, e, first, _, _ = placed(step)
+        row, on_short, e, first, _, _ = placed(step)
         key, factor = words[:run], words[run:2 * run]
         # The pair's decay, one for every output, restarting at a row's own pair; under `unit_pairs` the key
         # decayed by it once for every output (`algebra.decayed_key`).
@@ -266,7 +273,9 @@ def _own_span(row_words, staged, bands_ref, short, long, p, columns, leader, one
                    for k, d in zip(key, decays, strict=True)]
         pairs = [None if unit_pairs else native.Word(d) for d in decays]
         for o in range(outputs):
-            values = words[(2 + o) * run:(3 + o) * run]
+            values = [arith.select(on_short, a, b) for a, b in zip(held_short[o * run:(o + 1) * run],
+                                                                    held_long[o * run:(o + 1) * run],
+                                                                    strict=True)]
             # The algebra's own term (`algebra.band_term`), emitted a word at a time.
             terms = [algebra.band_term(native.Word(r), native.Word(k), d, unit_pairs=unit_pairs).value
                      for r, k, d in zip(values, key, pairs, strict=True)]
@@ -624,13 +633,13 @@ def _own_held(call: Call, block: int, outputs: int = 1, anchors: bool = False) -
     if by_thread(call):
         # The bands summed in shared memory (`own_bands`): the keys' and decays' forming, then an
         # output's rows formed (its operand, its write strengths and the rows), then a thread's loop over its
-        # own pairs (`_own_span`): its carried pairs' decays, a step's words (a run of the keys, the factors
-        # and each output's row) and the next step's, read ahead.
+        # own pairs (`_own_span`): its carried pairs' decays, a step's words (a run of the keys and the
+        # factors) and the next step's, read ahead, and each output's run of the quad's two rows, held.
         run = block // QUARTERS
         state = run
-        words = run * (2 + outputs)
+        words, rows = 2 * run, 2 * outputs * run
         return Held(phases=([f32(chunk, block)] * 6, [f32(chunk, block)] * 3,
-                            [f32(scan.THREADS, state + 2 * words)], [f32(chunk, algebra.SUB)] * 2,
+                            [f32(scan.THREADS, state + 2 * words + rows)], [f32(chunk, algebra.SUB)] * 2,
                             *scaled))
     return Held(carried=[f32(chunk, algebra.SUB)] * outputs, phases=(
         [f32(chunk, block)] * 6,
