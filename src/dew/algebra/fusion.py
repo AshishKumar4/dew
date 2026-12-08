@@ -63,7 +63,7 @@ from dew.algebra import forms
 from dew.nn import derivative_kinds
 from dew.nn.kernels import generation
 from dew.nn.nested import nested
-from dew.nn.programs import RaggedLayout, bound, entrywise, ragged_layout, with_equations
+from dew.nn.programs import RaggedLayout, bound, entrywise, ragged_layout, shape_of, with_equations
 
 if TYPE_CHECKING:
     from dew.algebra import terms
@@ -404,17 +404,12 @@ def product_form(equation: jcore.JaxprEqn) -> Form | None:
         return None
     if primitive is jax.lax.dot_general_p:
         (left, right), batch = equation.params["dimension_numbers"]
-        if batch != ((), ()) or any(len(_shape(var)) != 2 for var in equation.invars):
+        if batch != ((), ()) or any(len(shape_of(var)) != 2 for var in equation.invars):
             return None
         return DENSE_FORMS.get((tuple(left), tuple(right)))
-    layout = ragged_layout(len(_shape(equation.invars[0])), len(_shape(equation.invars[1])),
+    layout = ragged_layout(len(shape_of(equation.invars[0])), len(shape_of(equation.invars[1])),
                            equation.params["ragged_dot_dimension_numbers"])
     return None if layout is None else GROUPED_FORMS[layout]
-
-
-def _shape(atom) -> tuple[int, ...]:
-    """An equation's operand's or result's shape; () for a value of no array's type (a token's)."""
-    return tuple(atom.aval.shape) if isinstance(atom.aval, ShapedArray) else ()
 
 
 def _follows(operand: tuple[int, ...], shape: tuple[int, ...]) -> bool:
@@ -428,8 +423,8 @@ def _elementwise(equation: jcore.JaxprEqn, shape: tuple[int, ...]) -> bool:
     """Whether `equation` computes each entry of a value of `shape` from the same entry of its operands, each
     following its tiles (`_follows`): a member of a product's prologue or epilogue."""
     return (entrywise(equation.primitive) and not equation.effects
-            and all(_shape(var) == shape for var in equation.outvars)
-            and all(_follows(_shape(var), shape) for var in equation.invars))
+            and all(shape_of(var) == shape for var in equation.outvars)
+            and all(_follows(shape_of(var), shape) for var in equation.invars))
 
 
 def _entrywise_called(equation: jcore.JaxprEqn, shape: tuple[int, ...]) -> bool:
@@ -444,8 +439,8 @@ def _entrywise_called(equation: jcore.JaxprEqn, shape: tuple[int, ...]) -> bool:
         return False
     return (all(entrywise(inner.primitive) and not inner.effects and _plain(inner) for inner in body.eqns)
             and all(isinstance(var.aval, ShapedArray) for var in (*body.invars, *body.outvars))
-            and all(_shape(var) == shape for var in equation.outvars)
-            and all(_follows(_shape(var), shape) for var in equation.invars))
+            and all(shape_of(var) == shape for var in equation.outvars)
+            and all(_follows(shape_of(var), shape) for var in equation.invars))
 
 
 def _called_body(equation: jcore.JaxprEqn) -> jcore.Jaxpr | None:
@@ -488,7 +483,7 @@ def _named_value(equation: jcore.JaxprEqn, shape: tuple[int, ...]) -> bool:
     """Whether `equation` is a remat name (`checkpoint_name`) on a value of `shape`: an epilogue's member
     (`_regions`), its name lifted off the launch's consumer as a residual (`fused_gemm._named`)."""
     return (equation.primitive is jcore.primitives.name_p
-            and all(_shape(var) == shape for var in (*equation.invars, *equation.outvars)))
+            and all(shape_of(var) == shape for var in (*equation.invars, *equation.outvars)))
 
 
 def activation_name(equation: jcore.JaxprEqn, shape: tuple[int, ...] | None = None) -> str | None:
@@ -498,8 +493,8 @@ def activation_name(equation: jcore.JaxprEqn, shape: tuple[int, ...] | None = No
     if isinstance(kind, derivative_kinds.Activation) and kind.gated and len(equation.invars) == 2:
         if shape is None:
             (out,) = equation.outvars
-            shape = _shape(out)
-        if all(_shape(var) == shape for var in (*equation.invars, *equation.outvars)):
+            shape = shape_of(out)
+        if all(shape_of(var) == shape for var in (*equation.invars, *equation.outvars)):
             return kind.name
     return None
 
@@ -534,7 +529,7 @@ def _prologue(index: Index, start: int, claimed: set[int], form: Form) -> tuple[
     lhs = jaxpr.eqns[start].invars[0]
     if form.transpose_lhs or not isinstance(lhs, jcore.Var):
         return ()
-    shape, members, frontier = _shape(lhs), set(), [lhs]
+    shape, members, frontier = shape_of(lhs), set(), [lhs]
     while frontier:
         place = producer.get(frontier.pop())
         if place is None or place in members or place in claimed:
@@ -631,7 +626,7 @@ def _regions(index: Index) -> list[Region]:
         if (form := product_form(equation)) is None or start in claimed:
             continue
         prologue = _prologue(index, start, claimed, form)
-        shape = _shape(equation.outvars[0])
+        shape = shape_of(equation.outvars[0])
         places, made, at = [start], set(equation.outvars), len(jaxpr.eqns)
         for place in range(start + 1, len(jaxpr.eqns)):
             later = jaxpr.eqns[place]

@@ -92,14 +92,9 @@ def typed_key(value) -> bool:
             and jnp.issubdtype(dtype, jax.dtypes.prng_key))
 
 
-def _shape(atom) -> tuple[int, ...]:
-    """An array value's shape; a value of no shape (a token, a key's) has none the rules read."""
-    return tuple(atom.aval.shape) if isinstance(atom.aval, ShapedArray) else ()
-
-
 def _reduced(equation: jcore.JaxprEqn) -> int:
     """The elements a reduction along axes reads for each it makes."""
-    shape = _shape(equation.invars[0])
+    shape = programs.shape_of(equation.invars[0])
     return math.prod(shape[axis] for axis in equation.params["axes"])
 
 
@@ -430,7 +425,7 @@ def _broadcast_kept(kept: tuple[int | None, ...], in_shape: tuple[int, ...],
 def _move_kept(equation: jcore.JaxprEqn, src: jcore.Var, out: jcore.Var,
                kept: tuple[int | None, ...]) -> tuple[int | None, ...] | None:
     """Propagate tracked source axes `kept` across `broadcast_in_dim_p` or a non-permuting `reshape_p`."""
-    in_shape, out_shape = _shape(src), _shape(out)
+    in_shape, out_shape = programs.shape_of(src), programs.shape_of(out)
     if equation.primitive is jax.lax.broadcast_in_dim_p:
         return _broadcast_kept(kept, in_shape, out_shape, equation.params["broadcast_dimensions"])
     dims = equation.params.get("dimensions")
@@ -483,7 +478,7 @@ class _NormTrack:
         if not (isinstance(scaled, jcore.Var) and isinstance(divisor, jcore.Var)) or divisor not in table:
             return False, False
         src, kept = table[divisor]
-        if (self._canon(scaled) is not src or _shape(scaled) != out_shape
+        if (self._canon(scaled) is not src or programs.shape_of(scaled) != out_shape
                 or not _aligned_unit_axes(kept, len(out_shape))):
             return False, False
         return True, bool(kept) and kept[-1] is None
@@ -531,7 +526,7 @@ class _NormTrack:
             if ((sq := self.squared.get(invars[0])) is not None
                     and jnp.issubdtype(out_aval.dtype, jnp.floating)):
                 red = frozenset(int(ax) for ax in equation.params["axes"])
-                kept = tuple(ax for ax in range(len(_shape(invars[0]))) if ax not in red)
+                kept = tuple(ax for ax in range(len(programs.shape_of(invars[0]))) if ax not in red)
                 self.sq_sum[out] = (sq[0], kept, False, max(sq[1], int(jnp.finfo(out_aval.dtype).minexp)))
             return None
         if prim in (jax.lax.broadcast_in_dim_p, jax.lax.reshape_p) and isinstance(invars[0], jcore.Var):
@@ -630,14 +625,14 @@ class _SoftmaxTrack:
             if (jnp.issubdtype(out_aval.dtype, jnp.floating) and apart_of(invars[0]).finite
                     and _reduced(equation) >= 1):
                 red = frozenset(int(ax) for ax in equation.params["axes"])
-                kept = tuple(ax for ax in range(len(_shape(invars[0]))) if ax not in red)
+                kept = tuple(ax for ax in range(len(programs.shape_of(invars[0]))) if ax not in red)
                 self.max_of[out] = (self._canon(invars[0]), kept)
             return bound, proved
         if prim is jax.lax.max_p and len(invars) == 2:
             for i in (0, 1):
                 cand, other = invars[i], invars[1 - i]
                 if (isinstance(cand, jcore.Var) and cand in self.max_of and self._is_neg_inf_atom(other)
-                        and _shape(cand) == out_aval.shape):
+                        and programs.shape_of(cand) == out_aval.shape):
                     self.max_of[out] = self.max_of[cand]
             return bound, proved
         if prim in (jax.lax.broadcast_in_dim_p, jax.lax.reshape_p) and isinstance(invars[0], jcore.Var):
@@ -652,7 +647,7 @@ class _SoftmaxTrack:
                     and jnp.issubdtype(out_aval.dtype, jnp.floating) and apart_of(left).finite):
                 src, kept = entry
                 out_shape = tuple(out_aval.shape)
-                if (self._canon(left) is src and _shape(left) == out_shape
+                if (self._canon(left) is src and programs.shape_of(left) == out_shape
                         and _aligned_unit_axes(kept, len(out_shape))):
                     self.nonpos_max[out] = frozenset(ax for ax, k in enumerate(kept) if k is None)
                     refined = _held_apart(
