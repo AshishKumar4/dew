@@ -629,7 +629,7 @@ def _moment_centered(summed, zero) -> list:
 
 def moment_walking(local, summed, walked, zero) -> list:
     """The facts' rules recognizing weighted and masked central second moments (variance and covariance)
-    along the walked axis, for Chan-Golub-LeVeque decoupling (`_moment_decoupled`)."""
+    along the walked axis, for Chan-Golub-LeVeque decoupling (`moment_decoupled`)."""
     return [*_moment_counts(local, walked, zero), *_moment_means(zero), *_moment_centered(summed, zero)]
 
 

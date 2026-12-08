@@ -832,3 +832,26 @@ def test_a_partition_spec_with_unreduced_axes_keys_apart_from_one_without():
     assert terms.parameter_key(partial) != terms.parameter_key(plain)
     assert terms.parameter_key(partial) == terms.parameter_key(jax.sharding.PartitionSpec("data", None,
                                                                                           unreduced={"model"}))
+
+
+@dataclasses.dataclass(frozen=True)
+class _Tiles:
+    """An equation's parameter with a field its constructor leaves unset (`init=False`, never assigned)."""
+
+    rows: int
+    held: int = dataclasses.field(init=False)
+
+
+def test_a_parameter_leaving_a_field_unset_keys_in_process_as_across_processes():
+    """A dataclass parameter's key reads a field left unset as unset, in process (a body's whole-body reuse
+    key, `terms.body_key`) as across processes (`terms.jaxpr_digest`): one record rule for both
+    (`terms._dataclass_param_key`), where the in-process key read the field and raised."""
+    closed = jax.make_jaxpr(lambda x: x + 1)(jnp.ones(2))
+    (equation,) = closed.jaxpr.eqns
+
+    def body(tiles):
+        return closed.replace(jaxpr=closed.jaxpr.replace(eqns=[equation.replace(params={"tiles": tiles})]))
+
+    for keyed in (terms.body_key, lambda made: terms.jaxpr_digest(made)[0]):
+        assert keyed(body(_Tiles(4))) == keyed(body(_Tiles(4)))
+        assert keyed(body(_Tiles(4))) != keyed(body(_Tiles(8)))

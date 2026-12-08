@@ -417,36 +417,28 @@ def _check_joint(closed: jcore.Jaxpr, widths: Sequence[int], accurate: bool, *,
                  saturating: bool = True) -> list[bool]:
     """Compare program outputs against declared outputs in canonical form `closed`, falling back to e-graph
     saturation under `rules.admitted(accurate)` only when no candidate matches directly."""
-    # Each output as its value: the variable itself, or a literal's value.
+    # Each output as its value (the variable itself, or a literal's value), the program's results first, then
+    # each declaration's in the same order: each candidate's places among them, its results' and its own.
     written = [terms.literal_key(atom) if isinstance(atom, jcore.Literal) else atom
                for atom in closed.jaxpr.outvars]
-    shared, program_at = [], 0
-    declared_at = sum(widths)
-    for width in widths:
-        shared.append(written[program_at:program_at + width] == written[declared_at:declared_at + width])
-        program_at += width
-        declared_at += width
+    declared = sum(widths)
+    spans = [(at, declared + at, width) for at, width in zip(itertools.accumulate(widths, initial=0), widths,
+                                                              strict=False)]
+    shared = [written[at:at + width] == written[to:to + width] for at, to, width in spans]
     if any(shared):
-        first = next(index for index, matched in enumerate(shared) if matched)
+        first = shared.index(True)
         return [number == first for number in range(len(widths))]
     if not saturating:
         return shared
     region = terms.region(closed)
     admitted = rules.admitted(accurate)
-    # Each output's term, the program's results first, then each declaration's in the same order.
-    terms_made = region.outputs
-    equal, program_at = [], 0
-    declared_at = sum(widths)
+    made = region.outputs
     with engine.fresh_graph(rules.FACTS, *(sets.ruleset for sets in admitted)) as graph:
         engine.graphed(region, graph)
         engine.saturate(graph, region, admitted, SATURATION, facts_settled=True)
-        for width in widths:
-            pairs = [(terms_made[program_at + n], terms_made[declared_at + n]) for n in range(width)]
-            equal.append(all(ours is not None and theirs is not None and graph.check_bool(eq(ours).to(theirs))
-                             for ours, theirs in pairs))
-            program_at += width
-            declared_at += width
-    return equal
+        return [all(ours is not None and theirs is not None and graph.check_bool(eq(ours).to(theirs))
+                    for ours, theirs in zip(made[at:at + width], made[to:to + width], strict=True))
+                for at, to, width in spans]
 
 
 def _equalities(index: fusion.Index, spans: Sequence[tuple[Candidate, tuple[int, ...]]],
@@ -459,41 +451,39 @@ def _equalities(index: fusion.Index, spans: Sequence[tuple[Candidate, tuple[int,
     if not spans:
         return []
     if (scan_body := spans[0][0].body) is not None:
-        step_inputs = tuple(scan_body.invars)
+        inputs = list(scan_body.invars)
         run_body = jcore.jaxpr_as_fun(scan_body)
+        widths = [len(scan_body.outvars)] * len(spans)
 
-        def joint_body(*values):
+        def joint(*values):
             ours = list(run_body(*values))
             computed = [val for _ in spans for val in ours]
             for candidate, _ in spans:
-                computed += _declaration(candidate, step_inputs)(*values)
+                computed += _declaration(candidate, inputs)(*values)
             return computed
+    else:
+        places = sorted(set().union(*(set(span) for _, span in spans)))
+        made = {var for place in places for var in index.jaxpr.eqns[place].outvars}
+        inputs = list(dict.fromkeys(atom for place in places for atom in index.jaxpr.eqns[place].invars
+                                    if isinstance(atom, jcore.Var) and atom not in made
+                                    and atom not in index.consts))
+        inputs += [var for candidate, _ in spans for var in candidate.operands if var not in made
+                   and var not in inputs]
+        wanted = list(dict.fromkeys(var for candidate, _ in spans for var in (*candidate.operands,
+                                                                             *candidate.outputs)))
+        run, consts = _window(index, places, inputs, wanted)
+        widths = [len(candidate.outputs) for candidate, _ in spans]
 
-        with meshed(step_inputs):
-            closed = normal_form.canonical(jax.make_jaxpr(joint_body)(*(typed(var) for var in step_inputs)))
-        return _check_joint(closed, [len(scan_body.outvars)] * len(spans), accurate, saturating=saturating)
-    places = sorted(set().union(*(set(span) for _, span in spans)))
-    made = {var for place in places for var in index.jaxpr.eqns[place].outvars}
-    inputs = list(dict.fromkeys(atom for place in places for atom in index.jaxpr.eqns[place].invars
-                                if isinstance(atom, jcore.Var) and atom not in made
-                                and atom not in index.consts))
-    inputs += [var for candidate, _ in spans for var in candidate.operands if var not in made
-               and var not in inputs]
-    wanted = list(dict.fromkeys(var for candidate, _ in spans for var in (*candidate.operands,
-                                                                         *candidate.outputs)))
-    run, consts = _window(index, places, inputs, wanted)
-
-    def joint(*values):
-        held = dict(zip(wanted, run(*consts, *values), strict=True))
-        computed = [held[var] for candidate, _ in spans for var in candidate.outputs]
-        for candidate, _ in spans:
-            computed += _declaration(candidate)(*(held[var] for var in candidate.operands))
-        return computed
+        def joint(*values):
+            held = dict(zip(wanted, run(*consts, *values), strict=True))
+            computed = [held[var] for candidate, _ in spans for var in candidate.outputs]
+            for candidate, _ in spans:
+                computed += _declaration(candidate)(*(held[var] for var in candidate.operands))
+            return computed
 
     with meshed(inputs):
         closed = normal_form.canonical(jax.make_jaxpr(joint)(*(typed(var) for var in inputs)))
-    return _check_joint(closed, [len(candidate.outputs) for candidate, _ in spans], accurate,
-                        saturating=saturating)
+    return _check_joint(closed, widths, accurate, saturating=saturating)
 
 
 _DECLARATIONS: collections.OrderedDict[Hashable, Held[Callable]] = collections.OrderedDict()
@@ -547,63 +537,42 @@ def _window(index: fusion.Index, places: Sequence[int], inputs: Sequence[jcore.V
     return jcore.jaxpr_as_fun(jcore.Jaxpr(window, [])), [index.consts[var] for var in held]
 
 
-def _forward(index: fusion.Index, var: jcore.Var, reach: int = REACH) -> dict[jcore.Var, int]:
+def _forward(index: fusion.Index, var: jcore.Var, reach: int = REACH, *,
+             entrywise: bool = False) -> dict[jcore.Var, int]:
     """The values `var` reaches within `reach` equations, with their distance (`_walked`)."""
-    return _walked(index, "forward", var, reach)
+    return _walked(index, var, reach, forward=True, entrywise=entrywise)
 
 
-def _walked_forward(index: fusion.Index, var: jcore.Var, reach: int,
-                    allowed: frozenset[int] | None = None) -> dict[jcore.Var, int]:
-    """`_forward`'s walk, stopping at barriers (`_barriers`) and outside `allowed` when given."""
+def _backward(index: fusion.Index, var: jcore.Var, reach: int = REACH, *,
+              entrywise: bool = False) -> dict[jcore.Var, int]:
+    """The values `var` is made from within `reach` equations, with their distance (`_walked`)."""
+    return _walked(index, var, reach, forward=False, entrywise=entrywise)
+
+
+def _walked(index: fusion.Index, var: jcore.Var, reach: int, *, forward: bool,
+            entrywise: bool) -> dict[jcore.Var, int]:
+    """The values within `reach` equations of `var`, each with its distance, breadth first: those its readers
+    make where `forward`, else those its maker reads; through no barrier (`_barriers`) and, where
+    `entrywise`, through elementwise equations alone (`_entrywise_places`). Walked once a body and held on
+    its index: every candidate of an anchor walks from the same rows and results again."""
+    if (held := index.walks.get((forward, entrywise, var, reach))) is not None:
+        return held
+    allowed = _entrywise_places(index) if entrywise else None
     found, frontier = {var: 0}, collections.deque([var])
-    eqns, readers, barriers = index.jaxpr.eqns, index.readers, _barriers(index)
+    eqns, barriers = index.jaxpr.eqns, _barriers(index)
     while frontier:
         value = frontier.popleft()
-        depth = found[value]
-        if depth == reach:
+        if found[value] == reach:
             continue
-        nxt = depth + 1
-        for place in readers[value]:
+        made = index.producer.get(value)
+        for place in index.readers[value] if forward else () if made is None else (made,):
             if place in barriers or (allowed is not None and place not in allowed):
                 continue
-            for out in eqns[place].outvars:
-                if out not in found:
-                    found[out] = nxt
-                    frontier.append(out)
-    return found
-
-
-def _backward(index: fusion.Index, var: jcore.Var, reach: int = REACH) -> dict[jcore.Var, int]:
-    """The values `var` is made from within `reach` equations, with their distance (`_walked`)."""
-    return _walked(index, "backward", var, reach)
-
-
-def _walked(index: fusion.Index, direction: str, var: jcore.Var, reach: int) -> dict[jcore.Var, int]:
-    """A walk from `var` in `direction` within `reach` equations, walked once a body and held on its index:
-    every candidate of an anchor walks from the same rows and results again."""
-    if (direction, var, reach) not in index.walks:
-        allowed = _entrywise_places(index) if direction.startswith("entrywise_") else None
-        walk = _walked_forward if direction.endswith("forward") else _walked_back
-        index.walks[direction, var, reach] = walk(index, var, reach, allowed)
-    return index.walks[direction, var, reach]
-
-
-def _walked_back(index: fusion.Index, var: jcore.Var, reach: int,
-                 allowed: frozenset[int] | None = None) -> dict[jcore.Var, int]:
-    """`_backward`'s walk, stopping at barriers (`_barriers`) and outside `allowed` when given."""
-    found, frontier = {var: 0}, collections.deque([var])
-    eqns, producer, barriers = index.jaxpr.eqns, index.producer, _barriers(index)
-    while frontier:
-        value = frontier.popleft()
-        place = producer.get(value)
-        if (place is None or found[value] == reach or place in barriers
-                or (allowed is not None and place not in allowed)):
-            continue
-        nxt = found[value] + 1
-        for atom in eqns[place].invars:
-            if isinstance(atom, jcore.Var) and atom not in found:
-                found[atom] = nxt
-                frontier.append(atom)
+            for atom in eqns[place].outvars if forward else eqns[place].invars:
+                if isinstance(atom, jcore.Var) and atom not in found:
+                    found[atom] = found[value] + 1
+                    frontier.append(atom)
+    index.walks[forward, entrywise, var, reach] = found
     return found
 
 
@@ -756,9 +725,9 @@ def _norms(index: fusion.Index, place: int) -> Iterator[Candidate]:
     cast, the gate's activation) each tried; the earliest row and the latest result first, so the largest
     region the e-graph proves is the one written. A row is a value its statistic's sum is made from by
     equations of one operand each (a cast, a square: `_summed_rows`). A row made by a sum the body reads on
-    is tried as a
-    stream's too, the sum among the results. The weight's side of the cast and its association (folded
-    into the inverse first, Flax's `x (r w)`, `weight_first`) are each the call's own choices."""
+    is tried as a stream's too, the sum among the results. The weight's side of the cast and its
+    association (folded into the inverse first, Flax's `x (r w)`, `weight_first`) are each the call's own
+    choices."""
     if not _scalar_anchor(index, place):
         return
     anchor = index.jaxpr.eqns[place].outvars[0]
@@ -783,7 +752,7 @@ def _norms(index: fusion.Index, place: int) -> Iterator[Candidate]:
             if found is None:
                 continue
             width = aval(row).shape[-1]
-            for extras in itertools.product(*(_chain(index, var) for var in found)):
+            for extras in itertools.product(*(_sources(index, var, 3)[::-1] for var in found)):
                 weights = [var for var in extras if aval(var).shape == (width,)]
                 gates = [var for var in extras if aval(var).shape == aval(row).shape]
                 if len(weights) > 1 or len(gates) > 1 or len(weights) + len(gates) != len(extras):
@@ -861,13 +830,13 @@ def _swiglus(index: fusion.Index, place: int) -> Iterator[Candidate]:
         return
     anchor = index.jaxpr.eqns[place].outvars[0]
     gates = sorted(((distance, var)
-                    for var, distance in _walked(index, "entrywise_backward", anchor, 3).items()
+                    for var, distance in _backward(index, anchor, 3, entrywise=True).items()
                     if var is not anchor and aval(var).ndim >= 1), key=lambda pair: -pair[0])
     if not gates:
         return
     outputs_by_shape: dict[tuple[int, ...], list[jcore.Var]] = collections.defaultdict(list)
     for _, var in sorted(((distance, var)
-                          for var, distance in _walked(index, "entrywise_forward", anchor, 4).items()
+                          for var, distance in _forward(index, anchor, 4, entrywise=True).items()
                           if var is not anchor and aval(var).ndim >= 1), key=lambda pair: -pair[0]):
         outputs_by_shape[aval(var).shape].append(var)
     for _, gate in gates:
@@ -876,14 +845,14 @@ def _swiglus(index: fusion.Index, place: int) -> Iterator[Candidate]:
             continue
         # Every SwiGLU equation between `gate` and `output` is elementwise within `REACH` hops, avoiding
         # cross-layer / cross-projection fanout on deep models (row 12465).
-        descendants = _walked(index, "entrywise_forward", gate, REACH)
+        descendants = _forward(index, gate, REACH, entrywise=True)
         for output in matched:
             if output not in descendants:
                 continue
             extras = _extras(index, gate, output, most=1, reach=REACH, reached=(descendants,))
             if extras is None or len(extras) != 1:
                 continue
-            ups = [var for var in _chain(index, extras[0]) if aval(var).shape == aval(gate).shape]
+            ups = [var for var in _sources(index, extras[0], 3)[::-1] if aval(var).shape == aval(gate).shape]
             if not ups:
                 continue
             up, dtype = ups[-1], aval(output).dtype
@@ -917,14 +886,6 @@ def _packed(index: fusion.Index, gate: jcore.Var, up: jcore.Var) -> jcore.Var | 
     return shared[0] if shared else None
 
 
-def _chain(index: fusion.Index, var: jcore.Var, reach: int = 3) -> list[jcore.Var]:
-    """`var` and the values it is made from by up to `reach` equations of one non-constant operand each (a
-    cast, a layout, an activation), nearest first: the values an operand a region reads may be bound as,
-    the call's own casts and layouts of it the region's equations (a weight cast and broadcast along the
-    rows, a gate's activation)."""
-    return _sources(index, var, reach)[::-1]
-
-
 def _summed_rows(index: fusion.Index, anchor: jcore.Var) -> list[jcore.Var]:
     """The rows an inverse square root's statistic may be read from, farthest first: for each sum of a value
     of at least one axis among the anchor's sources (`_backward`), that value and the values it is made from
@@ -944,8 +905,10 @@ def _summed_rows(index: fusion.Index, anchor: jcore.Var) -> list[jcore.Var]:
 
 def _sources(index: fusion.Index, var: jcore.Var, reach: int) -> list[jcore.Var]:
     """`var` and the values it is made from by up to `reach` equations of one operand each (a scale by a
-    constant, a cast, a layout), farthest first: a value made from the body's constants and literals alone (a
-    mask of iotas, a table it closed over, `_constants`) none of them."""
+    constant, a cast, a layout, an activation), farthest first: a value made from the body's constants and
+    literals alone (a mask of iotas, a table it closed over, `_constants`) none of them. Read nearest first,
+    the values an operand a region reads may be bound as, the call's own casts and layouts of it the
+    region's equations (a weight cast and broadcast along the rows, a gate's activation)."""
     chain, current = [var], var
     for _ in range(reach):
         place = index.producer.get(current)

@@ -260,7 +260,7 @@ class _BodyAnalysis:
         self.ranges: _Ranges | None = None
         self.anchors: dict[jcore.Primitive, tuple[int, ...]] = {}
         self.structures: dict[tuple, tuple] = {}
-        self.walks: dict[tuple[str, jcore.Var, int], dict[jcore.Var, int]] = {}
+        self.walks: dict[tuple[bool, bool, jcore.Var, int], dict[jcore.Var, int]] = {}
 
 
 class _FitAnalysis:

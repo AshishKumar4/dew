@@ -724,13 +724,7 @@ def _parameter_key_other(value, kind: type, seen: set[int]) -> Hashable:
         return ("partitions", _parameter_key(value.partitions, seen), _parameter_key(value.unreduced, seen),
                 _parameter_key(value.reduced, seen), _parameter_key(value.unreduced_kind, seen))
     if dataclasses.is_dataclass(value) and not isinstance(value, type):
-        if kind.__eq__ is object.__eq__:
-            return "object", _named(kind), _Identity(value)
-        # A field left unset (`init=False`, never assigned) keyed as such, never read.
-        return _cycle_guard(value, kind, seen, reject_device=False, build=lambda: (
-            "record", _named(kind), tuple((f.name, _parameter_key(getattr(value, f.name), seen)
-                                           if hasattr(value, f.name) else (f.name, "unset"))
-                                          for f in dataclasses.fields(value))))
+        return _dataclass_param_key(value, kind, seen, lambda part: _parameter_key(part, seen))
     if (boxed := _container_param_key(value, kind, lambda part, _: _parameter_key(part, seen), seen,
                                       reject_device=False)) is not None:
         return boxed
@@ -911,25 +905,29 @@ def _body_key_of(jaxpr: jcore.Jaxpr, *, cached_only: bool = False) -> _SubKey | 
     return made
 
 
-def _dataclass_param_key(value, kind: type, *, reject_device: bool, seen: set[int],
-                         opaques: list[Hashable] | None) -> Hashable:
-    """In-process structural key for a dataclass preserving class, identity-eq, extra attrs, and cycles."""
+def _dataclass_param_key(value, kind: type, seen: set[int], recurse: Callable[..., Hashable], *,
+                         opaques: list[Hashable] | None = None, reject_device: bool = False,
+                         in_process: bool = False) -> Hashable:
+    """A dataclass's structural key: its class (by name, or itself `in_process`) and each field's key
+    (`recurse`), a field left unset (`init=False`, never assigned) keyed as such, never read; cycle-safe
+    (`_cycle_guard`). By identity where it compares by identity, and in process also where it holds an
+    attribute no field states, which its fields' key would not read; refused there under `reject_device`."""
     fields = dataclasses.fields(value)
-    names = {field.name for field in fields}
-    inst = value.__dict__ if any("__dict__" in cls.__dict__ for cls in kind.__mro__) else None
-    extra_slots = any(
-        not set((s,) if isinstance(s, str) else s).issubset(names | {"__dict__", "__weakref__"})
-        for cls in kind.__mro__ if (s := cls.__dict__.get("__slots__")) is not None)
-    if kind.__eq__ is object.__eq__ or (inst is not None and not set(inst).issubset(names)) or extra_slots:
+    identified = kind.__eq__ is object.__eq__
+    if in_process and not identified:
+        names = {field.name for field in fields}
+        inst = value.__dict__ if any("__dict__" in cls.__dict__ for cls in kind.__mro__) else None
+        identified = (inst is not None and not set(inst).issubset(names)) or any(
+            not set((s,) if isinstance(s, str) else s).issubset(names | {"__dict__", "__weakref__"})
+            for cls in kind.__mro__ if (s := cls.__dict__.get("__slots__")) is not None)
+    if identified:
         if reject_device:
             raise _Unshareable
         return _opaque_parameter(_named(kind), _Identity(value), opaques)
-    return _cycle_guard(
-        value, kind, seen, reject_device=reject_device, opaques=opaques,
-        build=lambda: ("record", _opaque_parameter("class", kind, opaques), tuple(
-            (f.name, _in_process_param_key(getattr(value, f.name), opaques,
-                                           reject_device=reject_device, seen=seen))
-            for f in fields)))
+    return _cycle_guard(value, kind, seen, reject_device=reject_device, opaques=opaques, build=lambda: (
+        "record", _opaque_parameter("class", kind, opaques) if in_process else _named(kind),
+        tuple((f.name, recurse(getattr(value, f.name)) if hasattr(value, f.name) else (f.name, "unset"))
+              for f in fields)))
 
 
 def _in_process_param_key(value, opaques: list[Hashable] | None, *, reject_device: bool,
@@ -963,7 +961,10 @@ def _in_process_param_key(value, opaques: list[Hashable] | None, *, reject_devic
         return _opaque_parameter(_named(kind), value, opaques)
     active = set() if seen is None else seen
     if dataclasses.is_dataclass(value) and not isinstance(value, type):
-        return _dataclass_param_key(value, kind, reject_device=reject_device, seen=active, opaques=opaques)
+        return _dataclass_param_key(
+            value, kind, active,
+            lambda part: _in_process_param_key(part, opaques, reject_device=reject_device, seen=active),
+            opaques=opaques, reject_device=reject_device, in_process=True)
     if (boxed := _container_param_key(
             value, kind, lambda part, slots: _in_process_param_key(part, slots, reject_device=reject_device,
                                                                   seen=active),
