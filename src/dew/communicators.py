@@ -708,7 +708,8 @@ def called[T](executable: jax.stages.Compiled, call: Callable[[], T]) -> T:
     growth, measured as what loading it took. A run that fails raises its error here, to every caller,
     leaving it charged as not run.
     The one boundary every executable Dew runs is called through (`dew.nn.kernels.options.OuterProgram.
-    invoked`, a step's runner, `dew.training.compiler.StepCompiler.runner`)."""
+    invoked`, a step's runner, `dew.training.compiler.StepCompiler.runner`), but the runtime's probes, whose
+    runs make its handles (`probed`)."""
     if _HELD is None or id(executable) not in _RESIDENT.pending:
         return call()
     program = loaded_program(executable)
@@ -731,6 +732,15 @@ def called[T](executable: jax.stages.Compiled, call: Callable[[], T]) -> T:
     _RESIDENT.ran(id(executable), before, after,
                   {gpu: grown[gpu] - pooled[gpu] for gpu in grown if gpu in pooled})
     return outputs
+
+
+def probed(executable: jax.stages.Compiled) -> None:
+    """Settle `executable`, a probe of the runtime's handles (`dew._devices.runtime_started`), which runs
+    outside `called`: one that ran, seen to complete, or one never run, which loads nothing, is charged to
+    no later admission (`Resident.ahead`). A run's load goes unmeasured (`Resident.dispatched`): what its
+    GPU lost over it is mostly the handle and workspace it made, which free memory counts from then on, no
+    measure of what loading a program takes."""
+    _RESIDENT.dispatched(id(executable))
 
 
 type Run = tuple[int, int, Mapping[int, int]]
