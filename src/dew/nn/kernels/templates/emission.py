@@ -24,7 +24,7 @@ import math
 import operator
 import threading
 import weakref
-from collections.abc import Callable, Hashable, Mapping, Sequence
+from collections.abc import Callable, Container, Hashable, Mapping, Sequence
 from types import MappingProxyType
 from typing import NamedTuple
 
@@ -305,9 +305,6 @@ _PRODUCTS = frozenset({gpu.wgmma_ref_p, gpu.tcgen05_mma_p})
 _COPIES = frozenset({gpu.copy_gmem_to_smem_p, gpu.copy_smem_to_gmem_p})
 """Copies between device and shared memory (`_copied`)."""
 
-_ACCESSES = frozenset({state.get_p, gpu.load_p, state.swap_p, gpu.store_p})
-"""A thread's reads of a ref into registers and its writes of one from them (`_accessed`)."""
-
 _ALIASES = frozenset({pjit.reshard_p, jax_core.pvary_p, jax_core.reduced_vary_cast_p,
                       lax.optimization_barrier_p})
 """What hands back its operands' own registers, each output its operand's (a type cast along manual mesh axes,
@@ -388,33 +385,6 @@ _EIGHT_BIT = frozenset({jnp.dtype(jnp.float8_e4m3fn), jnp.dtype(jnp.float8_e5m2)
 
 def _bytes(aval) -> int:
     return elements_of(aval) * jnp.dtype(aval.dtype).itemsize
-
-
-def _joined_groups(held: Chain | None, depth: int, copied: float) -> Chain:
-    """The cp.async groups `held` (none where None) and one more, of `copied` bytes into a ring of `depth`
-    slots, as one wait drains them (`_Counting.grouped`): issued one after another, one copy's latency and
-    their bytes, through the shallower ring; waited whole at one slot."""
-    if held is not None:
-        copied += held.copy_bytes + held.whole_copy_bytes
-        depth = min(depth, held.stages)
-    return (Chain(copies=1, copy_bytes=copied, stages=depth) if depth > 1
-            else Chain(whole_copies=1, whole_copy_bytes=copied))
-
-
-def _staged(ref: jax_core.Var) -> bool:
-    """Whether `ref` is a ref in a block's shared memory (a GPU's `plgpu.SMEM`, a scratch's or a ring's)."""
-    aval = ref.aval
-    return isinstance(aval, state_types.AbstractRef) and aval.memory_space == gpu_core.SMEM
-
-
-def _accessed(equation) -> int:
-    """The bytes a read of a ref in shared memory moves into registers, and a write out of them (`_ACCESSES`:
-    an mma.sync operand's fragments as ldmatrix reads them, a relay's or an epilogue's stores), a swap both
-    where the program reads its old value (`ref[...] = value` drops it). A tensor core's reads of its
-    operands are its products' own (`_PRODUCTS`)."""
-    written = 0 if equation.primitive in (state.get_p, gpu.load_p) else _bytes(equation.invars[1].aval)
-    return written + sum(_bytes(read.aval) for read in equation.outvars
-                         if not isinstance(read, jax_core.DropVar))
 
 
 def _in_place(equation, dying: set, words: Callable, laid: Mapping) -> int:
@@ -538,6 +508,19 @@ def _product(equation) -> Work:
         return work
     instructions = -(-m // 64) * -(-n // 256) * -(-k * jnp.dtype(dtype).itemsize // 32)
     return dataclasses.replace(work, control=instructions * resources.THREADS)
+
+
+def _mma(acc, lhs, rows: int | None) -> Work:
+    """An mma.sync product's work (`plgpu.mma`), `2 m n k` in its operands' mode, and its warps' instructions
+    (`Work.control`): an `mma.sync` a 16 by 8 tile of 32 bytes of its depth, 8 of fp64's (Mosaic GPU's
+    `k_tile`: m16n8k16 for 16-bit operands), each issued by a warp's 32 threads; where it is bounded by
+    `rows` it holds, its 16-row blocks before them alone, every one where the bound is unknown."""
+    (m, n), k, dtype = acc.shape, lhs.shape[1], jnp.dtype(lhs.dtype)
+    if rows is not None:
+        m = min(m, max(0, -(-int(rows) // 16) * 16))
+    depth = 8 if dtype == jnp.float64 else 32 // dtype.itemsize
+    instructions = m // 16 * (n // 8) * (k // depth)
+    return dataclasses.replace(_tensor(dtype, 2 * m * n * k), control=instructions * inline_work.WARP)
 
 
 def _columns(equation) -> float:
@@ -678,6 +661,9 @@ class _Counting:
         self.places, self.shared, self.scope = places, shared, scope
         # The body of the innermost loop it counts a trip of, whose landings its waits read first.
         self.leaving = leaving
+        # What a later equation of the jaxpr it runs reads (`run`'s), as `transfer_work.accessed` asks of a
+        # swap's old value.
+        self.used: Container = frozenset()
         # The registers a thread holds around the equation being counted: its enclosing bodies' values live
         # at it, its operands among them, held through the bodies it runs (`run`); the most it held at once
         # (`peak`); and how many of the next body's last inputs it allocates (`allocated`, a scope's refs),
@@ -795,7 +781,7 @@ class _Counting:
         and their bytes; a one-slot ring's whole, past what the warpgroup issues before the wait
         (`exposed`)."""
         groups = self.groups
-        self.landing[groups] = landed = _joined_groups(self.landing.get(groups), depth, copied)
+        self.landing[groups] = landed = transfer_work.joined_groups(self.landing.get(groups), depth, copied)
         if landed.whole_copies:
             self.tails[groups] = Work()
         else:
@@ -814,11 +800,17 @@ class _Counting:
             self.tails = {held: taken([each.get(held, work) for each in tails])
                           for held, work in self.tails.items()}
         if committed:
-            self.landing[groups] = landed = _joined_groups(
+            self.landing[groups] = landed = transfer_work.joined_groups(
                 self.landing.get(groups), min(group.stages for group, _ in committed),
                 max(group.copy_bytes + group.whole_copy_bytes for group, _ in committed))
             tail = committed[0][1] if len(committed) == 1 and landed.whole_copies else None
             self.tails.pop(groups, None) if tail is None else self.tails.update({groups: tail})
+
+    def in_flight(self) -> dict:
+        """What its trip leaves in flight (`landing`), its cp.async groups' copies past its work since their
+        commit (`exposed`)."""
+        return {held: self.exposed(held, chain) if isinstance(held, _Groups) else chain
+                for held, chain in self.landing.items()}
 
     def exposed(self, groups: _Groups, landed: Chain) -> Chain:
         """`landed`, the copies of `groups` in flight, waited past the work issued since their commit
@@ -961,7 +953,7 @@ class _Counting:
             # A value its views outlive held here, none of it handed to a body or written over in place.
             freed = dying - views.backing(dying, last, at)
             self.handing, handed_words = self.handed(equation, freed, owner, words)
-            self.around = around + holding - handed_words
+            self.around, self.used = around + holding - handed_words, last
             if enclosing.regions:
                 self.scope = enclosing.regions.get(id(equation), enclosing)
             try:
@@ -1107,8 +1099,8 @@ class _Counting:
         elif primitive in _PRODUCTS:
             self.add(_product(equation) + self.controlled(equation))
         elif primitive is gpu.mma_p:
-            acc, lhs = equation.invars[0].aval, equation.invars[1].aval
-            self.add(_tensor(lhs.dtype, 2 * acc.shape[0] * acc.shape[1] * lhs.shape[1]))
+            bound = values[3] if len(values) > 3 and programs.integral_scalar(values[3]) else None
+            self.add(_mma(equation.invars[0].aval, equation.invars[1].aval, bound))
         elif primitive in _COPIES:
             self.add(self.copy(equation, values))
         elif primitive in _TO_TENSOR_MEMORY:
@@ -1119,8 +1111,8 @@ class _Counting:
             self.add(Work(device_bytes=copied, shared_bytes=copied))
         elif primitive is gpu.atomic_store_p:
             self.add(self.atomic(equation, values))
-        elif primitive in _ACCESSES and _staged(equation.invars[0]):
-            self.add(Work(shared_bytes=_accessed(equation)))
+        elif primitive in transfer_work.ACCESSES and transfer_work.staged(equation.invars[0]):
+            self.add(transfer_work.accessed(equation, self.threads, self.used))
         elif primitive is lax.dot_general_p:
             # A TPU core's product on its MXU: `2 m n k`, its output's elements over its contracted ones,
             # one pass in its operands' mode. Not `product_mode`'s passes: Mosaic TPU lowers a body's product
@@ -1365,9 +1357,7 @@ class _Counting:
                 trial.add(Work(control=control.trip * trial.threads))
             self.peak = max(self.peak, trial.peak)
             if landing:
-                # Its groups' copies in flight past the trip's work after their commit (`exposed`).
-                self.shared.arrivals.left({held: trial.exposed(held, chain) if isinstance(held, _Groups)
-                                           else chain for held, chain in trial.landing.items()}, body)
+                self.shared.arrivals.left(trial.in_flight(), body)
             return trial
 
         # Its condition's accesses (a condition reading a buffer, `Emitted.touched`), its work none of a
@@ -1423,8 +1413,7 @@ class _Counting:
         uniform = ("at" not in consulted and steady.loops[-1].exact and odd.loops[-1].exact
                    and odd.loops[-1].marks == steady.loops[-1].marks)
         proven = _proven(params, ranged, steady.loops[-1].marks) if uniform else None
-        # Issued past the groups in flight before it, a trip's work at the least (`tailed`; a scan's trips
-        # add theirs as they run).
+        # Issued past the groups in flight before it, a trip's work at the least (`tailed`).
         self.tailed(found.work)
         self.ended(found, walks=True, proven=proven)
         if corrected:

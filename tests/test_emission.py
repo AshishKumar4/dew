@@ -278,19 +278,42 @@ def _indexed(o_ref, tile):
 
 def _loaded(o_ref, tile):
     del o_ref
-    plgpu.store(tile, plgpu.load(tile, ()) + 1.0)
+    plgpu.store(tile, plgpu.load(tile) + 1.0)
 
 
 @pytest.mark.parametrize("body", [_indexed, _loaded], ids=["indexed", "loaded"])
 def test_a_kernels_reads_and_writes_of_shared_memory_move_their_bytes_through_it(body):
     """A warpgroup's read of a shared-memory tile into registers and its write of one back (`tile[...]`,
     `plgpu.load` and `plgpu.store`: an mma.sync operand's fragments as ldmatrix reads them, a relay's stores)
-    each move the tile's bytes through shared memory (`Work.shared_bytes`), as a copy's do. They moved none:
-    an A100 walk of narrow tiles, bound by its fragment reads, priced none of them."""
+    each move the tile's bytes through shared memory (`Work.shared_bytes`), as a copy's do, and issue each
+    thread's instructions, its 4 bytes one (`Work.control`). They moved and issued none: an A100 walk of
+    narrow tiles, bound by its fragment reads and their issue, priced none of them."""
     kernel = plgpu.kernel(body, out_type=_ROW, num_threads=1, thread_name="wg",
                           scratch_types=[plgpu.SMEM(_ROW.shape, _ROW.dtype)])
     (role,) = emission.emitted(jax.make_jaxpr(kernel)(), 1, "wg").roles
-    assert role.fixed.shared_bytes == 2 * 128 * 4, role.fixed
+    assert (role.fixed.shared_bytes, role.fixed.control) == (2 * 128 * 4, 2 * 128), role.fixed
+
+
+def test_an_mma_sync_product_issues_its_warps_instructions():
+    """An mma.sync product (`plgpu.mma`) of a 64 x 64 bf16 tile by another issues 128 `mma.sync` m16n8k16
+    instructions over its warpgroup's warps, each its warp's 32 threads' (`Work.control`): a second product
+    on the same operands adds exactly those. Uncounted, an A100 walk issued far fewer instructions than its
+    kernels did, a product each."""
+    def issued(count: int) -> float:
+        def body(o_ref, a, b):
+            del o_ref
+            left, right, acc = a[...], b[...], jnp.zeros((64, 64), jnp.float32)
+            for _ in range(count):
+                acc = plgpu.mma(acc, left, right)
+            a[...] = acc.astype(a.dtype)
+
+        kernel = plgpu.kernel(body, out_type=_ROW, num_threads=1, thread_name="wg",
+                              scratch_types=[plgpu.SMEM((64, 64), jnp.bfloat16)] * 2)
+        with generation.assumed("sm80"):
+            (role,) = emission.emitted(jax.make_jaxpr(kernel)(), 1, "wg").roles
+        return role.fixed.control
+
+    assert issued(2) - issued(1) == 64 * 64 * 64 / (16 * 8 * 16) * 32
 
 
 def test_a_cp_async_wait_prices_the_groups_it_drains_and_a_partial_one_none():
@@ -320,8 +343,11 @@ def _one_slot(body, warpgroups: int = 1) -> tuple:
     kernel = plgpu.kernel(body, out_type=copied, num_threads=warpgroups, thread_name="wg",
                           scratch_types=[plgpu.SMEM(copied.shape, copied.dtype), tile, tile])
     with generation.assumed("sm80"):
+        # Its kernel's own body, counted at each warpgroup's place along its threads' axis.
+        (launched,) = [equation for equation in programs.equations(jax.make_jaxpr(kernel)().jaxpr)
+                       if equation.primitive in programs.NATIVE_KERNELS]
         return tuple(role.fixed.chains
-                     for role in emission.emitted(jax.make_jaxpr(kernel)(), warpgroups, "wg").roles)
+                     for role in emission.emitted(emission._body(launched), warpgroups, "wg").roles)
 
 
 def _producted(a, b, products: int):

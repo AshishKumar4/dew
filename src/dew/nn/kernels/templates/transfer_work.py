@@ -1,17 +1,57 @@
 """Issue and multicast traffic of a global/shared copy, as Mosaic GPU lowers it on Hopper, and the ring slot
-it lands in."""
+it lands in; a thread's shared-memory reads and writes, and cp.async groups waited together."""
 
 import math
-from collections.abc import Hashable, Mapping, Sequence
+from collections.abc import Container, Hashable, Mapping, Sequence
 
 import numpy as np
 from jax._src import core as jax_core
-from jax._src.pallas.mosaic_gpu import primitives as gpu
-from jax._src.state import indexing
+from jax._src.pallas.mosaic_gpu import core as gpu_core, primitives as gpu
+from jax._src.state import indexing, primitives as state, types as state_types
 from jax.experimental import pallas as pl
 from jax.experimental.mosaic.gpu.launch_context import CopyPartition, OOBFillMode
 
 from dew.nn.kernels import multiprocessor
+from dew.nn.kernels.templates.cost import Chain, Work
+
+ACCESSES = frozenset({state.get_p, gpu.load_p, state.swap_p, gpu.store_p})
+"""A thread's reads of a ref into registers and its writes of one from them (`accessed`)."""
+
+ACCESS_BYTES = 16
+"""The most bytes one thread's shared-memory instruction moves: `ld.shared.v4`'s, `ldmatrix.x4`'s four
+registers, `st.shared.v4`'s."""
+
+
+def staged(ref: jax_core.Var) -> bool:
+    """Whether `ref` is a ref in a block's shared memory (a GPU's `plgpu.SMEM`, a scratch's or a ring's)."""
+    aval = ref.aval
+    return isinstance(aval, state_types.AbstractRef) and aval.memory_space == gpu_core.SMEM
+
+
+def accessed(equation, threads: int, used: Container) -> Work:
+    """A read of a ref in shared memory into registers or a write out of them (`ACCESSES`), a swap both where
+    the program reads its old value (one of `used`; `ref[...] = value` reads it nowhere), over `threads`
+    threads: each value's bytes through shared memory (an mma.sync operand's fragments as ldmatrix reads
+    them, a relay's or an epilogue's stores), and each thread's instructions, `ACCESS_BYTES` of its share of
+    a value at most an instruction (`Work.control`). A tensor core's reads of its operands are its products'
+    own."""
+    reading = equation.primitive in (state.get_p, gpu.load_p)
+    moved = (*equation.outvars,) if reading else (equation.invars[1], *(
+        var for var in equation.outvars if var in used))
+    sizes = [math.prod(var.aval.shape) * var.aval.dtype.itemsize for var in moved]
+    return Work(shared_bytes=sum(sizes),
+                control=sum(threads * math.ceil(size / threads / ACCESS_BYTES) for size in sizes))
+
+
+def joined_groups(held: Chain | None, depth: int, copied: float) -> Chain:
+    """The cp.async groups `held` (none where None) and one more, of `copied` bytes into a ring of `depth`
+    slots, as one wait drains them: issued one after another, one copy's latency and their bytes, through
+    the shallower ring; waited whole at one slot."""
+    if held is not None:
+        copied += held.copy_bytes + held.whole_copy_bytes
+        depth = min(depth, held.stages)
+    return (Chain(copies=1, copy_bytes=copied, stages=depth) if depth > 1
+            else Chain(whole_copies=1, whole_copy_bytes=copied))
 
 
 def multicast(equation, cluster: Mapping[str, int]) -> int:
