@@ -648,15 +648,16 @@ def word_packed(op: selection.Op[WordPackedCase], launch: grouped_quantized.Mosa
     return dense, words, sizes, bank, mosaic
 
 
-def word_packed_product(launch: grouped_quantized.MosaicWordPackedGmm, make_bank, interpret: bool, *,
-                        dense: bool, contract: str, finite: bool = True) -> Callable:
-    """An inline-decoding packed weight product (`word_packed`'s Mosaic launch) of operands `(rows, words,
-    sizes, *rest)`, its bank `make_bank(words, *rest)` (a window's meta among `rest`), held as given, grouped
-    by the launch alone (`as_groups`, row 14220), bound by its meaning (`derivatives.bind`, `contract` its
-    witness: its portable product, its launch stating its own pullback). Its rows' cotangent is the decoded
-    matrix's products of the cotangent's bfloat16 parts where its weights are `finite` (a ternary code's),
-    else its portable product's own transpose (XLA's, the cotangent whole at the configured precision: a
-    window's infinity times a part's zero would be NaN where one transpose reads it whole)."""
+def word_packed_rules(launch: grouped_quantized.MosaicWordPackedGmm, make_bank, interpret: bool, *,
+                      dense: bool, finite: bool = True) -> tuple[Callable, Callable, Callable]:
+    """`(value, pulled, portable)` of an inline-decoding packed weight product (`word_packed`'s Mosaic
+    launch) of operands `(rows, words, sizes, *rest)`, its bank `make_bank(words, *rest)` (a window's meta
+    among `rest`), held as given, grouped by the launch alone (`as_groups`, row 14220), which callers bind by
+    its meaning (`derivatives.bind`: `portable`, its launch `value` stating its own pullback `pulled`). Its
+    rows' cotangent is the decoded matrix's products of the cotangent's bfloat16 parts where its weights are
+    `finite` (a ternary code's), else its portable product's own transpose (XLA's, the cotangent whole at the
+    configured precision: a window's infinity times a part's zero would be NaN where one transpose reads it
+    whole)."""
     def decoded(*bank) -> jax.Array:
         return decoded_matrix(make_bank(*bank))
 
@@ -688,7 +689,7 @@ def word_packed_product(launch: grouped_quantized.MosaicWordPackedGmm, make_bank
                 [d_rows] = jax.vjp(lambda rows: portable(rows, w, s, *rest), r)[1](cotangent)
         leaves = (d_rows.astype(r.dtype), *(zero_from_primal(each) for each in (w, s, *rest)))
         return tuple(leaves[index] for index in live)
-    return bind(Statement(contract, meaning=portable), Realization(value, launch=True, pulled=backward))
+    return value, backward, portable
 
 
 def decoded_matrix(matrix) -> jax.Array:

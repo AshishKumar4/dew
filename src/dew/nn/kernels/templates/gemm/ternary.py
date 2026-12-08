@@ -14,7 +14,7 @@ import jax.numpy as jnp
 import numpy as np
 
 from dew.nn import float_bits, precision
-from dew.nn.derivatives import contracted, surrogate
+from dew.nn.derivatives import Realization, Statement, bind, contracted, surrogate
 from dew.nn.kernels import gemm, grouped_quantized
 from dew.nn.kernels.formats import TernaryWeights, scale_factor
 from dew.nn.kernels.templates.gemm import launched_whole
@@ -65,7 +65,7 @@ def ternary_weight_product(lhs: jax.Array, weights: TernaryWeights, group_sizes:
     `precision.twice_scaled`, and rounds once to `out_dtype`."""
     # Whole as its launch reads its operands, the rows and the words: the scale multiplies its product
     # after it (`factored`), placed as it is. The words held as given across the product's derivative, grouped
-    # in it (`gemm.word_packed_product`): a scan over layers forwards them, where it stacked each step's
+    # in it (`gemm.word_packed_rules`): a scan over layers forwards them, where it stacked each step's
     # grouped copy (row 14220).
     launch = MosaicTernaryPackedGmm()
     dense, words, sizes, bank, mosaic = gemm.word_packed(
@@ -79,9 +79,10 @@ def ternary_weight_product(lhs: jax.Array, weights: TernaryWeights, group_sizes:
         # The scale the launch reads is a host constant, one: its rules close over no array a trace makes
         # (a closure's arrays key its bound spans, `derivatives.bind`).
         one = np.ones((), np.float32)
-        product = gemm.word_packed_product(launch, lambda w: bank(w, one), interpret_on_cpu,
-                                           dense=dense,
-                                           contract="test_a_ternary_weight_product_holds_every_order")
+        value, pulled, portable = gemm.word_packed_rules(launch, lambda w: bank(w, one), interpret_on_cpu,
+                                                         dense=dense)
+        product = bind(Statement("test_a_ternary_weight_product_holds_every_order", meaning=portable),
+                       Realization(value, launch=True, pulled=pulled))
         operands = (words, sizes)
     else:
         # The codes decoded in the product, its derivative's too: what it holds is the words (row 14220).
