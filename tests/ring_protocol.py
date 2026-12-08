@@ -68,7 +68,7 @@ from jax.experimental.pallas import mosaic_gpu as plgpu
 from jax.extend import core as jcore
 
 from dew.nn import derivative_kinds
-from dew.nn.kernels.templates import across, after_walk, gathered, mosaic, mosaic_sm80
+from dew.nn.kernels.templates import across, after_walk, gathered, inline_forms, mosaic, mosaic_sm80
 from dew.nn.programs import called
 
 THREAD_AXIS = "wg"
@@ -1069,7 +1069,9 @@ INLINED: dict[type, Callable] = {gathered.Initialized: _initialized, gathered.Wa
                                  gathered.BlockCopies: _block_copies, gathered.WaitGroup: _wait_group,
                                  # One program a warpgroup orders its own threads already, a warp's too.
                                  mosaic.WarpgroupBarrier: _unsynchronized,
-                                 mosaic_sm80.WarpSynced: _unsynchronized}
+                                 mosaic_sm80.WarpSynced: _unsynchronized,
+                                 # Each lane's own registers in and out.
+                                 inline_forms.RegisterForm: _unsynchronized}
 """Each inlined body a checked kernel takes (`plgpu.inline_mgpu`'s function, by its type), as the `Event`s
 its fields and its operands state: the arrivals a phase of the barriers a gathered ring initializes, its
 parity waits at a turn's rotation, and its load warps' gathers. A body of no synchronization (a fence, a
