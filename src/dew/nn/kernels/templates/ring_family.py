@@ -661,13 +661,15 @@ class RingFamily[Accumulator](Family[dict, dict[str, Ring], Accumulator]):
             return
         # A TMA reduce from `smem` a chunk of its columns at a time (`chunked`), rank-2 as the one-buffer
         # case of a rank-3 `(buffers, rows, cols)` stage (`stores.buffer_waits`, row 5272), with `pending`
-        # earlier adds reading their own buffers folded into chunk 0's wait.
+        # earlier adds reading their own buffers folded into chunk 0's wait. A buffer's store takes none of
+        # the auto barriers around it: the wait before it and the commit after it each end on a warpgroup
+        # barrier of their own.
         buffers = tuple(smem.at[i] for i in range(smem.shape[0])) if smem.ndim == 3 else (smem,)
         chunks = chunked(value, view, buffers[0])
         waits = stores.buffer_waits(len(chunks), len(buffers))
         for index, ((piece, place), wait) in enumerate(zip(chunks, waits, strict=True)):
             buf = buffers[index % len(buffers)]
             plgpu.wait_smem_to_gmem(wait + pending if index == 0 else wait, wait_read_only=True)
-            buf[...] = piece
+            plgpu.store(buf, piece, unsafe_no_auto_barrier=True)
             plgpu.commit_smem()
             plgpu.copy_smem_to_gmem(buf, place, reduction_op="add")
