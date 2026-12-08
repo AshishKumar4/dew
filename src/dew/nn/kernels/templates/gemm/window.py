@@ -11,6 +11,7 @@ from typing import ClassVar
 import jax
 import jax.numpy as jnp
 
+from dew.nn.derivatives import Realization, Statement, bind
 from dew.nn.kernels import gemm, grouped_quantized, xla_products
 from dew.nn.kernels.formats import Bf16Window
 from dew.nn.kernels.templates.gemm import grouped_spec, launched_whole
@@ -64,8 +65,10 @@ def window_product(lhs: jax.Array, window: Bf16Window, group_sizes: jax.Array | 
         lambda words, sizes: launched_whole(lhs, window, group_sizes), name="window_product",
         interpret_on_cpu=interpret_on_cpu)
     if mosaic:
-        product = gemm.word_packed_product(launch, bank, interpret_on_cpu, dense=dense,
-                                           contract="test_a_window_product_holds_every_order", finite=False)
+        value, pulled, portable = gemm.word_packed_rules(launch, bank, interpret_on_cpu, dense=dense,
+                                                         finite=False)
+        product = bind(Statement("test_a_window_product_holds_every_order", meaning=portable),
+                       Realization(value, launch=True, pulled=pulled))
         operands = (words, sizes, meta)
     else:
         product = _decoded_dot
