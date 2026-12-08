@@ -91,8 +91,8 @@ def _form_field(default: bytes):
 
 
 class _Packed:
-    """The form check a packed matrix's types share (`NvFp4`, `TernaryWeights`, `Bf16Window`): `FORM_OF`,
-    this Dew's digest of its encoding, and `FACTORY`, what packs its words."""
+    """What a packed matrix's types share (`NvFp4`, `TernaryWeights`, `Bf16Window`): their form check
+    (`FORM_OF`, this Dew's digest of its encoding, and `FACTORY`, what packs its words) and their dtype."""
 
     FORM_OF: ClassVar[bytes]
     FACTORY: ClassVar[str]
@@ -108,6 +108,11 @@ class _Packed:
     def admitted(self):
         """Itself, checked (`checked`): the one entry every product reading its words passes."""
         return self.checked()
+
+    @property
+    def dtype(self) -> jnp.dtype:
+        """The dtype its decode yields (`decoded`), which it is multiplied as: bfloat16."""
+        return jnp.dtype(jnp.bfloat16)
 
 
 @jax.tree_util.register_dataclass
@@ -204,11 +209,6 @@ class NvFp4(_Packed):
         deep = placed if placed is not None and placed.spec[-2] is not None else None
         return (codes * jnp.repeat(owed, formats_of.NVFP4.depth, axis=-2, out_sharding=deep)
                 ).astype(jnp.bfloat16)
-
-    @property
-    def dtype(self) -> jnp.dtype:
-        """The dtype its decode yields (`decoded`), which it is multiplied as: bfloat16."""
-        return jnp.dtype(jnp.bfloat16)
 
     @property
     def shape(self) -> tuple[int, ...]:
@@ -680,10 +680,6 @@ class TernaryWeights(_Packed):
         return cls(packed_words, scale_arr)
 
     @property
-    def dtype(self) -> jnp.dtype:
-        return jnp.dtype(jnp.bfloat16)
-
-    @property
     def shape(self) -> tuple[int, ...]:
         *groups, width, words = self.words.shape
         return (*groups, 16 * words, width)
@@ -914,10 +910,6 @@ class Bf16Window(_Packed):
         refused where a group of `site`'s holds more than `WindowLayout.escapes` nonzeros below its window (a
         heavy tail no window of 15 binades holds), its weights then served as they are."""
         return cls(*window_planes(weights, site=site))
-
-    @property
-    def dtype(self) -> jnp.dtype:
-        return jnp.dtype(jnp.bfloat16)
 
     @property
     def shape(self) -> tuple[int, ...]:
