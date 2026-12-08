@@ -69,6 +69,16 @@ def chained(x, w, bias, other):
     return hidden @ other - bias
 
 
+def gated(x, w, bias, other):
+    """A projection's float32 product through Dew's one logistic (`activations.logistic`, a marked span with
+    its declared derivative), rounded to bf16: a sigmoid gate, the span the launch's epilogue opens."""
+    from dew.nn import activations
+
+    del bias, other
+    product = jax.lax.dot_general(x, w, (((1,), (0,)), ((), ())), preferred_element_type=jnp.float32)
+    return activations.logistic(product / jnp.float32(64)).astype(jnp.bfloat16)
+
+
 def bare(x, w, bias, other):
     """A projection alone, nothing after it."""
     del bias, other
@@ -125,7 +135,7 @@ def formed_and_returned(x, w, bias, other):
     return (rows @ w) * bias[0], rows
 
 
-LAYERS = [biased, escaping, widened, chained, bare, kernel_gradient, grouped, grouped_kernel_gradient,
+LAYERS = [biased, escaping, widened, chained, gated, bare, kernel_gradient, grouped, grouped_kernel_gradient,
           scaled_by_its_first_bias, formed_and_added_back, formed_and_returned]
 
 
@@ -189,7 +199,7 @@ def test_a_layer_under_the_pass_computes_what_it_does_as_written(layer, generati
         assert_equal(under_the_pass(layer, *operands), as_written(layer, *operands))
 
 
-@pytest.mark.parametrize("layer", [biased, chained], ids=lambda layer: layer.__name__)
+@pytest.mark.parametrize("layer", [biased, chained, gated], ids=lambda layer: layer.__name__)
 def test_a_layers_gradient_under_the_pass_is_its_gradient_as_written(layer):
     """The gradient of each layer's sum against a fixed cotangent, under the pass on a GPU whose template a
     call names (its backward's products candidates of their own), is the gradient as written, bitwise."""
@@ -794,6 +804,79 @@ def four_float32_terms(x, w, a, b, c, d):
 def one_float32_term(x, w, a):
     """A projection plus one float32 array of its product's shape, which keeps the launch's programs."""
     return ((x @ w).astype(jnp.float32) + a).astype(jnp.bfloat16)
+
+
+def test_a_region_xla_takes_with_its_epilogue_is_weighed_without_it_too():
+    """A product with its convert after it on an H100, the selector giving its launch to XLA with the
+    epilogue stated: an epilogue keys a cell of its own where a receipt timed it (`grouped_cells.EPILOGUED`),
+    so the product without it may be another cell's, the template's, and the search weighs the region
+    without its epilogue too (`fusion._fewer`, `RegionDecision.launched`; row 15741); a launch the call
+    names XLA's is XLA's without it, and no such region is weighed."""
+    from dew.algebra import fusion
+
+    def converted(x, w):
+        return jax.lax.dot_general(x, w, (((1,), (0,)), ((), ())),
+                                   preferred_element_type=jnp.float32).astype(jnp.bfloat16)
+
+    x, w = jax.ShapeDtypeStruct((512, 768), jnp.bfloat16), jax.ShapeDtypeStruct((768, 1024), jnp.bfloat16)
+    index = fusion.Index(jax.make_jaxpr(converted)(x, w).jaxpr)
+
+    def fewer(**named):
+        with generation.assumed("sm90"), generation.chosen(**named):
+            (region,) = fusion.regions(index)
+            decision = fusion._takes(index, region)
+            return region, decision, fusion._fewer(index, region, decision)
+
+    region, decision, variants = fewer()
+    assert decision.analysis is not None and decision.analysis.launch.kernel == "xla", decision
+    assert [variant.places for variant in variants] == [(region.product,)], variants
+    assert fewer(grouped_matmul="xla")[2] == []
+
+
+@pytest.mark.parametrize("activation", ["silu", "gelu", "dew logistic", "kept apart", "uncontracted",
+                                        "protected"])
+def test_a_jitted_activation_after_a_product_is_its_epilogue(activation):
+    """A product's activation before its convert on an H100 whose template the call names: `jax.nn.silu`
+    (a call JAX jits as it defines it, of entrywise equations alone), GELU's tanh form (traced inline) and
+    Dew's one logistic (`activations.logistic`, its span bound with its declared derivative) are each the
+    launch's epilogue (`fusion._entrywise_called`, row 15741: the SiLU's call and the logistic's span ended
+    their product's region); the same SiLU in a call kept apart past lowering (`jax.Inline.XLA_LATE`), or
+    with a no-contraction directive on its equations inside the call (`set_xla_metadata`), which a fused
+    consumer would drop, and a protected span of entrywise equations stating the logistic's operation but
+    declared with a rule of its own (protection is the marker's) are each the region's boundary, the product
+    a launch of its own and the call after it."""
+    from jax.experimental.xla_metadata import set_xla_metadata
+
+    from dew.nn import activations
+    from dew.nn.derivative_kinds import Protected
+    from dew.nn.derivatives import declared_tangent
+    from dew.nn.precision import logistic_value
+
+    def uncontracted(value):
+        with set_xla_metadata(xla_no_contract=True):
+            return value * jax.nn.sigmoid(value)
+
+    def no_tangent(primals, tangents):
+        value = logistic_value(primals[0])
+        return value, jnp.zeros_like(value)
+
+    sigmoid_times = jax.jit(lambda value: value * jax.nn.sigmoid(value), inline=jax.Inline.XLA_LATE)
+    applied = {"silu": jax.nn.silu, "gelu": lambda value: jax.nn.gelu(value, approximate=True),
+               "dew logistic": activations.logistic, "kept apart": sigmoid_times,
+               "uncontracted": jax.jit(uncontracted),
+               "protected": declared_tangent(Protected(computes=logistic_value), logistic_value, no_tangent),
+               }[activation]
+
+    def activated(x, w):
+        product = jax.lax.dot_general(x, w, (((1,), (0,)), ((), ())), preferred_element_type=jnp.float32)
+        return applied(product).astype(jnp.bfloat16)
+
+    x, w = jax.ShapeDtypeStruct((2048, 2560), jnp.bfloat16), jax.ShapeDtypeStruct((2560, 9216), jnp.bfloat16)
+    with generation.assumed("sm90"), generation.chosen(grouped_matmul="mosaic"), generation.routes() as found:
+        jax.jit(algebra.rewritten(activated, kernels=True)).trace(x, w)
+    fused = any(route.choice == "gemm_epilogue" and route.kernel == "fused" for route in found)
+    assert fused == (activation in ("silu", "gelu", "dew logistic")), [(route.choice, route.kernel)
+                                                                        for route in found]
 
 
 def test_a_neighbour_costing_the_launch_a_program_stays_outside_it():

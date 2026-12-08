@@ -41,7 +41,6 @@ from dew import _cache
 from dew._facts import Held
 from dew.algebra import SATURATION, engine, forms, fusion, normal_form, rules, terms
 from dew.algebra.forms import aval, meshed, typed
-from dew.nn.derivative_kinds import marked_call_p
 from dew.nn.kernels import generation
 from dew.nn.kernels.generation import Choice
 from dew.nn.programs import (
@@ -316,17 +315,8 @@ def _read_as(equation: jcore.JaxprEqn) -> jcore.Primitive | None:
     review: Dew's silu hid a SwiGLU's sigmoid from its anchor and barred its region."""
     if (stated := normal_form.stated_primitive(equation)) is not None:
         return stated
-    if equation.primitive is not jcore.primitives.custom_jvp_call_p:
-        return None
-    primal = equation.params["call_jaxpr"].jaxpr
-    if len(primal.eqns) != 1 or list(primal.outvars) != list(primal.eqns[0].outvars):
-        return None
-    from dew.nn.activations import LOGISTIC_KIND
-
-    (span,) = primal.eqns
-    if span.primitive is not marked_call_p or span.params["kind"] != LOGISTIC_KIND:
-        return None
-    return normal_form.stated_primitive(span)
+    span = forms.dews_logistic(equation)
+    return None if span is None else normal_form.stated_primitive(span)
 
 
 def _bound(jaxpr: jcore.Jaxpr) -> frozenset[jcore.Primitive]:
