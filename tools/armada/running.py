@@ -456,14 +456,14 @@ def unrun(python: str, tests: list[str], group: str, site: re.Match[str] | None,
         tests, stale_rows = ci.afforded(python, tests, group, kept, deadline - (time.monotonic() - began))
         rows += stale_rows
     rows = judged(rows) if judged else rows
-    # A reused row named main's commit's only where the run keeps records (`RECORDS`).
-    if (token := os.environ.get("DEW_XLA_CACHE_TOKEN")) and os.environ.get(ci.RECORDS) != "off":
+    # Reused rows publish through the result outbox only where the run keeps records.
+    if os.environ.get("DEW_XLA_CACHE_TOKEN") and os.environ.get(ci.RECORDS) != "off":
         unnamed = {found["name"] for found in rows if found["name"] in named and found["exitCode"] == 0
                    and not ci.run_keys.baselined(python, found["name"], named[found["name"]][0], found,
                                                  green=named[found["name"]][1])}
         for found in rows:
             if found["name"] in named and found["exitCode"] == 0 and not ci.run_keys.due(found):
-                ci.run_keys.named_at_commit(python, found["name"], *named[found["name"]], token, publish_by)
+                ci.run_keys.result_pointer(found, *named[found["name"]])
         rows = ci.unbaselined(python, rows, unnamed)
     return rows, tests
 
@@ -759,7 +759,7 @@ def kept_records(python: str, rows: list[dict], ran: list[dict], out: Path, file
         # asks of the commit it tests (`run_keys.BASELINES`).
         unnamed = (ci.run_keys.baselines(python, ran, ci.run_keys.device_class(network))
                    if ci.run_keys.baselines_asked() else set())
-    if unnamed or any("prepare_publication" in r for r in ran):
+    if unnamed or any("prepare_publication" in r or "result_pointer" in r for r in ran):
         out.write_text(json.dumps({"rows": rows + ci.unbaselined(python, ran, unnamed)}))
 
 

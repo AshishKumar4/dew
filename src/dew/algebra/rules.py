@@ -1066,8 +1066,8 @@ def register(rules: Rules) -> None:
         _DEV_PATTERNS[rules.name] = dev_patterns
 
 
-_MEASURED = ("measured M-DC-1 (four diffusion training steps, GH200) and M-DC-3 (six GPU flows' training and "
-             "decode programs, a DPO step, GH200 and A100): within each cell's A/A")
+_MEASURED = ("measured on four diffusion training steps (GH200) and on six GPU flows' training and decode "
+             "programs and a DPO step (GH200 and A100): within each cell's A/A")
 """The arms that measured the engine's registered sets (records/measurements.md), with each and without it."""
 register(Rules.declared("identities", "exact", _identities(), f"docs/design/algebra.md §1; {_MEASURED}",
                         aid=True))
@@ -1080,20 +1080,17 @@ register(Rules.declared("stable", "bounded", _stable(),
                         "before it is taken (dew.algebra.error.choose)",
                         dev=True))
 register(Rules.declared("linear", "reorders", _linear(),
-                        "docs/design/algebra.md §1; ledger 1308; measured M-DC-3 (six GPU flows' training "
-                        "and decode programs, GH200 and A100): within each cell's A/A"))
+                        "docs/design/algebra.md §1; ledger 1308; measured on six GPU flows' training and "
+                        "decode programs (GH200 and A100): within each cell's A/A"))
 register(Rules.declared("reuse", "reorders", _reuse(),
-                        "docs/design/algebra.md §1.4; the reuse probe of 2026-11-05 (benchmark_step and the "
-                        "parallelism matrix: 42 to 452 of 423 to 794 divisions a suite share a divisor), "
-                        "each reciprocal guarded by its divisor's floor and bound (row 9035). Measured "
-                        "M-AL-2 (GH200, SimpleDiT-B step, row 9777): check 1 holds and the native program "
-                        "changes, but device time is 1.0007 of without, inside its A/A's 1.0012; dev-only, "
-                        "as it buys no speed",
+                        "docs/design/algebra.md §1.4; a suite's divisions often share a divisor, each "
+                        "reciprocal guarded by its divisor's floor and bound (row 9035). Measured on a GH200 "
+                        "diffusion training step (row 9777): check 1 holds and the native program changes, "
+                        "but its device time stays within its A/A of without; dev-only, as it buys no speed",
                         dev=True))
 register(Rules.declared("joined", "reorders", _joined(),
-                        "docs/design/algebra.md §1; ledger 1308; the rule-set survey of 2026-11-14: it "
-                        "changes no shipped program, and the pass runs 12% slower without it (13,604 "
-                        "passes)"))
+                        "docs/design/algebra.md §1; ledger 1308; a survey of the rule sets: it changes no "
+                        "shipped program, and the pass runs slower without it"))
 
 
 def head_primitives(*, post_ad: bool = False) -> frozenset[str]:
@@ -1201,9 +1198,8 @@ def qualified() -> Mapping[str, Rules]:
 
 UNDIFFERENTIATED = Rules.declared(
     "undifferentiated extrema", "exact", _extrema(),
-    "docs/design/algebra.md §1; M-NA-95b (GH200 causal d128 forward, B2 S8192 32/8: 142.9M FMULs against "
-    "FA3's 72.5M, a multiply a logit feeding only the row's maximum); values bit-identical "
-    "(tests/test_attention_derived.py)")
+    "docs/design/algebra.md §1; a logit that feeds only its row's maximum takes no scaling multiply (FA3 "
+    "scales the maximum once a row); values bit-identical (tests/test_attention_derived.py)")
 """The rewrites a derivation takes where nothing differentiates its forms
 (`derive.Reduction.undifferentiated`: a template's own walk, whose backward is the template's): never the
 program pass's, whose programs JAX may differentiate after it, where an extremum's rounded ties share its

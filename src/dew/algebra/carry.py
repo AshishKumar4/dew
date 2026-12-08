@@ -130,8 +130,8 @@ def _carried():
 
 CARRYING = _carrying()
 CARRIED = rules.Rules("carried", "reorders", _carried(), receipt="docs/design/algebra.md §6.9; "
-                      "tests/test_algebra_scan.py; measured M-DC-4 (the recurrence flows' train and decode "
-                      "programs with it and without, GH200 and A100: every cell within 0.4% and its A/A)")
+                      "tests/test_algebra_scan.py; measured on the recurrence flows' train and decode "
+                      "programs with it and without (GH200 and A100): every cell within its A/A")
 """The split's rules, never among the engine's sets (`rules.admitted`), which a receipt's arm may leave out
 (`program.ARMS`): the split then extracts its traced forms."""
 

@@ -346,6 +346,26 @@ def a_rank_that_stalls_between_collectives_ends_the_pool():
     assert time.monotonic() - started < 150, done.stdout + done.stderr
 
 
+def test_a_launchs_errors_are_read_past_log_lines_written_amid_a_traceback():
+    """A pool's ranks each ending with an error (`raised`), rank 1's traceback broken by its coordination
+    agent's log of the service gone, written from another thread before the traceback's closing line, as a
+    pool's process 0 that ended first leaves its peers: each rank's error read, rank 1's its own."""
+    frames = ["Traceback (most recent call last):", '  File "<string>", line 12, in <module>',
+              "    agreed_same(phase, preflight)"]
+    failure = "Process phase t failed on rank 1: RuntimeError: gone"
+    rank0 = [*frames, f"dew._coordination.PeerFailure: {failure}"]
+    # The agent's fatal log and its continuation lines, none indented, before rank 1's closing line.
+    agent = ["F0101 00:00:00.000000    1000 client.h:86] Terminating process because the JAX distributed"
+             " service detected fatal errors. absl::Status: UNAVAILABLE: Failed to send RPC",
+             "Additional GRPC error information from remote target coordination_service:",
+             ":UNAVAILABLE:Stream removed (Socket closed)", "=== Source Location Trace: ===",
+             "external/xla+/xla/pjrt/error_util.cc:64", ""]
+    rank1 = [*frames, *agent, "    raise RuntimeError(phase)", "RuntimeError: gone", failure]
+    output = "\n".join([*(f"[0] {line}" for line in rank0), *(f"[1] {line}" for line in rank1)])
+    done = subprocess.CompletedProcess(["dew", "launch"], 1, stdout=output, stderr="")
+    assert raised(done) == {"dew._coordination.PeerFailure": [failure], "RuntimeError": ["gone"]}
+
+
 @pytest.mark.mesh(devices=2)
 def test_a_rank_whose_leaf_cannot_be_read_reports_at_the_gather_preflight():
     """Rank 1 has lost one of its shards (deleted, as a failed or donated

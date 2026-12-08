@@ -562,17 +562,9 @@ def _replayed(declaration: Scan, names: Sequence[str], affine, chunk: Mapping, h
         if declaration.reads == "before":
             read = h if declaration.reset is None else jnp.where(step[declaration.reset], 0.0, h)
             entering = _read(read, q, affine.values_read, affine.reader_scale) + r
-        # A correction reading the state the token enters (`linear_scan.Parts.before`) reads a document's
-        # start's zero and a key whose decay alone vanishes whole, as its forms read them (`_started`).
-        entered = (None if not affine.before else h if declaration.reset is None
-                   else jnp.where(step[declaration.reset], 0.0, h))
-        _, cut = vanished(z, affine.base2)
-        h = jnp.where(cut[:, None], 0.0, h)
         scale = affine.reader_scale
         split_read = contraction.subnormal_reader_scale(scale, jnp.result_type(scale, q)) is not None
-        decay = (_token_factors(z, affine.base2) if split_read
-                 else jnp.broadcast_to(_exp(affine.base2, z), (h.shape[0],)))
-        factors = jax.tree.map(lambda factor: factor[:, None], decay)
+        h, entered, cut, decay, factors = _token_entered(declaration, affine, h, z, step, split_read)
         if affine.across is not None:
             # A decay along the values too (two-sided GLA's, `D h E`), at most 1 each.
             h = h * _exp(affine.base2, across)[None, :]
@@ -612,6 +604,19 @@ def _replayed(declaration: Scan, names: Sequence[str], affine, chunk: Mapping, h
 
     ((h, _, _), own), outputs = lax.scan(hooked, ((h, h, 0), own), (jnp.arange(count), along))
     return outputs, h, own
+
+
+def _token_entered(declaration: Scan, affine, h, z, step: Mapping, split_read: bool) -> tuple:
+    """`(h, entered, cut, decay, factors)` for `_replay_step`, alike in `_replayed` and its strided substeps:
+    `h` with keys whose decay vanishes (`cut`) zeroed; the entering state a correction reads (a reset's zero,
+    `_started`), else None; the keys' decay, split for a subnormal reader scale, and its column factors."""
+    entered = (None if not affine.before else h if declaration.reset is None
+               else jnp.where(step[declaration.reset], 0.0, h))
+    _, cut = vanished(z, affine.base2)
+    decay = (_token_factors(z, affine.base2) if split_read
+             else jnp.broadcast_to(_exp(affine.base2, z), (h.shape[0],)))
+    return (jnp.where(cut[:, None], 0.0, h), entered, cut, decay,
+            jax.tree.map(lambda factor: factor[:, None], decay))
 
 
 def _replay_step(h, b, u, strength, c, erase, entered, decay, factors, affine, split_read: bool,
@@ -677,7 +682,7 @@ def _replayed_strided(declaration: Scan, names: Sequence[str], affine, chunk: Ma
     hook takes each token's."""
     update_along, readout_only, dead_along, every, placeholders, _, count = _split_walked(
         declaration, names, affine, chunk)
-    stride = _readout_stride(declaration, affine, count)
+    stride = declaration.readout_stride  # `_split_walked` refuses one its chunk cannot take
     _apart(declaration, affine, count)
     readouts = count // stride
     update_along = {**update_along,
@@ -698,13 +703,7 @@ def _replayed_strided(declaration: Scan, names: Sequence[str], affine, chunk: Ma
         # beside them, whatever a walk's hook left of them.
         given = {**placeholders, **step}
         z, b, u, strength, c, _, erase = _at_token(declaration, names, affine, given, update_only=True)
-        entered = (None if not affine.before else h if declaration.reset is None
-                   else jnp.where(step[declaration.reset], 0.0, h))
-        _, cut = vanished(z, affine.base2)
-        h = jnp.where(cut[:, None], 0.0, h)
-        decay = (_token_factors(z, affine.base2) if split_read
-                 else jnp.broadcast_to(_exp(affine.base2, z), (h.shape[0],)))
-        factors = jax.tree.map(lambda factor: factor[:, None], decay)
+        h, entered, _, decay, factors = _token_entered(declaration, affine, h, z, step, split_read)
         readout = _readout_at_token(names, affine, given) if emits else None
         return _replay_step(h, b, u, strength, c, erase, entered, decay, factors, affine, split_read, readout)
 
@@ -1077,7 +1076,7 @@ def _plain(name: str, left, right):
     from takes them (`_chunk`): a mainloop's forms issue every product themselves (its roles); where none
     issues it, the portable walk's, the split's evaluator takes the product at the precision this trace
     states (`walks.evaluator`'s `float32_dot_general`), the portable math's (`_portable`): stated nowhere,
-    the walk's state products ran at JAX's configured precision, TF32 on an A100 (M-JS-96). `float32_matmul`
+    the walk's state products ran at JAX's configured precision, TF32 on an A100. `float32_matmul`
     here traced a float64 run's product inside a protected span the language cannot read, and the split
     refused the state it read (Kimi Linear's float64 truth)."""
     del name
@@ -2006,8 +2005,8 @@ def _scaled_exp_tangent(primals, tangents):
     row 5426's envelope, `tests/contract_support.assert_contract`, finite wherever the plain formula is). A
     value the decay keeps normal holds the product in range (2^127 by 2^127 under `e^-90` or `e^-150`); one
     it underflows reads zero (1 under `e^-120` by 2^120). The range-exact product of the three, each term
-    decayed as a scaled value's, took a GH200's log-linear bf16 training step 8.6 to 15.3 ms against this
-    form's 4.4 (M-JS-307, 310, 312c, 314b). A symbolic zero tangent moves nothing (an overflowed value's zero
+    decayed as a scaled value's, ran a GH200's log-linear bf16 training step slower than this form. A
+    symbolic zero tangent moves nothing (an overflowed value's zero
     tangent times it NaN)."""
     value, exponent = primals
     # The declared function again, so a derivative of this one meets this rule, no factor's product.

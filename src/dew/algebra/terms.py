@@ -90,7 +90,6 @@ from dew.algebra._proofs import (
     _SoftmaxTrack,
     _transcendental_apart,
     _within,
-    dtype_lossless_in as dtype_lossless_in,
     typed_key,
 )
 from dew.nn import programs

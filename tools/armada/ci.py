@@ -547,7 +547,7 @@ def main() -> int:
         impact: dict = {}
         entries = plan(args.target, json.loads(args.timings.read_text()) if args.timings.is_file() else {},
                        census=args.census, key_impact=impact)
-        print(json.dumps({"include": entries, "key_impact": impact}))
+        print(json.dumps({"include": entries, "key_impact": impact, "result_pointer_outbox": 1}))
         return 0
     if args.split == COLLECT:
         return collect(args.python, args.tests.split(), args.out, args.deadline)

@@ -25,7 +25,8 @@ from jax.extend.core import primitives
 from dew.algebra import terms
 from dew.algebra.forms import aval, meshed, softmax_stopped, typed
 from dew.nn.derivative_kinds import marked_call_p, stated_operation
-from dew.nn.programs import SCALAR_FOLDED, called, entrywise, host_evaluated, live, on_host, own_preset
+from dew.nn.float_bits import dtype_lossless_in
+from dew.nn.programs import SCALAR_FOLDED, bound, called, entrywise, host_evaluated, live, on_host, own_preset
 
 
 def canonical(closed: jcore.Jaxpr) -> jcore.Jaxpr:
@@ -320,11 +321,11 @@ def _normal(equation: jcore.JaxprEqn, operands: list, widened: _Made,
             return [lifted]
     if (made := _normal_arith(equation, operands, widened, laid, entrywise_of)) is not None:
         return made
-    bound = equation.primitive.bind(*operands, **equation.params)
+    made = bound(equation, operands)
     if (not equation.primitive.multiple_results and entrywise(primitive) and not equation.effects
-            and isinstance(bound, jax_core.Tracer)):
-        entrywise_of[bound] = (equation, list(operands))
-    return list(bound) if equation.primitive.multiple_results else [bound]
+            and isinstance(made[0], jax_core.Tracer)):
+        entrywise_of[made[0]] = (equation, list(operands))
+    return made
 
 
 def _stated(params: dict, operands: Sequence) -> dict:
@@ -652,18 +653,17 @@ def _lifted(equation: jcore.JaxprEqn, operands: list, widened: _Made, laid: _Mad
 
 def _converted(value, dtype, widened: _Made):
     """`value` cast to `dtype`: the value it was widened from where it is an exact widening of a value of
-    `dtype` (`widened`), else the cast, recorded in `widened` where it widens exactly (a narrow float to
-    float32, a float to float64)."""
+    `dtype` (`widened`), else the cast, recorded in `widened` where it widens exactly to another dtype
+    (`dtype_lossless_in`: a narrow float to float32, a float to float64; never a cast within one dtype, which
+    may change no more than its weak typing)."""
     dtype = jnp.dtype(dtype)
     source = widened.get(value)
     if source is not None and jnp.result_type(source) == dtype:
         return source
     with _beside(value):
         cast = jax.lax.convert_element_type(value, dtype)
-    if cast is not value and jnp.issubdtype(dtype, jnp.floating) and jnp.issubdtype(jnp.result_type(value),
-                                                                                    jnp.floating) and (
-            jnp.finfo(dtype).nmant > jnp.finfo(jnp.result_type(value)).nmant
-            and jnp.finfo(dtype).maxexp >= jnp.finfo(jnp.result_type(value)).maxexp):
+    narrow = jnp.result_type(value)
+    if cast is not value and narrow != dtype and dtype_lossless_in(narrow, dtype):
         widened[cast] = value
     return cast
 

@@ -125,6 +125,9 @@ def stamps(root: str, hidden_inputs: tuple[str, ...]) -> dict[str, tuple[int, in
             continue
         walked.add((held.st_dev, held.st_ino))
         top = directory == root
+        # A task cannot write on a read-only mount (such as a sealed fixture bind mount), where sibling tasks
+        # hardlinking the same immutable CAS inode still advance st_ctime_ns via st_nlink.
+        rdonly = bool(os.fstatvfs(descriptor).f_flag & os.ST_RDONLY)
         names[:] = [name for name in names if name not in ("__pycache__", "site-packages")
                     and not (top and name.startswith(".") and name not in hidden_inputs)]
         for name in files:
@@ -135,7 +138,7 @@ def stamps(root: str, hidden_inputs: tuple[str, ...]) -> dict[str, tuple[int, in
             except FileNotFoundError:  # removed since its listing, or a link to nothing: no file
                 continue
             found[os.path.relpath(os.path.join(directory, name), root)] = (
-                held.st_ino, held.st_size, held.st_mtime_ns, held.st_ctime_ns)
+                held.st_ino, held.st_size, held.st_mtime_ns, 0 if rdonly else held.st_ctime_ns)
     return found
 
 

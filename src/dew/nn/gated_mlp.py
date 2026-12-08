@@ -150,8 +150,8 @@ class GatedCase:
 def _template_backend():
     """A fused MLP composes Mosaic launches, its children's derivatives among them (`gemm.gemm`'s execution
     bound to the grouped selector, which a deferred pullback runs under): a bare product's measured fallback
-    does not price the whole MLP (a GH200's dense down dW, an XLA cell, under M-AL-15's paired cell, row
-    15167); an explicit product choice still controls both admission and execution."""
+    does not price the whole MLP (a GH200's dense down dW, an XLA cell, under the retained GH200 paired cell,
+    row 15167); an explicit product choice still controls both admission and execution."""
     return (chosen(grouped_matmul="mosaic") if forced(Choice.GROUPED_MATMUL) is None
             else contextlib.nullcontext())
 
@@ -351,21 +351,23 @@ WIDE = Kernel[GatedCase]('wide', WIDE_SUPPORTS)
 
 FUSED_CELLS: dict[tuple[str | None, tuple | None], tuple[Kernel[GatedCase], str]] = {
     ("sm90", ("NVIDIA GH200 480GB", jnp.dtype(jnp.bfloat16), (8192, 2560), (2560, 9216), (9216, 2560),
-              (), (Residual.GATED_PRODUCT,))): (FUSED, "M-AL-15"),
+              (), (Residual.GATED_PRODUCT,))): (
+        FUSED, "the 4B's MLP over 8,192 rows in bf16 on a GH200, its gated product retained: fused on par or "
+               "faster than apart in forward and training, Check 1 green; row 1958"),
     ("sm90", ("NVIDIA GH200 480GB", jnp.dtype(jnp.bfloat16), (8192, 2560), (2560, 9216), (9216, 2560),
-              (), ())): (FUSED, "M-AL-16"),
+              (), ())): (
+        FUSED, "the 4B's MLP over 8,192 rows in bf16 on a GH200, nothing retained: paired gate/up, SwiGLU "
+               "and plain down on par with apart in forward and training at no larger peak, Check 1 green; "
+               "row 1958"),
     ("sm80", ("NVIDIA A100-SXM4-40GB", jnp.dtype(jnp.bfloat16), (8192, 2560), (2560, 9216), (9216, 2560),
-              (), ())): (WIDE, "M-AL-17"),
+              (), ())): (
+        WIDE, "the 4B's MLP over 8,192 rows in bf16 on an A100, nothing retained: the wide form, its "
+              "derivative products in 16 bits, on par with apart in forward and training at no larger peak, "
+              "Check 1 green; row 1958"),
 }
-"""Whole-MLP receipts only. The retained GH200 producer met parity or better in forward and full training;
-the ordinary GH200 rung's paired gate/up, ordinary SwiGLU and plain down (3d4dd42c56, M-AL-16) met parity in
-both (fused/apart 1.00501 forward, 1.03824 training; A/A 0.98684, 1.00206) at no larger training peak
-(1248855040 against 1248855296 bytes) with native Check 1 green. M-AL-12's original wide form, and its
-packed-pull and ordinary-packed challengers (1.579 training, +30.8% training peak), lost on the A100, where
-its pull's dense tangent summed in fp32 ran its derivative GEMMs in fp32; in 16 bits (M-AL-17) the A100's
-ordinary rung's wide form met parity (wide/apart 0.97123 forward, 1.01946 training; A/A 0.99993, 1.00003)
-at no larger peak (536870912 against 805306368 bytes forward, 1343227136 against 1343227648 training) with
-native Check 1 green. Grouped calls have no measurement."""
+"""Whole-MLP receipts only, each cell's provenance its measurement's. On the A100 the wide form whose pull
+summed its dense tangent in fp32 (its derivative products then fp32), and its packed challengers, lost to
+apart; in 16 bits it met parity. Grouped calls have no measurement."""
 
 GATED_MLP: Op[GatedCase] = Op(Choice.GATED_MLP, (FUSED, WIDE, Kernel('apart', (), generic=True)),
                               lambda case: 'apart', declared=FUSED_CELLS)

@@ -17,6 +17,7 @@ from jax.extend import core as jcore
 from jax.typing import DTypeLike
 
 from dew.nn import programs
+from dew.nn.float_bits import dtype_lossless_in
 
 type Magnitude = int
 """A power of two bounding a value's magnitude, `|x| <= 2**bound` (`NOTHING` for 0, an integer for every
@@ -443,21 +444,6 @@ def _aligned_unit_axes(kept: tuple[int | None, ...], rank: int) -> bool:
     one axis."""
     return (len(kept) == rank and any(entry is None for entry in kept)
             and all(entry in (axis, None) for axis, entry in enumerate(kept)))
-
-
-def dtype_lossless_in(src_dtype, dst_dtype) -> bool:
-    """Whether every finite value (normal or subnormal) of floating `src_dtype` is exact in `dst_dtype`."""
-    src_dt, dst_dt = jnp.dtype(src_dtype), jnp.dtype(dst_dtype)
-    if src_dt == dst_dt:
-        return True
-    if not (jnp.issubdtype(src_dt, jnp.floating) and jnp.issubdtype(dst_dt, jnp.floating)):
-        return False
-    src, dst = jnp.finfo(src_dt), jnp.finfo(dst_dt)
-    return (int(src.nmant) <= int(dst.nmant)
-            and int(src.minexp) >= int(dst.minexp)
-            and int(src.minexp) - int(src.nmant) >= int(dst.minexp) - int(dst.nmant)
-            and int(src.maxexp) <= int(dst.maxexp)
-            and float(src.min) >= float(dst.min) and float(src.max) <= float(dst.max))
 
 
 def _lossless_float_cast(source, out) -> bool:
