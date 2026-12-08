@@ -368,9 +368,10 @@ def test_a_step_keyed_by_an_optimizer_it_holds_keeps_no_trace_past_its_lowering(
 
 @pytest.mark.mesh(devices=4)
 def test_a_fresh_state_drawn_for_an_optimizer_it_holds_keeps_none_of_it():
-    """A trainer's fresh state, drawn once for its step key (`drawn_once`), is kept by no key holding an
-    Optax transformation given built (a tuple: row 16003): once its trainer goes, nothing the
-    transformation's functions own outlives it, where a draw kept under that key held them while kept."""
+    """A trainer's fresh state, drawn once for its step key (`drawn_once`), whose key holds an Optax
+    transformation given built (a tuple), is kept for that trainer alone (`traced_draw`'s `owner`, row
+    16003): once the trainer goes, nothing the transformation's functions own outlives it, where a draw kept
+    for every trainer of its key held them while kept."""
     import gc
     import weakref
 

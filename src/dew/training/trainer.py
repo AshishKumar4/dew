@@ -485,11 +485,11 @@ class Trainer(Generic[Loss, Effects]):
         key = self.key if key is None else request_key(key)
         if not self.host_master and jax_core.trace_state_clean():
             # One program of this body (`drawn_once`), kept by the class only over the objective's own
-            # initializer, the one its key states (rows 8985, 9092), never by one owning it (row 16003).
+            # initializer, the one its key states (rows 8985, 9092), for this trainer alone where it owns it.
             own = jax.tree.structure(initializer) == jax.tree.structure(self.objective.initializer)
             stated = self._step_key(self.objective, self._compiler) if own else None
             return drawn_once(self._fresh_state, initializer, key, HELD_APART,
-                              kept=stated and not owning(stated) and (stated, type(self), "fresh"))
+                              kept=stated and (stated, type(self), "fresh"), owner=owning(stated) and self)
         return self._fresh_state(initializer, key)
 
     def _fresh_state(self, initializer: Initializer, key: jax.Array) -> TrainState:
@@ -859,7 +859,7 @@ class Trainer(Generic[Loss, Effects]):
                                                   if self.host_master else contextlib.nullcontext()):
             stated = self._step_key(self.objective, self._compiler)
             draw = traced_draw(self._staged_start, initializer, key, HELD_APART,
-                               stated and (stated, self._start_owner()))
+                               stated and (stated, self._start_owner()), owner=owning(stated) and self)
         abstract, checkpoints = draw.abstract, self.checkpoints
         # Each process lists the checkpoints itself, one listing may lag another's: all resume or none.
         # The step a fit's start read already (`known`, `_resumed`), else as `resume` asks.

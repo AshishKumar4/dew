@@ -276,9 +276,9 @@ def _dropped(key: Hashable, *, lowerable: bool = False) -> None:
 def owning(key: Hashable) -> bool:
     """Whether `key` holds an object strongly (`Held`, of one no weak reference takes: an Optax
     transformation given built, a tuple), whose functions may own device arrays its step's trace never
-    names (its `init`'s): kept past its step's release (`_LOWERABLE`) or its trainer's (a fresh state's
-    draw, `Trainer.initial_state`, row 16003), the key would keep them alive past their trainer, so
-    nothing so keyed is kept past either."""
+    names (its `init`'s): kept past its step's release (`_LOWERABLE`), or for every trainer of its key (a
+    fresh state's draw, `traced_draw`'s `owner`, row 16003), the key would keep them alive past their
+    trainer, so a step so keyed leaves no trace and a draw so keyed is kept by its trainer alone."""
     if isinstance(key, Held):
         try:
             weakref.ref(key.value)

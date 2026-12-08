@@ -10,6 +10,7 @@ import dataclasses
 import enum
 import functools
 import json
+import weakref
 from collections.abc import Callable, Hashable, Iterator, Sequence
 
 import jax
@@ -127,6 +128,11 @@ KEPT_DRAWS = 8
 
 _TRACED: collections.OrderedDict[Hashable, Held[TracedDraw]] = collections.OrderedDict()
 
+_OWNED: weakref.WeakKeyDictionary[object, collections.OrderedDict[Hashable, Held[TracedDraw]]] = (
+    weakref.WeakKeyDictionary())
+"""The traced draws kept for their owner alone (`traced_draw`'s `owner`), its latest `KEPT_DRAWS`, gone
+with it: a trainer's, whose step's key holds what the trainer holds strongly (row 16003)."""
+
 
 def held_signature[Tree](tree: Tree) -> Hashable:
     """What a kept trace over `tree` is keyed by: its structure node by node (`dew._stated.tree_shape`), an
@@ -157,13 +163,16 @@ def _plainly(value: Hashable | list[Hashable], *, at: str) -> JSON:
 
 def traced_draw[Tree, Built, Rest, Picked](function: Callable[[Tree, jax.Array], Built], held: Tree,
                                            key: jax.Array, parts: Parts[Built, Rest, Picked],
-                                           kept: Hashable | None = None) -> TracedDraw[Tree, Built, Rest]:
+                                           kept: Hashable | None = None, owner: object = None,
+                                           ) -> TracedDraw[Tree, Built, Rest]:
     """`function(held, key)` traced once (`TracedDraw`): the one trace a fresh state's start reads
     (`dew.training.distributed.start_build`, `placed_start`) and an eager draw runs (`drawn_once`). A 4B
     decoder's init traced twice took 41 and 36 s on a B200 host before its first step. Where `kept` states
     what it traces from beside its arguments, the trace its equal made under the same context
     (`held_context`) over arguments of the same paths and shapes in this process is read
-    (`dew._cache.holding`, `held_signature`): a trainer's refit traces its start once (PF03)."""
+    (`dew._cache.holding`, `held_signature`): a trainer's refit traces its start once (PF03). With an
+    `owner`, the trace is kept for that owner alone and goes with it (`_OWNED`), its key one that holds what
+    the owner holds strongly, which kept for every caller would outlive the owner (row 16003)."""
     def made() -> TracedDraw[Tree, Built, Rest]:
         from dew.nn.kernels.templates import report
 
@@ -183,7 +192,8 @@ def traced_draw[Tree, Built, Rest, Picked](function: Callable[[Tree, jax.Array],
     if kept is None:
         return made()
     signature = (kept, held_context(), held_signature((held, key)))
-    return holding(_TRACED, signature, made, KEPT_DRAWS)
+    kept_in = _OWNED.setdefault(owner, collections.OrderedDict()) if owner else _TRACED
+    return holding(kept_in, signature, made, KEPT_DRAWS)
 
 
 def drawn_rest[Tree, Built, Rest, Picked](function: Callable[[Tree, jax.Array], Built],
@@ -214,15 +224,16 @@ def reassembled[Built, Rest, Picked](parts: Parts[Built, Rest, Picked], other: R
 
 def drawn_once[Tree, Built, Rest, Picked](function: Callable[[Tree, jax.Array], Built], held: Tree,
                                           key: jax.Array, parts: Parts[Built, Rest, Picked], *,
-                                          kept: Hashable | None = None) -> Built:
+                                          kept: Hashable | None = None, owner: object = None) -> Built:
     """`function(held, key)` for a caller outside any trace, by one program, its draws rolled (`drawing`),
     where run eagerly each operation of a model's draw compiled alone (tens to hundreds a model, row 8682):
-    its trace (`traced_draw`, kept by `kept`) replayed, the held arrays it passes through those arrays
-    themselves, no output of the program (`drawn_rest`, `reassembled`), its program kept with its trace so a
-    second call compiles nothing (row 8731). A draw whose every leaf is a held array passed through, and
-    whose rest holds none, runs no program: it builds nothing (row 9069). The eager draw of an objective's
-    init (`Objective.init`, its whole tree `WHOLE`) and a trainer's fresh state (`Trainer.initial_state`)."""
-    draw = traced_draw(function, held, key, parts, kept)
+    its trace (`traced_draw`, kept by `kept`, for `owner` alone where given) replayed, the held arrays it
+    passes through those arrays themselves, no output of the program (`drawn_rest`, `reassembled`), its
+    program kept with its trace so a second call compiles nothing (row 8731). A draw whose every leaf is a
+    held array passed through, and whose rest holds none, runs no program: it builds nothing (row 9069). The
+    eager draw of an objective's init (`Objective.init`, its whole tree `WHOLE`) and a trainer's fresh state
+    (`Trainer.initial_state`)."""
+    draw = traced_draw(function, held, key, parts, kept, owner)
     rest, picked = parts.split(draw.abstract)
     structure, nothing = jax.tree.structure(picked), not jax.tree.leaves(rest)
     if draw.built or not nothing:
