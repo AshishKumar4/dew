@@ -45,7 +45,14 @@ from dew.state import TrainState, apart
 from dew.telemetry.compiles import Compiles, Ledger
 from dew.training import Trainer, TrainerAdvanced
 from dew.training.compiler import UNPLACED_REFUSED
-from dew.training.memory import FirstRunFailed, first_run, local_devices, memory_record, recompute_more
+from dew.training.memory import (
+    FirstRunFailed,
+    first_run,
+    local_devices,
+    memory_record,
+    recompute_more,
+    step_fits,
+)
 from dew.training.planning import SEARCHED, PlanRefused, Trials
 
 ROWS, SEQ = 32, 16
@@ -1102,32 +1109,65 @@ def test_a_borrowed_compile_under_autopgle_profiles_beside_the_state_only_where_
         assert copies(state) == held and not any(leaf.is_deleted() for leaf in jax.tree.leaves(state))
 
 
-def test_a_borrowed_compile_under_autopgle_is_refused_where_its_sampled_step_and_the_copy_overflow(
-        monkeypatch):
-    """Under AutoPGLE a compile given no trials holds every program its plan runs, not its step alone, to
-    room for the copy of the state its trial steps beside the caller's (`Planned.fits`, row 15985): a run
-    inspecting its steps, whose sampled step needs more than its step, is refused with room for the step
-    and the copy but not for the sampled step and the copy."""
+class Stepped(Exception):
+    """A borrowed trial's step was called: the admission before it let the trial run."""
+
+
+@dataclasses.dataclass
+class Seen(Trials):
+    """Trials that keep each plan they profile and the mesh it runs on (`seen`)."""
+    seen: list = dataclasses.field(default_factory=list)
+
+    def profiled(self, step, planned, mesh, runs):
+        self.seen.append((planned, mesh))
+        return super().profiled(step, planned, mesh, runs)
+
+
+def profiled_plan(monkeypatch, trainer):
+    """The plan `trainer` compiles for BATCH on its owned trials under AutoPGLE, its mesh, its placed state
+    and the bytes a device needs for each executable (`step_fits` with all of LIMIT free) beside the state."""
+    free(monkeypatch, LIMIT)
+    state, _, _ = trainer.place()
+    trials = Seen(state, BATCH)
+    with autopgle(2):
+        trainer.compile(state, BATCH, trials)
+    ((planned, mesh),) = trials.seen
+
+    def need(executable) -> int:
+        return LIMIT - (step_fits(executable, mesh, planned.candidate.held)[1] or 0)
+
+    return planned, mesh, trials.state, need
+
+
+def raise_stepped(state, batch):
+    raise Stepped
+
+
+@pytest.mark.parametrize("program", ["commit", "sampled"])
+def test_a_borrowed_trial_holds_room_for_the_programs_it_runs_beside_the_copy(monkeypatch, program):
+    """A trial a compile given none borrows steps a copy of the state beside the caller's, running the
+    step and its window's commit, never its sampled step (`Trials.profiled`, row 15985). With room for the
+    step and the copy, it is refused where its commit and the copy overflow it; a sampled step that would
+    overflow it beside the copy, which the trial never runs, refuses nothing."""
     from dew.training.inspection import Inspection
 
-    def inspecting():
+    if program == "commit":
+        trainer = lm(accumulation=2, width=64, optimizer=optax.adam(1e-3))
+    else:
         model = CausalTransformer(vocab_size=64, emb_features=16, num_layers=1, num_heads=2, mlp_features=32,
                                   max_seq_len=SEQ)
-        return one_device(Trainer(LMObjective(model, seq_len=SEQ), optax.sgd(1e-2), key=jax.random.key(0),
-                                  split="auto", remat="auto",
-                                  advanced=TrainerAdvanced(inspection=Inspection(every=2))))
-
-    step = needs(monkeypatch, lm())
-    sampled = needs(monkeypatch, inspecting())
-    assert sampled > step
-    state, _, _ = lm().place()
+        trainer = one_device(Trainer(LMObjective(model, seq_len=SEQ), optax.sgd(1e-2), key=jax.random.key(0),
+                                     split="auto", remat="auto",
+                                     advanced=TrainerAdvanced(inspection=Inspection(every=2))))
+    planned, mesh, state, need = profiled_plan(monkeypatch, trainer)
+    apart_step = planned.commit if program == "commit" else planned.sampled
+    assert apart_step is not None
     copy = placed_bytes(apart(state)[0])
-    free(monkeypatch, sampled + copy - 1)
-    with autopgle(2):
-        borrowed = inspecting()
-        state, _, _ = borrowed.place()
-        with pytest.raises(RuntimeError):
-            borrowed.compile(state, BATCH)
+    step, other = need(planned.executable), need(apart_step.executable)
+    assert other > step, (step, other)
+    free(monkeypatch, other + copy - 1)
+    with pytest.raises(RuntimeError if program == "commit" else Stepped):
+        Trials(state, BATCH, owned=False).profiled(raise_stepped, planned, mesh, 2)
 
 
 def regression_steps(x, *, pgle: bool):

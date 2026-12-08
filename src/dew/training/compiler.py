@@ -228,12 +228,12 @@ class Building:
             self.trials.state, self.before = self.before, None
 
     def fits(self, planned: Planned) -> tuple[bool, int | None]:
-        """Whether `planned` fits the devices, its narrow copies built where it reads any, its step and,
-        where it samples, its sampled step, and the step's headroom."""
+        """Whether `planned` fits the devices, its narrow copies built where it reads any, every program it
+        runs (`Planned.fits`), and the headroom of the last it checked."""
         candidate, mesh, state = planned.candidate, self.stepping.settings.device_mesh, self.trials.state
         if not candidate.copies:
             self.charged = (candidate.held, candidate.built)
-            return self._judged(planned, *self.charged)
+            return planned.fits(mesh, *self.charged)
         made: list = []
 
         def built() -> tuple[Variables, int, int] | None:
@@ -260,18 +260,13 @@ class Building:
             # Their bytes, which the allocators now hold: no longer beside the step, nor among the bytes its
             # arguments build in place.
             self.charged = (candidate.held - charge, candidate.built - payload)
-            fit, headroom = self._judged(planned, *self.charged)
+            fit, headroom = planned.fits(mesh, *self.charged)
             if fit:
                 self.before, self.trials.state = state, dataclasses.replace(state, compute=copies)
             return fit, headroom
         finally:
             if not made or self.trials.state.compute is not made[-1]:
                 released(made)
-
-    def _judged(self, planned: Planned, held: int, built: int) -> tuple[bool, int | None]:
-        """`planned`'s every program fit beside `held` bytes, `built` of them among its arguments
-        (`Planned.fits`)."""
-        return planned.fits(self.stepping.settings.device_mesh, held, built)
 
 
 class Plan(NamedTuple):

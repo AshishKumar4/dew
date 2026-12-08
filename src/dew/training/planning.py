@@ -679,16 +679,15 @@ class Planned:
 
     @property
     def judged(self) -> jax.stages.Compiled:
-        """The executable whose memory its fit is read by: its sampled step's where it samples, which must fit
-        where the step does and stands for it (`FitSearch.measured`), else its own."""
+        """The executable its fit is read by: its sampled step's where it samples, else its own."""
         return self.executable if self.sampled is None else self.sampled.executable
 
-    def fits(self, mesh: Mesh, held: int, built: int = 0) -> tuple[bool, int | None]:
-        """`step_fits` of every program the plan runs, its step, sampled step and commit, `held` bytes beside
-        each, `built` of them among its arguments (row 15985); the headroom the sampled step's where it
-        samples, which stands for the step (`judged`; row 11832), else the commit's where it alone misses."""
+    def fits(self, mesh: Mesh, held: int, built: int = 0, *, sampled: bool = True) -> tuple[bool, int | None]:
+        """`step_fits` of every program the plan runs, `held` bytes beside each, `built` of them among its
+        arguments: its step, its sampled step where `sampled` and it samples, and its commit (row 15985). The
+        headroom is the last check's: the commit's where it commits apart, else the sampled step's."""
         fit, headroom = step_fits(self.executable, mesh, held, built)
-        for apart in (self.sampled, self.commit):
+        for apart in (self.sampled if sampled else None, self.commit):
             if fit and apart is not None:
                 fit, headroom = step_fits(apart.executable, mesh, held, built)
         return fit, headroom
@@ -730,9 +729,8 @@ class Planned:
 
     def released(self) -> Planned:
         """This plan as the run keeps it once admitted: its executables without the programs they were lowered
-        from, the step's and its sampled step's. JAX keeps each executable compiled from a lowering while the
-        lowering lives (its in-memory compilation cache, keyed by the lowered module), so releasing them lets
-        every executable the search or a guided compile made of them go, the ones the run steps alone held."""
+        from. JAX keeps each executable compiled from a lowering while the lowering lives (its in-memory
+        compilation cache), so releasing them lets go every executable but those the run steps."""
         sampled = None if self.sampled is None else self.sampled._replace(lowered=None)
         commit = None if self.commit is None else self.commit._replace(lowered=None)
         return dataclasses.replace(self, candidate=dataclasses.replace(self.candidate, program=None),
@@ -784,14 +782,15 @@ class Trials:
         first, untraced, so what a step builds at its first call (its window, its narrow copies) is built and
         the trace holds the executable alone; empty on a backend XLA profiles none of. A process holds one
         profiling session at a time, so a capture of the caller's own running (`dew.Profiler`) is refused
-        (`PGLE_CAPTURE`), as a fit's window is under AutoPGLE. Borrowed trials first hold the admitted step to
-        room for the copy they step beside the caller's state, refused where there is none."""
+        (`PGLE_CAPTURE`), as a fit's window is under AutoPGLE. Borrowed trials first hold the step and its
+        commit, which they run, unsampled, to room for the copy they step beside the caller's state, refused
+        where there is none."""
         if active_profile() is not None:
             raise RuntimeError(PGLE_CAPTURE)
         if not self.owned:
             # The copy a borrowed trial steps sits beside the caller's state, which the plan admitted alone.
             copy = placed_bytes(apart(self.state)[0])
-            fit, headroom = planned.fits(mesh, planned.candidate.held + copy)
+            fit, headroom = planned.fits(mesh, planned.candidate.held + copy, sampled=False)
             if not fit:
                 raise RuntimeError(
                     "AutoPGLE (jax_enable_pgle) profiles a step compiled with no trials on a copy of the "
@@ -1699,11 +1698,12 @@ class FitSearch[LossT, EffectsT]:
         place the start's schedule reads as fitting second (`jumped`), before the start's finer splits where
         its first miss computes no split that fits (`start_walked`), else past them; then each remat rung at
         the run's own head and options, least recomputation first (`recomputing`), the rung every process's
-        miss reads as dropping what it was short of first (`by_shortfall`), so a tight start fits in two
-        compiles; then the rest of the ladder in its order, from the start's rung without its narrow copies
-        (`freed`) to every rung's head tiles and XLA's defaults, until one fits. A rung that misses with its
-        updates' Newton-Schulz stacks joined is asked again parted as `Parting` orders it (rows 5669, 5889).
-        No rung is asked twice; every process asks the same."""
+        miss reads as dropping what it was short of first (`by_shortfall`), so a tight start whose miss reads
+        it right fits in two compiles, `climbed` going on past a miss; then the rest of the ladder in its
+        order, from the start's rung without its narrow copies (`freed`) to every rung's head tiles and XLA's
+        defaults, until one fits. A rung that misses with its updates' Newton-Schulz stacks joined is asked
+        again parted as `Parting` orders it (rows 5669, 5889). No rung is asked twice; every process asks the
+        same."""
         start = self.rung_now()
         split, resumed = self.start_walked(candidates, first)
         if split is None and start.loop_gathered:
