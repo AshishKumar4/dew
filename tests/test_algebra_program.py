@@ -757,12 +757,6 @@ def test_a_held_body_rewritten_under_another_tile_pin_takes_that_pin():
             stepped(jnp.ones(()))
     assert len(traces) == 1, len(traces)
 
-def _scaled_twice(s, q_pos, k_pos, a, b):
-    """A score hook the pass rewrites: two bounded scales of the bounded logits summed (the magnitudes the
-    pass's reordering reads), one product of their sum."""
-    capped = jnp.tanh(s)
-    return capped * jnp.tanh(a) + capped * jnp.tanh(b)
-
 
 def _mapped_over_rows(program, specs, devices: int = 2):
     """`program` mapped per shard (`jax.shard_map`) over `devices` of this process's devices, its axis

@@ -121,15 +121,6 @@ def test_the_derivatives_of_the_merges_gradient_are_the_laws(case, way):
     assert forward.tolist() == hessian.tolist() and reverse.tolist() == hessian.tolist()
 
 
-def _batch(seed: int, count: int = 3) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-    """`count` merges of four states of eight channels each: outputs, totals and anchors over fp32's range."""
-    rng = np.random.default_rng(seed)
-    outputs = (rng.standard_normal((count, 4, 8)) * 2.0 ** rng.integers(-60, 60, (count, 4, 1)))
-    totals = 2.0 ** rng.integers(-100, 100, (count, 4)) * rng.uniform(1, 2, (count, 4))
-    anchors = rng.uniform(-30, 0, (count, 4))
-    return tuple(np.asarray(x, np.float32) for x in (outputs, totals, anchors))
-
-
 @functools.cache
 def _state(axis: int):
     """The merged state of states along `axis` (`means.merged_state`), one function an axis, so a program of
