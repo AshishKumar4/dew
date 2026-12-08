@@ -1,5 +1,6 @@
-"""The grouped GEMM template's kernels: Pallas Mosaic GPU (`mosaic_gpu`) and TPU (`mosaic_tpu`), with the
-padding they and the Pallas-Triton dense kernels (`triton_dense`) lay their operands out in."""
+"""The grouped GEMM template's kernels: Pallas Mosaic GPU (`mosaic_gpu`, its kernel gradient's `mosaic_tgmm`)
+and TPU (`mosaic_tpu`), with the padding they and the Pallas-Triton dense kernels (`triton_dense`) lay their
+operands out in."""
 
 import math
 from collections.abc import Sequence
@@ -47,7 +48,7 @@ def sides_extended(sides: Sequence[jax.Array], axes_of: Sequence[tuple[str, ...]
 def strided_rows(side: jax.Array, axis: int, extent: int) -> int:
     """The fewest rows, `extent` at least, `side` takes along `axis` (its rows) for a TMA copy of it to
     read it: every stride before its rows' a whole `copies.ROW_BYTES` (the toolkit's copy legality), each a
-    multiple of the rows' count times the bits of a row's dimensions past them. Train 1499's review K-F1: a
+    multiple of the rows' count times the bits of a row's dimensions past them. Unpadded, a
     uint8 side of 128 columns by a decode's 8 rows, its rows its minor axis, held at those rows, had an
     8-byte stride, which the copy refused, where the schedule's extent of 64 rows had padded it whole."""
     if axis == 0:
@@ -126,7 +127,7 @@ def as_groups(matrix: jax.Array) -> jax.Array:
     layers' matrices as they are, and a stack of layers' banks (`gemm`'s `layer`) every layer's groups along
     one axis. Formed inside a launch's derivative, never before it: what the derivative keeps of a weight
     is the weight as its caller holds it, which a scan over a model's layers forwards from its stacked
-    weights, where it stacked a grouped copy of each layer's weight every step (row 14192: 6.6 GiB of a
+    weights, where it stacked a grouped copy of each layer's weight every step (row 14192: a large share of a
     cold Qwen3.5-4B start's peak on a GH200)."""
     if matrix.ndim == 2:
         return matrix[None]

@@ -16,7 +16,7 @@ from generation_support import COMPILES_ON_CPU, INTERPRETS
 from reference_error import assert_as_exact
 
 from dew.nn.kernels import gemm, generation, grouped_launch, grouped_matmul, tuning
-from dew.nn.kernels.templates.gemm import mosaic_gpu, tiling
+from dew.nn.kernels.templates.gemm import mosaic_gpu, mosaic_tgmm, tiling
 from dew.nn.kernels.templates.gemm.hooks import ColumnLocal
 from dew.nn.kernels.templates.hooks import Hook
 
@@ -28,14 +28,13 @@ columns, four 64-deep stages."""
 TILES = (tiling.Tiles(128, 128, 64, 2, 1, family='tcgen05'),
          tiling.Tiles(128, 256, 64, 3, 2, family='tcgen05'))
 """A tile of each accumulator width, its accumulators within the 512 columns of tensor memory, its ring within
-a B200's shared memory beside two outputs' staging (four stages asked 245,900 of its 232,448 bytes,
-gate-2738-gemm-b200, row 4449)."""
+a B200's shared memory beside two outputs' staging (four stages asked past it, row 4449)."""
 
 
 DEEP = (tiling.Tiles(128, 128, 64, 6, 1, family='tcgen05'),
         tiling.Tiles(128, 64, 64, 8, 1, family='tcgen05'))
 """The compile-ahead step's two spilling pins (row 5358): the deepest ring a 128-column tile's shared memory
-holds, which spilled 56 bytes at 248 registers while its epilogue read every tensor-memory chunk at once, and
+holds, which spilled while its epilogue read every tensor-memory chunk at once, and
 an eight-slot ring, whose kernel gradient spilled the predicate file (P2R, STL) holding a predicate a slot
 past a thread's seven (`test_an_eight_slot_kernel_gradient_compiles_within_its_predicates`)."""
 
@@ -196,12 +195,12 @@ def tcgen05s_epilogues_hold_check_1_on_blackwell(case, tiles):
 
 def _pair_gradient(out_dtype, *, k_major: bool = False, rows: int = 4096, depth: int = 1024,
                    width: int = 1024):
-    """The dense kernel gradient (`mosaic_gpu.tgmm`, x^T dy over `rows`) on a pair's tile (`PAIRED`): each
+    """The dense kernel gradient (`mosaic_tgmm.tgmm`, x^T dy over `rows`) on a pair's tile (`PAIRED`): each
     CTA its 128 of the pair's 256 depth rows by the pair's 256 columns, loading its share of both
     operands' blocks along their features (`rings.Paired`), as cuBLASLt runs a B200's (cta_group::2);
     `k_major`, its operands rows-contiguous (`[depth, rows]`, `[width, rows]`), as blockwise FP8's lie."""
     def product(lhs, rhs):
-        return mosaic_gpu.tgmm(lhs, rhs, jnp.asarray([rows], jnp.int32), tiles=PAIRED, out_dtype=out_dtype,
+        return mosaic_tgmm.tgmm(lhs, rhs, jnp.asarray([rows], jnp.int32), tiles=PAIRED, out_dtype=out_dtype,
                                multiprocessors=generation.gpu_target("sm100").multiprocessors, dense=True,
                                k_major=k_major)[0]
 
@@ -336,8 +335,8 @@ def test_a_gated_mlps_rounded_swiglu_at_two_chunks_compiles_for_a_b200_within_it
     """The 4B's gated MLP as one paired product on one CTA at 128 x 128, its SwiGLU rounded as a gated MLP
     rounds it (`test_gemm_paired.swiglu`) and declared column-local as `activations.gated_hook` is, read out
     32 columns at a time (`pricing.hook_staging`), compiled by Mosaic for a compile-only B200 through ptxas:
-    within its shared and tensor memory, no register spilled, where read out 64 at a time it spilled 28
-    bytes under JAX 0.12.1.post4 (probe/gemm-pin5)."""
+    within its shared and tensor memory, no register spilled, where read out 64 at a time it spilled
+    under JAX 0.12.1.post4."""
     from kernel_compile import compile_mosaic_kernels, mosaic_failures
     from test_gemm_paired import swiglu
 
@@ -346,6 +345,26 @@ def test_a_gated_mlps_rounded_swiglu_at_two_chunks_compiles_for_a_b200_within_it
     found = compile_mosaic_kernels([case], "sm100")
     assert found and all(record.get("kernels") for record in found), found
     assert not mosaic_failures(found), "\n".join(mosaic_failures(found))
+
+
+def test_a_tile_is_balanced_at_the_widest_width_the_calls_tile_takes():
+    """A derivation's widths the widest first (`derivation._best_width`), the widest offering no tile (an
+    exactly summed tcgen05 call's 256 columns: its turns and running sums three times its columns of tensor
+    memory, past a CTA's): the 128-column tile at its balanced rows is the balanced one, the widest the
+    call's tile takes, where a balance read against the 256 columns its accumulator area holds read it as
+    unbalanced and the derivation could fall to a narrower tile at more programs (row 15674)."""
+    from dew.nn.kernels.templates.gemm import derivation
+
+    tiles = {block_n: tiling.Tiles(128, block_n, 64, 6, 1, family="tcgen05") for block_n in (128, 64)}
+
+    def held_tile(block_n, held_rows):
+        return tiles.get(block_n), block_n in tiles
+
+    prices = {128: (1.0, 0.0), 64: (1.5, 0.0)}
+    widths = [(256, 128), (128, 128), (64, 128)]
+    assert derivation._best_width(widths, held_tile, 128, price_of=lambda tile: prices[tile.block_n]) == (
+        tiles[128], True)
+    assert derivation._best_width(widths, held_tile, 128, price_of=lambda tile: None) == (tiles[128], True)
 
 
 @pytest.mark.parametrize("target", ["sm100", "sm103"])

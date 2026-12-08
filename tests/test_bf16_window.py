@@ -90,8 +90,8 @@ def test_a_window_codec_at_another_meta_layout_decodes_in_its_stages_and_reads_a
 
 def test_a_window_saved_before_its_layout_was_a_descriptor_restores():
     """A window whose form is the digest every saved `Bf16Window` has stored (`bf16-window-v2` and both
-    planes' staged orders: 05 34 8c 5a 97 fb 62 4d, as main 057e56cc804 encoded it) passes this Dew's check
-    and decodes to its weights, its words and meta this Dew's encoding's (train 1366's review: the layout's
+    planes' staged orders: 05 34 8c 5a 97 fb 62 4d, as an earlier Dew encoded it) passes this Dew's check
+    and decodes to its weights, its words and meta this Dew's encoding's (the layout's
     fingerprint folded into the served layout's digest refused every saved window)."""
     drawn = _two_steps()
     encoded = Bf16Window.of(drawn)
@@ -404,8 +404,7 @@ def test_a_bf16_dense_stating_a_narrowing_algorithm_served_its_window_computes_a
 def test_a_windowed_source_saves_as_its_kernels_would(tmp_path):
     """A loaded source whose MLP's down projection `bf16_windows` stores as its window saves
     (`Pretrained.save(variables=windowed)`) the release its own kernels save, every tensor bit for bit:
-    the export reads every packed leaf back through the one traversal (`decoded_packed`, train 1349's
-    review F4)."""
+    the export reads every packed leaf back through the one traversal (`decoded_packed`)."""
     from pathlib import Path
 
     from safetensors.numpy import load_file
@@ -429,7 +428,7 @@ def test_a_windowed_fused_projection_saves_as_its_members_would(tmp_path):
     """A bfloat16 Llama whose served tree packs its gated MLP's projections into one (`Pretrained.packed`),
     that packed kernel `bf16_windows` stores as its window, saves the release its unpacked members save,
     every tensor bit for bit: the export splits the window's deferred decode into its members, each
-    decoded as it is written (`PackedDecode.split`; train 1383's review: the split refused the deferred
+    decoded as it is written (`PackedDecode.split`; the split refused the deferred
     leaf)."""
     import torch
     from flax.traverse_util import flatten_dict
@@ -513,7 +512,7 @@ def test_a_windowed_dense_with_an_fp32_bias_keeps_its_declared_tangent():
 
 def test_a_window_of_another_shape_than_its_dense_is_refused_on_every_route():
     """A `[128, 256]` window in a `Dense(128)` is refused by its shape whichever route would read it, the
-    run's FP8 recipe's decode among them, which would otherwise emit 256 features (train 1360's review)."""
+    run's FP8 recipe's decode among them, which would otherwise emit 256 features."""
     from dew.nn.kernels import generation
     from dew.nn.numerics import FP8, projection_role
 
@@ -531,7 +530,7 @@ def test_a_windowed_dense_under_delayed_nvfp4_records_its_rows_largest_magnitude
     """A bfloat16 Dense whose kernel is its window, under a delayed-scaling NVFP4 recipe that takes it,
     reads its amax history and sows its rows' largest magnitude as the layer over its kernel does: under
     two histories that quantize its rows apart, its output and its sown amax bit for bit the unpacked
-    layer's (row 13699; train 1360's review)."""
+    layer's (row 13699)."""
     from dew.nn.dense import NVFP4_AMAX, NVFP4_HISTORY
     from dew.nn.kernels import generation
     from dew.nn.numerics import DTYPE_PRESETS, LowPrecision, Numerics, projection_role
@@ -581,7 +580,7 @@ def test_gemm_over_a_window_into_bf16_at_the_highest_precision_takes_the_windows
     """`gemm.gemm` over a bfloat16 window into bf16 asked the highest precision (its partial sums promoted
     nowhere: a bf16 output's, `templates.product.declared`) keeps the window: its own launch decoding each
     stage (`MosaicWordPackedGmm`, interpreted on a Hopper's template), whose identity rows give each weight
-    back exactly, bit for bit (row 13686's review F3: a call routed to the decoded matrix's product took no
+    back exactly, bit for bit (row 13686: a call routed to the decoded matrix's product took no
     window launch)."""
     # Finite dyadics, sixteenths of small integers, their zeros positive: the identity's sums are each one
     # weight exactly (a signed zero's survival is the codec's own test).
@@ -671,7 +670,7 @@ def test_a_grouped_window_products_value_and_tangent_state_one_algorithm():
                               "the default over a whole run"])
 def test_gemm_over_a_window_states_the_algorithm_its_call_and_run_declare(run, stated, algorithm):
     """`gemm.gemm` over a bfloat16 window of bf16 rows under a run's algorithm, lowered for a GH200 (its
-    platform's branch alone), states to XLA the algorithm the call declares (row 13686's review): the run's
+    platform's branch alone), states to XLA the algorithm the call declares (row 13686): the run's
     where the call states no precision, none where it states the default (its level overriding the run's,
     a narrowing one's or a whole one a TPU does not run), on its decoded fallback (the window's own dot
     reads the run's)."""
@@ -689,8 +688,8 @@ def test_gemm_over_a_window_states_the_algorithm_its_call_and_run_declare(run, s
 def test_gemm_over_a_window_of_another_encoding_is_refused(compute):
     """A window of another encoder's form is refused by `gemm.gemm` at its product, on the window's own
     route (bf16 compute at the default precision, `window_product`) and on its decoded fallback (fp32
-    compute, `Bf16Window.decoded`) alike, its words never read through this form's decode (row 13686's
-    review): called as it is, passed into a jitted program, and forged inside one by a replace of its form
+    compute, `Bf16Window.decoded`) alike, its words never read through this form's decode (row 13686): called
+    as it is, passed into a jitted program, and forged inside one by a replace of its form
     (row 13700: a form traced there was checked nowhere); this Dew's window runs in the same program."""
     kernel = jnp.asarray((np.arange(128 * 64).reshape(128, 64) % 7 - 3) / 4.0, jnp.bfloat16)
     window = Bf16Window.of(kernel)
@@ -714,8 +713,8 @@ def test_gemm_over_a_window_of_another_encoding_is_refused(compute):
 def test_an_exports_windows_are_decoded_as_each_is_written():
     """A save's float tree (`quantization.deferred_packed`) decodes each window as its tensor is read, not
     when the tree is built: a window another encoder packed is refused only when it is read, a row of a
-    window reads its rows, and the tree decoded now (`decoded_packed`) refuses it at once (train 1369's
-    review: the export held every decoded window before its shards' bound applied)."""
+    window reads its rows, and the tree decoded now (`decoded_packed`) refuses it at once (the export held
+    every decoded window before its shards' bound applied)."""
     kernels = [np.asarray(np.random.default_rng(seed).standard_normal((128, 64)), jnp.bfloat16)
                for seed in (0, 1)]
     variables = {"params": {"first": {"kernel": jnp.asarray(kernels[0])},
@@ -738,7 +737,7 @@ def test_a_stage_stacked_packed_leaf_reads_as_its_stored_layers_rows():
     """A packed bank stacked by stage, as a stage-local store holds a run's layers, read for an export
     (`quantization.deferred_packed`) and cut into its stored layers (`layer_names.array_rows`, which
     `stored_layers` cuts a stage-local run with), each row decoded as it is read, its values the bank's own
-    row's (train 1399's review: the deferred leaf had no reshape), the bank's row sliced before its decode,
+    row's (the deferred leaf had no reshape), the bank's row sliced before its decode,
     which holds that row alone."""
     from dew.nn.backbones.layer_names import array_rows
     from dew.nn.kernels.formats import NvFp4
@@ -752,8 +751,7 @@ def test_a_stage_stacked_packed_leaf_reads_as_its_stored_layers_rows():
     assert [np.shape(row) for row in rows] == [(256, 64), (256, 64)]
     for index, row in enumerate(rows):
         np.testing.assert_array_equal(np.asarray(row), whole[index])
-        # The row alone decoded and held, its planes sliced first, never the bank whole (audit 2026-11-27
-        # CC04).
+        # The row alone decoded and held, its planes sliced first, never the bank whole.
         assert [np.shape(decoded) for _, _, decoded in leaf.memo] == [(256, 64)]
     # A second bank of the same format through the same memo, then the first again: each its own row.
     other = NvFp4.quantized(jnp.asarray(stacked[::-1].copy()))

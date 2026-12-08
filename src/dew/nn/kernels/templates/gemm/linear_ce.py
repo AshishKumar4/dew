@@ -458,7 +458,7 @@ LINEAR_CE_OP: selection.Op[LinearCECase] = selection.Op(generation.Choice.LINEAR
             "precision does not match bf16/fp16 exact fp32 accumulation", LINEAR_CE_ROW),
         selection.Requirement(
             "measured", lambda case: False,
-            "no receipt yet has Mosaic linear-CE beat chunked XLA (pending M-NG-6)",
+            "no receipt yet has Mosaic linear-CE beat chunked XLA",
             LINEAR_CE_ROW, kind="measured"),
         selection.Requirement(
             "launch", lambda case: case.tile is not None,
@@ -496,10 +496,9 @@ def mosaic_linear_ce(x: jax.Array, weight: jax.Array, targets: jax.Array,
                     x.dtype, generation.interpreted_target(), transpose_rhs=transpose_rhs,
                     has_bias=bias is not None, interpret=True)
             return gemm._planned(MOSAIC_LINEAR_CE, MOSAIC_LINEAR_CE.bind(
-                jax.ShapeDtypeStruct(x.shape, x.dtype), jax.ShapeDtypeStruct(weight.shape, weight.dtype),
-                jax.ShapeDtypeStruct(targets.shape, jnp.int32),
-                None if bias is None else jax.ShapeDtypeStruct(bias.shape, bias.dtype),
-                transpose_rhs=transpose_rhs, round_logits=round_logits, interpret=False))
+                *gemm._abstract(x, weight), jax.ShapeDtypeStruct(targets.shape, jnp.int32),
+                *gemm._abstract(bias), transpose_rhs=transpose_rhs, round_logits=round_logits,
+                interpret=False))
 
         case = LinearCECase(launched_whole(x, weight, targets, bias), exact, dtype_ok, plan)
         if selection.select(LINEAR_CE_OP, case).kernel != "mosaic":

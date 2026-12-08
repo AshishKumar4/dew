@@ -55,7 +55,7 @@ def edge_values(dtype) -> np.ndarray:
 
 
 class StageRef:
-    """Mutable host-backed Pallas ref stub for bitwise stage-decode tests (`stage_decoded_ternary`)."""
+    """Mutable host-backed Pallas ref stub for bitwise stage-decode tests (`packed.stage_decoded_words`)."""
 
     def __init__(self, arr):
         self.arr = np.asarray(arr)

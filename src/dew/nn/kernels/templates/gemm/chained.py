@@ -37,7 +37,7 @@ if TYPE_CHECKING:
 class Partition:
     """Dew: extents end to end, each whole tiles (`starts`: each one's first tile): a launch's tiles over
     several arrays in order, tile t the one `which(t)`'s, its own tile `t - starts[which(t)]`. Matrices side
-    by side partition a launch's column tiles (`mosaic_gpu.Beside`); chained products its steps
+    by side partition a launch's column tiles (`beside.Beside`); chained products its steps
     (`Chained`)."""
 
     starts: tuple[int, ...]
@@ -122,7 +122,7 @@ def replay_refusal(tiles: "Tiles", products: int, family: mosaic.Family, dtype) 
     """Why a chained launch at `tiles` of `products` products on `family` with operands of `dtype` has no
     replay tile (`replay_tile`): its columns narrowed to no whole tile of them, or to no whole column unit of
     the family (`Family.column_unit`, the stores' and products' granularity: nine products narrowed a
-    64-column Hopper tile to four, base review f86cb5b03 F1); None where it has one."""
+    64-column Hopper tile to four); None where it has one."""
     narrowed = narrowing(products)
     columns, unit = tiles.block_n // narrowed, family.column_unit(dtype)
     if tiles.block_n % narrowed or not columns or columns % unit:
@@ -140,7 +140,7 @@ def narrowing(products: int) -> int:
     for `products` products: their count's next power of two, so its accumulators, one a product, hold no
     more registers than the flagged walk's one, and a flagged tile is whole column tiles of it. A tile it
     leaves no columns of, or one the launch's own legality refuses (`grouped_matmul.MosaicGmm.legal`), takes
-    no chain (c3b97e20f F2: nine products narrowed a 64-column tile to four, 65 to none)."""
+    no chain (nine products narrowed a 64-column tile to four, 65 to none)."""
     return pl.next_power_of_2(products)
 
 
@@ -201,15 +201,15 @@ def guarded_walk(walk: Callable, outs: tuple, tiles: "Tiles", products: int, pro
     """Dew: a chained launch's outputs (`outs`, its flags of each tile's share last) with each flagged tile
     walked again: its one running sum went non-finite (an overflowing float32 sum stays so: an infinity added
     to anything finite is one, two of opposite signs NaN), so where the inputs are finite each product's own
-    sums and their total may not be. The launch's contract (the 2026-11-19 ruling on base review c3b97e20f
-    F1): its one accumulator reassociates the products' sum as any GEMM's walk reassociates its depth's, held
+    sums and their total may not be. The launch's contract: its one
+    accumulator reassociates the products' sum as any GEMM's walk reassociates its depth's, held
     by check 1 against float64 and finite wherever float64 and the plain float32 program are; not each
     product's float32 sum combined in order, which a finite cancellation across a product's boundary
     (1, then 2^30, then -2^30) leaves apart, as a single GEMM over the joined depth would. The second
     launch walks the flagged tiles alone (`when`), the rest idle,
     each product's steps into an accumulator of its own (`mosaic_gpu._gmm_step`'s `chosen`) and its epilogue
     adding them in the walk's order, the plain program's: each product's float32 sum over its own depth,
-    their total rounded once, its operands as given (base review 0711d5f57 F2; 237e8e558 F2: rows scaled in
+    their total rounded once, its operands as given (rows scaled in
     their own dtype lost their least values). Its tile is `replay_tile`'s, so its
     accumulators hold the flagged walk's registers. Its stores land in the first launch's outputs in place
     (`into`, a mutable ref: no copy). Where no tile is flagged it walks nothing."""
@@ -238,7 +238,7 @@ def flags_declared(grid: tuple, tiles: "Tiles") -> jax.ShapeDtypeStruct:
     walk's `grid` schedules one (`[row tiles, column tiles, row shares]`, `Tiles.sharing`: each consumer's of
     a split tile, a ping-pong tile's one, as its one consumer finishes it): a row its table's entry's, a
     pair's two multiprocessors' each its own (`flag_row`), so no two tiles of a row tile (two groups', or an
-    unused entry's: 237e8e558 F1) share one; 1 where its accumulators end non-finite (`_finished`), each
+    unused entry's) share one; 1 where its accumulators end non-finite (`_finished`), each
     written by its share's finish, none left unwritten. A depth split's (`Tiles.splits`) each run's its own,
     along a first axis (`mosaic_gpu._split_merged`)."""
     shape = (grid[0] * tiles.cluster, grid[1], tiles.sharing)
@@ -301,8 +301,7 @@ def joined_in_place(pairs: list[tuple[jax.Array, jax.Array]], *, group_sizes=Non
     concatenating base operands, padding only small unaligned trailing adapters to `step` (row 1304)."""
     from jax.custom_derivatives import zero_from_primal
 
-    from dew.nn.derivative_kinds import KernelGlue
-    from dew.nn.derivatives import contracted
+    from dew.nn.derivatives import Realization, Statement, bind
     from dew.nn.kernels import generation, xla_products
     from dew.nn.kernels.templates.gemm import launched_whole
     from dew.nn.precision import at_least_fp32
@@ -380,6 +379,7 @@ def joined_in_place(pairs: list[tuple[jax.Array, jax.Array]], *, group_sizes=Non
         return tuple(leaves[index] for index in live)
 
     flat = (*(operand for pair in pairs for operand in pair), sizes_arg)
-    fn = contracted("test_an_adapted_product_holds_every_reverse_order")(
-        generation.linear_tangent(forward, backward, portable, live_cotangents=True, kind=KernelGlue()))
+    fn = bind(Statement("test_an_adapted_product_holds_every_reverse_order", meaning=portable),
+              Realization(lambda *operands: forward(*operands)[0], launch=True, forward=forward,
+                          pulled=backward))
     return fn(*flat)

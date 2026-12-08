@@ -69,8 +69,8 @@ def a_blockwise_fp8_product_at_large_finite_scales_is_finite(interpret_on_cpu: b
 
 RECEIPT_CELLS = {"routed gate forward": grouped_cells.ROUTED_GATE,
                  "routed gate input gradient": grouped_cells.ROUTED_DOWN}
-"""Two of the products M-NG-38c timed, the selector's own declared Hopper records (`grouped_cells.
-BLOCKWISE_CELLS`, train 1450's review): DeepSeek-V3's routed gate's forward at 8192 rows over 256 experts
+"""Two of the timed products, the selector's own declared Hopper records (`grouped_cells.
+BLOCKWISE_CELLS`): DeepSeek-V3's routed gate's forward at 8192 rows over 256 experts
 and the launch of its input gradient (the down projection's extents), each expert's rows an equal share."""
 
 
@@ -78,7 +78,7 @@ def a_receipt_cells_blockwise_product_holds_check_1_unnamed(name: str) -> None:
     """A blockwise FP8 product at one of the extents a receipt timed on Hopper (`RECEIPT_CELLS[name]`),
     unnamed, as a model's call reaches it: its route the template's walk (`grouped_cells.BLOCKWISE_CELLS`),
     on par with cuBLASLt's FP8 GEMM a 128-deep block at a time from the float64 sum of the dequantized
-    blocks, over the gate's seeds, at production width (`_shares_hold_check_1`; train 1439's review: the
+    blocks, over the gate's seeds, at production width (`_shares_hold_check_1`; the
     cells' native check at their own extents, beside the matrix's small named cases)."""
     taken = _shares_hold_check_1(RECEIPT_CELLS[name], f"blockwise receipt {name}")
     assert "mosaic" in taken, taken
@@ -111,7 +111,7 @@ def _shares_hold_check_1(cell: grouped_cells.Blockwise, label: str, *,
 
     # The experts' matrices one bank for every seed, as a model's weights are across its calls, each seed its
     # own rows and scales: a GPU tier's prepare holds several seeds' draws at once (`arm_store`'s truth draw,
-    # its first draws and the next seed's), each the one 3.5 GiB bank, under its 10 GiB (train 1454: a bank
+    # its first draws and the next seed's), each the one bank, within the prepare's memory (a bank
     # a seed exceeded it).
     bank = codes(np.random.default_rng(4518), (groups, width, depth))
 
@@ -183,7 +183,7 @@ def an_e5m2_blockwise_kernel_gradient_at_fp32s_largest_is_finite(edge: str, inte
                                                                  ) -> None:
     """A blockwise E5M2 kernel gradient through the template, one group of one 128-row block whose depth
     rows each hold `E5M2_EDGES[edge]`'s row codes and its columns its column codes, at its scales: each entry
-    fp32's largest, as the product's (`mosaic_gpu.tgmm`'s step scaling, row 13291). Its routes name the
+    fp32's largest, as the product's (`mosaic_tgmm.tgmm`'s step scaling, row 13291). Its routes name the
     template (row 13292)."""
     rows, matrix, (row_scale, column_scale), want = _e5m2_edge(edge)
     lhs_t = np.broadcast_to(rows[:128], (GRADIENT_DEPTH, 128)).astype(jnp.float8_e5m2)
@@ -256,7 +256,7 @@ def _gradient_cublaslt(*operands):
 def a_blockwise_kernel_gradient_is_on_par(interpret: bool = False):
     """Each group's rows of FP8 operands (rows contiguous) contracted over its whole 128-row blocks, each
     block's partial times its depth rows' and its columns' scales before it is added to its group's sum,
-    through the template named (`mosaic_gpu.tgmm`'s `k_major` and `step_scales`), on par with cuBLASLt's FP8
+    through the template named (`mosaic_tgmm.tgmm`'s `k_major` and `step_scales`), on par with cuBLASLt's FP8
     GEMM on the same codes a block at a time (check 1, `_gradient_cublaslt`: block-scaled FP8 on Hopper is
     held at parity with cuBLASLt), from float64; an empty group's gradient is zero. On this GPU, or
     `interpret`ed (test_gpu_gemm's cell)."""
@@ -273,7 +273,7 @@ def a_blockwise_kernel_gradients_portable_arm_sums_exactly():
     with the FP8 codes' values multiplied in fp32 at the highest precision (check 1), from float64: each
     block's products exact and summed into fp32, as the FP8 contract's reference arm states them
     (docs/design/testing.md, "FP8 products"). Its dot of the widened codes was XLA's to fold into cuBLASLt's
-    FP8 GEMM there, 4.43e-5 from float64 against 4.05e-8 on a GH200 (M-EM-17c)."""
+    FP8 GEMM there, its error from float64 orders of magnitude past the exact sums' on a GH200."""
     def values(*operands):
         lhs_t, rhs_t, *scales = operands
         return _blocked(lhs_t.astype(jnp.float32), rhs_t.astype(jnp.float32), *scales, jnp.float32,
@@ -428,15 +428,10 @@ def _same_codes(converted, rounded):
                                   np.asarray(rounded)[number].view(np.uint32))
 
 
-def _swiglu(gate, up):
-    """A gated MLP's SwiGLU of its rounded gate and up, in fp32."""
-    return jax.nn.silu(gate.astype(jnp.float32)) * up.astype(jnp.float32)
-
-
 def test_a_dense_step_scaled_kernel_gradient_reads_no_group_sizes():
     """A blockwise FP8 recipe's kernel gradient (`grouped_quantized.MosaicStepScaledTgmm`) called dense, its
     256 rows two 128-row steps on an H100's derivation: its walk is the dense one its planner priced, its
-    tables static (`mosaic_gpu.tgmm`'s `dense`), so its program reads its group sizes nowhere (row 15668: the
+    tables static (`mosaic_tgmm.tgmm`'s `dense`), so its program reads its group sizes nowhere (row 15668: the
     launch dropped `dense` at its emission and its kernel walked a grouped table its planner never priced)."""
     from dew.nn import programs
     from dew.nn.kernels import grouped_quantized

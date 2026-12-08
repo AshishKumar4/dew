@@ -1,4 +1,4 @@
-"""The GEMM template and the Mosaic toolkit on the GPU (G14: no unit tests on GPUs), run in
+"""The GEMM template and the Mosaic toolkit on the GPU (no unit tests on GPUs), run in
 one process (`gpu_flow`), each cell its own file's property:
 
 - A dense product's exact sums survive one row tile through Triton's MMA accumulation (test_gemm_template).
@@ -33,7 +33,7 @@ one process (`gpu_flow`), each cell its own file's property:
   and on a B200 tcgen05's load warp gathers by TMA's four-row gathers, bitwise the rows gathered first
   (test_gemm_gather).
 - The template's grouped product of 16-bit operands sums into fp32 as exactly as XLA's at depths 128 and
-  512, its sums the tensor cores' own at the default precision (test_grouped_gemm; M-EM-3).
+  512, its sums the tensor cores' own at the default precision (test_grouped_gemm).
 - The toolkit's warpgroup scan walks a linear recurrence forward and reversed, each position's state or
   the one before it, as float64 does (test_warpgroup_scan).
 - GEMM's check-1 matrix (tests/kernel_matrix.py): the template route's training step on par with the reference
@@ -159,33 +159,55 @@ def _bf16_normal(rng: np.random.Generator, shape: tuple[int, ...], scale: float 
 def native_hopper_cluster2_balanced_tail_holds_check_1():
     """Native Hopper `cluster=2` dense forward with a verified nonempty balanced `Tail` holds check 1
     against XLA dot_general from float64 truth at Qwen3.5-4B q dX outlier shape (row 10151), its tail's
-    first partials a slot a tail tile (`tail.slots`, NG29)."""
+    first partials a slot a tail tile (`tail.slots`)."""
+    _cluster2_tail_holds_check_1(2048, 8192, 2560, transpose_rhs=False, seed=10151, rows_scale=8192 ** -0.5,
+                                 label="hopper cluster=2 balanced tail 2048x8192x2560")
+
+
+def native_hopper_cluster2_multiwave_input_gradient_tail_holds_check_1():
+    """Native Hopper `cluster=2` dense input gradient at Qwen3.5-4B's MLP gate width, 12288 rows of 9216
+    into 2560: 480 tiles of 128 x 256 over the GPU's pairs, its last wave split alike by its own wave count
+    (`pricing._split_alike`, row 15736), check 1 against XLA's from float64 truth."""
+    _cluster2_tail_holds_check_1(12288, 9216, 2560, transpose_rhs=True, seed=15736, rows_scale=1.0,
+                                 label="hopper cluster=2 multi-wave tail 12288x9216x2560")
+
+
+def _cluster2_tail_holds_check_1(rows: int, depth: int, width: int, *, transpose_rhs: bool, seed: int,
+                                 rows_scale: float, label: str) -> None:
+    """A dense bf16 product of `rows` x `depth` rows into `width` (its matrix K-major where `transpose_rhs`)
+    at a pinned Hopper `cluster=2` 128 x 256 tile whose launch takes a nonempty tail: check 1 against XLA's
+    from float64 truth, the matrix's entries scaled by its depth's inverse square root."""
     from dew.nn.kernels import gemm, grouped_matmul, tuning
     tile = tiling.Tiles(128, 256, 64, 4, 8, warpgroups=2, cluster=2, family="wgmma")
-    target = generation.gpu_target()
     launch = grouped_matmul.MosaicGmm()
     bf16 = functools.partial(jax.ShapeDtypeStruct, dtype=jnp.bfloat16)
-    ba = launch.bind(bf16((2048, 8192)), bf16((1, 8192, 2560)), jax.ShapeDtypeStruct((1,), jnp.int32),
-                     out_dtype="bfloat16", trans_rhs=False, interpret=False, dense=True)
+    matrix = (width, depth) if transpose_rhs else (depth, width)
+    ba = launch.bind(bf16((rows, depth)), bf16((1, *matrix)), jax.ShapeDtypeStruct((1,), jnp.int32),
+                     out_dtype="bfloat16", trans_rhs=transpose_rhs, interpret=False, dense=True)
+    target = generation.gpu_target()
     assert launch.legal(ba, tile, target) and launch._tail(ba, tile, target)[1] is not None
-    def draw(seed):
-        rng = np.random.default_rng(10151 + seed)
-        return _bf16_normal(rng, (2048, 8192), 8192 ** -0.5), _bf16_normal(rng, (8192, 2560), 8192 ** -0.5)
+
+    def draw(seed_offset):
+        rng = np.random.default_rng(seed + seed_offset)
+        return _bf16_normal(rng, (rows, depth), rows_scale), _bf16_normal(rng, matrix, depth ** -0.5)
 
     def dew_fn(x, w):
         with generation.chosen(grouped_matmul="mosaic"), tuning.pinned({grouped_matmul.MosaicGmm: tile}):
-            return gemm.gemm(x, w, out_dtype=jnp.bfloat16)
+            return gemm.gemm(x, w, transpose_rhs=transpose_rhs, out_dtype=jnp.bfloat16)
 
     def plain(x, w, *, wide=jnp.float32, out=jnp.bfloat16):
-        return jax.lax.dot(x.astype(wide), w.astype(wide), preferred_element_type=wide).astype(out)
+        w = w.astype(wide)
+        product = jax.lax.dot(x.astype(wide), w.T if transpose_rhs else w, preferred_element_type=wide)
+        return product.astype(out)
 
-    assert_as_exact(jax.jit(dew_fn), jax.jit(plain), draw, "hopper cluster=2 balanced tail 2048x8192x2560",
-                    seeds=8, truth_fn=functools.partial(plain, wide=jnp.float64, out=jnp.float64))
+    assert_as_exact(jax.jit(dew_fn), jax.jit(plain), draw, label, seeds=8,
+                    truth_fn=functools.partial(plain, wide=jnp.float64, out=jnp.float64))
+
 
 def native_hopper_cluster2_balanced_tail_kernel_gradient_holds_check_1():
     """The Qwen3.5-4B q outlier's kernel gradient (8192 rows, 2560 by 2048: 80 tiles over a GH200's 66
     pairs, 14 of them a balanced tail) into bf16, as a bf16 model's weights take it, at a pinned 128 x 256
-    cluster tile, its tail tiles' first partials a slot a tile (`tail.slots`, NG29): check 1 against XLA's
+    cluster tile, its tail tiles' first partials a slot a tile (`tail.slots`): check 1 against XLA's
     from float64 truth. An fp32 output is summed exactly under the suite's precision, whose cluster tile's
     tail the launch refuses (`BALANCED_TAILS`)."""
     from dew.nn.kernels import gemm, grouped_matmul, tuning
@@ -344,6 +366,9 @@ def _syrk_and_tail_cells():
         Cell("native Hopper cluster=2 balanced tail holds check 1",
              native_hopper_cluster2_balanced_tail_holds_check_1, "sm90", fault=BALANCED_TAIL,
              native={"launch": "cluster2 tail", "pass": "forward"}),
+        Cell("native Hopper cluster=2 multi-wave input gradient's tail holds check 1",
+             native_hopper_cluster2_multiwave_input_gradient_tail_holds_check_1, "sm90", fault=BALANCED_TAIL,
+             native={"launch": "cluster2 tail", "pass": "input gradient"}),
         Cell("native Hopper cluster=2 balanced tail's kernel gradient holds check 1",
              native_hopper_cluster2_balanced_tail_kernel_gradient_holds_check_1, "sm90", fault=BALANCED_TAIL,
              native={"launch": "cluster2 tail", "pass": "kernel gradient"}),
@@ -372,8 +397,8 @@ TANGENT_SUMS = declared_cells_memory.a_dense_bf16_products_tangent_sums_its_term
 
 EXACT_TANGENT = "an exact value its run compiles and reads, no check-1 site for a prepare to compile ahead"
 """Why the fallback's tangent cells run their programs at run (`Cell.at_run`): each asserts one exact
-tangent, bitwise, where a compile-only prepare's program has no device to run on (main f37f47cdf's sm90
-prepare: 'Executable' object has no attribute 'local_devices')."""
+tangent, bitwise, where a compile-only prepare's program has no device to run on (an sm90
+prepare's: 'Executable' object has no attribute 'local_devices')."""
 
 EXACT_OVERFLOW = "an exact finite value its run compiles and reads, no check-1 site for a prepare to compile"
 """Why the blockwise FP8 overflow witness runs at its run (`Cell.at_run`): it asserts one exact value of a
@@ -426,7 +451,7 @@ def _toolkit_cells() -> list[Cell]:
         *(Cell(f"consumers sharing one cp.async pipeline: {consumers} consumers{', split' * split}",
                functools.partial(fed_walks.consumers_sharing_one_pipeline_on_an_a100, consumers, split),
                # Its cp.async copies, which Mosaic GPU lowers for the process's own device and refuses on a
-               # GPU copying by TMA (`lowers_as`; train 1378's sm90 prepare).
+               # GPU copying by TMA (`lowers_as`; an sm90 prepare's).
                "sm80", mosaic=True, fault=SHARED)
           for consumers, split in ((1, False), (2, False), (2, True))),
         *(Cell(f"an accumulator feeds the next product: {rows} rows, {m_warps} warps",
@@ -446,13 +471,11 @@ def _toolkit_cells() -> list[Cell]:
 
 
 KERNEL_PARTS = 6
-"""The kernels flow's parts (`in_parts`): its prepare alone 164 s warm on a GH200's host (MAINGPU-63d4814e1),
-and with the join matrix's 665 s cold in a train's prepare group (row 12759), past the train's bound; six
-since its native tail and fallback cells, whose sm90 prepare group took 647 s against a 606 s bound
-(row 13037), so a group packs smaller parts under it."""
+"""The kernels flow's parts (`in_parts`): six, so each part's prepare, its native tail and fallback cells
+among them, stays within a prepare group's bound beside the join matrix's (rows 12759, 13037)."""
 
 JOIN_PARTS = 2
-"""The join matrix's parts (`in_parts`): its prepare 153 s warm on a GH200's host (MAINGPU-63d4814e1)."""
+"""The join matrix's parts (`in_parts`), so each part's prepare stays within a prepare group's bound."""
 
 
 @in_parts(KERNEL_PARTS)
@@ -509,13 +532,13 @@ def test_the_gemm_kernels_run_on_this_gpu(part):
         *_scale_edge_cells(), *_encode_cells(),
         *_converted_cells(),
         Cell("the blockwise FP8 kernel gradient is on par",
-             gemm_blockwise.a_blockwise_kernel_gradient_is_on_par, "sm90", fault="red at 475913063"),
+             gemm_blockwise.a_blockwise_kernel_gradient_is_on_par, "sm90", fault="red on the sm90 tier"),
         Cell("the blockwise FP8 kernel gradient's portable arm sums exactly",
              gemm_blockwise.a_blockwise_kernel_gradients_portable_arm_sums_exactly,
              native={"launch": "blockwise portable", "pass": "gradient"}),
         *(Cell(f"a gathered grouped product is on par{': paired and scattered' if paired else ''}",
                functools.partial(gemm_gather.a_gathered_product_is_on_par, paired=paired, scattered=paired),
-               "sm90", fault="red at 475913063")
+               "sm90", fault="red on the sm90 tier")
           for paired in (False, True)),
         *(Cell(f"a gathered kernel gradient is its gathered rows' gradient: {splits} splits",
                functools.partial(gemm_gather.a_gathered_kernel_gradient_is_its_gathered_rows_gradient,
@@ -628,7 +651,7 @@ def test_the_join_matrix_holds_on_this_gpu(part):
     """The joined projections' check-1 matrix (tests/join_matrix.py): a layer's training step with two of its
     projections joined, or an attention layer's query, key and value side by side, on par with them apart,
     each cell on a GPU of its generation (its pin): Hopper's side-by-side forward and chained input gradient
-    on the warpgroup MMA, which the CPU only interprets (head review of 0099a4701 F6); a part's share of them
+    on the warpgroup MMA, which the CPU only interprets; a part's share of them
     (`in_parts`)."""
     run_cells(parted(cells_of(kernel_matrix.check("join")), part, JOIN_PARTS))
 

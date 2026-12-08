@@ -60,7 +60,7 @@ def _side_tile_bytes(operands, axes_of, extents: dict) -> int:
 def _sizes(specs: list[jax.ShapeDtypeStruct], seed: int, rows: int) -> jax.Array:
     """Group sizes summing to `rows` over the groups the third spec (the launch's group sizes) names,
     drawn unevenly, the first left empty where there are several, as a step routes them; a dense call's
-    one group every row (emptied, its share's sum was zero and its sizes NaN cast to integers, W28-a100-2)."""
+    one group every row (emptied, its share's sum was zero and its sizes NaN cast to integers)."""
     groups = specs[2].shape[0]
     shares = np.random.default_rng(seed).dirichlet(np.ones(groups))
     if groups > 1:
@@ -82,7 +82,7 @@ def walked_rows(arguments, *, gradient: bool) -> int:
 
 def tgmm_gather(gather: tuple | None) -> tuple | None:
     """A kernel gradient's `gather` as every reader of its call takes it (its op, `grouped_matmul.tgmm_call`;
-    its launch's binding, `_GroupedLaunch.bind`; its kernel, `mosaic_gpu.tgmm`): its pair of tables, or None
+    its launch's binding, `_GroupedLaunch.bind`; its kernel, `mosaic_tgmm.tgmm`): its pair of tables, or None
     where it has no table for either operand, an empty pair of them gathering no rows (row 15607)."""
     if gather is None:
         return None

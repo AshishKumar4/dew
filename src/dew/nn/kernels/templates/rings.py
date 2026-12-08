@@ -146,7 +146,7 @@ class Rows:
 class Among:
     """A stream's view whose source is chosen at run time among several arrays' views, standing for the
     whole view (`viewed`): `which(step)` the index of the one step `step` reads (traced: a launch's column
-    tile among matrices side by side, `mosaic_gpu.Beside`, the same at every step; the product a step of a
+    tile among matrices side by side, `beside.Beside`, the same at every step; the product a step of a
     concatenated contraction falls in, `mosaic_gpu.Chained`), each of `sources` a view `(ref, index_map)` of
     its own. At a step another source is chosen for, a source's map may give indices past its array: its
     tile stays address arithmetic, never copied or prefetched (`Chosen`)."""

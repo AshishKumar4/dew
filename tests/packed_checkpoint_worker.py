@@ -72,8 +72,8 @@ def local_packed(args, *, lost: bool = False) -> dict:
     alone (`Checkpoints.save_local`) at steps 1 and 2 and each restored into its template, twice: a control
     run whose step 2 holds the same matrices, each read as written on every process, and a run whose step 2
     holds its window under another encoder's form, refused as every process reads it
-    (`process_support.refusal`): the two step 2 restores differ in the digest alone (train 1431's review:
-    a refusal of any other cause, a step's mismatch, would read alike). Where `lost`, process 1's local copy
+    (`process_support.refusal`): the two step 2 restores differ in the digest alone (a refusal of any other
+    cause, a step's mismatch, would read alike). Where `lost`, process 1's local copy
     of each step is gone before its restore, as a replaced host's is: its records, the foreign digest too,
     come from process 0's replica."""
     control = _local_steps(args, "control", lost, lambda packed: packed)
@@ -117,7 +117,7 @@ def _local_steps(args, run: str, lost: bool, second) -> dict:
                 shutil.rmtree(local_dir / "process1")
             multihost_utils.sync_global_devices(f"{run} local copy {step} lost")
         # Restored into the valid matrices' template (their own forms), so a foreign step is refused by its
-        # stored digest alone, not its template's static form (train 1437's review).
+        # stored digest alone, not its template's static form.
         valid = dataclasses.replace(written, variables={**placed.variables, QUANTIZATION: packed})
         template = _template(valid)
         try:

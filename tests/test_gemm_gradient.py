@@ -1,7 +1,8 @@
-"""The GEMM template's kernel gradient (`mosaic_gpu.tgmm`, dW = x^T dy) on each instruction family,
+"""The GEMM template's kernel gradient (`mosaic_tgmm.tgmm`, dW = x^T dy) on each instruction family,
 interpreted on the CPU: a dense call's stages read as loaded, and an exactly summed gradient's depth split."""
 
 
+import dataclasses
 import functools
 
 import jax
@@ -12,7 +13,7 @@ from generation_support import INTERPRETS
 from jax.sharding import Mesh
 
 from dew.nn.kernels import generation, grouped_launch
-from dew.nn.kernels.templates.gemm import mosaic_gpu, tiling
+from dew.nn.kernels.templates.gemm import mosaic_tgmm, tiling
 
 pytestmark = pytest.mark.kernel
 
@@ -30,7 +31,7 @@ def test_a_dense_kernel_gradient_of_two_consumers_rotates_its_ring_and_sums_ever
     dy = jnp.asarray(draw.integers(-3, 4, (rows, 64)), jnp.bfloat16)
     tiles = tiling.Tiles(128, 64, 32, 3, 1, warpgroups=2, family="mma.sync")
     with generation.assumed("sm80"):
-        dw = mosaic_gpu.tgmm(x, dy, jnp.asarray([rows], jnp.int32), tiles=tiles, out_dtype=jnp.float32,
+        dw = mosaic_tgmm.tgmm(x, dy, jnp.asarray([rows], jnp.int32), tiles=tiles, out_dtype=jnp.float32,
                              multiprocessors=1, interpret=grouped_launch.INTERPRETED, dense=True)
     np.testing.assert_array_equal(np.asarray(dw)[0], np.asarray(x, np.float32).T @ np.asarray(dy, np.float32))
 
@@ -47,7 +48,7 @@ def test_a_dense_kernel_gradient_with_a_prologue_lowers_for_an_a100(rows):
     tiles = tiling.Tiles(128, 128, 32, 3, 1, warpgroups=2, family="mma.sync")
 
     def dw(x, dy, scale):
-        return mosaic_gpu.tgmm(x, dy, jnp.asarray([rows], jnp.int32), tiles=tiles, out_dtype=jnp.float32,
+        return mosaic_tgmm.tgmm(x, dy, jnp.asarray([rows], jnp.int32), tiles=tiles, out_dtype=jnp.float32,
                                multiprocessors=1, interpret=False, dense=True, prologue=scaled,
                                prologue_operands=(scale,), prologue_axes=(("depth",),))
 
@@ -56,3 +57,63 @@ def test_a_dense_kernel_gradient_with_a_prologue_lowers_for_an_a100(rows):
     mesh = generation.gpu_mesh(Mesh(np.array(jax.devices()[:1]), ("data",)), "sm80")
     with generation.assumed("sm80"), jax.sharding.use_abstract_mesh(mesh):
         jax.jit(dw).trace(*operands).lower(lowering_platforms=("cuda",))
+
+
+@INTERPRETS
+def test_a_kernel_gradient_of_cotangents_side_by_side_is_each_ones_own():
+    """`tgmm` over cotangents side by side (`beside`: a gated MLP's gate and up projections' kernel
+    gradients, one launch reading the shared rows once) on an H100's bundle, interpreted: each output its own
+    cotangent's kernel gradient, as its own launch computes it and as the product of the rows and it does,
+    bitwise over small integers (every product and sum exact); a cotangent whose width is no whole column
+    tile refused."""
+    draw = np.random.default_rng(1958)
+    x = jnp.asarray(draw.integers(-2, 3, (256, 128)), jnp.bfloat16)
+    gate, up = (jnp.asarray(draw.integers(-2, 3, (256, width)), jnp.bfloat16) for width in (64, 128))
+    tiles = tiling.Tiles(128, 64, 64, 2, 1, warpgroups=1, family="wgmma")
+    run = functools.partial(mosaic_tgmm.tgmm, group_sizes=jnp.asarray([256], jnp.int32), tiles=tiles,
+                            out_dtype=jnp.float32, multiprocessors=2, interpret=grouped_launch.INTERPRETED,
+                            dense=True)
+    with generation.assumed("sm90"):
+        side_by_side = run(x, gate, beside=(up,))
+        apart = (run(x, gate), run(x, up))
+        with pytest.raises(ValueError):
+            run(x, gate, beside=(up[:, :96],))
+    for got, own, dy in zip(side_by_side, apart, (gate, up), strict=True):
+        np.testing.assert_array_equal(np.asarray(got), np.asarray(own))
+        product = np.asarray(x, np.float32).T @ np.asarray(dy, np.float32)
+        np.testing.assert_array_equal(np.asarray(got)[0], product)
+
+
+def test_cotangents_side_by_side_derive_and_pin_no_depth_split():
+    """A dense kernel gradient's cotangents side by side (`tgmm_call`'s `beside`) on an H100, its output a
+    tile or two and its rows deep, where the plain call's derivation splits its depth: their derived tile is
+    unsplit and a split pin of it refused (`beside.refusal`: a split's runs would write partials no
+    side-by-side output takes), as `MosaicTgmm._legal` judges the split it would run."""
+    from dew.nn.kernels import grouped_matmul
+
+    target = generation.gpu_target("NVIDIA H100 80GB HBM3")
+    spec = functools.partial(jax.ShapeDtypeStruct, dtype=jnp.bfloat16)
+    launch, groups = grouped_matmul.MosaicTgmm(), jax.ShapeDtypeStruct((1,), jnp.int32)
+    with generation.assumed(target):
+        plain = launch.bind(spec((131072, 128)), spec((131072, 256)), groups, out_dtype="float32",
+                            interpret=False, dense=True)
+        assert launch.derived(plain, target).splits > 1, "the shape's plain call splits its depth"
+        beside = launch.bind(spec((131072, 128)), spec((131072, 128)), groups, (), None,
+                             (spec((131072, 128)),), out_dtype="float32", interpret=False, dense=True)
+        tile = launch.derived(beside, target)
+        assert tile is not None and tile.splits == 1, tile
+        assert not launch.legal(beside, dataclasses.replace(tile, splits=2), target)
+
+
+@pytest.mark.parametrize(("rows", "runs", "stated"), [(8192, 4, 64), (8192, 2, 128), (8192, 3, None),
+                                                      (8000, 4, None), (512, 4, None)])
+def test_a_dense_kernel_gradients_split_states_its_alike_runs_steps(rows, runs, stated):
+    """A dense kernel gradient's split (`whole_steps`, its `runs` alike) states each run's steps to its
+    schedule (`mosaic_tgmm.tgmm_stated`), its trips known, where its rows' steps divide into the runs alike
+    and each run is at least the tile's stages (its ring whole, as its planner sizes it); its trips traced
+    where a run would be the rest (8192 rows in 3 runs, 250 steps in 4) or shorter than the ring (512 rows
+    in 4)."""
+    tile = tiling.Tiles(128, 128, 32, 5, 1, warpgroups=1, cluster=1, family="mma.sync", programs=2)
+    assert mosaic_tgmm.tgmm_stated(None, tile, rows, runs, dense=False, whole_steps=True, tailed=False,
+                                  gather=None) == stated
+

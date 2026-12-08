@@ -11,7 +11,7 @@ from dew.nn.kernels.templates import axes
 from dew.nn.kernels.templates.gemm import quantized, scattered
 
 if TYPE_CHECKING:
-    from dew.nn.kernels.templates.gemm.mosaic_gpu import Beside
+    from dew.nn.kernels.templates.gemm.beside import Beside
 
 
 def outputs(beside: Beside | None, shape: tuple, group_sizes, paired, scatter, dtypes: tuple, out_dtypes,

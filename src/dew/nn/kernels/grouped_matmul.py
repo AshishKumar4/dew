@@ -18,8 +18,7 @@ explicit request interprets them on the CPU, as the CPU suite checks them.
 
 Each launch's config is the one it derives for the GPU from facts, the same on every run; nothing ranks
 configs. JAX's one tile for every shape left a wide expert's products at half an A100's cuBLAS
-rate (a 4096 by 14336 expert's forward 10.4 ms where 5.3 ms is the derived tile's, the kernel gradient 18.3
-against 8.4).
+rate, its forward and kernel gradient each far behind the derived tile's.
 """
 
 from __future__ import annotations
@@ -55,7 +54,7 @@ from .grouped_launch import _GroupedLaunch, tgmm_gather, walked_rows
 from .grouped_mosaic import MosaicGmm, MosaicTgmm, _Mosaic
 from .grouped_triton import Gmm, Tgmm
 from .templates import base
-from .templates.gemm.hooks import NO_HOOKS, Hooks, StatedEpilogue
+from .templates.gemm.hooks import NO_HOOKS, Hooks, StatedEpilogue, StatedPrologue, given_hook
 from .templates.product import Product
 from .templates.product_modes import eight
 
@@ -173,8 +172,7 @@ DECLARED_ONLY = _Need('declared', lambda case: DECLARED.get(case.cell, (None,))[
 """Keeps CUTLASS off non-declared cells (kernel-templates.md §7)."""
 
 DENSE_MEASURED = _Need('dense', lambda case: not case.kind.dense,
-                      "Triton's dense launches measured slower than XLA's dot on every generation timed "
-                      "(DENSE1, 10 projections at 8192 tokens: A100 1.735x to 1.947x, H100 1.149x to 1.738x)",
+                      "Triton's dense launches measured slower than XLA's dot on every generation timed",
                       row='measured: the fastest measured route (kernel-templates.md §7)', kind='measured')
 """Keeps Triton off dense products where XLA dot is faster."""
 
@@ -220,7 +218,7 @@ def _declared() -> dict[tuple[str | None, Kind], tuple[selection.Kernel[GroupedC
     """`DECLARED`, from the receipts that hold its cells (`grouped_cells`): each scoreboard's kinds
     (`SCOREBOARDS`), the template's only where every product a receipt timed of that kind is at parity
     (none lagging, `Timing.winner`, whichever receipt timed it), the GH200's those its board names
-    (`GH200_KINDS`), the A10's and L4's (`BEHIND`), the A100's grouped forward (`CUTLASS_FORWARD`),
+    (`GH200_KINDS`), the A10's and L4's (`BEHIND`), the A100's and A10's grouped forwards (`CUTLASS_FORWARD`),
     products in one launch timed apart (`TOGETHER`), and every product a receipt timed
     (`grouped_cells.timings`, the one record its recognition reads too: a TPU v5e's among them) where its
     winner is not its kind's route."""
@@ -311,35 +309,40 @@ def grouped_case(launches, arguments, options, *, product: Product, whole: bool)
     extents = _extents_of(launches, arguments, options)
     rows = extents[0]
     # A left operand a prologue forms (a norm's, fused by the algebra's recognition) is a cell of its own
-    # where a receipt timed it formed, and an output an epilogue writes where one timed it so (M-AL-7);
-    # elsewhere it is its matrix's cell as any call's (train 977 F1: the 4B's normed projections keep the
-    # template FOUR_B's receipts measured).
+    # where a receipt timed it formed, and an output an epilogue writes where one timed it so; elsewhere it
+    # is its matrix's cell as any call's (the 4B's normed projections keep the template FOUR_B's receipts
+    # measured).
     name = call.target.generation
 
     arithmetic = jnp.dtype(arguments[0].dtype).name
     stored = jnp.dtype(options['out_dtype']).name
 
-    def timed(*, formed: bool = False, epilogue: tuple | None = None) -> Timed | None:
-        """The receipt timing this product's matrix over its rows in its arithmetic and output dtype, formed
-        or not, through an epilogue computing `epilogue` or none, None where none did."""
+    def timed(*, prologue: tuple | None = None, epilogue: tuple | None = None) -> Timed | None:
+        """The receipt timing this product's matrix over its rows in its arithmetic and output dtype, its rows
+        formed by a prologue computing `prologue` or as given, through an epilogue computing `epilogue` or
+        none, None where none did."""
         return None if matrix is None else next(
-            (timed for timed in MEASURED.get((name, made, formed, epilogue is not None), ())
-             if timed.holds(matrix, rows, arithmetic, stored, epilogue)), None)
+            (timed for timed in MEASURED.get((name, made, prologue is not None, epilogue is not None), ())
+             if timed.holds(matrix, rows, arithmetic, stored, epilogue, prologue)), None)
 
     hooks = options['hooks']
-    formed_by = timed(formed=True) if hooks.prologue is not None else None
+    # A left operand a prologue forms as a receipt timed it formed (`Timed.prologues`), as the prologue states
+    # what it computes (`hooks.given_hook`): any other prologue's call its bare product's cell.
+    applied = given_hook(hooks.prologue)
+    formed_by = timed(prologue=applied.form) if isinstance(applied, StatedPrologue) else None
     # Products side by side, paired or chained are one launch's, a cell of their own, keyed by their joined
     # matrix where a receipt timed it (`TOGETHER`), whatever their first matrix's.
     compound = _compound(call)
     together = _together(compound, matrix)
     # An epilogue a receipt timed on one product's rows as given (`EPILOGUED`), as the epilogue states it
-    # (`stated_consumers`), the product's own bf16 arithmetic (not an fp32 product's parts' probe): a formed
-    # call's, a pair's and several products' no cell of theirs.
-    stated = stated_consumers(hooks.epilogue)
-    epilogued_by = (timed(epilogue=stated) if stated is not None and hooks.prologue is None
+    # (`hooks.given_hook`), the product's own bf16 arithmetic (not an fp32 product's parts' probe): a
+    # formed call's, a pair's and several products' no cell of theirs.
+    consumers = given_hook(hooks.epilogue)
+    epilogued_by = (timed(epilogue=consumers.consumers) if isinstance(consumers, StatedEpilogue)
+                    and hooks.prologue is None
                     and compound is None and product.compute == jnp.dtype(jnp.bfloat16) else None)
     if together is not None:
-        # Of the arithmetic the receipt timed: its operands' dtype too (base review b68fc2382 F4: an fp16
+        # Of the arithmetic the receipt timed: its operands' dtype too (an fp16
         # chain inherited the bf16 win).
         found = next((receipt.timed for receipt in TOGETHER if receipt.timed.holds(together, rows, arithmetic)
                       and (receipt.generation, receipt.made) == (name, made)), None)
@@ -361,15 +364,6 @@ def grouped_case(launches, arguments, options, *, product: Product, whole: bool)
     return GroupedCase(placed, whole, product, call, kind, extents, paired=compound is not None)
 
 
-def stated_consumers(epilogue) -> tuple | None:
-    """The consumers an epilogue states it computes (`hooks.StatedEpilogue`, `fused_gemm`'s, as a launch takes
-    it, `tuning.Prepared`'s source), None where it states none: no hook is traced to read them."""
-    from . import tuning
-
-    source = epilogue.source if isinstance(epilogue, tuning.Prepared) else epilogue
-    return source.consumers if isinstance(source, StatedEpilogue) else None
-
-
 def _compound(call) -> tuple[str, tuple] | None:
     """Where `call` is several products in one launch, its form and its further products, as its launches
     bind them: `beside`, matrices side by side; `chained`, `(rows, matrix)` products over joined depths;
@@ -388,8 +382,8 @@ def _together(compound: tuple[str, tuple] | None, matrix: tuple[int, int] | None
     """Where a call is products side by side or chained (`compound`, `_compound`'s), their geometry as a
     receipt keys it (`TOGETHER`): the launch's form (`beside`, matrices side by side; `chained`, products over
     joined depths), the first's `matrix`'s shared extent (`_matrix_of`: `[in, out]`; 0 where it is no dense
-    product's) and each product's own width in the launch's order, the replay's widths reading them so (base
-    review a1ad2b4ca F4: a sum of widths aliased two products and three); else None (a pair's is one
+    product's) and each product's own width in the launch's order, the replay's widths reading them so (a sum
+    of widths aliased two products and three); else None (a pair's is one
     product's cell)."""
     if compound is None or compound[0] == 'paired':
         return None
@@ -551,16 +545,19 @@ def _summed(promoted: bool, tokens, out_dtype) -> bool | None:
 
 def tgmm_call(tokens, cotangent, sizes, prologue_operands: tuple = (), gather: tuple | None = None, *,
               out_dtype, hooks: Hooks = NO_HOOKS, interpret: bool, promoted: bool = False,
-              dense: bool = False) -> tuple:
+              dense: bool = False, beside: tuple = ()) -> tuple:
     """The launches, arguments and options of each group's rows of `tokens` transposed times its rows of
     `cotangent`, both of one dtype, with the template's prologue
     (`gemm.gemm_t`); `promoted` and `dense` as `gmm_call`'s; `gather`, a table for either operand
     (`(tokens_table, cotangent_table)`, int32 `[rows]` or None), that operand's rows at its entries
     (`gmm_call`'s `gather`: a mixture of experts' tokens and a scattered product's cotangent, read where
     they lie), Mosaic GPU's launch's alone; an empty pair of them none (`tgmm_gather`), so the call routes,
-    keys and binds as one with none."""
+    keys and binds as one with none; `beside`, further cotangents of the same rows and dtype side by side
+    with `cotangent`, each one's gradient an output of the one launch (`mosaic_tgmm.tgmm`'s `beside`: a gated
+    MLP's gate and up kernel gradients reading the rows once), Mosaic GPU's launch's alone."""
     gather = tgmm_gather(gather)
-    arguments = (tokens, cotangent, sizes, tuple(prologue_operands), *(() if gather is None else (gather,)))
+    arguments = (tokens, cotangent, sizes, tuple(prologue_operands),
+                 *(() if gather is None and not beside else (gather,)), *((tuple(beside),) if beside else ()))
     options = {'out_dtype': jnp.dtype(out_dtype).name, 'hooks': hooks, 'interpret': interpret,
                'exact_sums': _summed(promoted, tokens, out_dtype), 'dense': dense}
     return _TGMMS, arguments, options

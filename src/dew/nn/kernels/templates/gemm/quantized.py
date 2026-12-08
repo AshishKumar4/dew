@@ -70,8 +70,8 @@ def encode_tile(x: jax.Array, minifloat: bits.Minifloat) -> jax.Array:
 def _block_max(acc: jax.Array, block: int) -> jax.Array:
     """Per-row maximum of `|acc|` over each `block`-column group, broadcast back to `acc.shape`, each
     block's largest magnitude read on its words as every quantizer reads it (`float_bits.magnitude_words`):
-    a subnormal, an infinity and a NaN alike on every platform, in a kernel or out (train 1484's review: the
-    kernel's arm had reduced float magnitudes). Within a kernel (or for a tile of no whole blocks, a launch
+    a subnormal, an infinity and a NaN alike on every platform, in a kernel or out (a kernel's arm that
+    reduced float magnitudes did not). Within a kernel (or for a tile of no whole blocks, a launch
     identity's probe of a narrower one) one row reduction a block (`_blocks_reduced`), elsewhere one
     reduction of the blocks' view (`float_bits.largest_magnitude`)."""
     rows, columns = acc.shape
@@ -95,7 +95,7 @@ def _blocks_reduced(values: jax.Array, block: int, fill: jax.Array) -> list[jax.
     """Each `block`-column group's row maxima of `values` (`[rows, columns]`): one row reduction a group, its
     columns selected by their group (`_block_ids`), the others `fill`, the form Mosaic GPU lowers in a
     warpgroup's accumulator layouts (tcgen05's and WGMMA's), where a reshape to the blocks and its transpose
-    has no lowering (witness/b2-blockmax-1, row 12721); one group's, its row reduction alone."""
+    has no lowering (row 12721); one group's, its row reduction alone."""
     groups = values.shape[1] // block
     if groups == 1:
         return [jnp.max(values, axis=1)]
@@ -139,11 +139,6 @@ class BlockCodec:
         return self.encode(*arrays)
 
 
-def quantize_epilogue(minifloat: bits.Minifloat):
-    """GEMM epilogue packing fp32 accumulators to `minifloat` codes (`bits.encode_form`, row 8547)."""
-    return BlockCodec(functools.partial(_quantized_epilogue, minifloat), 1)
-
-
 def _nvfp4_quantize_epilogue(acc: jax.Array, tensor_scale: jax.Array) -> tuple[jax.Array, jax.Array]:
     """GEMM epilogue quantizing each 16-column block of fp32 `acc` (`[rows, cols]`, `cols % 16 == 0`) to
     E2M1 nibbles and E4M3 block scales (broadcast over each 16-column block), each code its byte (uint8,
@@ -164,12 +159,6 @@ def _nvfp4_quantize_epilogue(acc: jax.Array, tensor_scale: jax.Array) -> tuple[j
     safe_each = jnp.where(pos, each, jnp.float32(1.0))
     scaled = jnp.where(pos, _divided(_divided(acc, ts), safe_each), jnp.float32(0.0))
     return encode_tile(scaled, bits.E2M1), scale_u32.astype(jnp.uint8)
-
-
-def quantize_nvfp4_epilogue():
-    """GEMM epilogue returning `(e2m1_nibbles, block_scales)` (each its bytes, uint8) for each 16-column
-    block at side operand `tensor_scale` via `bits.encode_form` inline PTX (rows 8547, 12037)."""
-    return BlockCodec(_nvfp4_quantize_epilogue, 16)
 
 
 def _mxfp8_quantize_epilogue(acc: jax.Array) -> tuple[jax.Array, jax.Array]:
@@ -404,7 +393,7 @@ def reduced(buffer, piece: jax.Array) -> None:
     epilogue, into `buffer` (`[blocks, rows]`, transposed: `forms_refusal`) as each row's maximum over each
     block, a buffer row a block: one row reduction a block of the accumulator's layout (`_blocks_reduced`),
     which Mosaic GPU lowers where a strided read of every `divisor`-th column, or a reshape to the blocks and
-    its transpose, does not (witness/packing-1, sm90; witness/b2-blockmax-1, sm90 and sm100). A chunk of
+    its transpose, does not (on sm90 and sm100). A chunk of
     tcgen05's 64 columns holds four NVFP4 blocks (row 12721), a Hopper one a block."""
     blocks = buffer.shape[0]
     maxima = _blocks_reduced(piece.astype(jnp.float32), piece.shape[1] // blocks, jnp.float32(-jnp.inf))
@@ -629,7 +618,7 @@ def gemm_quantized(lhs: jax.Array, rhs: jax.Array, group_sizes: jax.Array | None
         ts = jnp.asarray(1.0 if tensor_scale is None else tensor_scale, jnp.float32)
         sides = (() if tensor_scale is None else (Side(jnp.broadcast_to(ts, (lhs.shape[0],)), ('rows',)),))
         out = gemm(lhs, rhs, group_sizes, transpose_rhs=transpose_rhs,
-                   epilogue=Hook(quantize_epilogue(minifloat), sides),
+                   epilogue=Hook(BlockCodec(functools.partial(_quantized_epilogue, minifloat), 1), sides),
                    out_dtype=jnp.uint8, precision=precision, interpret_on_cpu=interpret_on_cpu)
         assert isinstance(out, jax.Array)
         return jax.lax.bitcast_convert_type(out, minifloat_dtype(minifloat)), ts
@@ -652,7 +641,7 @@ def gemm_quantized(lhs: jax.Array, rhs: jax.Array, group_sizes: jax.Array | None
         # The one boundary every given scale passes, as `NvFp4Block.quantized`'s does.
         ts = bits.nvfp4_given_scale(1.0 if tensor_scale is None else tensor_scale)
         out = gemm(lhs, rhs, group_sizes, transpose_rhs=transpose_rhs,
-                   epilogue=Hook(quantize_nvfp4_epilogue(),
+                   epilogue=Hook(BlockCodec(_nvfp4_quantize_epilogue, 16),
                                  (Side(jnp.broadcast_to(ts, (lhs.shape[0],)), ('rows',)),)),
                    out_dtype=jnp.uint8, out_dtypes=(jnp.uint8, jnp.uint8),
                    precision=precision, interpret_on_cpu=interpret_on_cpu)

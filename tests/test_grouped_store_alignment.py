@@ -11,7 +11,7 @@ from dew.nn.kernels.templates.gemm import tiling
 def test_a_grouped_tile_whose_staged_rows_start_off_a_tensor_copys_unit_is_never_a_candidate():
     """A grouped forward's tile stores each group's rows by TMA from its group's first row, known only as it
     runs: on an RTX PRO 6000 a tile whose bf16 output stages in 32-column chunks (64-byte rows: block_n 160
-    and 224) faults at an odd group start (CUDA_ERROR_MISALIGNED_ADDRESS, M-FS-115), so it is no candidate of
+    and 224) faults at an odd group start (CUDA_ERROR_MISALIGNED_ADDRESS), so it is no candidate of
     the grouped call and its derivation takes none, where 128 and 192 (64-column chunks, 128-byte rows) are.
     The same 160 columns stay a candidate where nothing so stores them: a depth split's tile (its fp32
     partial's 32 columns, 128 bytes a row), a scattered output's (its rows landing a lane at a time), an

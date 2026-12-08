@@ -66,13 +66,15 @@ def _launch_route(d, matrix, form: dict, group_sizes, dtype, prologue, options: 
     return _mosaic_route(call, product, whole)
 
 
-def _mosaic_route(call: tuple, product, whole: bool) -> generation.Route | Literal[False]:
+def _mosaic_route(call: tuple, product, whole: bool,
+                  launch: type = grouped_matmul.MosaicGmm) -> generation.Route | Literal[False]:
     """The route `grouped_matmul.GROUPED` selects Mosaic GPU's launch for `call` (`_gemm_call`'s: products
-    in one launch, `side_by_side`'s and `_one_launch`'s) of `product` by, its operands seen `whole`, decided
-    and reported nowhere (`selection.decided`: the dispatch that runs it publishes it), else False: another
-    kernel's, a refusal of a named kernel, or a pin the launch's own resolution refuses for the call
-    (`tuning.KernelOp.pin_refuses`: base review 2e4651b2e F1, a chain narrowed a 64-column pin to
-    16). Each is the products' decision to run apart, as before."""
+    in one launch, `side_by_side`'s and `_one_launch`'s; `grouped_matmul.tgmm_call`'s kernel gradients side
+    by side, `launch` its `MosaicTgmm`) of `product` by, its operands seen `whole`, decided and reported
+    nowhere (`selection.decided`: the dispatch that runs it publishes it), else False: another kernel's, a
+    refusal of a named kernel, or a pin the launch's own resolution refuses for the call
+    (`tuning.KernelOp.pin_refuses`: a chain narrowing a 64-column pin to 16). Each is the products' decision
+    to run apart, as before."""
     case = grouped_matmul.grouped_case(*call, product=product, whole=whole)
     try:
         route = selection.decided(grouped_matmul.GROUPED, case)
@@ -80,17 +82,17 @@ def _mosaic_route(call: tuple, product, whole: bool) -> generation.Route | Liter
         # A named kernel refusing the products in one launch: they run apart, each through its own call,
         # where that refusal is reported if it refuses one.
         return False
-    if route.kernel != grouped_matmul.MosaicGmm.name or _pin_refuses(call):
+    if route.kernel != launch.name or _pin_refuses(call, launch):
         return False
     return route
 
 
-def _pin_refuses(call: tuple) -> bool:
-    """Whether a pin of Mosaic GPU's launch refuses `call` (`_gemm_call`'s) as the launch resolves it
-    (`tuning.KernelOp.pin_refuses`): products one launch would take whole an optional form, whose refusal
-    runs them apart (base review 156a4595a F5); none where no pin is held."""
-    launch = grouped_matmul.MosaicGmm()
-    return launch.pin_refuses(launch.bind(*call[1], **call[2]))
+def _pin_refuses(call: tuple, launch: type = grouped_matmul.MosaicGmm) -> bool:
+    """Whether a pin of Mosaic GPU's `launch` refuses `call` (`_gemm_call`'s, `tgmm_call`'s) as the launch
+    resolves it (`tuning.KernelOp.pin_refuses`): products one launch would take whole an optional form, whose
+    refusal runs them apart; none where no pin is held."""
+    resolving = launch()
+    return resolving.pin_refuses(resolving.bind(*call[1], **call[2]))
 
 
 def _keeps_launch(lhs, rhs, group_sizes, hook, sides: tuple, outs: tuple, summed_as: tuple,

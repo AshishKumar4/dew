@@ -61,8 +61,8 @@ def test_fused_product_fuses_its_epilogue_with_gather_and_scatter():
     `M_routed != M_tok`) runs the producer in XLA in its tokens' order, so its derivative sums each token's
     routes first, and fuses a post-scatter bias+residual consumer into the epilogue, holding check 1
     forward and VJP against float64 truth (rows 5391, 12306). Its 32 seeds, the count `seeds_for` sized
-    for it (witness/seeds-probe-1), are declared and drawn in map tasks of 8: sized at each run they took
-    135 s, past the group target (row 12633)."""
+    for it, are declared and drawn in map tasks of 8: sized at each run they ran past the group target (row
+    12633)."""
     # 512 routed rows: the bias's gradient, a sum over them of bf16 cotangents, rounds in fp32 on most draws,
     # so its error from float64 resolves (at 64 rows it was exact on most, its ratio inconclusive).
     tokens_n, rows, depth, width, groups = 256, 512, 64, 64, 4

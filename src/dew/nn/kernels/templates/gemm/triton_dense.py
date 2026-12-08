@@ -1,7 +1,6 @@
 """The grouped GEMM template's dense products in Pallas Triton: one group of every row, so a plain tiled
 matmul, each program one output tile over the whole contraction, with no group to find and no row to mask
-(a ragged kernel's work at one group cost 1.6-1.8x on an A100, where this kernel ran within 1.15x of
-cuBLAS, GMMDENSE-a100).
+(a ragged kernel's work at one group cost far more on an A100, where this kernel ran near cuBLAS).
 
 `gmm` is `lhs [rows, depth] x rhs [depth, width]` (`transpose_rhs`: `[width, depth]`), the forward and the
 input gradient; `tgmm` is `lhs` transposed times `rhs [rows, width]`, the kernel gradient. Both take the

@@ -89,7 +89,7 @@ def plain_least(least: float) -> int:
     """The least binade of a nonzero scaled cotangent the plain transpose holds, its matrix's least nonzero
     coefficient `least`: every bit of it, its least a bf16 part may carry (`gemm._bf16_parts`, 23 binades
     below its own), times that coefficient a normal float32, which a flushing platform keeps, so neither its
-    parts nor its products lose any of it (train 1409's review: a column scale of 2**-142 made every route's
+    parts nor its products lose any of it (a column scale of 2**-142 made every route's
     2**-134, which its bf16 parts dropped, and the depth's normal 2**-125 read 0; a cancelling pair's
     residual's product, 2**-141, flushed): -85 for an NVFP4 matrix's 2**-18, -103 for a ternary one's 1."""
     return (jnp.finfo(jnp.float32).minexp + jnp.finfo(jnp.float32).nmant
@@ -118,7 +118,7 @@ def int8_epilogue(product: jax.Array, peak: jax.Array, factor: jax.Array, shift:
     raised by `2**FACTOR_RAISE` from its bits and the last multiply exact and rounded once with the lowering
     (`lowered_product`), so a subnormal scale survives whatever the platform flushes: XLA's CPU and TPU
     flush subnormals (row 4023), and so did a GH200's compiled program (row 14172: a column scale of 2^-127
-    read zero there, where each multiply alone kept it, M-NG-73)."""
+    read zero there, where each multiply alone kept it)."""
     product, peak, factor = (jnp.asarray(each, jnp.float32) for each in (product, peak, factor))
     binade = float_bits.binade_of(factor)
     raised = jnp.where((binade < jnp.finfo(jnp.float32).minexp) & (binade > -1024),
@@ -142,7 +142,7 @@ def _linear_scaled(tangent: jax.Array, factor: jax.Array, raised: int = 0) -> ja
     its derivative in `factor` `scaled_exactly`'s own (the mixed term a higher order meets). The moving
     operand is widened to fp32 before it is broadcast to the factor's shape and made to vary where it does,
     so the transposes of that broadcast and that variation sum fp32 cotangents, rounded once to the
-    tangent's own dtype after (train 1362's review: a bf16 product over fp32 factors `[256, -255.5]` sums
+    tangent's own dtype after (a bf16 product over fp32 factors `[256, -255.5]` sums
     0.5, not the 0 of each term rounded first)."""
 
     def apply(factor, moving):
@@ -151,7 +151,7 @@ def _linear_scaled(tangent: jax.Array, factor: jax.Array, raised: int = 0) -> ja
     def pullback(factor, cotangent):
         # Placed as the moving operand is on an Explicit mesh (a replicated tangent's cotangent gathered from
         # a split scale's product), as the plain multiply's transpose places it: by its type's sharding
-        # itself, which no mesh context need hold (train 1426's review).
+        # itself, which no mesh context need hold.
         return _placed(owed_exactly(cotangent.astype(jnp.float32), factor, raised), placed)
 
     factor = jnp.asarray(factor, jnp.float32)
@@ -166,8 +166,8 @@ def _scaled_value(raised: int, product: jax.Array, factor: jax.Array) -> jax.Arr
     """`owed_exactly`'s value, an XLA program's: `lowered_product`'s one rounding, the owed power of two its
     exponent's, so a subnormal factor or result survives whatever the platform flushes (no multiply of a
     subnormal: a packed matrix's scale of `2**-127`, row 13340; a tensor scale of 2**-126 whose product is
-    2**-129, train 1403's review; on a GH200 the native multiply's program read a column scale of 2^-127's
-    products as zero, where each multiply alone kept them, row 14172, M-NG-73)."""
+    2**-129; on a GH200 the native multiply's program read a column scale of 2^-127's
+    products as zero, where each multiply alone kept them, row 14172)."""
     product, factor = jnp.broadcast_arrays(product.astype(jnp.float32), jnp.asarray(factor, jnp.float32))
     return lowered_product(product, factor, -raised)
 
@@ -178,7 +178,7 @@ def owed_native(product: jax.Array, factor: jax.Array, *, raised: int) -> jax.Ar
     plain multiply, the factor and the owed power of two one multiplier where that is finite (a subnormal
     factor raised exactly), else the product times the power of two, exact (a subnormal product raised; one it
     overflows is one whose owed product past a factor of 2**(128 - raised) overflows too), then times the
-    factor, rounded once (train 1450's review: the product times the factor first rounded a subnormal one on
+    factor, rounded once (the product times the factor first rounded a subnormal one on
     the subnormal grid before the power raised it). A power past fp32's (`raised` 128 or more, which no
     float32 multiplier holds) is `lowered_product`'s one rounding in integer arithmetic."""
     # The side's columns broadcast to the accumulator's tile explicitly (an epilogue's `[columns]` factor).
@@ -199,7 +199,7 @@ def _scaled_tangent(raised: int, primals, tangents):
     # Each perturbed operand's term alone (`_Transpose.tangent`'s rule): a factor held still meets no
     # cotangent of its own, so an infinite one gives no NaN, nor an absent term a lost negative zero; each
     # term linear in its direction (`_linear_scaled`, its transpose the other operand times the cotangent:
-    # train 1426's review, the factor's term through the value's bit reading had none), the product's range-
+    # the factor's term through the value's bit reading had none), the product's range-
     # safe in a subnormal factor, the factor's owed its power of two exactly where it is.
     wide = product.astype(jnp.float32)
     terms = [*(() if isinstance(d_product, SymbolicZero) else (_linear_scaled(d_product, factor, raised),)),
@@ -226,8 +226,8 @@ def owed_exactly(product: jax.Array, factor: jax.Array, raised: int) -> jax.Arra
     """`product * factor * 2**raised` (`raised` a whole exponent of at least 0, an owed power of two's: an
     NVFP4 decode's, `bits.NVFP4_OWED`) in fp32 rounded once, however large or small the factor, the result
     or the power, in integer arithmetic on every platform (`lowered_product`, `_scaled_value`: an XLA program
-    whatever it flushes, row 14172; train 1403's review: an NVFP4 column's tensor scale of 2**122 under its
-    decode's 2**8 overflowed a folded multiplier; train 1450's: 2**128 overflowed the power itself); only a
+    whatever it flushes, row 14172; an NVFP4 column's tensor scale of 2**122 under its
+    decode's 2**8 overflowed a folded multiplier; 2**128 overflowed the power itself); only a
     packed launch's epilogue folds it natively (`owed_native`). Its derivative is the plain product's, each
     perturbed operand's term alone."""
     return _scaled(raised, product, factor)
@@ -280,8 +280,8 @@ class _Transpose:
         zeros = placed_zeros(self.shape, jnp.bfloat16, self.placed, anchor)
         at = varying_like(zeros, near, *jax.tree.leaves(ran))
         out, pull = jax.vjp(lambda each: self.run(each, *ran), at)
-        # The cotangent typed as the product is (a split column scale's product split as it is not: train
-        # 1426's review's column-split witness).
+        # The cotangent typed as the product is (a split column scale's product split as it is not: the
+        # column-split witness).
         (partial,) = pull(_placed(near, jax.typeof(out).sharding, out))
         partial = partial.astype(jnp.float32)
         return partial, tuple(sorted(jax.typeof(partial).mat.varying - self.held))
@@ -296,7 +296,7 @@ class _Transpose:
         or a row's product is smaller than it holds (`lost`), the moved one's (`moved`), every pair's
         products in its one exact sum. Pairs whose products lie within the plain range and cancel past
         fp32's resolution of them (`2**-102` and `-(2**-102)(1 + 2**-46)`) round as the plain products'
-        sum, as fp32's own would (train 1437's review): a check of every pair's cancellation would cost the
+        sum, as fp32's own would: a check of every pair's cancellation would cost the
         plain path its zero overhead."""
         near = functools.reduce(jnp.add, [owed_exactly(cotangent, scale, self.raised)
                                           for cotangent, scale in pairs])
@@ -475,8 +475,8 @@ class _Transpose:
     def depth_chunk(self, matrix) -> int:
         """The depth a chunk the rescue pulls back at once, whole on every device an Explicit axis splits the
         matrix's depth (its axis -2) or the rows' (their last, the gradient's) over: a multiple of their
-        splits' count dividing the depth, at most `FACTORED_DEPTH` where that holds one (train 1455's review:
-        64 of a depth of 768 split over three devices was unplaceable)."""
+        splits' count dividing the depth, at most `FACTORED_DEPTH` where that holds one (64 of a depth of
+        768 split over three devices was unplaceable)."""
         split = math.lcm(_split(explicit_spec(matrix), -2), _split(self.placed, -1))
         depth = self.shape[-1]
         most = max(FACTORED_DEPTH // split, 1)
@@ -486,7 +486,7 @@ class _Transpose:
         """The cotangents' columns a chunk the rescue's GEMMs sum at once, whole on every device an Explicit
         axis splits any operand it cuts by its columns over (cotangents, factors, the matrix): a multiple of
         their splits' count, at most `FACTORED_WIDTH`, so its GEMMs' sums stay exact (`bounded` refusing a
-        split past it; train 1426's review: 3073 of 6146 columns split over two devices was unplaceable)."""
+        split past it; 3073 of 6146 columns split over two devices was unplaceable)."""
         split = math.lcm(*(_split(explicit_spec(each), -1) for each in (*cotangents, *factors, matrix)))
         self.bounded(cotangents, factors, gather, matrix, rest, split)
         width = cotangents[0].shape[-1]
@@ -524,7 +524,7 @@ class _Transpose:
         def counted(classes):
             for index, (rows, matrix) in enumerate(_nonfinite_terms(cotangent, factor, coefficients)):
                 held = jax.lax.dynamic_index_in_dim(classes, index, 0, keepdims=False)
-                # Placed as the class it updates, as a limb's sum is (train 1455's review: a depth split
+                # Placed as the class it updates, as a limb's sum is (a depth split
                 # left the counts split where the classes were whole).
                 counts = _placed_like(self.wide(rows.astype(jnp.bfloat16), matrix.astype(jnp.bfloat16),
                                                 *rest), held)
@@ -539,7 +539,7 @@ class _Transpose:
         """The pair sum's derivative: bilinear in each pair's cotangent and scale, each perturbed operand's
         term (a held one's none: an infinite scale meets no cotangent of its own) a pair of one exact sum
         (`paired` again, so terms that cancel keep their remainder and every order's derivative is
-        declared: train 1409's review, 2**126 and 2**125 at scales 4 and 8 and 1 at scale 1 read NaN; a
+        declared: 2**126 and 2**125 at scales 4 and 8 and 1 at scale 1 read NaN; a
         cotangent's and a scale's terms each infinite read NaN), as a linear map of the moving tangents
         whose residuals carry every array it reads and whose transpose is the product's own (`adjoint`),
         so reverse mode over it takes no branch of the moving tangents'."""
@@ -589,7 +589,7 @@ def _placed_like(value: jax.Array, like: jax.Array) -> jax.Array:
 
 def _placed(value: jax.Array, sharding: jax.sharding.NamedSharding, anchor=None) -> jax.Array:
     """`value` placed at `sharding` (a type's), resharded under that sharding's own abstract mesh, so its
-    placement holds outside any mesh context (train 1426's review: one made at a type's sharding outside the
+    placement holds outside any mesh context (one made at a type's sharding outside the
     context lost it), or run eagerly (`value` and `anchor` concrete arrays), put on `anchor`'s own devices;
     where `sharding` has no Explicit mesh and `value` does, whole on its own (a meshless cotangent's
     operand: as JAX's type check reads either)."""
@@ -663,8 +663,8 @@ def _limbs(count: int, operands: tuple, columns: int, read: tuple) -> jax.Array:
     `read` make are (a chunk's sums, which they add into): on the Explicit mesh of any array they read (a
     replicated one's, or a matrix split by the columns its GEMMs contract, too), their rows as the first of
     `operands` an Explicit axis splits by its rows places them, as JAX places an elementwise product of a
-    split and an unsplit operand, else whole (train 1409's review: placed by one operand alone, an
-    unplaced cotangent's limbs met a split factor's products, row 13986; train 1426's: meshless beside a
+    split and an unsplit operand, else whole (placed by one operand alone, an
+    unplaced cotangent's limbs met a split factor's products, row 13986; meshless beside a
     column split's sums)."""
     placements = [explicit_placement(jax.typeof(each)) for each in read]
     meshes = [placed.mesh for placed in placements if placed is not None]
@@ -720,7 +720,7 @@ def _products(cotangent: jax.Array, factor: jax.Array) -> tuple[jax.Array, ...]:
     """Each product `cotangent * factor` exactly, from its operands' bits (a subnormal's kept where a process
     flushes subnormal operands): its two significands' 48-bit product as two 24-bit integers, the high one
     at `2**23` of the product's binade over [1, 4) and the low one 24 binades below it, that binade (-1024
-    where the product is zero or not finite) and its sign. No bit of it rounds (train 1426's review: a
+    where the product is zero or not finite) and its sign. No bit of it rounds (a
     significand product rounded in fp32 lost the residual two cancelling products leave, 2**-46 of
     them)."""
     def parts(x):

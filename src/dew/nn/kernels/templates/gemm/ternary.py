@@ -11,12 +11,13 @@ from typing import ClassVar
 
 import jax
 import jax.numpy as jnp
+import numpy as np
 
 from dew.nn import float_bits, precision
 from dew.nn.derivatives import Realization, Statement, bind, contracted, surrogate
-from dew.nn.kernels import gemm, grouped_quantized, selection, xla_products
+from dew.nn.kernels import gemm, grouped_quantized
 from dew.nn.kernels.formats import TernaryWeights, scale_factor
-from dew.nn.kernels.templates.gemm import grouped_spec, launched_whole
+from dew.nn.kernels.templates.gemm import launched_whole
 from dew.nn.kernels.templates.gemm.factored import factored, int8_epilogue
 
 TERNARY_WEIGHT_ROW = "ledger 1464"
@@ -29,7 +30,8 @@ class MosaicTernaryPackedGmm(grouped_quantized.MosaicWordPackedGmm):
     DEFAULT_FMT: ClassVar[str] = "ternary"
 
 
-TERNARY_WEIGHT = gemm.word_packed_op("ternary", TERNARY_WEIGHT_ROW, "M-NG-8")
+TERNARY_WEIGHT = gemm.word_packed_op("Mosaic's ternary-decoding stages", "the decoded matrix's XLA product",
+                                      TERNARY_WEIGHT_ROW)
 
 
 def _quantize_activations_peak(x: jax.Array) -> tuple[jax.Array, jax.Array, jax.Array]:
@@ -61,43 +63,24 @@ def ternary_weight_product(lhs: jax.Array, weights: TernaryWeights, group_sizes:
     decodes staged uint32 ternary words inline in the GEMM mainloop on sm80/sm90 into exact bf16
     `{-1, 0, +1}`, accumulates exact integer products in fp32, applies `(peak / 127) * weights.scale` via
     `precision.twice_scaled`, and rounds once to `out_dtype`."""
-    weights.admitted()
-    dense = group_sizes is None
-    if (dense and len(weights.shape) != 2) or (not dense and len(weights.shape) != 3):
-        raise ValueError(f"ternary_weight_product weight rank mismatch for dense={dense}: {weights.shape}")
-    # The words held as given across the product's derivative, grouped in it (`gemm._packed_weight_rules`,
-    # `as_groups`): a scan over layers forwards them, where it stacked each step's grouped copy (row 14220).
-    words = jnp.asarray(weights.words)
-    sizes = jnp.asarray([lhs.shape[0]], jnp.int32) if dense else group_sizes.astype(jnp.int32)
+    # Whole as its launch reads its operands, the rows and the words: the scale multiplies its product
+    # after it (`factored`), placed as it is. The words held as given across the product's derivative, grouped
+    # in it (`gemm.word_packed_rules`): a scan over layers forwards them, where it stacked each step's
+    # grouped copy (row 14220).
     launch = MosaicTernaryPackedGmm()
-
-    def _spec(operand):
-        return jax.ShapeDtypeStruct(jnp.shape(operand), jnp.result_type(operand))
-
-    # The bank planned and run alike: the call's own static fields (its form, its format) over its leaves, its
-    # tree's structure alone held (a rule closing over the bank's words would fingerprint them on the host).
-    structure = jax.tree.structure(weights)
-
-    def bank(words, scale):
-        return jax.tree.unflatten(structure, [words, scale])
-
-    bank_spec = bank(grouped_spec(words), jax.ShapeDtypeStruct((), jnp.float32))
-    bound = launch.bind(jax.ShapeDtypeStruct(lhs.shape, jnp.bfloat16), bank_spec, _spec(sizes), (), (),
-                        None, None, None, out_dtype="float32", trans_rhs=False, interpret=interpret_on_cpu,
-                        dense=dense, exact_sums=False)
-    with xla_products.interpreted_context(interpret_on_cpu):
-        # Whole as its launch reads its operands, the rows and the words: the scale multiplies its product
-        # after it (`factored`), placed as it is (train 1407's review).
-        case = gemm.WordPackedCase(functools.partial(gemm._planned, launch, bound),
-                                   launched_whole(lhs, words, sizes))
-        mosaic = selection.select(TERNARY_WEIGHT, case).kernel == "mosaic"
+    dense, words, sizes, bank, mosaic = gemm.word_packed(
+        TERNARY_WEIGHT, launch, weights, lhs, group_sizes,
+        jax.ShapeDtypeStruct((), jnp.float32), lambda words, sizes: launched_whole(lhs, words, sizes),
+        name="ternary_weight_product", interpret_on_cpu=interpret_on_cpu)
     # The codes alone, no scale (the rescue's decoded matrix's, `factored`, and the portable product's): a
     # derivative rule closes over no differentiated value.
     codes = (dataclasses.replace(weights, scale=jnp.ones((), jnp.float32)), group_sizes)
     if mosaic:
-        one = jnp.ones((), jnp.float32)
-        value, pulled, portable = gemm._packed_weight_rules(launch, lambda w: bank(w, one), interpret_on_cpu,
-                                                            dense=dense)
+        # The scale the launch reads is a host constant, one: its rules close over no array a trace makes
+        # (a closure's arrays key its bound spans, `derivatives.bind`).
+        one = np.ones((), np.float32)
+        value, pulled, portable = gemm.word_packed_rules(launch, lambda w: bank(w, one), interpret_on_cpu,
+                                                         dense=dense)
         product = bind(Statement("test_a_ternary_weight_product_holds_every_order", meaning=portable),
                        Realization(value, launch=True, pulled=pulled))
         operands = (words, sizes)
@@ -107,9 +90,6 @@ def ternary_weight_product(lhs: jax.Array, weights: TernaryWeights, group_sizes:
         operands = (codes[0], group_sizes)
     run = functools.partial(gemm._interpreted, product, interpret_on_cpu)
     wide = gemm.interpreted_wide(interpret_on_cpu)
-
-    def run_dot(rows_bf16: jax.Array) -> jax.Array:
-        return run(rows_bf16, *operands)
 
     def factor_of(scale_arr: jax.Array) -> jax.Array:
         return scale_factor(jnp.asarray(scale_arr, jnp.float32), sizes, lhs.shape[0], weights.shape, dense)
@@ -122,7 +102,7 @@ def ternary_weight_product(lhs: jax.Array, weights: TernaryWeights, group_sizes:
 
     def ste_value(a: jax.Array, s: jax.Array) -> tuple[jax.Array, jax.Array]:
         x_q, peak_raised, shift = _quantize_activations_peak(a)
-        prod = precision.divided(run_dot(x_q), jnp.float32(127.0))
+        prod = precision.divided(run(x_q, *operands), jnp.float32(127.0))
         # A raised row's output lowered back by its shift, rounded once, past FTZ (`int8_epilogue`).
         factor = jnp.broadcast_to(factor_of(s), prod.shape)
         return int8_epilogue(prod, peak_raised[:, None], factor, shift[:, None]), prod

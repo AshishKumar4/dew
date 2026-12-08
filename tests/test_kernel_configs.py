@@ -40,7 +40,7 @@ from dew.nn.kernels import (
     tuning,
 )
 from dew.nn.kernels.templates import assembled, bundles, copies, report, resources, swizzling
-from dew.nn.kernels.templates.gemm import mosaic_gpu, pricing, tiling
+from dew.nn.kernels.templates.gemm import mosaic_gpu, mosaic_tgmm, pricing, tiling
 from dew.nn.kernels.templates.gemm.hooks import Hooks
 
 
@@ -320,7 +320,7 @@ its plain form's crossed with them (`CROSSED_FORMS`' rule), its boundaries the p
 PLAIN_FORMS = ("forward", "forward bf16", "forward fp16", "input gradient", "input gradient fp16",
                "kernel gradient", "kernel gradient fp32", "kernel gradient fp16", "dense kernel gradient")
 """The forms every family's GEMM launches emit: each product and output dtype they take, and a dense kernel
-gradient, its stages read as loaded (`mosaic_gpu.rows_unstaged`)."""
+gradient, its stages read as loaded (`mosaic_tgmm.rows_unstaged`)."""
 
 FP8_FORMS = ("forward fp8",)
 """The FP8 forms a family whose products take FP8 operands emits (`Family.fp8_formats`)."""
@@ -467,12 +467,12 @@ def test_an_sm100_swiglu_pairs_model_holds_the_next_chunks_loads_beside_its_hook
     ("kernel gradient", 256, 1, True), ("gated kernel gradient", 256, 2, True)])
 def test_an_h100s_one_consumer_gated_kernel_gradient_model_holds_its_whole_step(form, block_n, warpgroups,
                                                                                  held):
-    """An H100's one consumer preparing a gated kernel gradient's step whole (`mosaic_gpu._staged_halves`,
-    its rewrite beside the zeroing of the cotangent's every atom): its 64 x 256 tile, which spilled 40 bytes
-    at its 248 registers under JAX 0.12.1.post4 where its model held 226, is past the registers its model
+    """An H100's one consumer preparing a gated kernel gradient's step whole (`mosaic_tgmm._staged_halves`,
+    its rewrite beside the zeroing of the cotangent's every atom): its 64 x 256 tile, which spilled
+    under JAX 0.12.1.post4 where its model held fewer registers, is past the registers its model
     leaves a consumer; its 64 x 128, the unhooked 64 x 256 and two consumers' 128 x 256 (the same 64 rows a
-    consumer), each of which compiled spill-free there, within them (row 14297, probe/gemm-pin4e
-    1cfed0f492, compile-only sm90)."""
+    consumer), each of which compiled spill-free there, within them (row 14297,
+    compile-only sm90)."""
     (name, launch, args, options), = [call for call in _gemm_forms(*GEMM_SHAPES["qwen3 gate"])
                                       if call[0] == form]
     tile = tiling.Tiles(64 * warpgroups, block_n, 64, 3, 1, warpgroups=warpgroups, family="wgmma")
@@ -595,7 +595,7 @@ def _emitted_forms(family) -> set[str]:
              *(set(HOOKED_FORMS) - set(tiled)),
              *(FP8_FORMS if family.fp8_formats else ())}
     if not family.issues_in_consumers:
-        # A dense kernel gradient's step prepares nothing (`mosaic_gpu.rows_unstaged`); a prologue's does.
+        # A dense kernel gradient's step prepares nothing (`mosaic_tgmm.rows_unstaged`); a prologue's does.
         rewritten = mosaic_gpu.prologue_rewritten(family, lambda rows: rows)
         forms = {form for form in forms
                  if (form.startswith("dense") or ("kernel gradient" not in form and form not in EXACT_FORMS))
@@ -1265,8 +1265,8 @@ def test_a_b200s_dense_kernel_gradient_runs_no_rewriting_role():
     B200 derives a tile legal for its call (a pair's among its candidates, `mosaic_sm100.PAIR`), and its
     kernel runs the threads its planning prices for a stage read as loaded
     (`grouped_matmul._Mosaic.unstaged`): its producer's and its derived tile's consumers' warpgroups
-    (`.maxntid`), no further warpgroup rewriting each step (em35d: a third, 384 threads, 6.7x cuBLAS's
-    instructions in that role's predicated LDSM, PRMT and SEL), compiled within its resources."""
+    (`.maxntid`), no further warpgroup rewriting each step (an extra rewriting warpgroup issued many times
+    cuBLAS's instructions in that role's predicated LDSM, PRMT and SEL), compiled within its resources."""
     import kernel_compile as kc
 
     from dew.nn.kernels import gemm
@@ -1410,9 +1410,9 @@ TPU_STATED["v6e grouped kernel gradient at 512 x 512 x 1024"] = (
     (1000, 3000, 2500, 1692))
 """Qwen3.5-4B's up and down projections at 8192 tokens on a TPU v5e and v6e, forward and kernel gradient, at
 the tile each derives, the down projection's kernel gradient at the 1152 x 1280 x 512 tile it held past a
-v6e's 32 (row 14248), and the up projection's kernel gradient over four groups whose boundaries fall within
-1024-row steps at 512 x 512 x 1024, whose neighbours' rows its boundary steps zero, past its statement
-selected whole (row 14327); a dense case's groups None."""
+v6e's scoped VMEM (row 14248), and the up projection's kernel gradient over four groups whose boundaries
+fall within 1024-row steps at 512 x 512 x 1024, whose neighbours' rows its boundary steps zero, past
+its statement selected whole (row 14327); a dense case's groups None."""
 
 
 @COMPILES_FOR_TPU
@@ -1451,7 +1451,7 @@ def test_a_tpu_gemm_tile_compiles_within_the_vmem_its_derivation_states(case):
         def gemm(x, y):
             group = jnp.asarray(group_sizes, jnp.int32)
             if gradient:
-                return mosaic_gpu.tgmm(x, y, group, tiles=tile, out_dtype=jnp.float32, multiprocessors=1,
+                return mosaic_tgmm.tgmm(x, y, group, tiles=tile, out_dtype=jnp.float32, multiprocessors=1,
                                        dense=dense)
             return mosaic_gpu.gmm(x, y, group, tiles=tile, transpose_rhs=False, out_dtype=jnp.bfloat16,
                                   multiprocessors=1, dense=dense)
@@ -1466,10 +1466,9 @@ def test_a_tpu_gemm_tile_compiles_within_the_vmem_its_derivation_states(case):
 @pytest.mark.parametrize("tpu", sorted(TPU_TOPOLOGIES))
 def test_each_gemm_tpu_mainloop_compiles_at_its_picks_with_libtpu(tpu):
     """The GEMM template's launches on a TPU core (the MXU's bundle: `MosaicGmm` forward and input gradient,
-    `MosaicTgmm`), at the tile each derives from the TPU's facts (its scoped VMEM a measurement's: v5e and
-    v5p 16 MiB, v6e and TPU7x 32 MiB), compiled by libtpu for a compile-only TPU of each generation Dew
-    states a topology of (`GpuTarget.compile_topology`, a v5p's and a TPU7x's among them, row 9026) on this
-    CPU."""
+    `MosaicTgmm`), at the tile each derives from the TPU's facts (its scoped VMEM a measurement's), compiled
+    by libtpu for a compile-only TPU of each generation Dew states a topology of
+    (`GpuTarget.compile_topology`, a v5p's and a TPU7x's among them, row 9026) on this CPU."""
     from kernel_compile import compile_tpu_kernels
 
     bf16 = functools.partial(jax.ShapeDtypeStruct, dtype=jnp.bfloat16)
@@ -1720,7 +1719,7 @@ def test_a_bands_columns_are_its_clusters_and_its_rows_the_walked_ones(generatio
                                                                       searched, walked, width, band):
     """A derived tile's band (`derivation._shaped`, `resources.band`) over one row tile: a B200 pair's
     128 x 128 CTAs hold 256 columns a tile (`pricing.tile_columns`), so 3072 columns are 12 column tiles and
-    the band 8 (not 16 of 24 counted a CTA's, a walk of one remainder, theme 5874's review); a call whose
+    the band 8 (not 16 of 24 counted a CTA's, a walk of one remainder); a call whose
     tiles are searched at rows aligned up (`linear_ce`'s 256 for one row) bands the rows its launch walks,
     one row tile, every column tile its wave reaches (128, not 32 of four searched row tiles)."""
     from dew.nn.kernels.templates.gemm import derivation
@@ -2133,9 +2132,9 @@ def test_a_compile_that_runs_past_its_interval_is_named_each_interval_with_every
         monkeypatch):
     """A compile XLA runs (`compiling.xla_compiled`, Dew's one native compile) is named each interval it runs
     past one, its program, every kernel XLA compiles of it (one no run reaches too: a hang may sit in it,
-    row 15392's review) and its options, and one ended within an interval never: a compile that never
-    returns names itself, whichever thread waits on it (row 15392: two A100 processes waited hours in XLA,
-    silent)."""
+    row 15392) and its options, and one ended within an interval never: a compile that never
+    returns names itself, whichever thread waits on it (row 15392: compilations hung in XLA without
+    diagnostics)."""
     from dew.nn.kernels.templates import compiling
 
     lowered, options = _unrun_kernels_program(), {"xla_gpu_autotune_level": 0}
@@ -2374,6 +2373,45 @@ def test_an_mma_sync_output_tile_stages_where_its_accumulators_stores_pass_the_b
         assert chosen == swizzling.UNSWIZZLED
     if row_bytes == 128:
         assert passes(swizzling.UNSWIZZLED) > phases
+
+
+def test_a_walk_ranks_the_qkv_input_gradients_as_a_gh200_ran_them():
+    """Each arm of a decoder's q/k/v step on a GH200 (each projection apart on the template, their
+    kernels joined, or side by side, `beside`, its input gradient three products chained through their fp32
+    output), priced as the walk prices each launch (`pricing.Walk.priced`, its output's store at its outputs'
+    and read operands' bytes an element) at the template's 128 x 256 tile, the joined arm's copies at the
+    memory's rate: side by side cheaper than joined where it ran faster (1 x 2048 rows of the 4B's and 8B's
+    widths), dearer where it ran slower (4 x 3072 of the 8B's), as measured. Priced at its walks alone, the
+    8B's side by side priced under joined: its chain's fp32 hand-offs, written and read back, were no part of
+    it."""
+    target = generation.gpu_target("NVIDIA GH200 480GB")
+    tile = tiling.Tiles(128, 256, 64, 4, 8, warpgroups=2, cluster=2, family="wgmma")
+    step = pricing.step_seconds(tile, target, (2, 2), issued=jnp.bfloat16)
+
+    def launch(contraction: int, depth: int, width: int, stored: float) -> float:
+        walk = pricing.gmm_walk(tile, pricing.family_of(tile, jnp.bfloat16), rows=depth, called=depth,
+                                width=width, depth=contraction, groups=None).priced(
+            operand_bytes=contraction * (depth + width) * 2, held=depth, width=width, stored=stored,
+            uniform_depth=True, itemsizes=(2, 2), multiprocessors=target.multiprocessors, step_seconds=step,
+            bandwidth=target.memory_rate, launch_seconds=target.launch_seconds)
+        return walk.seconds(1) + target.launch_seconds
+
+    def arms(rows: int, hidden: int, widths: tuple[int, ...]) -> dict[str, float]:
+        total = sum(widths)
+        forward = launch(hidden, rows, total, 2)
+        grads = sum(launch(rows, hidden, width, 2) for width in widths)
+        # Side by side: the input gradient's products chained last first, each adding the last's fp32 sum.
+        chain = [launch(width, rows, hidden, 4 + 4 * bool(at) if at < len(widths) - 1 else 2 + 4)
+                 for at, width in enumerate(widths[::-1])]
+        copies = 2 * 2 * 2 * (hidden * total + rows * total) / target.memory_rate
+        return {"beside": forward + sum(chain) + grads,
+                "joined": forward + launch(total, rows, hidden, 2) + launch(rows, hidden, total, 2) + copies}
+
+    ran_faster = {(2048, 2560, (8192, 1024, 1024)): True, (2048, 4096, (4096, 1024, 1024)): True,
+                  (12288, 4096, (4096, 1024, 1024)): False}
+    for (rows, hidden, widths), beside_faster in ran_faster.items():
+        priced = arms(rows, hidden, widths)
+        assert (priced["beside"] < priced["joined"]) == beside_faster, (rows, hidden, priced)
 
 
 def test_a_build_stating_its_gpus_kind_derives_from_that_parts_facts_and_loads_on_that_kind_alone():

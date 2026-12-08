@@ -85,7 +85,7 @@ class GroupInfo:
         `rows` long: cp.async's, a TPU core's; a tile's at least and whole `unit`s, `mosaic_gpu._walked_rows`
         extending a shorter one), the tile's window of rows (`block_start`) ends within them, its group's rows
         where they were (`actual_start`, `actual_end`), so the operand is read where it lies rather than
-        copied a tile longer (row 14309: an A100's 8-group 4096 x 2048 x 768 forward copied its 16 MiB of
+        copied a tile longer (row 14309: an A100's 8-group 4096 x 2048 x 768 forward copied its
         rows)."""
         if rows is not None and (rows < tile or rows % unit):
             raise ValueError(f"a {tile}-row tile's window within {rows} rows takes a tile's at least, in "
@@ -99,7 +99,7 @@ class GroupInfo:
         actual_start = jnp.maximum(entry.group_start, block_start)
         # No rows where its group ends before the tile's first (the unrouted rows' where the sizes reach
         # them, `_one_tile`), and such a tile at row 0, as a slot no group reaches: an empty tile's finish
-        # reads its side rows from its origin unmasked on an A100 (head review of afa1aedcd8).
+        # reads its side rows from its origin unmasked on an A100.
         actual_end = jnp.maximum(jnp.minimum(entry.group_end, block_start + tile), actual_start)
         empty = actual_end == actual_start
         if last is not None:
@@ -204,9 +204,8 @@ def _ceil_divided(values: jax.Array | np.ndarray, divisor: int) -> jax.Array | n
 def prefix_sums(values: jax.Array | np.ndarray) -> jax.Array | np.ndarray:
     """`values`' inclusive prefix sums, as one sum over a lower-triangular mask: a group count's square is
     a few hundred thousand integers at most, which XLA fuses into the table's own kernels, where
-    `jnp.cumsum` lowers to reduce-window kernels of its own. The table so took 6.4 to 7.2 us against 18 to
-    20 at 129 and 257 groups, decode to training rows (row 3622, FS-3622-TABLE1-h100), the same table. On
-    the host (`static`), NumPy's running sum."""
+    `jnp.cumsum` lowers to reduce-window kernels of its own, slower for the same table at 129 and 257
+    groups, decode to training rows (row 3622). On the host (`static`), NumPy's running sum."""
     if static(values):
         return np.cumsum(values, dtype=values.dtype)
     count = values.shape[0]
@@ -216,9 +215,9 @@ def prefix_sums(values: jax.Array | np.ndarray) -> jax.Array | np.ndarray:
 
 def static(values) -> bool:
     """Whether a call's group sizes are known as it traces (a dense call's one group of every row,
-    `mosaic_gpu.tgmm`), so their tables are computed on the host, constants of the launch: traced, a dense
-    split's three runs' tables took a sort and a fused reduction of 2.4 us beside its 62 us kernel on a GH200
-    (the 4B key projection's kernel gradient, M-NG-90)."""
+    `mosaic_tgmm.tgmm`), so their tables are computed on the host, constants of the launch: traced, a dense
+    split's three runs' tables took a sort and a fused reduction of their own beside its kernel on a GH200
+    (the 4B key projection's kernel gradient)."""
     return isinstance(values, np.ndarray)
 
 
@@ -252,8 +251,8 @@ def group_blocks(group_sizes: jax.Array | np.ndarray, block_k: int, origin: int)
 
 
 def walk_tables(group_sizes: jax.Array | np.ndarray, block_k: int, origin: int) -> tuple:
-    """A kernel gradient's group tables (`mosaic_gpu.tgmm`'s walk): the sizes, `group_blocks`' starts, ends,
-    steps and first steps' rows, and the groups' walking order, longest first (`mosaic_gpu._segmented`), a
+    """A kernel gradient's group tables (`mosaic_tgmm.tgmm`'s walk): the sizes, `group_blocks`' starts, ends,
+    steps and first steps' rows, and the groups' walking order, longest first (`mosaic_tgmm._segmented`), a
     group's tiles their steps, ties in their order; on the host where the sizes are (`static`)."""
     starts, ends, steps, block_starts = group_blocks(group_sizes, block_k, origin)
     order = (np.argsort(-steps, kind='stable') if static(steps) else jnp.argsort(-steps)).astype(np.int32)

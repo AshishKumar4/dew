@@ -23,6 +23,7 @@ from collections.abc import Callable
 
 from jax import numpy as jnp
 
+from dew.nn.kernels import generation
 from dew.nn.kernels.templates import axes, mosaic, resources, stores, swizzling
 from dew.nn.kernels.templates.cost import stored_bytes
 from dew.nn.kernels.templates.gemm import pricing
@@ -34,7 +35,7 @@ def derived(layouts: tuple, *, rows: int, depth: int | None, width: int, dtype, 
             units: tuple[int, int, int] = (1, 1, 1), dense: bool = False,
             programs: int | None = None, outputs: tuple = (), hooked: bool = False,
             operands: Callable | None = None, walked_rows: int | None = None,
-            walk: Callable | None = None) -> Tiles | None:
+            walk: Callable | None = None, depth_major: bool = False) -> Tiles | None:
     """The one tile a GEMM mainloop runs on an instruction family's `layouts` (`bundles.layouts`, its bundles
     in preference order, which share its facts but their loaders and registers) for a call whose output has
     `rows` rows (a group's, on average, where `grouped`: a product's rows split among its groups) and `width`
@@ -53,8 +54,8 @@ def derived(layouts: tuple, *, rows: int, depth: int | None, width: int, dtype, 
     (`hooks.ColumnLocal`: its side tiles and outputs a chunk's beside the ring); `operands(tile)`, the
     launch's operands' bytes and decoded forms its tiles are priced by (`_tile_cost`), else `dtype`'s;
     `walked_rows`, the rows its launch walks where fewer than `rows` (`linear_ce`'s), which its band reads;
-    `walk(tile)`, the seconds the launch's own walk takes at a tile (a dense call's, `pricing.SplitWalk`),
-    which then ranks its tiles and their schedule (`_scheduled`) in place of their reads a FLOP.
+    `walk(tile)`, a dense call's walk's seconds (`pricing.SplitWalk`), ranks a ping-pong family's tiles alone,
+    a depth-major matrix's (`depth_major`: an input gradient's) at staged widths too (`_derived_columns`).
 
     - Layout: at each shape and step, the first layout whose planner holds it (`resources.placed`): a
       producer's where its consumers' registers hold the tile, else one whose first consumer issues the
@@ -66,8 +67,8 @@ def derived(layouts: tuple, *, rows: int, depth: int | None, width: int, dtype, 
       `_padded_side`); the columns the widest dividing the call's width in its column unit, at most the
       family's one product's (`Family.widest_product`), that A holds at those rows; the rows then the most its
       registers hold at those columns (`resources.held_rows`). mma.sync's one consumer so takes 128 x 128
-      where it took 64 x 256, whose four warps, splitting its rows, each read the columns' block whole: 1.7x
-      the shared memory a FLOP (SHAPE1-a100: 0.887 of its time). A tile its registers or a block cannot stage
+      where it took 64 x 256, whose four warps, splitting its rows, each read the columns' block whole,
+      far more of the shared memory a FLOP. A tile its registers or a block cannot stage
       busy at its balanced rows (`holds`, `resources.tile_registers`) gives way to the next narrower one, and
       where none does, to shorter rows.
     - Consumers: the most the family takes (`Family.consumers`, at most `CONSUMERS`), a warpgroup each,
@@ -79,8 +80,8 @@ def derived(layouts: tuple, *, rows: int, depth: int | None, width: int, dtype, 
       stages the balanced tile busy (`tiled`'s balanced pass); where no count does, the most whose share
       holds a tile, one at least; a wave is all of them. Fewer programs before a smaller tile: programs
       share the multiprocessor's tensor rate (`pricing.SplitWalk.walk`), so a second one adds overlap, never a
-      product's rate, where a halved share halves the tile and doubles its reads a FLOP (M-FS-9: an RTX
-      PRO 6000's 64 x 64 tiles at two programs ran 1.72-3.00x cuBLASLt's time, where 128 x 64 stages busy).
+      product's rate, where a halved share halves the tile and doubles its reads a FLOP (an RTX PRO 6000's
+      64 x 64 tiles at two programs ran behind 128 x 64, whose stages stay busy).
     - Rows: no more than the call's rows rounded up to a role's or, where grouped, half a group's in
       whole roles, at least one role (each group takes a partial tile more, so at half its rows that tile
       adds at most a third of its work).
@@ -95,7 +96,7 @@ def derived(layouts: tuple, *, rows: int, depth: int | None, width: int, dtype, 
     - Cluster: where the call's rows (a group's on average, a kernel gradient's output rows) hold a tile's
       on a family whose cluster takes a pair (`Family.cluster`), a pair of multiprocessors whose row tiles
       load the block they share once (a matrix, a kernel gradient's cotangent: cuBLASLt's cluster on the
-      4B's up dW read 35% less from device memory, its tensor pipe 98.7% busy against 82.4%, M-EM-48),
+      4B's up dW read far less from device memory, its tensor pipe busier),
       each multiprocessor's tile as alone. On layouts whose products span a pair (tcgen05's 2-SM MMA,
       tried first where the rows hold its two row tiles, `paired_first`), every tile the pair's.
     - Band: the planar snake's column tiles a band (`resources.band`), the rows' and the columns' blocks
@@ -105,7 +106,8 @@ def derived(layouts: tuple, *, rows: int, depth: int | None, width: int, dtype, 
     None where no tile holds."""
     # The facts the layouts share (their instruction family's); each layout's registers bound the shapes.
     family = layouts[0]
-    columns = _derived_columns(family, width, dtype, units[1])
+    walk = walk if any(layout.takes_pingpong for layout in layouts) else None  # mma.sync's: row 15790
+    columns = _derived_columns(family, width, dtype, units[1], staged=walk is not None and depth_major)
     steps = _steps(family, depths, depth, dtype, units[2])
     if not steps:
         return None  # no step the call's depth takes, so no tile (a 64-deep NVFP4 product on tcgen05's 256)
@@ -130,7 +132,7 @@ def derived(layouts: tuple, *, rows: int, depth: int | None, width: int, dtype, 
                                       target=target, programs=programs, price_of=price_of,
                                       outputs=outputs, hooked=hooked)
         # Qwen3-8B's gate/up so takes 128 x 128, its 192-wide tile's rows shortened to 64 by its stages
-        # (64 x 192 ran 1.21-1.30x XLA's time against 128 x 128's 1.10-1.14, FSA100POST32). Where no width
+        # (64 x 192 ran slower than 128 x 128). Where no width
         # stages busy at its balance, the widest staging busy at all, then the widest that holds.
         side = _side(layouts, consumers, role, most_rows, columns, rows, target, dtype, steps, padded=padded,
                      operands=operands, sharing=sharing)
@@ -140,13 +142,12 @@ def derived(layouts: tuple, *, rows: int, depth: int | None, width: int, dtype, 
     scheduled = functools.partial(_scheduled, tiled, layouts, priced=None if walk is None else price_of)
     # whose groups average fewer rows than one role (a decode step's experts, a few routed rows each), whose
     # further consumers would compute padding alone; where groups average a role's rows, a routing's groups
-    # past it keep the further consumers' rows real. Row 3622, H100 (FS-3622-AB1/AB2-h100): one consumer ran
-    # 0.73 to 0.999 of the cooperative tile's time at 1 to 32 rows a group, and 1.13 to 1.26 of it at 64.
+    # past it keep the further consumers' rows real. Row 3622, H100: one consumer ran faster than the
+    # cooperative tile at 1 to 32 rows a group, and slower at 64.
     most = min(family.consumers, CONSUMERS)
     whole = rows >= family.role_rows if grouped else ragged or rows % (family.role_rows * most) == 0
-    # balanced side, and with it each operand's reads a FLOP, at least one consumer's (CUTLASS's split, 2-7%
+    # balanced side, and with it each operand's reads a FLOP, at least one consumer's (CUTLASS's split,
     # faster on every H100 scoreboard row); where no tile of theirs holds, one. Each at the most programs
-    from dew.nn.kernels import generation
     with generation.as_target(target):
         return _first_held(scheduled, family, dict.fromkeys((most if whole else 1, 1)), programs)
 
@@ -198,11 +199,10 @@ def paired_first(layouts: tuple, rows: int) -> tuple[tuple, ...]:
     (`mosaic.Transport.pairs_product`, tcgen05's 2-SM MMA) apart and first, where the call's rows hold a
     pair's two row tiles (each CTA's role), then the rest; each its own derivation, the first that holds a
     tile taken. A pair's product reads each CTA's half of the right operand's block, so a step stages half
-    its columns a CTA. Measured: the 4B's dense products on a B200 ran 0.49-0.61 of the MMA's rate on one
-    CTA's 128 x 128 and 128 x 192 tiles (M-EM-35). A hypothesis, not yet measured (M-EM-35's pinned pair arm
-    and its ncu, rows 5671 and 5363): that one CTA's step is shared memory's, its operands passing it twice
-    (staged, then read) at 128 bytes a clock, 0.50 and 0.60 of the MMA's rate, which the pair halves for the
-    right operand."""
+    its columns a CTA. Measured: the 4B's dense products on a B200 ran well below the MMA's rate on one
+    CTA's 128 x 128 and 128 x 192 tiles. A hypothesis, not yet measured (rows 5671 and 5363): that one CTA's
+    step is shared memory's, its operands passing it twice (staged, then read) at 128 bytes a clock, which
+    the pair halves for the right operand."""
     paired = tuple(layout for layout in layouts if layout.pairs_product)
     alone = tuple(layout for layout in layouts if not layout.pairs_product)
     if not paired or rows < 2 * paired[0].role_rows:
@@ -210,18 +210,34 @@ def paired_first(layouts: tuple, rows: int) -> tuple[tuple, ...]:
     return (paired, alone) if alone else (paired,)
 
 
-def _derived_columns(family: mosaic.Family, width: int, dtype, unit_of_call: int) -> list[int]:
+def _derived_columns(family: mosaic.Family, width: int, dtype, unit_of_call: int, *,
+                     staged: bool = False) -> list[int]:
     """Dew: `derived`'s widths, widest first: whole rows of the widest swizzle, as well as its column unit,
     where the call's width has one (the objective prices reads, not a narrower staging swizzle's, and an
-    A100's 160-wide tiles, 64-byte swizzle, ran its forwards 1.13-1.24x their 128-wide time where the reads
-    favoured them, M-FS-1, W3-a100); a narrower call (a swapped decode product's few rows) at its column
-    unit; each a whole number of the call's own unit (`unit_of_call`, its side vectors')."""
+    A100's 160-wide forward tiles, staged at a 64-byte swizzle, ran slower than its 128-wide ones where the
+    reads favoured them); a narrower call (a swapped decode product's few rows) at its column unit; each a
+    whole number of the call's own unit (`unit_of_call`, its side vectors'). `staged`, where the launch's
+    walk ranks the widths (`derived`'s `walk`) of a right operand whose blocks lie depth-major (`derived`'s
+    `depth_major`: each block's swizzle along its depth, which no width narrows), the widths its family
+    stages at a narrower step besides (`Family.staged_column_unit`): a GH200's input gradient into 2,560
+    columns at 160, two 64 x 160 accumulators a consumer and 256 rows a tile. A width an odd number of the
+    widest swizzle's rows, on a family whose products read registers (`Issuer.operands_in_registers`, its
+    blocks staged at the swizzle their width takes), the half swizzle's widths besides: every width the widest
+    swizzle divides it by is an odd number of its rows, so a tile two roles tall holds one swizzle's width at
+    most (gpt-oss's 2880, 45 of them: an A100's grouped forward at 64 x 160 ran faster than at 64 x 192 or
+    128 x 96)."""
     widest = min(width, family.widest_product or width)
     unit = family.column_unit(dtype)
     swizzled = math.lcm(unit, swizzling.SWIZZLE_BYTES // jnp.dtype(dtype).itemsize)
     columns = ([block_n for block_n in range(widest - widest % swizzled, 0, -swizzled)
                 if width % block_n == 0]
                or [block_n for block_n in range(widest - widest % unit, 0, -unit) if width % block_n == 0])
+    odd = family.operands_in_registers and width % swizzled == 0 and width // swizzled % 2 == 1
+    half = math.lcm(unit, swizzling.swizzle_columns(dtype, swizzling.SWIZZLE_BYTES // 2))
+    narrower = family.staged_column_unit(dtype) if staged else half if odd else swizzled
+    if narrower < swizzled:
+        columns = sorted({*columns, *(block_n for block_n in range(widest - widest % narrower, 0, -narrower)
+                                      if width % block_n == 0)}, reverse=True)
     return [block_n for block_n in columns if block_n % unit_of_call == 0]
 
 
@@ -261,16 +277,17 @@ def _held_tile(block_n: int, held_rows: int, *, role: int, steps: list[int], sha
     shared cost model (`_tile_cost`), and whether it stages deep enough to stay busy (those its family loads
     ahead, beside the one consumed and those it keeps in flight); a column-local epilogue's ring short of
     that depth, or one its consumers feed at it on a synchronous issuer, deepened where a smaller staging of
-    its outputs leaves room (`_ring_staged`). A deep walk, whose operand panels (`_beyond_l2`) outgrow what L2
-    keeps for the walks beside it, takes the deepest step whose ring holds the depth the shallowest step's
-    busy ring holds: an A100's 8192 x 51200 -> 5120 input gradient at 128 x 128 ran 1.82x cuBLAS at 32-deep
-    steps, five stages, and 1.12x at 64-deep, two (M-NG-117)."""
+    its outputs leaves room (`_ring_staged`). A deep walk, whose operand panels outgrow what L2 keeps for the
+    walks beside it (`pricing.panel_share` past one), takes the deepest step whose ring holds the depth the
+    shallowest step's busy ring holds: an A100's deep input gradient at 128 x 128 ran far faster at 64-deep
+    steps, two stages, than at 32-deep, five."""
     family = layouts[0]
     busy = 1 + family.loads_ahead + family.in_flight
     fallback = None
     best: tuple[tuple[float, float], Tiles] | None = None
     for block_m in range(held_rows, 0, -role):
-        deep = _beyond_l2(block_m, block_n, depth, itemsize, target)
+        share = pricing.panel_share(block_m, block_n, depth, itemsize, target)
+        deep = share is not None and share > 1
         for step in steps:
             def launches_of(layout, block_m=block_m, step=step):
                 shape = shaped(layout, block_m, block_n, step)
@@ -291,9 +308,9 @@ def _held_tile(block_n: int, held_rows: int, *, role: int, steps: list[int], sha
                 # sides, row 1958), or one its consumers feed at its least busy depth on a synchronous issuer
                 # (mma.sync's, row 5634's input gradient), deepened by a smaller staging of its outputs. An
                 # epilogue read out whole is not (the lightning flow's paired gate/up, three outputs at
-                # 128 x 128 staged (64, 1), spilled 64 bytes at 168 registers); nor a fed ring whose products
-                # stay in flight (warpgroup MMA's: a swapped NVFP4 decode at 128 x 64 x 256 ran 1.65x slower
-                # at four stages staged (32, 1) than at three unstaged on a GH200, M-FS-89c/d, row 5874).
+                # 128 x 128 staged (64, 1), spilled); nor a fed ring whose products
+                # stay in flight (warpgroup MMA's: a swapped NVFP4 decode at 128 x 64 x 256 ran slower at
+                # four stages staged (32, 1) than at three unstaged on a GH200, row 5874).
                 least = mosaic.HOOK_COLUMNS if tile.stages < busy else mosaic.ACCUMULATOR_COLUMNS
                 tile = _ring_staged(tile, layout, outputs, candidate=candidate, launch_of=launch_of,
                                     target=target, programs=programs, least=least)
@@ -310,19 +327,6 @@ def _held_tile(block_n: int, held_rows: int, *, role: int, steps: list[int], sha
     return fallback, False
 
 
-def _beyond_l2(block_m: int, block_n: int, depth: int | None, itemsize: int, target) -> bool:
-    """Whether a tile's operand panels, its rows' and its columns' blocks over the call's whole `depth`,
-    outgrow one L2 partition of `target` (its L2 over `GpuTarget.l2_partitions`): False where either is
-    unknown. On an A100 a 128 x 128 tile's bf16 panels at 20 MiB (8192 x 40960 -> 5120 input gradient) ran
-    1.105x cuBLAS at 32-deep steps, at 22.5 MiB (46080 deep) 1.682x, its L2 hit 57.7% against 78.9% at
-    64-deep steps, its DRAM bytes 26.8 GB against 9.1 GB (M-NG-117, GEMM-A28/A29/A30); the 64-deep tile's
-    panels pass a partition too and hold to 800 steps, so what the cliff is beyond the partition's bytes is
-    not established (M-NG-118)."""
-    if depth is None or target.l2_bytes is None or target.l2_partitions is None:
-        return False
-    return (block_m + block_n) * depth * itemsize > target.l2_bytes // target.l2_partitions
-
-
 def _ring_staged(tile: Tiles, layout: mosaic.Family, outputs: tuple, *, candidate: Callable,
                  launch_of: Callable, target, programs: int,
                  least: int = mosaic.ACCUMULATOR_COLUMNS) -> Tiles:
@@ -337,11 +341,11 @@ def _ring_staged(tile: Tiles, layout: mosaic.Family, outputs: tuple, *, candidat
     (`resources.plan`) and no compile of this process refused (`candidate`). Its loading consumer issues a
     step's loads between its own products, no producer running ahead, so a ring at its least busy depth
     leaves a load's latency no slack: an RTX PRO 6000's input gradient at 128 x 256 x 32, two stages beside
-    32 KB of output staging, slept on its full barriers in 14.4% of its samples (M-NG-1's ncu). The ring
+    32 KB of output staging, slept on its full barriers in many of its samples. The ring
     serves every step and the staging a tile's store once, CUTLASS's order (StageCountAutoCarveout: the
     epilogue's shared memory carved out first, the ring the rest). One buffer first: sm120's three-stage
-    128 x 256 forward compiled spill-free at (64, 1) and (32, 1), 227-229 registers, where CUDA 12.9's
-    allocator took (32, 2) to 255 and spilled 148 bytes, its live values no more (row 12667). The tile as
+    128 x 256 forward compiled spill-free at (64, 1) and (32, 1), where CUDA 12.9's
+    allocator spilled at (32, 2), its live values no more (row 12667). The tile as
     it was where no smaller staging deepens it. Its chunks no narrower than `least` columns: a hooked
     epilogue's short ring no narrower than a hook's chunk (`mosaic.HOOK_COLUMNS`), where an 8-column
     staging deepened a row-scaled forward's ring past the registers its schedule left a consumer."""
@@ -375,22 +379,27 @@ def _ring_staged(tile: Tiles, layout: mosaic.Family, outputs: tuple, *, candidat
 def _best_width(widths: list[tuple[int, int]], held_tile: Callable, side: int, *,
                 price_of: Callable, walked: bool = False) -> tuple[Tiles | None, bool]:
     """Pick the least-priced busy tile across `widths` under the shared cost model (`_tile_cost`), or the
-    first balanced busy tile where the target states no tensor rate; balanced where it is the widest width's
-    tile at its balanced rows or, priced by the launch's walk (`walked`), one whose walk prices less than that
-    tile's (a narrower tile filling the waves the widest leaves short)."""
+    first balanced busy tile where the target states no tensor rate; balanced where it is the widest held
+    width's tile at its balanced rows or, priced by the launch's walk (`walked`), one whose walk prices less
+    than that tile's (a narrower tile filling the waves the widest leaves short). The widest held width is
+    the widest the call's tile takes at all, not the widest its registers hold: an exactly summed tcgen05
+    call's turns and running sums take three times its columns of tensor memory, so 128 columns, not the
+    256 its accumulator area holds (row 15674: its 128-column tile read as unbalanced, a narrower one at
+    more programs taken)."""
     busy_at, fallback = None, None
     best: tuple[tuple[float, float], Tiles] | None = None
-    balanced_price = None
+    balanced_price, widest = None, None
     for block_n, held_rows in widths:
         tile, staged = held_tile(block_n, held_rows)
+        widest = block_n if widest is None and tile is not None else widest
         if tile is not None and staged:
             price = price_of(tile)
             if price is None:
                 if tile.block_m >= min(held_rows, side):
-                    return tile, block_n == widths[0][0]
+                    return tile, block_n == widest
                 busy_at = busy_at or tile
                 continue
-            if block_n == widths[0][0] and tile.block_m >= min(held_rows, side):
+            if block_n == widest and tile.block_m >= min(held_rows, side):
                 balanced_price = price
             if best is None or price < best[0]:
                 best = (price, tile)
@@ -472,9 +481,8 @@ def _padded_side(layouts: tuple, consumers: int, role: int, most_rows: int, colu
     more, where a step its shared memory bounds keeps the balanced side's fewer reads. An A100's mma.sync
     prices 64 x 256 and 128 x 128 alike a FLOP, its warps split to read their operands fewest times
     (`mosaic_sm80` `specialized`: 64 x 256 one warp a row block, 832 elements read a step of depth one
-    against 768), so its groups' padding takes 64 rows: M-EM-69 ran its grouped forwards so 1.5-7.9%
-    faster than 128 x 128 at Qwen3-30B-A3B's and GPT-OSS-20B's routings (SHAPE1-a100's 64 x 256 at 1.13x
-    predates that split, its four warps each reading the columns' block whole). The balanced side
+    against 768), so its groups' padding takes 64 rows: its grouped forwards so ran faster than 128 x 128
+    at Qwen3-30B-A3B's and GPT-OSS-20B's routings. The balanced side
     (`_balanced_side`) where the target states no tensor rate."""
     balanced = _balanced_side(layouts, consumers, role, most_rows, sharing=consumers)
     area = max(resources.held_area(layout, consumers) for layout in layouts)

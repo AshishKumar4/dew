@@ -73,6 +73,36 @@ def test_a_grouped_gemm_holds_every_order(edge):
 
 
 @pytest.mark.parametrize("edge", EDGES)
+def test_a_paired_products_kernel_gradients_hold_every_order(edge):
+    """`gemm.gemm` of a pair (`paired`: each matrix's product its own output), whose two kernel gradients run
+    as one launch over their cotangents side by side where Mosaic GPU's takes them (`gemm._gemm_t_beside`,
+    bound by the products apart): every order runs in the rows and both matrices, finite wherever float64 is
+    a normal float32 and wherever the plain products are (each row's product with its group's matrix, by a
+    mask, its float64 run the truth), at values whose products near float32's ends."""
+    sizes = jnp.asarray([3, 0, 5], jnp.int32)
+    groups = jnp.repeat(jnp.arange(3), sizes, total_repeat_length=8)
+    shapes = ((8, 16), (3, 16, 4), (3, 16, 4))
+
+    def inputs(seed: int, scale: float) -> tuple:
+        # Each stream salted apart (`normal_draw`'s salt): one seed's cotangent is no other's input.
+        (cotangent,) = normal_draw([1960, seed], (8, 8))
+        return (normal_draw([1958, seed], *shapes, scale=scale),
+                normal_draw([1959, seed], *shapes, scale=scale), cotangent)
+
+    def pair(rows, first, second):
+        return jnp.concatenate(gemm.gemm(rows, first, sizes, paired=second, out_dtype=rows.dtype,
+                                         out_dtypes=(rows.dtype,) * 2), axis=-1)
+
+    def plain(rows, first, second):
+        hot = jax.nn.one_hot(groups, 3, dtype=rows.dtype)
+        return jnp.concatenate([jnp.einsum("rg,rk,gkn->rn", hot, rows, matrices)
+                                for matrices in (first, second)], axis=-1)
+
+    assert_drawn_contract(pair, inputs, EDGES[edge], f"a pair's kernel gradients {edge}", truth_fn=plain,
+                          plain_fn=plain)
+
+
+@pytest.mark.parametrize("edge", EDGES)
 def test_a_normed_product_holds_every_order(edge):
     """A pre-norm's RMS norm and its projection as one product (`normed_product`, its derivative the norm's
     and the projection's, its eager twin's through the binder's launch, `derivatives.bind`), each family's
@@ -214,8 +244,8 @@ EXTREME_COTANGENTS = {"balanced": ([0.0, 0.0], [2.0**127, -(2.0**127)]),
                                                             -FLOAT32_LARGEST])}
 """Logits and a cotangent near float32's largest at which a softmax's pullback overflowed before its result
 came back in range: at balanced logits through the top class's correction, at unequal ones through centering,
-over three experts through the weighted mean (theme 75's review); a TwoSum against a pivot at the largest, and
-a weighted mean past the range beside an expert no probability reaches (theme 76b's review)."""
+over three experts through the weighted mean; a TwoSum against a pivot at the largest, and
+a weighted mean past the range beside an expert no probability reaches."""
 
 
 def _softmax(name: str):
@@ -575,7 +605,7 @@ def test_a_native_symmetric_products_second_derivative_moves_its_losss_cotangent
 def test_a_native_gram_derivatives_cancelling_halves_sum_wide():
     """The native Mosaic SYRK's float16 Gram under a linear loss whose cotangent is skew-symmetric (entries
     of 128): its pullback `(C + C^T) x` is zero, and so is that pullback's derivative along `1024 I`, its
-    two halves of 131072 each, past float16's range, cancelling (the review of row 15563's fix: a
+    two halves of 131072 each, past float16's range, cancelling (row 15563: a
     derivative of the Gram's 16-bit formula formed each half in float16 and read NaN)."""
     width = 64
     upper = jnp.triu(jnp.full((width, width), 128.0, jnp.float16), 1)
@@ -698,12 +728,16 @@ def test_a_symmetric_gram_and_polynomial_hold_every_order(edge):
     assert_contract(native_poly_32, (sym_bf, p_bf), (d_sym_bf, dp_bf), c_bf,
                     f"symmetric_polynomial native mosaic f32 {edge}",
                     truth_fn=plain_poly, plain_fn=_poly_wide, without=INTERPRETED_REMAT)
-    # Mixed scales, bf16 A = 2^-60 I: c = (0, 0, 2^100) under a cotangent 2^40 I pulls back 2^81 I (the
-    # cotangent scaled by c2 first was 2^140), c = (1, 0, 2^-100) under 2^100 I 2^-59 I (c2 A first, 2^-160).
+    # Mixed scales, each pulled back exactly: at bf16 A = 2^-60 I, c = (0, 0, 2^100) under a cotangent 2^40 I
+    # pulls back 2^81 I (the cotangent scaled by c2 first was 2^140), c = (1, 0, 2^-100) under 2^100 I
+    # 2^-59 I (c2 A first, 2^-160); at A = 2^40 I, c2 = 2^-100 under 2^100 I pulls back 2^41 I (the products
+    # first, 2^140), and at A = 2^-80 I, c2 = 2^100 under 2^-80 I 2^-59 I (the products first, 2^-160).
     eye = np.eye(64, dtype=np.float32)[None]
-    for coeffs, scale, want in (((0.0, 0.0, 2.0 ** 100), 2.0 ** 40, 2.0 ** 81),
-                                ((1.0, 0.0, 2.0 ** -100), 2.0 ** 100, 2.0 ** -59)):
-        _, pull = jax.vjp(native_poly_32, jnp.asarray(2.0 ** -60 * eye, jnp.bfloat16), jnp.asarray(coeffs))
+    for coeffs, matrix, scale, want in (((0.0, 0.0, 2.0 ** 100), 2.0 ** -60, 2.0 ** 40, 2.0 ** 81),
+                                        ((1.0, 0.0, 2.0 ** -100), 2.0 ** -60, 2.0 ** 100, 2.0 ** -59),
+                                        ((0.0, 0.0, 2.0 ** -100), 2.0 ** 40, 2.0 ** 100, 2.0 ** 41),
+                                        ((0.0, 0.0, 2.0 ** 100), 2.0 ** -80, 2.0 ** -80, 2.0 ** -59)):
+        _, pull = jax.vjp(native_poly_32, jnp.asarray(matrix * eye, jnp.bfloat16), jnp.asarray(coeffs))
         np.testing.assert_array_equal(np.asarray(pull(jnp.asarray(scale * eye))[0], np.float32), want * eye)
 
 
@@ -1349,8 +1383,8 @@ def test_a_softmaxs_pullback_of_a_cotangent_near_the_largest_holds_every_order(s
     """A softmax's derivative (`categorical.softmax_tangent`, a router's `moe.expert_softmax` and
     `categorical.probabilities` alike) at a cotangent near float32's largest (`EXTREME_COTANGENTS`): its first
     orders finite wherever float64 is a normal float32 and its sums stay in range; and every order, reverse
-    over forward and reverse over reverse among them, wherever the plain formula's is too (train 1455's
-    review: a where's unselected `-inf` made reverse over forward NaN where the plain formula's is finite).
+    over forward and reverse over reverse among them, wherever the plain formula's is too (a where's
+    unselected `-inf` made reverse over forward NaN where the plain formula's is finite).
     Past the first order a probability's own cotangent, `g - sum p g` at the logits' scale, lies past the
     range where the logits' does not; the softmax's second derivative takes the logits' directions whole,
     each over its row's binade (`categorical.tangent_at_logits`), so no order forms it (row 14098: reverse
@@ -2065,7 +2099,7 @@ def test_a_widened_spans_kind_states_nothing_its_widened_body_does_not_hold():
     the span's transpose, so the routes' 256 and -255.5 sum to 0.5 where the span bound typed rounded
     -255.5 to -256, and binds it with its classification alone (`derivative_kinds.undeclared`): its body's
     cotangent is float32 where the operation it named returned bf16 rows, so it names none. The forward's
-    span, recomputed typed, keeps its name (row 13588's review)."""
+    span, recomputed typed, keeps its name (row 13588)."""
     from jax.core import ShapedArray
 
     from dew.nn import programs
@@ -2168,7 +2202,7 @@ def test_a_softmax_tangents_derivatives_in_its_probabilities_are_finite_where_a_
     again, at `[0, -1]`'s probabilities and a direction `[A, -A]` (`A = 3 2^126`) whose second entry's
     centering alone overflows, which reverse over reverse and reverse over forward take: finite, as float64's
     are (`[0.067 A, 0.298 A]`; `A [-p1^2, p0 p1] / (p0 + p1)^3`, `[-0.072 A, 0.197 A]`), its every operand
-    past the range replaced before arithmetic reads it (train 1455's review, F2: the unselected branch's
+    past the range replaced before arithmetic reads it (the unselected branch's
     `p (m - mean)`, `-inf`, times its zero cotangent gave NaN where the derivative is finite)."""
     from dew.nn import categorical
 
@@ -2191,7 +2225,7 @@ def test_a_softmax_tangents_derivatives_in_its_probabilities_are_finite_where_a_
 def test_a_softmax_tangents_derivative_in_its_probabilities_alone_keeps_a_negative_zero():
     """`categorical.softmax_tangent`'s derivative in its probabilities alone, at `[0.5, 0.5]` along `[1, -1]`,
     its direction held at `[+0, +0]`: the second entry's change is the mean's limbs' alone, each a -0, whose
-    exact sum is IEEE's -0 (theme 89's head review: the six limbs stacked as one term ahead of the aligned
+    exact sum is IEEE's -0 (the six limbs stacked as one term ahead of the aligned
     sum's derivative made the entry's still limbs +0 terms, and the change +0)."""
     from dew.nn import categorical
 
@@ -2207,7 +2241,7 @@ def test_a_softmax_tangents_derivative_in_its_probabilities_alone_keeps_a_negati
 def test_a_softmaxs_derivative_whose_weighted_sum_cancels_is_exact_whatever_its_mass(softmax):
     """A softmax's tangent and pullback at three equal logits, whose rounded probabilities' mass is not one
     (`3 float32(1/3) = 1 + 2^-25`), along `[2^100, -2^100, 0]`, whose weighted sum cancels: `[p 2^100,
-    -p 2^100, 0]` exactly, its mean the weighted sum over the mass, zero (train 1468's review: a mean that
+    -p 2^100, 0]` exactly, its mean the weighted sum over the mass, zero (a mean that
     took the mass for one left `p 2^75` in the third entry)."""
     logits = jnp.zeros((3,), jnp.float32)
     row = jnp.asarray([2.0**100, -(2.0**100), 0.0], jnp.float32)
@@ -2225,7 +2259,7 @@ def test_a_softmaxs_tied_class_keeps_its_share_beside_a_pivot_of_one(softmax):
     """A softmax's pullback at logits `[0, 0, -20]` (`p = [1/2, 1/2, 1.03e-9]`) along `[1, 1, 0]` gives the
     tied class its share `p_1 p_2 / sum p`, rounded once, and its tangent along `[0, 0, 1]` that share's
     negative: each entry's difference to the pivot less the mean's, the pivot of one never rounded into the
-    mean (train 1474's review: `1 - 1.03e-9` rounded to one gave the tied class zero and the pivot twice its
+    mean (`1 - 1.03e-9` rounded to one gave the tied class zero and the pivot twice its
     share)."""
     logits = jnp.asarray([0.0, 0.0, -20.0], jnp.float32)
     probability = np.asarray(_softmax(softmax)(logits), np.float64)
@@ -2239,8 +2273,8 @@ def test_a_softmaxs_tied_class_keeps_its_share_beside_a_pivot_of_one(softmax):
 
 @pytest.mark.parametrize("softmax", ["expert", "categorical"])
 def test_a_softmaxs_derivative_over_no_rows_is_empty(softmax):
-    """A softmax's tangent and pullback over a batch of no rows are empty, as its value is (theme 76b's
-    review: a bound read off the first row raised `IndexError`)."""
+    """A softmax's tangent and pullback over a batch of no rows are empty, as its value is (a bound read off
+    the first row raised `IndexError`)."""
     logits = jnp.zeros((0, 4), jnp.float32)
     _, tangent = jax.jvp(_softmax(softmax), (logits,), (logits,))
     _, pullback = jax.vjp(_softmax(softmax), logits)
@@ -2253,8 +2287,8 @@ def test_a_softmaxs_derivative_over_no_rows_is_empty(softmax):
 def test_a_softmaxs_derivative_of_a_constant_is_zero_whatever_its_probabilities_round_to(softmax, dtype):
     """A softmax's derivative maps a constant direction to zero and pulls a constant cotangent back to zero,
     exactly, near the format's largest, where its probabilities' rounded sum is not one (`[0, -17]`:
-    `[1, 4.1e-8]` in float32): each entry taken from its difference to the pivot's (train 1455's review:
-    centering on `sum p g` gave `3 2^126` twice a gradient of `+-8.4e23`)."""
+    `[1, 4.1e-8]` in float32): each entry taken from its difference to the pivot's (centering on `sum p g`
+    gave `3 2^126` twice a gradient of `+-8.4e23`)."""
     logits = jnp.asarray([0.0, -17.0], dtype)
     constant = jnp.full((2,), 3 * 2.0**126, dtype)
     _, tangent = jax.jvp(_softmax(softmax), (logits,), (constant,))
@@ -2268,7 +2302,7 @@ def test_a_softmaxs_tangent_keeps_a_mean_whose_weighed_terms_fall_below_the_norm
     """`categorical.softmax_tangent` of probabilities `[1/4, 1/4]` beside 128 of `1/256` along a direction of
     `2^-121` on the first two classes: the mean is `2^-122`, each of its 128 weighed terms `-2^-129` below the
     normal range, and the second class's tangent `1/4 (2^-121 - 2^-122) = 2^-124`, a normal float32 the map
-    computes exactly, on a CPU that flushes subnormals too (train 1493's review: the terms flushed and it
+    computes exactly, on a CPU that flushes subnormals too (the terms flushed and it
     read zero)."""
     from dew.nn import categorical
 
@@ -2283,8 +2317,8 @@ def test_a_softmaxs_tangent_of_a_replicated_direction_beside_split_probabilities
     """`categorical.softmax_tangent` in a checked `shard_map` over two devices, its probabilities' rows split
     across them and its direction held whole: the direction's gradient each shard's partial summed over the
     axis, on par with the unsharded call's sum of both halves' from float64 (check 1: two programs, which
-    XLA promises no common bits; train 1493's review), where its unsummed pullback reached JAX's replicated
-    accumulator (train 1455's review)."""
+    XLA promises no common bits), where its unsummed pullback reached JAX's replicated
+    accumulator."""
     from jax.sharding import AxisType, NamedSharding, PartitionSpec
 
     from dew.nn import categorical
@@ -2333,7 +2367,7 @@ def test_a_softmaxs_tangent_over_classes_an_explicit_axis_splits_is_the_unsplit_
     """`categorical.softmax_tangent` of probabilities and a direction whose classes an Explicit axis of two
     devices splits: the tangent and the direction's gradient each placed as the direction is and the
     unsplit call's, exactly, at dyadic operands whose every product and sum is exact however a program fuses
-    them (theme 76b's review: a concatenation of the class-split terms with their replicated pivot was
+    them (a concatenation of the class-split terms with their replicated pivot was
     refused)."""
     from jax.sharding import AxisType, NamedSharding, PartitionSpec
 
@@ -2366,7 +2400,7 @@ def test_a_softmaxs_tangent_of_a_replicated_direction_beside_explicit_split_prob
     """`categorical.softmax_tangent` of a replicated direction beside probabilities whose rows an Explicit
     axis of two devices splits: the direction's gradient placed as the direction is and the unsharded call's,
     exactly, at dyadic probabilities, weights and direction whose every product and sum is exact however a
-    program fuses them (train 1455's review: the pullback's split placement reached the replicated
+    program fuses them (the pullback's split placement reached the replicated
     accumulator)."""
     from jax.sharding import AxisType, NamedSharding, PartitionSpec
 
@@ -2394,8 +2428,8 @@ def test_a_softmaxs_tangent_of_a_replicated_direction_beside_explicit_split_prob
 def test_a_softmaxs_derivative_keeps_a_small_entrys_result_beside_large_entries(softmax, case):
     """A softmax's tangent and pullback of a row whose small entries lie beside large ones keep each small
     entry's result, exactly (`SMALL_BESIDE_LARGE`): computed as written where its intermediates are in range,
-    never the whole row scaled past the normal range (theme 75's review: flushed to zero on a CPU), each
-    entry centered on its own value, never on its difference to the pivot (theme 76b's review: `1` beside
+    never the whole row scaled past the normal range (flushed to zero on a CPU), each
+    entry centered on its own value, never on its difference to the pivot (`1` beside
     `2^100` rounded away)."""
     logits, row, expected = SMALL_BESIDE_LARGE[case]
     logits, row = jnp.asarray(logits, jnp.float32), jnp.asarray(row, jnp.float32)

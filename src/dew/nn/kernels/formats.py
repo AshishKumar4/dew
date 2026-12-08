@@ -91,8 +91,8 @@ def _form_field(default: bytes):
 
 
 class _Packed:
-    """The form check a packed matrix's types share (`NvFp4`, `TernaryWeights`, `Bf16Window`): `FORM_OF`,
-    this Dew's digest of its encoding, and `FACTORY`, what packs its words."""
+    """What a packed matrix's types share (`NvFp4`, `TernaryWeights`, `Bf16Window`): their form check
+    (`FORM_OF`, this Dew's digest of its encoding, and `FACTORY`, what packs its words) and their dtype."""
 
     FORM_OF: ClassVar[bytes]
     FACTORY: ClassVar[str]
@@ -108,6 +108,11 @@ class _Packed:
     def admitted(self):
         """Itself, checked (`checked`): the one entry every product reading its words passes."""
         return self.checked()
+
+    @property
+    def dtype(self) -> jnp.dtype:
+        """The dtype its decode yields (`decoded`), which it is multiplied as: bfloat16."""
+        return jnp.dtype(jnp.bfloat16)
 
 
 @jax.tree_util.register_dataclass
@@ -206,11 +211,6 @@ class NvFp4(_Packed):
                 ).astype(jnp.bfloat16)
 
     @property
-    def dtype(self) -> jnp.dtype:
-        """The dtype its decode yields (`decoded`), which it is multiplied as: bfloat16."""
-        return jnp.dtype(jnp.bfloat16)
-
-    @property
     def shape(self) -> tuple[int, ...]:
         """The shape of the matrix it stands for: `[depth, width]`, a bank's `[groups, depth, width]`."""
         *groups, width, words = self.words.shape
@@ -247,7 +247,7 @@ class NvFp4(_Packed):
 
 def unstaged(depth: int) -> str | None:
     """Why a matrix of `depth` inputs is no NVFP4 matrix (`NvFp4`: its depth whole `NVFP4_STAGE`s), or None:
-    what a load asks of a weight's shape before it reads any of its values (row 11643's review: an MXFP4
+    what a load asks of a weight's shape before it reads any of its values (row 11643: an MXFP4
     bank's powers and conversion, gigabytes on a host, were made for banks no stage holds)."""
     return f"its depth {depth} is no whole {NVFP4_STAGE}-deep stages" if depth % NVFP4_STAGE else None
 
@@ -289,7 +289,7 @@ def _unstaging(depth: int, group: int, code_width: int, depth_fn, label: str) ->
     on each, the largest first, so codes reshaped `[groups, words, codes, ...]` and transposed so lie in the
     depths' order, each group where it lay. Refused unless that transposition puts every staged code of
     every group at the very depth `_staged_rows` gives it, each depth once (a declaration no transposition
-    of those axes states, which no reshape undoes; the review of row 14097's respin)."""
+    of those axes states, which no reshape undoes; row 14097)."""
     rows = _staged_rows(depth, group, code_width, depth_fn, label)
     shape = (depth // group, group * code_width // 32, 32 // code_width)
     origin = depth_fn(0, 0, 0)
@@ -309,7 +309,7 @@ def _unstaged(words: jax.Array, codes_of, group: int, code_width: int, depth_fn,
     (`_staged_rows`). A depth an Explicit axis splits by whole groups keeps its placement; mesh axes that cut
     a group (a 256-deep matrix split four ways) are gathered off the words while their groups are undone,
     and the codes split by them again after, where a gather across the depth had no placement and a
-    reshape put them on fewer groups than devices (row 14097, train 1466's review)."""
+    reshape put them on fewer groups than devices (row 14097)."""
     from dew.mesh import mesh_axes
     from dew.nn.sharding import explicit_spec
 
@@ -514,8 +514,7 @@ def scale_factor(scale: jax.Array, sizes: jax.Array, count: int, weights_shape: 
                  dense: bool) -> jax.Array:
     """Broadcast a scaled packed matrix's `scale` to match `[count, width]` output rows under
     `scale_checked`: a bank's scale one a group read at each of its group's rows by the one group-to-row
-    mapping (`templates.axes.at_rows`, placed where an Explicit axis splits the experts: train 1426's
-    review)."""
+    mapping (`templates.axes.at_rows`, placed where an Explicit axis splits the experts)."""
     from dew.nn.kernels.templates import axes
 
     scale_checked(scale.shape, weights_shape)
@@ -679,10 +678,6 @@ class TernaryWeights(_Packed):
         staged = codes[..., ternary_staged_rows(source.shape[-2]), :]
         packed_words = ternary_packed(jnp.swapaxes(staged, -1, -2))
         return cls(packed_words, scale_arr)
-
-    @property
-    def dtype(self) -> jnp.dtype:
-        return jnp.dtype(jnp.bfloat16)
 
     @property
     def shape(self) -> tuple[int, ...]:
@@ -869,9 +864,8 @@ def window_weights(words, meta, dtype=jnp.bfloat16,
     (`window_planes`'), each weight its stored bits again, a bit operation a weight, traced or not, each
     plane's words unpacked into its depths' order by shifts and reshapes alone (`WindowLayout.unpacked`).
     It reads no index: a gather by the planes' staged orders, the decode before it, read an index a weight
-    beside two uint32 planes the matrix's size, and took an A100 0.75 ms for Qwen3-4B's gate and up
-    projections a call where their bfloat16 product took 0.078 (M-NG-49-a100's window-xla arm, row 13647;
-    M-NG-59 times this one)."""
+    beside two uint32 planes the matrix's size, and ran far behind their bfloat16 product on an A100 for
+    Qwen3-4B's gate and up projections (row 13647)."""
     words, meta = (jnp.asarray(plane, jnp.uint32) for plane in (words, meta))
     *lead, width, count = words.shape
     groups = count // layout.words
@@ -916,10 +910,6 @@ class Bf16Window(_Packed):
         refused where a group of `site`'s holds more than `WindowLayout.escapes` nonzeros below its window (a
         heavy tail no window of 15 binades holds), its weights then served as they are."""
         return cls(*window_planes(weights, site=site))
-
-    @property
-    def dtype(self) -> jnp.dtype:
-        return jnp.dtype(jnp.bfloat16)
 
     @property
     def shape(self) -> tuple[int, ...]:

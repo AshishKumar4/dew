@@ -107,11 +107,6 @@ class WindowLayout:
         """The 16-bit half of a group's meta (`Bf16Window.meta_halves`) its base is."""
         return 2 * self.base_word
 
-    @property
-    def escape_halves(self) -> tuple[int, ...]:
-        """The 16-bit halves of a group's meta its escapes are, in their slots' order."""
-        return tuple(2 * word + half for word in self.escape_words for half in (0, 1))
-
     def byte_depth(self, group, word, code):
         """The depth the byte plane gives word `word`'s byte `code` (`0..3`) of its `byte_block`-deep
         `group`: each byte's sixteen-depth slice holds the group's words in order, as a stage decode reads
@@ -183,7 +178,9 @@ def _decode_window_lanes(blocks: list[jax.Array], meta: jax.Array, group: int, a
         picked = jnp.sum(jnp.where(which == 2 * layout.meta_words * group + half, halves, 0), axis=1)
         return picked.astype(jnp.uint32)[:, None]
 
-    first, second, third, fourth = (column(half) for half in layout.escape_halves)
+    # The escapes' 16-bit halves of a group's meta, in their slots' order.
+    first, second, third, fourth = (column(2 * word + half) for word in layout.escape_words
+                                    for half in (0, 1))
     base, escapes = column(layout.base_half), (first | (second << 16), third | (fourth << 16))
     lanes = []
     for slice_ in range(packed_depth_slices(layout.group)):
@@ -376,8 +373,8 @@ def shared_decode(tiles, *, interpret) -> bool:
     """Dew: whether a packed matrix's consumers share its decoded stages, each decoding its share of the
     columns (`Decoding`): compiled (they meet at a named barrier, lane-level code the interpreter does not
     run), on two consumers or more, each share whole 64-column fragments (the decode's register layout,
-    `stage_decoded`'s). Each decoding the whole stage, an H100 ran the packed kernel 5.2-5.3x the matrix
-    decoded once a call at 4096 rows (W7-gh200-8-M-NS-8-h100), its decode unhidden under the products."""
+    `stage_decoded`'s). Each decoding the whole stage, an H100 ran the packed kernel far behind the matrix
+    decoded once a call at 4096 rows, its decode unhidden under the products."""
     share = tiles.block_n // tiles.warpgroups
     return not interpret and tiles.warpgroups > 1 and share % 64 == 0
 
@@ -539,9 +536,9 @@ def _nvfp4_lanes(words: jax.Array) -> list[jax.Array]:
     first), each restored by the form's one decoded-value rule (`bits.restored`), so `0.0`, `0.5` and each
     normal code come out exact. The registers are the form's traced reading (`BitForm.traced`), compiled
     and interpreted alike: its PTX inline (`inline_forms.registers`) ran slower on both GPUs measured, each
-    form its own process and the output bits equal (row 3733): Llama-3-8B's up projection 1.138x at 64 rows
-    and 1.069x at 4096 on a GH200 (M-FS-88), 1.006x to 1.037x on an A100 (M-EM-17), the inline form issuing
-    more of the ALU's instructions at the same stalls."""
+    form its own process and the output bits equal (row 3733), on Llama-3-8B's up projection at 64 and 4096
+    rows on a GH200 and an A100, the inline form issuing more of the ALU's instructions at the same
+    stalls."""
     decoded = bits.NVFP4_BFLOAT16_FORM.traced(words)
     return [bits.restored(half) for register in decoded
             for half in (register & jnp.uint32(0xFFFF), register >> jnp.uint32(16))]
@@ -570,8 +567,3 @@ def stage_decoded_words(words, out, desc: PackedWeightFormat, interpret: bool, *
     """Decode a stage of word-packed weight groups (`desc`) into `out` (`[columns, depth]` bfloat16)."""
     _stored(out, ((desc.group_depth * group + 16 * code, lane)
                   for group, code, lane in packed_lanes(words, desc, interpret, layout=layout, meta=meta)))
-
-
-def stage_decoded_ternary(words, out, interpret: bool, *, layout=None) -> None:
-    """Decode a stage of 2-bit packed BitNet b1.58 ternary words into `out` (row 1464)."""
-    stage_decoded_words(words, out, weight_format("ternary"), interpret, layout=layout)

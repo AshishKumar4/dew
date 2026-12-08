@@ -1190,7 +1190,7 @@ class Issuer[Accumulator](abc.ABC):
 
     def summed_window(self, block_k: int) -> int:
         """The steps of `block_k` depths an exactly summed kernel gradient's partial covers before it is
-        added into the running sum (`gemm.mosaic_gpu._walked_gradient`): `product.SUMMED_DEPTH` of them,
+        added into the running sum (`gemm.mosaic_tgmm._walked_gradient`): `product.SUMMED_DEPTH` of them,
         its truncating in-order adds no deeper than a promoted FP8 product's step, where its family sums in
         windows (`sums_in_windows`); one, each step's partial apart, otherwise."""
         return max(1, product.SUMMED_DEPTH // block_k) if self.sums_in_windows else 1

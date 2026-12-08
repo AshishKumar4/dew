@@ -14,13 +14,13 @@ import numpy as np
 import pytest
 from generation_support import INTERPRETS, generations, runs
 from jax.experimental.pallas import fuser
-from jax.sharding import AbstractDevice, AbstractMesh, AxisType, Mesh
+from jax.sharding import Mesh
 from reference_error import assert_as_exact, with_gradients
 from tuned import each_config
 
 from dew.nn.kernels import fused_gemm, gemm, generation, grouped_launch, grouped_matmul, tuning
 from dew.nn.kernels.templates import cost, mosaic_sm90, product, resources, tail
-from dew.nn.kernels.templates.gemm import mosaic_gpu, pricing, tiling
+from dew.nn.kernels.templates.gemm import mosaic_tgmm, pricing, tiling
 from dew.nn.kernels.templates.hooks import Hook, Side
 
 pytestmark = pytest.mark.kernel
@@ -59,34 +59,6 @@ def casted(x, scale):
     return _wide(x) * scale[None, :]
 
 
-def shifted(x, side):
-    """A prologue adding a `[depth, rows]` side operand's transpose."""
-    return (_wide(x) + side.T).astype(x.dtype)
-
-
-def sided(x, side):
-    """A prologue adding a `[rows, depth]` side operand."""
-    return (_wide(x) + side).astype(x.dtype)
-
-
-SIDE_ROWS, SIDE_SIZES = 136, (70, 66)
-SIDE_LAYOUTS = ((sided, ("rows", "depth"), False), (shifted, ("depth", "rows"), True))
-"""A side operand's rows as its first dimension and as its second: each prologue, its operand's axes, and
-whether its operand is the side transposed."""
-
-
-def _side_draw(matrix_dtype):
-    """A side-operand case's draw: rows, two groups' matrices in `matrix_dtype`, a cotangent and a
-    `[rows, depth]` side operand."""
-    def draw(seed):
-        rng = np.random.default_rng(seed)
-        return (jnp.asarray(rng.normal(size=(SIDE_ROWS, 64)), jnp.bfloat16),
-                jnp.asarray(rng.normal(size=(2, 64, 64)) / 8, matrix_dtype),
-                jnp.asarray(rng.normal(size=(SIDE_ROWS, 64)), jnp.bfloat16),
-                jnp.asarray(rng.normal(size=(SIDE_ROWS, 64)), jnp.float32))
-    return draw
-
-
 def _kernel_gradient(h, dy, sizes):
     """Each group's rows transposed times its cotangent rows, summed wide (a dense call's whole rows, its one
     group, where `sizes` is None): the kernel gradient the template stands for."""
@@ -97,19 +69,6 @@ def _kernel_gradient(h, dy, sizes):
     matrices = jnp.zeros((len(sizes), h.shape[1], dy.shape[1]), wide)
     return jax.vjp(lambda m: jax.lax.ragged_dot(h, m, jnp.asarray(sizes), preferred_element_type=wide),
                    matrices)[1](dy)[0]
-
-
-def _side_plain(*, truth: bool = False):
-    """The program a side-operand case's product and kernel gradient stand for: the rows plus the side
-    rounded to bf16, times each group's matrix rounded alike, and transposed times the cotangent, summed
-    wide; as `truth`, on float64 inputs with those roundings alone."""
-    def run(x, w, dy, side):
-        wide = jnp.promote_types(x.dtype, jnp.float32)
-        h = (x.astype(wide) + side.astype(wide)).astype(jnp.bfloat16).astype(wide)
-        matrix = w.astype(jnp.bfloat16).astype(wide)
-        product = jax.lax.ragged_dot(h, matrix, jnp.asarray(SIDE_SIZES), preferred_element_type=wide)
-        return product, _kernel_gradient(h, dy, SIDE_SIZES)
-    return run
 
 
 def reciprocal(x):
@@ -371,9 +330,9 @@ def test_a_decode_steps_dense_product_runs_swapped_and_holds_check_1(generation_
                                                                     width):
     """A dense product of fewer rows than a role's (a decode step's 4 rows by 256 by 384, or by 2048 by 1024,
     whose depth the derivation may split over the wave, `_decode_split`: unsplit, a GH200's 4096 x 4096
-    decode ran 16 programs on 132 multiprocessors at 4.3x XLA's time, M-EM-38) derives a swapped tile on
+    decode ran 16 programs on 132 multiprocessors, behind XLA's) derives a swapped tile on
     mma.sync (its matrix the MMA's rows, the rows its narrow columns, row 1762) and its own on warpgroup
-    MMA, whose swapped tile ran slower (NS-SWAP2-h100), and the Mosaic product interpreted at it holds check
+    MMA, whose swapped tile ran slower, and the Mosaic product interpreted at it holds check
     1 against the plain program over the draws, the matrix stored either way (read transposed where it lies
     `[depth, width]`)."""
     rows = 4
@@ -494,7 +453,7 @@ def test_a_head_keeps_its_own_products_fp32_result(policy):
     """A bf16 projection whose product states a policy of its own, a DiT's prediction head
     (`fp32_result_dot_general`, `PatchSequenceOutput`'s) and a vocabulary head (`head_dot_general`), where a
     launch takes the dense products: its prediction and its gradients stay its own product's, the prediction
-    fp32 (train 252's review: the template's bf16 product rounded the prediction before the loss)."""
+    fp32 (the template's bf16 product rounded the prediction before the loss)."""
     from dew.nn.dense import Dense
     from dew.nn.precision import fp32_result_dot_general, head_dot_general
 
@@ -631,25 +590,8 @@ def a_dense_products_exact_sums_survive_one_row_tile():
                         truth_fn=truth)
 
 
-FP8_SHAPES = [(64, 256, 128), (40, 384, 256)]
-"""An FP8 product's decode and serving shapes, rows by depth by columns: a few rows (a decode step's), the
-depth a whole promotion's 128 or more."""
-
-
-def bias_cast(prod, b, r, dtype=jnp.bfloat16):
-    return (prod + b[None, :]).astype(dtype)
-
-
 def silu_residual(prod, b, r, dtype=jnp.bfloat16):
     return (jax.nn.silu(prod * 2) + _wide(r)).astype(dtype)
-
-
-def two_consumers(prod, b, r, dtype=jnp.bfloat16):
-    return prod.astype(dtype), prod + b[None, :]
-
-
-def positional(prod, b, r, dtype=jnp.bfloat16):
-    return (prod + jax.lax.broadcasted_iota(prod.dtype, prod.shape, 1)).astype(dtype)
 
 
 def _moved_columns(columns: int, block: int):
@@ -724,48 +666,6 @@ def rms_norm(x, weight, epsilon=1e-6):
     return (wide * jax.lax.rsqrt(mean_square + epsilon) * weight).astype(x.dtype)
 
 
-def _normed_truth(sizes, x, w, weight):
-    """The float64 truth of a normed operand's grouped product."""
-    matrix = w.astype(jnp.bfloat16).astype(x.dtype)
-    return jax.lax.ragged_dot(rms_norm(x, weight), matrix, sizes, preferred_element_type=x.dtype)
-
-
-def dew_rms_norm(x, weight):
-    """Dew's own RMS norm (its XLA body, checkpointed), as a model's block calls it."""
-    from dew.nn.norms import rms_normalized
-    return rms_normalized(x, weight, 1e-6, x.dtype, scale_offset=False, scale_after_cast=False,
-                          fp32_statistics=True, implementation="xla")
-
-
-def relu(x, weight):
-    """A producer with a custom derivative (ReLU's, zero at zero) and a depth weight."""
-    return (jax.nn.relu(_wide(x)) * weight).astype(x.dtype)
-
-
-def _three_gemms(sizes):
-    """A fused producer's product three ways: under `fuser.fuse`, unfused, and its float64 truth."""
-    def fused_product(operand, w):
-        return fused_gemm.fusible_gemm(operand, w, sizes, interpret_on_cpu=True)
-
-    def plain_product(operand, w):
-        return gemm.gemm(operand, w, sizes, out_dtype=jnp.float32)
-
-    def truth_product(operand, w):
-        # The matrix's value rounded as the program rounds it; its gradient not (straight through).
-        matrix = (w + jax.lax.stop_gradient(w.astype(jnp.bfloat16).astype(w.dtype) - w)).astype(operand.dtype)
-        return jax.lax.ragged_dot(operand, matrix, sizes, preferred_element_type=operand.dtype)
-
-    return fused_product, plain_product, truth_product
-
-
-def _on_a_v5e():
-    """An assumed v5e and a mesh of one of its devices, abstract, which Pallas's TPU lowering reads its
-    target from on any host."""
-    device = AbstractDevice(device_kind=generation.gpu_target("v5e").device_kind, num_cores=1, platform="tpu")
-    mesh = AbstractMesh((1,), ("data",), axis_types=(AxisType.Auto,), abstract_device=device)
-    return generation.assumed("v5e"), jax.sharding.use_abstract_mesh(mesh)
-
-
 NARROW_GRADIENT_CASES = ("norm and bias", "gated prologue", "cast prologue", "broadcast axes",
                          "dense norm and bias")
 """The gradient cases whose cotangents are 16-bit, so each product of their reverse mode multiplies
@@ -803,7 +703,7 @@ def test_a_split_kernel_gradient_holds_check_1(splits):
     tiles = tiling.Tiles(64, 64, 64, 2, 1, splits=splits, family='wgmma')
 
     def split(x, dy):
-        return mosaic_gpu.tgmm(x, dy, sizes, tiles=tiles, out_dtype=jnp.float32, multiprocessors=1,
+        return mosaic_tgmm.tgmm(x, dy, sizes, tiles=tiles, out_dtype=jnp.float32, multiprocessors=1,
                                interpret=grouped_launch.INTERPRETED)
 
     def plain(x, dy, truth=False):
@@ -831,7 +731,7 @@ def test_a_dense_split_kernel_gradient_reads_its_runs_as_loaded_and_holds_check_
         tiles = tiling.Tiles(128, 128, 64, 2, 1, splits=splits, family=family)
 
         def split(x, dy):
-            return mosaic_gpu.tgmm(x, dy, jnp.asarray([ROWS], jnp.int32), tiles=tiles, out_dtype=jnp.float32,
+            return mosaic_tgmm.tgmm(x, dy, jnp.asarray([ROWS], jnp.int32), tiles=tiles, out_dtype=jnp.float32,
                                    multiprocessors=1, interpret=grouped_launch.INTERPRETED, dense=True)
 
         def plain(x, dy, truth=False):
@@ -853,7 +753,7 @@ def test_a_kernel_gradient_its_consumers_feed_holds_check_1(exact_sums):
     tiles = dataclasses.replace(FED, stages=2)
 
     def fed(x, dy):
-        return mosaic_gpu.tgmm(x, dy, jnp.asarray(SIZES), tiles=tiles, out_dtype=jnp.float32,
+        return mosaic_tgmm.tgmm(x, dy, jnp.asarray(SIZES), tiles=tiles, out_dtype=jnp.float32,
                                multiprocessors=1, interpret=grouped_launch.INTERPRETED, exact_sums=exact_sums)
 
     def plain(x, dy):
@@ -885,8 +785,8 @@ def test_a_band_walks_every_tile_once_and_a_grouped_walk_reads_each_row_block_on
     """`resources.band` over Qwen3-30B-A3B's H100 gate forward's facts (132 multiprocessors in pairs, 256-row
     cluster tiles, 128 x 128 tiles): the band is one to every column tile, and the planar snake at it walks
     every output tile once; a dense walk's band is a power of two (its snake's division by another count
-    spilled a 128 x 256 kernel gradient, NS4053-1); a grouped walk's band is every column tile, so each
-    row tile's columns are one band and no band walks a group's rows again (M-EM-68: a narrower band read
+    spilled a 128 x 256 kernel gradient); a grouped walk's band is every column tile, so each
+    row tile's columns are one band and no band walks a group's rows again (a narrower band read
     a grouped product's rows again)."""
     rows = 6
     band = resources.band(132, 256, 128, columns, row_tiles=rows, grouped=grouped, cluster=2)
@@ -990,37 +890,39 @@ def test_a_step_is_priced_at_the_longer_of_its_products_and_its_shared_traffic()
     assert walk.output * pair.block_m * 2 * pair.block_n == 9216 * 2560
 
 
-@pytest.mark.parametrize(("rows", "depth", "width", "alternating", "balanced"), [
-    (8192, 512, 4096, True, False), (8192, 8192, 4096, False, False), (2048, 8192, 2560, False, True)])
-def test_a_hoppers_dense_product_derives_the_schedule_its_walk_prices_least(rows, depth, width, alternating,
-                                                                             balanced):
-    """A GH200's dense product derives its tile by its own walk (`derivation.derived`'s `walk`): two
-    consumers alternating whole tiles (ping-pong) where a shallow product's epilogues, each under the other
-    consumer's products, outweigh their smaller tiles' extra shared traffic, and the cooperative tile, its
-    epilogue after its products, where a deep product's steps dwarf it; a one-wave product the launch
-    balances keeps that tile, its tail's saving priced (`tail.Quote.saved`), not a ping-pong tile filling the
-    multiprocessors its walked last wave leaves idle."""
+@pytest.mark.parametrize("width", [4096 * 7, 4096 * 6])
+def test_an_a100s_deep_input_gradient_keeps_its_balanced_tile(width):
+    """An A100's mma.sync input gradient of a gate and up projection (8,192 rows, 4,096 wide, 24,576 and
+    28,672 deep) derives its balanced 128 x 128 tile by reads a FLOP, not 192 x 64 by its walk's price (row
+    15790: the walk ranks the tiles of a family that takes a ping-pong schedule alone)."""
+    target = generation.gpu_target("NVIDIA A100-SXM4-40GB")
+    spec = functools.partial(jax.ShapeDtypeStruct, dtype=jnp.bfloat16)
+    launch, groups = grouped_matmul.MosaicGmm(), jax.ShapeDtypeStruct((1,), jnp.int32)
+    with generation.assumed(target):
+        call = launch.bind(spec((8192, width)), spec((1, 4096, width)), groups, interpret=False,
+                           out_dtype="bfloat16", trans_rhs=True, dense=True)
+        tile = launch.derived(call, target)
+    assert tile is not None and (tile.block_m, tile.block_n) == (128, 128), tile
+
+
+@pytest.mark.parametrize("depth", [9216, 8192, 4096, 10240])
+def test_a_hoppers_input_gradient_into_2560_columns_takes_two_64_by_160_accumulators_a_consumer(depth):
+    """A GH200's dense input gradient of Qwen3.5-4B's projections (12,288 rows, `depth` deep, into 2,560
+    columns), its matrix lying depth-major, derives 256 x 160 by its walk (row 15790): each consumer two
+    64 x 160 accumulators, a width its blocks stage whole though it is no whole swizzle
+    (`derivation._derived_columns`'s `staged`), its walk pricing less than 128 x 256's; the forward of the
+    same shape, its matrix's blocks swizzled along their width, derives whole swizzles."""
     target = generation.gpu_target("NVIDIA GH200 480GB")
     spec = functools.partial(jax.ShapeDtypeStruct, dtype=jnp.bfloat16)
     launch, groups = grouped_matmul.MosaicGmm(), jax.ShapeDtypeStruct((1,), jnp.int32)
     with generation.assumed(target):
-        call = launch.bind(spec((rows, depth)), spec((1, depth, width)), groups, interpret=False,
-                           out_dtype="bfloat16", trans_rhs=False, dense=True)
-        tile = launch.derived(call, target)
-        assert tile is not None and tile.pingpong == alternating, tile
-        assert launch.balanced(call, tile, target) == balanced, tile
-
-
-def test_a_hoppers_dense_product_of_two_outputs_runs_the_tile_its_walk_priced():
-    """A GH200's dense product storing two outputs through its epilogue (`CASES['dense two outputs']`, bf16
-    and fp32, their staging the launch's `_staged`), its tile ranked by its walk at the tile as formed, the
-    one its legality, its planned resources and its launch read: the tile it runs is one it takes."""
-    target = generation.gpu_target("NVIDIA GH200 480GB")
-    with generation.assumed(target), generation.chosen(grouped_matmul="mosaic"), tuning.seen() as launches:
-        jax.eval_shape(_dew(CASES["dense two outputs"]), *_draw(0)[:7])
-    (observed,) = [each for each in launches if each.arguments.arguments.get("dense")]
-    assert isinstance(observed.op, grouped_matmul.MosaicGmm), observed.op
-    assert observed.op.takes(observed.arguments, observed.config, target), observed.config
+        gradient = launch.bind(spec((12288, depth)), spec((1, 2560, depth)), groups, interpret=False,
+                               out_dtype="bfloat16", trans_rhs=True, dense=True)
+        forward = launch.bind(spec((12288, depth)), spec((1, depth, 2560)), groups, interpret=False,
+                              out_dtype="bfloat16", trans_rhs=False, dense=True)
+        derived, forwards = launch.derived(gradient, target), launch.derived(forward, target)
+    assert (derived.block_m, derived.block_n) == (256, 160), derived
+    assert forwards.block_n % 64 == 0, forwards
 
 
 @pytest.mark.parametrize(("compute", "precision", "outputs", "promoted", "refused"), [
@@ -1044,7 +946,7 @@ def test_a_hoppers_dense_product_of_two_outputs_runs_the_tile_its_walk_priced():
 def test_a_product_declares_its_promotion_and_the_kernels_refusal(compute, precision, outputs, promoted,
                                                                    refused):
     """A precision above the default promotes each depth step's partial where an output is fp32, 16-bit
-    operands at the default precision summing on the tensor cores (M-EM-3), and an FP8 product always
+    operands at the default precision summing on the tensor cores, and an FP8 product always
     (testing.md, FP8 products); the kernels refuse
     fp32 products above the default (they multiply in TF32), a dtype they do not multiply in, and a
     declared dot algorithm whose products are not the operands' whole ones (TF32's, bf16 parts of an fp32
@@ -1052,3 +954,27 @@ def test_a_product_declares_its_promotion_and_the_kernels_refusal(compute, preci
     declared = product.declared(compute, precision, outputs=outputs)
     assert declared.promoted is promoted
     assert (declared.refusal is None) is (refused is None)
+
+
+def test_a_multiwave_cluster_products_last_wave_splits_alike_by_its_own_wave_count():
+    """On an H100's derivation (66 cluster pairs), a dense bf16 product's 128 x 256 cluster launch whose
+    last wave is at most half full splits that wave alike, each tail tile's depth in `pairs // rem` parts
+    (`pricing._split_alike`): Qwen3.5-4B's 2560-wide input gradients, 480 tiles in 7 waves and 18, over 54
+    partitions, its 9216-wide one, 1728 in 26 and 12, over 60, a 128-deep one's two steps over 36 (a part a
+    step at least); a kernel gradient of as many waves takes none no receipt timed, nor does a product a
+    prologue forms, a last wave more than half full or a tile of one step (row 15736)."""
+    tile = tiling.Tiles(128, 256, 64, 4, 8, warpgroups=2, cluster=2, family="wgmma")
+    launch, bf16 = grouped_matmul.MosaicGmm(), functools.partial(jax.ShapeDtypeStruct, dtype=jnp.bfloat16)
+    sizes = jax.ShapeDtypeStruct((1,), jnp.int32)
+    with generation.assumed("sm90"):
+        target = generation.gpu_target()
+        for depth, width, partitions in ((9216, 2560, 54), (2560, 9216, 60), (128, 2560, 36),
+                                         (4096, 4096, None)):
+            ba = launch.bind(bf16((12288, depth)), bf16((1, width, depth)), sizes, out_dtype="bfloat16",
+                             trans_rhs=True, interpret=False, dense=True)
+            plan = launch._tail(ba, tile, target)[1]
+            assert (None if plan is None else plan.partitions) == partitions, (depth, width, plan)
+        assert pricing._split_alike(18, 66, 144, gradient=True, plain=True) is None
+        assert pricing._split_alike(18, 66, 144, gradient=False, plain=False) is None
+        assert pricing._split_alike(34, 66, 144, gradient=False, plain=True) is None
+        assert pricing._split_alike(1, 66, 1, gradient=False, plain=True) is None

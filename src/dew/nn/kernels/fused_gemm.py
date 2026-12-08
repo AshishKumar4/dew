@@ -57,13 +57,19 @@ from dew import _cache, algebra
 from dew.algebra import cost as algebra_cost, program as algebra_program
 from dew.nn import programs
 from dew.nn.derivative_kinds import KernelGlue
-from dew.nn.derivatives import contracted, declared_tangent
+from dew.nn.derivatives import Realization, Statement, bind
 from dew.nn.kernels import gemm, generation, grouped_matmul, launches, targets, tuning, xla_products
 from dew.nn.kernels.generation import Choice
 from dew.nn.kernels.selection import Kernel, KernelRefused, Op, Refusal, analysed, select
 from dew.nn.kernels.templates import base, cost, emission
 from dew.nn.kernels.templates.gemm import pricing, rows_permuted
-from dew.nn.kernels.templates.gemm.hooks import StatedEpilogue, consumer_form, hook_forms
+from dew.nn.kernels.templates.gemm.hooks import (
+    StatedEpilogue,
+    StatedPrologue,
+    consumer_form,
+    hook_forms,
+    prologue_form,
+)
 from dew.nn.kernels.templates.hooks import NO_HOOK, Hook, Side
 from dew.nn.sharding import computed_from
 
@@ -192,7 +198,7 @@ class Analysis:
     (`selection.KernelRefused`); None where nothing named refuses."""
     resident: bool = True
     """Whether the region's launch keeps, with its hooks, the residency the product's own launch takes
-    (`Region.resident`): a pass fuses a neighbour only where it does (KERNEL-TEMPLATES-13)."""
+    (`Region.resident`): a pass fuses a neighbour only where it does."""
 
 
 def analysis(region, *inputs) -> Analysis:
@@ -532,9 +538,39 @@ def _prologue(fusion, gathered: bool = False) -> tuple[jax.Array, dict, Formed |
         return fusion(), {}, None
     base, function, sides, axes, jvp, formed = stage
     # Its stage, from the producer's program the algebra pass rewrote (`_split`), the launch takes as it is
-    # (`tuning.prepared_as`).
-    return base, {'prologue': Hook(tuning.prepared_as(function), tuple(map(Side, sides, axes))),
+    # (`tuning.prepared_as`), stating what it computes (`hooks.prologue_form`), which a receipt keys the
+    # product's formed cell by.
+    stated = StatedPrologue(function, prologue_form(formed.stage, axes))
+    return base, {'prologue': Hook(tuning.prepared_as(stated), tuple(map(Side, sides, axes))),
                   'prologue_jvp': jvp}, formed
+
+
+def stated_epilogue(consumer, values: tuple, acc) -> tuple:
+    """What `consumer(values, acc)` computes as a fused call states its epilogue (`hooks.consumer_form`): its
+    names lifted (`_named`), rewritten and opened (`_rewritten_consumer`), as `_fused` reads a call's, at the
+    shapes and dtypes `values` and `acc` give. The one statement a live call's epilogue and a receipt's
+    declared one (`grouped_cells.Epilogue`) are both keyed by."""
+    named, _ = _named(consumer, values, acc)
+    return consumer_form(_rewritten_consumer(named, values, acc)[2], len(jax.tree.leaves(values)))
+
+
+def stated_prologue(producer, values: tuple) -> tuple:
+    """What `producer(values)` computes as a fused call states the prologue it stages (`hooks.prologue_form`):
+    its stage as `_split` takes it, as `_prologue` reads a call's, at the shapes and dtypes `values` give
+    (traced abstractly, `jax.eval_shape`). The one statement a live call's prologue and a receipt's declared
+    one (`grouped_cells.Prologue`) are both keyed by; a producer the kernels stage none of raises."""
+    leaves, treedef = jax.tree.flatten(values)
+    stated = []
+
+    def staged(*leaves):
+        split = _split(producer, jax.tree.unflatten(treedef, list(leaves)))
+        if isinstance(split, Refusal):
+            raise ValueError(f"{producer} stages no prologue: {split}")
+        _, _, _, axes, _, formed = split
+        stated.append(prologue_form(formed.stage, axes))
+
+    jax.eval_shape(staged, *leaves)
+    return stated[0]
 
 
 def _rewritten_consumer(consumer, values, acc) -> tuple[Callable, Callable, jax_core.Jaxpr]:
@@ -547,7 +583,7 @@ def _rewritten_consumer(consumer, values, acc) -> tuple[Callable, Callable, jax_
     epilogue runs on each tile (`_tiled`, pulled at the whole product), as the producer's stage is (`_split`).
     That flat program is also the one whose work a launch prices (`Region.consumers`, a fused multiply-add
     across a call one) and whose form its epilogue states (`hooks.consumer_form`), returned third: never
-    traced again (train 1526's review F2) nor opened twice (train 1536's review F4)."""
+    traced again nor opened twice."""
 
     closed, shapes = jax.make_jaxpr(algebra.rewritten(consumer), return_shape=True)(values, acc)
     structure = jax.tree.structure(shapes)
@@ -556,7 +592,7 @@ def _rewritten_consumer(consumer, values, acc) -> tuple[Callable, Callable, jax_
         return jax.tree.unflatten(structure, jax_core.jaxpr_as_fun(closed)(*jax.tree.leaves((values, acc))))
 
     # Its calls opened once (`programs.flattened`): the program its epilogue evaluates and its launch prices
-    # (train 1536's review F4: a second opener of its own walked the same calls again).
+    # (a second opener of its own walked the same calls again).
     flat = programs.flattened(closed.jaxpr)[0]
 
     def inlined(values, acc):
@@ -568,19 +604,17 @@ def _rewritten_consumer(consumer, values, acc) -> tuple[Callable, Callable, jax_
 def _declared(tiled, written, treedef, out_treedef, whole: jax.ShapeDtypeStruct):
     """The epilogue a launch applies: `tiled` (`_tiled`, the consumer's arithmetic with each call read
     through to its body, which the fuser tiles) on a kernel's tiles and on XLA's whole arrays alike, its
-    derivative the consumer's as written (`written`, each call kept): a marked span's declared tangent, Dew's
-    one logistic's in a gated product, where the arithmetic's own derivative is no number past exp's overflow
-    (a gated product's gate and rows gradients not finite at 1.6% of a draw's entries). The launch's glue
-    (`gemm`'s `KernelGlue`) as the prologue's derivative is (`gemm._prologued`)."""
+    derivative the consumer's as written (`written`, each call kept), bound as its meaning
+    (`derivatives.bind`): a marked span's declared tangent, Dew's one logistic's in a gated product, where the
+    arithmetic's own derivative is no number past exp's overflow (a gated product's gate and rows gradients
+    not finite at some of a draw's entries). The launch's glue (`gemm`'s `KernelGlue`) as the prologue's
+    derivative is (`gemm._prologued`)."""
     def as_written(acc, *tiles):
         outs = jax.tree.leaves(written(jax.tree.unflatten(treedef, list(tiles)), acc.astype(whole.dtype)))
         return tuple(outs) if out_treedef.num_leaves > 1 else outs[0]
 
-    def tangent(primals, tangents):
-        return jax.jvp(as_written, primals, tangents)
-
-    return contracted("test_a_fused_gemm_epilogue_holds_every_order")(
-        declared_tangent(KernelGlue(), tiled, tangent))
+    return bind(Statement("test_a_fused_gemm_epilogue_holds_every_order", meaning=as_written),
+                Realization(tiled, kind=KernelGlue()))
 
 
 def _named(consumer, values, acc):
@@ -632,17 +666,17 @@ def _split(producer, values):
     closed = jax.make_jaxpr(functools.partial(_inlined, source))(*leaves)
     jaxpr = closed.jaxpr
     [out] = jaxpr.outvars
-    shape = tuple(getattr(out.aval, 'shape', ()))
+    shape = programs.shape_of(out)
     if len(shape) != 2 or not isinstance(out, jax_core.Var) or not jaxpr.eqns:
         return Refusal('no_producer', "the operand is an array as given")
     stage, inputs = _tile_stage(jaxpr, out, shape)
-    full = [var for var in inputs if _shape(var) == shape and var in jaxpr.invars]
+    full = [var for var in inputs if programs.shape_of(var) == shape and var in jaxpr.invars]
     if not full:
         return Refusal('no_base', "the operand's every element is computed, none loaded")
     base = full[0]
-    if _dtype(base) != _dtype(out):
-        return Refusal('dtype_changes', f"the producer turns its {_dtype(base)} base into "
-                                                   f"{_dtype(out)}, which the kernels would multiply in")
+    if (stored := programs.dtype_of(base)) != (made := programs.dtype_of(out)):
+        return Refusal('dtype_changes', f"the producer turns its {stored} base into {made}, which the "
+                                        "kernels would multiply in")
     sides = [var for var in inputs if var is not base]
     given = {var: index for index, var in enumerate(jaxpr.invars)}
     read = {given[var] for var in (base, *sides) if var in given}
@@ -763,16 +797,6 @@ def _evaluated(program, consts, args):
     return [read(var) for var in program.outvars]
 
 
-def _shape(var) -> tuple:
-    """A jaxpr variable's shape (an abstract array's)."""
-    return tuple(getattr(var.aval, 'shape', ()))
-
-
-def _dtype(var):
-    """A jaxpr variable's dtype (an abstract array's)."""
-    return getattr(var.aval, 'dtype', None)
-
-
 def _staged(closed, *arrays):
     """The producer's kernel stage evaluated on whole arrays or on tiles (under `pull_block_spec`), a
     recorded cast along manual axes the value as it is on tiles (`_evaluated`)."""
@@ -809,7 +833,7 @@ def _tile_stage(jaxpr, out, shape: tuple) -> tuple[list, list]:
             return
         seen.add(var)
         eqn = producers.get(var)
-        if eqn is None or _shape(var) != shape:
+        if eqn is None or programs.shape_of(var) != shape:
             chain = None if eqn is None else viewed(var)
             if chain:
                 visit(chain[0].invars[0])
@@ -870,7 +894,7 @@ def _prologue_tile(whole, types: tuple, axes: tuple, tile, *side_tiles):
     """The producer's kernel stage on one loaded tile of its base and its side arrays' tiles beside it,
     each side tile given back the dimensions of one the template squeezed (`_split`), by a broadcast:
     Mosaic GPU's layout inference finds a layout for a broadcast's dimension of one, and none for a
-    reshape's (FUSEDNORM-h100). Its block spec pulled at the tile, read as `_on_tiles` reads it."""
+    reshape's. Its block spec pulled at the tile, read as `_on_tiles` reads it."""
     shaped = [jax.lax.broadcast_in_dim(
         side, tuple(1 if axis is None else tile.shape[PROLOGUE_AXES.index(axis)] for axis in side_axes),
         tuple(index for index, axis in enumerate(side_axes) if axis is not None))
@@ -1024,7 +1048,7 @@ def hooked_resident(hooked: Sequence[tuple[base.Call, str]],
     """Whether a product's Mosaic launch with its hooks keeps the residency the same launch takes without
     them, each the last call `grouped_matmul.weighed` collected, `unhooked`'s weighed only where
     `hooked`'s is a Mosaic launch (kernel-templates §4: a neighbour joins the kernel where the kernel with
-    it still holds its residency and stays spill-free; KERNEL-TEMPLATES-13, row 9032): the programs a
+    it still holds its residency and stays spill-free; row 9032): the programs a
     multiprocessor of the tile it derives (`Template.derived`, its plan's: the residency
     `mosaic.Family.kernel` launches at, its registers within the family's budget) at least those of the
     tile it derives for the product unhooked, whatever launch that call selects. A hooked launch that

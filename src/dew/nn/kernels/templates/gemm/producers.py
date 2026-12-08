@@ -28,11 +28,11 @@ def started(op, ba, config: tiling.Tiles, target=None) -> tiling.Tiles:
     """`config` with its producer at its ladder's top (`_top`) where it states no registers of its own yet and
     its consumers hold their accumulators in tensor memory (`mosaic.Issuer.tensor_columns`), so its first
     compile is its last: at setmaxnreg's least each of a B200's gathered launches spilled, its issue loop
-    holding each step's row indices (row 6783: the input gradient had held at a constant 40, the kernel
-    gradients spilled there, the tokens' 80 bytes), and at the top none did, its consumers' registers no
+    holding each step's row indices (row 6783: the input gradient had held at a constant, the kernel
+    gradients spilled there), and at the top none did, its consumers' registers no
     accumulator's. Where the consumers hold theirs in registers (a warpgroup MMA's) a raise takes registers
     they hold, and the producer starts at the least: an H100's gathered kernel gradient at its entry share
-    left its consumers 168 registers, which spilled, and certified at its sixth compile (train 952 F2)."""
+    left its consumers too few registers, which spilled, and certified only after several compiles."""
     target = op.launch_target() if target is None else target
     with generation.as_target(target):
         top = _top(op, ba, config, target)
