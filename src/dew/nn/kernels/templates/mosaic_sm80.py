@@ -1273,6 +1273,43 @@ def _staged_for_adds(value: jax.Array, smem, interpret: bool) -> None:
         plgpu.store(smem, value.astype(smem.dtype), optimized=False, unsafe_no_auto_barrier=True)
 
 
+@dataclasses.dataclass(frozen=True)
+class WarpSynced:
+    """A warp's lanes past their shared-memory reads and writes before any goes on (`bar.warp.sync`),
+    inlined: the rows a warp staged and rereads itself (`_reread_band`), which no other warp touches."""
+
+    def __call__(self, ctx) -> None:
+        del ctx
+        mgpu_utils.warp_barrier()
+
+
+def _band(m_warps: int) -> tuple[int, int]:
+    """The tile an accumulator at `m_warps` warps along its rows (`plgpu.Layout.MMA_ACC`) lays one 16 x 8 tile
+    of a warp's each: `m_warps * 16` rows by `4 // m_warps * 8` columns, every warp's own rows and columns."""
+    return m_warps * 16, 4 // m_warps * 8
+
+
+def _band_layout(m_warps: int) -> plgpu_core.SomeLayout:
+    """A band (`_band`) reread from an `ADDED_TILE` staging, each warp its own 16 x 8 tile, as the accumulator
+    lays its warps, 4 rows by 8 floats at a time a float a lane: the bytes `_added_layout` reads a warp, its
+    add 4 whole sectors. A warp dimension of one is none (Mosaic GPU's canonical layout)."""
+    warps = tuple(dim for dim, count in ((-7, m_warps), (-6, 4 // m_warps)) if count > 1)
+    return plgpu.Layout.TILED(mgpu_fragments.Tiling((_band(m_warps), (16, 8), (4, 8), (1,))),
+                              warp_dims=warps, lane_dims=(-3, -2), vector_dim=-1)
+
+
+def _reread_band(chunk, place, m_warps, index, carry):
+    """`CpAsync.added`'s `index`-th band of a staged `chunk`, each warp its own tile (`_band_layout`), added
+    into `place`'s, a `lax.fori_loop` body."""
+    height, width = _band(m_warps)
+    across = chunk.shape[1] // width
+    rows = pl.ds(pl.multiple_of(index // across * height, height), height)
+    columns = pl.ds(pl.multiple_of(index % across * width, width), width)
+    reread = plgpu.load(chunk.at[rows, columns], layout=_band_layout(m_warps), optimized=False)
+    _added_into(place.at[rows, columns], reread)
+    return carry
+
+
 def _reread_added(chunk, place, block, carry):
     """`CpAsync.added`'s `block`-th `ADDED_ROWS` rows of a staged `chunk` reread a warp's 4 whole sectors
     (`_added_layout`) and added into `place`'s, a `lax.fori_loop` body."""
@@ -1290,6 +1327,10 @@ class CpAsync(mosaic.Family[Pipeline, Streams, jax.Array]):
     slot is read and before it is refilled: FlashAttention 2's eight warps over one shared tile), its
     accumulators in the walk's carry (a register home), its output stored through registers. A
     family whose issuer half an issuer composed with it gives (`Mma`)."""
+
+    m_warps: int
+    """The warps its accumulator lays along its rows (its issuer's, `MmaIssuer`): each warp's own tiles of a
+    staged add's bands (`_band`), which it rereads itself."""
 
     walks_scoped = True  # `_streamed` allocates each walk's slots in its own scope
 
@@ -1683,9 +1724,30 @@ class CpAsync(mosaic.Family[Pipeline, Streams, jax.Array]):
         if not _stages_adds(staging, value):
             _added_into(view, value)
             return
-        for piece, place in stores.chunked(value, view, staging):
+        # From a tiled staging of whole bands, each warp rereads the rows and columns it staged (its
+        # accumulator's: the value held in it), its lanes past each other at a warp barrier and no warpgroup
+        # barrier; else every thread's staged before any reads another's at the warpgroup's.
+        m_warps = self.m_warps
+        height, width = _band(m_warps)
+        banded = (_tiled(staging) and value.shape[0] % height == 0
+                  and min(staging.shape[1], value.shape[1]) % width == 0)
+        if banded:
+            value = plgpu.layout_cast(value, plgpu.Layout.MMA_ACC(jnp.float32, m_warps=m_warps))
+        chunks = stores.chunked(value, view, staging)
+        for at, (piece, place) in enumerate(chunks):
             chunk = staging.at[:, pl.ds(0, piece.shape[1])]
             _staged_for_adds(piece, chunk, interpret=False)
+            if banded:
+                plgpu.inline_mgpu()(WarpSynced())()
+                steps = piece.shape[0] // height * (piece.shape[1] // width)
+                lax.fori_loop(0, steps, functools.partial(_reread_band, chunk, place, m_warps), 0)
+                # The next chunk the same warp's rows; past the last, the staging is anyone's again (a later
+                # add of another width or layout), so every warp's rereads are done at the warpgroup's.
+                if at + 1 < len(chunks):
+                    plgpu.inline_mgpu()(WarpSynced())()
+                else:
+                    mosaic.synced(interpret=False)
+                continue
             # Every thread's fragment staged before any reads another's, and every read done before the
             # next chunk overwrites the staging.
             mosaic.synced(interpret=False)
