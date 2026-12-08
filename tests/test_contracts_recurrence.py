@@ -304,8 +304,8 @@ its interpreted kernels evaluated."""
 EDGES_BEYOND = [edge for edge in EDGES if edge != "normal"]
 """The edges whose cells measure no draws (`contract_support.assert_drawn_contract`): the normal domain's,
 which check 1 measures, are cells of their own, their declared seeds sharded across CI's map tasks
-(`check1_shards`): sized each run, a normal case took 382 to 720 s (rows 8414, 8488, 8525, 8552, 8553,
-8558); each of their sites sizes 8 (a qualification run at f05f038f8, jsf-qual6)."""
+(`check1_shards`): sized each run, a normal case exceeds a task's budget (rows 8414, 8488, 8525, 8552,
+8553, 8558); each of their sites sizes 8 (DEW_CHECK1_QUALIFY)."""
 
 
 @pytest.mark.parametrize("taken", list(ORDER_SETS))

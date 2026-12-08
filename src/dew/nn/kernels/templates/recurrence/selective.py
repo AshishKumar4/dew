@@ -107,10 +107,9 @@ class Scan:
         a port held to its upstream, never asked for a precision its upstream lacks). A forked call has no
         upstream form and is held to the portable scan, whose decay is XLA's expf: its launches compile
         without, so Mosaic GPU lowers each decay to libdevice's expf (`ex2.approx` of a reduced argument, its
-        integer part an exact power of two), where the whole argument's put its fp32 gradients well past the
-        portable scan's distance from float64 on a GH200 and an A100, libdevice's on par. Taken at every call,
-        libdevice's decays cost a step's time for precision mamba_ssm does not have (kernel-templates.md's
-        Mamba1 precision, row 14282)."""
+        integer part an exact power of two), where the whole argument's loses the portable scan's precision.
+        Taken at every call, libdevice's decays would cost a step's time for precision mamba_ssm does not have
+        (kernel-templates.md's Mamba1 precision, row 14282)."""
         return not self.forked
 
     @property
@@ -134,9 +133,8 @@ def _down(i):
 
 UNROLLED = 8
 """The tokens a chunk's loop takes a turn: each token's step has too little independent work to hide its
-latencies alone. Forward at chunk 32, 16 states, against mamba_ssm's selective_scan_fn (8x2048x5120,
-2x4096x8192): on an H100 and an A100 eight tokens a turn ran ahead of it and of the rolled loop; 2 and 16
-tokens a turn took longer, and the whole chunk longer still."""
+latencies alone, and fewer or more a turn, or the whole chunk, lose more to their loop or registers than
+they hide."""
 
 
 PARAMETER_ROWS = 8
@@ -145,10 +143,9 @@ PARAMETER_ROWS = 8
 
 STAGED = jnp.dtype(jnp.float32)
 """The dtype the forward stages `B` and `C` in, whatever the call's, XLA widening them once before the
-launch: every thread reads each token's states of both, which in bf16 each of a program's 128 threads widened
-alike, a large share of an A100's instructions a token and state (its SASS's shifts and byte permutes),
-where fp32 doubles their bytes, a hundredth of `x`'s and `dt`'s: Mamba-2.8B's forward and its training step
-faster on an A100 and a GH200 at a few more registers and shared bytes (row 14282)."""
+launch: every thread reads each token's states of both, which in bf16 each of a program's threads would
+widen alike, a share of its instructions a token and state, where fp32 doubles bytes small beside `x`'s and
+`dt`'s (row 14282)."""
 
 
 def forward_scratch(states: int, *, rates: bool = False) -> tuple:
@@ -402,8 +399,7 @@ def forward_programs(positions: int, target: targets.GpuTarget, *, packed: bool 
 REPAIRED = 64
 """The channels a repair program of the split forward checks the flags of (`blocked_forward`): a flagged
 channel walked again whole, the rest its byte flags read alone, so an ordinary call's repair launch is a
-grid this many times smaller than the forward's (a program a channel took 11 us on a GH200 and 20 us on an
-A100 at Mamba-2.8B's B1/T2048 with no flag set, REC-P0-M1-leading-*-74b3d4eb)."""
+grid this many times smaller than the forward's, not a program a channel."""
 
 
 def _odd_sum(a, b):
@@ -654,8 +650,8 @@ def blocked_forward(x, dt, b, c, parameters, state, resets, scan: Scan, ranges=N
 PARTIALS = 32
 """The buffers B's and C's gradients are added into across the channels, a channel's its index modulo
 them, then summed (XLA's reduction): each buffer adds a 32nd of the channels in turn, where one buffer's
-sequential adds put B's gradient 1.95 times the portable scan's distance from float64 with a document
-starting at every chunk (the interpreted regime test); the adds a buffer takes fewer, as contended."""
+sequential adds lose B's gradient the portable scan's precision; the adds a buffer takes fewer, as
+contended."""
 
 
 BACKWARD_CARRIED = ("dx", "ddt", "x", "dt", "dy")
@@ -671,9 +667,8 @@ BACKWARD_FORKED = ("firsts", "cut", "entered", "lasts", "isolated", "products", 
 """The token vectors a forked call's state turn reads beside `BACKWARD_STATE` (`DocumentsBack.scans`), each
 counted for the whole turn: calibrated headroom, not seven live together (`entered` dies at the forward
 selection, `lasts` at the suffix scan, `isolated` and `products` at their stores before `injected` is
-read). Uncounted, an H100's forked backward at its plan spilled 288 bytes a thread and an A100's at 16
-tokens and two programs 1,200; so counted, an H100's none and an A100's 8 at 8 tokens and two programs
-(row 12905: its scan phases apart, or the A100's measured need)."""
+read). Uncounted, the forked backward spills at its plan (row 12905: its scan phases apart, or a device's
+measured need)."""
 
 BACKWARD_SCALARS = {"addresses": 20, "block scan": 8, "state loop": 12}
 """The registers a backward thread holds apart from its token vectors and a thread's control
@@ -698,8 +693,8 @@ leaves, the step's and the rate's in the launch, C's in XLA (row 15880: a state 
 cotangent of 128 overflowed `g h'` before its rate of `2^-7`, and four such terms before four of the
 opposite sign cancelled them, to NaN where the gradient is 0). The cotangents walk unscaled, so dx's, B's,
 the final state's and the given slots' gradients are the unscaled walk's (carried at the scale instead, a
-cotangent decaying back from the last token fell to the subnormals 32 binades early and took the rate's
-gradient over a deep decay past the portable scan's). A state below `2^-94` is subnormal at the scale, and
+cotangent decaying back from the last token falls to the subnormals 32 binades early). A state below
+`2^-94` is subnormal at the scale, and
 a term whose scaled product falls below fp32's least normal rounds as one, the fast form's least-normal
 edge."""
 
@@ -713,11 +708,10 @@ def dx_sum_scale(states: int) -> float:
     `2^127` terms overflowed to `inf` and a `2^-24` term past a cancelling pair rounded away (row 15850);
     summed from the skip at no headroom, a `2^127` skip and a `2^127` term reached `inf` before a `-2^127`
     one cancelled them (row 15860). A state's term takes the headroom on the larger of its factors
-    (`algebra.selective_adjoint`'s `dx_scale`), so the walk holds no step vector of its own: lifting a
-    subnormal step's terms into the normal range held a lifted step and its inverse across the loop, which
-    spilled an A100's backward at 8 tokens and three programs and stepped it to two programs of 16 (row
-    15543). A term within the headroom's binades of fp32's least normal rounds as a subnormal, the fast
-    form's finite imprecision at that edge, which the accurate forms' sums hold (kernel-templates.md §0)."""
+    (`algebra.selective_adjoint`'s `dx_scale`), so the walk holds no step vector of its own (a lifted step
+    and its inverse held across the loop spill, row 15543). A term within the headroom's binades of fp32's
+    least normal rounds as a subnormal, the fast form's finite imprecision at that edge, which the accurate
+    forms' sums hold (kernel-templates.md §0)."""
     return 2.0 ** -states.bit_length()
 
 
@@ -751,10 +745,8 @@ def backward_plans(target: targets.GpuTarget, *, forked: bool = False) -> list[t
     """The backward's plans (`backward_fits`), fastest first: of the token counts whose registers a thread
     holds, the dependent steps a token, its own two and its block's scans' `2 * SCAN_STEPS` shared by the
     thread's tokens, across the programs a multiprocessor holds at once, ties to more programs (a family
-    whose threads issue their own steps hides their latency by resident warps first, `resources.hidden`).
-    On an H100 the derived 8 tokens at three programs took Mamba-1's bf16 training step at 8x2048x5120
-    fastest, 16 at two close behind, 4 at four further, and fewer programs than the registers hold longer at
-    each: ptxas filled the registers a cap left it, and the step slowed."""
+    whose threads issue their own steps hides their latency by resident warps first, `resources.hidden`),
+    not fewer programs than the registers hold, whose cap ptxas fills to no gain."""
     def steps(fit):
         positions, programs = fit
         return (2 * positions + 2 * SCAN_STEPS) / (positions * programs), -programs
@@ -1008,7 +1000,7 @@ def _added(ref, value, *, layout, staged, plain: bool) -> None:
     mamba_ssm's, and a declared contract (row 4448). A run asking its reductions ordered
     (`--xla_gpu_deterministic_ops`, `deterministic_ops_requested`) takes the fixed order instead: a program
     owns a buffer and walks the channels it holds in their order, adding plainly, every run's bits the same,
-    at about twice the step on an A100 (summed in shared memory instead, slower still)."""
+    at a slower step (summed in shared memory instead, slower still)."""
     if plain:
         held = plgpu.load(ref, layout=layout, optimized=False).astype(jnp.float32)
         plgpu.store(ref, held + value, optimized=False)
@@ -1466,17 +1458,11 @@ _scan = derivatives.bind(
 def splits(dtype, target: targets.GpuTarget, *, forked: bool, training: bool) -> bool:
     """Whether the call may take the split float2 forward over token blocks (`blocked_forward` under the fast
     forms) and its blocked backward, which it takes where it prices below the channel walk
-    (`Selective._split`): an unforked bf16 forward on the GPUs whose timing qualified it, Mamba-2.8B at T2048
-    against mamba_ssm (REC-P0-M1-default-{gh200,a100}-6b9a913b): on a GH200 at one row forward
-    0.1597 ms against 0.1805 and training 0.8852 against 0.9844 (the channel walk 0.4111 and 1.1377), at
-    eight 1.1361 against 1.3915 and 7.8342 against 7.0938 (1.417 and 7.7908); on an A100 at one row
-    0.3356 against 0.3753 and 1.9074 against 1.8037 (0.7439 and 2.3585), at eight 2.4182 against 2.9441
-    (2.645) forward, where its training's 17.3767 against 12.9722 lost to the channel walk's 16.156, which
-    that call keeps; its compiled temporaries are the smaller at every cell. Training keeps the channel walk:
-    an A100's single row trailed mamba_ssm by 1.057 and a GH200's eight rows by 1.104 (beside the walk's
-    7.7908), more than 5% behind, and a GH200's single row has no matched peak: a form becomes a call's
-    default only within 5% of its reference, a gap past that qualified by a whole step's A/B of its time
-    and peak first."""
+    (`Selective._split`): an unforked bf16 forward on the GPUs whose timing against mamba_ssm qualified it
+    (Mamba-2.8B at T2048 on a GH200 and an A100, its compiled temporaries the smaller). Training keeps the
+    channel walk, whose split form trailed mamba_ssm past 5% on some cells and lacked a matched peak on
+    others: a form becomes a call's default only within 5% of its reference, a gap past that qualified by a
+    whole step's A/B of its time and peak first."""
     if forked or training or generation.numerics().forms != 'fast' or jnp.dtype(dtype) != jnp.bfloat16:
         return False
     return target.generation in ('sm80', 'sm90')
@@ -1532,15 +1518,11 @@ class Selective(base.Template[Tiles]):
     def derived(self, ba: tokamax.BoundArguments, target: targets.GpuTarget) -> Tiles | None:
         """The call's config on `target`: the backward's tokens a thread and residency, its register model's
         fastest plan a compile has not found spilling (`backward_plans`, `report.refused_at`; None where none
-        holds): stepped down to half its tokens, an A100's Mamba-1 2.8B training ran 4 tokens at four
-        programs, its model's third, where 16 at two, its second, compiles spill-free at 255 registers past 8
-        at three's spill; and the forward's chunk, from
+        holds), stepped down by its plans' order, not halved; and the forward's chunk, from
         `CHUNK` the longest whose ring a block's shared memory holds (`staged_bytes`), up to a warpgroup's
         tokens (a chunk dividing every backward block), dividing the call's tokens padded to `CHUNK`'s (a
         longer chunk walks no more padding), on a family that hides latency by its resident warps as many of
-        the forward's programs a multiprocessor as the chunk before it (`_held_enough`): on an H100 Mamba-1's
-        bf16 forward and training step at 8x2048x5120 ran fastest at 64 and 128 tokens a chunk, slowest at 16;
-        on an A100 its forward at 32 ran ahead of 64."""
+        the forward's programs a multiprocessor as the chunk before it (`_held_enough`)."""
         facts, forked = self._facts(ba, target), ba.arguments.get("forked") is not None
         plans = backward_plans(facts, forked=forked)
         chunk, length = CHUNK, self._length(ba)
@@ -1555,7 +1537,7 @@ class Selective(base.Template[Tiles]):
         split = self._split(ba, facts, Tiles(chunk, *plans[0]), training=self.pulled)
         for positions, resident in plans:
             # A plan whose split blocks lower nowhere walks its channels (`SplitBlocks.lowers`, which `legal`
-            # refuses): taken split, a short ragged call's sole config was refused and no kernel ran it.
+            # refuses), not a refused sole config no kernel runs.
             blocked = split and split_blocks(self._length(ba), positions, affine=True).lowers
             tiles = Tiles(chunk, positions, resident, blocked=blocked, affine=blocked)
             spilled = report.refused_at(self, ba, tiles, target)
@@ -1568,10 +1550,8 @@ class Selective(base.Template[Tiles]):
     def neighbours(self, ba: tokamax.BoundArguments, config: Tiles) -> list[Tiles]:
         """The configs the opt-in tuner times beside the derived `config` (`variants`, which keeps the legal
         ones): the backward at every other token count a thread's registers hold, each at its own residency
-        (`backward_programs`), and the derived tokens at one program a multiprocessor fewer, as an H100's
-        sweep timed them (8 tokens at three programs fastest, 16 at two close behind, 8 at two well behind);
-        and the forward's chunk halved and doubled. An A100 ran 4 tokens at four programs at low occupancy,
-        its backward behind mamba_ssm's."""
+        (`backward_programs`), and the derived tokens at one program a multiprocessor fewer; and the
+        forward's chunk halved and doubled."""
         facts = self._facts(ba, self.launch_target())
         forked = ba.arguments.get("forked") is not None
         stepped = [Tiles(config.chunk, positions, programs)
@@ -1590,8 +1570,7 @@ class Selective(base.Template[Tiles]):
         channel walk on `target` (`_forward_seconds`, the walk at its derived tiles `walked`). The walk's
         programs are a row's blocks of channels, a token at a time, which underfill a GPU at few rows; the
         split's are a row's every channel, its float2 work the larger, which outweighs a walk that fills the
-        GPU: an A100's Mamba-2.8B forward at B8/T2048 ran slower split than walked (split at every row, row
-        15760), at B1 faster."""
+        GPU (row 15760)."""
         if not splits(ba.arguments["x"].dtype, target, forked=ba.arguments.get("forked") is not None,
                       training=training):
             return False
@@ -1735,9 +1714,8 @@ class Selective(base.Template[Tiles]):
         """Whether the forward's chunk may double past `chunk`: on a family whose consumers issue their own
         loads and synchronous products (mma.sync, no producer warpgroup), which hide their latency by resident
         warps (`resources.hidden`), only where a multiprocessor holds as many of its programs at twice the
-        chunk (an A100's Mamba-2.8B forward at B8/T2048 ran faster at 32 tokens, three programs, than at 64,
-        one); a family with a producer holds its loads in flight in its ring (a GH200's ran faster at 64, one
-        program, than at 32, three)."""
+        chunk; a family with a producer holds its loads in flight in its ring, where a longer chunk is the
+        gain."""
         from dew.nn.kernels.templates import bundles
 
         family = bundles.of(self._facts(ba, target).generation, ba.arguments["x"].dtype)
