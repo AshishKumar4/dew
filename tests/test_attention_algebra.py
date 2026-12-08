@@ -780,10 +780,9 @@ def test_backward_hoisted_row_stats_preserve_subnormals_and_leave_no_kernel_floa
 
 
 def test_walked_launches_keeps_below_reach_rows_folded_per_row():
-    """When one query row passes `FOLD_REACH` in a non-in-place `walked_launches` forward (Mosaic plain,
-    Mosaic `Kept.SPLIT`, Mosaic `scaled_forward` `into_raw` with `in_place=False`, Mosaic `splits > 1`, and
-    Triton `Kept.OUTPUT`), only that row takes the natural rewalk; every below-reach row keeps its exact
-    folded bits in both output and residuals (row 14087)."""
+    """When one query row passes `FOLD_REACH` in `walked_launches` forwards (Mosaic plain, `Kept.SPLIT`,
+    `scaled_forward` `into_raw`, `splits > 1`, and Triton `Kept.OUTPUT`), only that row takes the natural
+    rewalk; every below-reach row keeps its exact folded bits in both output and residuals (row 14087)."""
     from dew.nn.kernels import generation, tuning
     from dew.nn.kernels.templates import attention_mosaic, attention_triton
 

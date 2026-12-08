@@ -83,7 +83,6 @@ from dew.nn.kernels.templates.attention_mosaic_program import (
     _spans_of,
     _width,
     bundle_of,
-    entrywise_hook,
     forward_block_plan,
     head_first,
     head_flat,
@@ -386,7 +385,7 @@ def relays(family: mosaic.Family, tiles: Tiles, *, peaks: bool = False) -> bool:
 
 
 def _output_spec(hooks: Hooks) -> tuple | None:
-    """`(hook, kinds, dtypes)` for `forward_block_plan` / `entrywise_hook`, None when unhooked."""
+    """`(hook, kinds, dtypes)` for `forward_block_plan`, None when unhooked."""
     if hooks.output.fn is None:
         return None
     return (hooks.output.fn, kinds_of(hooks.output.sides),
@@ -394,23 +393,12 @@ def _output_spec(hooks: Hooks) -> tuple | None:
 
 
 def _plain_walk(query: jax.Array, key: jax.Array, value: jax.Array, spans: KeySpans, hooks: Hooks, *,
-                masked: bool = False, **walk):
+                masked: bool = False, in_place: bool = False, **walk):
     """Return `(spec, launch, finished, in_place, select)` for an inference forward walk (`_inference_walk`),
     the one owner of the `in_place` rewalk rule shared by `_fwd` and `_main_launch` (row 10677)."""
     if masked and hooks.output.fn is not None:
         raise ValueError("a masked walk rewalks in place, which an output hook formed past its launch does "
                          "not take")
-    # A family that takes no masked rewalk in place (`Issuer.rewalks`: tcgen05's rows) rewalks in the guard's
-    # branch, its plain launch's maxima the guard's (`algebra.walked_launches`).
-    family = bundle_of(walk["tiles"], query.dtype)
-    # A value of the keys' columns rewalks in the guard's branch: its launch reads no value array in place.
-    mode = walk["tiles"].mode
-    output = _output_spec(hooks) if mode is None else None
-    tile = (walk["tiles"].block_q, _width(value.shape[-1], family, query.dtype))
-    pointwise = (output is not None and entrywise_hook(output[0], output[1], output[2], tile) is not None)
-    in_place = (mode[1] if mode is not None else rewalks_in_place(
-        family, query, value, masked=masked, has_output_mod=hooks.output.fn is not None,
-        in_key=bool(walk.get("in_key")), pointwise_output=pointwise, tiles=walk["tiles"]))
     spec, launch, finished, select = _inference_walk(query, key, value, spans, hooks, masked=masked,
                                                      flagged=in_place, **walk)
     return spec, launch, finished, in_place, select
@@ -486,6 +474,9 @@ def scales_into(scaled_op, scaled_config: Tiles, query, key, value, spans: KeySp
                       scales=scales, scaled=True)
     if not plan.admits_in_place(scaled_config, hooks, scaled_op.out_dtype):
         return False
+    if plan.spec.reaches and not scaled_op.rewalks_in_place(scaled_family, scaled_config, query, value,
+                                                            target):
+        return False
     batch = query.shape[0] // scaled_op.parts
     expected = plan.raw_types(scaled_family, batch, query.shape[2], scaled_op.out_dtype or query.dtype,
                               rows=rows)
@@ -528,9 +519,11 @@ def scaled_forward(scaled_op, scaled_ba, arguments: tuple, *, residuals: Kept, i
 def rewalks_in_place(family: mosaic.Family, query, value, *, tiles: Tiles, masked: bool = False,
                      has_output_mod: bool = False, in_key: bool = False,
                      target: targets.GpuTarget | None = None,
-                     pointwise_output: bool = False) -> bool:
+                     pointwise_output: bool = False, scaled: bool = False) -> bool:
     """Whether an inference forward walk's natural rewalk runs in place (`masked=True`, rows 10677, 11852):
-    shared by `_plain_walk` and `MosaicForward._relaunched` so emission and register planning agree."""
+    owned by `MosaicForward.rewalks_in_place` so emission, `scales_into`, and register planning agree.
+    A scaled launch (`scaled`) rewalks in place whenever structurally legal so device-active `scales_into`
+    never allocates a second output buffer or runs an outer select when inactive (row 15938)."""
     if not family.rewalks or in_key:
         return False
     dvp = _width(value.shape[-1], family, query.dtype)
@@ -540,6 +533,8 @@ def rewalks_in_place(family: mosaic.Family, query, value, *, tiles: Tiles, maske
         return True
     if has_output_mod and not pointwise_output:
         return False
+    if scaled:
+        return True
     gpu = generation.gpu_target() if target is None else target
     if gpu.memory_rate is None or gpu.launch_seconds is None:
         return False

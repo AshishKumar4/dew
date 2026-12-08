@@ -766,8 +766,9 @@ def walked_launches[O, F](spec: Forward, launch: Launch[O, F], *,
     per-row rewalk flags). Where `Forward.reaches` holds and any row passes `FOLD_REACH`, the call walks
     again in `unfolded(spec)`, keeping below-reach rows' folded results via `in_place` masking or `select`
     (row 14087). With `into` and a device `active` predicate (row 15740), Pass 1 writes into `into` when
-    `active != 0` and Pass 2 rewalks under `active` (masked into `into` when `in_place`, else unmasked
-    selected per row). Elsewhere the rare walk runs via `once`."""
+    `active != 0` and any reaching Pass 2 rewalks masked in place into `into` under `active` (avoiding a
+    second full output allocation or outer select when inactive, row 15938). Elsewhere the rare walk runs
+    via `once`."""
     held = None if into is None else jax.tree.map(jax.new_ref, into)
     plain = launch(spec, None) if held is None else launch(spec, None, into=held, active=active)
     outputs = plain[0]
@@ -778,15 +779,10 @@ def walked_launches[O, F](spec: Forward, launch: Launch[O, F], *,
         target = jax.tree.map(jax.new_ref, outputs) if held is None else held
         launch(form, live, into=target, **({} if held is None else {"active": active}))
         return jax.tree.map(jax.freeze, target)
+    assert held is None, "a device-active in-place launch that reaches must rewalk in place"
     maxima = plain[1]
     assert maxima is not None, "a launch states its rows' rewalk flags in a masked walk alone"
     live, natural = rewalks(spec, maxima)
-    if held is not None:
-        row_live = live if active is None else live & (active[0] != 0)
-        folded = jax.tree.map(jax.freeze, held)
-        fresh = jax.tree.map(lambda a: jax.new_ref(jnp.zeros_like(a)), folded)
-        launch(natural, None, into=fresh, active=jnp.any(row_live)[None].astype(jnp.int32))
-        return select(row_live, jax.tree.map(jax.freeze, fresh), folded)
     return once(jnp.any(live), lambda folded: select(live, launch(natural, None)[0], folded), outputs)
 
 

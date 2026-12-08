@@ -1344,18 +1344,32 @@ def _host_primitives(jaxpr) -> list:
     return found
 
 
+def _unconditional_host_eqns(jaxpr) -> list:
+    """Equations run unconditionally on the host (walking through calls, skipping rare branches/loops and
+    opaque kernel bodies via `programs.bodies`)."""
+    from dew.nn import programs
+
+    found = []
+    for eqn in jaxpr.eqns:
+        found.append(eqn)
+        if eqn.primitive not in (jax.lax.cond_p, jax.lax.while_p):
+            for sub in programs.bodies(eqn):
+                found.extend(_unconditional_host_eqns(sub))
+    return found
+
+
 @pytest.mark.parametrize(("gen", "shape", "residuals", "window", "gated"), [
     ("sm90", (1, 4096, 16, 4, 256), template.Kept.OUTPUT, 256, False),
     ("sm90", (1, 4096, 16, 4, 256), template.Kept.OUTPUT, 256, True),
     ("sm90", (2, 4096, 16, 4, 128), template.Kept.NONE, None, False),
+    ("sm90", (1, 512, 2, 1, 64), template.Kept.OUTPUT, None, False),
     ("sm80", (2, 4096, 16, 4, 128), template.Kept.OUTPUT, None, True),
 ], ids=["sm90-d256-spans-output", "sm90-d256-spans-gated-output", "sm90-d128-causal-none",
-        "sm80-d128-causal-gated-output"])
+        "sm90-small-d64-causal-output", "sm80-d128-causal-gated-output"])
 def test_a_mosaic_forward_emits_no_host_sync_cond_for_scaled_guard(gen, shape, residuals, window, gated):
-    """Row 15740: an inference or `Kept.OUTPUT` Mosaic forward (unhooked or with a pointwise output gate)
-    emits no host-level `lax.cond` for `algebra.may_scale` (and no `lax.while_loop` where the target rewalks
-    in place) when the scaled op can overwrite the common walk's padded outputs in place under a device
-    `active` predicate."""
+    """Row 15740, 15938: an inference or `Kept.OUTPUT` Mosaic forward (unhooked or with a pointwise output
+    gate) emits no host-level `lax.cond` for `algebra.may_scale`, no unconditional full-output `select_n_p`
+    for an inactive scaled rewalk, and no `lax.while_loop` where the target rewalks in place."""
     rows, tokens, heads, kv_heads, width = shape
     spans = template.spans(tokens, tokens, rows, causal=window is None, sliding_window=window)
     q = jax.ShapeDtypeStruct((rows, tokens, heads, width), jnp.bfloat16)
@@ -1368,12 +1382,17 @@ def test_a_mosaic_forward_emits_no_host_sync_cond_for_scaled_guard(gen, shape, r
         return attention_mosaic.forward(query, key, value, spans, hooks, residuals=residuals)
 
     with generation.assumed(gen):
-        in_place_target = generation.gpu_target().launch_seconds is not None
+        target = generation.gpu_target()
+        assert not attention_mosaic.streams(q, target), (gen, shape)
+        in_place_target = target.launch_seconds is not None and tokens >= 4096
         traced = jax.make_jaxpr(forward)(q, k, k, q)
     primitives = _host_primitives(traced.jaxpr)
     assert jax.lax.cond_p not in primitives, (gen, gated, primitives)
-    if in_place_target:
-        assert jax.lax.while_p not in primitives, (gen, gated, primitives)
+    assert (jax.lax.while_p not in primitives) == in_place_target, (gen, shape, gated, primitives)
+    out_selects = [eqn for eqn in _unconditional_host_eqns(traced.jaxpr)
+                   if eqn.primitive is jax.lax.select_n_p
+                   and getattr(eqn.outvars[0].aval, "size", 0) >= rows * tokens * heads * width]
+    assert not out_selects, (gen, shape, out_selects)
 
 
 @INTERPRETS

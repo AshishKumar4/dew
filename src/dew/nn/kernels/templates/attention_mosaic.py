@@ -534,7 +534,7 @@ class MosaicForward(_Mainloop[Tiles]):
         return hooks, spans, decides, family, products, form, scaled
 
     def _walk_dispatch(self, query, key, value, spans, hooks, *, residuals: Kept, family, products, form,
-                       scaled: bool, decides: bool, table, sources, scales):
+                       scaled: bool, decides: bool, table, sources, scales, config: Tiles):
         """Single residual-dispatch owner returning `(spec, launch, finished, in_place, select)` for both
         `_main_launch` and `_fwd` (row 10677)."""
         match residuals:
@@ -546,10 +546,11 @@ class MosaicForward(_Mainloop[Tiles]):
                     out_dtype=self.out_dtype or query.dtype, **form)
                 return spec, launch, finished, False, select
             case Kept.NONE | Kept.OUTPUT:
+                in_place = self.rewalks_in_place(family, config, query, value, self.launch_target())
                 return _plain_walk(query, key, value, spans, hooks, rows=residuals is Kept.OUTPUT,
                                    out_dtype=self.out_dtype, masked=self.masked, splits=self.splits,
                                    table=table, sources=sources, subtracted=self.subtracted, scales=scales,
-                                   parts=self.parts, scaled=scaled, decides=decides,
+                                   parts=self.parts, scaled=scaled, decides=decides, in_place=in_place,
                                    in_key=self.reads_key_slot(family), products=products, **form)
 
     def _main_launch(self, query, key, value, start, end, query_ids, key_ids, score_params, output_params,
@@ -561,9 +562,9 @@ class MosaicForward(_Mainloop[Tiles]):
             query, key, value, start, end, query_ids, key_ids, score_params, output_params, initial, drop,
             table, sources, scales, query_params, residuals=residuals, interpret=interpret, config=config,
             pricing=pricing)
-        spec, launch, *_ = self._walk_dispatch(query, key, value, spans, hooks, residuals=residuals,
-                                               family=family, products=products, form=form, scaled=scaled,
-                                               decides=decides, table=table, sources=sources, scales=scales)
+        spec, launch, *_ = self._walk_dispatch(
+            query, key, value, spans, hooks, residuals=residuals, family=family, products=products, form=form,
+            scaled=scaled, decides=decides, table=table, sources=sources, scales=scales, config=config)
         return launch(spec, None)
 
     def _fwd(self, query, key, value, start, end, query_ids, key_ids, score_params, output_params, initial,
@@ -581,7 +582,8 @@ class MosaicForward(_Mainloop[Tiles]):
         def dispatched():
             return self._walk_dispatch(
                 query, key, value, spans, hooks, residuals=residuals, family=family, products=products,
-                form=form, scaled=scaled, decides=decides, table=table, sources=sources, scales=scales)
+                form=form, scaled=scaled, decides=decides, table=table, sources=sources, scales=scales,
+                config=config)
 
         if scaled or decides or self.bounded or hooks.rounds is not None or not algebra.headroom(value.dtype):
             spec, launch, finished, in_place, select = dispatched()
@@ -594,8 +596,7 @@ class MosaicForward(_Mainloop[Tiles]):
                      drop, table, sources, scales, query_params)
         scaled_op = dataclasses.replace(self, scaled=True)
         scaled_ba = scaled_op.bind(*arguments, residuals=residuals, interpret=interpret)
-        eligible = (residuals is not Kept.SPLIT and self.splits == 1
-                    and table is None and not self.in_key)
+        eligible = residuals is not Kept.SPLIT and self.splits == 1 and table is None and not self.in_key
         return scaled_forward(
             scaled_op, scaled_ba, arguments, residuals=residuals, interpret=interpret, may=may,
             dispatched=dispatched, family=family, spans=spans, hooks=hooks, scales=scales,
@@ -633,10 +634,15 @@ class MosaicForward(_Mainloop[Tiles]):
 
     def _pointwise_output(self, family: mosaic.Family, config: Tiles, query, value) -> bool:
         spec = self._output_spec()
-        if spec is None:
-            return False
         tile = (config.block_q, _width(value.shape[-1], family, query.dtype))
-        return entrywise_hook(spec[0], spec[1], spec[2], tile) is not None
+        return spec is not None and entrywise_hook(spec[0], spec[1], spec[2], tile) is not None
+
+    def rewalks_in_place(self, family: mosaic.Family, config: Tiles, query, value,
+                         target: targets.GpuTarget | None = None) -> bool:
+        return config.mode[1] if config.mode is not None else rewalks_in_place(
+            family, query, value, tiles=config, masked=self.masked,
+            has_output_mod=self.output_mod is not None, in_key=self.reads_key_slot(family), target=target,
+            pointwise_output=self._pointwise_output(family, config, query, value), scaled=self.scaled)
 
     def _with_mode(self, ba, config: Tiles, target: targets.GpuTarget) -> Tiles:
         """Bind the program, not its prices. Another part can reuse its assembler verdict when it
@@ -647,11 +653,7 @@ class MosaicForward(_Mainloop[Tiles]):
         if args.get("residuals") is Kept.SPLIT:
             return config
         family = bundle_of(config, args["query"].dtype, target=target)
-        in_place = rewalks_in_place(
-            family, args["query"], args["value"], masked=self.masked,
-            has_output_mod=self.output_mod is not None, in_key=self.reads_key_slot(family), target=target,
-            pointwise_output=self._pointwise_output(family, config, args["query"], args["value"]),
-            tiles=config)
+        in_place = self.rewalks_in_place(family, config, args["query"], args["value"], target)
         config = self._deferring(ba, family, config, target)
         return dataclasses.replace(config, mode=(self.deciding(ba, config, target=target), in_place))
 
@@ -1130,10 +1132,7 @@ class MosaicForward(_Mainloop[Tiles]):
                       for consumers in range(config.consumers, 0, -1)
                       for block in walked_extents(family, query.dtype, config.block_k, parts=self.parts)
                       if config.block_k % block == 0)
-        in_place = (config.mode[1] if config.mode is not None else rewalks_in_place(
-            family, query, value, masked=self.masked, has_output_mod=self.output_mod is not None,
-            in_key=self.reads_key_slot(family), target=target,
-            pointwise_output=self._pointwise_output(family, config, query, value), tiles=config))
+        in_place = self.rewalks_in_place(family, config, query, value, target)
         for tiles in relaunches:
             if not (self._launch_legal(ba, tiles, target, decides=decides)
                     and self.proposes(ba, tiles, target,
