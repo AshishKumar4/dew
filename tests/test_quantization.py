@@ -22,7 +22,7 @@ import pytest
 from lane_environment import without_flags
 from flax import linen as nn
 from interop_support import extract_fixture
-from model_support import attending, compiled_apply, float64_twin, parameter_loss
+from model_support import attending, compiled_apply, float64_twin, initialized, parameter_loss
 from reference_error import as_given, assert_as_exact, dew_path, widened, with_gradients
 from token_support import token_rows
 
@@ -63,7 +63,7 @@ def token_batch():
 
 def quantized_forward(spec, **overrides):
     model = tiny(**overrides)
-    variables = nn.unbox(model.init(jax.random.key(0), jnp.ones((1, SEQ_LEN), jnp.int32)))
+    variables = initialized(model, jnp.ones((1, SEQ_LEN), jnp.int32))
     qmodel = spec.apply(model)
     ids = jnp.asarray(token_batch()["text"][:, :SEQ_LEN])
     return model, qmodel, variables, ids
@@ -84,7 +84,7 @@ def test_quantized_and_plain_calls_of_one_shape_keep_their_own_products_in_one_p
 
     model = Product()
     quantized = Quantization().apply(model)
-    variables = nn.unbox(model.init(jax.random.key(0), jnp.ones((1, 16))))
+    variables = initialized(model, jnp.ones((1, 16)))
     kernel = variables["params"]["kernel"]
 
     def plain(x):
@@ -191,7 +191,7 @@ def test_a_bf16_convolution_under_weight_only_quantization_trains_as_qwix_does()
     conv = Conv(features=128, kernel_size=(2, 2), strides=(2, 2), padding="VALID", use_bias=False,
                 dtype=jnp.bfloat16)
     x = jax.random.normal(jax.random.key(0), (8, 16, 16, 4), jnp.bfloat16)
-    drawn = nn.unbox(conv.init(jax.random.key(1), x))
+    drawn = initialized(conv, x, key=1)
     variables = jax.tree.map(lambda leaf: leaf.astype(jnp.bfloat16), drawn)
     cotangent = jax.random.normal(jax.random.key(2), (8, 8, 8, 128), jnp.bfloat16)
     reference = quantize_with(conv, qwix.QtProvider([qwix.QtRule(
@@ -230,7 +230,7 @@ def test_a_convolution_no_rule_quantizes_computes_as_unwrapped_and_as_qwix_does(
 
     block = Block()
     x = jax.random.normal(jax.random.key(0), (2, 8, 8, 64))
-    variables = nn.unbox(block.init(jax.random.key(1), x))
+    variables = initialized(block, x, key=1)
     if kernels == "trained":
         variables = jax.tree.map(
             lambda leaf: 0.1 * jax.random.normal(jax.random.key(2), leaf.shape), variables
@@ -327,7 +327,7 @@ def test_a_direct_qwix_ptq_decoder_computes_scanned_what_it_computes_unrolled():
     7e-2 apart before)."""
     qwix = pytest.importorskip("qwix")
     model = tiny()
-    variables = nn.unbox(model.init(jax.random.key(0), jnp.zeros((1, 4), jnp.int32)))
+    variables = initialized(model, jnp.zeros((1, 4), jnp.int32))
     rules = [qwix.QuantizationRule(module_path=".*_proj", weight_qtype=jnp.int8, act_qtype=jnp.int8)]
     direct = quantize_with(model, qwix.PtqProvider(rules), methods=entry_methods(model))
     shapes = nn.unbox(jax.eval_shape(
@@ -379,7 +379,7 @@ def test_a_quantized_text_task_matches_qwix_direct_logits_and_generation(dtype, 
     qwix = pytest.importorskip("qwix")
     model = tiny()
     prompt = jnp.asarray(token_batch()["text"][:, :4])
-    variables = nn.unbox(model.init(jax.random.key(0), prompt))
+    variables = initialized(model, prompt)
     task = TextGeneration(model, variables, sampling=Sampling(temperature=0), max_new_tokens=4)
     spec = Quantization(dtype=dtype, weight_only=weight_only, patterns=(".*_proj",))
     served = task.quantized(spec)
@@ -453,7 +453,7 @@ def test_quantizing_host_weights_keeps_numpy_storage_and_matches_qwix():
     qwix = pytest.importorskip("qwix")
     model = tiny()
     prompt = jnp.asarray(token_batch()["text"][:, :4])
-    resident = nn.unbox(model.init(jax.random.key(0), prompt))
+    resident = initialized(model, prompt)
     host = jax.device_get(resident)
     spec = Quantization(weight_only=True, patterns=(".*_proj",))
     task = TextGeneration(model, host, sampling=Sampling(temperature=0))
@@ -768,7 +768,7 @@ def a_quantized_convolution_trains_and_serves_on_this_gpu_as_qwix_computes_it_on
                     "quantized-gradient convolution", seeds=GPU_CONVOLUTION_SEEDS, truth_fn=through(conv))
 
     # Served: a kernel quantized once as a load stores it, over drawn inputs.
-    kernel = nn.unbox(conv.init(jax.random.key(0), jnp.zeros(shape)))["params"]["kernel"]
+    kernel = initialized(conv, jnp.zeros(shape))["params"]["kernel"]
     module, variables = quantize_for_serving(conv, {"params": {"kernel": kernel}}, Quantization(),
                                              jnp.zeros(shape))
     own_forward = jax.jit(lambda x, kernel: own.apply({"params": {"kernel": kernel}}, x))

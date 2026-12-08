@@ -381,11 +381,13 @@ def test_a_multi_axis_target_steps_as_its_flattened_matrix_does():
     its scale fails the site."""
     model = Host()
     target = Target(rank=4, alpha=3.0)
+    # One compiled initializer: run op by op, it compiled each primitive apart.
+    init = jax.jit(model.init)
 
     def draw(seed):
         rng = np.random.default_rng(seed)
         x = rng.normal(size=(16, 6, 8)).astype(np.float32)
-        drawn = nn.unbox(model.init(jax.random.key(seed), jnp.asarray(x)))
+        drawn = nn.unbox(init(jax.random.key(seed), jnp.asarray(x)))
         params = jax.tree.map(np.asarray, drawn)["params"]["proj"]
         return (x, params["kernel"], params["bias"], rng.normal(size=(6, 8, 4)).astype(np.float32),
                 rng.normal(size=(4, 5, 6)).astype(np.float32), rng.normal(size=(16, 5, 6)).astype(np.float32))

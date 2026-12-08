@@ -88,7 +88,8 @@ def held(rounds: Sequence[Written], length: int) -> tuple[dict, dict]:
 def _reported(name: str, rows_held: int, *arrays) -> None:
     if not _COLLECTING:
         raise AssertionError(f"{name}: a cache rounding ran outside `collected`")
-    _COLLECTING[-1].met(name, rows_held, *arrays)
+    # Host copies: read as JAX arrays, each comparison and slice of a token ran as a program of its own.
+    _COLLECTING[-1].met(name, rows_held, *(np.asarray(array) for array in arrays))
 
 
 @contextlib.contextmanager

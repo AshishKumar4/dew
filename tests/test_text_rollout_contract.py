@@ -24,7 +24,7 @@ import optax
 import pytest
 from arm_arithmetic import summed_as_run
 from flax import linen as nn
-from model_support import decoder, float64_twin
+from model_support import decoder, float64_twin, initialized
 from reference_error import as_given, assert_as_exact, widened
 from rl_support import clipped_surrogate, prompt_inputs
 from test_mixers import KIND_FIELDS, tiny
@@ -245,7 +245,7 @@ def assert_generation_scores_as_full_forwards(model, label: str, *, params=None,
     `params`, a fresh initialization where none are given, at the `seeds` declared for each label, the
     generation and the forwards at the run's `progress`."""
     if params is None:
-        params = nn.unbox(model.init(jax.random.key(0), jnp.ones((1, 2), jnp.int32)))
+        params = initialized(model)
     sampling = Sampling(temperature=0.7, top_k=5)
     for leaf, margin in (("raw", False), ("behavior", True)):
         name = f"{label} {'raw' if leaf == 'raw' else 'policy'}"
@@ -325,7 +325,7 @@ def test_real_trainer_update_matches_raw_policy_ratio_with_behavior_recorded():
     moves the parameters. The run's own first step, its rollout drawn inside `fit`, is the compiled
     step's over the drawn rollout, bit for bit."""
     model = decoder()
-    params = nn.unbox(model.init(jax.random.key(0), jnp.ones((1, 2), jnp.int32)))
+    params = initialized(model)
     objective = GRPOObjective(model, seq_len=7, variables=params)
     rollout = RolloutScheduler.sampled(
         objective, lambda text, record: float(sum(map(int, text.split()))),
