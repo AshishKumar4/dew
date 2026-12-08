@@ -17,7 +17,6 @@ ROWS, KEY_HEADS, VALUE_HEADS, KEY_WIDTH, VALUE_WIDTH, TAPS = 3, 2, 4, 128, 128, 
 """The draws' shape: a model's 128 keys and values a head (Qwen3.5's, Kimi Linear's, Mamba2's state), the
 template step's warpgroup a value column a thread; three rows, the second idle (an interpreted call of 16
 rows interpreted every row)."""
-"""A decode token with grouped heads, idle rows and a four-tap history."""
 
 NORMS = (None, norms.OutputNorm(1e-6, 'silu'), norms.OutputNorm(1e-6, 'sigmoid'))
 AXES = {"conv": (None, recurrence.Conv('silu')), "l2norm": (False, True),
@@ -97,9 +96,6 @@ readout apart from its token's own write ('apart', row 7402), a decay a head's u
 
 BF16_SEEDS = {HOOKS[0]: 8, HOOKS[-1]: 16}
 """The bf16-state sites' seeds, sized by `seeds_for` on armada (2026-10-20), including every output."""
-
-ONE_TAP_SEEDS = {jnp.float32: 256, jnp.bfloat16: 256}
-"""Each one-tap operand dtype's seeds, sized by `seeds_for` on armada (2026-10-20) on the whole tree."""
 
 
 def operands(hooks: recurrence.Hooks, seed: int = 0, state_dtype=jnp.float32,

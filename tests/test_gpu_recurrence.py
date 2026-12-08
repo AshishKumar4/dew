@@ -148,6 +148,7 @@ def trains_on_its_port(make):
                     named(with_gradients(apply), gated_delta_rule="xla"), _port_draw(layer),
                     f"{type(layer).__name__} trained on its port", seeds=FEWEST_SEEDS, truth_fn=truth)
 
+
 def repeats_bit_for_bit(make, kernel: str):
     """A layer's training step on `kernel`, the same program on the same inputs, run twice, compiled afresh
     the second time: every gradient the same bit for bit (the kernels sum in a fixed order). The gated delta
@@ -425,11 +426,6 @@ def fla_port_cells() -> list[Cell]:
                  native={"kernel": "kda" if per_key else "gdn", "dtypes": dtypes})
             for per_key in (False, True) for dtypes in fla_gdn.FLA_DTYPES]
 
-
-def port_training_cells() -> list[Cell]:
-    """Each recurrence layer trained on its port's kernels, its step repeating bit for bit, and the ports
-    against fla's own."""
-    return [*gdn_port_cells(), *kda_port_cells(), *fla_port_cells()]
 
 TURNED_TAKEN = ("sm90", "sm100")
 """The generations whose template takes a turned state's forked training (an sm80's refuses it at its

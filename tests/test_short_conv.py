@@ -33,9 +33,6 @@ SHARDED_SEEDS = 8
 `seeds_for`: the fewest for which one device compared with itself resolves the factor."""
 
 
-"""A delta rule's queries, keys and values on two 16-wide heads: the keys and queries normalised."""
-
-
 def training_draw(length: int, parts, dtype, seed: int):
     """A training shape's draw of two rows by seed: the projection, the taps and the pieces' cotangents, on
     the host, so the gate widens them there for the truth (`row_truth`) and the arms take them to the device
@@ -103,11 +100,6 @@ def kernel_conv(x, weights, activation, shift, *, valid, segments, parts, dtype)
     return short_conv.conv(x, weights, shift, None if valid is None else valid.astype(jnp.int8), segments,
                            parts, activation=activation, eps=1e-6, dtype=jnp.dtype(dtype),
                            interpret=interprets())
-
-
-TANGENT_SEEDS = 8
-"""The declared draws of the conv's forward-mode tangent on the kernels against XLA's (check 1), sized by
-`seeds_for`: the fewest for which XLA's tangent compared with itself resolves the factor."""
 
 
 def truth(x, weights, shift, valid, parts, grads, activation=True, segments=None):

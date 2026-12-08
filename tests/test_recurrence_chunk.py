@@ -102,7 +102,6 @@ def formed(forms: str, fn):
     return run
 
 
-
 ISSUING = tuple(next(name for name in targets.TARGETS
                     if (found := targets.architecture(name)) and found.issuers[:1] == (issuer,))
                 for issuer in bundles.COMPOSITIONS if issuer != 'tpu')
@@ -147,7 +146,7 @@ def chunk_on(kernel: str, hooks, *args, **kwargs):
              **({'ssd': kernel} if kernel in ('xla', 'mosaic_gpu', 'pallas') else {})}
     with generation.chosen(**named):
         return chunk(hooks, *args, **kwargs)
-"""A row of one sequence, and of packed documents."""
+
 
 SEEDS = dict(zip(((hooks, packed) for hooks in HOOKS + FORMED for packed in PACKED), (
     8, 8, 8, 8, 8, 8, 8, 8, 16, 16, 64, 64, 16, 16, 16, 16, 8, 8, 64, 64, 8, 8, 8, 8, 8, 8,
@@ -281,6 +280,7 @@ def draw(hooks: recurrence.Hooks, packed: bool, seed: int, *, length: int = LENG
                   beta=hosted(beta) if reads_beta else None, skip=hosted(skip) if hooks.skip else None,
                   state=hosted(state), starts=starts, **gates, **epilogue, **own, **turned),)
 
+
 def token_by_token(hooks: recurrence.Hooks, operands: Chunk, *, segment: int | None = None):
     """The sequence a token at a time through the decode step's reference, a packed document's first
     token starting from a zero memory: `(output, final memory)`, the output in the operands' dtype. A
@@ -382,18 +382,11 @@ def against_the_portable_math(label: str, dew_fn, portable_fn, draw, truth_fn, s
     return None if found is None else found[0]
 
 
-
-"""DeltaProduct's forms (`Hooks.substeps`): Gated DeltaProduct's, a decay a head over two updates a token
-(fla's `chunk_gated_delta_product`), and a decay a key dimension over three."""
-
-
-
 def stepped(hooks: recurrence.Hooks, state, query, key, value, log_decay, beta):
     """A decode token of `hooks` through `recurrence.step`: `(output, state')`."""
     token = recurrence.Step(state, query=query, key=key, value=value, log_decay=log_decay, beta=beta)
     out, _, updated = recurrence.step(hooks, token)
     return out, updated
-
 
 
 TURNED = recurrence.Hooks(decay='scalar', delta=False, write_gate=True, skip=True, turns=KEY_WIDTH // 2 - 2)
@@ -404,7 +397,6 @@ Mamba-3 (`mamba3_siso_combined`, state-spaces/mamba e9594ce1c) casts its queries
 and angles to bf16 (mamba_ssm/ops/triton/mamba3/mamba3_siso_combined.py:384-392) and turns a token by
 `tanh(angle) pi dt` (angle_dt.py:94, bounded), so an fp32 call's arbitrary turns have none there; its bf16
 layer sites are held to it recorded (row 7923)."""
-
 
 
 VANISHED = (5, 9, 30, 33)
@@ -420,10 +412,8 @@ def vanishing(operands):
     return dataclasses.replace(operands, log_decay=hosted(log_decay))
 
 
-
 OJA = recurrence.Hooks(decay='vector', erase='values', scale=KEY_WIDTH ** -0.5)
 """Oja's rule with a gate a value dimension (`Hooks.erase` 'values', fla's gated_oja_rule), row 9028."""
-
 
 
 def oja_edge(state, key, value, beta):
@@ -537,7 +527,6 @@ def test_a_strided_call_on_the_portable_walk_is_as_exact_as_its_tokens(case, pac
                     truth_fn=truth)
 
 
-
 def transitioned(hooks: recurrence.Hooks, operands, seed: int):
     """`operands` with `hooks`' transition's own: erase vectors of unit norm (`erase_key`, `erase_read`;
     RWKV7's, additive, `a` scaled so `a b^T` stays inside the decay, a key's `exp(g) / 2` at most), or a log
@@ -558,11 +547,6 @@ def transitioned(hooks: recurrence.Hooks, operands, seed: int):
         across = rng.uniform(-1.0, 0.0, operands.value.shape)
         operands = dataclasses.replace(operands, value_decay=hosted(across))
     return operands
-
-
-
-"""Each transition's decode form (`transition_token`'s kinds), its decay a key dimension's."""
-
 
 
 def test_an_additive_erases_decay_gradient_is_its_decays_alone():
@@ -586,7 +570,6 @@ def test_an_additive_erases_decay_gradient_is_its_decays_alone():
         return chunk(hooks, operands)[1][0, 0, 1, 0]
 
     assert float(jax.grad(second)(jnp.zeros((1, 1, 1), jnp.float32))[0, 0, 0]) == 2.0 ** -27
-
 
 
 def assert_finite_where_float64_is(operands, seeded, hooks=TURNED) -> None:
@@ -623,7 +606,6 @@ def test_a_turned_documents_discarded_memory_keeps_every_gradient_finite():
     d_out = jnp.zeros_like(operands.value).at[..., :2].set(2.0)
     seeded = (d_out, jnp.zeros_like(operands.state))
     assert_finite_where_float64_is(operands, seeded)
-
 
 
 ENTRY_CASES = ["a tie", "a band below", "three levels beside the largest", "the levels' own ties"]
@@ -704,7 +686,6 @@ def test_an_entry_write_of_cancelling_terms_is_its_exact_sum(values_first, case)
                     seeds=FEWEST_SEEDS, truth_fn=exact_surviving)
 
 
-
 TURNED_LONG = 512
 """A long turned row's tokens: its documents' angles each a few hundred tokens' turns."""
 
@@ -752,9 +733,9 @@ def test_a_turned_states_long_documents_under_a_short_memory_are_as_exact_as_the
                          documents=LONG_DOCUMENTS, length=TURNED_LONG, seeds=32)
 
 
-
 DOCUMENTS = ((0, 23, 40), (0, 9, 48))
 """Each row's packed documents' first tokens under `draw`'s `packed`."""
+
 
 def entered_draw(hooks, seed: int, entries: bool = False, length: int = LENGTH):
     """`draw`'s packed operands of `length` tokens over a table of `GIVEN` memories a row, with `entries` an
@@ -864,7 +845,6 @@ def document_by_document(hooks, operands, run=None, documents=DOCUMENTS, added: 
                       for r, row in enumerate(bounds)]), finals[-1]
 
 
-
 def test_a_decoder_of_equal_gated_delta_net_layers_traces_the_portable_walk_once():
     """A Qwen3.5 toy decoder (tests/architecture_cases.py's, three equal gated delta net layers) traced
     unrolled for its training step on the portable math: each layer's walk the one trace (`_walk_once`: the
@@ -950,7 +930,6 @@ def test_documents_entering_memories_of_their_own_are_as_exact_as_each_alone(hoo
                          f'xla {hooks} a forked call\'s documents', seeds=80)
 
 
-
 def narrowed_draw(hooks, seed: int):
     """`entered_draw`'s operands with their queries, keys, values and write gate in bf16, a 16-bit call as the
     recurrence template's fast backward trains it (`mainloop_backward.fast_backward_form`)."""
@@ -970,8 +949,6 @@ FORKED_TEMPLATE_FORMS = (
 attention, Mamba2's SSD and a turned state (Mamba-3's, each document's frame on from its source's,
 `templates.recurrence.turned`)."""
 
-FORKED_TEMPLATE = [hooks for _, hooks in FORKED_TEMPLATE_FORMS]
-
 
 def the_templates_forked_documents_are_as_exact_as_each_alone(hooks, added: bool = False):
     """The recurrence template over a forked call in 16 bits: its walks take each document's memory up from
@@ -981,7 +958,6 @@ def the_templates_forked_documents_are_as_exact_as_each_alone(hooks, added: bool
     assert_forked_on_par('mosaic_gpu', hooks, functools.partial(narrowed_draw, hooks),
                          f'mosaic_gpu {hooks} a forked call\'s documents{" adding a slot" if added else ""}, '
                          'against each alone', seeds=8, alone=True, added=added)
-
 
 
 def test_a_turned_forked_call_adding_a_slot_is_as_exact_as_each_alone():
@@ -995,6 +971,7 @@ def test_a_turned_forked_call_adding_a_slot_is_as_exact_as_each_alone():
 UNDELTA_HEADS = 8
 """The value heads of the no-delta gradient check's draws: a skip's gradient a value of each head, two of them
 left a site unresolved at 512 draws, eight at 64 (`seeds_for`, paired)."""
+
 
 # The forms without the delta rule the template's fast backward takes, a decay a head or none, each site's
 # seeds sized by `seeds_for` (paired, at `UNDELTA_HEADS`): a write gate's with and without a skip, Mamba2's
@@ -1059,12 +1036,6 @@ def test_the_templates_gradient_without_the_delta_rule_is_as_exact_as_the_portab
     with generation.run_precision(dataclasses.replace(generation.numerics(), forms='accurate')):
         assert_as_exact(on('mosaic_gpu'), on('xla'), drawn, f'{hooks} packed={packed} on the template',
                         seeds=seeds, truth_fn=restarted(functools.partial(token_by_token, hooks)))
-
-
-
-"""The rounding sites' hooks: a write gate without a decay, which only the portable math takes, and the delta
-rule with a decay, with and without the norm, which the port takes too."""
-
 
 
 ALIGNED_DOCUMENTS = ((0, 23, 24, 40), (9, 48))
@@ -1246,12 +1217,10 @@ def test_a_value_read_by_the_write_and_the_skip_rounds_its_gradient_once():
     assert_rounds_where_the_reference_does(dew, reference(operands), truth, 'a write and a skip of one value')
 
 
-
 PORTABLE_SEEDS = 8
 """The portable rule's differentiation sites' declared draws (check 1), sized by `seeds_for` (paired, on
 armada): the remat rung's gradients, the public seam's tangents, two forwards and a TPU's scan under
 forward mode."""
-
 
 
 def test_a_rated_scan_traced_for_a_jvp_on_a_tpu_gives_its_tangent():
@@ -1340,9 +1309,6 @@ def test_a_call_inside_a_map_holding_an_axis_manual_selects_its_kernel():
     with jax.sharding.use_abstract_mesh(mesh):
         out = jax.eval_shape(mapped, given, given, given, heads, heads)
     assert out.shape == given.shape
-
-
-"""RWKV6's recorded sites (`fla_sites.RWKV6`): its recurrence in bf16 and fp32, one sequence and packed."""
 
 
 def test_the_scalar_replay_keeps_a_read_its_state_rescues_from_its_decay():

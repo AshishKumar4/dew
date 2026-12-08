@@ -672,7 +672,6 @@ VALUES_GATED_RECORDS = ("c", "o", "h", "leaving")
 (`values_gated_enclosures`)."""
 WRITES = {"delta": RECORDS, "keys": KEYS_GATED_RECORDS, "values": VALUES_GATED_RECORDS}
 """Each write's records (`Run.write`)."""
-"""The records the witness holds (`enclosed`)."""
 
 
 @functools.cache
@@ -1581,13 +1580,6 @@ class BackStep(NamedTuple):
     """The parts its memory and its gradient are stored in (`Run.limbs`), which the query/key launch reads."""
 
 
-BACK_RECORDS = ("local", "dv", "entering", "ds", "dq", "dk", "dw", "d_l", "values", "keys")
-"""The records the delta rule's fast backward keeps, each a launch's (`Kept`): `_local_back`'s `local`,
-`_reverse`'s `dv` and the gradient of the memory each chunk enters (`entering`), `_scores_back`'s `ds`,
-`_query_key`'s `dq`, `dk`, `dw`, `_system_back`'s `d_l`, `_values_back`'s `values` and `_keys_back`'s
-`keys`."""
-
-
 def tr(iv: Iv) -> Iv:
     """`iv` transposed."""
     return Iv(iv.lo.T, iv.hi.T)
@@ -1697,7 +1689,9 @@ def back_enclosures(step: BackStep, scale: float, lane: Lane, *, write: str = "d
 class BackRun(NamedTuple):
     """A training call's fast backward under the delta rule as its launches kept it (`recorded_backward`):
     its forward's run (`Run`), the output's and final memory's gradients `do` `[N, H, C, Dv]` and `dfinal`
-    `[H, Dk, Dv]`, and each launch's records by name (`BACK_RECORDS`), `[N, H, ...]` float64 (the gradient
+    `[H, Dk, Dv]`, and each launch's records by name (`Kept`'s: `_local_back`'s `local`, `_reverse`'s `dv`
+    and `entering`, `_scores_back`'s `ds`, `_query_key`'s `dq`, `dk` and `dw`, `_system_back`'s `d_l`,
+    `_values_back`'s `values` and `_keys_back`'s `keys`), `[N, H, ...]` float64 (the gradient
     of the memory each chunk leaves `dh`, `[N, H, Dk, Dv]`, beside them), with the dtype each is stored in,
     and the step's gradients of its operands `(q, k, v, g, beta, h0)` as the training step returns them."""
 
