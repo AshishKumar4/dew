@@ -312,13 +312,14 @@ def _launched[Value](meaning: Callable[..., Value], realization: Realization, ki
         # cotangent has arrived; the rows through no barrier, which held a layer's rows live from its forward
         # to the backward's start, past the step's saved residuals (row 15799). `live` chooses the cotangents
         # formed.
-        arrived, parameters = with_cotangent_arrived(jax.tree.leaves(cotangent), operands[-1])
-        operands = (*operands[:-1], parameters)
+        leaves, structure = jax.tree.flatten(cotangent)
+        arrived, parameters = with_cotangent_arrived(leaves, operands[-1])
+        arrived, operands = structure.unflatten(arrived), (*operands[:-1], parameters)
         moving, fill = programs.holes(operands, [index in live for index in range(count)])
 
         def typed(*values):
-            # `meaning` of the live leaves, the others held as they are: its outputs' leaves.
-            return jax.tree.leaves(meaning(*fill(values)))
+            # `meaning` of the live leaves, the others held as they are.
+            return meaning(*fill(values))
 
         pulled = widening.narrowed(lambda arrived, *moving: widening.wide_pullback(typed, moving, arrived))(
             arrived, *moving)
