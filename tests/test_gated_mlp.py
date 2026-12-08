@@ -131,14 +131,14 @@ def test_4b_gh200_selects_paired_only_for_its_measured_geometries_and_rungs():
         return [entry.kernel for entry in routes if entry.choice == "gated_mlp"]
 
     assert route() == ["fused"]
-    # The measured cell's training step, its reverse mode's products too, runs M-AL-15's Mosaic launches.
+    # The measured cell's training step, its reverse mode's products too, runs its Mosaic launches.
     assert route(products=True) == {"mosaic"}
     assert route(tokens=TOKENS // 2) == ["apart"]
-    # The ordinary rung's measured cell (M-AL-16): paired, its products Mosaic's.
+    # The ordinary rung's measured cell: paired, its products Mosaic's.
     assert route(keep=False) == ["fused"]
     assert route(keep=False, products=True) == {"mosaic"}
     assert route(keep=False, tokens=TOKENS // 2) == ["apart"]
-    # The A100's ordinary rung's measured cell (M-AL-17): wide; its retaining rung and other geometries apart.
+    # The A100's ordinary rung's measured cell: wide; its retaining rung and other geometries apart.
     a100 = "NVIDIA A100-SXM4-40GB"
     assert route(device=a100, keep=False) == ["wide"]
     assert route(device=a100) == ["apart"]
