@@ -399,7 +399,7 @@ def test_a_hoppers_gpt_oss_kernel_gradient_takes_a_cooperative_tile_its_depth_le
     """gpt-oss's expert kernel gradient (2880 deep and wide: 2880 divides by no cooperative wgmma tile's 128
     rows) on an H100 derives a tile the launch takes (`legal`, `candidate`), and a two-consumer 128-row tile,
     its last row tile half past the depth (`mosaic_tgmm.ragged_rows`; row 2295: one consumer's 64 x 192 tile
-    ran 1.79x Triton's time), is one it takes and lowers for CUDA; interpreted at a smaller depth no 128 rows
+    ran behind Triton's), is one it takes and lowers for CUDA; interpreted at a smaller depth no 128 rows
     divide (320), its value bitwise the gradient at a tile that divides it, each partial share's rows past the
     depth stored nowhere. A depth a cooperative tile divides keeps whole tiles. On an A100, a 192-row
     mma.sync tile's shares at a 264-deep depth (72 rows past the first share) give the exact gradient."""
