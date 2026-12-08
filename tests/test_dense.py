@@ -860,6 +860,59 @@ def test_a_cpu_blocks_a_float32_convolutions_contraction_where_its_partials_stay
     assert bool(jnp.all(jnp.isfinite(value))) and np.asarray(gradient).tolist() == [[[[largest]]]]
 
 
+@pytest.mark.mesh(devices=4)
+@pytest.mark.parametrize("layout", ["rows beside split input features",
+                                    "a replicated axis beside split rows"])
+def test_a_convolution_split_over_a_mesh_computes_as_one_device_does(layout):
+    """A `Conv` under a mesh, its operands placed as XLA's SPMD partitioner places them, computes its output
+    and its input, kernel and bias cotangents as one device does, the two within fp32's bound on two orders
+    of one sum: a 3x3 convolution whose input rows split over one axis and its kernel's input features over
+    another (a halo beside split input features), and a strided 4x4 patch embedding whose output rows and
+    cotangent split over the sequence axis while the data axis holds its input replicated, whose kernel
+    gradient XLA once added again on every replica (openxla/xla#49382, fixed at the JAX Dew pins). Channels
+    few enough that a CPU convolves each whole (`conv._channel_blocks`), so the partitioner's own
+    convolution runs."""
+    from jax.sharding import NamedSharding, PartitionSpec as P
+    from reference_error import assert_fp32_reduction_bound
+
+    from dew.training import MeshSpec
+
+    rng = np.random.default_rng(5665)
+    if layout == "rows beside split input features":
+        layer, shape, out_shape, window = Conv(8, (3, 3)), (4, 8, 8, 8), (4, 8, 8, 8), 9
+        mesh = MeshSpec(fsdp=2, tensor=2).build(jax.devices()[:4])
+        rows, kernel, out = P(None, "fsdp"), P(None, None, "tensor"), P(None, "fsdp")
+    else:
+        layer, shape, out_shape = Conv(4, (4, 4), strides=4, padding="VALID"), (4, 16, 16, 3), (4, 4, 4, 4)
+        window = 16
+        mesh = MeshSpec(sequence=2).build(jax.devices()[:4])
+        rows, kernel, out = P(), P(), P(None, "sequence")
+    x = rng.normal(size=shape).astype(np.float32)
+    params = nn.unbox(layer.init(jax.random.key(0), x[:1]))["params"]
+    dy = rng.normal(size=out_shape).astype(np.float32)
+
+    def pulled(inputs, variables, cotangent, placed=None):
+        def run(inputs, variables):
+            y = layer.apply({"params": variables}, inputs)
+            return y if placed is None else jax.lax.with_sharding_constraint(y, placed)
+        y, pullback = jax.vjp(run, inputs, variables)
+        dx, grads = pullback(cotangent)
+        return y, dx, grads["kernel"], grads["bias"]
+
+    alone = jax.jit(pulled)(x, params, dy)
+    # Each sum's absolute products, the bound's scale: the same sums over the operands' magnitudes.
+    magnitudes = jax.jit(pulled)(np.abs(x), jax.tree.map(np.abs, params), np.abs(dy))
+    with jax.set_mesh(mesh):
+        split = {"kernel": jax.device_put(params["kernel"], NamedSharding(mesh, kernel)),
+                 "bias": params["bias"]}
+        got = jax.jit(functools.partial(pulled, placed=NamedSharding(mesh, out)))(
+            jax.device_put(x, NamedSharding(mesh, rows)), split, jax.device_put(dy, NamedSharding(mesh, out)))
+    positions = math.prod(out_shape[:-1])
+    terms = (window * shape[-1] + 1, window * out_shape[-1], positions, positions)
+    for value, want, magnitude, count in zip(got, alone, magnitudes, terms, strict=True):
+        assert_fp32_reduction_bound(value, want, magnitude, count)
+
+
 @pytest.mark.mesh(devices=2)
 def test_a_cpu_blocked_convolution_runs_in_a_shard_map_over_its_batch():
     """The blocked route's tree sums (`conv._tree_summed`) carry its partials' own type, varying wherever a
