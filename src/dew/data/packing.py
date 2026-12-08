@@ -252,6 +252,29 @@ def first_fit_windows(documents: Sequence[Batch], pack: Pack) -> list[tuple[Batc
     return windows + laying.emitted() if laying.holding() else windows
 
 
+def placed_windows(documents: Sequence[Batch], windows: Sequence[int], pack: Pack
+                   ) -> list[tuple[Batch, tuple[int, ...]]]:
+    """`documents`, each as `pack` reads one (`Pack.document`), laid into the windows a plan placed them in
+    (`windows`, each document's), each window's in the order given, as the stream's packer lays a window
+    (`PackedWindows`): one set of windows, allocated once for as many as the plan fills, each its fields by
+    name with the indices of the documents it holds in the order it laid them, which its segment ids number
+    from 1. A window the plan placed no document in is refused: windows are filled in order."""
+    count = max(windows, default=-1) + 1
+    held: list[list[int]] = [[] for _ in range(count)]
+    for index, window in enumerate(windows):
+        held[window].append(index)
+    if not all(held):
+        raise ValueError(f"a plan placed no document in window {held.index([])} of {count}: its windows are "
+                         "filled in order")
+    if not documents:
+        return []
+    lengths, paired = window_fields(pack)
+    laid = PackedWindows(documents[0], lengths, paired, count)
+    for document, window in zip(documents, windows, strict=True):
+        laid.add(window, document)
+    return [(dict(sorted(window.items())), tuple(held[index])) for index, window in enumerate(laid.windows())]
+
+
 class _FirstFitPacking(pygrain.DatasetIterator[Batch]):
     def __init__(self, documents: pygrain.DatasetIterator[Batch], pack: Pack, settled: Settled | None):
         super().__init__(documents)

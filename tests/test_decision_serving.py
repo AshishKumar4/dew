@@ -246,3 +246,75 @@ def test_a_server_of_a_known_workload_compiles_every_program_its_passes_run_what
         known.run()
     assert [program.name for program in compiles.programs if program.kind == "compiled"] == []
     assert all(future.result() for future in futures)
+
+
+@attending("xla")
+def test_a_row_its_pass_refuses_leaves_the_rows_it_took_to_run_as_placed(decide):
+    """Two bodies of one row filling a window each, over a budget of one window: the plan takes the first and
+    refuses the second (`PassPlan.add`), still holding the first as it placed it, so a warm-up and a server's
+    steps run it in a pass of its own and the second in the next, each body answered as a server of it alone
+    answers it (row 15824)."""
+    from dataclasses import replace
+
+    from dew.decision import Question
+
+    task = replace(decide, budget=replace(decide.budget, lengths=1, counts=(1,)))
+    (length,) = {shape.length for shape in task.pass_shapes}
+    first = next(iter(REQUEST["questions"]))
+    bodies = [{"state": state, "questions": {first: REQUEST["questions"][first]}}
+              for state in ("Is the site down?", "We were billed twice.")]
+    for body in bodies:
+        asked = {name: Question.from_wire(wire) for name, wire in body["questions"].items()}
+        [row] = task.rows([(body["state"], asked)])[0]
+        # A window holds one such row alone.
+        assert length // 2 < len(row.tokens) <= length, (len(row.tokens), length)
+    (warm, variables), (stepping, again) = task.scoring(), task.scoring()
+    warmed, stepped = ScoringServer(warm, variables), ScoringServer(stepping, again)
+    futures = [[server.submit(body) for body in bodies] for server in (warmed, stepped)]
+    warmed.compile_waiting()
+    for server in (warmed, stepped):
+        server.run()
+    assert warm.passes.shapes[(1, length)].passes == stepping.passes.shapes[(1, length)].passes == 2
+    alone = [ScoringServer(*task.scoring()) for _ in bodies]
+    answers = [each.submit(body) for each, body in zip(alone, bodies, strict=True)]
+    for each in alone:
+        each.run()
+    expected = [answer.result() for answer in answers]
+    assert [[future.result() for future in each] for each in futures] == [expected, expected]
+
+
+@attending("xla")
+def test_a_pass_its_plan_cuts_short_runs_its_first_rows_at_their_narrower_shape_as_placed(decide):
+    """Three bodies of one row a window each, over a budget of one, two or eight windows: the three would
+    take a pass of eight, so the plan runs the first two in a pass of two and the last after in a pass of its
+    own (`PassPlan.taken`, row 3330), each pass placed once and run and warmed as placed (`PlannedPass`, row
+    15824): the server's passes are those two shapes, a warm-up compiles each program its passes run so
+    serving compiles nothing, and each body is answered as a server of it alone answers it."""
+    from dataclasses import replace
+
+    from dew.decision import Question
+    from dew.telemetry.compiles import Compiles
+
+    task = replace(decide, budget=replace(decide.budget, lengths=1, counts=(1, 2, 8)))
+    (length,) = {shape.length for shape in task.pass_shapes}
+    first = next(iter(REQUEST["questions"]))
+    bodies = [{"state": state, "questions": {first: REQUEST["questions"][first]}}
+              for state in ("Is the site down?", "We were billed twice.", "Cancel my plan.")]
+    for body in bodies:
+        asked = {name: Question.from_wire(wire) for name, wire in body["questions"].items()}
+        [row] = task.rows([(body["state"], asked)])[0]
+        # A window holds one such row alone.
+        assert length // 2 < len(row.tokens) <= length, (len(row.tokens), length)
+    scored, variables = task.scoring()
+    server = ScoringServer(scored, variables)
+    futures = [server.submit(body) for body in bodies]
+    server.compile_waiting()
+    with Compiles(None) as compiles:
+        server.run()
+    assert [program.name for program in compiles.programs if program.kind == "compiled"] == []
+    assert set(scored.passes.shapes) == {(2, length), (1, length)}, scored.passes.shapes
+    alone = [ScoringServer(*task.scoring()) for _ in bodies]
+    answers = [each.submit(body) for each, body in zip(alone, bodies, strict=True)]
+    for each in alone:
+        each.run()
+    assert [future.result() for future in futures] == [answer.result() for answer in answers]

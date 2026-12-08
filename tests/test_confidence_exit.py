@@ -178,17 +178,18 @@ def test_a_confidence_exit_answers_each_row_at_its_first_pass_where_sure_and_its
         # The threshold a draw's input, as an array the gate reads as it reads every input.
         variables = _variables(arm, seed)
         _, once = _tasks(arm, variables)
-        threshold = _candidates(_least_sure(requests, rows, once._pass(rows)))[0]
+        threshold = _candidates(_least_sure(requests, rows, once._pass(once._planned(rows))))[0]
         return variables, np.asarray(threshold, np.float32)
 
     @as_given
     def stopped(variables, threshold):
         looped, _ = _tasks(arm, variables)
-        return _answered(requests, rows, looped._pass(rows, confidence_exit=ConfidenceExit(float(threshold))))
+        return _answered(requests, rows, looped._pass(looped._planned(rows),
+                                                      confidence_exit=ConfidenceExit(float(threshold))))
 
     def gated(variables, threshold, dtype):
         looped, once = _tasks(arm, variables, dtype)
-        first, last = once._pass(rows), looped._pass(rows)
+        first, last = once._pass(once._planned(rows)), looped._pass(looped._planned(rows))
         sure = _least_sure(requests, rows, first) >= threshold
         return _answered(requests, rows, [alone if held else whole
                                           for alone, whole, held in zip(first, last, sure, strict=True)])
@@ -218,8 +219,8 @@ def test_a_confidence_exits_rows_stop_apart_and_its_sure_windows_leave_the_later
     looped, once = _tasks(arm, _variables(arm, 0))
     requests = _requests()
     rows = [row for laid in looped.rows(requests) for row in laid]
-    least = _least_sure(requests, rows, once._pass(rows))
-    _, windows, _, plan = looped._forwarded(rows)
+    least = _least_sure(requests, rows, once._pass(once._planned(rows)))
+    _, windows, _, plan = looped._forwarded(looped._planned(rows))
     assert plan.count > len(windows), "the pass repeats a window to fill its rows"
 
     def kinds(threshold):
@@ -228,7 +229,7 @@ def test_a_confidence_exits_rows_stop_apart_and_its_sure_windows_leave_the_later
                      if {True, False} in kinds(threshold) and {True} in kinds(threshold))
     sure = least >= threshold
     counted = PassTokens()
-    stopped = looped._pass(rows, counted=counted, confidence_exit=ConfidenceExit(threshold))
+    stopped = looped._pass(looped._planned(rows), counted=counted, confidence_exit=ConfidenceExit(threshold))
     for held, alone in zip(stopped, sure, strict=True):
         np.testing.assert_array_equal(held.exit_passes, np.full(len(held.logits), 1 if alone else STEPS))
     looping = sum(not all(sure[index] for index in standing) for _, standing in windows)
@@ -244,7 +245,7 @@ def test_a_confidence_exits_stopped_pass_traces_once_at_any_threshold():
     under one threshold traces no program again under another."""
     looped, _ = _tasks("labels", _variables("labels", 0))
     rows = [row for laid in looped.rows(_requests()) for row in laid]
-    looped._pass(rows, confidence_exit=ConfidenceExit(0.61))
+    looped._pass(looped._planned(rows), confidence_exit=ConfidenceExit(0.61))
     traced = []
 
     def heard(event: str, seconds: float, **fields) -> None:
@@ -254,7 +255,7 @@ def test_a_confidence_exits_stopped_pass_traces_once_at_any_threshold():
 
     jax.monitoring.register_event_duration_secs_listener(heard)
     try:
-        looped._pass(rows, confidence_exit=ConfidenceExit(0.73))
+        looped._pass(looped._planned(rows), confidence_exit=ConfidenceExit(0.73))
     finally:
         jax.monitoring.unregister_event_duration_listener(heard)
     assert traced == []
@@ -553,13 +554,14 @@ def test_a_multimodal_backbones_rows_stop_through_its_language_model(tmp_path):
     rows = [row for laid in decide.rows([("the card was charged twice", {"team": TEAM}),
                                          ("the site is down", {"team": TEAM, "urgent": URGENT})])
             for row in laid]
-    _, windows, _, plan = decide._forwarded(rows)
+    _, windows, _, plan = decide._forwarded(decide._planned(rows))
     looping = plan.count
     while looping > 1 and looping // 2 >= len(windows):
         looping //= 2
     for threshold, passes, width in ((1e-6, 1, 0), (1.0, STEPS, looping)):
         counted = PassTokens()
-        stopped = decide._pass(rows, counted=counted, confidence_exit=ConfidenceExit(threshold))
+        stopped = decide._pass(decide._planned(rows), counted=counted,
+                               confidence_exit=ConfidenceExit(threshold))
         assert [held.exit_passes.tolist() for held in stopped] == [[passes] * len(held.logits)
                                                                    for held in stopped]
         assert list(counted.widths.values()) == [collections.Counter({width: STEPS - 1})]
