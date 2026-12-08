@@ -54,6 +54,15 @@ class Timing:
     last: tuple[float, float, float] | None = None
     seconds: list[float] = dataclasses.field(default_factory=list)
 
+    def drained(self, now: tuple[float, float, float]) -> None:
+        """Note the clocks at a step drained (`now`: seconds, data waits, other work): the step since the one
+        drained last took the seconds between them less what it waited on its batch and spent on other work,
+        so a read slower than the step counts none of its time in it."""
+        last, self.last = self.last, now
+        if last is not None:
+            wall, waited, other = (now[index] - last[index] for index in range(3))
+            self.seconds.append(max(wall - waited - other, 1e-6))
+
 
 def retimed[L, E](trainer: Trainer[L, E], plan: FitPlan, run: FitRun, place: Place) -> None:
     """After the run's step, where its read waits on a timed step (`UNTIMED`): time its steps and, at the
@@ -75,11 +84,7 @@ def retimed[L, E](trainer: Trainer[L, E], plan: FitPlan, run: FitRun, place: Pla
         return
     # Each step drained before the next batch is read, so its wait on that batch waited on no step.
     run.loss.block_until_ready()
-    now = (time.perf_counter(), run.waits, run.other)
-    last, timing.last = timing.last, now
-    if last is not None:
-        wall, waited, other = (now[index] - last[index] for index in range(3))
-        timing.seconds.append(max(wall - waited - other, 1e-6))
+    timing.drained((time.perf_counter(), run.waits, run.other))
     if run.current < timing.votes:
         return
     timing.votes = None

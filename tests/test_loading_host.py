@@ -149,6 +149,24 @@ def test_automatic_loading_sizes_its_workers_for_the_bytes_a_worker_holds():
     assert Loading(workers="auto", host=roomier).resolved(records, reads=1, batches=10**9).workers > 4
 
 
+def test_a_timed_step_takes_its_seconds_less_its_waits_and_other_work():
+    """A fit's timed step (`reading.Timing.drained`) between two drained steps: the wall seconds between them
+    less the seconds it waited on its batch and spent on other work, whatever the read's own pace, so a step
+    waiting on a slow read times as its own work; never below a microsecond."""
+    from dew.training.reading import Timing
+
+    # Clocks in binary fractions of a second, each difference exact.
+    timing = Timing(votes=10)
+    timing.drained((128.0, 4.0, 2.0))
+    # 1/16 s between the steps, 3/64 of it waiting on the read: a 1/64 s step.
+    timing.drained((128.0625, 4.046875, 2.0))
+    # 1/32 s, 3/128 waiting and 1/256 of other work (a log's): a 1/256 s step.
+    timing.drained((128.09375, 4.0703125, 2.00390625))
+    # Waits the clocks read past the step's own seconds: the floor.
+    timing.drained((128.125, 4.25, 2.00390625))
+    assert timing.seconds == [0.015625, 0.00390625, 1e-6], timing.seconds
+
+
 def slowed(row):
     """`row` after 6 ms of Python, which a read's workers take off its step."""
     time.sleep(0.006)
@@ -162,12 +180,9 @@ def test_a_fit_reopens_its_automatic_read_in_the_workers_that_keep_up_with_its_t
     every step's log interval begun afresh; then reopens it at its position in as many as keep up with that
     step, ceil(P / step) + 1 of a batch's P seconds, at most the four, and reports so (`ReadTimed`): the
     processes it reads in, one until then, are as many as it reports after, and its parameters are those of
-    the run read in the process, the reopen exact. A step timed with its waits on the read would be at least
-    the read's own P, each of its batches one worker's; the step timed apart from them is shorter, its
-    compute a few milliseconds on a shared host's slowest CPU against P's 48. The same records read relaxed
-    from a Grain map that states no content identity cannot reopen exactly, so that fit reads in the four
-    workers automatic loading sized from its first step, three more than the reopening read's one, and
-    reports no reopen."""
+    the run read in the process, the reopen exact. The same records read relaxed from a Grain map that
+    states no content identity cannot reopen exactly, so that fit reads in the four workers automatic loading
+    sized from its first step, three more than the reopening read's one, and reports no reopen."""
     import math
 
     import grain.python as pygrain
@@ -203,7 +218,7 @@ def test_a_fit_reopens_its_automatic_read_in_the_workers_that_keep_up_with_its_t
     tracker, opened = RecordingTracker(), processes()
     timed = fitted(automatic, tracker, opened)
     [reopened] = [value for _, value in tracker.artifacts if isinstance(value, ReadTimed)]
-    assert reopened.python_seconds > 0.048 and reopened.step_seconds < reopened.python_seconds, reopened
+    assert reopened.python_seconds > 0.048, reopened
     assert reopened.workers == min(4, math.ceil(reopened.python_seconds / reopened.step_seconds) + 1)
     held = dict(opened.values)
     assert held[20] - held[6] == reopened.workers - 1, held
