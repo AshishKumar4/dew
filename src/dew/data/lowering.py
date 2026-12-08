@@ -1175,14 +1175,6 @@ class _ElasticIterator(pygrain.DatasetIterator):
         self._rows.close()
 
 
-def _for_rows(stage: Stage, rows: Rows) -> Stage:
-    """`stage` as `rows` take it: a shuffle of every record (`Shuffle.streamed`) within its streamed window
-    where they stream (`Shuffle.streaming`), whole where they are indexed."""
-    if isinstance(stage, Shuffle) and not isinstance(rows, pygrain.MapDataset):
-        return stage.streaming()
-    return stage
-
-
 def _for_read(pipeline: Pipeline, read: Read) -> Pipeline:
     """`pipeline` as a `read` lowers it: a streamed read's shuffles of every record (`Shuffle.streamed`)
     within their streamed windows (`Shuffle.streaming`), so its loading workers hand on where a window
@@ -1998,10 +1990,10 @@ class _Build:
 
     def stage(self, rows: Rows, stage: Stage, pipeline: Pipeline, partition: DataPartition, at: int) -> Rows:
         """`rows` through `stage`, written at `at` in `pipeline`, a shuffle as this build orders it
-        (`ordered`)."""
-        stage = _for_rows(stage, rows)
+        (`ordered`): a shuffle of every record (`Shuffle.streamed`) within its streamed window where `rows`
+        stream (`Shuffle.streaming`), whole where they are indexed."""
         if isinstance(stage, Shuffle):
-            stage = self.ordered(stage)
+            stage = self.ordered(stage if isinstance(rows, pygrain.MapDataset) else stage.streaming())
         if record_stage_of(stage):
             return self.record_stage(rows, (stage,), pipeline, partition, at)
         if isinstance(stage, Shuffle) and (blocks := stage.block_shards) is not None:

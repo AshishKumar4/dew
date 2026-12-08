@@ -558,26 +558,17 @@ def _rescaled(stepped: jax.Array, columns: jax.Array) -> jax.Array:
     return (stepped.astype(at_least_fp32(stepped.dtype)) * columns).astype(stepped.dtype)
 
 
-def _mla_query_gamma(scale: jax.Array, nope: jax.Array, width: int) -> jax.Array:
-    """Build the per-head rescale for a latent query projection.
+def _mla_gamma(scale: jax.Array, nope: jax.Array, width: int, *, query: bool) -> jax.Array:
+    """Build the per-head rescale for a latent projection, `[heads, width]`.
 
-    Returns `[heads, width]`. The no-positional-embedding slice takes
-    `sqrt(scale)`, because query and key each carry half the clip; the rotary
-    slice takes the full `scale`, since no key rescales with it. `nope` stays
-    a traced value, so only the shape is static."""
+    The no-positional-embedding slice takes `sqrt(scale)`, because query and
+    key each carry half the clip. Past it, a query's rotary slice takes the
+    full `scale`, since no key rescales with it, and a key and value
+    projection's value slice keeps 1.0, since no logit passes through it.
+    `nope` stays a traced value, so only the shape is static."""
     is_nope = jnp.arange(width)[None, :] < nope
-    return jnp.where(is_nope, jnp.sqrt(scale)[:, None], scale[:, None])
-
-
-def _mla_key_gamma(scale: jax.Array, nope: jax.Array, width: int) -> jax.Array:
-    """Build the per-head rescale for a latent key and value projection.
-
-    Returns `[heads, width]`. The no-positional-embedding slice takes
-    `sqrt(scale)`, half the clip; the value slice keeps 1.0, since no logit
-    passes through it."""
-    is_nope = jnp.arange(width)[None, :] < nope
-    return jnp.where(is_nope, jnp.sqrt(scale)[:, None],
-                     jnp.ones((), scale.dtype))
+    rest = scale[:, None] if query else jnp.ones((), scale.dtype)
+    return jnp.where(is_nope, jnp.sqrt(scale)[:, None], rest)
 
 
 def _qk_normed(params) -> set[tuple[str, ...]]:
@@ -721,8 +712,7 @@ def _leaf_rescale(layer: _ClipLayer, maxima: jax.Array, tau) -> jax.Array:
     heads, last, wide = layer.heads, layer.last, layer.wide
     if layer.per_head:
         scale = _clip_scale(maxima.reshape(heads, -1)[:, 0], tau, layer.guard)
-        gamma = (_mla_key_gamma if layer.projection == 'kv_b_proj' else _mla_query_gamma)(
-            scale, layer.latent(), last // heads)
+        gamma = _mla_gamma(scale, layer.latent(), last // heads, query=layer.projection != 'kv_b_proj')
         return _columns(gamma, heads, last, wide)
     if layer.projection in ('q_proj', 'q_b_proj'):
         groups, _, head_dim = layer.grouped()
@@ -1233,11 +1223,6 @@ def _lamb(learning_rate, b1=0.9, b2=0.999, eps=1e-6, eps_root=0.0, weight_decay=
     return optax.chain(optax.scale_by_adam(b1=b1, b2=b2, eps=eps, eps_root=eps_root),
                        optax.add_decayed_weights(weight_decay=weight_decay, mask=mask),
                        scale_by_trust_ratio(), optax.scale_by_learning_rate(learning_rate))
-
-
-def _rate_only(learning_rate: optax.ScalarOrSchedule) -> optax.GradientTransformation:
-    """A param group's rate over a direction a solve before the groups made (`dew.gauss_newton`)."""
-    return optax.scale_by_learning_rate(learning_rate)
 
 
 STORED_MOMENTS: dict[str, Callable[..., optax.GradientTransformation]] = {
@@ -2297,7 +2282,7 @@ class OptimConfig:
             if not isinstance(damping, int | float) or not (clip is None or isinstance(clip, int | float)):
                 raise ValueError(f"Gauss-Newton's damping and clip are numbers, got {damping!r} and {clip!r}")
             solved = solved_directions(float(damping), None if clip is None else float(clip))
-            make = _rate_only
+            make = optax.scale_by_learning_rate
         if self.param_groups:
             names = [group.name for group in self.param_groups]
             if len(set(names)) != len(names):

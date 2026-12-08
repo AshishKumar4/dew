@@ -1371,7 +1371,8 @@ def _declared(*pipelines: Pipeline) -> _Declared:
             for child in source.pipelines:
                 walk(child, packed=packed, itself=itself)
             return
-        documents = _packed_documents(source)
+        # The most documents a window of a memory read's packed windows holds, None where it packed none.
+        documents = source.segments if isinstance(source, _Memory) else None
         written = _written(source, ())
         itself = itself or any(isinstance(stage, Map) and isinstance(stage.step, LaysOutWindows)
                                for stage in written)
@@ -1429,11 +1430,6 @@ def _floor(pipeline: Pipeline, at: int, pack: Pack) -> int | None:
             return None
         floors.append(len(row[field]) if stating is None else stating.shortest(row, field))
     return max(1, min(floors))
-
-
-def _packed_documents(source: Source) -> int | None:
-    """The most documents a window of a memory read's packed windows holds, None where it packed none."""
-    return source.segments if isinstance(source, _Memory) else None
 
 
 def _held_steps(pipeline: Pipeline) -> tuple[HostStep, ...]:

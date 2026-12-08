@@ -1060,7 +1060,9 @@ class SegmentLayout(Layout):
             characters = 0
         else:
             laid, held, characters = self._cut(built, state_texts, copies, encoder)
-        whole, state_kept = _least_kept(held)
+        # Of each copy's tokens and how many it keeps, the copy keeping the least share of its own (the first
+        # of equals), so `Encoded.state_kept < state_tokens` says whether any copy was cut; none, (0, 0).
+        whole, state_kept = min(held, key=lambda pair: pair[1] / pair[0] if pair[0] else 1.0, default=(0, 0))
         if not held:
             # A row of no State segment holds none of the state: all of it is cut.
             if tokens is None:
@@ -1882,13 +1884,6 @@ def allocated(lengths: Sequence[int], copies: "Sequence[State]", room: int,
     a copy kept whole (`keep="all"`) all of its `lengths`, whatever its cap, and the others what is
     left, each at most its cap (`caps`, `SegmentLayout._state_caps`)."""
     return share_tokens(lengths, room, caps=list(caps), whole=[copy.keep == "all" for copy in copies])
-
-
-def _least_kept(pairs: Sequence[tuple[int, int]]) -> tuple[int, int]:
-    """Of each copy's tokens and how many it keeps, the copy that keeps the least share of its own
-    (the first of equals), so `Encoded.state_kept < state_tokens` says whether any copy was cut;
-    `(0, 0)` for a row of none."""
-    return min(pairs, key=lambda pair: pair[1] / pair[0] if pair[0] else 1.0, default=(0, 0))
 
 
 def _alike(whole: Sequence[Sequence[int]], kept: Sequence[Sequence[int]]) -> bool:

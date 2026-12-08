@@ -187,9 +187,6 @@ class Placed:
 # MuonClip: Muon plus the QK-Clip (Kimi K2, arXiv 2507.20534)
 # --------------------------------------------------------------------------
 
-QK_FIXTURE = Path(__file__).resolve().parent / "fixtures" / "muonclip" / "maxtext_mla.json"
-MEGATRON = np.load(QK_FIXTURE.parent / "megatron.npz")
-
 
 def qk_tree(layers=1, heads=4, kv_heads=4, dim=8, seed=0):
     """A trainable tree of query/key kernels and its fixed gradients."""
