@@ -670,13 +670,13 @@ def _split(producer, values):
     if len(shape) != 2 or not isinstance(out, jax_core.Var) or not jaxpr.eqns:
         return Refusal('no_producer', "the operand is an array as given")
     stage, inputs = _tile_stage(jaxpr, out, shape)
-    full = [var for var in inputs if _shape(var) == shape and var in jaxpr.invars]
+    full = [var for var in inputs if programs.shape_of(var) == shape and var in jaxpr.invars]
     if not full:
         return Refusal('no_base', "the operand's every element is computed, none loaded")
     base = full[0]
-    if _dtype(base) != _dtype(out):
-        return Refusal('dtype_changes', f"the producer turns its {_dtype(base)} base into "
-                                                   f"{_dtype(out)}, which the kernels would multiply in")
+    if (stored := programs.dtype_of(base)) != (made := programs.dtype_of(out)):
+        return Refusal('dtype_changes', f"the producer turns its {stored} base into {made}, which the kernels "
+                                        "would multiply in")
     sides = [var for var in inputs if var is not base]
     given = {var: index for index, var in enumerate(jaxpr.invars)}
     read = {given[var] for var in (base, *sides) if var in given}
@@ -797,16 +797,6 @@ def _evaluated(program, consts, args):
     return [read(var) for var in program.outvars]
 
 
-def _shape(var) -> tuple:
-    """A jaxpr variable's shape (an abstract array's)."""
-    return tuple(getattr(var.aval, 'shape', ()))
-
-
-def _dtype(var):
-    """A jaxpr variable's dtype (an abstract array's)."""
-    return getattr(var.aval, 'dtype', None)
-
-
 def _staged(closed, *arrays):
     """The producer's kernel stage evaluated on whole arrays or on tiles (under `pull_block_spec`), a
     recorded cast along manual axes the value as it is on tiles (`_evaluated`)."""
@@ -843,7 +833,7 @@ def _tile_stage(jaxpr, out, shape: tuple) -> tuple[list, list]:
             return
         seen.add(var)
         eqn = producers.get(var)
-        if eqn is None or _shape(var) != shape:
+        if eqn is None or programs.shape_of(var) != shape:
             chain = None if eqn is None else viewed(var)
             if chain:
                 visit(chain[0].invars[0])
