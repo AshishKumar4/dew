@@ -301,7 +301,7 @@ class StepIdentity:
         )
         if frozen:
             # A generated instance (a dataclass's, an attrs class's) by its fields, never its repr, which
-            # elides a long array's middle (train 963's review).
+            # elides a long array's middle.
             config = json.dumps(structured(step), sort_keys=True)
         code = (0,) if inspect.isfunction(step) and declared is None and modules else ()
         named = cls(name, config, exact, modules, declared, dependencies, code,
@@ -524,8 +524,7 @@ def by_content(value) -> bool:
 def _described(value, walking: tuple[int, ...] = ()) -> tuple[JSON, bool]:
     """`structured`'s description of `value` and whether it is `value`'s alone (`by_content`): one walk, a
     value met again on its own path (`walking`) stated as a reference back to it (`dew._stated.met_again`), as
-    a step whose fields loop back to it does, where the walk recursed past Python's limit (train 966's
-    review)."""
+    a step whose fields loop back to it does, where the walk would recurse past Python's limit."""
     if _walked(value):
         if id(value) in walking:
             return met_again(value, walking), True
@@ -1262,7 +1261,7 @@ class Plan:
                 rewritten += [step.name for step, before, now in reached
                               if before != now and step.name not in rewritten]
             # A position saved before Dew saved the code a step's own code reaches holds none of it (or, saved
-            # since train 901 as `held`, its class's text alone), and nothing it saved proves that code
+            # under `held`, its class's text alone), and nothing it saved proves that code
             # unchanged (its module digests are no part of a position since row 5862): a step that holds such
             # code (a function or a callable object of the user's, a class or one a field holds) is refused an
             # exact resume rather than read as unchanged.

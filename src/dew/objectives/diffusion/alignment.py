@@ -39,7 +39,6 @@ REPRESENTATION = "representation"
 """The variables collection that holds the frozen encoder's weights, as `encoders` hold theirs."""
 
 
-
 class Projector(nn.Module):
     """Projects hidden tokens to `features` with REPA's `build_mlp` or iREPA's convolution.
 

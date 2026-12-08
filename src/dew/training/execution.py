@@ -142,8 +142,7 @@ def check_bank_pool(nbytes: int, mesh) -> None:
     the request and the one before it, capped at the process's host memory
     limit; a region is never returned. Banks placed one at a time therefore
     reserve up to the next power of two above their size unless the limit
-    stops them: 69 GB for 49 GB of banks on an A100 at the 72 GB limit that
-    run set. Set `XLA_PJRT_GPU_HOST_MEMORY_LIMIT_GB` to the banks plus a few
+    stops them. Set `XLA_PJRT_GPU_HOST_MEMORY_LIMIT_GB` to the banks plus a few
     gigabytes for transfers before the backend starts, and the pool ends
     there. The limit is read here because it is the only lever there is;
     the backend is already running.

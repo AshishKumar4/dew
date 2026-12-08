@@ -139,7 +139,7 @@ def fills(stored: ShardManifest, read: ShardManifest) -> bool:
     """Whether a cached stream read over `read`'s shards fills the cache: where each is one of `stored`'s,
     the store's own or its parts, which every topology's fill names alike; a cut finer than the store for
     its readers keys its rows by cuts no other fill names, whose completions would block every later
-    fill's publication, so it reads a published generation and fills none (review of row 11948)."""
+    fill's publication, so it reads a published generation and fills none (row 11948)."""
     cuts = {shard.id for shard in read.shards}
     return cuts <= {shard.id for shard in stored.shards} or cuts <= {shard.id for shard in stored.parts()}
 
@@ -161,7 +161,7 @@ def _changed_cut(manifest: ShardManifest, shards: tuple[Shard, ...]) -> str | No
     """The changed rule `manifest`'s shards were cut finer by into `shards` (`ShardManifest.subdivided_by`),
     where its cut differs from the first rule's: ranges of as many records each, which the even cut's are
     where its readers' count divides its records (`dew.data.sources.base.EVEN_CUT`), so a position the
-    first rule saved resumes there (Train 1248's review). None where it was not cut, or cut alike."""
+    first rule saved resumes there. None where it was not cut, or cut alike."""
     if shards == tuple(manifest.shards) or len({shard.rows for shard in shards}) <= 1:
         return None
     return manifest.subdivided_by

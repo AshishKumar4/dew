@@ -107,6 +107,27 @@ def test_keep_retains_latest_periodic_and_best_tree_steps(tmp_path):
     np.testing.assert_array_equal(checkpoints.restore(step="best")[0]["x"], np.full((3,), 3))
 
 
+def test_a_where_rule_reads_the_direction_of_the_ranking_a_step_is_ranked_by(tmp_path):
+    """A step ranked by its save's primary ranking (quality, higher is better) behind a first ranking of the
+    other direction (loss) reaches `Keep.where` in the primary's direction (row 15950): a rule keeping an
+    old step by its max ranking holds it past the latest and both rankings' best, and a reopened store
+    keeps it, restorable, in that direction."""
+    def kept_by_quality(kept):
+        return kept.step == 1 and kept.ranked_by == "quality" and kept.mode == "max"
+
+    keep = Keep(latest=1, where=kept_by_quality)
+    checkpoints = Checkpoints(str(tmp_path), keep=keep)
+    for step, (loss, quality) in enumerate(((2.0, 0.5), (1.0, 0.9)), start=1):
+        checkpoints.save(step, {"x": jnp.full((3,), step)}, metrics={"loss": loss, "quality": quality},
+                         ranking=(Ranking("loss", loss), Ranking("quality", quality, mode="max")),
+                         primary="quality")
+        checkpoints.wait()
+    reopened = Checkpoints(str(tmp_path), keep=keep)
+    kept = {checkpoint.step: checkpoint for checkpoint in reopened.kept()}
+    assert sorted(kept) == [1, 2] and kept[1].mode == "max"
+    np.testing.assert_array_equal(reopened.restore(step=1)[0]["x"], np.full((3,), 1))
+
+
 @pytest.mark.mesh
 def test_a_sharded_tree_restores_onto_another_mesh(tmp_path):
     devices = np.asarray(jax.devices()[:8])

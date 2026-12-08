@@ -336,17 +336,14 @@ def grain_kill_seconds() -> float:
 
 WORKER_BUFFER = 1
 """The batches each worker process reads ahead where none is asked for (`Loading`, `Pipeline.workers`):
-Grain's own (`per_worker_buffer_size`). Row 2508 resolved no benefit from two on the workload it timed, two
-workers over a record step of a few milliseconds, eight draws each: two against one at 1.03 times the
-samples a second, 0.66 to 1.35, with the consumer waiting on none; 0.98 times with it taking 5 ms a batch;
-1.00 times at 20 ms. Automatic loading may hold more for bursty batches (`Loading.resolved`)."""
+Grain's own (`per_worker_buffer_size`), two gaining nothing where row 2508 timed them. Automatic loading may
+hold more for bursty batches (`Loading.resolved`)."""
 
 
 SAMPLED_BATCHES = 9
 """The batches automatic loading measures to size its buffers and its workers (`Loading.resolved`): the
 first, which opens the read, and eight after it, over which a step that makes several batches' rows at
-once is paid (a decision run's packer filled four batches in one of 115 ms and served three in about
-1 ms each)."""
+once is paid."""
 
 
 @dataclasses.dataclass(frozen=True)
@@ -441,20 +438,15 @@ class Loading:
     record where the order streams and is batched as it arrives.
 
     The defaults, 16 reads in flight and 16 held ahead, keep enough reads in
-    flight for a remote store's latency while holding few batches. On an
-    8-core armada host with two workers, Dew read 128-pixel images at 0.91 to
-    1.04 times plain Grain under the same settings, within the run-to-run
-    noise of parity, and held about 32 batches, 50 MB for 32 such images, per
-    worker. 64 and 128 buffered 300 MB per worker and matched Grain only
-    because Grain itself slowed down there.
+    flight for a remote store's latency while holding few batches: with two
+    workers, Dew read images at parity with plain Grain under the same
+    settings, where 64 and 128 buffered several times the memory per worker
+    and matched Grain only because Grain itself slowed down there.
 
     Zero workers is Grain's own default: threads in the training process read
     the records. Each worker process imports the program again, so it costs
     seconds and a process's memory before the first batch, and pays off only
-    once decoding or augmentation is slower than the threads. On two cores of
-    a shared workstation, the first batch of a 100-record pipeline took 17.8 s
-    and 7.07 GiB resident across 33 processes with 32 workers, against under
-    0.1 s and 0.23 GiB with none.
+    once decoding or augmentation is slower than the threads.
 
     A training read whose chain names no loading reads with automatic workers
     (`workers="auto"`, `dew.data.compile.compile`), which `resolved` sizes from
@@ -462,8 +454,7 @@ class Loading:
     run reads, its stated steps, pays for their starts, as many as cost the run
     least, at most as many as the host's CPUs and memory hold, else none. In the
     training process the records' Python holds the interpreter the step's
-    dispatch needs: a decision run's encoding held it 59% of the run on a GH200,
-    and four workers took its step from 20.9 to 10.5 ms (row 4862). Workers
+    dispatch needs, which workers take off it (row 4862). Workers
     change no record and no order: a global order's batches are the ones its
     records' indices make, and a read cut per share
     hands on its inputs in their order (`dew.data.lowering._Build.in_order`), so
@@ -508,28 +499,23 @@ class Loading:
 
         A worker for each CPU, as tf.data's parallelism takes each schedulable one, where there is
         more than one: on one CPU a worker adds a process and no parallelism, so the reading process
-        reads. On four CPUs of an eight-core host an image read in four workers read as many images
-        a second as in eight, within 2%, and in three 11% fewer (armada, 2026-10-26). At most
-        `max_workers` of them, and no more than half the memory the process may still take holds
-        (`ram_budget_mb` where given), each a process of its own (`WORKER_PROCESS_BYTES`) holding
-        its `worker_buffer` batches and `read_buffer` reads, the read buffer itself no more reads
-        than that half holds. `records` are the batches the read makes without workers,
-        `SAMPLED_BATCHES` of which are measured; `reads` is how many reads make one: one where the
-        order is read by batch, its rows where it streams records. A read that makes no batch reads
-        without workers.
+        reads. On four CPUs, an image read in four workers read as many images a second as in eight, and in
+        three fewer. At most `max_workers` of them, and no more than half the memory the process may still
+        take holds (`ram_budget_mb` where given), each a process of its own (`WORKER_PROCESS_BYTES`) holding
+        its `worker_buffer` batches and `read_buffer` reads, the read buffer itself no more reads than that
+        half holds. `records` are the batches the read makes without workers, `SAMPLED_BATCHES` of which are
+        measured; `reads` is how many reads make one: one where the order is read by batch, its rows where
+        it streams records. A read that makes no batch reads without workers.
 
         Workers take the read's Python off the training process, whose step's dispatch waits on the
-        interpreter it holds (a decision run's encoding: 20.9 against 10.5 ms a step in four workers on
-        a GH200, row 4862), and each costs a process's start first, its imports, which Grain starts one
-        after another. They start where they pay for themselves over the run, as many as cost the run
-        least where it waits on them, the count beside the square root of the mean time a sampled batch
-        takes to make, read in turn with no thread reading ahead, each after the first, which opens the
-        read, times the `batches` the run reads (its planned steps), over a worker's start there
-        (`Host.started`), at most as many as the CPUs and the memory hold. On a GH200 a decision run of
-        1,500 steps, 15 ms of Python a batch, took 100 s in the process at 20 ms a step; 64 workers, the
-        CPUs', 168 s at 12.4 ms; 13, as many as its Python pays the starts of, 136 s at 11.1 ms. A short
-        run, one whose batches take no Python to speak of, or one whose length nothing states (None),
-        which no measure shows they pay for, reads in the process.
+        interpreter it holds (row 4862), and each costs a process's start first, its imports, which Grain
+        starts one after another. They start where they pay for themselves over the run, as many as cost
+        the run least where it waits on them, the count beside the square root of the mean time a sampled
+        batch takes to make, read in turn with no thread reading ahead, each after the first, which opens
+        the read, times the `batches` the run reads (its planned steps), over a worker's start there
+        (`Host.started`), at most as many as the CPUs and the memory hold. A short run, one whose batches
+        take no Python to speak of, or one whose length nothing states (None), which no measure shows they
+        pay for, reads in the process.
 
         Each worker holds as many batches ahead (`worker_buffer`, where none is asked) as its slowest
         sampled batch takes mean ones to make (`_ahead`), within the memory its share of the budget
@@ -545,7 +531,10 @@ class Loading:
         if self.workers != "auto":
             return self
         host = Host.current() if self.host is None else self.host
-        cpus = self._worker_cpus(host)
+        # The CPUs workers may take: none of one CPU, where a worker adds a process and no parallelism, at
+        # most `max_workers`.
+        cpus = host.cpus if host.cpus > 1 else 0
+        cpus = cpus if self.max_workers is None else min(cpus, self.max_workers)
         reading, sampled, seconds = iter(records), [], []
         # One batch where no measure would size a worker (a run of no stated length, no CPU a worker may
         # take): its bytes size the read-ahead alone, the rest's times sizing nothing (row 13540: nine
@@ -589,12 +578,6 @@ class Loading:
                       budget=budget, batches=batches)
         return dataclasses.replace(self, workers=workers, read_buffer=read_buffer, worker_buffer=ahead,
                                    sized=sized)
-
-    def _worker_cpus(self, host: Host) -> int:
-        """The CPUs workers may take of `host`: none of one CPU, where a worker adds a process and no
-        parallelism, at most `max_workers`."""
-        cpus = host.cpus if host.cpus > 1 else 0
-        return cpus if self.max_workers is None else min(cpus, self.max_workers)
 
     def kept_up(self, step: float | None) -> Loading:
         """These settings with automatic workers (`sized`) kept to as many as keep up with a step of `step`
@@ -677,10 +660,6 @@ class Loading:
         return timer
 
 
-def _data_statistics() -> Mapping[str, float]:
-    return {}
-
-
 LONG_RUN = 1024
 """The run of rejected records or empty shards in a row a read first logs (`logged_run`): longer
 than an ordinary filter's runs or a sharded store's empty files, so a filter that keeps nothing or a
@@ -752,7 +731,7 @@ class Loader:
     resume: DataResume | None = None
     """How its readers treat a resumed position (`dew.data.plan.DataResume`), the one a run that reads it
     resumes by (`dew.training.Trainer.data_resume`); None for data handed as it is read."""
-    statistics: Callable[[], Mapping[str, float]] = dataclasses.field(default=_data_statistics, repr=False)
+    statistics: Callable[[], Mapping[str, float]] = dataclasses.field(default=dict, repr=False)
     batch_tokens: int | None = None
     device: tuple[DeviceStep, ...] = ()
     """The training batch's steps the compiled training step runs, on the
@@ -936,7 +915,7 @@ class Checkpointable(Protocol):
 
 class Cursored(abc.ABC):
     """A Dew stream whose place after a batch is typed (`cursor`), taken by a prefetch after every batch and
-    encoded where a checkpoint stores it (`dew._position.stored`; encoded every batch, 0.4 of a read's 1 ms):
+    encoded where a checkpoint stores it (`dew._position.stored`):
     its `get_state` that encoding, unless a subclass's own writes another (`typed`)."""
 
     @abc.abstractmethod

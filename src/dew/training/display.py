@@ -288,7 +288,6 @@ def goodput(wall: float, first_step: float | None, other: float) -> dict[str, fl
     return numbers
 
 
-
 def data_line(counters: Mapping[str, float]) -> Text | None:
     """A run's data counters (`data/...`) as one line: the rows each label's reader delivered
     (`data/rows/<label>`), as they are, since a chain's labels count different stages (a mixture's

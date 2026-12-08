@@ -82,7 +82,6 @@ DEFAULT_MODEL_CONFIG = {
 }
 
 
-
 def _unet() -> functools.partial[Unet]:
     """A diffusion run's model from scratch, the U-Net at its default widths, read where a run is made."""
     from dew.nn.backbones.unet import Unet

@@ -7,7 +7,6 @@ because a parameter in the wrong group still trains, only worse.
 """
 import dataclasses
 import json
-from pathlib import Path
 
 import jax
 import jax.flatten_util
@@ -16,14 +15,12 @@ import numpy as np
 import optax
 import pytest
 from flax import linen as nn
-from jax.extend.core import ClosedJaxpr, Jaxpr, Literal
 from jax.sharding import NamedSharding, PartitionSpec as P
-from optim_support import FLOAT64, LR, WIDE_MOMENTS, drawn_tree
-from reference_error import as_given, assert_as_exact, equations
+from optim_support import LR, drawn_tree
+from reference_error import as_given, assert_as_exact
 from torch_layout import node
 
 from dew.nn.backbones.causal_transformer import CausalTransformer
-from dew.nn.backbones.dit import SimpleDiT
 from dew.nn.kernels.generation import run_precision
 from dew.nn.numerics import ACCURATE, Numerics
 from dew.optim import (
@@ -41,28 +38,7 @@ from dew.optim import (
     stepped,
 )
 from dew.optim_schedules import learning_rate, rates_of
-from dew.registry import optimizers
 from tools.muonclip_reference import clip_scale
-
-FIXTURES = Path(__file__).resolve().parent / "fixtures"
-
-
-def dit_draw():
-    """A small DiT's init, its parameters in the boxes its modules declare their axes in."""
-    model = SimpleDiT(patch_size=4, emb_features=32, num_layers=1, num_heads=2,
-                      mlp_ratio=1)
-    return model.init(jax.random.key(0), jnp.ones((1, 8, 8, 3)), jnp.ones((1,)))
-
-
-def muon_solver(forms: str = "accurate", optimizer: str = "muon", *, wide: bool = False, **settings):
-    """Dew's Muon, or `optimizer` its MuonClip, over the run's own build, its update traced under numerics
-    in `forms` (`generation.run_precision`): the accurate forms' float32 Newton-Schulz where it is held to
-    optax's Muon, which iterates in its momentum's float32; `wide`, a float64 truth's, its moments in the
-    parameters' float64 (`WIDE_MOMENTS`) and its iteration in a float64 run's numerics (`FLOAT64`)."""
-    if wide:
-        settings = {**settings, **WIDE_MOMENTS}
-    built = OptimConfig(optimizer=optimizers.build(optimizer, **settings), lr=LR).build(10)
-    return in_forms(built, forms, FLOAT64.dtypes if wide else None)
 
 
 def in_forms(solver: optax.GradientTransformation, forms: str, dtypes=None) -> optax.GradientTransformation:
@@ -144,14 +120,6 @@ def test_a_run_saved_with_a_newton_schulz_level_loads_with_its_dot_algorithm(rec
     loaded.optim.build(10)
 
 
-def stacked_draw(seed):
-    """A wide stack of three 24 x 40 matrices and a tall stack of two 40 x 24, drawn at `seed`: the
-    orthogonalizations' inputs (`test_muon_variants`)."""
-    keys = jax.random.split(jax.random.key(seed))
-    return (np.asarray(jax.random.normal(keys[0], (3, 24, 40))),
-            np.asarray(jax.random.normal(keys[1], (2, 40, 24))))
-
-
 class Placed:
     """`solver` stepped over `mesh`, its parameters and gradients placed as fully sharded data parallelism
     places them, each matrix's largest even side over fsdp where the mesh splits it, its step compiled
@@ -187,29 +155,6 @@ class Placed:
 # MuonClip: Muon plus the QK-Clip (Kimi K2, arXiv 2507.20534)
 # --------------------------------------------------------------------------
 
-QK_FIXTURE = Path(__file__).resolve().parent / "fixtures" / "muonclip" / "maxtext_mla.json"
-MEGATRON = np.load(QK_FIXTURE.parent / "megatron.npz")
-
-
-def qk_tree(layers=1, heads=4, kv_heads=4, dim=8, seed=0):
-    """A trainable tree of query/key kernels and its fixed gradients."""
-    rng = np.random.default_rng(seed)
-    params, grads = {}, {}
-    for layer in range(layers):
-        params[f'layers_{layer}'] = {
-            'self_attn': {
-                'q_proj': {'kernel': jnp.asarray(
-                    rng.normal(0, 0.5, (16, heads * dim)), jnp.float32)},
-                'k_proj': {'kernel': jnp.asarray(
-                    rng.normal(0, 0.5, (16, kv_heads * dim)), jnp.float32)}}}
-        grads[f'layers_{layer}'] = {
-            'self_attn': {
-                'q_proj': {'kernel': jnp.asarray(
-                    rng.normal(0, 0.01, (16, heads * dim)), jnp.float32)},
-                'k_proj': {'kernel': jnp.asarray(
-                    rng.normal(0, 0.01, (16, kv_heads * dim)), jnp.float32)}}}
-    return params, grads
-
 
 def qk_stats(layers=1, heads=4, rows=3, values=None, nope=None, kv_heads=None, head_dim=8):
     """The `qk` collection with per-layer maxima, as the model sows it: the
@@ -228,37 +173,6 @@ def qk_stats(layers=1, heads=4, rows=3, values=None, nope=None, kv_heads=None, h
         stats[f'layers_{layer}'] = {'self_attn': sown}
     return stats
 
-
-def clip_step(solver, stats):
-    """One step of `solver` from fresh state over drawn kernels and their gradients, under the sown
-    maxima `stats`, the weights as the step stores them (`stepped`)."""
-    def step(params, grads):
-        initial = solver.init(params)
-        updates, state = solver.update(grads, initial, params, qk_stats=stats)
-        return stepped(params, updates, initial, state, post_step_order(solver, params))
-    return step
-
-
-def windowed(solver, params, grads, calls, scales=None):
-    """The optimizer's state after `calls` calls (the attention logit maxima of each, rows of heads), each
-    as a step's commit makes it (`dew.training.transaction.optimizer_update`), each call's gradients
-    `grads` scaled by its `scales` entry where given."""
-    from dew.training.transaction import optimizer_update
-
-    state = solver.init(params)
-    for values, scale in zip(calls, scales or [1.0] * len(calls), strict=True):
-        stats = qk_stats(layers=len(params), rows=len(values), values=values)
-        scaled = jax.tree.map(lambda grad, scale=scale: scale * grad, grads)
-        _, state = optimizer_update(solver, scaled, state, params, qk=stats)
-    return state
-
-
-FIRES, QUIET = [[200.0, 50.0, 10.0, 5.0]] + [[10.0] * 4] * 2, [[10.0] * 4] * 3
-"""A call whose largest logit fires the clip at tau 100 (its first head's), and one that fires none."""
-
-
-CLIP_SEEDS = 8
-"""Check 1's declared seeds for the QK-Clip against the paper's equations (`seeds_for`)."""
 
 GATED_CLIP_SEEDS = 128
 """Check 1's declared seeds for the gated query's clip against the paper's, sized paired (`seeds_for` with
@@ -346,55 +260,6 @@ def tiny_decoder(**overrides):
                   'qk_norm': False}
     fields.update(overrides)
     return CausalTransformer(**fields)
-
-
-class Attention(nn.Module):
-    """One attention layer that sows its per-head logit maxima where the `qk` collection is open, as Dew's
-    attention does (`max_logits`, `kv_heads`, `head_dim`), its query and key projections named as QK-Clip
-    finds them (`dew.optim.QK_PROJECTIONS`)."""
-
-    heads: int = 2
-    width: int = 4
-
-    @nn.compact
-    def __call__(self, tokens):
-        rows = tokens.shape[0]
-        query, key, value = (nn.Dense(self.heads * self.width, name=name)(tokens).reshape(
-            rows, -1, self.heads, self.width) for name in ("q_proj", "k_proj", "v_proj"))
-        logits = jnp.einsum("bqhd,bkhd->bhqk", query, key) / np.sqrt(self.width)
-        self.sow("qk", "max_logits", jnp.max(logits, axis=(2, 3)).astype(jnp.float32))
-        self.sow("qk", "kv_heads", jnp.asarray(self.heads))
-        self.sow("qk", "head_dim", jnp.asarray(self.width))
-        attended = jnp.einsum("bhqk,bkhd->bqhd", jax.nn.softmax(logits), value)
-        return attended.reshape(rows, -1, self.heads * self.width)
-
-
-class Attending(nn.Module):
-    """A denoiser of one attention layer over its pixels (`Attention`)."""
-
-    @nn.compact
-    def __call__(self, sample, time, *, train=False, **_):
-        rows = sample.shape[0]
-        tokens = nn.Dense(8)(sample.reshape(rows, -1, sample.shape[-1])) + nn.Dense(8)(time[:, None, None])
-        return nn.Dense(sample.shape[-1])(Attention(name="attention")(tokens)).reshape(sample.shape)
-
-
-def program_of(closed) -> tuple:
-    """A traced program as its equations' primitives and parameters, in order, and every constant it
-    holds, its literals and its captured arrays: two traces are one program where these agree."""
-    def constants(values):
-        return tuple((np.asarray(value).dtype, np.asarray(value).tobytes()) for value in values)
-
-    steps = []
-    for equation in equations(closed.jaxpr):
-        literals = [operand.val for operand in equation.invars if isinstance(operand, Literal)]
-        # The sub-programs a parameter holds, one or a cond's branches, are walked as equations of their own.
-        params = tuple(sorted((name, value) for name, value in equation.params.items()
-                              if not isinstance(value, (Jaxpr, ClosedJaxpr)) and not (
-                                  isinstance(value, tuple) and value
-                                  and all(isinstance(each, (Jaxpr, ClosedJaxpr)) for each in value))))
-        steps.append((equation.primitive.name, params, constants(literals)))
-    return tuple(steps), constants(closed.consts)
 
 
 SCHEDULES = {

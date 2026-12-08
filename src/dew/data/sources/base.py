@@ -524,7 +524,7 @@ def _ranges(uri: str, count: int, size: int) -> tuple[Shard, ...]:
 EVEN_CUT = "even"
 """The rule a store's ranges are cut finer by (`_even_ranges`): exactly the readers' count of ranges, their
 sizes differing by one record at most, where its first cut ranges of `count // required` records, more of
-them than readers (Train 1240's review); a read that cut its store holds it in its position
+them than readers; a read that cut its store holds it in its position
 (`ShardManifest.cut`), so a position the first cut saved is refused, never read at other rows."""
 
 

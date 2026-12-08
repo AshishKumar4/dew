@@ -173,7 +173,7 @@ def test_phases_that_share_a_corpus_train_each_of_its_records_once_across_their_
     first, second = shared_ids(first_pass(whole, len(KEPT)))
     assert first and second and not set(first) & set(second)
     trained = sorted(first + second)
-    assert len(trained) == len(set(trained)) and trained == KEPT[:len(trained)]
+    assert trained == KEPT[:len(trained)]
     assert first != sorted(first), "the first phase's shuffle reorders the draws it trains"
     resumes_as_read(loader, whole, (2, 3, 4, 6))
 
@@ -235,7 +235,8 @@ def test_phases_that_share_a_corpus_continue_it_on_every_share_of_their_reads():
         stream.close()
         # Short of the share's own cut of the corpus read again.
         first, second = shared_ids(first_pass(batches, len(KEPT) // 2 - 4))
-        assert not set(first) & set(second)
+        # Each phase of the share trains the corpus, the second past the first.
+        assert first and second and not set(first) & set(second)
         held.append(first + second)
     assert not set(held[0]) & set(held[1])
     assert all(len(ids) == len(set(ids)) for ids in held)

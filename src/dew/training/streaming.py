@@ -179,7 +179,7 @@ def streamed(trainer, start: Start, batch, dtype, device_steps: tuple, update: f
     split = trainer._shape.split or 1
     whole_batch, batch = batch, microbatch_shapes(batch, split)
     # The CPU companion read before the devices' mesh is in place: its probe runs a CPU program, which no
-    # trace under a GPU's mesh may (M-MC-24b: refused on a GH200).
+    # trace under a GPU's mesh may.
     companion = companion_mesh(mesh)
     watched = None if trainer.inspection is None else trainer.inspection.watched
     with trainer._traced_on(mesh):
@@ -343,7 +343,7 @@ def laid_start(trainer, run, dataset, resume) -> Start:
     trainer._shape = staged(trainer._shape, run.stages)
     # As the loop hands its step the batch, counted on the host and its rows marked (`FitRun.marked`), so
     # the run's first compile takes the plan made here (`FitRun.searched`), where it planned
-    # and compiled its step again (M-MC-26: 196 s of an H100's 375 s to its first step).
+    # and compiled its step again.
     partition = run.primed[0] if run.primed is not None else trainer._stream_partition(dataset)
     batch = handed(placed_abstract(trainer.device_mesh, marked(partition, trainer._counted_batch)(first)),
                    trainer._shape.examples)
@@ -360,8 +360,7 @@ def laid_start(trainer, run, dataset, resume) -> Start:
     start = made
     if start is not None:
         # Its program compiled beside the plan (`Trainer._start_compiling`), which its placement then takes
-        # (`Trainer._compiled_fresh`): begun after the plan, it compiled alone before the first step (a 4B
-        # decoder's 10.2 s on a cold GH200, M-UB-4).
+        # (`Trainer._compiled_fresh`): begun after the plan, it compiled alone before the first step.
         trainer._start_compiling(run, start)
         try:
             trainer._planned_unplaced(run, start, batch)
@@ -408,9 +407,9 @@ def _streamed_taken(trainer, run, known, given: Layout, start: Start | None, act
         # A held device plan gives way to the streamed step only where it is priced dearer (`chosen`), and the
         # streamed step is never priced under its update on the host (`host_update_seconds`): a held plan
         # priced no dearer than that update, or priced not at all (its dtype rated by no datasheet), is the
-        # run's whatever the streamed step compiles to, so it compiles nothing (M-MC-26: the whole host
-        # program, 56 s of an H100's start, for a device plan of 1.8 s against an update of 4.5 s). Every
-        # process decides as the first does, as each takes the plan it chooses.
+        # run's whatever the streamed step compiles to, so it compiles nothing, not the whole host program
+        # for a device plan priced under the update. Every process decides as the first does, as each takes
+        # the plan it chooses.
         update = host_update_seconds(host_updated(laid, companion_mesh(trainer.device_mesh)),
                                      host_memory_rate())
         kept = None if not held else (
