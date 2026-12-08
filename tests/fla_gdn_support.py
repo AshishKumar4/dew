@@ -525,5 +525,3 @@ CONV_SHAPES = {
     # Qwen3.5-9B: 16 key heads, 32 value heads.
     "9b": ((4, 3072), ((2048, 128), (2048, 128), (4096, None))),
 }
-
-
