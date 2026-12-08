@@ -661,15 +661,23 @@ class RingFamily[Accumulator](Family[dict, dict[str, Ring], Accumulator]):
             return
         # A TMA reduce from `smem` a chunk of its columns at a time (`chunked`), rank-2 as the one-buffer
         # case of a rank-3 `(buffers, rows, cols)` stage (`stores.buffer_waits`, row 5272), with `pending`
-        # earlier adds reading their own buffers folded into chunk 0's wait. A buffer's store takes none of
-        # the auto barriers around it: the wait before it and the commit after it each end on a warpgroup
-        # barrier of their own.
+        # earlier adds reading their own buffers folded into chunk 0's wait. A chunk's wait no group in
+        # flight can exceed is none: the groups in flight are at most the last wait's count and the chunks
+        # committed since (`in_flight`), so a wait counting that many retires nothing its last did not (a
+        # chunk past the first writing a buffer whose reader chunk 0's wait retired). A buffer's store takes
+        # none of the auto barriers around it: the wait that retired its reader and the commit after it each
+        # end on a warpgroup barrier of their own.
         buffers = tuple(smem.at[i] for i in range(smem.shape[0])) if smem.ndim == 3 else (smem,)
         chunks = chunked(value, view, buffers[0])
         waits = stores.buffer_waits(len(chunks), len(buffers))
+        in_flight = None
         for index, ((piece, place), wait) in enumerate(zip(chunks, waits, strict=True)):
             buf = buffers[index % len(buffers)]
-            plgpu.wait_smem_to_gmem(wait + pending if index == 0 else wait, wait_read_only=True)
+            count = wait + pending if index == 0 else wait
+            if in_flight is None or count < in_flight:
+                plgpu.wait_smem_to_gmem(count, wait_read_only=True)
+                in_flight = count
             plgpu.store(buf, piece, unsafe_no_auto_barrier=True)
             plgpu.commit_smem()
             plgpu.copy_smem_to_gmem(buf, place, reduction_op="add")
+            in_flight += 1

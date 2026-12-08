@@ -728,6 +728,7 @@ SYNC: dict[str, Callable] = {
     "copy_smem_to_gmem": _store, "commit_group": _store_group, "wait_smem_to_gmem": _store_wait,
     "commit_smem": _commit, "wait_gmem_to_smem": _cp_wait,
     "get": _access("read", 1), "load": _access("read", 1), "swap": _access("write", 2),
+    "store": _access("write", 2),
     "wgmma": _product, "wgmma_ref": _wgmma_product, "wgmma_wait": _product_wait,
 }
 """Each primitive of the toolkit's synchronization and shared memory, as an `Event`."""

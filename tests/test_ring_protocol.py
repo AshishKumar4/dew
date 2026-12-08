@@ -219,6 +219,29 @@ def test_a_ring_its_producer_rewrites_behind_its_loads_holds_every_property_in_e
     assert explore(threads, arrivals) > 0
 
 
+@pytest.mark.parametrize(("chunks", "buffers", "waits"), [(4, 3, 2), (3, 3, 3), (8, 3, 7)],
+                         ids=["4-over-3", "3-over-3", "8-over-3"])
+def test_an_add_waits_only_where_a_store_still_in_flight_may_read_its_buffer(chunks, buffers, waits):
+    """Two adds into device memory one after another through one stage of `buffers` buffers, each `chunks`
+    chunks wide (`RingFamily.added`: a tile's dQ, its staging rewritten by the next tile's): each add waits
+    `waits` times, none where no store in flight could exceed the wait's count (four chunks over three
+    buffers: at its first and fourth), and every interleaving holds every property, no buffer written while
+    a store reads it, the second add's first chunks among them where the first add's last stores still
+    read their buffers (three over three)."""
+    family = mosaic_sm90.WGMMA
+    out = jax.ShapeDtypeStruct((64, 64 * chunks), jnp.float32)
+
+    def body(out_ref, stage):
+        for tile in range(2):
+            family.added(jnp.full(out.shape, tile + 1.0, out.dtype), out_ref, interpret=False, smem=stage)
+        plgpu.wait_smem_to_gmem(0)
+
+    kernel = plgpu.kernel(body, out_type=out, scratch_types=[plgpu.SMEM((buffers, 64, 64), jnp.float32)])
+    threads, arrivals = programs(kernel, threads=1)
+    assert sum(event.kind == "store_wait" for event in threads[0]) == 2 * waits + 1
+    assert explore(threads, arrivals) > 0
+
+
 def test_a_rewrite_published_before_its_write_is_caught():
     """The producer's first publish of a rewritten step moved before the step's writes: a consumer may read
     the slot before the rewrite lands, which the checker gives."""
