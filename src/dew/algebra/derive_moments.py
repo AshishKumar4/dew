@@ -565,52 +565,41 @@ def _moment_centered(summed, zero) -> list:
     p, q, a, sign = vars_("p q a sign", i64)
     axes = var("axes", Vec[i64])
     shape = rules.shape
+
+    def mul(left, right, params):
+        return left.binary(String("mul"), right, params)
+
     found = [
-        rule(eq(dx).to(x.binary(String("sub"), mu, p)), mean_lifted(mu, s, n, x, w, a),
-             eq(shape(dx)).to(shape(x))).then(centered(dx, x, s, n, w, a, i64(1))),
-        rule(eq(dx).to(mu.binary(String("sub"), x, p)), mean_lifted(mu, s, n, x, w, a),
-             eq(shape(dx)).to(shape(x))).then(centered(dx, x, s, n, w, a, i64(-1))),
-        rule(eq(dx).to(x.binary(String("sub"), mu, p)), masked_mean_lifted(mu, s, n, x, mask, a),
-             eq(shape(dx)).to(shape(x))).then(masked_centered(dx, x, s, n, mask, a, i64(1))),
-        rule(eq(dx).to(mu.binary(String("sub"), x, p)), masked_mean_lifted(mu, s, n, x, mask, a),
-             eq(shape(dx)).to(shape(x))).then(masked_centered(dx, x, s, n, mask, a, i64(-1))),
         rule(eq(t).to(mask.select(z, dx)), eq(pair).to(t.unary(String("square"), p)),
              boolean(mask), zero(z), masked_centered(dx, x, sx, n, mask, a, sign)).then(
             masked_weighted_central(pair, sx, sx, n, x, x, mask, z, a, i64(1))),
-        rule(eq(pair).to(dx.unary(String("square"), p)), centered(dx, x, sx, n, w, a, sign)).then(
-            centered_pair(pair, sx, sx, n, x, x, w, a, i64(1))),
-        rule(eq(pair).to(dx.unary(String("integer_pow"), p)), is_square(p),
-             centered(dx, x, sx, n, w, a, sign)).then(centered_pair(pair, sx, sx, n, x, x, w, a, i64(1))),
-        rule(eq(pair).to(dx.unary(String("square"), p)), masked_centered(dx, x, sx, n, mask, a, sign)).then(
-            masked_centered_pair(pair, sx, sx, n, x, x, mask, a, i64(1))),
-        rule(eq(pair).to(dx.unary(String("integer_pow"), p)), is_square(p),
-             masked_centered(dx, x, sx, n, mask, a, sign)).then(
-            masked_centered_pair(pair, sx, sx, n, x, x, mask, a, i64(1))),
     ]
+    # Each centered fact, weighted and masked alike: `x - mu` and `mu - x` (its sign), its square (`square`
+    # or `x ** 2`), and the product of two.
+    for lifted, centered_fact, pair_fact, ref in ((mean_lifted, centered, centered_pair, w),
+                                                  (masked_mean_lifted, masked_centered, masked_centered_pair,
+                                                   mask)):
+        for difference, sign_of in ((x.binary(String("sub"), mu, p), 1),
+                                    (mu.binary(String("sub"), x, p), -1)):
+            found.append(rule(eq(dx).to(difference), lifted(mu, s, n, x, ref, a), eq(shape(dx)).to(shape(x))
+                              ).then(centered_fact(dx, x, s, n, ref, a, i64(sign_of))))
+        for squared, guard in ((dx.unary(String("square"), p), ()),
+                               (dx.unary(String("integer_pow"), p), (is_square(p),))):
+            found.append(rule(eq(pair).to(squared), *guard, centered_fact(dx, x, sx, n, ref, a, sign)).then(
+                pair_fact(pair, sx, sx, n, x, x, ref, a, i64(1))))
+        for s1 in (1, -1):
+            for s2 in (1, -1):
+                found.append(rule(eq(pair).to(mul(dx, dy, p)), centered_fact(dx, x, sx, n, ref, a, i64(s1)),
+                                  centered_fact(dy, y, sy, n, ref, a, i64(s2))).then(
+                    pair_fact(pair, sx, sy, n, x, y, ref, a, i64(s1 * s2))))
+    # A weighted product of two centered differences in each order its multiplications are written.
     for s1 in (1, -1):
         for s2 in (1, -1):
-            prod_sign = i64(s1 * s2)
-            found += [
-                rule(eq(pair).to(dx.binary(String("mul"), dy, p)),
-                     centered(dx, x, sx, n, w, a, i64(s1)), centered(dy, y, sy, n, w, a, i64(s2))).then(
-                    centered_pair(pair, sx, sy, n, x, y, w, a, prod_sign)),
-                rule(eq(pair).to(dx.binary(String("mul"), dy, p)),
-                     masked_centered(dx, x, sx, n, mask, a, i64(s1)),
-                     masked_centered(dy, y, sy, n, mask, a, i64(s2))).then(
-                    masked_centered_pair(pair, sx, sy, n, x, y, mask, a, prod_sign)),
-                rule(eq(t).to(w.binary(String("mul"), dx, q).binary(String("mul"), dy, p)),
-                     centered(dx, x, sx, n, w, a, i64(s1)), centered(dy, y, sy, n, w, a, i64(s2))).then(
-                    weighted_central(t, sx, sy, n, x, y, w, a, prod_sign)),
-                rule(eq(t).to(dx.binary(String("mul"), w, q).binary(String("mul"), dy, p)),
-                     centered(dx, x, sx, n, w, a, i64(s1)), centered(dy, y, sy, n, w, a, i64(s2))).then(
-                    weighted_central(t, sx, sy, n, x, y, w, a, prod_sign)),
-                rule(eq(t).to(dx.binary(String("mul"), w.binary(String("mul"), dy, q), p)),
-                     centered(dx, x, sx, n, w, a, i64(s1)), centered(dy, y, sy, n, w, a, i64(s2))).then(
-                    weighted_central(t, sx, sy, n, x, y, w, a, prod_sign)),
-                rule(eq(t).to(dx.binary(String("mul"), dy.binary(String("mul"), w, q), p)),
-                     centered(dx, x, sx, n, w, a, i64(s1)), centered(dy, y, sy, n, w, a, i64(s2))).then(
-                    weighted_central(t, sx, sy, n, x, y, w, a, prod_sign)),
-            ]
+            for product in (mul(mul(w, dx, q), dy, p), mul(mul(dx, w, q), dy, p), mul(dx, mul(w, dy, q), p),
+                            mul(dx, mul(dy, w, q), p)):
+                found.append(rule(eq(t).to(product), centered(dx, x, sx, n, w, a, i64(s1)),
+                                  centered(dy, y, sy, n, w, a, i64(s2))).then(
+                    weighted_central(t, sx, sy, n, x, y, w, a, i64(s1 * s2))))
     found += [
         rule(eq(t).to(w.binary(String("mul"), pair, p)),
              centered_pair(pair, sx, sy, n, x, y, w, a, sign)).then(
