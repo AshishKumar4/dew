@@ -1,7 +1,8 @@
 """A recurrence's chunk forms derived from its token update (`dew.algebra.scan`, docs/design/algebra.md §6.9):
-the gated delta rule (a decayed, corrected state: the compact WY form), Kimi's delta attention (its decay
-each key's own) and GLA, each stated token by token, walked in chunks through its derived step and outputs
-(and two walks merged), each held to the float64 truth (check 1) against the token-by-token scan."""
+the gated delta rule (a decayed, corrected state: the compact WY form) and Kimi's delta attention (its decay
+each key's own), each stated token by token, walked in chunks through its derived step and outputs (and two
+walks merged), each held to the float64 truth (check 1) against the token-by-token scan; and GLA's dual
+form, a NaN key read as NaN through a decay that underflows, as its recurrence reads it."""
 
 import functools
 
