@@ -35,7 +35,7 @@ from dew.nn.backbones.decoder_stack import Loop
 from dew.nn.backbones.embeddings import prepared_embeddings
 from dew.nn.backbones.layer_names import group_layers
 from dew.nn.inspection import QK
-from dew.nn.pass_rules import Matrix, theta_moved
+from dew.nn.pass_rules import Matrix, ResidualReads, TimeReads, theta_moved
 from dew.objectives.base import Step
 from dew.objectives.lm import LMObjective
 from dew.optim import QKClipState, scale_by_qk_clip
@@ -828,7 +828,9 @@ def test_a_looped_decoder_states_what_its_gathered_passes_read():
                       model.gathered_span(), fsdp=2)
 
 
-def test_a_looped_fsdp_step_reduces_each_layers_gradients_once_where_its_passes_read_it_gathered():
+@pytest.mark.parametrize("rule", [None, ResidualReads(1, TimeReads(3))],
+                         ids=["by state", "by residual reads"])
+def test_a_looped_fsdp_step_reduces_each_layers_gradients_once_where_its_passes_read_it_gathered(rule):
     """A looped training step under FSDP (four CPU devices) whose passes read their block gathered
     (`Loop.gathered`) reduces no more of its layers' matrix gradients than the same decoder run once: each
     layer's once, its passes' partial sums summed before. Reading it sharded, its passes reduce their own
@@ -836,7 +838,9 @@ def test_a_looped_fsdp_step_reduces_each_layers_gradients_once_where_its_passes_
     step's reductions over more than one device carry, each array of rank two of each all-reduce or
     reduce-scatter (XLA's combiner may join several in one; a layer its decoder stack ties reduce-scatters
     its own per shard, `sharding.tied_at_layer`): a norm's scale, of rank one, read by each pass apart, is
-    reduced each pass either way, and an activation's cotangent is of rank three."""
+    reduced each pass either way, and an activation's cotangent is of rank three. A loop of residual reads
+    gathers alike, its reads' parameters held replicated (`looping.summed_reads`): a product of them and a
+    pass's weights alone, which a reduced copy failed to type, each pass reducing its rank-one gradient."""
     import optax
     from token_support import repeated_token_batch
 
@@ -858,9 +862,105 @@ def test_a_looped_fsdp_step_reduces_each_layers_gradients_once_where_its_passes_
                    if {"all-reduce", "reduce-scatter"} & {instruction.op, *instruction.fused}
                    and not (instruction.groups and all(len(group) == 1 for group in instruction.groups)))
 
-    once, gathered = reductions(None), reductions(Loop(3, layers=(1, 3), gathered=True))
-    sharded = reductions(Loop(3, layers=(1, 3)))
+    stated = {} if rule is None else {"step_norm": False, "rule": rule}
+    loop = functools.partial(Loop, 3, layers=(1, 3), **stated)
+    once, gathered, sharded = reductions(None), reductions(loop(gathered=True)), reductions(loop())
     assert gathered <= once < sharded, (gathered, once, sharded)
+
+
+@pytest.mark.mesh(devices=8)
+def test_a_handed_copys_gradient_is_each_devices_own_partial_sum_and_moves_nothing():
+    """A matrix's copy handed whole on each device of the FSDP axis, stacked over it (`looping.handed_copy`),
+    read in a gathered loop's Explicit region (`sharding.handed_over`) computes a product over rows the axis
+    splits as the matrix gathered does (`gathered_over`); its gradient is each device's own partial sum, its
+    own rows' share, stacked as the copy is, which summed is the matrix's gradient. Its step moves nothing,
+    where reading it gathered gathers it and reduces its gradient. A copy stacked over other devices than the
+    axis's is refused. Whole numbers, which float32 holds exactly in any order."""
+    from dew.nn.backbones.looping import handed_copy
+    from dew.nn.sharding import explicit_over, gathered_over, handed_over
+    from dew.telemetry.instrumentation import hlo_instructions
+    from dew.training import MeshSpec
+
+    mesh = MeshSpec(fsdp=8).build(jax.devices()[:8])
+    weight = np.arange(64, dtype=np.float32).reshape(16, 4)
+    rows = np.arange(128, dtype=np.float32).reshape(8, 16) % 7
+    whole = jax.sharding.PartitionSpec("fsdp")
+
+    def product(read):
+        def loss(held, rows):
+            return jnp.sum(explicit_over(lambda rows: rows @ read(held), rows))
+        return jax.jit(jax.grad(loss))
+
+    def moves(step, *operands):
+        return [instruction.op for instruction in hlo_instructions(step.lower(*operands).compile()).values()
+                if {"all-gather", "reduce-scatter", "all-reduce"} & {instruction.op, *instruction.fused}
+                and not (instruction.groups and all(len(group) == 1 for group in instruction.groups))]
+
+    with jax.set_mesh(mesh):
+        held, placed = jax.device_put(weight, whole), jax.device_put(rows, whole)
+        copy = jax.jit(lambda held: handed_copy(held, {"fsdp"}, mesh))(held)
+        handed = product(lambda copy: handed_over(copy, {"fsdp"}))
+        gathered = product(lambda held: gathered_over(held, whole, {"fsdp"}))
+        partials, total = handed(copy, placed), gathered(held, placed)
+        assert not moves(handed, copy, placed) and moves(gathered, held, placed)
+        with pytest.raises(ValueError):
+            handed(copy[:4], placed)
+    assert partials.shape == (8, 16, 4) and partials.sharding.spec[0] in ("fsdp", ("fsdp",))
+    np.testing.assert_array_equal(np.asarray(partials), np.broadcast_to(rows[:, :, None], (8, 16, 4)))
+    np.testing.assert_array_equal(np.asarray(partials).sum(axis=0), np.asarray(total))
+
+
+@pytest.mark.mesh(devices=4)
+def test_a_gathered_loop_reads_the_copies_of_its_matrices_its_caller_hands():
+    """A gathered loop's step handed copies of its block's matrices (`GATHERED_COPY`, `looping.handed_copy`)
+    reads them in place of gathering the matrices: it moves none of them, forward or back, where the step
+    gathering them gathers and reduces each; the gradient of each matrix itself is zero, its passes'
+    reaching the copy as each device's partial sum, stacked over the FSDP axis's four devices. A copy of a
+    leaf its passes do not sum (a norm's scale, reduced each pass) is refused."""
+    from dew.batch import unboxed
+    from dew.distributed.placement import Layout
+    from dew.mesh import DEFAULT_RULES
+    from dew.nn.backbones.looping import handed_copy
+    from dew.nn.protocols import GATHERED_COPY
+    from dew.nn.sharding import placing
+    from dew.telemetry.instrumentation import hlo_instructions
+    from dew.training import MeshSpec
+
+    model = tiny(num_layers=4, loop=Loop(3, layers=(1, 3), gathered=True))
+    mesh, layout = MeshSpec(fsdp=4).build(jax.devices()[:4]), Layout(min_shard=1)
+    ids = tokens(jax.random.key(1), rows=4)
+
+    def loss(params, copies):
+        logits = model.apply({"params": params, GATHERED_COPY: copies}, ids)
+        return jnp.sum(logits.astype(jnp.float32) ** 2)
+
+    def moved(step, *operands):
+        # The arrays of rank two and more the step's collectives over more than one device carry.
+        return sum(sum(len(shape) >= 2 for shape in instruction.shapes)
+                   for instruction in hlo_instructions(step.lower(*operands).compile()).values()
+                   if {"all-gather", "reduce-scatter", "all-reduce"} & {instruction.op, *instruction.fused}
+                   and not (instruction.groups and all(len(group) == 1 for group in instruction.groups)))
+
+    params = unboxed(model.init(jax.random.key(0), ids)["params"])
+    with jax.set_mesh(mesh), nn.logical_axis_rules(DEFAULT_RULES), placing(layout):
+        params = jax.tree_util.tree_map_with_path(lambda path, leaf: jax.device_put(leaf, layout.leaf_spec(
+            mesh, (jax.tree_util.DictKey("params"), *path), leaf)), params)
+        summed = {tuple(str(key.key) for key in path): leaf
+                  for path, leaf in jax.tree_util.tree_leaves_with_path(params)
+                  if model.summed_reads(tuple(str(key.key) for key in path), leaf.ndim)}
+        copies = {}
+        for path, leaf in summed.items():
+            functools.reduce(lambda tree, key: tree.setdefault(key, {}), path[:-1], copies)[path[-1]] = (
+                jax.jit(lambda leaf: handed_copy(leaf, {"fsdp"}, mesh))(leaf))
+        step = jax.jit(jax.grad(loss, argnums=(0, 1)))
+        gradients, copied = step(params, copies)
+        assert moved(step, params, {}) - moved(step, params, copies) >= 2 * len(summed)
+        with pytest.raises(ValueError):
+            step(params, {**copies, "norm": {"scale": jnp.zeros((4, 32))}})
+    assert len(summed) >= 4
+    for path, leaf in summed.items():
+        assert not np.any(functools.reduce(lambda tree, key: tree[key], path, gradients))
+        assert functools.reduce(lambda tree, key: tree[key], path, copied).shape == (4, *leaf.shape)
 
 
 UNROLLED_SEEDS = 8
@@ -1101,3 +1201,48 @@ def test_a_sum_a_gathered_region_writes_out_is_placed_back_taken(sum_, placed):
         out = jax.jit(region)(rows)
     expected = weight if sum_ == "reduced" else columns.T @ columns
     np.testing.assert_array_equal(np.asarray(out), expected)
+
+
+@pytest.mark.parametrize("loop", [
+    lambda steps: Loop(steps, layers=(1, 3), exit_gate=True, exit_threshold=0.5),
+    lambda steps: Loop(steps + 1, step_norm=False, sampler="euler", rule=ResidualReads(1, TimeReads(3))),
+    lambda steps: Loop(2 * steps + 1, step_norm=False, sampler="heun", rule=ResidualReads(1, TimeReads(3))),
+    lambda steps: Loop(steps + 1, step_norm=False, sampler="rising", rule=ResidualReads(1, TimeReads(3))),
+], ids=["stopping at its threshold", "euler", "heun", "rising"])
+def test_a_looped_decoders_program_holds_one_pass_whatever_its_count(loop):
+    """A loop stopping at its gate's threshold runs its passes after the first it reads under one scan
+    (`_Passes.stop_scanned`), and a residual-read loop's sampler its evaluations (`_Passes.sampled`): an
+    inference's lowered program over eight of them is about its program over four, each pass's ops once in
+    a loop, where each pass traced alone grew it by a pass, a stop's by its every bucket of rows, nearly
+    doubling it (row 16020). A stop's rule reads one logit a pass (`RowStop.rule`), a few ops each."""
+    def lowered(steps):
+        model = tiny(num_layers=4, loop=loop(steps))
+        variables = jax.eval_shape(model.init, jax.random.key(0), jnp.zeros((2, 12), jnp.int32))
+        text = jax.jit(model.apply).lower(variables, jnp.zeros((2, 12), jnp.int32)).as_text()
+        return text.count(" = "), text.count("stablehlo.while")
+
+    (four, loops), (eight, _) = lowered(4), lowered(8)
+    assert loops >= 1 and eight - four < four / 10
+
+
+def test_a_calls_own_stop_reads_every_exit_it_read_whole():
+    """A call's own stop's rule reads the exits its stop has read, whole and in pass order, the last the one
+    just read (`RowStop.rule`): a three-pass loop's stop reading after its first and second passes reads
+    the first pass's exit states beside the second's at its second read, where it compares them (row
+    16028: the loop's threshold's slots of logits alone, handed to every rule, left a rule reading an
+    earlier exit's states nothing)."""
+    from dew.nn.backbones.loop_stopping import RowStop
+
+    model = tiny(num_layers=4, loop=Loop(3, layers=(1, 3), exit_gate=True))
+    ids = jnp.zeros((2, 12), jnp.int32)
+    variables = model.init(jax.random.key(0), ids)
+    read = []
+
+    def rule(exits):
+        read.append([each.states.shape for each in exits])
+        earlier = exits[-2].states if len(exits) > 1 else exits[-1].states
+        return jnp.all(earlier == exits[-1].states, axis=-1) & False
+    model.apply(variables, ids, loop_stop=RowStop(rule, frozenset({1, 2})))
+    # The second read's rule traced once a branch its switch traces (`sown_switch`), each alike.
+    (first, *second) = read
+    assert len(first) == 1 and second and all(each == first * 2 for each in second)

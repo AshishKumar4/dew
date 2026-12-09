@@ -52,9 +52,14 @@ class PassExit(NamedTuple):
 @dataclasses.dataclass(frozen=True)
 class RowStop:
     """Which tokens of an inference call stop its loop's passes, and after which pass: after each pass
-    whose count from 1 is in `after`, `rule` maps the exits read so far, in pass order (`PassExit`), to
-    the tokens that have stopped `[B, S]` bool, a row's together where it stops rows (a decision's rows,
-    each a document of a packed window: `dew.decision.model.DecisionModel.row_stop`; a row's exit gate,
+    whose count from 1 is in `after`, `rule` maps the exits read so far, in pass order (`PassExit`, whole;
+    one a stop skipped, every token stopped, a zero state that never exits), the last the one just read,
+    to the tokens that have stopped `[B, S]` bool. A `slotted` rule (a loop's own threshold's,
+    `looping._gate_stop`) maps one exit for each pass but the last instead, each its gate logit alone
+    (no states; `NEVER_EXITS` where the stop has not read it), then the exit just read, whole: one tree at
+    every pass, which a scan of the passes hands it (`Stopping.rolls`). The tokens stopped: a row's
+    together where it stops rows (a decision's rows, each a document of a packed window:
+    `dew.decision.model.DecisionModel.row_stop`; a row's exit gate,
     `Loop.exit_by='row'`), or each token alone (a gate exiting by token). A stopped token keeps that
     pass's exit state, the layers after the block run on it once; each later pass runs only where some
     real token has not stopped, and under a row-wise stop in scoring over the batch rows still looping
@@ -64,6 +69,7 @@ class RowStop:
 
     rule: Callable[[Sequence[PassExit]], jax.Array]
     after: frozenset[int]
+    slotted: bool = False
 
     def __post_init__(self):
         if not self.after or min(self.after) < 1:
@@ -85,17 +91,21 @@ class Stopped(NamedTuple):
 
 @dataclasses.dataclass
 class Stopping:
-    """A call's `RowStop` as its passes run, and the one schedule they run by (`passes`), which the standard
-    loop (`looping._Passes.stopping`) and a loop driving its own passes (`Loop.drive`) each hand only their
-    pass, exit and cache: its tokens stopped so far (`exited`), the pass each stopped at (`chosen`, the last
-    for those none stopped), the state each keeps (`kept`), the exits its rule has read, and the batch rows
-    each later pass ran (`widths`). A token of no real row (`real`, a pass's padding) is never waited for."""
+    """A call's `RowStop` as its passes run, and the one schedule they run by, a pass at a time (`ran_pass`,
+    `read`), traced alone for each pass (`passes`) or once for a scan of them (`looping._Passes.stopping`),
+    which the standard loop and a loop driving its own passes (`Loop.drive`) each hand only their pass, exit
+    and cache: its tokens stopped so far (`exited`), the pass each stopped at (`chosen`, the last for those
+    none stopped), the state each keeps (`kept`), the gate logits of the exits its rule has read (`logits`,
+    `[steps - 1, B, S, 1]`, `NEVER_EXITS` where unread), and the batch rows each later pass ran (`widths`).
+    A token of no real row (`real`, a pass's padding) is never waited for."""
 
     stop: RowStop
     steps: int
     real: jax.Array
     kept: jax.Array | None = None
-    read: list[PassExit] = dataclasses.field(default_factory=list)
+    logits: jax.Array | None = None
+    history: list[PassExit] = dataclasses.field(default_factory=list)
+    """The exits an unslotted rule has read (`RowStop.slotted`), whole, in pass order."""
     widths: list[jax.Array] = dataclasses.field(default_factory=list)
     exited: jax.Array = dataclasses.field(init=False)
     chosen: jax.Array = dataclasses.field(init=False)
@@ -109,6 +119,18 @@ class Stopping:
         return step + 1 in self.stop.after
 
     @property
+    def rolls(self) -> bool:
+        """Whether the passes after the stop's first read may run under one scan (`looping._Passes.stopping`):
+        its rule reads no exit before the one just read there, a slotted rule's one tree, or a stop that
+        reads one pass's exit alone."""
+        return self.stop.slotted or len(self.stop.after) == 1
+
+    @property
+    def first_read(self) -> int:
+        """The pass (from 0) whose exit the stop reads first, before which none of its tokens has stopped."""
+        return min(self.stop.after) - 1
+
+    @property
     def done(self) -> jax.Array:
         """Whether every real token has stopped: no later pass runs."""
         return jnp.all(self.exited | ~self.real)
@@ -118,44 +140,87 @@ class Stopping:
         """The batch rows whose every real token has stopped `[B]`, which `compacted` leaves out."""
         return jnp.all(self.exited | ~self.real, axis=1)
 
-    def passes[State](self, model, state: State, *, run: Callable[..., State],
+    def passes[State](self, model, state: State, steps: range, *, run: Callable[..., State],
                       exiting: Callable[..., tuple[jax.Array, PassExit, jax.Array | None]],
                       compacting: Callable[[State], bool],
-                      ran: Callable[[State], None] | None = None) -> State:
-        """Every pass after the first, by the one schedule a stop runs them: each run only where some real
-        token has not stopped, traced alone and skipped where none (`sown_switch`), over the rows still
-        looping alone where `compacting(state)` allows (`compacted`), and after each pass the stop reads, its
-        exit read and the tokens its rule stops keeping its state (`exit_read`); a skipped exit's logit never
-        exits (`NEVER_EXITS`). `state` is the passes' carry as the first pass left it, its last pass's
-        publications among it; `run(module, state, *, step, rows, normed)` runs pass `step` over every row
-        (`rows` None) or over the rows still looping (`rows` the batch rows that stopped), `normed` the normed
-        output of the exit read after the pass before (None where none was); `exiting(module, state, *,
-        step)` is the exit of the pass that left `state`: the state a stop keeps of it, what the rule reads
-        (`PassExit`) and its normed output (None where none); `ran(state)`, where given, follows each pass (a
-        cached call's kept block cache, the publications it reads). The passes' carry as the last left it."""
-        held = normed = None
-        for step in range(self.steps):
+                      ran: Callable[[State], None] | None = None) -> tuple[State, jax.Array | None]:
+        """The passes `steps` (from 0, the first pass's own exit read at 0), each traced alone, by the one
+        schedule a stop runs them: each later pass run where some real token has not stopped (`ran_pass`),
+        and after each pass the stop reads, its exit read (`read`). `state` is the passes' carry as the pass
+        before `steps` left it, its last pass's publications among it; `run(module, state, *, step, rows,
+        normed)` runs pass `step` over every row (`rows` None) or over the rows still looping (`rows` the
+        batch rows that stopped), `normed` the normed output of the exit read after the pass before (None
+        where none was, its step norm norming the state itself); `exiting(module, state, *, step)` is the exit
+        of the pass that left `state`: the state a stop keeps of it, what the rule reads (`PassExit`) and its
+        normed output (None where none); `ran(state)`, where given, follows each pass (a cached call's kept
+        block cache, the publications it reads). The passes' carry as the last left it, and the normed output
+        of the exit read after the last (None where none was)."""
+        normed = None
+        for step in steps:
             if step:
-                compact = compacting(state)
-                self.count(compact)
-                rows = self.rows if compact else None
-                running = functools.partial(run, step=step, rows=rows, normed=normed)
-                state = sown_switch((~self.done).astype(jnp.int32), (_held_carry, running), model, state)
+                state = self.ran_pass(model, state, step, run=run, compact=compacting(state), normed=normed)
                 if ran is not None:
                     ran(state)
-            normed = None
-            if step == self.steps - 1 or not self.reads(step):
-                continue
-            if held is None:
-                # The first exit the stop reads, which no stop skips: none of its tokens has stopped yet.
-                exited = exiting(model, state, step=step)
-                held = _never_exited(exited)
-            else:
-                skipped = (lambda module, state, held=held: held, functools.partial(exiting, step=step))
-                exited = sown_switch((~self.done).astype(jnp.int32), skipped, model, state)
-            selected, read, normed = exited
-            self.exit_read(step, selected, read)
-        return state
+            normed = self.read(model, state, step, exiting=exiting) if self.reads(step) else None
+        return state, normed
+
+    def ran_pass[State](self, model, state: State, step, *, run: Callable[..., State], compact: bool,
+                        normed) -> State:
+        """Later pass `step` (static, or a scan's traced step), run only where some real token has not
+        stopped, skipped where none (`sown_switch`), over the rows still looping alone where `compact`
+        (`compacted`), its batch rows counted (`count`)."""
+        self.count(compact)
+        running = functools.partial(run, step=step, rows=self.rows if compact else None, normed=normed)
+        return sown_switch((~self.done).astype(jnp.int32), (_held_carry, running), model, state)
+
+    def read(self, model, state, step, *, exiting: Callable, reading=True):
+        """Read pass `step`'s exit (static, or a scan's traced step) where `reading` (a scan's flag of the
+        passes the stop reads) and some real token has not stopped, the first the stop reads always: its rule
+        (`RowStop.rule`) run on it, beside it, and the tokens it stops keeping its state; a skipped read
+        stops none, its logit never exiting (`NEVER_EXITS`). Its normed output (zero where skipped)."""
+        def ruled(module, state, logits, history):
+            selected, read, normed = exiting(module, state, step=step)
+            if not self.stop.slotted:
+                return selected, read, normed, self.stop.rule((*history, read))
+            if logits is None and read.logit is not None:
+                logits = jnp.full((self.steps - 1, *read.logit.shape), NEVER_EXITS, read.logit.dtype)
+            earlier = tuple(PassExit(None, None if logits is None else logits[index])
+                            for index in range(self.steps - 1))
+            return selected, read, normed, self.stop.rule((*earlier, read))
+
+        history = tuple(self.history)
+        if self.kept is None:
+            # The first exit the stop reads, which no stop skips: none of its tokens has stopped yet.
+            selected, read, normed, now = ruled(model, state, self.logits, history)
+            ran = True
+        else:
+            index = (~self.done & reading).astype(jnp.int32)
+            # A skipped read's outputs zero (`sown_switch`): no token stopped, its logit set never to exit.
+            selected, read, normed, now = sown_switch(index, (_unread, ruled), model, state, self.logits,
+                                                      history)
+            ran = index == 1
+        if not self.stop.slotted:
+            self.history.append(read._replace(logit=None if read.logit is None else jnp.where(
+                ran, read.logit, NEVER_EXITS).astype(read.logit.dtype)))
+        if read.logit is not None:
+            if self.logits is None:
+                self.logits = jnp.full((self.steps - 1, *read.logit.shape), NEVER_EXITS, read.logit.dtype)
+            self.logits = self.logits.at[step].set(
+                jnp.where(ran, read.logit, NEVER_EXITS).astype(read.logit.dtype))
+        newly = now & ~self.exited
+        held = newly.reshape(*newly.shape, *(1,) * (selected.ndim - newly.ndim))
+        self.kept = selected if self.kept is None else jnp.where(held, selected, self.kept)
+        self.chosen = jnp.where(newly, step, self.chosen)
+        self.exited = self.exited | now
+        return normed
+
+    def carry(self) -> tuple:
+        """What a scan of the passes carries of the stop (`restored`): its tokens stopped, the pass each
+        stopped at, the states they keep and the logits read."""
+        return self.exited, self.chosen, self.kept, self.logits
+
+    def restored(self, carry: tuple) -> None:
+        self.exited, self.chosen, self.kept, self.logits = carry
 
     def count(self, compacting: bool) -> None:
         """Count a later pass about to run: none where every real token has stopped, else the smallest of the
@@ -166,34 +231,21 @@ class Stopping:
         width = jnp.asarray(sizes)[_bucket(sizes, jnp.sum(~self.rows))] if compacting else batch
         self.widths.append(jnp.where(self.done, 0, width).astype(jnp.int32))
 
-    def exit_read(self, step: int, selected: jax.Array, read: PassExit) -> None:
-        """Read pass `step`'s exit (`read`), the tokens the rule stops now keeping `selected`, its state."""
-        self.read.append(read)
-        now = self.stop.rule(tuple(self.read))
-        newly = now & ~self.exited
-        held = newly.reshape(*newly.shape, *(1,) * (selected.ndim - newly.ndim))
-        self.kept = selected if self.kept is None else jnp.where(held, selected, self.kept)
-        self.chosen = jnp.where(newly, step, self.chosen)
-        self.exited = self.exited | now
-
     def stopped(self) -> Stopped:
         assert self.kept is not None, "a stop reads the exit of some pass before the last (`RowStop.after`)"
-        return Stopped(self.kept, self.exited, self.chosen, jnp.stack(self.widths))
-
-
-def _never_exited(exited):
-    """What a skipped exit leaves (`Stopping.passes`): a zero state and normed output, what the head reads
-    of it zero and its gate logit one that never exits (`NEVER_EXITS`), shaped as `exited`, a read one."""
-    selected, read, normed = exited
-    logit = None if read.logit is None else jnp.full(read.logit.shape, NEVER_EXITS, read.logit.dtype)
-    states = None if read.states is None else jnp.zeros_like(read.states)
-    zero = None if normed is None else jnp.zeros_like(normed)
-    return jnp.zeros_like(selected), PassExit(states, logit), zero
+        # A pass's count alone, or a scan's of its passes at once.
+        return Stopped(self.kept, self.exited, self.chosen,
+                       jnp.concatenate([jnp.atleast_1d(width) for width in self.widths]))
 
 
 def _held_carry(module, carry):
     """A pass a stop skips: its carry as it stands."""
     return carry
+
+
+def _unread(module, state, logits, history):
+    """An exit a stop skips (`Stopping.read`): nothing, its outputs zero as `sown_switch` shapes them."""
+    return
 
 
 def stopped_on(model, stopped: Stopped, last: jax.Array) -> jax.Array:
@@ -356,8 +408,9 @@ def sown_switch(index, branches, module, *operands):
     """`nn.switch` over Flax module functions whose last branch, a pass, sows what the others do not (its
     attention's statistics, its routers' loads, captures: what a pass writes beside its state): each other
     branch's collections take the pass's shape, its own entries kept and what it does not sow zero, so
-    the branches agree, as `lax.switch` asks (`_shaped_like`). A skipped pass's sows are zero; a reader
-    weighs them by the count it gave (`looping.run_loop`'s `passes`)."""
+    the branches agree, as `lax.switch` asks (`_shaped_like`); a branch returning None returns the last's
+    outputs, zero. A skipped pass's sows are zero; a reader weighs them by the count it gave
+    (`looping.run_loop`'s `passes`)."""
     count = len(branches)
 
     def transform(*parts):
@@ -369,12 +422,13 @@ def sown_switch(index, branches, module, *operands):
                 return function(scope, *operands), repack_fn(scope)
 
             pure = [functools.partial(branch, function) for function in functions]
-            _, sown = jax.eval_shape(pure[-1], *operands)
+            shaped, sown = jax.eval_shape(pure[-1], *operands)
 
             def agreeing(function):
                 def run(*operands):
                     out, variables = function(*operands)
-                    return out, _shaped_like(variables, sown)
+                    return (jax.tree.map(_zero_like, shaped) if out is None else out,
+                            _shaped_like(variables, sown))
                 return run
 
             return jax.lax.switch(index, [agreeing(function) for function in pure], *operands)

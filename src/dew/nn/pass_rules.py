@@ -20,10 +20,11 @@ import dataclasses
 import math
 from abc import ABC, abstractmethod
 from collections.abc import Callable, Mapping
-from typing import Literal
+from typing import Literal, NamedTuple
 
 import jax
 import jax.numpy as jnp
+import numpy as np
 from flax import linen as nn
 
 
@@ -252,30 +253,78 @@ class Evaluation:
     step: float = 0.0
 
 
-def walk(plan: tuple[Evaluation, ...], first, evaluate: Callable):
-    """Walk `plan` (`evaluation_plan`) from the first pass's offsets `first`: each evaluation reads its point
-    (the latest estimate or state, the chord `(1 - τ) X + τ latest`, or a Heun step's trial point
-    `latest + h v`) through `evaluate(index, evaluation, point)`, which returns its offsets `G`, and moves the
-    walk by them (the new estimate; an Euler step `latest + h (G - X)`; a Heun step's slope `v = G - X`, then
-    `latest + h/2 (v + G - X)`). The walk's end: its last estimate, or its integration's endpoint."""
-    latest, slope = first, first
-    for index, evaluation in enumerate(plan):
-        if evaluation.reads == "chord":
-            point = (1 - evaluation.tau) * first + evaluation.tau * latest
-        elif evaluation.reads == "stage":
-            # A second stage reads the trial point its first stage's slope reaches.
-            point = latest + evaluation.step * slope
-        else:
-            point = latest
-        offsets = evaluate(index, evaluation, point)
-        if evaluation.moves == "estimate":
-            latest = offsets
-        elif evaluation.moves == "euler":
-            latest = latest + evaluation.step * (offsets - first)
-        elif evaluation.moves == "first_stage":
-            slope = offsets - first
-        else:
-            latest = latest + 0.5 * evaluation.step * (slope + (offsets - first))
+class Steps(NamedTuple):
+    """A plan's evaluations (`evaluation_plan`) as NumPy arrays over them, which a scan of the evaluations
+    steps through a row at a time (`plan_steps`): each one's time `tau` (float32, as its reads take it), the
+    chord's weights `1 - τ` and `τ`, its integration's step `h` and half step, each in the walk's dtype as a
+    Python float multiplying it rounds, and its kinds (`Evaluation.reads`, `Evaluation.moves`) as flags."""
+
+    tau: np.ndarray
+    chord_first: np.ndarray
+    chord_latest: np.ndarray
+    step: np.ndarray
+    half_step: np.ndarray
+    chord: np.ndarray
+    stage: np.ndarray
+    estimate: np.ndarray
+    euler: np.ndarray
+    first_stage: np.ndarray
+
+
+def plan_steps(plan: tuple[Evaluation, ...], dtype) -> Steps:
+    """`plan`'s evaluations as `Steps`, their coefficients computed in float64 and rounded once to `dtype`,
+    the walk's."""
+    def column(values, kind=dtype):
+        return np.asarray(values, bool) if kind is bool else np.asarray(values, np.float64).astype(kind)
+    return Steps(column([each.tau for each in plan], np.float32), column([1 - each.tau for each in plan]),
+                 column([each.tau for each in plan]), column([each.step for each in plan]),
+                 column([0.5 * each.step for each in plan]),
+                 *(column([kind(each) for each in plan], bool) for kind in (
+                     lambda each: each.reads == "chord", lambda each: each.reads == "stage",
+                     lambda each: each.moves == "estimate", lambda each: each.moves == "euler",
+                     lambda each: each.moves == "first_stage")))
+
+
+def walked_point(row: Steps, first, latest, slope):
+    """The point evaluation `row` (one row of `Steps`, static or traced) reads: the latest estimate or state,
+    the chord `(1 - τ) X + τ latest` from the first pass's offsets `first`, or a Heun step's trial point
+    `latest + h v`, its first stage's slope `v`."""
+    where = _namespace(first, latest, slope).where
+    chord = row.chord_first * first + row.chord_latest * latest
+    return where(row.chord, chord, where(row.stage, latest + row.step * slope, latest))
+
+
+def walked_moved(row: Steps, first, latest, slope, offsets):
+    """The walk `(latest, slope)` moved by evaluation `row`'s offsets `G`: the new estimate; an Euler step
+    `latest + h (G - X)`; a Heun step's slope `v = G - X`, then `latest + h/2 (v + G - X)`."""
+    where = _namespace(first, latest, slope, offsets).where
+    moved = offsets - first
+    heun = latest + row.half_step * (slope + moved)
+    latest = where(row.estimate, offsets, where(row.euler, latest + row.step * moved,
+                                                where(row.first_stage, latest, heun)))
+    return latest, where(row.first_stage, moved, slope)
+
+
+def _namespace(*values):
+    """The array namespace a walk over `values` computes in: NumPy's where every one is the host's, so a host
+    walk keeps its dtype (float64 among them), JAX's where any is JAX's."""
+    return jnp if any(isinstance(value, jax.Array) for value in values) else np
+
+
+def walk(plan: tuple[Evaluation, ...], first, evaluate: Callable, *, start: int = 0, walked=None,
+         rows: Steps | None = None):
+    """Walk `plan` (`evaluation_plan`) from the first pass's offsets `first`, each evaluation from `start`
+    traced alone, from the walk `(latest, slope)` so far (`walked`; `first` twice where None, a walk's
+    start): each reads its point (`walked_point`) through `evaluate(index, evaluation, point)`, which
+    returns its offsets `G`, and moves the walk by them (`walked_moved`), as a scan of the evaluations does
+    a row of `plan_steps` at a time (`rows`, built here where None). The walk's end: its last estimate, or
+    its integration's endpoint."""
+    steps = plan_steps(plan, first.dtype) if rows is None else rows
+    latest, slope = (first, first) if walked is None else walked
+    for index, evaluation in enumerate(plan[start:], start):
+        row = jax.tree.map(lambda column, index=index: column[index], steps)
+        offsets = evaluate(index, evaluation, walked_point(row, first, latest, slope))
+        latest, slope = walked_moved(row, first, latest, slope, offsets)
     return latest
 
 

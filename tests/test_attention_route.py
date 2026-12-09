@@ -21,7 +21,7 @@ import numpy as np
 import pytest
 from attention_oracle import attention_terms, kept, traced_attention_terms
 from flax import linen as nn
-from generation_support import here
+from generation_support import COMPILES_ON_CPU, here
 from jax.sharding import Mesh, PartitionSpec
 from reference_error import FEWEST_SEEDS, assert_as_exact, with_gradients
 from sharded import MOVES, assert_runs_per_shard
@@ -1280,3 +1280,21 @@ def test_meanflow_step_differentiates_through_template_attention_jvp():
         attending("template")(jax.jit(stepped)), attending("xla")(jax.jit(stepped)), draw,
         "MeanFlow step on template", seeds=FEWEST_SEEDS,
         truth_fn=under_kernels(attention="xla", grouped_matmul="xla")(float64_replay(stepped, compiled=True)))
+
+
+@COMPILES_ON_CPU
+def test_dense_peak_measures_xla_step_without_algebra_passes():
+    """`attention_kernels._dense_peak` measures XLA dense attention's training memory with algebra passes
+    disabled so it compiles XLA's step directly without triggering recognition or rewrites."""
+    from dew.algebra import records
+    from dew.nn import attention_kernels
+
+    attention_kernels._dense_peak_of.cache_clear()
+    query = jax.ShapeDtypeStruct((2, 16, 4, 8), jnp.float32)
+    key = jax.ShapeDtypeStruct((2, 16, 2, 8), jnp.float32)
+    with generation.assumed("sm90"):
+        case = attention.attention_case(query, key, causal=True)
+        with records.recording(records.Recorded()) as recorded:
+            peak = attention_kernels._dense_peak(case)
+    assert peak is not None and peak > 0
+    assert not recorded.passes and not recorded.rewritten, recorded

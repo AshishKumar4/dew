@@ -23,11 +23,10 @@ from flax import linen as nn
 from flax.linen.dtypes import canonicalize_dtype, promote_dtype
 from flax.typing import PrecisionLike
 from jax.ad_checkpoint import checkpoint_name
-from jax.custom_derivatives import SymbolicZero
 
 from dew.nn import activations
 from dew.nn.derivative_kinds import KernelGlue
-from dew.nn.derivatives import contracted, declared_tangent
+from dew.nn.derivatives import Realization, Statement, bind, contracted, declared_tangent
 from dew.nn.joined import Projections, projection_requirements, projections_of
 from dew.nn.kernels import gemm, projections
 from dew.nn.kernels.generation import (
@@ -567,33 +566,24 @@ def _wide_minimal_primal(spec: _WideSpec, rows: jax.Array, combined: jax.Array,
                          interpret_on_cpu=spec.interpret_on_cpu)
 
 
-def _wide_minimal_jvp(spec: _WideSpec, primals, tangents):
-    """Differentiated path of minimal-remat `wide_products`: writes `(rounded, hidden)` once, names `rounded`
-    under `spec.labels`, and feeds formed `hidden` into `down` so `jax.checkpoint` keeps `rounded` only."""
-    live = [index for index, tangent in enumerate(tangents) if not isinstance(tangent, SymbolicZero)]
-    if not live:
-        out = _wide_minimal_primal(spec, *primals)
-        return out, SymbolicZero(jax.typeof(out))
-
-    def differentiated(*moving):
-        args = list(primals)
-        for index, value in zip(live, moving, strict=True):
-            args[index] = value
-        rows, combined, down = args
-        rounded, hidden = spec.projections(rows, combined)
-        gate, up = wide.deinterleaved(rounded)
+def _wide_minimal_meaning(spec: _WideSpec, rows: jax.Array, combined: jax.Array,
+                          down: jax.Array) -> jax.Array:
+    """Minimal-remat `wide_products` as its derivatives read it: `(rounded, hidden)` written once, `rounded`
+    named under `spec.labels`, formed `hidden` fed into `down`, so `jax.checkpoint` keeps `rounded` only."""
+    rounded, hidden = spec.projections(rows, combined)
+    gate, up = wide.deinterleaved(rounded)
+    with spec.product_scope():
         return gemm.gemm(gate, down, prologue=Hook(spec.hook, (Side(up, ('rows', 'depth')),)),
                          applied=hidden, applied_name=None, out_dtype=spec.dtype, precision=spec.precision,
                          interpret_on_cpu=spec.interpret_on_cpu)
 
-    with spec.product_scope():
-        return jax.jvp(differentiated, tuple(primals[index] for index in live),
-                       tuple(tangents[index] for index in live))
 
-
-_wide_minimal_rule = contracted("test_a_wide_mlp_holds_every_order")(
-    declared_tangent(KernelGlue(), _wide_minimal_primal, _wide_minimal_jvp, nondiff_argnums=(0,),
-                     symbolic_zeros=True))
+# The forward-only producer bound to its meaning (`derivatives.bind`): every order differentiates the
+# meaning, whose value a differentiated call takes too, so the producer runs once there
+# (`Realization.differentiated_meaning`).
+_wide_minimal_rule = bind(
+    Statement("test_a_wide_mlp_holds_every_order", meaning=_wide_minimal_meaning, nondiff_argnums=(0,)),
+    Realization(_wide_minimal_primal, kind=KernelGlue(), differentiated_meaning=True))
 
 
 def _wide_packed_primal(spec, rows, kernel):
