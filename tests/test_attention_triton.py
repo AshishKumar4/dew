@@ -1070,6 +1070,12 @@ def test_a_triton_launchs_shared_memory_is_what_triton_allocates(names):
         for step in (False, True):
             legal = tuple(tile for tile in STAGED_TILES
                           if _staged_takes(generation_name, dtype, width, hooks, tile, step=step))
+            if not legal:
+                wide_warps = attention_triton.Tiles(
+                    STAGED_TILES[0].block_q, STAGED_TILES[0].block_k, 2 * STAGED_TILES[0].warps,
+                    STAGED_TILES[0].stages)
+                if _staged_takes(generation_name, dtype, width, hooks, wide_warps, step=step):
+                    legal = (wide_warps,)
             assert legal, (generation_name, dtype, width, hooks, step)
             staged = _staged_launches(generation_name, dtype, width, hooks, legal, step=step, earlier=earlier)
             assert staged, (generation_name, legal, step)
@@ -1499,9 +1505,10 @@ def test_fp32_triton_register_model_counts_resident_operand_tiles():
 
     sm90 = targets.TARGETS["sm90"]
     for width, scaled, spilling, fitting in (
-            (64, False, attention_triton.Tiles(128, 64, 4, 2), attention_triton.Tiles(64, 64, 4, 2)),
-            (256, True, attention_triton.Tiles(32, 32, 4, 2), attention_triton.Tiles(16, 32, 4, 2)),
-            (512, True, attention_triton.Tiles(16, 16, 4, 2), attention_triton.Tiles(16, 16, 8, 2))):
+            (64, False, attention_triton.Tiles(128, 16, 4, 2), attention_triton.Tiles(64, 32, 4, 2)),
+            (128, False, attention_triton.Tiles(32, 32, 4, 2), attention_triton.Tiles(32, 16, 4, 2)),
+            (128, True, attention_triton.Tiles(32, 16, 4, 2), attention_triton.Tiles(32, 16, 8, 2)),
+            (256, True, attention_triton.Tiles(16, 16, 4, 2), attention_triton.Tiles(16, 16, 8, 2))):
         shape = jax.ShapeDtypeStruct((1, 512, 4, width), jnp.float32)
         op = attention_triton.TritonForward(scaled=scaled)
         ba = tokamax.BoundArguments(op, {"query": shape, "value": shape, "residuals": template.Kept.NONE})
@@ -1511,8 +1518,8 @@ def test_fp32_triton_register_model_counts_resident_operand_tiles():
     bwd = attention_triton.TritonBackward()
     fp32_128 = jax.ShapeDtypeStruct((1, 512, 4, 128), jnp.float32)
     ba_bwd = tokamax.BoundArguments(bwd, {"query": fp32_128, "value": fp32_128})
-    assert not bwd.proposes(ba_bwd, attention_triton.BackwardTiles(64, 64, 4, 2, 4, 2), sm90)
-    assert bwd.proposes(ba_bwd, attention_triton.BackwardTiles(32, 32, 4, 2, 4, 2), sm90)
+    assert not bwd.proposes(ba_bwd, attention_triton.BackwardTiles(32, 32, 4, 2, 4, 2), sm90)
+    assert bwd.proposes(ba_bwd, attention_triton.BackwardTiles(32, 16, 4, 2, 4, 2), sm90)
 
     bf16_128 = jax.ShapeDtypeStruct((1, 512, 4, 128), jnp.bfloat16)
     fwd = attention_triton.TritonForward()

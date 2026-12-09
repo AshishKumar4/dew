@@ -331,13 +331,14 @@ full, and a bias that varies by query (`[1, H, Q, K]` fp32) or none."""
 
 
 _LOWERED_BY_GEN = [
-    (gen, tuple(name for name, spec in LOWERED.items() if spec[0] == gen))
-    for gen in ("sm90", "sm80")
+    ("sm90-fp32", "sm90", ("fp32-64-full", "fp32-128-causal")),
+    ("sm90-bias", "sm90", ("bias-sm90-causal",)),
+    ("sm80", "sm80", ("bias-sm80-full",)),
 ]
 
 
-@pytest.mark.parametrize(("generation_name", "names"), _LOWERED_BY_GEN,
-                         ids=[gen for gen, _ in _LOWERED_BY_GEN])
+@pytest.mark.parametrize(("generation_name", "names"), [(gen, names) for _, gen, names in _LOWERED_BY_GEN],
+                         ids=[label for label, _, _ in _LOWERED_BY_GEN])
 def test_a_call_named_onto_the_template_lowers_for_a_gpu(generation_name, names):
     """A call named onto the template (`implementation="template"`) lowered for an H100 or an A100, in both
     forms (`fast`, `accurate`), inferred and differentiated: fp32 operands at widths 64 and 128, and bf16
