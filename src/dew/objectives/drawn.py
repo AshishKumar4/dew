@@ -17,8 +17,8 @@ from collections.abc import Callable, Hashable, Iterator, Sequence
 import jax
 from jax._src import config as jax_config
 
-from dew._cache import holding
 from dew import _facts
+from dew._cache import holding
 from dew._facts import replay, still
 from dew._records import JSON
 from dew._stated import tree_shape
@@ -160,34 +160,21 @@ class Held:
 
     __slots__ = ("_hash", "_refs", "_strong", "_type")
 
-    def __init__(self, value: Hashable):
+    def __init__(self, value: Hashable | tuple[Hashable, ...]):
         self._type, self._strong, self._hash = type(value), None, id(value)
+        self._refs: tuple[weakref.ref, ...] | None
         try:
             self._refs = (weakref.ref(value),)
         except TypeError:
+            parts = value if isinstance(value, tuple) else ()
             try:
-                self._refs = tuple(map(weakref.ref, value)) if isinstance(value, tuple) else None
+                self._refs = tuple(map(weakref.ref, parts)) if parts else None
             except TypeError:
                 self._refs = None
             if self._refs is None:
                 self._strong = value
             else:
-                self._hash = hash((self._type, *map(id, value)))
-
-    def _parts(self) -> list | None:
-        """The objects held weakly while each lives, else None (a strongly held one's too)."""
-        parts = None if self._refs is None else [ref() for ref in self._refs]
-        return None if parts is None or any(part is None for part in parts) else parts
-
-    @property
-    def value(self) -> Hashable | None:
-        """The object, None once a weakly held one is released; a tuple held by its parts made again."""
-        if self._refs is None:
-            return self._strong
-        parts = self._parts()
-        if parts is None or not issubclass(self._type, tuple):
-            return None if parts is None else parts[0]
-        return self._type(*parts) if hasattr(self._type, "_fields") else self._type(parts)
+                self._hash = hash((self._type, *map(id, parts)))
 
     @property
     def strong(self) -> bool:
@@ -199,8 +186,8 @@ class Held:
             return False
         if self._refs is None or other._refs is None:
             return self._strong is not None and other._strong is self._strong
-        mine, theirs = self._parts(), other._parts()
-        return (mine is not None and theirs is not None and len(mine) == len(theirs)
+        mine, theirs = [ref() for ref in self._refs], [ref() for ref in other._refs]
+        return (len(mine) == len(theirs) and all(part is not None for part in mine)
                 and all(a is b for a, b in zip(mine, theirs, strict=True)))
 
     def __hash__(self) -> int:
