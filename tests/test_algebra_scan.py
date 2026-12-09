@@ -210,3 +210,35 @@ def test_a_scaled_reads_forward_over_reverse_scales_its_direction_before_its_pro
 
     _, tangent = jax.jvp(readers_gradient, (state,), (direction,))
     np.testing.assert_array_equal(np.asarray(tangent), np.full(1, 2.0 ** 80, np.float32))
+
+
+def test_a_scaled_reads_second_order_keeps_a_reduced_states_placement():
+    """A scaled read (`contraction.scaled_contract`, `i,ij->j`) of a state an Explicit mesh holds reduced
+    over its axis, the reader replicated, differentiated in the reader and then in the state: its second
+    order (the meaning's, its scale and operands one product's unlanded factors) traces to the type the read
+    as written does, the state's reduced axis kept through the product (`ratios._ratio_abstract`, where an
+    unpacked spec lost it and the pin refused it)."""
+    from jax.sharding import AbstractMesh, AxisType, NamedSharding, PartitionSpec
+
+    from dew.algebra import contraction
+
+    scale = np.float32(2.0 ** -80)
+    read = contraction.scaled_contract("i,ij->j", scale, np.dtype(np.float32))
+
+    def written(reader, state):
+        return jnp.einsum("i,ij->j", scale * reader, state)
+
+    def second(function):
+        def taken(reader, state, along_reader, along_state):
+            def in_reader(state):
+                return jax.jvp(lambda moving: function(moving, state), (reader,), (along_reader,))[1]
+            return jax.jvp(in_reader, (state,), (along_state,))[1]
+        return taken
+
+    mesh = AbstractMesh((2,), ("x",), axis_types=(AxisType.Explicit,))
+    with jax.sharding.use_abstract_mesh(mesh):
+        reader = jax.ShapeDtypeStruct((4,), jnp.float32, sharding=NamedSharding(mesh, PartitionSpec()))
+        state = jax.ShapeDtypeStruct((4, 8), jnp.float32,
+                                     sharding=NamedSharding(mesh, PartitionSpec(reduced={"x"})))
+        assert (jax.eval_shape(second(read), reader, state, reader, state)
+                == jax.eval_shape(second(written), reader, state, reader, state))
