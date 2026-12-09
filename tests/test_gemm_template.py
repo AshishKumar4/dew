@@ -978,3 +978,21 @@ def test_a_multiwave_cluster_products_last_wave_splits_alike_by_its_own_wave_cou
         assert pricing._split_alike(18, 66, 144, gradient=False, plain=False) is None
         assert pricing._split_alike(34, 66, 144, gradient=False, plain=True) is None
         assert pricing._split_alike(1, 66, 1, gradient=False, plain=True) is None
+
+
+def test_a_v5e_tiles_statement_is_the_v5es_wherever_it_is_priced():
+    """A v5e's 1024-deep tile priced for an explicit v5e target (`staged_bytes`) states the v5e's copy of its
+    left block (`GpuTarget.deep_left_copy`) whatever generation the pricing runs under: one bundle serves
+    every TPU, and a v6e's holds no such copy (row 10152)."""
+    launch = grouped_matmul.MosaicGmm()
+    bf16 = functools.partial(jax.ShapeDtypeStruct, dtype=jnp.bfloat16)
+    tile = tiling.Tiles(512, 1024, 1024, 2, 1, family="mxu")
+    stated = {}
+    for ambient in ("v5e", "v6e"):
+        with generation.assumed(ambient):
+            sizes = jax.ShapeDtypeStruct((1,), jnp.int32)
+            bound = launch.bind(bf16((8192, 4096)), bf16((1, 4096, 4096)), sizes, interpret=False, dense=True,
+                                out_dtype="bfloat16", trans_rhs=False)
+            stated[ambient] = {tpu: launch.staged_bytes(bound, tile, generation.gpu_target(tpu))
+                               for tpu in ("v5e", "v6e")}
+    assert stated["v5e"] == stated["v6e"] and stated["v5e"]["v5e"] > stated["v5e"]["v6e"], stated

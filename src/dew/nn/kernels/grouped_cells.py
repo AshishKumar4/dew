@@ -414,10 +414,12 @@ V5E_TIMED_BY = ("row 10152's TPU GEMM cells: a Colab TPU v5e's wall medians of t
 V5E_TIMED = {
     Made.FORWARD: {(2560, 9216): 1.573, (9216, 2560): 1.253, (2560, 1024): 1.421},
     Made.INPUT_GRADIENT: {(2560, 9216): 1.252, (9216, 2560): 1.566, (2560, 1024): 1.813},
-    Made.KERNEL_GRADIENT: {(2560, 9216): 1.390, (9216, 2560): 1.399, (2560, 1024): 1.226}}
+    Made.KERNEL_GRADIENT: {(2560, 9216): 1.390, (9216, 2560): 1.399, (2560, 1024): 1.226, (4096, 4096): 1.209,
+                           (4096, 28672): 1.219, (12288, 4096): 1.218, (5120, 10240): 1.196}}
 """A TPU v5e's dense products its receipt timed (`V5E_TIMED_BY`), the template's time over XLA's dot's by
-what each makes and its matrix `[in, out]`: Qwen3.5-4B's up, down and key projections at 8,192 tokens, each
-a cell of its own XLA's dot holds over the rows timed; a product it did not time (another matrix, those at
+what each makes and its matrix `[in, out]`: Qwen3.5-4B's up, down and key projections at 8,192 tokens, and
+Llama-3-8B's o and gate_up, Qwen3-8B's down and Qwen3-32B's qkv kernel gradients there, each a cell of its
+own XLA's dot holds over the rows timed; a product it did not time (another matrix, those at
 other rows, another arithmetic) takes the template (kernel-templates.md §7: a receipt is evidence for the
 shapes it measured, where these three had declared every v5e dense kind XLA's)."""
 
@@ -749,10 +751,13 @@ def stale(build: Reference) -> tuple[Timing | Together, ...]:
 def unstamped() -> tuple[tuple[str, str, str], ...]:
     """The GPU cells the other GEMM products' receipts declare, none stamped with the build it ran, so stale
     at every build as `stale`'s unrecorded ones are: each `(generation, product, cell)`, an NVFP4 product's
-    (`NVFP4_CELLS`), a blockwise FP8 one's (`BLOCKWISE_CELLS`) and a grouped forward on CUTLASS
-    (`CUTLASS_FORWARD`)."""
+    (`NVFP4_CELLS`), a blockwise FP8 one's (`BLOCKWISE_CELLS`), a block-scaled one's (`MX_CELLS`,
+    `NVFP4_BLOCK_CELLS`) and a grouped forward on CUTLASS (`CUTLASS_FORWARD`)."""
     return (*((generation, "nvfp4", rows.value) for generation, rows in NVFP4_CELLS),
             *((generation, "blockwise fp8", repr(product)) for generation, product in BLOCKWISE_CELLS),
+            *((generation, name, repr(product)) for name, cells in (("mxfp8", MX_CELLS),
+                                                                    ("nvfp4 block", NVFP4_BLOCK_CELLS))
+              for generation, product in cells),
             *((generation, "grouped forward", "on CUTLASS") for generation in CUTLASS_FORWARD))
 
 
@@ -842,3 +847,29 @@ others takes XLA's arm: kernel-templates.md §1, a cell over its timed rows), to
 template's walk runs them (`gemm.BLOCKWISE_FP8`): the product's launch, whichever call makes it. The kernel
 gradient's walk (`gemm.blockwise_fp8_kernel_gradient`) and an epilogue's several outputs are other
 launches, untimed."""
+
+
+class BlockScaled(NamedTuple):
+    """A block-scaled product as a receipt times it (`MX_CELLS`, `NVFP4_BLOCK_CELLS`, `gemm.ScaledCase`): the
+    `rows` its launch walks (each group's whole 128-row blocks, or a gather's), the `depth` its scales block,
+    its `width` and its `groups`' matrices, whether its rows are a table's gather, whether its launch walks
+    one group's rows with no row table (`dense`), and the epilogue that finishes its outputs as its program
+    states it with their dtypes and forms (`gemm.block_scaled_cell`; None for none): each another launch,
+    timed apart."""
+
+    rows: int
+    depth: int
+    width: int
+    groups: int
+    gathered: bool = False
+    dense: bool = False
+    epilogue: tuple | None = None
+
+
+MX_CELLS: dict[tuple[str, BlockScaled], str] = {}
+"""The MXFP8 products (`gemm.mxfp8_product`) a receipt timed Blackwell's block-scaled template faster than
+the decoded operands' product in XLA, each its rows and matrices exactly, to that receipt (`gemm.MXFP8`): none
+yet (row 4519), so the template runs only where named."""
+
+NVFP4_BLOCK_CELLS: dict[tuple[str, BlockScaled], str] = {}
+"""`MX_CELLS`' NVFP4 products (`gemm.nvfp4_block_product`, `gemm.NVFP4_BLOCK_OP`): none yet (row 4519)."""

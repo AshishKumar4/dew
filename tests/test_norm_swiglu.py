@@ -301,11 +301,12 @@ def assert_gated_norm_holds(draw, activation, output, name, seeds):
         return dict(zip(("y", "x", "gate", "scale"), result, strict=True))
 
     operands, dy = draw(0)
-    fused = fused_gated(1e-6, output, activation)
-    actual = jax.jit(functools.partial(evaluated, fused))(operands, dy)
-    reference = jax.jit(functools.partial(evaluated, gated(output)))(operands, dy)
-    assert [value.dtype for value in actual] == [value.dtype for value in reference]
-    assert_drawn_as_exact(fused, gated(output), gated(jnp.float64), draw, leaves, name, seeds)
+    fused, reference = fused_gated(1e-6, output, activation), gated(output)
+    # The dtypes alone, traced: the values' check is check 1's below.
+    actual, wanted = (jax.eval_shape(functools.partial(evaluated, each), operands, dy)
+                      for each in (fused, reference))
+    assert [value.dtype for value in actual] == [value.dtype for value in wanted]
+    assert_drawn_as_exact(fused, reference, gated(jnp.float64), draw, leaves, name, seeds)
 
 
 @pytest.mark.parametrize("activation", ["silu", "sigmoid"])

@@ -16,7 +16,7 @@ from jax.core import Tracer
 from jax.custom_derivatives import SymbolicZero
 
 from dew.nn import float_bits, precision
-from dew.nn.derivative_kinds import KernelGlue
+from dew.nn.derivative_kinds import Protected
 from dew.nn.derivatives import contracted, declared_tangent
 from dew.nn.kernels import generation
 from dew.nn.kernels.templates import axes as side_axes
@@ -210,8 +210,10 @@ def _scaled_tangent(raised: int, primals, tangents):
     return value, jnp.broadcast_to(functools.reduce(jnp.add, terms), value.shape)
 
 
+# A numerics body, as a format's bit decode is (`Protected`): its value is integer arithmetic on the operands'
+# bits (`lowered_product`), which no derivative of a program reaches; its tangent each term's exact product.
 _scaled = contracted("test_a_ternary_weight_product_holds_every_order")(
-    declared_tangent(KernelGlue(), _scaled_value, _scaled_tangent, nondiff_argnums=(0,), symbolic_zeros=True))
+    declared_tangent(Protected(), _scaled_value, _scaled_tangent, nondiff_argnums=(0,), symbolic_zeros=True))
 
 
 def scaled_exactly(product: jax.Array, factor: jax.Array) -> jax.Array:
@@ -251,9 +253,10 @@ class _Transpose:
     def paired(self) -> Callable:
         """`paired(ran, routed, cotangents, scales)`: the transpose of the sum of the pairs' products
         (`combined`), its derivative each perturbed operand's term a pair of the same exact sum
-        (`_paired_tangent`)."""
+        (`_paired_tangent`): a numerics body (`Protected`), its rescue's exact sum integer limbs of its
+        products' bits (`moved`), which no derivative of a program reaches."""
         return contracted("test_a_ternary_weight_product_holds_every_order")(
-            declared_tangent(KernelGlue(), self._paired_value, self._paired_tangent, nondiff_argnums=(0, 1),
+            declared_tangent(Protected(), self._paired_value, self._paired_tangent, nondiff_argnums=(0, 1),
                              symbolic_zeros=True))
 
     def _paired_value(self, ran, routed, cotangents, scales):

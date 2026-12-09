@@ -1075,8 +1075,11 @@ class _Mosaic(tiling.TilesTemplate, _GroupedLaunch[tiling.Tiles]):
             # An exactly summed walk carries its running sums as values (`mosaic_gpu._walked_products`).
             allocations = dataclasses.replace(self._allocations(ba, staged, family),
                                               carried=bool(ba.arguments.get('exact_sums')))
-            return allocations.scope(family, staged, steps, rewritten=self.rewritten(ba, family),
-                                     epilogue_scratch=scratch)
+            # Its family's scratch as `target` holds it (a TPU core's copy of a deep left block is a v5e's,
+            # `mosaic_tpu._copied`), whatever target the call is priced under: one bundle serves every TPU.
+            with generation.as_target(target):
+                return allocations.scope(family, staged, steps, rewritten=self.rewritten(ba, family),
+                                         epilogue_scratch=scratch)
         return scope
 
     def _steps(self, ba, config: tiling.Tiles, family: mosaic.Family, *, tailed: bool) -> int | None:

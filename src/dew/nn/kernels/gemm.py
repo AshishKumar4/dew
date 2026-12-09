@@ -40,7 +40,7 @@ import contextvars
 import dataclasses
 import functools
 import types
-from collections.abc import Callable, Hashable, Sequence
+from collections.abc import Callable, Hashable, Mapping, Sequence
 from typing import TYPE_CHECKING
 
 import jax
@@ -48,6 +48,7 @@ import jax.numpy as jnp
 import numpy as np
 from flax.typing import PrecisionLike
 from jax.ad_checkpoint import checkpoint_name
+from jax.core import Tracer
 from jax.custom_derivatives import zero_from_primal
 
 from dew import _cache
@@ -76,8 +77,11 @@ from dew.nn.kernels.formats import (
 from dew.nn.kernels.gemm_xla import XlaConfig, as_tuple, direct_dtype, xla_mainloop
 from dew.nn.kernels.grouped_cells import (
     BLOCKWISE_CELLS,
+    MX_CELLS,
+    NVFP4_BLOCK_CELLS,
     NVFP4_CELLS,
     NVFP4_DECODE_ROWS,
+    BlockScaled,
     Blockwise,
     PackedRows,
 )
@@ -141,7 +145,8 @@ def gemm(lhs: jax.Array, rhs: jax.Array | NvFp4 | TernaryWeights | Bf16Window,
          group_sizes: jax.Array | None = None, *,
          transpose_rhs: bool = False, prologue: Hook = NO_HOOK, epilogue: Hook = NO_HOOK, out_dtype,
          out_dtypes: tuple | None = None,
-         precision: PrecisionLike = None, interpret_on_cpu: bool = False, prologue_jvp=None, compute=None,
+         precision: PrecisionLike = None, interpret_on_cpu: bool = False, prologue_jvp=None,
+         prologue_meaning: Callable | None = None, compute=None,
          layer: jax.Array | None = None, paired: jax.Array | None = None, gather: jax.Array | None = None,
          scatter: jax.Array | None = None, applied: jax.Array | None = None, applied_name: str | None = None,
          named: tuple = (), beside: tuple = (), selected: generation.Route | None = None):
@@ -149,44 +154,43 @@ def gemm(lhs: jax.Array, rhs: jax.Array | NvFp4 | TernaryWeights | Bf16Window,
     `[rows, width]` in `out_dtype`, or a tuple in `out_dtypes`. A `precision` above the default (explicitly or
     through `jax_default_matmul_precision`) sums an fp32 output in IEEE fp32, in XLA as in the kernels: the
     product `precision` declares (`templates.product.declared`), which every launch of the call and of its
-    derivative keeps. `prologue_jvp(lhs, *side_arrays)`, where given, is the prologue's derivative in place of
-    the prologue's own: a function of `lhs`'s and each side array's tangent giving the multiplied operand's (a
-    fused producer's whole JVP, `fused`), which forward mode takes, reverse mode transposes and every higher
-    order differentiates (`_prologued`). `compute`, where given, is the dtype the products take, `lhs` rounded
-    to it as `rhs` is, where `lhs`'s own dtype is what its cotangent takes, summed in fp32 and rounded once to
-    it (an fp32 input's of a bf16 product); the rounding passes tangents through unrounded, the MoE
-    projection's law (`xla_products.portable_projection`); a prologue forms its operand in it. `layer`, where
-    given (a traced index), picks one layer of a stacked `rhs` (`[layers, *matrices]`: a layer's groups, or
-    its one matrix for a dense product), read in place: the launches take the layer's groups and read their
-    matrices where they lie in the stack, from the layer's first (`_grouped`), so no slice of the stack is
-    made and they tile, split and sum as the call over the layer's matrices alone. Its gradient is the
-    stack's, every other layer's zero. `paired`, a second matrix of `rhs`'s shape (a stack of them at the same
-    `layer`), the rows multiply into a second accumulator the epilogue takes before its side operands
-    (`epilogue(acc, paired_acc, *sides)`: a gate's and an up projection's SwiGLU), else an output. `gather`,
-    int32 `[rows]` of a grouped call (a stack's layer's too), makes the product's rows `lhs[gather]`, read
-    where they lie: a mixture of experts' tokens in their own order, the router's sort fused into the rows'
-    loads where Mosaic GPU's launch takes the call (its producer's gather, row 1376), gathered by XLA
-    elsewhere; the rows' cotangent is summed back into each token's (`lhs`'s, a token every slot reads),
-    wide, rounded once (row 12396; a narrow prologue's routes round at its dtype first, row 13508). With
-    a prologue, its side operands along the rows are the product's rows' (`gather`'s order, a normalized
-    stream's scale gathered with it), and the prologue runs fused on the gathered rows where Mosaic GPU's
-    launch takes both (row 5391: an expert projection over a normalized or scaled token stream). `scatter`,
-    int32 `[rows]` of a grouped call, a permutation, writes the product's row `i` at each output's row
-    `scatter[i]`: the slots in token order, the un-permute fused into Mosaic GPU's stores
-    (`stores.Scattered`), written by XLA elsewhere; the outputs' cotangents are read back through it, a
-    gather. `applied` is the producer's already formed `prologue(lhs, *sides)` rounded to `lhs`'s dtype.
-    The product multiplies it, but all derivatives are the prologue's; the transposed product's epilogue
-    forms its VJP. A retained `applied_name` lets dW read the sorted forward operand even if the output
-    is scattered. An NVFP4 `rhs` (possibly a stacked bank, row 4861) is frozen.
-    `named` marks outputs a remat policy may keep; a saved rounding can stand in for its accumulator in
-    the epilogue's VJP (row 7131). `beside` puts matrices of the same groups and depth side by side in a
-    launch, each with its own output and kernel gradient; the input gradient sums in one accumulator
-    (row 6794). `selected` runs the route the caller found (`side_by_side`)."""
+    derivative keeps. The prologue's derivatives are those of `prologue_meaning(lhs, *sides)`, what it
+    computes (a fused producer's program, `fused`), or a caller's `prologue_jvp`, at most one (`_prologued`).
+    `compute`, where given, is the dtype the products take, `lhs` rounded to it as `rhs` is, where `lhs`'s own
+    dtype is what its cotangent takes, summed in fp32 and rounded once to it (an fp32 input's of a bf16
+    product); the rounding passes tangents through unrounded, the MoE projection's law
+    (`xla_products.portable_projection`); a prologue forms its operand in it. `layer`, where given (a traced
+    index), picks one layer of a stacked `rhs` (`[layers, *matrices]`: a layer's groups, or its one matrix for
+    a dense product), read in place: the launches take the layer's groups and read their matrices where they
+    lie in the stack, from the layer's first (`_grouped`), so no slice of the stack is made and they tile,
+    split and sum as the call over the layer's matrices alone. Its gradient is the stack's, every other
+    layer's zero. `paired`, a second matrix of `rhs`'s shape (a stack of them at the same `layer`), the rows
+    multiply into a second accumulator the epilogue takes before its side operands (`epilogue(acc, paired_acc,
+    *sides)`: a gate's and an up projection's SwiGLU), else an output. `gather`, int32 `[rows]` of a grouped
+    call (a stack's layer's too), makes the product's rows `lhs[gather]`, read where they lie: a mixture of
+    experts' tokens in their own order, the router's sort fused into the rows' loads where Mosaic GPU's launch
+    takes the call (its producer's gather, row 1376), gathered by XLA elsewhere; the rows' cotangent is summed
+    back into each token's (`lhs`'s, a token every slot reads), wide, rounded once (row 12396; a narrow
+    prologue's routes round at its dtype first, row 13508). With a prologue, its side operands along the rows
+    are the product's rows' (`gather`'s order, a normalized stream's scale gathered with it), and the prologue
+    runs fused on the gathered rows where Mosaic GPU's launch takes both (row 5391: an expert projection over
+    a normalized or scaled token stream). `scatter`, int32 `[rows]` of a grouped call, a permutation, writes
+    the product's row `i` at each output's row `scatter[i]`: the slots in token order, the un-permute fused
+    into Mosaic GPU's stores (`stores.Scattered`), written by XLA elsewhere; the outputs' cotangents are read
+    back through it, a gather. `applied` is the producer's already formed `prologue(lhs, *sides)` rounded to
+    `lhs`'s dtype. The product multiplies it, but all derivatives are the prologue's; the transposed product's
+    epilogue forms its VJP. A retained `applied_name` lets dW read the sorted forward operand even if the
+    output is scattered. An NVFP4 `rhs` (possibly a stacked bank, row 4861) is frozen. `named` marks outputs a
+    remat policy may keep; a saved rounding can stand in for its accumulator in the epilogue's VJP (row 7131).
+    `beside` puts matrices of the same groups and depth side by side in a launch, each with its own output and
+    kernel gradient; the input gradient sums in one accumulator (row 6794). `selected` runs the route the
+    caller found (`side_by_side`)."""
     rhs = _window_served(lhs, rhs, compute, precision, out_dtypes or (out_dtype,))
     if isinstance(rhs, PACKED_FORMATS):
         return _packed_gemm(lhs, rhs, group_sizes, epilogue=epilogue, out_dtype=out_dtype, layer=layer,
                             gather=gather, scatter=scatter, interpret_on_cpu=interpret_on_cpu,
                             refused=(transpose_rhs, prologue.fn, prologue.sides, paired, prologue_jvp,
+                                     prologue_meaning,
                                      out_dtypes, applied, beside, selected))
     prologue_arrays, prologue_axes = hook_sides.split(prologue.sides, 'prologue', group_sizes)
     epilogue_arrays, epilogue_axes = hook_sides.split(epilogue.sides, 'epilogue', group_sizes)
@@ -197,7 +201,7 @@ def gemm(lhs: jax.Array, rhs: jax.Array | NvFp4 | TernaryWeights | Bf16Window,
                                      out_dtypes, *named))
     straight, compute = compute is not None, jnp.dtype(lhs.dtype if compute is None else compute)
     dense = group_sizes is None and layer is None
-    before = _prologued(before, prologue_jvp)
+    before = _prologued(before, prologue_jvp, prologue_meaning)
     group_sizes, first = _grouped(lhs, rhs, group_sizes, layer)
     dtypes = tuple(jnp.dtype(dtype) for dtype in (out_dtypes or (out_dtype,) * (1 + len(beside))))
     several = out_dtypes is not None or bool(beside)
@@ -680,11 +684,8 @@ def word_packed_rules(launch: grouped_quantized.MosaicWordPackedGmm, make_bank, 
         r, w, s, *rest = operands
         with xla_products.interpreted_context(interpret):
             if finite:
-                matrices = decoded(w, *rest)
-                parts = _bf16_parts(cotangent, bf16_part_count(jnp.float32))
-                d_rows = functools.reduce(jnp.add, [
-                    gemm(part, matrices, None if dense else s, transpose_rhs=True, out_dtype=jnp.float32,
-                         precision=jax.lax.Precision.DEFAULT, interpret_on_cpu=interpret) for part in parts])
+                d_rows = wide_transpose(cotangent, decoded(w, *rest), None if dense else s,
+                                        interpret_on_cpu=interpret)
             else:
                 [d_rows] = jax.vjp(lambda rows: portable(rows, w, s, *rest), r)[1](cotangent)
         leaves = (d_rows.astype(r.dtype), *(zero_from_primal(each) for each in (w, s, *rest)))
@@ -1234,15 +1235,16 @@ BLOCKWISE_ROW = 'ledger 4518'
 class ScaledCase:
     """A scaled product as its selector reads it (`BLOCKWISE_FP8`, `MXFP8`, `NVFP4_BLOCK_OP`): the tile the
     template's launch plans for it on the target (`mosaic_gpu.gmm`'s `step_scales` or `mx_scales`), None
-    where it plans none, and the blockwise product it is (None for another launch), its `cell` with the
-    device's generation (`selection.Celled`, `BLOCKWISE_CELLS`)."""
+    where it plans none, and the product it is (a blockwise one's receipts' operands, a block-scaled one's
+    extents; None for another launch), its `cell` with the device's generation (`selection.Celled`,
+    `BLOCKWISE_CELLS`, `MX_CELLS`)."""
 
     tile: tiling.Tiles | None
-    product: Blockwise | None = None
+    product: Blockwise | BlockScaled | None = None
     hook_handoff: bool = False
 
     @property
-    def cell(self) -> tuple[str, Blockwise | None]:
+    def cell(self) -> tuple[str, Blockwise | BlockScaled | None]:
         return generation.device_generation(), self.product
 
 
@@ -1458,24 +1460,21 @@ MXFP8_ROW = 'ledger 4519'
 """The MX product on Blackwell's block-scaled tensor cores (K51)."""
 
 
-def _block_scaled_op(choice: generation.Choice, product: str) -> selection.Op[ScaledCase]:
+def _block_scaled_op(choice: generation.Choice, product: str,
+                     cells: Mapping[tuple[str, BlockScaled], str]) -> selection.Op[ScaledCase]:
     """A block-scaled product's selector (`_block_scaled`): the template's products scaling each block in
-    the instruction where named (`generation.chosen(<choice>='mosaic')`) and planned, past the measured
-    requirement no receipt has met yet; else the decoded operands' product in XLA. `product` names the
-    format in its refusal."""
-    return selection.Op(choice, (
-        selection.Kernel('mosaic', (_WHOLE_HOOK,
-            selection.Requirement(
-                'planned', lambda case: case.tile is not None,
-                f"the template plans no block-scaled tile here: {product} on a family whose products take "
-                "block scales (tcgen05's), whole 128s of rows, columns and depth", MXFP8_ROW),
-            selection.Requirement(
-                'measured', lambda case: False, "no receipt yet has the block-scaled template beat the "
-                "decoded operands' product", MXFP8_ROW, kind='measured'))),
-        selection.Kernel('xla', (), generic=True)))
+    the instruction where planned and named (`generation.chosen(<choice>='mosaic')`) or a receipt timed it
+    faster at the product's cell (`cells`: `MX_CELLS`, `NVFP4_BLOCK_CELLS`); else the decoded operands'
+    product in XLA. `product` names the format in its refusal."""
+    template = selection.Kernel[ScaledCase]('mosaic', (_WHOLE_HOOK, selection.Requirement[ScaledCase](
+        'planned', lambda case: case.tile is not None,
+        f"the template plans no block-scaled tile here: {product} on a family whose products take block "
+        "scales (tcgen05's), whole 128s of rows, columns and depth", MXFP8_ROW)))
+    return selection.Op(choice, (template, selection.Kernel('xla', (), generic=True)), lambda case: 'xla',
+                        declared={cell: (template, receipt) for cell, receipt in cells.items()})
 
 
-MXFP8 = _block_scaled_op(generation.Choice.MXFP8, "an MX product")
+MXFP8 = _block_scaled_op(generation.Choice.MXFP8, "an MX product", MX_CELLS)
 """An MX product's selector (`mxfp8_product`, `_block_scaled_op`)."""
 
 
@@ -1570,13 +1569,45 @@ def _block_scaled(lhs, matrices, group_blocks: jax.Array, op: selection.Op, inte
         return (out,) if epilogue is None else tuple(out)
 
     operands = (lhs.codes, lhs.scales, matrices.codes, matrices.scales, group_blocks, *tables, *sides)
-    if selection.select(op, _scaled_case(launch, tile, None, bound)).kernel != 'mosaic':
+    # Its cell read only where a receipt declares cells and no choice names the kernel (`selection.Op`).
+    declared = op.declared and selection.forced(op.choice) is None
+    cell = (block_scaled_cell(lhs, matrices, gather=gather, dense=dense, epilogue=epilogue, sides=sides,
+                              dtypes=dtypes, out_forms=out_forms) if declared else None)
+    if selection.select(op, _scaled_case(launch, tile, cell, bound)).kernel != 'mosaic':
         return portable(*operands)
     assert tile is not None, "the selector names the template where it plans a tile"
     return xla_products.dispatched(mosaic, portable, interpret, *operands)
 
 
-NVFP4_BLOCK_OP = _block_scaled_op(generation.Choice.NVFP4_BLOCK, "an NVFP4 product")
+def block_scaled_cell(lhs, matrices, *, gather=None, dense: bool = False, epilogue: Callable | None = None,
+                      sides: tuple = (), dtypes: tuple = (jnp.dtype(jnp.float32),),
+                      out_forms: tuple | None = None) -> BlockScaled | None:
+    """A block-scaled product's cell (`_block_scaled`'s, `grouped_cells.BlockScaled`): its walked rows (a
+    gather's where `gather` names them), depth, width and groups, its launch's walk (`dense`: one group's
+    rows, no row table walked), and its epilogue as the program it lowers (`epilogue` over its `sides` and
+    the fp32 sums, typed and with its constants, nested ones too, by value: `tuning_evidence.fingerprint`,
+    the one structural key of a traced program) with the outputs' dtypes and forms it stores (`forms_of`'s);
+    None where it has none. No cell (None) where the
+    epilogue closes over a value of the trace around it, which no receipt names: its call is no receipt's."""
+    from . import tuning_evidence
+    from .templates.gemm import quantized
+
+    rows = lhs.codes.shape[0] if gather is None else gather.shape[0]
+    groups, width = matrices.codes.shape[-3:-1]
+    finish = None
+    if epilogue is not None:
+        values = tuple(jax.ShapeDtypeStruct(side.shape, side.dtype) for side in sides)
+        traced = jax.make_jaxpr(lambda *read: epilogue(read[-1], *read[:-1]))(
+            *values, jax.ShapeDtypeStruct((rows, width), jnp.float32))
+        if any(isinstance(value, Tracer) for value in traced.consts):
+            return None
+        finish = (tuning_evidence.fingerprint(traced), tuple(jnp.dtype(dtype).name for dtype in dtypes),
+                  quantized.forms_of(out_forms, dtypes))
+    return BlockScaled(rows, lhs.codes.shape[-1], width, groups, gathered=gather is not None, dense=dense,
+                       epilogue=finish)
+
+
+NVFP4_BLOCK_OP = _block_scaled_op(generation.Choice.NVFP4_BLOCK, "an NVFP4 product", NVFP4_BLOCK_CELLS)
 """An NVFP4 block product's selector (`nvfp4_block_product`, `_block_scaled_op`)."""
 
 
@@ -2179,17 +2210,25 @@ class _ProloguedTangent:
     prologue_jvp: Callable
 
     def __call__(self, primals, tangents):
-        return _prologued(self.prologue, self.prologue_jvp)(*primals), self.prologue_jvp(*primals)(*tangents)
+        return (_prologued(self.prologue, self.prologue_jvp, None)(*primals),
+                self.prologue_jvp(*primals)(*tangents))
 
 
-def _prologued(prologue, prologue_jvp):
-    """`prologue`, its derivative `prologue_jvp`'s where given (`gemm`): one derivative contract for
-    forward mode, which takes it, reverse mode, which transposes it, and every higher order; the form a
-    prologue states (`StatedPrologue`, `fused_gemm`'s) kept stated, as a receipt keys its cell by it."""
-    if prologue is None or prologue_jvp is None:
+def _prologued(prologue, prologue_jvp, prologue_meaning):
+    """`prologue`, its derivatives those of `prologue_meaning` (bound, `derivatives.bind`) or of a caller's
+    `prologue_jvp` where given (`gemm`): one derivative contract for forward mode, reverse mode and every
+    higher order; the form a prologue states (`StatedPrologue`, `fused_gemm`'s) kept stated, as a receipt
+    keys its cell by it."""
+    if prologue_jvp is not None and prologue_meaning is not None:
+        raise ValueError("a prologue states its derivative once: its meaning or a JVP, not both")
+    if prologue is None or (prologue_jvp is None and prologue_meaning is None):
         return prologue
-    derived = contracted("test_a_gemm_prologue_holds_every_order")(
-        declared_tangent(KernelGlue(), prologue, _ProloguedTangent(prologue, prologue_jvp)))
+    if prologue_meaning is not None:
+        derived = bind(Statement("test_a_gemm_prologue_holds_every_order", meaning=prologue_meaning),
+                       Realization(prologue, kind=KernelGlue()))
+    else:
+        derived = contracted("test_a_gemm_prologue_holds_every_order")(
+            declared_tangent(KernelGlue(), prologue, _ProloguedTangent(prologue, prologue_jvp)))
     given = given_hook(prologue)
     return StatedPrologue(derived, given.form) if isinstance(given, StatedPrologue) else derived
 

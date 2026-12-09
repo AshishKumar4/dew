@@ -85,6 +85,10 @@ class Architecture:
     tmem_columns: int | None = None
     scoped_vmem: int | None = None
     vmem_bytes: int | None = None
+    deep_left_copy: float = 1.0
+    """The left blocks a TPU core's matmul lowering holds once more at steps deeper than
+    `mosaic_tpu.COPY_DEPTH`, measured on a compile-only v5e's scoped VMEM (row 10152); 1.0 where it holds
+    none past the base copy."""
     cluster: int = 1
     block_scales: bool = False
     float16: bool = True
@@ -272,7 +276,8 @@ _BLACKWELL_CONSUMER = Architecture(('mma.sync',), {'16bit': 1024, 'tf32': 512, '
 # chunk's 64 x 128 fp32 values and writes a row, 33 KiB, a small part of a v5e's step, the rest the chain's
 # latency.
 _TPUS = {'v5e': Architecture(('tpu',), {'16bit': 131072}, None, scoped_vmem=16 * 2 ** 20,
-                             vmem_bytes=128 * 2 ** 20, vector_per_clock=1.67e12 / (197e12 / 131072),
+                             vmem_bytes=128 * 2 ** 20, deep_left_copy=1.25,
+                             vector_per_clock=1.67e12 / (197e12 / 131072),
                              exponentials_per_clock=1.54e12 / (197e12 / 131072), float16=False,
                              fp32_by_bf16_precise=False, accurate_exp=False),
          'v6e': Architecture(('tpu',), {'16bit': 524288}, None, scoped_vmem=32 * 2 ** 20,
@@ -610,6 +615,12 @@ class GpuTarget:
         """A TPU's VMEM capacity in bytes, the most a Mosaic kernel may raise its scoped limit to
         (`vmem_limit_bytes`); None on GPUs and where no rule states it."""
         return self.architecture.vmem_bytes
+
+    @property
+    def deep_left_copy(self) -> float:
+        """The left blocks a TPU core's matmul lowering holds once more past `mosaic_tpu.COPY_DEPTH`
+        (`Architecture.deep_left_copy`)."""
+        return self.architecture.deep_left_copy
 
     @property
     def multiprocessor(self) -> Multiprocessor:

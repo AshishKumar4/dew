@@ -163,6 +163,15 @@ def a_joined_layers_training_step_is_on_par(case: tuple[str, ...]) -> None:
     layer = _layer(combination)
     dtype = jnp.dtype(combination["dtype"])
 
+    @jax.jit
+    def initialized():
+        # One program, the layer's init and its draw beside it: run op by op, each operation compiled apart.
+        params = layer.init(jax.random.key(4), jnp.zeros((*ROWS, FEATURES), dtype))
+        if combination["join"] in ("gate_up", "qkv"):
+            params = jax.tree.map(lambda leaf: leaf + 0.1 * jax.random.normal(jax.random.key(6), leaf.shape),
+                                  params)
+        return params
+
     def draw(seed):
         # The layer's parameters drawn with each seed's inputs, the same each draw: a GPU tier's prepare,
         # whose device computes nothing, reaches the site with nothing computed (row 10990).
@@ -171,10 +180,7 @@ def a_joined_layers_training_step_is_on_par(case: tuple[str, ...]) -> None:
         # (row 12378); its routes its own, none of the step's the cell reads (row 12868: a GH200's qkv
         # cells read the init's XLA products as the step's).
         with generation.chosen(grouped_matmul="xla"), generation.routes(alone=True):
-            params = layer.init(jax.random.key(4), jnp.zeros((*ROWS, FEATURES), dtype))
-        if combination["join"] in ("gate_up", "qkv"):
-            params = jax.tree.map(lambda leaf: leaf + 0.1 * jax.random.normal(jax.random.key(6), leaf.shape),
-                                  params)
+            params = initialized()
         return drawing(params, (*ROWS, FEATURES), dtype)(seed)
 
     unfused = _unfused(combination["join"])

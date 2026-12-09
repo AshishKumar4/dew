@@ -54,9 +54,10 @@ class Allocations:
     """Whether its launch sums its products into its outputs' tiles in place across its steps (`tgmm`'s), so
     a core holding its values in scratch memory holds each once more (`Issuer.value_scratch`'s `summed`)."""
     copied: tuple = ()
-    """The streams whose blocks its products hold once more, which a core holding its values in scratch
-    memory counts (`Issuer.value_scratch`'s `blocks`): its products' left operand, read transposed (the MXU
-    contracts it over its columns alone) or as it lies (a v5e's matmul lowering's, gemm-40-v4)."""
+    """The blocks its products hold once more, which a core holding its values in scratch memory counts
+    (`Issuer.value_scratch`'s `blocks`), each `(shape, dtype)` as they hold it, its rows by the depth they
+    contract: its products' left block, read transposed and held as its transpose (the MXU contracts it over
+    its columns alone) or held as it lies (a v5e's matmul lowering's)."""
     carried: bool = False
     """Whether its walk carries its sums as values (an exactly summed walk's running sums,
     `mosaic_gpu._summed`), which a core holding its values in scratch memory holds beside each step's
@@ -103,7 +104,7 @@ class Allocations:
         # A core holding its values in scratch memory holds them beside (`mosaic.Issuer.value_scratch`): its
         # accumulators held in place by its persistent launch (`Family.persist`'s), or carried.
         stepped = self.accumulators if self.apart and not self.carried else ()
-        values = family.value_scratch({name: self.blocks[name] for name in self.copied},
+        values = family.value_scratch(dict(enumerate(self.copied)),
                                       self.accumulators if self.carried else (),
                                       summed=(*(self.outputs if self.summed else ()), *stepped),
                                       held=() if self.carried else self.accumulators)
@@ -200,7 +201,8 @@ def gmm_allocations(tiles: "Tiles", family: mosaic.Family, *, dtype, rhs_dtype, 
                        quantized.outputs(part, dtypes, forms), ((part, jnp.float32),) * count,
                        tuple(name for name in ('matrix', 'paired') if name in blocks),
                        GATHERED_STREAMS if gathered and not interpret else (),
-                       copied=tuple(name for name in ('rows', JOINED) if name in blocks), whole=whole,
+                       copied=tuple(((block_m, block_k), dtype)
+                                    for name in ('rows', JOINED) if name in blocks), whole=whole,
                        exchanged=True)
 
 
@@ -247,7 +249,8 @@ def tgmm_allocations(tiles: "Tiles", family: mosaic.Family, *, lhs_dtype, rhs_dt
     return Allocations(blocks, (held['fixed_smems'], held['fixed_barriers'], *meeting),
                        ((part, jnp.dtype(out_dtype)),), ((part, jnp.float32),),
                        () if gathered[1] else ('ring_1',), () if interpret else gathered_rings(gathered),
-                       summed=True, copied=('ring_0',), whole=whole, apart=not unstaged, exchanged=True)
+                       summed=True, copied=(((block_m, block_k), lhs_dtype),), whole=whole,
+                       apart=not unstaged, exchanged=True)
 
 
 def stores_whole(rows: int, row_tile: int, *, dense: bool = True, scattered: bool = False) -> bool:

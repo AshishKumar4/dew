@@ -13,6 +13,7 @@ programs, one a core. A program is one role: no producer runs beside it, and not
 
 import contextvars
 import dataclasses
+import math
 from collections.abc import Callable, Sequence
 
 import jax
@@ -48,10 +49,25 @@ accumulator a walk carries as a loop's value: it and a step's product (`MxuIssue
 `outputs`). One a persistent launch holds in VMEM in place is held once (`value_scratch`'s `held`;
 `VmemRings.persist`, `walk`'s `held`), Mosaic TPU fusing each step's add into the MXU's accumulation as the
 canonical Pallas TPU matmul's `acc_ref[...] += dot` does, its finish storing it with no tile-sized value
-beside it (`persist`'s `store`, `_merged`): a compile-only v6e's Qwen3.5-4B up projection at 1024 x 1024 x
-512 held 15.97 MiB of scoped VMEM carried, 12.00 held, its buffers exactly, as the canonical matmul's 12.29
-at the same tile; the down projection at 1152 x 1280 x 512, its last row tile partial, 21.59 and 16.00
-(v5e: 16.52 and 12.84, 22.23 and 16.96; rows 10152, 14318, probe/gemm-40-v0 and v4)."""
+beside it (`persist`'s `store`, `_merged`): on a compile-only v6e and v5e, Qwen3.5-4B's up and down
+projections held far less scoped VMEM with their accumulators held than carried, a v6e its buffers exactly,
+as the canonical matmul does at the same tile (rows 10152, 14318)."""
+
+COPY_DEPTH = 512
+"""The deepest step whose left block a TPU core's matmul lowering holds at most once more (`MxuIssuer.
+value_scratch`'s `blocks`): on a compile-only v5e, bisected over its scoped VMEM limit, a dense forward's and
+input gradient's tiles held within their statement at steps to this depth and past it at deeper ones, a
+4096-wide projection's derived 1024 x 1024 x 1024 tile refused at its statement's limit (row 10152)."""
+
+
+def _copied(shape: tuple[int, int]) -> tuple[int, int]:
+    """A left block's copy as a matmul lowering holds it (`MxuIssuer.value_scratch`'s `blocks`, each its rows
+    by the depth they contract, `gemm.allocations.Allocations.copied`): its rows the target's
+    `deep_left_copy` of themselves where that depth runs past `COPY_DEPTH`; elsewhere as it lies."""
+    rows, depth = shape
+    share = generation.gpu_target().deep_left_copy
+    return (math.ceil(rows * share), depth) if depth > COPY_DEPTH else shape
+
 
 _GRID_NAMES: contextvars.ContextVar[tuple[str, ...]] = contextvars.ContextVar("tpu_grid_names", default=())
 """The launch grid's axis names while its entry traces (`VmemRings.kernel`), which `program_index` reads."""
@@ -126,19 +142,19 @@ class MxuIssuer(mosaic.Issuer[jax.Array]):
     def value_scratch(self, blocks: dict, outputs: tuple, *, summed: tuple = (), held: tuple = ()) -> tuple:
         """VMEM scratch stand-ins for the operand `blocks` a product holds once more beside its rings (a left
         operand read as its block's transpose, which the MXU contracts over its columns alone, and a product's
-        left block, which a v5e's matmul lowering holds 0.32 to 0.85 of at four tiles, a v6e's none:
-        `gemm.allocations.Allocations.copied`; every other block its rings' double buffer holds as loaded),
+        left block, which a v5e's matmul lowering holds up to once more, a v6e's none, and past `COPY_DEPTH`
+        deep, its columns the contraction, the target's `deep_left_copy` of: `gemm.allocations.Allocations.
+        copied`; every other block its rings' double buffer holds as loaded),
         fp32 `outputs` tiles a walk carries as values (each `VALUES` copies), and fp32 accumulators a
         persistent launch holds in VMEM in place (`held`, each once). An output a launch sums its products
         into in place (`summed`: a kernel gradient's fp32 tile, `tgmm`) holds one fp32 tile more. A
         compile-only TPU's scoped VMEM, bisected over its limit with its accumulators held, held a product's
-        buffers and accumulator exactly on a v6e, and at most a left block more on a v5e (four tiles of
-        Qwen3.5-4B's up and down projections, 3.00 to 16.96 MiB); a dense kernel gradient's within its
-        statement (five tiles, 5.33 to 22.66 MiB); a grouped one's, whose walk rewrites its stages, one fp32
-        tile more at every tile, which its statement counts in `summed` (`gemm.allocations.Allocations.apart`;
-        rows 10152, 14266, 14318, 14327; probe/gemm-40-v4, gemm-41g). Every other caller passes none, its
-        scratch unchanged."""
-        operands = tuple(jax.ShapeDtypeStruct(shape, dtype) for shape, dtype in blocks.values())
+        buffers and accumulator exactly on a v6e, and at most a left block more on a v5e at steps to
+        `COPY_DEPTH` (Qwen3.5-4B's up and down projections); a dense kernel gradient's within its statement;
+        a grouped one's, whose walk rewrites its stages, one fp32 tile more at every tile, which its statement
+        counts in `summed` (`gemm.allocations.Allocations.apart`; rows 10152, 14266, 14318, 14327). Every
+        other caller passes none, its scratch unchanged."""
+        operands = tuple(jax.ShapeDtypeStruct(_copied(shape), dtype) for shape, dtype in blocks.values())
         values = tuple(jax.ShapeDtypeStruct(shape, jnp.float32)
                        for shape, _ in outputs for _ in range(VALUES))
         held_once = (*summed, *held)
@@ -393,7 +409,7 @@ class VmemRings(mosaic.Family[dict, Streams, jax.Array]):
         # Each output's tile staged in VMEM, whole, in no chunks: at its rows where every store of the launch
         # is a whole tile from its window's first row (`whole`), else twice them, a store's window shifted
         # back to the output's last rows holding the tile at the shift beside the window read back
-        # (`persist`'s `store`): 2 MiB of a 1024 x 1024 bf16 forward's 12 (row 14327).
+        # (`persist`'s `store`, row 14327).
         _one(consumers)
         return [pltpu.VMEM(((1 if whole else 2) * shape[0], *shape[1:]), dtype)
                 for shape, dtype in mosaic.refuse_staging(self, chunks, outputs)]
@@ -452,7 +468,7 @@ class VmemRings(mosaic.Family[dict, Streams, jax.Array]):
                 if _static(first, 0) and _static(stored, rows):
                     # A tile storing every row of its window (a dense call's whole tile) stages and copies it
                     # whole, nothing read back, its value written as computed: where a read-back ran first,
-                    # the value waited for it beside it in VMEM, its tile once more (probe/gemm-39tail2).
+                    # the value waited for it beside it in VMEM, its tile once more.
                     into = ref.at[pl.ds(pl.multiple_of(row_start, unit), rows),
                                   pl.ds(column, staged.shape[1])]
                     staged[:rows] = value.astype(staged.dtype)
@@ -644,7 +660,7 @@ def _read(ref) -> jax.Array:
     walk; a scoped buffer, after the writes before it in program order), else through a scoped VMEM buffer of
     its shape it is copied into (`pltpu.sync_copy`: an operand left in HBM). A VMEM ref read through a copy of
     its own was a DMA within VMEM a read: a grouped kernel gradient's zeroing copied its two stages' column
-    shares at each boundary step, 16 buffers of 256 KiB at 512 x 512 x 1024 (probe/gemm-39b's dumps)."""
+    shares at each boundary step, a buffer of each at 512 x 512 x 1024."""
     if _in_vmem(ref):
         return ref[...]
     return swizzling.run_scoped(lambda held: (pltpu.sync_copy(ref, held), held[...])[1],
@@ -663,8 +679,7 @@ def _merged(tile, back, shift, first, stored, unit: int) -> None:
     back (`back`), the tile at row `shift` of the window: a slab of `unit` rows at a time (its layout's whole
     tiles), over the slabs those rows reach, each slab's rows outside them kept as read. Selected over the
     whole tile, its row indices, mask and kept rows were tile-sized values Mosaic TPU held in VMEM beside the
-    staging: a v6e's 1152 x 1280 x 512 product held 2.6 MiB more with its accumulator in VMEM than carried
-    (probe/gemm-40-v3)."""
+    staging: a v6e's 1152 x 1280 x 512 product held more with its accumulator in VMEM than carried."""
     rows = tile.shape[0]
 
     def slab(index, carry):

@@ -95,19 +95,26 @@ def test_the_hopper_grouped_matmuls_sum_each_groups_rows_as_exactly_as_xla(sizes
              tiling.Tiles(128, 64, 64, 2, 1, family='wgmma'),
              tiling.Tiles(128, 64, 64, 2, 1, warpgroups=2, family='wgmma'),
              tiling.Tiles(128, 256, 64, 2, 1, warpgroups=2, family='wgmma')]
+    def gmm(x, w, sizes, *, tiles, transpose):
+        # One program a launch, its matrix read as it lies: run op by op, each of the launch's operations
+        # was compiled apart.
+        return mosaic_gpu.gmm(x, jnp.swapaxes(w, 1, 2) if transpose else w, sizes, tiles=tiles,
+                              transpose_rhs=transpose, out_dtype=dtype, multiprocessors=1,
+                              interpret=grouped_launch.INTERPRETED)
+
     for index, tiles in enumerate(tiled):
         transpose = bool((index + turn) % 2)
-        matrix = jnp.swapaxes(arrays[1], 1, 2) if transpose else arrays[1]
-        got = mosaic_gpu.gmm(arrays[0], matrix, group_sizes, tiles=tiles, transpose_rhs=transpose,
-                             out_dtype=dtype, multiprocessors=1, interpret=grouped_launch.INTERPRETED)
+        got = jax.jit(functools.partial(gmm, tiles=tiles, transpose=transpose))(arrays[0], arrays[1],
+                                                                                group_sizes)
         routed(got, group, forward, f"forward {tiles} transpose={transpose}")
     gradient_tiled = (tiling.Tiles(64, 64, 64, 2, 1, family='wgmma'),
                       tiling.Tiles(64, 64, 128, 2, 1, family='wgmma'),
                       tiling.Tiles(128, 128, 64, 2, 1, warpgroups=2, family='wgmma'),
                       tiling.Tiles(128, 256, 64, 2, 1, warpgroups=2, family='wgmma'))
     for tiles in gradient_tiled[turn::2]:
-        got = mosaic_tgmm.tgmm(arrays[0], arrays[2], group_sizes, tiles=tiles, out_dtype=jnp.float32,
-                              multiprocessors=1, interpret=grouped_launch.INTERPRETED)
+        tgmm = functools.partial(mosaic_tgmm.tgmm, tiles=tiles, out_dtype=jnp.float32, multiprocessors=1,
+                                 interpret=grouped_launch.INTERPRETED)
+        got = jax.jit(tgmm)(arrays[0], arrays[2], group_sizes)
         for index, admitted in enumerate(kernel_gradient):
             held(got[index], admitted, f"kernel gradient {tiles} of group {index}")
 
@@ -679,9 +686,15 @@ def a_gathered_projection_is_its_gathered_rows_projection(tokens, matrices, rng,
                      for operand in operands)
     cotangent = tuple(jnp.asarray(rng.integers(-2, 3, size=(72, matrices.shape[-1])), tokens.dtype)
                       for _ in range(2))
-    for check in (lambda f: f(*operands), lambda f: jax.jvp(f, operands, tangents)):
-        jax.tree.map(np.testing.assert_array_equal, check(fused), check(apart))
-    pulled, pulled_apart = (jax.vjp(f, *operands)[1](cotangent) for f in (fused, apart))
+    def checked(f):
+        # One program a route, its value, its tangent and its reverse pass: run op by op, each derivative's
+        # launches traced and their operations compiled apart, most of the case's time.
+        def run(operands, tangents, cotangent):
+            return (*jax.jvp(f, operands, tangents), jax.vjp(f, *operands)[1](cotangent))
+        return jax.jit(run)(operands, tangents, cotangent)
+
+    (*forward, pulled), (*forward_apart, pulled_apart) = checked(fused), checked(apart)
+    jax.tree.map(np.testing.assert_array_equal, forward, forward_apart)
     jax.tree.map(np.testing.assert_array_equal, pulled[1:], pulled_apart[1:])
     # fp32 tokens: each route's cotangent as wide as its sum, so the rows gathered first's, bitwise.
     # Narrow ones: each slot's products with both matrices, every route of a token summed exactly
@@ -716,13 +729,14 @@ def a_gathered_projection_is_its_gathered_rows_projection(tokens, matrices, rng,
 
     # Its matrix's gradient bitwise the rows gathered first's, and its tokens' theirs gathered wide (each
     # route's cotangent unrounded, summed in fp32, rounded once to the tokens' dtype: row 12396).
-    named_pulled, named_pulled_apart = (jax.vjp(f, *operands[:2])[1](cotangent) for f in (named_fused,
-                                                                                          named_apart))
+    def pulled_by(f, *operands):
+        return jax.jit(lambda operands: jax.vjp(f, *operands)[1](cotangent))(operands)
+
+    named_pulled, named_pulled_apart = (pulled_by(f, *operands[:2]) for f in (named_fused, named_apart))
     with generation.chosen(grouped_matmul="xla"):  # fp32 rows: XLA's product, the law's
-        _, widened = jax.vjp(lambda rows: named_apart(rows, operands[1]), operands[0].astype(jnp.float32))
+        (widened,) = pulled_by(lambda rows: named_apart(rows, operands[1]), operands[0].astype(jnp.float32))
     np.testing.assert_array_equal(np.asarray(named_pulled[1]), np.asarray(named_pulled_apart[1]))
-    np.testing.assert_array_equal(np.asarray(named_pulled[0]),
-                                  np.asarray(widened(cotangent)[0].astype(operands[0].dtype)))
+    np.testing.assert_array_equal(np.asarray(named_pulled[0]), np.asarray(widened.astype(operands[0].dtype)))
 
 
 @INTERPRETS
