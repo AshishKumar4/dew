@@ -906,21 +906,16 @@ def test_fast_merged_chunked_matches_law_on_ordinary_and_extreme_states():
 
     def run_chunked(out, m, t, valid, *, chunks: int):
         chunk = out.shape[0] // chunks
-        out_c = out.reshape(chunks, chunk, *out.shape[1:])
-        m_c = m.reshape(chunks, chunk, *m.shape[1:])
-        t_c = t.reshape(chunks, chunk, *t.shape[1:])
-        v_c = valid.reshape(chunks, chunk, *valid.shape[1:])
+        out_c, m_c, t_c, v_c = (x.reshape(chunks, chunk, *x.shape[1:]) for x in (out, m, t, valid))
         stats_calls = 0
-
-        def load(c):
-            return out_c[c], m_c[c], t_c[c], v_c[c]
 
         def load_stats(c):
             nonlocal stats_calls
             stats_calls += 1
             return m_c[c], t_c[c], v_c[c]
 
-        got = algebra.finished_merged_chunked(units, load, chunks, load_stats=load_stats)
+        got = algebra.finished_merged_chunked(
+            units, lambda c: (out_c[c], m_c[c], t_c[c], v_c[c]), chunks, load_stats=load_stats)
         ref = means.merged_state_chunked(
             lambda c: (out_c[c], jnp.where(t_c[c] >= 0, t_c[c], 0.0), m_c[c], v_c[c]), chunks, units, 0)
         return got, algebra.Partial(ref[0], ref[2], ref[1]), stats_calls
@@ -951,9 +946,7 @@ def test_fast_merged_chunked_matches_law_on_ordinary_and_extreme_states():
             return out, m, t
 
         def ours(out, m, t, *, chunks=chunks, chunk=chunk):
-            out_c = out.reshape(chunks, chunk, *out.shape[1:])
-            m_c = m.reshape(chunks, chunk, *m.shape[1:])
-            t_c = t.reshape(chunks, chunk, *t.shape[1:])
+            out_c, m_c, t_c = (x.reshape(chunks, chunk, *x.shape[1:]) for x in (out, m, t))
             v_c = jnp.ones(m_c.shape, bool)
             got = algebra.finished_merged_chunked(
                 units, lambda c: (out_c[c], m_c[c], t_c[c], v_c[c]), chunks,
@@ -970,34 +963,19 @@ def test_fast_merged_chunked_matches_law_on_ordinary_and_extreme_states():
 
     # Extreme edge cases must trigger fallback and match `means.merged_state_chunked` bit-for-bit.
     zeros = jnp.zeros((8, 1, 4), jnp.float32)
+    z1, o1 = jnp.zeros((8, 1), jnp.float32), jnp.ones((8, 1), jnp.float32)
     ones_v = jnp.ones((8, 1), bool)
     extreme_cases = [
-        # Tiny column (`o_max = 2^-120`) with a -30 exponent gap: fast product would underflow to 0.
-        (zeros.at[0].set(np.float32(2.0 ** -120)),
-         jnp.full((8, 1), -300.0, jnp.float32).at[1].set(0.0),
-         jnp.ones((8, 1), jnp.float32)),
-        # Huge overflowing output `3e38`.
-        (zeros.at[0].set(np.float32(3e38)).at[1].set(np.float32(3e38)),
-         jnp.zeros((8, 1), jnp.float32), jnp.ones((8, 1), jnp.float32)),
-        # Extreme underflow gap (`-130`) where the peak slice has output 0.
-        (zeros.at[0].set(1.0),
-         jnp.full((8, 1), -1000.0, jnp.float32).at[1].set(0.0),
-         jnp.ones((8, 1), jnp.float32)),
-        # Massless row (all zero totals).
-        (zeros.at[0].set(1.0), jnp.zeros((8, 1), jnp.float32), jnp.zeros((8, 1), jnp.float32)),
-        # Subnormal total alone.
-        (zeros.at[0].set(1.0), jnp.zeros((8, 1), jnp.float32),
-         jnp.full((8, 1), np.float32(2.0 ** -130), jnp.float32)),
-        # Subnormal total beside a normal slice: large value * tiny mass = 2^-10 is ordinary.
-        (zeros.at[0].set(1.0).at[1].set(np.float32(2.0 ** 120)),
-         jnp.zeros((8, 1), jnp.float32),
-         jnp.zeros((8, 1), jnp.float32).at[0].set(1.0).at[1].set(np.float32(2.0 ** -130))),
-        # Single-chunk catastrophic cancellation: 1 + 2^-25 - 1 must preserve 2^-25.
+        (zeros.at[0].set(np.float32(2.0 ** -120)), jnp.full((8, 1), -300.0, jnp.float32).at[1].set(0.0), o1),
+        (zeros.at[0].set(np.float32(3e38)).at[1].set(np.float32(3e38)), z1, o1),
+        (zeros.at[0].set(1.0), jnp.full((8, 1), -1000.0, jnp.float32).at[1].set(0.0), o1),
+        (zeros.at[0].set(1.0), z1, z1),
+        (zeros.at[0].set(1.0), z1, jnp.full((8, 1), np.float32(2.0 ** -130), jnp.float32)),
+        (zeros.at[0].set(1.0).at[1].set(np.float32(2.0 ** 120)), z1,
+         z1.at[0].set(1.0).at[1].set(np.float32(2.0 ** -130))),
         (zeros.at[0].set(1.0).at[1].set(1.0).at[2].set(-1.0),
-         jnp.zeros((8, 1), jnp.float32).at[1].set(np.float32(-25.0 / (units.scale * algebra.LOG2E))),
-         jnp.zeros((8, 1), jnp.float32).at[:3].set(1.0)),
-        # NaN on a held slice.
-        (zeros.at[0].set(jnp.nan), jnp.zeros((8, 1), jnp.float32), jnp.ones((8, 1), jnp.float32)),
+         z1.at[1].set(np.float32(-25.0 / (units.scale * algebra.LOG2E))), z1.at[:3].set(1.0)),
+        (zeros.at[0].set(jnp.nan), z1, o1),
     ]
     @jax.jit
     def one_chunk(o, mx, tot, v):
