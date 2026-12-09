@@ -349,25 +349,25 @@ def test_a_contractions_first_derivative_meets_a_coefficient_past_the_format_wit
     np.testing.assert_array_equal(np.asarray(tangent), np.full(2, 2.0**60, np.float32))
 
 
-@pytest.mark.parametrize("owe", [0, 130], ids=["unit", "past the largest"])
-def test_an_owed_scales_first_derivatives_keep_a_subnormal_scales_products(owe):
-    """A float32 scale's site `2^owe x f` (`ratios.Ratio`, owed: `templates.gemm.factored`'s), `f = 2^-127` a
-    subnormal scale broadcast along `x`'s two rows of `2^-126`, its power past the format or not: its
-    tangent along `2^(126 - owe)` and its cotangents of `2^(126 - owe)`, each product rounded once with its
-    power owed (`ratios._owed`), are the exact `0.5`, `0.5` and the rows' sum `2`, whatever the platform
-    flushes (XLA's CPU flushed the subnormal scale's products to zero, row 13703)."""
+@pytest.mark.parametrize("owe", [0, 100], ids=["unit", "past the format beside its direction"])
+def test_an_owed_scales_first_derivatives_round_each_product_once_with_its_power(owe):
+    """A float32 scale's site `2^owe x f` (`ratios.Ratio`, owed: `templates.gemm.factored`'s), `f = 2^-149` a
+    subnormal scale broadcast along `x`'s two rows of `2^-126`: its tangent along `2^100` and its cotangents
+    of `2^100`, each product rounded once with its power owed (`ratios._owed`), are the exact
+    `2^(owe - 49)`, `2^(owe - 49)` and the rows' sum `2^(owe - 25)`; the power met with the direction first,
+    `2^200`, was infinity where each product is within range (an einsum's coefficient on its first operand)."""
     from dew.algebra import ratios, windows
 
     form = ratios.Ratio(((2.0**owe, (("v", 0), ("v", 1))),), (), 0, reduced=False, units=windows.Units(),
                         ieee_products=True, owed=True)
-    x, scale = jnp.full((2, 3), 2.0**-126, jnp.float32), jnp.full((1, 3), 2.0**-127, jnp.float32)
-    along = jnp.full((2, 3), 2.0**(126 - owe), jnp.float32)
+    x, scale = jnp.full((2, 3), 2.0**-126, jnp.float32), jnp.full((1, 3), 2.0**-149, jnp.float32)
+    along = jnp.full((2, 3), 2.0**100, jnp.float32)
     _, tangent = jax.jvp(lambda x: ratios.ratio([x, scale], form), (x,), (along,))
     _, pull = jax.vjp(lambda x, scale: ratios.ratio([x, scale], form), x, scale)
     to_x, to_scale = pull(along)
-    np.testing.assert_array_equal(np.asarray(tangent), np.full((2, 3), 0.5, np.float32))
-    np.testing.assert_array_equal(np.asarray(to_x), np.full((2, 3), 0.5, np.float32))
-    np.testing.assert_array_equal(np.asarray(to_scale), np.full((1, 3), 2.0, np.float32))
+    np.testing.assert_array_equal(np.asarray(tangent), np.full((2, 3), 2.0**(owe - 49), np.float32))
+    np.testing.assert_array_equal(np.asarray(to_x), np.full((2, 3), 2.0**(owe - 49), np.float32))
+    np.testing.assert_array_equal(np.asarray(to_scale), np.full((1, 3), 2.0**(owe - 25), np.float32))
 
 
 def test_a_decayed_ratios_sum_over_an_axis_cancels_before_it_lands():
