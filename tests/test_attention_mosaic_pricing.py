@@ -853,17 +853,15 @@ def test_compiled_reports_skips_redundant_native_sass_disassembly(monkeypatch):
     from fla_gdn_support import KernelCase
 
     from dew._devices import cuda_builds
-    from dew.nn.kernels.templates import sass
+    from dew.nn.kernels.templates import assembled, sass
 
     native = tuple(cuda_builds())
     assert native
-    query = jax.ShapeDtypeStruct((1, 128, 2, 64), jnp.bfloat16)
-    spans = template.spans(128, 128, 1, causal=True)
-    tiles = attention_mosaic.Tiles(64, 64, 2, 2, family=WGMMA)
+    query = jax.ShapeDtypeStruct((1, 256, 2, 64), jnp.float16)
+    spans = template.spans(256, 256, 1, causal=True)
 
     def forward(q, k, v):
-        with _pinned(tiles):
-            return attention_mosaic.forward(q, k, v, spans, natural=True)
+        return attention_mosaic.forward(q, k, v, spans, None, residuals=template.Kept.NONE, natural=True)
 
     with generation.assumed("sm90"):
         [record] = kc._compiled_here(
@@ -871,7 +869,7 @@ def test_compiled_reports_skips_redundant_native_sass_disassembly(monkeypatch):
             "sm90", builds=(native[0],))
     assert not kc.mosaic_failures([record]), kc.mosaic_failures([record])
     kernels = record["kernels"]
-    assert len(kernels) == 1 and kernels[0]["registers"] and kernels[0]["cap"] is not None, kernels
+    assert kernels and all(k["registers"] and k["cap"] is not None for k in kernels), kernels
 
     calls: list[int] = []
     real_listing = sass.sass_listing
@@ -885,6 +883,7 @@ def test_compiled_reports_skips_redundant_native_sass_disassembly(monkeypatch):
     monkeypatch.setattr(compile_evidence.records, "recorded", lambda *_: None)
     monkeypatch.setattr(sass, "sass_listing", counted_listing)
     reports = kc._compiled_reports(record["modules"], "sm90", native[0])
-    assert len(reports) == 1 and not calls, (reports, calls)
-    only = next(iter(reports.values()))
-    assert only["registers"] == kernels[0]["registers"] and only["spilled"] == kernels[0]["spilled"]
+    assert len(reports) == len(kernels) and not calls, (reports, calls)
+    for kernel in kernels:
+        found = reports[assembled.launch_name(kernel["kernel"], kernel["launch"])]
+        assert found["registers"] == kernel["registers"] and found["spilled"] == kernel["spilled"]
