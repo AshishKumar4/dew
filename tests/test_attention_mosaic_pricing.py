@@ -859,7 +859,7 @@ def test_compiled_reports_skips_redundant_native_sass_disassembly(monkeypatch):
     assert native
     query = jax.ShapeDtypeStruct((1, 128, 2, 64), jnp.bfloat16)
     spans = template.spans(128, 128, 1, causal=True)
-    tiles = attention_mosaic.Tiles(64, 64, 2, 1, family=WGMMA)
+    tiles = attention_mosaic.Tiles(64, 64, 2, 2, family=WGMMA)
 
     def forward(q, k, v):
         with _pinned(tiles):
