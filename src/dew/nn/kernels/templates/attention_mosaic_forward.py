@@ -43,6 +43,7 @@ from dew.nn.kernels.templates import (
     operands,
     outputs,
     product,
+    report,
     rings,
     stores,
     swizzling,
@@ -445,7 +446,8 @@ class _WalkPlan(NamedTuple):
         return expected
 
 
-def _walk_plan(query: jax.Array, key: jax.Array, value: jax.Array, spans: KeySpans, hooks: Hooks, *,
+def _walk_plan(query: jax.Array | jax.ShapeDtypeStruct, key: jax.Array | jax.ShapeDtypeStruct,
+               value: jax.Array | jax.ShapeDtypeStruct, spans: KeySpans, hooks: Hooks, *,
                scale: float, natural: bool, tiles: Tiles, family: mosaic.Family, subtracted: bool = False,
                scales: tuple[jax.Array, jax.Array] | None = None, scaled: bool = True) -> _WalkPlan:
     """Fold spec, prescale power, active geometry, and padded extents for a forward walk (`_prepared`)."""
@@ -468,7 +470,8 @@ def _walk_plan(query: jax.Array, key: jax.Array, value: jax.Array, spans: KeySpa
 
 
 def scales_into(scaled_op, scaled_config: Tiles, query, key, value, spans: KeySpans, hooks: Hooks, scales,
-                raw: tuple[jax.Array, ...], *, rows: bool, target: targets.GpuTarget) -> bool:
+                raw: tuple[jax.Array | jax.ShapeDtypeStruct, ...], *, rows: bool,
+                target: targets.GpuTarget) -> bool:
     """Whether `scaled_op` at `scaled_config` can overwrite `raw` in place under a device `active` predicate
     with no host-sync branch: identical padded output layout, uniform column blocks, in-kernel hook, and
     `rewalks`."""
@@ -490,26 +493,26 @@ def scales_into(scaled_op, scaled_config: Tiles, query, key, value, spans: KeySp
 
 
 def scaled_forward(scaled_op, scaled_ba, arguments: tuple, *, residuals: Kept, interpret: bool,
-                   may: jax.Array, dispatched: Callable, family: mosaic.Family, spans: KeySpans,
-                   hooks: Hooks, scales, target: targets.GpuTarget, in_place_eligible: bool):
+                   may: jax.Array, dispatched: Callable, family: mosaic.Family, hooks: Hooks,
+                   in_place_eligible: bool):
     """Run `MosaicForward._fwd`'s scaled guard: overwrite the common walk's padded outputs in place under a
-    device `active` predicate when eligible and layouts match, else `jax.lax.cond`."""
-    query, key, value = arguments[:3]
+    device `active` predicate when eligible and an in-place-legal config holds, else `jax.lax.cond`."""
+    query = arguments[0]
     if in_place_eligible and family.rewalks:
+        spec, launch, finished, in_place, select = dispatched()
+        raw = algebra.walked_launches(spec, launch, in_place=in_place, select=select)
+        in_place_ba = scaled_op.bind(*arguments, residuals=residuals, interpret=interpret,
+                                     into_raw=raw, active=may.astype(jnp.int32)[None])
         with tuning.pinned_where_taken(scaled_op, scaled_ba) as taken:
-            scaled_config = (taken.completed(scaled_ba, taken.config) if taken.config is not None
-                             else taken.taken(scaled_ba))
-            if scaled_config is not None:
-                spec, launch, finished, in_place, select = dispatched()
-                raw = algebra.walked_launches(spec, launch, in_place=in_place, select=select)
-                configured = taken.replace(config=scaled_config)
-                if scales_into(scaled_op, scaled_config, query, key, value, spans, hooks, scales, raw,
-                               rows=residuals is Kept.OUTPUT, target=target):
-                    return configured(*arguments, residuals=residuals, interpret=interpret,
-                                      into_raw=raw, active=may.astype(jnp.int32)[None])
-                return jax.lax.cond(
-                    may, lambda: configured(*arguments, residuals=residuals, interpret=interpret),
-                    lambda: finished(raw))
+            pinned = (taken.completed(in_place_ba, taken.config) if taken.config is not None
+                      else taken.pinned(in_place_ba))
+            if pinned is None or taken.pinnable(in_place_ba, pinned):
+                try:
+                    return taken.run_bound(in_place_ba)
+                except report.Exhausted:
+                    pass
+            return jax.lax.cond(
+                may, lambda: taken.run_bound(scaled_ba), lambda: finished(raw))
 
     def rare():
         # When `scaled_op` drops the query prologue (non-in-place calls such as `Kept.SPLIT`), apply it

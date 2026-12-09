@@ -9,7 +9,7 @@ and denominator padded to its launch's tile of rows. The law merges them (`atten
 across separate launches. `merged_padded` takes the launch's padded arrays in place; on a CUDA GPU it lowers
 as one Pallas launch (`merged_mosaic`'s Mosaic GPU or Pallas Triton) that runs the law's own functions on each
 row (`slice_state`, `finished_merged`), and on non-CUDA platforms and under differentiation as the law's path
-(`_value`), which its derivative always is (a `jax.custom_jvp` whose rule is `jax.jvp` of `_value`).
+(`_value`), which its derivative always is (bound to `_value` via `dew.nn.derivatives.bind`).
 
 Each program merges a row's slices, a (batch, query, key head) row's, over a block of its channels
 (`_channel_block`: all of them where one block holds the row's width, else blocks of it), each forming the
