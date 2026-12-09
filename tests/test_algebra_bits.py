@@ -148,7 +148,7 @@ def _encodes(name: str):
     return run
 
 
-@pytest.mark.shards(units=192, per_task=32)
+@pytest.mark.shards(units=192, per_task=96)
 def test_each_encode_is_the_reference_cast_on_every_fp32_word():
     """Each of e4m3's, e5m2's and e2m1's encodes (`bits.encoded`) is ml_dtypes' round-to-nearest-even cast
     saturated to its largest finite value on every one of the 2^32 fp32 words, a NaN as its NaN code, and its

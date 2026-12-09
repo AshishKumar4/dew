@@ -216,23 +216,24 @@ def _certified_in_shards(label: str, cases: tuple, units: int, certify) -> None:
     sharded(label, certified, units)
 
 
-@pytest.mark.shards(units=60, per_task=3)
+@pytest.mark.shards(units=60, per_task=6)
 def test_every_structure_of_the_forward_is_certified():
     """The forward's softmax walk (`attention_algebra.declaration`), in either base, queries or keys first,
     over its formed logits or its raw products and each regime of their factor, at every dtype, each case a
     unit: its structures over the kernel tiles found once, each certified at every walked extent (`WALKED`),
-    a declaration's three dtypes a map task, which proves their shared laws once."""
+    two declarations' three dtypes a map task, which proves each one's shared laws once and pays a task's
+    start (its imports, the code's digest) once for six units."""
     def certify(base2, keys_first, factor, dtype):
         _certify_every_structure(*_forward(base2, keys_first, dtype, factor), emitted(dtype))
 
     _certified_in_shards("the forward's structures", FORWARD_CASES, 60, certify)
 
 
-@pytest.mark.shards(units=120, per_task=6)
+@pytest.mark.shards(units=120, per_task=12)
 def test_every_structure_of_the_backward_is_certified():
     """The backward (`attention_backward_algebra.backward_declaration`) at the scale of each head width,
-    walked over keys or queries, hooked and dropping or not, at every dtype: two widths' three dtypes a map
-    task."""
+    walked over keys or queries, hooked and dropping or not, at every dtype: four widths' three dtypes a map
+    task, a task's start paid once for twelve units."""
     def certify(walked, hooked, dropped, width, dtype):
         declaration, shapes = _backward(walked, hooked, dropped, dtype, width)
         tiles = tuple((rows, keys, width) for rows, keys in itertools.product(ROWS, KEYS))
