@@ -437,19 +437,19 @@ def site_rate(python: str, name: str, test: str, mark: "Mark", timings: Mapping[
                    measured, timings.get("files", {}), weighed=weighed)
 
 
-def site_records(python: str, name: str, test: str) -> list[dict]:
+def site_records(python: str, name: str, test: str, *, include_cells: bool = False) -> list[dict]:
     """The records a judge's site's map tasks wrote among their artifacts beside their draws (map_judge's
-    `record_units`: `<site>.<start>-<stop>.seconds.json`), which its inputs hold (ARMADA_INPUTS), but a cell's
-    own map task's (`site_entries`), which draws one cell of the site's; none where they hold none of the
-    site's."""
+    `record_units`: `<site>.<start>-<stop>.seconds.json`), which its inputs hold (ARMADA_INPUTS). Cell-only
+    records (`site_entries`, drawing one cell alone) are excluded by default so cost estimation prices whole
+    sites, and kept when `include_cells=True` for CPU-class provenance (`site_classes`)."""
     held = ci.run_keys.sites(name)
     if test not in held:
         return []
     found = []
     for path in ci.run_keys.armada_dir("ARMADA_INPUTS", ci.INPUTS).rglob("*.seconds.json"):
         record = json.loads(path.read_text())
-        # A cell's own map task (check1_wire's CELL) drew its one cell: no unit of the whole site's.
-        if "cell" in record:
+        # A cell's own map task (check1_wire's CELL) drew its one cell: exclude from whole-site pricing.
+        if not include_cells and "cell" in record:
             continue
         python_, _, rest = record["site"].partition("::")
         node = rest.rpartition("::")[0]
@@ -476,11 +476,11 @@ def site_costs(python: str, name: str, test: str) -> dict[str, float]:
 
 def site_classes(python: str, name: str, test: str) -> list[str]:
     """The CPU classes the draws a judge pooled were drawn on, each as `host.cpu_class` names it, from its map
-    tasks' records (`site_records`, their `host`): what its verdict's numerics belong to, never its own
-    host's, which the queue's isolation grades the site on where they are one. None where
+    tasks' records (`site_records(..., include_cells=True)`, their `host`): what its verdict's numerics belong
+    to, never its own host's, which the queue's isolation grades the site on where they are one. None where
     any record names none (one of a client from before), as a part of the pool's classes is no account of
     them."""
-    records = site_records(python, name, test)
+    records = site_records(python, name, test, include_cells=True)
     if not records or any("host" not in record for record in records):
         return []
     return sorted({record["host"] for record in records})
