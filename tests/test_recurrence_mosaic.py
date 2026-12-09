@@ -1137,6 +1137,33 @@ def test_a_launch_spilling_at_every_rung_refuses_the_tiles_that_plan_it_alike():
         assert template.MOSAIC._refused(bound, shallower, target, training=True)
 
 
+@lowers('sm100')
+def test_a_started_walk_spilling_at_every_rung_refuses_the_tiles_it_started_from():
+    """Mamba-2's SSD forward alone at two walkers a 64-wide value block on a compile-only B200: its states
+    walk runs its own roles and moves registers, so its tiles start its producer at its consumers'
+    statement's share (`Mosaic._started`). Where a compile spills the walk at that start and at every rung
+    after, the tiles it started from, which the derivation asks, are refused (`Mosaic._refused`): its ladder
+    is read from its started base (`Mosaic._spent`). Read from the tiles before the start, which no
+    compile refused, the walk was never spent, and the derivation took those tiles and the ladder again."""
+    _, _, bound = _gate_bound('nemotron-h-4b-ssd', jnp.bfloat16, packed=False)
+    base = mainloop.Tiles(64, 1, None, 2, chunk=64)
+    with report.refusals(), generation.assumed('sm100'):
+        target = template.Mosaic.launched()
+        tiles = template.MOSAIC._started(bound, base, target)
+        [states] = [launch for launch in template.MOSAIC.launches(bound, tiles, target, backward=False)
+                    if launch.walks_roles]
+        assert tiles.producers.of(states.name) is not None, tiles.producers
+        spilled, identity = {states.name}, report._identity(template.MOSAIC, bound, target)
+        with report.refusals():
+            *upper, foot = refused_ladder(identity, bound, tiles, spilled)
+        # Its foot refused alone (a config pinned there) leaves the rungs above it unasked: nothing spent.
+        report.refuse([(identity, foot, spilled)])
+        assert not template.MOSAIC._refused(bound, base, target, training=False)
+    with report.refusals(), generation.assumed('sm100'):
+        report.refuse([(identity, rung, spilled) for rung in (tiles, *upper, foot)])
+        assert template.MOSAIC._refused(bound, base, target, training=False)
+
+
 @lowers('sm90')
 def test_an_output_launch_loads_the_blocks_each_value_block_reads_alike_once():
     """Nemotron-H 4B's SSD forward alone on an H100's template (8 groups of a state 128 wide, 96 heads of 80

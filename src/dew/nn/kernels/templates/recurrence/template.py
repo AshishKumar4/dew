@@ -701,8 +701,8 @@ class Mosaic(base.Template[mainloop.Tiles]):
         _, _, refusals, _ = key
 
         def made() -> frozenset[tuple[str, frozenset[tuple[bool, mainloop.Launch]]]]:
-            # A spent launch's plans are its base tiles' (`_base`), where tiles planning it alike start the
-            # same ladder.
+            # A spent launch's plans are its base tiles' (`_base`), as the derivation asks tiles before any
+            # rung or start: tiles planning it alike start the same ladder.
             return frozenset(
                 (name, plan) for config, kernels in refusals
                 if isinstance(config, mainloop.Tiles)
@@ -717,16 +717,17 @@ class Mosaic(base.Template[mainloop.Tiles]):
                target: targets.GpuTarget) -> frozenset[str]:
         """The kernels of `kernels`, spilled at `config`, whose ladders a compile spent there: each stepping
         no further from `config` alone (`_stepped`: its producer at its foot and one program a
-        multiprocessor), `config` on the walk its base takes (`rungs` from `_base(config)`), and each refused
-        at every rung of it up to `config`. Another launch at its foot stops the walk short of this one's; a
-        config pinned or inherited part way down a ladder (`neighbours`) leaves its base and upper rungs
-        unasked; a rung that held this kernel and refused another is no evidence against it."""
+        multiprocessor), `config` on the walk `_settled` takes to it (`_ladder` from its base, `_base`, its
+        walks' producers started, `_started`), and each refused at every rung of it up to `config`. Another
+        launch at its foot stops the walk short of this one's; a config pinned or inherited part way down a
+        ladder (`neighbours`) leaves its base and upper rungs unasked; a rung that held this kernel and
+        refused another is no evidence against it."""
         terminal = [kernel for kernel in kernels
                     if self._stepped(ba, config, frozenset({kernel}), target) is None]
         if not terminal:
             return frozenset()
-        base = _base(config)
-        walk = [base, *self.rungs(ba, base)]
+        base = self._started(ba, _base(config), target)
+        walk = [base, *self._ladder(ba, base, target)]
         if config not in walk:
             return frozenset()
         refused = [report.refused_at(self, ba, rung, target) for rung in walk[:walk.index(config) + 1]]
