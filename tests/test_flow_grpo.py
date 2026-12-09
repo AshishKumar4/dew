@@ -326,7 +326,8 @@ def test_a_preview_of_every_row_draws_through_its_evaluations_sampler():
     captions = ["red", "blue", "green", "gold"][:VALIDATION_SAMPLES]
     # The tokens placed; the text they were read from is a host field the draw does not read.
     tokens = {name: np.asarray(value) for name, value in inputs.tokenize(captions).items()}
-    batch = {name: jax.device_put(value, rows) for name, value in tokens.items() if value.dtype.kind in "biuf"}
+    batch = {name: jax.device_put(value, rows) for name, value in tokens.items()
+             if value.dtype.kind in "biuf"}
     step = Step(jnp.asarray(0), jax.random.key(96), None)
     stated: list[str] = []
 
