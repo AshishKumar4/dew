@@ -146,6 +146,51 @@ def test_a_padded_merge_and_its_derivatives_are_on_par(form):
     assert_as_exact(program, reference, _drawn, f"a padded merge, {form}", seeds=MERGE_SEEDS)
 
 
+def test_a_differentiated_padded_merge_runs_only_its_law():
+    """An undifferentiated `merged_padded` or `merged_finished` call emits one `merged_padded_p` launch;
+    under `jax.jvp` or `jax.value_and_grad`, it opts into `Realization.differentiated_meaning`, so the
+    primal comes from the law's JVP with zero backend merge launches beside it and matches the law's
+    primal, tangent, and gradients."""
+    spec, padded_merge, padded_law = _merges("natural")
+    units = algebra.units_of(spec)
+    raw_padded, raw_stacked, raw_dp, raw_ds, _ = _drawn(0)
+    padded, stacked = jnp.asarray(raw_padded), jnp.asarray(raw_stacked)
+    along_padded, along_stacked = jnp.asarray(raw_dp), jnp.asarray(raw_ds)
+
+    def finished_merge(p, s):
+        return (merged.merged_finished(spec, p, s, queries=QUERIES, width=WIDTH,
+                                       out_dtype=jnp.bfloat16, out_heads=8),)
+
+    finished_law = functools.partial(merged._value, units=units, queries=QUERIES, width=WIDTH,
+                                     out_dtype=jnp.dtype(jnp.bfloat16), out_heads=8)
+
+    def launches(fn, *args) -> int:
+        closed = jax.make_jaxpr(fn)(*args)
+        return sum(eqn.primitive is merged.merged_padded_p for eqn in programs.equations(closed.jaxpr))
+
+    cases = (("padded", padded_merge, padded_law), ("finished", finished_merge, finished_law))
+    for label, ours, law in cases:
+        assert launches(ours, padded, stacked) == 1, label
+        assert launches(lambda p, s, dp, ds, fn=ours: jax.jvp(fn, (p, s), (dp, ds)),
+                        padded, stacked, along_padded, along_stacked) == 0, label
+
+        def loss(p, s, fn=ours):
+            return fn(p, s)[0].astype(jnp.float32).sum()
+
+        def law_loss(p, s, fn=law):
+            return fn(p, s)[0].astype(jnp.float32).sum()
+
+        assert launches(jax.value_and_grad(loss, argnums=(0, 1)), padded, stacked) == 0, label
+        for got, ref in zip(jax.tree.leaves(jax.jvp(ours, (padded, stacked), (along_padded, along_stacked))),
+                            jax.tree.leaves(jax.jvp(law, (padded, stacked), (along_padded, along_stacked))),
+                            strict=True):
+            np.testing.assert_array_equal(np.asarray(got), np.asarray(ref))
+        for got, ref in zip(jax.tree.leaves(jax.value_and_grad(loss, argnums=(0, 1))(padded, stacked)),
+                            jax.tree.leaves(jax.value_and_grad(law_loss, argnums=(0, 1))(padded, stacked)),
+                            strict=True):
+            np.testing.assert_array_equal(np.asarray(got), np.asarray(ref))
+
+
 @contextlib.contextmanager
 def _mosaic_served(name: str):
     """Mosaic GPU serving `name`'s unhooked merges as they lower: named (`generation.chosen(merge=...)`)

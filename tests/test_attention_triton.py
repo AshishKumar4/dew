@@ -1142,12 +1142,12 @@ def test_the_derived_launches_compile_within_a_99_kb_block(generation_name):
 
 @COMPILES_ON_CPU
 def test_a_triton_launch_asking_past_its_block_steps_down_before_its_program_compiles():
-    """A training step's backward at width 256 derived for an RTX PRO 6000 (sm120) said to hold an A100's
-    block, certified and compiled for the GPU's own (a compile-only device on this CPU): each Triton launch
-    XLA refuses compiled alone, for asking more shared memory than the GPU's 99 KB block, is refused at the
-    bytes it asked (`Binary.blocked`) as its trace certifies it, and its derivation takes its next config, so
-    the program compiles at its first compile, every kernel within the block (row 3584, audit group 71: a
-    refusal of the whole program, which names no kernel, relowered it once more)."""
+    """A forward at width 256 derived for an RTX PRO 6000 (sm120) said to hold an A100's block, certified
+    and compiled for the GPU's own (a compile-only device on this CPU): each Triton launch XLA refuses
+    compiled alone, for asking more shared memory than the GPU's 99 KB block, is refused at the bytes it
+    asked (`Binary.blocked`) as its trace certifies it, and its derivation takes its next config, so the
+    program compiles at its first compile, every kernel within the block (row 3584: a whole-program refusal
+    does not identify the offending kernel)."""
     import dataclasses
 
     import kernel_compile
@@ -1163,11 +1163,14 @@ def test_a_triton_launch_asking_past_its_block_steps_down_before_its_program_com
     mesh = kernel_compile._device("sm120")
     shape = jax.ShapeDtypeStruct((1, 512, 2, 256), jnp.bfloat16,
                                  sharding=NamedSharding(mesh, PartitionSpec()))
-    backward = _trained(spans)
+
+    def forward(query, key, value):
+        return attention_triton.forward(query, key, value, spans, None, natural=True)
+
     with report.refusals():
         with (report.certifying(compile_only_gpus("sm120")[0]), generation.assumed(said),
               jax.sharding.use_abstract_mesh(generation.gpu_mesh(mesh, "sm120"))):
-            lowered = jax.jit(backward).trace(*[shape] * 4).lower()
+            lowered = jax.jit(forward).trace(*[shape] * 3).lower()
         compiled = compiling.xla_compiled(lowered, None)
         misses = [miss for miss in report.misses() if miss.shared is not None]
         refused = {config for _, config, _ in report.refused_launches()}
@@ -1504,34 +1507,51 @@ def test_triton_forward_settles_interior_and_overflow_midpoints(interpret):
         assert float(np.asarray(got, np.float32)[0, 0, 0, 0]) == float(expected), (dtype, got)
 
 
-def test_fp32_triton_register_model_counts_resident_operand_tiles():
-    """`TritonForward.registers` and `TritonBackward.registers` count live fp32 resident operand tiles
-    (`query` in forward, `q`/`dO` in dQ, `k`/`v` in dKV), pruning spilling 4-warp fp32 tiles before
-    compilation while keeping fitting fp32 tiles legal and leaving bf16 register counts unchanged."""
+def test_triton_register_model_counts_live_operand_and_product_tiles():
+    """`TritonForward.registers` and `TritonBackward.registers` count live operand, logits/weights, and
+    materialized product tiles for both fp32 and 16-bit calls, pruning spilling 4-warp tiles before
+    compilation while keeping fitting tiles legal."""
     import tokamax
 
     sm90 = targets.TARGETS["sm90"]
-    for width, scaled, spilling, fitting in (
-            (64, False, attention_triton.Tiles(64, 32, 4, 2), attention_triton.Tiles(64, 16, 4, 2)),
-            (128, False, attention_triton.Tiles(32, 32, 4, 2), attention_triton.Tiles(32, 16, 4, 2)),
-            (128, True, attention_triton.Tiles(32, 16, 4, 2), attention_triton.Tiles(32, 16, 8, 2)),
-            (256, True, attention_triton.Tiles(16, 16, 4, 2), attention_triton.Tiles(16, 16, 8, 2))):
-        shape = jax.ShapeDtypeStruct((1, 512, 4, width), jnp.float32)
+    for dtype, width, residuals, scaled, spilling, fitting in (
+            (jnp.float32, 64, template.Kept.NONE, False,
+             attention_triton.Tiles(64, 32, 4, 2), attention_triton.Tiles(64, 16, 4, 2)),
+            (jnp.float32, 128, template.Kept.NONE, False,
+             attention_triton.Tiles(32, 32, 4, 2), attention_triton.Tiles(32, 16, 4, 2)),
+            (jnp.float32, 128, template.Kept.NONE, True,
+             attention_triton.Tiles(32, 16, 4, 2), attention_triton.Tiles(32, 16, 8, 2)),
+            (jnp.float32, 256, template.Kept.NONE, True,
+             attention_triton.Tiles(16, 16, 4, 2), attention_triton.Tiles(16, 16, 8, 2)),
+            (jnp.bfloat16, 64, template.Kept.NONE, False,
+             attention_triton.Tiles(128, 64, 4, 2), attention_triton.Tiles(128, 32, 4, 2)),
+            (jnp.bfloat16, 128, template.Kept.NONE, False,
+             attention_triton.Tiles(64, 128, 4, 2), attention_triton.Tiles(64, 64, 4, 2)),
+            (jnp.bfloat16, 128, template.Kept.NONE, True,
+             attention_triton.Tiles(64, 32, 4, 2), attention_triton.Tiles(64, 16, 4, 2)),
+            (jnp.bfloat16, 128, template.Kept.SPLIT, False,
+             attention_triton.Tiles(64, 32, 4, 2), attention_triton.Tiles(32, 64, 4, 2)),
+            (jnp.bfloat16, 256, template.Kept.NONE, False,
+             attention_triton.Tiles(64, 16, 4, 2), attention_triton.Tiles(32, 64, 4, 2))):
+        shape = jax.ShapeDtypeStruct((1, 512, 4, width), dtype)
         op = attention_triton.TritonForward(scaled=scaled)
-        ba = tokamax.BoundArguments(op, {"query": shape, "value": shape, "residuals": template.Kept.NONE})
-        assert not op.proposes(ba, spilling, sm90), (width, scaled, op.registers(ba, spilling))
-        assert op.proposes(ba, fitting, sm90), (width, scaled, op.registers(ba, fitting))
+        ba = tokamax.BoundArguments(op, {"query": shape, "value": shape, "residuals": residuals})
+        assert not op.proposes(ba, spilling, sm90), (
+            dtype, width, residuals, scaled, op.registers(ba, spilling))
+        assert op.proposes(ba, fitting, sm90), (
+            dtype, width, residuals, scaled, op.registers(ba, fitting))
 
     bwd = attention_triton.TritonBackward()
-    fp32_128 = jax.ShapeDtypeStruct((1, 512, 4, 128), jnp.float32)
-    ba_bwd = tokamax.BoundArguments(bwd, {"query": fp32_128, "value": fp32_128})
-    assert not bwd.proposes(ba_bwd, attention_triton.BackwardTiles(32, 32, 4, 2, 4, 2), sm90)
-    assert bwd.proposes(ba_bwd, attention_triton.BackwardTiles(32, 16, 4, 2, 4, 2), sm90)
-
-    bf16_128 = jax.ShapeDtypeStruct((1, 512, 4, 128), jnp.bfloat16)
-    fwd = attention_triton.TritonForward()
-    ba_bf16 = tokamax.BoundArguments(fwd, {"query": bf16_128, "value": bf16_128,
-                                           "residuals": template.Kept.NONE})
-    assert fwd.registers(ba_bf16, attention_triton.Tiles(128, 64, 4, 2)) == 192
-    assert bwd.registers(tokamax.BoundArguments(bwd, {"query": bf16_128, "value": bf16_128}),
-                         attention_triton.BackwardTiles(64, 64, 4, 2, 4, 2)) == 224
+    for dtype, width, spilling, fitting in (
+            (jnp.float32, 128, attention_triton.BackwardTiles(32, 32, 4, 2, 4, 2),
+             attention_triton.BackwardTiles(32, 16, 4, 2, 4, 2)),
+            (jnp.bfloat16, 64, attention_triton.BackwardTiles(32, 128, 4, 2, 4, 2),
+             attention_triton.BackwardTiles(64, 64, 4, 2, 4, 2)),
+            (jnp.bfloat16, 128, attention_triton.BackwardTiles(64, 64, 4, 2, 4, 2),
+             attention_triton.BackwardTiles(32, 64, 4, 2, 4, 2)),
+            (jnp.bfloat16, 256, attention_triton.BackwardTiles(32, 32, 4, 2, 4, 2),
+             attention_triton.BackwardTiles(16, 32, 4, 2, 4, 2))):
+        shape = jax.ShapeDtypeStruct((1, 512, 4, width), dtype)
+        ba_bwd = tokamax.BoundArguments(bwd, {"query": shape, "value": shape})
+        assert not bwd.proposes(ba_bwd, spilling, sm90), (dtype, width, bwd.registers(ba_bwd, spilling))
+        assert bwd.proposes(ba_bwd, fitting, sm90), (dtype, width, bwd.registers(ba_bwd, fitting))

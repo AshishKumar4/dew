@@ -841,6 +841,20 @@ def test_sass_listing_skips_dataflow_with_identical_rules_and_memoizes_cubins():
     assert sass.spilled_roles(fast) == sass.spilled_roles(full)
     assert sass.uses_tmem(fast) == sass.uses_tmem(full)
     assert sass.sass_findings_of(fast) == sass.sass_findings_of(full)
+    # Bounded LRU eviction keeps recent entries and promotes cache hits rather than flushing the table.
+    sass._LISTINGS.clear()
+    try:
+        for index in range(sass._MAX_LISTINGS):
+            sass._LISTINGS[(tool, index.to_bytes(16, "big"))] = f"dummy-{index}"
+        assert sass.sass_listing(elf) == fast
+        oldest, kept = (tool, (0).to_bytes(16, "big")), (tool, (1).to_bytes(16, "big"))
+        assert len(sass._LISTINGS) == sass._MAX_LISTINGS
+        assert oldest not in sass._LISTINGS and kept in sass._LISTINGS
+        live_key = next(reversed(sass._LISTINGS))
+        sass._LISTINGS.move_to_end(live_key, last=False)
+        assert sass.sass_listing(elf) == fast and next(reversed(sass._LISTINGS)) == live_key
+    finally:
+        sass._LISTINGS.clear()
 
 
 @COMPILES_ON_CPU

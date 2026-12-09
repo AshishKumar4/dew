@@ -156,6 +156,8 @@ def _edges(dtype) -> dict:
 
 EDGE_DTYPES = ("float16", "bfloat16", "float32")
 EDGE_NAMES = list(_edges(jnp.float32))
+# "values at the least" shares causal spans, no hooks, and shapes with "values at the largest".
+_SHARED_EDGE_FORM = {"values at the least": "values at the largest"}
 
 
 @functools.cache
@@ -189,16 +191,19 @@ def _edge_derived(name: str, forms: str):
 
 def test_the_derived_attention_is_finite_where_the_reference_is_at_each_edge():
     """The plain-JAX mainloop's derived forms under both `fast` and `accurate` across every edge in
-    `EDGE_NAMES` and fp16, bf16 and fp32, sharing one reference evaluation per dtype: output and gradients
-    finite wherever the reference's are."""
+    `EDGE_NAMES` and fp16, bf16 and fp32, sharing one reference evaluation per dtype and sharing compiled
+    programs across edges with identical spans and hooks: output and gradients finite wherever the
+    reference's are."""
+    by_dtype = {dtype: _edges(jnp.dtype(dtype)) for dtype in EDGE_DTYPES}
     for name in EDGE_NAMES:
-        reference = _edge_reference(name)
+        form = _SHARED_EDGE_FORM.get(name, name)
+        reference = _edge_reference(form)
         for dtype in EDGE_DTYPES:
-            query, key, value, dout, _, _ = _edges(jnp.dtype(dtype))[name]
+            query, key, value, dout, _, _ = by_dtype[dtype][name]
             theirs = reference(query, key, value, dout)
             for forms in FORMS:
                 with derived(forms):
-                    mine = _edge_derived(name, forms)(query, key, value, dout)
+                    mine = _edge_derived(form, forms)(query, key, value, dout)
                 for leaf, ours, exact in zip(("output", "dq", "dk", "dv"), mine, theirs, strict=True):
                     finite = np.isfinite(np.asarray(exact, np.float32))
                     assert np.isfinite(np.asarray(ours, np.float32))[finite].all(), (
