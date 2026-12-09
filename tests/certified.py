@@ -2227,25 +2227,24 @@ class Certifying:
     def chose(self, equation, inputs: list, chosen: int) -> list | None:
         """A platform's choice whose platform's branch is Dew's CPU float64 sum of float32 products and
         nothing else (`precision.float64_summed`, row 15976: every equation of it within
-        `precision.WIDE_SUM_SCOPE`, `_dews_wide_sum`), taken whole: that branch run natively, its result
-        what every later equation reads, the sum's float64 arithmetic held by its own contract
-        (test_a_wide_cpu_sum_of_products_holds_every_order), and where the default branch is one float32
-        product of the branch's own operands (`_sole_product`) the result held to that product's contract
-        (`_held`), which its sum rounded once is within. None for any other choice, whose platform's
-        branch the walk certifies equation by equation."""
+        `precision.WIDE_SUM_SCOPE`, `_dews_wide_sum`) beside a default branch of one float32 product of the
+        branch's own operands (`_sole_product`), taken whole: that branch run natively, its result what
+        every later equation reads and held to that product's contract (`_held`), which its sum rounded
+        once is within, the sum's float64 arithmetic held by its own contract
+        (test_a_wide_cpu_sum_of_products_holds_every_order). None for any other choice, a default of any
+        other program among them (no product's contract to hold the result to), whose platform's branch
+        the walk certifies equation by equation."""
         from dew.nn import programs
 
         branches, platforms = programs.branches(equation), equation.params["branches_platforms"]
         if None not in platforms or platforms.index(None) == chosen:
             return None
-        ran = branches[chosen]
-        if not _dews_wide_sum(ran.jaxpr):
+        ran, product = branches[chosen], _sole_product(branches[platforms.index(None)].jaxpr)
+        if product is None or not _dews_wide_sum(ran.jaxpr):
             return None
         with jax.enable_x64(new_val=True):
             outputs = list(jaxpr_as_fun(ran)(*inputs[1:]))
-        product = _sole_product(branches[platforms.index(None)].jaxpr)
-        if product is not None:
-            _held(product, list(inputs[1:]), outputs, self.findings, "/".join(self.path))
+        _held(product, list(inputs[1:]), outputs, self.findings, "/".join(self.path))
         return outputs
 
     def primitive(self, eqn, operands: list) -> list:
