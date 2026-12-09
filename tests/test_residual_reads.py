@@ -15,8 +15,8 @@ from reference_error import as_given, assert_as_exact, dew_path
 from dew.nn.attention_residuals import anchored_departure
 from dew.nn.backbones.causal_transformer import CausalTransformer
 from dew.nn.backbones.decoder_stack import Loop
-from dew.nn.backbones.looping import refined_point
 from dew.nn.backbones.dit import SimpleDiT
+from dew.nn.backbones.looping import refined_point
 from dew.nn.backbones.unet_condition import UNet2DCondition, UNetStage
 from dew.nn.inputs import DenoisingCondition
 from dew.nn.pass_rules import (
@@ -209,7 +209,7 @@ def test_a_walks_sown_ends_are_what_its_refined_query_reads(moved):
     if not moved:
         np.testing.assert_array_equal(last, first)
 
-    def asked(params, forward: bool):
+    def asked(params, *, forward: bool):
         bound = {**variables, "params": params}
         walk = looped.apply(bound, tokens, loop_refining=0.25 if forward else None,
                             mutable=[REFINEMENT])[1][REFINEMENT]
@@ -218,9 +218,10 @@ def test_a_walks_sown_ends_are_what_its_refined_query_reads(moved):
         point = refined_point(walk["first"][0], walk["last"][0], jnp.full(tokens.shape, 0.25))
         return looped.apply(bound, walk["anchor"][0], point, 0.25, tokens, method="refined")
 
-    np.testing.assert_array_equal(asked(variables["params"], True), asked(variables["params"], False))
+    np.testing.assert_array_equal(asked(variables["params"], forward=True),
+                                  asked(variables["params"], forward=False))
     jax.tree.map(np.testing.assert_array_equal, *(jax.grad(lambda params, forward=forward: jnp.sum(asked(
-        params, forward)))(variables["params"]) for forward in (True, False)))
+        params, forward=forward)))(variables["params"]) for forward in (True, False)))
 
 
 DEPARTURE_SEEDS = 16
