@@ -598,7 +598,8 @@ def bind(statement: Statement, realization: Realization) -> Callable:
         # where the realization states how (`_realized`), and transposed through the meaning either way.
         portable = statement.meaning if realization.tangent is None else bind(
             Statement("test_a_bound_meaning_holds_every_order", meaning=statement.meaning),
-            Realization(statement.meaning, kind=realization.kind, tangent=realization.tangent))
+            Realization(statement.meaning, kind=realization.kind, tangent=realization.tangent,
+                        intercepted=realization.intercepted))
         return _stated(portable, realization, pulled, _stated_kind(statement, realization))
     scheduled = realization.schedule or (lambda *tangents: tangents)
     if isinstance(law, StraightThrough):
@@ -693,9 +694,13 @@ def _realized(statement: Statement, realization: Realization, meaning: Callable,
     def realized(held, along):
         return realize(_placed(static, held, fixed), live, along)
 
+    # The pullback taken as the tangent is (a realization of Dew's own arithmetic no model's interception
+    # takes, `Realization.intercepted`).
+    vjp = jax.vjp if realization.intercepted else _cache.unintercepted(jax.vjp)
+
     def pulled(held, cotangent):
         perturbed, of = at(held)
-        return tuple(jax.vjp(of, *perturbed)[1](cotangent))
+        return tuple(vjp(of, *perturbed)[1](cotangent))
 
     applied = bind(Statement("test_a_bound_meaning_holds_every_order", meaning=tangent_meaning),
                    Realization(realized, kind=realization.kind, intercepted=realization.intercepted))
