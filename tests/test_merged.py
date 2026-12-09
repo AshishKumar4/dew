@@ -127,36 +127,23 @@ MERGE_SEEDS = 32
 """The padded merge's check-1 draws, sized by `seeds_for` (DEW_CHECK1_QUALIFY)."""
 
 
-CHECK1_SHARDS = {
-    "test_a_padded_merge_and_its_derivatives_are_on_par[natural-op-by-op]": {"seeds": 32, "per_task": 8},
-}
-"""The cells whose draws run as CI's map tasks (`check1_shards`), by node id: the natural merge's 32 draws
-op by op, each derivative order's every operation a dispatch of its own, took 123 s in one task in train
-1191's CI, 8 a task (row 11921)."""
-
-
-def _merge_cases() -> list:
-    """Every form's merge jitted and op by op as parameters, each marked from `CHECK1_SHARDS` by its node
-    id (`form-run`, its run's spaces hyphens, as a site's id holds none)."""
-    test = "test_a_padded_merge_and_its_derivatives_are_on_par"
-    marked = {name: [pytest.mark.check1_shards(**counts)] for name, counts in CHECK1_SHARDS.items()}
-    cases = [(form, run, f"{form}-{run.replace(' ', '-')}") for form in sorted(SPECS)
-             for run in ("jitted", "op by op")]
-    return [pytest.param(form, run, id=named, marks=marked.get(f"{test}[{named}]", []))
-            for form, run, named in cases]
-
-
-@pytest.mark.parametrize(("form", "run"), _merge_cases())
-def test_a_padded_merge_and_its_derivatives_are_on_par(form, run):
+@pytest.mark.parametrize("form", [
+    pytest.param("fold", id="fold"),
+    pytest.param("natural", id="natural", marks=pytest.mark.check1_shards(seeds=32, per_task=16)),
+])
+def test_a_padded_merge_and_its_derivatives_are_on_par(form):
     """The padded merge's finished output, its state's mass, the output's gradient and that gradient's
     derivative along a direction on par with the plain merge's (`_plain_state`, JAX's differentiation of it,
-    independent of the law) against float64 (check 1), jitted or op by op (`as_given`), each a case (both
-    in one took 225 s over the two forms), the reference run op by op."""
+    independent of the law) against float64 (check 1), both jitted and op by op (`as_given`) sharing one
+    reference and float64 truth per draw."""
     spec, ours, _ = _merges(form)
-    reference = as_given(state_orders(_plain_state(spec)))
-    orders = state_orders(finished_state(ours, spec))
-    program = jax.jit(orders) if run == "jitted" else as_given(orders)
-    assert_as_exact(program, reference, _drawn, f"a padded merge, {form}, {run}", seeds=MERGE_SEEDS)
+    plain = state_orders(_plain_state(spec))
+    eager = state_orders(finished_state(ours, spec))
+    jitted = jax.jit(eager)
+    arms = ("jitted", "op-by-op")
+    program = as_given(lambda *inputs: {"jitted": jitted(*inputs), "op-by-op": eager(*inputs)})
+    reference = as_given(lambda *inputs: dict.fromkeys(arms, plain(*inputs)))
+    assert_as_exact(program, reference, _drawn, f"a padded merge, {form}", seeds=MERGE_SEEDS)
 
 
 @contextlib.contextmanager
@@ -172,8 +159,7 @@ def _mosaic_served(name: str):
 
 
 @COMPILES_ON_CPU
-@pytest.mark.parametrize("cases", ["widths-narrow", "widths-wide", "shapes-finished", "shapes-resumed",
-                                   "shapes-long-64", "shapes-long-256"])
+@pytest.mark.parametrize("cases", ["core", "long"])
 @pytest.mark.parametrize("name", ["sm80", "sm90", "sm100"])
 def test_a_padded_merge_compiles_as_one_launch(name, cases):
     """The padded merge's one Mosaic GPU launch (`merged_mosaic.launch`, row 9795) compiles spill-free for
@@ -227,9 +213,8 @@ def test_a_padded_merge_compiles_as_one_launch(name, cases):
     small_a = jax.ShapeDtypeStruct((1, 1, 2, 16), jnp.float32)
 
     named = {
-        "widths-narrow": [one_case(f"width-{width}", slices=16, width=width) for width in (80, 96, 100)],
-        "widths-wide": [one_case(f"width-{width}", slices=16, width=width) for width in (128, 192)],
-        "shapes-finished": [
+        "core": [
+            *(one_case(f"width-{width}", slices=16, width=width) for width in (80, 96, 100, 128, 192)),
             KernelCase("batched", lambda: (batched, (batched_padded, batched_stacked))),
             KernelCase("finished", lambda: (finished, (finished_padded, finished_stacked))),
             KernelCase("finished-fold", lambda: (finished_fold, (finished_padded, finished_stacked))),
@@ -239,16 +224,11 @@ def test_a_padded_merge_compiles_as_one_launch(name, cases):
             KernelCase("finished-initial",
                        lambda: (finished_with_initial(4, 128, jnp.bfloat16, 32),
                                 (finished_padded, finished_stacked, init_m, init_t, init_acc))),
-        ],
-        "shapes-resumed": [
             KernelCase("small-finished-initial",
                        lambda: (finished_with_initial(2, 16, jnp.float32, 2),
                                 (small_p, small_s, small_m, small_m, small_a))),
         ],
-        # Each long split and the resumed shape a case of its own: together a Blackwell's took 151 s, and the
-        # two long splits 145 s (row 12698).
-        **{f"shapes-long-{slices}": [one_case(f"slices-{slices}", slices=slices, width=128)]
-           for slices in (64, 256)},
+        "long": [one_case(f"slices-{slices}", slices=slices, width=128) for slices in (64, 256)],
     }
     with generation.assumed(name), _mosaic_served(name):
         records = compile_mosaic_kernels(named[cases], name)

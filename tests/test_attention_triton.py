@@ -838,13 +838,15 @@ STAGED_TILES = (attention_triton.Tiles(32, 32, 4, 2), attention_triton.Tiles(64,
 products' warps along the queries or the values, two stages and three."""
 
 
-def _staged_launches(generation_name: str, dtype, width: int, hooks: tuple, config: attention_triton.Tiles,
-                     *, step: bool) -> dict:
-    """Each Triton launch of a causal call of 512 queries over 4 heads at `config` (its forward, or with
-    `step` its training forward and backward), compiled by XLA's CUDA backend for a compile-only device of
-    `generation_name` on this CPU (tests/kernel_compile.py): the shared bytes it launched with, and its
-    model's count of them at the config it traced (`report.traced`), by kernel; none where either launch
-    refuses `config`."""
+def _staged_launches(generation_name: str, dtype, width: int, hooks: tuple,
+                     configs: tuple[attention_triton.Tiles, ...], *, step: bool,
+                     earlier: dict | None = None
+                     ) -> dict[tuple[str, object], tuple[int, attention_triton.Staging]]:
+    """Each Triton launch of a causal call of 512 queries over 4 heads across all legal `configs` in one XLA
+    compile (their forward, or with `step` their training forward and backward), compiled by XLA's CUDA
+    backend for a compile-only device of `generation_name` on this CPU (tests/kernel_compile.py): the shared
+    bytes each launch compiled with and its model's count at its traced config (`report.traced`), keyed by
+    `(kernel, launch.config)`."""
     import tempfile
 
     import tokamax
@@ -853,10 +855,15 @@ def _staged_launches(generation_name: str, dtype, width: int, hooks: tuple, conf
 
     from dew.nn.kernels.templates import report
 
-    score_mod, kinds, draw, shape, backward, score_kinds, target, arrays, launches = _staged_setup(
-        generation_name, dtype, width, hooks, config, step=step)
-    if not all(op.takes(tokamax.BoundArguments(op, arrays), tiles, target) for op, tiles in launches):
-        return {}
+    assert configs
+    score_mod, kinds, draw, shape, _, score_kinds, target, arrays, _ = _staged_setup(
+        generation_name, dtype, width, hooks, configs[0], step=step)
+    pairs = []
+    for config in configs:
+        _, _, _, _, backward, _, _, _, launches = _staged_setup(
+            generation_name, dtype, width, hooks, config, step=step)
+        assert all(op.takes(tokamax.BoundArguments(op, arrays), tiles, target) for op, tiles in launches)
+        pairs.append((config, backward))
     spans = template.spans(shape.shape[1], shape.shape[1], 1, causal=True)
     params, initial = jax.eval_shape(lambda: draw(0))
 
@@ -865,27 +872,37 @@ def _staged_launches(generation_name: str, dtype, width: int, hooks: tuple, conf
 
     if step:
         def call(query, key, value, dout, params, initial):
-            out, *residuals = attention_triton.forward(query, key, value, spans, hooked(params, initial),
-                                                       residuals=True)
-            grads = attention_triton.backward(query, key, value, spans, hooked(params, initial), dout,
-                                              residuals=tuple(residuals))
-            return out, grads.query, grads.key, grads.value
+            h = hooked(params, initial)
+            results = []
+            for config, backward in pairs:
+                pins = {attention_triton.TritonForward: config, attention_triton.TritonBackward: backward}
+                with tuning.pinned(pins):
+                    out, *residuals = attention_triton.forward(query, key, value, spans, h, residuals=True)
+                    grads = attention_triton.backward(query, key, value, spans, h, dout,
+                                                      residuals=tuple(residuals))
+                results.append((out, grads.query, grads.key, grads.value))
+            return tuple(results)
+
         operands = (shape,) * 4 + (params, initial)
     else:
         def call(query, key, value, params, initial):
-            return attention_triton.forward(query, key, value, spans, hooked(params, initial))
+            h = hooked(params, initial)
+            results = []
+            for config, backward in pairs:
+                pins = {attention_triton.TritonForward: config, attention_triton.TritonBackward: backward}
+                with tuning.pinned(pins):
+                    results.append(attention_triton.forward(query, key, value, spans, h))
+            return tuple(results)
+
         operands = (shape,) * 3 + (params, initial)
-    pins = {attention_triton.TritonForward: config, attention_triton.TritonBackward: backward}
     record: dict = {}
-    with tempfile.TemporaryDirectory(prefix="dew-staged-") as directory, tuning.pinned(pins):
+    with tempfile.TemporaryDirectory(prefix="dew-staged-") as directory:
         _compiled(KernelCase("staged", lambda: (call, operands)), generation_name, record, directory,
-                  decoded=False)
-    # A run given a directory returns nothing (`_compiled`): its compile's evidence is its binaries, a
-    # refusal its error or the shared bytes XLA refused.
+                  earlier=earlier, decoded=False)
+    if earlier is not None and "lowered" in record and "error" not in record:
+        earlier.setdefault(record["lowered"], record)
     assert "error" not in record and "shared" not in record, record
-    staged = {}
-    # Each template launch's kernel and the shared bytes it launches with, as its executable carries them
-    # (`assembled.binaries`): the launch it names gives its config.
+    staged: dict[tuple[str, object], tuple[int, attention_triton.Staging]] = {}
     for binary in record["binaries"]:
         if binary["launch"] is None or binary["shared"] is None:
             continue
@@ -898,11 +915,14 @@ def _staged_launches(generation_name: str, dtype, width: int, hooks: tuple, conf
             counted = (attention_triton._dq_staging if kernel == "attention_dq"
                        else attention_triton._dkv_staging)
             staging = counted(tokamax.BoundArguments(op, arrays), launch.config, target, score_kinds)
-        staged[kernel] = (binary["shared"], staging)
-    # Each launch the call takes is among them: an executable missing one holds nothing of its staging.
-    launched = {"attention_forward" if name.startswith("attention_forward") else name for name in staged}
-    wanted = {"attention_forward", *(("attention_dq", "attention_dkv") if step else ())}
-    assert wanted <= launched, (sorted(wanted), [binary["kernel"] for binary in record["binaries"]])
+        staged[(kernel, launch.config)] = (binary["shared"], staging)
+    # Every legal config's expected launches are present in the compiled executable.
+    for config, backward in pairs:
+        seen_fwd = {name for name, cfg in staged if name.startswith("attention_forward") and cfg == config}
+        assert seen_fwd, (config, sorted(staged))
+        if step:
+            for bwd_name in ("attention_dq", "attention_dkv"):
+                assert (bwd_name, backward) in staged, (bwd_name, backward, sorted(staged))
     return staged
 
 
@@ -935,28 +955,39 @@ def _staged_takes(generation_name: str, dtype, width: int, hooks: tuple, config:
     return all(op.takes(tokamax.BoundArguments(op, arrays), tiles, target) for op, tiles in launches)
 
 
+_STAGED_BATCHES = [
+    ("sm80-plain", ("a100-bf16", "a100-bf16-128", "a100-fp32", "a100-fp16")),
+    ("sm80-hooks", ("a100-softcap", "a100-temperature", "a100-key", "a100-tile")),
+    ("sm90", ("h100-bf16", "h100-fp32", "h100-fp16")),
+    ("sm100", ("b200-bf16", "b200-alibi", "b200-temperature", "b200-fp32")),
+    ("sm120", ("rtx5090-bf16",)),
+]
+
+
 @COMPILES_ON_CPU
-@pytest.mark.parametrize(("generation_name", "dtype", "width", "hooks"), STAGED_CALLS.values(),
-                         ids=STAGED_CALLS)
-def test_a_triton_launchs_shared_memory_is_what_triton_allocates(generation_name, dtype, width, hooks):
+@pytest.mark.parametrize("names", [names for _, names in _STAGED_BATCHES],
+                         ids=[label for label, _ in _STAGED_BATCHES])
+def test_a_triton_launchs_shared_memory_is_what_triton_allocates(names):
     """Each Triton launch of a call (both inference forward and training step), compiled by XLA's CUDA backend
     for a compile-only GPU on this CPU at tiles either side of each staging rule's turns: the shared memory
     its model counts (`Staging`: `TritonForward.staging`, `_dq_staging`, `_dkv_staging`) is the bytes Triton
     launched it with, where Triton's rules determine them, and at or above them where it counts a tile whole
     that Triton's allocator overlaps by liveness. An undercount once derived an A100's fp32 training forward
     Triton refused (180224 bytes asked of 166912, where 131072 were counted)."""
-    for step in (False, True):
-        legal = [tile for tile in STAGED_TILES
-                 if _staged_takes(generation_name, dtype, width, hooks, tile, step=step)]
-        assert legal, (generation_name, dtype, width, hooks, step)
-        for config in legal:
-            staged = _staged_launches(generation_name, dtype, width, hooks, config, step=step)
-            assert staged, (generation_name, config, step)
-            for kernel, (launched, staging) in staged.items():
+    earlier: dict = {}
+    for name in names:
+        generation_name, dtype, width, hooks = STAGED_CALLS[name]
+        for step in (False, True):
+            legal = tuple(tile for tile in STAGED_TILES
+                          if _staged_takes(generation_name, dtype, width, hooks, tile, step=step))
+            assert legal, (generation_name, dtype, width, hooks, step)
+            staged = _staged_launches(generation_name, dtype, width, hooks, legal, step=step, earlier=earlier)
+            assert staged, (generation_name, legal, step)
+            for (kernel, config), (launched, staging) in staged.items():
                 if staging.whole:
-                    assert staging.bytes >= launched, (kernel, config, staging, launched)
+                    assert staging.bytes >= launched, (name, kernel, config, staging, launched)
                 else:
-                    assert staging.bytes == launched, (kernel, config, staging, launched)
+                    assert staging.bytes == launched, (name, kernel, config, staging, launched)
 
 
 def _trained(spans: template.KeySpans):
@@ -968,9 +999,8 @@ def _trained(spans: template.KeySpans):
 
 
 @COMPILES_ON_CPU
-@pytest.mark.parametrize("phase", ["forward", "backward"])
 @pytest.mark.parametrize("generation_name", ["sm120", "sm86"])
-def test_the_derived_launches_compile_within_a_99_kb_block(generation_name, phase):
+def test_the_derived_launches_compile_within_a_99_kb_block(generation_name):
     """The forward and a training step's backward (its forward kept) at the tiles they derive on a GPU of a
     99 KB block (an RTX PRO 6000's, an A10's), causal, bf16, widths 64, 128 and 256, compiled by XLA's CUDA
     backend for a compile-only device of it on this CPU (tests/kernel_compile.py): every Triton launch within
@@ -986,12 +1016,10 @@ def test_the_derived_launches_compile_within_a_99_kb_block(generation_name, phas
     cases = []
     for width in (64, 128, 256):
         shape = jax.ShapeDtypeStruct((1, 512, 2, width), jnp.bfloat16)
-        case = (KernelCase(f"forward-{width}", lambda shape=shape: (forward, (shape,) * 3))
-                if phase == "forward"
-                else KernelCase(f"backward-{width}", lambda shape=shape: (_trained(spans), (shape,) * 4)))
-        cases.append(case)
+        cases.append(KernelCase(f"forward-{width}", lambda shape=shape: (forward, (shape,) * 3)))
+        cases.append(KernelCase(f"backward-{width}", lambda shape=shape: (_trained(spans), (shape,) * 4)))
     found = compile_kernels(cases, generation_name)
-    assert len(found) == 3
+    assert len(found) == 6
     assert not failures(found), "\n".join(failures(found))
 
 

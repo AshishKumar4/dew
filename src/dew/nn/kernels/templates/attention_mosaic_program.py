@@ -404,11 +404,25 @@ class Tiles:
     @property
     def relaunch(self) -> "Tiles":
         """The natural form's rewalk's tiles (`algebra.walked_launches`), its schedule its own."""
-        return dataclasses.replace(
-            self.main_walk(), block_q=self.relaunch_q or self.block_q, natural_form=True, mode=None,
-            consumers=self.relaunch_consumers or self.consumers, family=self.relaunch_family or self.family,
-            block_k=self.relaunch_k or self.block_k, columns=self.relaunch_columns, ahead=None, turns=None,
-            persistent=None, shared=(self.query_multiple, self.key_multiple))
+        return _tiles_relaunch(self)
+
+
+@functools.lru_cache(maxsize=4096)
+def _tiles_relaunch(tiles: "Tiles") -> "Tiles":
+    return dataclasses.replace(
+        tiles.main_walk(), block_q=tiles.relaunch_q or tiles.block_q, natural_form=True, mode=None,
+        consumers=tiles.relaunch_consumers or tiles.consumers, family=tiles.relaunch_family or tiles.family,
+        block_k=tiles.relaunch_k or tiles.block_k, columns=tiles.relaunch_columns, ahead=None, turns=None,
+        persistent=None, shared=(tiles.query_multiple, tiles.key_multiple))
+
+
+@functools.lru_cache(maxsize=4096)
+def _dkv_tiles(tiles: "BackwardTiles") -> "BackwardTiles":
+    block_q, block_k = tiles.dkv_blocks or (tiles.block_q, tiles.block_k)
+    return BackwardTiles(
+        block_q, block_k, tiles.dkv_stages or tiles.stages, tiles.dkv_consumers or tiles.consumers,
+        tiles.fused, family=tiles.dkv_family or tiles.family, columns=tiles.columns,
+        staged_logits=tiles.staged_logits, shared_keys=tiles.shared_keys, narrow=tiles.narrow)
 
 
 @dataclasses.dataclass(frozen=True, order=True)
@@ -457,11 +471,7 @@ class BackwardTiles:
         if (self.dkv_family is None and self.dkv_consumers is None
                 and self.dkv_blocks is None and self.dkv_stages is None):
             return self
-        block_q, block_k = self.dkv_blocks or (self.block_q, self.block_k)
-        return BackwardTiles(
-            block_q, block_k, self.dkv_stages or self.stages, self.dkv_consumers or self.consumers,
-            self.fused, family=self.dkv_family or self.family, columns=self.columns,
-            staged_logits=self.staged_logits, shared_keys=self.shared_keys, narrow=self.narrow)
+        return _dkv_tiles(self)
 
     @property
     def dkv_apart(self) -> bool:

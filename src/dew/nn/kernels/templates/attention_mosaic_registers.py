@@ -299,6 +299,12 @@ def peaks_registers(family: mosaic.Family, tiles: Tiles, dtype, *, params: tuple
             + _held_registers(family, block_q, params))
 
 
+@functools.lru_cache(maxsize=4096)
+def _forward_registers_cached(spec: "ForwardRegisters", family: mosaic.Family, tiles: Tiles, peaks: bool,
+                              columns: int | None, masked: bool) -> int:
+    return spec._at(family, tiles, peaks=peaks, columns=columns, masked=masked)
+
+
 @dataclasses.dataclass(frozen=True)
 class ForwardRegisters:
     """A forward call's facts its launches' consumer registers read (`forward_registers`, `peaks_registers`):
@@ -338,6 +344,9 @@ class ForwardRegisters:
     """The output hook its consumers apply as they finish, `(hook, kinds, dtypes)`: each candidate prices
     its own output program on the chunk its epilogue replays (`BlockPlan.sliced`)."""
 
+    def __post_init__(self):
+        object.__setattr__(self, "dtype", jnp.dtype(self.dtype))
+
     def at(self, family: mosaic.Family, tiles: Tiles, *, peaks: bool = False,
            columns: int | None = None, masked: bool = False) -> int | None:
         """A consumer's registers at `tiles` on `family`: its walk's over the values' columns its launch
@@ -346,6 +355,12 @@ class ForwardRegisters:
         (`Family.budgets_registers`)."""
         if not family.budgets_registers:
             return None
+        if self.prologue is None and self.output is None:
+            return _forward_registers_cached(self, family, tiles, peaks, columns, masked)
+        return self._at(family, tiles, peaks=peaks, columns=columns, masked=masked)
+
+    def _at(self, family: mosaic.Family, tiles: Tiles, *, peaks: bool,
+            columns: int | None, masked: bool) -> int:
         width = _width(self.width, family, self.dtype)
         in_kernel_prescale = self.prescaled or (tiles.natural_form and self.rewalk_prescaled)
         if self.prologue is not None:

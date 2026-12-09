@@ -79,8 +79,8 @@ WGMMA = mosaic_sm90.WGMMA.name
 """An H100's warpgroup MMA layout with a producer, the tiles' family where a site states its own."""
 INTERPRETED_ON = {"sm90": WGMMA, "sm80": "mma.sync"}
 """The GPUs an interpreted cell runs as (`_device`), each family's own walk: an H100's warpgroup MMA and an
-A100's mma.sync (an interpreted check of one family alone left the A100's backward unchecked on
-a CPU). A cell of one family's mechanism names its GPU itself; the others run on each (`ON_EACH_FAMILY`)."""
+A100's mma.sync (an interpreted check of one family alone left the A100's backward unchecked on a CPU). A cell
+of one family's mechanism names its GPU itself; the others pass `INTERPRETED_ON` as shared arms."""
 _INTERPRETED = contextvars.ContextVar("interpreted_on", default="sm90")
 FED = {"dkv_family": "wgmma.fed", "dkv_consumers": 2}
 """The dK/dV launch on an H100's layout whose consumers feed their rings, its two consumers splitting each
@@ -185,38 +185,10 @@ def _drawn(shape: tuple[int, int, int, int], dtype, width: int = 128, keys: int 
     return draw
 
 
-ON_EACH_FAMILY = pytest.mark.parametrize("interpreted_on", list(INTERPRETED_ON), indirect=True)
-"""An interpreted cell run once a GPU of `INTERPRETED_ON`, as its family's own walk (`interpreted_on`); a cell
-of one family's mechanism (a TPU core's, an H100's three consumers or pinned layouts, a B200's tcgen05 chunks,
-an fp32 call's bf16 parts, which an A100's pipeline loads in no pieces, row 4475) names its GPU itself."""
-
-
-def on_each_family_for(names: str | tuple[str, ...], values, ids=None, *,
-                       mechanisms_elsewhere: str | None = None) -> pytest.MarkDecorator:
-    """`ON_EACH_FAMILY` crossed with `values` of the parameters `names`, one of them `form`: the cells each
-    GPU's family takes, an H100's layouts' backward forms (`WGMMA_FORMS`) on its family alone, another's one
-    mechanism's call forms alone (`WALKED_CASES`) of the parameter `mechanisms_elsewhere`."""
-    names = (names,) if isinstance(names, str) else tuple(names)
-    values = list(values)
-    if callable(ids):
-        labels = ["-".join(ids(each) for each in (value if len(names) > 1 else (value,))) for value in values]
-    else:
-        labels = [str(value) for value in values] if ids is None else list(ids)
-    at = names.index("form")
-    cells = [(generation_name, *(value if len(names) > 1 else (value,)), f"{generation_name}-{label}")
-             for generation_name in INTERPRETED_ON for value, label in zip(values, labels, strict=True)
-             if (INTERPRETED_ON[generation_name] == WGMMA
-                 or (value[at] if len(names) > 1 else value) not in WGMMA_FORMS)
-             and (mechanisms_elsewhere is None or INTERPRETED_ON[generation_name] == WGMMA
-                  or (value[names.index(mechanisms_elsewhere)] if len(names) > 1 else value) in WALKED_CASES)]
-    return pytest.mark.parametrize(("interpreted_on", *names), [cell[:-1] for cell in cells],
-                                   ids=[cell[-1] for cell in cells], indirect=["interpreted_on"])
-
-
 @pytest.fixture(autouse=True)
 def interpreted_on(request):
     """The GPU this cell runs as interpreted (`_device`, `_form_tiles`, `_backward_form`): its parameter's,
-    an H100 where it has none (`on_each_family_for` generates no cell of a form its family lacks)."""
+    an H100 where it has none."""
     generation_name = getattr(request, "param", "sm90")
     token = _INTERPRETED.set(generation_name)
     yield generation_name
@@ -1220,7 +1192,8 @@ CALL_FORM_64_ARMS = (
     ("sm80", "default"), ("sm80", "accurate"),
 )
 CALL_FORM_BATCHES = [
-    *((f"{case}-64", (case,), 64, CALL_FORM_64_ARMS) for case in WALKED_CASES),
+    *(("+".join(batch) + "-64", batch, 64, CALL_FORM_64_ARMS)
+      for batch in [WALKED_CASES[i:i + 2] for i in range(0, len(WALKED_CASES), 2)]),
     *((f"shared-{index}", batch, 128, (("sm90", "fused-shared-keys"),))
       for index, batch in enumerate(
           [WALKED_CASES[i:i + 4] for i in range(0, len(WALKED_CASES), 4)], start=1)),
@@ -1400,24 +1373,42 @@ SHARDED_HOOKS = [hooks for hooks in BACKWARD_HOOKS if INTERPRETED_HOOK_SITES[hoo
 is one value a draw, so check 1 takes 128 draws at any head count (270 to 650 s whole, row 1849)."""
 
 
+_UNSHARDED_HOOKS = tuple(hooks for hooks in BACKWARD_HOOKS if hooks not in SHARDED_HOOKS)
+UNSHARDED_HOOK_BATCHES = [_UNSHARDED_HOOKS[i:i + 3] for i in range(0, len(_UNSHARDED_HOOKS), 3)]
+
+
 @INTERPRETS
-@pytest.mark.parametrize("hooks", [hooks for hooks in BACKWARD_HOOKS if hooks not in SHARDED_HOOKS])
-def test_the_backward_is_on_par_under_every_score_hook_interpreted(hooks):
+@pytest.mark.parametrize("hooks_batch", UNSHARDED_HOOK_BATCHES,
+                         ids=["+".join(batch) for batch in UNSHARDED_HOOK_BATCHES])
+def test_the_backward_is_on_par_under_every_score_hook_interpreted(hooks_batch):
     """The backward in both forms (`default`, `accurate`) under each score hook over causal packed documents
     under a window, under the interpreter, sharing one reference and truth across both families."""
     arms = [(gen, form) for gen in INTERPRETED_ON for form in HOOKED_FORMS]
-    _check_hooked_backward(hooks, interpret=True, arms=arms)
+    for hooks in hooks_batch:
+        _check_hooked_backward(hooks, interpret=True, arms=arms)
+
+
+_ALL_HOOKED_ARMS = tuple((gen, form) for gen in INTERPRETED_ON for form in HOOKED_FORMS)
+SHARDED_HOOK_PARAMS = [
+    cell for hooks in SHARDED_HOOKS for cell in (
+        [(hooks, hooks, _ALL_HOOKED_ARMS)] if hooks != "resumed" else [
+            ("resumed-shared", hooks, (("sm90", "default"), ("sm90", "accurate"), ("sm80", "accurate"))),
+            ("resumed-sm80-default", hooks, (("sm80", "default"),)),
+        ]
+    )
+]
 
 
 @INTERPRETS
-@on_each_family_for("form", ["default", "accurate"])
-@pytest.mark.parametrize("hooks", SHARDED_HOOKS)
-@pytest.mark.check1_shards(seeds=128, per_task=8)
-def test_the_backward_is_on_par_under_a_hook_of_one_value_a_draw_interpreted(hooks, form):
+@pytest.mark.parametrize(("hooks", "arms"), [(hooks, arms) for _, hooks, arms in SHARDED_HOOK_PARAMS],
+                         ids=[label for label, _, _ in SHARDED_HOOK_PARAMS])
+@pytest.mark.check1_shards(seeds=128, per_task=16)
+def test_the_backward_is_on_par_under_a_hook_of_one_value_a_draw_interpreted(hooks, arms):
     """`test_the_backward_is_on_par_under_every_score_hook_interpreted` under the hooks whose site draws past
-    one task (`SHARDED_HOOKS`), its draws sharded across the CPU suite's tasks, eight a task (row 12778: a
-    task of sixteen exceeded the per-task time bound)."""
-    _check_hooked_backward(hooks, form=form, interpret=True)
+    one task (`SHARDED_HOOKS`), its draws sharded across the CPU suite's tasks sharing one reference, float64
+    truth, and per-family forward across forms (`resumed-sm80-default` kept apart so its extra draws never
+    pull the other three `resumed` arms)."""
+    _check_hooked_backward(hooks, interpret=True, arms=arms)
 
 
 INTERPRETED_FP16_SITES = {"none": ((1, 2, 1), 8), "softcap": ((1, 2, 1), 8), "sinks": ((1, 4, 2), 16)}

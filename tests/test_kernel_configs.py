@@ -113,19 +113,26 @@ def _config_cases(target: str) -> dict:
             if case.name.split("/")[4] in TRITON_SHAPES}
 
 
-CONFIG_TESTS = [(target, name) for target in TRITON_TARGETS for name in _config_cases(target)]
-"""A test each declared config at each declared shape and dtype it compiles at (`support.kernel_cases`, an
-fp32 call's keys no wider than `fla_gdn.WIDEST`)."""
+CONFIG_BATCHES = [
+    (target, f"{target}-part{part + 1}", names[part::4])
+    for target in TRITON_TARGETS
+    for names in (tuple(_config_cases(target)),)
+    for part in range(min(4, len(names)))
+]
+"""Batched declared configs at each declared shape and dtype (`support.kernel_cases`, an fp32 call's keys no
+wider than `fla_gdn.WIDEST`), strided across 4 balanced batches per target to share compile setup."""
 
 
-@pytest.mark.parametrize(("target", "name"), CONFIG_TESTS)
-def test_every_declared_kernel_config_compiles_on_tritons_compiler_within_its_block(target, name):
-    """Each declared config at each declared shape and dtype, a test each, lowered as on the GPU and compiled
-    by XLA's CUDA backend for a compile-only device on this CPU (tests/kernel_compile.py): it compiles, to
-    no more shared memory than its GPU's block holds. A kernel that does not compile (a two-result inline
-    asm, a mixed-dtype dot) fails here and never reaches a GPU."""
-    found = compile_kernels([_config_cases(target)[name]], target)
-    assert found, "the compile gate must not be vacuous"
+@pytest.mark.parametrize(("target", "names"), [(target, names) for target, _, names in CONFIG_BATCHES],
+                         ids=[label for _, label, _ in CONFIG_BATCHES])
+def test_every_declared_kernel_config_compiles_on_tritons_compiler_within_its_block(target, names):
+    """Each declared config at each declared shape and dtype, lowered as on the GPU and compiled by XLA's
+    CUDA backend for a compile-only device on this CPU (tests/kernel_compile.py): it compiles, to no more
+    shared memory than its GPU's block holds. A kernel that does not compile (a two-result inline asm, a
+    mixed-dtype dot) fails here and never reaches a GPU."""
+    cases = _config_cases(target)
+    found = compile_kernels([cases[name] for name in names], target)
+    assert len(found) == len(names), "the compile gate must not be vacuous"
     assert not failures(found), "\n".join(failures(found))
 
 

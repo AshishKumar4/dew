@@ -174,17 +174,17 @@ PAGE = 128
 """A paged cache's keys a page: whole key tiles of the derived decode launch's."""
 
 
+_PAGED_DECODE_BATCHES = [
+    ("p128+p16-64", ((("sm90",), PAGE, 64, "verify-four"), (("sm90", "sm80"), 16, 64, "verify-four"))),
+    ("p1+p4-64", ((("sm90", "sm80"), 1, 64, "verify-four"), (("sm80",), 4, 64, "verify-four"))),
+    ("p16-128+one", ((("sm90",), 16, 128, "verify-four"), (("sm90",), 16, 64, "one-query"))),
+]
+
+
 @INTERPRETS
-@pytest.mark.parametrize(("devices", "page", "width", "call"),
-                         [(("sm90",), PAGE, 64, "verify-four"),
-                          (("sm90", "sm80"), 16, 64, "verify-four"),
-                          (("sm90", "sm80"), 1, 64, "verify-four"),
-                          (("sm90",), 16, 128, "verify-four"),
-                          (("sm80",), 4, 64, "verify-four"),
-                          (("sm90",), 16, 64, "one-query")],
-                         ids=["sm90-p128-64-verify", "sm90+sm80-p16-64-verify", "sm90+sm80-p1-64-verify",
-                              "sm90-p16-128-verify", "sm80-p4-64-verify", "sm90-p16-64-one"])
-def test_a_paged_decode_step_through_the_template_is_on_par_interpreted(call, page, width, devices):
+@pytest.mark.parametrize("batch", [cases for _, cases in _PAGED_DECODE_BATCHES],
+                         ids=[label for label, _ in _PAGED_DECODE_BATCHES])
+def test_a_paged_decode_step_through_the_template_is_on_par_interpreted(batch):
     """A decode step over a paged cache (pools `[KV, P, page, D]` and their page table, each row's pages in an
     order of its own, some the other row's neighbours), read by the template where its table maps each key
     tile, on par with the reference path over the cache gathered dense (check 1): pages of whole key tiles,
@@ -195,36 +195,40 @@ def test_a_paged_decode_step_through_the_template_is_on_par_interpreted(call, pa
     pages, whose interpreted ring copies a key's row whole into its slot staged where layout inference lays
     it out, its load barrier awaiting those copies (`rings.piece_copies`; counted at a 128-byte swizzle's two
     a row, it awaited arrivals no copy made, row 13656)."""
-    positions, heads, kv_heads = CALLS[call]
-    spans = _spans(positions)
-    per_row = KEYS // page
-    table = jnp.asarray(np.random.default_rng(page).permutation(2 * per_row).reshape(2, per_row), jnp.int32)
+    for devices, page, width, call in batch:
+        positions, heads, kv_heads = CALLS[call]
+        spans = _spans(positions)
+        per_row = KEYS // page
+        table = jnp.asarray(np.random.default_rng(page).permutation(2 * per_row).reshape(2, per_row),
+                            jnp.int32)
 
-    def gathered(pool):
-        # [KV, P, page, D] at each row's pages: [B, K, KV, D].
-        rows = pool[:, table]
-        return jnp.transpose(rows, (1, 2, 3, 0, 4)).reshape(len(LENGTHS), KEYS, kv_heads, pool.shape[-1])
+        def gathered(pool, table=table, kv_heads=kv_heads):
+            # [KV, P, page, D] at each row's pages: [B, K, KV, D].
+            rows = pool[:, table]
+            return jnp.transpose(rows, (1, 2, 3, 0, 4)).reshape(len(LENGTHS), KEYS, kv_heads, pool.shape[-1])
 
-    def run_device(device: str, query, key_pool, value_pool):
-        with generation.assumed(device):
-            return attention_decode.attend(query, key_pool, value_pool, spans, interpret=True, table=table)
+        def run_device(device: str, query, key_pool, value_pool, spans=spans, table=table):
+            with generation.assumed(device):
+                return attention_decode.attend(query, key_pool, value_pool, spans, interpret=True,
+                                               table=table)
 
-    def ours(query, key_pool, value_pool):
-        return {device: run_device(device, query, key_pool, value_pool) for device in devices}
+        def ours(query, key_pool, value_pool, devices=devices, run_device=run_device):
+            return {device: run_device(device, query, key_pool, value_pool) for device in devices}
 
-    def reference(query, key_pool, value_pool):
-        return dict.fromkeys(devices, template.reference(query, gathered(key_pool), gathered(value_pool),
-                                                         spans))
+        def reference(query, key_pool, value_pool, devices=devices, gathered=gathered, spans=spans):
+            return dict.fromkeys(devices, template.reference(query, gathered(key_pool), gathered(value_pool),
+                                                             spans))
 
-    def draw(seed: int):
-        streams = jax.random.split(jax.random.key(seed), 3)
-        query = jax.random.normal(streams[0], (len(LENGTHS), positions, heads, width), jnp.bfloat16)
-        pools = (jax.random.normal(stream, (kv_heads, 2 * per_row, page, width), jnp.bfloat16)
-                 for stream in streams[1:])
-        return query, *pools
+        def draw(seed: int, positions=positions, heads=heads, width=width, kv_heads=kv_heads,
+                 per_row=per_row, page=page):
+            streams = jax.random.split(jax.random.key(seed), 3)
+            query = jax.random.normal(streams[0], (len(LENGTHS), positions, heads, width), jnp.bfloat16)
+            pools = (jax.random.normal(stream, (kv_heads, 2 * per_row, page, width), jnp.bfloat16)
+                     for stream in streams[1:])
+            return query, *pools
 
-    assert_as_exact(jax.jit(ours), jax.jit(reference), draw,
-                    f"template paged decode {call} {page} {width} {'+'.join(devices)}", seeds=SEEDS)
+        assert_as_exact(jax.jit(ours), jax.jit(reference), draw,
+                        f"template paged decode {call} {page} {width} {'+'.join(devices)}", seeds=SEEDS)
 
 
 QUANTIZED = [(device, page, stored) for stored in ("int8", "float8_e4m3fn")
@@ -453,8 +457,7 @@ def _query_gated(o, q_p):
 
 HOOKED_STEP_BATCHES = [
     ("sm80", ("single", "split")),
-    ("sm90", ("single", "split")),
-    ("sm90", ("single-head", "single-query")),
+    ("sm90", ("single", "split", "single-head", "single-query")),
     ("sm100", ("single", "split")),
     ("sm120", ("single", "split")),
 ]

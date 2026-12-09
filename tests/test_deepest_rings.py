@@ -112,29 +112,45 @@ CELLS = {"attention forward 64": (lambda: _attention("forward", 64), ATTENTION),
 flags and qualification)."""
 
 
+def _cells_by_generation() -> list[tuple[str, tuple[str, ...]]]:
+    """Group `CELLS` by GPU generation so each compile-only session compiles all its deepest-ring cells."""
+    grouped: dict[str, list[str]] = {}
+    for cell, (_, names) in CELLS.items():
+        for name in names:
+            grouped.setdefault(name, []).append(cell)
+    return [(name, tuple(cells)) for name, cells in grouped.items()]
+
+
+CELL_BATCHES = _cells_by_generation()
+
+
 @COMPILES_ON_CPU
-@pytest.mark.parametrize(("generation_name", "cell"),
-                         [(name, cell) for cell, (_, names) in CELLS.items() for name in names])
-def test_a_launch_at_its_deepest_ring_compiles_within_its_resources(generation_name, cell):
-    """`cell`'s launches at the tile its certification holds (`taken`, as a run's launch takes it: a derived
-    proposal that spills steps to the next), at the deepest ring the GPU's shared memory holds that tile at
-    (`deepest`), lowered and compiled by ptxas for it: every launch within its shared memory, spilling
-    nothing. The derivation's raw proposal is no launch a run takes: compiled whole, a backward's q192 at two
-    stages spilled where its certified q64 holds eight (sm80) and eleven (sm100) spill-free."""
+@pytest.mark.parametrize(("generation_name", "cells"), CELL_BATCHES,
+                         ids=[name for name, _ in CELL_BATCHES])
+def test_a_launch_at_its_deepest_ring_compiles_within_its_resources(generation_name, cells):
+    """Each of `cells`' launches at the tile its certification holds (`taken`, as a run's launch takes it: a
+    derived proposal that spills steps to the next), at the deepest ring the GPU's shared memory holds that
+    tile at (`deepest`), lowered and compiled by ptxas for `generation_name`: every launch within its shared
+    memory, spilling nothing. The derivation's raw proposal is no launch a run takes: compiled whole, a
+    backward's q192 at two stages spilled where its certified q64 holds eight (sm80) and eleven (sm100)
+    spill-free."""
     with generation.assumed(generation_name):
-        op, ba, config = CELLS[cell][0]()
-        assert config is not None, f"{cell} derives no config on {generation_name}"
         target = generation.gpu_target()
-        _, shapes = op.lowering(ba, config)
+        cases = []
+        for cell in cells:
+            op, ba, config = CELLS[cell][0]()
+            assert config is not None, f"{cell} derives no config on {generation_name}"
+            _, shapes = op.lowering(ba, config)
 
-        def launch(*arrays):
-            # Certified as the compile gate's process certifies (`compile_mosaic_kernels`), then deepened.
-            certified = op.taken(ba)
-            assert certified is not None, f"certification holds no config of {cell} on {generation_name}"
-            lowered, _ = op.lowering(ba, deepest(op, ba, certified, target))
-            return lowered(*arrays)
+            def launch(*arrays, op=op, ba=ba, cell=cell):
+                # Certified as the compile gate's process certifies (`compile_mosaic_kernels`), then deepened.
+                certified = op.taken(ba)
+                assert certified is not None, f"certification holds no config of {cell} on {generation_name}"
+                lowered, _ = op.lowering(ba, deepest(op, ba, certified, target))
+                return lowered(*arrays)
 
-        case = KernelCase(f"{cell} at its certified tile's deepest ring", lambda: (launch, shapes))
-        found = compile_mosaic_kernels([case], generation_name)
+            cases.append(KernelCase(f"{cell} at its certified tile's deepest ring",
+                                    lambda launch=launch, shapes=shapes: (launch, shapes)))
+        found = compile_mosaic_kernels(cases, generation_name)
     failed = mosaic_failures(found)
     assert not failed, "\n".join(failed)

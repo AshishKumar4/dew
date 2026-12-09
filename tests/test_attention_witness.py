@@ -7,7 +7,6 @@ undivided call's, and a cap's read; and the fast backward's gradients inside the
 too, its faults (a wrong scale, a sixty-fourth off, a mask, a cap) refused. A GPU's native launches run
 the same checks in the native certificates' flow (tests/test_native_certificates.py)."""
 
-import pytest
 from attention_witness import (
     FORMS,
     assert_backward_faults_refused,
@@ -17,10 +16,11 @@ from attention_witness import (
 )
 
 
-@pytest.mark.parametrize("form", FORMS)
-@pytest.mark.parametrize("seed", [0])
-def test_each_stored_state_and_the_output_lie_in_their_step_enclosures(form, seed):
-    assert_witnessed(seed, form, interpret=True)
+def test_each_stored_state_and_the_output_lie_in_their_step_enclosures():
+    """Every forward form's stored states and output lie in their step enclosures, sharing `attention_lane`
+    across forms."""
+    for form in FORMS:
+        assert_witnessed(0, form, interpret=True)
 
 
 def test_each_fault_is_refused_at_its_elements():

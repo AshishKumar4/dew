@@ -1711,11 +1711,11 @@ def test_wide_fp32_and_hooked_forwards_derive_whole_width_and_rare_epilogue_spil
 
 
 @COMPILES_ON_CPU
-@pytest.mark.parametrize("residuals", [template.Kept.NONE, template.Kept.OUTPUT], ids=["none", "output"])
-def test_a_gated_d256_forward_takes_its_whole_width_on_a_b200_spill_free(residuals):
-    """Row 15423: a gated 256-wide causal attention call (16 query heads over 4, bf16, sigmoid output hook)
-    derives its whole width on a B200's tcgen05 chunks with its gate in the epilogue (one primary launch
-    instead of column launches), and every compiled kernel compiles spill-free."""
+def test_a_gated_d256_forward_takes_its_whole_width_on_a_b200_spill_free():
+    """Row 15423: a gated 256-wide causal attention call (16 query heads over 4, bf16, sigmoid output hook,
+    both `Kept.NONE` and `Kept.OUTPUT`) derives its whole width on a B200's tcgen05 chunks with its gate in
+    the epilogue (one primary launch instead of column launches), and every compiled kernel compiles
+    spill-free."""
     from fla_gdn_support import KernelCase
     from kernel_compile import compile_mosaic_kernels, mosaic_failures, runs
 
@@ -1730,27 +1730,30 @@ def test_a_gated_d256_forward_takes_its_whole_width_on_a_b200_spill_free(residua
         return template.Hooks(output=Hook(lambda output, side: gated(output, side, "sigmoid"),
                                           (Side(gate, template.Kind.OUTPUT),)))
 
+    cases = []
     with generation.assumed("sm100"):
         target = generation.gpu_target()
-        op, args = attention_mosaic._forward_call(q, k, k, spans, hooks(q), scale=None,
-                                                  natural=attention_mosaic.NATURAL, residuals=residuals)
-        ba = op.bind(*args, residuals=residuals, interpret=False)
-        cfg = op.derived(ba, target)
-        assert cfg is not None and cfg.family == "tcgen05.chunks" and cfg.columns is None, cfg
-        plain_regs = op.registers(ba, cfg, target=target)
-        s_op, s_args = attention_mosaic._forward_call(q, k, k, spans, hooks(q), scale=None,
-                                                      natural=attention_mosaic.NATURAL, residuals=residuals,
-                                                      scaled=True)
-        s_ba = s_op.bind(*s_args, residuals=residuals, interpret=False)
-        scaled_regs = s_op.registers(s_ba, cfg, target=target)
-        assert plain_regs is not None and scaled_regs is not None and scaled_regs > plain_regs, (
-            plain_regs, scaled_regs)
+        for residuals in (template.Kept.NONE, template.Kept.OUTPUT):
+            op, args = attention_mosaic._forward_call(q, k, k, spans, hooks(q), scale=None,
+                                                      natural=attention_mosaic.NATURAL, residuals=residuals)
+            ba = op.bind(*args, residuals=residuals, interpret=False)
+            cfg = op.derived(ba, target)
+            assert cfg is not None and cfg.family == "tcgen05.chunks" and cfg.columns is None, cfg
+            plain_regs = op.registers(ba, cfg, target=target)
+            s_op, s_args = attention_mosaic._forward_call(q, k, k, spans, hooks(q), scale=None,
+                                                          natural=attention_mosaic.NATURAL,
+                                                          residuals=residuals, scaled=True)
+            s_ba = s_op.bind(*s_args, residuals=residuals, interpret=False)
+            scaled_regs = s_op.registers(s_ba, cfg, target=target)
+            assert plain_regs is not None and scaled_regs is not None and scaled_regs > plain_regs, (
+                plain_regs, scaled_regs)
 
-    def forward(query, key, value, gate):
-        return attention_mosaic.forward(query, key, value, spans, hooks(gate), residuals=residuals)
+            def forward(query, key, value, gate, *, residuals=residuals):
+                return attention_mosaic.forward(query, key, value, spans, hooks(gate), residuals=residuals)
 
-    found = compile_mosaic_kernels([KernelCase(f"sm100-d256-gated-{residuals.name.lower()}",
-                                               lambda: (forward, (q, k, k, q)))], "sm100")
+            cases.append(KernelCase(f"sm100-d256-gated-{residuals.name.lower()}",
+                                    lambda forward=forward: (forward, (q, k, k, q))))
+        found = compile_mosaic_kernels(cases, "sm100")
     assert not mosaic_failures(found), "\n".join(mosaic_failures(found))
     for run in runs(found):
         binaries = run.get("binaries", ())
