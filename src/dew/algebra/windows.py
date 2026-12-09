@@ -114,31 +114,49 @@ def _laid_to(operand: jax.Array, rank: int) -> jax.Array:
     return operand.reshape(operand.shape + (1,) * (rank - operand.ndim))
 
 
-def _factor_values(operands, units: Units, rank: int) -> Callable[[tuple], Scaled]:
-    """Each factor's value (`Ratio`'s, a scaled value) as a ratio's terms read it, formed once a ratio
-    whatever the terms reading it: an operand's (`("v", i)`), the units' scale (`("s",)`) or an
-    exponential (`("e", i, j)`, `_factors_value`), the numerator's and the denominator's alike (the mean's
-    exponential formed once for both)."""
-    held: dict[tuple, Scaled] = {}
+@dataclasses.dataclass
+class _Factors:
+    """Each factor's value (`Ratio`'s, a scaled value) as a ratio's terms read it (`_factor_values`), formed
+    once a ratio whatever the terms reading it: an operand's (`("v", i)`), the units' scale (`("s",)`) or
+    an exponential (`("e", i, j)`, `_factors_value`), the numerator's and the denominator's alike (the
+    mean's exponential formed once for both); `power`, a factor the program states as a power of two."""
 
-    def value(factor: tuple) -> Scaled:
-        if factor not in held:
+    operands: list
+    units: Units
+    rank: int
+    held: dict = dataclasses.field(default_factory=dict)
+
+    def __call__(self, factor: tuple) -> Scaled:
+        if factor not in self.held:
             if factor[0] in ("v", "m"):
-                held[factor] = scaled.scaled(_laid_to(operands[factor[1]], rank))
+                self.held[factor] = scaled.scaled(_laid_to(self.operands[factor[1]], self.rank))
             elif factor[0] == "s":
-                dtype = at_least_fp32(operands[0].dtype)
-                scale, shift = _units_scale(units, dtype)
-                held[factor] = (Scaled(jnp.asarray(2 * scale, dtype), jnp.asarray(shift - 1, jnp.int32),
-                                       1 - shift) if shift else scaled.scaled(jnp.asarray(scale, dtype)))
+                dtype = at_least_fp32(self.operands[0].dtype)
+                scale, shift = _units_scale(self.units, dtype)
+                self.held[factor] = (Scaled(jnp.asarray(2 * scale, dtype), jnp.asarray(shift - 1, jnp.int32),
+                                            1 - shift) if shift else scaled.scaled(jnp.asarray(scale, dtype)))
             else:
-                significand, power2 = _factors_value(_laid_to(operands[factor[1]], rank),
-                                                     _laid_to(operands[factor[2]], rank), units=units)
-                held[factor] = Scaled(significand, power2, _FACTOR_REACH)
-        return held[factor]
-    return value
+                significand, power2 = _factors_value(_laid_to(self.operands[factor[1]], self.rank),
+                                                     _laid_to(self.operands[factor[2]], self.rank),
+                                                     units=self.units)
+                self.held[factor] = Scaled(significand, power2, _FACTOR_REACH)
+        return self.held[factor]
+
+    def power(self, factor: tuple) -> tuple[float, int] | None:
+        """`factor`'s sign and power of two where the program states it so (the units' scale a power of
+        two: its significand +-1, `_units_scale`'s either way), None elsewhere."""
+        if factor[0] != "s":
+            return None
+        fraction, exponent = math.frexp(self.units.scale)
+        return (math.copysign(1.0, fraction), exponent - 1) if abs(fraction) == 0.5 else None
 
 
-def _product(term, value: Callable[[tuple], Scaled], dtype):
+def _factor_values(operands, units: Units, rank: int) -> _Factors:
+    """Each factor's value as a ratio's terms read it (`_Factors`)."""
+    return _Factors(list(operands), units, rank)
+
+
+def _product(term, value: _Factors, dtype):
     """A term's value (`Ratio`) as a double float at a power of two, `(high, low, exponent)`: the
     coefficient's significand times each factor's (`value`, `_factor_values`) in turn, each product exact
     (`two_product`) and its residual carried, the exponents summed, then renormalized into [1, 2) once: a
@@ -148,8 +166,15 @@ def _product(term, value: Callable[[tuple], Scaled], dtype):
     is read from its bits (`scaled.scaled`); a zero term's exponent is zero. A term with a zero factor is
     zero whatever its others: a state of no mass contributes none, its exponential past its reach (NaN)
     included (else NaN where the merge is 1); a term of its derivative without that factor
-    keeps its own."""
+    keeps its own. A factor the program states as a power of two (`_Factors.power`) is taken into the
+    coefficient, its product (the double float as it was, its sign moved) formed by none: an exact product
+    by +-1 and its renormalizing sum leave the parts as they were."""
     coefficient, factors = term
+    stated = [(factor, value.power(factor)) for factor in factors]
+    for _, power in stated:
+        if power is not None:
+            coefficient = math.ldexp(coefficient * power[0], power[1])
+    factors = tuple(factor for factor, power in stated if power is None)
     # A single unit-coefficient factor is already normalized into [1, 2) or +0 at exponent 0 (`value`):
     # skip `two_product` and `_renormalized`, which would only multiply by +-1 and re-split it.
     if len(factors) == 1 and coefficient in (1.0, -1.0):
@@ -449,7 +474,7 @@ def _is_singleton(each: _Sum, operands) -> bool:
     return all(operands[index].shape[place] == 1 for place in each.over for index in read)
 
 
-def _singleton_value(each: _Sum, operands, value: Callable[[tuple], Scaled], valid, dtype, *,
+def _singleton_value(each: _Sum, operands, value: _Factors, valid, dtype, *,
                      squeezed_axis: int | None = None):
     """A singleton `_Sum`'s single `(high, low, exponent)` without windowed reduction or barriers: delegates
     layout, broadcasting, masking, and dtype alignment to `_Sum._placed_summands`."""
