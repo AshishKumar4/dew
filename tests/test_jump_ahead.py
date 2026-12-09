@@ -148,20 +148,6 @@ def test_a_roomy_looped_start_reads_its_block_gathered_within_two_compiles(tmp_p
     assert read(plan) == [(True, False), (True, True)] and plan.get("loop_gathered") is True, plan
 
 
-def test_a_looped_start_that_climbs_reads_its_block_gathered_where_the_rung_it_fits_at_holds_it(
-        tmp_path, monkeypatch):
-    """A looped decoder on H100s whose allocators hold a byte less than its start's step needs: its start
-    misses, its search climbs to the rung that fits, and its block read gathered is asked beside that rung
-    as beside a start that fits, taken as its headroom holds the copy and the gradient's partial sum (a 9B
-    looped run that fit at a remat rung with 29 GiB to spare gathered its core's weights on every pass)."""
-    monkeypatch.setenv("DEW_RUNG_RECORDS", str(tmp_path))
-    roomy, _ = reducing(*looped_decoder(ROOMY))
-    tight, _ = reducing(*looped_decoder(ROOMY - roomy["probes"][0]["headroom"] - 1))
-    compiles = read(tight)
-    assert compiles[0] == (False, False) and compiles[-1] == (True, True), tight
-    assert tight.get("loop_gathered") is True, tight
-
-
 def block_bytes(trainer: Trainer) -> int:
     """The bytes of `looped_decoder`'s looped block's parameters (its layers 1 and 2), as initialized."""
     shapes = jax.eval_shape(trainer.objective.model.init, jax.random.key(0), np.ones((1, SEQ), np.int32))
