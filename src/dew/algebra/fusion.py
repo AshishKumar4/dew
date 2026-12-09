@@ -123,7 +123,7 @@ def fused_program(jaxpr: jcore.Jaxpr, *, _base: tuple[Hashable, Hashable] | None
         selected = taken(index, found, _base=base)
         if selected is not None:
             identities[selected] = index.structure(selected.inputs, selected.replayed, selected.outputs)
-        elif (made := decided(index, found, _base=base)).candidate is not None:
+        if selected != found and (made := decided(index, found, _base=base)).candidate is not None:
             _listed(made)
     products = list(identities)
     # A norm a product's prologue replays is the product's (`_prologue`), as an epilogue's norm is.

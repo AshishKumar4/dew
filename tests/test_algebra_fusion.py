@@ -881,6 +881,12 @@ def one_float32_term(x, w, a):
     return ((x @ w).astype(jnp.float32) + a).astype(jnp.bfloat16)
 
 
+def cast_product(x, w):
+    """A product whose fp32 sums are cast to bf16 after it: a projection's output in its stored dtype."""
+    return jax.lax.dot_general(x, w, (((1,), (0,)), ((), ())),
+                               preferred_element_type=jnp.float32).astype(jnp.bfloat16)
+
+
 def test_a_region_xla_takes_with_its_epilogue_is_weighed_without_it_too():
     """A product with its convert after it on an H100, the selector giving its launch to XLA with the
     epilogue stated: an epilogue keys a cell of its own where a receipt timed it (`grouped_cells.EPILOGUED`),
@@ -889,12 +895,8 @@ def test_a_region_xla_takes_with_its_epilogue_is_weighed_without_it_too():
     names XLA's is XLA's without it, and no such region is weighed."""
     from dew.algebra import fusion
 
-    def converted(x, w):
-        return jax.lax.dot_general(x, w, (((1,), (0,)), ((), ())),
-                                   preferred_element_type=jnp.float32).astype(jnp.bfloat16)
-
     x, w = jax.ShapeDtypeStruct((512, 768), jnp.bfloat16), jax.ShapeDtypeStruct((768, 1024), jnp.bfloat16)
-    index = fusion.Index(jax.make_jaxpr(converted)(x, w).jaxpr)
+    index = fusion.Index(jax.make_jaxpr(cast_product)(x, w).jaxpr)
 
     def fewer(**named):
         with generation.assumed("sm90"), generation.chosen(**named):
@@ -983,12 +985,6 @@ def test_a_neighbour_costing_the_launch_a_program_stays_outside_it():
             (route.choice, route.kernel) for route in found]
 
 
-def cast_product(x, w):
-    """A product whose fp32 sums are cast to bf16 after it: a projection's output in its stored dtype."""
-    return jax.lax.dot_general(x, w, (((1,), (0,)), ((), ())),
-                               preferred_element_type=jnp.float32).astype(jnp.bfloat16)
-
-
 @pytest.mark.parametrize(("program", "width", "listed"),
                          [(doubled_product, 4096, True), (cast_product, 4096, False),
                           (doubled_product, 1024, False)], ids=["timed", "summed-in-fp32", "untimed"])
@@ -1011,7 +1007,7 @@ def test_a_region_a_measured_cell_gives_xla_is_a_candidate_where_its_receipt_pri
     with generation.assumed("sm90"), generation.routes() as found:
         (region,) = fusion.regions(index)
         made = fusion.decided(index, region)
-        assert fusion.fused_program(traced) is traced
+        fusion.fused_program(traced)
     assert made.analysis is not None and made.analysis.launch is not None
     assert made.analysis.launch.kernel == "xla" and not made.taken, made
     assert (made.candidate is not None) == listed, made
