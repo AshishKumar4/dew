@@ -1420,10 +1420,13 @@ class _Counting:
         corrected = ranged is not None and steady.loops[-1].marks > 0 and not self.loops
         # Each end's trips (`ranges.ENDS`: its first, its last and its one, each at the parities it may
         # take), where a guard read which trip it is: their accesses touch, which no count of its work takes.
-        ends = {at: [trip(at, parity, landing=corrected and at != "only")
-                     for parity in ranges.parities(at, *ranged[1:3])]
-                for at in ranges.ENDS
-                if "at" in consulted and ranged is not None and ranges.takes(at, *ranged[1:3])}
+        ends, bounds = {}, (ranged[1:3] if "at" in consulted and ranged is not None else ())
+        for at in ranges.ENDS if bounds else ():
+            # Its other parity's trip its first's where no trip read the parity (as `odd` is `steady`'s).
+            for parity in ranges.parities(at, *bounds) if ranges.takes(at, *bounds) else ():
+                taken = ends.setdefault(at, [])
+                taken.append(taken[0] if taken and "parity" not in consulted
+                             else trip(at, parity, landing=corrected and at != "only"))
         # Its reads a bound every run makes (`Work.device_reads`): each buffer's least over every trip it may
         # take, its place's and parity's as they decide (one trip may be every place at once); none where it
         # may never run (a loop no walk marks counts its one trip where it stands, which may run none where
