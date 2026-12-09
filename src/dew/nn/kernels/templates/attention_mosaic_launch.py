@@ -481,12 +481,15 @@ def _launched(query, key, value, read: fwd._Read, *, hooks: Hooks, spec: algebra
     tmem_limit = (tmem_columns if tmem_columns is not None else generation.gpu_target().tmem_columns) or 0
     joined = placed_mod.correction_roles(family, consumers, tmem, tmem_limit)
     # Segment causal forwards into unmasked + masked loops whenever both segment bodies fit within the
-    # family's register budget (plus loop-boundary coordinates), or unconditionally on TPU.
-    segmented = (not family.budgets_registers
-                 or (registers is not None
-                     and registers + 2 * family.row_registers(block_q, jnp.int32)
-                     <= family.registers(consumers)))
-    turns = not program.deferred and (not program.ahead if tiles.turns is None else tiles.turns)
+    # family's register budget (plus loop-boundary coordinates), or unconditionally on TPU; skip on
+    # multi-consumer walks_scoped launches whose collective pipeline would branch per step via `_dispatched`.
+    segmented = (not (consumers > 1 and family.walks_scoped)
+                 and (not family.budgets_registers
+                      or (registers is not None
+                          and registers + 2 * family.row_registers(block_q, jnp.int32)
+                          <= family.registers(consumers))))
+    turns = (family.takes_pingpong and not program.deferred
+             and (not program.ahead if tiles.turns is None else tiles.turns))
     programs = _persistent_programs(program, read, kinds, layout, peaks=peaks, training=training,
                                     certified=certified, decides=decides, flags=flags, splits=splits,
                                     page=page, walk_rows=walk_rows, coded=codes is not None, turns=turns)

@@ -299,8 +299,11 @@ def backward_family(family: mosaic.Family, tiles: "BackwardTiles") -> mosaic.Fam
     dK/dV's its keys): by their smaller side where that is fewer rows than a role's (`fewer_rows`), else as
     the family stands (four warps along a role's rows hold whole rows of the accumulators the products then
     read from registers)."""
-    side = min(tiles.block_q, tiles.block_k // tiles.consumers if tiles.shared_keys else tiles.block_k)
-    return _specialized_family(family, side, side) if side < family.role_rows else family
+    rows = min(tiles.block_q, tiles.block_k)
+    cols = min(rows, tiles.block_k // tiles.consumers) if tiles.shared_keys else rows
+    if cols >= family.role_rows:
+        return family
+    return _specialized_family(family, rows if rows < family.role_rows else cols, cols)
 
 
 def stages_after_walks(family: mosaic.Family) -> bool:
@@ -674,10 +677,10 @@ The forward's walk takes the family's every consumer (FlashAttention 3's d64 til
 
 
 def most_consumers(family: mosaic.Family, tiles: "Tiles | BackwardTiles") -> int:
-    """The consumers a launch of `tiles` takes at most on `family`: a forward's the family's own
-    (`Family.consumers`), a backward's those a launch may name there (`Family.shared_consumers`: an A100's
-    paired fused launch's two, `MosaicBackward.legal`), at most `BACKWARD_CONSUMERS`."""
-    return (family.consumers if isinstance(tiles, Tiles)
+    """The consumers a launch of `tiles` takes at most on `family`: the family's shared-pipeline consumers
+    (`Family.shared_consumers`: an A100's paired cp.async forward and backward launches' two), capped at
+    `BACKWARD_CONSUMERS` for backward launches."""
+    return (family.shared_consumers if isinstance(tiles, Tiles)
             else min(family.shared_consumers, BACKWARD_CONSUMERS))
 
 

@@ -146,6 +146,7 @@ from dew.nn.kernels.templates.attention_mosaic_program import (
     refused,
     scaled_drop,
     scopes_products,
+    score_streams,
     score_places,
     split_queries,
     streams_operands,
@@ -777,6 +778,18 @@ class MosaicForward(_Mainloop[Tiles]):
         # in them (`_pages_hold`).
         tiles = (config.block_k, config.relaunch_k or config.block_k)
         page = _page(ba)
+        if config.consumers > 1 and family.walks_scoped:
+            if config.narrow or (page is not None and page < config.block_k):
+                return False
+            stored = query.dtype if codes is None else codes
+            params = tuple(zip(self.score_kinds, self.score_dtypes, strict=True))
+            blocks = {"keys": ((self.parts * config.block_k, width), stored)}
+            if not self.reads_key_slot(family):
+                blocks["values"] = ((self.parts * config.block_k, val_columns), stored)
+            blocks.update(score_streams(family, params, "keys",
+                                        config.consumers * config.block_q, config.block_k))
+            if not family.shares(lambda: blocks, config.consumers):
+                return False
         return page is None or all(_pages_hold(page, tile, family) for tile in tiles)
 
     def derived(self, ba: tokamax.BoundArguments, target: targets.GpuTarget) -> Tiles | None:
@@ -903,7 +916,8 @@ class MosaicForward(_Mainloop[Tiles]):
             full = launch(config) or config
             family = bundle_of(full, query.dtype, target=facts)
             price = self.price_config(ba, full, facts, issued=has_issue and not family.products_overlap)
-            return None if price is None else (price, -min(self.resident(ba, full, facts), 2))
+            return (None if price is None
+                    else (price, -min(self.resident(ba, full, facts) * full.consumers, 2)))
 
         return cheapest(candidates, priced)
 
@@ -951,18 +965,45 @@ class MosaicForward(_Mainloop[Tiles]):
         """The derivation's search of `family`'s configs for the call of `ba` (`_derived`, over the value
         columns whole and then in blocks, `_column_blocks_of`): the first `fits` takes, or None."""
         query = ba.arguments["query"]
+        shared_single = family.walks_scoped and family.shared_consumers > 1
+        walks = functools.partial(walked_extents, parts=self.parts)
         for columns in _column_blocks_of(family, query.dtype, ba.arguments["value"].shape[3]):
-            def tiles(rows: int, walked: int, consumers: int, narrow: bool, columns=columns) -> Tiles:
-                return Tiles(rows, walked, 2, consumers, family=family.name, columns=columns, narrow=narrow)
+            def tiles(rows: int, walked: int, consumers: int, narrow: bool, columns=columns,
+                      stages: int = 2) -> Tiles:
+                return Tiles(rows, walked, stages, consumers, family=family.name, columns=columns,
+                             narrow=narrow)
 
             def least_keys(rows: int) -> int:
                 return WARPGROUP_WARPS * 16 if rows < family.role_rows else 1
 
-            config = _derived(family, query.dtype, query.shape[1], _keys(ba), tiles, fits, overlapped=True,
-                              walks=functools.partial(walked_extents, parts=self.parts),
-                              least_walked=least_keys, choose=choose)
-            if config is not None:
-                return config
+            search = functools.partial(_derived, family, query.dtype, query.shape[1], _keys(ba),
+                                       overlapped=True, walks=walks, least_walked=least_keys)
+            if not shared_single:
+                if (config := search(tiles, fits, choose=choose)) is not None:
+                    return config
+                continue
+            picked: list[Tiles] = []
+
+            def collect(candidates: list[Tiles], picked=picked) -> Tiles:
+                picked.extend(candidates)
+                return candidates[0]
+
+            pick = collect if choose is not None else None
+            if (first := search(tiles, fits, choose=pick)) is not None and choose is None:
+                return first
+            seen = {(c.block_q, c.block_k, c.consumers) for c in picked}
+
+            def fits_s1(candidate: Tiles, seen=seen) -> bool:
+                return (candidate.consumers > 1
+                        and (candidate.block_q, candidate.block_k, candidate.consumers) not in seen
+                        and fits(candidate))
+
+            second = search(functools.partial(tiles, stages=1), fits_s1, choose=pick)
+            if choose is None:
+                if second is not None:
+                    return second
+            elif picked:
+                return picked[0] if len(picked) == 1 else choose(picked)
         return None
 
     def _launchable(self, ba: tokamax.BoundArguments, config: Tiles, target: targets.GpuTarget, *,

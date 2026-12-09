@@ -513,9 +513,10 @@ def test_backward_derivation_caches_and_dkv_properties_match_fresh():
 
 def test_sm80_full_forward_prices_turns_and_warps_to_pick_two_resident_64x64():
     """On an A100 (`sm80`), `MosaicForward` prices non-overlapping `mma.sync` launches with `serial=True`
-    (overlapping turns) and `issued=True` (warp issue-interval hiding), so full-attention `d128` derives
-    2-resident `64x64` (`narrow=False`) instead of 1-resident `64x128 narrow=True`, while `d64` keeps its
-    2-resident non-narrow tile."""
+    (overlapping turns) and `issued=True` (warp issue-interval hiding), so full-attention `d128` and `d256`
+    derive non-narrow 8-warp `64x64` launches (`consumers * resident >= 2`, `consumers == 2` sharing K/V at
+    `stages=2` for `d128` and `stages=1` for `d256` inference and training) instead of 1-resident `64x128
+    narrow=True` or single-consumer `64x64`, while `d64` keeps at least 8 active warps per SM."""
     spans = template.spans(4096, 4096, 1, causal=False)
     with generation.assumed("sm80"):
         sm80 = generation.gpu_target()
@@ -528,8 +529,10 @@ def test_sm80_full_forward_prices_turns_and_warps_to_pick_two_resident_64x64():
         cfg128 = op128.derived(ba128, sm80)
         assert cfg128 is not None and (cfg128.block_q, cfg128.block_k) == (64, 64) and not cfg128.narrow, (
             cfg128,)
-        assert op128.resident(ba128, cfg128, sm80) >= 2, cfg128
-        wide128 = dataclasses.replace(cfg128, block_k=128, narrow=True, relaunch_k=None, mode=None)
+        assert cfg128.consumers == 2 and cfg128.stages >= 2, cfg128
+        assert op128.resident(ba128, cfg128, sm80) * cfg128.consumers >= 2, cfg128
+        wide128 = dataclasses.replace(cfg128, block_k=128, consumers=1, narrow=True, relaunch_k=None,
+                                      mode=None)
         p_derived = op128.price_config(ba128, cfg128, facts, issued=True)
         p_wide = op128.price_config(ba128, wide128, facts, issued=True)
         assert p_derived is not None and p_wide is not None and p_derived < p_wide, (p_derived, p_wide)
@@ -539,17 +542,60 @@ def test_sm80_full_forward_prices_turns_and_warps_to_pick_two_resident_64x64():
         op64, args64 = attention_mosaic._forward_call(q64, k64, k64, spans, None, scale=None, natural=False)
         ba64 = op64.bind(*args64, residuals=template.Kept.NONE, interpret=False)
         cfg64 = op64.derived(ba64, sm80)
-        assert cfg64 is not None and not cfg64.narrow and op64.resident(ba64, cfg64, sm80) >= 2, cfg64
+        assert cfg64 is not None and not cfg64.narrow, cfg64
+        assert op64.resident(ba64, cfg64, sm80) * cfg64.consumers >= 2, cfg64
+
+        q256 = jax.ShapeDtypeStruct((1, 4096, 16, 256), jnp.bfloat16)
+        k256 = jax.ShapeDtypeStruct((1, 4096, 4, 256), jnp.bfloat16)
+        for causal in (True, False):
+            sp = template.spans(4096, 4096, 1, causal=causal)
+            op256, args256 = attention_mosaic._forward_call(q256, k256, k256, sp, None, scale=None,
+                                                            natural=False)
+            for kept in (template.Kept.NONE, template.Kept.SPLIT):
+                ba256 = op256.bind(*args256, residuals=kept, interpret=False)
+                cfg256 = op256.derived(ba256, sm80)
+                assert cfg256 is not None and (cfg256.block_q, cfg256.block_k) == (64, 64), (
+                    causal, kept, cfg256)
+                assert cfg256.consumers == 2 and cfg256.stages == 1 and not cfg256.narrow, (
+                    causal, kept, cfg256)
+                assert op256.resident(ba256, cfg256, sm80) * cfg256.consumers >= 2, (causal, kept, cfg256)
+
+
+@INTERPRETS
+def test_sm80_two_consumer_shared_forward_matches_single_consumer():
+    """An A100 two-consumer shared-KV `64x64 s1` `d256` causal forward (inference and `Kept.SPLIT`
+    chunked split-sums training, where consumer 0 and consumer 1 reach different causal diagonals) produces
+    bit-identical outputs and residuals to the single-consumer `64x64 s2` launch."""
+    kq, kk, kv = jax.random.split(jax.random.PRNGKey(19), 3)
+    q = (jax.random.normal(kq, (1, 128, 2, 256)) * 0.2).astype(jnp.bfloat16)
+    k = (jax.random.normal(kk, (1, 128, 1, 256)) * 0.2).astype(jnp.bfloat16)
+    v = (jax.random.normal(kv, (1, 128, 1, 256)) * 0.2).astype(jnp.bfloat16)
+    spans = template.spans(128, 128, 1, causal=True)
+    one = attention_mosaic.Tiles(64, 64, 2, 1, family="mma.sync")
+    two = attention_mosaic.Tiles(64, 64, 1, 2, family="mma.sync")
+    with generation.assumed("sm80", interpreted=True):
+        with _pinned(one):
+            out1 = attention_mosaic.forward(q, k, v, spans, interpret=True)
+            res1 = attention_mosaic.forward(q, k, v, spans, residuals=template.Kept.SPLIT, interpret=True)
+        with _pinned(two):
+            out2 = attention_mosaic.forward(q, k, v, spans, interpret=True)
+            res2 = attention_mosaic.forward(q, k, v, spans, residuals=template.Kept.SPLIT, interpret=True)
+    np.testing.assert_array_equal(out2, out1)
+    np.testing.assert_array_equal(res2[0], res1[0])
+    np.testing.assert_array_equal(res2[1], res1[1])
+    np.testing.assert_array_equal(res2[2], res1[2])
+    np.testing.assert_array_equal(res2[4].others, res1[4].others)
 
 
 def test_sm120_backward_prices_measured_reduction_rates_to_derive_fused_d64():
-    """Consumer Blackwell (`sm120`) states measured global/whole/pair/TMA reduction rates, so `d64` and
-    `S4096 d128` causal/full backwards price fused launches with zero unpriced work and derive
-    `fused=True`."""
+    """Consumer Blackwell (`sm120`) states measured global/whole/pair/TMA reduction rates and searches
+    `fewer_rows` on consumer-fed fused launches (`one_launch`), so `d64`, `S4096 d128`, and `S4096 d256`
+    causal/full backwards price single-launch (`columns == 1`) fused schedules with zero unpriced work
+    (`d128`/`d256` two-consumer `mma.sync.fed`, `d256` `shared_keys=True`)."""
     with generation.assumed("sm120"):
         sm120 = generation.gpu_target()
         facts = attention_mosaic._priced(sm120)
-        for width in (64, 128):
+        for width in (64, 128, 256):
             q = jax.ShapeDtypeStruct((1, 4096, 32, width), jnp.bfloat16)
             k = jax.ShapeDtypeStruct((1, 4096, 8, width), jnp.bfloat16)
             res = jax.tree.map(lambda a: jax.ShapeDtypeStruct(a.shape, a.dtype), _residuals(q.shape))
@@ -559,7 +605,9 @@ def test_sm120_backward_prices_measured_reduction_rates_to_derive_fused_d64():
                     q, k, k, sp, None, q, res, scale=None, natural=False, accurate=False)
                 ba = op.bind(*args, interpret=False)
                 cfg = op.derived(ba, sm120)
-                assert cfg is not None and cfg.fused, (width, causal, cfg)
+                assert cfg is not None and cfg.fused and cfg.columns == 1, (width, causal, cfg)
+                if width == 256:
+                    assert cfg.consumers == 2 and cfg.shared_keys, (width, causal, cfg)
                 priced = op.price_config(ba, cfg, facts)
                 assert priced is not None and not priced[0], (width, causal, cfg, priced)
 

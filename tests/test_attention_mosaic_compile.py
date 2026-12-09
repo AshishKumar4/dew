@@ -1841,3 +1841,35 @@ def test_blackwell_ultra_forward_and_natural_rewalk_compile_spill_free():
     for run in runs(found):
         binaries = run.get("binaries", ())
         assert binaries and all(item.get("spilled") == 0 for item in binaries), (run["build"], binaries)
+
+
+@COMPILES_ON_CPU
+def test_sm120_d256_and_d128_two_consumer_fused_backward_compile_spill_free():
+    """On consumer Blackwell (`sm120`, 99 KiB SMEM), `one_launch` searches `fewer_rows` on consumer-fed fused
+    layouts so `d128` derives a 2-consumer fused backward and `d256` derives a single-launch (`columns=1`)
+    2-consumer `shared_keys=True` fused backward instead of 4-launch `columns=2`, both compiling spill-free
+    on `sm120` `ptxas`."""
+    from kernel_compile import compile_mosaic_kernels, mosaic_failures, runs
+
+    with generation.assumed("sm120"):
+        target = generation.gpu_target()
+        spans = template.spans(4096, 4096, 1, causal=True)
+        cases = []
+        for width in (128, 256):
+            q = jax.ShapeDtypeStruct((1, 4096, 16, width), jnp.bfloat16)
+            k = jax.ShapeDtypeStruct((1, 4096, 4, width), jnp.bfloat16)
+            shapes = jax.tree.map(lambda a: jax.ShapeDtypeStruct(a.shape, a.dtype), _residuals(q.shape))
+            op, args = attention_mosaic._backward_call(
+                q, k, k, spans, None, q, residuals=shapes, scale=None,
+                natural=attention_mosaic.NATURAL, accurate=False)
+            ba = op.bind(*args, interpret=False)
+            cfg = op.derived(ba, target)
+            assert cfg is not None and cfg.fused and cfg.columns == 1 and cfg.consumers == 2, (width, cfg)
+            if width == 256:
+                assert cfg.shared_keys, cfg
+            cases.append(_fast_backward_compile_case(f"sm120-fused-d{width}", q, k, spans, shapes, cfg))
+        found = compile_mosaic_kernels(cases, "sm120")
+    assert not mosaic_failures(found), "\n".join(mosaic_failures(found))
+    for run in runs(found):
+        binaries = run.get("binaries", ())
+        assert binaries and all(item.get("spilled") == 0 for item in binaries), (run["build"], binaries)

@@ -305,9 +305,11 @@ def _forward_allocations(family: mosaic.Family, tiles: Tiles, width: int, value_
     stage = None
     if residuals:
         # Stage split sums a chunk of their columns at a time where the family's stores take chunks
-        # (`Family.stores_chunks`, `stores.staged_columns`, CUTLASS's sub-tiled epilogue): a wide
-        # training program on two consumers fits within shared memory without a whole-width fp32 stage.
-        chunk = stores.staged_columns(value_width, (jnp.float32,)) if family.stores_chunks else value_width
+        # (`Family.stores_chunks`, `stores.staged_columns`, CUTLASS's sub-tiled epilogue), or in 128-column
+        # halves on wide register-stored heads so two-consumer cp.async training fits SMEM beside Q.
+        chunk = (stores.staged_columns(value_width, (jnp.float32,)) if family.stores_chunks
+                 else min(value_width, 128) if family.stores_through_registers and value_width % 128 == 0
+                 else value_width)
         stage = family.staged_memory((consumers, block_q, chunk), jnp.float32)
     elif not peaks and not _stores_through_query(family, width, value_width, dtype, out_dtype):
         out_dt = out_dtype or dtype
@@ -1650,7 +1652,14 @@ def _store_consumer(program: _Program, hooked: _Hooked, place: tuple, spec: alge
     if training:
         def split_sums(stage):
             others = stored().residuals.others
-            family.stored((_kept_rows(family, keep, state.acc, others),), (others,), smem=stage)
+            if stage is not None and not family.stores_chunks and stage.shape[-1] < others.shape[-1]:
+                chunk = stage.shape[-1]
+                for col in range(0, others.shape[-1], chunk):
+                    view = others.at[:, pl.ds(col, chunk)]
+                    family.stored((_kept_rows(family, keep, state.acc[:, col:col + chunk], view),),
+                                  (view,), smem=stage)
+            else:
+                family.stored((_kept_rows(family, keep, state.acc, others),), (others,), smem=stage)
 
         out_stage(split_sums)
     _status_stored(family, spec, state, stored().status, row_smem, place[2])
