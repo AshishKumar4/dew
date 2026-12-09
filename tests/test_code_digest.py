@@ -672,3 +672,147 @@ def test_an_installs_distributions_are_read_from_its_record_until_it_changes(tmp
     for finder in ("declared", "hidden", "proxied", "class", "shadowed", "borrowed"):
         assert read(finder) == third, finder
     assert len(list(records.iterdir())) == kept
+
+
+SEEDED = """
+import ast, json, sys
+from pathlib import Path
+from dew import _code
+
+parsed = []
+opened = set()
+_orig_parse = ast.parse
+
+
+def spy_parse(source, filename="<unknown>", *args, **kwargs):
+    parsed.append(str(filename))
+    return _orig_parse(source, filename, *args, **kwargs)
+
+
+ast.parse = spy_parse
+source_root = str(_code.SOURCE)
+
+
+def heard(event, arguments):
+    named = arguments[0] if arguments and isinstance(arguments[0], str) else None
+    if named is not None and named.startswith(source_root) and event == "open" and named.endswith(".py"):
+        opened.add(str(Path(named).relative_to(source_root)))
+
+
+sys.addaudithook(heard)
+root = sys.argv[1]
+digest = _code.code_digest(root)
+modules = sorted(_code._snapshot()[name] for name in _code.closure(root)[0])
+print(json.dumps({"digest": digest, "parsed": sorted(parsed), "opened": sorted(opened),
+                  "closure": modules}))
+"""
+
+
+def test_an_edited_closure_reuses_unchanged_modules_and_rewalks_what_changed(tmp_path):
+    """When one module in a kept closure changes, or a second root shares the same `DEW_CODE_DIR`,
+    `dew._code.code_digest` lazily reuses every unchanged module's cached summary from the kept record
+    without re-parsing it or opening files outside the active closure; editing a module, editing a lazy
+    package's `_EXPORTS` table, or turning a regular `.py` module into a package invalidates the affected
+    modules and updates the closure and digest (including modules with non-ASCII docstrings and `if
+    TYPE_CHECKING:` guards)."""
+    tree = tmp_path / "src"
+    for name in ("dew", "_dew_torch"):
+        shutil.copytree(REPO_ROOT / "src" / name, tree / name, ignore=shutil.ignore_patterns("__pycache__"))
+    pkg = tree / "dew"
+    (pkg / "_seed_pkg").mkdir()
+    (pkg / "_seed_pkg" / "__init__.py").write_text(
+        'from dew._exports import lookup\n'
+        '_EXPORTS = {"thing": "dew._seed_target_a"}\n'
+        '__getattr__ = lookup(__name__, _EXPORTS)\n'
+    )
+    (pkg / "_seed_target_a.py").write_text('"""Target A — ×."""\nA = 1\n')
+    (pkg / "_seed_target_b.py").write_text('"""Target B — ×."""\nB = 2\n')
+    (pkg / "_seed_leaf.py").write_text('"""Leaf — ×."""\nVALUE = 1\n')
+    (pkg / "_seed_mid.py").write_text(
+        '"""Mid — ×."""\n'
+        'from typing import TYPE_CHECKING\n'
+        'from dew import _seed_leaf\n'
+        'if TYPE_CHECKING:\n'
+        '    from dew import _seed_target_b\n'
+        'def read():\n'
+        '    return _seed_leaf.sub\n'
+    )
+    (pkg / "_seed_root.py").write_text(
+        '"""Root — ×."""\n'
+        'from dew import _seed_mid\n'
+        'from dew._seed_pkg import thing\n'
+    )
+    shared = {"DEW_CODE_DIR": str(tmp_path / "shared")}
+
+    def run(root: str) -> dict:
+        return fresh(SEEDED, root, source=tree, platforms="cpu", cache_dir=tmp_path / "xla",
+                     variables=shared)
+
+    first = run("dew._seed_root")
+    assert "dew/_seed_target_a.py" in first["closure"]
+    assert "dew/_seed_target_b.py" not in first["closure"]
+
+    # 1. Editing one leaf re-parses only that leaf and reuses every unchanged module.
+    (pkg / "_seed_leaf.py").write_text('"""Leaf — ×."""\nVALUE = 2\n')
+    leaf_edit = run("dew._seed_root")
+    assert leaf_edit["digest"] != first["digest"]
+    assert leaf_edit["parsed"] == ["dew/_seed_leaf.py"], leaf_edit["parsed"]
+
+    # 2. Editing a lazy package's `_EXPORTS` invalidates its consumer and pulls the new target.
+    (pkg / "_seed_pkg" / "__init__.py").write_text(
+        'from dew._exports import lookup\n'
+        '_EXPORTS = {"thing": "dew._seed_target_b"}\n'
+        '__getattr__ = lookup(__name__, _EXPORTS)\n'
+    )
+    table_edit = run("dew._seed_root")
+    assert table_edit["digest"] != leaf_edit["digest"]
+    assert "dew/_seed_target_b.py" in table_edit["closure"]
+    assert "dew/_seed_target_a.py" not in table_edit["closure"]
+    assert "dew/_seed_leaf.py" not in table_edit["parsed"]
+    assert "dew/_seed_mid.py" not in table_edit["parsed"]
+
+    # 3. Another root sharing `DEW_CODE_DIR` reuses cached summaries with 0 parses and opens nothing outside.
+    mid = run("dew._seed_mid")
+    assert mid["parsed"] == [], mid["parsed"]
+    assert "dew/_seed_root.py" not in mid["opened"]
+    assert "dew/_seed_target_b.py" not in mid["opened"]
+    assert set(mid["opened"]) - {"dew/_imports.py"} <= set(mid["closure"])
+
+    # 4. Converting a regular `.py` module into a package re-walks its importer and discovers submodules.
+    (pkg / "_seed_leaf.py").unlink()
+    (pkg / "_seed_leaf").mkdir()
+    (pkg / "_seed_leaf" / "__init__.py").write_text('"""Leaf package."""\n')
+    (pkg / "_seed_leaf" / "sub.py").write_text('VALUE = 3\n')
+    as_pkg = run("dew._seed_mid")
+    assert as_pkg["digest"] != mid["digest"]
+    assert "dew/_seed_leaf/sub.py" in as_pkg["closure"]
+
+    # 5. A non-UTF-8 coding cookie (UTF-7, LF or bare CR line 2) hiding `__import__` is never skipped.
+    (pkg / "_seed_utf7.py").write_bytes(
+        b'# -*- coding: utf-7 -*-\n'
+        b'+AF8AXw-import+AF8AXw-("dew._seed_target_a")\n'
+    )
+    utf7 = run("dew._seed_utf7")
+    assert "dew/_seed_target_a.py" in utf7["closure"], utf7["closure"]
+    (pkg / "_seed_utf7_cr.py").write_bytes(
+        b'\r# -*- coding: utf-7 -*-\r'
+        b'+AF8AXw-import+AF8AXw-("dew._seed_target_a")\r'
+    )
+    utf7_cr = run("dew._seed_utf7_cr")
+    assert "dew/_seed_target_a.py" in utf7_cr["closure"], utf7_cr["closure"]
+
+    # 6. A `.py` file with a sibling child directory (`__path__` shim) still resolves its child module.
+    (pkg / "_seed_shim.py").write_text('__path__ = ["_seed_shim"]\n')
+    (pkg / "_seed_shim").mkdir()
+    (pkg / "_seed_shim" / "child.py").write_text("CHILD = 1\n")
+    (pkg / "_seed_shim_user.py").write_text(
+        "from dew import _seed_shim\n"
+        "def read():\n"
+        "    return _seed_shim.child\n"
+    )
+    shim_before = run("dew._seed_shim_user")
+    assert "dew/_seed_shim/child.py" in shim_before["closure"], shim_before["closure"]
+    (pkg / "_seed_shim" / "child.py").write_text("CHILD = 2\n")
+    shim_after = run("dew._seed_shim_user")
+    assert shim_after["digest"] != shim_before["digest"]
+
