@@ -1276,6 +1276,6 @@ def test_meanflow_step_differentiates_through_template_attention_jvp():
         )(variables["params"])
 
     assert_as_exact(
-        attending("template")(stepped), attending("xla")(stepped), draw,
+        attending("template")(jax.jit(stepped)), attending("xla")(jax.jit(stepped)), draw,
         "MeanFlow step on template", seeds=FEWEST_SEEDS,
         truth_fn=under_kernels(attention="xla", grouped_matmul="xla")(float64_replay(stepped, compiled=True)))

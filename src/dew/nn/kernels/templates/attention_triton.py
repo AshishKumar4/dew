@@ -547,19 +547,17 @@ class TritonForward(AttentionLaunch, Template[Tiles]):
         return Staging(elements * size + extra, whole)
 
     def registers(self, ba: tokamax.BoundArguments, config: Tiles) -> int:
-        """The fp32 words a thread holds live across the walk, the program's spread over its threads: the
-        block's weighted values `[block_q, Dv]` and a tile's logits `[block_q, block_k]`, in a compensated
-        walk what the values' sums dropped beside them (`algebra.Partial.low`, fp32 values'), in a
-        training walk the anchor's value row, `[block_q, Dv]` (`algebra.training_step`). It proposes: the
-        GPU's assembler judges each config it derives (`tuning`'s `_certified`), so an fp32 call's products'
-        operands, which it does not count, step a wide call past its spilling tiles."""
-        rows, value = config.block_q, ba.arguments["value"]
+        """Live fp32 words a thread holds across the walk: weighted values `[block_q, Dv]` (doubled when
+        compensated), logits `[block_q, block_k]`, resident fp32 query tile `[block_q, D]` on fp32 calls,
+        split-sum anchor row, and scaled-walk small weights/sums."""
+        rows, query, value = config.block_q, ba.arguments["query"], ba.arguments["value"]
         sums = 2 if algebra.compensates(value.dtype) else 1
         words = sums * rows * value.shape[-1] + rows * config.block_k
+        if jnp.dtype(query.dtype) == jnp.float32:
+            words += rows * query.shape[-1]
         if _kept(ba.arguments.get("residuals")) is Kept.SPLIT:
             words += rows * value.shape[-1]
         if self._scaled(ba):
-            # A scaled walk's small weights fp32 and their products' sums (`algebra.at_scale`).
             words += rows * config.block_k + rows * value.shape[-1]
         return words // (32 * config.warps)
 
@@ -592,11 +590,8 @@ def _param_staged(kind: Kind, rows: int, keys: int, stages: int, *, tensor_memor
 
 
 def _kept(residuals: bool | Kept | None) -> Kept:
-    """What a forward keeps (`Kept`), a bound `residuals` as `forward` takes it: True the training walk's
-    split sums, False or None nothing."""
-    if isinstance(residuals, Kept):
-        return residuals
-    return Kept.SPLIT if residuals else Kept.NONE
+    """What a forward keeps (`Kept`): True the training walk's split sums, False or None nothing."""
+    return residuals if isinstance(residuals, Kept) else (Kept.SPLIT if residuals else Kept.NONE)
 
 
 def _derived[T: (Tiles, BackwardTiles)](launch: Template[T], ba: tokamax.BoundArguments,
@@ -618,10 +613,9 @@ def _derived[T: (Tiles, BackwardTiles)](launch: Template[T], ba: tokamax.BoundAr
         legal = [config for rows in (extent for extent in EXTENTS if held % extent == 0)
                  for config in (tiles(rows, walk, warps) for walk in EXTENTS if walked % walk == 0)
                  if launch.takes(ba, config, target)]
-        if legal and fp32:
-            return next((config for config in legal if _resident(launch, ba, config, target) >= 2), legal[0])
         if legal:
-            return legal[0]
+            return (next((c for c in legal if _resident(launch, ba, c, target) >= 2), legal[0])
+                    if fp32 else legal[0])
     return None
 
 
@@ -1035,12 +1029,15 @@ class TritonBackward(AttentionLaunch, Template[BackwardTiles]):
                    _dkv_staging(ba, config, target, self.score_kinds).bytes)
 
     def registers(self, ba: tokamax.BoundArguments, config: BackwardTiles) -> int:
-        """The larger of the two launches' live fp32 words a thread across the walk: gradient accumulators
-        and three `block_q` by `block_k` score/weight/cotangent tiles."""
-        width, value_width = ba.arguments["query"].shape[-1], ba.arguments["value"].shape[-1]
+        """The larger of the two launches' live fp32 words a thread across the walk: gradient accumulators,
+        three score/weight/cotangent tiles, and resident fp32 operands (`q`/`dO` in dQ, `k`/`v` in dKV)."""
+        query, value = ba.arguments["query"], ba.arguments["value"]
+        width, value_width = query.shape[-1], value.shape[-1]
         tile = 3 * config.block_q * config.block_k
-        return max((config.block_q * width + tile) // (32 * config.dq_warps),
-                   (config.block_k * (width + value_width) + tile) // (32 * config.dkv_warps))
+        fp32 = jnp.dtype(query.dtype) == jnp.float32
+        dq_words = config.block_q * (width + (width + value_width if fp32 else 0)) + tile
+        dkv_words = config.block_k * (width + value_width) * (2 if fp32 else 1) + tile
+        return max(dq_words // (32 * config.dq_warps), dkv_words // (32 * config.dkv_warps))
 
     def eligible(self, ba: tokamax.BoundArguments, target: targets.GpuTarget) -> bool:
         return _eligible(ba, target)

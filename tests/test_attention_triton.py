@@ -1489,3 +1489,35 @@ def test_triton_forward_settles_interior_and_overflow_midpoints(interpret):
         ref = template.reference(zeros, zeros, zeros, spans, hooks)
         np.testing.assert_array_equal(np.asarray(got), np.asarray(ref))
         assert float(np.asarray(got, np.float32)[0, 0, 0, 0]) == float(expected), (dtype, got)
+
+
+def test_fp32_triton_register_model_counts_resident_operand_tiles():
+    """`TritonForward.registers` and `TritonBackward.registers` count live fp32 resident operand tiles
+    (`query` in forward, `q`/`dO` in dQ, `k`/`v` in dKV), pruning spilling 4-warp fp32 tiles before
+    compilation while keeping fitting fp32 tiles legal and leaving bf16 register counts unchanged."""
+    import tokamax
+
+    sm90 = targets.TARGETS["sm90"]
+    for width, scaled, spilling, fitting in (
+            (64, False, attention_triton.Tiles(128, 64, 4, 2), attention_triton.Tiles(64, 64, 4, 2)),
+            (256, True, attention_triton.Tiles(32, 32, 4, 2), attention_triton.Tiles(16, 32, 4, 2)),
+            (512, True, attention_triton.Tiles(16, 16, 4, 2), attention_triton.Tiles(16, 16, 8, 2))):
+        shape = jax.ShapeDtypeStruct((1, 512, 4, width), jnp.float32)
+        op = attention_triton.TritonForward(scaled=scaled)
+        ba = tokamax.BoundArguments(op, {"query": shape, "value": shape, "residuals": template.Kept.NONE})
+        assert not op.proposes(ba, spilling, sm90), (width, scaled, op.registers(ba, spilling))
+        assert op.proposes(ba, fitting, sm90), (width, scaled, op.registers(ba, fitting))
+
+    bwd = attention_triton.TritonBackward()
+    fp32_128 = jax.ShapeDtypeStruct((1, 512, 4, 128), jnp.float32)
+    ba_bwd = tokamax.BoundArguments(bwd, {"query": fp32_128, "value": fp32_128})
+    assert not bwd.proposes(ba_bwd, attention_triton.BackwardTiles(64, 64, 4, 2, 4, 2), sm90)
+    assert bwd.proposes(ba_bwd, attention_triton.BackwardTiles(32, 32, 4, 2, 4, 2), sm90)
+
+    bf16_128 = jax.ShapeDtypeStruct((1, 512, 4, 128), jnp.bfloat16)
+    fwd = attention_triton.TritonForward()
+    ba_bf16 = tokamax.BoundArguments(fwd, {"query": bf16_128, "value": bf16_128,
+                                           "residuals": template.Kept.NONE})
+    assert fwd.registers(ba_bf16, attention_triton.Tiles(128, 64, 4, 2)) == 192
+    assert bwd.registers(tokamax.BoundArguments(bwd, {"query": bf16_128, "value": bf16_128}),
+                         attention_triton.BackwardTiles(64, 64, 4, 2, 4, 2)) == 224

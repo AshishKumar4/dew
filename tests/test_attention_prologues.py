@@ -347,8 +347,8 @@ def test_the_certify_form_takes_its_prologues_as_the_forward_does_interpreted(dt
         with pytest.raises(NotImplementedError):
             ours(*draw(0))
         return
-    assert_as_exact(ours, jax.jit(reference), draw, f"certified {side} prologue {jnp.dtype(dtype).name}",
-                    seeds=SEEDS)
+    assert_as_exact(jax.jit(ours), jax.jit(reference), draw,
+                    f"certified {side} prologue {jnp.dtype(dtype).name}", seeds=SEEDS)
 
 
 def angled(x, positions, weight, cos, sin):
