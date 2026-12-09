@@ -1,37 +1,21 @@
-"""A decode step's attention over a row's own keys, as a Pallas kernel for CUDA.
+"""A decode step's attention over a paged cache, as a Pallas kernel for CUDA (`attend_paged`), and the
+decode selectors' shared requirements (`FAST_FORM`, `PRODUCTS`, `CUDA`, `IndexedKernel`).
 
-A serving step decodes every slot of its cache. jax.nn's xla attention, and
-the folded form that reads the cache in its own layout
-(`dew.nn.decode_geometry.folded_attention`), compute every row over the cache's
-whole capacity, idle rows and the slots past a row's length included.
-Each program here takes one row, one key head and one of the slices its keys
-are cut into (`Split`), and reads only the blocks of the row's span of
-keys, from its first (a sliding window's, where the layer has one) to its
-length, with an online softmax over them: flash decoding. A windowed layer's
-decode had built a mask instead and run jax.nn's xla attention, which
-transposed the whole cache at every step. One slice a row
-writes the output itself; more write each slice's fp32 sums, its running
-maximum and its softmax's total, which XLA combines (`decode_launch._combined`). A decode
-step of a few rows over a long context launches rows x heads programs, two
-for one row of grouped-query attention on a GPU of 108 or 132 multiprocessors;
-slices fill the GPU, as many as its multiprocessors hold (`decode_launch._heuristic`).
-Its body is whole-block arithmetic and dots, so a Mosaic GPU port takes it
-as is.
+A program takes one row and one key head with the query heads that share it, and one of the slices its
+keys are cut into (`Split`), and reads only the pages of the row's span of keys through its page table,
+from its first (a sliding window's, where the layer has one) to its length, with an online softmax over
+them: flash decoding. One slice a row writes the output itself; more write each slice's fp32 sums, its
+running maximum and its softmax's total, which XLA combines (`decode_launch._combined`); slices fill the
+GPU, as many as its multiprocessors hold (`decode_launch._heuristic`). A contiguous cache's decode step is
+the attention template's (`templates.attention_decode`).
 
-The arithmetic is jax.nn's but for the order of its sums: fp32 logits of
-the operands, the scale after, an fp32 softmax, its probabilities in the
-value's dtype for the value product, which accumulates in fp32 and is
-normalized at the end rather than before the product, the slices' sums
-combined in fp32 before it. Both products name
-the highest precision, so fp32 operands multiply in IEEE fp32 whatever the
-default precision, where Triton's default is one TF32 product.
-
-`attend_paged` is the same kernel over a paged cache: a program takes one
-row and one key head with the query heads that share it, and reads the row's
-pages through its page table. JAX's GPU paged kernel
-(`jax.experimental.pallas.ops.gpu.paged_attention`) stores its unnormalized
-sums and its split partials in the query's dtype and divides by a bf16
-denominator, three roundings where this has one.
+The arithmetic is jax.nn's but for the order of its sums: fp32 logits of the operands, the scale after, an
+fp32 softmax, its probabilities in the value's dtype for the value product, which accumulates in fp32 and
+is normalized at the end rather than before the product, the slices' sums combined in fp32 before it. Both
+products name the highest precision, so fp32 operands multiply in IEEE fp32 whatever the default precision,
+where Triton's default is one TF32 product. JAX's GPU paged kernel
+(`jax.experimental.pallas.ops.gpu.paged_attention`) stores its unnormalized sums and its split partials in
+the query's dtype and divides by a bf16 denominator, three roundings where this has one.
 
 A row reads at least one key: an idle slot reads its first.
 """
@@ -44,7 +28,6 @@ import jax
 import jax.numpy as jnp
 
 from dew import _facts
-from dew.nn.decode_geometry import grouped_query
 from dew.nn.precision import FP32_PRODUCTS
 from dew.nn.precision_values import precision_names
 
@@ -56,7 +39,7 @@ if TYPE_CHECKING:
     from dew.nn.kv_cache import PagedCase
 
 BLOCK = 32
-"""The keys a cache holds whole blocks of, and a page at most (`SUPPORTS`, `PAGED_GEOMETRY`): the least a step
+"""The keys a cache holds whole blocks of, and a page at most (`PAGED_GEOMETRY`): the least a step
 of the loop reads (`step_keys`)."""
 KEY_STEP_BYTES = 8192
 """The bytes of keys a step of the loop reads, outside a compensated walk (`step_keys`): 32 keys at width
@@ -64,14 +47,11 @@ KEY_STEP_BYTES = 8192
 QUERIES = 16
 """Query positions a program holds: the fewest a tensor-core dot takes."""
 WARPS = 4
-DTYPES = (jnp.float32, jnp.bfloat16, jnp.float16)
-"""The dtypes it attends in: its products' own precision, accumulated in fp32."""
 
 
-def step_keys(dtype, width: int, keys: int | None = None) -> int:
+def step_keys(dtype, width: int) -> int:
     """The keys a step of the loop reads over values of `dtype` and keys `width` wide: those whose tile holds
-    `KEY_STEP_BYTES`, at least `BLOCK`, and over a dense cache of `keys` the most of them, in whole `BLOCK`s,
-    that divide it, so no step reads past it; or one chain of a compensated walk's (`algebra.CHUNK`, fp32's,
+    `KEY_STEP_BYTES`, at least `BLOCK`; or one chain of a compensated walk's (`algebra.CHUNK`, fp32's,
     `algebra.compensates`), whose step then sums its product whole, where a step of `BLOCK` keys would split
     its value tile in registers, a layout change through shared memory (116736 bytes at 256-wide fp32 heads,
     past an sm120 block's 101376)."""
@@ -79,10 +59,7 @@ def step_keys(dtype, width: int, keys: int | None = None) -> int:
 
     if algebra.compensates(dtype):
         return algebra.CHUNK
-    most = max(BLOCK, KEY_STEP_BYTES // (width * jnp.dtype(dtype).itemsize))
-    if keys is None:
-        return most
-    return next(step for step in range(most, BLOCK - 1, -BLOCK) if keys % step == 0)
+    return max(BLOCK, KEY_STEP_BYTES // (width * jnp.dtype(dtype).itemsize))
 
 MAX_SPLITS = 32
 """The most slices a launch cuts a row's keys into (`Split`), held to the float64 gate on the GPU."""
@@ -159,70 +136,11 @@ class IndexedKernel[C](Kernel[C]):
             yield reason
 
 
-SUPPORTS = (
-    CUDA,
-    _Need('queries', lambda case: case.heads % case.kv_heads == 0
-          and case.queries * (case.heads // case.kv_heads) <= QUERIES,
-          lambda case: f"the call's {case.queries} query positions of {case.heads} query heads over "
-                       f"{case.kv_heads} key heads are past the {QUERIES} rows a program holds",
-          row=INHERENT),
-    _Need('width', lambda case: _widths(case.head_dim),
-          lambda case: f"the heads are {case.head_dim} wide, not a power of two from 16 to 256",
-          row='roadmap: decode kernel widths'),
-    _Need('capacity', lambda case: case.keys % BLOCK == 0,
-          lambda case: f"the cache holds {case.keys} keys, not whole blocks of {BLOCK}",
-          row='roadmap: decode kernel capacities'),
-    _Need('dtype', lambda case: case.dtype == case.key_dtype and case.dtype in DTYPES,
-          lambda case: f"the queries are {case.dtype} over {case.key_dtype} keys; the kernel takes one of "
-                       "fp32, bf16 and fp16 on both, float64 going to the reference path", row=INHERENT),
-    _Need('arithmetic', lambda case: not case.arithmetic,
-          "the call asks for arithmetic only the reference path computes", row=INHERENT),
-    PRODUCTS,
-)
-"""The decode kernel's requirements of a call the decode selector serves (`dew.nn.attention_kernels.DECODE`,
-over an `AttentionCase`): a GPU Dew's Triton kernels run on, at most `QUERIES` positions, a
-power-of-two width from 16 to 256, a capacity of whole blocks, one of its dtypes on both sides and the
-run's declared products (`PRODUCTS`)."""
-
-
 def _spans(lengths: jax.Array, starts: jax.Array | None) -> jax.Array:
     """Each row's first key and its length, `[rows, 2]` int32."""
     lengths = jnp.asarray(lengths, jnp.int32)
     starts = jnp.zeros_like(lengths) if starts is None else jnp.asarray(starts, jnp.int32)
     return jnp.stack([starts, lengths], axis=1)
-
-
-def attend(query: jax.Array, key: jax.Array, value: jax.Array, lengths: jax.Array, starts=None, *,
-           softcap: float | None = None, sinks: jax.Array | None = None, natural: bool | None = None,
-           interpret: bool = False) -> jax.Array:
-    """Attention of `query` `[B, T, N, D]` over the keys from `starts` `[B]`
-    (0 where None) to `lengths` `[B]` of `key` and `value` `[B, S, K, D]`, a
-    query head reading the key head it shares with `N // K` others, `[B, T, N,
-    D]` out, `interpret` running it on the CPU. A row reads only the blocks its
-    keys fill, so a window over a long cache costs the window. Each row's start
-    is below its length. A key head's query heads are its query positions, so
-    the call's positions times its group are at most `QUERIES`. A `softcap`
-    bounds the scaled logits (`softcap · tanh(logit / softcap)`, Gemma 2's);
-    `sinks` `[N]` put one value-free logit a head in each row's softmax;
-    `natural` keeps the logits natural (`algebra.Forward.base2`; None: for fp32
-    operands alone, `decode_launch._spec`). Its Pallas call has no derivative:
-    `dew.nn.attention` differentiates it as the attention it stands in for. A
-    cache of no keys gives the empty result (`_empty`), no launch."""
-    if key.shape[1] == 0:
-        return _empty(query, value)
-    sunk = None if sinks is None else _row_sinks(sinks, key.shape[2], query.shape[1])
-
-    def launched(grouped, key, value):
-        from dew.nn.kernels import decode_launch
-
-        # A key head's query heads as its query positions, `t * group + g` for head `k * group + g`.
-        rows = grouped.shape[1]
-        padded = jnp.pad(grouped, ((0, 0), (0, QUERIES - rows), (0, 0), (0, 0)))
-        out = decode_launch.DECODE(padded, key, value, _spans(lengths, starts), sunk, interpret=interpret,
-                                   softcap=softcap, natural=natural)
-        return out[:, :rows]
-
-    return grouped_query(launched, query, key, value)
 
 
 def _empty(query: jax.Array, value: jax.Array) -> jax.Array:
@@ -232,11 +150,10 @@ def _empty(query: jax.Array, value: jax.Array) -> jax.Array:
     return jnp.zeros((*query.shape[:-1], value.shape[-1]), query.dtype)
 
 
-def _row_sinks(sinks: jax.Array, kv_heads: int, positions: int) -> jax.Array:
-    """Each key head's query rows' sinks `[kv_heads, QUERIES]` from the query heads' `sinks` `[N]`: row
-    `t * group + g` of key head `k` is query head `k * group + g`'s, a row past the call's -inf, which
-    no softmax counts."""
-    rows = jnp.tile(sinks.astype(jnp.float32).reshape(kv_heads, -1), (1, positions))
+def _row_sinks(sinks: jax.Array, kv_heads: int) -> jax.Array:
+    """Each key head's query rows' sinks `[kv_heads, QUERIES]` from the query heads' `sinks` `[N]`: row `g`
+    of key head `k` is query head `k * group + g`'s, a row past the call's -inf, which no softmax counts."""
+    rows = sinks.astype(jnp.float32).reshape(kv_heads, -1)
     return jnp.pad(rows, ((0, 0), (0, QUERIES - rows.shape[1])), constant_values=-jnp.inf)
 
 
@@ -253,17 +170,14 @@ selector's GPU kernel declares (`dew.nn.kv_cache.TRITON_PAGED_SUPPORTS`)."""
 
 def attend_paged(query: jax.Array, key_pages: jax.Array, value_pages: jax.Array, table: jax.Array,
                  lengths: jax.Array, starts=None, *, softcap: float | None = None,
-                 sinks: jax.Array | None = None, natural: bool | None = None,
-                 interpret: bool = False) -> jax.Array:
+                 sinks: jax.Array | None = None, interpret: bool = False) -> jax.Array:
     """Attention of one query a row `[rows, heads, D]` over the keys from
     `starts` `[rows]` (0 where None) to `lengths` `[rows]` of that row's pages,
     `table` `[rows, per_row]` naming them in the `[kv_heads, pages, page_size,
     D]` pools; a query head reads the key head it shares with `heads //
     kv_heads` others; a `softcap` bounds the scaled logits and `sinks` `[heads]`
-    join each row's softmax and `natural` keeps the logits natural as `attend`'s.
-    `[rows, heads, D]` out, `interpret`
-    running it on the CPU. A table of no pages gives the empty result
-    (`_empty`), no launch."""
+    join each row's softmax. `[rows, heads, D]` out, `interpret` running it on the
+    CPU. A table of no pages gives the empty result (`_empty`), no launch."""
     if table.shape[1] == 0:
         return _empty(query, value_pages)
     rows, heads, width = query.shape
@@ -273,9 +187,9 @@ def attend_paged(query: jax.Array, key_pages: jax.Array, value_pages: jax.Array,
     grouped = jnp.pad(query.reshape(rows, kv_heads, group, width),
                       ((0, 0), (0, 0), (0, QUERIES - group), (0, 0)))
     table = jnp.pad(table, ((0, 0), (0, -table.shape[1] % pages)))
-    sunk = None if sinks is None else _row_sinks(sinks, kv_heads, 1)
+    sunk = None if sinks is None else _row_sinks(sinks, kv_heads)
     from dew.nn.kernels import decode_launch
 
     out = decode_launch.PAGED_DECODE(grouped, key_pages, value_pages, table, _spans(lengths, starts), sunk,
-                                     interpret=interpret, softcap=softcap, natural=natural)
+                                     interpret=interpret, softcap=softcap)
     return out[:, :, :group].reshape(rows, heads, width)

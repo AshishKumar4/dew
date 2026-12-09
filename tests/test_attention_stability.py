@@ -40,7 +40,7 @@ from reference_error import FEWEST_SEEDS, as_given, assert_as_exact, widened, wi
 from ties import assert_merges_no_ties
 
 from dew.nn.documents import CrossDocuments
-from dew.nn.kernels import decode_attention, decode_launch, generation, tuning
+from dew.nn.kernels import generation, tuning
 from dew.nn.kernels.templates import (
     attention as template,
     attention_algebra as algebra,
@@ -1269,7 +1269,7 @@ GPU_ONLY = {
                     "a resumed state beside an overflowing column",
                     "a column near fp32's least normal beside an overflowing one",
                     "a cotangent on a small column beside an overflowing one"},
-    "decode": {("a decode step's weight at the exponent's edge on a large value, float32", "default")}}
+    "decode": {"a decode step's weight at the exponent's edge on a large value, float32"}}
 """The cases whose Pallas-Triton kernel interpreted on a CPU exceeds the per-task target, by test: each runs
 compiled on a GPU in its flow (tests/test_gpu_attention_kernels.py), which proves the kernel the route runs,
 in seconds, where the interpreter proves an interpreter (as `GPU_TRITON_FAMILIES`')."""
@@ -1487,15 +1487,14 @@ def test_the_mosaic_forward_of_values_at_fp32s_largest_is_as_exact_as_the_refere
                        for found in routes), routes
 
 
-MAINLOOPS = ("portable", "triton", "decode_kernel", *(("mosaic", "decode") if INTERPRETED else ()))
-"""The forwards a mean's test walks: the plain-JAX mainloop's, the Pallas-Triton one's and the Triton decode
-kernel's, and in a CPU process the Mosaic forward's and its decode step's interpreted as an H100 runs them (a
-GPU runs them in `_mainloops`' Mosaic arms and the decode cells)."""
+MAINLOOPS = ("portable", "triton", *(("mosaic", "decode") if INTERPRETED else ()))
+"""The forwards a mean's test walks: the plain-JAX mainloop's and the Pallas-Triton one's, and in a CPU
+process the Mosaic forward's and its decode step's interpreted as an H100 runs them (a GPU runs them in
+`_mainloops`' Mosaic arms and the decode cells)."""
 
 
 FP16_MEAN_GROUPS = [
-    ("single-row", (1, 1), tuple((m, t) for m in MAINLOOPS if m != "decode"
-                                 for t in (False, True) if m != "decode_kernel" or not t)),
+    ("single-row", (1, 1), tuple((m, t) for m in MAINLOOPS if m != "decode" for t in (False, True))),
     *([] if "decode" not in MAINLOOPS else [("decode", (17, 8), (("decode", False),))]),
 ]
 
@@ -1525,7 +1524,7 @@ def test_an_fp16_mean_of_values_at_fp16s_largest_is_finite(shape, modes):
         hooks = template.Hooks(initial=None if sink is None
                                else template.sinks(jnp.full((heads,), sink, jnp.float32), rows, 1, width))
 
-        def ours(query, key, value, *, active_hooks=hooks, active_sink=sink):
+        def ours(query, key, value, *, active_hooks=hooks):
             results = {}
             for key_name, (mainloop, training) in zip(arm_keys, modes, strict=True):
                 kept = template.Kept.SPLIT if training else template.Kept.NONE
@@ -1540,9 +1539,6 @@ def test_an_fp16_mean_of_values_at_fp16s_largest_is_finite(shape, modes):
                     with generation.assumed("sm90"):
                         out = attention_mosaic.forward(query, key, value, spans, active_hooks,
                                                        interpret=True, residuals=kept)
-                elif mainloop == "decode_kernel":
-                    sunk = None if active_sink is None else jnp.full((heads,), active_sink, jnp.float32)
-                    out = _decode_attend(query, key, value, [keys], 1, sinks=sunk)
                 else:
                     with generation.assumed("sm90"):
                         out = attention_decode.attend(query, key, value, spans, active_hooks, interpret=True)
@@ -1950,41 +1946,8 @@ DECODED = [(family, form) for family, form in FAMILY_RUNS
            if _drawn_first(family)[0].shape[1] == 1 and _drawn_first(family)[0].shape[3] >= 16
            and not isinstance(_drawn_first(family)[3], tuple)
            and not (form == "natural" and jnp.dtype(FAMILIES[family].dtype) == jnp.float32)]
-"""The families a decode step is: one query a row, a head width the decode kernel takes (16 to 256),
-sinks or none (a resumed state is the template's); fp32 operands in the default form alone, which resolves
-to natural logits for them (`decode_launch._spec`, ledger 2151), so the resolution a caller gets is the
-one checked."""
-
-
-def _cache(array: jax.Array) -> jax.Array:
-    """Keys or values `[B, K, H, D]` in a cache of whole decode blocks (`decode_attention.BLOCK`, the
-    capacity its geometry takes), the slots past the keys zeros."""
-    slots = -array.shape[1] % decode_attention.BLOCK
-    return jnp.pad(array, ((0, 0), (0, slots), (0, 0), (0, 0)))
-
-
-def _decode_attend(query: jax.Array, key: jax.Array, value: jax.Array, lengths, splits: int,
-                   sinks: jax.Array | None = None, **form) -> jax.Array:
-    """`decode_attention.attend` over `key` and `value` padded to whole decode blocks (`_cache`), with
-    `splits` slices pinned (as an A100's launch on a CPU, where `INTERPRETED` holds)."""
-    pin = {decode_launch.DecodeAttention: decode_attention.Split(splits)}
-    target = generation.assumed("sm80") if INTERPRETED else contextlib.nullcontext()
-    with target, tuning.pinned(pin):
-        return decode_attention.attend(query, _cache(key), _cache(value), jnp.asarray(lengths, jnp.int32),
-                                       sinks=sinks, interpret=INTERPRETED, **form)
-
-
-@functools.cache
-def _jitted_decode(lengths_key: tuple | None, splits: int, natural: bool | None) -> Callable:
-    """Cached jitted decode kernel program per `(lengths, splits, natural)` shared across families."""
-    lengths = None if lengths_key is None else _thaw_value(lengths_key)
-    form = {} if natural is None else {"natural": natural}
-
-    def decoded(query, key, value, sinks):
-        count = np.full(query.shape[0], key.shape[1]) if lengths is None else lengths
-        return _decode_attend(query, key, value, count, splits, sinks=sinks, **form)
-
-    return jax.jit(decoded)
+"""The families a decode step is: one query a row, a head width of 16 to 256, sinks or none (a resumed
+state is the template's); fp32 operands in the default form alone, the form a caller gets."""
 
 
 @functools.cache
@@ -2005,14 +1968,12 @@ def _jitted_template_decode(lengths_key: tuple | None) -> Callable:
     return jax.jit(decoded)
 
 
-def _decoded(family: Family, natural: bool | None) -> tuple[Callable, Callable]:
-    """The decode kernel over `family`'s step, interpreted on a CPU (as an A100's launch) and compiled on a
-    GPU, each row's keys the first `K` of its cache, in the form `natural` names (None, the default), the
-    family's slice count pinned, and the family's draw without its cotangent (a decode step has no
-    backward)."""
+def _decoded(family: Family) -> tuple[Callable, Callable]:
+    """The decode selector's default, the template's decode, over `family`'s step, interpreted on a CPU (as an
+    H100 runs it) and compiled on a GPU, each row's keys the first `K` of its cache, and the family's draw
+    without its cotangent (a decode step has no backward)."""
     lengths = family.spans.get("lengths")
-    lengths_key = None if lengths is None else _freeze_value(lengths)
-    decoded = _jitted_decode(lengths_key, family.splits, natural)
+    decoded = _jitted_template_decode(None if lengths is None else _freeze_value(lengths))
 
     def forward(seed):
         return _cast(family, family.draw)(seed)[:4]
@@ -2020,36 +1981,21 @@ def _decoded(family: Family, natural: bool | None) -> tuple[Callable, Callable]:
     return decoded, forward
 
 
-DECODED_ON_CPU = [case for case in DECODED if case not in GPU_ONLY["decode"]]
-DECODED_BATCHES = _bucket_batches(
-    DECODED_ON_CPU, lambda case: _structure_key(case[0]), limit=5,
-    order_fn=lambda case: (FAMILIES[case[0]].splits, FAMILIES[case[0]].dtype, case[1]))
-
-
-def decode_is_as_exact(family: str, form: str) -> None:
-    """The decode kernel's output, interpreted on a CPU and compiled on a GPU (its launch and merge),
-    each row's keys the first `K` of its cache, check 1 over the family's draws."""
-    seeds, name, spec = SEEDS[family], family, FAMILIES[family]
-    decoded, forward = _decoded(spec, FORMS[form])
+def decode_is_as_exact(family: str) -> None:
+    """The decode selector's default's output (`_decoded`), its launches and merge, each row's keys the first
+    `K` of its cache, check 1 over the family's draws."""
+    seeds, spec = SEEDS[family], FAMILIES[family]
+    decoded, forward = _decoded(spec)
     ref_key = _reference_key(spec)
     assert_as_exact(decoded, _jitted_reference_attend(*ref_key, anchored=False), forward,
-                    f"{name}: decode {form} {spec.dtype}", seeds=seeds,
+                    f"{family}: template decode {spec.dtype}", seeds=seeds,
                     truth_fn=_cached_reference_attend(*ref_key, anchored=True))
-
-
-@pytest.mark.parametrize("batch", DECODED_BATCHES,
-                         ids=[f"batch-{i}-{len(b)}" for i, b in enumerate(DECODED_BATCHES)])
-def test_decode_is_finite_and_as_exact_as_the_reference_at_fp32s_edges(batch):
-    """`decode_is_as_exact` across a structure-grouped batch so sibling families share compiled decode and
-    reference programs on cold runs."""
-    for family, form in batch:
-        decode_is_as_exact(family, form)
 
 
 TEMPLATE_DECODED = list(dict.fromkeys(family for family, _ in DECODED
                                      if not FAMILIES[family].decode_only or FAMILIES[family].splits > 1))
 """The decode steps the template's decode takes (`attention_decode.attend`), in its one form, the raw fold
-(no fold's reach, as the decode kernel's): 16-bit and fp32 operands (an fp32 step's operands as their bf16
+(no fold's reach): 16-bit and fp32 operands (an fp32 step's operands as their bf16
 parts, `MosaicForward.parts`); a decode step's alone (`Family.decode_only`) where it is a split one
 (`Family.splits`), whose merge the template's plan reaches over its keys, else too long for its interpreted
 mainloop."""
@@ -2075,19 +2021,9 @@ TEMPLATE_DECODED_BATCHES = _bucket_batches(
 def test_the_template_decode_is_finite_and_as_exact_as_the_reference_at_fp32s_edges(batch):
     """The template's decode (`attention_decode.attend`: packed rows, sliced keys, merged), interpreted on a
     CPU as an H100 runs it and compiled on an H100, each row's keys its first `K`: check 1 over the family's
-    draws, as the decode kernel it replaces is held (testing.md: decode holds the default's claims)."""
+    draws (`decode_is_as_exact`; testing.md: decode holds the default's claims)."""
     for family in batch:
-        seeds, name, spec = SEEDS[family], family, FAMILIES[family]
-        lengths = spec.spans.get("lengths")
-        decoded = _jitted_template_decode(None if lengths is None else _freeze_value(lengths))
-        ref_key = _reference_key(spec)
-
-        def forward(seed, *, active=spec):
-            return _cast(active, active.draw)(seed)[:4]
-
-        assert_as_exact(decoded, _jitted_reference_attend(*ref_key, anchored=False), forward,
-                        f"{name}: template decode {spec.dtype}", seeds=seeds,
-                        truth_fn=_cached_reference_attend(*ref_key, anchored=True))
+        decode_is_as_exact(family)
 
 
 def test_a_decode_steps_logits_past_the_folds_reach_weigh_as_the_references():
@@ -2095,8 +2031,8 @@ def test_a_decode_steps_logits_past_the_folds_reach_weigh_as_the_references():
     apart (logits 2^28 and 2^28 + 32), their values the first two unit vectors: the reference weighs the
     first exp(-32). A fold that scales each logit before the difference (`algebra.Forward.base2`) rounds it
     at log2(e) times its size, 32 here, and weighed the first exp2(-32), 2.3e-10 against 1.27e-14; the decode
-    kernel's raw fold (`algebra.Forward.subtracted`) scales the raw products' difference after it is taken,
-    so its output is the float64 truth's in bf16, one slice or two, with no natural rewalk (row 1955)."""
+    step's raw fold (`algebra.Forward.subtracted`, the template's decode) scales the raw products' difference
+    after it is taken, so its output is the float64 truth's in bf16, with no natural rewalk (row 1955)."""
     width = 16
 
     def first(rows, *fills):
@@ -2112,13 +2048,8 @@ def test_a_decode_steps_logits_past_the_folds_reach_weigh_as_the_references():
     weights = np.exp(logits - logits.max()) / np.exp(logits - logits.max()).sum()
     truth = np.zeros(width, np.float64)
     truth[:2] = weights
-    for splits in (1, 2):
-        target = generation.assumed("sm80") if INTERPRETED else contextlib.nullcontext()
-        with target, tuning.pinned({decode_launch.DecodeAttention: decode_attention.Split(splits)}):
-            out = decode_attention.attend(query, _cache(key), _cache(value), jnp.asarray([2], jnp.int32),
-                                          interpret=INTERPRETED)
-        np.testing.assert_array_equal(np.asarray(out[0, 0, 0]), np.asarray(truth.astype(jnp.bfloat16)),
-                                      err_msg=f"{splits} slices")
+    out = _jitted_template_decode(None)(query, key, value, None)
+    np.testing.assert_array_equal(np.asarray(out[0, 0, 0]), np.asarray(truth.astype(jnp.bfloat16)))
 
 
 DECODED_OVERFLOWS = list(dict.fromkeys(family for family, _ in DECODED if FAMILIES[family].overflows))
@@ -2127,12 +2058,12 @@ largest."""
 
 
 def test_decodes_default_is_finite_where_its_sums_pass_fp32s_largest():
-    """The decode kernel's default form, interpreted on a CPU and compiled on a GPU, finite wherever the
+    """The decode selector's default form, interpreted on a CPU and compiled on a GPU, finite wherever the
     rounded truth is (`assert_finite`) over the families whose weighted values' sums pass fp32's largest: it
     scales its rows' sums in either form (`algebra.SCALED_WALK`)."""
     for family in DECODED_OVERFLOWS:
         seeds, name, spec = min(SEEDS[family], FINITE_SEEDS), family, FAMILIES[family]
-        decoded, forward = _decoded(spec, None)
+        decoded, forward = _decoded(spec)
         assert_finite(decoded, _reference(spec, anchored=True), forward,
                       f"{name}: decode default {spec.dtype}", seeds=seeds)
 

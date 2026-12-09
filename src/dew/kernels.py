@@ -41,7 +41,7 @@ class Kernels:
                        'template', 'tpu', 'triton', 'xla'] | None = None
     attention_mainloop: Literal['mosaic', 'portable', 'triton'] | None = None
     blockwise_fp8: Literal['mosaic', 'xla'] | None = None
-    decode: Literal['cudnn', 'decode', 'reference', 'template', 'xla'] | None = None
+    decode: Literal['cudnn', 'reference', 'template', 'xla'] | None = None
     delta_decode: Literal['fused', 'step', 'xla'] | None = None
     delta_gates: Literal['apart', 'joined'] | None = None
     diagonal_scan: Literal['mosaic_gpu', 'xla'] | None = None

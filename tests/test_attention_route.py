@@ -1074,8 +1074,8 @@ def test_a_differentiated_calls_residuals_are_what_a_policy_saving_their_name_ke
 def test_an_output_residual_mosaic_call_keeps_only_batch_led_output_and_row_stats():
     """An ungated bf16 Mosaic call (`Kept.OUTPUT`) names only its `(out, peak, total)` under
     `Residual.ATTENTION_KEPT` (no wide fp32 split copy or constant sentinel broadcasts), replays no forward
-    launch in its backward, and declares query axis 0 as axis 0 of every Mosaic forward output (`OUTPUT_DIMS`,
-    both `Kept.OUTPUT` and `Kept.SPLIT`)."""
+    launch in its backward, forms its backward's D from the output without expanding it, and declares query
+    axis 0 as axis 0 of every Mosaic forward output (`OUTPUT_DIMS`, both `Kept.OUTPUT` and `Kept.SPLIT`)."""
     import json
 
     from jax._src.ad_checkpoint import saved_residuals
@@ -1137,7 +1137,7 @@ def test_an_output_residual_mosaic_call_keeps_only_batch_led_output_and_row_stat
                            rematted=True) == expected
 
         # Public recompute-only policies run DecoderBlock._forward without nn.remat and must keep compact
-        # _OutputResiduals even when naming GATED_PRODUCT or ATTENTION_KEPT.
+        # OutputResiduals even when naming GATED_PRODUCT or ATTENTION_KEPT.
         from dew.nn.backbones.causal_transformer import CausalTransformer
         from dew.nn.backbones.decoder_block import RematPolicy
 
@@ -1157,13 +1157,19 @@ def test_an_output_residual_mosaic_call_keeps_only_batch_led_output_and_row_stat
                 if isinstance(aval, ShapedArray) and not source.startswith(given))
             assert held == expected, (recompute_names, held)
 
-        def launches_of_backward(form):
-            traced = jax.make_jaxpr(
-                lambda q, k, v, d: jax.vjp(form, q, k, v)[1](d))(spec, spec, spec, spec).jaxpr
-            return sum(eqn.primitive is mpmd_map_p for eqn in equations(traced))
+        def backward_of(form):
+            return list(equations(jax.make_jaxpr(
+                lambda q, k, v, d: jax.vjp(form, q, k, v)[1](d))(spec, spec, spec, spec).jaxpr))
 
-        plain, kept, replayed = map(launches_of_backward, (attended, saving, replaying))
+        plain, kept, replayed = (sum(eqn.primitive is mpmd_map_p for eqn in backward_of(form))
+                                 for form in (attended, saving, replaying))
         assert kept == plain < replayed, (plain, kept, replayed)
+        # Its backward forms D from the kept output in its launch (`attention_gradient.output_delta`): no gather
+        # of the anchor's values and no fp32 transposed copy of the output (`output_split`).
+        glue = [eqn for eqn in backward_of(attended) if eqn.primitive.name == "gather"
+                or (eqn.primitive.name == "transpose" and eqn.outvars[0].aval.dtype == jnp.float32
+                    and tuple(eqn.outvars[0].aval.shape) == (rows, heads, tokens, width))]
+        assert not glue, glue
 
         for form in (attended, gated):
             traced = jax.make_jaxpr(

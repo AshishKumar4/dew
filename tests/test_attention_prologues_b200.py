@@ -4,6 +4,7 @@ its own again (`kernel_compile.compile_mosaic_kernels`; row 12638: one took 127 
 
 import jax
 import jax.numpy as jnp
+import pytest
 from generation_support import COMPILES_ON_CPU
 from test_attention_prologues import PROLOGUES, hooks
 
@@ -12,10 +13,11 @@ from dew.nn.kernels.templates import attention as template, attention_mosaic
 
 
 @COMPILES_ON_CPU
-def test_a_prologued_forward_compiles_spill_free_at_its_derived_config_on_a_b200():
+@pytest.mark.parametrize("generation_name", ["sm100", "sm103"])
+def test_a_prologued_forward_compiles_spill_free_at_its_derived_config_on_a_b200(generation_name):
     """An attention forward under its query and key prologues over causal tokens (both `Kept.SPLIT` training
-    and `Kept.NONE` inference) at the config its derivation gives on a compile-only B200 (16 query heads over
-    4 key heads, 256 wide, 12,288 tokens): every launch compiled by ptxas spilling nothing
+    and `Kept.NONE` inference) at the config its derivation gives on a compile-only B200 and B300 (16 query
+    heads over 4 key heads, 256 wide, 12,288 tokens): every launch compiled by ptxas spilling nothing
     (`compile_mosaic_kernels`)."""
     from fla_gdn_support import KernelCase
     from kernel_compile import compile_mosaic_kernels, mosaic_failures
@@ -33,12 +35,12 @@ def test_a_prologued_forward_compiles_spill_free_at_its_derived_config_on_a_b200
             return attention_mosaic.forward(query, key, value, spans,
                                             hooks(query_weight, key_weight, width, fn), residuals=kept)
 
-        return KernelCase(f"b200 {name} {kept.name.lower()}",
+        return KernelCase(f"{generation_name} {name} {kept.name.lower()}",
                           lambda: (forward, (query, key, key, weight, weight)))
 
     cases = [make_case(name, kept)
              for kept in (template.Kept.SPLIT, template.Kept.NONE) for name in PROLOGUES]
-    with generation.assumed("sm100"):
-        found = compile_mosaic_kernels(cases, "sm100")
+    with generation.assumed(generation_name):
+        found = compile_mosaic_kernels(cases, generation_name)
     failed = mosaic_failures(found)
     assert not failed, "\n".join(failed)

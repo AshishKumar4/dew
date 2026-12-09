@@ -21,7 +21,7 @@ import jax.numpy as jnp
 import numpy as np
 import pytest
 from generation_support import COMPILES_ON_CPU, INTERPRETS, here
-from reference_error import assert_as_exact
+from reference_error import assert_as_exact, equations
 from test_attention_template import CASES, ROWS, RUN_CASES, arguments, geometry as core_geometry
 from test_attention_triton import (
     BACKWARD_SEEDS,
@@ -562,7 +562,10 @@ def _check_backward_each(call: str, shape,
         results = {}
         for where, entries in grouped.items():
             with _device_at(interpret, where):
-                residuals = trained(query, key, value, built_spans, hooks, interpret=interpret)[1:]
+                out, *kept_rows = trained(query, key, value, built_spans, hooks, interpret=interpret)
+                # A kept output and its rows as a differentiated call keeps them (`OutputResiduals`).
+                residuals = (template.OutputResiduals(out, *kept_rows[:2])
+                             if kept is template.Kept.OUTPUT and residuals_from is None else tuple(kept_rows))
                 for key_name, accurate, bwd_pin in entries:
                     with _pinned(backward=bwd_pin):
                         grads = attention_mosaic.backward(query, key, value, built_spans, hooks, dout,
@@ -1687,6 +1690,17 @@ def test_active_guarded_scaled_forward_matches_ordinary_and_extreme_values_inter
             # when `may_scale == False` (also confirming `out.shape[-1] == width` at the whole-tile trace).
             unscaled = attention_mosaic.forward(q_ord, k_ord, v_ord, spans, fixed_hooks,
                                                 residuals=residuals, interpret=True, bounded=True)
+        if gated:
+            # Its in-place launches walk both column blocks in one launch of one wave (`_Strided`) and read
+            # their values' magnitudes from their slots: no host reduction over V.
+            with generation.assumed("sm90"), _pinned(tiles):
+                found = list(equations(jax.make_jaxpr(lambda a, b, c: attention_mosaic.forward(
+                    a, b, c, spans, hooks, residuals=residuals))(q_ord, k_ord, v_ord).jaxpr))
+            assert not [e for e in found if e.primitive.name == "reduce_max"
+                        and tuple(e.outvars[0].aval.shape) == (1, 2, keys)], found
+            guarded = [tuple(mesh.grid) for e in found if e.primitive.name == "mpmd_map"
+                       for mesh in e.params["meshes"] if "_scaled" in mesh.kernel_name]
+            assert guarded and all(len(grid) == 1 for grid in guarded), guarded
         ord_out = ordinary[0] if residuals is template.Kept.OUTPUT else ordinary
         uns_out = unscaled[0] if residuals is template.Kept.OUTPUT else unscaled
         np.testing.assert_array_equal(np.asarray(ord_out), np.asarray(uns_out))
@@ -1997,3 +2011,4 @@ def test_reference_forward_skips_scaled_contraction_and_prunes_dead_terms():
     bwd_sc = [e for e in equations(bwd_jaxpr) if e.primitive.name == "scaled_contraction"]
     assert bwd_sc and all(len(e.params["form"].divisor) <= 1 for e in bwd_sc), bwd_sc
     assert all(len(e.params["form"].terms) <= 3 for e in bwd_sc), bwd_sc
+
