@@ -915,12 +915,12 @@ def assert_forked_on_par(kernel: str, hooks, draw, site: str, *, seeds: int, alo
                     truth_fn=wide)
 
 
-@pytest.mark.check1_shards(seeds=80, per_task=8)
+@pytest.mark.check1_shards(seeds=80, per_task=40)
 @pytest.mark.parametrize('hooks', [HOOKS[4], HOOKS[9], HOOKS[6], FORMED[0], *FORMED[9:12]], ids=str)
 def test_documents_entering_memories_of_their_own_are_as_exact_as_each_alone(hooks):
-    """80 draws, 8 a task: at 40 a skip's and a gated decay's bias's gradients, two entries a head, were
-    inconclusive; the gate holds a draw's float64 terms of the walk and its table, so a task takes 8 draws
-    within a task's memory.
+    """80 draws, 40 a task: at 40 a skip's and a gated decay's bias's gradients, two entries a head, were
+    inconclusive; compiling its seven forms' programs dominates a cold task, its draws little beside it, and
+    a task of more draws holds the memory a task of one does.
     The portable math's walk over a forked call, each document laid from a chunk's edge and its table slot's
     memory taken up there, the stored finals kept in the walk's table (`xla_mainloop`, `_walk`), against
     each document a sequence of its own the recurrence a token at a time (`assert_forked_on_par`): a slot
