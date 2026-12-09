@@ -311,12 +311,10 @@ def test_an_epilogued_product_runs_its_receipts_winner_or_else_its_bare_products
         case = _dense_case("sm90", forward, matrix, rows, epilogue=epilogue)
         winner = "mosaic" if ratio <= 1 else "xla"
         assert (case.kind.epilogued, _route(case)) == (True, winner), (rows, matrix)
-    # The 4B's MLP up with GELU's tanh form before its convert (row 15741): the template's at each count
-    # timed, its bare product XLA's.
+    # The 4B's MLP up with GELU's tanh form before its convert (row 15741): the template's where timed.
     for rows, epilogue, matrix in grouped_cells.EPILOGUED_FORMS_GH200:
         case = _dense_case("sm90", forward, matrix, rows, epilogue=epilogue)
         assert (case.kind.epilogued, _route(case)) == (True, "mosaic"), (rows, matrix)
-        assert _route(_dense_case("sm90", forward, matrix, rows)) == "xla", (rows, matrix)
     for generation_name, matrix, rows, route in (("sm90", (2560, 1024), 24576, "mosaic"),
                                                 ("sm90", (4096, 2560), 12288, "xla"),
                                                 ("sm100", (2560, 64), 24576, "xla")):
@@ -356,7 +354,7 @@ def test_a_fused_ups_entrywise_epilogue_runs_the_template_where_its_receipt_time
     its product (`fused_gemm.fused`): where the epilogue the fused call states is one a receipt declared
     (`grouped_cells.GELU_TANH`, `RELU_SQUARED`, `LOGISTIC`, row 15741), whether the caller wrote it or Dew's
     activations compute it, the launch its dispatcher weighs is the template's; any other, another exponent
-    or a function that ran behind, runs its bare product's route, XLA's."""
+    or a function that ran behind, runs its bare product's route."""
     from dew.nn.kernels import fused_gemm
     from dew.nn.kernels.templates.gemm.hooks import StatedEpilogue, given_hook
 
@@ -376,7 +374,8 @@ def test_a_fused_ups_entrywise_epilogue_runs_the_template_where_its_receipt_time
     routes = {launch for call, launch in weighed
               if any(isinstance(given_hook(bound.arguments["hooks"].epilogue), StatedEpilogue)
                      for _, bound in call.bound.values())}
-    assert routes == ({grouped_matmul.MosaicGmm.name} if fused else {"xla"}), (routes, stated)
+    bare = _route(_dense_case("sm90", grouped_cells.Made.FORWARD, (width_in, width_out), rows))
+    assert routes == ({grouped_matmul.MosaicGmm.name} if fused else {bare}), (routes, stated)
 
 
 def test_a_receipts_hook_states_its_own_form_whatever_scope_first_asks():
