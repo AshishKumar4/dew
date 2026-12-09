@@ -1,0 +1,463 @@
+name: Train CI (Public Runners)
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - uv.lock
+      - locks/cpu.txt
+      - .python-version
+      - pyproject.toml
+      - tools/armada/fixtures.epoch
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: Branch ref holding the exact commit to check
+        required: true
+        type: string
+      sha:
+        description: Expected full 40-char commit SHA
+        required: true
+        type: string
+      base:
+        description: Merge-base commit SHA for diff-scoped checks
+        required: false
+        default: ""
+        type: string
+      nonce:
+        description: Unique receipt token for this dispatch
+        required: true
+        type: string
+      mode:
+        description: Gate mode (lint or package)
+        required: true
+        type: choice
+        options:
+          - lint
+          - package
+      gates_json:
+        description: JSON array of check_gates names to run (mode=lint)
+        required: false
+        default: "[]"
+        type: string
+      lint_scope:
+        description: Optional lint scope flag (empty or seed)
+        required: false
+        default: ""
+        type: string
+
+run-name: "train-gha ${{ inputs.mode || 'warm-cache' }} ${{ inputs.nonce || github.sha }}"
+
+permissions:
+  contents: read
+
+jobs:
+  # Trusted main-only cache warmer: candidate workflow_dispatch jobs stay strictly restore-only so
+  # unlanded or red candidate runs can never write to main-scoped GitHub Actions caches.
+  warm-cache:
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Free runner disk space
+        shell: bash
+        run: sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /opt/hostedtoolcache/CodeQL
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@v6
+        with:
+          enable-cache: false
+      - id: restore-uv
+        uses: actions/cache/restore@v4
+        with:
+          path: ~/.cache/uv
+          key: uv-cpu-${{ runner.os }}-${{ hashFiles('uv.lock', 'locks/cpu.txt', '.python-version') }}
+          restore-keys: |
+            uv-cpu-${{ runner.os }}-
+      - id: restore-fixtures
+        uses: actions/cache/restore@v4
+        with:
+          path: tests/fixtures/fetched
+          key: fixtures-${{ hashFiles('tools/armada/fixtures.epoch') }}
+          restore-keys: |
+            fixtures-
+      - name: Populate trusted main caches
+        shell: bash
+        run: |
+          set -euo pipefail
+          for py in $(python3 tools/armada/ci.py pythons); do
+            uv venv -q -p "$py" ".venv-$py"
+            VIRTUAL_ENV="$PWD/.venv-$py" sh tools/install_environment.sh cpu -q
+          done
+          ".venv-$(tr -d '\n' < .python-version)/bin/python" tools/fetched_fixtures.py fetch --absent
+      - uses: actions/cache/save@v4
+        if: steps.restore-uv.outputs.cache-hit != 'true'
+        with:
+          path: ~/.cache/uv
+          key: uv-cpu-${{ runner.os }}-${{ hashFiles('uv.lock', 'locks/cpu.txt', '.python-version') }}
+      - uses: actions/cache/save@v4
+        if: steps.restore-fixtures.outputs.cache-hit != 'true'
+        with:
+          path: tests/fixtures/fetched
+          key: fixtures-${{ hashFiles('tools/armada/fixtures.epoch') }}
+
+  lint-plan:
+    if: github.event_name == 'workflow_dispatch' && inputs.mode == 'lint'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    outputs:
+      shards: ${{ steps.plan.outputs.shards }}
+      expected: ${{ steps.plan.outputs.expected }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.ref }}
+          fetch-depth: 1
+          persist-credentials: false
+      - id: plan
+        env:
+          INPUT_SHA: ${{ inputs.sha }}
+          INPUT_GATES_JSON: ${{ inputs.gates_json }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          actual=$(git rev-parse HEAD)
+          if [ "$actual" != "$INPUT_SHA" ]; then
+            echo "Commit mismatch: expected $INPUT_SHA, got $actual" >&2
+            exit 1
+          fi
+          python3 - <<'PY'
+          import json, os, re
+          from pathlib import Path
+
+          registry = [
+              line.split("\t", 1)[0]
+              for line in Path("tools/check_gates").read_text().splitlines()
+              if line.strip() and not line.startswith("#")
+          ]
+          requested = json.loads(os.environ["INPUT_GATES_JSON"] or "[]")
+          if not isinstance(requested, list) or not all(isinstance(g, str) and g for g in requested):
+              raise SystemExit("gates_json must be a JSON array of gate names")
+          if not requested:
+              requested = registry
+          unknown = [g for g in requested if g not in set(registry)]
+          if unknown:
+              raise SystemExit(f"unknown check_gates entries: {unknown}")
+
+          dedicated = {"collect-3.12", "collect-3.14", "pyright", "duplicate-structure"}
+          shards = []
+          fast = []
+          for gate in requested:
+              if gate in dedicated or re.fullmatch(r"tool-types-[0-9]+", gate):
+                  py = "3.14" if gate == "collect-3.14" else ""
+                  shards.append({"name": gate, "gates": [gate], "python": py, "fixtures": gate.startswith("collect-")})
+              else:
+                  fast.append(gate)
+          if fast:
+              shards.insert(0, {"name": "fast", "gates": fast, "python": "", "fixtures": False})
+
+          with Path(os.environ["GITHUB_OUTPUT"]).open("a") as fh:
+              fh.write(f"shards={json.dumps(shards, separators=(',', ':'))}\n")
+              fh.write(f"expected={json.dumps(requested, separators=(',', ':'))}\n")
+          PY
+
+  lint-shard:
+    if: github.event_name == 'workflow_dispatch' && inputs.mode == 'lint'
+    needs: lint-plan
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      max-parallel: 14
+      matrix:
+        shard: ${{ fromJson(needs.lint-plan.outputs.shards) }}
+    steps:
+      - name: Free runner disk space
+        shell: bash
+        run: |
+          sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /opt/hostedtoolcache/CodeQL
+          df -h /
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.ref }}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Verify exact commit
+        env:
+          INPUT_SHA: ${{ inputs.sha }}
+          INPUT_BASE: ${{ inputs.base }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          actual=$(git rev-parse HEAD)
+          if [ "$actual" != "$INPUT_SHA" ]; then
+            echo "Commit mismatch: expected $INPUT_SHA, got $actual" >&2
+            exit 1
+          fi
+          if [ -n "$INPUT_BASE" ]; then
+            git merge-base --is-ancestor "$INPUT_BASE" HEAD
+            # Match fleet containers: let tools/base_history.sh pin origin/main to INPUT_BASE.
+            git update-ref -d refs/remotes/origin/main || true
+          fi
+      - uses: astral-sh/setup-uv@v6
+        with:
+          enable-cache: false
+      - uses: actions/cache/restore@v4
+        with:
+          path: ~/.cache/uv
+          key: uv-cpu-${{ runner.os }}-${{ hashFiles('uv.lock', 'locks/cpu.txt', '.python-version') }}
+          restore-keys: |
+            uv-cpu-${{ runner.os }}-
+      - uses: actions/cache/restore@v4
+        if: matrix.shard.fixtures
+        with:
+          path: tests/fixtures/fetched
+          key: fixtures-${{ hashFiles('tools/armada/fixtures.epoch') }}
+          restore-keys: |
+            fixtures-
+      - name: Install locked CPU environment
+        env:
+          SHARD_PYTHON: ${{ matrix.shard.python }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          default_py=$(tr -d '\n' < .python-version)
+          py=${SHARD_PYTHON:-$default_py}
+          uv venv -q -p "$py" ".venv-$py"
+          VIRTUAL_ENV="$PWD/.venv-$py" sh tools/install_environment.sh cpu -q --compile-bytecode
+          if [ "$py" = "$default_py" ]; then
+            ln -sfn ".venv-$py" .venv
+          fi
+      - name: Run shard gates
+        env:
+          INPUT_BASE: ${{ inputs.base }}
+          INPUT_LINT_SCOPE: ${{ inputs.lint_scope }}
+          SHARD_NAME: ${{ matrix.shard.name }}
+          SHARD_GATES_JSON: ${{ toJson(matrix.shard.gates) }}
+          SHARD_PYTHON: ${{ matrix.shard.python }}
+        shell: bash
+        run: |
+          set -uo pipefail
+          python3 - <<'PY'
+          import json, os, subprocess, time
+          from pathlib import Path
+
+          default_py = Path(".python-version").read_text().strip()
+          py = os.environ.get("SHARD_PYTHON") or default_py
+          venv = Path.cwd() / f".venv-{py}"
+          gates = json.loads(os.environ["SHARD_GATES_JSON"])
+          base = os.environ.get("INPUT_BASE", "")
+          scope = os.environ.get("INPUT_LINT_SCOPE", "")
+          runner_tmp = Path(os.environ["RUNNER_TEMP"])
+
+          env = {
+              **os.environ,
+              "PYTHON": str(venv / "bin" / "python"),
+              "PATH": f"{venv / 'bin'}:{os.environ.get('PATH', '')}",
+              "PYRIGHT_PYTHON_CACHE_DIR": str(runner_tmp / "pyright"),
+              "BASE": base,
+          }
+          if scope == "seed":
+              env["DEW_LINT_SCOPE"] = "seed"
+
+          results = []
+          for gate in gates:
+              t0 = time.monotonic()
+              proc = subprocess.run(
+                  ["sh", "tools/check.sh", "--gate", gate],
+                  env=env,
+                  stdout=subprocess.PIPE,
+                  stderr=subprocess.STDOUT,
+                  text=True,
+                  errors="replace",
+              )
+              elapsed = round(time.monotonic() - t0, 2)
+              lines = proc.stdout.splitlines()
+              tail = "\n".join(lines[-120:])
+              status = "ok" if proc.returncode == 0 else f"FAILED (exit {proc.returncode})"
+              print(f"=== {gate} {status} ({elapsed:.1f} s)", flush=True)
+              if proc.returncode != 0 and tail:
+                  print(tail, flush=True)
+              results.append({
+                  "gate": gate,
+                  "exit": proc.returncode,
+                  "seconds": elapsed,
+                  "tail": tail,
+              })
+
+          out_dir = runner_tmp / "shard-out"
+          out_dir.mkdir(parents=True, exist_ok=True)
+          (out_dir / f"{os.environ['SHARD_NAME']}.json").write_text(json.dumps(results, indent=1) + "\n")
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: lint-shard-${{ inputs.nonce }}-${{ matrix.shard.name }}
+          path: ${{ runner.temp }}/shard-out/*.json
+          retention-days: 3
+          if-no-files-found: ignore
+
+  lint-finalize:
+    if: github.event_name == 'workflow_dispatch' && inputs.mode == 'lint' && always()
+    needs: [lint-plan, lint-shard]
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: lint-shard-${{ inputs.nonce }}-*
+          path: ${{ runner.temp }}/shards
+          merge-multiple: true
+      - name: Assemble lint receipt
+        env:
+          INPUT_SHA: ${{ inputs.sha }}
+          INPUT_BASE: ${{ inputs.base }}
+          INPUT_NONCE: ${{ inputs.nonce }}
+          EXPECTED_JSON: ${{ needs.lint-plan.outputs.expected }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import json, os
+          from pathlib import Path
+
+          expected = json.loads(os.environ.get("EXPECTED_JSON") or "[]")
+          shards_dir = Path(os.environ["RUNNER_TEMP"]) / "shards"
+          outcomes = {}
+          if shards_dir.is_dir():
+              for path in sorted(shards_dir.glob("*.json")):
+                  for row in json.loads(path.read_text()):
+                      outcomes[row["gate"]] = row
+
+          missing = [g for g in expected if g not in outcomes]
+          failed = [g for g in expected if g in outcomes and outcomes[g]["exit"] != 0]
+          if not expected or missing:
+              conclusion = "infra"
+          elif failed:
+              conclusion = "failure"
+          else:
+              conclusion = "success"
+
+          receipt = {
+              "sha": os.environ["INPUT_SHA"],
+              "base": os.environ["INPUT_BASE"],
+              "nonce": os.environ["INPUT_NONCE"],
+              "gate": "lint",
+              "expected_gates": expected,
+              "missing_gates": missing,
+              "outcomes": outcomes,
+              "conclusion": conclusion,
+          }
+          out_dir = Path(os.environ["RUNNER_TEMP"]) / "receipt"
+          out_dir.mkdir(parents=True, exist_ok=True)
+          (out_dir / "receipt.json").write_text(json.dumps(receipt, indent=1) + "\n")
+          print(f"lint-finalize: conclusion={conclusion} expected={len(expected)} missing={missing} failed={failed}")
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: gha-receipt-${{ inputs.nonce }}
+          path: ${{ runner.temp }}/receipt/receipt.json
+          retention-days: 3
+      - name: Set workflow conclusion
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import json, os, sys
+          from pathlib import Path
+          receipt = json.loads((Path(os.environ["RUNNER_TEMP"]) / "receipt" / "receipt.json").read_text())
+          sys.exit(0 if receipt["conclusion"] == "success" else 1)
+          PY
+
+  package:
+    if: github.event_name == 'workflow_dispatch' && inputs.mode == 'package'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Free runner disk space
+        shell: bash
+        run: |
+          sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /opt/hostedtoolcache/CodeQL
+          df -h /
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.ref }}
+          fetch-depth: 1
+          persist-credentials: false
+      - name: Verify exact commit
+        env:
+          INPUT_SHA: ${{ inputs.sha }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          actual=$(git rev-parse HEAD)
+          if [ "$actual" != "$INPUT_SHA" ]; then
+            echo "Commit mismatch: expected $INPUT_SHA, got $actual" >&2
+            exit 1
+          fi
+      - uses: astral-sh/setup-uv@v6
+        with:
+          enable-cache: false
+      - uses: actions/cache/restore@v4
+        with:
+          path: ~/.cache/uv
+          key: uv-cpu-${{ runner.os }}-${{ hashFiles('uv.lock', 'locks/cpu.txt', '.python-version') }}
+          restore-keys: |
+            uv-cpu-${{ runner.os }}-
+      - name: Run package gate and build receipt
+        env:
+          INPUT_SHA: ${{ inputs.sha }}
+          INPUT_BASE: ${{ inputs.base }}
+          INPUT_NONCE: ${{ inputs.nonce }}
+        shell: bash
+        run: |
+          set -uo pipefail
+          python3 - <<'PY'
+          import json, os, subprocess, time
+          from pathlib import Path
+
+          runner_tmp = Path(os.environ["RUNNER_TEMP"])
+          t0 = time.monotonic()
+          proc = subprocess.run(
+              ["sh", "tools/ci/package.sh", str(runner_tmp / "dist")],
+              stdout=subprocess.PIPE,
+              stderr=subprocess.STDOUT,
+              text=True,
+              errors="replace",
+          )
+          elapsed = round(time.monotonic() - t0, 2)
+          print(proc.stdout, flush=True)
+          tail = "\n".join(proc.stdout.splitlines()[-200:])
+          receipt = {
+              "sha": os.environ["INPUT_SHA"],
+              "base": os.environ["INPUT_BASE"],
+              "nonce": os.environ["INPUT_NONCE"],
+              "gate": "package",
+              "exit": proc.returncode,
+              "seconds": elapsed,
+              "tail": tail,
+              "conclusion": "success" if proc.returncode == 0 else "failure",
+          }
+          out_dir = runner_tmp / "receipt"
+          out_dir.mkdir(parents=True, exist_ok=True)
+          (out_dir / "receipt.json").write_text(json.dumps(receipt, indent=1) + "\n")
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: gha-receipt-${{ inputs.nonce }}
+          path: ${{ runner.temp }}/receipt/receipt.json
+          retention-days: 3
+      - name: Set workflow conclusion
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import json, os, sys
+          from pathlib import Path
+          receipt = json.loads((Path(os.environ["RUNNER_TEMP"]) / "receipt" / "receipt.json").read_text())
+          sys.exit(0 if receipt["conclusion"] == "success" else 1)
+          PY
