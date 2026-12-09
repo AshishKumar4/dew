@@ -753,16 +753,18 @@ def _derived_delta_arms(per_key: bool) -> tuple:
     return jax.jit(derived), jax.jit(tokenwise)
 
 
-DERIVED_ADJOINT_UNITS = tuple((edge, taken) for edge in EDGES for taken in ORDER_SETS)
-"""The derived chunk adjoint's contract cells, an edge (`EDGES`) and an order set (`ORDER_SETS`, every order
-among them) each: the units of `test_the_derived_delta_rules_chunk_adjoint_holds_its_orders`."""
+DERIVED_ADJOINT_UNITS = tuple((edge, taken) for taken in ORDER_SETS for edge in EDGES)
+"""The derived chunk adjoint's contract cells, an order set (`ORDER_SETS`, every order among them) and an edge
+(`EDGES`) each, a set's three edges in turn: the units of
+`test_the_derived_delta_rules_chunk_adjoint_holds_its_orders`."""
 
 
-@pytest.mark.shards(units=24, per_task=2)
+@pytest.mark.shards(units=24, per_task=3)
 def test_the_derived_delta_rules_chunk_adjoint_holds_its_orders():
-    """`assert_derived_adjoint_contract` at each edge and order set (`DERIVED_ADJOINT_UNITS`), two a map task
-    (`map_judge.sharded`): cold, an edge's every order compiled in one task, each program a second order of
-    its three chunks' walks, took past a task's deadline. Run whole, every unit in turn."""
+    """`assert_derived_adjoint_contract` at each order set and edge (`DERIVED_ADJOINT_UNITS`), a set's three
+    edges a map task (`map_judge.sharded`), its programs compiled once for them (`_derived_adjoint_arms`):
+    cold, every order's in one task, each program a second order of its three chunks' walks, took past a
+    task's deadline. Run whole, every unit in turn."""
     assert len(DERIVED_ADJOINT_UNITS) == 24, "the shards mark counts each unit"
 
     def held(start: int, stop: int) -> int:
