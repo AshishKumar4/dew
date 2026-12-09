@@ -16,7 +16,6 @@ import jax.numpy as jnp
 import numpy as np
 import pytest
 from model_support import attending
-from reference_error import equations
 from test_decision_objective import SPECIALS, TOKENIZER
 
 from dew.decision import Choice
@@ -102,8 +101,10 @@ def test_a_decision_models_exit_logits_run_each_later_pass_over_its_rows_still_l
     through the decision model's `exit_logits`, which opens the exit passes alone, runs each later pass
     over the batch's halvings that hold its rows still looping (`loop_stopping.compacted`, row 12927): eight
     rows' pass a program for eight, four, two and one. Its threshold set where half the rows exit at the
-    first pass, the later passes run on the bucket of four; its logits and each answer's exit pass are
-    those of a forward whose passes run over every row (one opening a collection beside the exit passes)."""
+    first pass, the later passes run on the bucket of four; each later pass's rows, as the exit passes
+    record them (`widths`), the least halving holding the rows its exits leave looping; its logits and each
+    answer's exit pass are those of a forward whose passes run over every row (one opening a collection
+    beside the exit passes)."""
     looped = backbone().with_passes(3, (0, 2), exit_gate=True, exit_threshold=0.5)
     looped = looped.clone(loop=dataclasses.replace(looped.loop, exit_at="block", exit_by="row"))
     readout = LabelReadout(32, ids())
@@ -123,11 +124,16 @@ def test_a_decision_models_exit_logits_run_each_later_pass_over_its_rows_still_l
     assert first[3] < threshold < first[4]
     model = DecisionModel(looped.clone(loop=dataclasses.replace(looped.loop, exit_threshold=threshold)),
                           readout)
-    traced = jax.make_jaxpr(lambda values: model.exit_logits(values, batch))(variables)
-    buckets = [eqn for eqn in equations(traced)
-               if eqn.primitive.name == "cond" and len(eqn.params["branches"]) == 4]
-    assert len(buckets) == looped.loop.steps - 1
     logits, passes = jax.jit(lambda values: model.exit_logits(values, batch))(variables)
+    # Each later pass ran over the least of the batch's halvings holding its rows still looping, as the
+    # exit passes alone opened record it (`widths`): a row loops on through the passes before its exit's.
+    _, compacted = jax.jit(lambda values: model.observed_logits(values, batch, opened=(EXIT_PASSES,)))(
+        variables)
+    (widths,) = compacted[EXIT_PASSES]["widths"]
+    exits = np.asarray(passes)[:, 0]
+    looping = [int(np.sum(exits >= later)) for later in range(2, looped.loop.steps + 1)]
+    np.testing.assert_array_equal(np.asarray(widths), [min(size for size in (8, 4, 2, 1) if size >= count)
+                                                       if count else 0 for count in looping])
     whole, sown = jax.jit(lambda values: model.observed_logits(
         values, batch, opened=(EXIT_PASSES, "intermediates")))(variables)
     (chosen,) = sown[EXIT_PASSES]["chosen"]
