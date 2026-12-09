@@ -149,9 +149,11 @@ def _states_held(call: Call, values: Operand, keys: Operand, bv: int) -> Held:
     chunk's prefix vectors (`prefetch`); a step's corrected and written values beside the values' block and
     a memory slice as a product's operand (and, where products read registers, a block of the weighted keys
     and of the keys); where the write's gate takes the keys' side (`Call.gated_keys`), a key block gated
-    in fp32 and formed for its product (`Call.write_keys`) beside the values' block instead."""
+    in fp32 and formed for its product (`Call.write_keys`) beside the values' block instead. Where products
+    read shared memory and each is awaited where its value is read (tcgen05's in turn: neither
+    `Family.products_overlap` nor `operands_in_registers`), a step's two phases are live apart
+    (`_states_phases`)."""
     chunk, pair = call.chunk, call.pair
-    held = call.held
     if call.gated_keys:
         # The memory, the last prefix's halves and each block's rows' halves and write gates (`_prefetched`).
         carried = [f32(call.width, bv)] + [f32(pair, 1)] * (2 + 3 * call.pair_blocks)
@@ -164,37 +166,49 @@ def _states_held(call: Call, values: Operand, keys: Operand, bv: int) -> Held:
             *held_tile(values, pair, bv),
             # A block's gated keys read transposed against its values (`keys_gated_carried`'s 'write').
             *product_fragments(call, (gated, call.block, pair), (values, pair, bv))],))
-    # As the lowered peak counts it: the corrected and written values, the values' block,
-    # a memory slice for the product, its fragments, the product's sums (a key block's, every block's where
-    # a family's products overlap), and in parts (an fp32 call's) the split's remainder, the peeled last
-    # write's row and column; under a decay a key dimension, its prefix and decay rows (their row vectors
-    # unstated understate the need).
     rows = 0 if call.per_key else (2 if call.delta else 3)
     carried = [f32(call.width, bv)] + [f32(chunk, 4)] * rows
     if call.per_key:
         # The next chunk's last prefix, a key slice's row a limb (`_prefetched_ends`), carried across the
         # step beside the one it reads.
         carried += [f32(call.block, 4)] * (call.width // call.block * call.prefix_limbs)
+    return Held(carried=carried, phases=_states_phases(call, values, keys, bv))
+
+
+def _states_phases(call: Call, values: Operand, keys: Operand, bv: int) -> tuple:
+    """`_states_held`'s phases without a gate on the keys' side. As the lowered peak counts it: the corrected
+    and written values, the values' block, a memory slice for the product, its fragments, the product's sums
+    (a key block's, every block's where a family's products overlap), and in parts (an fp32 call's) the
+    split's remainder, the peeled last write's row and column; under a decay a key dimension, its prefix and
+    decay rows (their row vectors unstated understate the need). Where products read shared memory and each
+    is awaited where read, ptxas holds two phases apart, each value formed in place of the one it reads: the
+    values' block and the memory slice beside the sum the corrected values are formed in
+    (`algebra.corrected`), then those values gated beside the write's sums (`algebra.carried`). Summed
+    there, a two-walker states launch on tcgen05 stated past the registers its program launches with where
+    ptxas held it within them, so its plan moved registers that bought nothing and its producer spilled at
+    the drop (row 16015); warpgroup products, overlapping, hold both phases at once, and stated apart there
+    a launch spills."""
+    chunk, held = call.chunk, call.held
     # In turn: the weighted keys against the memory slice, the delta rule's (`algebra.corrected`); the keys
     # read transposed against the corrected values (`algebra.carried`'s 'write').
     written = product_fragments(call, (keys, call.block, chunk), (held, chunk, bv))
-    products = (largest_live_set(
-        product_fragments(call, (held, chunk, call.block), (held, call.block, bv)),
-        written)
-                if call.delta else written)
+    weighted = (product_fragments(call, (held, chunk, call.block), (held, call.block, bv)) if call.delta
+                else [])
     # The products' sums: a key block's, every block's where a family's products overlap, and where accurate
     # three-part products issue apart each term's fresh sum (`Issuer.apart`), as the output launch states
     # its: an fp32 write gate's lowered peak holds six (row 6233).
     apart = call.family.products_overlap and max(keys.parts, held.parts) > 2
     sums = (product.accumulators(keys.parts, held.parts, grouped=call.grouped_terms) if apart
             else 1 if call.per_key or not call.family.products_overlap else call.width // call.block)
-    phase = ([f32(chunk, bv)] * 2 + held_tile(values, chunk, bv) + held_tile(held, call.block, bv)
-             + products + [f32(call.block, bv)] * sums)
-    if held.parts > 1:
-        phase += [f32(chunk, bv), f32(call.block, 4), f32(32, bv)]
-    if call.per_key:
-        phase += [f32(call.block, 4)] * 7
-    return Held(carried=carried, phases=(phase,))
+    besides = [f32(chunk, bv), f32(call.block, 4), f32(32, bv)] if held.parts > 1 else []
+    besides += [f32(call.block, 4)] * 7 if call.per_key else []
+    memory = held_tile(held, call.block, bv)
+    if call.family.products_overlap or call.family.operands_in_registers:
+        products = largest_live_set(weighted, written) if call.delta else written
+        return ([f32(chunk, bv)] * 2 + held_tile(values, chunk, bv) + memory + products
+                + [f32(call.block, bv)] * sums + besides,)
+    corrected = held_tile(values, chunk, bv) + [f32(chunk, bv)] + (memory + weighted if call.delta else [])
+    return (corrected + besides, [f32(chunk, bv)] + written + [f32(call.block, bv)] * sums + besides)
 
 
 def _split_keys(call: Call, tiles: Tiles) -> bool:
