@@ -61,6 +61,20 @@ def dependent(entry: Callable, interpret, *, prefetched: Callable | None = None)
     return body
 
 
+def released(interpret) -> None:
+    """Let the launch after this one start (`dependent`) once this program has issued every read of its
+    operands: a persistent launch's producer past its last tile's loads, so the next launch's start overlaps
+    this one's last products and stores, where CUTLASS's and XLA's Triton GEMMs trigger, after their
+    mainloop. A persistent launch takes its multiprocessors in one wave, so no program of the next launch
+    takes one a later program of this one needs (an entry trigger's cost, `dependent`); where the trigger
+    stands is the schedule's alone, the next launch's wait (`dependent`'s) awaiting this one's end and
+    writes whatever it is. A later trigger of the program (`dependent`'s, at its body's end) adds nothing:
+    "Repeated invocations of this instruction by threads in the current CTA will have no additional side
+    effects past that of the first invocation" (PTX ISA 9.4, `griddepcontrol`)."""
+    if waits(interpret):
+        plgpu.griddepcontrol_launch_dependents()
+
+
 def subnormals[T](compute: Callable[..., T], dtype) -> T:
     """`compute(flushing=)`, `flushing` whether the arithmetic it traces in `dtype` flushes a subnormal
     operand and result, so it keeps them itself: fp32's on XLA's CPU (per primitive, row 4023), within a

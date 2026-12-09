@@ -15,7 +15,7 @@ from jax.experimental import pallas as pl
 from jax.experimental.pallas import mosaic_gpu as plgpu
 
 from dew.nn.kernels import generation
-from dew.nn.kernels.templates import after_walk, handoffs, persistent, resources, stores, swizzling
+from dew.nn.kernels.templates import after_walk, bodies, handoffs, persistent, resources, stores, swizzling
 from dew.nn.kernels.templates.cost import Stated
 from dew.nn.kernels.templates.mosaic import (
     Family,
@@ -305,6 +305,7 @@ class RingFamily[Accumulator](Family[dict, dict[str, Ring], Accumulator]):
             visit = (functools.partial(loads_rewritten, rings, masked, prepared)
                      if masked and prepared is not None else functools.partial(loads, rings, once=held))
             loaded, turned = persistent.tiled(tiles, schedule, visit, axis=axis)
+            bodies.released(interpret)
             drain(rings.values(), loaded)
             drain(held.values(), turned)
 
