@@ -10,7 +10,7 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
-from reference_error import assert_as_exact
+from reference_error import assert_as_exact, assert_within_roundings
 
 from dew.algebra import SATURATION, scan
 from dew.nn.kernels import generation
@@ -276,7 +276,8 @@ def test_a_decayed_values_mixed_second_order_meets_its_decay_with_both_direction
                        (jnp.full(1, 2.0 ** 100, jnp.float32),))[1]
 
     _, mixed = jax.jvp(in_exponent, (value,), (jnp.full(1, 2.0 ** -100, jnp.float32),))
-    np.testing.assert_allclose(np.asarray(mixed), np.full(1, np.exp(-60.0), np.float32), rtol=1e-6)
+    # The exponential's split factors and the landing: a few roundings of float32's, from float64's `e^-60`.
+    assert_within_roundings(np.asarray(mixed), np.full(1, np.exp(-60.0)), roundings=8, dtype=np.float32)
 
 
 @pytest.mark.parametrize("summed", [False, True], ids=["kept", "summed"])

@@ -423,7 +423,7 @@ def _weighted_meaning(x, w, rare, tile: int, mode: Literal["walk", "merge"], sub
     """The weighted walk's mean and variance as ratios of the values centered on its own mean (`value`'s, held
     still: `_streamed_ratios`), its mass as walked."""
     del tile, mode
-    mean, var, mass = value
+    mean, _, mass = value
     centered, _, variance = _streamed_ratios(x, x, w, mean, mean, mass > 0, rare=rare if subnormal else None,
                                              store_subnormal=subnormal)
     return mean + centered, variance, mass
