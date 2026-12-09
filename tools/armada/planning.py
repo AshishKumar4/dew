@@ -9,8 +9,6 @@ import hashlib
 import json
 import math
 import os
-import re
-import subprocess
 import sys
 import threading
 import time
@@ -973,16 +971,23 @@ def collect(python: str, tests: list[str], out: Path, deadline: float) -> int:
     """Import `tests` under `python` without running them and write one verdict row a file: red
     where collecting it errs or skips on a missing import, which running it would have."""
     began = time.monotonic()
-    command = [f".venv-{python}/bin/python", "-m", "pytest", "--collect-only", "-q", "-rs", *tests]
-    done = subprocess.run(command, capture_output=True, text=True, timeout=deadline)
+    found, done = ci.collection.collected(python, tests, deadline, tolerant=True)
     output = done.stdout + done.stderr
-    errors = dict.fromkeys(re.findall(r"ERROR collecting (tests/\S+\.py)", output), "")
-    section = r"_+ ERROR collecting (tests/\S+\.py) _+\n(.*?)(?=\n_{3,} |\n={3,} )"
-    for header in re.finditer(section, output, re.S):
-        errors[header.group(1)] = header.group(2)[-4000:]
-    for name, reason in re.findall(r"SKIPPED \[\d+\] (tests/\S+\.py):\d+: (could not import[^\n]*)", output):
-        errors.setdefault(name, f"SKIPPED on a missing import: {reason}")
-    if done.returncode not in (0, 5) and not errors:
+    errors: dict[str, str] = {}
+    if isinstance(found, ci.collection.Selection):
+        for name in found.errors:
+            if name in tests:
+                errors[name] = found.diagnostics.get(name, "")
+        for name, reason in found.skipped_imports.items():
+            if name in tests:
+                errors.setdefault(name, reason)
+    if (not isinstance(found, ci.collection.Selection) or done.returncode not in (0, 1, 5)
+            or (found.errors and not set(found.errors).issubset(tests))):
+        why = f" ({found})" if isinstance(found, str) else ""
+        fallback = f"pytest --collect-only exited {done.returncode}{why}\n{output[-4000:]}"
+        for name in tests:
+            errors.setdefault(name, fallback)
+    elif done.returncode == 1 and not errors:
         errors = dict.fromkeys(tests, f"pytest --collect-only exited {done.returncode}\n{output[-4000:]}")
     seconds = (time.monotonic() - began) / len(tests)
     # A collection runs no test, so it moved no site onto YNNPACK's fusions: counted, not unknown.

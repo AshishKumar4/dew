@@ -799,3 +799,139 @@ def test_dry_prepare_excludes_compiles_at_run_across_planning_and_split(ci, tmp_
     assert sorted((tmp_path / "ran").read_text().splitlines()) == ["lane0", "lane1", "users"]
 
 
+def test_structured_collection_grades_errors_and_skipped_imports_without_scraping_stdout(
+    ci, tmp_path, monkeypatch,
+):
+    """Selection (`collection.selected`) and collection grading (`ci.collect`) read pytest's structured
+    collect reports (`pins.py`), so stdout text resembling error/skip headers never poisons sibling files,
+    ordinary skips mentioning `could not import` stay green, and truncated, non-UTF-8, or schema-invalid
+    selection files fall back to red verdict rows instead of crashing."""
+    files = {
+        "test_fine.py": "def test_never_run(): raise SystemExit('ran')\n",
+        "test_noisy.py": (
+            "print('ERROR collecting tests/test_fine.py')\n"
+            "print('SKIPPED [1] tests/test_fine.py:1: could not import \"fake\"')\n"
+            "def test_ok(): pass\n"
+        ),
+        "test_ordinary_skip.py": (
+            "import pytest\n"
+            "pytest.skip('optional check: could not import helper on this host', allow_module_level=True)\n"
+            "def test_skipped(): pass\n"
+        ),
+        "test_broken.py": "import no_such_module_anywhere\n",
+        "test_missing.py": (
+            "import pytest\n"
+            "pytest.importorskip('no_such_module_anywhere')\n"
+            "def test_never(): pass\n"
+        ),
+    }
+    written(tmp_path, files)
+    interpreter(tmp_path, "3.14")
+    names = [f"tests/{name}" for name in files]
+    out = tmp_path / "verdict.json"
+    monkeypatch.setenv("PYTEST_ADDOPTS", "-s")
+    ci.collect("3.14", names, out, 120.0)
+    rows = {row["name"]: row for row in json.loads(out.read_text())["rows"]}
+    assert {name: row["exitCode"] for name, row in rows.items()} == {
+        "3.14:tests/test_fine.py#collect": 0,
+        "3.14:tests/test_noisy.py#collect": 0,
+        "3.14:tests/test_ordinary_skip.py#collect": 0,
+        "3.14:tests/test_broken.py#collect": 1,
+        "3.14:tests/test_missing.py#collect": 1,
+    }
+    assert "no_such_module_anywhere" in rows["3.14:tests/test_broken.py#collect"]["output"]
+    assert "no_such_module_anywhere" in rows["3.14:tests/test_missing.py#collect"]["output"]
+    assert rows["3.14:tests/test_broken.py#collect"]["kind"] == ci.COLLECT
+    assert rows["3.14:tests/test_missing.py#collect"]["kind"] == ci.COLLECT
+    _, raw_done = ci.collection.collected("3.14", names, 120.0, tolerant=True)
+    assert "ERROR collecting tests/test_fine.py" in raw_done.stdout.splitlines()
+    monkeypatch.delenv("PYTEST_ADDOPTS", raising=False)
+
+    selection = ci.collection.selected("3.14", "not network", names, tolerant=True)
+    assert selection.errors == ["tests/test_broken.py"]
+    assert "no_such_module_anywhere" in selection.diagnostics["tests/test_broken.py"]
+    assert list(selection.skipped_imports) == ["tests/test_missing.py"]
+    assert "no_such_module_anywhere" in selection.skipped_imports["tests/test_missing.py"]
+    assert "tests/test_fine.py" in selection.nodes and "tests/test_noisy.py" in selection.nodes
+
+    bad_payloads = [
+        (b"{truncated", "plugin crashed mid-write"),
+        (b"\xff\xfe\x80", "corrupt non-utf8 bytes"),
+        (
+            json.dumps({
+                "nodes": {"tests/test_fine.py": {"lane": [123]}},
+                "generations": {},
+                "errors": [[]],
+                "diagnostics": {"tests/test_fine.py": 42},
+                "skipped_imports": {},
+            }).encode(),
+            "bad nested schema",
+        ),
+    ]
+    for idx, (payload, stderr_msg) in enumerate(bad_payloads):
+        def fake_run(cmd, _payload=payload, _stderr=stderr_msg, **_kwargs):
+            sel = next(arg.partition("=")[2] for arg in cmd if arg.startswith("--selection-out="))
+            Path(sel).write_bytes(_payload)
+            return subprocess.CompletedProcess(cmd, 1, "", _stderr)
+
+        monkeypatch.setattr(ci.collection.subprocess, "run", fake_run)
+        bad_out = tmp_path / f"bad_verdict_{idx}.json"
+        assert ci.collect("3.14", ["tests/test_fine.py"], bad_out, 120.0) == 0
+        bad_row, = json.loads(bad_out.read_text())["rows"]
+        assert bad_row["exitCode"] == 1 and stderr_msg in bad_row["output"]
+
+
+def test_gpu_prepare_planning_collects_without_markexpr_and_replays_broken_files_under_collect(
+    ci, tmp_path, monkeypatch,
+):
+    """GPU prepare planning collects without `-m` (matching `ci.collect`), filters items via
+    `is_prepare_item`, and schedules broken/skipped-import GPU files under the replayable `collect` split."""
+    written(tmp_path, {
+        "conftest.py": (
+            "def pytest_collection_modifyitems(config, items):\n"
+            "    if config.option.markexpr:\n"
+            "        raise RuntimeError('prepare planning must collect without -m')\n"
+        ),
+        "test_gpu_selected.py": (
+            "import pytest\n"
+            "@pytest.mark.gpu\ndef test_gpu_prepare_kept(): pass\n"
+            "@pytest.mark.gpu\n@pytest.mark.network\ndef test_gpu_network_excluded(): pass\n"
+            "def test_cpu_excluded(): pass\n"
+        ),
+        "test_gpu_missing_import.py": (
+            "import pytest\npytestmark = pytest.mark.gpu\n"
+            "pytest.importorskip('no_such_gpu_dep')\ndef test_gpu_never(): pass\n"
+        ),
+    })
+    interpreter(tmp_path, "3.14")
+    broken, planned = ci.prepares.collected_plan(ci, "3.14", {}, {})
+    kept_cuts = [cut for name, cut, _ in planned if name == "tests/test_gpu_selected.py"]
+    assert kept_cuts and ci.prepares.members_of(
+        kept_cuts[0].split("@")[0], ["tests/test_gpu_selected.py::test_gpu_prepare_kept"]
+    ) == ["tests/test_gpu_selected.py::test_gpu_prepare_kept"]
+    miss_entry, = [e for e in broken if e["tests"] == "tests/test_gpu_missing_import.py"]
+    assert not miss_entry["tests"].startswith(ci.prepares.TOKEN)
+    assert miss_entry["split"] == ci.COLLECT
+    miss_out = tmp_path / "miss_verdict.json"
+    monkeypatch.setattr(sys, "argv", [
+        "ci.py", "task", "--python", miss_entry["python"], "--tests", miss_entry["tests"],
+        "--split", miss_entry["split"], "--cache", "off", "--out", str(miss_out), "--deadline", "120",
+    ])
+    assert ci.main() == 0
+    miss_row, = json.loads(miss_out.read_text())["rows"]
+    assert miss_row["name"] == miss_entry["rows"][0]
+    assert miss_row["exitCode"] == 1 and miss_row["kind"] == ci.COLLECT
+    assert "no_such_gpu_dep" in miss_row["output"]
+    (tmp_path / "tests/test_gpu_missing_import.py").write_text(
+        "import pytest\npytestmark = pytest.mark.gpu\ndef test_gpu_ok(): pass\n"
+    )
+    base_out = tmp_path / "base_verdict.json"
+    monkeypatch.setattr(sys, "argv", [
+        "ci.py", "task", "--python", miss_entry["python"], "--tests", miss_entry["tests"],
+        "--split", miss_entry["split"], "--cache", "off", "--out", str(base_out), "--deadline", "120",
+    ])
+    assert ci.main() == 0
+    base_row, = json.loads(base_out.read_text())["rows"]
+    assert base_row["name"] == miss_entry["rows"][0] and base_row["exitCode"] == 0
+
+
