@@ -1976,7 +1976,8 @@ def objective_steps(pipeline: Pipeline, objective: ObjectiveData, *, train: bool
 
 
 def _objective_records(
-    pipeline: Pipeline, steps: Sequence[RecordStep | pygrain.RandomMapTransform | Expansion | Configured]
+    pipeline: Pipeline,
+    steps: Sequence[RecordStep | pygrain.RandomMapTransform | Expansion | Configured | MapWithIndex],
 ) -> Pipeline:
     """Append objective record steps at the caller's preparation boundary, each step that makes several
     rows of a source example marked as one (`FlatMap.examples`)."""

@@ -602,7 +602,7 @@ def _configured(
     return dataclasses.replace(pipeline, source=source, stages=tuple(stages))
 
 
-def _bind(stage: Configured, metadata: Mapping[str, object]) -> Map | RandomMap | FlatMap:
+def _bind(stage: Configured, metadata: Mapping[str, object]) -> Map | RandomMap | FlatMap | MapWithIndex:
     """The record step `stage` resolves to from the facts `metadata` states."""
     binding = Bound(stage, {key: metadata[key] for key in stage.needs})
     resolved = stage.factory(metadata)
