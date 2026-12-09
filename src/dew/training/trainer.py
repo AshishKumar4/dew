@@ -78,7 +78,6 @@ from dew.nn.numerics import Numerics
 from dew.nn.sharding import Link, Schedule, boxed, tracing
 from dew.objectives.base import (
     Aux,
-    Held,
     Initializer,
     Metric,
     Objective,
@@ -87,7 +86,7 @@ from dew.objectives.base import (
     TrainingScalar,
     taken_record,
 )
-from dew.objectives.drawn import OwnedDraws, drawn_once, traced_draw
+from dew.objectives.drawn import Held, OwnedDraws, drawn_once, traced_draw
 from dew.optim import OptimConfig, OptimizerSpec, declaring, layerwise, with_bounds
 from dew.optim_schedules import (
     ScheduleBase,

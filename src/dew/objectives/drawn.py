@@ -15,6 +15,7 @@ import weakref
 from collections.abc import Callable, Hashable, Iterator, Sequence
 
 import jax
+import optax
 from jax._src import config as jax_config
 
 from dew import _facts
@@ -134,9 +135,10 @@ _TRACED: collections.OrderedDict[Hashable, _facts.Held[TracedDraw]] = collection
 @dataclasses.dataclass(eq=False)
 class OwnedDraws:
     """The traced draws an owner keeps for itself (`traced_draw`'s `owner`: a trainer's own), its latest
-    `KEPT_DRAWS`, those whose key owns what it holds (`owning`): held by their owner alone, so they go with
-    it and nothing they hold keeps it alive from another's keeping, and read by every owner of their keys
-    while they live (`_OWNERS`, row 16003). Each is itself, its draws aside (`eq=False`)."""
+    `KEPT_DRAWS`, those whose key holds a transformation given built (`owner_kept`): held by their owner
+    alone, so they go with it and nothing they hold keeps it alive from another's keeping, and read by every
+    owner of their keys while they live (`_OWNERS`, row 16003). Each is itself, its draws aside
+    (`eq=False`)."""
 
     draws: collections.OrderedDict[Hashable, _facts.Held[TracedDraw]] = dataclasses.field(
         default_factory=collections.OrderedDict)
@@ -149,14 +151,20 @@ _OWNING = threading.Lock()
 """Held while an owner's draws are registered (`_OWNERS`) and others' are read."""
 
 
+PARTED = frozenset({optax.GradientTransformation, optax.GradientTransformationExtraArgs})
+"""Optax's own transformation types, each a tuple of its `init` and `update` and nothing else, which a key
+holds by those two functions (`Held`); a subclass's instance may state more."""
+
+
 class Held:
     """An object a trace is kept by whose value states nothing and whose identity states everything it
     traces (an Optax transformation given built, `Trainer._step_key`): equal only to the same object while it
-    lives, held weakly, so a key kept for a refit keeps no released trainer's objects alive. A tuple is held
-    by its parts where each takes a weak reference (an Optax transformation's `init` and `update`), equal to
-    one of its type over the same parts (row 16049: held strongly, a given transformation's refits kept no
-    trace and traced their ladders again); strongly where a part takes none (`strong`). Two transformations
-    built alike key apart."""
+    lives, held weakly, so a key kept for a refit keeps no released trainer's objects alive. An Optax
+    transformation of Optax's own two types (`PARTED`), a tuple no weak reference takes, is held by its `init`
+    and `update` (`parted`), equal to one of its type over the same two functions, all it states (row 16049:
+    held strongly, a given transformation's refits kept no trace and traced their ladders again); any other
+    tuple strongly (`strong`), as a subclass's instance may state more than its fields (an `update` reading
+    a setting of its own). Two transformations built alike key apart."""
 
     __slots__ = ("_hash", "_refs", "_strong", "_type")
 
@@ -166,7 +174,7 @@ class Held:
         try:
             self._refs = (weakref.ref(value),)
         except TypeError:
-            parts = value if isinstance(value, tuple) else ()
+            parts = value if isinstance(value, tuple) and self._type in PARTED else ()
             try:
                 self._refs = tuple(map(weakref.ref, parts)) if parts else None
             except TypeError:
@@ -181,6 +189,12 @@ class Held:
         """Whether the key holds its object alive: one that takes no weak reference, nor its parts."""
         return self._strong is not None
 
+    @property
+    def parted(self) -> bool:
+        """Whether the key holds a transformation by its functions (`PARTED`), which may own device arrays
+        a trace of its `init` captures."""
+        return self._type in PARTED and self._refs is not None
+
     def __eq__(self, other) -> bool:
         if not isinstance(other, Held) or other._type is not self._type:
             return False
@@ -194,15 +208,29 @@ class Held:
         return self._hash
 
 
-def owning(key: Hashable | None) -> bool:
-    """Whether `key` holds an object strongly (`Held`, of one no weak reference takes, nor its parts:
-    an Optax transformation given built, a tuple), whose functions may own device arrays a trace under it
-    never names (its `init`'s): kept past its step's release (`dew.training._candidates`), or in a cache
-    every trainer of its key reads (`_TRACED`), the key would keep them alive past their trainer, so a step
-    so keyed leaves no trace and a draw so keyed is kept by its owner (`OwnedDraws`, row 16003)."""
+def _held_in(key: Hashable | None) -> Iterator[Held]:
+    """Each object `key` is kept by (`Held`), within its tuples."""
     if isinstance(key, Held):
-        return key.strong
-    return isinstance(key, tuple) and any(map(owning, key))
+        yield key
+    elif isinstance(key, tuple):
+        for part in key:
+            yield from _held_in(part)
+
+
+def owning(key: Hashable | None) -> bool:
+    """Whether `key` holds an object strongly (`Held.strong`: one no weak reference takes, nor its parts, a
+    tuple not of Optax's own transformation types among them), which a step kept past its release
+    (`dew.training._candidates`) under it would keep alive past its trainer: a step so keyed leaves no
+    trace (row 16003)."""
+    return any(held.strong for held in _held_in(key))
+
+
+def owner_kept(key: Hashable | None) -> bool:
+    """Whether a draw keyed by `key` is kept by its owner (`OwnedDraws`): its key holds an Optax
+    transformation given built (`Held.strong`, `Held.parted`), whose `init` may close over a device array its
+    trace captures as a constant, which a draw kept for every trainer of its key (`_TRACED`) would keep alive
+    past them (row 16003). A kept step's trace captures none (`dew.training._candidates._bufferless`)."""
+    return any(held.strong or held.parted for held in _held_in(key))
 
 
 def held_signature[Tree](tree: Tree) -> Hashable:
@@ -242,9 +270,10 @@ def traced_draw[Tree, Built, Rest, Picked](function: Callable[[Tree, jax.Array],
     what it traces from beside its arguments, the trace its equal made under the same context
     (`held_context`) over arguments of the same paths and shapes in this process is read
     (`dew._cache.holding`, `held_signature`): a trainer's refit traces its start once (PF03). A trace whose
-    key owns what it holds (`owning`) is kept in its `owner`'s draws, where one is given, and read from
-    another owner's that keeps it while it lives, through the same bounded keeping, the facts its making
-    read read again (row 16003): kept for every caller, its key would outlive them."""
+    key holds a transformation given built (`owner_kept`) is kept in its `owner`'s draws, where one is
+    given, and read from another owner's that keeps it while it lives, through the same bounded keeping, the
+    facts its making read read again (row 16003): kept for every caller, what its trace captured would
+    outlive them."""
     def made() -> TracedDraw[Tree, Built, Rest]:
         from dew.nn.kernels.templates import report
 
@@ -264,7 +293,7 @@ def traced_draw[Tree, Built, Rest, Picked](function: Callable[[Tree, jax.Array],
     if kept is None:
         return made()
     signature = (kept, held_context(), held_signature((held, key)))
-    if owner is None or not owning(kept):
+    if owner is None or not owner_kept(kept):
         return holding(_TRACED, signature, made, KEPT_DRAWS)
     with _OWNING:
         _OWNERS.add(owner)

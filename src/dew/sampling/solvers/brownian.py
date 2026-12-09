@@ -7,7 +7,6 @@ from typing import NamedTuple
 
 import jax
 import jax.numpy as jnp
-import numpy as np
 from flax import struct
 from jax import lax
 
@@ -15,7 +14,7 @@ from dew.diffusion.schedules.common import ancestral_step
 from dew.nn.precision import rounding_alone
 from dew.nn.programs import on_host
 
-from .common import _sigma_integrator, given
+from .common import _sigma_integrator, given, read_whole
 
 
 class _Brownian(NamedTuple):
@@ -247,7 +246,7 @@ class DPMSolverSDE:
     def init(self, x, times, process, *, key):
         schedule = _sigma_integrator("DPMSolverSDE", process)
         with on_host():
-            sigmas = np.asarray(schedule.sigmas(jnp.asarray(times, jnp.float32)))
+            sigmas = read_whole(schedule.sigmas(jnp.asarray(times, jnp.float32)))
             if times.shape[0] > 1 and (sigmas[:-1] <= 0).any():
                 raise ValueError("sigma=0 source has no finite update: DPMSolverSDE "
                                  "steps down from the interval's own sigma")

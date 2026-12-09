@@ -847,6 +847,28 @@ def running(pid: int) -> bool:
     return status.rsplit(")", 1)[1].split()[0] != "Z"
 
 
+def laid_grid_refusal(mesh) -> str | None:
+    """What a sampler's check of its grid's endpoints (`dew.sampling.solvers.common.read_whole`) says of a
+    grid laid across every device of `mesh`'s pool, a point each, ending at sigma 0 on the last process's
+    part: its refusal, which every process reads the whole grid to make; None where it takes the grid."""
+    import jax
+    import numpy as np
+    from jax.sharding import NamedSharding, PartitionSpec as P
+
+    from dew.diffusion import DirectPredictionTransform, FlowMatchingScheduler, Process
+    from dew.sampling.solvers.common import _check_endpoint_domain
+
+    points = np.linspace(0.9, 0.0, mesh.devices.size, dtype=np.float32)
+    grid = jax.make_array_from_callback(points.shape, NamedSharding(mesh, P(tuple(mesh.axis_names))),
+                                        lambda index: points[index])
+    try:
+        _check_endpoint_domain(Process(FlowMatchingScheduler(), DirectPredictionTransform()), grid,
+                               target=True, reason="the grid ends at sigma 0")
+    except ValueError as refused:
+        return str(refused)
+    return None
+
+
 def refusal(error: BaseException) -> dict:
     """A pool's refusal as its type states it (`dew._coordination`): its type, the agreement it was made
     at, and the process it names (the rank that failed, the one that found otherwise, how many ran out)."""

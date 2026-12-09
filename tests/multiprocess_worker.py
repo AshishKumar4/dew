@@ -33,7 +33,7 @@ from pool_records import (
     online_pipeline,
     replicated_loader,
 )
-from process_support import refusal, serve_mode, worker_parser
+from process_support import laid_grid_refusal, refusal, serve_mode, worker_parser
 from rl_support import pooled_rollout, rollout_prompts
 
 from dew.data import Loading, Phase, Tokens, phases
@@ -289,6 +289,7 @@ def mode_topology(args) -> dict:
         "run_timestamp": runtime.run_timestamp(),
         # This process's own wall clock, in the time zone its environment names (TZ).
         "own_clock": datetime.now().strftime("%Y-%m-%d_%H:%M:%S"),
+        "grid_refusal": laid_grid_refusal(mesh),
     }
 
 

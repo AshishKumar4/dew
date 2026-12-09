@@ -255,11 +255,10 @@ def refused_for_memory(code: str, message: str) -> bool:
     RESOURCE_EXHAUSTED but a message too large to serialize (`UNSERIALIZED`), or on a GPU its GEMM autotuner
     finding no config it could profile (NOT_FOUND) where each of the failures it lists (`AUTOTUNED_FAILURES`)
     is a config's execution out of device memory. One that failed to compile, failed its redzone check or gave
-    wrong results, or a backend excluded beside them, is no memory refusal, and the error is raised. An A100
-    with 0.30 of its memory to a decoder's step refused it so at the whole head's f32[65536,32000] GEMM, each
-    of its eight configs 7.83 GiB short (node receipt TL-a100-offload-1338-d): the step at a rung that holds
-    less compiles. What a compile's audits raise once XLA has compiled the program (`report.compiled`'s) is
-    theirs, never a refusal (row 16010)."""
+    wrong results, or a backend excluded beside them, is no memory refusal, and the error is raised. A GPU
+    left a fraction of its memory for a decoder's step refuses it so at the whole head's GEMM, every config
+    short of room: the step at a rung that holds less compiles. What a compile's audits raise once XLA has
+    compiled the program (`report.compiled`'s) is theirs, never a refusal (row 16010)."""
     if code == 'RESOURCE_EXHAUSTED':
         return UNSERIALIZED not in message
     failures = AUTOTUNED_FAILURES.search(message)
