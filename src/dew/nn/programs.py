@@ -189,7 +189,7 @@ def reached(jaxpr: jcore.Jaxpr, directions: int) -> list[bool]:
     return [computed(atom) and atom in seen for atom in jaxpr.outvars]
 
 
-def reached_tangent(tangent: Callable, primals: Sequence, directions: Sequence, zeros):
+def reached_tangent(tangent: Callable, primals: Sequence, directions: Iterable, zeros):
     """`tangent(primals, directions)` traced once and run, each output no direction reaches through it
     (`reached`) the leaf of `zeros` (a tree like its output) in its place: the caller's symbolic zero, which a
     traced `jax.jvp` hands back as an array of zeros (`dew.nn.derivatives.held_tangent`,
