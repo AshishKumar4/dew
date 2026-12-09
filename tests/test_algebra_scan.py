@@ -395,12 +395,12 @@ def test_a_plain_first_derivatives_cotangent_is_placed_as_its_operand_on_an_expl
 _M = float(np.finfo(np.float32).max)
 
 
-@pytest.mark.parametrize(("terms", "owed", "operands", "directions", "expected"), [
-    (((1.0, (("v", 0), ("v", 1))),), True, ([0.0], [_M, -_M, 1.0]), ([2.0], None), 2.0),
-    (((1.0, (("v", 0),)), (1.0, (("v", 1),))), True, ([0.0], [0.0, 0.0, 0.0]), ([1.0], [1.0, 1.0, 1.0]), 6.0),
+@pytest.mark.parametrize(("terms", "operands", "directions", "expected"), [
+    (((1.0, (("v", 0), ("v", 1))),), ([0.0], [_M, -_M, 1.0]), ([2.0], None), 2.0),
+    (((1.0, (("v", 0),)), (1.0, (("v", 1),))), ([0.0], [0.0, 0.0, 0.0]), ([1.0], [1.0, 1.0, 1.0]), 6.0),
 ], ids=["owed products summed past the format", "owed terms across a broadcast"])
-def test_a_plain_first_derivatives_sum_across_is_the_ratios(terms, owed, operands, directions, expected):
-    """A first derivative summed across an axis (`Ratio.across`: a quotient's sum over the domain, a term
+def test_a_plain_first_derivatives_sum_across_is_the_ratios(terms, operands, directions, expected):
+    """An owed first derivative summed across an axis (`Ratio.across`: a quotient's sum over the domain, a term
     without the axis counted over its extent there), of float32 operands `x` of one entry and `y` of three:
     the ratio's, landed once (`ratios._ratio_sum`), where a plain evaluation would land each owed product
     before the sum (`M - M + 1` times 2: infinity less infinity) or count a term once (`_owed`'s): the
@@ -408,7 +408,7 @@ def test_a_plain_first_derivatives_sum_across_is_the_ratios(terms, owed, operand
     from dew.algebra import ratios, windows
 
     form = ratios.Ratio(terms, (), 0, reduced=False, units=windows.Units(), across=(0,), ieee_products=True,
-                        owed=owed)
+                        owed=True)
     x, y = (jnp.asarray(each, jnp.float32) for each in operands)
     along = [jnp.asarray(each, jnp.float32) if each is not None else jnp.zeros_like(value)
              for each, value in zip(directions, (x, y), strict=True)]
