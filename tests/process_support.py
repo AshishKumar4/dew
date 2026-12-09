@@ -847,10 +847,12 @@ def running(pid: int) -> bool:
     return status.rsplit(")", 1)[1].split()[0] != "Z"
 
 
-def laid_grid_refusal(mesh) -> str | None:
-    """What a sampler's check of its grid's endpoints (`dew.collective.collective_host`) says of a
-    grid laid across every device of `mesh`'s pool, a point each, ending at sigma 0 on the last process's
-    part: its refusal, which every process reads the whole grid to make; None where it takes the grid."""
+def grid_refusals(mesh) -> dict[str, str | None]:
+    """What a sampler's check of its grid's endpoints (`dew.sampling.solvers.common.holds`) says of a grid
+    ending at sigma 0: one this process holds alone, checked by process 0 alone while the others never enter
+    (`alone`, None where this process checked none), then one laid across every device of `mesh`'s pool, a
+    point each, its sigma 0 on the last process's part, checked by every process (`laid`); each its refusal,
+    None where the check took the grid."""
     import jax
     import numpy as np
     from jax.sharding import NamedSharding, PartitionSpec as P
@@ -858,15 +860,19 @@ def laid_grid_refusal(mesh) -> str | None:
     from dew.diffusion import DirectPredictionTransform, FlowMatchingScheduler, Process
     from dew.sampling.solvers.common import _check_endpoint_domain
 
+    def refused(grid) -> str | None:
+        try:
+            _check_endpoint_domain(Process(FlowMatchingScheduler(), DirectPredictionTransform()), grid,
+                                   target=True, reason="the grid ends at sigma 0")
+        except ValueError as refusal:
+            return str(refusal)
+        return None
+
     points = np.linspace(0.9, 0.0, mesh.devices.size, dtype=np.float32)
-    grid = jax.make_array_from_callback(points.shape, NamedSharding(mesh, P(tuple(mesh.axis_names))),
+    alone = refused(jax.numpy.asarray(points)) if jax.process_index() == 0 else None
+    laid = jax.make_array_from_callback(points.shape, NamedSharding(mesh, P(tuple(mesh.axis_names))),
                                         lambda index: points[index])
-    try:
-        _check_endpoint_domain(Process(FlowMatchingScheduler(), DirectPredictionTransform()), grid,
-                               target=True, reason="the grid ends at sigma 0")
-    except ValueError as refused:
-        return str(refused)
-    return None
+    return {"alone": alone, "laid": refused(laid)}
 
 
 def refusal(error: BaseException) -> dict:

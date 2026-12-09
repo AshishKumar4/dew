@@ -455,13 +455,15 @@ def test_every_process_names_its_run_by_the_first_processs_clock(two_processes):
 
 
 @pytest.mark.distributed
-def test_a_sampling_grid_laid_across_processes_is_checked_whole_on_every_process(two_processes):
-    """A sampler's grid laid across every device of the pool, each process holding a part, is read whole by
-    each process's check of its endpoints (`dew.collective.collective_host`): every process refuses
-    the sigma 0 its target reaches on the last process's part, where a read of its own part alone would miss
-    it on the first and a read of the whole on one process alone fails."""
-    for report in two_processes:
-        assert report["grid_refusal"] == "sigma=0 target has no finite update: the grid ends at sigma 0"
+def test_a_samplers_grid_is_checked_whole_laid_across_processes_and_alone_on_one(two_processes):
+    """A sampler's check of its grid's endpoints (`dew.sampling.solvers.common.holds`) reads a grid laid
+    across every device of the pool, each process holding a part, whole on every process: each refuses the
+    sigma 0 its target reaches on the last process's part, which a read of its own part alone would miss on
+    the first. A grid one process holds alone is checked by that process with no other entering: it refuses
+    its own at once, where an agreement of the pool's would wait for processes that never come."""
+    refused = "sigma=0 target has no finite update: the grid ends at sigma 0"
+    first, second = (report["grid_refusals"] for report in two_processes)
+    assert first == {"alone": refused, "laid": refused} and second == {"alone": None, "laid": refused}
 
 
 @pytest.mark.distributed
