@@ -1612,6 +1612,33 @@ def test_a_persistent_launch_walking_many_tiles_holds_within_its_model_on_a_blac
         assert not mosaic_failures([record]), (build, mosaic_failures([record]))
 
 
+@COMPILES_ON_CPU
+@lowers('sm100')
+def test_a_walk_of_its_own_roles_on_a_blackwell_starts_its_producer_where_it_holds():
+    """Mamba-2's SSD forward at two walkers a 64-wide value block, compiled for a compile-only B200: its
+    states launch walks its own roles and moves registers (its consumers' statement past the entry share),
+    so its tiles start its producer at its consumers' statement's share (`Mosaic._started`), and it compiles
+    there with nothing spilled and its producer lowered as its model states it; at setmaxnreg's least its
+    producer spilled its own live set (row 16015)."""
+    from fla_gdn_support import KernelCase
+
+    name, dtype = 'nemotron-h-4b-ssd', jnp.bfloat16
+    facts = generation.gpu_target('sm100')
+    family = template.bundle(facts)
+    args, starts, bound = _gate_bound(name, dtype, packed=False)
+    with generation.assumed(facts):
+        tiles = template.MOSAIC._started(bound, mainloop.Tiles(64, 1, None, 2, chunk=64), facts)
+        launches = template.MOSAIC.launches(bound, tiles, facts, backward=False)
+    [states] = [launch for launch in launches if launch.walks_roles]
+    assert tiles.producers.of(states.name) is not None, tiles.producers
+    call = functools.partial(_gate_call, name, dtype, list(args), starts, tiles, family, training=False)
+    for build in each_build('sm100'):
+        case = KernelCase(name, call, _models(launches, family, facts))
+        (record,) = compile_mosaic_kernels([case], 'sm100', builds=(build,))
+        assert not spills([record]), (build, spills([record]))
+        assert not mosaic_failures([record]), (build, mosaic_failures([record]))
+
+
 _PACKED_KDA_SM100_GROUP = ('kimi-linear-kda', jnp.bfloat16, True, True, None)
 
 
