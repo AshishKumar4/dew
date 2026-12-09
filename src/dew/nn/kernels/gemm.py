@@ -48,6 +48,7 @@ import jax.numpy as jnp
 import numpy as np
 from flax.typing import PrecisionLike
 from jax.ad_checkpoint import checkpoint_name
+from jax.core import Tracer
 from jax.custom_derivatives import zero_from_primal
 
 from dew import _cache
@@ -1599,7 +1600,7 @@ def block_scaled_cell(lhs, matrices, *, gather=None, dense: bool = False, epilog
         values = tuple(jax.ShapeDtypeStruct(side.shape, side.dtype) for side in sides)
         traced = jax.make_jaxpr(lambda *read: epilogue(read[-1], *read[:-1]))(
             *values, jax.ShapeDtypeStruct((rows, width), jnp.float32))
-        if any(isinstance(value, jax.core.Tracer) for value in traced.consts):
+        if any(isinstance(value, Tracer) for value in traced.consts):
             return None
         constants = tuple((np.shape(value), np.asarray(value).dtype.name, np.asarray(value).tobytes())
                           for value in traced.consts)
