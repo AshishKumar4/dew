@@ -434,13 +434,14 @@ def _ratio_abstract(*operands, form: Ratio):
     typed = scaled.varying(base.update(weak_type=all(operand.weak_type for operand in operands)), *operands)
     summed = (*form.over, *form.across)
     if summed:
-        # The placement over the axes kept, its reduced and unreduced mesh axes as the operands state them:
-        # a spec's partitions alone, never its whole unpacked (a state reduced over a mesh axis, read).
+        # The placement over the axes kept, read from the spec's partitions, never its whole unpacked (a state
+        # reduced over a mesh axis, read): a sum over its operands' axes holds no reduced mesh axis, as the
+        # contraction it stands for, a dot_general, holds none; an unreduced one stays its partial sums'.
         given = typed.sharding.spec
         spec = (*given.partitions, *(None,) * (typed.ndim - len(given.partitions)))
         ones = tuple(1 if place in summed else size for place, size in enumerate(shape))
         held = PartitionSpec(*(None if place in summed else name for place, name in enumerate(spec)),
-                             reduced=given.reduced, unreduced=given.unreduced)
+                             unreduced=given.unreduced)
         typed = typed.update(shape=ones, sharding=typed.sharding.update(spec=held))
     return _without_axis(typed, form.axis) if form.reduced else typed
 
