@@ -529,6 +529,29 @@ def test_a_decision_rows_id_is_its_questions_however_its_options_are_drawn():
     assert len({np.asarray(batch[DOCUMENTS_FIELD]).tobytes() for batch in read}) == 1
 
 
+def test_grouped_siblings_trained_apart_take_ids_of_their_own_however_their_options_are_drawn():
+    """Two grouped examples that no consistency term ties train apart, each a row of its own at their
+    record's one source position, asking a question of one name (row 16030): each row's id names its example's
+    place among its siblings, so the two take two ids, and the same two under eight seeds that draw their
+    options in more than one order."""
+    from decision_support import decision_rows
+
+    from dew.decision import Choice, Example, GroupedExamples
+
+    team = Choice("Which team?", ["billing", "technical", "sales", "legal"])
+    siblings = GroupedExamples((Example("charged twice", {"team": team}, {"team": 0}),
+                                Example("site down", {"team": team}, {"team": 1})))
+    refined = decision_objective(RefinementLoss(0.5))
+    field = refined.data().pack.fields[0]
+    read = [next(decision_rows([siblings], 2, objective=refined.data(), seed=seed).train(DataPartition()))
+            for seed in range(8)]
+    assert len({np.asarray(batch[field]).tobytes() for batch in read}) > 1
+    named = [sorted(tuple(int(half) for half in row) for window in np.asarray(batch[DOCUMENTS_FIELD])
+                    for row in window if row[0] >= 0) for batch in read]
+    assert len(named[0]) == 2 and named[0][0] != named[0][1], named[0]
+    assert all(ids == named[0] for ids in named), named
+
+
 def test_a_decision_objectives_rows_each_take_their_term_at_their_questions_mass():
     """A decision objective that refines numbers its windows' rows (its pack and `PackedRows`), so each row
     draws its own time; its rows' terms join the label loss at the questions' mass, the label loss's

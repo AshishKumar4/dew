@@ -578,8 +578,8 @@ class Fit(pygrain.MapTransform, ReadsEarlierLayouts):
         left out as it would be alone, its siblings kept, and counted under its reason (`_dew_rejected`)
         with the tokens its cuts removed (`_dew_left_out_cut`), or refused with every member's where
         none is kept."""
-        rows, reasons, removed = [], collections.Counter(), collections.Counter()
-        for example in grouped.examples:
+        rows, ordinals, reasons, removed = [], [], collections.Counter(), collections.Counter()
+        for ordinal, example in enumerate(grouped.examples):
             labels = example.labels()
             if not labels:
                 reasons["unlabelled"] += 1
@@ -592,8 +592,11 @@ class Fit(pygrain.MapTransform, ReadsEarlierLayouts):
                 removed.update(fitted.cut)
                 continue
             rows.extend(fitted)
+            ordinals.extend([ordinal] * len(fitted))
         if rows:
-            return {"decision_rows": tuple(rows), "_dew_truncated": any(row.truncated for row in rows),
+            # Each row's example's place among its siblings, naming it with its questions (`DecisionIds`).
+            return {"decision_rows": tuple(rows), "decision_examples": tuple(ordinals),
+                    "_dew_truncated": any(row.truncated for row in rows),
                     "_dew_cut": _cuts(rows), "_dew_declined": _declined(rows), "_dew_rejected": dict(reasons),
                     "_dew_left_out_cut": dict(removed)}
         return Rejected(next((reason for reason in ("unfit", "options_alike") if reason in reasons),
@@ -725,9 +728,11 @@ class QuestionRows:
         if "decision_rows" not in element:
             # A joint layout's row, or a unit of rows the packer places whole.
             return (element,)
+        rows = element["decision_rows"]
+        ordinals = element.get("decision_examples", (0,) * len(rows))
         return tuple(
-            {"decision": row, "_dew_length": row.length, "_dew_truncated": row.truncated,
-             "_dew_cut": _cuts((row,)), "_dew_declined": _declined((row,))}
+            {"decision": row, "decision_example": ordinal, "_dew_length": row.length,
+             "_dew_truncated": row.truncated, "_dew_cut": _cuts((row,)), "_dew_declined": _declined((row,))}
             | {
                 "_dew_bounds": {
                     "slots": {
@@ -736,7 +741,7 @@ class QuestionRows:
                     }
                 }
             }
-            for row in element["decision_rows"]
+            for row, ordinal in zip(rows, ordinals, strict=True)
         )
 
 
@@ -969,15 +974,16 @@ def _row_starts(along: np.ndarray, owners: np.ndarray) -> np.ndarray:
 @dataclasses.dataclass(frozen=True)
 class DecisionIds:
     """A fitted unit's id (`DOCUMENT_ID`), which a numbered pack names it by (`Pack.numbered`), stamped
-    before its layout is drawn (`LayoutRows`, which carries it): its example's source position and the
-    questions it asks (a unit of several rows, each row's example and questions) hashed below 2**62, so each
-    row an example's questions make (`QuestionRows`, sharing their example's position) has its own, the same
-    however its options are shuffled, packed or resumed (row 16030)."""
+    before its layout is drawn (`LayoutRows`, which carries it): its source record's position, and the place
+    of its example among the record's grouped examples (0 for an example alone) with the questions it asks
+    (a unit of several rows, each row's), hashed below 2**62, so each row a record's examples and questions
+    make (`QuestionRows`, sharing the record's position) has its own, the same however its options are
+    shuffled, packed or resumed (row 16030)."""
 
     def __call__(self, index: int, element: Batch) -> Batch:
         unit = element.get("decision_unit")
         asked = (tuple((at, row.names) for at, row in unit.rows) if isinstance(unit, FittedUnit)
-                 else _fitted(element).names)
+                 else ((element.get("decision_example", 0), _fitted(element).names),))
         keyed = hashlib.blake2b(repr((index, asked)).encode(), digest_size=8).digest()
         return {**element, DOCUMENT_ID: int.from_bytes(keyed, "big") >> 2}
 
