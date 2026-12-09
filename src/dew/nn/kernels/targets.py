@@ -66,8 +66,9 @@ class Architecture:
     every element-wise request's rate (`Work.global_reductions`), a sector filled in part taking the rest of
     the half-filled rate's time (`Work.partial_reductions`, `global_reduction_requests_per_clock`): on an A100
     measured higher than the half-filled rate, a kernel its coalesced fp32 adds bound through Mosaic GPU's
-    own atomic add, at 1 to 4 warpgroups a program and 1 to 4 programs a multiprocessor. None where
-    unmeasured, every request then at the half-filled rate."""
+    own atomic add, at 1 to 4 warpgroups a program and 1 to 4 programs a multiprocessor; on consumer Blackwell
+    the half-filled accumulator layout measured higher. None where unmeasured, every request then at the
+    half-filled rate."""
     pair_reduction_requests_per_clock: float | None = None
     """The L2 requests a multiprocessor's element-wise reductions into global memory make a clock where each
     lane reduces two 32-bit words (`.v2.f32`, `Work.pair_reductions`), fitted to whole kernels as
@@ -246,12 +247,19 @@ _BLACKWELL = Architecture(('tcgen05', 'mma.sync'), {'16bit': 8192, 'tf32': 4096,
 # Its components are those PTX's forward compatibility gives every NVIDIA GPU after it too: mma.sync and
 # cp.async from sm_80, TMA and grid dependency control from sm_90, no arch-specific instruction (wgmma's
 # sm_90a, tcgen05's sm_100a), which no capability implies.
+# Reductions into global memory, each a Mosaic GPU kernel bound by them over every multiprocessor of an RTX
+# PRO 6000, its programs each adding into a slot of its own, the slope of its time over its iterations (its
+# PTX unread): an accumulator layout's scalar adds (half-filled sectors), whole sectors' scalar and pair adds,
+# and TMA reductions of a 64 x 64 fp32 tile; programs sharing slots run slower under contention.
 _BLACKWELL_CONSUMER = Architecture(('mma.sync',), {'16bit': 1024, 'tf32': 512, '8bit': 2048},
                                    Multiprocessor(resident_blocks=24), vector_per_clock=256,
                                    exponentials_per_clock=CUDA_EXPONENTIALS,
                                    integer_per_clock=INTEGER_PER_CLOCK,
-                                   integer_multiply_adds_per_clock=INTEGER_PER_CLOCK, tma=True,
-                                   dependent_launch=True)
+                                   integer_multiply_adds_per_clock=INTEGER_PER_CLOCK,
+                                   global_reduction_requests_per_clock=0.2695,
+                                   whole_reduction_requests_per_clock=0.2192,
+                                   pair_reduction_requests_per_clock=0.2190,
+                                   l2_reduction_bytes_per_clock=7.04, tma=True, dependent_launch=True)
 
 
 # A TPU's: its MXU's FLOPs a clock (v5e 197 TF over 1.5 GHz -> 131072) and the scoped VMEM limit at XLA's

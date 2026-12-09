@@ -537,7 +537,9 @@ class TritonForward(AttentionLaunch, Template[Tiles]):
                 elements += min(rows, WARPGROUP_ROWS) * value_width
                 whole = rows < value_width
         if self._scaled(ba):
-            extra += (_small_parts(value.dtype) * size + 4) * rows * keys
+            small_parts = len(jax.eval_shape(lambda small: algebra.small_parts(small, value.dtype),
+                                             jax.ShapeDtypeStruct((8, 8), jnp.float32)))
+            extra += (small_parts * size + 4) * rows * keys
             whole = True
         for kind in self.score_kinds:
             extra += _param_staged(kind, rows, keys, stages, tensor_memory=staged.tensor_memory)
@@ -587,14 +589,6 @@ def _param_staged(kind: Kind, rows: int, keys: int, stages: int, *, tensor_memor
     if tensor_memory and kind is Kind.QUERY and not summed:
         return 4 * rows * (stages - 1)
     return 0
-
-
-def _small_parts(dtype) -> int:
-    """The parts a scaled walk's small weights take for their product with values of `dtype`, as the algebra
-    forms them (`algebra.small_parts`, traced for its count)."""
-    held = jax.eval_shape(lambda small: algebra.small_parts(small, dtype),
-                          jax.ShapeDtypeStruct((8, 8), jnp.float32))
-    return len(held)
 
 
 def _kept(residuals: bool | Kept | None) -> Kept:

@@ -69,7 +69,6 @@ from dew.nn.kernels.templates.attention_mosaic_derivation import (
     _derived,
     _fewer_hooked,
     _keys,
-    _least_keys,
     _page,
     _pages_hold,
     _planned_stages,
@@ -211,20 +210,16 @@ class _Mainloop[Config: (Tiles, BackwardTiles)](AttentionLaunch, Template[Config
     UNBUNDLED: ClassVar[str] = "the Mosaic mainloop has no bundle for {name} yet"
     """Why a launch runs on no device of a family it has no bundle of (`declined`)."""
 
-    @staticmethod
-    def _bundle(generation_name: str | None, dtype) -> mosaic.Family | None:
-        """The bundle the launch runs on (`bundle`)."""
-        return bundle(generation_name, dtype)
-
-    @staticmethod
-    def _layouts(generation_name: str | None, dtype, rows: int | None = None) -> tuple[mosaic.Family, ...]:
-        """The bundles the launch takes (`layouts`)."""
-        return layouts(generation_name, dtype, rows)
+    def _bundle(self, generation_name: str | None, dtype) -> mosaic.Family | None:
+        """The bundle the launch runs on (`backward_bundle` for backward, `bundle` for forward)."""
+        return (backward_bundle if self.DIFFERENTIATED else bundle)(generation_name, dtype)
 
     def _named(self, generation_name: str | None, dtype,
                rows: int | None = None) -> Mapping[str, mosaic.Family]:
-        """Every bundle a config of the launch may name, by name (`legal`): those it takes (`_layouts`)."""
-        return named_layouts(generation_name, dtype, rows, backward=False)
+        """Every bundle a config of the launch may name, by name (`legal`): those its derivation takes
+        (and walked placements for backward)."""
+        return named_layouts(generation_name, dtype, None if self.DIFFERENTIATED else rows,
+                             backward=self.DIFFERENTIATED)
 
     def padded(self, ba: tokamax.BoundArguments, config: Config) -> float | None:
         """The share of the score grid, each head's queries by its keys, that the launch's blocks pad
@@ -875,11 +870,13 @@ class MosaicForward(_Mainloop[Tiles]):
         # counts): None where one is uncounted or under control flow, its price unknown.
         if not (found := forward_price_work(hookless, ba, operands, residuals, proxy, target)):
             return None
-        # Softmax waits on logits and PV waits on softmax (`serial`) on shared-memory `WgmmaIssuer`; register
-        # `mma.sync` warps issue products directly and overlap them.
+        # Softmax waits on logits and PV waits on softmax (`serial`) on shared-memory `WgmmaIssuer`, and
+        # non-overlapping families (`not products_overlap`, `mma.sync`) complete each product serially before
+        # softmax so co-resident programs overlap turns when `clocks.copy` is stated (`MosaicBackward`).
         query = ba.arguments["query"]
         family = self._named(target.generation, query.dtype, query.shape[1]).get(config.family)
-        serial = isinstance(family, mosaic_sm90.WgmmaIssuer)
+        serial = (isinstance(family, mosaic_sm90.WgmmaIssuer)
+                  or (family is not None and not family.products_overlap))
         # Clamp planned residency to what the compiled kernel can hold (`emission.resident_at`).
         planned = self.resident(ba, proxy, target)
         return sum(cost.launch_seconds(work, programs, target,
@@ -890,17 +887,22 @@ class MosaicForward(_Mainloop[Tiles]):
     def _choose_consumers(self, ba: tokamax.BoundArguments, candidates: list[Tiles], *,
                           target: targets.GpuTarget, launch: Callable[[Tiles], Tiles | None] | None = None
                           ) -> Tiles:
-        """Pick the fastest of `candidates` priced by `price_config` as launched (`launch`), breaking price
-        ties in favor of holding at least two resident programs per multiprocessor (`min(resident, 2)`) so
-        one program hides another's step latency without favoring overly small tiles."""
+        """Pick the fastest of `candidates` priced by `price_config` as launched (`launch`), enabling warp
+        issue-interval pricing on non-overlapping families whose target states `issue_interval` and breaking
+        price ties in favor of holding at least two resident programs per multiprocessor (`min(resident, 2)`)
+        so one program hides another's step latency without favoring overly small tiles."""
         if not ranks(candidates, target):
             return candidates[0]
         launch = launch or (lambda config: self._launchable(ba, config, target))
         facts = _priced(target)
+        mp = facts.architecture.multiprocessor
+        has_issue = mp is not None and mp.issue_interval is not None
+        query = ba.arguments["query"]
 
         def priced(config: Tiles) -> tuple[float, int] | None:
             full = launch(config) or config
-            price = self.price_config(ba, full, facts)
+            family = bundle_of(full, query.dtype, target=facts)
+            price = self.price_config(ba, full, facts, issued=has_issue and not family.products_overlap)
             return None if price is None else (price, -min(self.resident(ba, full, facts), 2))
 
         return cheapest(candidates, priced)
@@ -953,9 +955,12 @@ class MosaicForward(_Mainloop[Tiles]):
             def tiles(rows: int, walked: int, consumers: int, columns=columns) -> Tiles:
                 return Tiles(rows, walked, 2, consumers, family=family.name, columns=columns)
 
+            def least_keys(rows: int) -> int:
+                return WARPGROUP_WARPS * 16 if rows < family.role_rows else 1
+
             config = _derived(family, query.dtype, query.shape[1], _keys(ba), tiles, fits, overlapped=True,
                               walks=functools.partial(walked_extents, parts=self.parts),
-                              least_walked=functools.partial(_least_keys, family), choose=choose)
+                              least_walked=least_keys, choose=choose)
             if config is not None:
                 return config
         return None
@@ -1174,7 +1179,7 @@ class MosaicForward(_Mainloop[Tiles]):
         reduced = reducing(family, config.consumers, self.score_reduces or plan.output_hook,
                            magnitudes=(cached and self.scales_in_kernel(ba)) or deciding)
         if family.budgets_registers:
-            tpu_values = None
+            tpu_values, tpu_held = None, ()
         else:
             fwd_spec = dataclasses.replace(
                 fwd_spec, ids=arguments.get("query_ids") is not None,
@@ -1182,17 +1187,17 @@ class MosaicForward(_Mainloop[Tiles]):
                 walked_keys=padded_k if padded_k > _keys(ba) else None)
             start = arguments["start"]
             span_runs = start.shape[-1] if start is not None and start.ndim == 3 else 1
+            tpu_held = (((config.block_q, value_width), jnp.float32),)
             tpu_values = (
                 {"keys": ((config.block_k, width), query.dtype),
                  "values": ((config.block_k, value_width), query.dtype)},
-                (((config.block_q, value_width), jnp.float32),
-                 *step_live_tiles(config.block_q, config.block_k, natural_form=config.natural_form,
-                                  scaled=self.scales_in_kernel(ba),
-                                  dropped=arguments.get("drop") is not None, dtype=query.dtype,
-                                  score_mod=self.score_mod, score_types=self.score_types, spec=fwd_spec,
-                                  runs=span_runs)))
+                step_live_tiles(config.block_q, config.block_k, natural_form=config.natural_form,
+                                scaled=self.scales_in_kernel(ba),
+                                dropped=arguments.get("drop") is not None, dtype=query.dtype,
+                                score_mod=self.score_mod, score_types=self.score_types, spec=fwd_spec,
+                                runs=span_runs))
         return launch_scope(family, allocations, reduced, reduces=forward_reduces(family, reduced),
-                            products=products, over_rings=True, values=tpu_values)
+                            products=products, over_rings=True, values=tpu_values, held_values=tpu_held)
 
     def _staged_bytes(self, ba: tokamax.BoundArguments, config: Tiles, target: targets.GpuTarget, *,
                       products: tuple, decides: bool | None = None) -> int:
@@ -1671,24 +1676,6 @@ class MosaicBackward(_Mainloop[BackwardTiles]):
     UNBUNDLED: ClassVar[str] = ("the Mosaic backward runs on no bundle of {name}'s: its launches scope no "
                                 "issuer's product scratch, which tcgen05's chunks keep")
 
-    @staticmethod
-    def _bundle(generation_name: str | None, dtype) -> mosaic.Family | None:
-        """The bundle the backward's dQ launch runs on (`backward_bundle`)."""
-        return backward_bundle(generation_name, dtype)
-
-    @staticmethod
-    def _layouts(generation_name: str | None, dtype, rows: int | None = None) -> tuple[mosaic.Family, ...]:
-        """The bundles the backward's launches take (`backward_layouts`), whatever its rows."""
-        del rows
-        return backward_layouts(generation_name, dtype)
-
-    def _named(self, generation_name: str | None, dtype,
-               rows: int | None = None) -> Mapping[str, mosaic.Family]:
-        # Those its launches take, and those whose walks are placed on a role (`walked_layouts`), which a
-        # config names where its launch is pinned there (none a derivation offers before a receipt).
-        del rows
-        return named_layouts(generation_name, dtype, backward=True)
-
     def _walked_legal(self, ba: tokamax.BoundArguments, config: BackwardTiles, family: mosaic.Family,
                       tiles: BackwardTiles, target: targets.GpuTarget) -> bool:
         """Whether a launch whose products `family` places on a role (`placed.Tcgen05Walked`)
@@ -1800,7 +1787,7 @@ class MosaicBackward(_Mainloop[BackwardTiles]):
         query, key = ba.arguments["query"], ba.arguments["key"]
         found = {family.name: family for family in walked_layouts(target.generation, query.dtype)}
         keys, queries = found.get(placed.KEYS.name), found.get(placed.QUERIES.name)
-        base = next((layout for layout in self._layouts(target.generation, query.dtype)
+        base = next((layout for layout in backward_layouts(target.generation, query.dtype)
                      if not split_queries(layout)), None)
         if keys is None:
             return None
@@ -1911,12 +1898,13 @@ class MosaicBackward(_Mainloop[BackwardTiles]):
         query = ba.arguments["query"]
         # The dK/dV launch on the layout whose consumers feed their rings where one is, its two consumers
         # splitting each slot's queries (`split_queries`); else on the dQ launch's.
-        fed = [layout for layout in self._layouts(target.generation, query.dtype) if split_queries(layout)]
+        fed = [layout for layout in backward_layouts(target.generation, query.dtype) if split_queries(layout)]
         # The dK/dV launch's consumers a backward's at most (`BACKWARD_CONSUMERS`), whatever its layout's.
         dkv = ({"dkv_family": fed[0].name, "dkv_consumers": min(fed[0].consumers, BACKWARD_CONSUMERS)}
                if fed else {})
         key = ba.arguments["key"]
-        can_fuse = (fuses(self.accurate, bool(self.score_kinds))
+        can_fuse = (family.atomic_adds
+                    and fuses(self.accurate, bool(self.score_kinds))
                     and query.shape[-1] == ba.arguments["value"].shape[-1]
                     and not deterministic_ops_requested())
         for stages in (2, 1):
@@ -2088,7 +2076,7 @@ class MosaicBackward(_Mainloop[BackwardTiles]):
         # scores are not recomputed per share, gated by `_fewer_hooked`), and `staged_logits`, preferring >=2
         # resident programs on non-overlapping register families (`not products_overlap`). The dQ launch
         # requires a producer-streamed layout (`not split_queries`).
-        dq = next((layout for layout in (family, *self._layouts(target.generation, query.dtype))
+        dq = next((layout for layout in (family, *backward_layouts(target.generation, query.dtype))
                    if not split_queries(layout)), None)
         if dq is None:
             return None
@@ -2105,6 +2093,13 @@ class MosaicBackward(_Mainloop[BackwardTiles]):
                 first_fit = config
             return False
 
+        facts = _priced(target)
+
+        def choose_cheapest(candidates: list[BackwardTiles]) -> BackwardTiles:
+            return cheapest(candidates, lambda cfg: self.price_config(ba, cfg, facts))
+
+        choose = (None if dq.budgets_registers or ba.arguments["score_params"] or not ranks((0, 1), facts)
+                  else choose_cheapest)
         fewer = fewer_rows(dq) if _fewer_hooked(self.score_mod, dq) else ()
         for columns in ((1,) if self.query_only else (1, 2, 4)):
             for rows in (None, *fewer):
@@ -2116,7 +2111,7 @@ class MosaicBackward(_Mainloop[BackwardTiles]):
                                              columns=columns, staged_logits=staged, **dkv)
 
                     if config := derive(dq, query.dtype, key.shape[1], query.shape[1], tiles, wanted,
-                                          overlapped=False, walks=walks, rows=rows):
+                                          overlapped=False, walks=walks, rows=rows, choose=choose):
                         return config
         return first_fit
 
@@ -2176,22 +2171,29 @@ class MosaicBackward(_Mainloop[BackwardTiles]):
             entries: list[tuple[_LaunchScope, int]] = []
             for is_dq, layout, tiles, allocations, reduces, keys_first, is_fused, siblings in launches:
                 if layout.budgets_registers:
-                    values = None
+                    values, held_values = None, ()
                 else:
                     assert spec is not None
-                    values = (
-                        {"queries": ((tiles.block_q, width), dtype), "keys": ((tiles.block_k, width), dtype),
-                         "values": ((tiles.block_k, value_width), dtype)},
-                        (((tiles.block_k, width), jnp.float32),
-                         ((tiles.block_k, value_width), jnp.float32),
-                         ((tiles.block_q, width), jnp.float32),
-                         *step_live_tiles(tiles.block_q, tiles.block_k, backward=True, accurate=self.accurate,
-                                          dropped=dropped, dtype=dtype, score_mod=self.score_mod,
-                                          score_types=self.score_types, spec=spec, keys_first=keys_first,
-                                          fused=is_fused, runs=runs)))
+                    share_w, share_v = width // tiles.columns, value_width // tiles.columns
+                    live = step_live_tiles(tiles.block_q, tiles.block_k, backward=True,
+                                           accurate=self.accurate, dropped=dropped, dtype=dtype,
+                                           score_mod=self.score_mod, score_types=self.score_types,
+                                           spec=spec, keys_first=keys_first, fused=is_fused, runs=runs)
+                    if is_dq:
+                        blocks = {"keys": ((tiles.block_k, width), dtype),
+                                  "values": ((tiles.block_k, value_width), dtype)}
+                        held_values = (((tiles.block_q, share_w), jnp.float32),) * (2 if self.accurate else 1)
+                        outputs = live
+                    else:
+                        blocks = {"queries": ((tiles.block_q, width), dtype),
+                                  "douts": ((tiles.block_q, value_width), dtype)}
+                        held_values = (((tiles.block_k, share_w), jnp.float32),
+                                       ((tiles.block_k, share_v), jnp.float32))
+                        outputs = ((((tiles.block_q, width), jnp.float32),) if is_fused else ()) + live
+                    values = (blocks, outputs)
                 scope = _dkv_sibling_scope(launch_scope(
                     layout, allocations, reducing(layout, tiles.consumers, self.score_reduces, scaled=scaled),
-                    reduces=reduces, values=values), siblings)
+                    reduces=reduces, values=values, held_values=held_values), siblings)
                 entries.append((_LaunchScope(is_dq, layout, tiles, scope),
                                 resources.shared_bytes(layout, scope)))
             return tuple(entries)

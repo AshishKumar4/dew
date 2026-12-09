@@ -1661,6 +1661,11 @@ class Transport[Allocated, Opened](abc.ABC):
     not (`mosaic_tpu.VmemRings`: its compiler spills values to VMEM), so a launch on it states no registers
     (`base.TemplateOp.registers` None) and a core runs one program of it (`resources.register_programs`)."""
 
+    atomic_adds: bool = True
+    """Whether `added` updates device memory atomically across parallel programs: a GPU's families; a TPU
+    core has no hardware HBM atomic add (`mosaic_tpu.VmemRings`), so `added` runs blocking read-modify-write
+    copies over a serialized grid."""
+
     @abc.abstractmethod
     def registers(self, consumers: int, programs: int = 1, producer: int | None = None,
                   joined: handoffs.Joined = ()) -> int:

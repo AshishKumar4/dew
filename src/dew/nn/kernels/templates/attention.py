@@ -2344,7 +2344,7 @@ def gradients(launch: Callable, query: jax.Array, key: jax.Array, value: jax.Arr
     atomically, in their arrival order. A resumed decode state (`Initial.normalized`) is refused
     (`walked_initial`), as every walk refuses it: its `acc` the output, which the state's gradient would
     divide by its total again. Under `certify` (a certify form's,
-    `attention_mosaic_certified.backward_certified`) the launch returns last the D `split_delta` took, and the
+    `attention_mosaic.backward_certified`) the launch returns last the D `split_delta` took, and the
     gradients come with the rows of D the launches took (`BackwardRows`)."""
     hooks = Hooks() if hooks is None else hooks
     outputs, shift, hooks, call, kinds, starts, cotangent = _launched_gradients(

@@ -1,5 +1,5 @@
 """The attention template as a production route (`dew.nn.attention`'s `implementation='template'`): `attend`,
-the template's forward and backward differentiated at every order (`generation.linear_tangent`), on the
+the template's forward and backward differentiated at every order (`dew.nn.derivatives.bind`), on the
 mainloops the process's calls run on.
 
 On a CUDA GPU of sm80 or later (`attention.on_gpu`), the forward and the
@@ -111,7 +111,8 @@ def attend(query: jax.Array, key: jax.Array, value: jax.Array, spans: KeySpans, 
     output = hooks.output
     wide = None if output.fn is None else jnp.promote_types(query.dtype, jnp.float32).name
     config = _Config(scale, *run_forms(natural, accurate), narrowed, in_key,
-                     _facts.matmul_precision(), wide, _keeps_output_residuals())
+                     _facts.matmul_precision(), wide,
+                     not REMATTED.value or Residual.ATTENTION_KEPT in RETAINED.value)
     out = _attend(config, query, key, value, spans, dataclasses.replace(hooks, output=NO_HOOK))
     if output.fn is None:
         return out
@@ -211,8 +212,10 @@ class _Config:
     in fp32 (`attend`), None where the call's output is its query's dtype."""
     keep_output_residuals: bool = True
     """Whether a differentiated `Kept.OUTPUT` forward keeps compact `_OutputResiduals(out, peak, total)`
-    (`_keeps_output_residuals`), part of `_Config` so `_route`'s cache never reuses one remat rung's
-    residuals under another (row 15878)."""
+    (True outside an enclosing block checkpoint `REMATTED` or when `Residual.ATTENTION_KEPT` is in
+    `RETAINED`, False when a block checkpoint replays attention in backward so deferred `output_split` keeps
+    recomputed attention below MLP backward's working set, row 15878); part of `_Config` so `_route`'s cache
+    never reuses one remat rung's residuals under another."""
 
     def narrowed(self, query: jax.Array, key: jax.Array,
                  value: jax.Array) -> tuple[jax.Array, jax.Array, jax.Array]:
@@ -253,23 +256,14 @@ class _OutputResiduals(NamedTuple):
     total: jax.Array
 
 
-def _keeps_output_residuals() -> bool:
-    """Whether Mosaic attention should keep compact `_OutputResiduals(out, peak, total)` rather than split
-    residuals: True outside an enclosing block checkpoint (`REMATTED` False) or when `Residual.ATTENTION_KEPT`
-    is in `RETAINED`, and False when a block checkpoint replays attention in backward, where deferring
-    `output_split` shrinks recomputed attention below MLP backward's working set and lets XLA hoist
-    recomputed attention ahead of MLP backward (row 15878)."""
-    return not REMATTED.value or Residual.ATTENTION_KEPT in RETAINED.value
-
-
 @tuning.one_call
 def _attend_forward(config: _Config, query: jax.Array, key: jax.Array, value: jax.Array, spans: KeySpans,
                     hooks: Hooks) -> tuple[jax.Array, Residuals | _OutputResiduals]:
     """The forward of a differentiated call, which keeps the residuals its backward reads, named
     (`Residual.ATTENTION_KEPT`) so a remat policy saving them skips this forward's replay in the backward:
     `(out, peak, total)` when a non-portable mainloop runs `Kept.OUTPUT` and attention residuals are kept
-    across the step (`_keeps_output_residuals`, rebuilding `output_split` in the backward without storing a
-    wide copy or constant broadcasts), else `(out, (peak, total, anchors, split))`."""
+    across the step (`_Config.keep_output_residuals`, rebuilding `output_split` in the backward without
+    storing a wide copy or constant broadcasts), else `(out, (peak, total, anchors, split))`."""
     narrow_query, narrow_key, narrow_value = config.narrowed(query, key, value)
     kept, binding, decodes, mainloop = _planned(narrow_query, narrow_key, narrow_value, spans, hooks, config,
                                                 residuals=True)
@@ -582,7 +576,7 @@ def _pulled(operand: jax.Array, mod, params: tuple[Side, ...], cotangent: jax.Ar
 @functools.lru_cache(maxsize=64)
 def _route(config: _Config) -> Callable:
     """A template call for `config`, differentiated at every order through `reference` while primal and
-    first-order reverse mode run the template's mainloops (`generation.linear_tangent`); its forward level
+    first-order reverse mode run the template's mainloops (`dew.nn.derivatives.bind`); its forward level
     is not nested so the residuals it names reach an enclosing remat policy."""
     def primal(query, key, value, spans, hooks):
         with configured_precision(config.precision):

@@ -343,10 +343,6 @@ _TO_TENSOR_MEMORY = frozenset({gpu.async_copy_smem_to_tmem_p, gpu.async_copy_sca
 """Copies from shared into tensor memory, a block-scaled product's scales among them
 (`_smem_to_tmem_bytes`)."""
 
-def _surely(value) -> bool:
-    """Whether a predicate the count holds as `value` is known true here (`programs.integral_scalar`)."""
-    return programs.integral_scalar(value) and bool(value)
-
 
 def _unread(work: Work) -> Work:
     """`work` with no copies' reads counted (`Work.device_reads`): a trip's that no bound every trip makes
@@ -642,15 +638,10 @@ def _rewalked(ending: Ending | Choice, walk: Callable[[int], int | None]) -> End
 
 
 def _walked_at(walk: int | None, at: int) -> int | None:
-    """A warp's walk's index among its warpgroup's, whichever of its own (`at`) an ending names."""
+    """A walk's index among its caller's (`None` where unaligned), whichever of its own (`at`) an ending
+    names."""
     del at
     return walk
-
-
-def _unwalked(at: int) -> None:
-    """No walk's index: a conditional's arms whose loops align with none of the others', their ends every
-    step's."""
-    del at
 
 
 def _past(work: Work, base: Work) -> Work:
@@ -1158,10 +1149,13 @@ class _Counting:
             self.add(self.copy(equation, values))
         elif primitive in _TO_TENSOR_MEMORY:
             self.add(Work(shared_bytes=_smem_to_tmem_bytes(equation)))
-        elif primitive is tpu.dma_start_p:
-            # A TPU core's copy between HBM and VMEM: its destination's bytes as its transforms read it.
+        elif primitive in (tpu.dma_start_p, tpu.dma_wait_p):
+            # A TPU core's copy between HBM and VMEM: bytes at start, guaranteed HBM->VMEM reads at wait.
             copied = _bytes(params["tree"].unflatten([variable.aval for variable in equation.invars])[1])
-            self.add(Work(device_bytes=copied, shared_bytes=copied))
+            if primitive is tpu.dma_start_p:
+                self.add(Work(device_bytes=copied, shared_bytes=copied))
+            elif not params.get("is_wait_send") and self.guaranteed and isinstance(values[0], _Buffer):
+                self.add(Work(device_reads=(0.0,) * values[0].at + (copied,)))
         elif primitive is gpu.atomic_store_p:
             self.add(self.atomic(equation, values))
         elif primitive in transfer_work.ACCESSES and transfer_work.staged(equation.invars[0]):
@@ -1310,7 +1304,9 @@ class _Counting:
             # A cp.async copy, a group of its own (an sm80 walk's step, every stream's block one).
             self.grouped(transfer_work.ring_slots(equation), copied)
         moved = copied / sharers
-        surely = not equation.params.get("has_user_predicate") or _surely(values[-1])
+        predicate = values[-1]
+        surely = (not equation.params.get("has_user_predicate")
+                  or (programs.integral_scalar(predicate) and bool(predicate)))
         # A read counts only from a buffer the count names, its own whole the bytes its rereads pass.
         named = isinstance(values[0], _Buffer)
         reads = equation.primitive is gpu.copy_gmem_to_smem_p and self.guaranteed and surely and named
@@ -1721,7 +1717,8 @@ class _Counting:
             held = [trial.held() for trial in trials]
             self.fixed = self.fixed + taken(held)
             if any(trial.endings for trial in trials):
-                walk = functools.partial(operator.add, len(self.walks)) if aligned else _unwalked
+                walk = (functools.partial(operator.add, len(self.walks)) if aligned
+                        else functools.partial(_walked_at, None))
                 arms = tuple(tuple(_rewalked(ending, walk) for ending in trial.endings) for trial in trials)
                 issued = self.shared.issued
                 self.endings.append(Choice(arms, tuple(held),

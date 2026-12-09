@@ -652,8 +652,13 @@ def _fused_launch(query, key, value, dout, peak, total, anchor, delta, key_index
             coords_of = functools.partial(_coords, family, spans_of, row, k_first=k_first,
                                           shape=(block_q, block_k),
                                           draw=None if drop_of is None else drop_of.draw(row, head))
-            adds = _adds_of(walk, dq_ref, held.out, (row, head), index, held.summing,
-                            (pl.ds(role * columns, columns), width) if plan.shared else None)
+            cols = (pl.ds(role * columns, columns), width) if plan.shared else None
+            summing = held.summing
+            adds = ((lambda q_first, dq, cols=cols: _dq_added(walk, dq_ref, held.out, (row, head), index,
+                                                              q_first, dq, columns=cols))
+                    if summing is None else
+                    (lambda q_first, dq, cols=cols, s=summing: _dq_summed(walk, dq_ref, held.out, (row, head),
+                                                                          s, q_first, dq, columns=cols)))
             release_names = refill_names(family, stages, plan.streamed, anchored=anchored)
             step = functools.partial(_fused_step, walk, resident, rows_of, held.staged.at[index], share,
                                      coords_of, whole, adds, plan.dq_chunk, release_names)
@@ -798,18 +803,6 @@ def _resident(family: mosaic.Family, held: _Held, kv_refs: tuple, place: tuple, 
                         for other in range(held.values.shape[0]) if other != role), issued=False)
     return resident, DqShare(held.cotangents, held.keys.at[:, pl.ds(role * columns, columns)],
                              pl.ds(role * block_k, block_k), exchange)
-
-
-def _adds_of(walk: _Backward, dq_ref, out_smem, place: tuple, index, summing: dict | None,
-             columns: tuple[pl.Slice, int] | None = None) -> Callable:
-    """Consumer `index`'s `add_dq(first query, dQ, columns=...)`: its own tile's add (`_dq_added`), of its
-    share of the head's columns where its program's consumers share dQ (`columns`, `dq_shared`) or strip dQ,
-    or where they sum each tile's dQ (`summing`, `dq_summed`) its part of the sum (`_dq_summed`)."""
-    if summing is None:
-        return lambda q_first, dq, cols=columns: _dq_added(walk, dq_ref, out_smem, place, index, q_first, dq,
-                                                           columns=cols)
-    return lambda q_first, dq, cols=columns: _dq_summed(walk, dq_ref, out_smem, place, summing, q_first, dq,
-                                                        columns=cols)
 
 
 def _walked_run(program, consumers: int, firsts: tuple, q_steps: int, spans_of):

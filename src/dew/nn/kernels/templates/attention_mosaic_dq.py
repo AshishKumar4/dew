@@ -43,6 +43,7 @@ from dew.nn.kernels.templates.attention_mosaic_program import (
     stages_after_walks,
     stated,
     transposed_swizzles,
+    walk_held,
 )
 from dew.nn.kernels.templates.attention_mosaic_scores import (
     PART,
@@ -311,8 +312,8 @@ def _dq_columns(query, key, value, dout, peak, prior, anchor, delta, key_index, 
             # The tiles its partner reads around its own (`Family.walk_own`).
             (residual, mass, grads, weighed, keyed_mass, keyed_shift), accumulated = family.walk_own(
                 streams, views, (lo, hi), streamed, index,
-                lambda streams, lo, hi, counted: family.walk(
-                    streams, program.segmented(step, run, lo, hi), start,
+                lambda streams, lo, hi, counted: walk_held(
+                    family, streams, program.segmented(step, run, lo, hi), start,
                     ((block_q, share[1]),) * (2 if walk.accurate else 1),
                     walk.interpret, first=counted))
             dq, *keyed = accumulated

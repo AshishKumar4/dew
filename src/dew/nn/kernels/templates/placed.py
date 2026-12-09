@@ -63,6 +63,7 @@ class Tcgen05Placed(Tcgen05Rings):
     rescales_kept = True
     rewalks = False
     consumers = 2
+    product_control = Tcgen05ChunksIssuer.product_control
 
     products_in = Tcgen05ChunksIssuer.products_in
     _scoped = Tcgen05ChunksIssuer._scoped

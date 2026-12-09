@@ -446,9 +446,9 @@ def rates(target: targets.GpuTarget, *, device: bool) -> Rates:
                  integer=rate(architecture.integer_per_clock),
                  multiply_adds=rate(architecture.integer_multiply_adds_per_clock),
                  device=target.memory_rate if device else math.inf,
-                 # A part with no measured L2 prices its rereads at none, as every part did before row
-                 # 14180, rather than leave every candidate with rereads priced in part (`units`' second).
-                 l2=(target.l2_rate or math.inf) if device else math.inf,
+                 # A TPU has no L2 cache: every device reread crosses HBM at `memory_rate`. A GPU with no
+                 # measured L2 rate prices its rereads at none rather than leave candidates unpriced.
+                 l2=(target.memory_rate if tpu else (target.l2_rate or math.inf)) if device else math.inf,
                  reductions=rate(whole or half), partial_reductions=rate(rest) or math.inf,
                  pair_reductions=rate(architecture.pair_reduction_requests_per_clock),
                  bulk_reductions=rate(architecture.l2_reduction_bytes_per_clock), issue=issue,

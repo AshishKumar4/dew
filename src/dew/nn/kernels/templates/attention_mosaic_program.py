@@ -11,7 +11,7 @@ import functools
 import math
 import operator
 import weakref
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Sequence
 from types import MappingProxyType
 from typing import Any, NamedTuple
 
@@ -594,16 +594,17 @@ def _padded(queries: int, keys: int, config: Tiles | BackwardTiles) -> tuple[int
 
 def launch_scope(family: mosaic.Family, allocations: tuple, reducing_warpgroups: int, *, reduces: bool = True,
                  products: tuple | None = None, over_rings: bool = False,
-                 values: tuple[dict, tuple] | None = None) -> resources.Scope:
+                 values: tuple[dict, tuple] | None = None, held_values: tuple = ()) -> resources.Scope:
     """A launch's `allocations` (`(scoped, streams)`, `Family.scoped`'s, and those it scopes after its walks
     where it has them, `after_walks`) by lifetime (`Family.lifetimes`), its issuer's product scratch where its
     `products` take one (`Family.product_held`, its tensor memory's addresses `Issuer.product_addresses`), its
-    issuer's scratch values where `values` are given (`Issuer.value_scratch`: TPU VMEM live tiles),
-    with the algebra's reductions' scratch where it `reduces` (a launch reducing its scores, weights or
-    cotangents across warps) and its `reducing_warpgroups`' scratch (`resources.Scope`)."""
+    issuer's scratch values where `values` are given (`Issuer.value_scratch`: TPU VMEM live tiles and
+    in-place `held_values` accumulators), with the algebra's reductions' scratch where it `reduces` (a launch
+    reducing its scores, weights or cotangents across warps) and its `reducing_warpgroups`' scratch
+    (`resources.Scope`)."""
     scoped, streams, *after = allocations
     after_walks = tuple(after[0]) if after else ()
-    scratch = () if values is None else family.value_scratch(*values)
+    scratch = () if values is None else family.value_scratch(*values, held=held_values)
     if after_walk.uses_over_rings(family, after_walks, over_rings=over_rings):
         added, rest, _ = after_walk.over_rings_plan(streams, after_walks)
         held, walks = family.lifetimes(rest)
@@ -645,12 +646,14 @@ def walked_extents(family: mosaic.Family, dtype, extent: int, *, parts: int = 1)
 
 def _multiples(family: mosaic.Family, unit: int, extent: int) -> tuple[int, ...]:
     """Whole multiples of `unit`, largest first, at most what one of `family`'s copies moves and the call's
-    `extent` in whole multiples (`extents`)."""
+    `extent` in whole multiples (`extents`); power-of-two multiples on VMEM-budgeted families (TPU)."""
     top = -(-max(extent, 1) // unit)
     if family.copy_extent is not None:
         # Stricter than the tiled box's own limit along its rows (rows / 8 at most `copy_extent`), kept until
         # longer tiles are measured: lifting it lets a derivation offer tiles past 256 rows.
         top = min(top, family.copy_extent // unit)
+    if not family.budgets_registers:
+        return tuple(unit << shift for shift in range(top.bit_length() - 1, -1, -1))
     return tuple(range(top * unit, 0, -unit))
 
 
@@ -2453,3 +2456,26 @@ def streamed_statistics_order(count: int | None = None, *, anchored: bool = True
     return names if count is None else names[:count]
 
 
+def walk_held[C](family: mosaic.Family, streams, segments, start: C, shapes: tuple, interpret: bool, *,
+                 first: jax.Array | int = 0, in_flight: int = 0, initial: tuple | None = None,
+                 unrolled: bool = False, products: Sequence[mosaic.Product] = (),
+                 deferred: Sequence[str] = (), drain: Callable | None = None,
+                 held: tuple | None = None) -> tuple[C, tuple[jax.Array, ...]]:
+    """`family.walk` holding fp32 accumulators in scoped VMEM on `mosaic_tpu.VmemRings` (reusing caller
+    `held` refs when supplied, else scoping `family.staged_memory`) so Mosaic TPU fuses adds into MXU
+    accumulation; delegates directly to `family.walk` on GPU transports."""
+    if not family.budgets_registers and shapes:
+        from dew.nn.kernels.templates import mosaic_tpu
+
+        if isinstance(family, mosaic_tpu.VmemRings):
+            if held is not None:
+                return family.walk(streams, segments, start, shapes, interpret, first=first,
+                                   in_flight=in_flight, initial=initial, unrolled=unrolled,
+                                   products=products, deferred=deferred, drain=drain, held=held)
+            return swizzling.run_scoped(
+                lambda *homes: family.walk(streams, segments, start, shapes, interpret, first=first,
+                                           in_flight=in_flight, initial=initial, unrolled=unrolled,
+                                           products=products, deferred=deferred, drain=drain, held=homes),
+                *(family.staged_memory(shape, jnp.float32) for shape in shapes))
+    return family.walk(streams, segments, start, shapes, interpret, first=first, in_flight=in_flight,
+                       initial=initial, unrolled=unrolled, products=products, deferred=deferred, drain=drain)
