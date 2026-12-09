@@ -509,6 +509,9 @@ def scaled_forward(scaled_op, scaled_ba, arguments: tuple, *, residuals: Kept, i
             def out_of_place():
                 return jax.lax.cond(may, lambda: taken.run_bound(scaled_ba), lambda: finished(raw))
 
+            if (taken.config is None and taken.pinned(in_place_ba, exact=True) is None
+                    and taken.pinned(scaled_ba, exact=True) is not None):
+                return out_of_place()
             pinned = (taken.completed(in_place_ba, taken.config) if taken.config is not None
                       else taken.pinned(in_place_ba))
             if pinned is not None and not taken.pinnable(in_place_ba, pinned):

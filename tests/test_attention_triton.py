@@ -3,10 +3,15 @@
 (tests/test_gpu_attention.py). The backward's sweeps over call forms and score hooks are modules of their
 own (tests/test_attention_triton_backward.py, tests/test_attention_triton_hooks.py): a GPU tier prepares a
 file a unit, and this one whole passed its unit's deadline (row 12671)."""
+import functools
+from collections.abc import Callable
+
 import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
+from attention_oracle import traced_attention_terms
+from float64_terms import float64_terms
 from generation_support import COMPILES_ON_CPU, interprets
 from reference_error import as_given, assert_as_exact, assert_fp32_reduction_bound
 from test_attention_template import (
@@ -429,6 +434,41 @@ def joint(config: attention_triton.Tiles, dkv_config: attention_triton.Tiles | N
                                           other.warps, other.stages)
 
 
+def gradient_terms(spans: template.KeySpans | Callable[[], template.KeySpans],
+                   hooked: Callable | None = None, score: tuple = (),
+                   hook_reference: Callable | None = None, *, include_forward: bool = False):
+    """Float64 terms for attention backward check-1 sites: computes `(out?, dq, dk, dv)` via jitted
+    `traced_attention_terms`, and only where score parameters or initial states are present traces
+    `float64_terms` on `hook_reference` (which differentiates only `(params, initial)`). A resumed partial
+    takes check 1's own terms (None): its weights start from a state of values."""
+    if "resumed" in score:
+        return None
+    traced_hooks = None if hook_reference is None else functools.partial(float64_terms, hook_reference)
+
+    @jax.jit
+    def _operand_terms(query, key, value, dout, params, initial):
+        keep = template.dense(spans() if callable(spans) else spans)[:, None]
+        wide = tuple(jnp.asarray(param, jnp.float64) if jnp.issubdtype(param.dtype, jnp.floating) else param
+                     for param in params)
+        sinks = None if initial is None else initial.m[0, :, 0]
+        modded = None if hooked is None else (lambda raw: template.score_modded(raw, hooked(wide, None)))
+        first = 0 if include_forward else 1
+        found_terms = traced_attention_terms(query, key, value, dout, keep, sinks=sinks, score=modded)
+        return tuple(found_terms[first:4])
+
+    def terms(query, key, value, dout, *hooks):
+        params, initial = hooks if hooks else ((), None)
+        found = _operand_terms(query, key, value, dout, params, initial)
+        if not params and initial is None:
+            return (*found, *hooks)
+        assert traced_hooks is not None, "a hooked call's parameters' terms trace its hook reference"
+        with jax.enable_x64(new_val=True):
+            _, traced = traced_hooks(query, key, value, dout, *hooks)
+        return (*found, *traced)
+
+    return terms
+
+
 def check_backward(case: dict, names: tuple, dtype, config, dkv_config=None, **options):
     """`check_backward_each` at the one `config` pair."""
     check_backward_each(case, names, dtype, ((config, dkv_config),), **options)
@@ -496,8 +536,11 @@ def check_backward_each(case: dict, names: tuple, dtype, configs, *, width: int 
                                                                natural=natural, interpret=not ON_GPU)
         return found
 
+    def make_spans():
+        return template.spans(queries, keys, ROWS, **arguments(case))
+
     def xla(query, key, value, dout, params, initial):
-        spans = template.spans(queries, keys, ROWS, **arguments(case))
+        spans = make_spans()
 
         def attend(query, key, value, params, initial):
             return template.reference(query, key, value, spans, hooked(params, initial))
@@ -508,11 +551,32 @@ def check_backward_each(case: dict, names: tuple, dtype, configs, *, width: int 
         if forward_configs:
             found.update(dict.fromkeys(fwd_keys, out))
         return found
+
+    def hook_reference(query, key, value, dout, params, initial):
+        spans = make_spans()
+        _, pull = jax.vjp(lambda p, init: template.reference(query, key, value, spans, hooked(p, init)),
+                          params, initial)
+        dparams, dinitial = pull(dout.astype(query.dtype))
+        return floating(dparams, params), dinitial
+
+    terms_one = gradient_terms(make_spans, hooked, names, jax.jit(hook_reference),
+                               include_forward=bool(forward_configs))
+
+    def terms(*inputs):
+        assert terms_one is not None
+        got = terms_one(*inputs)
+        bwd = got[1:] if forward_configs else got
+        found = dict.fromkeys(arm_keys, bwd)
+        if forward_configs:
+            found.update(dict.fromkeys(fwd_keys, got[0]))
+        return found
+
     form_desc = f"forms {list(form_map)}" if forms is not None else f"natural {natural} accurate {accurate}"
     assert_as_exact(jax.jit(ours), jax.jit(xla), draw,
                     f"{mainloop} backward {case} {names} {jnp.dtype(dtype).name} {list(configs)} "
                     f"{width}/{value_width} {form_desc}",
-                    seeds=BACKWARD_SEEDS.get((names, jnp.dtype(dtype).name), SEEDS))
+                    seeds=BACKWARD_SEEDS.get((names, jnp.dtype(dtype).name), SEEDS),
+                    terms=None if terms_one is None else terms)
 
 
 BACKWARD_FORMS = ("full", "causal-window", "documents", "cross-causal-lengths-starts", "two-sided-window")

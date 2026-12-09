@@ -20,8 +20,6 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
-from attention_oracle import traced_attention_terms
-from float64_terms import float64_terms
 from generation_support import COMPILES_ON_CPU, INTERPRETS, here
 from reference_error import assert_as_exact
 from test_attention_template import CASES, ROWS, RUN_CASES, arguments, geometry as core_geometry
@@ -31,6 +29,7 @@ from test_attention_triton import (
     SCORE_HOOKS,
     floating,
     gate_of,
+    gradient_terms,
     hooks_for,
     score_hooks,
 )
@@ -381,6 +380,13 @@ def _check_spans_each(label: str, spans: template.KeySpans | Callable[[], templa
         got = (dq, dk, dv, floating(dparams, params), dinitial)
         return (out, *got) if include_forward else got
 
+    def hook_reference(query, key, value, dout, params, initial):
+        built_spans = make_spans()
+        _, pull = jax.vjp(lambda p, init: template.reference(query, key, value, built_spans, hooked(p, init)),
+                          params, initial)
+        dparams, dinitial = pull(dout)
+        return floating(dparams, params), dinitial
+
     reference = (reference_one if len(arms) == 1
                  else (lambda *inputs: dict.fromkeys(arm_keys, reference_one(*inputs))))
     form_tag = arms[0][1] if len(arms) == 1 else "+".join(arm_keys)
@@ -389,8 +395,8 @@ def _check_spans_each(label: str, spans: template.KeySpans | Callable[[], templa
     if seeds is None:
         seeds = (BACKWARD_SEEDS.get((score, jnp.dtype(dtype).name), SEEDS) if backward
                  else ALL_HOOKS_SEEDS if len(score) + gate > 1 else SEEDS)
-    terms_one = (_gradient_terms(make_spans, hooked, score, jax.jit(reference_one),
-                                 include_forward=include_forward) if backward else None)
+    terms_one = (gradient_terms(make_spans, hooked, score, jax.jit(hook_reference),
+                                include_forward=include_forward) if backward else None)
     terms = (None if terms_one is None else terms_one if len(arms) == 1
              else (lambda *inputs: dict.fromkeys(arm_keys, terms_one(*inputs))))
     assert_as_exact(jax.jit(ours), jax.jit(reference), draw, name, seeds=seeds, terms=terms)
@@ -567,7 +573,7 @@ def _check_backward_each(call: str, shape, arms: Sequence[tuple[targets.GpuTarge
 
     reference = (reference_one if len(arms) == 1
                  else (lambda *inputs: dict.fromkeys(arm_keys, reference_one(*inputs))))
-    terms_one = _gradient_terms(make_spans)
+    terms_one = gradient_terms(make_spans)
     terms = (None if terms_one is None else terms_one if len(arms) == 1
              else (lambda *inputs: dict.fromkeys(arm_keys, terms_one(*inputs))))
     form_tag = arms[0][1] if len(arms) == 1 else "+".join(arm_keys)
@@ -591,52 +597,6 @@ def _check_backward(call: str, shape, *, form: str | None, interpret: bool, keys
     _check_backward_each(call, shape, ((where, form),), interpret=interpret, keys=keys,
                          residuals_from=residuals_from, config=config, width=width, value_width=value_width,
                          spans=spans, drop=drop, kept=kept, dtype=dtype)
-
-
-def _gradient_terms(spans: template.KeySpans | Callable[[], template.KeySpans],
-                    hooked: Callable | None = None, score: tuple = (),
-                    reference: Callable | None = None, *, include_forward: bool = False):
-    """The float64 terms of the query's, key's and value's gradients over `spans` (`attention_terms`): a
-    logit's gradient `P (dP - D)` sized by `P (|dP| + sum |out dout|)`, the rounding a D formed from the
-    rounded output carries (`template.Kept.OUTPUT`'s, and the fast form's: its anchor key's `dP - c` its
-    product's rounding), so a row that cancels to zero in float64 is held to it, not to its own zero. Under
-    score hooks (`hooked(params, initial)`, a draw's `(query, key, value, dout, params, initial)`), the
-    logits are the hook's (`template.score_modded`), and its parameters' gradients take the terms check 1
-    traces from `reference` (`float64_terms`, its static runs compiled once for every draw), as do the
-    initial state's. Sinks are a head's value-free logit (`template.sinks`), which `attention_terms` joins to
-    each denominator: a query of one key whose sink weighs 3e-8 beside it (ALiBi's slope lifting its logit
-    to 17.7) cancels to its sink's share, and the fast form's anchor rounding, its terms' size, is 51 times
-    that (row 3843). A resumed partial takes check 1's own terms (None): its weights start from a state of
-    values, which `attention_terms` does not carry."""
-    if "resumed" in score:
-        return None
-    # The parameters' terms over every draw, traced once and its static runs compiled (`float64_terms`).
-    traced_terms = None if reference is None else functools.partial(float64_terms, reference)
-
-    @jax.jit
-    def _operand_terms(query, key, value, dout, params, initial):
-        keep = template.dense(spans() if callable(spans) else spans)[:, None]
-        wide = tuple(jnp.asarray(param, jnp.float64) for param in params)
-        # Each head's sink, the state's maximum at any row and query (`template.sinks`).
-        sinks = None if initial is None else initial.m[0, :, 0]
-        modded = None if hooked is None else (lambda raw: template.score_modded(raw, hooked(wide, None)))
-        first = 0 if include_forward else 1
-        found_terms = traced_attention_terms(query, key, value, dout, keep, sinks=sinks, score=modded)
-        return tuple(found_terms[first:4])
-
-    def terms(query, key, value, dout, *hooks):
-        params, initial = hooks if hooks else ((), None)
-        found = _operand_terms(query, key, value, dout, params, initial)
-        if not params and initial is None:
-            # No hook parameter takes a gradient (a softcap's hook has none): the operands' terms alone, the
-            # draw's hooks `((), None)` as they are.
-            return (*found, *hooks)
-        assert traced_terms is not None, "a hooked call's parameters' terms trace its reference"
-        with jax.enable_x64(new_val=True):
-            _, traced = traced_terms(query, key, value, dout, *hooks)
-        return (*found, *traced[3 + include_forward:])
-
-    return terms
 
 
 @INTERPRETS
@@ -1991,3 +1951,37 @@ def test_in_place_scaled_forward_filters_incompatible_raw_storage_before_certifi
                 if len(offered) >= 3:
                     break
         assert offered, "expected at least one in-place-legal scaled config for padded_q=192"
+
+        # An exact pin targeting the out-of-place scaled launch must be honored rather than silently
+        # retuning an unpinned in-place launch.
+        scaled_ba = op.bind(*args, residuals=template.Kept.NONE, interpret=False)
+        exact_cfg = attention_mosaic.Tiles(64, 64, 2, 1, family=WGMMA, columns=64)
+        assert op.pinnable(scaled_ba, exact_cfg)
+        with tuning.pinned({tuning._launch_key(op.keyed(scaled_ba)): exact_cfg}), tuning.seen() as seen:
+            jax.eval_shape(lambda q_, k_: attention_mosaic.forward(q_, k_, k_, spans, template.Hooks(),
+                                                                   interpret=False), q, k)
+        scaled_seen = [entry.config for entry in seen
+                       if isinstance(entry.op, attention_mosaic.MosaicForward) and entry.op.scaled]
+        assert scaled_seen and all(isinstance(cfg, attention_mosaic.Tiles) and cfg.columns == 64
+                                   for cfg in scaled_seen), scaled_seen
+
+
+def test_reference_forward_skips_scaled_contraction_and_prunes_dead_terms():
+    """Forward-only `template.reference` evaluates `held_mean` without tracing `scaled_contraction`, and
+    differentiated hookless fp32 `template.reference` prunes unused narrowing and initial-state terms."""
+    from reference_error import equations
+
+    q = jax.ShapeDtypeStruct((1, 32, 2, 32), jnp.float32)
+    spans = template.spans(32, 32, 1, causal=True)
+    fwd_jaxpr = jax.make_jaxpr(lambda x, y, z: template.reference(x, y, z, spans))(q, q, q).jaxpr
+    fwd_sc = [e for e in equations(fwd_jaxpr) if e.primitive.name == "scaled_contraction"]
+    assert not fwd_sc, fwd_sc
+
+    def vjp_ref(x, y, z, do):
+        out, pull = jax.vjp(lambda a, b, c: template.reference(a, b, c, spans), x, y, z)
+        return out, pull(do)
+
+    bwd_jaxpr = jax.make_jaxpr(vjp_ref)(q, q, q, q).jaxpr
+    bwd_sc = [e for e in equations(bwd_jaxpr) if e.primitive.name == "scaled_contraction"]
+    assert bwd_sc and all(len(e.params["form"].divisor) <= 1 for e in bwd_sc), bwd_sc
+    assert all(len(e.params["form"].terms) <= 3 for e in bwd_sc), bwd_sc
