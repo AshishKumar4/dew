@@ -853,8 +853,37 @@ class Mosaic(base.Template[mainloop.Tiles]):
         their derivation refuses (`_chunked`). The statement's share first, not the top down, takes the fewest
         certifications (row 6743). Past its ladder's foot, a launch takes a program fewer a
         multiprocessor, its producer at the least and its ladder run again there (`_stepped`). The walk
-        `rungs` takes a compile at a time (`_ladder`), here whole."""
+        `rungs` takes a compile at a time (`_ladder`), here whole. A walk of its own roles on a family keeping
+        its products in tensor memory starts its ladder at its statement's share (`_started`)."""
+        tiles = self._started(ba, tiles, target)
         return [tiles, *self._ladder(ba, tiles, target)][-1]
+
+    def _started(self, ba: tokamax.BoundArguments, tiles: mainloop.Tiles, target: targets.GpuTarget
+                 ) -> mainloop.Tiles:
+        """`tiles` with the producers of their launches that walk their own roles (`Launch.walks_roles`: the
+        states and reverse walks) and move registers at their consumers' statement's share
+        (`resources.stated_producer`), where the family keeps its products in tensor memory
+        (`Family.tensor_columns`, tcgen05's) and `tiles` state none for them: a walk's producer holds more
+        than setmaxnreg's least there, its loads' and the walk's control, so its first compile is its last,
+        as a GEMM's gathering producer starts (`gemm.producers.started`): Mamba-2's two-walker states on
+        tcgen05 spilled with its producer at the least and held at its statement's share (row 16015), as a
+        B200's reverse walk did (`resources.stated_producer`). Every other launch
+        starts at the least: a statement short of what the assembler holds spills its consumers at its share
+        where the least holds (`resources.stated_producer`)."""
+        family = bundle(target, _dtype(ba))
+        if family is None or not family.tensor_columns(1, 1):
+            return tiles
+        launches = (*self.launches(ba, tiles, target, backward=True),
+                    *self.launches(ba, tiles.forward or tiles, target, backward=False))
+        walking = [launch for launch in launches if launch.walks_roles
+                   and tiles.producers.of(launch.name) is None
+                   and resources.moves_registers(launch.registers, (launch.family or family).warpgroups(
+                       launch.consumers), launch.consumers, launch.resident)]
+        caps = _stated_caps(walking, family)
+        if not caps:
+            return tiles
+        return _limited(tiles, producers=tiles.producers.held(caps), residents=tiles.residents,
+                        keys=tiles.keys)
 
     def _ladder(self, ba: tokamax.BoundArguments, tiles: mainloop.Tiles, target: targets.GpuTarget
                 ) -> Iterator[mainloop.Tiles]:

@@ -415,7 +415,7 @@ def _states_launched(program, call: Call, tiles: Tiles, delta: bool, keys: Opera
         grid['key_blocks'] = width // walk_call.width
     return launch_kernel(program, call, rows=0, out_type=out_type, grid=tuple(grid.values()),
                          grid_names=tuple(grid), blocks=blocks, stages=tiles.stages,
-                         ringed=True,
+                         ringed=True, walks_roles=True,
                          live=sequence_live(walks),
                          steps=steps, model=(2 if call.unit_write and not stores_corrected else 4) * chunk
                          * walk_call.width * walked_width * steps,
