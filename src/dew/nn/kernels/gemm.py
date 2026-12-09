@@ -1584,10 +1584,12 @@ def block_scaled_cell(lhs, matrices, *, gather=None, dense: bool = False, epilog
                       out_forms: tuple | None = None) -> BlockScaled | None:
     """A block-scaled product's cell (`_block_scaled`'s, `grouped_cells.BlockScaled`): its walked rows (a
     gather's where `gather` names them), depth, width and groups, its launch's walk (`dense`: one group's
-    rows, no row table walked), and its epilogue as the program it lowers (`epilogue` over its `sides`, in
-    their order, and the fp32 sums: every operation, a rearrangement's among them, and its constants) with
-    the outputs' dtypes and forms it stores (`forms_of`'s); None where it has none. No cell (None) where the
+    rows, no row table walked), and its epilogue as the program it lowers (`epilogue` over its `sides` and
+    the fp32 sums, typed and with its constants, nested ones too, by value: `tuning_evidence.fingerprint`,
+    the one structural key of a traced program) with the outputs' dtypes and forms it stores (`forms_of`'s);
+    None where it has none. No cell (None) where the
     epilogue closes over a value of the trace around it, which no receipt names: its call is no receipt's."""
+    from . import tuning_evidence
     from .templates.gemm import quantized
 
     rows = lhs.codes.shape[0] if gather is None else gather.shape[0]
@@ -1599,9 +1601,7 @@ def block_scaled_cell(lhs, matrices, *, gather=None, dense: bool = False, epilog
             *values, jax.ShapeDtypeStruct((rows, width), jnp.float32))
         if any(isinstance(value, Tracer) for value in traced.consts):
             return None
-        constants = tuple((np.shape(value), np.asarray(value).dtype.name, np.asarray(value).tobytes())
-                          for value in traced.consts)
-        finish = (str(traced.jaxpr), constants, tuple(jnp.dtype(dtype).name for dtype in dtypes),
+        finish = (tuning_evidence.fingerprint(traced), tuple(jnp.dtype(dtype).name for dtype in dtypes),
                   quantized.forms_of(out_forms, dtypes))
     return BlockScaled(rows, lhs.codes.shape[-1], width, groups, gathered=gather is not None, dense=dense,
                        epilogue=finish)

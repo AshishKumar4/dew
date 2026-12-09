@@ -55,7 +55,9 @@ def test_a_block_scaled_products_receipt_cell_runs_the_template_unnamed():
 def test_a_block_scaled_products_cell_is_its_launch_walk_and_its_epilogues_program():
     """The cell a block-scaled product reaches its selector with (`gemm.block_scaled_cell`, row 16025): its
     dense walk's apart from its grouped one's, an epilogue's by the program it lowers, two functions of one
-    program one cell and another program (a transpose of the same arithmetic among them) or none another;
+    program one cell and another program (a transpose of the same arithmetic among them, the same
+    arithmetic over another constant's values, a nested one's too, or over a side of other extents) or none
+    another;
     an epilogue closing over a value of the trace around it no receipt's cell."""
     from dew.nn.kernels import formats, gemm
 
@@ -78,10 +80,36 @@ def test_a_block_scaled_products_cell_is_its_launch_walk_and_its_epilogues_progr
         return gemm.block_scaled_cell(lhs, matrices, sides=(jnp.ones((128,), jnp.float32),),
                                       dtypes=(jnp.dtype(jnp.bfloat16),), **options)
 
+    def shifted(by):
+        offset = jnp.full((128,), by, jnp.float32)
+        return lambda acc, scale: (acc * scale[:, None] + offset[None, :]).astype(jnp.bfloat16)
+
+    def nested(by):
+        # A constant captured within a nested program, an equal one made apart each time.
+        offset = jnp.full((128,), by, jnp.float32)
+
+        @jax.jit
+        def shift(acc):
+            return acc + offset[None, :]
+        return lambda acc, scale: (shift(acc) * scale[:, None]).astype(jnp.bfloat16)
+
+    def row_summed(acc, side):
+        return (acc + jnp.sum(side, axis=1)[:, None]).astype(jnp.bfloat16)
+
+    def summed(columns):
+        # A side's rows summed into each row: a side of other columns sums another count of values.
+        return gemm.block_scaled_cell(lhs, matrices, sides=(jnp.ones((128, columns), jnp.float32),),
+                                      dtypes=(jnp.dtype(jnp.bfloat16),), dense=True, epilogue=row_summed)
+
     dense = cell(dense=True, epilogue=scaled)
     assert cell(dense=True, epilogue=scaled_again) == dense
+    assert cell(dense=True, epilogue=shifted(1.0)) == cell(dense=True, epilogue=shifted(1.0))
+    assert cell(dense=True, epilogue=nested(1.0)) == cell(dense=True, epilogue=nested(1.0))
+    assert cell(dense=True, epilogue=nested(1.0)) != cell(dense=True, epilogue=nested(2.0))
+    assert summed(32) != summed(64)
     assert len({dense, cell(dense=False, epilogue=scaled), cell(dense=True, epilogue=activated),
-                cell(dense=True, epilogue=transposed), cell(dense=True)}) == 5
+                cell(dense=True, epilogue=transposed), cell(dense=True),
+                cell(dense=True, epilogue=shifted(1.0)), cell(dense=True, epilogue=shifted(2.0))}) == 7
 
     cells = []
 
