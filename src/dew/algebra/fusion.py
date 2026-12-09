@@ -748,7 +748,7 @@ def _regions(index: Index) -> list[Region]:
     for start, equation in enumerate(jaxpr.eqns):
         if (form := product_form(equation)) is None or start in claimed:
             continue
-        rows = None
+        rows, alone = None, None
         if not form.grouped and len(shape_of(equation.invars[0])) > 2:
             # A product of rows held in several axes (a model's `[batch, sequence, features]`) is the
             # template's over its rows flattened, its region replayed so (`_Laid`); its kernel gradient,
@@ -799,7 +799,7 @@ def _regions(index: Index) -> list[Region]:
         if outputs:
             replaced = tuple(sorted({*places, *kept}))
             region = Region(replaced, inputs, outputs, min(at, places[-1] + 1), start, form, prologue)
-            if rows is not None and _laid_plan(jaxpr, region, rows) is None:
+            if rows is not None and alone is not None and _laid_plan(jaxpr, region, rows) is None:
                 # A value its stages read both laid flat and as written: the product alone.
                 region = alone
             found.append(region)
@@ -897,7 +897,7 @@ class _Laid(NamedTuple):
         """`sharding`, a value's of `shape`, laid flat as the value is (`aval`)."""
         given = sharding.spec
         spec = (*given.partitions, *(None,) * (len(shape) - len(given.partitions)))
-        kept = spec[:1] if len(_flat_shape(shape, self.rows)) == 1 else (spec[0], spec[-1])
+        kept = spec[:1] if shape == self.rows else (spec[0], spec[-1])
         return sharding.update(spec=jax.sharding.PartitionSpec(
             *kept, reduced=given.reduced, unreduced=given.unreduced, unreduced_kind=given.unreduced_kind))
 
@@ -914,7 +914,7 @@ class _Laid(NamedTuple):
             (out,) = equation.outvars
             params["sharding"] = self.sharding(params["sharding"], shape_of(out))
         if equation.primitive is jax.lax.broadcast_in_dim_p:
-            (laid,), (operand,) = _reads(equation, self.rows), operands
+            (laid, *_), (operand,) = _reads(equation, self.rows) or (False,), operands
             columns = (len(params["shape"]) - 1,) if jnp.ndim(operand) else ()
             params["broadcast_dimensions"] = tuple(range(jnp.ndim(operand))) if laid else columns
 
