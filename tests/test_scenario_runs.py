@@ -867,18 +867,20 @@ than its own length's: its rows are held over devices alone, by the parallelism 
 cells (tests/test_parallelism_matrix.py, dense_mdlm)."""
 
 LAID_SEEDS = {"dense": {"packed": 8, "padded": 128, "split": 256},
-              "pretrained": {"padded": 128},
+              "pretrained": {"padded": 32},
               "distributed": {"split": 256},
               "hybrid-gated_delta_net": {"packed": 128},
-              "hybrid-kimi_delta_attention": {"packed": 128},
-              "hybrid-lightning_attention": {"packed": 32},
+              "hybrid-kimi_delta_attention": {"packed": 32},
+              "hybrid-lightning_attention": {"packed": 8},
               "hybrid-mamba": {"packed": 8},
-              "hybrid-mamba2": {"packed": 16},
+              "hybrid-mamba2": {"packed": 8},
               "hybrid-mamba3": {"packed": 256},
               "hybrid-memory": {"packed": 256},
               "hybrid-short_conv": {"packed": 8}}
 """Each site's claims (`LAID`) and their declared check-1 seeds, sized by `seeds_for` paired on the CPU lane
-at 5b91fd892, pretrained's and distributed's at 88edfcc4a (armada, 2026-11-15). The dense decoder holds every
+at 5b91fd892, pretrained's and distributed's at 88edfcc4a (armada, 2026-11-15); the pretrained run's, Kimi
+Delta Attention's, lightning attention's and Mamba-2's at what DEW_CHECK1_QUALIFY sized them at f96c2935a6,
+under the 64 draws sequential stopping reads. The dense decoder holds every
 claim; each recurrent mixer the packed one, where its state resets at a document's start in its own
 arithmetic (padding and a split read no state of a mixer's own: the dense site holds them); the pretrained
 run the padded claim and the distributed run the split one. Every site went red at once in two runs, one

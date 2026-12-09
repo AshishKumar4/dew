@@ -253,9 +253,10 @@ FIELDS = {"renamed-moe": {"tie_word_embeddings": True},
           "latent": {"head_dim": 8, "num_key_value_heads": 4}}
 """Each source's config fields beside `TINY`."""
 
-SEEDS = {"renamed": 8, "mixed": 32, "renamed-moe": 8, "latent": 8, "qwen3-5-hybrid": 8,
+SEEDS = {"renamed": 8, "mixed": 8, "renamed-moe": 8, "latent": 8, "qwen3-5-hybrid": 8,
          "qwen3-next-hybrid": 8, "kimi-linear-hybrid": 8}
-"""Each source's declared check-1 seeds for its logits, sized by `seeds_for` on armada."""
+"""Each source's declared check-1 seeds for its logits, sized by `seeds_for` on armada (DEW_CHECK1_QUALIFY:
+the mixed source's at 8 where it declared 32)."""
 
 
 def write_source(directory, name: str, edit=lambda code: code, source: tuple | None = None) -> None:
