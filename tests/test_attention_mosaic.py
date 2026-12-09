@@ -1944,3 +1944,48 @@ def test_causal_backward_tiles_heads_to_fit_l2_and_matches_reference():
             assert any(names[0] == "groups" for _, names in traced_grids), (fused, traced_grids)
         _check_backward("causal", (b, s, h, kv), form=None, config=pin, interpret=True, width=d,
                         value_width=d, target=small_l2)
+
+
+def test_in_place_scaled_forward_filters_incompatible_raw_storage_before_certification():
+    """`MosaicForward.legal` enforces `scales_into` for every `into_raw` offer, pin, and spill step-down so
+    certification never lowers or captures a replacement config against incompatible raw storage."""
+    from dew.nn.kernels import targets
+    from dew.nn.kernels.templates import attention_mosaic_forward as mosaic_forward, report
+
+    sm90 = targets.TARGETS["sm90"]
+    b, q_len, k_len, h, d = 1, 130, 128, 4, 128
+    q = jax.ShapeDtypeStruct((b, q_len, h, d), jnp.bfloat16)
+    k = jax.ShapeDtypeStruct((b, k_len, h, d), jnp.bfloat16)
+    spans = template.spans(q_len, k_len, b, causal=False)
+    active = jax.ShapeDtypeStruct((1,), jnp.int32)
+
+    op, args = attention_mosaic._forward_call(q, k, k, spans, template.Hooks(), scaled=True)
+    bad_raw = (jax.ShapeDtypeStruct((b, 64, h, d), jnp.bfloat16),)
+    raw_192 = (jax.ShapeDtypeStruct((b, 192, h, d), jnp.bfloat16),)
+    bad_ba = op.bind(*args, residuals=template.Kept.NONE, interpret=False, into_raw=bad_raw, active=active)
+    ba_192 = op.bind(*args, residuals=template.Kept.NONE, interpret=False, into_raw=raw_192, active=active)
+
+    c1 = attention_mosaic.Tiles(64, 64, 2, 1, family=WGMMA)
+    c2 = attention_mosaic.Tiles(64, 64, 2, 2, family=WGMMA)
+    mixed = attention_mosaic.Tiles(64, 64, 2, 1, family=WGMMA, columns=48)
+    relaunch_mixed = attention_mosaic.Tiles(64, 64, 2, 1, family=WGMMA, columns=64, relaunch_columns=48)
+
+    with generation.assumed("sm90"):
+        assert not op.legal(bad_ba, c1, sm90)
+        assert op.derived(bad_ba, sm90) is None
+        assert op.legal(ba_192, c1, sm90)
+        assert not op.legal(ba_192, c2, sm90)
+        assert not op.legal(ba_192, mixed, sm90)
+        assert not op.legal(ba_192, relaunch_mixed, sm90)
+
+        # Every initial offer and every post-refusal step-down stays compatible with `raw_192`.
+        offered = []
+        with report.refusals():
+            while (cfg := op.remaining(ba_192)) is not None:
+                assert mosaic_forward.scales_into(
+                    op, cfg, q, k, k, spans, template.Hooks(), None, raw_192, rows=False, target=sm90), cfg
+                offered.append(cfg)
+                report.refuse_launch(op, ba_192, cfg, {"attention_forward"})
+                if len(offered) >= 3:
+                    break
+        assert offered, "expected at least one in-place-legal scaled config for padded_q=192"

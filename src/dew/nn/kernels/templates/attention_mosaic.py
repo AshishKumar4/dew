@@ -106,6 +106,7 @@ from dew.nn.kernels.templates.attention_mosaic_forward import (
     rewalks_in_place,
     ring_stages,
     scaled_forward,
+    scales_into,
 )
 from dew.nn.kernels.templates.attention_mosaic_fused import (
     dq_summed,
@@ -610,8 +611,7 @@ class MosaicForward(_Mainloop[Tiles]):
         scaled_ba = scaled_op.bind(*scaled_args, residuals=residuals, interpret=interpret)
         return scaled_forward(
             scaled_op, scaled_ba, scaled_args, residuals=residuals, interpret=interpret, may=may,
-            dispatched=dispatched, family=family, spans=spans, hooks=hooks, scales=scales,
-            target=self.launch_target(), in_place_eligible=eligible), None
+            dispatched=dispatched, family=family, hooks=hooks, in_place_eligible=eligible), None
 
     def pinnable(self, ba: tokamax.BoundArguments, config: Hashable) -> bool:
         """A scaled forward's pin must also fit its register model (`proposes`) so `pinned_where_taken` sets
@@ -692,23 +692,38 @@ class MosaicForward(_Mainloop[Tiles]):
         fits = registers is not None and registers <= self.register_budget(config, target)
         return deferring if fits else config
 
+    def _scales_into(self, ba: tokamax.BoundArguments, config: Tiles, target: targets.GpuTarget) -> bool:
+        """Whether `config` can overwrite `ba`'s `into_raw` buffers in place (`scales_into`); True when
+        `into_raw` is absent."""
+        if (into_raw := ba.arguments.get("into_raw")) is None:
+            return True
+        args = ba.arguments
+        hooks = self._hooks(args["score_params"], args["output_params"], args["initial"], args["drop"],
+                            args.get("query_params", ()))
+        spans = self.spans(args["start"], args["end"], args["query_ids"], args["key_ids"])
+        return scales_into(self, config, args["query"], args["key"], args["value"], spans, hooks,
+                           args.get("scales"), into_raw, rows=args.get("residuals") is Kept.OUTPUT,
+                           target=target)
+
     def legal(self, ba: tokamax.BoundArguments, config: Tiles, target: targets.GpuTarget) -> bool:
-        """Its launch's (`_launch_legal`), and a fold's natural rewalk at the tiles the config names (the
-        derivation's, a tuning neighbour's, a pin's completed one, `completed`), their key tile dividing the
-        config's and their consumers at most its, holding too; a fold's config that names none rewalks at its
-        own tiles, which must hold. A rewalk on another family (`Tiles.relaunch_family`: the register
-        family's, where the config's takes no rewalk) is that family's derivation's own tiles (`_relaunched`),
-        legal by its launch alone."""
+        """Its launch's (`_launch_legal`), any `into_raw` in-place storage compatibility (`_scales_into`),
+        and a fold's natural rewalk at the tiles the config names (the derivation's, a tuning neighbour's,
+        a pin's completed one, `completed`), their key tile dividing the config's and their consumers at most
+        its, holding too; a fold's config that names none rewalks at its own tiles, which must hold. A rewalk
+        on another family (`Tiles.relaunch_family`: the register family's, where the config's takes no rewalk)
+        is that family's derivation's own tiles (`_relaunched`), legal by its launch alone."""
         if not self._launch_legal(ba, config, target):
             return False
-        if config.natural_form or self._unrewalked(ba):
-            return True
-        decides = self.deciding(ba, config, target=target)
-        relaunch = config.relaunch
-        if config.relaunch_family is not None:
-            return self._launch_legal(ba, relaunch, target, decides=decides)
-        return (config.block_k % relaunch.block_k == 0 and relaunch.consumers <= config.consumers
-                and self._launch_legal(ba, relaunch, target, decides=decides))
+        if not (config.natural_form or self._unrewalked(ba)):
+            decides = self.deciding(ba, config, target=target)
+            relaunch = config.relaunch
+            if config.relaunch_family is not None:
+                if not self._launch_legal(ba, relaunch, target, decides=decides):
+                    return False
+            elif not (config.block_k % relaunch.block_k == 0 and relaunch.consumers <= config.consumers
+                      and self._launch_legal(ba, relaunch, target, decides=decides)):
+                return False
+        return self._scales_into(ba, config, target)
 
     def _launch_legal(self, ba: tokamax.BoundArguments, config: Tiles, target: targets.GpuTarget, *,
                       decides: bool | None = None) -> bool:
@@ -1091,6 +1106,8 @@ class MosaicForward(_Mainloop[Tiles]):
             launched = dataclasses.replace(config, relaunch_k=tiles.block_k,
                                            relaunch_consumers=tiles.consumers,
                                            relaunch_columns=tiles.columns)
+            if not self._scales_into(ba, launched, target):
+                continue
             if not any(NATURAL_NAME in kernel for kernel in report.refused_at(self, ba, launched, target)):
                 return launched
         return None

@@ -603,9 +603,10 @@ def test_decode_skips_query_pad_and_stats_transpose_with_exact_parity():
     `transpose` between the split walk and merge."""
     from fla_gdn_support import KernelCase
     from jax.core import ShapedArray
+    from jax.experimental.mosaic.gpu import mpmd
     from kernel_compile import compile_mosaic_kernels, mosaic_failures, runs
 
-    from dew.nn import programs
+    from dew.nn.kernels import assembled
 
     b, h, kv, keys, d = 2, 16, 4, 256, 64
     lengths = jnp.asarray([193, 256], jnp.int32)
@@ -630,8 +631,8 @@ def test_decode_skips_query_pad_and_stats_transpose_with_exact_parity():
         eqns = list(programs.equations(traced.jaxpr.jaxpr))
         split_q_shapes = [
             tuple(eq.invars[0].aval.shape) for eq in eqns
-            if eq.primitive.name == "mpmd_map"
-            and str(eq.params.get("name", "")).startswith("attention_forward")
+            if eq.primitive is mpmd.mpmd_map_p
+            and assembled.kernel_of(eq.params["meshes"][0].kernel_name)[0].startswith("attention_forward")
             and isinstance(eq.invars[0].aval, ShapedArray)]
         merge_s_shapes = [
             tuple(eq.invars[1].aval.shape) for eq in eqns
