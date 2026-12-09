@@ -55,7 +55,8 @@ def test_a_block_scaled_products_receipt_cell_runs_the_template_unnamed():
 def test_a_block_scaled_products_cell_is_its_launch_walk_and_its_epilogues_program():
     """The cell a block-scaled product reaches its selector with (`gemm.block_scaled_cell`, row 16025): its
     dense walk's apart from its grouped one's, an epilogue's by the program it lowers, two functions of one
-    program one cell and another program (a transpose of the same arithmetic among them) or none another."""
+    program one cell and another program (a transpose of the same arithmetic among them) or none another;
+    an epilogue closing over a value of the trace around it no receipt's cell."""
     from dew.nn.kernels import formats, gemm
 
     lhs = formats.NvFp4Block.quantized(jnp.ones((128, 256), jnp.float32))
@@ -81,3 +82,14 @@ def test_a_block_scaled_products_cell_is_its_launch_walk_and_its_epilogues_progr
     assert cell(dense=True, epilogue=scaled_again) == dense
     assert len({dense, cell(dense=False, epilogue=scaled), cell(dense=True, epilogue=activated),
                 cell(dense=True, epilogue=transposed), cell(dense=True)}) == 5
+
+    cells = []
+
+    def closing(outer):
+        def doubled(acc, scale):
+            return (acc * scale[:, None] * outer).astype(jnp.bfloat16)
+        cells.append(cell(dense=True, epilogue=doubled))
+        return outer
+
+    jax.make_jaxpr(closing)(jnp.float32(2))
+    assert cells == [None]
