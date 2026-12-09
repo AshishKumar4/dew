@@ -390,6 +390,10 @@ class Probe:
     """The terms the fit check admitted by (`memory.admission`: resident, beside, temporaries), the
     executable's whose fit it states (the sampled step's where it stands for the step, `FitSearch.measured`);
     None where it read none."""
+    commit: int | None = None
+    """This process's tightest headroom beside its window's commit, where the step commits it in a program of
+    its own that fits (`Candidate.commit`, row 15740): the plan runs both, so its room is the lesser of this
+    and `headroom`. None where the step commits in its own program."""
     weight_gathers: Mapping[str, float] | None = None
     """The bytes one call of its step's executable, a microbatch's (an update calls it `split` times),
     all-gathers of the step's weights in its forward, in its backward and in neither it can tell
@@ -422,7 +426,7 @@ class Probe:
                 "ahead": self.ahead,
                 "compile_seconds": self.compile_seconds,
                 "beside": self.beside, "admitted": None if self.admitted is None else list(self.admitted),
-                "spent": dict(self.spent),
+                "spent": dict(self.spent), **({} if self.commit is None else {"commit": self.commit}),
                 **({} if self.weight_gathers is None else {"weight_gathers": dict(self.weight_gathers)})}
 
     def named(self) -> str:
@@ -1526,7 +1530,7 @@ class FitSearch[LossT, EffectsT]:
                 # admitted by the same memory plan).
                 judged = None if self.sampled is None else self.sampled.executable
                 fit, headroom, admitted = self.fitting(judged, candidate, options)
-            self.commit = None
+            self.commit, commit_room = None, None
             if fit and candidate.commit is not None:
                 # The commit of the window its microbatches pool apart, compiled under the step's options and
                 # admitted by the same memory plan: the run holds it beside the step and calls it once a step,
@@ -1534,7 +1538,7 @@ class FitSearch[LossT, EffectsT]:
                 committing = candidate.commit()
                 compiled = compiled_if_it_fits(committing, options, self.refusals,
                                                relower=functools.partial(self._recommitted, split))
-                committed, _, _ = self.fitting(compiled, candidate, options)
+                committed, commit_room, _ = self.fitting(compiled, candidate, options)
                 if compiled is None or not committed:
                     # Where its commit apart does not fit beside the state as the devices hold it now, the
                     # step commits in its own program, measured as any other (`stepping_whole`): its fit, its
@@ -1549,7 +1553,7 @@ class FitSearch[LossT, EffectsT]:
         probe = Probe.read(split, candidate, self.current(), fit, headroom, judged, self.held(candidate),
                            gathers=self.gathers(executable))
         probe = dataclasses.replace(probe, ahead=taken, compile_seconds=seconds, spent=spent,
-                                    admitted=admitted)
+                                    admitted=admitted, commit=commit_room)
         return options, candidate, executable, probe, judged
 
     def _recommitted(self, split: int) -> jax.stages.Lowered:
