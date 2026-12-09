@@ -73,7 +73,7 @@ AXES: dict[str, dict[str, tuple[str, ...]]] = {
         "out_dtype": ("float32", "bfloat16"),
     },
     "mxfp8": {
-        "generation": ("sm100",),
+        "generation": ("sm100", "sm103"),
         "format": ("mxfp8", "nvfp4"),
         "width": ("128", "256"),
         "groups": ("1", "4"),
@@ -202,8 +202,8 @@ its projections unclamped or clamped (`swiglu_limit`); the operands' dtype. The 
 `low_rank`): the GPU; the adapter's rank; a projection with no bias
 or one; the operands' dtype. The blockwise-scaled FP8 product's (the choice `blockwise_fp8`): the GPU (an
 H100's FP8 tensor cores); the columns a column scale covers (a weight block's 128, or one); the groups;
-the output's dtype. The block-scaled product's (the choices `mxfp8` and `nvfp4_block`): the GPU (a B200's
-block-scaled tensor cores); the block format (MXFP8's E4M3 under E8M0 every 32, NVFP4's E2M1 under E4M3
+the output's dtype. The block-scaled product's (the choices `mxfp8` and `nvfp4_block`): the GPU (a B200's or a
+B300's block-scaled tensor cores); the block format (MXFP8's E4M3 under E8M0 every 32, NVFP4's E2M1 under E4M3
 every 16); the matrix's width; the groups; the output's dtype. The fused linear cross-entropy's (the choice
 `linear_ce`): the GPU; an LM head with no bias or one. The symmetric products' (the choice `syrk`): the
 GPU; Muon's Gram `X @ X^T`, its transpose `X^T @ X`, or its Newton-Schulz polynomial. The NVFP4

@@ -78,8 +78,8 @@ def supported(case: dict[str, str]) -> bool:
 CASES = (
     ('sm100', 'mxfp8', '128', '1', 'float32'),
     ('sm100', 'nvfp4', '256', '4', 'bfloat16'),
-    ('sm100', 'mxfp8', '128', '4', 'bfloat16'),
-    ('sm100', 'nvfp4', '256', '1', 'float32'),
+    ('sm103', 'mxfp8', '128', '4', 'bfloat16'),
+    ('sm103', 'nvfp4', '256', '1', 'float32'),
     ('sm100', 'mxfp8', '256', '1', 'bfloat16'),
     ('sm100', 'nvfp4', '128', '4', 'float32'),
 )
