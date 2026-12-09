@@ -527,12 +527,14 @@ def _check_call_form(case: str, *, interpret: bool, backward: bool = False, form
                       (ROWS, queries, *heads), chosen, interpret=interpret, backward=backward,
                       width=resolved_width, keys=keys)
 
-def _check_backward_each(call: str, shape, arms: Sequence[tuple[targets.GpuTarget | str, str | None]], *,
+def _check_backward_each(call: str, shape,
+                         arms: Sequence[tuple[targets.GpuTarget | str,
+                                              str | attention_mosaic.BackwardTiles | None]], *,
                          interpret: bool, keys: int | None = None, residuals_from=None,
                          config: attention_mosaic.BackwardTiles | None = None, width: int = 128,
                          value_width: int | None = None, spans: template.KeySpans | None = None,
                          drop: bool = False, kept: template.Kept = template.Kept.SPLIT, dtype=jnp.bfloat16):
-    """`_check_backward` over one or more `(target, form)` arms sharing one forward per target and one
+    """`_check_backward` over one or more `(target, form_or_pin)` arms sharing one forward per target and one
     reference, float64 truth, and `_gradient_terms` across all arms."""
     keys = shape[1] if keys is None else keys
     make_spans = ((lambda: template.spans(shape[1], keys, shape[0], **CALLS[call])) if spans is None
@@ -546,7 +548,12 @@ def _check_backward_each(call: str, shape, arms: Sequence[tuple[targets.GpuTarge
                                                       attention_mosaic.BackwardTiles | None]]] = {}
     for key_name, (where, form) in zip(arm_keys, arms, strict=True):
         gen_name = where if isinstance(where, str) and where in INTERPRETED_ON else _INTERPRETED.get()
-        accurate, bwd_pin = (False, config) if form is None else _backward_form(form, gen_name)
+        if isinstance(form, attention_mosaic.BackwardTiles):
+            accurate, bwd_pin = False, form
+        elif form is None:
+            accurate, bwd_pin = False, config
+        else:
+            accurate, bwd_pin = _backward_form(form, gen_name)
         grouped.setdefault(where, []).append((key_name, accurate, bwd_pin))
 
     def ours(query, key, value, dout):
@@ -1894,17 +1901,17 @@ def test_causal_backward_tiles_heads_to_fit_l2_and_matches_reference():
     k_s = jax.ShapeDtypeStruct((b, s, kv, d), jnp.bfloat16)
     sp = template.spans(s, s, b, causal=True)
     res_s = jax.tree.map(lambda a: jax.ShapeDtypeStruct(a.shape, a.dtype), _residuals(q_s.shape))
-    for fused in (False, True):
-        pin = attention_mosaic.BackwardTiles(block_q=64, block_k=64, stages=2, consumers=1,
-                                             fused=fused, family="mma.sync")
+    pins = [attention_mosaic.BackwardTiles(block_q=64, block_k=64, stages=2, consumers=1,
+                                           fused=fused, family="mma.sync") for fused in (False, True)]
+    for pin in pins:
         with generation.assumed(small_l2), _pinned(backward=pin):
             traced_grids = grids_of(jax.make_jaxpr(
                 lambda q, k, v, do, r: attention_mosaic.backward(
                     q, k, v, sp, None, do, residuals=r, accurate=False, interpret=True))(
                 q_s, k_s, k_s, q_s, res_s).jaxpr)
-            assert any(names[0] == "groups" for _, names in traced_grids), (fused, traced_grids)
-        _check_backward("causal", (b, s, h, kv), form=None, config=pin, interpret=True, width=d,
-                        value_width=d, target=small_l2)
+            assert any(names[0] == "groups" for _, names in traced_grids), (pin.fused, traced_grids)
+    _check_backward_each("causal", (b, s, h, kv), [(small_l2, pin) for pin in pins], interpret=True,
+                         width=d, value_width=d)
 
 
 def test_in_place_scaled_forward_filters_incompatible_raw_storage_before_certification():

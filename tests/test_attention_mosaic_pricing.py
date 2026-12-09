@@ -750,6 +750,10 @@ def test_cp_async_shared_keys_requires_per_consumer_rows_to_divide_transposed_ro
             fam = attention_mosaic.bundle_of(cfg, dtype, target=target)
             if cfg.shared_keys:
                 assert (cfg.block_k // cfg.consumers) % fam.transposed_rows == 0, (gen, cfg, fam)
+            if (gen, width, dtype) == ("sm80", 256, jnp.bfloat16):
+                good = attention_mosaic.BackwardTiles(
+                    64, 64, 1, 2, fused=True, family="mma.sync", shared_keys=True)
+                assert op.legal(ba, good, target), (gen, width, dtype, good)
             if (gen, width, dtype) == ("sm80", 256, jnp.float16):
                 assert cfg.fused and not cfg.shared_keys, cfg
     q256 = jax.ShapeDtypeStruct((1, 4096, 16, 256), jnp.bfloat16)

@@ -159,9 +159,8 @@ def _mosaic_served(name: str):
 
 
 @COMPILES_ON_CPU
-@pytest.mark.parametrize("cases", ["core", "long"])
 @pytest.mark.parametrize("name", ["sm80", "sm90", "sm100"])
-def test_a_padded_merge_compiles_as_one_launch(name, cases):
+def test_a_padded_merge_compiles_as_one_launch(name):
     """The padded merge's one Mosaic GPU launch (`merged_mosaic.launch`, row 9795) compiles spill-free for
     compile-only Ampere, Hopper and Blackwell GPUs in one process per GPU, pinned where Pallas Triton serves
     a generation unpinned (`_mosaic_served`), across: value widths 80, 96,
@@ -212,26 +211,24 @@ def test_a_padded_merge_compiles_as_one_launch(name, cases):
     small_m = jax.ShapeDtypeStruct((1, 1, 2), jnp.float32)
     small_a = jax.ShapeDtypeStruct((1, 1, 2, 16), jnp.float32)
 
-    named = {
-        "core": [
-            *(one_case(f"width-{width}", slices=16, width=width) for width in (80, 96, 100, 128, 192)),
-            KernelCase("batched", lambda: (batched, (batched_padded, batched_stacked))),
-            KernelCase("finished", lambda: (finished, (finished_padded, finished_stacked))),
-            KernelCase("finished-fold", lambda: (finished_fold, (finished_padded, finished_stacked))),
-            KernelCase("finished-fold-single",
-                       lambda: (finished_fold, (finished_padded_8, finished_stacked_8))),
-            KernelCase("finished-massless", lambda: (massless, (finished_padded, finished_stacked))),
-            KernelCase("finished-initial",
-                       lambda: (finished_with_initial(4, 128, jnp.bfloat16, 32),
-                                (finished_padded, finished_stacked, init_m, init_t, init_acc))),
-            KernelCase("small-finished-initial",
-                       lambda: (finished_with_initial(2, 16, jnp.float32, 2),
-                                (small_p, small_s, small_m, small_m, small_a))),
-        ],
-        "long": [one_case(f"slices-{slices}", slices=slices, width=128) for slices in (64, 256)],
-    }
+    all_cases = [
+        *(one_case(f"width-{width}", slices=16, width=width) for width in (80, 96, 100, 128, 192)),
+        KernelCase("batched", lambda: (batched, (batched_padded, batched_stacked))),
+        KernelCase("finished", lambda: (finished, (finished_padded, finished_stacked))),
+        KernelCase("finished-fold", lambda: (finished_fold, (finished_padded, finished_stacked))),
+        KernelCase("finished-fold-single",
+                   lambda: (finished_fold, (finished_padded_8, finished_stacked_8))),
+        KernelCase("finished-massless", lambda: (massless, (finished_padded, finished_stacked))),
+        KernelCase("finished-initial",
+                   lambda: (finished_with_initial(4, 128, jnp.bfloat16, 32),
+                            (finished_padded, finished_stacked, init_m, init_t, init_acc))),
+        KernelCase("small-finished-initial",
+                   lambda: (finished_with_initial(2, 16, jnp.float32, 2),
+                            (small_p, small_s, small_m, small_m, small_a))),
+        *(one_case(f"slices-{slices}", slices=slices, width=128) for slices in (64, 256)),
+    ]
     with generation.assumed(name), _mosaic_served(name):
-        records = compile_mosaic_kernels(named[cases], name)
+        records = compile_mosaic_kernels(all_cases, name)
     assert not mosaic_failures(records), "\n".join(mosaic_failures(records))
     for record in records:
         assert "error" not in record, record
@@ -244,7 +241,7 @@ def test_a_padded_merge_compiles_as_one_launch(name, cases):
         assert kernels[0]["spilled"] == 0 and kernels[0]["shared"] == 0, record
 
 @COMPILES_ON_CPU
-@pytest.mark.parametrize("where", [*sorted(merged.MOSAIC_SLOWER), "hooked", "named"])
+@pytest.mark.parametrize("where", [*sorted(merged.MOSAIC_SLOWER), "sm90-mosaic"])
 def test_a_padded_merge_lowers_on_triton_where_mosaic_measured_slower(where):
     """Rows 9795, 12398, 12480: the generations where Mosaic GPU's merge measured slower
     (`merged.MOSAIC_SLOWER`, an A100's and a GH200's) merge on Pallas Triton's launch, as their compiled
@@ -294,20 +291,19 @@ def test_a_padded_merge_lowers_on_triton_where_mosaic_measured_slower(where):
             assert "error" not in record and sorted(record["thunks"]) == ["merged_padded"], record
         return
     with generation.assumed("sm90"):
-        if where == "hooked":
-            def named_hooked(p, s):
-                with generation.chosen(merge="mosaic"):
-                    return hooked(p, s)
+        def named_hooked(p, s):
+            with generation.chosen(merge="mosaic"):
+                return hooked(p, s)
 
-            records = compile_mosaic_kernels([KernelCase("hooked", lambda: (named_hooked, small))], "sm90")
-        else:
-            def named(p, s):
-                # Named as it traces, inside the jitted body: its lowering, past the block, takes it.
-                with generation.chosen(merge="mosaic"):
-                    return plain(p, s)
+        def named(p, s):
+            # Named as it traces, inside the jitted body: its lowering, past the block, takes it.
+            with generation.chosen(merge="mosaic"):
+                return plain(p, s)
 
-            records = compile_mosaic_kernels(
-                [KernelCase("named", lambda: (named, (padded, stacked)))], "sm90")
+        records = compile_mosaic_kernels([
+            KernelCase("hooked", lambda: (named_hooked, small)),
+            KernelCase("named", lambda: (named, (padded, stacked))),
+        ], "sm90")
     for record in records:
         assert not mosaic_failures([record]), record
         assert [kernel["kernel"] for kernel in record["kernels"]] == ["merged_padded"], record

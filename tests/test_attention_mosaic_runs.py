@@ -31,10 +31,11 @@ def test_a_forward_over_several_runs_compiles_every_config_it_certifies_spill_fr
     with generation.assumed("sm90"):
         found = compile_mosaic_kernels(cases, "sm90")
     assert not (failed := mosaic_failures(found)), "\n".join(failed)
-    forwards = [certified for record in found for certified in record.get("certifications", [])
-                if certified["op"] == "MosaicForward"]
-    # Each kernel's registers, spilled bytes and refusal (`kernel_compile._certified_since`); main's walk at
-    # 64 x 128 refused at 244 bytes, eleven configs certified on its way down.
-    spilled = {name: kernel for certified in forwards for name, kernel in certified["kernels"].items()
-               if kernel[1] or kernel[2]}
-    assert forwards and not spilled, forwards
+    # Each count's record certifies its own MosaicForward configs (`kernel_compile._certified_since`); main's
+    # walk at 64 x 128 refused at 244 bytes, eleven configs certified on its way down.
+    for record in found:
+        forwards = [certified for certified in record.get("certifications", [])
+                    if certified["op"] == "MosaicForward"]
+        spilled = {name: kernel for certified in forwards for name, kernel in certified["kernels"].items()
+                   if kernel[1] or kernel[2]}
+        assert forwards and not spilled, (record["name"], forwards)
