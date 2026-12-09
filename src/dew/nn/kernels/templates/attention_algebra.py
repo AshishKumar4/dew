@@ -677,50 +677,44 @@ def _fast_merged_chunked(units: windows.Units, load: Callable[[int | jax.Array],
     (`means.merged_state_chunked`) on any row with non-normal/subnormal totals, huge outputs, extreme
     exponent gaps that risk silent underflow, or massless rows."""
     scale_log2e = np.float32(units.scale * LOG2E)
-    # Bounds keep `total`, `exp2(exp_arg)`, `weights`, `weights * out`, and `o_max * under_tol` in normal
-    # fp32 range so neither products nor the underflow guard silently flush to zero.
-    t_lo, t_hi = np.float32(2.0 ** -20), np.float32(2.0 ** 20)
-    w_lo, w_hi = np.float32(2.0 ** -20), np.float32(2.0 ** 30)
-    o_lo, o_hi = np.float32(2.0 ** -20), np.float32(2.0 ** 20)
-    exp_floor, under_tol = np.float32(-80.0), np.float32(2.0 ** -20)
-    zero, one, neg_inf, pos_inf = (np.float32(0.0), np.float32(1.0),
-                                   np.float32(-jnp.inf), np.float32(jnp.inf))
+    # Normal-range bounds keep `total`, `exp2`, `weights * out`, and `o_max * lo` free of silent flush.
+    lo, hi, w_hi, exp_floor = (np.float32(2.0 ** -20), np.float32(2.0 ** 20),
+                               np.float32(2.0 ** 30), np.float32(-80.0))
+    zero, one, neg_inf, pos_inf = np.float32(0.0), np.float32(1.0), np.float32(-jnp.inf), np.float32(jnp.inf)
 
     def stats_chunk(maximum, total, valid):
-        t_zero = total == zero
-        t_pos = (total >= t_lo) & (total <= t_hi)
-        m_fin = jnp.isfinite(maximum)
+        t_pos = (total >= lo) & (total <= hi)
+        m_fin = finite(maximum)
         holds = valid & t_pos & m_fin
-        ok = jnp.all((~valid) | t_zero | (t_pos & m_fin), axis=0)
-        top = jnp.max(jnp.where(holds, maximum, neg_inf), axis=0, keepdims=True)
-        return ok, top
+        # Partial-axis `reduce_or` (`jnp.any`) lowers on Mosaic GPU; partial-axis `reduce_and` does not.
+        slot_bad = jnp.any(valid & (total != zero) & (~(t_pos & m_fin)), axis=0)
+        return slot_bad, jnp.max(jnp.where(holds, maximum, neg_inf), axis=0, keepdims=True)
 
     def val_chunk(out, maximum, total, valid, top):
-        holds = valid & (total >= t_lo) & (total <= t_hi) & jnp.isfinite(maximum)
+        holds = valid & (total >= lo) & (total <= hi) & finite(maximum)
         exp_arg = jnp.where(holds, maximum - top, zero) * scale_log2e
-        exp_ok = jnp.all((~holds) | (jnp.isfinite(exp_arg) & (exp_arg <= zero)), axis=0)
+        exp_bad = jnp.any(holds & (~(finite(exp_arg) & (exp_arg <= zero))), axis=0)
         under = jnp.any(holds & (exp_arg < exp_floor), axis=0)
         weights = jnp.where(holds, total * jnp.exp2(exp_arg), zero)
         holds_laid = holds if out.ndim == holds.ndim else holds[..., None]
         weights_laid = weights if out.ndim == weights.ndim else weights[..., None]
         abs_out = jnp.abs(out)
-        out_ok = jnp.all((~holds_laid) | (abs_out == zero) | ((abs_out >= o_lo) & (abs_out <= o_hi)), axis=0)
+        out_bad = jnp.any(holds_laid & (abs_out != zero) & (~((abs_out >= lo) & (abs_out <= hi))), axis=0)
         out_safe = jnp.where(holds_laid, out, zero)
         return (jnp.sum(weights, axis=0), jnp.sum(weights_laid * out_safe, axis=0),
                 jnp.min(jnp.where(holds_laid, out_safe, pos_inf), axis=0),
                 jnp.max(jnp.where(holds_laid, out_safe, neg_inf), axis=0),
-                jnp.max(jnp.where(holds_laid, abs_out, zero), axis=0),
-                exp_ok, out_ok, under)
+                jnp.max(jnp.where(holds_laid, abs_out, zero), axis=0), exp_bad, out_bad, under)
 
     if chunks == 1:
         out0, m0, t0, v0 = load(0)
-        slot_ok_1d, top = stats_chunk(m0, t0, v0)
-        total_w, weighted_sum, least, most, o_max, exp_ok_1d, out_ok_1d, under_1d = val_chunk(
+        slot_bad_1d, top = stats_chunk(m0, t0, v0)
+        total_w, weighted_sum, least, most, o_max, exp_bad_1d, out_bad_1d, under_1d = val_chunk(
             out0, m0, t0, v0, top)
     else:
         read_stats = load_stats if load_stats is not None else (lambda c: load(c)[1:])
         m0, t0, v0 = read_stats(0)
-        ok0, top0 = stats_chunk(m0, t0, v0)
+        bad0, top0 = stats_chunk(m0, t0, v0)
 
         def chunk_loop(step, init):
             return jax.lax.while_loop(
@@ -728,31 +722,29 @@ def _fast_merged_chunked(units: windows.Units, load: Callable[[int | jax.Array],
                 (jnp.int32(1), init))[1]
 
         def stats_step(c, carry):
-            top_c, ok_c = carry
-            c_ok, c_top = stats_chunk(*read_stats(c))
-            return jnp.maximum(top_c, c_top), ok_c & c_ok
+            c_bad, c_top = stats_chunk(*read_stats(c))
+            return jnp.maximum(carry[0], c_top), carry[1] | c_bad
 
-        top, slot_ok_1d = chunk_loop(stats_step, (top0, ok0))
+        top, slot_bad_1d = chunk_loop(stats_step, (top0, bad0))
         out0, m0, t0, v0 = load(0)
 
         def val_step(c, carry):
-            w_c, sum_c, lo_c, hi_c, omax_c, eok_c, ook_c, u_c = carry
-            w_i, sum_i, lo_i, hi_i, omax_i, eok_i, ook_i, u_i = val_chunk(*load(c), top)
+            w_c, sum_c, lo_c, hi_c, omax_c, ebad_c, obad_c, u_c = carry
+            w_i, sum_i, lo_i, hi_i, omax_i, ebad_i, obad_i, u_i = val_chunk(*load(c), top)
             return (w_c + w_i, sum_c + sum_i, jnp.minimum(lo_c, lo_i), jnp.maximum(hi_c, hi_i),
-                    jnp.maximum(omax_c, omax_i), eok_c & eok_i, ook_c & ook_i, u_c | u_i)
+                    jnp.maximum(omax_c, omax_i), ebad_c | ebad_i, obad_c | obad_i, u_c | u_i)
 
-        total_w, weighted_sum, least, most, o_max, exp_ok_1d, out_ok_1d, under_1d = chunk_loop(
+        total_w, weighted_sum, least, most, o_max, exp_bad_1d, out_bad_1d, under_1d = chunk_loop(
             val_step, val_chunk(out0, m0, t0, v0, top))
 
     m_out = jnp.squeeze(top, axis=0)
-    stat_ok = slot_ok_1d & exp_ok_1d & (total_w >= w_lo) & (total_w <= w_hi) & jnp.isfinite(m_out)
-    stat_ok_laid = stat_ok if weighted_sum.ndim == stat_ok.ndim else stat_ok[:, None]
+    stat_bad = slot_bad_1d | exp_bad_1d | (~((total_w >= lo) & (total_w <= w_hi) & finite(m_out)))
+    stat_bad_laid = stat_bad if weighted_sum.ndim == stat_bad.ndim else stat_bad[:, None]
     under_laid = under_1d if weighted_sum.ndim == under_1d.ndim else under_1d[:, None]
-    no_silent_under = (~under_laid) | (jnp.abs(weighted_sum) >= o_max * under_tol)
+    silent_under = under_laid & (~(jnp.abs(weighted_sum) >= o_max * lo))
     total_w_laid = total_w if weighted_sum.ndim == total_w.ndim else total_w[:, None]
-    safe_w = jnp.where(total_w_laid > zero, total_w_laid, one)
-    fast_acc = jnp.clip(weighted_sum / safe_w, least, most)
-    bad = jnp.any(~(stat_ok_laid & out_ok_1d & no_silent_under))
+    fast_acc = jnp.clip(weighted_sum / jnp.where(total_w_laid > zero, total_w_laid, one), least, most)
+    bad = jnp.any(stat_bad_laid | out_bad_1d | silent_under)
     fallback = bad if rare is None else rare(bad)
     return jax.lax.cond(fallback, exact, lambda: Partial(fast_acc, m_out, total_w))
 

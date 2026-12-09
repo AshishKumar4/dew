@@ -900,8 +900,9 @@ def test_fast_merged_chunked_matches_law_on_ordinary_and_extreme_states():
         weights = jnp.where(holds, t * jnp.exp((m - top) * units.scale), 0.0)
         total = jnp.sum(weights, axis=0)
         w_laid = weights if out.ndim == weights.ndim else weights[..., None]
-        total_laid = total if out.ndim == total.ndim else total[:, None]
-        return jnp.sum(w_laid * out, axis=0) / total_laid, total
+        weighted = jnp.sum(w_laid * out, axis=0)
+        total_laid = total if weighted.ndim == total.ndim else total[:, None]
+        return weighted / total_laid, total
 
     # Ordinary single-chunk (Triton 3D layout `[S, R, C]`) and multi-chunk (Mosaic 2D layout `[S, C]`).
     for slices, chunks, layout_3d in ((8, 1, True), (16, 2, False)):

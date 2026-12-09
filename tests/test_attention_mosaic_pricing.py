@@ -355,13 +355,13 @@ def test_split_forward_pricing_matches_direct_launched_and_traces_once():
     hooks = ("score_params", "output_params", "query_params")
 
     def check_split_caller(label: str, make_op_ba, target):
-        _FORWARD_PRICE_WORK.clear()
-        _FORWARD_SPLIT_EMITTED.clear()
         op2, ba2 = make_op_ba(2)
         cfg = op2.derived(ba2, target)
         assert cfg is not None, label
         tile = op2.streamings(ba2, cfg, target)[0]
         proxy = dataclasses.replace(tile, mode=None) if tile.mode is not None else tile
+        _FORWARD_PRICE_WORK.clear()
+        _FORWARD_SPLIT_EMITTED.clear()
         for splits in (2, 4, 8, 16):
             op_s, ba_s = make_op_ba(splits)
             operands = tuple(() if n in hooks else tuning.shapes(ba_s.arguments[n]) for n in names)
