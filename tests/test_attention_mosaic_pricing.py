@@ -419,9 +419,9 @@ def test_split_forward_pricing_matches_direct_launched_and_traces_once():
     assert hasattr(emission, "launched_from") and hasattr(emission, "emitted_of")
     with generation.assumed("sm100"):
         sm100 = generation.gpu_target()
-        q_b200 = jnp.zeros((2, 1, 32, 256), jnp.bfloat16)
+        q_b200 = jnp.zeros((2, 16, 32, 256), jnp.bfloat16)
         k_b200 = jax.ShapeDtypeStruct((2, 2048, 8, 256), jnp.bfloat16)
-        sp_b200 = template.spans(1, 2048, 2, causal=False)
+        sp_b200 = template.spans(16, 2048, 2, causal=False)
         rows, row_spans, _ = attention_decode.packed(q_b200, sp_b200, 8)
         assert attention_decode.plan(
             rows, k_b200, k_b200, row_spans, template.Hooks(), scale=None, target=sm100,

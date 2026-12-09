@@ -730,7 +730,8 @@ def _fast_merged_chunked(units: windows.Units, load: Callable[[int | jax.Array],
 
         def val_step(c, carry):
             w_c, sum_c, lo_c, hi_c, omax_c, ebad_c, obad_c, u_c = carry
-            w_i, sum_i, lo_i, hi_i, omax_i, ebad_i, obad_i, u_i = val_chunk(*load(c), top)
+            out_i, m_i, t_i, v_i = load(c)
+            w_i, sum_i, lo_i, hi_i, omax_i, ebad_i, obad_i, u_i = val_chunk(out_i, m_i, t_i, v_i, top)
             return (w_c + w_i, sum_c + sum_i, jnp.minimum(lo_c, lo_i), jnp.maximum(hi_c, hi_i),
                     jnp.maximum(omax_c, omax_i), ebad_c | ebad_i, obad_c | obad_i, u_c | u_i)
 

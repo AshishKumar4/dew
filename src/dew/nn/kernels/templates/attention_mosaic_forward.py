@@ -1139,7 +1139,8 @@ def _walked_program(program: _Program, walks, row, head, queries: int, granule: 
     pair = tiles.consumers * tiles.block_q
     pair_first = program.query_tile(queries // pair) * pair
     per = walks.shape[-1] // program.splits
-    reads = [walks[row, head, split * per + pair_first + offset] != 0
+    row_walks = walks.at[row, head]
+    reads = [program.family.entry_of(row_walks, split * per + pair_first + offset) != 0
              for split in range(program.splits) for offset in range(0, pair, granule)]
     return functools.reduce(jnp.logical_or, reads)
 
