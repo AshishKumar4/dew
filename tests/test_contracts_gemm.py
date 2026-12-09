@@ -54,22 +54,27 @@ def test_a_grouped_gemm_holds_every_order(edge):
     differentiable, finite wherever float64 is a normal float32 and wherever the plain grouped product is
     (each row's product with its group's matrix, by a mask, its float64 run the truth), at values whose
     products near float32's ends."""
-    sizes = jnp.asarray([3, 0, 5], jnp.int32)
-    groups = jnp.repeat(jnp.arange(3), sizes, total_repeat_length=8)
     def inputs(seed: int, scale: float) -> tuple:
         # Each stream salted apart (`normal_draw`'s salt): one seed's cotangent is no other's input.
         (cotangent,) = normal_draw([148, seed], (8, 4))
         return (normal_draw([146, seed], (8, 16), (3, 16, 4), scale=scale),
                 normal_draw([147, seed], (8, 16), (3, 16, 4), scale=scale), cotangent)
 
-    def grouped(rows, matrices):
-        return gemm.gemm(rows, matrices, sizes, out_dtype=rows.dtype)
+    # Module functions, so each order's programs compile once across the edges.
+    assert_drawn_contract(_grouped_gemm, inputs, EDGES[edge], f"a grouped GEMM {edge}",
+                          truth_fn=_grouped_plain, plain_fn=_grouped_plain)
 
-    def plain(rows, matrices):
-        return jnp.einsum("rg,rk,gkn->rn", jax.nn.one_hot(groups, 3, dtype=rows.dtype), rows, matrices)
 
-    assert_drawn_contract(grouped, inputs, EDGES[edge], f"a grouped GEMM {edge}", truth_fn=plain,
-                          plain_fn=plain)
+def _grouped_gemm(rows, matrices):
+    """`gemm.gemm`'s grouped product over `GROUPS`."""
+    return gemm.gemm(rows, matrices, jnp.asarray(GROUPS), out_dtype=rows.dtype)
+
+
+def _grouped_plain(rows, *matrices):
+    """Each row's product with its group's matrix of each of `matrices` over `GROUPS`, by a mask, side by
+    side."""
+    hot = jax.nn.one_hot(np.repeat(np.arange(len(GROUPS)), GROUPS), len(GROUPS), dtype=rows.dtype)
+    return jnp.concatenate([jnp.einsum("rg,rk,gkn->rn", hot, rows, each) for each in matrices], axis=-1)
 
 
 @pytest.mark.parametrize("edge", EDGES)
@@ -79,8 +84,6 @@ def test_a_paired_products_kernel_gradients_hold_every_order(edge):
     bound by the products apart): every order runs in the rows and both matrices, finite wherever float64 is
     a normal float32 and wherever the plain products are (each row's product with its group's matrix, by a
     mask, its float64 run the truth), at values whose products near float32's ends."""
-    sizes = jnp.asarray([3, 0, 5], jnp.int32)
-    groups = jnp.repeat(jnp.arange(3), sizes, total_repeat_length=8)
     shapes = ((8, 16), (3, 16, 4), (3, 16, 4))
 
     def inputs(seed: int, scale: float) -> tuple:
@@ -89,17 +92,14 @@ def test_a_paired_products_kernel_gradients_hold_every_order(edge):
         return (normal_draw([1958, seed], *shapes, scale=scale),
                 normal_draw([1959, seed], *shapes, scale=scale), cotangent)
 
-    def pair(rows, first, second):
-        return jnp.concatenate(gemm.gemm(rows, first, sizes, paired=second, out_dtype=rows.dtype,
-                                         out_dtypes=(rows.dtype,) * 2), axis=-1)
+    assert_drawn_contract(_grouped_pair, inputs, EDGES[edge], f"a pair's kernel gradients {edge}",
+                          truth_fn=_grouped_plain, plain_fn=_grouped_plain)
 
-    def plain(rows, first, second):
-        hot = jax.nn.one_hot(groups, 3, dtype=rows.dtype)
-        return jnp.concatenate([jnp.einsum("rg,rk,gkn->rn", hot, rows, matrices)
-                                for matrices in (first, second)], axis=-1)
 
-    assert_drawn_contract(pair, inputs, EDGES[edge], f"a pair's kernel gradients {edge}", truth_fn=plain,
-                          plain_fn=plain)
+def _grouped_pair(rows, first, second):
+    """`gemm.gemm`'s paired product over `GROUPS`, its two outputs side by side."""
+    return jnp.concatenate(gemm.gemm(rows, first, jnp.asarray(GROUPS), paired=second, out_dtype=rows.dtype,
+                                     out_dtypes=(rows.dtype,) * 2), axis=-1)
 
 
 @pytest.mark.parametrize("edge", EDGES)
@@ -162,19 +162,12 @@ def test_an_mxfp8_projection_holds_every_reverse_order(edge):
     `recipe_truth`, its float64 run the truth: a value quantized can round up past float32's largest where the
     unquantized one does not), at values whose products near float32's ends (row 2513). It takes no forward
     order: a custom VJP has none."""
-    import mx_matrix
-
-    group_blocks = jnp.asarray([1, 0, 1], jnp.int32)
     primals = normal_draw(2519, (256, 128), (3, 128, 128), scale=EDGES[edge])
     direction = normal_draw(2520, (256, 128), (3, 128, 128), scale=EDGES[edge])
     (cotangent,) = normal_draw(2521, (256, 128))
-
-    def recipe(rows, matrices):
-        return projections.mxfp8_projection(rows, matrices, group_blocks, out_dtype=rows.dtype)
-
-    assert_contract(recipe, primals, direction, cotangent, f"an mxfp8 projection {edge}",
-                    truth_fn=mx_matrix.recipe_truth(group_blocks),
-                    plain_fn=mx_matrix.recipe_truth(group_blocks, jnp.float32), without=FORWARD_ORDERS)
+    assert_contract(_recipe(projections.mxfp8_projection), primals, direction, cotangent,
+                    f"an mxfp8 projection {edge}", truth_fn=_recipe_truth(jnp.float64),
+                    plain_fn=_recipe_truth(jnp.float32), without=FORWARD_ORDERS)
 
 
 @pytest.mark.parametrize("edge", EDGES)
@@ -184,19 +177,36 @@ def test_an_nvfp4_projection_holds_every_reverse_order(edge):
     matrices, finite wherever float64 is a normal float32 and wherever the recipe's own fp32 sums are
     (`mx_matrix.recipe_truth` of `formats.NvFp4Block`, its float64 run the truth), at values whose products
     near float32's ends (row 2513). It takes no forward order: a custom VJP has none."""
-    import mx_matrix
-
-    group_blocks = jnp.asarray([1, 0, 1], jnp.int32)
     primals = normal_draw(2522, (256, 128), (3, 128, 128), scale=EDGES[edge])
     direction = normal_draw(2523, (256, 128), (3, 128, 128), scale=EDGES[edge])
     (cotangent,) = normal_draw(2524, (256, 128))
+    assert_contract(_recipe(projections.nvfp4_projection), primals, direction, cotangent,
+                    f"an nvfp4 projection {edge}", truth_fn=_recipe_truth(jnp.float64, nvfp4=True),
+                    plain_fn=_recipe_truth(jnp.float32, nvfp4=True), without=FORWARD_ORDERS)
 
+
+RECIPE_BLOCKS = (1, 0, 1)
+"""A recipe projection's groups' 128-row blocks: two of one block, an empty one between."""
+
+
+@functools.cache
+def _recipe(projection):
+    """`projection` (an MXFP8, NVFP4 or blockwise FP8 recipe's) over `RECIPE_BLOCKS`, one function a
+    projection, so its contract's programs compile once across the edges
+    (`contract_support._mesh_program`)."""
     def recipe(rows, matrices):
-        return projections.nvfp4_projection(rows, matrices, group_blocks, out_dtype=rows.dtype)
+        return projection(rows, matrices, jnp.asarray(RECIPE_BLOCKS, jnp.int32), out_dtype=rows.dtype)
+    return recipe
 
-    truth = functools.partial(mx_matrix.recipe_truth, group_blocks, quantized=mx_matrix.nvfp4_values)
-    assert_contract(recipe, primals, direction, cotangent, f"an nvfp4 projection {edge}", truth_fn=truth(),
-                    plain_fn=truth(jnp.float32), without=FORWARD_ORDERS)
+
+@functools.cache
+def _recipe_truth(wide, *, nvfp4: bool = False):
+    """A block-scaled recipe's step summed in `wide` (`mx_matrix.recipe_truth`) over `RECIPE_BLOCKS`, its
+    NVFP4 values' where `nvfp4`, one function a width and a format."""
+    import mx_matrix
+
+    quantized = mx_matrix.nvfp4_values if nvfp4 else mx_matrix.mx_values
+    return mx_matrix.recipe_truth(np.asarray(RECIPE_BLOCKS, np.int32), wide, quantized=quantized)
 
 
 def _swiglu(gate, up):
@@ -1046,20 +1056,18 @@ def test_a_blockwise_fp8_projection_holds_every_reverse_order(edge):
     under a nested jit and a scan, in the rows and the matrices, finite wherever float64 is a normal float32
     and wherever the plain grouped product (its float64 run the truth) is, at values whose products near
     float32's ends (row 2513). It takes no forward order: a custom VJP has none."""
-    group_blocks = jnp.asarray([1, 0, 1], jnp.int32)
-    sizes = 128 * group_blocks
     primals = normal_draw(2513, (256, 128), (3, 128, 128), scale=EDGES[edge])
     direction = normal_draw(2514, (256, 128), (3, 128, 128), scale=EDGES[edge])
     (cotangent,) = normal_draw(2515, (256, 128))
+    assert_contract(_recipe(projections.blockwise_fp8_projection), primals, direction, cotangent,
+                    f"a blockwise fp8 projection {edge}", truth_fn=_recipe_plain, plain_fn=_recipe_plain,
+                    without=FORWARD_ORDERS)
 
-    def recipe(rows, matrices):
-        return projections.blockwise_fp8_projection(rows, matrices, group_blocks, out_dtype=rows.dtype)
 
-    def plain(rows, matrices):
-        return jax.lax.ragged_dot(rows, matrices, sizes)
-
-    assert_contract(recipe, primals, direction, cotangent, f"a blockwise fp8 projection {edge}",
-                    truth_fn=plain, plain_fn=plain, without=FORWARD_ORDERS)
+def _recipe_plain(rows, matrices):
+    """Each group's rows times its matrix over `RECIPE_BLOCKS` (`lax.ragged_dot`): a recipe's plain
+    product."""
+    return jax.lax.ragged_dot(rows, matrices, 128 * jnp.asarray(RECIPE_BLOCKS, jnp.int32))
 
 
 @pytest.mark.parametrize("chain", ["blockwise fp8", "gated blockwise fp8", "gated delayed nvfp4"])
@@ -1079,25 +1087,41 @@ def test_a_recipe_chain_holds_every_reverse_order(edge, chain):
     direction = normal_draw(8548, *shapes, scale=EDGES[edge])
     (cotangent,) = normal_draw(8549, (256, 128))
     activation = _swiglu if gated else jax.nn.relu
+    plain = _chained_plain(activation)
+    if chain.endswith("nvfp4"):
+        # A delayed recipe's tensor scales, its draw's own: each edge's chain its own program.
+        rows, *firsts, _ = primals
+        hidden = activation(*(rows @ matrix[0] for matrix in firsts))
+        scales = tuple(projections.delayed_tensor_scale(projections.nvfp4_amax(each)[None])
+                       for each in (rows, hidden))
+        recipe = functools.partial(_recipe_chain, projections.nvfp4_chain, activation, tensor_scales=scales)
+    else:
+        recipe = _blockwise_chain(activation)
+    assert_contract(recipe, primals, direction, cotangent, f"a {chain} chain {edge}", truth_fn=plain,
+                    plain_fn=plain, without=FORWARD_ORDERS)
 
+
+def _recipe_chain(chain, activation, rows, *matrices, **options):
+    """`chain` (`projections.blockwise_chain`, `nvfp4_chain`) of `rows` through `matrices` (a gate where
+    three, the up and the down projections) and `activation`."""
+    *gate, up, down = matrices
+    return chain(rows, up, down, activation, gate=gate[0] if gate else None, out_dtype=rows.dtype, **options)
+
+
+@functools.cache
+def _blockwise_chain(activation):
+    """The blockwise FP8 chain through `activation`, one function an activation, so its contract's programs
+    compile once across the edges (`contract_support._mesh_program`)."""
+    return functools.partial(_recipe_chain, projections.blockwise_chain, activation)
+
+
+@functools.cache
+def _chained_plain(activation):
+    """The plain product through `activation` a chain is held to, one function an activation."""
     def plain(rows, *matrices):
         *firsts, down = matrices
         return activation(*(rows @ matrix[0] for matrix in firsts)) @ down[0]
-
-    rows, *firsts, _ = primals
-    hidden = activation(*(rows @ matrix[0] for matrix in firsts))
-    scales = tuple(projections.delayed_tensor_scale(projections.nvfp4_amax(each)[None])
-                   for each in (rows, hidden))
-
-    def recipe(rows, *matrices):
-        *gate, up, down = matrices
-        options = {"gate": gate[0] if gate else None, "out_dtype": rows.dtype}
-        if chain.endswith("nvfp4"):
-            return projections.nvfp4_chain(rows, up, down, activation, tensor_scales=scales, **options)
-        return projections.blockwise_chain(rows, up, down, activation, **options)
-
-    assert_contract(recipe, primals, direction, cotangent, f"a {chain} chain {edge}", truth_fn=plain,
-                    plain_fn=plain, without=FORWARD_ORDERS)
+    return plain
 
 
 @pytest.mark.parametrize("edge", EDGES)
@@ -1393,12 +1417,14 @@ def test_a_softmaxs_pullback_of_a_cotangent_near_the_largest_holds_every_order(s
     (direction,) = normal_draw(14087, (1, len(logits)))
     args = ((jnp.asarray([logits], jnp.float32),), (direction,), jnp.asarray([cotangent], jnp.float32),
             f"{softmax} softmax's pullback, {point}")
+    # Every function a module's, so each order's programs compile once across the points and both calls.
+    assert_contract(_softmax(softmax), *args, truth_fn=_plain_softmax, taking=ORDER_SETS["first orders"])
+    assert_contract(_softmax(softmax), *args, truth_fn=_plain_softmax, plain_fn=_plain_softmax)
 
-    def plain(x):
-        return jax.nn.softmax(x, axis=-1)
 
-    assert_contract(_softmax(softmax), *args, truth_fn=plain, taking=ORDER_SETS["first orders"])
-    assert_contract(_softmax(softmax), *args, truth_fn=plain, plain_fn=plain)
+def _plain_softmax(x):
+    """JAX's softmax over the last axis: the plain formula a softmax's contract is held to."""
+    return jax.nn.softmax(x, axis=-1)
 
 
 @pytest.mark.parametrize("edge", LINEAR_EDGES)
