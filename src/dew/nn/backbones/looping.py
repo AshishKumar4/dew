@@ -718,13 +718,13 @@ def run_loop(model, x, *, train: bool, decode: bool, passes=None, stop: RowStop 
         return x, run.exited, run.left, run.stopped
 
     layout = placed_layout()
-    # The layers the passes run: the block's, and under `exiting`, where every pass runs the coda, the coda's.
-    read = gathered_span(loop, layers)
-    # A decode (a server's step), an initialization and a call stopping by its own rule, whose rule reads its
-    # caller's weights, read the block where it lies.
-    if (loop_gathers(loop) and not decode and not model.is_initializing() and layout is not None
-            and stop is None and gatherable(loop, model.variables, read,
-                                            jax.sharding.get_abstract_mesh().shape.get(FSDP_AXIS, 1))):
+    # The layers the passes read gathered (`gathered_passes`): a decode (a server's step), an
+    # initialization and a call stopping by its own rule, whose rule reads its caller's weights, read the
+    # block where it lies.
+    called = not (decode or model.is_initializing() or layout is None or stop is not None)
+    read = gathered_passes(loop, model.variables, layers,
+                           jax.sharding.get_abstract_mesh().shape.get(FSDP_AXIS, 1)) if called else None
+    if read is not None:
         gathered = functools.partial(_gathered_params, layout=layout, mesh=jax.sharding.get_abstract_mesh(),
                                      scope=('params', *model.scope.path), loop=loop, span=read)
         x, exited, left, stopped = _gathered_passes(model, every_pass, x, inputs, (passes, prelude, refining),
@@ -833,6 +833,20 @@ def gathered_span(loop: Loop, num_layers: int) -> tuple[int, int]:
     return first, num_layers if loop.exiting else end
 
 
+def gathered_passes(loop: Loop | None, variables: Mapping[str, Mapping], num_layers: int,
+                    fsdp: int) -> tuple[int, int] | None:
+    """The layers a training step's passes of `loop` read gathered (`gathered_span`), None where they read
+    none: a loop of one block whose passes gather (`loop_gathers`) where they may (`gatherable`: the decoder's
+    `variables` on a mesh whose FSDP axis holds `fsdp` devices). The one predicate by which a caller makes
+    copies of the block's matrices (`handed_copy`) and `run_loop` reads them, so a copy is made only where
+    the passes read it; a decode, an initialization and a call's own stop, which no caller hands one, read
+    the block where it lies."""
+    if loop is None or loop.blocks is not None or not loop_gathers(loop):
+        return None
+    span = gathered_span(loop, num_layers)
+    return span if gatherable(loop, variables, span, fsdp) else None
+
+
 def gathered_reads(loop: Loop, span: tuple[int, int], path: tuple[str, ...]) -> bool:
     """Whether a gathered loop's passes read the decoder's parameter at `path` (its keys below the decoder's
     params) gathered whole, the one rule its passes gather by (`_gathered_params`) and a plan prices the
@@ -874,10 +888,11 @@ def summed_reads(loop: Loop, span: tuple[int, int], path: tuple[str, ...], ndim:
 
 def handed_copy(leaf: jax.Array, axes: Collection[str], mesh: jax.sharding.Mesh) -> jax.Array:
     """A copy of a matrix a gathered loop's passes sum (`summed_reads`), for a caller to hand its steps under
-    `GATHERED_COPY` at the matrix's path: `leaf` as the steps read it, whole on each device of `axes` (the
-    step's `gathered_axes`) and stacked `[n, *leaf]` over them (`sharding.stacked_axes`), traced in a
-    program on the step's `mesh`. Its one all-gather made, a step's passes read it with no move, its
-    gradient each device's own partial sum (`sharding.handed_over`)."""
+    `GATHERED_COPY` at the matrix's path where they read it gathered (`gathered_passes`): `leaf` as the steps
+    read it, whole on each device of `axes` (the step's `gathered_axes`) and stacked `[n, *leaf]` over them
+    (`sharding.stacked_axes`), placed so by this constraint in a program on the step's `mesh`, the one
+    placement its reader takes with no move. Its one all-gather made, a step's passes read it, its gradient
+    each device's own partial sum (`sharding.handed_over`)."""
     stacked = stacked_axes(mesh, axes)
     count = math.prod(mesh.shape[name] for name in stacked)
     stacked_spec = jax.sharding.NamedSharding(mesh, jax.sharding.PartitionSpec(stacked))

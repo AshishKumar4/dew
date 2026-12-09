@@ -799,9 +799,10 @@ def handed_over(copy: jax.Array, axes: Collection[str]) -> jax.Array:
     stacked `[n, *leaf]` with its axis 0 over them (`stacked_axes`, `n` their devices), read as
     `gathered_over` reads a matrix gathered: each device's own copy, reduced over `axes`, no move made. Its
     gradient is each device's partial sum, stacked as the copy is, no sum taken: what a caller adds up over
-    several steps and reduces once (a reduce-scatter of axis 0's sum to where the parameter lies). A copy
-    stacked over other axes than these is refused, its devices' copies not one each, as is a mesh another
-    axis of which may split the matrix (a tensor or an expert axis), the copy being whole."""
+    several steps and reduces once (a reduce-scatter of axis 0's sum to where the parameter lies). It is
+    read where `looping.handed_copy` places it, whose placement makes it so; its trace holds its shape
+    alone, so a copy of another count than the axes' devices is refused, as is a mesh another axis of which
+    may split the matrix (a tensor or an expert axis), the copy being whole."""
     mesh = jax.sharding.get_abstract_mesh()
     stacked = stacked_axes(mesh, axes)
     count = math.prod(mesh.shape[name] for name in stacked)
