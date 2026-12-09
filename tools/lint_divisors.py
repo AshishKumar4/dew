@@ -311,15 +311,18 @@ def _shadowing(tree: ast.Module) -> tuple[dict[int, frozenset[str]], dict[int, f
     return shadowed, comprehended
 
 
-def divisions(path: Path, tree: ast.Module, parent: Sequence[str]) -> Iterator[tuple[int, int, str]]:
+def divisions(path: Path, tree: ast.Module, parent: Sequence[str],
+              scoped: Sequence[tuple[ast.AST, Mapping[str, str]]] | None = None,
+              tables: Mapping[int, Mapping[str, str]] | None = None) -> Iterator[tuple[int, int, str]]:
     """SLOP024: a JAX array (`_array`, or a name its function binds only to one) divided by a compile-time
     constant no power of two divides exactly by (`_constant`, `_rounded`): a literal, a named constant of
     this module or the library's, a number of math or numpy, or a pure function of constants; by `/`, `/=`,
     or jax.numpy's or jax.lax's division. XLA folds each into a product with the constant's rounded
     reciprocal (rows 1402, 1403). Each name is read in its own scope (`lint_scopes.scoped`), `parent` the
     module's package for its relative imports. Each finding's line, column and message."""
-    scoped = list(scopes.scoped(tree.body, {}, parent))
-    tables = {id(node): table for node, table in scoped}
+    walked = list(scopes.scoped(tree.body, {}, parent)) if scoped is None else scoped
+    if tables is None:
+        tables = {id(node): table for node, table in walked}
     own = _module_constants(path)
     root = next((parent for parent in path.resolve().parents if parent.name == "src"), None)
     bound = frozenset(scopes.binders(scopes.nodes_of(tree.body)))
@@ -334,7 +337,7 @@ def divisions(path: Path, tree: ast.Module, parent: Sequence[str]) -> Iterator[t
             held = _local_arrays(function, table, annotated)
             for node in scopes.own(function):
                 arrays[id(node)] = held
-    for node, table in scoped:
+    for node, table in walked:
         if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Div):
             numerator, divisor = node.left, node.right
         elif isinstance(node, ast.AugAssign) and isinstance(node.op, ast.Div):

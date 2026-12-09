@@ -265,7 +265,7 @@ class Finding:
 
 @dataclass
 class Module:
-    """A parsed file plus the two things every rule asks about it."""
+    """A parsed file plus derived views computed fresh from its current fields."""
 
     path: Path
     relative: str
@@ -281,23 +281,79 @@ class Module:
     def is_source(self) -> bool:
         return self.relative.startswith(f"src/{self.package}/")
 
+    @property
+    def name(self) -> str:
+        """`src/dew/nn/transformer.py` as `dew.nn.transformer`, a package as its `__init__`'s."""
+        parts = self.relative.removeprefix("src/").removesuffix(".py").split("/")
+        return ".".join(parts[:-1] if parts[-1] == "__init__" else parts)
 
-def _mapping_kind(node: ast.expr) -> str:
-    """"open" for a dictionary type that promises nothing, "boundary" for the
-    read-only mapping of unnarrowed values, "" for anything else."""
-    if not isinstance(node, ast.Subscript):
-        return ""
-    container = scopes.dotted(node.value).rsplit(".", 1)[-1]
-    if container not in MAPPINGS | {"MappingProxyType", "Sequence", "tuple"}:
-        return ""
-    # A mapping names its key and its value; a sequence names one element, and
-    # `Sequence[object]` is one of the boundary forms below, so both arities
-    # are read here rather than only the pair.
-    arguments = node.slice.elts if isinstance(node.slice, ast.Tuple) else [node.slice]
-    if len(arguments) not in (1, 2):
-        return ""
-    pair = (container, scopes.dotted(arguments[-1]).rsplit(".", 1)[-1])
-    return "open" if pair in OPEN_VALUES else "boundary" if pair in BOUNDARY_MAPPING else ""
+    @property
+    def parent(self) -> list[str]:
+        """The package a module's relative imports start from, as its parts (`scopes.package_of`)."""
+        return scopes.package_of(self.name, self.path.name == "__init__.py")
+
+    @property
+    def comment_tokens(self) -> tuple[tokenize.TokenInfo, ...]:
+        """Every comment token in `source`."""
+        return tuple(token for token in tokenize.generate_tokens(io.StringIO(self.source).readline)
+                     if token.type == tokenize.COMMENT)
+
+    @property
+    def scoped(self) -> tuple[tuple[ast.AST, Mapping[str, str]], ...]:
+        """Every node paired with its lexical import table."""
+        return tuple(scopes.scoped(self.tree.body, {}, self.parent))
+
+    @property
+    def scoped_tables(self) -> dict[int, Mapping[str, str]]:
+        """Node identity to lexical import table."""
+        return {id(node): table for node, table in self.scoped}
+
+    @property
+    def calls(self) -> _Calls:
+        """Intra-module call index."""
+        return _Calls(self.tree)
+
+
+class _Snapshot(Module):
+    """Per-`check()` read-only view caching expensive parses across rules for one immutable pass."""
+
+    def __init__(self, module: Module) -> None:
+        super().__init__(module.path, module.relative, module.source, module.tree, module.package)
+        self._lines: list[str] | None = None
+        self._comment_tokens: tuple[tokenize.TokenInfo, ...] | None = None
+        self._scoped: tuple[tuple[ast.AST, Mapping[str, str]], ...] | None = None
+        self._scoped_tables: dict[int, Mapping[str, str]] | None = None
+        self._calls: _Calls | None = None
+
+    @property
+    def lines(self) -> list[str]:
+        if self._lines is None:
+            self._lines = super().lines
+        return self._lines
+
+    @property
+    def comment_tokens(self) -> tuple[tokenize.TokenInfo, ...]:
+        if self._comment_tokens is None:
+            self._comment_tokens = super().comment_tokens
+        return self._comment_tokens
+
+    @property
+    def scoped(self) -> tuple[tuple[ast.AST, Mapping[str, str]], ...]:
+        if self._scoped is None:
+            self._scoped = super().scoped
+        return self._scoped
+
+    @property
+    def scoped_tables(self) -> dict[int, Mapping[str, str]]:
+        if self._scoped_tables is None:
+            self._scoped_tables = super().scoped_tables
+        return self._scoped_tables
+
+    @property
+    def calls(self) -> _Calls:
+        if self._calls is None:
+            self._calls = super().calls
+        return self._calls
 
 
 def _mappings(annotation: ast.expr) -> tuple[set[int], list[ast.expr]]:
@@ -305,13 +361,22 @@ def _mappings(annotation: ast.expr) -> tuple[set[int], list[ast.expr]]:
     mapping already accounts for, and the open dictionaries to report."""
     claimed: set[int] = set()
     reported: list[ast.expr] = []
+    containers = MAPPINGS | {"MappingProxyType", "Sequence", "tuple"}
     for found in ast.walk(annotation):
-        if not isinstance(found, ast.expr):
+        if not isinstance(found, ast.Subscript):
             continue
-        kind = _mapping_kind(found)
-        if kind and isinstance(found, ast.Subscript):
+        container = scopes.dotted(found.value).rsplit(".", 1)[-1]
+        if container not in containers:
+            continue
+        # A mapping names its key and value; a sequence names one element, and
+        # `Sequence[object]` is one of the boundary forms below.
+        arguments = found.slice.elts if isinstance(found.slice, ast.Tuple) else [found.slice]
+        if len(arguments) not in (1, 2):
+            continue
+        pair = (container, scopes.dotted(arguments[-1]).rsplit(".", 1)[-1])
+        if pair in OPEN_VALUES or pair in BOUNDARY_MAPPING:
             claimed |= {id(child) for child in ast.walk(found.slice)}
-            if kind == "open":
+            if pair in OPEN_VALUES:
                 reported.append(found)
     return claimed, reported
 
@@ -417,11 +482,12 @@ def suppressions(module: Module) -> Iterator[Finding]:
     produced. Comments are read as Python tokenizes them, so a string that spells
     one is not one; `typing.cast` and the warning filters through each scope's
     imports, so a function of the file's own named `cast` is not one either."""
-    for token in tokenize.generate_tokens(io.StringIO(module.source).readline):
-        if token.type != tokenize.COMMENT or (match := SUPPRESSIONS.search(token.string)) is None:
+    lines = module.lines
+    for token in module.comment_tokens:
+        if (match := SUPPRESSIONS.search(token.string)) is None:
             continue
         line, col = token.start
-        code = module.lines[line - 1][:col]
+        code = lines[line - 1][:col]
         # One sanctioned inline suppression: an import kept for the registry
         # entry it makes, which is a side effect ruff has no way to see. The
         # name may stand on an import line or inside a parenthesized block.
@@ -431,26 +497,20 @@ def suppressions(module: Module) -> Iterator[Finding]:
             continue
         yield Finding(module.relative, line, col + match.start() + 1, "SLOP003",
                       f"# {match.group(1)} asserts what the code did not prove")
-    for node, table in scopes.scoped(module.tree.body, {}, _parent(module)):
+    for node, table in module.scoped:
         if not isinstance(node, ast.Call):
             continue
         called = scopes.resolved(node.func, table)
         if called in CASTS:
             yield Finding(module.relative, node.lineno, node.col_offset + 1, "SLOP003",
                           "cast() asserts what the code did not prove")
-        elif called in WARNING_FILTERS and _ignores(called, node):
-            yield Finding(module.relative, node.lineno, node.col_offset + 1, "SLOP003",
-                          f"{called} ignores a warning; fix what raises it")
-
-
-def _ignores(called: str, call: ast.Call) -> bool:
-    """Does a warning filter's call set its warnings aside: a warnings call whose
-    action, the first argument or `action=`, is "ignore", or a pytest mark any of
-    whose filters, each argument, starts with it?"""
-    actions = [*(call.args if called == "pytest.mark.filterwarnings" else call.args[:1]),
-               *(keyword.value for keyword in call.keywords if keyword.arg == "action")]
-    return any(isinstance(action, ast.Constant) and isinstance(action.value, str)
-               and action.value.split(":")[0] == "ignore" for action in actions)
+        elif called in WARNING_FILTERS:
+            actions = [*(node.args if called == "pytest.mark.filterwarnings" else node.args[:1]),
+                       *(keyword.value for keyword in node.keywords if keyword.arg == "action")]
+            if any(isinstance(action, ast.Constant) and isinstance(action.value, str)
+                   and action.value.split(":")[0] == "ignore" for action in actions):
+                yield Finding(module.relative, node.lineno, node.col_offset + 1, "SLOP003",
+                              f"{called} ignores a warning; fix what raises it")
 
 
 def probes(module: Module) -> Iterator[Finding]:
@@ -459,7 +519,13 @@ def probes(module: Module) -> Iterator[Finding]:
                for node in ast.walk(module.tree) if isinstance(node, ast.Import)
                for alias in node.names}
     document = ast.get_docstring(module.tree) or ""
-    unions = _union_aliases(module.tree)
+    unions: set[str] = set()
+    for stmt in module.tree.body:
+        if (bound := _aliased(stmt)) is not None:
+            alias_name, target = bound
+            head = scopes.dotted(target) or scopes.dotted(getattr(target, "value", None))
+            if isinstance(target, ast.BinOp) or head.rsplit(".", 1)[-1] in {"Union", "Optional"}:
+                unions.add(alias_name)
     for function in [None, *(node for node in ast.walk(module.tree)
                              if isinstance(node, ast.FunctionDef | ast.AsyncFunctionDef
                                            | ast.Lambda))]:
@@ -519,19 +585,6 @@ def _declared(function: ast.AST | None, unions: set[str]) -> dict[str, str]:
     return resolved
 
 
-def _union_aliases(tree: ast.Module) -> set[str]:
-    """The module's own aliases whose target is a union of several members."""
-    aliases = set()
-    for node in tree.body:
-        if (bound := _aliased(node)) is None:
-            continue
-        name, target = bound
-        head = scopes.dotted(target) or scopes.dotted(getattr(target, "value", None))
-        if isinstance(target, ast.BinOp) or head.rsplit(".", 1)[-1] in {"Union", "Optional"}:
-            aliases.add(name)
-    return aliases
-
-
 def names(module: Module) -> Iterator[Finding]:
     """SLOP005: a name that describes its slot instead of its contents.
 
@@ -568,22 +621,6 @@ def names(module: Module) -> Iterator[Finding]:
                           f"`{found}` names a slot, not a value; say what it holds")
 
 
-def _reported(handler: ast.ExceptHandler) -> bool:
-    """Does the body raise, annotate, or pass the exception on to someone?"""
-    for node in ast.walk(handler):
-        if isinstance(node, ast.Raise):
-            return True
-        if isinstance(node, ast.Call) and scopes.dotted(node.func).endswith("add_note"):
-            return True
-        if handler.name is None:
-            continue
-        held = {child.id for child in ast.walk(node)
-                if isinstance(child, ast.Name) and child.id == handler.name}
-        if held and isinstance(node, ast.Return | ast.Assign | ast.Call | ast.AugAssign):
-            return True
-    return False
-
-
 def swallowed(module: Module) -> Iterator[Finding]:
     """SLOP006: an except that ends the story instead of telling it.
 
@@ -610,7 +647,14 @@ def swallowed(module: Module) -> Iterator[Finding]:
             yield Finding(module.relative, node.lineno, node.col_offset + 1, "SLOP006",
                           f"`except {'/'.join(kinds)}` {'passes' if empty else 'returns None'}; "
                           f"the failure leaves no trace")
-        elif broad and not _reported(node):
+        elif broad and not any(
+            isinstance(child, ast.Raise)
+            or (isinstance(child, ast.Call) and scopes.dotted(child.func).endswith("add_note"))
+            or (node.name is not None
+                and isinstance(child, ast.Return | ast.Assign | ast.Call | ast.AugAssign)
+                and any(isinstance(leaf, ast.Name) and leaf.id == node.name for leaf in ast.walk(child)))
+            for child in ast.walk(node)
+        ):
             yield Finding(module.relative, node.lineno, node.col_offset + 1, "SLOP006",
                           f"`except {'/'.join(kinds)}` neither re-raises, notes, nor reports; "
                           f"narrow it to what this code handles")
@@ -618,11 +662,9 @@ def swallowed(module: Module) -> Iterator[Finding]:
 
 def comments(module: Module) -> Iterator[Finding]:
     """SLOP007: a comment that reads the code back instead of saying why."""
-    readable = io.StringIO(module.source).readline
+    lines = module.lines
     previous = (0, -1)
-    for token in tokenize.generate_tokens(readable):
-        if token.type != tokenize.COMMENT:
-            continue
+    for token in module.comment_tokens:
         text = token.string.lstrip("#").strip()
         line, col = token.start[0], token.start[1] + 1
         # A block of comment lines is one comment. Only its first line opens
@@ -636,21 +678,16 @@ def comments(module: Module) -> Iterator[Finding]:
         if NARRATION.match(text):
             yield Finding(module.relative, line, col, "SLOP007",
                           "the comment narrates the next line; say why or delete it")
-        elif (word := re.split(r"[^\w]", text)[-1]) and _labels(module, line, word):
-            yield Finding(module.relative, line, col, "SLOP007",
-                          f"the comment restates `{word}`; say why or delete it")
-
-
-def _labels(module: Module, line: int, word: str) -> bool:
-    """Is `word` the whole name the next statement binds or defines?"""
-    lines = module.lines
-    for text in lines[line:line + 1]:
-        stripped = text.strip()
-        if stripped.startswith(("def ", "class ", "async def ")):
-            return stripped.split("(")[0].split()[-1] == word
-        head = stripped.split("=")[0].strip() if "=" in stripped else ""
-        return head.split(":")[0].strip() == word and bool(head)
-    return False
+        elif (word := re.split(r"[^\w]", text)[-1]) and line < len(lines):
+            stripped = lines[line].strip()
+            if stripped.startswith(("def ", "class ", "async def ")):
+                restates = stripped.split("(")[0].split()[-1] == word
+            else:
+                head = stripped.split("=")[0].strip() if "=" in stripped else ""
+                restates = bool(head) and head.split(":")[0].strip() == word
+            if restates:
+                yield Finding(module.relative, line, col, "SLOP007",
+                              f"the comment restates `{word}`; say why or delete it")
 
 
 JAX_PRIVATE = {
@@ -670,13 +707,16 @@ def jax_private(module: Module) -> Iterator[Finding]:
 
 def divisions(module: Module) -> Iterator[Finding]:
     """SLOP024: a JAX array divided by a constant whose reciprocal rounds (tools/lint_divisors.py)."""
-    for line, col, message in divisor_rules.divisions(module.path, module.tree, _parent(module)):
+    found = divisor_rules.divisions(module.path, module.tree, module.parent,
+                                    scoped=module.scoped, tables=module.scoped_tables)
+    for line, col, message in found:
         yield Finding(module.relative, line, col, "SLOP024", message)
 
 
 def precisions(module: Module) -> Iterator[Finding]:
     """SLOP034: a precision named outright outside the precision policy (tools/lint_precisions.py)."""
-    found = precision_rules.precisions(module.relative, module.package, module.tree, _parent(module))
+    found = precision_rules.precisions(module.relative, module.package, module.tree, module.parent,
+                                       scoped=module.scoped)
     for line, col, message in found:
         yield Finding(module.relative, line, col, "SLOP034", message)
 
@@ -695,17 +735,6 @@ def size(module: Module) -> Iterator[Finding]:
         if length > 120:
             yield Finding(module.relative, node.lineno, node.col_offset + 1, "SLOP009",
                           f"{node.name} is {length} lines; name its parts")
-
-
-def _module_name(module: Module) -> str:
-    """`src/dew/nn/transformer.py` as `dew.nn.transformer`, a package as its `__init__`'s."""
-    parts = module.relative.removeprefix("src/").removesuffix(".py").split("/")
-    return ".".join(parts[:-1] if parts[-1] == "__init__" else parts)
-
-
-def _parent(module: Module) -> list[str]:
-    """The package a module's relative imports start from, as its parts (`scopes.package_of`)."""
-    return scopes.package_of(_module_name(module), module.path.name == "__init__.py")
 
 
 def _aliased(node: ast.stmt) -> tuple[str, ast.expr] | None:
@@ -757,8 +786,8 @@ class ModelIndex:
         index = cls({}, {}, {}, {}, set(), {})
         bodies: dict[str, list[ast.stmt]] = {}
         for module in modules:
-            name = _module_name(module)
-            index.imports[name] = scopes.imports(module.tree, _parent(module))
+            name = module.name
+            index.imports[name] = scopes.imports(module.tree, module.parent)
             index.aliases[name] = {}
             for node in module.tree.body:
                 if isinstance(node, ast.ClassDef):
@@ -778,9 +807,16 @@ class ModelIndex:
         for name in index.models:
             for member in _members(bodies[name]):
                 index.private.setdefault(member, set()).add(index.defined[name])
-        for member in _flax_members():
-            index.private.setdefault(member, set())
-        return index
+        for entry in sys.path:
+            source = Path(entry or ".") / "flax" / "linen" / "module.py"
+            if source.is_file():
+                tree = ast.parse(source.read_text())
+                for node in tree.body:
+                    if isinstance(node, ast.ClassDef) and node.name in {"Module", "ModuleBase"}:
+                        for member in _members(node.body):
+                            index.private.setdefault(member, set())
+                return index
+        raise SystemExit("SLOP010 reads Flax's Module from its installed source; install flax")
 
     def _symbol(self, module: str, node: ast.expr, seen: frozenset[str] = frozenset()) -> set[str]:
         """The classes and dotted paths `node`, read in `module`, stands for:
@@ -824,19 +860,6 @@ class ModelIndex:
         return self._symbol(module, node) & self.models
 
 
-def _flax_members() -> set[str]:
-    """The private members of Flax's Module and the bases it declares beside
-    it, read from Flax's installed source, never imported: `_try_setup`,
-    `_state` and every other one a release has."""
-    for entry in sys.path:
-        source = Path(entry or ".") / "flax" / "linen" / "module.py"
-        if source.is_file():
-            tree = ast.parse(source.read_text())
-            return set().union(*(_members(node.body) for node in tree.body
-                                 if isinstance(node, ast.ClassDef) and node.name in {"Module", "ModuleBase"}))
-    raise SystemExit("SLOP010 reads Flax's Module from its installed source; install flax")
-
-
 def _identity(node: ast.AST) -> ast.expr | None:
     """The class an identity test names: `isinstance(x, C)`, `issubclass(x, C)`,
     `type(x) is C`, `x.__class__ == C`, `type(x) in (C, D)`, `case C()`."""
@@ -855,18 +878,6 @@ def _identity(node: ast.AST) -> ast.expr | None:
     return None
 
 
-def _named_class(node: ast.AST) -> list[str]:
-    """The class names a `type(x).__name__ == "Name"` test spells as strings."""
-    if not (isinstance(node, ast.Compare) and len(node.ops) == 1):
-        return []
-    for subject, other in ((node.left, node.comparators[0]), (node.comparators[0], node.left)):
-        if isinstance(subject, ast.Attribute) and subject.attr in {"__name__", "__qualname__"}:
-            constants = other.elts if isinstance(other, ast.Tuple | ast.List | ast.Set) else [other]
-            return [constant.value for constant in constants
-                    if isinstance(constant, ast.Constant) and isinstance(constant.value, str)]
-    return []
-
-
 def boundaries(module: Module, models: ModelIndex) -> Iterator[Finding]:
     """SLOP010: a consumer asks a model what it can do, never which one it is.
 
@@ -876,14 +887,21 @@ def boundaries(module: Module, models: ModelIndex) -> Iterator[Finding]:
     defines the class or declares the member. The way through is a
     capability (`dew.nn.protocols`): what any model may define, and a
     caller checks for and calls."""
-    name = _module_name(module)
+    name = module.name
     simple = {model.rsplit(".", 1)[-1]: model for model in models.models}
     for node in ast.walk(module.tree):
         if not isinstance(node, ast.expr | ast.pattern):
             continue
         named = _identity(node)
         found = models.classes(name, named) if named is not None else set()
-        found |= {simple[spelled] for spelled in _named_class(node) if spelled in simple}
+        if isinstance(node, ast.Compare) and len(node.ops) == 1:
+            for subject, other in ((node.left, node.comparators[0]), (node.comparators[0], node.left)):
+                if isinstance(subject, ast.Attribute) and subject.attr in {"__name__", "__qualname__"}:
+                    constants = other.elts if isinstance(other, ast.Tuple | ast.List | ast.Set) else [other]
+                    found |= {simple[constant.value] for constant in constants
+                              if isinstance(constant, ast.Constant) and isinstance(constant.value, str)
+                              and constant.value in simple}
+                    break
         for model in sorted(found):
             if models.defined[model] != module.relative:
                 yield Finding(module.relative, node.lineno, node.col_offset + 1, "SLOP010",
@@ -903,17 +921,9 @@ def boundaries(module: Module, models: ModelIndex) -> Iterator[Finding]:
                           f"reads {member}, private to a model; ask for a public capability instead")
 
 
-def _script_guard(node: ast.If) -> bool:
-    """`if __name__ == "__main__":`, whose body runs only as a script."""
-    test = node.test
-    return (isinstance(test, ast.Compare) and scopes.dotted(test.left) == "__name__"
-            and len(test.ops) == 1 and isinstance(test.ops[0], ast.Eq)
-            and isinstance(test.comparators[0], ast.Constant) and test.comparators[0].value == "__main__")
-
-
 def patches(module: Module) -> Iterator[Finding]:
     """SLOP012: an imported module's attribute replaced or deleted, outside the suite."""
-    for node, table in scopes.scoped(module.tree.body, {}, _parent(module)):
+    for node, table in module.scoped:
         if isinstance(node, ast.Attribute) and isinstance(node.ctx, ast.Store | ast.Del):
             owner, attribute = node.value, node.attr
         elif (isinstance(node, ast.Call) and scopes.dotted(node.func) in ("setattr", "delattr")
@@ -939,7 +949,12 @@ def _module_level(body: Sequence[ast.stmt]) -> Iterator[ast.AST]:
     its decorators and defaults, and a class's bases, keywords and body."""
     for node in body:
         if isinstance(node, ast.If):
-            if not _script_guard(node):
+            test = node.test
+            guarded = (isinstance(test, ast.Compare) and scopes.dotted(test.left) == "__name__"
+                       and len(test.ops) == 1 and isinstance(test.ops[0], ast.Eq)
+                       and isinstance(test.comparators[0], ast.Constant)
+                       and test.comparators[0].value == "__main__")
+            if not guarded:
                 yield node.test
                 yield from _module_level(node.body)
             yield from _module_level(node.orelse)
@@ -967,12 +982,6 @@ def imports(module: Module) -> Iterator[Finding]:
                           "changes process-wide state at import; do it where the caller asks for it")
 
 
-def _mixing(module: Module) -> frozenset[str]:
-    """The `MIXING` names the package's `nn/inputs.py` marks, or none where it has none."""
-    root = module.path.parents[len(Path(module.relative).parents) - 1]
-    return _assigned_mixing(root / "src" / module.package / "nn" / "inputs.py")
-
-
 @functools.cache
 def _assigned_mixing(inputs: Path) -> frozenset[str]:
     """The `AttentionMetadata` fields `inputs` marks as mixing tokens, where each is declared: a field whose
@@ -981,22 +990,21 @@ def _assigned_mixing(inputs: Path) -> frozenset[str]:
         return frozenset()
     for node in ast.parse(inputs.read_text()).body:
         if isinstance(node, ast.ClassDef) and node.name == "AttentionMetadata":
-            return frozenset(_marked_mixing(node))
+            found: set[str] = set()
+            for item in node.body:
+                if (isinstance(item, ast.AnnAssign) and isinstance(item.target, ast.Name)
+                        and isinstance(item.value, ast.Call)):
+                    marked = (keyword.value for keyword in item.value.keywords
+                              if keyword.arg == "metadata" and isinstance(keyword.value, ast.Dict))
+                    if any(isinstance(key, ast.Name) and key.id == "MIXES"
+                           for value in marked for key in value.keys):
+                        found.add(item.target.id)
+                elif isinstance(item, ast.FunctionDef) and any(
+                        isinstance(decorator, ast.Name) and decorator.id == "mixing_property"
+                        for decorator in item.decorator_list):
+                    found.add(item.name)
+            return frozenset(found)
     return frozenset()
-
-
-def _marked_mixing(metadata: ast.ClassDef) -> Iterator[str]:
-    for item in metadata.body:
-        if (isinstance(item, ast.AnnAssign) and isinstance(item.target, ast.Name)
-                and isinstance(item.value, ast.Call)):
-            marked = (keyword.value for keyword in item.value.keywords
-                      if keyword.arg == "metadata" and isinstance(keyword.value, ast.Dict))
-            if any(isinstance(key, ast.Name) and key.id == "MIXES" for value in marked for key in value.keys):
-                yield item.target.id
-        elif isinstance(item, ast.FunctionDef) and any(
-                isinstance(decorator, ast.Name) and decorator.id == "mixing_property"
-                for decorator in item.decorator_list):
-            yield item.name
 
 
 def _declared_reads(value: ast.expr | None) -> frozenset[str] | str | None:
@@ -1038,15 +1046,16 @@ def _handed(module: Module, function: ast.FunctionDef, tables: Mapping[int, Mapp
         if not any(_reads_names(argument, derived) for argument in handed_on):
             continue
         assert isinstance(node, ast.Call)
-        method = _own_method(node.func, methods)
-        if method is not None:
+        if (isinstance(node.func, ast.Attribute) and isinstance(node.func.value, ast.Name)
+                and node.func.value.id == "self"
+                and (method := methods.get(node.func.attr)) is not None):
             if method.name not in seen:
                 handed |= _handed(module, method, tables, methods,
                                   _handed_parameters(node, method, derived), seen | {method.name})
             continue
         path = scopes.resolved(node.func, tables.get(id(node.func), {}))
         if path.split(".")[0] == module.package:
-            handed |= _package_loads(module.path.parents[len(Path(module.relative).parents) - 1], path)
+            handed |= _package_loads(module.path.parents[len(Path(module.relative).parts) - 1], path)
     return handed
 
 
@@ -1068,13 +1077,6 @@ def _derived(nodes: Sequence[ast.AST], roots: Iterable[str]) -> set[str]:
             grown |= not bound <= derived
             derived |= bound
     return derived
-
-
-def _own_method(called: ast.expr, methods: Mapping[str, ast.FunctionDef]) -> ast.FunctionDef | None:
-    """The method of the class `self.<name>` names, of its `methods`; None for any other callee."""
-    if isinstance(called, ast.Attribute) and isinstance(called.value, ast.Name) and called.value.id == "self":
-        return methods.get(called.attr)
-    return None
 
 
 def _handed_parameters(node: ast.Call, method: ast.FunctionDef, derived: set[str]) -> frozenset[str]:
@@ -1149,7 +1151,8 @@ def calls(module: Module) -> Iterator[Finding]:
     (a class whose call takes a `call`) whose `reads` is not what it reads: what
     the module loads, or a package function its call hands its call's fields to
     (`_handed`)."""
-    mixing = _mixing(module)
+    root = module.path.parents[len(Path(module.relative).parts) - 1]
+    mixing = _assigned_mixing(root / "src" / module.package / "nn" / "inputs.py")
     if Path(module.relative).parts[-2:] == ("nn", "inputs.py") and not mixing:
         # The marks every other module's check reads: none read, and SLOP014 would check no mixer.
         yield Finding(module.relative, 1, 1, "SLOP014",
@@ -1157,7 +1160,7 @@ def calls(module: Module) -> Iterator[Finding]:
                       "mixer's reads are checked")
     loaded = {node.attr for node in ast.walk(module.tree)
               if isinstance(node, ast.Attribute) and isinstance(node.ctx, ast.Load)}
-    tables = {id(node): table for node, table in scopes.scoped(module.tree.body, {}, _parent(module))}
+    tables = module.scoped_tables
     for cls in (node for node in ast.walk(module.tree) if isinstance(node, ast.ClassDef)):
         called = [function for function in cls.body
                   if isinstance(function, ast.FunctionDef) and function.name == "__call__"]
@@ -1392,7 +1395,7 @@ def authorities(module: Module) -> Iterator[Finding]:
     if module.relative == f"src/{owner.replace('.', '/')}.py":
         return
     builtins = {"getattr": "builtins.getattr"}
-    tables = {id(node): table for node, table in scopes.scoped(module.tree.body, builtins, _parent(module))}
+    tables = {id(node): table for node, table in scopes.scoped(module.tree.body, builtins, module.parent)}
     found: list[ast.expr | ast.stmt] = []
     _scope_choices(module.tree.body, _Hardware(owner, tables), None, found)
     for node in found:
@@ -1433,16 +1436,14 @@ def _kernel_read(node: ast.AST, table: Mapping[str, str]) -> bool:
         return False
     func = node.func
     if isinstance(func, ast.Attribute) and func.attr in PATH_READS and isinstance(func.value, ast.Call):
-        return _spells_kernel_file(func.value) and scopes.resolved(func.value.func, table) == "pathlib.Path"
-    builtin = isinstance(func, ast.Name) and func.id not in table
-    opener = f"builtins.{func.id}" if isinstance(func, ast.Name) and builtin else scopes.resolved(func, table)
-    return _spells_kernel_file(node) and opener in KERNEL_OPENERS
-
-
-def _spells_kernel_file(call: ast.Call) -> bool:
-    """Whether `call`'s first argument spells a path among the kernel's files (`KERNEL_FILES`)."""
-    return bool(call.args) and isinstance(call.args[0], ast.Constant) and str(
-        call.args[0].value).startswith(KERNEL_FILES)
+        target, ok = func.value, scopes.resolved(func.value.func, table) == "pathlib.Path"
+    else:
+        builtin = isinstance(func, ast.Name) and func.id not in table
+        opener = (f"builtins.{func.id}" if isinstance(func, ast.Name) and builtin
+                  else scopes.resolved(func, table))
+        target, ok = node, opener in KERNEL_OPENERS
+    return (ok and bool(target.args) and isinstance(target.args[0], ast.Constant)
+            and str(target.args[0].value).startswith(KERNEL_FILES))
 
 
 WAITS = {"wait", "wait_for", "join", "get", "put", "acquire"}
@@ -1788,8 +1789,7 @@ def waits(module: Module) -> Iterator[Finding]:
     process: one inside a function that deals with no subprocess, network, remote service or other
     process (`EXTERNAL`), itself or through the module's functions and methods it calls. In-process
     work is ordered or woken, not waited on; a timed wait made once is a deadline."""
-    calls = _Calls(module.tree)
-    tables = {id(node): table for node, table in scopes.scoped(module.tree.body, {}, _parent(module))}
+    calls, tables = module.calls, module.scoped_tables
     for function in ast.walk(module.tree):
         if not isinstance(function, ast.FunctionDef | ast.AsyncFunctionDef):
             continue
@@ -1829,7 +1829,7 @@ def detections(module: Module) -> Iterator[Finding]:
     """SLOP019: a feature detected by the exception its absence raises: a handler of ImportError,
     ModuleNotFoundError or AttributeError, by any name it is imported as, that carries on along any
     path instead of raising (`_outcomes`: a raise in a function it only defines does not count)."""
-    for node, table in scopes.scoped(module.tree.body, {}, _parent(module)):
+    for node, table in module.scoped:
         if not isinstance(node, ast.ExceptHandler) or node.type is None:
             continue
         caught = node.type.elts if isinstance(node.type, ast.Tuple) else [node.type]
@@ -1858,27 +1858,6 @@ OUTER_PROGRAM_OWNER = "nn/kernels/options.py"
 """The module of `src/<package>` that builds `OuterProgram`s, which `program` and `owned_program` do."""
 
 
-def _within(tree: ast.Module, name: str) -> set[int]:
-    """The identity of every node of `tree` inside its top-level class or function `name`."""
-    return {id(node) for statement in tree.body
-            if isinstance(statement, ast.ClassDef | ast.FunctionDef) and statement.name == name
-            for node in ast.walk(statement)}
-
-
-def _builds(node: ast.AST, table: Mapping[str, str], outer: str) -> Iterator[ast.expr | ast.stmt]:
-    """What of `node` builds an `OuterProgram` (`outer`, its dotted path): a call of it, a
-    `functools.partial` over it, or its use as a decorator, each name read through the imports of its
-    scope."""
-    if isinstance(node, ast.Call):
-        called = scopes.resolved(node.func, table)
-        if called == outer or (called == "functools.partial" and node.args
-                               and scopes.resolved(node.args[0], table) == outer):
-            yield node
-    elif isinstance(node, ast.FunctionDef | ast.AsyncFunctionDef | ast.ClassDef):
-        yield from (decorator for decorator in node.decorator_list
-                    if scopes.resolved(decorator, table) == outer)
-
-
 def compile_points(module: Module) -> Iterator[Finding]:
     """SLOP025: a bare `jax.jit` or `jax.pmap` (`BARE_COMPILERS`), its name read through the imports of its
     scope, anywhere in `src/<package>` but the two definitions `COMPILE_POINT` names; and an
@@ -1888,10 +1867,12 @@ def compile_points(module: Module) -> Iterator[Finding]:
     if not module.relative.startswith(prefix):
         return
     relative = module.relative.removeprefix(prefix)
-    inside = {node for path, owner in COMPILE_POINT if relative == path
-              for node in _within(module.tree, owner)}
+    owners = {owner for path, owner in COMPILE_POINT if relative == path}
+    inside = {id(child) for statement in module.tree.body
+              if isinstance(statement, ast.ClassDef | ast.FunctionDef) and statement.name in owners
+              for child in ast.walk(statement)}
     outer = f"{module.package}.{OUTER_PROGRAM}"
-    for node, table in scopes.scoped(module.tree.body, {}, _parent(module)):
+    for node, table in module.scoped:
         compiler = isinstance(node, (ast.Name, ast.Attribute)) and scopes.resolved(node, table)
         if compiler in BARE_COMPILERS and id(node) not in inside and isinstance(
                 node, ast.Name | ast.Attribute):
@@ -1899,7 +1880,16 @@ def compile_points(module: Module) -> Iterator[Finding]:
                           f"compiles by a bare {compiler}; compile through `dew.nn.kernels.options.program` "
                           "or `owned_program`, Dew's one compile point, or nest it (`dew.nn.nested.nested`)")
         if relative != OUTER_PROGRAM_OWNER:
-            for built in _builds(node, table, outer):
+            built_nodes: list[ast.expr | ast.stmt] = []
+            if isinstance(node, ast.Call):
+                called = scopes.resolved(node.func, table)
+                if called == outer or (called == "functools.partial" and node.args
+                                       and scopes.resolved(node.args[0], table) == outer):
+                    built_nodes.append(node)
+            elif isinstance(node, ast.FunctionDef | ast.AsyncFunctionDef | ast.ClassDef):
+                built_nodes.extend(decorator for decorator in node.decorator_list
+                                   if scopes.resolved(decorator, table) == outer)
+            for built in built_nodes:
                 yield Finding(module.relative, built.lineno, built.col_offset + 1, "SLOP025",
                               "builds an OuterProgram of its own, which takes no compiler option; compile "
                               "through `dew.nn.kernels.options.program` or `owned_program`, over the models "
@@ -1922,7 +1912,7 @@ def pallas_launches(module: Module) -> Iterator[Finding]:
     prefix = f"src/{module.package}/"
     if not module.relative.startswith(prefix) or module.relative.removeprefix(prefix) == LAUNCH_POINT:
         return
-    for node, table in scopes.scoped(module.tree.body, {}, _parent(module)):
+    for node, table in module.scoped:
         if isinstance(node, (ast.Name, ast.Attribute)) and (
                 launch := PALLAS_LAUNCHES.get(scopes.resolved(node, table))) is not None:
             yield Finding(module.relative, node.lineno, node.col_offset + 1, "SLOP027",
@@ -1987,7 +1977,7 @@ def owned_constructs(module: Module) -> Iterator[Finding]:
         return
     within = module.relative.removeprefix(prefix)
     rules = [(code, names, finding) for code, owner, names, finding in OWNED if within != owner]
-    for node, table in scopes.scoped(module.tree.body, {}, _parent(module)):
+    for node, table in module.scoped:
         if not isinstance(node, ast.Name | ast.Attribute):
             continue
         named = scopes.resolved(node, table)
@@ -2108,15 +2098,6 @@ def _lineage(checkout: Path, walk: list[tuple[str, list[str]]]) -> dict[str, dic
     return lineage
 
 
-def _merge_loosens(name: str, per_parent: list[dict]) -> tuple[Ratchet, str] | None:
-    """How a commit loosens the file `name` against all its parents at once (`_loosened` against each,
-    `per_parent`), or None: its count past every parent's (each parent's own raise judged at its own
-    commit, so one parent's allows it)."""
-    if all(name in found for found in per_parent):
-        return per_parent[0][name]
-    return None
-
-
 def _duplicated(lineage: dict[str, frozenset[str]]) -> Iterator[tuple[str, str]]:
     """A merge keeping one entry under two names (its parents having renamed it apart): each name's
     count is that one entry's allowance, so together they hold it twice."""
@@ -2147,7 +2128,7 @@ def ratchet(checkout: Path, base: str | None = None) -> Iterator[Finding]:
     parents its own states). With no `base`, every commit of HEAD's history whose inventory differs from a
     parent's is held to that parent's, merges included (`--full-history`, no simplification): a merge to
     its loosest parent's count, file by file, each parent's own raise judged at its own commit, and to
-    keeping one entry only once, however its parents renamed it (`_merge_loosens`, `_lineage`). Either
+    keeping one entry only once, however its parents renamed it (`_lineage`). Either
     way the history starts at the commit that first made the inventory, which has no parent's to keep, and
     no commit removes it once made. `--ratchet` runs it (CI's lint job); a shallow checkout, or one
     without git, cannot hold the inventory, and it says so rather than passing."""
@@ -2214,9 +2195,8 @@ def ratchet(checkout: Path, base: str | None = None) -> Iterator[Finding]:
         against = ("its parent " if len(loosened) == 1 else "its parents ") + ", ".join(
             parent[:9] for parent, _ in loosened)
         for name in sorted({name for _, found in loosened for name in found}):
-            why = _merge_loosens(name, [found for _, found in loosened])
-            if why:
-                kind, text = why
+            if all(name in found for _, found in loosened):
+                kind, text = loosened[0][1][name]
                 walked.append(Finding(INVENTORY, 1, 1, "SLOP020", f"{commit[:9]} against {against} {text}",
                                       kind, commit[:9], name))
         if len(loosened) > 1 and mine is not None:
@@ -2237,14 +2217,9 @@ def ratchet(checkout: Path, base: str | None = None) -> Iterator[Finding]:
 
 def promotions(module: Module) -> Iterator[Finding]:
     """SLOP022: a torch module promoted to float64 after its construction (`promotion_rules`)."""
-    calls = _Calls(module.tree)
-    for call in promotion_rules.promotions(module.tree, _parent(module), _module_name(module), calls.reached):
+    for call in promotion_rules.promotions(module.tree, module.parent, module.name, module.calls.reached):
         yield Finding(module.relative, call.lineno, call.col_offset + 1, "SLOP022",
                       promotion_rules.message(call))
-
-
-def _checkout(module: Module) -> Path:
-    return Path(module.path.as_posix().removesuffix(module.relative))
 
 
 def tolerances(module: Module) -> Iterator[Finding]:
@@ -2254,9 +2229,10 @@ def tolerances(module: Module) -> Iterator[Finding]:
     (`ratchet` holds every commit's inventory to its parents')."""
     if not module.relative.startswith(("tests/", "tools/")) or module.relative in GATE:
         return
-    found = sorted(tolerance_rules.read(module.path, module.tree, _parent(module), _Calls),
+    found = sorted(tolerance_rules.read(module.path, module.tree, module.parent, _Calls,
+                                        tables=module.scoped_tables, calls_index=module.calls),
                    key=lambda pair: (pair[0].lineno, pair[0].col_offset))
-    inventory = _inventory(_checkout(module))
+    inventory = _inventory(Path(module.path.as_posix().removesuffix(module.relative)))
     entry = inventory.get("files", {}).get(module.relative)
     gate = "go through the gate's assertion (tests/reference_error.py)"
     if entry is None:
@@ -2362,20 +2338,22 @@ UNIVERSAL_RULES = (suppressions, swallowed, comments, size, jax_private, compile
 
 def assertions(module: Module) -> Iterator[Finding]:
     """SLOP008, SLOP011, SLOP015 and SLOP029: a test's banned assertions and skips (`assertion_rules`)."""
-    for rule in assertion_rules.RULES:
-        for line, col, code, message in rule(module, _parent(module)):
-            yield Finding(module.relative, line, col, code, message)
+    for line, col, code, message in assertion_rules.check(
+        module, module.parent, scoped=module.scoped, tables=module.scoped_tables
+    ):
+        yield Finding(module.relative, line, col, code, message)
 
 
 def check(module: Module, models: ModelIndex | None = None) -> Iterator[Finding]:
     """Every rule that applies to this file, in code order. SLOP010 reads
     `models`, the package's index, or this file's own without one."""
-    rules = (*CONTRACT_RULES, *UNIVERSAL_RULES) if module.is_source else UNIVERSAL_RULES
-    rules = (*rules, assertions) if module.relative.startswith("tests/") else (*rules, patches)
-    rules = (*rules, tolerances, divisions) if module.is_source else (*rules, tolerances, promotions)
-    findings = [finding for rule in rules for finding in rule(module)]
-    if module.is_source:
-        findings += boundaries(module, models or ModelIndex.build([module]))
+    snapshot = _Snapshot(module)
+    rules = (*CONTRACT_RULES, *UNIVERSAL_RULES) if snapshot.is_source else UNIVERSAL_RULES
+    rules = (*rules, assertions) if snapshot.relative.startswith("tests/") else (*rules, patches)
+    rules = (*rules, tolerances, divisions) if snapshot.is_source else (*rules, tolerances, promotions)
+    findings = [finding for rule in rules for finding in rule(snapshot)]
+    if snapshot.is_source:
+        findings += boundaries(snapshot, models or ModelIndex.build([snapshot]))
     yield from sorted(findings, key=lambda finding: (finding.line, finding.col, finding.code))
 
 
@@ -2413,7 +2391,8 @@ def files(roots: Sequence[str], checkout: Path = ROOT) -> Iterator[tuple[Path, s
 
 
 def parsed(path: Path, relative: str, package: str = "dew") -> Module:
-    return Module(path, relative, path.read_text(), ast.parse(path.read_text()), package)
+    source = path.read_text()
+    return Module(path, relative, source, ast.parse(source), package)
 
 
 def collect(roots: Sequence[str], checkout: Path = ROOT, package: str = "dew") -> Iterator[Module]:
