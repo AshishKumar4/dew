@@ -508,6 +508,17 @@ def _running(states: mainloop.Launch, target: targets.GpuTarget) -> int:
     return _spread(states.resident, states.programs, target)
 
 
+def _waves(states: mainloop.Launch, target: targets.GpuTarget) -> int:
+    """The waves a states launch `states` runs in on `target`, a part wave counted whole: its programs over
+    those the device's multiprocessors hold of it at once (`Launch.resident`); one where no fact states its
+    multiprocessors. A walk's wave runs its chains' time whatever its fill, so a launch whose programs reach
+    a part wave past two (2.04 of them) runs three waves' time where one a multiprocessor more holds it in
+    two."""
+    if target.multiprocessors is None:
+        return 1
+    return -(-states.programs // (target.multiprocessors * max(states.resident, 1)))
+
+
 def _output_hides(launches: tuple[mainloop.Launch, ...], target: targets.GpuTarget) -> bool:
     """Whether the output launch of one product's forward `launches` (`Mosaic._product_launches`) hides any
     latency on `target`: more than one program a multiprocessor running at once (`_spread`) or a ring more
@@ -1196,10 +1207,10 @@ class Mosaic(base.Template[mainloop.Tiles]):
         """`block`'s tiles at `chunk` and `walkers` walk roles (`Tiles.walkers`) with the output block legal
         beside it whose output launch hides any latency, the widest where none does (`Tiles.block_o`,
         `_output_hides`; `wide` where given), at the ring of the states launch's steps,
-        within the GPU's block (`targets.shared_budget`) over a step's bytes, whose plan hides the most
-        latency, its programs a multiprocessor running at once (`_running`) and its depth one choice
-        (`resources.hidden`), past the tiles a compile `refused` (`_chunked`'s); None where no output block is
-        legal beside it."""
+        within the GPU's block (`targets.shared_budget`) over a step's bytes, whose launch runs in the
+        fewest waves (`_waves`) and of those whose plan hides the most latency, its programs a
+        multiprocessor running at once (`_running`) and its depth one choice (`resources.hidden`), past the
+        tiles a compile `refused` (`_chunked`'s); None where no output block is legal beside it."""
         family = bundle(target, _dtype(ba))
         assert family is not None
         widths = self._blocks(ba, family, training=training) if wide is None else [wide]
@@ -1249,7 +1260,9 @@ class Mosaic(base.Template[mainloop.Tiles]):
             deep, deepened = ring
             return order(_running(_states_launch(deepened), target), deep.stages)
 
-        return max(rings, key=hidden)[0]
+        # The fewest waves first (`_waves`), then the most latency hidden: past one wave a part wave runs a
+        # whole wave's time, so a ring whose depth costs a program a multiprocessor can cost a wave more.
+        return max(rings, key=lambda ring: (-_waves(_states_launch(ring[1]), target), *hidden(ring)))[0]
 
     def neighbours(self, ba: tokamax.BoundArguments, config: mainloop.Tiles) -> list[mainloop.Tiles]:
         """The tiles the opt-in tuner times beside the derived `config` (`variants`; the gate holds at each):
