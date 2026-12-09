@@ -735,9 +735,13 @@ def _plainly_held(operands, form: Ratio) -> bool:
 
 
 def _plainly(operands, form: Ratio) -> jax.Array:
-    """`form`'s value at `operands` as its plain evaluation's own operations compute it (`_realized`, which
-    holds it), its every derivative the form's (`_ratio_jvp`: a ratio, the order above the first): the
-    operations are their equations, each held to its own contract, and no order differentiates them."""
+    """`form`'s value at `operands` as its plain evaluation's own operations compute it where one holds it
+    (`_realized`), its every derivative the form's (`_ratio_jvp`: a ratio, the order above the first): the
+    operations are their equations, each held to its own contract, and no order differentiates them. A ratio
+    (`ratio`) where none holds it: a transpose's sum of decayed terms over the axes its operand is
+    broadcast along, the windowed engine's."""
+    if not _plainly_held(operands, form):
+        return ratio(operands, form)
     operands, form = _compacted(list(operands), form)
 
     @jax.custom_jvp
