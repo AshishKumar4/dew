@@ -13,7 +13,7 @@ import jax.numpy as jnp
 import numpy as np
 import pytest
 from flax import linen as nn
-from forks_support import LAYOUTS, assert_forks_as_own_rows
+from forks_support import FORKED_ROWS, LAYOUTS, assert_forks_as_own_rows
 from jax.core import ShapedArray
 from model_support import attending, decode_through
 from reference_error import (
@@ -436,6 +436,12 @@ FORKED_GRADIENT_SEEDS = {"permuted": 64, "one token each": 256, "tree": 128}
 """Check 1's declared seeds for the Mamba-2 layer's gradients over forks by layout (`forks_support`), sized by
 `seeds_for` on armada."""
 
+FORKED_GRADIENT_ROWS = {"one token each": 32}
+"""The rows a layout's draw lays it out in where `FORKED_ROWS` leaves a gradient unresolved: over the
+one-token layout's eight rows `A_log`'s gradient, a sum over each row's six tokens alone, drew log ratios
+spread 0.45 on an Intel A10 over 1280 seeds, past the 0.4 check 1's tail test reads at (its typical draw
+0.986), where check 1 asks for larger inputs; 32 rows, as Mamba's layer runs, sum four times the tokens."""
+
 
 @pytest.mark.parametrize("layout", list(LAYOUTS))
 def test_documents_that_continue_another_read_its_state_and_history_as_their_own_rows_do(layout):
@@ -444,7 +450,8 @@ def test_documents_that_continue_another_read_its_state_and_history_as_their_own
     of one token through the chunked scan."""
     hidden = mamba2_layer_draw(0)["hidden"]
     assert_forks_as_own_rows(mamba2_layer(), mamba2_layer_params(mamba2_layer_draw(0)), hidden.shape[-1],
-                             layout, "Mamba-2", gradient_seeds=FORKED_GRADIENT_SEEDS[layout])
+                             layout, "Mamba-2", gradient_seeds=FORKED_GRADIENT_SEEDS[layout],
+                             rows=FORKED_GRADIENT_ROWS.get(layout, FORKED_ROWS))
 
 
 
