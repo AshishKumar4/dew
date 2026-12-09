@@ -729,10 +729,9 @@ def _dkv_columns(query, key, value, dout, peak, total, anchor, delta, key_index,
     split, placing = split_queries(family), family.places_on_role
     pair, count = holders(family, consumers) * block_k, block_q // consumers if split else block_q
     q_steps, stages = queries // block_q, min(program.tiles.stages, queries // block_q)
-    query_first = _query_first_grad(family, kinds)
+    query_first, group = _query_first_grad(family, kinds), heads // kv_heads
     graded, buffers, groups = _graded(kinds, shares, query.shape, key.shape[1], score_params,
                                       query_first=query_first)
-    group = heads // kv_heads
     # Call-wide `kinds` (not share-local `graded`) so multi-column shares agree on output head rank.
     group_dkv = (group > 1 and not family.budgets_registers and not walk.fused and Kind.KEY not in kinds)
     scaled_in = None if program.tiles.staged_logits else head_layout(family, scaled)
@@ -748,9 +747,9 @@ def _dkv_columns(query, key, value, dout, peak, total, anchor, delta, key_index,
             refs, treedef, len(leaves), graded, groups, widths=value_width == width, split=split,
             fused=walk.fused, after=after is not None, vectors=family.stages_vectors)
         spans_of, score_refs, drop_of, l_ref = unflattened
-        band_origins = [origins for origins, kind in zip(band_paired(score_refs, kinds), kinds, strict=True)
-                        if kind is Kind.BAND]
-        banded = tuple(zip(band_refs, band_origins, strict=True)) if band_refs else ()
+        banded = tuple(zip(band_refs, [origins for origins, kind in zip(band_paired(score_refs, kinds), kinds,
+                                                                        strict=True) if kind is Kind.BAND],
+                           strict=True)) if band_refs else ()
         dq_ref, dk_ref, dv_ref = outputs
         q_ref, k_ref, v_ref, do_ref, *stat_refs = inputs
         k_smem, v_smem, out_smem, dv_smem, rows_smem, k_loaded, v_loaded, *rest = held
@@ -767,12 +766,10 @@ def _dkv_columns(query, key, value, dout, peak, total, anchor, delta, key_index,
                               for index in range(holders(family, consumers))])
         ring = _PlacedDq(walk, dq_ref, tuple(fused_stages), (row, head)) if placing and walk.fused else None
         def consumer(index):
-            holder = 0 if split or placing else index
+            holder, kv_head = 0 if split or placing else index, head if group_dkv else lax.div(head, group)
             k_first = pair_first + holder * block_k
-            kv_head = head if group_dkv else lax.div(head, group)
             _query_tile_loaded(family, (k_ref, v_ref), (k_smem, v_smem), (k_loaded, v_loaded),
-                               (row, kv_head), k_first, holder,
-                               issued=index == 0 if split or placing else True)
+                               (row, kv_head), k_first, holder, issued=not (split or placing) or not index)
             lo, hi = (streamed if program.tiles.staged_logits
                       else program.readers(k_first, q_steps, spans_of, row)[:2])
             part = (index * count, count) if split else (0, block_q)
@@ -783,11 +780,11 @@ def _dkv_columns(query, key, value, dout, peak, total, anchor, delta, key_index,
             step_refs = ((tile_refs, banded), tile_stage, spans_of, drop_of, score_refs,
                          k_smem, v_smem, dq_ref, fused_stages)
             if group_dkv:
+                key_sums: tuple = ()
                 dk, dv = _group_dkv_walk(
                     walk, streams, named, score_refs, stat_refs, row=row, kv_head=kv_head, heads=heads,
                     group=group, k_first=k_first, lo=lo, hi=hi, run=run, part=part, stage=stage,
                     shares=shares, query_first=query_first, relay=relay, refs=step_refs)
-                key_sums: tuple = ()
             else:
                 step = _consumer_step(_relayed(walk, relay, index), (row, head), k_first, index, holder, part,
                                       stage, shares, query_first=query_first, refs=step_refs,
@@ -831,12 +828,11 @@ def _dkv_columns(query, key, value, dout, peak, total, anchor, delta, key_index,
             outputs = refs[first + len(groups):first + len(groups) + 2]
             _summed_stored(family, summed, _shared_views(family, outputs, grads, graded, block_k, heads=heads,
                                                          grid=grid, grid_names=grid_names), consumers)
-    launch = _dkv_kernel(walk, entry, query, key, value, dout, shares, name, grid=grid,
-                         grid_names=grid_names, group_dkv=group_dkv)
+    launch = _dkv_kernel(walk, entry, query, key, value, dout, shares, name, grid=grid, grid_names=grid_names,
+                         group_dkv=group_dkv)
     return _dkv_launched(walk, launch, (query, key, value, dout, peak, total, anchor, delta, key_index,
-                                        *leaves), graded, buffers, groups,
-                         dq_shape=(query.shape[0], queries, heads, width), query_first=query_first,
-                         dkv_heads=kv_heads if group_dkv else heads)
+                                        *leaves), graded, buffers, groups, query_first=query_first,
+                         dq_shape=query.shape, dkv_heads=kv_heads if group_dkv else heads)
 
 
 def _keys_first_issued(walk: _Backward, streams, reached: Callable, walked: placed.Tcgen05Walked, *, first,

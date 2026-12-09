@@ -460,8 +460,8 @@ def _launched(query, key, value, read: fwd._Read, *, hooks: Hooks, spec: algebra
                                          interpret=bool(interpret), params=params,
                                          in_key=value_columns is not None, decides=decides,
                                          deferred=program.deferred, short_query=short_query)
-    heads_flat, heads_first = head_flat(family, out_dtype, value_width), head_first(family, out_dtype,
-                                                                                    value_width)
+    heads_flat = head_flat(family, out_dtype, value_width)
+    heads_first = head_first(family, out_dtype, value_width)
     query_in = jnp.swapaxes(query, 1, 2) if short_query else head_layout(family, query)
     out_type = fwd._out_types(query_in if short_query else query, value, column_width, out_dtype,
                               parts=parts, splits=splits, peaks=peaks, training=training,
@@ -480,14 +480,10 @@ def _launched(query, key, value, read: fwd._Read, *, hooks: Hooks, spec: algebra
     tmem = family.product_columns(products) if scopes_products(family) else 0
     tmem_limit = (tmem_columns if tmem_columns is not None else generation.gpu_target().tmem_columns) or 0
     joined = placed_mod.correction_roles(family, consumers, tmem, tmem_limit)
-    # Segment causal forwards into unmasked + masked loops whenever both segment bodies fit within the
-    # family's register budget (plus loop-boundary coordinates), or unconditionally on TPU; skip on
-    # multi-consumer walks_scoped launches whose collective pipeline would branch per step via `_dispatched`.
+    # Segment causal forwards when loop bounds fit registers (skip multi-consumer collective walks_scoped).
     segmented = (not (consumers > 1 and family.walks_scoped)
-                 and (not family.budgets_registers
-                      or (registers is not None
-                          and registers + 2 * family.row_registers(block_q, jnp.int32)
-                          <= family.registers(consumers))))
+                 and (not family.budgets_registers or (registers is not None and registers
+                      + 2 * family.row_registers(block_q, jnp.int32) <= family.registers(consumers))))
     turns = (family.takes_pingpong and not program.deferred
              and (not program.ahead if tiles.turns is None else tiles.turns))
     programs = _persistent_programs(program, read, kinds, layout, peaks=peaks, training=training,
@@ -504,10 +500,7 @@ def _launched(query, key, value, read: fwd._Read, *, hooks: Hooks, spec: algebra
                                    causal=spec.form == "causal" and splits == 1)
     if programs is not None:
         grid, grid_names = (min(math.prod(grid), programs),), ("tiles",)
-    # Its walk's whole tiles a loop apart from its masked ones where its plain inference walk segments them
-    # (the consumer's `walked`: `_Program.segmented` of a causal call's `forward_whole_run`; a peak walk's,
-    # a decided one's and a certified one's walk theirs whole), stated so; a persistent launch's tiles one
-    # loop of its count (`persistent.tiled`'s marker), its programs' visits stated (`stated`'s `programs`).
+    # Whole tiles segment apart from masked ones on plain causal inference; persistent launches state visits.
     cost, model = _launch_flops(spec, family, query, keys_count, value_width, tiles, peaks=peaks,
                                 training=training, counted=counted, shared_by=shared_by, splits=splits,
                                 segmented=(segmented and not (training or peaks or decides or certified
@@ -515,7 +508,6 @@ def _launched(query, key, value, read: fwd._Read, *, hooks: Hooks, spec: algebra
                                            and not program.ahead and spec.form == "causal"), parts=parts,
                                 programs=grid[0] if programs is not None else None, queries=queries)
     reduced = reducing(family, consumers, hook_reduces(hooks) or hooks.output.fn is not None,
-                       # A decided walk's second, scaled, reads its keys' magnitudes in the kernel too.
                        magnitudes=(spec.headroom or decides) and not peaks and read.hooked.magnitudes is None,
                        joined=joined)
     reduces = forward_reduces(family, reduced)
@@ -526,10 +518,10 @@ def _launched(query, key, value, read: fwd._Read, *, hooks: Hooks, spec: algebra
     if page is None:
         key, value = head_layout(family, key), head_layout(family, value)
     return family.kernel(entry, out_type=out_type, grid=grid, grid_names=grid_names, consumers=consumers,
-                         interpret=interpret,
-                         approx_math=spec.approximate, name=name, cost=cost, model_flops=model,
-                         registers=registers, shared=shared, tmem=tmem, reducing_warpgroups=reduced,
-                         reduces=reduces, joined=joined)(query_in, key, value, *leaves)
+                         interpret=interpret, approx_math=spec.approximate, name=name, cost=cost,
+                         model_flops=model, registers=registers, shared=shared, tmem=tmem,
+                         reducing_warpgroups=reduced, reduces=reduces, joined=joined)(
+                             query_in, key, value, *leaves)
 
 def _persistent_programs(program: _Program, read: fwd._Read, kinds: tuple, layout, *, peaks: bool,
                          training: bool, certified: bool, decides: bool, flags: bool, splits: int,

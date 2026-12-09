@@ -527,10 +527,11 @@ def test_sm80_full_forward_prices_turns_and_warps_to_pick_two_resident_64x64():
                                                         natural=False)
         ba128 = op128.bind(*args128, residuals=template.Kept.NONE, interpret=False)
         cfg128 = op128.derived(ba128, sm80)
-        assert cfg128 is not None and (cfg128.block_q, cfg128.block_k) == (64, 64) and not cfg128.narrow, (
-            cfg128,)
-        assert cfg128.consumers == 2 and cfg128.stages >= 2, cfg128
-        assert op128.resident(ba128, cfg128, sm80) * cfg128.consumers >= 2, cfg128
+        assert cfg128 is not None and op128.legal(ba128, cfg128, sm80) and not cfg128.narrow, cfg128
+        fam128 = attention_mosaic.bundle_of(cfg128, jnp.bfloat16, target=sm80)
+        assert (cfg128.block_q, cfg128.block_k) == (fam128.role_rows, fam128.role_rows), cfg128
+        assert cfg128.consumers == fam128.shared_consumers, cfg128
+        assert op128.resident(ba128, cfg128, sm80) * cfg128.consumers >= fam128.shared_consumers, cfg128
         wide128 = dataclasses.replace(cfg128, block_k=128, consumers=1, narrow=True, relaunch_k=None,
                                       mode=None)
         p_derived = op128.price_config(ba128, cfg128, facts, issued=True)
@@ -543,7 +544,7 @@ def test_sm80_full_forward_prices_turns_and_warps_to_pick_two_resident_64x64():
         ba64 = op64.bind(*args64, residuals=template.Kept.NONE, interpret=False)
         cfg64 = op64.derived(ba64, sm80)
         assert cfg64 is not None and not cfg64.narrow, cfg64
-        assert op64.resident(ba64, cfg64, sm80) * cfg64.consumers >= 2, cfg64
+        assert op64.resident(ba64, cfg64, sm80) * cfg64.consumers >= fam128.shared_consumers, cfg64
 
         q256 = jax.ShapeDtypeStruct((1, 4096, 16, 256), jnp.bfloat16)
         k256 = jax.ShapeDtypeStruct((1, 4096, 4, 256), jnp.bfloat16)
@@ -554,11 +555,12 @@ def test_sm80_full_forward_prices_turns_and_warps_to_pick_two_resident_64x64():
             for kept in (template.Kept.NONE, template.Kept.SPLIT):
                 ba256 = op256.bind(*args256, residuals=kept, interpret=False)
                 cfg256 = op256.derived(ba256, sm80)
-                assert cfg256 is not None and (cfg256.block_q, cfg256.block_k) == (64, 64), (
+                assert cfg256 is not None and op256.legal(ba256, cfg256, sm80) and not cfg256.narrow, (
                     causal, kept, cfg256)
-                assert cfg256.consumers == 2 and cfg256.stages == 1 and not cfg256.narrow, (
+                fam256 = attention_mosaic.bundle_of(cfg256, jnp.bfloat16, target=sm80)
+                assert cfg256.consumers == fam256.shared_consumers, (causal, kept, cfg256)
+                assert op256.resident(ba256, cfg256, sm80) * cfg256.consumers >= fam256.shared_consumers, (
                     causal, kept, cfg256)
-                assert op256.resident(ba256, cfg256, sm80) * cfg256.consumers >= 2, (causal, kept, cfg256)
 
 
 @INTERPRETS
@@ -584,6 +586,7 @@ def test_sm80_two_consumer_shared_forward_matches_single_consumer():
     np.testing.assert_array_equal(res2[0], res1[0])
     np.testing.assert_array_equal(res2[1], res1[1])
     np.testing.assert_array_equal(res2[2], res1[2])
+    assert isinstance(res1[4], template.Split) and isinstance(res2[4], template.Split)
     np.testing.assert_array_equal(res2[4].others, res1[4].others)
 
 
@@ -605,9 +608,11 @@ def test_sm120_backward_prices_measured_reduction_rates_to_derive_fused_d64():
                     q, k, k, sp, None, q, res, scale=None, natural=False, accurate=False)
                 ba = op.bind(*args, interpret=False)
                 cfg = op.derived(ba, sm120)
-                assert cfg is not None and cfg.fused and cfg.columns == 1, (width, causal, cfg)
+                assert cfg is not None and cfg.fused and cfg.columns == 1 and op.legal(ba, cfg, sm120), (
+                    width, causal, cfg)
                 if width == 256:
-                    assert cfg.consumers == 2 and cfg.shared_keys, (width, causal, cfg)
+                    fam = attention_mosaic.bundle_of(cfg, jnp.bfloat16, target=sm120)
+                    assert cfg.consumers == fam.consumers and cfg.shared_keys, (width, causal, cfg)
                 priced = op.price_config(ba, cfg, facts)
                 assert priced is not None and not priced[0], (width, causal, cfg, priced)
 

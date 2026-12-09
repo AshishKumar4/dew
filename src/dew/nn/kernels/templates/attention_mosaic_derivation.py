@@ -260,7 +260,7 @@ def _derived[Config: (Tiles, BackwardTiles)](family: mosaic.Family, dtype, held:
     # Families whose collective multi-consumer pipeline is optional (`shared_consumers > consumers`, e.g.
     # cp.async's 2-consumer shared K/V walk) price shared and single-consumer candidates in the same tier.
     if family.shared_consumers > family.consumers and above:
-        top_tiers = (single + ((unit, above),),) if choose is not None else (single, ((unit, above),))
+        top_tiers = ((*single, (unit, above)),) if choose is not None else (single, ((unit, above),))
     else:
         top_tiers = (((unit, above),), single)
     tiers = (*top_tiers, *(((r, counts(r)),) for r in fewer))
@@ -569,7 +569,7 @@ def one_launch(family: mosaic.Family, dtype, keys: int, queries: int, fed: Seque
     keys first on the dQ launch's layout, or a key block its consumers share; None where none holds."""
     derive = functools.partial(_derived, least_held=_role_rows)
     producer = [family] if fed and raised else []
-    layouts = (*producer, *(layout for layout in fed if layout.name != family.name))
+    layouts = (*producer, *(layout for layout in fed if layout not in producer))
     for layout in layouts:
         def fed_fused(rows: int, walked: int, consumers: int, narrow: bool, layout=layout) -> BackwardTiles:
             return BackwardTiles(walked, rows, stages, consumers, fused=True, family=layout.name,

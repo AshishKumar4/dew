@@ -146,8 +146,8 @@ from dew.nn.kernels.templates.attention_mosaic_program import (
     refused,
     scaled_drop,
     scopes_products,
-    score_streams,
     score_places,
+    score_streams,
     split_queries,
     streams_operands,
     value_columns,
@@ -729,6 +729,9 @@ class MosaicForward(_Mainloop[Tiles]):
         if self._named(target.generation, query.dtype, query.shape[1]).get(config.family) is None:
             return False
         family = bundle_of(config, query.dtype, target=target)
+        if config.stages < 2 and not (family.operands_in_registers and not family.in_flight
+                                      and not family.places_on_role):
+            return False
         # A family that places its products on a role issues its logits ahead (`_ahead`: tcgen05's rows,
         # whose issuer warp is a step ahead of its consumer), which past its tensor memory it does not: its
         # products' scratch then none it takes (`Issuer.product_scratch`). Checked before `super().legal`
