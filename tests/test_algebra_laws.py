@@ -264,13 +264,13 @@ def _certified_in_shards(label: str, cases: tuple, units: int, certify) -> None:
     sharded(label, certified, units)
 
 
-@pytest.mark.shards(units=60, per_task=6)
+@pytest.mark.shards(units=60, per_task=3)
 def test_every_structure_of_the_forward_is_certified():
     """The forward's softmax walk (`attention_algebra.declaration`), in either base, queries or keys first,
     over its formed logits or its raw products and each regime of their factor, at every dtype, each case a
     unit: its structures over the kernel tiles found once, each certified at every walked extent (`WALKED`),
-    two declarations' three dtypes a map task, which proves each one's shared laws once and pays a task's
-    start (its imports, the code's digest) once for six units."""
+    one declaration's three dtypes a map task, which proves its shared laws once (every device's tiles, the
+    decode loop's among them, a task's most of its seconds)."""
     def certify(base2, keys_first, factor, dtype):
         _certify_every_structure(*_forward(base2, keys_first, dtype, factor), emitted(dtype))
 
