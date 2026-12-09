@@ -1535,16 +1535,17 @@ class GatedDeltaNet(nn.Module):
         # where the port runs it (`chunk_gated_delta_rule`), the wide one for
         # the math.
         widths = (self.head_k_dim, self.head_k_dim, self.head_v_dim)
-        rows, keys, values = (self._split_heads(part, width) for part, width in
-                              zip(jnp.split(mixed, [key_dim, 2 * key_dim], axis=-1), widths, strict=True))
         # beta a sigmoid's, of the queries and keys the conv l2-normalized (`causal_conv1d`'s pieces); a
         # DeltaProduct's tokens on the chunked op alone.
-        ported = self.householders == 1 and S > 1 and kernel_routed(rows, keys, values, g, beta,
-                                                                    **self.declared)
-        if admitted is not None and self.householders == 1:
-            # Its pieces' conv rounds as their prefill's does, by its own shapes; its rows' as a decode's.
-            ported = kernel_routed(*(admitted.apart(x)[1] for x in (rows, keys, values, g, beta)),
-                                   **self.declared)
+        ported = False
+        if self.householders == 1:
+            rows, keys, values = (self._split_heads(part, width) for part, width in
+                                  zip(jnp.split(mixed, [key_dim, 2 * key_dim], axis=-1), widths, strict=True))
+            ported = S > 1 and kernel_routed(rows, keys, values, g, beta, **self.declared)
+            if admitted is not None:
+                # Its pieces' conv rounds as their prefill's does, by its own shapes; its rows' as a decode's.
+                ported = kernel_routed(*(admitted.apart(x)[1] for x in (rows, keys, values, g, beta)),
+                                       **self.declared)
 
         gate = z.reshape(B, S, -1, self.head_v_dim)
         # The chunked op forms the gates from their pre-activations and, where the layer has made its
