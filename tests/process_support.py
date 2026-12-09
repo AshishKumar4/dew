@@ -563,27 +563,30 @@ def forked(command: Sequence[str], environment: Mapping[str, str]) -> Forked | N
         for ended in sorted(idle, key=lambda each: each.used)[:max(len(_SERVERS) - SERVERS, 0)]:
             _SERVERS.remove(ended)
             ended.close()
+    process: Forked | None = None
+    reason = "did not import"
     try:
         process = server.fork(command, cold(environment))
+        reason = (server.ready or {}).get("refused") or reason
     except OSError as error:
-        process, reason = None, str(error)
-    else:
-        reason = None if process is not None else (server.ready or {}).get("refused") or "did not import"
-    # A server that refused, failed or never readied holds no seat: retired while still claimed, so no other
-    # caller takes it as it readies, its environment's workers then starting fresh.
-    retired = None
-    with _SEATS:
-        if process is None:
-            if served not in _REFUSED:
-                _REFUSED.append(served)
-            if server in _SERVERS:
-                _SERVERS.remove(server)
-                retired = server
-        server.claimed = False
-    if process is None:
-        said = "".join(drained(server.process).lines)
+        reason = str(error)
+    finally:
+        # A server that refused, failed, never readied or was interrupted readying holds no seat: retired
+        # while still claimed, so no other caller takes it as it readies; else released. An interruption goes
+        # on.
+        retired = None
+        with _SEATS:
+            if process is None:
+                if served not in _REFUSED:
+                    _REFUSED.append(served)
+                if server in _SERVERS:
+                    _SERVERS.remove(server)
+                    retired = server
+            server.claimed = False
         if retired is not None:
             retired.close()
+    if process is None:
+        said = "".join(drained(server.process).lines)
         warnings.warn(f"a worker starts fresh, its fork server refused: {reason}\n{said}", ForkRefused,
                       stacklevel=2)
     return process

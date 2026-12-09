@@ -386,6 +386,9 @@ _watching = threading.Condition()
 _watcher: list[threading.Thread] = []
 _stopped = threading.Event()
 """Set as the program ends, before jax's clients close (`stop_at_exit`): the watcher reads no more."""
+WATCH_READ_MS = 100
+"""How long the watcher's read of one rank's word waits (`_watch`): each read ends within it, so an exit,
+which waits up to five seconds for the watcher, finds it out of jaxlib after at most one."""
 
 
 @contextlib.contextmanager
@@ -423,8 +426,9 @@ def _stop_watching() -> None:
 
 def _watch() -> None:
     """Warn of each wait past its next mark (`_watched`), sleeping until the soonest mark, until the program
-    ends (`_stopped`). A wait is warned of only where it still waits once its ranks are read, and only of the
-    ranks that stated nothing; a read that fails says nothing of its wait, and the watcher goes on."""
+    ends (`_stopped`), which it reads before each read of a rank's word, each bounded (`WATCH_READ_MS`). A
+    wait is warned of only where it still waits once its ranks are read, and only of the ranks whose word it
+    did not find; the watcher goes on whatever a read meets."""
     while True:
         with _watching:
             if _stopped.is_set():
@@ -440,12 +444,14 @@ def _watch() -> None:
                 _watching.wait(None if soonest is None else max(soonest - now, 0.0))
                 continue
         for thread, wait in due:
-            try:
-                listed = _client().key_value_dir_get(wait.directory)
-            except jax.errors.JaxRuntimeError:
-                continue
-            stated = {entry.rsplit("/", 1)[-1] for entry, _ in listed}
-            silent = [rank for rank in range(jax.process_count()) if str(rank) not in stated]
+            silent = []
+            for rank in range(jax.process_count()):
+                if _stopped.is_set():
+                    return
+                try:
+                    _client().blocking_key_value_get(f"{wait.directory}/{rank}", WATCH_READ_MS)
+                except jax.errors.JaxRuntimeError:  # its word not there within the read, or the service gone
+                    silent.append(rank)
             with _watching:
                 # An agreement that completed while it was read (its directory then deleted) says nothing.
                 live = _waiting.get(thread) is wait and not _stopped.is_set()
