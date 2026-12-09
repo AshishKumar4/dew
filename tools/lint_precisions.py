@@ -10,7 +10,7 @@ traced from, their precisions among them, and is its generator's to read.
 from __future__ import annotations
 
 import ast
-from collections.abc import Iterator, Sequence
+from collections.abc import Iterable, Iterator, Mapping, Sequence
 
 from tools import lint_scopes as scopes
 
@@ -24,7 +24,9 @@ NAMED_OUTRIGHT = ("a precision named outright; take the run's (dew.nn.precision.
 
 
 def precisions(relative: str, package: str, tree: ast.Module,
-               parent: Sequence[str]) -> Iterator[tuple[int, int, str]]:
+               parent: Sequence[str],
+               scoped: Iterable[tuple[ast.AST, Mapping[str, str]]] | None = None
+               ) -> Iterator[tuple[int, int, str]]:
     """SLOP034's findings in the module at `relative` of `package`'s checkout, parsed as `tree`, each name
     read in its own scope (`lint_scopes.scoped`, `parent` the package for relative imports): each one's
     line, column and message."""
@@ -33,7 +35,7 @@ def precisions(relative: str, package: str, tree: ast.Module,
     if (not relative.startswith(prefix) or relative.removeprefix(prefix) in POLICY
             or docstring.startswith(GENERATED)):
         return
-    for node, table in scopes.scoped(tree.body, {}, parent):
+    for node, table in (scopes.scoped(tree.body, {}, parent) if scoped is None else scoped):
         if isinstance(node, ast.Attribute) and node.attr == "HIGHEST":
             named = scopes.resolved(node.value, table)
             if named.startswith("jax.") and named.endswith(".Precision"):

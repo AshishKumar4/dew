@@ -20,7 +20,8 @@ import ast
 import itertools
 import re
 import sys
-from collections.abc import Iterator, Sequence, Set
+from collections.abc import Iterator, Mapping, Sequence, Set
+from dataclasses import dataclass
 from typing import Protocol, TypeGuard
 
 from tools import lint_scopes as scopes, lint_texts as texts
@@ -35,6 +36,14 @@ class Parsed(Protocol):
     relative: str
     tree: ast.Module
     package: str
+
+
+@dataclass(frozen=True)
+class _Analysis:
+    """One shared lexical scope walk and lookup table passed across `RULES` by `check`."""
+
+    scoped: Sequence[tuple[ast.AST, Mapping[str, str]]]
+    tables: Mapping[int, Mapping[str, str]]
 
 
 SEAMS = ("subprocess", "socket", "urllib", "request", "http", "download", "hub", "hf_hub",
@@ -111,12 +120,14 @@ def _spied(node: ast.Call, table: dict[str, str]) -> str:
         owner, table) else ""
 
 
-def mocks(module: Parsed, parent: Sequence[str]) -> Iterator[Found]:
+def mocks(module: Parsed, parent: Sequence[str], *,
+          _analysis: _Analysis | None = None) -> Iterator[Found]:
     """SLOP008: a first-party module, or a table or registry it holds, replaced
     instead of a seam taken; or a private attribute of an object the test made spied on or replaced
     (`_spied`), whose calls, counts or traces are the code under test's internals (banned assertion 3:
     observe the public outcome instead: transfers, reuse, release, results)."""
-    for node, table in scopes.scoped(module.tree.body, {}, parent):
+    walked = scopes.scoped(module.tree.body, {}, parent) if _analysis is None else _analysis.scoped
+    for node, table in walked:
         if not isinstance(node, ast.Call) or not node.args:
             continue
         if spied := _spied(node, dict(table)):
@@ -316,13 +327,14 @@ def _worded(node: ast.AST, caught: Set[str], raised: Set[str]) -> TypeGuard[ast.
             and bool(node.args) and spelled(node.args[0]))
 
 
-def wording(module: Parsed, parent: Sequence[str]) -> Iterator[Found]:
+def wording(module: Parsed, parent: Sequence[str], *,
+            _analysis: _Analysis | None = None) -> Iterator[Found]:
     """SLOP011: a test that checks wording or source text instead of behaviour: an error's or a
     warning's text matched, a sentence looked for in captured output, in a caught error's text or
     in a process's output, source text read, or an assertion on production source or a program's IR
     text (`lint_texts.texts`). A name is read through the imports of its own scope, so
     `pytest.raises` imported under another name is `pytest.raises`."""
-    named = list(scopes.scoped(module.tree.body, {}, parent))
+    named = list(scopes.scoped(module.tree.body, {}, parent)) if _analysis is None else _analysis.scoped
     raises = {id(node) for node, table in named
               if isinstance(node, ast.Call) and scopes.resolved(node.func, table) == "pytest.raises"}
     for function in ast.walk(module.tree):
@@ -340,10 +352,10 @@ def wording(module: Parsed, parent: Sequence[str]) -> Iterator[Found]:
                     yield (node.lineno, node.col_offset + 1, "SLOP011",
                            "freezes a rendering's spacing; assert its words, numbers and column "
                            "ends")
-    tables = {id(node): table for node, table in named}
+    mapped = {id(node): table for node, table in named} if _analysis is None else _analysis.tables
     for function in ast.walk(module.tree):
         if isinstance(function, ast.FunctionDef | ast.AsyncFunctionDef):
-            for node in texts.texts(function, tables, module.package):
+            for node in texts.texts(function, mapped, module.package):
                 yield (node.lineno, node.col_offset + 1, "SLOP011",
                        "asserts on production source or a program's IR text; test what the code does, "
                        "reading a program's structure as objects")
@@ -395,12 +407,14 @@ def _fails_only(test: ast.expr, table: dict[str, str]) -> bool:
     return status(test)
 
 
-def statuses(module: Parsed, parent: Sequence[str]) -> Iterator[Found]:
+def statuses(module: Parsed, parent: Sequence[str], *,
+             _analysis: _Analysis | None = None) -> Iterator[Found]:
     """SLOP029: a test whose every assertion is that a process failed, read from its exit status alone
     (`_fails_only`), which a crash passes as well as the refusal it is after (banned assertion 7): assert
     the structured state the refusal reports or leaves (its verdict, its records, the files it never
     wrote) as well."""
-    named = {id(node): table for node, table in scopes.scoped(module.tree.body, {}, parent)}
+    named = ({id(node): table for node, table in scopes.scoped(module.tree.body, {}, parent)}
+             if _analysis is None else _analysis.tables)
     for function in ast.walk(module.tree):
         defined = isinstance(function, ast.FunctionDef | ast.AsyncFunctionDef)
         if not (defined and function.name.startswith("test")):
@@ -412,9 +426,11 @@ def statuses(module: Parsed, parent: Sequence[str]) -> Iterator[Found]:
                    "assert the state the refusal reports or leaves")
 
 
-def skips(module: Parsed, parent: Sequence[str]) -> Iterator[Found]:
+def skips(module: Parsed, parent: Sequence[str], *,
+          _analysis: _Analysis | None = None) -> Iterator[Found]:
     """SLOP015: a test that skips when its own package fails to import."""
-    for node, table in scopes.scoped(module.tree.body, {}, parent):
+    walked = scopes.scoped(module.tree.body, {}, parent) if _analysis is None else _analysis.scoped
+    for node, table in walked:
         if not (isinstance(node, ast.Call) and scopes.resolved(node.func, table) == "pytest.importorskip"):
             continue
         named = [*node.args[:1], *(keyword.value for keyword in node.keywords if keyword.arg == "modname")]
@@ -464,12 +480,13 @@ def _chosen(side: ast.expr, at: tuple[int, int], bindings: list[tuple[tuple[int,
     return side.attr if last and last[-1] else ""
 
 
-def pinned_choices(module: Parsed, parent: Sequence[str]) -> Iterator[Found]:
+def pinned_choices(module: Parsed, parent: Sequence[str], *,
+                   _analysis: _Analysis | None = None) -> Iterator[Found]:
     """SLOP033: an assertion comparing a derived config's stages, consumers or block size (`DERIVED_FIELDS`,
     `block_*`) with a number literal beside it in the comparison: the config a call `DERIVERS` names, or a
     name the test's function last bound to one before the assertion (a later binding to anything else, the
     test's own config, frees it)."""
-    del parent
+    del parent, _analysis
 
     def number(node: ast.expr) -> bool:
         return isinstance(node, ast.Constant) and type(node.value) in (int, float)
@@ -491,3 +508,14 @@ def pinned_choices(module: Parsed, parent: Sequence[str]) -> Iterator[Found]:
 
 RULES = (mocks, wording, skips, statuses, pinned_choices)
 """The rules, in lint_slop's order."""
+
+
+def check(module: Parsed, parent: Sequence[str], *,
+          scoped: Sequence[tuple[ast.AST, Mapping[str, str]]] | None = None,
+          tables: Mapping[int, Mapping[str, str]] | None = None) -> Iterator[Found]:
+    """Every assertion rule in `RULES`, sharing one scope walk when `scoped`/`tables` are supplied."""
+    walked = list(scopes.scoped(module.tree.body, {}, parent)) if scoped is None else scoped
+    mapped = {id(node): table for node, table in walked} if tables is None else tables
+    shared = _Analysis(walked, mapped)
+    for rule in RULES:
+        yield from rule(module, parent, _analysis=shared)

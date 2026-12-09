@@ -773,7 +773,9 @@ def comparisons(tree: ast.Module, tables: Mapping[int, Mapping[str, str]], calls
                     yield node, f"a tolerance, `{named[0].id}`"
 
 
-def read(path: Path, tree: ast.Module, parent: Sequence[str], calls: Callable[[ast.Module], Calls]
+def read(path: Path, tree: ast.Module, parent: Sequence[str], calls: Callable[[ast.Module], Calls], *,
+         tables: Mapping[int, Mapping[str, str]] | None = None,
+         calls_index: Calls | None = None
          ) -> Iterator[tuple[ast.expr | ast.stmt, str]]:
     """SLOP020's comparisons in the module at `path`, parsed as `tree` (`comparisons`), its imports read
     from its own package `parent` and its calls resolved by the reader `calls` builds of a tree
@@ -782,7 +784,8 @@ def read(path: Path, tree: ast.Module, parent: Sequence[str], calls: Callable[[a
     that file's own reading proves it (`_support_functions`), as the same function defined in the test
     would be."""
     held = tuple(parent)
-    tables = {id(node): table for node, table in scopes.scoped(tree.body, {}, list(held))}
+    mapped = ({id(node): table for node, table in scopes.scoped(tree.body, {}, list(held))}
+              if tables is None else tables)
 
     def imported(called: str) -> Imported | None:
         source, _, name = called.rpartition(".")
@@ -791,7 +794,7 @@ def read(path: Path, tree: ast.Module, parent: Sequence[str], calls: Callable[[a
             return None
         return _support_functions(beside, held, beside.stat().st_mtime_ns, calls).get(name)
 
-    return comparisons(tree, tables, calls(tree), imported)
+    return comparisons(tree, mapped, calls(tree) if calls_index is None else calls_index, imported)
 
 
 @functools.cache
