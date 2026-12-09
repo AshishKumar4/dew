@@ -9,6 +9,7 @@ on:
       - .python-version
       - pyproject.toml
       - tools/armada/fixtures.epoch
+      - .github/workflows/train-gha.yml
   workflow_dispatch:
     inputs:
       ref:
@@ -57,6 +58,11 @@ run-name: "train-gha ${{ inputs.mode || 'warm-cache' }} ${{ inputs.nonce || gith
 permissions:
   contents: read
 
+env:
+  # Always use uv-managed CPython builds so tools/armada/install.sh compiles writable stdlib
+  # bytecode instead of picking root-owned system /usr/lib/python3.14 on ubuntu-latest.
+  UV_PYTHON_PREFERENCE: only-managed
+
 jobs:
   # Trusted main-only cache warmer: candidate workflow_dispatch jobs stay strictly restore-only so
   # unlanded or red candidate runs can never write to main-scoped GitHub Actions caches.
@@ -78,10 +84,12 @@ jobs:
       - id: restore-uv
         uses: actions/cache/restore@v4
         with:
-          path: ~/.cache/uv
-          key: uv-cpu-${{ runner.os }}-${{ hashFiles('uv.lock', 'locks/cpu.txt', '.python-version') }}
+          path: |
+            ${{ env.UV_CACHE_DIR }}
+            ~/.local/share/uv/python
+          key: uv-cpu-v2-${{ runner.os }}-${{ hashFiles('uv.lock', 'locks/cpu.txt', '.python-version') }}
           restore-keys: |
-            uv-cpu-${{ runner.os }}-
+            uv-cpu-v2-${{ runner.os }}-
       - id: restore-fixtures
         uses: actions/cache/restore@v4
         with:
@@ -97,8 +105,10 @@ jobs:
       - uses: actions/cache/save@v4
         if: steps.restore-uv.outputs.cache-hit != 'true'
         with:
-          path: ~/.cache/uv
-          key: uv-cpu-${{ runner.os }}-${{ hashFiles('uv.lock', 'locks/cpu.txt', '.python-version') }}
+          path: |
+            ${{ env.UV_CACHE_DIR }}
+            ~/.local/share/uv/python
+          key: uv-cpu-v2-${{ runner.os }}-${{ hashFiles('uv.lock', 'locks/cpu.txt', '.python-version') }}
       - uses: actions/cache/save@v4
         if: steps.restore-fixtures.outputs.cache-hit != 'true'
         with:
@@ -208,10 +218,12 @@ jobs:
           enable-cache: false
       - uses: actions/cache/restore@v4
         with:
-          path: ~/.cache/uv
-          key: uv-cpu-${{ runner.os }}-${{ hashFiles('uv.lock', 'locks/cpu.txt', '.python-version') }}
+          path: |
+            ${{ env.UV_CACHE_DIR }}
+            ~/.local/share/uv/python
+          key: uv-cpu-v2-${{ runner.os }}-${{ hashFiles('uv.lock', 'locks/cpu.txt', '.python-version') }}
           restore-keys: |
-            uv-cpu-${{ runner.os }}-
+            uv-cpu-v2-${{ runner.os }}-
       - uses: actions/cache/restore@v4
         if: matrix.shard.fixtures
         with:
@@ -402,10 +414,12 @@ jobs:
           enable-cache: false
       - uses: actions/cache/restore@v4
         with:
-          path: ~/.cache/uv
-          key: uv-cpu-${{ runner.os }}-${{ hashFiles('uv.lock', 'locks/cpu.txt', '.python-version') }}
+          path: |
+            ${{ env.UV_CACHE_DIR }}
+            ~/.local/share/uv/python
+          key: uv-cpu-v2-${{ runner.os }}-${{ hashFiles('uv.lock', 'locks/cpu.txt', '.python-version') }}
           restore-keys: |
-            uv-cpu-${{ runner.os }}-
+            uv-cpu-v2-${{ runner.os }}-
       - name: Run package gate and build receipt
         env:
           INPUT_SHA: ${{ inputs.sha }}
@@ -556,10 +570,12 @@ jobs:
           enable-cache: false
       - uses: actions/cache/restore@v4
         with:
-          path: ~/.cache/uv
-          key: uv-cpu-${{ runner.os }}-${{ hashFiles('uv.lock', 'locks/cpu.txt', '.python-version') }}
+          path: |
+            ${{ env.UV_CACHE_DIR }}
+            ~/.local/share/uv/python
+          key: uv-cpu-v2-${{ runner.os }}-${{ hashFiles('uv.lock', 'locks/cpu.txt', '.python-version') }}
           restore-keys: |
-            uv-cpu-${{ runner.os }}-
+            uv-cpu-v2-${{ runner.os }}-
       - uses: actions/cache/restore@v4
         with:
           path: tests/fixtures/fetched

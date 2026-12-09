@@ -1,6 +1,6 @@
-"""The laws of every form a shipped declaration's derivation emits at a GPU's kernel tiles, certified
-(`algebra_laws`, docs/design/algebra.md §6.9). The mainloops' tile search spaces for an A100, an H100 and
-an RTX PRO 6000 (sm80, sm90, sm120) lie in `ROWS`, `KEYS` and `WIDTHS`. Over them each declaration's forms
+"""The laws of every form a shipped declaration's derivation emits at a device's kernel tiles, certified
+(`algebra_laws`, docs/design/algebra.md §6.9). The mainloops' tile search spaces on each device whose issuers
+name families of their own (`DEVICES`) lie in `ROWS`, `KEYS` and `WIDTHS`. Over them each declaration's forms
 take a few distinct structures (`laws.skeletons`: extraction is priced, so a tile's extents can choose
 another form), and each is certified at a small tile of the same structure (`witness`), proven over the
 reals. A witness keeps every axis past one and its extents equal and unequal as the kernel tile's are, so a
@@ -22,37 +22,34 @@ import pytest
 from map_judge import sharded
 
 from dew.algebra import SATURATION, derive, walks
-from dew.nn.kernels import recurrence_algebra
+from dew.nn.kernels import decode_attention, recurrence_algebra
 from dew.nn.kernels.templates import (
     attention as template,
     attention_algebra,
     attention_backward_algebra,
+    attention_mosaic_derivation,
     attention_mosaic_program,
     attention_triton,
-    bundles,
 )
 
-ROWS, KEYS, WIDTHS = (16, 32, 64, 128), (16, 32, 64, 128, 192, 256), (16, 32, 64, 128, 256)
+ROWS, KEYS = (16, 32, 48, 64, 128, 256), (16, 32, 64, 96, 128, 160, 192, 224, 256)
+WIDTHS = (16, 32, 64, 128, 256)
 """A kernel tile's extents: its queries, its keys (the walked axis) and its head widths, each mainloop's
 (`test_every_mainloop_s_tiles_lie_in_the_kernel_extents`)."""
 
-GPUS = ("sm80", "sm90", "sm120")
+DEVICES = ("sm80", "sm90", "sm100", "sm120", "v5e", "v6e")
+"""The devices whose issuers name the Mosaic mainloop's families (`targets.architecture`): an A100's mma.sync
+(an sm86's and an sm89's alike), an H100's wgmma (and its fed mma.sync), a B200's tcgen05 rows and chunks (a
+B300's alike), an RTX PRO 6000's mma.sync, and a TPU core's MXU."""
 DTYPES = (jnp.bfloat16, jnp.float16, jnp.float32)
 
 
 def test_every_mainloop_s_tiles_lie_in_the_kernel_extents():
-    """No derivation emits a tile outside `ROWS`, `KEYS` and `WIDTHS`: the Pallas-Triton mainloop's extents,
-    and on every family of each GPU (`bundles.layouts`) the Mosaic mainloop's rows (its unit, `_derived`)
-    and walked extents (`attention_mosaic_program.extents`), at every head width's staging (a power of two,
-    `template.power_of_two`, in the Mosaic mainloop's whole swizzled rows)."""
-    assert set(attention_triton.EXTENTS) <= set(ROWS) & set(KEYS), attention_triton.EXTENTS
-    for name, dtype in itertools.product(GPUS, DTYPES):
-        for family in bundles.layouts(name, dtype):
-            extents = attention_mosaic_program.extents(family, dtype, max(KEYS))
-            assert extents[-1] in ROWS and set(extents) <= set(KEYS), (name, family.name, extents)
-            widths = {attention_mosaic_program._width(width, family, dtype) for width in range(1, 257)}
-            assert widths <= set(WIDTHS), (name, family.name, widths)
-    assert {template.power_of_two(width) for width in range(1, 257)} <= set(WIDTHS)
+    """No mainloop emits a forward tile outside `ROWS`, `KEYS` and `WIDTHS` (`emitted`'s, at every dtype)."""
+    for dtype in DTYPES:
+        outside = [tile for tile in emitted(dtype)
+                   if tile[0] not in ROWS or tile[1] not in KEYS or tile[2] not in WIDTHS]
+        assert not outside, (jnp.dtype(dtype).name, outside)
 
 
 def _forward(base2: bool, keys_first: bool, dtype, factor: float | None = None):
@@ -183,18 +180,62 @@ def _certify_every_structure(declaration, shapes, tiles, walked: tuple[int, ...]
 
 @functools.cache
 def emitted(dtype) -> tuple[tuple[int, int, int], ...]:
-    """The forward's tiles a mainloop emits at `dtype`: the Pallas-Triton mainloop's (its extents along its
-    queries and keys, each head width's power of two) and on every family of each GPU the Mosaic mainloop's
-    (its rows, its walked extents, each head width's staging), each within the kernel extents
-    (`test_every_mainloop_s_tiles_lie_in_the_kernel_extents`)."""
+    """The forward's tiles a mainloop emits at `dtype`, each `(rows, keys, width)` its declaration's forms
+    walk: the Pallas-Triton mainloop's (its extents along its queries and keys, the plain-JAX mainloop's
+    `BLOCK` among them, each head width's power of two), the Mosaic mainloop's on each of `DEVICES`
+    (`mosaic_tiles`) and the decode loop's (`decode_tiles`)."""
     widths = {template.power_of_two(width) for width in range(1, 257)}
     found = set(itertools.product(attention_triton.EXTENTS, attention_triton.EXTENTS, widths))
-    for name in GPUS:
-        for family in bundles.layouts(name, dtype):
-            extents = attention_mosaic_program.extents(family, dtype, max(KEYS))
-            staged = {attention_mosaic_program._width(width, family, dtype) for width in range(1, 257)}
-            found |= set(itertools.product((extents[-1],), extents, staged))
-    return tuple(sorted(found))
+    for name in DEVICES:
+        found |= mosaic_tiles(name, dtype)
+    return tuple(sorted(found | decode_tiles(dtype)))
+
+
+def mosaic_tiles(name: str, dtype) -> set[tuple[int, int, int]]:
+    """The Mosaic forward mainloop's tiles on device `name` at `dtype`: on each family its launch takes
+    (`attention_mosaic_program.layouts` of a launch's rows, every issuer's group), a consumer's query block
+    (each consumer walks its own; their count multiplies the launch's rows alone): the family's unit (its
+    least extent), the issuer's rows a decode step's few rows pad to (`few_rows`), twice the unit where a
+    register-budgeted family widens its tile, every extent where registers bound none (a TPU core's), the
+    issuer's rows where a family places its products on a role (tcgen05's rows); its walked keys
+    (`walked_extents`, a parted fp32 head's too); each head width's staging (`_width`) and its column-split
+    launches' shares of it (`_column_blocks_of`)."""
+    program = attention_mosaic_program
+    found: set[tuple[int, int, int]] = set()
+    for family in program.layouts(name, dtype, rows=1):
+        extents = program.extents(family, dtype, max(KEYS))
+        unit = extents[-1]
+        rows = {unit, *(each for each in range(family.rows, family.role_rows, family.rows)
+                        if family.specialized(each, family.role_rows) != family)}
+        if (family.budgets_registers and (family.shared_consumers == 1 or family.operands_in_registers)
+                and 2 * unit in program.extents(family, dtype, 2 * unit)):
+            rows.add(2 * unit)
+        if not family.budgets_registers:
+            rows |= set(extents)
+        if family.places_on_role:
+            rows.add(family.rows)
+        parts = (1, 2) if jnp.dtype(dtype) == jnp.float32 else (1,)
+        keys = {each for part in parts
+                for each in program.walked_extents(family, dtype, max(KEYS), parts=part)}
+        staged = {program._width(width, family, dtype) for width in range(1, 257)}
+        # A column-split launch's value tiles (wgmma's, tcgen05's), each a share of its staged width.
+        staged |= {each for width in range(1, 257)
+                   for each in attention_mosaic_derivation._column_blocks_of(family, dtype, width) if each}
+        found |= set(itertools.product(rows, keys, staged))
+    return found
+
+
+def decode_tiles(dtype) -> set[tuple[int, int, int]]:
+    """The decode loop's tiles at `dtype` (`decode_attention.step_keys`): its packed queries, each power of
+    two head width from 16, and a step's keys: a compensated walk's one chain where it compensates, else
+    any whole `BLOCK`s up to those a step's bytes hold (the most that divide its cache)."""
+    tiles = set()
+    for width in {template.power_of_two(width) for width in range(16, 257)}:
+        most = decode_attention.step_keys(dtype, width)
+        steps = ((most,) if attention_algebra.compensates(dtype)
+                 else range(decode_attention.BLOCK, most + 1, decode_attention.BLOCK))
+        tiles |= {(decode_attention.QUERIES, keys, width) for keys in steps}
+    return tiles
 
 
 FORWARD_CASES = tuple(itertools.product((False, True), (False, True), FACTORS, DTYPES))
@@ -223,13 +264,13 @@ def _certified_in_shards(label: str, cases: tuple, units: int, certify) -> None:
     sharded(label, certified, units)
 
 
-@pytest.mark.shards(units=60, per_task=6)
+@pytest.mark.shards(units=60, per_task=3)
 def test_every_structure_of_the_forward_is_certified():
     """The forward's softmax walk (`attention_algebra.declaration`), in either base, queries or keys first,
     over its formed logits or its raw products and each regime of their factor, at every dtype, each case a
     unit: its structures over the kernel tiles found once, each certified at every walked extent (`WALKED`),
-    two declarations' three dtypes a map task, which proves each one's shared laws once and pays a task's
-    start (its imports, the code's digest) once for six units."""
+    one declaration's three dtypes a map task, which proves its shared laws once (every device's tiles, the
+    decode loop's among them, a task's most of its seconds)."""
     def certify(base2, keys_first, factor, dtype):
         _certify_every_structure(*_forward(base2, keys_first, dtype, factor), emitted(dtype))
 
