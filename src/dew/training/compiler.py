@@ -91,6 +91,7 @@ from dew.training.planning import (
     Planned,
     PlanRefused,
     Probe,
+    Room,
     Rung,
     Trials,
     guided_compile,
@@ -227,9 +228,9 @@ class Building:
             released([self.trials.state.compute])
             self.trials.state, self.before = self.before, None
 
-    def fits(self, planned: Planned) -> tuple[bool, int | None]:
+    def fits(self, planned: Planned) -> Room:
         """Whether `planned` fits the devices, its narrow copies built where it reads any, every program it
-        runs (`Planned.fits`), and the headroom of the last it checked."""
+        runs, and each's headroom (`Planned.fits`)."""
         candidate, mesh, state = planned.candidate, self.stepping.settings.device_mesh, self.trials.state
         if not candidate.copies:
             self.charged = (candidate.held, candidate.built)
@@ -255,15 +256,15 @@ class Building:
         try:
             outcome, refused = agreed_count("a fresh step's narrow copies", built, lambda held: held is None)
             if refused or outcome is None:
-                return False, None
+                return Room(False, None)
             copies, charge, payload = outcome
             # Their bytes, which the allocators now hold: no longer beside the step, nor among the bytes its
             # arguments build in place.
             self.charged = (candidate.held - charge, candidate.built - payload)
-            fit, headroom = planned.fits(mesh, *self.charged)
-            if fit:
+            room = planned.fits(mesh, *self.charged)
+            if room.fit:
                 self.before, self.trials.state = state, dataclasses.replace(state, compute=copies)
-            return fit, headroom
+            return room
         finally:
             if not made or self.trials.state.compute is not made[-1]:
                 released(made)
@@ -1016,7 +1017,9 @@ class StepCompiler[L, E]:
                         and trials is not None and trials.owned and trials.state.compute is None)
         judging = Building(stepping, trials) if planned_here and trials is not None else None
         held = None if judging is None else held
-        fit, headroom = (False, None) if judging is None or held is None else judging.fits(held.planned)
+        room = Room(False, None) if judging is None or held is None else judging.fits(held.planned)
+        # The step's headroom placed against the search's unplaced reading of the step, never of its commit.
+        fit, headroom = room.fit, room.headroom
         probes, own = ([], 0) if held is None else held.probes()
         before = probes[own]["headroom"] if probes else None
         if judging is not None and fit:
@@ -1057,11 +1060,14 @@ class StepCompiler[L, E]:
             # Its admitted terms the placed judgement's too (`memory.admission`), beside them as it placed.
             admitted = None if stats is None else list(admission(stats, held_out, built))
             beside = None if admitted is None else admitted[1]
-            probes = [*probes[:own], {**probes[own], "headroom": headroom, "beside": beside,
+            # Its commit apart's headroom placed beside it, rewritten with it (row 15740).
+            committed = {} if room.commit is None else {"commit": room.commit}
+            probes = [*probes[:own], {**probes[own], "headroom": headroom, **committed, "beside": beside,
                                       "admitted": admitted}, *probes[own + 1:]]
             memory = memory_record(planned.executable, local_devices(mesh), held_out, fits=True)
             compiled = dataclasses.replace(
-                compiled, plan={**plan, "probes": probes, "placed": {"headroom": headroom, "held": held_out}},
+                compiled, plan={**plan, "probes": probes,
+                                "placed": {"headroom": headroom, **committed, "held": held_out}},
                 memory=memory)
         else:
             # Where the devices, the state placed, hold no block for it, the plan's search runs here, on them.
