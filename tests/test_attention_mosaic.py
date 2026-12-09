@@ -690,6 +690,7 @@ def test_fast_fused_backward_prescales_ordinary_queries_before_launch():
     from reference_error import equations
 
     spans = template.spans(4096, 4096, 1, causal=True)
+    derived_by_width: dict[int, attention_mosaic.BackwardTiles] = {}
     for width, scale, expect_inner_bf16_mul, expected_name in (
             (256, None, False, "attention_dkv_shared"),
             (128, None, False, "attention_dkv_fused"),
@@ -700,16 +701,20 @@ def test_fast_fused_backward_prescales_ordinary_queries_before_launch():
         idx = jax.ShapeDtypeStruct((1, 16, 4096), jnp.int32)
         split = template.Split(jax.ShapeDtypeStruct((1, 16, 4096, width), jnp.float32), row, row, row)
         with generation.assumed("sm90"):
-            if width == 256:
+            if width not in derived_by_width:
                 op, ba = attention_mosaic.bind_backward(
                     q, k, k, spans, None, q, residuals=(row, row, idx, split), scale=scale, natural=False,
                     accurate=False)
                 derived = op.derived(ba, generation.gpu_target())
-                assert derived is not None and derived.shared_keys and derived.family == "wgmma", derived
-            jaxpr = jax.make_jaxpr(
-                lambda q, k, v, do, r, s=scale: attention_mosaic.backward(
-                    q, k, v, spans, None, do, residuals=r, scale=s, accurate=False))(
-                q, k, k, q, (row, row, idx, split)).jaxpr
+                assert derived is not None, (width, scale)
+                if width == 256:
+                    assert derived.shared_keys and derived.family == "wgmma", derived
+                derived_by_width[width] = derived
+            with _pinned(backward=derived_by_width[width]):
+                jaxpr = jax.make_jaxpr(
+                    lambda q, k, v, do, r, s=scale: attention_mosaic.backward(
+                        q, k, v, spans, None, do, residuals=r, scale=s, accurate=False))(
+                    q, k, k, q, (row, row, idx, split)).jaxpr
         kernels = [eqn for eqn in equations(jaxpr)
                    if eqn.primitive.name in ("pallas_call", "core_map", "mpmd_map")]
         names = [kernel.params.get("name", "") for kernel in kernels]
@@ -828,9 +833,8 @@ def test_one_slot_sm80_fused_backward_refills_streams_before_dq_adds():
                     assert last_copy < first_add, (tiles, sub)
                     checked += 1
             assert checked > 0, tiles
-    for tiles in configs:
-        _check_backward("causal", (1, 128, 2, 2), form=None, config=tiles, interpret=True, width=256,
-                        value_width=256, target=sm80)
+    _check_backward_each("causal", (1, 128, 2, 2), [(sm80, tiles) for tiles in configs], interpret=True,
+                         width=256, value_width=256)
     _check_backward("causal", (1, 128, 2, 2), form=None, config=configs[0], interpret=True, width=128,
                     value_width=128, dtype=jnp.float16, target=sm80)
 
