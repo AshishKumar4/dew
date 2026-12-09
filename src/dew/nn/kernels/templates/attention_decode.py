@@ -418,7 +418,7 @@ def merge_launch_for(query, value, spans: KeySpans, hooks: Hooks | None, config:
         family = attention_mosaic.bundle_of(config, staged, target=target)
         width = attention_mosaic._width(value.shape[-1], family, staged)
     padded = jax.ShapeDtypeStruct((batch, slices, rows, heads, width), jnp.float32)
-    stacked = jax.ShapeDtypeStruct((2, batch, heads, slices, rows), jnp.float32)
+    stacked = jax.ShapeDtypeStruct((batch, 2, heads, slices, rows), jnp.float32)
     output, out_heads = (NO_HOOK, None) if finished is None else finished
     spec = merge_spec(query, spans, hooks, scale=scale)
     return merged.merge_launch(spec, padded, stacked, queries=queries, width=value.shape[-1], initial=initial,
@@ -587,7 +587,7 @@ def _planned_step(query: jax.Array, key: jax.Array, value: jax.Array, spans: Key
             # One slice's outputs `[B, Q, KV, Dv]` and rows `[B, KV, Q]`, a slice axis of one.
             assert not isinstance(walked_out, attention_mosaic.SplitOutput)
             out, maximum, total = walked_out[:3]
-            padded, stacked = out[:, None], jnp.stack([maximum[:, :, None], total[:, :, None]])
+            padded, stacked = out[:, None], jnp.stack([maximum[:, :, None], total[:, :, None]], axis=1)
         else:
             # The slices where the launch wrote them, padded, any output hook fused into the merge's store.
             assert isinstance(walked_out, attention_mosaic.SplitOutput)
@@ -599,7 +599,7 @@ def _planned_step(query: jax.Array, key: jax.Array, value: jax.Array, spans: Key
                                           out_dtype=query.dtype, out_heads=heads, initial=initial,
                                           output=hooks.output)
         if branch == "state":
-            state = algebra.merged_state(spec, padded, stacked[0], stacked[1], initial)
+            state = algebra.merged_state(spec, padded, stacked[:, 0], stacked[:, 1], initial)
         else:
             state = merged.merged_split(spec, padded, stacked, queries=queries, width=width, initial=initial)
         # An unfinished step's state unpacked from `[B, T·G, KV]` to `[B, H, T]` / `[B, H, T, Dv]`.

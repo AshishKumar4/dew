@@ -74,15 +74,15 @@ def _value(padded, stacked, *extra, units: windows.Units, queries: int, width: i
            output_mod: Callable | None = None, output_kinds: tuple[Kind, ...] = (),
            merge: str | None = None, normalized: bool = False, massless: bool = False):
     """The law's merge of a split walk's padded slices (`padded` `[B, S, R, H, Dv]` and `stacked`
-    `[2, B, H, S, R]` trimmed to `queries` rows and `width` columns), optional raw `Initial` state, and
+    `[B, 2, H, S, R]` trimmed to `queries` rows and `width` columns), optional raw `Initial` state, and
     optional fused `output_mod`/`output_params`, delegated directly to `algebra.merged_state`, a row of no
     mass NaN where the call reads it so (`massless`, `algebra.merged_massless`). When `out_dtype` and
     `out_heads` are given, finishes, ungroups, applies `output_mod` with its parameters as a
     launch keeps them (`kept_dtype`, `template.padded_call`'s), and casts to `[B, T, out_heads, width]`."""
     init_args, out_args = merged_mosaic.split_extra(extra, output_kinds)
     initial = Initial(*init_args, normalized=normalized) if init_args else None
-    state = algebra.merged_state(units, padded[:, :, :queries, :, :width], stacked[0, ..., :queries],
-                                 stacked[1, ..., :queries], initial=initial, raw_scale=raw_scale)
+    state = algebra.merged_state(units, padded[:, :, :queries, :, :width], stacked[:, 0, ..., :queries],
+                                 stacked[:, 1, ..., :queries], initial=initial, raw_scale=raw_scale)
     if massless:
         state = algebra.merged_massless(state)
     if out_dtype is None:
@@ -127,7 +127,7 @@ mlir.register_lowering(merged_padded_p, mlir.lower_fun(_value, multiple_results=
 
 def _batched(args, dims, **params):
     """A batch of splits merged as one launch (`merged_padded_p` again, kept for a GPU's lowering): the
-    batch folded into the splits' leading rows, `padded`'s `[N B, ...]`, `stacked`'s `[2, N B, ...]`, any
+    batch folded into the splits' leading rows, `padded`'s `[N B, ...]`, `stacked`'s `[N B, 2, ...]`, any
     initial state's `[N B, ...]` and any output hook parameters, an operand the batch does not map (JAX's
     `not_mapped`) broadcast or kept shared along it; each result unfolded."""
     padded, stacked, *extra = args
@@ -161,7 +161,7 @@ def _batched(args, dims, **params):
                 moved = jnp.broadcast_to(moved, (size, batch, *moved.shape[2:]))
             folded_extra.append(moved.reshape(size * batch, *moved.shape[2:]))
     folded = merged_padded_p.bind(padded.reshape(size * batch, *padded.shape[2:]),
-                                  jnp.moveaxis(stacked, 0, 1).reshape(2, size * batch, *stacked.shape[3:]),
+                                  stacked.reshape(size * batch, *stacked.shape[2:]),
                                   *folded_extra, **params)
     return tuple(merge.reshape(size, batch, *merge.shape[1:]) for merge in folded), (0,) * len(folded)
 
@@ -201,7 +201,7 @@ def merge_launch(spec: algebra.Forward, padded, stacked, *, queries: int, width:
                  initial: Initial | None = None, out_dtype: DTypeLike | None = None,
                  out_heads: int | None = None, output: Hook = NO_HOOK) -> MergeLaunch:
     """A split walk's merge's launch (`MergeLaunch`) of its slices `padded` `[B, S, R, H, Dv]` and their
-    maxima and denominators `stacked` `[2, B, H, S, R]` (arrays or their types), with an optional raw
+    maxima and denominators `stacked` `[B, 2, H, S, R]` (arrays or their types), with an optional raw
     `Initial` state, finished to `out_dtype` over `out_heads` through `output` where they are given: a
     finished row of no mass NaN before `output` reads it where the call, from no initial state, reads it so
     (`algebra.Forward.massless_nan`, `algebra.merged_massless`). A merge to a state keeps such a
@@ -236,7 +236,7 @@ def _launch_merge(launch: MergeLaunch, padded: jax.Array, stacked: jax.Array,
 def merged_padded(spec: algebra.Forward, padded: jax.Array, stacked: jax.Array, *, queries: int,
                   width: int, initial: Initial | None = None) -> algebra.Partial:
     """A split walk's slices as its launch wrote them, padded (`padded` `[B, S, R, H, Dv]`, its maxima and
-    denominators stacked `[2, B, H, S, R]`), merged with an optional raw `Initial` state (`[B, H, Q]` and
+    denominators stacked `[B, 2, H, S, R]`), merged with an optional raw `Initial` state (`[B, H, Q]` and
     `[B, H, Q, Dv]`, normalized inside the launch) into one finished state of their first `queries`
     rows and `width` columns (`merge_launch`)."""
     launch = merge_launch(spec, padded, stacked, queries=queries, width=width, initial=initial)
@@ -466,7 +466,7 @@ def _launch_for_block(units: windows.Units, padded: jax.ShapeDtypeStruct, stacke
         # if the touched slices, inputs and outputs fit the part's L2 together. This assumes locality,
         # not guaranteed hits. No measured rate or insufficient capacity: keep all passes at DRAM.
         values = _sector_bytes(padded.shape, (batch, slices, queries, heads, cols), padded_item)
-        stats = _sector_bytes(stacked.shape, (2, batch, heads, slices, queries), stacked_item)
+        stats = _sector_bytes(stacked.shape, (batch, 2, heads, slices, queries), stacked_item)
         other = whole(rows * width * out_item, SECTOR)
         if out_dtype is None:
             other += 2 * whole(rows * stacked_item, SECTOR)
@@ -866,8 +866,8 @@ def _launch(padded, stacked, *extra, units: windows.Units, queries: int, width: 
 
     rows = (batch, queries, heads)
     in_specs = [pl.BlockSpec((None, tile, None, 1, block), lambda b, q, h, c: (b, 0, q, h, c)),
-                pl.BlockSpec((None, None, 1, tile, None), lambda b, q, h, c: (0, b, h, 0, q)),
-                pl.BlockSpec((None, None, 1, tile, None), lambda b, q, h, c: (1, b, h, 0, q))]
+                pl.BlockSpec((None, None, 1, tile, None), lambda b, q, h, c: (b, 0, h, 0, q)),
+                pl.BlockSpec((None, None, 1, tile, None), lambda b, q, h, c: (b, 1, h, 0, q))]
     if has_initial:
         init_row = pl.BlockSpec((None, 1, None), lambda b, q, h, c: (b, h, q))
         in_specs.extend([init_row, init_row,

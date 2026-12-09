@@ -1068,7 +1068,8 @@ def _primitives(jaxpr: jax_core.Jaxpr) -> set[jax_core.Primitive]:
 def _columns(array: jax.Array, unit: int) -> jax.Array:
     """`array` with its last axis padded to whole rows of `unit` entries, as the family's swizzled tiles hold
     them (`Family.column_unit`)."""
-    return jnp.pad(array, ((0, 0),) * (array.ndim - 1) + ((0, -array.shape[-1] % unit),))
+    extra = -array.shape[-1] % unit
+    return array if not extra else jnp.pad(array, ((0, 0),) * (array.ndim - 1) + ((0, extra),))
 
 
 class _Hooked(NamedTuple):

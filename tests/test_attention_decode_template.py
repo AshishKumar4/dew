@@ -593,3 +593,70 @@ def test_softcap_and_windowed_decode_compile_spill_free(generation_name, cases):
     with generation.assumed(generation_name):
         found = compile_mosaic_kernels(built, generation_name)
     assert not (failed := mosaic_failures(found)), "\n".join(failed)
+
+
+@COMPILES_ON_CPU
+def test_decode_skips_query_pad_and_stats_transpose_with_exact_parity():
+    """Single-position decode loads unpadded `[B, KV, G, D]` queries via `Family.pads_loaded` and hands
+    batch-major `[B, 2, KV, S, R]` stats directly to `merged_padded`: matches `template.reference`
+    interpreted and compiles spill-free across sm80/sm90/sm100/sm120 with no query `pad` and no stats
+    `transpose` between the split walk and merge."""
+    from fla_gdn_support import KernelCase
+    from jax.core import ShapedArray
+    from kernel_compile import compile_mosaic_kernels, mosaic_failures, runs
+
+    from dew.nn import programs
+
+    b, h, kv, keys, d = 2, 16, 4, 256, 64
+    lengths = jnp.asarray([193, 256], jnp.int32)
+    spans = template.spans(1, keys, b, lengths=lengths)
+
+    def ours_interp(q, k, v):
+        with generation.assumed("sm80"):
+            return attention_decode.attend(q, k, v, spans, interpret=True)
+
+    assert_as_exact(jax.jit(ours_interp), jax.jit(lambda q, k, v: template.reference(q, k, v, spans)),
+                    functools.partial(_normals, (b, 1, h, d), (b, keys, kv, d), jnp.bfloat16),
+                    "unpadded short-query decode", seeds=SEEDS)
+
+    q_s = jax.ShapeDtypeStruct((8, 1, 32, 128), jnp.bfloat16)
+    k_s = jax.ShapeDtypeStruct((8, 4096, 8, 128), jnp.bfloat16)
+    lengths_s = jax.ShapeDtypeStruct((8,), jnp.int32)
+
+    def call(q_, k_, v_, lens_):
+        return attention_decode.attend(q_, k_, v_, template.spans(1, 4096, 8, lengths=lens_), interpret=False)
+
+    def trace_evidence(traced):
+        eqns = list(programs.equations(traced.jaxpr.jaxpr))
+        split_q_shapes = [
+            tuple(eq.invars[0].aval.shape) for eq in eqns
+            if eq.primitive.name == "mpmd_map"
+            and str(eq.params.get("name", "")).startswith("attention_forward")
+            and isinstance(eq.invars[0].aval, ShapedArray)]
+        merge_s_shapes = [
+            tuple(eq.invars[1].aval.shape) for eq in eqns
+            if eq.primitive is merged.merged_padded_p and isinstance(eq.invars[1].aval, ShapedArray)]
+        pads = [tuple(eq.outvars[0].aval.shape) for eq in eqns
+                if eq.primitive is jax.lax.pad_p and isinstance(eq.outvars[0].aval, ShapedArray)
+                and eq.outvars[0].aval.dtype == jnp.bfloat16]
+        # No transpose producing the 5D stacked stats tensor fed into `merged_padded`.
+        stat_transposes = [
+            tuple(eq.outvars[0].aval.shape) for eq in eqns
+            if eq.primitive is jax.lax.transpose_p and isinstance(eq.outvars[0].aval, ShapedArray)
+            and len(eq.outvars[0].aval.shape) == 5]
+        return split_q_shapes, merge_s_shapes, pads, stat_transposes
+
+    for gen in ("sm80", "sm90", "sm100", "sm120"):
+        case = KernelCase(f"decode-zero-glue-{gen}", lambda: (call, (q_s, k_s, k_s, lengths_s)),
+                          trace_evidence=trace_evidence)
+        with generation.assumed(gen):
+            found = compile_mosaic_kernels([case], gen)
+        assert not (failed := mosaic_failures(found)), (gen, "\n".join(failed))
+        for run in runs(found):
+            split_q_shapes, merge_s_shapes, pads, stat_transposes = run["trace_evidence"]
+            assert split_q_shapes and all(shape == (8, 8, 4, 128) for shape in split_q_shapes), (
+                gen, split_q_shapes)
+            assert merge_s_shapes and all(shape[:3] == (8, 2, 8) for shape in merge_s_shapes), (
+                gen, merge_s_shapes)
+            assert not pads, (gen, pads)
+            assert not stat_transposes, (gen, stat_transposes)

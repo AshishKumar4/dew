@@ -1880,3 +1880,67 @@ def test_causal_gpu_launches_order_tiles_slowest_and_heads_fastest():
                     else:
                         assert names == ("heads", "batch", tile_name) and grid[:2] == (heads, batch), (
                             label, width, accurate, grid, names)
+
+
+def test_causal_backward_tiles_heads_to_fit_l2_and_matches_reference():
+    """Causal backward GPU launches tile `(batch, heads)` into L2-fitting `("groups", tile, "local_heads")`
+    groups when all heads' streamed Q/dO/dQ (or K/V) exceed `GpuTarget.l2_bytes`, keeping GQA siblings
+    together for `q_tiles`, and match `template.reference` under interpreted execution when grouped."""
+    import dataclasses
+
+    from reference_error import equations
+
+    from dew.nn.kernels import targets
+
+    def grids_of(jaxpr) -> list[tuple[tuple[int, ...], tuple[str, ...]]]:
+        return [(tuple(mesh.grid), tuple(mesh.grid_names))
+                for eqn in equations(jaxpr) if eqn.primitive.name == "mpmd_map"
+                for mesh in eqn.params.get("meshes", ())
+                if getattr(mesh, "grid", None) is not None and len(mesh.grid) == 3]
+
+    batch, tokens, heads, kv_heads = 2, 8192, 32, 8
+    spans = template.spans(tokens, tokens, batch, causal=True)
+    for target_name, width, expect_k_local in (("sm80", 128, {4, 8}), ("sm80", 256, {2, 4}),
+                                               ("sm120", 128, {8, 16}), ("sm120", 256, {4, 8})):
+        q = jax.ShapeDtypeStruct((batch, tokens, heads, width), jnp.bfloat16)
+        k = jax.ShapeDtypeStruct((batch, tokens, kv_heads, width), jnp.bfloat16)
+        row = jax.ShapeDtypeStruct((batch, heads, tokens), jnp.float32)
+        idx = jax.ShapeDtypeStruct((batch, heads, tokens), jnp.int32)
+        split = template.Split(jax.ShapeDtypeStruct((batch, heads, tokens, width), jnp.float32),
+                               row, row, row)
+        with generation.assumed(target_name):
+            bwd_jaxpr = jax.make_jaxpr(
+                lambda q, k, v, do, r: attention_mosaic.backward(
+                    q, k, v, spans, None, do, residuals=r, accurate=False))(
+                q, k, k, q, (row, row, idx, split)).jaxpr
+        grids = grids_of(bwd_jaxpr)
+        k_grids = [(grid, names) for grid, names in grids if "k_tiles" in names]
+        assert k_grids, (target_name, width, grids)
+        for grid, names in k_grids:
+            assert names == ("groups", "k_tiles", "local_heads"), (target_name, width, grid, names)
+            assert grid[0] * grid[2] == batch * heads and grid[2] in expect_k_local, (
+                target_name, width, grid, names)
+        for grid, names in [(g, n) for g, n in grids if "q_tiles" in n]:
+            if target_name == "sm80":
+                assert names == ("groups", "q_tiles", "local_heads") and grid[2] % (heads // kv_heads) == 0
+            else:
+                assert names == ("q_tiles", "batch", "heads")
+
+    # Interpreted check-1 parity when `(groups, k_tiles/q_tiles, local_heads)` grouping is active.
+    b, s, h, kv, d = 2, 128, 4, 2, 64
+    small_l2 = dataclasses.replace(targets.TARGETS["sm80"], l2_bytes=200_000)
+    q_s = jax.ShapeDtypeStruct((b, s, h, d), jnp.bfloat16)
+    k_s = jax.ShapeDtypeStruct((b, s, kv, d), jnp.bfloat16)
+    sp = template.spans(s, s, b, causal=True)
+    res_s = jax.tree.map(lambda a: jax.ShapeDtypeStruct(a.shape, a.dtype), _residuals(q_s.shape))
+    for fused in (False, True):
+        pin = attention_mosaic.BackwardTiles(block_q=64, block_k=64, stages=2, consumers=1,
+                                             fused=fused, family="mma.sync")
+        with generation.assumed(small_l2), _pinned(backward=pin):
+            traced_grids = grids_of(jax.make_jaxpr(
+                lambda q, k, v, do, r: attention_mosaic.backward(
+                    q, k, v, sp, None, do, residuals=r, accurate=False, interpret=True))(
+                q_s, k_s, k_s, q_s, res_s).jaxpr)
+            assert any(names[0] == "groups" for _, names in traced_grids), (fused, traced_grids)
+        _check_backward("causal", (b, s, h, kv), form=None, config=pin, interpret=True, width=d,
+                        value_width=d, target=small_l2)

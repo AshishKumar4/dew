@@ -110,8 +110,8 @@ def _load_stats_regs(s_ref, b_i, q_i, h_i, st_i, *, chunk: int, tile_block: int,
     s_elem = mgpu_ir.MemRefType(s_ref.type).element_type
     s_strides, _ = mgpu_ir.MemRefType(s_ref.type).get_strides_and_offset()
     s_base = _gmem_ptr(s_ref)
-    m_row = _i64_offset((b_i, h_i, q_i), (s_strides[1], s_strides[2], s_strides[4]))
-    t_row = mgpu_arith.addi(m_row, mgpu_utils.c(s_strides[0], i64))
+    m_row = _i64_offset((b_i, h_i, q_i), (s_strides[0], s_strides[2], s_strides[4]))
+    t_row = mgpu_arith.addi(m_row, mgpu_utils.c(s_strides[1], i64))
     s_zero = mgpu_arith.constant(s_elem, 0.0)
     s_vec = mgpu_ir.VectorType.get((1,), s_elem)
     m_regs = np.empty(p_mgpu.registers_shape((chunk, tile_block)), dtype=object)

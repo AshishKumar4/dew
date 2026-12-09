@@ -143,9 +143,9 @@ def test_a_padded_merges_derivatives_are_the_laws(taken):
         # width) and maxima at `scale`, totals drawn positive, their directions and a cotangent.
         padded, maxima, totals = normal_draw([7124, seed], (1, 2, 3, 1, 12), (1, 1, 2, 3), (1, 1, 2, 3),
                                              scale=scale)
-        direction = normal_draw([7125, seed], (1, 2, 3, 1, 12), (2, 1, 1, 2, 3), scale=scale)
+        direction = normal_draw([7125, seed], (1, 2, 3, 1, 12), (1, 2, 1, 2, 3), scale=scale)
         (cotangent,) = normal_draw([7126, seed], (1, 2, 1, 8))
-        return (padded, jnp.stack([maxima, jnp.abs(totals)])), direction, cotangent
+        return (padded, jnp.stack([maxima, jnp.abs(totals)], axis=1)), direction, cotangent
 
     def merge(padded, stacked):
         return merged.merged_padded(spec, padded, stacked, queries=2, width=8).acc

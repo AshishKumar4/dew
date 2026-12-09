@@ -133,7 +133,8 @@ def _output_shape(batch, rows_out, heads, columns, *, heads_first: bool, heads_f
 
 def _out_types(query, value, value_width: int | None, out_dtype, *, parts: int, splits: int, peaks: bool,
                training: bool, finishes: bool, certified: int = 0, flags: bool = False,
-               in_place: bool = False, heads_first: bool = False, heads_flat: bool = False) -> tuple:
+               in_place: bool = False, heads_first: bool = False, heads_flat: bool = False,
+               queries_padded: int | None = None, query_heads_first: bool = False) -> tuple:
     """`_launch`'s outputs' types, each stated as its operands' axes (`outputs.Output`): the query's batch
     rows (an fp32 call's `parts` stacked along them), queries and heads, and the value's columns, or a block's
     `value_width` where the launch walks one: a peak walk's maxima and anchor keys (`_peak_consumer`); a
@@ -144,7 +145,10 @@ def _out_types(query, value, value_width: int | None, out_dtype, *, parts: int, 
     if in_place:
         return ()
     batch = outputs.axis(query, 0) // parts if parts > 1 else outputs.axis(query, 0)
-    queries, heads = outputs.axis(query, 1), outputs.axis(query, 2)
+    queries_axis, heads_axis = (2, 1) if query_heads_first else (1, 2)
+    queries = (queries_padded if queries_padded is not None and queries_padded != query.shape[queries_axis]
+               else outputs.axis(query, queries_axis))
+    heads = outputs.axis(query, heads_axis)
     columns = outputs.axis(value, -1) if value_width is None else value_width
     rows_out = queries * splits
     # Its rows' maxima, which the fold's guard reads; a plain launch that `flags` its rows states their
@@ -260,11 +264,20 @@ def turn_barriers(family: mosaic.Family, tiles: Tiles, *, deferred: bool, interp
     return family.turn_barriers(tiles.consumers, named=deferred and not interpret)
 
 
+def _short_query_swizzle(family: mosaic.Family, rows: int, width: int, dtype) -> int:
+    """Explicit swizzle for a short-query stage (`_unpadded_query`, `_forward_allocations`):
+    `query_swizzle(family)` when stated, else `swizzling.copied_swizzle` so `gathered.load_padded` reads
+    a non-zero swizzle directly from the staged ref."""
+    swizzle = query_swizzle(family)
+    return swizzling.copied_swizzle((rows, width), dtype) if swizzle is None else swizzle
+
+
 def _forward_allocations(family: mosaic.Family, tiles: Tiles, width: int, value_width: int, dtype,
                          residuals: bool, stages: int, *, peaks: bool = False, out_dtype=None,
                          page: int | None = None, certified: bool = False, codes=None, parts: int = 1,
                          interpret: bool = False, params: tuple = (), in_key: bool = False,
-                         decides: bool = False, deferred: bool = False) -> tuple[list, dict, list]:
+                         decides: bool = False, deferred: bool = False,
+                         short_query: bool = False) -> tuple[list, dict, list]:
     """The forward program's allocations as `Family.scoped` takes them, in `_launch`'s order, and those it
     scopes after its walks (`after_walks`): its consumers' query stages and their rows' status; each one's
     output stage where the value is not as wide as the query and as narrow, `out_dtype`, the query's by
@@ -283,7 +296,9 @@ def _forward_allocations(family: mosaic.Family, tiles: Tiles, width: int, value_
     (`score_streams`: a tile's every consumer's rows of a key tile, a key vector's tile), staged plain, a
     step's block one copy, read where the keys' pages are not (no table gathers them)."""
     consumers, block_q, block_k = tiles.consumers, tiles.block_q, tiles.block_k
-    scoped = [family.staged_memory((consumers, parts * block_q, width), dtype, query_swizzle(family)),
+    q_swizzle = (_short_query_swizzle(family, parts * block_q, width, dtype) if short_query
+                 else query_swizzle(family))
+    scoped = [family.staged_memory((consumers, parts * block_q, width), dtype, q_swizzle),
               *family.vector_stage((consumers, block_q), jnp.float32)]
     # The output's stage (a training walk's split sums', fp32), which no walk reads: after the walks on a
     # family that scopes them apart, in their slots (`stages_after_walks`).
@@ -591,7 +606,7 @@ def _inference_walk(query: jax.Array, key: jax.Array, value: jax.Array, spans: K
     family = bundle_of(tiles, query.dtype)
     call, spec, (raw, k, v), (spans_of, hooked), taken, hooks = _prepared(
         query, key, value, spans, hooks, scale=scale, natural=natural, tiles=tiles, family=family,
-        table=table, subtracted=subtracted, scales=scales, scaled=scaled)
+        table=table, subtracted=subtracted, scales=scales, scaled=scaled, allow_unpadded_query=parts == 1)
     # A paged call's table, its rows' pages whole blocks of the call's, and its pools' page (`_launch`'s
     # `table`).
     paged = (None if call.table is None or call.page is None
@@ -692,11 +707,12 @@ def _plain_launches(walk: _InferenceWalk, q: jax.Array, form: algebra.Forward, a
     planned = (walk.products if (walk.products is not None and walk.family.places_on_role
                                  and form.natural == spec.natural)
                else (None,) * len(blocks))
+    padded_q = whole(max(q.shape[1], 1), at.query_multiple)
     # Anchor the in-place status buffer to the launch's operands (`launches.filled`) so a nested trace
     # (`derivatives.marked` under `lax.scan`) creates and freezes its ref inside that trace and HloCSE never
     # shares one buffer across launches.
     status_ref = (jax.new_ref(launches.filled(
-        (q.shape[0] // parts, 3 if stated and len(blocks) == 1 else 1, q.shape[2], q.shape[1] * splits),
+        (q.shape[0] // parts, 3 if stated and len(blocks) == 1 else 1, q.shape[2], padded_q * splits),
         jnp.float32, q, k, v, *(() if active is None else (active,))))
         if into is not None and flags is None and form.reaches else None)
     launched = [mosaic_launch._launch(q, k, v if into is not None and first is not None else values, at_spans,
@@ -744,7 +760,7 @@ def _plain_launches(walk: _InferenceWalk, q: jax.Array, form: algebra.Forward, a
 
 class SplitOutput(NamedTuple):
     """A split inference launch's outputs as its launch wrote them, padded (`_walked_outputs`):
-    its slices' outputs `[B, S, Qp, H, Dvp]` and stacked maxima and denominators `[2, B, H, S, Qp]`,
+    its slices' outputs `[B, S, Qp, H, Dvp]` and stacked maxima and denominators `[B, 2, H, S, Qp]`,
     which `merged.merged_split` merges where they lie."""
 
     padded: jax.Array
@@ -757,14 +773,13 @@ def _walked_outputs(walked: tuple, *, queries: int, heads: int, width: int, rows
     call's `queries` and value `width`: the output, and with `rows` its finished maxima and denominators, an
     anchor key of none and the output as the split sums. A split launch's are its slices along the query
     axis (`_launch`'s `splits`) as its launch wrote them, padded: `[B, S, Qp, H, Dvp]`, and its maxima and
-    denominators stacked, `[2, B, H, S, Qp]`, each slice's its own, which its caller merges where they lie
+    denominators stacked, `[B, 2, H, S, Qp]`, each slice's its own, which its caller merges where they lie
     (`merged.merged_split`)."""
     out, *rows_of = walked
     out = head_unlayout(family, out, heads)
     if splits > 1:
-        stacked = jnp.swapaxes(rows_of[0], 0, 1)
         return SplitOutput(out.reshape(out.shape[0], splits, -1, *out.shape[2:]),
-                           stacked.reshape(*stacked.shape[:3], splits, -1))
+                           rows_of[0].reshape(*rows_of[0].shape[:3], splits, -1))
     out = out[:, :queries, :, :width]
     if not rows:
         return out
@@ -923,10 +938,35 @@ def _training_walk(query: jax.Array, key: jax.Array, value: jax.Array, spans: Ke
     return spec, launch, finished, select
 
 
+def _unpadded_query(query: jax.Array, hooks: Hooks, plan: _WalkPlan, family: mosaic.Family,
+                    unit: int) -> bool:
+    """Whether a single-block short-query inference call can load `query` unpadded into its swizzled
+    shared-memory stage via `Family.pads_loaded` zero-fill, avoiding XLA query-padding glue."""
+    if hooks.query.fn is not None or hooks.drop is not None or hooks.initial is not None:
+        return False
+    width = query.shape[3]
+    if not (0 < query.shape[1] < plan.padded_q and width == head_width(width) and width % unit == 0):
+        return False
+    geometry = plan.geometry
+    configs = (geometry, geometry.relaunch) if plan.spec.reaches else (geometry,)
+    for config in configs:
+        if config.consumers != 1 or config.block_q != plan.padded_q or config.narrow:
+            return False
+        at_family = family if config is geometry else bundle_of(config, query.dtype)
+        if not at_family.pads_loaded:
+            return False
+        swizzle = _short_query_swizzle(at_family, config.block_q, width, query.dtype)
+        if swizzle == swizzling.UNSWIZZLED or not swizzling.copy_tiles((config.block_q, width),
+                                                                       query.dtype, swizzle):
+            return False
+    return True
+
+
 def _prepared(query: jax.Array, key: jax.Array, value: jax.Array, spans: KeySpans, hooks: Hooks, *,
               scale: float, natural: bool, tiles: Tiles, family: mosaic.Family,
               table: jax.Array | None = None, subtracted: bool = False,
-              scales: tuple[jax.Array, jax.Array] | None = None, scaled: bool = True):
+              scales: tuple[jax.Array, jax.Array] | None = None, scaled: bool = True,
+              allow_unpadded_query: bool = False):
     """The mainloop's operands: queries padded to whole consumer groups, keys and values to whole key tiles of
     the forward and its rewalk (`Tiles.query_multiple` and `key_multiple`). Padding the keys to the query
     multiple copied 8192 keys and values just for a 192-row query group. Head widths fill whole swizzled rows
@@ -954,9 +994,11 @@ def _prepared(query: jax.Array, key: jax.Array, value: jax.Array, spans: KeySpan
     plan = _walk_plan(query, key, value, spans, hooks, scale=scale, natural=natural, tiles=tiles,
                       family=family, subtracted=subtracted, scales=scales, scaled=scaled)
     spec, taken, geometry = plan.spec, plan.taken, plan.geometry
+    pad_query = not (allow_unpadded_query and _unpadded_query(query, hooks, plan, family, unit))
     call = padding_for(family)(query, key, value, spans, hooks, geometry.key_multiple, table,
-                               by_position=True, query_block=geometry.query_multiple, widths=head_width)
-    if call.query.shape[1] > call.queries or call.per_span > 1:
+                               by_position=True, query_block=geometry.query_multiple, widths=head_width,
+                               pad_query=pad_query)
+    if plan.padded_q > call.queries or call.per_span > 1:
         spec = dataclasses.replace(spec, queries=call.queries)
     operands = tuple(_columns(array, unit) for array in (call.query, call.key, call.value))
     hooked = _hooked_of(hooks, call, unit)

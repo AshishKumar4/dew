@@ -1349,6 +1349,7 @@ class CpAsync(mosaic.Family[Pipeline, Streams, jax.Array]):
     fixes_up = True
 
     bounded_loads = False
+    pads_loaded = True
 
     # A step loading ahead of the one consumed leaves cp.async's latency unhidden: two steps 64 deep stalled
     # on barriers far more per issue than XLA's, and 32-deep steps three deep took dense products measured
@@ -1662,6 +1663,11 @@ class CpAsync(mosaic.Family[Pipeline, Streams, jax.Array]):
         if issued is not True:
             raise NotImplementedError(f"{self.name} loads no shared copy for its roles")
         for index, (view, ref, _) in enumerate(copies):
+            if len(ref.shape) == 2 and view.shape[0] < ref.shape[0]:
+                from dew.nn.kernels.templates import gathered  # it builds on the toolkit's rings
+
+                gathered.load_padded(view, ref)
+                continue
             follows = axes[index] if axes is not None else ('columns',)
             layout = self.lhs if len(ref.shape) > 1 else self.row if follows == ('rows',) else self.column
             ref[...] = plgpu.load(view, layout=layout, optimized=False)

@@ -1861,9 +1861,10 @@ class PaddedCall:
 def padded_call(query: jax.Array, key: jax.Array, value: jax.Array, spans: KeySpans, hooks: Hooks,
                 block: int, table: jax.Array | None = None, *, query_block: int | None = None,
                 by_position: bool = False, widths: Callable[[int], int] = power_of_two,
-                pad_score: Callable = padded_side) -> PaddedCall:
+                pad_score: Callable = padded_side, pad_query: bool = True) -> PaddedCall:
     """The operands shared by a mainloop's launches. Keys and values fill whole `block`s; queries fill
-    `query_block`s where given and the same blocks as the keys otherwise; score sides by `pad_score` (a
+    `query_block`s where given and the same blocks as the keys otherwise (unless `pad_query` is False, where
+    a single-block short-query launch zero-fills trailing rows on load); score sides by `pad_score` (a
     backend's layout). Head widths round up under `widths` (a TMA family's `head_width`), the spans an
     interval a query unless the caller's programs read them `by_position` (`KeySpans.per_span`). A paged
     call's (`table`, its page table) `key` and `value` are its pools `[KV, P, page, D]`, flattened, padded
@@ -1880,9 +1881,13 @@ def padded_call(query: jax.Array, key: jax.Array, value: jax.Array, spans: KeySp
         table = jnp.pad(table, ((0, 0), (0, whole(keys, block) // key.shape[2] - table.shape[1])))
 
     def pad(array, rows, columns):
+        if rows == array.shape[1] and columns == array.shape[3]:
+            return array
         return jnp.pad(array, ((0, 0), (0, rows - array.shape[1]), (0, 0), (0, columns - array.shape[3])))
 
     def pad_rows(array: jax.Array, rows: int) -> jax.Array:
+        if rows == array.shape[1]:
+            return array
         return jnp.pad(array, ((0, 0), (0, rows - array.shape[1]), *((0, 0),) * (array.ndim - 2)))
 
     def pad_ids(array: jax.Array | None, rows: int) -> jax.Array | None:
@@ -1890,7 +1895,8 @@ def padded_call(query: jax.Array, key: jax.Array, value: jax.Array, spans: KeySp
 
     def pool(array: jax.Array, columns: int) -> jax.Array:
         flat = array.reshape(array.shape[0], -1, array.shape[-1])
-        return jnp.pad(flat, ((0, 0), (0, 0), (0, columns - flat.shape[-1])))
+        return flat if columns == flat.shape[-1] else jnp.pad(flat, ((0, 0), (0, 0),
+                                                                     (0, columns - flat.shape[-1])))
 
     if table is not None:
         padded_key, padded_value = pool(key, padded_d), pool(value, padded_dv)
@@ -1903,7 +1909,8 @@ def padded_call(query: jax.Array, key: jax.Array, value: jax.Array, spans: KeySp
         spans = spans.per_query()
     start, end = ((spans.start, spans.end) if spans.per_span > 1
                   else (pad_rows(spans.start, padded_q), pad_rows(spans.end, padded_q)))
-    return PaddedCall(pad(query, padded_q, padded_d), padded_key, padded_value, start, end,
+    padded_query = pad(query, padded_q, padded_d) if pad_query else query
+    return PaddedCall(padded_query, padded_key, padded_value, start, end,
                    pad_ids(spans.query_ids, padded_q), pad_ids(spans.key_ids, padded_k),
                    tuple(pad_score(param, padded_q, padded_k, padded_dv) for param in hooks.score.sides),
                    tuple(padded_side(param, padded_q, padded_k, padded_dv, widened=False)
