@@ -932,6 +932,7 @@ def test_a_gathered_loop_reads_the_copies_of_its_matrices_its_caller_hands():
 
     def loss(params, copies):
         logits = model.apply({"params": params, GATHERED_COPY: copies}, ids)
+        assert isinstance(logits, jax.Array)
         return jnp.sum(logits.astype(jnp.float32) ** 2)
 
     def moved(step, *operands):

@@ -669,14 +669,7 @@ def run_loop(model, x, *, train: bool, decode: bool, passes=None, stop: RowStop 
     if loop is None and passes is not None:
         raise ValueError("a count of passes is given a model that loops none of its layers")
     if refining is not None:
-        refuse_refined(loop)
-        if decode or driven is not None or loop.blocks is not None or model.provides:
-            raise ValueError("a forward's refined query runs the one block's own passes, its layers reading "
-                             "no publication: not in decode, under driven passes, a loop of blocks or a "
-                             "decoder whose layers publish keys, values or selections")
-        if not model.is_initializing() and not model.is_mutable_collection(REFINEMENT):
-            raise ValueError("a forward's refined query sows its estimate into REFINEMENT, which the call "
-                             "opens none of (mutable=[REFINEMENT])")
+        _refuse_refining(model, decode=decode, driven=driven)
     if stop is not None:
         refuse_run_stop(model, stop, train=train, decode=decode, passes=passes)
     if loop is not None and loop.sampler != "fixed" and (passes is not None or stop is not None):
@@ -767,6 +760,19 @@ def run_loop(model, x, *, train: bool, decode: bool, passes=None, stop: RowStop 
     if not handing or at_block:
         return x
     return handed_on(x)
+
+
+def _refuse_refining(model, *, decode: bool, driven: Driven | None) -> None:
+    """Refuse a forward's refined query (`run_loop`'s `refining`) of a loop that answers none
+    (`answers_refined`), or outside a call of its one block's own passes that sows it."""
+    refuse_refined(model.loop)
+    if decode or driven is not None or model.loop.blocks is not None or model.provides:
+        raise ValueError("a forward's refined query runs the one block's own passes, its layers reading no "
+                         "publication: not in decode, under driven passes, a loop of blocks or a decoder "
+                         "whose layers publish keys, values or selections")
+    if not model.is_initializing() and not model.is_mutable_collection(REFINEMENT):
+        raise ValueError("a forward's refined query sows its estimate into REFINEMENT, which the call opens "
+                         "none of (mutable=[REFINEMENT])")
 
 
 def _run_blocks(model, x, *, train: bool, decode: bool, passes=None, **inputs):
@@ -1200,9 +1206,9 @@ class _Passes:
         its first offsets and `last` (`refined_point`), both cut from the gradient, under the parameters the
         passes read, every collection the block writes left as the passes left it (`refined`'s call writes
         none). Its sub-blocks' offsets, the estimate an objective regresses."""
-        anchor = jax.lax.stop_gradient(self.injected)
         reads = residual_reads(self.loop)
-        assert reads is not None and self.first_offsets is not None
+        assert reads is not None and self.first_offsets is not None and self.injected is not None
+        anchor = jax.lax.stop_gradient(self.injected)
         point = refined_point(self.first_offsets, last, token_times(self.refining, anchor.shape[:-1]))
         # The reads' weights at the times as `refined` forms them: one scalar's `[knots]`, a row's
         # `[B, 1, knots]`, a token's `[B, S, knots]`.
