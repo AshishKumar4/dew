@@ -54,7 +54,8 @@ from dew.nn.categorical import (
     label_logit,
     label_terms,
     rescaled,
-    segment_log_partition,
+    segment_partition,
+    supported_likelihoods,
     target_loss,
 )
 from dew.nn.derivative_kinds import Protected
@@ -1552,11 +1553,12 @@ def _over_supports(logits, ids, columns, targets):
     def row(logits, ids, columns, labels):
         real = columns >= 0
         segment = jnp.where(real, columns, width)
-        log_z, present = segment_log_partition(logits, segment, width)
+        _, _, present = segment_partition(logits, segment, width)
         match = real & (ids == labels)
         inside = jax.ops.segment_max(match.astype(jnp.int32), segment, num_segments=width + 1)[:width] > 0
-        target = jax.ops.segment_sum(jnp.where(match, logits, 0.0), segment, num_segments=width + 1)[:width]
-        filtered = jnp.where(present, jnp.where(inside, target - log_z, -jnp.inf), 0.0)
+        # As the sampler's own likelihood takes it, in value and derivative (row 16005).
+        likelihood = supported_likelihoods(logits, segment, match, width)
+        filtered = jnp.where(present, jnp.where(inside, likelihood, -jnp.inf), 0.0)
         return filtered, present
 
     return jax.vmap(row)(logits, ids, columns, labels)
