@@ -340,7 +340,7 @@ def test_a_preview_of_every_row_draws_through_its_evaluations_sampler():
     for logger in loggers:
         logger.addHandler(handler)
     try:
-        with jax.log_compiles(True), jax.set_mesh(mesh):
+        with jax.log_compiles(new_val=True), jax.set_mesh(mesh):
             objective.evaluate(variables, batch, step)
             objective.preview(variables, batch, step)
     finally:

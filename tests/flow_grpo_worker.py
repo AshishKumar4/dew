@@ -34,6 +34,22 @@ def reward_service():
     return reward, callback_rewards, callback_captions
 
 
+class Capture:
+    """The run's tracker: its scalars, and the rows of the previews it was handed."""
+
+    def __init__(self):
+        self.scalars = {}
+        self.preview_rows = 0
+
+    def log(self, scalars, step):
+        self.scalars.update(scalars)
+
+    def artifact(self, artifact, step):
+        if isinstance(artifact, RECORD_TYPES):
+            return
+        self.preview_rows += artifact.images.shape[0]
+
+
 def main() -> None:
     rank, processes = int(sys.argv[1]), int(sys.argv[2])
     coordinator, output = sys.argv[3], Path(sys.argv[4])
@@ -77,19 +93,6 @@ def main() -> None:
 
         def finalize(self, values):
             return values[0] / values[1]
-
-    class Capture:
-        def __init__(self):
-            self.scalars = {}
-            self.preview_rows = 0
-
-        def log(self, scalars, step):
-            self.scalars.update(scalars)
-
-        def artifact(self, artifact, step):
-            if isinstance(artifact, RECORD_TYPES):
-                return
-            self.preview_rows += artifact.images.shape[0]
 
     collected = []
 
