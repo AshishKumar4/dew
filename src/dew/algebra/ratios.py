@@ -84,6 +84,13 @@ class Ratio:
     """The derivative this form is of its site's ratio (`_ratio_jvp` counts it, a transpose keeps it): its
     first, a training step's forward tangent and its transpose, the one a plain evaluation's operations
     compute where one holds it (`_realized`, `_plain_tangent`)."""
+    owed: bool = False
+    """Its plain first derivative's products each rounded once, their coefficients' powers of two owed in
+    their exponents (`_owed`: `float_bits.owed_product`), a scale's site's (`templates.gemm.factored`'s):
+    a subnormal scale or product kept whatever the platform flushes, a power past the format's held exactly.
+    Distinct from `ieee_products` alone, whose plain first derivative is one einsum (`_contracted`), fast,
+    its coefficient on its first operand and its products the platform's (a subnormal product flushed where
+    the platform flushes, row 13703): a contraction's, whose products a matrix's sums take."""
 
 
 @dataclasses.dataclass(frozen=True)
@@ -449,7 +456,8 @@ def _realized(operands, form: Ratio) -> jax.Array | None:
     - of operands and one exponential (a decay's, `dew.algebra.scan`'s decayed sums): each term's product
       with the decay formed as a scaled value's and the terms summed landed once (`scan._decayed_core`), one
       product of a value and at most one factor in the plain formula's order, the decay applied first
-      (`scan._times_decayed_value`, a decayed value's first derivative's own; `_decayed`).
+      (`scan._times_decayed_value`, a decayed value's first derivative's own; `_decayed`); or
+    - owed (`Ratio.owed`): each term's product rounded once, its power of two owed (`_owed`).
     None elsewhere, every other order among them, and a coefficient the format holds as a subnormal or holds
     none past its largest (each a ratio's then: unlanded factors, never a float out of range where the whole
     is in it: a decay or a scale met before a direction past the range). Its operations are its own
@@ -461,13 +469,15 @@ def _realized(operands, form: Ratio) -> jax.Array | None:
     laid = [_laid_to(operand, rank) for operand in operands]
     dtype = operands[0].dtype
     limits = jnp.finfo(dtype)
-    if any(0 < abs(coefficient) < float(limits.tiny) or abs(coefficient) > float(limits.max)
-           for coefficient, _ in form.numerator):
+    if not form.owed and any(0 < abs(coefficient) < float(limits.tiny) or abs(coefficient) > float(limits.max)
+                             for coefficient, _ in form.numerator):
         return None
     kinds = {factor[0] for _, factors in form.numerator for factor in factors}
     domain = np.broadcast_shapes(*(operand.shape for operand in laid))
     summed = _summed(form)
-    if form.ieee_products and kinds == {"v"}:
+    if form.owed:
+        found = _owed(laid, form) if kinds == {"v"} else None
+    elif form.ieee_products and kinds == {"v"}:
         found = _contracted(laid, form, domain)
     elif not form.ieee_products and "e" in kinds and kinds <= {"v", "e", "s"} and form.units.scale == 1.0:
         found = _decayed(laid, form)
@@ -477,6 +487,38 @@ def _realized(operands, form: Ratio) -> jax.Array | None:
         return None
     return jnp.broadcast_to(found.astype(dtype), tuple(1 if place in summed else size
                                                          for place, size in enumerate(domain)))
+
+
+def _owed(laid: list, form: Ratio) -> jax.Array | None:
+    """`_realized`'s owed products (`Ratio.owed`): each term's one or two float32 operands' product times its
+    coefficient, a power of two, rounded once into float32 (`float_bits.owed_product`: a subnormal operand or
+    result kept on a platform that flushes, the power owed in the exponent however far past the format), its
+    sign the coefficient's, summed over its further axes it holds (a summed axis it holds none of counts it
+    once, `Ratio.over`'s account), then the terms summed in turn. None where a term's operands are other than
+    float32 or bfloat16 then float32, more than two, a coefficient no power of two, or a term's product
+    broadcast past its largest operand (a contraction's products, whose matrix of products `_contracted`'s
+    one einsum never forms)."""
+    from dew.nn.float_bits import owed_product
+
+    summed = set(_summed(form))
+    found = None
+    for coefficient, factors in form.numerator:
+        operands = [laid[index] for _, index in factors]
+        fraction, exponent = math.frexp(coefficient)
+        if abs(fraction) != 0.5 or not 1 <= len(operands) <= 2:
+            return None
+        shape = np.broadcast_shapes(*(operand.shape for operand in operands))
+        if math.prod(shape) > max(math.prod(operand.shape) for operand in operands):
+            return None
+        left, right = (operands if len(operands) == 2 else (operands[0], jnp.ones((), jnp.float32)))
+        if left.dtype not in (jnp.float32, jnp.bfloat16) or right.dtype != jnp.float32:
+            return None
+        product = owed_product(left, right, exponent - 1)
+        product = product if fraction > 0 else -product
+        held = tuple(place for place in summed if shape[place] != 1)
+        product = jnp.sum(product, axis=held, keepdims=True) if held else product
+        found = product if found is None else found + product
+    return found
 
 
 def _summed(form: Ratio) -> tuple[int, ...]:
