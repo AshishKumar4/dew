@@ -842,98 +842,22 @@ jobs:
         run: |
           set -euo pipefail
           python3 - <<'PY'
-          import hashlib, io, json, os, tarfile, zlib
+          import json, os, shutil
           from pathlib import Path
 
-          MAX_TASK_ARTIFACT_BYTES = 10 * 1024 * 1024
-          MAX_RECEIPT_ARTIFACT_BYTES = 100 * 1024 * 1024
-          MAX_SHARD_ARTIFACT_FILES = 2048
-          MAX_RECEIPT_ARTIFACT_FILES = 4096
           expected = [int(i) for i in json.loads(os.environ.get("EXPECTED_JSON") or "[]")]
           shards_dir = Path(os.environ["RUNNER_TEMP"]) / "shards"
+          out_dir = Path(os.environ["RUNNER_TEMP"]) / "receipt"
+          out_dir.mkdir(parents=True, exist_ok=True)
           tasks = {}
           if shards_dir.is_dir():
             for path in sorted(shards_dir.glob("*.json")):
               tasks.update(json.loads(path.read_text()))
-
-          out_dir = Path(os.environ["RUNNER_TEMP"]) / "receipt"
-          out_dir.mkdir(parents=True, exist_ok=True)
-          merged_tar_path = out_dir / "artifacts.tar.gz"
-          verified_by_task = {}
-          merged_any = False
-          merged_bytes = 0
-          merged_files = 0
-          if shards_dir.is_dir():
-            with tarfile.open(merged_tar_path, "w:gz") as merged_tar:
-              for tar_path in sorted(shards_dir.glob("shard-*-artifacts.tar.gz")):
-                if merged_files >= MAX_RECEIPT_ARTIFACT_FILES:
-                  break
-                try:
-                  with tarfile.open(tar_path, "r:gz") as src_tar:
-                    shard_seen = 0
-                    while (member := src_tar.next()) is not None:
-                      src_tar.members.clear()
-                      shard_seen += 1
-                      if shard_seen > MAX_SHARD_ARTIFACT_FILES or merged_files >= MAX_RECEIPT_ARTIFACT_FILES:
-                        break
-                      if not member.isfile():
-                        continue
-                      parts = Path(member.name).parts
-                      if len(parts) < 2 or not parts[0].startswith("task-") or ".." in parts or member.name.startswith("/"):
-                        continue
-                      idx_key = parts[0].removeprefix("task-")
-                      rel = "/".join(parts[1:])
-                      task_entry = tasks.get(idx_key)
-                      if not isinstance(task_entry, dict):
-                        continue
-                      art_files = task_entry.get("artifact_files")
-                      declared = art_files.get(rel) if isinstance(art_files, dict) else None
-                      if not isinstance(declared, dict):
-                        continue
-                      expected_size = declared.get("size")
-                      expected_sha = declared.get("sha256")
-                      if (
-                        not isinstance(expected_size, int)
-                        or isinstance(expected_size, bool)
-                        or expected_size < 0
-                        or expected_size > MAX_TASK_ARTIFACT_BYTES
-                        or merged_bytes + expected_size > MAX_RECEIPT_ARTIFACT_BYTES
-                        or not isinstance(expected_sha, str)
-                        or member.size != expected_size
-                      ):
-                        continue
-                      extracted = src_tar.extractfile(member)
-                      if extracted is None:
-                        continue
-                      raw = extracted.read(expected_size + 1)
-                      if len(raw) != expected_size or hashlib.sha256(raw).hexdigest() != expected_sha:
-                        continue
-                      task_kept = verified_by_task.setdefault(idx_key, {})
-                      if rel in task_kept:
-                        continue
-                      info = tarfile.TarInfo(name=f"task-{idx_key}/{rel}")
-                      info.size = len(raw)
-                      info.mode = 0o644
-                      merged_tar.addfile(info, io.BytesIO(raw))
-                      task_kept[rel] = {"size": len(raw), "sha256": expected_sha}
-                      merged_bytes += len(raw)
-                      merged_files += 1
-                      merged_any = True
-                except (OSError, tarfile.TarError, EOFError, zlib.error):
-                  continue
-          if not merged_any:
-            merged_tar_path.unlink(missing_ok=True)
-
-          # Report ONLY artifacts whose verified bytes are actually present in artifacts.tar.gz.
-          for idx_key, task_entry in tasks.items():
-            if isinstance(task_entry, dict):
-              orig_files = task_entry.get("artifact_files")
-              orig_keys = set(orig_files) if isinstance(orig_files, dict) else set()
-              kept = verified_by_task.get(idx_key, {})
-              complete = bool(task_entry.get("artifacts_complete", True)) and set(kept) == orig_keys
-              task_entry["artifact_files"] = kept
-              task_entry["artifacts"] = sorted(kept)
-              task_entry["artifacts_complete"] = complete
+            # Publish bounded per-shard artifact bundles unchanged; the receipt reader verifies
+            # member paths, checksums, and aggregate limits once at the grading boundary.
+            for bundle in sorted(shards_dir.glob("shard-*-artifacts.tar.gz")):
+              if bundle.is_file() and not bundle.is_symlink():
+                shutil.copy2(bundle, out_dir / bundle.name)
 
           missing = [i for i in expected if str(i) not in tasks]
           failed = [i for i in expected if str(i) in tasks and tasks[str(i)].get("exit") != 0]
