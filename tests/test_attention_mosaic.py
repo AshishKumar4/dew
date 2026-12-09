@@ -1664,7 +1664,8 @@ def test_a_mosaic_forward_emits_no_host_sync_cond_for_scaled_guard():
 def test_active_guarded_scaled_forward_matches_ordinary_and_extreme_values_interpreted():
     """Row 15740: the device-gated in-place scaled launch (including pointwise output hooks across column
     blocks) leaves ordinary (`may_scale == False`) outputs untouched and overwrites them cleanly when
-    `may_scale == True`, including when folded logits cross `FOLD_REACH` and trigger Pass 2."""
+    `may_scale == True`, including when folded logits cross `FOLD_REACH` and trigger Pass 2; a guarded launch
+    over column blocks walks them in one wave (`_Strided`) reading no host magnitudes."""
     for residuals, gated in (
             (template.Kept.NONE, False),
             (template.Kept.OUTPUT, False),
@@ -1690,18 +1691,6 @@ def test_active_guarded_scaled_forward_matches_ordinary_and_extreme_values_inter
             # when `may_scale == False` (also confirming `out.shape[-1] == width` at the whole-tile trace).
             unscaled = attention_mosaic.forward(q_ord, k_ord, v_ord, spans, fixed_hooks,
                                                 residuals=residuals, interpret=True, bounded=True)
-        if gated:
-            # Its in-place launches walk both column blocks in one launch of one wave (`_Strided`) and read
-            # their values' magnitudes from their slots: no host reduction over V.
-            with generation.assumed("sm90"), _pinned(tiles):
-                found = list(equations(jax.make_jaxpr(functools.partial(
-                    attention_mosaic.forward, spans=spans, hooks=hooks, residuals=residuals))(
-                    q_ord, k_ord, v_ord).jaxpr))
-            assert not [e for e in found if e.primitive.name == "reduce_max"
-                        and tuple(e.outvars[0].aval.shape) == (1, 2, keys)], found
-            guarded = [tuple(mesh.grid) for e in found if e.primitive.name == "mpmd_map"
-                       for mesh in e.params["meshes"] if "_scaled" in mesh.kernel_name]
-            assert guarded and all(len(grid) == 1 for grid in guarded), guarded
         ord_out = ordinary[0] if residuals is template.Kept.OUTPUT else ordinary
         uns_out = unscaled[0] if residuals is template.Kept.OUTPUT else unscaled
         np.testing.assert_array_equal(np.asarray(ord_out), np.asarray(uns_out))
@@ -1736,6 +1725,22 @@ def test_active_guarded_scaled_forward_matches_ordinary_and_extreme_values_inter
             np.testing.assert_array_equal(np.asarray(ext[2][:, 0]), np.asarray(direct_scaled[2][:, 0]))
             np.testing.assert_array_equal(np.asarray(ext[1][:, 0]), np.asarray(small[1][:, 0]))
             np.testing.assert_array_equal(np.asarray(ext[2][:, 0]), np.asarray(small[2][:, 0]))
+
+    # A 256-wide inference call on an A100 rewalks in place over two column blocks: each guarded launch
+    # (`_scaled_`, `_natural_`) walks both in one wave of at most a program a multiprocessor (`_Strided`) and
+    # reads its values' magnitudes from their slots, no host reduction over V.
+    wide = template.spans(256, 256, 2, causal=True)
+    q_s, k_s = (jax.ShapeDtypeStruct((2, 256, heads, 256), jnp.bfloat16) for heads in (8, 2))
+    with generation.assumed("sm80"):
+        processors = generation.gpu_target().multiprocessors
+        found = list(equations(jax.make_jaxpr(functools.partial(attention_mosaic.forward, spans=wide,
+                                                                natural=False))(q_s, k_s, k_s).jaxpr))
+    assert not [e for e in found if e.primitive.name == "reduce_max"
+                and tuple(e.outvars[0].aval.shape) == (2, 2, 256)], found
+    guarded = [tuple(e.params["meshes"][0].grid) for e in found if e.primitive.name == "mpmd_map"
+               and any(part in assembled.kernel_of(e.params["meshes"][0].kernel_name)[0]
+                       for part in ("_scaled_", "_natural_"))]
+    assert guarded and all(len(grid) == 1 and grid[0] <= processors for grid in guarded), guarded
 
 
 @INTERPRETS
