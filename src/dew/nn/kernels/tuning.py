@@ -1064,12 +1064,16 @@ inside another (`dew.nn.kernels.options._Structure`)."""
 @dataclasses.dataclass(eq=False)
 class _Held:
     """A launch's held trace (`lowered_once`): its program, its outputs' structure and the kernels it named
-    (`report.naming`); the facts it read are its holder's (`_cache.holding`)."""
+    (`report.naming`); the facts it read are its holder's (`_cache.holding`). `identity`, the launch that
+    traced it where the trace read it past its carried kernels (`report.reading_launch`: a kernel named for
+    it, its digest asked), whose trace it is alone; None where it read none, any launch of its key taking
+    it."""
 
     jaxpr: jax_core.Jaxpr
     outputs: _Structure
     named: tuple
     caller: bytes = b""
+    identity: bytes | None = None
     called: collections.OrderedDict[bytes, Held[Callable]] = dataclasses.field(
         default_factory=collections.OrderedDict)
 
@@ -1094,11 +1098,13 @@ def lowered_once(static: tuple[str, ...], *, configured: tuple[str, ...] = (), a
                  unless: Callable[[], bool] = lambda: False) -> Callable[[Callable], Callable]:
     """A kernel launch jitted with the arguments its signature names among `static` static: JAX keys its
     program on them and its operands' shapes and dtypes, so each configuration is traced and lowered once,
-    no operand held. Its trace is held under those, the trace state (`options.trace_context`) and the
-    tracing launch's identity (`report.launch_identity`), taken where each fact it read answers as it did
-    (`_cache.holding`; `LAUNCHES_HELD` of them): launches whose statics meet trace apart, a spill refuses
-    the launch that compiled it, and each call binds the trace, its kernels named for its launch
-    (`report.renamed`), their calls carrying it (`_Held.bound`). A call whose static arguments reach a
+    no operand held. Its trace is held under those and the trace state (`options.trace_context`), taken where
+    each fact it read answers as it did (`_cache.holding`; `LAUNCHES_HELD` of them): launches whose statics
+    and operand types meet take one trace, its Mosaic GPU kernels named by its body (`report.held_body`) and
+    each call binding it, their calls carrying its own launch (`_Held.bound`), so a spill refuses each launch
+    that compiled it; a trace that read its launch past them (`report.reading_launch`: a Triton kernel's name)
+    is held under the tracing launch's identity too (`report.launch_identity`), its kernels named for it
+    (`report.renamed`). A call whose static arguments reach a
     closure (`holdable`), or one `unless` names, runs the launch itself: jit's cache would keep the closure,
     and any array it reaches, alive. Its kernels are of the form its statics state but the `configured`
     ones, those the template says its config carries (read by kernel names through `KernelOp.emitted`;
@@ -1129,6 +1135,8 @@ def lowered_once(static: tuple[str, ...], *, configured: tuple[str, ...] = (), a
                 (name, given[name]) for name in names if name in given and name not in configured)))
             with report.forming(form, at=None if at is None else given.get(at)):
                 if unless() or not all(holdable(given[name]) for name in names if name in given):
+                    # Run itself within a trace another launch may hold: that trace reads this launch.
+                    report.read_launch()
                     return calling(given)
                 statics = {name: given[name] for name in names if name in given}
                 leaves, operands = jax.tree.flatten({name: value for name, value in given.items()
@@ -1137,16 +1145,20 @@ def lowered_once(static: tuple[str, ...], *, configured: tuple[str, ...] = (), a
                     state = options.trace_context()
                 # Its statics its config's part: a launch apart in another kernel's alone takes it, rebound.
                 metadata, identity = report.launch_metadata(), report.launch_identity()
-                key = (tuple(statics.items()), operands, tuple(map(jax.typeof, leaves)), state, identity)
+                types = tuple(map(jax.typeof, leaves))
+                key = (tuple(statics.items()), operands, types, state)
+                # What the trace's kernels read but their launch: its function and its operands' types, its
+                # statics their form and their config's part (`report.forming`, `KernelOp.emitted`).
+                body = repr((launch.__module__, launch.__qualname__, str(operands), tuple(map(str, types))))
                 made = []
 
                 def making() -> _Held | None:
                     def traced(*values):
                         return calling({**statics, **jax.tree.unflatten(operands, values)})
 
-                    with report.naming() as named:
+                    with report.naming() as named, report.reading_launch() as read:
                         program = owned_program(traced).trace(*leaves)
-                    strays = {assembled.kernel_of(took)[0] for _, _, took in named if took is not None
+                    strays = {assembled.kernel_of(took)[0] for *_, took in named if took is not None
                               and builds is not None and assembled.kernel_of(took)[0] not in builds}
                     if strays:
                         raise ValueError(f"{launch.__qualname__} builds {sorted(strays)}, which it does not "
@@ -1158,17 +1170,24 @@ def lowered_once(static: tuple[str, ...], *, configured: tuple[str, ...] = (), a
                         # runs the launch itself.
                         return None
                     made.append(_Held(program.jaxpr, (jax.tree.structure(program.out_info),), tuple(named),
-                                      metadata))
+                                      metadata, identity if read else None))
                     return made[-1]
 
-                found = _cache.holding(held, key, making, LAUNCHES_HELD)
-                # A held trace taken whose kernels this launch names otherwise read what its key leaves out
-                # (a nested launch's part): this launch's own, held beside it by those names.
-                if found is not None and not made and (now := report.renamed(found.named)) is not None:
-                    found = _cache.holding(held, (key, now), making, LAUNCHES_HELD)
-                    if found is not None and not made:
-                        # Its own kernels' models registered on this launch, over the first trace's.
-                        report.renamed(found.named)
+                with report.held_body(body):
+                    found = _cache.holding(held, key, making, LAUNCHES_HELD)
+                    # A held trace another launch made reading itself: this launch's own, held beside it.
+                    if found is not None and not made and found.identity not in (None, identity):
+                        found = _cache.holding(held, (key, identity), making, LAUNCHES_HELD)
+                    # A held trace taken whose kernels this launch names otherwise read what its key leaves
+                    # out (a nested launch's part): this launch's own, held beside it by those names.
+                    if found is not None and not made and (now := report.renamed(found.named)) is not None:
+                        found = _cache.holding(held, (key, now), making, LAUNCHES_HELD)
+                        if found is not None and not made:
+                            # Its own kernels' models registered on this launch, over the first trace's.
+                            report.renamed(found.named)
+                if found is None or found.identity is not None:
+                    # Run itself, or its launch's own trace: a trace holding it reads this launch.
+                    report.read_launch()
                 return calling(given) if found is None else found.bound(metadata)(*leaves)
 
         return called

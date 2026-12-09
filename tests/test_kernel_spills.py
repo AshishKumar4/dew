@@ -1154,6 +1154,39 @@ def test_two_kernels_of_one_launch_are_two_names_each_certified_on_its_own():
     assert set(alone) == set(names), alone
 
 
+@COMPILE_ONLY
+@lowers("sm90")
+def test_two_launches_whose_kernels_read_alike_take_one_held_trace_each_call_carrying_its_own():
+    """Two grouped forwards over one 32-deep row operand, their matrices 16 and 32 wide: two launches
+    (`report._identity`: their matrices' shapes apart) whose kernels pad to one tile and read alike, on a
+    compile-only H100. Their kernel is traced once (`tuning.lowered_once`, a trace a launch an H100 frontier
+    step traced again), named by its body (`report.held_body`) and called twice, each call carrying its own
+    launch (`report.called`), so a compile refusing its kernel refuses each launch at its own identity."""
+    from dew.nn.kernels.generation import compile_only_gpus
+    from dew.nn.kernels.lowered import kernel_calls
+
+    devices = jax.sharding.Mesh(np.array(compile_only_gpus("sm90")), ("data",))
+    placed = jax.sharding.NamedSharding(devices, jax.sharding.PartitionSpec())
+    operands = [jax.ShapeDtypeStruct(shape, jnp.bfloat16, sharding=placed)
+                for shape in ((ROWS, 32), (1, 32, 16), (1, 32, 32))]
+
+    def stepped(x, narrow, wide):
+        sizes = jnp.full((1,), ROWS, jnp.int32)
+        return [grouped_matmul.MosaicGmm()(x, matrix, sizes, out_dtype="bfloat16", trans_rhs=False,
+                                           hooks=Hooks(), interpret=False) for matrix in (narrow, wide)]
+
+    # A launch taking another's held trace names its kernels again for itself (`report.renamed`) outside
+    # any trace's own naming: the kernels this block names, the second launch's taken trace's.
+    with (generation.assumed("sm90"), jax.sharding.use_abstract_mesh(generation.gpu_mesh(devices, "sm90")),
+          report.naming() as rebound):
+        program = jax.jit(stepped).trace(*operands).lower()
+    calls = [call for call in kernel_calls(program, unrun=True) if call.kind == "mosaic_gpu"]
+    launches = [report.called(call) for call in calls]
+    assert [assembled.kernel_of(took)[0] for *_, took in rebound if took is not None] == ["dew_gmm"], rebound
+    assert len(calls) == 2 and len({call.name for call in calls}) == 1, calls
+    assert None not in launches and len({launch.identity for launch in launches}) == 2, launches
+
+
 @CERTIFIES_AT_RUN
 @lowers("sm90")
 @pytest.mark.parametrize("placed", ["its mesh", "its run's target"])
