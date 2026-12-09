@@ -673,30 +673,31 @@ def _drawn_objective(kind: str):
     return objective, student, objective.model_variables
 
 
-@pytest.mark.parametrize("kind", ["lm", "decision", "ppo", "distillation"])
 @attending("template")
-def test_an_objectives_draw_of_its_variables_selects_no_kernel(kind):
-    """An objective's draw of its variables (`Objective.initializer`, its `init` within `drawing`) runs
-    forwards over one-row batches no step runs, for the variables its modules make, none of their values
-    drawn: within it every selector takes its op's generic program and reports no route
-    (`generation.drawing`), so no launch is derived, traced or certified at the draw's shapes (row 11803),
-    the parts a decision model's tree lacks among them (row 12029), and an objective's own `init` whole, a
-    PPO critic's and a distillation's feature probe, and the draw its parameters'
-    axes read (`Objective.parameter_axes`, row 12090), where its decoder's forward over the drawn variables
-    selects and reports its kernels (row 12093)."""
+def test_an_objectives_draw_of_its_variables_selects_no_kernel():
+    """An objective's draw of its variables (`Objective.initializer`, its `init` within `drawing`), an LM's, a
+    decision model's, PPO's and a distillation's in turn, runs forwards over one-row batches no step runs, for
+    the variables its modules make, none of their values drawn: within it every selector takes its op's
+    generic program and reports no route (`generation.drawing`), so no launch is derived, traced or certified
+    at the draw's shapes (row 11803), the parts a decision model's tree lacks among them (row 12029), and an
+    objective's own `init` whole, a PPO critic's and a distillation's feature probe, and the draw its
+    parameters' axes read (`Objective.parameter_axes`, row 12090), where its decoder's forward over the drawn
+    variables selects and reports its kernels (row 12093). The four in one test, their decoders alike, so
+    their kernels' choices are made once."""
     from dew.nn.kernels.generation import routes
 
-    objective, model, decoders = _drawn_objective(kind)
-    with routes() as drawn_routes:
-        # Its key drawn within the trace too: shapes alone, nothing computed (row 12065).
-        drawn = jax.eval_shape(lambda: objective.initializer(jax.random.key(0)))
-    with routes() as axes_routes:
-        axes = objective.parameter_axes
-    with routes() as applied_routes:
-        jax.eval_shape(model.apply, decoders(drawn), jax.ShapeDtypeStruct((2, 32), jnp.int32))
-    assert not drawn_routes, drawn_routes
-    assert axes and not axes_routes, axes_routes
-    assert applied_routes, "the decoder selects no kernel, so its draw's selecting none says nothing"
+    for kind in ("lm", "decision", "ppo", "distillation"):
+        objective, model, decoders = _drawn_objective(kind)
+        with routes() as drawn_routes:
+            # Its key drawn within the trace too: shapes alone, nothing computed (row 12065).
+            drawn = jax.eval_shape(lambda objective=objective: objective.initializer(jax.random.key(0)))
+        with routes() as axes_routes:
+            axes = objective.parameter_axes
+        with routes() as applied_routes:
+            jax.eval_shape(model.apply, decoders(drawn), jax.ShapeDtypeStruct((2, 32), jnp.int32))
+        assert not drawn_routes, (kind, drawn_routes)
+        assert axes and not axes_routes, (kind, axes_routes)
+        assert applied_routes, f"{kind}'s decoder selects no kernel, so its draw selecting none says nothing"
 
 
 @attending("template")
