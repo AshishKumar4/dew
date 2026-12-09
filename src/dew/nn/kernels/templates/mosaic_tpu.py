@@ -108,6 +108,8 @@ class MxuIssuer(mosaic.Issuer[jax.Array]):
 
     products_overlap = False
 
+    addresses_threads = False  # a core's vector units take whole tiles, no thread of its own
+
     column_scratch = 0  # its column sums take no scratch
 
     _VALUES = "a TPU core holds no register layout: its values are Mosaic TPU's, in vregs or VMEM"
@@ -178,8 +180,16 @@ class MxuIssuer(mosaic.Issuer[jax.Array]):
     def columns_of(self, ref) -> jax.Array:
         return _read(ref)
 
-    def tile_of(self, ref) -> jax.Array:
+    def tile_of(self, ref, layout=None) -> jax.Array:
+        del layout  # a core holds no register layout
         return _read(ref)
+
+    def strided(self, shape: tuple[int, ...], vec_size: int) -> None:
+        del shape, vec_size  # a core holds no register layout
+
+    def cast(self, value: jax.Array, layout) -> jax.Array:
+        del layout
+        return value
 
     def scalar_of(self, ref) -> jax.Array:
         # A scalar a core's scalar unit reads: its first entry copied into SMEM.
@@ -200,7 +210,8 @@ class MxuIssuer(mosaic.Issuer[jax.Array]):
     def as_tile(self, value: jax.Array) -> jax.Array:
         return value
 
-    def written(self, smem, value: jax.Array) -> None:
+    def written(self, smem, value: jax.Array, *, optimized: bool = True) -> None:
+        del optimized  # a core's store is its one transfer
         smem[...] = value.astype(smem.dtype)
 
     def products(self, acc: jax.Array, lhs, rhs, *, accumulate: bool = True, support=None) -> jax.Array:
@@ -270,6 +281,17 @@ class VmemRings(mosaic.Family[dict, Streams, jax.Array]):
         # Mosaic TPU lays a one-dimensional block out in rows of 128 32-bit lanes (`_check_block_mappings` in
         # jax's Pallas TPU lowering): 256 elements of a 16-bit vector.
         return 128 * 4 // jnp.dtype(dtype).itemsize
+
+    def vector_of(self, ref) -> jax.Array:
+        return _read(ref)
+
+    def vector_written(self, ref, value: jax.Array) -> None:
+        # A core writes global memory by a copy: the value staged in a scoped VMEM buffer, copied out.
+        def written(held):
+            held[...] = value
+            pltpu.sync_copy(held, ref)
+
+        swizzling.run_scoped(written, pltpu.VMEM(ref.shape, ref.dtype))
 
     def entry_of(self, row, index) -> jax.Array:
         # Start the DMA at a 4096-bit word boundary. An incomplete final word is not a full source

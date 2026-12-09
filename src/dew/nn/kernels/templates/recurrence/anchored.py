@@ -58,7 +58,7 @@ def prefix_at(call: Call, prefix_refs: tuple, row, column, keys: int, token) -> 
 
 def forward_staging(call: Call, keys: int, outputs: int) -> tuple:
     """`step`'s staging at key block `keys`: the scaled keys' two parts, then each output's scaled rows'."""
-    return staging_tiles(_pairing_operand(call), *((call.chunk, keys),) * (1 + outputs))
+    return staging_tiles(call.family, _pairing_operand(call), *((call.chunk, keys),) * (1 + outputs))
 
 
 def forward_held(chunk: int, block: int, outputs: int) -> tuple:

@@ -13,7 +13,6 @@ from typing import NamedTuple
 import jax
 import jax.numpy as jnp
 from jax.experimental import pallas as pl
-from jax.experimental.pallas import mosaic_gpu as plgpu
 
 from dew.nn.kernels import recurrence_algebra as algebra, tables
 from dew.nn.kernels.templates import mosaic, operands, resources, swizzling
@@ -184,7 +183,7 @@ def _key_memory_back(q, k, prefix, do, corrected, dv, memory, dh, a, beta, taken
         weights, scratch = staging
         n, h = at["chunks"], at["heads"]
         row, span, last = n * chunk, pl.ds(n * chunk, chunk), n * chunk + chunk - 1
-        load_scale = turn_load_scale(loads_ref, n)
+        load_scale = turn_load_scale(family, loads_ref, n)
         views = _key_memory_views(call, n, h, value_steps, (q_ref, k_ref, reads_ref), prefix_refs,
                                   (do_ref, v_new_ref, dv_ref, a_ref, h_ref, dh_ref))
         issue = Issuer(call, {"weights_merge": list(weights)})
@@ -326,7 +325,7 @@ def _key_memory_staged(call: Call, keys: int) -> tuple:
     """`_key_memory_back`'s staging tiles and landings at key block `keys`: the weights' merge's two sets of
     a key block's, the column sums' scratch where they take the consumer's own
     (`mainloop.column_sums_scratch`); a key block's landing and the system's square."""
-    staging = ([staging_tiles(call.held, (call.chunk, keys))[0] for _ in range(2)],
+    staging = ([staging_tiles(call.family, call.held, (call.chunk, keys))[0] for _ in range(2)],
                column_sums_scratch(call) if call.decayed else ())
     # A launch's landing for its fp32 stores: a key block's gradients and, its columns at a time, the
     # inverse's.
@@ -455,7 +454,8 @@ def _key_values_staged(call: Call, vb: int) -> tuple:
     """`_key_values_back`'s staging at value block `vb` (a value block's and the square's operand tiles) and
     its landings (the values' gradient's a value block wide, the system's)."""
     chunk, held = call.chunk, call.held
-    staging = (staging_tiles(held, (chunk, vb))[0], staging_tiles(held, (chunk, chunk))[0])
+    staging = (staging_tiles(call.family, held, (chunk, vb))[0],
+               staging_tiles(call.family, held, (chunk, chunk))[0])
     landing = {"values": finished_form(call, once=True).landing(chunk, vb),
                "square": fp32_operand(call).landing(chunk, chunk)}
     return staging, landing
@@ -659,17 +659,16 @@ def _key_pairs_staged(call: Call, keys: int) -> tuple:
     parted = _parted(call)
     # The squares' and gated rows' sub-chunk products contract `algebra.SUB` rows, which tcgen05 issues in
     # whole swizzles: their swizzle fits that depth (inference's 128 bytes: 'K must be a multiple of 64').
-    transforms = swizzling.swizzle_transforms(parted.stored,
-                                              swizzling.swizzle_for(parted.stored, algebra.SUB))
+    swizzle = swizzling.swizzle_for(parted.stored, algebra.SUB)
 
     def sub_parts(columns):
-        return tuple(plgpu.SMEM((chunk, columns), parted.stored, transforms=transforms)
+        return tuple(call.family.staged_memory((chunk, columns), parted.stored, swizzle)
                      for _ in range(parted.parts))
 
-    staging = (staging_tiles(parted, (chunk, keys))[0],
+    staging = (staging_tiles(call.family, parted, (chunk, keys))[0],
                [sub_parts(chunk) for _ in range(2)],
                [sub_parts(keys) for _ in range(2)],
-               plgpu.SMEM((call.prefix_limbs, chunk // algebra.SUB, keys), jnp.float32))
+               call.family.staged_memory((call.prefix_limbs, chunk // algebra.SUB, keys), jnp.float32))
     return staging, {"block": fp32_operand(call).landing(chunk, keys)}
 
 

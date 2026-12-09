@@ -58,9 +58,9 @@ from typing import Literal, NamedTuple
 import jax
 import jax.numpy as jnp
 from jax import lax
+from jax._src.pallas import core as pallas_core
 from jax._src.pallas.mosaic_gpu import core as plgpu_core
 from jax.experimental import pallas as pl
-from jax.experimental.pallas import mosaic_gpu as plgpu
 
 from dew.nn.kernels import generation, recurrence_algebra as algebra, tables, targets, tuning
 from dew.nn.kernels.templates import (
@@ -97,13 +97,27 @@ def issued(dtype=jnp.bfloat16) -> tuple[mosaic.Family, bool]:
     """The bundle a call of `dtype`'s launches issue by, and whether Mosaic GPU's interpreter runs them: the
     device's (`family_of`), else, off a GPU or within an interpreted assumption (`generation.assumed`), the
     interpreted target's (`generation.interpreted_target`), so a CPU's check of an A100's route runs
-    mma.sync's bundle at the A100's facts (row 5194)."""
+    mma.sync's bundle at the A100's facts (row 5194), and of a TPU core's its MXU bundle (`mosaic_tpu.MXU`,
+    `tpu_offered`) under Pallas TPU's interpreter."""
     family = family_of(dtype)
     if family is not None and generation.backend() == 'gpu':
         return family, False
-    interpreted = bundles.of(generation.interpreted_target().generation, bundle_dtype(dtype), scoped=True)
+    # The assumed device's bundle where it has one, a TPU core's within an interpreted assumption alone
+    # (`interpreted_target` stands in a GPU alone), else the interpreted target's.
+    assumed, of = generation.assumption(), functools.partial(bundles.of, scoped=True, tpu=tpu_offered())
+    interpreted = None if assumed is None else of(assumed.generation, bundle_dtype(dtype))
+    interpreted = interpreted or of(generation.interpreted_target().generation, bundle_dtype(dtype))
     assert interpreted is not None, "the interpreted target's generation has a bundle for every dtype"
     return interpreted, True
+
+def tpu_offered() -> bool:
+    """Whether a TPU core's bundle (`mosaic_tpu.MXU`, `bundles.of`'s `tpu`) serves the mainloop: within an
+    interpreted assumption alone (`generation.assumed(..., interpreted=True)`), a CPU's check of the route
+    on Pallas TPU's interpreter, which `issued` runs and `template.bundle` plans alike. A TPU device's own
+    route takes the portable rule until the template's launches qualify there natively."""
+    found = generation.assumption()
+    return found is not None and found.interpreted
+
 
 def value_unit(family: mosaic.Family) -> int:
     """The values' padded width's step on `family`'s bundle: a staged operand's narrowest block of 16-bit
@@ -141,8 +155,10 @@ def padded_widths(family: mosaic.Family, key_width: int, value_width: int, *, ke
 def block_of(family: mosaic.Family) -> int:
     """A tile's width on `family`'s bundle: the keys' and values' column blocks and the memory's key slices,
     the widest depth its products step over in 16-bit operands (`Family.depths`), whose bf16 parts an fp32
-    call's products take too."""
-    return family.depths(jnp.bfloat16)[0]
+    call's products take too; on a family whose bodies address no thread of their own (a TPU core's, whose
+    products take any depth its scoped VMEM holds, `MxuIssuer.depths`), its narrowest, the MXU's side."""
+    depths = family.depths(jnp.bfloat16)
+    return depths[0] if family.addresses_threads else depths[-1]
 
 
 @dataclasses.dataclass(frozen=True)
@@ -551,6 +567,14 @@ class Call:
         return self.keys.of(name) or self.block
 
     @property
+    def whole_tiles(self) -> bool:
+        """Whether its programs take a tile's work whole rather than a thread's share of it: interpreted, or
+        on a family whose bodies address no thread of their own (`Issuer.addresses_threads`, a TPU core's),
+        where the forms written in per-thread code (`plgpu.inline_mgpu`) take their whole-tile forms and no
+        barrier orders its threads' shared-memory reads and writes (`mosaic.synced`)."""
+        return self.interpret or not self.family.addresses_threads
+
+    @property
     def gated_keys(self) -> bool:
         """Whether the write gate scales keys/scores in fp32 before rounding rather than values (`keys_gated`,
         as mamba_ssm places `dt`; rounding `x dt` added a rounding step). Calls with `values_gated` do not."""
@@ -814,8 +838,9 @@ def halves_tiled(family: mosaic.Family, staging):
     not a multiple of the tiling of the non-contracting dimension 32"). It restages by a tile's shape, not by
     the product reading it: a left operand or a tile read into registers that meets the condition takes the
     narrower swizzle too, correct at some of its bandwidth."""
-    def tiled(tile: plgpu_core.GPUMemoryRef):
-        if tile.transforms or len(tile.shape) != 2:
+    def tiled(tile: pallas_core.MemoryRef):
+        # A GPU's shared tile alone takes a swizzle; a TPU core's VMEM tile its compiler lays out.
+        if not isinstance(tile, plgpu_core.GPUMemoryRef) or tile.transforms or len(tile.shape) != 2:
             return tile
         columns = tile.shape[-1]
         widest = swizzling.swizzle_columns(tile.dtype, resources.widest_swizzle(tile.dtype, columns))
@@ -823,12 +848,14 @@ def halves_tiled(family: mosaic.Family, staging):
             return tile
         return swizzling.staged(tile.shape, tile.dtype, family.right_swizzle(tile.dtype, columns))
 
-    return jax.tree.map(tiled, staging, is_leaf=lambda leaf: isinstance(leaf, plgpu_core.GPUMemoryRef))
+    return jax.tree.map(tiled, staging, is_leaf=lambda leaf: isinstance(leaf, pallas_core.MemoryRef))
 
 
-def staging_tiles(operand: Operand, *shapes) -> tuple:
-    """A product site's staging tiles, a part of `operand`'s form each, for each of `shapes`."""
-    return tuple(tuple(plgpu.SMEM(shape, operand.stored) for _ in range(operand.parts)) for shape in shapes)
+def staging_tiles(family: mosaic.Family, operand: Operand, *shapes) -> tuple:
+    """A product site's staging tiles, a part of `operand`'s form each, for each of `shapes`, in the memory
+    `family`'s programs stage tiles in (`Transport.staged_memory`)."""
+    return tuple(tuple(family.staged_memory(shape, operand.stored) for _ in range(operand.parts))
+                 for shape in shapes)
 
 
 def _merges(call: Call) -> tuple:
@@ -841,7 +868,7 @@ def _merges(call: Call) -> tuple:
     two); unnormalized keys with `beta |k|^2` past two grow it geometrically past fp16's largest (row 2381),
     so such a `ranged` call's merges take fp32's range in two bf16 parts (`_merged`): three spill the solve,
     one loses a normalized call's inverse precision, two keep 16 bits, past the TF32 fla merges in."""
-    return staging_tiles(_merged(call), *[(call.chunk, call.chunk)] * 3)
+    return staging_tiles(call.family, _merged(call), *[(call.chunk, call.chunk)] * 3)
 
 
 def merge_parts(family: mosaic.Family, dtype, *, held: int, ranged: bool) -> int:
@@ -878,15 +905,16 @@ def summing_staging(call: Call) -> tuple:
     chunk = call.pair
     exact_parts = product.bf16_part_count(jnp.float32, accurate=True)
     staged = (() if call.family.operands_in_registers
-              else staging_tiles(Operand(chunk, exact_parts, jnp.dtype(jnp.float32)), (chunk, chunk)))
-    return (*staged, (plgpu.SMEM((chunk, chunk), jnp.bfloat16),), column_sums_scratch(call))
+              else staging_tiles(call.family, Operand(chunk, exact_parts, jnp.dtype(jnp.float32)),
+                                 (chunk, chunk)))
+    return (*staged, (call.family.staged_memory((chunk, chunk), jnp.bfloat16),), column_sums_scratch(call))
 
 
 def column_sums_scratch(call: Call) -> tuple:
     """The shared memory the family's column sums take (`Family.column_scratch` fp32 entries), none where
     its reductions take Mosaic GPU's implicit scratch."""
     entries = call.family.column_scratch
-    return (plgpu.SMEM((entries,), jnp.float32),) if entries else ()
+    return (call.family.staged_memory((entries,), jnp.float32),) if entries else ()
 
 
 def column_sums(call: Call, reserved: tuple):
@@ -906,8 +934,8 @@ def summed_issuer(staging: tuple, call: Call) -> tuple:
 
 def chunk_liveness(index: int):
     """A chunk's program's liveness (`launch_kernel`'s `live`): its chunk, the `index`-th input's entry
-    (`taken`), holds tokens."""
-    return lambda at, refs: refs[index][at["chunks"]] > 0
+    (`taken`, read as its family reads a table's entry, `entry`), holds tokens."""
+    return lambda at, refs, entry: entry(refs[index], at["chunks"]) > 0
 
 
 @dataclasses.dataclass(frozen=True)
@@ -1097,7 +1125,7 @@ def shared_allocation(call: Call, blocks: dict, staging: tuple, landing: dict, *
     (`Family.walks_scoped`), beside its staging otherwise, as `Family.scoped` allocates them; neither in the
     staging returned."""
     family = call.family
-    staged, landed = _roles_staged(staging, landing, consumers)
+    staged, landed = _roles_staged(family, staging, landing, consumers)
     staged = (*staged, _landed(landed, family))
     # The products' shared memory and barriers where the family keeps them (`Issuer.product_held`, of the
     # scratch `launch_kernel` scopes beside the staging), as wide as any staged tile, past the walks or not.
@@ -1202,7 +1230,7 @@ def _landed(landing: dict, family: mosaic.Family) -> dict:
     copy, or rows through registers where a GPU has none), since a product layout's register store of a tile
     to global memory leaves partial 32-byte sectors (JAX's `plan_gmem_transfer` refuses it)."""
     keys = _landing_keys(landing, family)
-    return {keys[name]: plgpu.SMEM(shape, dtype) for name, (shape, dtype) in landing.items()}
+    return {keys[name]: family.staged_memory(shape, dtype) for name, (shape, dtype) in landing.items()}
 
 
 def _planned_launch(call: Call, launch: resources.Launch) -> resources.LaunchPlan | None:
@@ -1286,7 +1314,8 @@ def launch_kernel(program, call: Call, *, out_type, grid, grid_names, blocks: di
                   after_walks: tuple = (), read: Mapping[int, "jax.ShapeDtypeStruct | Rows"] | None = None,
                   block: int | None = None, holds: int = 0, rows: int | None = None):
     """`program(at, *refs, streams, staging, landing)` as a kernel over `grid`, `at` a tile's indices by the
-    grid's axis names, run where `live(at, refs)` holds (a laid call's chunks and sequences are as many as its
+    grid's axis names, run where `live(at, refs, entry)` holds (`entry` the family's read of a table's entry,
+    `Issuer.entry_of`; a laid call's chunks and sequences are as many as its
     worst case, most of them empty): its streams' allocations (of `blocks`, `stages` deep, and of `once`'s
     blocks, loaded once, one deep; `Family.opened` takes them with their views), its staging tiles and its
     stores' (`landing`, `_landed`) scoped, named for its launch (`recurrence_solved`, ...; `name` where
@@ -1418,7 +1447,7 @@ def _program_entry(program, call: Call, *, staging: tuple, landing: dict, stream
                 _persisted(family, streams["walked"], given, live, arrays, grid, grid_names, call.interpret,
                            producer, once=streams.get("once"))
                 return
-            walked = given({axis: lax.axis_index(axis) for axis in grid_names})
+            walked = given({axis: family.program_index(axis) for axis in grid_names})
             if walked is not None:
                 # A walk's once streams (`mosaic.Walk.once`) its launch's `once` blocks.
                 family.run(streams["walked"], walked, call.interpret, floor=producer,
@@ -1428,9 +1457,10 @@ def _program_entry(program, call: Call, *, staging: tuple, landing: dict, stream
             family.scoped(run, staging, streams=streams, products=products)
         else:
             # An empty program scopes nothing (Mosaic GPU's interpreter takes a scope's allocations in turn).
-            at = {axis: lax.axis_index(axis) for axis in grid_names}
-            pl.when(live(at, arrays))(lambda: family.scoped(run, staging, streams=streams, products=products,
-                                                            after_walks=after_walks))
+            at = {axis: family.program_index(axis) for axis in grid_names}
+            pl.when(live(at, arrays, family.entry_of))(
+                lambda: family.scoped(run, staging, streams=streams, products=products,
+                                      after_walks=after_walks))
 
     return entry
 
@@ -1459,7 +1489,7 @@ def _persisted(family: mosaic.Family, streams, given, live, arrays, grid: tuple,
     def schedule(index):
         at = _tile_at(index, grid, grid_names)
         walked = tile(at)
-        return Scheduled(live(at, arrays), walked.steps, walked.views, at, walked.once)
+        return Scheduled(live(at, arrays, family.entry_of), walked.steps, walked.views, at, walked.once)
 
     def issue(_, at, walk, *, active):
         # A tile's steps store what they compute: nothing is left to finish.
@@ -1481,8 +1511,8 @@ def widest_layout(call: Call) -> mosaic.Family:
     their products' latency, one a multiprocessor beside a producer leaving its tensor cores idle, so it takes
     warpgroup MMA's layout without a producer (`mosaic_sm90.FED`, two programs a multiprocessor); the own
     pairs issue no products and walk their pairs on their loads' latency, which more resident warps hide
-    (row 5260). Interpreted, the interpreted target's (`issued`)."""
-    if call.interpret:
+    (row 5260). Interpreted, the interpreted target's (`issued`); a TPU core's, its one bundle."""
+    if call.whole_tiles:
         return call.family
     layouts = bundles.layouts(call.target.generation, bundle_dtype(call.given.dtype), scoped=True)
     return max((call.family, *layouts), key=lambda layout: layout.programs(1))
@@ -1536,10 +1566,11 @@ def _solved_resources(call: Call, *, keeps: bool, applies: bool, narrow: bool) -
     # bf16 parts, a block a chunk wide), done by then: apart, an fp32 call's tiles overflow the block.
     merging = _merges(call)
     reused = (held.parts > 1 and merging[0][0].dtype == held.stored and call.block == chunk)
-    staging = merging if reused or not applies else (*merging, staging_tiles(held, (chunk, chunk))[0],
-                                                     staging_tiles(held, (chunk, call.block))[0])
+    staging = merging if reused or not applies else (
+        *merging, staging_tiles(call.family, held, (chunk, chunk))[0],
+        staging_tiles(call.family, held, (chunk, call.block))[0])
     if narrow:
-        staging = (*staging, staging_tiles(held, (chunk, call.value_block))[0])
+        staging = (*staging, staging_tiles(call.family, held, (chunk, call.value_block))[0])
     landing = {"square": held.landing(chunk, chunk)} if keeps else {}
     if applies:
         landing["block"] = held.landing(chunk, call.block)
@@ -1681,6 +1712,14 @@ def whole_blocks(width: int, block: int) -> list[int]:
     return [each for each in range(width, 0, -block) if width % each == 0 and each % block == 0]
 
 
+def registers_fit(family: mosaic.Family, registers: int, consumers: int = 1) -> bool:
+    """Whether a consumer thread's `registers` (a launch's register model, `Held.registers`) fit a thread's on
+    `family` at `consumers` consumer roles (`Family.registers`): any where its bodies address no thread of
+    their own (a TPU core's, whose values its compiler places in vregs or VMEM, `Issuer.addresses_threads`),
+    which budgets no thread's."""
+    return not family.addresses_threads or registers <= family.registers(consumers)
+
+
 def fitting_block(call: Call, held: Callable[[int], Held], staged: Callable[[int], tuple], widest: int,
                   unit: int) -> int:
     """A launch's block of a row it takes a block at a time: the widest whole number of `unit`s dividing
@@ -1690,7 +1729,7 @@ def fitting_block(call: Call, held: Callable[[int], Held], staged: Callable[[int
     refuses."""
     family = call.family
     return next((block for block in whole_blocks(widest, unit)
-                 if held(block).registers(family, addressed(*staged(block))) <= family.registers(1)), unit)
+                 if registers_fit(family, held(block).registers(family, addressed(*staged(block))))), unit)
 
 
 def key_block(call: Call, held: Callable[[int], Held], staged: Callable[[int], tuple],
@@ -1759,7 +1798,7 @@ def launch_fits(call: Call, held: Held, staged: tuple, blocks: dict, *,
     _, scope, _, _ = shared_allocation(call, blocks, staging, landing, swizzles=swizzles)
     registers = held.registers(call.family, addressed(staging, landing))
     return (resources.shared_bytes(call.family, scope(1)) <= targets.shared_budget(call.target)
-            and registers <= call.family.registers(1))
+            and registers_fit(call.family, registers))
 
 
 def _resident(call: Call, held: Callable[[int], Held], staged: Callable[[int], tuple],
@@ -1771,7 +1810,7 @@ def _resident(call: Call, held: Callable[[int], Held], staged: Callable[[int], t
     family = call.family
     staging, landing = staged(block)
     registers = held(block).registers(family, addressed((*staging, *after_walks), landing))
-    if registers > family.registers(1):
+    if not registers_fit(family, registers):
         return 0
     _, scope, _, _ = shared_allocation(call, streamed(block), staging, landing, reducing=reducing,
                                        after_walks=after_walks)
@@ -1838,7 +1877,7 @@ def sequence_live(table: int) -> Callable:
     """A walk's program's liveness (`launch_kernel`'s `live`): its sequence's chunks past zero
     (`Walked.chunks`), its walks' table its launch's `table`-th operand."""
     count = tables.column(Walked, "chunks")
-    return lambda at, refs: refs[table][at["sequences"], count] > 0
+    return lambda at, refs, entry: entry(refs[table].at[at["sequences"]], count) > 0
 
 
 def fp32_operand(call: Call) -> Operand:
@@ -2117,7 +2156,7 @@ def _weighted_staged(call: Call, keyed: int) -> tuple:
     chunk, vb = call.chunk, call.value_block
     held = call.held
     widths = ((chunk, vb), (chunk, keyed if call.per_key else call.block))
-    staging = staging_tiles(held, *dict.fromkeys(widths)) if call.delta else ()
+    staging = staging_tiles(call.family, held, *dict.fromkeys(widths)) if call.delta else ()
     return staging, {"block": held.landing(chunk, call.block),
                      **({"values": held.landing(chunk, vb)} if call.delta else {}),
                      **({"keyed": held.landing(chunk, keyed)} if call.per_key else {})}
@@ -2212,7 +2251,7 @@ def sequence_walk(call: Call, memory: Operand, name: str, entering: tuple, walke
                 family.stored(list(state), [out(role, i) for i in range(slices)], smem=smem)
 
             if landing(role) is None:
-                swizzling.run_scoped(store, plgpu.SMEM((call.block, bv), jnp.float32))
+                swizzling.run_scoped(store, family.staged_memory((call.block, bv), jnp.float32))
             else:
                 store(landing(role))
 
@@ -2223,12 +2262,14 @@ def sequence_walk(call: Call, memory: Operand, name: str, entering: tuple, walke
     family.scheduled(walkers, consumer, streamed, floor=producer)
 
 
-def _roles_staged(staging: tuple, landing: dict, consumers: int) -> tuple[tuple, dict]:
+def _roles_staged(family: mosaic.Family, staging: tuple, landing: dict, consumers: int
+                  ) -> tuple[tuple, dict]:
     """`launch_kernel`'s staging and landing tiles for `consumers` roles: each once a role along a leading
     axis a role indexes (`role_tiles`) where more than one role shares the program."""
     if consumers == 1:
         return staging, landing
-    return (jax.tree.map(lambda tile: plgpu.SMEM((consumers, *tile.shape), tile.dtype), staging),
+    return (jax.tree.map(lambda tile: family.staged_memory((consumers, *tile.shape), tile.dtype), staging,
+                         is_leaf=lambda leaf: isinstance(leaf, pallas_core.MemoryRef)),
             {name: ((consumers, *shape), dtype) for name, (shape, dtype) in landing.items()})
 
 

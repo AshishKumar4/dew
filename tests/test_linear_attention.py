@@ -568,7 +568,7 @@ def _widths_exact(query, key, value, g, beta, state):
     return np.asarray(out), np.asarray(final)
 
 
-@pytest.mark.check1_shards(seeds=8, per_task=1)
+@pytest.mark.check1_shards(seeds=8, per_task=4)
 @pytest.mark.parametrize("value_width", [512, 64])
 def test_a_gated_delta_nets_decode_token_runs_the_step_at_fla_value_widths(value_width):
     """A gated delta net's decode token, its conv, gates and gated norm the fused step's to take, on an
