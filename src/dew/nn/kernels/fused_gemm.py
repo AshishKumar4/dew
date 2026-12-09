@@ -47,7 +47,6 @@ import jax.numpy as jnp
 from flax.typing import PrecisionLike
 from jax._src import config as jax_config
 from jax._src.core import pvary_p, reduced_vary_cast_p
-from jax.custom_derivatives import zero_from_primal
 from jax.experimental import pallas as pl
 from jax.experimental.pallas import fuser
 from jax.extend import core as jax_core
@@ -536,13 +535,13 @@ def _prologue(fusion, gathered: bool = False) -> tuple[jax.Array, dict, Formed |
     stage = _stage(PROLOGUE, split)
     if stage is None:
         return fusion(), {}, None
-    base, function, sides, axes, jvp, formed = stage
+    base, function, sides, axes, derivative, formed = stage
     # Its stage, from the producer's program the algebra pass rewrote (`_split`), the launch takes as it is
     # (`tuning.prepared_as`), stating what it computes (`hooks.prologue_form`), which a receipt keys the
-    # product's formed cell by.
+    # product's formed cell by; its derivative the producer's (`_split`'s `derivative`).
     stated = StatedPrologue(function, prologue_form(formed.stage, axes))
     return base, {'prologue': Hook(tuning.prepared_as(stated), tuple(map(Side, sides, axes))),
-                  'prologue_jvp': jvp}, formed
+                  **derivative}, formed
 
 
 def stated_epilogue(consumer, values: tuple, acc) -> tuple:
@@ -649,13 +648,16 @@ def _named(consumer, values, acc):
 
 def _split(producer, values):
     """`producer(values)`'s kernel stage and what it reads (`_prologue`): the base array, the prologue on its
-    tile and the side arrays' tiles, the side arrays, the launch axes each follows, and the producer's whole
-    JVP as the prologue's derivative; the refusal where the kernels cannot take it.
+    tile and the side arrays' tiles, the side arrays, the launch axes each follows, the prologue's derivative
+    as `gemm.gemm` takes it, and its pricing; the refusal where the kernels cannot take it.
 
-    The prologue's derivative is the whole producer's (`_whole_jvp`), the side arrays it computes (a row's
-    statistics) taking none of their own: forward mode takes it, reverse mode transposes it and every
-    higher order differentiates it (`gemm.gemm`'s `prologue_jvp`), so every path from an input joins
-    where the producer joins it, at its precision, its custom derivatives kept, and none twice."""
+    The prologue's derivative is the whole producer's, the side arrays it computes (a row's statistics)
+    taking none of their own, so every path from an input joins where the producer joins it, at its
+    precision, its custom derivatives kept, and none twice: the producer itself as the prologue's meaning
+    (`_whole_value`, `gemm.gemm`'s `prologue_meaning`), which the binder differentiates at every order,
+    where only whole arrays meet it; where a launch's derivative takes the prologue's on its tiles too (a
+    producer of custom derivatives), its JVP traced on whole arrays and evaluated on each tile
+    (`_tile_jvp`, `prologue_jvp`); none where JAX's derivative of the stage is the producer's."""
     leaves, treedef = jax.tree.flatten(values)
 
     def flat(*leaves):
@@ -705,19 +707,22 @@ def _split(producer, values):
     # XLA's program of the sides: the producer's, read back from them (its extraction prices what they read
     # alone); none where every side is an input the stage reads as given.
     computed = any(not isinstance(var, jax_core.Literal) and var not in jaxpr.invars for var in sides)
-    whole_jvp = functools.partial(_whole_jvp, flat, tuple(leaves), places,
-                                  tuple(array.shape for array in arrays))
+    def produced():
+        return functools.partial(_whole_value, flat, tuple(leaves), places,
+                                 tuple(array.shape for array in arrays))
+
     if computed or any(not jnp.issubdtype(array.dtype, jnp.inexact) for array in arrays):
-        jvp = whole_jvp
+        derivative = {'prologue_meaning': produced()}
     elif any(programs.own_derivative(eq.primitive) for eq in programs.equations(source.jaxpr)):
-        jvp = _tile_jvp(whole_jvp, arrays, types, axes)
+        jvp = _tile_jvp(functools.partial(_whole_jvp, produced()), arrays, types, axes)
         if isinstance(jvp, Refusal):
             return jvp
+        derivative = {'prologue_jvp': jvp}
     else:
-        jvp = None
+        derivative = {}
     formed = Formed(staged, closed.replace(jaxpr=jaxpr.replace(outvars=list(sides))) if computed else None,
                     closed, float(sum(array.size * array.dtype.itemsize for array in squeezed)))
-    return arrays[0], function, squeezed, named, jvp, formed
+    return arrays[0], function, squeezed, named, derivative, formed
 
 
 def _tile_jvp(whole_jvp, arrays: list, types: tuple, axes: tuple):
@@ -746,22 +751,23 @@ def _jvp_on_tile(whole_jvp, derivative, types, axes, base, *sides):
     return functools.partial(_prologue_tile, derivative, types, axes, base, *sides)
 
 
-def _whole_jvp(flat, leaves: tuple, places: tuple, shapes: tuple, base, *sides):
-    """The producer's own JVP as the prologue's derivative (`gemm.gemm`'s `prologue_jvp`): the
-    template's base and side arrays put back among the producer's inputs (`places`, each one's index there,
-    None for a computed one), and a function of the base's and each side array's tangent giving the
-    operand's, a computed side's tangent unread (the producer's own derivative carries its statistics)."""
+def _whole_value(flat, leaves: tuple, places: tuple, shapes: tuple, base, *sides):
+    """The producer's value as the prologue's meaning (`gemm.gemm`'s `prologue_meaning`): the template's
+    base and side arrays put back among the producer's inputs (`places`, each one's index there, None for a
+    computed one, which the producer computes again: its own derivative carries its statistics), every
+    other input as given."""
     inputs = list(leaves)
     for place, array, shape in zip(places, (base, *sides), shapes, strict=True):
         if place is not None:
             inputs[place] = array.reshape(shape)
+    return flat(*inputs)
 
-    def pushed(d_base, *d_sides):
-        tangents = [zero_from_primal(leaf) for leaf in inputs]
-        for place, tangent, shape in zip(places, (d_base, *d_sides), shapes, strict=True):
-            if place is not None:
-                tangents[place] = tangent.reshape(shape)
-        return jax.jvp(flat, tuple(inputs), tuple(tangents))[1]
+
+def _whole_jvp(produced, base, *sides):
+    """The producer's own JVP at whole arrays (`_tile_jvp`'s): a function of the base's and each side
+    array's tangent giving the operand's, JAX's of the producer's value (`_whole_value`)."""
+    def pushed(*tangents):
+        return jax.jvp(produced, (base, *sides), tangents)[1]
 
     return pushed
 
@@ -771,7 +777,7 @@ def _inlined(closed, *args):
     custom-derivative call, as Dew's own norms are) run in its caller (`dew.nn.programs.flattened`, the one
     opener of calls the region's pricing reads too), so the split sees a norm's statistics however its
     producer wraps them: their values are their bodies'; their derivatives stay the producer's
-    (`_whole_jvp`)."""
+    (`_whole_value`)."""
     return _evaluated(programs.flattened(closed.jaxpr)[0], closed.consts, args)
 
 

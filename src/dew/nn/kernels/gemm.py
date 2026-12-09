@@ -145,7 +145,8 @@ def gemm(lhs: jax.Array, rhs: jax.Array | NvFp4 | TernaryWeights | Bf16Window,
          group_sizes: jax.Array | None = None, *,
          transpose_rhs: bool = False, prologue: Hook = NO_HOOK, epilogue: Hook = NO_HOOK, out_dtype,
          out_dtypes: tuple | None = None,
-         precision: PrecisionLike = None, interpret_on_cpu: bool = False, prologue_jvp=None, compute=None,
+         precision: PrecisionLike = None, interpret_on_cpu: bool = False, prologue_jvp=None,
+         prologue_meaning: Callable | None = None, compute=None,
          layer: jax.Array | None = None, paired: jax.Array | None = None, gather: jax.Array | None = None,
          scatter: jax.Array | None = None, applied: jax.Array | None = None, applied_name: str | None = None,
          named: tuple = (), beside: tuple = (), selected: generation.Route | None = None):
@@ -153,44 +154,43 @@ def gemm(lhs: jax.Array, rhs: jax.Array | NvFp4 | TernaryWeights | Bf16Window,
     `[rows, width]` in `out_dtype`, or a tuple in `out_dtypes`. A `precision` above the default (explicitly or
     through `jax_default_matmul_precision`) sums an fp32 output in IEEE fp32, in XLA as in the kernels: the
     product `precision` declares (`templates.product.declared`), which every launch of the call and of its
-    derivative keeps. `prologue_jvp(lhs, *side_arrays)`, where given, is the prologue's derivative in place of
-    the prologue's own: a function of `lhs`'s and each side array's tangent giving the multiplied operand's (a
-    fused producer's whole JVP, `fused`), which forward mode takes, reverse mode transposes and every higher
-    order differentiates (`_prologued`). `compute`, where given, is the dtype the products take, `lhs` rounded
-    to it as `rhs` is, where `lhs`'s own dtype is what its cotangent takes, summed in fp32 and rounded once to
-    it (an fp32 input's of a bf16 product); the rounding passes tangents through unrounded, the MoE
-    projection's law (`xla_products.portable_projection`); a prologue forms its operand in it. `layer`, where
-    given (a traced index), picks one layer of a stacked `rhs` (`[layers, *matrices]`: a layer's groups, or
-    its one matrix for a dense product), read in place: the launches take the layer's groups and read their
-    matrices where they lie in the stack, from the layer's first (`_grouped`), so no slice of the stack is
-    made and they tile, split and sum as the call over the layer's matrices alone. Its gradient is the
-    stack's, every other layer's zero. `paired`, a second matrix of `rhs`'s shape (a stack of them at the same
-    `layer`), the rows multiply into a second accumulator the epilogue takes before its side operands
-    (`epilogue(acc, paired_acc, *sides)`: a gate's and an up projection's SwiGLU), else an output. `gather`,
-    int32 `[rows]` of a grouped call (a stack's layer's too), makes the product's rows `lhs[gather]`, read
-    where they lie: a mixture of experts' tokens in their own order, the router's sort fused into the rows'
-    loads where Mosaic GPU's launch takes the call (its producer's gather, row 1376), gathered by XLA
-    elsewhere; the rows' cotangent is summed back into each token's (`lhs`'s, a token every slot reads),
-    wide, rounded once (row 12396; a narrow prologue's routes round at its dtype first, row 13508). With
-    a prologue, its side operands along the rows are the product's rows' (`gather`'s order, a normalized
-    stream's scale gathered with it), and the prologue runs fused on the gathered rows where Mosaic GPU's
-    launch takes both (row 5391: an expert projection over a normalized or scaled token stream). `scatter`,
-    int32 `[rows]` of a grouped call, a permutation, writes the product's row `i` at each output's row
-    `scatter[i]`: the slots in token order, the un-permute fused into Mosaic GPU's stores
-    (`stores.Scattered`), written by XLA elsewhere; the outputs' cotangents are read back through it, a
-    gather. `applied` is the producer's already formed `prologue(lhs, *sides)` rounded to `lhs`'s dtype.
-    The product multiplies it, but all derivatives are the prologue's; the transposed product's epilogue
-    forms its VJP. A retained `applied_name` lets dW read the sorted forward operand even if the output
-    is scattered. An NVFP4 `rhs` (possibly a stacked bank, row 4861) is frozen.
-    `named` marks outputs a remat policy may keep; a saved rounding can stand in for its accumulator in
-    the epilogue's VJP (row 7131). `beside` puts matrices of the same groups and depth side by side in a
-    launch, each with its own output and kernel gradient; the input gradient sums in one accumulator
-    (row 6794). `selected` runs the route the caller found (`side_by_side`)."""
+    derivative keeps. The prologue's derivatives are those of `prologue_meaning(lhs, *sides)`, what it
+    computes (a fused producer's program, `fused`), or a caller's `prologue_jvp`, at most one (`_prologued`).
+    `compute`, where given, is the dtype the products take, `lhs` rounded to it as `rhs` is, where `lhs`'s own
+    dtype is what its cotangent takes, summed in fp32 and rounded once to it (an fp32 input's of a bf16
+    product); the rounding passes tangents through unrounded, the MoE projection's law
+    (`xla_products.portable_projection`); a prologue forms its operand in it. `layer`, where given (a traced
+    index), picks one layer of a stacked `rhs` (`[layers, *matrices]`: a layer's groups, or its one matrix for
+    a dense product), read in place: the launches take the layer's groups and read their matrices where they
+    lie in the stack, from the layer's first (`_grouped`), so no slice of the stack is made and they tile,
+    split and sum as the call over the layer's matrices alone. Its gradient is the stack's, every other
+    layer's zero. `paired`, a second matrix of `rhs`'s shape (a stack of them at the same `layer`), the rows
+    multiply into a second accumulator the epilogue takes before its side operands (`epilogue(acc, paired_acc,
+    *sides)`: a gate's and an up projection's SwiGLU), else an output. `gather`, int32 `[rows]` of a grouped
+    call (a stack's layer's too), makes the product's rows `lhs[gather]`, read where they lie: a mixture of
+    experts' tokens in their own order, the router's sort fused into the rows' loads where Mosaic GPU's launch
+    takes the call (its producer's gather, row 1376), gathered by XLA elsewhere; the rows' cotangent is summed
+    back into each token's (`lhs`'s, a token every slot reads), wide, rounded once (row 12396; a narrow
+    prologue's routes round at its dtype first, row 13508). With a prologue, its side operands along the rows
+    are the product's rows' (`gather`'s order, a normalized stream's scale gathered with it), and the prologue
+    runs fused on the gathered rows where Mosaic GPU's launch takes both (row 5391: an expert projection over
+    a normalized or scaled token stream). `scatter`, int32 `[rows]` of a grouped call, a permutation, writes
+    the product's row `i` at each output's row `scatter[i]`: the slots in token order, the un-permute fused
+    into Mosaic GPU's stores (`stores.Scattered`), written by XLA elsewhere; the outputs' cotangents are read
+    back through it, a gather. `applied` is the producer's already formed `prologue(lhs, *sides)` rounded to
+    `lhs`'s dtype. The product multiplies it, but all derivatives are the prologue's; the transposed product's
+    epilogue forms its VJP. A retained `applied_name` lets dW read the sorted forward operand even if the
+    output is scattered. An NVFP4 `rhs` (possibly a stacked bank, row 4861) is frozen. `named` marks outputs a
+    remat policy may keep; a saved rounding can stand in for its accumulator in the epilogue's VJP (row 7131).
+    `beside` puts matrices of the same groups and depth side by side in a launch, each with its own output and
+    kernel gradient; the input gradient sums in one accumulator (row 6794). `selected` runs the route the
+    caller found (`side_by_side`)."""
     rhs = _window_served(lhs, rhs, compute, precision, out_dtypes or (out_dtype,))
     if isinstance(rhs, PACKED_FORMATS):
         return _packed_gemm(lhs, rhs, group_sizes, epilogue=epilogue, out_dtype=out_dtype, layer=layer,
                             gather=gather, scatter=scatter, interpret_on_cpu=interpret_on_cpu,
                             refused=(transpose_rhs, prologue.fn, prologue.sides, paired, prologue_jvp,
+                                     prologue_meaning,
                                      out_dtypes, applied, beside, selected))
     prologue_arrays, prologue_axes = hook_sides.split(prologue.sides, 'prologue', group_sizes)
     epilogue_arrays, epilogue_axes = hook_sides.split(epilogue.sides, 'epilogue', group_sizes)
@@ -201,7 +201,7 @@ def gemm(lhs: jax.Array, rhs: jax.Array | NvFp4 | TernaryWeights | Bf16Window,
                                      out_dtypes, *named))
     straight, compute = compute is not None, jnp.dtype(lhs.dtype if compute is None else compute)
     dense = group_sizes is None and layer is None
-    before = _prologued(before, prologue_jvp)
+    before = _prologued(before, prologue_jvp, prologue_meaning)
     group_sizes, first = _grouped(lhs, rhs, group_sizes, layer)
     dtypes = tuple(jnp.dtype(dtype) for dtype in (out_dtypes or (out_dtype,) * (1 + len(beside))))
     several = out_dtypes is not None or bool(beside)
@@ -2213,17 +2213,25 @@ class _ProloguedTangent:
     prologue_jvp: Callable
 
     def __call__(self, primals, tangents):
-        return _prologued(self.prologue, self.prologue_jvp)(*primals), self.prologue_jvp(*primals)(*tangents)
+        return (_prologued(self.prologue, self.prologue_jvp, None)(*primals),
+                self.prologue_jvp(*primals)(*tangents))
 
 
-def _prologued(prologue, prologue_jvp):
-    """`prologue`, its derivative `prologue_jvp`'s where given (`gemm`): one derivative contract for
-    forward mode, which takes it, reverse mode, which transposes it, and every higher order; the form a
-    prologue states (`StatedPrologue`, `fused_gemm`'s) kept stated, as a receipt keys its cell by it."""
-    if prologue is None or prologue_jvp is None:
+def _prologued(prologue, prologue_jvp, prologue_meaning):
+    """`prologue`, its derivatives those of `prologue_meaning` (bound, `derivatives.bind`) or of a caller's
+    `prologue_jvp` where given (`gemm`): one derivative contract for forward mode, reverse mode and every
+    higher order; the form a prologue states (`StatedPrologue`, `fused_gemm`'s) kept stated, as a receipt
+    keys its cell by it."""
+    if prologue_jvp is not None and prologue_meaning is not None:
+        raise ValueError("a prologue states its derivative once: its meaning or a JVP, not both")
+    if prologue is None or (prologue_jvp is None and prologue_meaning is None):
         return prologue
-    derived = contracted("test_a_gemm_prologue_holds_every_order")(
-        declared_tangent(KernelGlue(), prologue, _ProloguedTangent(prologue, prologue_jvp)))
+    if prologue_meaning is not None:
+        derived = bind(Statement("test_a_gemm_prologue_holds_every_order", meaning=prologue_meaning),
+                       Realization(prologue, kind=KernelGlue()))
+    else:
+        derived = contracted("test_a_gemm_prologue_holds_every_order")(
+            declared_tangent(KernelGlue(), prologue, _ProloguedTangent(prologue, prologue_jvp)))
     given = given_hook(prologue)
     return StatedPrologue(derived, given.form) if isinstance(given, StatedPrologue) else derived
 

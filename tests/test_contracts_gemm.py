@@ -1247,23 +1247,30 @@ def test_a_transposed_hooks_custom_vjp_holds_every_reverse_order(edge):
                     without=FORWARD_ORDERS)
 
 
+@pytest.mark.parametrize("stated", ["meaning", "jvp"])
 @pytest.mark.parametrize("edge", EDGES)
-def test_a_gemm_prologue_holds_every_order(edge):
-    """The GEMM template's prologue (`gemm._prologued`, a custom JVP whose tangent is the producer's own,
-    as the fused GEMM hands it, `fused._whole_jvp`): every order finite wherever float64 is a normal float32
-    and the producer as written is."""
+def test_a_gemm_prologue_holds_every_order(edge, stated):
+    """The GEMM template's prologue (`gemm._prologued`): its derivatives its meaning's, the producer bound as
+    the fused GEMM hands it (`fused_gemm._whole_value`, `derivatives.bind`), or a caller's stated JVP, the
+    producer's own: every order finite wherever float64 is a normal float32 and the producer as written is.
+    Both stated at once are refused."""
     from dew.nn.kernels.gemm import _prologued
 
-    prologued = _prologued(rms_producer, lambda *primals: lambda *tangents: jax.jvp(
-        rms_producer, primals, tangents)[1])
+    def jvp(*primals):
+        return lambda *tangents: jax.jvp(rms_producer, primals, tangents)[1]
+
+    with pytest.raises(ValueError):
+        _prologued(rms_producer, jvp, rms_producer)
+    prologued = _prologued(rms_producer, *((None, rms_producer) if stated == "meaning" else (jvp, None)))
+
     def inputs(seed: int, scale: float) -> tuple:
         # Each stream salted apart (`normal_draw`'s salt): one seed's cotangent is no other's input.
         (cotangent,) = normal_draw([396, seed], (6, 16))
         return (normal_draw([394, seed], (6, 16), (16,), scale=scale),
                 normal_draw([395, seed], (6, 16), (16,), scale=scale), cotangent)
 
-    assert_drawn_contract(prologued, inputs, EDGES[edge], f"a GEMM prologue {edge}", truth_fn=rms_producer,
-                          plain_fn=rms_producer)
+    assert_drawn_contract(prologued, inputs, EDGES[edge], f"a GEMM prologue {edge} by its {stated}",
+                          truth_fn=rms_producer, plain_fn=rms_producer)
 
 
 @pytest.mark.parametrize("edge", EDGES)
