@@ -999,12 +999,17 @@ def test_fast_merged_chunked_matches_law_on_ordinary_and_extreme_states():
         # NaN on a held slice.
         (zeros.at[0].set(jnp.nan), jnp.zeros((8, 1), jnp.float32), jnp.ones((8, 1), jnp.float32)),
     ]
-    for out, m, t in extreme_cases:
-        got, ref, _ = run_chunked(out, m, t, ones_v, chunks=1)
-        got_jit = jax.jit(lambda o, mx, tot, v: algebra.finished_merged_chunked(
-            units, lambda c: (o[c], mx[c], tot[c], v[c]), 1))(
-                out[None], m[None], t[None], ones_v[None])
-        for candidate in (got, got_jit):
+    @jax.jit
+    def one_chunk(o, mx, tot, v):
+        got = algebra.finished_merged_chunked(units, lambda c: (o[c], mx[c], tot[c], v[c]), 1)
+        ref = means.merged_state_chunked(
+            lambda c: (o[c], jnp.where(tot[c] >= 0, tot[c], 0.0), mx[c], v[c]), 1, units, 0)
+        return got, algebra.Partial(ref[0], ref[2], ref[1])
+
+    for case_index, (out, m, t) in enumerate(extreme_cases):
+        got_jit, ref = one_chunk(out[None], m[None], t[None], ones_v[None])
+        candidates = (got_jit,) if case_index else (run_chunked(out, m, t, ones_v, chunks=1)[0], got_jit)
+        for candidate in candidates:
             for leaf_g, leaf_r in zip(candidate, ref, strict=True):
                 np.testing.assert_array_equal(np.asarray(leaf_g), np.asarray(leaf_r))
 

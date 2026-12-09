@@ -1962,7 +1962,8 @@ def test_in_place_scaled_forward_filters_incompatible_raw_storage_before_certifi
                                                                    interpret=False), q, k)
         scaled_seen = [entry.config for entry in seen
                        if isinstance(entry.op, attention_mosaic.MosaicForward) and entry.op.scaled]
-        assert scaled_seen and all(isinstance(cfg, attention_mosaic.Tiles) and cfg.columns == 64
+        assert scaled_seen and all(isinstance(cfg, attention_mosaic.Tiles)
+                                   and op.tuning_config(cfg.main_walk()) == exact_cfg
                                    for cfg in scaled_seen), scaled_seen
 
 

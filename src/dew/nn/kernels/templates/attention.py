@@ -1602,11 +1602,11 @@ def _scaled_mean(dtype_name: str, _acc: jax.Array, _total: jax.Array, logits: ja
         subscripts.append("bhgqk")
         terms.append((1, (((len(operands) - 1, 1),), ((1, 1),))))
     if acc0 is not None and carried is not None and total0 is not None:
-        idx = len(operands)
+        initial_at = len(operands)
         operands.extend((acc0.reshape(*grouped, width), carried.reshape(grouped), total0.reshape(grouped)))
         subscripts.extend(("bhgqd", "bhgq", "bhgq"))
-        terms.append((1, (((idx, 1), (idx + 1, 1)),)))
-        divisor.append((1, (((idx + 1, 1), (idx + 2, 1)),)))
+        terms.append((1, (((initial_at, 1), (initial_at + 1, 1)),)))
+        divisor.append((1, (((initial_at + 1, 1), (initial_at + 2, 1)),)))
     narrowed = ((0, 0, jnp.dtype(value.dtype).name),) if jnp.dtype(value.dtype) != jnp.dtype(wide) else ()
     form = scaled_contraction.Form(tuple(subscripts), tuple(terms), "bhgqd", divisor=tuple(divisor),
                                    divided="bhgq", narrowed=narrowed)

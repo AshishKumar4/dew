@@ -1695,7 +1695,7 @@ def test_a_quantized_calls_codes_past_fp16s_largest_are_no_mean():
         ref = template.reference(query, key, value, spans, hooks)
         return {"inference": ref, "training": ref}
 
-    assert_as_exact(ours, reference, lambda seed: (query, key, value),
+    assert_as_exact(jax.jit(ours), jax.jit(reference), lambda seed: (query, key, value),
                     "a quantized call's codes", seeds=FEWEST_SEEDS)
 
 
