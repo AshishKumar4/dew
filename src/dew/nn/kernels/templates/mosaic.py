@@ -986,9 +986,8 @@ class Issuer[Accumulator](abc.ABC):
         raise NotImplementedError(f"{self.name} issues no product ahead of its read")
 
     addresses_threads: bool = True
-    """Whether a body may address its threads: per-thread inline code (`plgpu.inline_mgpu`), warp shuffles.
-    Where not (a TPU core's vector units), a template takes its whole-tile form of the same work, the form it
-    takes for a program the Mosaic GPU interpreter runs too."""
+    """Whether a body may address its threads (`plgpu.inline_mgpu`, warp shuffles); where not (a TPU core's
+    vector units), a template takes the whole-tile form it takes for the Mosaic GPU interpreter too."""
 
     places_on_role: bool = False
     """Whether its products are issued by a role of their own (`issuing`, `Family.scheduled`'s `issuer`), a
@@ -1101,12 +1100,11 @@ class Issuer[Accumulator](abc.ABC):
 
     def written(self, smem, value: jax.Array, *, optimized: bool = True) -> None:
         """`value`, a tile in the issuer's register layout, written to the shared buffer `smem` in its dtype
-        (an output's staging): by an optimized transfer where the layout takes one; not `optimized`, as the
-        value lies, in whatever layout it holds (a scratch tile's rows, a split row's halves)."""
-        if not optimized:
-            plgpu.store(smem, value, optimized=False)
-            return
-        written(smem, value)
+        (an output's staging): by an optimized transfer where the layout takes one and `optimized`, else as
+        it lies (a scratch tile's rows, a split row's halves)."""
+        if optimized:
+            return written(smem, value)
+        plgpu.store(smem, value, optimized=False)
 
     def chunk_columns(self, columns: int) -> int:
         """The columns of a tile's accumulator a consumer holds in registers at once (`chunks`): all of them,
@@ -1432,9 +1430,8 @@ class Issuer[Accumulator](abc.ABC):
         return plgpu.load(ref, layout=self.layout if layout is None else layout, optimized=False)
 
     def strided(self, shape: tuple[int, ...], vec_size: int) -> plgpu_core.SomeLayout | None:
-        """A row-major layout over `shape` (a scratch tile's plain rows, a vector's lanes): on a GPU each
-        thread's run of `vec_size` consecutive elements in turn (`plgpu.Layout.WG_STRIDED`), on a TPU core
-        none, its `vec_size` unread."""
+        """A row-major layout over `shape` (a scratch tile's rows, a vector's lanes): on a GPU each thread's
+        runs of `vec_size` elements (`plgpu.Layout.WG_STRIDED`), on a TPU core none."""
         return plgpu.Layout.WG_STRIDED(shape, vec_size=vec_size)
 
     def cast(self, value: jax.Array, layout) -> jax.Array:
