@@ -2225,10 +2225,20 @@ class Certifying:
         return dtype
 
     def primitive(self, eqn, operands: list) -> list:
-        results = eqn.primitive.bind(*operands, **eqn.params)
+        # An equation traced in float64 (a marked span's own wide arithmetic, an aligned contraction's
+        # scaled sum) bound as it was traced, under x64: outside it a float64 literal reads as float32 beside
+        # the float64 values it scales.
+        with jax.enable_x64(new_val=True) if _traced_wide(eqn) else contextlib.nullcontext():
+            results = eqn.primitive.bind(*operands, **eqn.params)
         results = list(results) if eqn.primitive.multiple_results else [results]
         _held(eqn, operands, results, self.findings, "/".join(self.path))
         return results
+
+
+def _traced_wide(eqn) -> bool:
+    """Whether `eqn` was traced over a 64-bit float, an operand or a result (`Certifying.primitive`)."""
+    return any(getattr(var.aval, "dtype", None) in (np.float64, np.complex128)
+               for var in (*eqn.invars, *eqn.outvars))
 
 
 _OBSERVING: list[list] = []
