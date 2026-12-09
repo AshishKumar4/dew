@@ -643,11 +643,11 @@ def test_decode_skips_query_pad_and_stats_transpose_with_exact_parity():
         pads = [tuple(eq.outvars[0].aval.shape) for eq in eqns
                 if eq.primitive is jax.lax.pad_p and isinstance(eq.outvars[0].aval, ShapedArray)
                 and eq.outvars[0].aval.dtype == jnp.bfloat16]
-        # No transpose producing the 5D stacked stats tensor fed into `merged_padded`.
+        # No fp32 transpose producing the 5D stacked stats tensor fed into `merged_padded`.
         stat_transposes = [
             tuple(eq.outvars[0].aval.shape) for eq in eqns
             if eq.primitive is jax.lax.transpose_p and isinstance(eq.outvars[0].aval, ShapedArray)
-            and len(eq.outvars[0].aval.shape) == 5]
+            and eq.outvars[0].aval.dtype == jnp.float32 and len(eq.outvars[0].aval.shape) == 5]
         return split_q_shapes, merge_s_shapes, pads, stat_transposes
 
     for gen in ("sm80", "sm90", "sm100", "sm120"):

@@ -767,9 +767,9 @@ def _dkv_columns(query, key, value, dout, peak, total, anchor, delta, key_index,
         ring = _PlacedDq(walk, dq_ref, tuple(fused_stages), (row, head)) if placing and walk.fused else None
         def consumer(index):
             holder, kv_head = 0 if split or placing else index, head if group_dkv else lax.div(head, group)
-            k_first = pair_first + holder * block_k
+            k_first, loads = pair_first + holder * block_k, index == 0 if split or placing else True
             _query_tile_loaded(family, (k_ref, v_ref), (k_smem, v_smem), (k_loaded, v_loaded),
-                               (row, kv_head), k_first, holder, issued=not (split or placing) or not index)
+                               (row, kv_head), k_first, holder, issued=loads)
             lo, hi = (streamed if program.tiles.staged_logits
                       else program.readers(k_first, q_steps, spans_of, row)[:2])
             part = (index * count, count) if split else (0, block_q)

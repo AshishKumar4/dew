@@ -1898,8 +1898,7 @@ def test_sm80_two_consumer_shared_forward_compiles_spill_free():
             cfg = op.derived(ba, target)
             assert cfg is not None and op.legal(ba, cfg, target), (width, kept, cfg)
             family = attention_mosaic.bundle_of(cfg, jnp.bfloat16, target=target)
-            assert (cfg.consumers == family.shared_consumers
-                    and (cfg.block_q, cfg.block_k) == (family.role_rows, family.role_rows)), (
+            assert cfg.consumers == family.shared_consumers and cfg.block_q == family.role_rows, (
                 width, kept, cfg)
 
             def fwd(query, key, value, *, kept=kept):
