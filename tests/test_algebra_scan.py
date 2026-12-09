@@ -385,7 +385,8 @@ def test_a_plain_first_derivatives_cotangent_is_placed_as_its_operand_on_an_expl
     mesh = jax.make_mesh((2,), ("data",), axis_types=(AxisType.Explicit,), devices=jax.devices()[:2])
     with jax.set_mesh(mesh):
         x = jax.device_put(jnp.ones((2,), jnp.float32), NamedSharding(mesh, PartitionSpec(None)))
-        scale = jax.device_put(jnp.asarray([2.0, 3.0], jnp.float32), NamedSharding(mesh, PartitionSpec("data")))
+        scale = jax.device_put(jnp.asarray([2.0, 3.0], jnp.float32),
+                               NamedSharding(mesh, PartitionSpec("data")))
         got = jax.jit(jax.grad(lambda x, scale: jnp.sum(ratios.ratio([x, scale], form))))(x, scale)
     assert got.sharding.spec == PartitionSpec(None), got.sharding
     np.testing.assert_array_equal(np.asarray(got), np.asarray([2.0, 3.0], np.float32))
