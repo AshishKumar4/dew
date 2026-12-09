@@ -3,8 +3,10 @@ and template, the decode step, the SSD port and the TPU scan, the short convolut
 `dew.algebra.scan` derives (ledger 2641; the harness is tests/contract_support.py)."""
 
 
+import contextlib
 import functools
 import itertools
+import os
 
 import delta_rule_support
 import jax
@@ -24,6 +26,7 @@ from contract_support import (
     order_set,
 )
 from generation_support import interprets
+from check1_wire import DRAWS, RECORDS
 from map_judge import marked_seeds, sharded
 from ssd_support import stepwise_scan
 
@@ -175,6 +178,18 @@ def normal_order_cases(test: str, sets: dict) -> list:
             for taken, ident in cases]
 
 
+@contextlib.contextmanager
+def _cells_whole():
+    """A unit's cells judged whole within it: a map task's draw range (DRAWS) and its records (RECORDS)
+    unset while they run, so each cell's check 1 draws and judges its own declared draws, rather than taking
+    the task's range of units for its draws and recording them as a site no judge reads."""
+    held = {name: os.environ.pop(name) for name in (DRAWS, RECORDS) if name in os.environ}
+    try:
+        yield
+    finally:
+        os.environ.update(held)
+
+
 def _chunked_delta_seeds(packed: bool, taken: str) -> int:
     """The draws a chunked delta rule cell declares: one sequence's second jvps 16, every other set 8
     (`SIZED_SEEDS`)."""
@@ -205,8 +220,9 @@ def test_the_chunked_delta_rule_holds_every_order_over_normal_draws():
     assert len(CHUNKED_NORMAL_UNITS) == 16, "the shards mark counts each unit"
 
     def held(start: int, stop: int) -> int:
-        for packed, taken in CHUNKED_NORMAL_UNITS[start:stop]:
-            assert_chunked_delta_contract(packed, "normal", taken, _chunked_delta_seeds(packed, taken))
+        with _cells_whole():
+            for packed, taken in CHUNKED_NORMAL_UNITS[start:stop]:
+                assert_chunked_delta_contract(packed, "normal", taken, _chunked_delta_seeds(packed, taken))
         return stop - start
 
     sharded("the chunked delta rule's normal draws", held, len(CHUNKED_NORMAL_UNITS))
@@ -1145,8 +1161,9 @@ def test_the_delta_rule_ports_hold_their_orders_over_normal_draws():
     assert len(PORT_NORMAL_UNITS) == 16, "the shards mark counts each unit"
 
     def held(start: int, stop: int) -> int:
-        for per_key, taken in PORT_NORMAL_UNITS[start:stop]:
-            assert_delta_rule_port_contract(per_key, "normal", taken, SIZED_SEEDS)
+        with _cells_whole():
+            for per_key, taken in PORT_NORMAL_UNITS[start:stop]:
+                assert_delta_rule_port_contract(per_key, "normal", taken, SIZED_SEEDS)
         return stop - start
 
     sharded("the delta rule ports' normal draws", held, len(PORT_NORMAL_UNITS))
