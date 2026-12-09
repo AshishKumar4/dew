@@ -7,6 +7,7 @@ from typing import NamedTuple
 
 import jax
 import jax.numpy as jnp
+import numpy as np
 from flax import struct
 from jax import lax
 
@@ -246,8 +247,8 @@ class DPMSolverSDE:
     def init(self, x, times, process, *, key):
         schedule = _sigma_integrator("DPMSolverSDE", process)
         with on_host():
-            sigmas = schedule.sigmas(jnp.asarray(times, jnp.float32))
-            if times.shape[0] > 1 and bool(jnp.any(sigmas[:-1] <= 0)):
+            sigmas = np.asarray(schedule.sigmas(jnp.asarray(times, jnp.float32)))
+            if times.shape[0] > 1 and (sigmas[:-1] <= 0).any():
                 raise ValueError("sigma=0 source has no finite update: DPMSolverSDE "
                                  "steps down from the interval's own sigma")
         low, high = schedule.sigma_range

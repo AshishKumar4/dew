@@ -5,6 +5,7 @@ from __future__ import annotations
 from typing import Literal
 
 import jax.numpy as jnp
+import numpy as np
 from flax import struct
 from jax import lax
 
@@ -153,8 +154,8 @@ class PNDM:
         # alpha 1 (variance exploding) its eps term vanishes and every step returns x unchanged.
         if times.shape[0] >= 2:
             with on_host():
-                alpha, sigma = process.sampler_schedule.rates(times)
-                if not bool(jnp.all(jnp.abs(alpha ** 2 + sigma ** 2 - 1) < 1e-4)):
+                alpha, sigma = (np.asarray(rate) for rate in process.sampler_schedule.rates(times))
+                if not (np.abs(alpha ** 2 + sigma ** 2 - 1) < 1e-4).all():
                     raise ValueError("PNDM's transfer is DDIM's for a variance-preserving process, "
                                      f"not {type(process.sampler_schedule).__name__}'s rates")
         return jnp.zeros((4, *x.shape), x.dtype), jnp.zeros((), jnp.int32)

@@ -5,6 +5,7 @@ from typing import overload
 
 import jax
 import jax.numpy as jnp
+import numpy as np
 from flax import linen as nn
 from jax import lax
 from jax.core import Tracer
@@ -128,8 +129,11 @@ def sample[StateT, RecordT](
             if initial is None:
                 raise ValueError("a traced grid needs the solver state its caller built from the "
                                  "concrete grid (initial=)")
-        elif bool(jnp.any(~jnp.isfinite(times))) or bool(jnp.any(jnp.diff(times) > 0)):
-            raise ValueError("times must be a finite descending grid")
+        else:
+            # Read on the host: checked with jax.numpy, a concrete grid compiled a program for each operation.
+            grid = np.asarray(times)
+            if not np.isfinite(grid).all() or (np.diff(grid) > 0).any():
+                raise ValueError("times must be a finite descending grid")
     count = times.shape[0] - 1
     walk = Walk.over(denoise, guidance, count)
     batch = x_T.shape[0]

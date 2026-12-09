@@ -105,10 +105,12 @@ def _check_endpoint_domain(process: Process, times: jax.Array, *,
     if times.shape[0] < 2:
         return
     with on_host():
-        alpha, sigma = process.sampler_schedule.rates(times)
-        if source and bool(jnp.any(alpha[:-1] == 0)):
+        # The rates as the device computes them, read on the host: compared with jax.numpy, each comparison
+        # compiled a program of its own.
+        alpha, sigma = (np.asarray(rate) for rate in process.sampler_schedule.rates(times))
+        if source and (alpha[:-1] == 0).any():
             raise ValueError("alpha=0 source has no finite update: " + reason)
-        if target and bool(jnp.any(sigma[1:] == 0)):
+        if target and (sigma[1:] == 0).any():
             raise ValueError("sigma=0 target has no finite update: " + reason)
 
 

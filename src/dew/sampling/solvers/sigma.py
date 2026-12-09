@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import jax.numpy as jnp
+import numpy as np
 from flax import struct
 from jax import lax
 
@@ -194,10 +195,10 @@ class Heun:
         schedule = _sigma_integrator("Heun's churn", process)
         gamma = min(self.s_churn / (times.shape[0] - 1), 2 ** 0.5 - 1)
         with on_host():
-            sigmas = schedule.sigmas(jnp.asarray(times[:-1], jnp.float32))
+            sigmas = np.asarray(schedule.sigmas(jnp.asarray(times[:-1], jnp.float32)))
             churned = (sigmas >= self.s_tmin) & (sigmas <= self.s_tmax)
             top = schedule.sigma_range[1]
-            if bool(jnp.any(churned & (sigmas * (1 + gamma) > top))):
+            if (churned & (sigmas * (1 + gamma) > top)).any():
                 raise ValueError(
                     f"the churn raises sigma past the schedule's top, {top}, "
                     f"where the model has no time; keep s_tmax below "
