@@ -537,21 +537,22 @@ class Step:
         return rows_taken(jnp.asarray(tape), examples)
 
     def sample(self, name: str, draw: Callable[..., jax.Array], shape: tuple[int, ...] | None = None, *,
-               dtype=None, rows: int) -> jax.Array:
+               dtype=None, rows: int, documents: jax.Array | None = None) -> jax.Array:
         """`draw(key, shape, dtype=dtype)` for each of `rows` examples, under the example's own key
         folded with `name` (`stream`): `[rows, *shape]`, the same values an example draws on any layout,
         as `jax.random`'s draws take them. `dtype` is the draw's own, never a model's, so a float64 twin
         draws what the run drew; None leaves it out, and `shape` None calls `draw(key)`, a draw that fixes
         both. The key is the example's place folded into `counter_key` of the update's key, or of the
-        attempt's outside a run. With a `tape` holding `name`, its rows for these examples instead,
+        attempt's outside a run. With `documents` (`[rows, slots, 2]`, `dew.batch.DOCUMENTS_FIELD`), one
+        draw a document its rows name, `[rows, slots, *shape]`, under the update's key folded with its
+        id's halves, the same however a run packs it (a slot of none draws under (-1, -1), which no
+        reader of a document reads). With a `tape` holding `name`, its rows for these examples instead,
         at the draw's dtype."""
         examples = self.examples(rows)
-        value = self._drawn(name, draw, shape, dtype, examples)
-        if self.recorder is not None:
-            self.recorder.record("sample", name, examples, value)
-        if self.witness is not None:
-            self.witness.keep("sample", name, value)
-        return value
+        # Each half's bits as fold_in reads them, unsigned: the low half of an id past 2**31 included.
+        halves = (None if documents is None
+                  else jax.lax.bitcast_convert_type(jnp.asarray(documents, jnp.int32), jnp.uint32))
+        return self._kept("sample", name, examples, self._drawn(name, draw, shape, dtype, examples, halves))
 
     def sample_update(self, name: str, draw: Callable[..., jax.Array], shape: tuple[int, ...] | None = None,
                       *, dtype=None, rows: int) -> jax.Array:
@@ -561,7 +562,8 @@ class Step:
         _, count = self.places(rows)
         return self._drawn(name, draw, shape, dtype, jnp.arange(count, dtype=jnp.int32))
 
-    def _drawn(self, name, draw, shape, dtype, examples) -> jax.Array:
+    def _drawn(self, name, draw, shape, dtype, examples, documents: jax.Array | None = None) -> jax.Array:
+        """`sample`'s draws for `examples`, or for their rows' `documents` (ids' halves, uint32)."""
         given = () if shape is None else (shape,)
         options = {} if dtype is None else {"dtype": dtype}
 
@@ -570,9 +572,21 @@ class Step:
 
         if self.tape is not None and name in self.tape:
             like = jax.eval_shape(drawn, jax.random.key(0))
-            return self._taped(self.tape[name], name, examples, like.shape).astype(like.dtype)
+            row = like.shape if documents is None else (documents.shape[1], *like.shape)
+            return self._taped(self.tape[name], name, examples, row).astype(like.dtype)
         key = self.update_key(name)
+        if documents is not None:
+            return jax.vmap(jax.vmap(lambda half: drawn(jax.random.fold_in(jax.random.fold_in(key, half[0]),
+                                                                           half[1]))))(documents)
         return jax.vmap(lambda example: drawn(jax.random.fold_in(key, example)))(examples)
+
+    def _kept(self, kind: str, name: str, examples: jax.Array, value: jax.Array) -> jax.Array:
+        """`value`, a `kind` named `name` for `examples`, kept by the step's `recorder` and `witness`."""
+        if self.recorder is not None:
+            self.recorder.record(kind, name, examples, value)
+        if self.witness is not None:
+            self.witness.keep(kind, name, value)
+        return value
 
     def update_key(self, name: str) -> jax.Array:
         """The key of the update's draws `name` names, the same for every microbatch the update pools: the
@@ -588,11 +602,7 @@ class Step:
         examples = self.examples(value.shape[0])
         if self.tape is not None and name in self.tape:
             value = self._taped(self.tape[name], name, examples, value.shape[1:]).astype(value.dtype)
-        if self.recorder is not None:
-            self.recorder.record("boundary", name, examples, value)
-        if self.witness is not None:
-            self.witness.keep("boundary", name, value)
-        return value
+        return self._kept("boundary", name, examples, value)
 
     @property
     def updates(self) -> jax.Array:

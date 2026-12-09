@@ -14,9 +14,9 @@ import grain.python as pygrain
 import numpy as np
 
 from dew._records import ADDED, EARLIER_LAYOUTS, JSON, integer, record
-from dew.batch import Batch, coordinates, document_spans
+from dew.batch import DOCUMENTS_FIELD, Batch, coordinates, document_spans
 from dew.data.forked_rows import window_forks
-from dew.data.pipeline import Pack, Rejected, composed, cut_counts
+from dew.data.pipeline import DOCUMENT_ID, Pack, Rejected, composed, cut_counts
 from dew.data.text import Tokenizer
 from dew.decision.data import Example, GroupedExamples, grouped_by
 from dew.decision.head import Head
@@ -960,6 +960,43 @@ def _row_starts(along: np.ndarray, owners: np.ndarray) -> np.ndarray:
     return np.concatenate([[0], before]).astype(np.int32)[owners]
 
 
+@dataclasses.dataclass(frozen=True)
+class DecisionIds:
+    """A laid unit's id (`DOCUMENT_ID`), which a numbered pack names it by (`Pack.numbered`): its example's
+    source position and its `field`'s tokens hashed below 2**62, so each row an example's questions make
+    (`QuestionRows`, sharing their example's position) has its own, the same however packed or resumed."""
+
+    field: str
+
+    def __call__(self, index: int, element: Batch) -> Batch:
+        tokens = np.ascontiguousarray(np.asarray(element[self.field]))
+        keyed = hashlib.blake2b(repr(index).encode() + tokens.tobytes(), digest_size=8).digest()
+        return {**element, DOCUMENT_ID: int.from_bytes(keyed, "big") >> 2}
+
+
+def row_documents(element: Batch, units: np.ndarray, segments: np.ndarray, slots: int) -> np.ndarray:
+    """A numbered window's rows (`DOCUMENTS_FIELD`, `[slots, 2]`, slot r - 1 the row `segments` numbers r)
+    from its packer's documents (`units`, each token's; the window's `DOCUMENTS_FIELD` a slot each): a unit
+    of one row its unit's id, a unit of several (`row`, each token's row in its unit) its unit's id and its
+    row there hashed below 2**62, so a row's id is the same however the units are packed."""
+    held = np.full((slots, 2), -1, np.int32)
+    present = segments > 0
+    numbers, first = np.unique(segments[present], return_index=True)
+    if numbers.size and int(numbers[-1]) > slots:
+        raise ValueError(f"a window holds row {int(numbers[-1])}, past the {slots} rows it numbers")
+    halves = np.asarray(element[DOCUMENTS_FIELD])[units[present][first] - 1]
+    if "row" in element:
+        ids = (halves[:, 0].astype(np.int64) << 32) | halves[:, 1].view(np.uint32).astype(np.int64)
+        inner = np.asarray(element["row"])[present][first]
+        mixed = np.asarray([int.from_bytes(hashlib.blake2b(repr((int(unit), int(row))).encode(),
+                                                           digest_size=8).digest(), "big") >> 2
+                            for unit, row in zip(ids, inner, strict=True)], np.int64)
+        halves = np.stack([(mixed >> 32).astype(np.int32),
+                           (mixed & 0xFFFFFFFF).astype(np.uint32).view(np.int32)], axis=-1)
+    held[numbers - 1] = halves
+    return held
+
+
 def forked_documents(layout: Layout, bounds: Bounds) -> int | None:
     """The most documents a window of `layout`'s rows holds where they ask questions over one state
     (`SegmentLayout.shares`): a shared part a row and an own part a question, within `bounds`; None for
@@ -987,6 +1024,9 @@ class PackedRows(pygrain.MapTransform):
     """The most documents a window of rows over one state holds (`Encoded.forked`): its rows' shared parts
     and their questions' own parts, a shape a window keeps fixed (`DecisionInputs.parents`). Added since runs
     were saved, so a window of none writes the step a run always recorded (`dew._records.ADDED`)."""
+    numbered: int | None = dataclasses.field(default=None, repr=False, metadata={ADDED: True})
+    """The most rows a numbered window names (`dew.batch.DOCUMENTS_FIELD`, a slot a row: `row_documents`),
+    where its pack numbers its documents (`Pack.numbered`); None names none. Added as `documents` was."""
 
     def map(self, element: Batch) -> Batch:
         units = np.asarray(element["tokens_segment_ids"])
@@ -1042,6 +1082,8 @@ class PackedRows(pygrain.MapTransform):
             laid["tokens_segment_ids"] = units
         if self.option_slots is not None:
             laid["option_slots"], laid["slotted"] = compacted(options, self.option_slots)
+        if self.numbered is not None:
+            laid[DOCUMENTS_FIELD] = row_documents(element, units, segments, self.numbered)
         return laid
 
     @staticmethod

@@ -19,6 +19,7 @@ path (`ObjectiveConfig`), and writing the record refuses a lambda.
 from __future__ import annotations
 
 import dataclasses
+import math
 import types
 from collections.abc import Callable, Mapping, Sequence
 
@@ -31,8 +32,18 @@ from dew.inputs import InputSpec
 from dew.nn import categorical
 from dew.nn.precision import at_least_fp32
 from dew.nn.progress import progressed
-from dew.nn.protocols import Lacks
+from dew.nn.protocols import REFINEMENT, Lacks
 from dew.objectives.base import Aux, Objective, Ratio, Source, Step, model_rngs
+from dew.objectives.refinement import (
+    RefinementLoss,
+    estimate,
+    mass_weighted,
+    query_flops,
+    query_rngs,
+    refinement_terms,
+    walks,
+    with_term,
+)
 
 type Outputs = jax.Array | tuple[Outputs, ...] | list[Outputs] | Mapping[str, Outputs]
 """What a model returns: an array, or a tree of them."""
@@ -72,7 +83,7 @@ class Supervised(Objective[Ratio]):
 
     def __init__(self, model: nn.Module | Source[nn.Module], loss: Criterion,
                  metrics: Sequence[Criterion] = (), *, inputs: InputSpec | str, mode: str | None = None,
-                 work: Callable[[Batch], float] | None = None):
+                 work: Callable[[Batch], float] | None = None, refinement: RefinementLoss | None = None):
         if isinstance(inputs, InputSpec) and (inputs.conditions or inputs.mask is not None):
             raise ValueError("Supervised feeds its model the sample field alone; a condition or a mask is "
                              "a generative objective's")
@@ -88,10 +99,17 @@ class Supervised(Objective[Ratio]):
         self.named_inputs, self.inputs = (inputs, None) if isinstance(inputs, str) else (None, inputs)
         self.mode = mode
         self.work = work
+        self.refinement = refinement
 
     def training_flops(self, model, batch: Batch) -> float:
-        """The batch's training FLOPs as `work` declares them, or the model's own count."""
-        return super().training_flops(model, batch) if self.work is None else float(self.work(batch))
+        """The batch's training FLOPs as `work` declares them, or the model's own count and the refinement
+        term's one query, thrice, where the objective states one (`refinement`)."""
+        if self.work is not None:
+            return float(self.work(batch))
+        model = self.model if model is None else model
+        lengths = self.real_lengths(batch)
+        query = 0.0 if self.refinement is None else 3 * query_flops(model).refined_flops(lengths)
+        return super().training_flops(model, batch) + query
 
     def fresh_variables(self, key: jax.Array, held: Variables | None) -> Variables:
         if self.inputs is None:
@@ -102,7 +120,7 @@ class Supervised(Objective[Ratio]):
         return self.model.init(key, sample, method="__call__", **mode)
 
     def loss(self, variables: Variables, batch: Batch, step: Step) -> tuple[Ratio, Aux]:
-        statistics, aux, _ = self._scored(variables, batch, step)
+        statistics, aux, _ = self._scored(variables, batch, step, refine=step.training)
         return statistics, aux
 
     def scored_units(self, variables: Variables, batch: Batch, step: Step) -> tuple[Ratio, jax.Array]:
@@ -113,18 +131,25 @@ class Supervised(Objective[Ratio]):
         shares = losses.reshape(losses.shape[0], -1).astype(at_least_fp32(losses.dtype)).sum(-1) * weights
         return statistics, shares
 
-    def _scored(self, variables: Variables, batch: Batch, step: Step) -> tuple[Ratio, Aux, jax.Array]:
+    def _scored(self, variables: Variables, batch: Batch, step: Step, *,
+                refine: bool = False) -> tuple[Ratio, Aux, jax.Array]:
         """The batch's loss statistics and metrics with the losses they came from, one per example. The
         model's own collections besides its parameters, such as a BatchNorm's running statistics,
-        update as it runs in training, and the trainer keeps the updates (`Aux.variables`)."""
+        update as it runs in training, and the trainer keeps the updates (`Aux.variables`). Where `refine`
+        asks for the refinement term the objective states (`refinement`), each example's joins the loss,
+        weighed by its row's share of the mean's mass."""
         # A step's cotangent probes are read, not updated, as its parameters are.
         held = [name for name in variables if name not in ("params", FROZEN, PROBES)] if step.training else []
+        refining = refine and self.refinement is not None
         mode = {} if self.mode is None else {self.mode: step.training}
+        progress = progressed(self.model, self.progress(step))
         outputs, updates = self.model.apply(variables, batch[self.field],
                                             rngs=model_rngs(step.key, training=step.training),
-                                            mutable=step.sown(*held), method="__call__", **mode,
-                                            **progressed(self.model, self.progress(step)))
+                                            mutable=step.sown(*held, *([REFINEMENT] if refining else [])),
+                                            method="__call__", **mode, **progress)
         qk, sown, amax = step.observed(dict(updates))
+        # A refining step reads the walk its forward sowed, and refuses a forward that sowed none (`walks`).
+        walked = walks(dict(updates).get(REFINEMENT, {})) if refining else None
         updates = {name: value for name, value in updates.items() if name in held}
         losses = self.criterion(outputs, batch)
         if jnp.ndim(losses) == 0:
@@ -132,8 +157,25 @@ class Supervised(Objective[Ratio]):
                              "takes the mean over the batch's rows itself")
         metrics: dict[str, jax.Array | Ratio] = {
             name: self.row_mean(metric(outputs, batch), batch) for name, metric in self.metrics.items()}
+        statistics = self.row_mean(losses, batch)
+        if walked is not None:
+            assert self.refinement is not None
+            rows = losses.shape[0]
+
+            def query(_site, anchor, at, tau):
+                def asked(module, *point):
+                    return module.refined(*point, train=True, **progress)
+                return estimate(self.model.apply(variables, anchor, at, tau, batch[self.field],
+                                                 rngs=query_rngs(step.key), method=asked), at)
+
+            terms = refinement_terms(query, walked, step, rows=rows)
+            # Each example weighed by its row's share of the mean's mass: its losses' count, a filled row's
+            # none.
+            refined = mass_weighted(terms, self.row_weights(batch, rows) * math.prod(losses.shape[1:]))
+            statistics = with_term(statistics, refined, self.refinement.weight)
+            metrics["refinement"] = refined
         aux = Aux(metrics, variables=dict(updates) if held else None, qk_stats=qk, inspected=sown, amax=amax)
-        return self.row_mean(losses, batch), aux, losses
+        return statistics, aux, losses
 
 
 def selected(outputs: Outputs, output: tuple[int | str, ...]) -> jax.Array:

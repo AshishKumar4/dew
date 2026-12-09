@@ -1,0 +1,262 @@
+"""A residual-read loop's refinement term (`RefinementLoss`): the loop's field asked, at a point of the walk
+the objective's own forward ran, where the walk ends.
+
+A residual-read loop by time (`dew.nn.pass_rules.ResidualReads`, `TimeReads`) sows its walk's ends once a
+forward where its caller opens `REFINEMENT`: `anchor`, the block's input, and `first` and `last`, the first
+pass's sub-block offsets and the last estimate's (`[blocks, B, S, D]`, at least float32, each cut from the
+gradient). The term draws a time τ for each document, forms the point Z_τ = (1 - τ) X + τ Y between the first
+offsets X and the last Y, and evaluates the field there once (the model's `refined` query, trainable): G. A
+document's term is, over its blocks, ‖G - Y‖² over ‖Y - X‖², each over its own tokens and features, a block it
+did not travel (‖Y - X‖² = 0) left out. The walk's ends are the teacher, and only the query trains: no rollout
+is replayed.
+
+The term joins the objective's prediction (`pooled`): each document's term weighed by the mass its task scores
+it with, so the loss reads the task's mean plus `weight` times the documents' mass-weighted mean term, every
+part a sum, which a step split into microbatches pools as the whole.
+"""
+
+from __future__ import annotations
+
+import dataclasses
+import math
+from collections.abc import Callable, Mapping
+from typing import NamedTuple, Protocol, runtime_checkable
+
+import jax
+import jax.numpy as jnp
+
+from dew.batch import Coordinates, Variables
+from dew.nn.precision import at_least_fp32
+from dew.nn.protocols import REFINEMENT
+from dew.objectives.base import Ratio, Step, stream, training_rngs
+
+REFINEMENT_TIME = "refinement time"
+"""The draw a document's time τ is (`dew.objectives.base.Step.sample`)."""
+
+REFINEMENT_RNG = stream("refinement query")
+"""What a step's key folds with for the query's own streams (its dropout), apart from the forward's."""
+
+
+@dataclasses.dataclass(frozen=True)
+class RefinementLoss:
+    """An objective's refinement term (the module's), at `weight` beside its task's prediction: one query of
+    the loop's field at a drawn point of the walk its forward ran, in training alone."""
+
+    weight: float
+
+    def __post_init__(self):
+        if not (math.isfinite(self.weight) and self.weight > 0):
+            raise ValueError(f"a refinement term's weight is a positive finite number, not {self.weight!r}; "
+                             "leave the term out (refinement=None) for none")
+
+
+class Ends(NamedTuple):
+    """A walk's ends as a forward sows them (`REFINEMENT`): the block's input `anchor` (`[B, S, D]`), and the
+    first pass's offsets `first` (X) and the last estimate's `last` (Y), each `[blocks, B, S, D]`."""
+
+    anchor: jax.Array
+    first: jax.Array
+    last: jax.Array
+
+
+@runtime_checkable
+class CountsRefinedQuery(Protocol):
+    """A model that counts one refinement query's forward work over rows of `lengths` (its `refined`)."""
+
+    def refined_flops(self, lengths) -> float: ...
+
+
+@runtime_checkable
+class QueriesSites(Protocol):
+    """A model whose looped sites each answer a refinement query of their own, by path (a spatial U-Net's
+    `refined_sites`), each counted at the sample's shape (`refined_flops`)."""
+
+    def refined_sites(self) -> Mapping[str, object]: ...
+
+    def refined_flops(self, sample_shape: tuple[int, ...], rows: int, context_lengths=None,
+                      text_features: int | None = None) -> float: ...
+
+
+def query_flops(model) -> CountsRefinedQuery:
+    """`model`, which counts one refinement query's work (`CountsRefinedQuery`); refused, counted by none."""
+    from dew.nn.flops import MissingFlopsCount
+
+    if not isinstance(model, CountsRefinedQuery):
+        raise MissingFlopsCount(f"{type(model).__name__} counts no refinement query (refined_flops)")
+    return model
+
+
+type Query = Callable[[str, jax.Array, jax.Array, jax.Array], jax.Array]
+"""The model's `refined` query at a site, by its path (`walks`): the site's `anchor`, the `point` of its walk
+(`[blocks, B, S, D]`) and the time `tau` the model reads (`times`), to the estimate G at it."""
+
+
+def walks(sown: Variables) -> dict[str, Ends]:
+    """The walks' ends a forward sowed (`sown`, its `REFINEMENT` collection, or the collections it opened), by
+    the path of the module that ran each (`/`-joined, `""` for the model's own), each cut from the gradient
+    as the model sows it. Raises `ValueError` where the forward sowed none: its model runs no residual-read
+    loop by time, or its call ran a single pass."""
+    tree = sown.get(REFINEMENT, sown)
+    found: dict[str, Ends] = {}
+
+    def visit(node: Variables, path: tuple[str, ...]) -> None:
+        if {"anchor", "first", "last"} <= set(node):
+            # Flax keeps a sown value in a tuple, one an application.
+            found["/".join(path)] = Ends(*(jax.lax.stop_gradient(node[name][0])
+                                           for name in ("anchor", "first", "last")))
+            return
+        for name, child in node.items():
+            if isinstance(child, Mapping):
+                visit(child, (*path, str(name)))
+
+    if isinstance(tree, Mapping):
+        visit(tree, ())
+    if not found:
+        raise ValueError("a refinement term reads the walk its forward ran, and the forward sowed none: its "
+                         "model runs a residual-read loop by time (Loop(rule=ResidualReads("
+                         "read_at=TimeReads()))) over more than one pass")
+    return found
+
+
+def times(step: Step, rows: int, documents: jax.Array | None) -> tuple[jax.Array, jax.Array]:
+    """Each document's time τ, uniform in [0, 1), drawn once (`REFINEMENT_TIME`): a numbered pack's by
+    document (`documents`, `Step.sample`'s), a row a document's else (`Step.sample`). The times the
+    query reads, `[rows, slots + 1]` (slot 0 a token of no segment's, a token's slot its segment id) or
+    `[rows]`, and the documents' own, `[rows, slots]` or `[rows]`."""
+    def uniform(key):
+        return jax.random.uniform(key, (), jnp.float32)
+
+    if documents is None:
+        drawn = step.sample(REFINEMENT_TIME, uniform, rows=rows)
+        return drawn, drawn
+    drawn = step.sample(REFINEMENT_TIME, uniform, rows=rows, documents=documents)
+    return jnp.pad(drawn, ((0, 0), (1, 0))), drawn
+
+
+def token_documents(documents: jax.Array | None, laid: Coordinates | None
+                    ) -> tuple[jax.Array | None, jax.Array | None]:
+    """The documents a batch's token rows hold, by id (`documents`, its `DOCUMENTS_FIELD`), and each token's
+    segment, from its layout `laid`; none of either for rows each one document. Rows that pack several
+    documents and name none are refused: their documents would share a time."""
+    if documents is None and laid is not None and laid.max_segments > 1:
+        raise ValueError("a refinement term draws a time a document, and these rows pack several documents "
+                         "without naming them: pack them numbered (presets.lm(..., numbered=True), "
+                         "Pack(numbered=True))")
+    if documents is None:
+        return None, None
+    assert laid is not None and laid.segments is not None, "a numbered pack's rows carry their segments"
+    return documents, laid.segments
+
+
+def owners(rows: int, documents: jax.Array | None, places: jax.Array) -> jax.Array:
+    """Each place's document among a batch's (`refinement_terms`' numbering): a numbered pack's row's slot
+    k - 1 its segment k (`places`, each place's segment, from 1, 0 at none, -1 its document then), or its
+    row where `documents` is None (`places` then any array of the places' shape, `[rows, ...]`)."""
+    row = jnp.arange(rows, dtype=jnp.int32).reshape(rows, *(1,) * (places.ndim - 1))
+    if documents is None:
+        return jnp.broadcast_to(row, places.shape)
+    return jnp.where(places > 0, row * documents.shape[1] + places.astype(jnp.int32) - 1, -1)
+
+
+def owned_masses(weights: jax.Array, owned: jax.Array, count: int) -> jax.Array:
+    """The mass each of `count` documents' task scores it with: `weights` summed over the places it owns
+    (`owners`, -1 none's), at least float32."""
+    weights = weights.astype(at_least_fp32(weights.dtype))
+    return jax.ops.segment_sum(jnp.where(owned >= 0, weights, 0).reshape(-1),
+                               jnp.where(owned >= 0, owned, count).reshape(-1), num_segments=count + 1)[:-1]
+
+
+def mass_weighted(terms: jax.Array, masses: jax.Array) -> Ratio:
+    """The documents' `terms` each weighed by the mass its task scores it with (`masses`, cut from the
+    gradient), as one `Ratio`: the term the loss adds the numerator of at its weight (`with_term`), and its
+    report. A document its task scores with no mass adds nothing."""
+    held = jax.lax.stop_gradient(masses).astype(terms.dtype)
+    return Ratio(jnp.sum(jnp.where(held > 0, terms * held, 0)), jnp.sum(held))
+
+
+def with_term(prediction: Ratio, term: Ratio, weight: float) -> Ratio:
+    """`prediction` with the refinement `term` (`mass_weighted`) joined at `weight`: its numerator added to
+    the prediction's over the prediction's own mass, so the loss reads the task's mean plus `weight` times the
+    documents' mass-weighted mean term, where their masses are the task's (each consumer's own)."""
+    total = prediction.total + (weight * term.total).astype(at_least_fp32(prediction.total.dtype))
+    return dataclasses.replace(prediction, total=total)
+
+
+def refinement_terms(query: Query, ends: Mapping[str, Ends], step: Step, *, rows: int,
+                     documents: jax.Array | None = None, segments: jax.Array | None = None,
+                     real: jax.Array | None = None) -> jax.Array:
+    """Each document's term (`document_terms`) over every site's walk (`walks`), summed: a numbered pack's
+    `[rows * slots]`, a row's slot k - 1 its segment k (`documents` `[rows, slots, 2]`, `segments` `[rows, S]`
+    each token's, from 1, 0 at none), or one a row, `[rows]`, over the places the primary forward read as
+    real alone (`real`, `[rows, *tokens]`; every place where None), a padding place in none. One query a
+    site, at one time a document (`times`), its point between the site's first and last offsets
+    (`point`)."""
+    query_times, _ = times(step, rows, documents)
+    count = rows if documents is None else rows * documents.shape[1]
+    total = None
+    for site, walk in ends.items():
+        tokens = walk.anchor.shape[1:-1]
+        if documents is None:
+            at = jnp.broadcast_to(query_times.reshape(rows, *(1,) * len(tokens)), (rows, *tokens))
+            owned = owners(rows, None, jnp.zeros((rows, *tokens), jnp.int32))
+        else:
+            assert segments is not None, "a numbered pack's documents come with each token's segment"
+            at = jnp.take_along_axis(query_times, segments.astype(jnp.int32), axis=1)
+            owned = owners(rows, documents, segments)
+        if real is not None:
+            owned = jnp.where(real, owned, -1)
+        flat = (walk.first.shape[0], rows, -1, walk.first.shape[-1])
+        first, last = walk.first.reshape(flat), walk.last.reshape(flat)
+        estimate = query(site, walk.anchor, point(walk.first, walk.last, at), query_times)
+        terms = document_terms(estimate.reshape(flat), first, last, owned.reshape(rows, -1), count)
+        total = terms if total is None else total + terms
+    assert total is not None
+    return total
+
+
+def estimate(applied: jax.Array | tuple, at: jax.Array) -> jax.Array:
+    """A refinement query's estimate G (`Query`): what the model's `refined` returned at the point `at`, one
+    array of the point's shape, as a call naming no collection returns it; refused otherwise."""
+    if not isinstance(applied, jax.Array):
+        raise ValueError(f"a refinement query returns one estimate, an array, not a {type(applied).__name__}")
+    if applied.shape != at.shape:
+        raise ValueError(f"a refinement query returns its estimate at its point's shape {at.shape}, not "
+                         f"{applied.shape}")
+    return applied
+
+
+def query_rngs(key: jax.Array) -> dict[str, jax.Array]:
+    """The refinement query's streams from a training step's `key`: the forward's own (`training_rngs`) under
+    `REFINEMENT_RNG`, so its dropout never repeats the forward's."""
+    return training_rngs(jax.random.fold_in(key, REFINEMENT_RNG))
+
+
+def point(first: jax.Array, last: jax.Array, tau: jax.Array) -> jax.Array:
+    """Z_τ = (1 - τ) X + τ Y, between the first pass's offsets `first` (X) and the last estimate's `last` (Y),
+    each `[blocks, B, *tokens, D]`, at `tau`, one a token `[B, *tokens]`, both ends cut from the gradient."""
+    first, last = jax.lax.stop_gradient(first), jax.lax.stop_gradient(last)
+    tau = tau.astype(first.dtype)[None, ..., None]
+    return first + tau * (last - first)
+
+
+def document_terms(estimate: jax.Array, first: jax.Array, last: jax.Array, documents: jax.Array,
+                   count: int) -> jax.Array:
+    """Each of `count` documents' term: over the blocks, ‖G - Y‖² over ‖Y - X‖², each over the document's own
+    tokens and features, of the query's `estimate` (G), the first offsets `first` (X) and the last `last` (Y),
+    each `[blocks, B, S, D]`; a block the document did not travel (‖Y - X‖² = 0) is left out, so it adds
+    nothing. `documents` (`[B, S]` int32) gives each token's document, from 0, and -1 a token of none (a
+    window's filler). The travel is cut from the gradient: only G trains. `[count]`, at least float32."""
+    wide = at_least_fp32(estimate.dtype)
+    teacher = jax.lax.stop_gradient(last).astype(wide)
+    error = jnp.sum(jnp.square(estimate.astype(wide) - teacher), axis=-1)
+    travel = jax.lax.stop_gradient(jnp.sum(jnp.square(teacher - first.astype(wide)), axis=-1))
+    # A token of no document is summed into a bucket past the documents', which no term reads.
+    ids = jnp.where(documents >= 0, documents, count).reshape(-1)
+
+    def summed(values: jax.Array) -> jax.Array:
+        return jax.vmap(lambda block: jax.ops.segment_sum(block.reshape(-1), ids,
+                                                          num_segments=count + 1))(values)[:, :count]
+
+    errors, travels = summed(error), summed(travel)
+    moved = travels > 0
+    return jnp.sum(jnp.where(moved, errors / jnp.where(moved, travels, 1), 0), axis=0)

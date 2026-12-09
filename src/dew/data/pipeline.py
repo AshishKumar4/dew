@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import dataclasses
 import functools
+import hashlib
 import io
 import itertools
 import math
@@ -27,7 +28,7 @@ import grain.python as pygrain
 import numpy as np
 
 from dew._records import ADDED, JSON, integer, json_value, record, text
-from dew.batch import Batch
+from dew.batch import DOCUMENTS_FIELD, Batch
 from dew.data.concurrent import PoolKind
 from dew.data.dataset import WORKER_BUFFER, Closeable, Records, phase_ends
 
@@ -154,6 +155,57 @@ def joined(*members: Members) -> dict[str, int]:
 DOCUMENT = "_dew_document"
 """A layout's field beside its tokens that says, by an id, the document each token is of (`Documents`), the
 id negated at the document's last token, so a window says which documents it holds and which end in it."""
+
+DOCUMENT_INDEX = "_dew_document_index"
+"""A numbered pack's field beside its tokens (`Pack.numbered`): each token's document's id plus one, 0 where a
+window lays no document, which a window's documents are read from (`dew.batch.document_slots`) and which no
+batch holds."""
+
+DOCUMENT_ID = "_dew_document_id"
+"""A document's id, its source position (`document_ids`), which a numbered pack names it by
+(`Pack.numbered`): every piece cut of it carries it too, a flat_map's outputs sharing their input's position,
+however shuffled."""
+
+
+def document_ids(index: int, element: Batch) -> Batch:
+    """`element` with its source position `index` as its document's id (`DOCUMENT_ID`): the step a numbered
+    pack's documents are stamped by (`Pipeline.map_with_index(document_ids)`), the same in every read, under
+    a cache, on resume and at any share or worker count, as a position is."""
+    return {**element, DOCUMENT_ID: index}
+
+
+def namespaced(rows, corpus: tuple[int, ...]):
+    """`rows` (a dataset of them) each with the documents it names under a mixture member's `corpus` key
+    (`_namespaced_row`), so two corpora's documents never share an id; `rows` as they are under none."""
+    return rows if not corpus else rows.map(functools.partial(_namespaced_row, corpus=corpus))
+
+
+def _keyed(ids: np.ndarray, corpus: tuple[int, ...]) -> np.ndarray:
+    """Each of `ids` hashed with `corpus` below 2**62."""
+    return np.asarray([int.from_bytes(hashlib.blake2b(repr((corpus, int(ident))).encode(), digest_size=8)
+                                      .digest(), "big") >> 2 for ident in ids.reshape(-1)],
+                      np.int64).reshape(ids.shape)
+
+
+def _namespaced_row(row, corpus: tuple[int, ...]):
+    """`row` with its document's id (`DOCUMENT_ID`) and the documents it names (`DOCUMENTS_FIELD`, a slot of
+    none staying none) under `corpus` (`_keyed`); a row of neither, or no mapping (a raw record a step
+    decodes after the mix), as it is."""
+    if not isinstance(row, Mapping) or not (DOCUMENT_ID in row or DOCUMENTS_FIELD in row):
+        return row
+    row = dict(row)
+    if DOCUMENT_ID in row:
+        row[DOCUMENT_ID] = int(_keyed(np.asarray([row[DOCUMENT_ID]], np.int64), corpus)[0])
+    if DOCUMENTS_FIELD in row:
+        halves = np.asarray(row[DOCUMENTS_FIELD])
+        ids = (halves[..., 0].astype(np.int64) << 32) | halves[..., 1].view(np.uint32).astype(np.int64)
+        present = halves[..., 0] >= 0
+        keyed = np.where(present, _keyed(np.where(present, ids, 0), corpus), -1)
+        low = (keyed & 0xFFFFFFFF).astype(np.uint32).view(np.int32)
+        held = np.stack([(keyed >> 32).astype(np.int32), low], -1)
+        row[DOCUMENTS_FIELD] = np.where(present[..., None], held, -1).astype(np.int32)
+    return row
+
 
 
 @dataclasses.dataclass
@@ -942,6 +994,19 @@ class Pack:
     segments: int | None = None
     along: tuple[tuple[str, int], ...] = ()
     overlap: int = 0
+    numbered: bool = dataclasses.field(default=False, repr=False, metadata={ADDED: True})
+    """Whether each window says which documents it holds, by their ids, a slot a segment
+    (`dew.batch.DOCUMENTS_FIELD`, `slots` of them): what a draw a document makes once is keyed by
+    (`dew.objectives.base.Step.sample`'s `documents`), a refinement term's times among them
+    (`dew.objectives.refinement`). Its documents carry their ids (`DOCUMENT_ID`, stamped by
+    `map_with_index(document_ids)`, as `presets.lm(numbered=True)` stamps them), or are refused. A window
+    says none by default, and costs nothing."""
+
+    @property
+    def slots(self) -> int:
+        """The documents a numbered window names (`DOCUMENTS_FIELD`): `segments`, else as many as a window of
+        `seq_len` tokens holds."""
+        return self.segments or self.seq_len
 
     @property
     def packed(self) -> tuple[str, ...]:
@@ -1922,10 +1987,14 @@ def phases(*entries: Phase) -> Pipeline:
                            *(("tokens",) if tokens else ())))
 
 
+type _ObjectiveStep = RecordStep | Expansion | Configured | MapWithIndex
+"""A step an objective's records take (`ObjectiveData`): by record, expansion, configuration or position."""
+
+
 @dataclasses.dataclass(frozen=True)
 class ObjectiveData:
-    train: tuple[RecordStep | pygrain.RandomMapTransform | Expansion | Configured, ...] = ()
-    evaluate: tuple[RecordStep | Expansion | Configured, ...] = ()
+    train: tuple[_ObjectiveStep | pygrain.RandomMapTransform, ...] = ()
+    evaluate: tuple[_ObjectiveStep, ...] = ()
     pack: Pack | None = None
     packed: tuple[RecordStep, ...] = ()
     train_batch: tuple[HostStep, ...] = ()
@@ -1939,14 +2008,18 @@ class ObjectiveData:
 type _Step = RecordStep | RandomStep | HostStep | Configured | ExpandStep | ColumnStep
 
 
-def record_stage(step: RecordStep | pygrain.RandomMapTransform | Expansion, *, identity: str | None = None,
-                 configured: Bound | None = None) -> Map | RandomMap | FlatMap:
+def record_stage(step: RecordStep | pygrain.RandomMapTransform | Expansion | MapWithIndex, *,
+                 identity: str | None = None, configured: Bound | None = None
+                 ) -> Map | RandomMap | FlatMap | MapWithIndex:
     """The stage a record step is applied by where no verb names it, from what the step says it is:
     an expansion's records (`FlatMap`), a generator's draws (`RandomMap`), or one record's
-    replacement (`Map`), dropping records where it says it does (`rejects`). An objective's steps
+    replacement (`Map`), dropping records where it says it does (`rejects`); a stage by position
+    (`MapWithIndex`) as it is. An objective's steps
     and a configured step's binding are read through it; a verb (`map`, `random_map`, `filter_map`,
     `random_filter_map`, `flat_map`) builds the stage its name states, which a step of another
     kind is refused."""
+    if isinstance(step, MapWithIndex):
+        return step
     if isinstance(step, Expansion):
         return FlatMap(step, identity, configured)
     if isinstance(step, pygrain.RandomMapTransform):

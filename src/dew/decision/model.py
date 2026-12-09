@@ -26,6 +26,7 @@ from dew.nn.sharding import stored_at
 from dew.nn.visibility import block_ends, block_starts
 from dew.nn.wrapping import HeadedModel
 from dew.objectives.base import joined
+from dew.objectives.refinement import query_flops
 
 
 @dataclass(frozen=True)
@@ -227,12 +228,6 @@ class DecisionModel(HeadedModel):
             return out if opened else (out, {})
         # The backbone's final states: its `hidden_states`, or a native encoder's own forward.
         states_method = self.states_method
-        laid = inputs.coordinates()
-        # A row in blocks is read by the backbone's attention whole within each block, on the kinds
-        # that read blocks (`AttentionMetadata.block_groups`); a row in order passes none.
-        blocked: dict[str, object] = {} if inputs.blocks is None else {"block_groups": inputs.blocks}
-        if inputs.whole_blocks:
-            blocked["whole_blocks"] = True
         spanned = conditioning = None
         if inputs.context is not None:
             if self.context_length is None:
@@ -261,36 +256,69 @@ class DecisionModel(HeadedModel):
                     held = kwargs.get("conditioning", {})
                     assert isinstance(held, Mapping)
                     kwargs["conditioning"] = {**held, **conditioning}
-                return getattr(module, states_method)(rows.tokens, train=train, coordinates=laid, **kwargs,
-                                                      **blocked, **stepped)
+                return getattr(module, states_method)(rows.tokens, train=train, **self._layout(inputs),
+                                                      **kwargs, **stepped)
             states, sown = applied(inputs, media, rngs=rngs, method=read_media)
             return _array(states), spanned, sown
+        layout = self._layout(inputs)
+
+        def read(module, tokens):
+            return getattr(module, states_method)(tokens, train=train, conditioning=conditioning, **layout,
+                                                  **stepped)
+        states, sown = applied(inputs.tokens, rngs=rngs, method=read)
+        return _array(states), spanned, sown
+
+    def _layout(self, inputs: DecisionInputs) -> Mapping[str, object]:
+        """The backbone's inputs a window's rows are read by beside their tokens and their context's
+        conditioning: their coordinates, and what each token reads where their layout says (`_read`, and the
+        refinement query, `refined`). A row in blocks is read whole within each block on the kinds that read
+        blocks (`AttentionMetadata.block_groups`); a row in streams reads the streams its record says, as
+        runs over its document's (`stream_runs`); a row of option positions reads its own document's keys
+        but another option's, as runs (`key_runs`, no `[B, L, L]` mask), a causal backbone's ending at each
+        token; a row in order reads its document's."""
+        laid = inputs.coordinates()
+        blocked: dict[str, object] = {} if inputs.blocks is None else {"block_groups": inputs.blocks}
+        if inputs.whole_blocks:
+            blocked["whole_blocks"] = True
         if inputs.streams is not None:
             if blocked or inputs.slots is not None or inputs.reads is None:
                 raise ValueError("a row in streams reads as its layout's reads say, which blocks and "
                                  "parallel options say otherwise")
-            # Each token reads the streams its record says, as runs over its document's (`stream_runs`).
             runs = stream_runs(inputs.streams, inputs.segments, inputs.reads, inputs.fragments)
-            states, sown = applied(inputs.tokens, train=train, coordinates=laid, attention_key_runs=runs,
-                                   attention_key_positions=inputs.positions, method=states_method,
-                                   conditioning=conditioning, rngs=rngs, **stepped)
-            return _array(states), spanned, sown
+            return {"coordinates": laid, "attention_key_runs": runs,
+                    "attention_key_positions": inputs.positions}
         if inputs.slots is None:
-            def read(module, tokens):
-                return getattr(module, states_method)(tokens, train=train, coordinates=laid,
-                                                      conditioning=conditioning, **blocked, **stepped)
-            states, sown = applied(inputs.tokens, rngs=rngs, method=read)
-            return _array(states), spanned, sown
+            return {"coordinates": laid, **blocked}
         if blocked:
             raise ValueError("a row of option positions sets what each token reads, which blocks set too")
-        # A token reads its own document's keys but another option's, as runs (`key_runs`): no [B, L, L] mask;
-        # a causal backbone's runs end at each token.
         causal = isinstance(self.backbone, TokenModel) and self.backbone.causal
         runs = key_runs(inputs.slots, inputs.segments, inputs.options.shape[-1], causal=causal)
-        states, sown = applied(inputs.tokens, train=train, coordinates=laid, attention_key_runs=runs,
-                               attention_key_positions=inputs.positions, method=states_method,
-                               conditioning=conditioning, rngs=rngs, **stepped)
-        return _array(states), spanned, sown
+        return {"coordinates": laid, "attention_key_runs": runs,
+                "attention_key_positions": inputs.positions}
+
+    def refined(self, variables: Variables, anchor: jax.Array, offsets: jax.Array, tau: jax.Array,
+                inputs: DecisionInputs, *, train: bool = False, rngs: dict[str, jax.Array] | None = None,
+                progress: Progress = END) -> jax.Array:
+        """The backbone's one query of its residual-read loop by time (its `refined`) at `offsets` and `tau`
+        from `anchor`, over a window's rows read as their states are (`_layout`), at the run's `progress`:
+        its sub-blocks' offsets, a training objective's refinement term regresses
+        (`dew.objectives.refinement`). Rows that carry a context or images are refused: their reading takes
+        another pass, its conditioning's, which one query does not."""
+        if inputs.context is not None:
+            raise ValueError("a refinement query reads a row's tokens once, and these rows carry a context, "
+                             "which its conditioning reads in another pass")
+        given = {**progressed(self.backbone, progress), **self._layout(inputs)}
+
+        def query(module, *point):
+            return module.refined(*point, train=train, **given)
+
+        with component("backbone"), stored_at("backbone"):
+            return _array(self.backbone.apply(thaw(part(variables, "backbone")), anchor, offsets, tau,
+                                              inputs.tokens, rngs=rngs, method=query))
+
+    def refined_flops(self, lengths) -> float:
+        """One refinement query's work (`refined`): the backbone's own (`query_flops`)."""
+        return query_flops(self.backbone).refined_flops(lengths)
 
     def logits(self, variables: Variables, inputs: DecisionInputs, *, media: ModelInputs | None = None,
                train: bool = False, rngs: dict[str, jax.Array] | None = None,
