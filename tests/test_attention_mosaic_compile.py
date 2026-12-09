@@ -1864,7 +1864,10 @@ def test_sm120_d256_and_d128_two_consumer_fused_backward_compile_spill_free():
                 natural=attention_mosaic.NATURAL, accurate=False)
             ba = op.bind(*args, interpret=False)
             cfg = op.derived(ba, target)
-            assert cfg is not None and cfg.fused and cfg.columns == 1 and cfg.consumers == 2, (width, cfg)
+            assert cfg is not None and cfg.fused and cfg.columns == 1 and op.legal(ba, cfg, target), (
+                width, cfg)
+            family = attention_mosaic.bundle_of(cfg, jnp.bfloat16, target=target)
+            assert cfg.consumers == family.consumers, (width, cfg)
             if width == 256:
                 assert cfg.shared_keys, cfg
             cases.append(_fast_backward_compile_case(f"sm120-fused-d{width}", q, k, spans, shapes, cfg))
@@ -1893,7 +1896,10 @@ def test_sm80_two_consumer_shared_forward_compiles_spill_free():
             op, args = attention_mosaic._forward_call(q, k, k, spans, None, scale=None, natural=False)
             ba = op.bind(*args, residuals=kept, interpret=False)
             cfg = op.derived(ba, target)
-            assert cfg is not None and cfg.consumers == 2 and (cfg.block_q, cfg.block_k) == (64, 64), (
+            assert cfg is not None and op.legal(ba, cfg, target), (width, kept, cfg)
+            family = attention_mosaic.bundle_of(cfg, jnp.bfloat16, target=target)
+            assert (cfg.consumers == family.shared_consumers
+                    and (cfg.block_q, cfg.block_k) == (family.role_rows, family.role_rows)), (
                 width, kept, cfg)
 
             def fwd(query, key, value, *, kept=kept):

@@ -260,7 +260,7 @@ def _derived[Config: (Tiles, BackwardTiles)](family: mosaic.Family, dtype, held:
     # Families whose collective multi-consumer pipeline is optional (`shared_consumers > consumers`, e.g.
     # cp.async's 2-consumer shared K/V walk) price shared and single-consumer candidates in the same tier.
     if family.shared_consumers > family.consumers and above:
-        top_tiers = (single + ((unit, above),),) if choose is not None else (single, ((unit, above),))
+        top_tiers = ((*single, (unit, above)),) if choose is not None else (single, ((unit, above),))
     else:
         top_tiers = (((unit, above),), single)
     tiers = (*top_tiers, *(((r, counts(r)),) for r in fewer))
