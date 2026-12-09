@@ -34,6 +34,8 @@ from dew.algebra.windows import (
     _without_axis,
     chunk_width,
 )
+from dew.nn.derivative_kinds import Protected
+from dew.nn.derivatives import contracted, declared_tangent
 from dew.nn.float_bits import raw_fields
 from dew.nn.precision import at_least_fp32
 
@@ -744,18 +746,23 @@ def _plainly(operands, form: Ratio) -> jax.Array:
         return ratio(operands, form)
     operands, form = _compacted(list(operands), form)
 
-    @jax.custom_jvp
-    def plain(*values):
-        return _realized(values, form)
+    def value(*values) -> jax.Array:
+        found = _realized(values, form)
+        if found is None:
+            raise TypeError("a plain evaluation holds no form it was not read to hold (`_plainly_held`)")
+        return found
 
-    def plain_jvp(primals, tangents):
-        held = [ad.Zero(jax.typeof(value).to_tangent_aval()) if type(tangent) is SymbolicZero else tangent
-                for value, tangent in zip(primals, tangents, strict=True)]
-        value = plain(*primals)
-        tangent = _tangent(primals, held, form)
-        return value, jnp.zeros_like(value) if tangent is None else tangent
+    def tangent(primals, tangents):
+        held = [ad.Zero(jax.typeof(primal).to_tangent_aval()) if type(each) is SymbolicZero else each
+                for primal, each in zip(primals, tangents, strict=True)]
+        made = value(*primals)
+        derived = _tangent(primals, held, form)
+        return made, jnp.zeros_like(made) if derived is None else derived
 
-    plain.defjvp(plain_jvp, symbolic_zeros=True)
+    # Kept as written (the decay applied first), its derivatives the forms' at every order, as the chunked
+    # delta rule's contraction and decayed sums hold them (each a site whose first derivative is so).
+    plain = contracted("test_the_chunked_delta_rule_holds_every_order")(
+        declared_tangent(Protected(), value, tangent, symbolic_zeros=True))
     return plain(*operands)
 
 
