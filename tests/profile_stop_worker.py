@@ -16,13 +16,12 @@ from dew.training import TrainerAdvanced
 
 
 def mode_profile_stop_failure(args) -> dict:
-    """A profile window whose capture rank 0 cannot stop: its capture's directory made unwritable while the
+    """A profile window whose capture rank 0 cannot stop: its capture's directory replaced by a file while the
     window traces (by an observer, which runs at each step on the loop), so its trace cannot be written as
-    the window stops, while rank 1's stop starts its export. Every rank fails the stop together, and the
-    run's cleanup still waits for the export rank 1 started (`dew.telemetry.profile.exported`): its manifest
-    is written as the fit returns."""
-    import os
-    import stat
+    the window stops, a directory under a file being one no user can make, root included, while rank 1's stop
+    starts its export. Every rank fails the stop together, and the run's cleanup still waits for the export
+    rank 1 started (`dew.telemetry.profile.exported`): its manifest is written as the fit returns."""
+    import shutil
 
     import jax
     import optax
@@ -34,12 +33,13 @@ def mode_profile_stop_failure(args) -> dict:
     profile_dir = Path(args.profile_dir)
 
     def locked(state) -> int:
-        # On rank 0, the window's capture unwritable, each directory of it, at the window's first step,
+        # On rank 0, the window's capture a file in its directory's place, at the window's first step,
         # before it stops.
         if jax.process_index() == 0:
             for capture in (profile_dir / "process-0").glob("capture-*"):
-                for directory in (capture, *(path for path in capture.rglob("*") if path.is_dir())):
-                    os.chmod(directory, stat.S_IRUSR | stat.S_IXUSR)
+                if capture.is_dir():
+                    shutil.rmtree(capture)
+                    capture.write_bytes(b"")
         return 0
 
     loader = indexed_loader(args.records, BATCH // args.processes)
@@ -52,9 +52,6 @@ def mode_profile_stop_failure(args) -> dict:
     except BaseException as failure:
         error = failure
     manifests = len(list((profile_dir / f"process-{args.process_id}").glob("capture-*/manifest.json")))
-    for capture in (profile_dir / "process-0").glob("capture-*"):
-        for directory in (capture, *(path for path in capture.rglob("*") if path.is_dir())):
-            os.chmod(directory, stat.S_IRWXU)
     recovered = agree_process_phase(None, phase="after the profile stop failure")
     return {"failed": None if error is None else
             f"{type(error).__name__}: {error} | {'; '.join(getattr(error, '__notes__', ()))}",

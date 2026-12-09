@@ -244,17 +244,24 @@ a line, as many as the head counts."""
 
 EXECUTED_OUT_OF_MEMORY = re.compile(r"^EXECUTION FAILED: RESOURCE_EXHAUSTED: ", re.MULTILINE)
 
+UNSERIALIZED = "Failed to serialize message"
+"""What protobuf's serializer says where a message passes its 2 GiB ceiling, an executable's proto among them
+(`GpuExecutableProto`), which XLA raises as RESOURCE_EXHAUSTED: a program too large to serialize, which holds
+no less device memory at a rung that holds less."""
+
 
 def refused_for_memory(code: str, message: str) -> bool:
     """Whether XLA refused a program it compiled for memory, by its error's status `code` and `message`:
-    RESOURCE_EXHAUSTED, or on a GPU its GEMM autotuner finding no config it could profile (NOT_FOUND)
-    where each of the failures it lists (`AUTOTUNED_FAILURES`) is a config's execution out of device
-    memory. One that failed to compile, failed its redzone check or gave wrong results, or a backend
-    excluded beside them, is no memory refusal, and the error is raised. An A100 with 0.30 of its memory
-    to a decoder's step refused it so at the whole head's f32[65536,32000] GEMM, each of its eight configs
-    7.83 GiB short (node receipt TL-a100-offload-1338-d): the step at a rung that holds less compiles."""
+    RESOURCE_EXHAUSTED but a message too large to serialize (`UNSERIALIZED`), or on a GPU its GEMM autotuner
+    finding no config it could profile (NOT_FOUND) where each of the failures it lists (`AUTOTUNED_FAILURES`)
+    is a config's execution out of device memory. One that failed to compile, failed its redzone check or gave
+    wrong results, or a backend excluded beside them, is no memory refusal, and the error is raised. An A100
+    with 0.30 of its memory to a decoder's step refused it so at the whole head's f32[65536,32000] GEMM, each
+    of its eight configs 7.83 GiB short (node receipt TL-a100-offload-1338-d): the step at a rung that holds
+    less compiles. What a compile's audits raise once XLA has compiled the program (`report.compiled`'s) is
+    theirs, never a refusal (row 16010)."""
     if code == 'RESOURCE_EXHAUSTED':
-        return True
+        return UNSERIALIZED not in message
     failures = AUTOTUNED_FAILURES.search(message)
     if code != 'NOT_FOUND' or failures is None:
         return False

@@ -525,6 +525,10 @@ def warm(environment: Mapping[str, str], count: int) -> None:
     with _SEATS:
         if served in _REFUSED:
             return
+        # A server that refused or ended holds no seat.
+        for ended in [each for each in _SERVERS if not each.usable and not each.live and not each.claimed]:
+            _SERVERS.remove(ended)
+            ended.close()
         idle = [each for each in _SERVERS if not each.live and not each.claimed]
         needed = count - len([each for each in idle if each.environment == served and each.usable])
         # Room made by ending the least recently used servers of other environments that run no worker.
@@ -568,9 +572,15 @@ def forked(command: Sequence[str], environment: Mapping[str, str]) -> Forked | N
     finally:
         server.claimed = False
     if process is None:
-        with _SEATS:
-            _REFUSED.append(served)
         said = "".join(drained(server.process).lines)
+        # A server that refused, failed or never readied holds no seat: it is ended, and its environment's
+        # workers start fresh.
+        with _SEATS:
+            if served not in _REFUSED:
+                _REFUSED.append(served)
+            if server in _SERVERS:
+                _SERVERS.remove(server)
+        server.close()
         warnings.warn(f"a worker starts fresh, its fork server refused: {reason}\n{said}", ForkRefused,
                       stacklevel=2)
     return process

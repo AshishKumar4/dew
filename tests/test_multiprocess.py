@@ -1937,6 +1937,22 @@ def test_evaluation_coordinates_root_consumers_keys_and_host_failures(tmp_path):
 
 
 @pytest.mark.distributed
+def test_a_rank_waiting_at_an_agreement_names_the_rank_it_waits_for(tmp_path):
+    """A rank that waits at an agreement past a wait it warns at (`DEW_AGREEMENT_WARN_SECONDS`, here half a
+    second) warns which ranks have not reached it, read off the coordination service beside its wait, and the
+    agreement then completes: a peer stalled elsewhere (inside a compile its peers never enter) is named while
+    they wait, where they waited silent up to the agreement's patience (row 16011). The rank that came last
+    waited for none."""
+    def start(mode, out, *, processes, process_id, coordinator):
+        return spawn(mode, out, processes, process_id, coordinator, devices=1,
+                     environment={"DEW_AGREEMENT_WARN_SECONDS": "0.5"})
+
+    first, last = run_pool("watched_agreement", tmp_path, 2, start=start)
+    assert any("a slow rank's agreement for ranks [1]" in said for said in first["warned"]), first
+    assert last["warned"] == []
+
+
+@pytest.mark.distributed
 def test_a_tracker_failing_off_the_step_loop_stops_both_processes_at_one_tick(tmp_path):
     """Rank 0's tracker fails writing its second log, which its writer does off the step loop (row 2313):
     both processes end with rank 0's error, the peer through the agreement, having run the same steps,

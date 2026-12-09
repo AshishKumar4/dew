@@ -544,11 +544,6 @@ class Trainer(Generic[Loss, Effects]):
         alike: for a reader by layer name (an export), at the cost of every layer on every device."""
         return self._staging.stored(state)
 
-    def _start_owner(self) -> Hashable:
-        """A fresh state's kept trace's owner: the class, or the instance where it overrides `initial_state`,
-        which may read its own fields (row 8956: two instances of one subclass shared the first's)."""
-        return Held(self) if type(self).initial_state is not Trainer.initial_state else type(self)
-
     def _staged_start(self, initializer: Initializer | None = None, key: int | jax.Array | None = None
                       ) -> TrainState:
         """`initial_state` as the step holds it, a stage-local run's layers stacked by stage (`_as_step`): the
@@ -689,13 +684,8 @@ class Trainer(Generic[Loss, Effects]):
         modules boxed, as the optimizer's state was initialized; None for an optimizer given built."""
         if self._config is None:
             return None
-        with self._staging.held(boxed(self._boxed_axes())):
+        with self._declared():
             return self._config.groups(state.variables["params"])
-
-    def _boxed_axes(self) -> dict[tuple[str, ...], LogicalAxes]:
-        """The axes the objective's modules declare on their parameters (`Objective.parameter_axes`), a
-        drawn tree's and a held one's alike. A checkpoint records them for its restore."""
-        return self.objective.parameter_axes
 
     @ruled
     def shardings(self, state: TrainState) -> Placement[TrainState]:
@@ -712,7 +702,7 @@ class Trainer(Generic[Loss, Effects]):
         """The context in which the layout, the optimizer and the step read the axes the objective's
         modules box: every one, which placement filters by its rules (`Layout._declared`), each rule a
         stage-local run's leaves as its layers (`StageLocal.held`)."""
-        return self._staging.held(boxed(self._boxed_axes()))
+        return self._staging.held(boxed(self.objective.parameter_axes))
 
     def _shardings(self, state: TrainState) -> Placement[TrainState]:
         mesh = self.state_mesh
@@ -805,7 +795,7 @@ class Trainer(Generic[Loss, Effects]):
     def _validation(self, placed: TrainState) -> Validation:
         """`Layout.validate` of `placed`, read in every axis the modules box, which every process
         agrees, each reading its own devices' memory."""
-        with self._staging.held(boxed(self._boxed_axes())):
+        with self._declared():
             return agreed("state placement", functools.partial(
                 self.layout.validate, self.device_mesh, placed))
 
@@ -824,11 +814,6 @@ class Trainer(Generic[Loss, Effects]):
         """The block a run builds its start and its first step's copies in: a run handed a step compiled
         ahead runs the programs compiled with it as compiled (`AheadOfTime.taking`), compiling none."""
         return contextlib.nullcontext() if self._compiler.ahead is None else self._compiler.ahead.taking()
-
-    def _run_directory(self) -> str | None:
-        """The run's directory, where its checkpoints are and its fault record goes (`faults`); None for a run
-        that keeps none."""
-        return None if self.checkpoints is None else self.checkpoints.directory
 
     def _handed_ahead(self) -> None:
         """Take the step compiled ahead this trainer was handed, once the process is readied
@@ -858,8 +843,11 @@ class Trainer(Generic[Loss, Effects]):
         with report.targeting(self.device_mesh), (jax.default_device(self.state_mesh.local_devices[0])
                                                   if self.host_master else contextlib.nullcontext()):
             stated = self._step_key(self.objective, self._compiler)
-            draw = traced_draw(self._staged_start, initializer, key, HELD_APART,
-                               stated and (stated, self._start_owner()), owner=self._draws)
+            # The kept trace's owner: the class, or the instance where it overrides `initial_state`, which may
+            # read its own fields (row 8956: two instances of one subclass shared the first's).
+            owner = Held(self) if type(self).initial_state is not Trainer.initial_state else type(self)
+            draw = traced_draw(self._staged_start, initializer, key, HELD_APART, stated and (stated, owner),
+                               owner=self._draws)
         abstract, checkpoints = draw.abstract, self.checkpoints
         # Each process lists the checkpoints itself, one listing may lag another's: all resume or none.
         # The step a fit's start read already (`known`, `_resumed`), else as `resume` asks.
@@ -1287,9 +1275,10 @@ class Trainer(Generic[Loss, Effects]):
         row 13708), which its start then neither chooses nor reads again; as `resume` says where None."""
         # The main thread's waits on the data's workers take a signal however it lands (`signal_wake`),
         # from the plan's first read of the data on.
-        # A fatal signal's stacks go to the run's directory for the fit's whole length, its teardown's
-        # included (`faults.recording`).
-        with faults.recording(self._run_directory()), signal_wake():
+        # A fatal signal's stacks go to the run's directory, where it keeps one, for the fit's whole length,
+        # its teardown's included (`faults.recording`).
+        directory = None if self.checkpoints is None else self.checkpoints.directory
+        with faults.recording(directory), signal_wake():
             self._handed_ahead()
             plan = self._fit_plan(dataset, **asked)
             run = FitRun(time.perf_counter(), plan.startup)
@@ -1433,7 +1422,7 @@ class Trainer(Generic[Loss, Effects]):
         # that phases it apart (`Objective.optimizer`, a consistency distillation's two networks) states none.
         if self._config is not None and type(self.objective).optimizer is Objective.optimizer:
             # Read under the axes the modules boxed, a stage-local run's stacked by stage, as `_groups` reads.
-            with self._staging.held(boxed(self._boxed_axes())):
+            with self._declared():
                 run.update_flops = self._config.update_flops(state.variables["params"])
         compiled: CodeBounded[Hashable, tuple[CompiledStep, StepFlops | None]] = run.compiled
         seen = 0
@@ -1614,7 +1603,7 @@ class Trainer(Generic[Loss, Effects]):
             handed = initial
             initial = owned_dicts(self._staging.received(self.objective, dataclasses.replace(
                 initial, variables=dict(initial.variables))))
-            with self._staging.held(boxed(self._boxed_axes())):
+            with self._declared():
                 initial = self._configured(afresh(initial, schedule_states(self.optimizer,
                                                                        initial.variables["params"]),
                                               self._shape.examples))
