@@ -734,16 +734,12 @@ def test_liveness_words_caches_layout_word_counts_across_calls():
 
     query = jax.ShapeDtypeStruct((1, 128, 2, 64), jnp.bfloat16)
     spans = template.spans(128, 128, 1, causal=True)
+    config = attention_mosaic.Tiles(64, 64, 2, 1, family=WGMMA)
     with generation.assumed("sm90"):
-        op, args = attention_mosaic._forward_call(query, query, query, spans, None, scale=None, natural=False)
-        ba = op.bind(*args, residuals=template.Kept.NONE, interpret=False)
-        config = op.derived(ba, generation.gpu_target())
-        assert config is not None
+        op, args = attention_mosaic._forward_call(query, query, query, spans, None, scale=None, natural=True)
         traced = jax.make_jaxpr(lambda *operands: op._fwd(*operands, residuals=template.Kept.NONE,
                                                           interpret=False, config=config)[0])(*args)
-    found = emission.launched_kernels(traced.jaxpr)
-    assert found
-    kernel, _ = found[0]
+    kernel = next(eq for eq in programs.equations(traced.jaxpr) if eq.primitive in programs.NATIVE_KERNELS)
     stated = cost.Stated(steps=4)
     liveness._shaped_words.cache_clear()
     first = emission.emitted_of(kernel, stated)
@@ -758,9 +754,9 @@ def test_liveness_words_caches_layout_word_counts_across_calls():
 
 @COMPILES_ON_CPU
 def test_sass_listing_skips_dataflow_with_identical_rules_and_memoizes_cubins():
-    """`sass.sass_listing` passes `--no-dataflow` to `nvdisasm` while preserving labels and every SASS rule
-    reader (`reconfigured`, `spilled_roles`, `uses_tmem`, `sass_findings_of`), and memoizes repeated cubins
-    in-process without invoking `nvdisasm` twice."""
+    """`sass.sass_listing` passes `--no-dataflow` to `nvdisasm` while preserving labels, instructions, and
+    every SASS rule reader (`reconfigured`, `spilled_roles`, `uses_tmem`, `sass_findings_of`), and memoizes
+    repeated cubins in-process without invoking `nvdisasm` twice."""
     import subprocess
     import tempfile
 
@@ -770,9 +766,10 @@ def test_sass_listing_skips_dataflow_with_identical_rules_and_memoizes_cubins():
     assert tool is not None and sass.disassembler() is tool
     query = jax.ShapeDtypeStruct((1, 128, 2, 64), jnp.bfloat16)
     spans = template.spans(128, 128, 1, causal=True)
-    with generation.assumed("sm90"):
+    tiles = attention_mosaic.Tiles(64, 64, 2, 1, family=WGMMA)
+    with generation.assumed("sm90"), _pinned(tiles):
         exe = lowered_for(lambda query_in, key_in, value_in: attention_mosaic.forward(
-            query_in, key_in, value_in, spans, natural=False), (query, query, query), "sm90").compile()
+            query_in, key_in, value_in, spans, natural=True), (query, query, query), "sm90").compile()
     cubins = [elf for binary, elf in assembled.carried_entries(assembled.executable_thunks(exe))
               if binary.kind == "mosaic_gpu"]
     assert cubins
@@ -785,7 +782,15 @@ def test_sass_listing_skips_dataflow_with_identical_rules_and_memoizes_cubins():
         cubin.flush()
         full = subprocess.run([str(tool), "-c", cubin.name],
                               capture_output=True, text=True, check=True).stdout
-    assert sass._LABEL.search(full) and sass._LABEL.search(fast)
+    def labels(text: str) -> list[str]:
+        return [found.group(1) for line in text.splitlines() if (found := sass._LABEL.match(line))]
+
+    def instructions(text: str) -> list[str]:
+        return [" ".join(found.group(2).split()) for line in text.splitlines()
+                if (found := sass._INSTRUCTION.search(line))]
+
+    assert labels(full) and labels(fast) == labels(full)
+    assert instructions(full) and instructions(fast) == instructions(full)
     assert sass.reconfigured(fast) == sass.reconfigured(full)
     assert any(value is not None for value in sass.reconfigured(fast))
     assert sass.spilled_roles(fast) == sass.spilled_roles(full)

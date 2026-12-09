@@ -275,11 +275,11 @@ def _short_query_swizzle(family: mosaic.Family, rows: int, width: int, dtype) ->
 
 def forward_stream_blocks(family: mosaic.Family, tiles: Tiles, width: int, value_width: int, dtype, *,
                           parts: int = 1, codes=None, in_key: bool = False, peaks: bool = False,
-                          params: tuple[tuple[Kind, int, Any], ...] = ()):
+                          params: tuple = ()):
     """The streamed K/V and score-hook block specs `(blocks, keyed, hooked)` for a forward launch: keys and
     values as stored (`codes` where quantized, an fp32 call's `parts` stacked), plus score-hook streams."""
     stored = dtype if codes is None else codes
-    blocks: dict[str, tuple[tuple[int, int], Any]] = {"keys": ((parts * tiles.block_k, width), stored)}
+    blocks = {"keys": ((parts * tiles.block_k, width), stored)}
     if not peaks and not in_key:
         # A value of the keys' leading columns its tile a view of the key slot's (`MosaicForward.in_key`).
         blocks["values"] = ((parts * tiles.block_k, value_width), stored)
