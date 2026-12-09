@@ -400,6 +400,21 @@ def test_split_forward_pricing_matches_direct_launched_and_traces_once():
                 out_dtype=jnp.float32, splits=s),
             sm90)
 
+        # Parted fp32 split forward (`parts == 3` on `sm90` `wgmma`, where `loads_parts` holds): logical
+        # batch must divide by `parts` as `_launch_flops` does.
+        q_fp32 = jnp.zeros((1, 128, 2, 64), jnp.float32)
+        k_fp32 = jnp.zeros((1, 1024, 2, 64), jnp.float32)
+        sp_fp32 = template.spans(128, 1024, 1, causal=False)
+
+        def make_sm90_fp32(s: int):
+            op, args = attention_mosaic._forward_call(
+                q_fp32, k_fp32, k_fp32, sp_fp32, None, scale=None, natural=False, splits=s)
+            assert op.parts > 1
+            return op, op.bind(*args, residuals=template.Kept.NONE, interpret=False)
+
+        with jax.default_matmul_precision("default"):
+            check_split_caller("sm90-fp32-parted-split", make_sm90_fp32, sm90)
+
     # Second distinct caller: standalone split forward on Ampere (`sm80`, `Kept.NONE` full-form split).
     with generation.assumed("sm80"):
         sm80 = generation.gpu_target()
@@ -413,18 +428,6 @@ def test_split_forward_pricing_matches_direct_launched_and_traces_once():
             return op, op.bind(*args, residuals=template.Kept.NONE, interpret=False)
 
         check_split_caller("sm80-standalone-split", make_amp, sm80)
-
-        # Parted fp32 split forward (`parts == 3`): batch must divide by `parts` as `_launch_flops` does.
-        q_fp32 = jnp.zeros((1, 64, 4, 64), jnp.float32)
-        k_fp32 = jnp.zeros((1, 1024, 2, 64), jnp.float32)
-
-        def make_amp_fp32(s: int):
-            op, args = attention_mosaic._forward_call(
-                q_fp32, k_fp32, k_fp32, sp_amp, None, scale=None, natural=False, splits=s)
-            assert op.parts > 1
-            return op, op.bind(*args, residuals=template.Kept.NONE, interpret=False)
-
-        check_split_caller("sm80-fp32-parted-split", make_amp_fp32, sm80)
 
     # `require_decides=True` skips non-deciding `plain` walks (compute-bound packed rows on `sm100` where
     # `streams` is False) while `attention_decode.planned` still plans `("scaled", "bounded")`.
