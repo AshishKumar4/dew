@@ -148,17 +148,28 @@ def test_a_roomy_looped_start_reads_its_block_gathered_within_two_compiles(tmp_p
     assert read(plan) == [(True, False), (True, True)] and plan.get("loop_gathered") is True, plan
 
 
+def block_bytes(trainer: Trainer) -> int:
+    """The bytes of `looped_decoder`'s looped block's parameters (its layers 1 and 2), as initialized."""
+    shapes = jax.eval_shape(trainer.objective.model.init, jax.random.key(0), np.ones((1, SEQ), np.int32))
+    return sum(leaf.size * leaf.dtype.itemsize for name in ("layers_1", "layers_2")
+               for leaf in jax.tree.leaves(shapes["params"][name]))
+
+
 def test_a_plan_reading_its_block_gathered_runs_the_program_a_run_stating_it_runs(tmp_path, monkeypatch):
     """The program a roomy looped start's plan admits, its block read gathered by its search, reduces as a
     run that states its loop gathered reduces, fewer times than the snug start's sharded one, which reduces
     each pass's gradient (row 15418: the plan's gathering is the program it runs, not its label). The snug
-    start, on H100s whose allocators hold its sharded step and a quarter of what reading its block gathered
-    adds, fits at its one compile and its headroom holds no gathered copy, so it asks no second, its plan
-    sharded (row 15418)."""
+    start, on H100s whose allocators hold its sharded step and an eighth of its block's weights, less than
+    the gathered copy and partial gradient the search prices for reading the block gathered (half the
+    block's weights apart over FSDP 2, each in the read dtype and its gradient's), fits at its one compile
+    and its headroom holds no gathered copy, so it asks no second, its plan sharded (row 15418). The margin
+    is the search's own quote's, never the two programs' temporaries, which an arithmetic rewrite may order
+    either way."""
     monkeypatch.setenv("DEW_RUNG_RECORDS", str(tmp_path))
-    roomy, chosen = reducing(*looped_decoder(ROOMY))
-    sharded, gathered = roomy["probes"]
-    room = ROOMY - sharded["headroom"] + (gathered["temp"] - sharded["temp"]) // 4
+    trainer, batch = looped_decoder(ROOMY)
+    roomy, chosen = reducing(trainer, batch)
+    sharded, _ = roomy["probes"]
+    room = ROOMY - sharded["headroom"] + block_bytes(trainer) // 8
     snug, kept = reducing(*looped_decoder(room))
     _, stated = reducing(*looped_decoder(ROOMY, gathered=True))
     assert read(roomy)[-1] == (True, True) and read(snug) == [(True, False)], (roomy, snug)

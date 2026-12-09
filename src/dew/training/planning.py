@@ -243,6 +243,22 @@ class CommitStep(NamedTuple):
     executable: jax.stages.Compiled
 
 
+class Room(NamedTuple):
+    """Whether a plan fits the devices (`Planned.fits`), and the headroom of each program it runs that was
+    checked: its step's as its fit is read (`Planned.judged`: its sampled step's where it samples and that is
+    checked), and its window's commit's where it commits apart (row 15740), None where it commits in its
+    step's program or no check reached it; a program's None too where its devices state no memory."""
+
+    fit: bool
+    headroom: int | None
+    commit: int | None = None
+
+    @property
+    def tightest(self) -> int | None:
+        """The least headroom of the programs checked: a refused plan's shortfall."""
+        return min((room for room in (self.headroom, self.commit) if room is not None), default=None)
+
+
 TRACING_COLLECTIONS = 50_000
 """The allocations between collections of Python's youngest generation while a plan search runs
 (`held_objects`), past CPython's 700: its traces allocate millions of short-lived objects."""
@@ -390,6 +406,10 @@ class Probe:
     """The terms the fit check admitted by (`memory.admission`: resident, beside, temporaries), the
     executable's whose fit it states (the sampled step's where it stands for the step, `FitSearch.measured`);
     None where it read none."""
+    commit: int | None = None
+    """This process's tightest headroom beside its window's commit, where the step commits it in a program of
+    its own that fits (`Candidate.commit`, row 15740): the plan runs both, so its room is the lesser of this
+    and `headroom`. None where the step commits in its own program."""
     weight_gathers: Mapping[str, float] | None = None
     """The bytes one call of its step's executable, a microbatch's (an update calls it `split` times),
     all-gathers of the step's weights in its forward, in its backward and in neither it can tell
@@ -422,7 +442,7 @@ class Probe:
                 "ahead": self.ahead,
                 "compile_seconds": self.compile_seconds,
                 "beside": self.beside, "admitted": None if self.admitted is None else list(self.admitted),
-                "spent": dict(self.spent),
+                "spent": dict(self.spent), **({} if self.commit is None else {"commit": self.commit}),
                 **({} if self.weight_gathers is None else {"weight_gathers": dict(self.weight_gathers)})}
 
     def named(self) -> str:
@@ -682,15 +702,17 @@ class Planned:
         """The executable its fit is read by: its sampled step's where it samples, else its own."""
         return self.executable if self.sampled is None else self.sampled.executable
 
-    def fits(self, mesh: Mesh, held: int, built: int = 0, *, sampled: bool = True) -> tuple[bool, int | None]:
+    def fits(self, mesh: Mesh, held: int, built: int = 0, *, sampled: bool = True) -> Room:
         """`step_fits` of every program the plan runs, `held` bytes beside each, `built` of them among its
-        arguments: its step, its sampled step where `sampled` and it samples, and its commit (row 15985). The
-        headroom is the last check's."""
+        arguments, each checked where those before it fit: its step, its sampled step where `sampled` and it
+        samples, and its commit (rows 15985, 15740), each's headroom read apart (`Room`)."""
         fit, headroom = step_fits(self.executable, mesh, held, built)
-        for program in (self.sampled if sampled else None, self.commit):
-            if fit and program is not None:
-                fit, headroom = step_fits(program.executable, mesh, held, built)
-        return fit, headroom
+        if fit and sampled and self.sampled is not None:
+            fit, headroom = step_fits(self.sampled.executable, mesh, held, built)
+        if not fit or self.commit is None:
+            return Room(fit, headroom)
+        committed, commit = step_fits(self.commit.executable, mesh, held, built)
+        return Room(committed, headroom, commit)
 
     def record(self) -> dict[str, JSON]:
         record: dict[str, JSON] = {"split": self.split, "rows": rows_of(self.candidate.micro), **self.rung}
@@ -719,11 +741,12 @@ class Planned:
         # fit check below judges it, its runnable binary alone handed on.
         executable = guided_compile(self.candidate.lowered, unlimited(self.options), profile, relowered)
         candidate = relowered.candidate(self.candidate)
-        fit, headroom = dataclasses.replace(self, executable=executable).fits(mesh, candidate.held)
-        if not fit:
-            raise RuntimeError(f"the step guided by its profile (jax_enable_pgle) needs {-(headroom or 0)} "
-                               "bytes more than its tightest device has, where unguided it fits; train it "
-                               "without AutoPGLE")
+        room = dataclasses.replace(self, executable=executable).fits(mesh, candidate.held)
+        if not room.fit:
+            short = -(room.tightest or 0)
+            raise RuntimeError(f"the step guided by its profile (jax_enable_pgle) needs {short} bytes more "
+                               "than its tightest device has, where unguided it fits; train it without "
+                               "AutoPGLE")
         return dataclasses.replace(self, candidate=candidate, executable=executable,
                                    profiled=(runs, len(profile)))
 
@@ -790,13 +813,13 @@ class Trials:
         if not self.owned:
             # The copy a borrowed trial steps sits beside the caller's state, which the plan admitted alone.
             copy = placed_bytes(apart(self.state)[0])
-            fit, headroom = planned.fits(mesh, planned.candidate.held + copy, sampled=False)
-            if not fit:
+            room = planned.fits(mesh, planned.candidate.held + copy, sampled=False)
+            if not room.fit:
                 raise RuntimeError(
                     "AutoPGLE (jax_enable_pgle) profiles a step compiled with no trials on a copy of the "
-                    f"state beside the caller's, which needs {-(headroom or 0)} bytes more than its tightest "
-                    "device has; compile it with Trials(state, batch), which steps the state itself as fit "
-                    "does, and step on from trials.state")
+                    f"state beside the caller's, which needs {-(room.tightest or 0)} bytes more than "
+                    "its tightest device has; compile it with Trials(state, batch), which steps the state "
+                    "itself as fit does, and step on from trials.state")
 
         def profile(state: TrainState) -> bytes:
             stepped, *_ = step(state, self.batch)
@@ -1526,7 +1549,7 @@ class FitSearch[LossT, EffectsT]:
                 # admitted by the same memory plan).
                 judged = None if self.sampled is None else self.sampled.executable
                 fit, headroom, admitted = self.fitting(judged, candidate, options)
-            self.commit = None
+            self.commit, commit_room = None, None
             if fit and candidate.commit is not None:
                 # The commit of the window its microbatches pool apart, compiled under the step's options and
                 # admitted by the same memory plan: the run holds it beside the step and calls it once a step,
@@ -1534,7 +1557,7 @@ class FitSearch[LossT, EffectsT]:
                 committing = candidate.commit()
                 compiled = compiled_if_it_fits(committing, options, self.refusals,
                                                relower=functools.partial(self._recommitted, split))
-                committed, _, _ = self.fitting(compiled, candidate, options)
+                committed, commit_room, _ = self.fitting(compiled, candidate, options)
                 if compiled is None or not committed:
                     # Where its commit apart does not fit beside the state as the devices hold it now, the
                     # step commits in its own program, measured as any other (`stepping_whole`): its fit, its
@@ -1549,7 +1572,7 @@ class FitSearch[LossT, EffectsT]:
         probe = Probe.read(split, candidate, self.current(), fit, headroom, judged, self.held(candidate),
                            gathers=self.gathers(executable))
         probe = dataclasses.replace(probe, ahead=taken, compile_seconds=seconds, spent=spent,
-                                    admitted=admitted)
+                                    admitted=admitted, commit=commit_room)
         return options, candidate, executable, probe, judged
 
     def _recommitted(self, split: int) -> jax.stages.Lowered:
