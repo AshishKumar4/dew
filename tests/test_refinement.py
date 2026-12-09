@@ -222,11 +222,18 @@ def test_two_microbatches_of_unequal_mass_pool_to_the_whole_update():
 
 
 @pytest.mark.mesh(devices=2)
-def test_a_gathered_loops_query_reads_the_block_its_passes_gathered():
-    """A loop of residual reads by time that reads its block gathered once (`Loop.gathered`) answers the
-    refinement term's query in its own forward, under the copy its passes read (`loop_refining`): its step's
-    gradient moves the decoder's matrices in no more collectives than the same step without the term, where a
-    second call of the model asking the query gathered and reduced each of them again."""
+def test_the_term_costs_one_query_of_the_field():
+    """A refinement term's training work is one query of the loop's field, its forward and both backward
+    products (`refined_flops` thrice), beside the objective's own: no rollout is replayed. A loop that reads
+    its block gathered once (`Loop.gathered`) answers the query in its own forward, under the copy its passes
+    read (`loop_refining`): its step moves the decoder's matrices in no more collectives than without the
+    term, where a second call of the model asking it gathered and reduced each of them again."""
+    rows = ids(2, 13, seed=7)
+    batch = {TEXT_KEY: np.asarray(rows)}
+    refined, plain = lm(RefinementLoss(1.0)), lm()
+    query = 3 * plain.model.refined_flops(plain.real_lengths(batch))
+    assert refined.training_flops(None, batch) == plain.training_flops(None, batch) + query
+
     from flax import linen as nn
 
     from dew.batch import unboxed
@@ -237,7 +244,7 @@ def test_a_gathered_loops_query_reads_the_block_its_passes_gathered():
     from dew.training import MeshSpec
 
     mesh, layout = MeshSpec(fsdp=2).build(jax.devices()[:2]), Layout(min_shard=1)
-    batch, at = {TEXT_KEY: ids(2, 13, seed=5)}, step(2)
+    at = step(2)
 
     def moved(refinement: RefinementLoss | None) -> int:
         looped = decoder(Loop(2, step_norm=False, rule=ResidualReads(1, TimeReads(3)), gathered=True))
@@ -258,16 +265,6 @@ def test_a_gathered_loops_query_reads_the_block_its_passes_gathered():
                    and matrices & {tuple(shape) for shape in instruction.shapes})
 
     assert moved(RefinementLoss(0.5)) == moved(None)
-
-
-def test_the_term_costs_one_query_of_the_field():
-    """A refinement term's training work is one query of the loop's field, its forward and both backward
-    products (`refined_flops` thrice), beside the objective's own: no rollout is replayed."""
-    rows = ids(2, 13, seed=7)
-    batch = {TEXT_KEY: np.asarray(rows)}
-    refined, plain = lm(RefinementLoss(1.0)), lm()
-    query = 3 * plain.model.refined_flops(plain.real_lengths(batch))
-    assert refined.training_flops(None, batch) == plain.training_flops(None, batch) + query
 
 
 def test_a_packed_batch_that_names_no_documents_is_refused():

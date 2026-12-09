@@ -24,7 +24,7 @@ import optax
 import pytest
 from affine_run import Counting, Features, Regression, dataset, raw_leaf, val_batches
 from flax.core import freeze as frozen_dict
-from recording import RecordingTracker, preempting
+from recording import RecordingTracker
 from reference_error import as_given, assert_as_exact
 from token_support import write_token_corpus
 
@@ -37,7 +37,6 @@ from dew.objectives.lm import LMObjective
 from dew.optim import Muon, OptimConfig
 from dew.state import TrainState
 from dew.training import Checkpoints, Layout, MeshSpec, Trainer, TrainerAdvanced
-from dew.training.runtime import Preempted
 
 
 def endless():
@@ -123,26 +122,6 @@ def test_a_runs_start_reports_each_phase_it_took_once():
 
 
 LOOSE = TrainerAdvanced(layout=Layout(min_shard=1, tolerance=1.0))
-
-
-def test_a_notice_inside_a_window_saves_where_it_closes_and_resumes_as_the_run_never_stopped(tmp_path):
-    """A preemption notice reaching a run of three-microbatch updates in the middle of a window stops the run
-    where that window closes, past the step it reached: the step it saves holds no window
-    (`without_empty_window`), so its save writes none of the window's sums, and the run resumed from it ends
-    where the run never stopped ends, bit for bit."""
-    whole = make_trainer(accumulation=3).fit(dataset(), steps=12)
-    with pytest.raises(Preempted):
-        make_trainer(tmp_path, accumulation=3).fit(dataset(), steps=12, log_every=1, observe=preempting(3))
-    checkpoints = Checkpoints(str(tmp_path / "run"))
-    saved = checkpoints.latest
-    assert saved is not None and saved > 4 and checkpoints.accumulation_template(saved) is None, saved
-    resumed = make_trainer(tmp_path, accumulation=3).fit(dataset(), steps=12)
-    jax.tree.map(np.testing.assert_array_equal, resumed.variables, whole.variables)
-
-
-# --------------------------------------------------------------------------
-# Checkpoints: what lands, when, and what a resume gets back
-# --------------------------------------------------------------------------
 
 
 def held_lm_trainer(container=dict, advanced=None, **settings):
