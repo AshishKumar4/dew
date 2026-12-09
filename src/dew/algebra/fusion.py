@@ -97,7 +97,9 @@ class Region(NamedTuple):
     prologue (`prologue`, each replayed in the region, the ones something else reads kept in the program
     too), the values they read from before them (`inputs`), the values read after them (`outputs`), and
     the place of the first equation after them that reads one (where the fused region is written), together
-    with the product equation's place (`product`) and template form (`form`)."""
+    with the product equation's place (`product`) and template form (`form`), and its layout plan where its
+    product holds its rows in several axes (`laid`, `_planned`), the one its weighing, replay and writing
+    read."""
 
     places: tuple[int, ...]
     inputs: tuple[jcore.Var, ...]
@@ -106,6 +108,7 @@ class Region(NamedTuple):
     product: int
     form: Form
     prologue: tuple[int, ...] = ()
+    laid: _Laid | None = None
 
     @property
     def replayed(self) -> tuple[int, ...]:
@@ -218,16 +221,16 @@ def _fewer(index: Index, region: Region, decision: RegionDecision) -> list[Regio
     fewer = []
     if region.prologue and decision.launchable:
         places = tuple(place for place in region.places if place not in region.prologue)
-        fewer.append(Region(places, region_inputs(jaxpr, places), region.outputs, region.at, product,
-                            region.form))
+        fewer.append(_planned(jaxpr, Region(places, region_inputs(jaxpr, places), region.outputs, region.at,
+                                            product, region.form)))
     if decision.launched and any(place > product for place in region.places):
         made = tuple(jaxpr.eqns[product].outvars)
         # The prologue's equations it replaces read again: one a consumer it leaves reads stays.
         computed = {*region.prologue, product}
         places = tuple(sorted({*_alone(index, region.prologue, computed), product}))
         first = min(place for var in made for place in index.readers[var])
-        fewer.append(Region(places, region_inputs(jaxpr, sorted(computed)), made, first, product, region.form,
-                            region.prologue))
+        fewer.append(_planned(jaxpr, Region(places, region_inputs(jaxpr, sorted(computed)), made, first,
+                                            product, region.form, region.prologue)))
     return fewer
 
 
@@ -250,7 +253,7 @@ def _fusing(jaxpr: jcore.Jaxpr, region: Region, fused_gemm, selected=None) -> Ca
     product running the launch `selected` where given (`_launch_of`), else `fused_gemm.fused` over the
     region as the program wrote it (`_replayed`)."""
     replay = _replayed(jaxpr, region, fused_gemm, selected)
-    return _laid(jaxpr, region, replay if _is_direct(region) else (
+    return _laid(region, replay if _is_direct(region) else (
         lambda *inputs: fused_gemm.fused(replay, *inputs)))
 
 
@@ -692,7 +695,7 @@ def analyzed(index: Index, region: Region):
 
     replay = _replayed(index.jaxpr, region, fused_gemm)
     with weighed_widths(region):
-        return fused_gemm.analysis(replay, *_shapes(region.inputs, _plan(index.jaxpr, region)))
+        return fused_gemm.analysis(replay, *_shapes(region.inputs, region.laid))
 
 
 def weighed_widths(region: Region) -> contextlib.AbstractContextManager:
@@ -754,7 +757,8 @@ def _regions(index: Index) -> list[Region]:
             # template's over its rows flattened, its region replayed so (`_Laid`); its kernel gradient,
             # whose rows it contracts, alone, its consumers XLA's after it (`gemm.gemm_t`'s).
             (out,) = equation.outvars
-            alone = Region((start,), region_inputs(jaxpr, (start,)), (out,), start + 1, start, form)
+            alone = _planned(jaxpr, Region((start,), region_inputs(jaxpr, (start,)), (out,), start + 1, start,
+                                           form))
             if not _flattens(equation, form):
                 continue
             if form.transpose_lhs:
@@ -799,9 +803,10 @@ def _regions(index: Index) -> list[Region]:
         if outputs:
             replaced = tuple(sorted({*places, *kept}))
             region = Region(replaced, inputs, outputs, min(at, places[-1] + 1), start, form, prologue)
-            if rows is not None and alone is not None and _laid_plan(jaxpr, region, rows) is None:
+            if rows is not None and alone is not None:
+                plan = _laid_plan(jaxpr, region, rows)
                 # A value its stages read both laid flat and as written: the product alone.
-                region = alone
+                region = alone if plan is None else region._replace(laid=plan)
             found.append(region)
             claimed.update(region.places)
     return found
@@ -831,7 +836,7 @@ def _replayed(jaxpr: jcore.Jaxpr, region: Region, fused_gemm, selected=None):
     where given. Its rows held in several axes, it replays over them flattened as its plan lays each value
     (`_Laid`), as a matrix's region replays: `_laid` lays the region's own values onto it."""
     direct = _is_direct(region)
-    plan = _plan(jaxpr, region)
+    plan = region.laid
 
     def replay(*inputs):
         values = dict(zip(region.inputs, inputs, strict=True))
@@ -959,23 +964,23 @@ def _laid_plan(jaxpr: jcore.Jaxpr, region: Region, rows: tuple[int, ...]) -> _La
     return _Laid(rows, frozenset(var for var in laid if var not in made))
 
 
-def _plan(jaxpr: jcore.Jaxpr, region: Region) -> _Laid | None:
-    """`region`'s layout plan (`_laid_plan`) where its product holds its rows in several axes (`_rows`), None
-    for a matrix's; every such region `_regions` finds, and each with fewer stages, has one."""
+def _planned(jaxpr: jcore.Jaxpr, region: Region) -> Region:
+    """`region` with its layout plan (`Region.laid`, `_laid_plan`) where its product holds its rows in several
+    axes (`_rows`): every region `_regions` finds, and each with a stage fewer (`_fewer`), has one."""
     rows = _rows(jaxpr, region)
     if rows is None:
-        return None
+        return region
     plan = _laid_plan(jaxpr, region, rows)
     if plan is None:
         raise ValueError(f"a region of rows held in the axes {rows} that no replay over them flattened lays")
-    return plan
+    return region._replace(laid=plan)
 
 
-def _laid(jaxpr: jcore.Jaxpr, region: Region, call: Callable) -> Callable:
+def _laid(region: Region, call: Callable) -> Callable:
     """`call`, `region` replayed over its rows flattened, as a function of the region's own inputs and
     outputs: each input its plan lays flat (`_Laid.flat`) laid so before it and each output laid back after
     it, outside any launch it fuses, whose tiles no reshape enters."""
-    plan = _plan(jaxpr, region)
+    plan = region.laid
     if plan is None:
         return call
 
