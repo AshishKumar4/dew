@@ -1111,17 +1111,17 @@ def test_a_launch_spilling_at_every_rung_refuses_the_tiles_that_plan_it_alike(ta
         shallower = dataclasses.replace(tiles, stages=1)
         assert target.generation != 'sm90' or shallower in template.MOSAIC.neighbours(bound, tiles), tiles
         assert not template.MOSAIC._refused(bound, shallower, target, training=True)
-        start = template.MOSAIC._started(bound, tiles, target)
-        assert (start != tiles) == (target.generation == 'sm100'), start
+        # A B200's derived reverse walk starts at its consumers' statement's share (`Mosaic._started`).
+        assert (tiles.producers.of('recurrence_reverse') is not None) == (target.generation == 'sm100'), tiles
         spilled, identity = {'recurrence_reverse'}, report._identity(template.MOSAIC, bound, target)
         # The ladder a compile spilling the reverse walk at every rung walks, in a scope of its own whose
         # refusals go with it: each history below is recorded whole in its own.
         with report.refusals():
-            held, *upper, foot = refused_ladder(identity, bound, start, spilled)
+            held, *upper, foot = refused_ladder(identity, bound, tiles, spilled)
         # Its reverse walk's ladder steps its producer on the way: a rung capping a producer its base does
         # not.
-        assert any(rung.producers != start.producers for rung in (held, *upper, foot)), (held, upper, foot)
-        report.refuse([(identity, start, spilled)])
+        assert any(rung.producers != tiles.producers for rung in (held, *upper, foot)), (held, upper, foot)
+        report.refuse([(identity, tiles, spilled)])
         # Its foot refused alone (a config pinned there) leaves the rungs above it unasked: nothing spent.
         report.refuse([(identity, foot, spilled)])
         assert not template.MOSAIC._refused(bound, shallower, target, training=True)
@@ -1130,7 +1130,7 @@ def test_a_launch_spilling_at_every_rung_refuses_the_tiles_that_plan_it_alike(ta
         report.refuse([(identity, rung, spilled) for rung in upper])
         assert not template.MOSAIC._refused(bound, shallower, target, training=True)
     with report.refusals(), generation.assumed(target):
-        report.refuse([(identity, rung, spilled) for rung in (start, held, *upper, foot)])
+        report.refuse([(identity, rung, spilled) for rung in (tiles, held, *upper, foot)])
         assert template.MOSAIC._refused(bound, shallower, target, training=True)
 
 
