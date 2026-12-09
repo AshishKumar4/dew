@@ -106,9 +106,13 @@ class _Pending:
     """Its identity once asked (`_identity_of`), held for the launch's other askers."""
 
 
-_TRACING: contextvars.ContextVar[_Pending | None] = contextvars.ContextVar("tracing_launch", default=None)
-"""The pending launch whose Mosaic kernels acquire their digest through `named`."""
-_NAMING: contextvars.ContextVar[list | None] = contextvars.ContextVar("kernel_naming", default=None)
+_TRACING: contextvars.ContextVar[_Pending | None] = _cache.untraced(
+    contextvars.ContextVar("tracing_launch", default=None))
+"""The pending launch whose Mosaic kernels acquire their digest through `named`. Untraced so
+`options.trace_context` leaves it out: kernels it names are keyed by their launch's identity wherever a
+trace is held (`tuning.lowered_once`), and a held `_Pending` would pin its launch's arguments."""
+_NAMING: contextvars.ContextVar[list | None] = _cache.untraced(
+    contextvars.ContextVar("kernel_naming", default=None))
 """The kernels named within a `naming` block, in order, as `named` was asked and answered."""
 
 

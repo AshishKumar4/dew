@@ -192,33 +192,40 @@ def test_the_forward_is_on_par_over_every_call_form(forms):
         check_each(CASES[form], HOOKS["none"], jnp.float32, PINNED)
 
 
-@pytest.mark.parametrize("form", [form for form in CASES if form not in FORMS])
-def test_the_forward_is_on_par_over_the_core_s_other_call_forms(form):
+_OTHER_FORWARD_FORMS = tuple(form for form in CASES if form not in FORMS)
+_OTHER_FORWARD_BATCHES = [_OTHER_FORWARD_FORMS[i:i + 5] for i in range(0, len(_OTHER_FORWARD_FORMS), 5)]
+
+
+@pytest.mark.parametrize("forms", _OTHER_FORWARD_BATCHES,
+                         ids=[f"part-{i}" for i in range(len(_OTHER_FORWARD_BATCHES))])
+def test_the_forward_is_on_par_over_the_core_s_other_call_forms(forms):
     """The rest of the template core's call forms (`test_attention_template.CASES`), at one config."""
-    check(CASES[form], HOOKS["none"], jnp.float32, PINNED[1])
+    for form in forms:
+        check(CASES[form], HOOKS["none"], jnp.float32, PINNED[1])
 
 
-@pytest.mark.parametrize("form", RUN_CASES)
-def test_the_plain_forward_is_on_par_over_runs(form):
+def test_the_plain_forward_is_on_par_over_runs():
     """Each query's runs (`test_attention_template.RUN_CASES`), a decision row's: the plain-JAX mainloop
     walks each query block's ranges in turn, at tiles that part its fragments."""
-    check_each(RUN_CASES[form], HOOKS["none"], jnp.float32, PINNED[:3], mainloop="portable")
+    for form in RUN_CASES:
+        check_each(RUN_CASES[form], HOOKS["none"], jnp.float32, PINNED[:3], mainloop="portable")
 
 
 @pytest.mark.parametrize("form", RUN_CASES)
 def test_the_frozen_mainloop_is_on_par_over_runs(form):
     """Each query's runs (`test_attention_template.RUN_CASES`), a decision row's: the Pallas-Triton
     mainloop walks each query block's runs' envelope (`attention.block_map`), each entry masked by its
-    runs (`within`), its forward and backward on par across pinned tiles (check 1; row 4862)."""
-    check_each(RUN_CASES[form], HOOKS["none"], jnp.float32, PINNED[:2])
-    check_backward_each(RUN_CASES[form], (), jnp.float32, [(cfg, None) for cfg in PINNED[:2]])
+    runs (`within`), its forward and backward on par across pinned tiles sharing one reference (check 1;
+    row 4862)."""
+    check_backward_each(RUN_CASES[form], (), jnp.float32, [(cfg, None) for cfg in PINNED[:2]],
+                        forward_configs=PINNED[:2])
 
 
 def test_one_run_a_query_is_the_interval_the_frozen_mainloop_walks():
     """One run a query (`test_attention_template.ONE_RUN`, a chunked or banded local-attention layer's runs)
     is one key interval, which the Pallas-Triton mainloop walks forward and backward (ledger 1991)."""
-    check_each(ONE_RUN, HOOKS["none"], jnp.float32, PINNED[:2])
-    check_backward_each(ONE_RUN, (), jnp.float32, [(cfg, None) for cfg in PINNED[:2]])
+    check_backward_each(ONE_RUN, (), jnp.float32, [(cfg, None) for cfg in PINNED[:2]],
+                        forward_configs=PINNED[:2])
 
 
 _HOOK_ITEMS = tuple(HOOKS.items())
@@ -241,11 +248,15 @@ to 256): powers of two from the narrowest, and widths that ride in zero-padded t
 and 64, 192 and 160 to 256), values narrower than keys."""
 
 
-@pytest.mark.parametrize("width, value_width", HEAD_WIDTHS)
-def test_the_forward_is_on_par_at_head_widths_padded_to_powers_of_two(width, value_width):
+_FORWARD_WIDTH_BATCHES = [HEAD_WIDTHS[:3], HEAD_WIDTHS[3:]]
+
+
+@pytest.mark.parametrize("widths", _FORWARD_WIDTH_BATCHES, ids=["narrow", "wide"])
+def test_the_forward_is_on_par_at_head_widths_padded_to_powers_of_two(widths):
     """The forward at each of `HEAD_WIDTHS`, on the Pallas-Triton mainloop and the plain-JAX one."""
-    check_each(CASES["causal"], HOOKS["none"], jnp.bfloat16, (PINNED[0],), width=width,
-               value_width=value_width, mainloop=("triton", "portable"))
+    for width, value_width in widths:
+        check_each(CASES["causal"], HOOKS["none"], jnp.bfloat16, (PINNED[0],), width=width,
+                   value_width=value_width, mainloop=("triton", "portable"))
 
 
 @pytest.mark.parametrize("case", IRREGULAR)
@@ -426,16 +437,18 @@ def check_backward(case: dict, names: tuple, dtype, config, dkv_config=None, **o
 def check_backward_each(case: dict, names: tuple, dtype, configs, *, width: int = 32, value_width: int = 32,
                         natural: bool = template.NATURAL, accurate: bool = template.ACCURATE,
                         mainloop: str | tuple[str, ...] = "triton",
-                        forms: dict[str, dict[str, bool]] | None = None):
+                        forms: dict[str, dict[str, bool]] | None = None,
+                        forward_configs: tuple[attention_triton.Tiles, ...] = ()):
     """`attention_triton.backward` at each `(config, dkv_config)` of `configs`, its dQ launch at `config`
     and its dK/dV launch at `dkv_config` (`config` too where None; its tiles are always the dQ launch's), or
     with `mainloop` "portable" the plain-JAX mainloop's `backward` at `config`'s tiles (or both as a tuple),
     its every gradient (queries, keys, values, each score parameter, the initial state's) on par with
     `jax.vjp` of the template's XLA arithmetic, from float64: the hooks' parameters and initial state are
     drawn with the operands, so their gradients' truth is float64 too; its exponent `natural` or the fold,
-    and its backward `accurate` or the fast form (or every entry of `forms` together). One check of every
-    `(pair, mainloop, form)` arm, each its own leaves, so each draw's reference and its float64 truth are
-    computed once for all."""
+    and its backward `accurate` or the fast form (or every entry of `forms` together). With `forward_configs`,
+    each forward config is also checked against the same `jax.vjp` primal output and float64 truth. One check
+    of every `(pair, mainloop, form)` arm, each its own leaves, so each draw's reference and its float64
+    truth are computed once for all."""
     queries, keys = geometry(case)
     score_mod, kinds, draw_hooks = score_hooks(names, queries, keys, value_width)
     draw_qkv = drawing(queries, keys, dtype, width, value_width)
@@ -447,6 +460,7 @@ def check_backward_each(case: dict, names: tuple, dtype, configs, *, width: int 
         "-".join(part for part in (
             str(pair), ml if len(mainloops) > 1 else "", fname if len(form_map) > 1 else "") if part)
         for pair, ml, fname, _, _ in arms]
+    fwd_keys = [f"fwd-{cfg}" for cfg in forward_configs]
 
     def draw(seed):
         query, key, value = draw_qkv(seed)
@@ -471,8 +485,16 @@ def check_backward_each(case: dict, names: tuple, dtype, configs, *, width: int 
 
     def ours(*inputs):
         spans = template.spans(queries, keys, ROWS, **arguments(case))
-        return {key_name: at(*pair, ml, nat, acc, spans, *inputs)
-                for key_name, (pair, ml, _, nat, acc) in zip(arm_keys, arms, strict=True)}
+        found = {key_name: at(*pair, ml, nat, acc, spans, *inputs)
+                 for key_name, (pair, ml, _, nat, acc) in zip(arm_keys, arms, strict=True)}
+        if forward_configs:
+            query, key, value, _, params, initial = inputs
+            hooks = hooked(params, initial)
+            for key_name, cfg in zip(fwd_keys, forward_configs, strict=True):
+                with tuning.pinned({attention_triton.TritonForward: cfg}):
+                    found[key_name] = attention_triton.forward(query, key, value, spans, hooks,
+                                                               natural=natural, interpret=not ON_GPU)
+        return found
 
     def xla(query, key, value, dout, params, initial):
         spans = template.spans(queries, keys, ROWS, **arguments(case))
@@ -480,9 +502,12 @@ def check_backward_each(case: dict, names: tuple, dtype, configs, *, width: int 
         def attend(query, key, value, params, initial):
             return template.reference(query, key, value, spans, hooked(params, initial))
 
-        _, pull = jax.vjp(attend, query, key, value, params, initial)
+        out, pull = jax.vjp(attend, query, key, value, params, initial)
         dq, dk, dv, dparams, dinitial = pull(dout.astype(query.dtype))
-        return dict.fromkeys(arm_keys, (dq, dk, dv, floating(dparams, params), dinitial))
+        found = dict.fromkeys(arm_keys, (dq, dk, dv, floating(dparams, params), dinitial))
+        if forward_configs:
+            found.update(dict.fromkeys(fwd_keys, out))
+        return found
     form_desc = f"forms {list(form_map)}" if forms is not None else f"natural {natural} accurate {accurate}"
     assert_as_exact(jax.jit(ours), jax.jit(xla), draw,
                     f"{mainloop} backward {case} {names} {jnp.dtype(dtype).name} {list(configs)} "
@@ -796,13 +821,14 @@ def test_the_backward_resumes_queries_that_read_no_key():
     check_backward({"causal": True, "starts": True}, SCORE_HOOKS["resumed"], jnp.float32, PINNED[0])
 
 
-@pytest.mark.parametrize("width, value_width", [(32, 32), (48, 24), (80, 48), (192, 160)])
-def test_the_backward_is_on_par_at_head_widths_padded_to_powers_of_two(width, value_width):
+@pytest.mark.parametrize("widths", [((32, 32), (48, 24)), ((80, 48), (192, 160))], ids=["narrow", "wide"])
+def test_the_backward_is_on_par_at_head_widths_padded_to_powers_of_two(widths):
     """The backward from the narrowest heads to ones past 128 that ride in zero-padded, values narrower than
     keys, bf16, on the Pallas-Triton mainloop and the plain-JAX one sharing one reference per draw
     (kernel-templates.md §A row 23)."""
-    check_backward_each(CASES["causal-window"], (), jnp.bfloat16, ((PINNED[0], None),), width=width,
-                        value_width=value_width, mainloop=("triton", "portable"))
+    for width, value_width in widths:
+        check_backward_each(CASES["causal-window"], (), jnp.bfloat16, ((PINNED[0], None),), width=width,
+                            value_width=value_width, mainloop=("triton", "portable"))
 
 
 @pytest.mark.parametrize("case", IRREGULAR)

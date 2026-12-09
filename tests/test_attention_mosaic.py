@@ -301,10 +301,11 @@ def _dropping(shape) -> template.Hooks:
 
 def _check_spans_each(label: str, spans: template.KeySpans | Callable[[], template.KeySpans], shape,
                       arms: Sequence[tuple[targets.GpuTarget | str, str]], *,
-                      interpret: bool, backward: bool = False, score: tuple = (), gate: bool = False,
-                      dtype=jnp.bfloat16, natural: bool = False, seeds: int | None = None, width: int = 64,
-                      param_rows: int | None = None, pins: tuple | None = None, routed: bool = True,
-                      keys: int | None = None, precision: str | None = None):
+                      interpret: bool, backward: bool = False, include_forward: bool = False,
+                      score: tuple = (), gate: bool = False, dtype=jnp.bfloat16, natural: bool = False,
+                      seeds: int | None = None, width: int = 64, param_rows: int | None = None,
+                      pins: tuple | None = None, routed: bool = True, keys: int | None = None,
+                      precision: str | None = None):
     """`_check_spans` over one or more `(target, form)` arms: shares one `Kept.SPLIT` training forward per
     target family and one reference, float64 truth, and `_gradient_terms` across all arms."""
     rows, queries, heads, _ = shape
@@ -351,6 +352,9 @@ def _check_spans_each(label: str, spans: template.KeySpans | Callable[[], templa
                                 query, key, value, built_spans, hooks, natural=natural, interpret=interpret)
                 else:
                     with _pinned(entries[0][2]):
+                        fwd_out = (attention_mosaic.forward(
+                            query, key, value, built_spans, hooks, natural=natural, interpret=interpret)
+                            if include_forward else None)
                         residuals = attention_mosaic.forward(
                             query, key, value, built_spans, hooks, natural=natural,
                             residuals=template.Kept.SPLIT, interpret=interpret)[1:]
@@ -359,8 +363,9 @@ def _check_spans_each(label: str, spans: template.KeySpans | Callable[[], templa
                         with _pinned(fwd_pin, bwd_pin):
                             grads = pulled(query, key, value, built_spans, hooks, dout, residuals=residuals,
                                            accurate=accurate, interpret=interpret)
-                        results[key_name] = (grads.query, grads.key, grads.value,
-                                             floating(grads.score_params, params), grads.initial)
+                        got = (grads.query, grads.key, grads.value,
+                               floating(grads.score_params, params), grads.initial)
+                        results[key_name] = (fwd_out, *got) if include_forward else got
         return results[arm_keys[0]] if len(arms) == 1 else results
 
     def reference_one(query, key, value, dout, params, initial):
@@ -371,9 +376,10 @@ def _check_spans_each(label: str, spans: template.KeySpans | Callable[[], templa
         def attend(query, key, value, params, initial):
             return template.reference(query, key, value, built_spans, hooked(params, initial))
 
-        _, pull = jax.vjp(attend, query, key, value, params, initial)
+        out, pull = jax.vjp(attend, query, key, value, params, initial)
         dq, dk, dv, dparams, dinitial = pull(dout)
-        return dq, dk, dv, floating(dparams, params), dinitial
+        got = (dq, dk, dv, floating(dparams, params), dinitial)
+        return (out, *got) if include_forward else got
 
     reference = (reference_one if len(arms) == 1
                  else (lambda *inputs: dict.fromkeys(arm_keys, reference_one(*inputs))))
@@ -383,16 +389,18 @@ def _check_spans_each(label: str, spans: template.KeySpans | Callable[[], templa
     if seeds is None:
         seeds = (BACKWARD_SEEDS.get((score, jnp.dtype(dtype).name), SEEDS) if backward
                  else ALL_HOOKS_SEEDS if len(score) + gate > 1 else SEEDS)
-    terms_one = _gradient_terms(make_spans, hooked, score, jax.jit(reference_one)) if backward else None
+    terms_one = (_gradient_terms(make_spans, hooked, score, jax.jit(reference_one),
+                                 include_forward=include_forward) if backward else None)
     terms = (None if terms_one is None else terms_one if len(arms) == 1
              else (lambda *inputs: dict.fromkeys(arm_keys, terms_one(*inputs))))
     assert_as_exact(jax.jit(ours), jax.jit(reference), draw, name, seeds=seeds, terms=terms)
 
 
 def _check_spans(label: str, spans: template.KeySpans | Callable[[], template.KeySpans], shape, *,
-                 interpret: bool, backward: bool = False, form: str = "default", score: tuple = (),
-                 gate: bool = False, dtype=jnp.bfloat16, natural: bool = False, seeds: int | None = None,
-                 width: int = 64, param_rows: int | None = None, pins: tuple | None = None,
+                 interpret: bool, backward: bool = False, include_forward: bool = False,
+                 form: str = "default", score: tuple = (), gate: bool = False, dtype=jnp.bfloat16,
+                 natural: bool = False, seeds: int | None = None, width: int = 64,
+                 param_rows: int | None = None, pins: tuple | None = None,
                  target: targets.GpuTarget | None = None, routed: bool = True,
                  keys: int | None = None, precision: str | None = None):
     """The forward, or the backward in the form `form` names (`_backward_form`), over `spans` at `_form_tiles`
@@ -407,8 +415,9 @@ def _check_spans(label: str, spans: template.KeySpans | Callable[[], template.Ke
     arm alone at `precision` where given (`jax.default_matmul_precision`), the reference at the suite's."""
     where = target or _INTERPRETED.get()
     _check_spans_each(label, spans, shape, ((where, form),), interpret=interpret, backward=backward,
-                      score=score, gate=gate, dtype=dtype, natural=natural, seeds=seeds, width=width,
-                      param_rows=param_rows, pins=pins, routed=routed, keys=keys, precision=precision)
+                      include_forward=include_forward, score=score, gate=gate, dtype=dtype, natural=natural,
+                      seeds=seeds, width=width, param_rows=param_rows, pins=pins, routed=routed, keys=keys,
+                      precision=precision)
 
 
 def _check_hooks(hooks: str, dtype, natural: bool, *, interpret: bool,
@@ -586,7 +595,7 @@ def _check_backward(call: str, shape, *, form: str | None, interpret: bool, keys
 
 def _gradient_terms(spans: template.KeySpans | Callable[[], template.KeySpans],
                     hooked: Callable | None = None, score: tuple = (),
-                    reference: Callable | None = None):
+                    reference: Callable | None = None, *, include_forward: bool = False):
     """The float64 terms of the query's, key's and value's gradients over `spans` (`attention_terms`): a
     logit's gradient `P (dP - D)` sized by `P (|dP| + sum |out dout|)`, the rounding a D formed from the
     rounded output carries (`template.Kept.OUTPUT`'s, and the fast form's: its anchor key's `dP - c` its
@@ -611,7 +620,9 @@ def _gradient_terms(spans: template.KeySpans | Callable[[], template.KeySpans],
         # Each head's sink, the state's maximum at any row and query (`template.sinks`).
         sinks = None if initial is None else initial.m[0, :, 0]
         modded = None if hooked is None else (lambda raw: template.score_modded(raw, hooked(wide, None)))
-        return tuple(traced_attention_terms(query, key, value, dout, keep, sinks=sinks, score=modded)[1:4])
+        first = 0 if include_forward else 1
+        found_terms = traced_attention_terms(query, key, value, dout, keep, sinks=sinks, score=modded)
+        return tuple(found_terms[first:4])
 
     def terms(query, key, value, dout, *hooks):
         params, initial = hooks if hooks else ((), None)
@@ -623,7 +634,7 @@ def _gradient_terms(spans: template.KeySpans | Callable[[], template.KeySpans],
         assert traced_terms is not None, "a hooked call's parameters' terms trace its reference"
         with jax.enable_x64(new_val=True):
             _, traced = traced_terms(query, key, value, dout, *hooks)
-        return (*found, *traced[3:])
+        return (*found, *traced[3 + include_forward:])
 
     return terms
 
@@ -662,9 +673,8 @@ def test_a_tpu_cores_forward_and_backward_are_on_par_under_a_score_hooks_paramet
     spans = template.spans(160, 160, 1, causal=True)
     v5e = generation.gpu_target("v5e")
     for hooks in ("key-bias", "tile-bias"):
-        for backward in (False, True):
-            _check_spans("causal", spans, (1, 160, 2, 1), interpret=True, backward=backward,
-                         score=SCORE_HOOKS[hooks], pins=(None, None), target=v5e, routed=False)
+        _check_spans("causal", spans, (1, 160, 2, 1), interpret=True, backward=True, include_forward=True,
+                     score=SCORE_HOOKS[hooks], pins=(None, None), target=v5e, routed=False)
 
 
 @INTERPRETS
@@ -744,21 +754,21 @@ def test_fast_fused_backward_prescales_ordinary_queries_before_launch():
         assert bool(bf16_muls) is expect_inner_bf16_mul, (width, scale, bf16_muls)
     with generation.assumed("sm90"):
         sm90 = generation.gpu_target()
-    _check_backward("causal", SHAPES["interpreted"], form="fused", interpret=True, width=64,
+    _check_backward("causal", (1, 64, 2, 1), form="fused", interpret=True, width=64,
                     value_width=64, target=sm90)
     shared_config = attention_mosaic.BackwardTiles(
         64, 64, 2, 2, fused=True, shared_keys=True, family="wgmma")
     doc_spans = template.spans(
         64, 64, 1, segment_ids=jnp.where(jnp.arange(64) < 32, 0, 1)[None, :])
-    _check_backward("causal", (1, 64, 2, 2), form=None, config=shared_config, interpret=True, width=128,
+    _check_backward("causal", (1, 64, 2, 1), form=None, config=shared_config, interpret=True, width=128,
                     value_width=128, target=sm90)
-    _check_backward("full", (1, 64, 2, 2), form=None, config=shared_config, interpret=True, width=128,
+    _check_backward("full", (1, 64, 2, 1), form=None, config=shared_config, interpret=True, width=128,
                     value_width=128, spans=doc_spans, target=sm90)
     with generation.assumed("sm80"):
         sm80 = generation.gpu_target()
     sm80_shared = attention_mosaic.BackwardTiles(
         64, 64, 1, 2, fused=True, shared_keys=True, family="mma.sync")
-    _check_backward("causal", (1, 64, 2, 2), form=None, config=sm80_shared, interpret=True, width=256,
+    _check_backward("causal", (1, 64, 2, 1), form=None, config=sm80_shared, interpret=True, width=256,
                     value_width=256, target=sm80)
     # Extreme subnormal-borderline query under scale=2^-8: accurate retains exact normal ±2^-124 dK.
     edge_spans = template.spans(64, 64, 1, causal=False)
@@ -1935,3 +1945,49 @@ def test_causal_backward_tiles_heads_to_fit_l2_and_matches_reference():
             assert any(names[0] == "groups" for _, names in traced_grids), (fused, traced_grids)
         _check_backward("causal", (b, s, h, kv), form=None, config=pin, interpret=True, width=d,
                         value_width=d, target=small_l2)
+
+
+def test_in_place_scaled_forward_filters_incompatible_raw_storage_before_certification():
+    """`MosaicForward.legal` enforces `scales_into` for every `into_raw` offer, pin, and spill step-down so
+    certification never lowers or captures a replacement config against incompatible raw storage."""
+    from dew.nn.kernels import targets
+    from dew.nn.kernels.templates import attention_mosaic_forward as mosaic_forward, report
+
+    sm90 = targets.TARGETS["sm90"]
+    b, q_len, k_len, h, d = 1, 130, 128, 4, 128
+    q = jax.ShapeDtypeStruct((b, q_len, h, d), jnp.bfloat16)
+    k = jax.ShapeDtypeStruct((b, k_len, h, d), jnp.bfloat16)
+    spans = template.spans(q_len, k_len, b, causal=False)
+    active = jax.ShapeDtypeStruct((1,), jnp.int32)
+
+    op, args = attention_mosaic._forward_call(q, k, k, spans, template.Hooks(), scale=None,
+                                              natural=attention_mosaic.NATURAL, scaled=True)
+    bad_raw = (jax.ShapeDtypeStruct((b, 64, h, d), jnp.bfloat16),)
+    raw_192 = (jax.ShapeDtypeStruct((b, 192, h, d), jnp.bfloat16),)
+    bad_ba = op.bind(*args, residuals=template.Kept.NONE, interpret=False, into_raw=bad_raw, active=active)
+    ba_192 = op.bind(*args, residuals=template.Kept.NONE, interpret=False, into_raw=raw_192, active=active)
+
+    c1 = attention_mosaic.Tiles(64, 64, 2, 1, family=WGMMA)
+    c2 = attention_mosaic.Tiles(64, 64, 2, 2, family=WGMMA)
+    mixed = attention_mosaic.Tiles(64, 64, 2, 1, family=WGMMA, columns=48)
+    relaunch_mixed = attention_mosaic.Tiles(64, 64, 2, 1, family=WGMMA, columns=64, relaunch_columns=48)
+
+    with generation.assumed("sm90"):
+        assert not op.legal(bad_ba, c1, sm90)
+        assert op.derived(bad_ba, sm90) is None
+        assert op.legal(ba_192, c1, sm90)
+        assert not op.legal(ba_192, c2, sm90)
+        assert not op.legal(ba_192, mixed, sm90)
+        assert not op.legal(ba_192, relaunch_mixed, sm90)
+
+        # Every initial offer and every post-refusal step-down stays compatible with `raw_192`.
+        offered = []
+        with report.refusals():
+            while (cfg := op.remaining(ba_192)) is not None:
+                assert mosaic_forward.scales_into(
+                    op, cfg, q, k, k, spans, template.Hooks(), None, raw_192, rows=False, target=sm90), cfg
+                offered.append(cfg)
+                report.refuse_launch(op, ba_192, cfg, {"attention_forward"})
+                if len(offered) >= 3:
+                    break
+        assert offered, "expected at least one in-place-legal scaled config for padded_q=192"

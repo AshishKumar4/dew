@@ -36,7 +36,13 @@ def test_the_plain_backward_is_on_par_over_runs(config):
                             forms=TEMPLATE_FORMS)
 
 
-def test_the_backward_is_on_par_over_the_core_s_other_call_forms():
+_OTHER_CALL_FORMS = tuple(f for f in CASES if f not in BACKWARD_FORMS)
+_OTHER_FORM_BATCHES = [_OTHER_CALL_FORMS[i:i + 4] for i in range(0, len(_OTHER_CALL_FORMS), 4)]
+
+
+@pytest.mark.parametrize("forms", _OTHER_FORM_BATCHES,
+                         ids=[f"part-{i}" for i in range(len(_OTHER_FORM_BATCHES))])
+def test_the_backward_is_on_par_over_the_core_s_other_call_forms(forms):
     """The rest of the template core's call forms, the dK/dV launch at warps and stages of its own."""
-    for form in (f for f in CASES if f not in BACKWARD_FORMS):
+    for form in forms:
         check_backward(CASES[form], (), jnp.float32, PINNED[0], attention_triton.Tiles(32, 32, 8, 3))
