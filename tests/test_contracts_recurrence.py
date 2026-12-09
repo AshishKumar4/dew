@@ -154,70 +154,6 @@ CHECK1_SHARDS = {
         {"seeds": 8, "per_task": 8},
     "test_the_selective_scan_holds_its_orders_over_normal_draws[jvp-of-grad-scanned]":
         {"seeds": 8, "per_task": 8},
-    "test_the_delta_rule_ports_hold_their_orders_over_normal_draws[fla_gdn-first-orders]":
-        {"seeds": 8, "per_task": 8},
-    "test_the_delta_rule_ports_hold_their_orders_over_normal_draws[fla_gdn-jvp-of-grad]":
-        {"seeds": 8, "per_task": 8},
-    "test_the_delta_rule_ports_hold_their_orders_over_normal_draws[fla_gdn-second-jvp]":
-        {"seeds": 8, "per_task": 8},
-    "test_the_delta_rule_ports_hold_their_orders_over_normal_draws[fla_gdn-grad-of-grad]":
-        {"seeds": 8, "per_task": 8},
-    "test_the_delta_rule_ports_hold_their_orders_over_normal_draws[fla_gdn-jvp-of-grad-remat]":
-        {"seeds": 8, "per_task": 8},
-    "test_the_delta_rule_ports_hold_their_orders_over_normal_draws[fla_gdn-second-jvp-remat]":
-        {"seeds": 8, "per_task": 8},
-    "test_the_delta_rule_ports_hold_their_orders_over_normal_draws[fla_gdn-jvp-of-grad-nested-jit]":
-        {"seeds": 8, "per_task": 8},
-    "test_the_delta_rule_ports_hold_their_orders_over_normal_draws[fla_gdn-jvp-of-grad-scanned]":
-        {"seeds": 8, "per_task": 8},
-    "test_the_delta_rule_ports_hold_their_orders_over_normal_draws[fla_kda-first-orders]":
-        {"seeds": 8, "per_task": 8},
-    "test_the_delta_rule_ports_hold_their_orders_over_normal_draws[fla_kda-jvp-of-grad]":
-        {"seeds": 8, "per_task": 8},
-    "test_the_delta_rule_ports_hold_their_orders_over_normal_draws[fla_kda-second-jvp]":
-        {"seeds": 8, "per_task": 8},
-    "test_the_delta_rule_ports_hold_their_orders_over_normal_draws[fla_kda-grad-of-grad]":
-        {"seeds": 8, "per_task": 8},
-    "test_the_delta_rule_ports_hold_their_orders_over_normal_draws[fla_kda-jvp-of-grad-remat]":
-        {"seeds": 8, "per_task": 8},
-    "test_the_delta_rule_ports_hold_their_orders_over_normal_draws[fla_kda-second-jvp-remat]":
-        {"seeds": 8, "per_task": 8},
-    "test_the_delta_rule_ports_hold_their_orders_over_normal_draws[fla_kda-jvp-of-grad-nested-jit]":
-        {"seeds": 8, "per_task": 8},
-    "test_the_delta_rule_ports_hold_their_orders_over_normal_draws[fla_kda-jvp-of-grad-scanned]":
-        {"seeds": 8, "per_task": 8},
-    "test_the_chunked_delta_rule_holds_every_order_over_normal_draws[one-sequence-first-orders]":
-        {"seeds": 8, "per_task": 8},
-    "test_the_chunked_delta_rule_holds_every_order_over_normal_draws[one-sequence-jvp-of-grad]":
-        {"seeds": 8, "per_task": 8},
-    "test_the_chunked_delta_rule_holds_every_order_over_normal_draws[one-sequence-second-jvp]":
-        {"seeds": 16, "per_task": 16},
-    "test_the_chunked_delta_rule_holds_every_order_over_normal_draws[one-sequence-grad-of-grad]":
-        {"seeds": 8, "per_task": 8},
-    "test_the_chunked_delta_rule_holds_every_order_over_normal_draws[one-sequence-jvp-of-grad-remat]":
-        {"seeds": 8, "per_task": 8},
-    "test_the_chunked_delta_rule_holds_every_order_over_normal_draws[one-sequence-second-jvp-remat]":
-        {"seeds": 16, "per_task": 16},
-    "test_the_chunked_delta_rule_holds_every_order_over_normal_draws[one-sequence-jvp-of-grad-nested-jit]":
-        {"seeds": 8, "per_task": 8},
-    "test_the_chunked_delta_rule_holds_every_order_over_normal_draws[one-sequence-jvp-of-grad-scanned]":
-        {"seeds": 8, "per_task": 8},
-    "test_the_chunked_delta_rule_holds_every_order_over_normal_draws[packed-first-orders]":
-        {"seeds": 8, "per_task": 8},
-    "test_the_chunked_delta_rule_holds_every_order_over_normal_draws[packed-jvp-of-grad]":
-        {"seeds": 8, "per_task": 8},
-    "test_the_chunked_delta_rule_holds_every_order_over_normal_draws[packed-second-jvp]":
-        {"seeds": 8, "per_task": 8},
-    "test_the_chunked_delta_rule_holds_every_order_over_normal_draws[packed-grad-of-grad]":
-        {"seeds": 8, "per_task": 8},
-    "test_the_chunked_delta_rule_holds_every_order_over_normal_draws[packed-jvp-of-grad-remat]":
-        {"seeds": 8, "per_task": 8},
-    "test_the_chunked_delta_rule_holds_every_order_over_normal_draws[packed-second-jvp-remat]":
-        {"seeds": 8, "per_task": 8},
-    "test_the_chunked_delta_rule_holds_every_order_over_normal_draws[packed-jvp-of-grad-nested-jit]":
-        {"seeds": 8, "per_task": 8},
-    "test_the_chunked_delta_rule_holds_every_order_over_normal_draws[packed-jvp-of-grad-scanned]":
-        {"seeds": 8, "per_task": 8},
 }
 """The selective scan's normal-draw sites, an order set each (`ORDER_SETS`), by node id, a literal the CI plan
 reads as it reads a mark's (tools/armada/ci.py): a map task compiles a set's programs once for its draws (an
@@ -227,19 +163,16 @@ set each (`TEMPLATE_ORDER_SETS`), sized each run in one cell past a task's budge
 task; and the derived delta rule's, a form and an order set each (`derived_delta_cases`): Kimi's second
 orders, its per-key derivatives' scaled pairs compiled once a map task, past a task's budget a case over
 their draws in one (row 13309), two draws a task; the gated delta rule's and Kimi's first orders, every draw
-in one; and the delta rule ports' and the chunked delta rule's, a form and an order set each, every draw in
-one map task (cold, a file task compiling one form's sets after another ran past its deadline)."""
+in one."""
 
 
-def normal_order_cases(test: str, sets: dict, forms: dict | None = None) -> list:
+def normal_order_cases(test: str, sets: dict) -> list:
     """`sets`' order sets (`ORDER_SETS`, `TEMPLATE_ORDER_SETS`) as `test`'s normal-draw parameters, each
-    marked from `CHECK1_SHARDS`; over `forms` where given, each a form's id and the test's first argument,
-    a site a form and an order set."""
+    marked from `CHECK1_SHARDS`."""
     cases = [(taken, taken.replace(",", "").replace(" ", "-")) for taken in sets]
-    formed = [((), "")] if forms is None else [((value,), f"{form}-") for form, value in forms.items()]
-    return [pytest.param(*given, taken, id=f"{prefix}{ident}",
-                         marks=pytest.mark.check1_shards(**CHECK1_SHARDS[f"{test}[{prefix}{ident}]"]))
-            for given, prefix in formed for taken, ident in cases]
+    return [pytest.param(taken, id=ident,
+                         marks=pytest.mark.check1_shards(**CHECK1_SHARDS[f"{test}[{ident}]"]))
+            for taken, ident in cases]
 
 
 def _chunked_delta_seeds(packed: bool, taken: str) -> int:
@@ -257,14 +190,26 @@ def test_the_chunked_delta_rule_holds_every_order(packed, edge, taken):
     assert_chunked_delta_contract(packed, edge, taken, _chunked_delta_seeds(packed, taken))
 
 
-@pytest.mark.parametrize(("packed", "taken"), normal_order_cases(
-    "test_the_chunked_delta_rule_holds_every_order_over_normal_draws", ORDER_SETS,
-    {"one-sequence": False, "packed": True}))
-def test_the_chunked_delta_rule_holds_every_order_over_normal_draws(packed, taken, request):
-    """`assert_chunked_delta_contract` in the normal domain, check 1 over its declared draws: a site of its
-    own, an order set a map task, apart from the file's tasks (cold, the packed order sets compiled one after
-    another in one of them ran past a task's deadline)."""
-    assert_chunked_delta_contract(packed, "normal", taken, marked_seeds(request))
+CHUNKED_NORMAL_UNITS = tuple((packed, taken) for packed in (False, True) for taken in ORDER_SETS)
+"""The chunked delta rule's normal-domain cells, one sequence's or packed documents' and an order set each:
+the units of `test_the_chunked_delta_rule_holds_every_order_over_normal_draws`."""
+
+
+@pytest.mark.shards(units=16, per_task=4)
+def test_the_chunked_delta_rule_holds_every_order_over_normal_draws():
+    """`assert_chunked_delta_contract` in the normal domain, a packing and an order set a unit
+    (`CHUNKED_NORMAL_UNITS`), each cell's check 1 judged over its declared draws (`_chunked_delta_seeds`)
+    within its unit, four of a packing's units a map task through its cached arms (`map_judge.sharded`): an
+    order set a task, each cold task set its arms up again; the packed sets in one file task ran past its
+    deadline. Run whole, every unit in turn."""
+    assert len(CHUNKED_NORMAL_UNITS) == 16, "the shards mark counts each unit"
+
+    def held(start: int, stop: int) -> int:
+        for packed, taken in CHUNKED_NORMAL_UNITS[start:stop]:
+            assert_chunked_delta_contract(packed, "normal", taken, _chunked_delta_seeds(packed, taken))
+        return stop - start
+
+    sharded("the chunked delta rule's normal draws", held, len(CHUNKED_NORMAL_UNITS))
 
 
 def assert_chunked_delta_contract(packed: bool, edge: str, taken: str, seeds: int) -> None:
@@ -1185,14 +1130,26 @@ def test_the_delta_rule_ports_hold_their_orders(per_key, taken):
     assert_delta_rule_port_contract(per_key, "near the least normal", taken, SIZED_SEEDS)
 
 
-@pytest.mark.parametrize(("per_key", "taken"), normal_order_cases(
-    "test_the_delta_rule_ports_hold_their_orders_over_normal_draws", ORDER_SETS,
-    {"fla_gdn": False, "fla_kda": True}))
-def test_the_delta_rule_ports_hold_their_orders_over_normal_draws(per_key, taken, request):
-    """`assert_delta_rule_port_contract` in the normal domain, check 1 over its declared draws: a site of its
-    own, an order set a map task, apart from the file's tasks (cold, a form's order sets compiled one after
-    another in one of them ran past a task's deadline)."""
-    assert_delta_rule_port_contract(per_key, "normal", taken, marked_seeds(request))
+PORT_NORMAL_UNITS = tuple((per_key, taken) for per_key in (False, True) for taken in ORDER_SETS)
+"""The delta rule ports' normal-domain cells, a form (the gated delta rule's, then Kimi's) and an order set
+each: the units of `test_the_delta_rule_ports_hold_their_orders_over_normal_draws`."""
+
+
+@pytest.mark.shards(units=16, per_task=4)
+def test_the_delta_rule_ports_hold_their_orders_over_normal_draws():
+    """`assert_delta_rule_port_contract` in the normal domain, a form and an order set a unit
+    (`PORT_NORMAL_UNITS`), each cell's check 1 judged over its declared draws within its unit, four of a
+    form's units a map task through its cached arms (`map_judge.sharded`): an order set a task, each cold task
+    set its arms up again; a form's sets in one file task ran past its deadline. Run whole, every unit in
+    turn."""
+    assert len(PORT_NORMAL_UNITS) == 16, "the shards mark counts each unit"
+
+    def held(start: int, stop: int) -> int:
+        for per_key, taken in PORT_NORMAL_UNITS[start:stop]:
+            assert_delta_rule_port_contract(per_key, "normal", taken, SIZED_SEEDS)
+        return stop - start
+
+    sharded("the delta rule ports' normal draws", held, len(PORT_NORMAL_UNITS))
 
 
 def assert_delta_rule_port_contract(per_key: bool, edge: str, taken: str, seeds: int) -> None:
