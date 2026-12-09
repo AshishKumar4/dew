@@ -168,7 +168,7 @@ class Held:
 
     __slots__ = ("_hash", "_refs", "_strong", "_type")
 
-    def __init__(self, value: Hashable):
+    def __init__(self, value: Hashable | tuple[Hashable, ...]):
         self._type, self._strong, self._hash = type(value), None, id(value)
         self._refs: tuple[weakref.ref, ...] | None
         try:

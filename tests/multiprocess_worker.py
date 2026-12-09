@@ -33,7 +33,7 @@ from pool_records import (
     online_pipeline,
     replicated_loader,
 )
-from process_support import refusal, serve_mode, worker_parser
+from process_support import laid_grid_refusal, refusal, serve_mode, worker_parser
 from rl_support import pooled_rollout, rollout_prompts
 
 from dew.data import Loading, Phase, Tokens, phases
@@ -250,27 +250,12 @@ def dump_params(path: Path, params) -> None:
 
 def mode_topology(args) -> dict:
     import jax
-    from jax.sharding import NamedSharding
-    from jax.sharding import PartitionSpec as P
 
-    from dew.diffusion import DirectPredictionTransform, FlowMatchingScheduler, Process
     from dew.distributed.batches import shard_batch
     from dew.distributed.placement import MeshSpec
-    from dew.sampling.solvers.common import _check_endpoint_domain
     from dew.training import runtime
 
     mesh = MeshSpec(fsdp=args.fsdp_size).build()
-    # A sampling grid laid across every device of the pool, a point each, ending at sigma 0 on the last
-    # process's part: every process's check reads it whole and refuses it.
-    points = np.linspace(0.9, 0.0, mesh.devices.size, dtype=np.float32)
-    grid = jax.make_array_from_callback(points.shape, NamedSharding(mesh, P(tuple(mesh.axis_names))),
-                                        lambda index: points[index])
-    try:
-        _check_endpoint_domain(Process(FlowMatchingScheduler(), DirectPredictionTransform()), grid,
-                               target=True, reason="the grid ends at sigma 0")
-        grid_refusal = None
-    except ValueError as refused:
-        grid_refusal = str(refused)
     rows = BATCH // args.processes
     local = row_marked_batch()[args.process_id * rows:(args.process_id + 1) * rows]
     sharded = shard_batch(mesh, {"image": local})["image"]
@@ -304,7 +289,7 @@ def mode_topology(args) -> dict:
         "run_timestamp": runtime.run_timestamp(),
         # This process's own wall clock, in the time zone its environment names (TZ).
         "own_clock": datetime.now().strftime("%Y-%m-%d_%H:%M:%S"),
-        "grid_refusal": grid_refusal,
+        "grid_refusal": laid_grid_refusal(mesh),
     }
 
 
