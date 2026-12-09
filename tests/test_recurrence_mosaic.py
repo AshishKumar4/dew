@@ -783,6 +783,47 @@ def test_a_bf16_gated_delta_nets_training_step_with_its_norm_is_on_par_interpret
                               seeds=128)
 
 
+def _launched(jaxpr) -> tuple[list[str], set[str]]:
+    """A program's Mosaic GPU kernels by name (each `mpmd_map`'s call, interpreted or not) and the primitives
+    it runs outside them."""
+    from jax._src.pallas import mpmd
+
+    names, outside = [], set()
+    for equation in jaxpr.eqns:
+        if equation.primitive is mpmd.mpmd_map_p:
+            names.append(equation.params['meshes'][0].kernel_name)
+            continue
+        outside.add(equation.primitive.name)
+        for body in programs.bodies(equation):
+            inner, around = _launched(getattr(body, 'jaxpr', body))
+            names, outside = names + inner, outside | around
+    return names, outside
+
+
+def test_a_differentiated_normed_call_launches_its_recurrence_once():
+    """The gated delta rule under a gated output norm read back in its bf16 operands' dtype (`FORMED[3]`'s,
+    as Qwen3.5's layer reads it) on an H100's template: alone, its forward alone's launches, the norm in its
+    output launch (no root outside it); under `jax.value_and_grad`, its training forward's and backward's
+    alone, no forward alone's beside them (`Realization.differentiated_meaning`): bound to its meaning with
+    the fused launch's value, a value and gradient ran the recurrence twice."""
+    hooks = dataclasses.replace(FORMED[3], output=dataclasses.replace(FORMED[3].output, read_in='bfloat16'))
+    (operands,) = hooked_draw(hooks, packed=False, seed=0)
+
+    def loss(query, key, value):
+        given = dataclasses.replace(operands, query=query, key=key, value=value)
+        return chunk_on('mosaic_gpu', hooks, given)[0].astype(jnp.float32).sum()
+
+    def launched(fn):
+        with generation.assumed('sm90'):
+            return _launched(jax.jit(fn).trace(*(getattr(operands, name).astype(jnp.bfloat16)
+                                                 for name in ('query', 'key', 'value'))).jaxpr.jaxpr)
+
+    (alone, around), (trained, _) = launched(loss), launched(jax.value_and_grad(loss, argnums=(0, 1, 2)))
+    assert any(name.startswith('recurrence_alone_output') for name in alone), alone
+    assert not around & {'rsqrt', 'sqrt'}, sorted(around)
+    assert trained and not any(name.startswith('recurrence_alone') for name in trained), trained
+
+
 @pytest.mark.parametrize('hooks', [FORMED[4], FORMED[5]], ids=['scan', 'with its output norm'])
 @pytest.mark.check1_shards(seeds=64, per_task=16)
 def test_the_rated_hook_over_packed_documents_is_as_exact_as_the_recurrence_interpreted(hooks):
