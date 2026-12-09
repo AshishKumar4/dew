@@ -122,7 +122,8 @@ def _grid_levels(process: Process, times: jax.Array) -> tuple[np.ndarray, np.nda
     """The concrete grid's alpha and sigma at each point, on the host, as a walk that steps in them
     reads them in float32."""
     with on_host():
-        return collective_host(process.sampler_schedule.rates(jnp.asarray(times)), phase=GRID_READ)
+        alpha, sigma = collective_host(process.sampler_schedule.rates(jnp.asarray(times)), phase=GRID_READ)
+    return np.asarray(alpha), np.asarray(sigma)
 
 
 def _solved_levels(process: Process, times: jax.Array) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
