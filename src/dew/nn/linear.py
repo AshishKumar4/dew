@@ -1167,9 +1167,8 @@ DELTA_DECODE: Op[DecodeCase] = Op(Choice.DELTA_DECODE, (
 """The decode selector of both recurrence callers (a gated delta net's layer, `decode_step`'s), by what each
 kernel takes (no table of GPUs): the step (`recurrence.step` alone, `decode_gated_delta_rule`) between a
 caller's own conv and norm on any GPU the template's step runs on, its preference (the fused step won at
-one row alone, 0.157 ms against 0.165 on an H100, and lost at 32 and 128 rows, SE-decode-h100-d5e0ebadb),
-or the portable recurrence where a caller names the rule's math (`generation.chosen`), so a reference
-decodes unfused;
+one row alone and lost at 32 and 128 rows), or the portable recurrence where a caller names the rule's
+math (`generation.chosen`), so a reference decodes unfused;
 the fused step (`recurrence.step` with the layer's conv, gates and norm) where a call names it; else the
 portable recurrence ('xla'), a kernel the token does not take handing it to the next. Both kernels update
 the state in place and take their derivatives from the portable step (`recurrence.step`)."""
@@ -1222,6 +1221,10 @@ class GatedDeltaNet(nn.Module):
     `dt_bias` `[Hv]`). `fused_in_proj` keeps Qwen3-Next's two fused leaves,
     `in_proj_qkvz` and `in_proj_ba`, split per key-head row group as
     `fix_query_key_value_ordering` does (modeling_qwen3_next.py:540-586).
+    `householders` above one makes it fla's gated DeltaProduct (fla/layers/gated_deltaproduct.py at
+    413ad2c): each token writes that many keys, values and write gates in turn, its one query reading the
+    memory after the last and its decay taken before the first (`recurrence.Hooks.substeps`), its
+    projections and conv that much wider over the keys and values.
     """
 
     # A call over forks and a server's mixed call (`dew.nn.kv_cache.AdmittedRows`), each row its own state.
@@ -1241,6 +1244,7 @@ class GatedDeltaNet(nn.Module):
     norm_eps: float = 1e-6
     gate_activation: str = 'silu'  # the norm's gate: 'silu' | 'sigmoid', qwen4_exp's output_gate_type
     fused_in_proj: bool = False
+    householders: int = 1
     dtype: Dtype | None = None
     precision: PrecisionLike = None
 
@@ -1254,7 +1258,7 @@ class GatedDeltaNet(nn.Module):
 
     @property
     def conv_features(self) -> int:
-        return 2 * self.key_features + self.value_features
+        return self.key_features + self.householders * (self.key_features + self.value_features)
 
     @property
     def declared(self) -> dict:
@@ -1269,17 +1273,17 @@ class GatedDeltaNet(nn.Module):
 
     @nn.nowrap
     def model_flops(self, lengths) -> float:
-        """Learned maps, conv and algorithm-independent recurrent rule (`delta_flops`)."""
-        return (sum(projection_flops(lengths, *shape) for shape in self.projections().values())
-                + conv_flops(lengths, self.conv_features, self.conv_features,
-                             self.conv_kernel, groups=self.conv_features)
-                + delta_flops(lengths, self.num_v_heads, self.head_k_dim, self.head_v_dim))
+        """Learned maps, conv and algorithm-independent recurrent rule (`delta_flops`: a prediction, a write
+        and a read, a third each; a token's prediction and write once an update, `householders`)."""
+        rule = delta_flops(lengths, self.num_v_heads, self.head_k_dim, self.head_v_dim)
+        return self.parameter_flops(lengths) + rule * (2 * self.householders + 1) / 3
 
     @nn.nowrap
     def parameter_flops(self, lengths) -> float:
         """Frozen learned maps/conv, excluding the nonparameter state contractions."""
-        return self.model_flops(lengths) - delta_flops(
-            lengths, self.num_v_heads, self.head_k_dim, self.head_v_dim)
+        return (sum(projection_flops(lengths, *shape) for shape in self.projections().values())
+                + conv_flops(lengths, self.conv_features, self.conv_features,
+                             self.conv_kernel, groups=self.conv_features))
 
     @nn.nowrap
     def projections(self) -> dict[str, tuple[int, int]]:
@@ -1291,9 +1295,8 @@ class GatedDeltaNet(nn.Module):
             widths = {'in_proj_qkvz': 2 * self.key_features + 2 * self.value_features,
                       'in_proj_ba': 2 * self.num_v_heads}
         else:
-            widths = {'in_proj_qkv': 2 * self.key_features + self.value_features,
-                      'in_proj_z': self.value_features, 'in_proj_b': self.num_v_heads,
-                      'in_proj_a': self.num_v_heads}
+            widths = {'in_proj_qkv': self.conv_features, 'in_proj_z': self.value_features,
+                      'in_proj_b': self.householders * self.num_v_heads, 'in_proj_a': self.num_v_heads}
         return {**{name: (self.emb_features, width) for name, width in widths.items()},
                 'out_proj': (self.value_features, self.emb_features)}
 
@@ -1302,6 +1305,10 @@ class GatedDeltaNet(nn.Module):
             raise ValueError(
                 f"num_v_heads ({self.num_v_heads}) must be a multiple of "
                 f"num_k_heads ({self.num_k_heads})")
+        if self.householders < 1 or (self.householders > 1 and self.fused_in_proj):
+            raise ValueError(f"householders is a token's updates, at least one, over the four input "
+                             f"projections (fused_in_proj False), not {self.householders} with "
+                             f"fused_in_proj={self.fused_in_proj}")
         if self.gate_activation not in ('silu', 'sigmoid'):
             raise ValueError(
                 "gate_activation must be 'silu' or 'sigmoid' (the reference's "
@@ -1328,12 +1335,18 @@ class GatedDeltaNet(nn.Module):
         call of several tokens or over forks runs the chunked op (`chunk`), its padded tokens keeping the
         memory (`valid`), its documents from `starts` and their `firsts` or a forked call's table (`forked`);
         one token a row steps the recurrence, on the stepped kernel where `stepped`, its bf16 state rounded
-        as vLLM's."""
+        as vLLM's; a DeltaProduct's (`householders`) on the step's reference (`_updates_token`)."""
         from .kernels.recurrence_chunk import Chunk, chunk
 
         query, key, value = (self._split_heads(part, width)
                              for part, width in zip(convolved, widths, strict=True))
         state = None if held is None else held.astype(wide)
+        if self.householders > 1 and query.shape[1] == 1 and forked is None:
+            return self._updates_token(query, key, value, sides, held, valid, hooks, wide)
+        if self.householders > 1:
+            # A token's updates in turn, the chunked op's tokens (`recurrence.Hooks.substeps`).
+            key, value, b = (self._updates(x, axis=1) for x in (key, value, sides['b']))
+            sides = {**sides, 'b': b}
         if query.shape[1] > 1 or forked is not None:
             # fla's layer hands its rule the projections' dtype, the queries and keys on their own heads and
             # the gates beside them.
@@ -1357,22 +1370,41 @@ class GatedDeltaNet(nn.Module):
     def _split_heads(self, mixed, last_dim: int):
         return mixed.reshape(*mixed.shape[:-1], -1, last_dim)  # [B, S, H, D]
 
+    def _updates(self, x, *, axis: int):
+        """A token's `householders` updates of `x` `[B, S, m H, ...]`, projected update-major (fla's
+        `(n h d)`), laid on `axis`: in turn on the tokens' (1, `[B, S m, H, ...]`), else on an axis of
+        their own after them (2, `[B, S, m, H, ...]`)."""
+        m = self.householders
+        apart = x.reshape(*x.shape[:2], m, x.shape[2] // m, *x.shape[3:])
+        return apart.reshape(x.shape[0], x.shape[1] * m, *apart.shape[3:]) if axis == 1 else apart
+
+    def _updates_token(self, query, key, value, sides, held, valid, hooks: recurrence.Hooks, wide):
+        """A DeltaProduct's decode token (`householders` above one): its updates on an axis of their own on
+        the step's reference (`recurrence.step`, `Hooks.substeps`), its log decay and write gates the ones
+        the layer formed (`sides`), the decay taken at the first update alone, the state held as it is
+        stored (a fresh row's zeros where none is held). `(output [B, 1, Hv, Dv], final state)`."""
+        key, value, beta = (self._updates(x, axis=2)[:, 0] for x in (key, value, sides['beta']))
+        if held is None:
+            held = jnp.zeros((query.shape[0], self.num_v_heads, self.head_k_dim, self.head_v_dim), wide)
+        out, _, final = recurrence.step(dataclasses.replace(hooks, gates=None), recurrence.Step(
+            held, query=query[:, 0], key=key, value=value, log_decay=sides['g'][:, 0], beta=beta,
+            active=None if valid is None else valid[:, 0]))
+        return out[:, None], final
+
     def _project(self, x):
-        """(mixed, z, b, a) of `x`: the conv's input `[B, S, 2K + V]`, the
+        """(mixed, z, b, a) of `x`: the conv's input `[B, S, conv_features]`, the
         queries, keys and values flat over heads in that order, z
-        `[B, S, Hv*Dv]`, and b and a `[B, S, Hv]`.
+        `[B, S, Hv*Dv]`, b `[B, S, householders * Hv]` and a `[B, S, Hv]`.
 
         Each projection keeps its rows where the batch axes put them, as the
         rule's `manual_map` takes them: q, k, v and z with their width whole,
         which no rule splits, and b and a with their heads where the tensor
         axis splits the kernels'. Unplaced, an fsdp mesh ran the layer
-        head-split with every row gathered to every device, its all-to-alls
-        8.4 GiB of a Qwen3.5-9B step over FSDP 2 (docs/performance.md).
+        head-split with every row gathered to every device (docs/performance.md).
         Where the generation's row joins b and a (`dew.nn.joined`, 'delta_gates'),
         they are one GEMM, each head's two gates side by side so a tensor split
         of the heads keeps both: two narrow GEMMs of a head's width run at a few
-        percent of the device (24,576 tokens of Qwen3.5-0.8B's layer: 2.006 ->
-        1.945 ms fwd+bwd on an H100, 5.44 -> 5.29 on an A100 40GB)."""
+        percent of the device."""
         B, S, _ = x.shape
 
         def projected(dense, axes=RESIDUAL):
@@ -1445,7 +1477,8 @@ class GatedDeltaNet(nn.Module):
         `normed`, the gated norm in its epilogue, under the layer's declared bounds (`declared`)."""
         fused = self._fused_hooks(operand)
         return dataclasses.replace(fused, conv=None, l2norm=False, scale=self.head_k_dim ** -0.5,
-                                   output=fused.output if normed else None, **self.declared)
+                                   output=fused.output if normed else None, substeps=self.householders,
+                                   **self.declared)
 
     def _fused_token(self, z, b, a, valid, operand):
         """A decode token's conv, gates, update and gated norm in one launch (`fused_token`): the
@@ -1477,8 +1510,9 @@ class GatedDeltaNet(nn.Module):
         # A caller watching or capturing the norm's call (`dense.watched_or_owned`) has it run as its module:
         # no kernel takes it in an epilogue then (train 1484's K-F3).
         fusing = not self.is_initializing() and not watched_or_owned(self.norm)
-        # An initialization runs the general path, where the layer makes its parameters.
-        if decode and S == 1 and not forked and not self.is_initializing():
+        # An initialization runs the general path, where the layer makes its parameters; a DeltaProduct's
+        # updates the step's reference (`_updates_token`).
+        if decode and S == 1 and not forked and not self.is_initializing() and self.householders == 1:
             kernel = self._decode_kernel(x, operand, fuses=fusing)
             token = self._fused_token(z, b, a, valid, operand) if kernel == 'fused' else None
             stepped = kernel == 'step'
@@ -1503,9 +1537,11 @@ class GatedDeltaNet(nn.Module):
         widths = (self.head_k_dim, self.head_k_dim, self.head_v_dim)
         rows, keys, values = (self._split_heads(part, width) for part, width in
                               zip(jnp.split(mixed, [key_dim, 2 * key_dim], axis=-1), widths, strict=True))
-        # beta a sigmoid's, of the queries and keys the conv l2-normalized (`causal_conv1d`'s pieces).
-        ported = S > 1 and kernel_routed(rows, keys, values, g, beta, **self.declared)
-        if admitted is not None:
+        # beta a sigmoid's, of the queries and keys the conv l2-normalized (`causal_conv1d`'s pieces); a
+        # DeltaProduct's tokens on the chunked op alone.
+        ported = self.householders == 1 and S > 1 and kernel_routed(rows, keys, values, g, beta,
+                                                                    **self.declared)
+        if admitted is not None and self.householders == 1:
             # Its pieces' conv rounds as their prefill's does, by its own shapes; its rows' as a decode's.
             ported = kernel_routed(*(admitted.apart(x)[1] for x in (rows, keys, values, g, beta)),
                                    **self.declared)
@@ -1514,8 +1550,9 @@ class GatedDeltaNet(nn.Module):
         # The chunked op forms the gates from their pre-activations and, where the layer has made its
         # parameters, gates and norms its output in its epilogue (`_chunk_hooks`), as the decode token does:
         # its gate, weight and output dtype, the sequence's either path's. A mixed call's rows run each
-        # recurrence as their own calls do, a decoding row's a token's, and norm on the call's one row.
-        normed = (S > 1 or forked) and fusing and admitted is None
+        # recurrence as their own calls do, a decoding row's a token's, and norm on the call's one row; a
+        # DeltaProduct's norms after its chunked op.
+        normed = (S > 1 or forked) and fusing and admitted is None and self.householders == 1
         hooks = self._chunk_hooks(operand, normed)
         weight = {'weight': self.norm.variables['params']['weight']} if normed else {}
         normed_dtype = (self.norm.dtype or operand) if normed else None
@@ -1531,8 +1568,12 @@ class GatedDeltaNet(nn.Module):
         # docstring says (`cache_spec`). The conv normalises the queries
         # and keys (`l2norm`).
         stored, conv = self._stored(operand)
-        heads = ((key_dim, self.head_k_dim), (key_dim, self.head_k_dim), (self.value_features, None))
+        heads = ((key_dim, self.head_k_dim), (self.householders * key_dim, self.head_k_dim),
+                 (self.householders * self.value_features, None))
         shards = sequence_split(decode, tokens)
+        if self.householders > 1 and (forked or shards > 1):
+            raise NotImplementedError(f"a DeltaProduct's {self.householders} updates a token over forks or a "
+                                      "split sequence: its chunked op takes the call's rows whole")
         if shards > 1:
             rule = functools.partial(chunk_gated_delta_rule, max_segments=tokens.max_segments,
                                      **self.declared)
