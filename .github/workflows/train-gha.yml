@@ -29,12 +29,13 @@ on:
         required: true
         type: string
       mode:
-        description: Gate mode (lint or package)
+        description: Gate mode (lint, package, or shards)
         required: true
         type: choice
         options:
           - lint
           - package
+          - shards
       gates_json:
         description: JSON array of check_gates names to run (mode=lint)
         required: false
@@ -42,6 +43,11 @@ on:
         type: string
       lint_scope:
         description: Optional lint scope flag (empty or seed)
+        required: false
+        default: ""
+        type: string
+      shards_json:
+        description: Base64-gzipped JSON shard manifest (mode=shards)
         required: false
         default: ""
         type: string
@@ -444,6 +450,361 @@ jobs:
           out_dir = runner_tmp / "receipt"
           out_dir.mkdir(parents=True, exist_ok=True)
           (out_dir / "receipt.json").write_text(json.dumps(receipt, indent=1) + "\n")
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: gha-receipt-${{ inputs.nonce }}
+          path: ${{ runner.temp }}/receipt/receipt.json
+          retention-days: 3
+      - name: Set workflow conclusion
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import json, os, sys
+          from pathlib import Path
+          receipt = json.loads((Path(os.environ["RUNNER_TEMP"]) / "receipt" / "receipt.json").read_text())
+          sys.exit(0 if receipt["conclusion"] == "success" else 1)
+          PY
+
+  shards-plan:
+    if: github.event_name == 'workflow_dispatch' && inputs.mode == 'shards'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    outputs:
+      shard_ids: ${{ steps.plan.outputs.shard_ids }}
+      expected: ${{ steps.plan.outputs.expected }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.ref }}
+          fetch-depth: 1
+          persist-credentials: false
+      - id: plan
+        env:
+          INPUT_SHA: ${{ inputs.sha }}
+          INPUT_SHARDS_JSON: ${{ inputs.shards_json }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          actual=$(git rev-parse HEAD)
+          if [ "$actual" != "$INPUT_SHA" ]; then
+            echo "Commit mismatch: expected $INPUT_SHA, got $actual" >&2
+            exit 1
+          fi
+          python3 - <<'PY'
+          import base64, gzip, json, os
+          from pathlib import Path
+
+          raw = os.environ.get("INPUT_SHARDS_JSON", "").strip()
+          if not raw:
+            raise SystemExit("shards_json input is required for mode=shards")
+          payload = json.loads(gzip.decompress(base64.b64decode(raw.encode("ascii"))).decode())
+          shards = payload.get("shards")
+          if payload.get("v") != 1 or not isinstance(shards, list) or not shards:
+            raise SystemExit("invalid shards_json payload")
+          shard_ids = []
+          expected = []
+          for shard in shards:
+            sid = int(shard["id"])
+            tasks = shard.get("tasks") or []
+            if not tasks:
+              raise SystemExit(f"empty shard {sid}")
+            shard_ids.append(sid)
+            for t in tasks:
+              expected.append(int(t["idx"]))
+          expected = sorted(expected)
+          if len(expected) != len(set(expected)):
+            raise SystemExit("duplicate task indices in shards_json")
+          with Path(os.environ["GITHUB_OUTPUT"]).open("a") as fh:
+            fh.write(f"shard_ids={json.dumps(shard_ids, separators=(',', ':'))}\n")
+            fh.write(f"expected={json.dumps(expected, separators=(',', ':'))}\n")
+          PY
+
+  shards-run:
+    if: github.event_name == 'workflow_dispatch' && inputs.mode == 'shards'
+    needs: shards-plan
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    strategy:
+      fail-fast: false
+      max-parallel: 16
+      matrix:
+        shard_id: ${{ fromJson(needs.shards-plan.outputs.shard_ids) }}
+    steps:
+      - name: Free runner disk space
+        shell: bash
+        run: |
+          sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /opt/hostedtoolcache/CodeQL
+          df -h /
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.ref }}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Verify exact commit
+        env:
+          INPUT_SHA: ${{ inputs.sha }}
+          INPUT_BASE: ${{ inputs.base }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          actual=$(git rev-parse HEAD)
+          if [ "$actual" != "$INPUT_SHA" ]; then
+            echo "Commit mismatch: expected $INPUT_SHA, got $actual" >&2
+            exit 1
+          fi
+          if [ -n "$INPUT_BASE" ]; then
+            git merge-base --is-ancestor "$INPUT_BASE" HEAD
+          fi
+      - uses: astral-sh/setup-uv@v6
+        with:
+          enable-cache: false
+      - uses: actions/cache/restore@v4
+        with:
+          path: ~/.cache/uv
+          key: uv-cpu-${{ runner.os }}-${{ hashFiles('uv.lock', 'locks/cpu.txt', '.python-version') }}
+          restore-keys: |
+            uv-cpu-${{ runner.os }}-
+      - uses: actions/cache/restore@v4
+        with:
+          path: tests/fixtures/fetched
+          key: fixtures-${{ hashFiles('tools/armada/fixtures.epoch') }}
+          restore-keys: |
+            fixtures-
+      - name: Install locked CPU environments for shard
+        env:
+          INPUT_SHARDS_JSON: ${{ inputs.shards_json }}
+          SHARD_ID: ${{ matrix.shard_id }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          default_py=$(tr -d '\n' < .python-version)
+          needed=$(python3 - <<'PY'
+          import base64, gzip, json, os
+          payload = json.loads(gzip.decompress(base64.b64decode(os.environ["INPUT_SHARDS_JSON"].encode("ascii"))).decode())
+          sid = int(os.environ["SHARD_ID"])
+          shard = next(s for s in payload["shards"] if int(s["id"]) == sid)
+          pys = sorted({str(t["python"]) for t in shard["tasks"]})
+          print(" ".join(pys))
+          PY
+          )
+          for py in $needed; do
+            uv venv -q -p "$py" ".venv-$py"
+            VIRTUAL_ENV="$PWD/.venv-$py" sh tools/install_environment.sh cpu -q --compile-bytecode
+            ".venv-$py/bin/python" -IB -c 'import runpy; runpy.run_path("tools/armada/followed.py")["installed"]()'
+            sh tools/armada/compiled.sh ".venv-$py/bin/python"
+            if [ "$py" = "$default_py" ]; then
+              ln -sfn ".venv-$py" .venv
+            fi
+          done
+          if [ ! -d ".venv-$default_py" ]; then
+            first_py=$(printf '%s\n' $needed | head -n 1)
+            ln -sfn ".venv-$first_py" .venv
+          fi
+          ".venv/bin/python" tools/fetched_fixtures.py fetch --absent
+      - name: Run shard CPU tasks
+        env:
+          INPUT_SHA: ${{ inputs.sha }}
+          INPUT_SHARDS_JSON: ${{ inputs.shards_json }}
+          SHARD_ID: ${{ matrix.shard_id }}
+        shell: bash
+        run: |
+          set -uo pipefail
+          python3 - <<'PY'
+          import base64, gzip, json, os, shutil, subprocess, sys, time
+          from pathlib import Path
+
+          base_repo = Path.cwd().resolve()
+          input_sha = os.environ["INPUT_SHA"]
+          sys.path.insert(0, str(base_repo / "tools" / "armada"))
+          try:
+            import host as armada_host
+            cpu_class = armada_host.cpu_class() or "gha-ubuntu-latest"
+          except Exception:
+            cpu_class = "gha-ubuntu-latest"
+
+          payload = json.loads(gzip.decompress(base64.b64decode(os.environ["INPUT_SHARDS_JSON"].encode("ascii"))).decode())
+          sid = int(os.environ["SHARD_ID"])
+          mainline = str(payload.get("mainline") or "")
+          shard = next(s for s in payload["shards"] if int(s["id"]) == sid)
+          runner_tmp = Path(os.environ["RUNNER_TEMP"])
+          tasks_out = {}
+
+          venv_links = {p.name: p.resolve(strict=True) for p in base_repo.glob(".venv*")}
+          fetched_src = base_repo / "tests" / "fixtures" / "fetched"
+
+          for task in shard["tasks"]:
+            idx = int(task["idx"])
+            task_root = runner_tmp / f"task-{idx}"
+            task_tmp = task_root / "tmp"
+            task_art = task_root / "artifacts"
+            task_tree = task_root / "dew"
+            task_tmp.mkdir(parents=True, exist_ok=True)
+            task_art.mkdir(parents=True, exist_ok=True)
+            out_file = task_root / "verdict.json"
+            env = {
+              **os.environ,
+              "JAX_PLATFORMS": "cpu",
+              "PYTHONFAULTHANDLER": "1",
+              "DEW_TEST_CACHE": "off",
+              "DEW_MAINLINE": task.get("main") or mainline,
+              "TMPDIR": str(task_tmp),
+              "ARMADA_ARTIFACTS": str(task_art),
+            }
+            cmd = [
+              "python3",
+              "tools/armada/ci.py",
+              "task",
+              f"--python={task['python']}",
+              f"--tests={task['tests']}",
+              f"--split={task.get('split') or ''}",
+              f"--out={out_file}",
+              "--cache=off",
+              f"--census={task.get('census') or ''}",
+              f"--main={task.get('main') or mainline}",
+            ]
+            t0 = time.monotonic()
+            timed_out = False
+            try:
+              # Isolate each task in its own fresh detached worktree of INPUT_SHA so tracked, untracked,
+              # or sibling writes from an earlier task can never leak into a later task in the same shard.
+              subprocess.run(
+                ["git", "-C", str(base_repo), "worktree", "add", "-q", "--detach", str(task_tree), input_sha],
+                check=True,
+              )
+              for name, target in venv_links.items():
+                link_path = task_tree / name
+                if not os.path.lexists(link_path):
+                  os.symlink(target, link_path)
+              if fetched_src.exists():
+                fetched_dst = task_tree / "tests" / "fixtures" / "fetched"
+                fetched_dst.parent.mkdir(parents=True, exist_ok=True)
+                if not os.path.lexists(fetched_dst):
+                  os.symlink(fetched_src, fetched_dst)
+              proc = subprocess.run(
+                cmd,
+                cwd=str(task_tree),
+                env=env,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                text=True,
+                errors="replace",
+                timeout=1200,
+              )
+              rc = proc.returncode
+              output = proc.stdout
+            except subprocess.TimeoutExpired as exc:
+              timed_out = True
+              rc = 124
+              raw_out = exc.stdout or ""
+              output = raw_out.decode("utf-8", errors="replace") if isinstance(raw_out, bytes) else str(raw_out)
+            finally:
+              subprocess.run(
+                ["git", "-C", str(base_repo), "worktree", "remove", "--force", str(task_tree)],
+                check=False,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+              )
+              shutil.rmtree(task_tree, ignore_errors=True)
+              subprocess.run(
+                ["git", "-C", str(base_repo), "worktree", "prune"],
+                check=False,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+              )
+            elapsed = round(time.monotonic() - t0, 2)
+            tail = "\n".join(output.splitlines()[-120:])
+            rows_obj = None
+            if out_file.is_file():
+              try:
+                rows_obj = json.loads(out_file.read_text())
+              except ValueError:
+                rows_obj = None
+            artifacts = sorted(
+              p.relative_to(task_art).as_posix() for p in task_art.rglob("*") if p.is_file()
+            )
+            print(f"=== shard {sid} idx={idx} {task['name']} exit={rc} ({elapsed:.1f} s)", flush=True)
+            if rc != 0 and tail:
+              print(tail, flush=True)
+            tasks_out[str(idx)] = {
+              "exit": rc,
+              "seconds": elapsed,
+              "tail": tail,
+              "cpu_class": cpu_class,
+              "rows": rows_obj,
+              "artifacts": artifacts,
+              "timed_out": timed_out,
+              "oom_killed": rc in (137, -9),
+            }
+
+          out_dir = runner_tmp / "shard-out"
+          out_dir.mkdir(parents=True, exist_ok=True)
+          (out_dir / f"shard-{sid}.json").write_text(json.dumps(tasks_out, indent=1) + "\n")
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: test-shard-${{ inputs.nonce }}-${{ matrix.shard_id }}
+          path: ${{ runner.temp }}/shard-out/*.json
+          retention-days: 3
+          if-no-files-found: ignore
+
+  shards-finalize:
+    if: github.event_name == 'workflow_dispatch' && inputs.mode == 'shards' && always()
+    needs: [shards-plan, shards-run]
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: test-shard-${{ inputs.nonce }}-*
+          path: ${{ runner.temp }}/shards
+          merge-multiple: true
+      - name: Assemble shards receipt
+        env:
+          INPUT_SHA: ${{ inputs.sha }}
+          INPUT_BASE: ${{ inputs.base }}
+          INPUT_NONCE: ${{ inputs.nonce }}
+          EXPECTED_JSON: ${{ needs.shards-plan.outputs.expected }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import json, os
+          from pathlib import Path
+
+          expected = [int(i) for i in json.loads(os.environ.get("EXPECTED_JSON") or "[]")]
+          shards_dir = Path(os.environ["RUNNER_TEMP"]) / "shards"
+          tasks = {}
+          if shards_dir.is_dir():
+            for path in sorted(shards_dir.glob("*.json")):
+              tasks.update(json.loads(path.read_text()))
+
+          missing = [i for i in expected if str(i) not in tasks]
+          failed = [i for i in expected if str(i) in tasks and tasks[str(i)].get("exit") != 0]
+          if not expected or missing:
+            conclusion = "infra"
+          elif failed:
+            conclusion = "failure"
+          else:
+            conclusion = "success"
+
+          receipt = {
+            "sha": os.environ["INPUT_SHA"],
+            "base": os.environ["INPUT_BASE"],
+            "nonce": os.environ["INPUT_NONCE"],
+            "gate": "shards",
+            "expected_indices": expected,
+            "missing_indices": missing,
+            "tasks": tasks,
+            "conclusion": conclusion,
+          }
+          out_dir = Path(os.environ["RUNNER_TEMP"]) / "receipt"
+          out_dir.mkdir(parents=True, exist_ok=True)
+          (out_dir / "receipt.json").write_text(json.dumps(receipt, indent=1) + "\n")
+          print(f"shards-finalize: conclusion={conclusion} expected={len(expected)} missing={missing} failed={failed}")
           PY
       - uses: actions/upload-artifact@v4
         if: always()
