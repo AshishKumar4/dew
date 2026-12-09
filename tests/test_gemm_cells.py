@@ -125,19 +125,23 @@ def test_a_scoreboards_products_run_the_template_where_at_parity_and_its_kind_el
 
 
 def test_a_gh200s_dense_products_run_the_route_that_won_them_at_todays_cublas():
-    """Each GH200 dense product re-timed at today's cuBLAS (`grouped_cells.GH200_DENSE`) is its receipt's
-    own cell, its matrix over its rows, and runs the route its receipts hold: XLA's dot where the template ran
-    behind past parity, the template where it was at parity or faster (`GH200_TEMPLATE_WON`,
-    `generation.PARITY`). At rows no receipt timed, its forwards, input gradients (since row 15799) and kernel
-    gradients are XLA's (`GH200_KINDS`); a cell no re-timing replaced keeps its route (a 2560 -> 1024 input
-    gradient timed apart at other rows, the template's), flagged by `stale` rather than dropped."""
+    """Each GH200 dense product re-timed at today's cuBLAS (`grouped_cells.GH200_DENSE`) is its receipt's own
+    cell, its matrix over its rows, and runs the route its receipts hold: XLA's dot where the template ran
+    behind past parity, the template where it was at parity or faster (its ratio within `generation.PARITY`),
+    the ratio it states its own (`grouped_cells.timed_ratio`). At rows no receipt timed, its forwards, input
+    gradients (since row 15799) and kernel gradients are XLA's (`GH200_KINDS`); a cell no re-timing replaced
+    keeps its route (a 2560 -> 1024 input gradient timed apart at other rows, the template's), flagged by
+    `stale` rather than dropped."""
     for made, matrices in grouped_cells.GH200_DENSE.items():
         for matrix, timed in matrices.items():
-            for rows in timed:
+            for rows, ratio in timed.items():
                 case = _dense_case("sm90", made, matrix, rows)
-                won = (made, matrix, rows) in grouped_cells.GH200_TEMPLATE_WON
                 assert (case.kind.matrix, case.kind.span) == (matrix, (rows, rows)), (made, matrix, rows)
+                won = ratio <= generation.PARITY
                 assert _route(case) == ("mosaic" if won else "xla"), (made, matrix, rows)
+                stated = grouped_cells.timed_ratio("sm90", made, matrix, rows, dtype="bfloat16",
+                                                   stored=grouped_cells.STORED[made])
+                assert stated == (rows, ratio), (made, matrix, rows)
             untimed = _dense_case("sm90", made, matrix, 6144)
             kind = "xla" if made in grouped_cells.GH200_KINDS else "mosaic"
             assert untimed.kind.matrix is None and _route(untimed) == kind, (made, matrix)
