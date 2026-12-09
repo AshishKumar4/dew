@@ -1007,19 +1007,22 @@ class MosaicForward(_Mainloop[Tiles]):
                 return candidates[0]
 
             pick = collect if choose is not None else None
-            if (first := search(tiles, fits, choose=pick)) is not None and choose is None:
+            first = search(tiles, fits, choose=pick)
+            if first is not None and choose is None:
                 return first
+            if first is not None and not picked:
+                picked.append(first)
             seen = {(c.block_q, c.block_k, c.consumers) for c in picked}
+            before = len(picked)
             second = search(
                 functools.partial(tiles, stages=1),
                 lambda c, seen=seen: (c.consumers > 1 and (c.block_q, c.block_k, c.consumers) not in seen
                                       and fits(c)),
                 choose=pick)
-            if choose is None:
-                if second is not None:
-                    return second
-            elif picked:
-                return picked[0] if len(picked) == 1 else choose(picked)
+            if second is not None and len(picked) == before:
+                picked.append(second)
+            if picked:
+                return picked[0] if len(picked) == 1 or choose is None else choose(picked)
         return None
 
     def _launchable(self, ba: tokamax.BoundArguments, config: Tiles, target: targets.GpuTarget, *,
