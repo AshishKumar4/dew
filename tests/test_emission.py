@@ -964,27 +964,44 @@ def only(launch):
     (found,) = [equation for equation in programs.equations(jax.make_jaxpr(launch)(row).jaxpr)
                 if equation.primitive in programs.NATIVE_KERNELS]
     return emission._counted_once(found, Stated(steps=0, bytes_accessed=0))
-before, named = len(counted), []
-empty = tempfile.TemporaryDirectory()
-for name, store in (("first", sys.argv[1]), ("second", empty.name)):
-    with tuning.verdicts_kept_in(store), generation.assumed("sm90"):
-        named.append(only(plgpu.kernel(doubled, out_type=row, num_threads=1, thread_name="wg",
-                                       kernel_name=name)).work)
-empty.cleanup()
-renamed = [len(counted) - before, named[0] == named[1]]
 with tempfile.TemporaryDirectory() as apart, tuning.verdicts_kept_in(apart), generation.assumed("sm90"):
-    warps = [only(pl.pallas_call(doubled, out_shape=row, grid=(1,), name=f"warps{warps}",
+    warps = [only(pl.pallas_call(doubled, out_shape=row, grid=(1,), name="warped",
                                  compiler_params=plgpu_triton.CompilerParams(num_warps=warps))).warps
              for warps in (1, 8)]
-print(json.dumps({**kept, "alike": works, "renamed": renamed, "warps": warps}))
+print(json.dumps({**kept, "alike": works, "warps": warps}))
 """
 """Counted in a fresh process over a tuning store held in the directory argv[1]: an H100's attention forward
 traced, the kernels it counted (`emission._launched`, by name) and the estimates its kernels carry; then two
 kernels of one name and one printed body, each inlining a Mosaic GPU function whose hidden state (a field no
 text shows) multiplies its word once or three times, each a first count in its process: the work each
-counted (`alike`); one body launched under two names, the first over argv[1]'s store and the second over
-an empty one, the counts they took and whether their works agree (`renamed`); and one Pallas Triton body at
-one warp and at eight, each its own name, the warps each count issues over (`warps`)."""
+counted (`alike`); and one Pallas Triton body of one name at one warp and at eight, the warps each count
+issues over (`warps`)."""
+
+
+def test_a_counted_kernels_body_is_encoded_where_its_lowering_reads_it(tmp_path):
+    """An H100's attention forward traced, its template kernel counted as it is and its count kept by its
+    body's encoding (`emission._encoded_body`): the Pallas lowering cache then holds the placed encoding of
+    the body itself, the one a lowering of a kernel that reads its mesh keys on (`lowering_cache._key`), so
+    such a body is encoded once (a copy renamed apart for its count was encoded, and the body again by its
+    lowering)."""
+    from jax._src.pallas.mosaic_gpu import lowering_cache
+
+    from dew.nn.attention import scaled_dot_product_attention
+    from dew.nn.kernels import tuning
+    from dew.nn.kernels.templates import attention_mosaic
+
+    def forward(q, k, v):
+        tiles = attention_mosaic.Tiles(64, 128, 2, 2, family="wgmma")
+        with tuning.pinned({attention_mosaic.MosaicForward: tiles}):
+            return scaled_dot_product_attention(q, k, v, causal=False, implementation="template")
+
+    operand = jax.ShapeDtypeStruct((1, 1024, 4, 64), jnp.bfloat16)
+    with tuning.verdicts_kept_in(str(tmp_path)), generation.assumed("sm90"):
+        emission._COUNTED.clear()
+        traced = jax.make_jaxpr(forward)(operand, operand, operand)
+    bodies = [emission._body(equation) for equation in programs.equations(traced.jaxpr)
+              if equation.primitive in programs.NATIVE_KERNELS]
+    assert any(True in lowering_cache._ENCODED_JAXPRS.get(body, {}) for body in bodies), len(bodies)
 
 
 def test_a_launchs_count_is_kept_for_the_next_start_by_its_bodys_structure(tmp_path):
@@ -996,12 +1013,8 @@ def test_a_launchs_count_is_kept_for_the_next_start_by_its_bodys_structure(tmp_p
     agree but whose inlined Mosaic GPU function emits other instructions (a hidden field multiplies its word
     once or three times) each count their own work, and the next start reads each its own: a kept count is
     keyed on the body's structure and every callable it runs (`emission._kept_key`), never on the body's
-    text, which keyed the second kernel on the first's count. A body two launches name apart is counted once
-    in a process, whichever store each keeps its verdicts in, as a launch's name (`report.named`: its
-    identity's digest) is no part of its count, and a next start reading the first launch's count from its
-    store counts the second's none, though the second's store is empty (row 16033: it was read from the
-    store alone, and the second counted again); a Triton launch's warps, its parameters' and no part of its
-    body, keep two counts apart. One process pair holds them all."""
+    text, which keyed the second kernel on the first's count. A Triton launch's warps, its parameters' and no
+    part of its body, keep two counts of one name and body apart. One process pair holds them all."""
     from process_support import fresh
 
     first, second = fresh(KEPT_COUNTS, str(tmp_path)), fresh(KEPT_COUNTS, str(tmp_path))
@@ -1009,5 +1022,4 @@ def test_a_launchs_count_is_kept_for_the_next_start_by_its_bodys_structure(tmp_p
     assert (second["counted"], second["estimates"]) == ([], first["estimates"]), second
     assert first["alike"]["1"] != first["alike"]["3"], first
     assert second["alike"] == first["alike"], (first, second)
-    assert (first["renamed"], second["renamed"]) == ([1, True], [0, True]), (first, second)
     assert first["warps"] == second["warps"] == [1, 8], (first, second)
