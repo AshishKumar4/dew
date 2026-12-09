@@ -424,13 +424,14 @@ def drawn_forward(case: str, dtype: str) -> Callable:
                   COVERED[case, dtype, 'forward'])
 
 
-@pytest.mark.check1_shards(seeds=256, per_task=4)
+@pytest.mark.check1_shards(seeds=256, per_task=8)
 @drawn_forward('one sequence', 'fp32')
 def test_the_mosaic_forward_over_one_fp32_sequence_is_as_exact_as_its_reference():
     """`the_mosaic_forward_is_as_exact_as_its_reference` at an fp32 call over one sequence, under either
     forms. On sm80's and sm100's routes the witness of programs over rows by heads, a row past the first, at
-    the GPU's geometry (`ROWS_WITNESSES`): four draws a task, an fp32 draw over its three routes (None, sm80,
-    sm100) its two arms interpreted each: eight draws a task exceeded a task's budget (row 7459)."""
+    the GPU's geometry (`ROWS_WITNESSES`): eight draws a task, an fp32 draw over its three routes (None, sm80,
+    sm100) its two arms interpreted each, beside the setup that compiles those six programs, most of a cold
+    task: at four a task a cold run paid it twice as often for the same draws."""
 
 
 @pytest.mark.check1_shards(seeds=256, per_task=6)
@@ -441,7 +442,7 @@ def test_the_mosaic_forward_over_packed_documents_is_as_exact_as_its_reference()
     mosaic's groups past the task deadline, row 6745)."""
 
 
-@pytest.mark.check1_shards(seeds=128, per_task=8)
+@pytest.mark.check1_shards(seeds=128, per_task=32)
 @drawn_forward('a decay a key dimension, packed', 'bf16')
 def test_the_packed_mosaic_forward_over_a_decay_a_key_dimension_is_as_exact_as_its_reference():
     """`the_mosaic_forward_is_as_exact_as_its_reference` at a 16-bit call of packed documents under a decay a

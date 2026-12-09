@@ -983,29 +983,31 @@ left a site unresolved at 512 draws, eight at 64 (`seeds_for`, paired)."""
 # token's at fp32's rounding in either arm: the stability suite holds the rated scan's gradient natively
 # under the accurate forms (tests/test_recurrence_template_stability.py, `forms_of`). A form under an epilogue
 # reading the output, whose gradient is fp32, the template refuses (`mainloop_backward.fast_backward_form`).
+# A site's setup (its arms' interpreted programs compiled) is most of a cold map task, a draw little of it,
+# so each takes its first wave in one or a few tasks: eight draws in one, 64 or 128 sixteen a task.
 @pytest.mark.parametrize(('hooks', 'packed', 'seeds'), [
     pytest.param(HOOKS[2], False, 8, id='write-one',
-                 marks=pytest.mark.check1_shards(seeds=8, per_task=4)),
+                 marks=pytest.mark.check1_shards(seeds=8, per_task=8)),
     pytest.param(HOOKS[2], True, 8, id='write-packed',
-                 marks=pytest.mark.check1_shards(seeds=8, per_task=4)),
+                 marks=pytest.mark.check1_shards(seeds=8, per_task=8)),
     pytest.param(HOOKS[6], False, 8, id='decayed-write-one',
-                 marks=pytest.mark.check1_shards(seeds=8, per_task=4)),
+                 marks=pytest.mark.check1_shards(seeds=8, per_task=8)),
     pytest.param(HOOKS[6], True, 8, id='decayed-write-packed',
-                 marks=pytest.mark.check1_shards(seeds=8, per_task=4)),
+                 marks=pytest.mark.check1_shards(seeds=8, per_task=8)),
     pytest.param(HOOKS[3], False, 64, id='write-skip-one',
-                 marks=pytest.mark.check1_shards(seeds=64, per_task=4)),
+                 marks=pytest.mark.check1_shards(seeds=64, per_task=16)),
     pytest.param(HOOKS[3], True, 64, id='write-skip-packed',
-                 marks=pytest.mark.check1_shards(seeds=64, per_task=4)),
+                 marks=pytest.mark.check1_shards(seeds=64, per_task=16)),
     pytest.param(HOOKS[7], False, 64, id='decayed-write-skip-one',
-                 marks=pytest.mark.check1_shards(seeds=64, per_task=4)),
+                 marks=pytest.mark.check1_shards(seeds=64, per_task=16)),
     pytest.param(HOOKS[7], True, 64, id='decayed-write-skip-packed',
-                 marks=pytest.mark.check1_shards(seeds=64, per_task=4)),
+                 marks=pytest.mark.check1_shards(seeds=64, per_task=16)),
     pytest.param(FORMED[1], False, 128, id='step-gates-one',
-                 marks=pytest.mark.check1_shards(seeds=128, per_task=4)),
+                 marks=pytest.mark.check1_shards(seeds=128, per_task=16)),
     pytest.param(FORMED[8], False, 8, id='lightning-one',
-                 marks=pytest.mark.check1_shards(seeds=8, per_task=4)),
+                 marks=pytest.mark.check1_shards(seeds=8, per_task=8)),
     pytest.param(FORMED[8], True, 8, id='lightning-packed',
-                 marks=pytest.mark.check1_shards(seeds=8, per_task=4)),
+                 marks=pytest.mark.check1_shards(seeds=8, per_task=8)),
 ])
 def test_the_templates_gradient_without_the_delta_rule_is_as_exact_as_the_portable_maths_interpreted(
         hooks, packed, seeds):

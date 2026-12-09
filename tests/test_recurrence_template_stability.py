@@ -382,9 +382,9 @@ def test_kimis_unit_keys_under_tiny_gates_at_the_floor_stays_finite_interpreted(
 
 
 @COMPILES_ON_CPU
-# Four draws a task: a task's setup and compiles cost several draws (a draw a task paid the setup eight
-# times, row 12442).
-@pytest.mark.check1_shards(seeds=8, per_task=4)
+# All eight draws in one task: a task's setup and compiles cost several draws (a draw a task paid the setup
+# eight times, row 12442).
+@pytest.mark.check1_shards(seeds=8, per_task=8)
 def test_kimis_faint_cross_terms_are_as_exact_as_fla_interpreted():
     """Kimi delta attention's 16-bit gradient through the template, interpreted, over one key under faint
     write gates beside large ones and no decay (fla_sites' `FAINT_CROSS`): its output, final memory and
