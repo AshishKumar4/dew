@@ -271,13 +271,6 @@ def _role_rows(family: mosaic.Family, dtype, held: int) -> int:
     return extents(family, dtype, held)[-1]
 
 
-def _least_keys(family: mosaic.Family, rows: int) -> int:
-    """The key tile a forward consumer of `rows` rows walks at least: a tile of fewer rows than a role's lays
-    its warps along its keys, a whole 16-key product's columns each (`MosaicForward._launch_legal`), so a
-    call of fewer keys pads to them."""
-    return WARPGROUP_WARPS * 16 if rows < family.role_rows else 1
-
-
 def _fewer_hooked(score_mod, family: mosaic.Family) -> bool:
     """Whether a backward of `score_mod` takes fewer rows a consumer than a role's on `family` (`fewer_rows`):
     a call of no score hook, or one whose family reads its products' fragments from registers

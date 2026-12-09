@@ -14,7 +14,7 @@ from jax.extend.mlir import ir
 from jax.extend.mlir.dialects import arith, memref, scf
 
 from dew.nn.kernels import generation
-from dew.nn.kernels.templates import emission, inline_work
+from dew.nn.kernels.templates import cost, emission, inline_work
 from dew.nn.kernels.templates.cost import Work
 
 ADD = gpu_primitives.AtomicOpType.ADD
@@ -204,12 +204,12 @@ def test_an_atomic_adds_sectors_filled_in_part_count_among_its_requests(origin, 
     """An sm80 fp32 add of 256 floats, a float a lane, a warp's 32 consecutive floats an instruction
     (WG_STRIDED): from a sector's start each instruction requests 4 sectors, each filled whole, and from a
     float into one it requests 5, the two at its ends filled in part (`Work.partial_reductions`), which an
-    A100 adds at a lower rate."""
+    A100 adds at a lower rate, the rest whole (`Work.whole_reductions`)."""
     with generation.assumed("sm80"):
         work = inline_work.atomic_store_work(fragmented_array.WGStridedFragLayout((256,), vec_size=1), (256,),
                                              jnp.float32, (256,), (1,), origin, ADD, optimized=False)
-    assert work == Work(global_reductions=requests, partial_reductions=partial, device_bytes=256 * 4,
-                        control=256)
+    assert work == Work(global_reductions=requests, partial_reductions=partial,
+                        whole_reductions=requests - partial, device_bytes=256 * 4, control=256)
 
 
 @pytest.mark.parametrize(("name", "dtype", "lane_bytes"), [
@@ -234,6 +234,25 @@ def test_an_atomic_store_of_an_accumulator_makes_eight_requests_a_warp_instructi
     reductions = ({"pair_reductions": requests} if lane_bytes == 8
                   else {"global_reductions": requests, "partial_reductions": requests})
     assert work == Work(device_bytes=moved, control=lane_issues, **reductions)
+
+
+@pytest.mark.parametrize(("name", "dtype", "vector"), [("sm80", jnp.float32, 1), ("sm120", jnp.bfloat16, 2)])
+def test_an_envelope_of_whole_and_half_filled_adds_prices_as_its_costlier_one(name, dtype, vector):
+    """Two adds into global memory making the same L2 requests, a 32-bit word a lane (an A100's fp32 adds
+    are scalar, a bf16 pair is one word): a 2048-element strided one's whole sectors and a 64 x 16
+    accumulator's half-filled ones. Their envelope (`cost.most`: a conditional's arms, an add's origins)
+    prices its reductions as the costlier one's, whichever of a part's two rates is the slower: an A100's
+    half-filled sectors, an RTX PRO 6000's whole ones (row 16024: its half-filled requests priced at the whole
+    rate less a negative correction, the envelope's were the cheaper add's)."""
+    with generation.assumed(name):
+        whole = inline_work.atomic_store_work(fragmented_array.WGStridedFragLayout((2048,), vec_size=vector),
+                                              (2048,), dtype, (2048,), (1,), 0, ADD, optimized=False)
+        half = inline_work.atomic_store_work(MMALayouts.for_shape(jnp.dtype(jnp.float32), 64, 16).acc,
+                                             (64, 16), dtype, (64, 16), (1024, 1), 0, ADD, optimized=False)
+        at = cost.rates(generation.gpu_target(), device=False)
+    assert whole.global_reductions == half.global_reductions > 0, (whole, half)
+    seconds = [cost.units(work, at)[0].reductions for work in (whole, half, cost.most([whole, half]))]
+    assert seconds[0] != seconds[1] and seconds[2] == max(seconds[:2]), seconds
 
 
 def test_a_launch_contexts_copy_counts_under_its_branch_and_loop():

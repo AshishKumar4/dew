@@ -1207,3 +1207,56 @@ def test_recomputed_attention_does_not_hold_output_live_at_mlp_backward_peak():
                  if b.kind != "parameter" and (Residual.ATTENTION_OUTPUT in b.names
                                                or Residual.CONTEXT in b.names)]
     assert not offending, offending
+
+
+def test_meanflow_step_differentiates_through_template_attention_jvp():
+    """A MeanFlow training step differentiates the model in forward mode (`jax.jvp`) inside `value_and_grad`:
+    under `implementation='template'` (`attention_route._route` via `derivatives.bind`), its loss and
+    parameter gradients are on par with `implementation='xla'` from float64."""
+    from float64_replay import float64_replay
+    from model_support import attending, under_kernels
+    from reference_error import FEWEST_SEEDS, assert_as_exact
+
+    from dew.diffusion import presets
+    from dew.inputs import CharTable, Condition, Field, InputSpec
+    from dew.nn.backbones import SimpleDiT
+    from dew.objectives.base import Step
+    from dew.objectives.diffusion.few_step import SMOOTH_TIME_SCALE, MeanFlowObjective
+
+    model = SimpleDiT(patch_size=2, emb_features=16, num_layers=1, num_heads=2, mlp_ratio=1, interval=True,
+                      dtype="bfloat16", time_scale=SMOOTH_TIME_SCALE)
+    inputs = InputSpec(Field("image", (4, 4, 3)),
+                       {"textcontext": Condition(CharTable.from_pretrained("char_table"))})
+    task = MeanFlowObjective(model, presets.MeanFlow()(), inputs, instantaneous=0.5, ema_decay=None)
+    tokens = task.inputs.tokenize(["a", "b", "c", "d"])
+
+    @attending("xla")
+    @jax.jit
+    def draw(seed):
+        k_img, k_step, k_init, k_fill = jax.random.split(jax.random.PRNGKey(seed), 4)
+        variables = task.init(k_init)
+        tree = jax.tree.structure(variables["params"])
+        fill_keys = jax.tree.unflatten(tree, list(jax.random.split(k_fill, tree.num_leaves)))
+
+        def init_nonzero(leaf, k):
+            if leaf.ndim < 2:
+                return leaf
+            fan_in = max(1, leaf.size // leaf.shape[-1])
+            drawn = (jax.random.normal(k, leaf.shape, leaf.dtype) * (fan_in ** -0.5)).astype(leaf.dtype)
+            return jnp.where(jnp.any(leaf != 0), leaf, drawn)
+
+        params = jax.tree.map(init_nonzero, variables["params"], fill_keys)
+        pixels = jax.random.randint(k_img, (4, 4, 4, 3), 0, 256).astype(jnp.uint8)
+        return {**variables, "params": params}, pixels, k_step
+
+    def stepped(variables, pixels, key):
+        batch = {"image": pixels, **tokens}
+        step = Step(step=jnp.asarray(0), key=jnp.asarray(key), ema=None)
+        return jax.value_and_grad(
+            lambda p: task.scalar_loss({**variables, "params": p}, batch, step)[0]
+        )(variables["params"])
+
+    assert_as_exact(
+        attending("template")(stepped), attending("xla")(stepped), draw,
+        "MeanFlow step on template", seeds=FEWEST_SEEDS,
+        truth_fn=under_kernels(attention="xla", grouped_matmul="xla")(float64_replay(stepped, compiled=True)))

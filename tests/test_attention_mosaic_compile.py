@@ -1708,3 +1708,133 @@ def test_wide_fp32_and_hooked_forwards_derive_whole_width_and_rare_epilogue_spil
     for run in runs([found[2]]):
         carried = [binary["kernel"] for binary in run.get("binaries", ())]
         assert "attention_training" in carried, (run["build"], carried)
+
+
+@COMPILES_ON_CPU
+@pytest.mark.parametrize("residuals", [template.Kept.NONE, template.Kept.OUTPUT], ids=["none", "output"])
+def test_a_gated_d256_forward_takes_its_whole_width_on_a_b200_spill_free(residuals):
+    """Row 15423: a gated 256-wide causal attention call (16 query heads over 4, bf16, sigmoid output hook)
+    derives its whole width on a B200's tcgen05 chunks with its gate in the epilogue (one primary launch
+    instead of column launches), and every compiled kernel compiles spill-free."""
+    from fla_gdn_support import KernelCase
+    from kernel_compile import compile_mosaic_kernels, mosaic_failures, runs
+
+    from dew.nn.mixers.attention import gated
+
+    tokens = 12288
+    spans = template.spans(tokens, tokens, 1, causal=True)
+    q = jax.ShapeDtypeStruct((1, tokens, 16, 256), jnp.bfloat16)
+    k = jax.ShapeDtypeStruct((1, tokens, 4, 256), jnp.bfloat16)
+
+    def hooks(gate):
+        return template.Hooks(output=Hook(lambda output, side: gated(output, side, "sigmoid"),
+                                          (Side(gate, template.Kind.OUTPUT),)))
+
+    with generation.assumed("sm100"):
+        target = generation.gpu_target()
+        op, args = attention_mosaic._forward_call(q, k, k, spans, hooks(q), scale=None,
+                                                  natural=attention_mosaic.NATURAL, residuals=residuals)
+        ba = op.bind(*args, residuals=residuals, interpret=False)
+        cfg = op.derived(ba, target)
+        assert cfg is not None and cfg.family == "tcgen05.chunks" and cfg.columns is None, cfg
+        plain_regs = op.registers(ba, cfg, target=target)
+        s_op, s_args = attention_mosaic._forward_call(q, k, k, spans, hooks(q), scale=None,
+                                                      natural=attention_mosaic.NATURAL, residuals=residuals,
+                                                      scaled=True)
+        s_ba = s_op.bind(*s_args, residuals=residuals, interpret=False)
+        scaled_regs = s_op.registers(s_ba, cfg, target=target)
+        assert plain_regs is not None and scaled_regs is not None and scaled_regs > plain_regs, (
+            plain_regs, scaled_regs)
+
+    def forward(query, key, value, gate):
+        return attention_mosaic.forward(query, key, value, spans, hooks(gate), residuals=residuals)
+
+    found = compile_mosaic_kernels([KernelCase(f"sm100-d256-gated-{residuals.name.lower()}",
+                                               lambda: (forward, (q, k, k, q)))], "sm100")
+    assert not mosaic_failures(found), "\n".join(mosaic_failures(found))
+    for run in runs(found):
+        binaries = run.get("binaries", ())
+        assert binaries and all(item.get("spilled") == 0 for item in binaries), (run["build"], binaries)
+        assert [item["kernel"] for item in binaries].count("attention_forward") == 1, binaries
+
+
+@COMPILES_ON_CPU
+def test_blackwell_ultra_forward_and_natural_rewalk_compile_spill_free():
+    """Row 16013: on Blackwell Ultra (`sm103`), placed `tcgen05.rows` inference forwards (`Kept.NONE`, causal,
+    full, and packed spans at `d128`/`d256`) and their `tcgen05.chunks` natural rewalks
+    (`attention_forward_natural_columns128`, including pinned `consumers=1, columns=None` with
+    `relaunch_consumers` in `{2, 1}` and `consumers=2, columns=32`) raise consumer registers above the
+    3-warpgroup 168-register cliff (`RegisterModel.moves`) and compile spill-free."""
+    from fla_gdn_support import KernelCase
+    from kernel_compile import compile_mosaic_kernels, mosaic_failures, runs
+
+    tokens = 4096
+    causal = template.spans(tokens, tokens, 1, causal=True)
+    full = template.spans(tokens, tokens, 1, causal=False)
+    docs = jnp.concatenate([jnp.ones((1, tokens // 2), jnp.int32),
+                            jnp.full((1, tokens // 2), 2, jnp.int32)], axis=1)
+    packed = template.spans(tokens, tokens, 1, causal=True, segment_ids=docs)
+    cases = []
+    seen_cfgs: set[tuple[str, int, attention_mosaic.Tiles]] = set()
+    with generation.assumed("sm103"):
+        target = generation.gpu_target()
+        for label, width, spans in (("d128-causal", 128, causal), ("d256-causal", 256, causal),
+                                    ("d256-full", 256, full), ("d256-spans", 256, packed)):
+            q = jax.ShapeDtypeStruct((1, tokens, 16, width), jnp.bfloat16)
+            k = jax.ShapeDtypeStruct((1, tokens, 4, width), jnp.bfloat16)
+            op, args = attention_mosaic._forward_call(q, k, k, spans, None, scale=None, natural=False)
+            ba = op.bind(*args, residuals=template.Kept.NONE, interpret=False)
+            cfg = op.derived(ba, target)
+            assert cfg is not None and cfg.family == "tcgen05.rows", (label, cfg)
+            regs = op.registers(ba, cfg, target=target)
+            assert regs is not None and regs > 168, (label, cfg, regs)
+            rewalk_regs = op.registers(ba, cfg.relaunch, target=target)
+            assert rewalk_regs is not None and rewalk_regs > 168, (label, cfg.relaunch, rewalk_regs)
+            seen_cfgs.add((label.split("-", 1)[1], width, cfg))
+
+            def fwd(query, key, value, *, spans=spans):
+                return attention_mosaic.forward(query, key, value, spans, None, residuals=template.Kept.NONE)
+
+            cases.append(KernelCase(f"sm103-{label}", lambda f=fwd, ops=(q, k, k): (f, ops)))
+
+        q256 = jax.ShapeDtypeStruct((1, tokens, 16, 256), jnp.bfloat16)
+        k256 = jax.ShapeDtypeStruct((1, tokens, 4, 256), jnp.bfloat16)
+        pinned_cfgs = (
+            ("c1-whole-rc2", attention_mosaic.Tiles(
+                128, 64, 2, 1, family="tcgen05.rows", relaunch_family="tcgen05.chunks", relaunch_q=64,
+                relaunch_k=64, relaunch_consumers=2, relaunch_columns=128, mode=(False, False))),
+            ("c1-whole-rc1", attention_mosaic.Tiles(
+                128, 64, 2, 1, family="tcgen05.rows", relaunch_family="tcgen05.chunks", relaunch_q=64,
+                relaunch_k=64, relaunch_consumers=1, relaunch_columns=128, mode=(False, False))),
+            ("c2-cols32-rc2", attention_mosaic.Tiles(
+                128, 64, 2, 2, family="tcgen05.rows", columns=32, relaunch_family="tcgen05.chunks",
+                relaunch_q=64, relaunch_k=64, relaunch_consumers=2, relaunch_columns=128,
+                mode=(False, False))),
+        )
+        for form_name, spans in (("causal", causal), ("full", full)):
+            op, args = attention_mosaic._forward_call(q256, k256, k256, spans, None, scale=None,
+                                                      natural=False)
+            ba = op.bind(*args, residuals=template.Kept.NONE, interpret=False)
+            for tag, cfg in pinned_cfgs:
+                assert op.legal(ba, cfg, target), (form_name, tag, cfg)
+                if cfg.columns is None:
+                    regs = op.registers(ba, cfg, target=target)
+                    assert regs is not None and regs > 168, (form_name, tag, regs)
+                rewalk_regs = op.registers(ba, cfg.relaunch, target=target)
+                assert rewalk_regs is not None and rewalk_regs > 168, (form_name, tag, rewalk_regs)
+                if (form_name, 256, cfg) in seen_cfgs or (form_name == "full" and tag != "c1-whole-rc2"):
+                    continue
+
+                def pinned_fwd(query, key, value, *, cfg=cfg, spans=spans):
+                    with tuning.pinned({attention_mosaic.MosaicForward: cfg}):
+                        return attention_mosaic.forward(query, key, value, spans, None,
+                                                        residuals=template.Kept.NONE)
+
+                cases.append(KernelCase(f"sm103-pin-{form_name}-{tag}",
+                                        lambda f=pinned_fwd, ops=(q256, k256, k256): (f, ops)))
+
+        found = compile_mosaic_kernels(cases, "sm103")
+    assert not mosaic_failures(found), "\n".join(mosaic_failures(found))
+    for run in runs(found):
+        binaries = run.get("binaries", ())
+        assert binaries and all(item.get("spilled") == 0 for item in binaries), (run["build"], binaries)

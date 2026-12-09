@@ -509,3 +509,165 @@ def test_backward_derivation_caches_and_dkv_properties_match_fresh():
                     assert cached_bytes == fresh_bytes, (gen, cfg, cached_bytes, fresh_bytes)
                     assert op._launch_models(ba, cfg, target) == cached_models, (gen, cfg)
             assert len(attention_mosaic._BACKWARD_SCOPES) > 0 and len(attention_mosaic._BACKWARD_OFFERED) > 0
+
+
+def test_sm80_full_forward_prices_turns_and_warps_to_pick_two_resident_64x64():
+    """On an A100 (`sm80`), `MosaicForward` prices non-overlapping `mma.sync` launches with `serial=True`
+    (overlapping turns) and `issued=True` (warp issue-interval hiding), so full-attention `d128` derives
+    2-resident `64x64` (`narrow=False`) instead of 1-resident `64x128 narrow=True`, while `d64` keeps its
+    2-resident non-narrow tile."""
+    spans = template.spans(4096, 4096, 1, causal=False)
+    with generation.assumed("sm80"):
+        sm80 = generation.gpu_target()
+        facts = attention_mosaic._priced(sm80)
+        q128 = jax.ShapeDtypeStruct((1, 4096, 32, 128), jnp.bfloat16)
+        k128 = jax.ShapeDtypeStruct((1, 4096, 8, 128), jnp.bfloat16)
+        op128, args128 = attention_mosaic._forward_call(q128, k128, k128, spans, None, scale=None,
+                                                        natural=False)
+        ba128 = op128.bind(*args128, residuals=template.Kept.NONE, interpret=False)
+        cfg128 = op128.derived(ba128, sm80)
+        assert cfg128 is not None and (cfg128.block_q, cfg128.block_k) == (64, 64) and not cfg128.narrow, (
+            cfg128,)
+        assert op128.resident(ba128, cfg128, sm80) >= 2, cfg128
+        wide128 = dataclasses.replace(cfg128, block_k=128, narrow=True, relaunch_k=None, mode=None)
+        p_derived = op128.price_config(ba128, cfg128, facts, issued=True)
+        p_wide = op128.price_config(ba128, wide128, facts, issued=True)
+        assert p_derived is not None and p_wide is not None and p_derived < p_wide, (p_derived, p_wide)
+
+        q64 = jax.ShapeDtypeStruct((1, 4096, 32, 64), jnp.bfloat16)
+        k64 = jax.ShapeDtypeStruct((1, 4096, 8, 64), jnp.bfloat16)
+        op64, args64 = attention_mosaic._forward_call(q64, k64, k64, spans, None, scale=None, natural=False)
+        ba64 = op64.bind(*args64, residuals=template.Kept.NONE, interpret=False)
+        cfg64 = op64.derived(ba64, sm80)
+        assert cfg64 is not None and not cfg64.narrow and op64.resident(ba64, cfg64, sm80) >= 2, cfg64
+
+
+def test_sm120_backward_prices_measured_reduction_rates_to_derive_fused_d64():
+    """Consumer Blackwell (`sm120`) states measured global/whole/pair/TMA reduction rates, so `d64` and
+    `S4096 d128` causal/full backwards price fused launches with zero unpriced work and derive
+    `fused=True`."""
+    with generation.assumed("sm120"):
+        sm120 = generation.gpu_target()
+        facts = attention_mosaic._priced(sm120)
+        for width in (64, 128):
+            q = jax.ShapeDtypeStruct((1, 4096, 32, width), jnp.bfloat16)
+            k = jax.ShapeDtypeStruct((1, 4096, 8, width), jnp.bfloat16)
+            res = jax.tree.map(lambda a: jax.ShapeDtypeStruct(a.shape, a.dtype), _residuals(q.shape))
+            for causal in (True, False):
+                sp = template.spans(4096, 4096, 1, causal=causal)
+                op, args = attention_mosaic._backward_call(
+                    q, k, k, sp, None, q, res, scale=None, natural=False, accurate=False)
+                ba = op.bind(*args, interpret=False)
+                cfg = op.derived(ba, sm120)
+                assert cfg is not None and cfg.fused, (width, causal, cfg)
+                priced = op.price_config(ba, cfg, facts)
+                assert priced is not None and not priced[0], (width, causal, cfg, priced)
+
+
+def test_tpu_attention_derives_large_forward_tiles_and_parallel_gqa_backward():
+    """On TPU v5e/v6e, HBM reread pricing lifts causal S=8192 forward tiles above a single MXU row tile,
+    backward skips blocking non-atomic fused candidates in favor of priced parallel two-launch power-of-two
+    tiles, and GQA `attention_dkv` sums query heads in-kernel into `[B, Kp, Hk, D]` with parallel grid
+    semantics."""
+    import math
+
+    from jax.core import ShapedArray
+
+    from dew.nn import programs
+    from dew.nn.kernels.templates import mosaic_tpu
+
+    mxu_rows = mosaic_tpu.MXU.role_rows
+    long_q = jax.ShapeDtypeStruct((1, 8192, 32, 128), jnp.bfloat16)
+    long_k = jax.ShapeDtypeStruct((1, 8192, 8, 128), jnp.bfloat16)
+    spans = template.spans(8192, 8192, 1, causal=True)
+    res = jax.tree.map(lambda a: jax.ShapeDtypeStruct(a.shape, a.dtype), _residuals(long_q.shape))
+    for gen in ("v5e", "v6e"):
+        with generation.assumed(gen):
+            target = generation.gpu_target()
+            f_op, f_args = attention_mosaic._forward_call(
+                long_q, long_k, long_k, spans, None, scale=None, natural=False)
+            f_ba = f_op.bind(*f_args, residuals=template.Kept.NONE, interpret=False)
+            fwd = f_op.derived(f_ba, target)
+            assert fwd is not None and fwd.block_q > mxu_rows, (gen, fwd)
+            assert (fwd.block_q & (fwd.block_q - 1)) == 0 and (fwd.block_k & (fwd.block_k - 1)) == 0, fwd
+            narrow_fwd = dataclasses.replace(fwd, block_q=mxu_rows, mode=None)
+            fwd_price = f_op.price_config(f_ba, fwd, target)
+            narrow_price = f_op.price_config(f_ba, narrow_fwd, target)
+            assert fwd_price is not None and narrow_price is not None and fwd_price < narrow_price, (
+                gen, fwd, fwd_price, narrow_price)
+
+            b_op, b_args = attention_mosaic._backward_call(
+                long_q, long_k, long_k, spans, None, long_q, res, scale=None, natural=False, accurate=False)
+            b_ba = b_op.bind(*b_args, interpret=False)
+            cands = b_op.candidates(b_ba, target)
+            assert cands and all(not c.fused for c in cands), (gen, cands)
+            bwd = b_op.derived(b_ba, target)
+            assert bwd is not None and not bwd.fused, (gen, bwd)
+            assert (bwd.block_q & (bwd.block_q - 1)) == 0 and (bwd.block_k & (bwd.block_k - 1)) == 0, bwd
+            assert bwd.block_q > mxu_rows and bwd.block_k > mxu_rows, (gen, bwd)
+
+    gqa_q = jax.ShapeDtypeStruct((1, 256, 4, 128), jnp.bfloat16)
+    gqa_k = jax.ShapeDtypeStruct((1, 256, 2, 128), jnp.bfloat16)
+    gqa_sp = template.spans(256, 256, 1, causal=True)
+    gqa_res = jax.tree.map(lambda a: jax.ShapeDtypeStruct(a.shape, a.dtype), _residuals(gqa_q.shape))
+    with generation.assumed("v5e"):
+        v5e = generation.gpu_target()
+        b_op, b_args = attention_mosaic._backward_call(
+            gqa_q, gqa_k, gqa_k, gqa_sp, None, gqa_q, gqa_res, scale=None, natural=False, accurate=False)
+        b_ba = b_op.bind(*b_args, interpret=False)
+        bwd = b_op.derived(b_ba, v5e)
+        assert bwd is not None and not bwd.fused
+        traced = jax.make_jaxpr(lambda *a: b_op._fwd(*a, interpret=False, config=bwd)[0])(*b_args)
+        kernels = [eq for eq in programs.equations(traced.jaxpr) if programs.opaque(eq)]
+        dkv = next(eq for eq in kernels if eq.params.get("name") == "attention_dkv")
+        assert all(s == "parallel" for s in dkv.params["compiler_params"].dimension_semantics)
+        out_sizes = [math.prod(v.aval.shape) for v in dkv.outvars if isinstance(v.aval, ShapedArray)]
+        assert out_sizes == [1 * 256 * 2 * 128] * 2, dkv.outvars
+
+
+@pytest.mark.parametrize("case", ["grouped_longest", "key_hook_columns"])
+def test_tpu_gqa_backward_scales_longest_and_handles_two_column_key_hook(case):
+    """TPU GQA `attention_dkv`: (1) scales `Stated.longest` by `group` while keeping per-query-head total
+    FLOPs unchanged; (2) decides `group_dkv` from call-wide hook `kinds` so a two-column launch with a
+    `Kind.KEY` score hook concatenates cleanly across column shares."""
+    from dew.nn.kernels.templates import emission
+    from dew.nn.kernels.templates.hooks import Hook, Side
+
+    sp = template.spans(256, 256, 1, causal=True)
+    with generation.assumed("v5e"):
+        v5e = generation.gpu_target()
+        if case == "grouped_longest":
+            q = jax.ShapeDtypeStruct((1, 256, 4, 128), jnp.bfloat16)
+            k = jax.ShapeDtypeStruct((1, 256, 2, 128), jnp.bfloat16)
+            res = jax.tree.map(lambda a: jax.ShapeDtypeStruct(a.shape, a.dtype), _residuals(q.shape))
+            gqa_op, gqa_args = attention_mosaic._backward_call(
+                q, k, k, sp, None, q, res, scale=None, natural=False, accurate=False)
+            bwd = gqa_op.derived(gqa_op.bind(*gqa_args, interpret=False), v5e)
+            assert bwd is not None and not bwd.fused
+            mha_op, mha_args = attention_mosaic._backward_call(
+                q, q, q, sp, None, q, res, scale=None, natural=False, accurate=False)
+            traced_gqa = jax.make_jaxpr(lambda *a: gqa_op._fwd(*a, interpret=False, config=bwd)[0])(*gqa_args)
+            traced_mha = jax.make_jaxpr(lambda *a: mha_op._fwd(*a, interpret=False, config=bwd)[0])(*mha_args)
+            gqa_launched = emission.launched_kernels(traced_gqa.jaxpr)
+            mha_launched = emission.launched_kernels(traced_mha.jaxpr)
+            assert gqa_launched is not None and mha_launched is not None
+            dkv_gqa = next(w for eq, w in gqa_launched if eq.params.get("name") == "attention_dkv")
+            dkv_mha = next(w for eq, w in mha_launched if eq.params.get("name") == "attention_dkv")
+            assert dkv_gqa.work.span == 2 * dkv_mha.work.span, (dkv_gqa.work.span, dkv_mha.work.span)
+            assert dkv_gqa.work.flops == dkv_mha.work.flops, (dkv_gqa.work.flops, dkv_mha.work.flops)
+            return
+
+        wide_q = jax.ShapeDtypeStruct((1, 256, 4, 256), jnp.bfloat16)
+        wide_k = jax.ShapeDtypeStruct((1, 256, 2, 256), jnp.bfloat16)
+        wide_res = jax.tree.map(lambda a: jax.ShapeDtypeStruct(a.shape, a.dtype), _residuals(wide_q.shape))
+        key_bias = jax.ShapeDtypeStruct((1, 4, 256), jnp.float32)
+        key_hooks = template.Hooks(
+            score=Hook(lambda s, _q, _k, b: s + b, (Side(key_bias, template.Kind.KEY),)))
+        kh_op, kh_args = attention_mosaic._backward_call(
+            wide_q, wide_k, wide_k, sp, key_hooks, wide_q, wide_res, scale=None, natural=False,
+            accurate=False)
+        kh_bwd = kh_op.derived(kh_op.bind(*kh_args, interpret=False), v5e)
+        assert kh_bwd is not None and not kh_bwd.fused
+        split_cfg = dataclasses.replace(kh_bwd, columns=2)
+        traced_kh = jax.make_jaxpr(lambda *a: kh_op._fwd(*a, interpret=False, config=split_cfg)[0])(*kh_args)
+        assert len(traced_kh.out_avals) >= 4, traced_kh.out_avals

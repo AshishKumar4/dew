@@ -673,19 +673,6 @@ def _fast_merged_chunked(units: windows.Units, load: Callable[[int | jax.Array],
     def laid(x: jax.Array, ref: jax.Array) -> jax.Array:
         return x if x.ndim == ref.ndim else x[..., None]
 
-    def halved_sum(terms: jax.Array) -> tuple[jax.Array, jax.Array]:
-        acc, err = terms, terms - terms
-        while (n := acc.shape[0]) > 1:
-            h = n // 2
-            if n % 2 == 0:
-                a, b = jax.lax.split(acc, (h, h), axis=0)
-                ea, eb = jax.lax.split(err, (h, h), axis=0)
-                acc, err = scaled.compensated_pair(a, ea, b, eb)
-            else:
-                p, pe = scaled.compensated_pair(acc[:h], err[:h], acc[h:2 * h], err[h:2 * h])
-                acc, err = jnp.concatenate([p, acc[2 * h:]], 0), jnp.concatenate([pe, err[2 * h:]], 0)
-        return jnp.squeeze(acc, axis=0), jnp.squeeze(err, axis=0)
-
     def stats_chunk(maximum, total, valid):
         t_pos = (total >= lo) & (total <= hi)
         m_fin = finite(maximum)
@@ -705,7 +692,7 @@ def _fast_merged_chunked(units: windows.Units, load: Callable[[int | jax.Array],
         out_bad = jnp.any(holds_laid & (~stored_zero(out)) & (~((abs_out >= lo) & (abs_out <= hi))), axis=0)
         out_safe = jnp.where(holds_laid, out, zero)
         terms = weights_laid * out_safe
-        sum_hi, sum_lo = halved_sum(terms)
+        sum_hi, sum_lo = (jnp.squeeze(part, axis=0) for part in windows._halved_compensated(terms, (0,)))
         return (jnp.sum(weights, axis=0), sum_hi, sum_lo, jnp.sum(jnp.abs(terms), axis=0),
                 jnp.min(jnp.where(holds_laid, out_safe, pos_inf), axis=0),
                 jnp.max(jnp.where(holds_laid, out_safe, neg_inf), axis=0),

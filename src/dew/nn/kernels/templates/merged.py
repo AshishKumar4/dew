@@ -28,7 +28,6 @@ import jax.numpy as jnp
 import numpy as np
 from jax._src import api_util, dispatch
 from jax._src.interpreters import partial_eval as pe
-from jax.custom_derivatives import SymbolicZero
 from jax.experimental import pallas as pl
 from jax.experimental.mosaic.gpu import utils as mgpu_utils
 from jax.extend import core as jcore
@@ -40,7 +39,7 @@ from dew.algebra import windows
 from dew.nn import programs
 from dew.nn.decode_geometry import ungrouped_rows
 from dew.nn.derivative_kinds import KernelGlue
-from dew.nn.derivatives import contracted, declared_tangent
+from dew.nn.derivatives import Realization, Statement, bind
 from dew.nn.kernels import generation, launches, selection, targets, tuning
 from dew.nn.kernels.templates import (
     after_walk,
@@ -268,27 +267,18 @@ def _launched(units, queries, width, raw_scale, out_dtype, out_heads, output_mod
                                       massless=massless))
 
 
-def _tangent(units, queries, width, raw_scale, out_dtype, out_heads, output_mod, output_kinds, normalized,
-             massless, primals, tangents):
-    """The law's path's value and tangent (`jax.jvp` of `_value`) along the operands that move alone, one
-    whose tangent is a symbolic zero held as the law's own rule holds it (`means._merged_state_jvp`): a
-    differentiated step merges as the law does, keeping symbolic zeros uninstantiated so the law's
-    ratio never moves along an exponential operand."""
-    value = functools.partial(_value, units=units, queries=queries, width=width, raw_scale=raw_scale,
-                              out_dtype=out_dtype, out_heads=out_heads, output_mod=output_mod,
-                              output_kinds=output_kinds, normalized=normalized, massless=massless)
-    live = [not isinstance(tangent, SymbolicZero) for tangent in tangents]
-    if not any(live):
-        out = value(*primals)
-        return out, tuple(SymbolicZero(jax.typeof(x).to_tangent_aval()) for x in out)
-    perturbed, fill = programs.holes(primals, live)
-    moving = tuple(tangent for tangent, is_live in zip(tangents, live, strict=True) if is_live)
-    return jax.jvp(lambda *active: value(*fill(active)), tuple(perturbed), moving)
+def _meaning(units, queries, width, raw_scale, out_dtype, out_heads, output_mod, output_kinds, normalized,
+             massless, *operands):
+    """The law's merge in `_merged`'s positional signature for `derivatives.bind`."""
+    return _value(*operands, units=units, queries=queries, width=width, raw_scale=raw_scale,
+                  out_dtype=out_dtype, out_heads=out_heads, output_mod=output_mod,
+                  output_kinds=output_kinds, normalized=normalized, massless=massless)
 
 
-_merged = contracted("test_a_padded_merges_derivatives_are_the_laws")(
-    declared_tangent(KernelGlue(), _launched, _tangent, nondiff_argnums=(0, 1, 2, 3, 4, 5, 6, 7, 8, 9),
-                     symbolic_zeros=True))
+_merged = bind(
+    Statement("test_a_padded_merges_derivatives_are_the_laws", meaning=_meaning,
+              nondiff_argnums=(0, 1, 2, 3, 4, 5, 6, 7, 8, 9)),
+    Realization(_launched, kind=KernelGlue()))
 
 
 def _chunks(slices: int, read: Callable[[jax.Array], tuple]) -> tuple[Callable, int]:

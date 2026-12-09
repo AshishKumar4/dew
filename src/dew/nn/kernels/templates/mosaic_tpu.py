@@ -250,6 +250,10 @@ class VmemRings(mosaic.Family[dict, Streams, jax.Array]):
 
     budgets_registers = False
 
+    atomic_adds = False
+    """TPU HBM has no hardware atomic add: `added` emulates it with two blocking `pltpu.sync_copy`
+    read-modify-write transfers over an `arbitrary` (serialized) grid."""
+
     ring_slots = STAGES
 
     copies_tiled_rows = True

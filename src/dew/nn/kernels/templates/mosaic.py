@@ -1,21 +1,17 @@
-"""The templates' Pallas Mosaic GPU toolkit (design §6), every instruction family's: the launch,
-warpgroup roles, barriers, shared-memory staging, operand streams and stores every Mosaic mainloop builds on.
-The math is each template's algebra, written once; what an instruction family adds is its issue and its
-layout facts alone (`Family`: mosaic_sm90's wgmma; mma.sync's and tcgen05's to come). Each template keeps
-its own mainloop, product dependencies and launch DAG; only these primitives are shared.
+"""The templates' Pallas Mosaic GPU toolkit (design §6), every instruction family's: the launch, warpgroup
+roles, barriers, shared-memory staging, operand streams and stores every Mosaic mainloop builds on. The math
+is each template's algebra, written once; what an instruction family adds is its issue and its layout facts
+alone (`Family`: mosaic_sm90's wgmma; mma.sync's and tcgen05's to come). Each template keeps its own mainloop,
+product dependencies and launch DAG; only these primitives are shared.
 
 A launch takes each warpgroup's role (`roles`: a producer issuing the loads beside consumers computing where
 the family's roles split the register file, `Family.consumers`), persistent over the multiprocessors, a pair
 of them a cluster where they share one operand's blocks (multicast: `ring`'s, `Family.streams`'). The
 consumers meet (`meet`) where one consumer's writes to shared memory are the other's operand, and a tile's
-rows reach global memory through `store_rows`, whose stores have static extents however many rows a tile
-holds (`stores`). What a program asks of a multiprocessor, and the derivation's shared steps, are
-`resources`'.
-
-A mainloop that drives its own loads (the GEMM's kernel gradient, its stages streaming across tiles)
-streams each operand through a `Ring` whose counter runs across tiles, and takes each warpgroup's role
-(`roles`).
-"""
+rows reach global memory through `store_rows`, whose stores have static extents however many rows a tile holds
+(`stores`). What a program asks of a multiprocessor, and the derivation's shared steps, are `resources`'. A
+mainloop that drives its own loads (the GEMM's kernel gradient, its stages streaming across tiles) streams
+each operand through a `Ring` whose counter runs across tiles."""
 
 import abc
 import contextlib
@@ -68,15 +64,14 @@ Operand = Ref | jax.Array
 
 def compiler_params(*, approx_math: bool = False, reduction_scratch: int = 0,
                     resident: int = 1) -> plgpu.CompilerParams:
-    """A mainloop's compiler parameters: Mosaic GPU's warpgroup lowering, whose arrays are a warpgroup's,
-    and with `approx_math` the hardware's approximate exponential and reciprocal (ex2.approx, as Triton's
-    exp2 and FlashAttention's are). A block's warpgroups reduce at once, so each takes its own scratch: a
-    consumer's planned reductions its share of the kernel's allocations (`Family.column_sums`), the
-    implicit ones its arithmetic forms (a unit row a hook slices) an equal share of `reduction_scratch`
-    bytes, which Mosaic GPU splits between the block's warpgroups; with none, such a reduction fails to
-    lower rather than share one. `resident`, the programs a multiprocessor holds at once, caps each thread's
-    registers so that many fit its register file (CUDA's `__launch_bounds__` minimum blocks, Mosaic GPU's
-    `min_blocks_per_sm`, nvvm.minctasm); at one, ptxas takes up to 255. The launch tracing it travels as the
+    """A mainloop's compiler parameters: Mosaic GPU's warpgroup lowering, whose arrays are a warpgroup's, and
+    with `approx_math` the hardware's approximate exponential and reciprocal (ex2.approx). A block's
+    warpgroups reduce at once, so each takes its own scratch: a consumer's planned reductions its share of the
+    kernel's allocations (`Family.column_sums`), the implicit ones its arithmetic forms (a unit row a hook
+    slices) an equal share of `reduction_scratch` bytes, which Mosaic GPU splits between the block's
+    warpgroups; with none, such a reduction fails to lower rather than share one. `resident`, the programs a
+    multiprocessor holds at once, caps each thread's registers so that many fit its register file
+    (`min_blocks_per_sm`, nvvm.minctasm); at one, ptxas takes up to 255. The launch tracing it travels as the
     call's metadata (`report.launch_metadata`), beside the kernel's name."""
     return plgpu.CompilerParams(lowering_semantics=plgpu.LoweringSemantics.Warpgroup, approx_math=approx_math,
                                 reduction_scratch_bytes=reduction_scratch, min_blocks_per_sm=resident,
@@ -117,11 +112,6 @@ def kernel(entry, *, out_type, grid: tuple, grid_names: tuple, warpgroups: int,
                    out_type=out_type)
 
 
-def _is_ref(operand) -> bool:
-    """Whether a launch's operand is a ref it adds into in place (`jax.new_ref`'s)."""
-    return isinstance(jax.typeof(operand), state_types.AbstractRef)
-
-
 def model_declared(model_flops: int | None) -> dict[str, str]:
     """The frontend attribute a launch's call declares `model_flops` in, the model's share of the work its
     cost states (`instrumentation.MODEL_FLOPS`, which Dew's FLOP count reads); none where it states none."""
@@ -132,24 +122,23 @@ def checked(built: Callable, kernel: str, resident: int = 1, model_flops: int | 
             moves: bool = True, out_type=None) -> Callable:
     """The launch `built` (`launches.kernel`, which holds each call per shard), each call traced at its
     residency (`bodies.RESIDENT`) and moving its roles' registers where it `moves` them (`bodies.MOVES`,
-    `resources.RegisterModel.moves`) under the name `kernel`: a launch built once for every call of its facts
-    checks each call's own; and refused at its trace where two of the refs it adds into in place share a shape
-    and a dtype, which `stacked.zeros` makes one ref (row 3180). Its call declares `model_flops`, the model's
-    share of the work its cost states (the rest its own recomputation), where given, as its custom call's
-    frontend attribute (`instrumentation.MODEL_FLOPS`), which Dew's FLOP count reads; and, where its
-    `out_type` states its outputs as its operands' axes (`outputs.Output`), the dimensions each descends from
+    `resources.RegisterModel.moves`) under the name `kernel`, so a launch built once for every call of its
+    facts checks each call's own; refused at its trace where two of the refs it adds into in place share a
+    shape and a dtype, which `stacked.zeros` makes one ref (row 3180). Its call declares `model_flops`, the
+    model's share of the work its cost states, where given, as its custom call's frontend attribute
+    (`instrumentation.MODEL_FLOPS`, which Dew's FLOP count reads), and, where its `out_type` states its
+    outputs as its operands' axes (`outputs.Output`), the dimensions each descends from
     (`outputs.OUTPUT_DIMS`), which a compile's live buffers read."""
     declared = model_declared(model_flops)
 
     def launch(*operands):
         stated = {**declared, **outputs.declared(out_type, operands)}
-        if stated:
-            with set_xla_metadata(**stated):
-                return checked_launch(*operands)
-        return checked_launch(*operands)
+        with set_xla_metadata(**stated) if stated else contextlib.nullcontext():
+            return checked_launch(*operands)
 
     def checked_launch(*operands):
-        refs = [jax.typeof(operand) for operand in operands if _is_ref(operand)]
+        # The refs it adds into in place (`jax.new_ref`'s).
+        refs = [aval for aval in map(jax.typeof, operands) if isinstance(aval, state_types.AbstractRef)]
         kinds = [(ref.shape, ref.dtype) for ref in refs]
         if len(set(kinds)) < len(kinds):
             raise ValueError(f"{kernel} adds into two refs of one shape and dtype ({kinds}): XLA may take "
@@ -414,14 +403,13 @@ class Product:
     """A walk step's product declared as data (row 5368), which its family places (`Issuer.scored`,
     `Issuer.accumulating`, `Issuer.issuing`): `left @ right` into the program's accumulator `into`
     (`Family.scoped`'s `products`), its right operand a slot of stream `right` (read transposed where
-    `transposed`, the keys of `Q Kᵀ`), its left the program's tile named `left` (the query's stage) or,
-    where None, the one the consumer gives it each step (its weights, `Issuer.accumulating`); onto its
-    accumulator across the walk (`accumulate`: the weighted values' sums) or fresh each step (the logits);
-    and, `ahead`, issued a step before the step that reads it, its operands the program's own (the logits,
-    whose right stream the walk then reads a step early, `Slots.following`). A register family issues each
-    where the step reaches it (its consumer's own products, the ones it always issued); a family whose
-    products a warp issues (`Issuer.places_on_role`, tcgen05's rows) issues them on that warp's role, a step
-    ahead of the consumer that reads them (FlashAttention 4's structure)."""
+    `transposed`, the keys of `Q Kᵀ`), its left the program's tile named `left` (the query's stage) or, where
+    None, the one the consumer gives it each step (its weights); onto its accumulator across the walk
+    (`accumulate`: the weighted values' sums) or fresh each step (the logits); and, `ahead`, issued a step
+    before the step that reads it, its operands the program's own (the logits, whose right stream the walk
+    then reads a step early, `Slots.following`). A register family issues each where the step reaches it; a
+    family whose products a warp issues (`Issuer.places_on_role`, tcgen05's rows) issues them on that warp's
+    role, a step ahead of the consumer that reads them (FlashAttention 4's structure)."""
     right: str
     into: str
     left: str | None = None
@@ -468,12 +456,11 @@ class Kept:
 @dataclasses.dataclass(frozen=True)
 class Walk:
     """A program's walk of its tile, its steps storing what it computes (no accumulator past them, and its
-    `carry`, from its value here, only between them: a per-key memory's gradients across key blocks):
-    the family's loads of its streams' `views` (`viewed`) and its consumer's walk of `step` over its `steps`
-    steps (one by default), or of its `segments` `(step, lo, hi)` where given (a launch's own walk, a step
-    of its own for some of them). Where a `prologue` is given, the consumer runs it before its walk waits on
-    the streams' first tiles, and each step takes what it returns (`loaded`): its own loads from global
-    memory in flight beside the streams', not after them. A launch runs it on its roles (`Transport.run`),
+    `carry`, from its value here, only between them: a per-key memory's gradients across key blocks): the
+    family's loads of its streams' `views` (`viewed`) and its consumer's walk of `step` over its `steps` steps
+    (one by default), or of its `segments` `(step, lo, hi)` where given. Where a `prologue` is given, the
+    consumer runs it before its walk waits on the streams' first tiles, and each step takes what it returns
+    (`loaded`), its own loads in flight beside the streams'. A launch runs it on its roles (`Transport.run`),
     a persistent launch's tile the same plan through `persist`'s walk (`persisted`; row 14188)."""
 
     views: dict
@@ -483,10 +470,9 @@ class Walk:
     segments: tuple = ()
     carry: object = ()
     sums: tuple = ()
-    """The fp32 accumulators `(rows, columns)` its steps issue their products into (`Issuer.summed`'s
-    `into`), held across the steps by the family (`Family.walk`'s `shapes`: tcgen05's tensor memory, wgmma's
-    scoped accumulators, mma.sync's carried registers), zero as the walk starts, each step given them as its
-    `accumulators`."""
+    """The fp32 accumulators `(rows, columns)` its steps issue their products into (`Issuer.summed`'s `into`),
+    held across the steps by the family (`Family.walk`'s `shapes`: tcgen05's tensor memory, wgmma's scoped
+    accumulators, mma.sync's carried registers), zero as the walk starts, each step's `accumulators`."""
     read: Callable | None = None
     """Where given, run by the consumer after the last step with the walk's carry and its `sums` as the family
     hands them back (`Issuer.read` takes each one's value): a walk's sums read and stored once."""
@@ -508,9 +494,9 @@ class Walk:
         """Walked on a persistent tile (`Transport.persist`'s `walk`, a `persistent.PersistentWalk`), as `run`
         walks it on a launch's roles: its steps or segments, its prologue first, its once streams' slots the
         tile's (`PersistentWalk.once`, acquired after the prologue's loads start), its sums held across the
-        steps and then read (`read`) once, after its last step. Its carry and sums. A tile whose roles walk it
-        apart (`PersistentWalk.whole`: tcgen05's products and their read, two roles') walks no prologue or
-        read: each role would run them, one at the carry it never computed."""
+        steps and read (`read`) once after its last. Its carry and sums. A tile whose roles walk it apart
+        (`PersistentWalk.whole`: tcgen05's products and their read) walks no prologue or read, which each role
+        would run."""
         if not walk.whole and (self.prologue is not None or self.read is not None):
             raise NotImplementedError("a tile walked apart by two roles takes no prologue or read: each role "
                                       "would run it, one on a carry the other computed")
@@ -529,8 +515,8 @@ def _besides(step: Callable, once: dict | None) -> Callable:
 
 class Issuer[Accumulator](abc.ABC):
     """An instruction family's issuer and accumulator home (design §6): its products (`product` into a fresh
-    accumulator, `products`, `register_products` and `issued` in place, `settled`), the accumulator's home
-    and its layouts (`layout`, `row`, `column`, which `zeros`, `full`, `iota`, `rows_of`, `columns_of`,
+    accumulator, `products`, `register_products` and `issued` in place, `settled`), the accumulator's home and
+    its layouts (`layout`, `row`, `column`, which `zeros`, `full`, `iota`, `rows_of`, `columns_of`,
     `column_sums` and `as_row` read), how an operand reaches a product (`held`, `staged`), and the facts its
     instructions decide (row units, fragments, register costs). A `Family` composes it with a `Transport`.
     Generic in the accumulator its products issue into in place (`Accumulator`: a warpgroup accumulator ref,
@@ -602,13 +588,12 @@ class Issuer[Accumulator](abc.ABC):
         return True
 
     def row_shifted(self, tile, shift, *, period: int, interpret: bool) -> jax.Array:
-        """`tile` (a register tile in the accumulator's layout, `tile_of`'s) with each row `i` holding row
-        `i - shift`'s values within its `period`-row group, any value where that row leaves the group (a
-        caller's mask), `shift` traced: read at a row offset in registers, by the layout's own lane
-        permutation (Mosaic GPU's `FragmentedArray.row_shifted`, a warp's shuffles, the fork's from
-        0.12.0.1.post79), not through shared memory, whose shifted plain reads conflict on every bank (row
-        5305); interpreted, the tile's own rows gathered. A layout whose warps hold no whole groups of
-        `period` rows takes none (the fork refuses it)."""
+        """`tile` (a register tile in the accumulator's layout, `tile_of`'s) with each row `i` holding row `i
+        - shift`'s values within its `period`-row group, any value where that row leaves the group (a caller's
+        mask), `shift` traced: read at a row offset in registers by the layout's own lane permutation (Mosaic
+        GPU's `FragmentedArray.row_shifted`, a warp's shuffles), not through shared memory, whose shifted
+        plain reads conflict on every bank (row 5305); interpreted, the tile's own rows gathered. A layout
+        whose warps hold no whole groups of `period` rows takes none."""
         if interpret:
             rows = lax.broadcasted_iota(jnp.int32, tile.shape, 0)
             group = rows - rows % period
@@ -649,8 +634,8 @@ class Issuer[Accumulator](abc.ABC):
         the shared tiles it reads and writes through registers (`addressed`, each `(shape, dtype)`,
         `resources.addresses`). Its other scalars (indices, the walk's carry, a select's predicates) no
         constant states where its products read shared memory (warpgroup MMA's, tcgen05's): the derivations
-        hold without one (a 4B start's certifications on sm90 and sm100, the gate's GEMM picks), and the
-        model they sit in misses ptxas by up to a hundred registers either way (row 7095)."""
+        hold without one, and the model they sit in misses ptxas by up to a hundred registers either way (row
+        7095)."""
         return resources.addresses(addressed)
 
     operands_in_registers: bool
@@ -658,17 +643,16 @@ class Issuer[Accumulator](abc.ABC):
     warpgroup MMA reads both from shared memory."""
 
     in_flight: int = 0
-    """The steps whose products a walk keeps running past their step (`walk`'s `in_flight`), each holding
-    its stage: none where products are synchronous; one where they run asynchronously, CUTLASS's sm90
-    mainloops' `K_PIPE_MMAS`, so a step's issue overlaps the previous step's products. Products whose left
-    operand is in registers keep none where the family retires them (`retires_register_products`)."""
+    """The steps whose products a walk keeps running past their step (`walk`'s `in_flight`), each holding its
+    stage: none where products are synchronous; one where they run asynchronously (CUTLASS's sm90
+    `K_PIPE_MMAS`), a step's issue overlapping the previous step's products; none for register-A products a
+    family retires (`retires_register_products`)."""
 
     retires_register_products: bool = False
-    """Whether `register_products` retires each part's product as it issues it, so no register-A product
-    runs past its issue: where products run asynchronously and read operand A from registers until their
-    group retires (warpgroup MMA's, PTX ISA "wgmma.mma_async"), whose registers the walk's next step then
-    writes (row 5416). A register model prices its register-A products one at a time, none overlapping
-    what the walk forms after them (a forward's next logits beside its weights)."""
+    """Whether `register_products` retires each part's product as it issues it, so no register-A product runs
+    past its issue where products run asynchronously and read operand A from registers until their group
+    retires (warpgroup MMA's), registers the walk's next step then writes (row 5416). A register model prices
+    its register-A products one at a time, none overlapping what the walk forms after them."""
 
     products_overlap: bool
     """Whether a warpgroup's products run asynchronously, an issued product's accumulator held while the
@@ -711,11 +695,8 @@ class Issuer[Accumulator](abc.ABC):
         rows are its depth, `rhs_fragment_depth`): a retained value keeps its loaded granule and instruction
         lookahead; a granule of several instructions that another granule of the product follows (`loaded`
         short of its `depth`) its whole granule, loaded ahead of the later one's first product while the last
-        slice of the one before is in flight; otherwise only its consumed slices within that granule. An sm86
-        decode step's keys, two granules of 64 at width 128, held at two instructions priced 80 registers
-        where ptxas spilled 12 bytes at 80 and held at 88 (the decode gate red at the promotion's composed
-        tip); one granule at a product's whole depth (a GEMM step's transposed weight at 64) holds at two
-        instructions, its whole granule refusing 19 picks ptxas holds (the gates both ways, 432 cells)."""
+        slice of the one before is in flight; otherwise only its consumed slices within that granule, as a
+        product's one granule at its whole depth holds."""
         del transposed
         consumed = (1 + self.operand_steps_ahead) * self.fragment_depth(depth)
         if retained:
@@ -757,9 +738,8 @@ class Issuer[Accumulator](abc.ABC):
 
     fp8_formats: tuple = ()
     """The 8-bit float formats its products take (`product_modes.eight`), both operands read K-major as
-    Hopper's warpgroup MMA reads them ('Only f16 WGMMA supports transposes'): PTX's e4m3 and e5m2 on
-    warpgroup MMA and tcgen05; none on mma.sync, whose FP8 forms are Ada's and consumer Blackwell's, which no
-    bundle of Dew's runs yet (row 3620)."""
+    Hopper's warpgroup MMA reads them: PTX's e4m3 and e5m2 on warpgroup MMA and tcgen05; none on mma.sync,
+    whose FP8 forms (Ada's, consumer Blackwell's) no bundle of Dew's runs yet (row 3620)."""
 
     block_formats: tuple = ()
     """The operand formats its block-scaled products take, each block of their depth scaled in the
@@ -790,9 +770,8 @@ class Issuer[Accumulator](abc.ABC):
 
     rounds_tf32: bool = False
     """Whether its TF32 products round each fp32 operand to TF32 first (`takes_tf32`; `cvt.rna.tf32.f32`, to
-    nearest, a tie away from zero): mma.sync's, the fork's lane-level `mma` rounding it
-    (mosaic/gpu/mma.py `_rounded_to_tf32`); else the instruction reads the fp32 operand as TF32 itself, no
-    conversion stated (warpgroup MMA's)."""
+    nearest, a tie away from zero): mma.sync's, the fork's lane-level `mma` rounding it (`_rounded_to_tf32`);
+    else the instruction reads the fp32 operand as TF32 itself (warpgroup MMA's)."""
 
     takes_prologue_tiles: bool = True
     """Whether its kernels lower a prologue over a side operand's tile (a SwiGLU gate's): mma.sync's do not
@@ -828,15 +807,15 @@ class Issuer[Accumulator](abc.ABC):
         return ()
     issues_in_consumers: bool = True
     """Whether a walk's step runs in the consumer that issues its products, so it can prepare their operands
-    first: a prologue's rewrite, a kernel gradient's zeroed neighbouring rows, an exactly summed step's own
-    product. Where not (tcgen05's: one warp issues them, the tensor core reading each stage as loaded), a
-    call needing that is not a template's launch's there."""
+    first (a prologue's rewrite, a kernel gradient's zeroed neighbouring rows, an exactly summed step's own
+    product); where not (tcgen05's: one warp issues them), a call needing that is no template's launch there.
+    """
 
     product_control: int = 0
-    """The registers a consumer thread keeps beside its walk's control (`resources.CONTROL_REGISTERS`) for
-    the products' state the issuer holds itself: none where a product's accumulator is the walk's own
-    registers; tcgen05's chunks' each width's tensor-memory address, its staged left tile's and its commit
-    barrier's phase (`Tcgen05ChunksIssuer.product_control`)."""
+    """The registers a consumer thread keeps beside its walk's control (`resources.CONTROL_REGISTERS`) for the
+    products' state the issuer holds itself: none where a product's accumulator is the walk's own registers;
+    tcgen05's chunks' tensor-memory address a width, its staged left tile's and its commit barrier's phase
+    (`Tcgen05ChunksIssuer.product_control`)."""
 
     takes_register_left: bool = True
     """Whether its product takes its left operand from a consumer's registers (`register_products`: wgmma's
@@ -869,11 +848,10 @@ class Issuer[Accumulator](abc.ABC):
     sum by an IEEE add: a step then needs no consumer issuing its products (`summed_apart`)."""
 
     serial_sums: bool = False
-    """Whether an exactly summed walk outside its persist (no `sums_in_persist`) waits on each step's
-    products before adding their partial into its running sum in fp32 (`mosaic_gpu._walked_products`), so
-    the products overlap neither that add nor the next step's issue: its step is priced as its products
-    waited on, then the add (`pricing.step_seconds`'s `summed`). Stated only where a measurement shows it:
-    any other family's exactly summed step is priced as its tensor-core sums' step."""
+    """Whether an exactly summed walk outside its persist (no `sums_in_persist`) waits on each step's products
+    before adding their partial into its running sum in fp32 (`mosaic_gpu._walked_products`), its step priced
+    as its products waited on, then the add (`pricing.step_seconds`'s `summed`). Stated only where a
+    measurement shows it: elsewhere an exactly summed step is priced as its tensor-core sums' step."""
 
     def tensor_columns(self, columns: int, accumulators: int, summed: bool = False) -> int:
         """The tensor memory columns a program's `accumulators` fp32 accumulators of `columns` columns each
@@ -944,14 +922,14 @@ class Issuer[Accumulator](abc.ABC):
                         together: tuple[int, ...] = (), tmem_limit: int | None = None) -> tuple | dict:
         """The memory a program's products take where the issuer keeps each product's accumulator itself
         (tcgen05's chunks: tensor memory of each product width in `widths` and a tensor-core barrier, a
-        consumer role each), and stages a register left operand of each `(depth, dtype)` in `lefts` where
-        it takes none in registers (`takes_register_left`: a shared tile a role), allocated at the program's
-        scope: a role's own scope may not allocate (Mosaic GPU's thread-collective allocations wait for
-        every warpgroup); none where its products need none. A product of each width in `ahead` a role
-        issues a step before it reads it (`issued_ahead`) takes two accumulators and a barrier each. A walk's
-        sums of each width in `sums` stay in an accumulator of the issuer's across the walk (`accumulated`),
-        where it keeps them so, a role each. Groups of `together`'s widths a role sums together
-        (`summed_together`) take an accumulator each where the issuer awaits them as one."""
+        consumer role each), and stages a register left operand of each `(depth, dtype)` in `lefts` where it
+        takes none in registers (`takes_register_left`: a shared tile a role), allocated at the program's
+        scope, as a role's own scope may not allocate (Mosaic GPU's thread-collective allocations wait for
+        every warpgroup); none where its products need none. A product of each width in `ahead` a role issues
+        a step before it reads it (`issued_ahead`) takes two accumulators and a barrier each; a walk's sums of
+        each width in `sums` an accumulator of the issuer's across the walk (`accumulated`), a role each,
+        where it keeps them so; groups of `together`'s widths a role sums together (`summed_together`) an
+        accumulator each where the issuer awaits them as one."""
         del consumers, widths, lefts, ahead, sums, together, tmem_limit
         return ()
 
@@ -963,9 +941,8 @@ class Issuer[Accumulator](abc.ABC):
 
     issues_ahead: bool = False
     """Whether a role issues a product into an accumulator of its own a step before it reads it
-    (`issued_ahead`, `taken`), the walk's next logits running while its softmax does: tcgen05's chunks, its
-    accumulators tensor memory (row 5368); wgmma's, two register accumulators across the walk
-    (FlashAttention 3's intra-warpgroup overlap, `ahead_scoped`)."""
+    (`issued_ahead`, `taken`), the walk's next logits running while its softmax does: tcgen05's chunks (row
+    5368); wgmma's, two register accumulators across the walk (`ahead_scoped`)."""
 
     def ahead_scoped[T](self, shape: tuple[int, int], walk: Callable[[], T]) -> T:
         """`walk()`, the role's two accumulators of `shape` for its products `issued_ahead` scoped across it:
@@ -1119,12 +1096,12 @@ class Issuer[Accumulator](abc.ABC):
         return self.chunk_columns(columns)
 
     def chunks(self, accumulators: tuple, columns: int | None = None) -> Iterator[tuple[int, tuple]]:
-        """A tile's accumulators (its walk's) as its consumer reads them out: `(first_column, values)` a
-        chunk of `chunk_columns` columns each, `values` each accumulator's, each chunk's load issued as it
-        is taken, after the consumer is done with the chunk before (the live set one chunk's, as the
-        register model counts it): the accumulators themselves, one chunk, where the walk returns their
-        values; `columns` of them a chunk where given (`hook_columns`), each a selection of the registers
-        holding them in their own layout (Mosaic GPU's tiled slices), the accumulators live whole."""
+        """A tile's accumulators (its walk's) as its consumer reads them out: `(first_column, values)` a chunk
+        of `chunk_columns` columns each, `values` each accumulator's, each chunk's load issued as it is taken,
+        after the consumer is done with the chunk before (the live set one chunk's, as the register model
+        counts it): the accumulators themselves, one chunk, where the walk returns their values; `columns` of
+        them a chunk where given (`hook_columns`), each a selection of the registers holding them in their own
+        layout (Mosaic GPU's tiled slices), the accumulators live whole."""
         width = accumulators[0].shape[1]
         if columns is None or columns >= width:
             yield 0, accumulators
@@ -1183,8 +1160,7 @@ class Issuer[Accumulator](abc.ABC):
 
     sums_in_windows: bool = False
     """Whether an exactly summed walk's partial may span several steps before its add into the running sum
-    (`summed_window`): an accumulator carried as a value across a window's steps (mma.sync's: a partial a step
-    took the A100's fp32 kernel gradients about twice their plain sums' time on dense shapes), or a turn of
+    (`summed_window`): an accumulator carried as a value across a window's steps (mma.sync's), or a turn of
     tensor memory its epilogue promotes a window at a time (tcgen05's); where not (warpgroup MMA's), each
     step's partial is added apart."""
 
@@ -1224,13 +1200,13 @@ class Issuer[Accumulator](abc.ABC):
     def issued_unless(self, idle: jax.Array, acc, issue: Callable):
         """`issue()`'s accumulator, its products issued only where `idle` (traced, one value across the
         issuing warpgroup) is false: `acc` as it was where true. A consumer whose share of a tile's rows lies
-        outside its group multiplies nothing (row 5623: a ragged group padded to whole tiles), whatever form
-        its products take, a stage's (`products`), a prologue's registers' (`register_products`) or an
-        exact sum's (`summed_apart`, row 7139). A value accumulator's (mma.sync's, a running sum's, an
-        interpreted walk's) by a branch on `idle`; an issuer whose accumulator is a place its instructions
-        write states its own (`WgmmaIssuer`). The walk's ring waits and releases are its own, outside it.
-        The predicate is marked (`share_issues`), so a count of the launch's work takes what it guards at the
-        steps whose share issues, which the launch states (`cost.Stated.issued`)."""
+        outside its group multiplies nothing (row 5623), whatever form its products take: a stage's
+        (`products`), a prologue's registers' (`register_products`) or an exact sum's (`summed_apart`, row
+        7139). A value accumulator's (mma.sync's, a running sum's, an interpreted walk's) by a branch on
+        `idle`; an issuer whose accumulator is a place its instructions write states its own (`WgmmaIssuer`).
+        The walk's ring waits and releases are its own, outside it. The predicate is marked (`share_issues`),
+        so a count of the launch's work takes what it guards at the steps whose share issues, which the launch
+        states (`cost.Stated.issued`)."""
         return self.issued_when(share_issues(idle), acc, issue)
 
     bound_registers: int = 0
@@ -1248,30 +1224,28 @@ class Issuer[Accumulator](abc.ABC):
         """This issuer, its products issued for a tile's rows before `rows` alone (an int32, one value across
         the issuing warpgroup: a ragged group's rows in its last tile), the accumulator's rows kept past it,
         where its instructions take a bound (mma.sync's, `MmaIssuer`); one whose instructions take none is
-        itself, issuing every row, those past `rows` its tile's store writes none of. A one-consumer tile's
-        products past its group's end multiplied padding (row 7091: a [64, 64] grouping at 128-row tiles
-        issued its padded half); a consumer's whole share past it is `issued_unless`'s. The bound is the
-        issuer's own, as an operand of every product it makes, however a trace nests them (row 12108)."""
+        itself, issuing every row, those past `rows` its tile's store writes none of (row 7091). A consumer's
+        whole share past it is `issued_unless`'s. The bound is the issuer's own, as an operand of every
+        product it makes, however a trace nests them (row 12108)."""
         del rows
         return self
 
     def issued_when(self, issuing: jax.Array, acc, issue: Callable):
         """`issue()`'s accumulator, its products issued only where `issuing` (traced, one value across the
-        issuing threads, the same at every step of a walk) is true: `acc` as it was elsewhere;
-        `issued_unless`'s branch the other way, stated positively, as a warp's own code lowers a predicate
-        (no boolean `not` there): a value accumulator's by a branch, one its instructions write in place by
-        its issuer's own (`WgmmaIssuer`, `Tcgen05Issuer`). Its groups count as committed either way
-        (`commits`), which a walk's waits meet where no step issues them, though not as committed by every
-        run (`sure_commits`); a choice among products that varies by step is `issued_one_of`'s."""
+        issuing threads, the same at every step of a walk) is true, `acc` as it was elsewhere:
+        `issued_unless`'s branch the other way, stated positively, as a warp's own code lowers a predicate (no
+        boolean `not` there); a value accumulator's by a branch, one its instructions write in place by its
+        issuer's own (`WgmmaIssuer`, `Tcgen05Issuer`). Its groups count as committed either way (`commits`),
+        which a walk's waits meet where no step issues them, though not as committed by every run
+        (`sure_commits`); a choice among products that varies by step is `issued_one_of`'s."""
         return lax.cond(issuing, functools.partial(predicated, issue), lambda: acc)
 
     def issued_one_of(self, which: jax.Array, accumulators: Sequence, issue: Callable) -> tuple:
-        """Each of `accumulators` as `issue(case, acc)`'s products into it leave it where `which` (traced,
-        one value across the issuing threads, at every step one of their indices) names it, as it was
-        elsewhere: one case's products a step (a chained walk's, each step its one product's,
-        `gemm.chained`). Its groups count as one case's (`commits`), each case committing as many: counted
-        as every case traced, a walk's wait for a step's groups left a step of its ring in flight past its
-        slot's release (base review of f86cb5b03, F2)."""
+        """Each of `accumulators` as `issue(case, acc)`'s products into it leave it where `which` (traced, one
+        value across the issuing threads, at every step one of their indices) names it, as it was elsewhere:
+        one case's products a step (a chained walk's, `gemm.chained`). Its groups count as one case's
+        (`commits`), each case committing as many: counted as every case traced, a walk's wait for a step's
+        groups left a step of its ring in flight past its slot's release."""
         before, unsure, once = commits(), _UNSURE.get(), _ONCE_PREDICATED.get()
         issued, groups, sure = [], set(), []
         for case, acc in enumerate(accumulators):
@@ -1332,14 +1306,13 @@ class Issuer[Accumulator](abc.ABC):
 
     def apart(self, shape: tuple[int, int], left: tuple, right: tuple, interpret: bool, *,
               grouped: bool = False) -> jax.Array:
-        """The products of `left`'s and `right`'s parts (`issued`'s), each into its own fresh fp32
-        accumulator of `shape` (`summed`), added left to right in `product.terms`' order, so the smallest
-        meet first: a tensor core's accumulation truncates (mma.sync's), so a part accumulated onto a larger
-        one loses its last bit where a sum rounds it. `grouped`, the products of one order (`product.orders`:
-        the parts' orders summing alike, terms of one magnitude) share an accumulator, three for three
-        parts' six: a term accumulated onto its own order's loses its last bit at that order, 2^-8 and 2^-16
-        of the leading one's for three bf16 parts, far below the result's own fp32 rounding, where six fresh
-        sums held an fp32 output's registers past its cap (row 15347)."""
+        """The products of `left`'s and `right`'s parts (`issued`'s), each into its own fresh fp32 accumulator
+        of `shape` (`summed`), added left to right in `product.terms`' order, so the smallest meet first: a
+        tensor core's accumulation truncates (mma.sync's), so a part accumulated onto a larger one loses its
+        last bit where a sum rounds it. `grouped`, the products of one order (`product.orders`: terms of one
+        magnitude) share an accumulator, three for three parts' six: a term accumulated onto its own order's
+        loses its last bit at that order, far below the result's own fp32 rounding, where six fresh sums held
+        an fp32 output's registers past its cap (row 15347)."""
         def issue(terms: tuple, acc: Accumulator) -> Accumulator:
             for i, j in terms:
                 acc = self.products(acc, left[i], right[j])
@@ -1387,12 +1360,9 @@ class Issuer[Accumulator](abc.ABC):
     def folds_indices(columns: int) -> bool:
         """Whether a tile `columns` wide forms its indices (`iota`, `column_offsets`) as a register's constant
         beside the part its thread decides: Mosaic GPU's layouts (`TiledLayout.thread_idxs`) divide each
-        register's linear index by the row's length and take its remainder, which split the constant off
-        only where the length is a power of two. Elsewhere each entry's index is formed apart, an int32 tile
-        each index a step reads (a causal forward at 64 x 192 on one consumer: its key places 96 ORs a
-        thread and its mask 192 subtractions and compares, on an A100 and an H100 alike; width 64 on an
-        A100 255 registers and 1056 bytes spilled, its lowered live set 417, where 64 x 128 folded them at
-        206; width 128 on an H100 816 bytes spilled, its live set 367 against 175 at 64 x 128)."""
+        register's linear index by the row's length and take its remainder, which splits the constant off only
+        where the length is a power of two. Elsewhere each entry's index is formed apart, an int32 tile each
+        index a step reads, whose instructions and live registers grow with it."""
         return columns & (columns - 1) == 0
 
     @property
@@ -1502,12 +1472,12 @@ def selected(predicate, taken, other):
 
 class Transport[Allocated, Opened](abc.ABC):
     """An execution policy (design §6): who loads a program's operands and how (`streams`, `opened`,
-    `lifetimes`, `stream` the producer's, `fed` the consumers' own, `walk` and `passed` the consumer's),
-    the roles and their launch (`roles`, `warpgroups`, `kernel`, `scoped`), the persistent walk over tiles and
-    its stores (`persist`, `stored`, `added`, `output_staging`), and the semaphores a tile fixed up across
-    programs is signalled on (`partials_ready`). A `Family` composes it with an `Issuer`; its walks read the
-    issuer's home (`accumulated`, `settled`). Generic in its streams' allocations (`Allocated`, `streams`')
-    and its opened streams (`Opened`, `opened`'s)."""
+    `lifetimes`, `stream` the producer's, `fed` the consumers' own, `walk` and `passed` the consumer's), the
+    roles and their launch (`roles`, `warpgroups`, `kernel`, `scoped`), the persistent walk over tiles and its
+    stores (`persist`, `stored`, `added`, `output_staging`), and the semaphores a tile fixed up across
+    programs is signalled on (`partials_ready`). A `Family` composes it with an `Issuer`, its walks reading
+    the issuer's home (`accumulated`, `settled`). Generic in its streams' allocations (`Allocated`,
+    `streams`') and its opened streams (`Opened`, `opened`'s)."""
 
     name: str
     """The family's name (`bundles.named`), which its refusals state."""
@@ -1548,23 +1518,22 @@ class Transport[Allocated, Opened](abc.ABC):
 
     stores_narrowed: bool = False
     """Whether its stores take an output its epilogue computes narrower than the tile (`stores.Output`'s
-    `narrowed`: a `divisor`-th of its columns, placed at the column its caller gives, its own): a
-    chunk-staging family's (`ring_family.RingFamily`'s, `stores.staged`) and a whole-tile one that places it
-    (`mosaic_sm80.CpAsync`'s); `refuse_staging` refuses one elsewhere."""
+    `narrowed`: a `divisor`-th of its columns, placed at its caller's column): a chunk-staging family's
+    (`ring_family.RingFamily`'s) and a whole-tile one that places it (`mosaic_sm80.CpAsync`'s);
+    `refuse_staging` refuses one elsewhere."""
 
     copy_extent: int | None = None
     """The most elements one asynchronous copy moves along a dimension of its box after the copy's tiling
-    (TMA's, 256; Mosaic GPU's launch_context refuses a tiled slice past it along any dimension): a dimension
-    of the tiled box, never a block's row: a 16-bit block swizzled at 128 bytes tiles as (rows / 8, columns /
-    64, 8, 64), so a row 576 wide is 9 tiles of 64 (an absorbed MLA key's, `attention.head_width`), and a
-    one-dimensional side operand's block, untiled, is at most it (`grouped_matmul._Mosaic.fitting`); None
-    where cp.async moves a block (mma.sync's)."""
+    (TMA's, 256, past which Mosaic GPU refuses a tiled slice): a dimension of the tiled box, not a block's row
+    (a 16-bit block swizzled at 128 bytes tiles as (rows / 8, columns / 64, 8, 64), so a row 576 wide is 9
+    tiles of 64, `attention.head_width`), and a one-dimensional side operand's untiled block at most it
+    (`grouped_matmul._Mosaic.fitting`); None where cp.async moves a block (mma.sync's)."""
 
     copies_in_pieces: bool = True
     """Whether a step's block may arrive in several copies (`streams`' `copies`, `Pieces`), TMA's each into
     its own rows of the slot, awaited at the slot's one barrier: an fp32 operand's parts, or an interpreted
-    gathered stream's rows where its copies gather none (`gathers_interpreted`). cp.async's pipeline loads
-    a step's block whole or gathers its rows, and a TPU's DMA a block in one copy."""
+    gathered stream's rows where its copies gather none (no `gathers_interpreted`); cp.async loads a step's
+    block whole or gathers its rows, and a TPU's DMA a block in one copy."""
 
     gathers_rows: bool = False
     """Whether the warpgroup loading its rings gathers a step's rows from a table (a gathered stream's `Rows`
@@ -1573,9 +1542,8 @@ class Transport[Allocated, Opened](abc.ABC):
 
     selects_sources: bool = False
     """Whether a step's view may choose its source at run time among several arrays' views (`rings.Among`, a
-    traced index: a launch's column tile among matrices side by side), each step's load copying the chosen
-    one's alone (`Ring.copied`): a ring family's, whose loads read each step's blocks through its rings; not
-    a pipeline's walk, which takes each stream's one array (cp.async's `emit_pipeline`, `mosaic_sm80`)."""
+    traced index), each step's load copying the chosen one's alone (`Ring.copied`): a ring family's; not a
+    pipeline's walk, which takes each stream's one array (cp.async's `emit_pipeline`)."""
 
     gathers_alone: bool = True
     """Whether a walk gathering some streams' rows loads the others whole beside them (a GEMM's gathered
@@ -1608,16 +1576,15 @@ class Transport[Allocated, Opened](abc.ABC):
     cluster: int = 1
     """The programs a cluster of the family's launch takes where they share a block or a product (`kernel`'s
     `cluster`): each loading its share of a block multicast into every one's shared memory (`streams`'
-    `multicast`, TMA multicast's pair), or, where the family's products span the pair (`pairs_product`),
-    each loading its half of every step's blocks; 1 where a load reaches its own program's shared memory
-    alone (cp.async's)."""
+    `multicast`), or, where its products span the pair (`pairs_product`), its half of every step's blocks; 1
+    where a load reaches its own program's shared memory alone (cp.async's)."""
 
     pairs_product: bool = False
     """Whether a cluster's two programs share each product over both's rows and columns (tcgen05's two-CTA
     form, `mosaic_sm100.PAIR`): a pair's tile is twice a program's rows and columns, each program holds its
     rows' accumulators, every stream's step is the pair's block (`Paired`), and one program issues the
-    products. Where not, a cluster's programs share a stream's loads (`cluster`'s multicast), each its own
-    products."""
+    products; where not, its programs share a stream's loads (`cluster`'s multicast), each its own products.
+    """
 
     walks_scoped: bool = False
     """Whether its walks scope their streams apart, each in its own scope (`emit_pipeline`'s slots): a tile
@@ -1625,9 +1592,9 @@ class Transport[Allocated, Opened](abc.ABC):
 
     walks_streamed: bool = False
     """Whether consumers holding their own blocks walk every streamed step together (`walk_own`'s), each
-    masking the steps outside its own: their per-step meets pair, so a sum across them after the walk
-    (`across.summed_across`) meets paired too. Where not, a consumer passes the steps outside its own
-    range (`passed`) and walks its own alone."""
+    masking the steps outside its own, so a sum across them after the walk (`across.summed_across`) meets
+    paired; where not, a consumer passes the steps outside its own range (`passed`) and walks its own alone.
+    """
 
     prefetches_fragments: bool = False
     """Whether its walk takes a step's `prefetch` (`walk`'s): the first fragments of a step's products read
@@ -1660,6 +1627,11 @@ class Transport[Allocated, Opened](abc.ABC):
     """Whether a kernel budgets its threads' registers (`registers`): a GPU's families; a TPU core's does
     not (`mosaic_tpu.VmemRings`: its compiler spills values to VMEM), so a launch on it states no registers
     (`base.TemplateOp.registers` None) and a core runs one program of it (`resources.register_programs`)."""
+
+    atomic_adds: bool = True
+    """Whether `added` updates device memory atomically across parallel programs: a GPU's families; a TPU
+    core has no hardware HBM atomic add (`mosaic_tpu.VmemRings`), so `added` runs blocking read-modify-write
+    copies over a serialized grid."""
 
     @abc.abstractmethod
     def registers(self, consumers: int, programs: int = 1, producer: int | None = None,
@@ -1708,21 +1680,20 @@ class Transport[Allocated, Opened](abc.ABC):
         `joined` roles (`role_schedule`: their warpgroups among its threads, their registers in its model),
         `resident` programs a multiprocessor at once (its plan's, `resources.LaunchPlan.programs`: its compile
         fits its registers to them, `compiler_params`, and its roles raise to their share), with `approx_math`
-        the hardware's approximate exponential and reciprocal (`compiler_params`), named `name` where given
-        (Mosaic names its kernel and its compile reports by it); each of `grid`'s programs a cluster of
-        `cluster` along `CLUSTER` (at most the family's `cluster`); its `cost`, the hardware's work it states
-        to XLA and to Dew's FLOP count (the custom call's `cost_estimate_json`), and `model_flops`, the
-        model's share of it, where its own recomputation is the rest (`checked`); its `reducing_warpgroups`
+        the hardware's approximate exponential and reciprocal, named `name` where given (Mosaic names its
+        kernel and its compile reports by it); each of `grid`'s programs a cluster of `cluster` along
+        `CLUSTER` (at most the family's `cluster`); its `cost`, the hardware's work it states to XLA and to
+        Dew's FLOP count, and `model_flops`, the model's share of it (`checked`); its `reducing_warpgroups`
         (the block's, where its arithmetic may reduce across warps implicitly) each reserving its share of
         reduction scratch (`warpgroup_reduction_scratch`); its first `scalars` operands tables of integers its
-        programs read an element at a time (a grouped schedule's), which a GPU reads from global memory and a
-        TPU from its scalar memory; its `prefetched` views prefetched into L2 before the program's wait for
-        the launch before it, where given (`dependent`); its consumer thread's `registers`, where the launch
-        states them, its register decision recorded on the launch tracing it (`resources.register_model`, its
-        producer lowered to `producer` where the family has one, `roles`, and its residency bounded by the
-        `shared` bytes it stages where stated; `report.Launch.kernels`), which the compile point checks its
-        kernel against; whether its program moves registers between its roles where the launch states it
-        (`moves`; else its model decides, `resources.moves_registers`); its scratch where it `reduces`."""
+        programs read an element at a time (a grouped schedule's), from global memory on a GPU and scalar
+        memory on a TPU; its `prefetched` views prefetched into L2 before the program's wait for the launch
+        before it (`dependent`); its consumer thread's `registers`, where the launch states them, its register
+        decision recorded on the launch tracing it (`resources.register_model`, its producer lowered to
+        `producer` where the family has one, `roles`, and its residency bounded by the `shared` bytes it
+        stages where stated; `report.Launch.kernels`), which the compile point checks its kernel against;
+        whether its program moves registers between its roles (`moves`; else its model decides,
+        `resources.moves_registers`); its scratch where it `reduces`."""
 
     def compiled_with(self, *, approx_math: bool) -> pl.CompilerParams:
         """The compiler parameters its kernels compile with at `approx_math` (`kernel`'s: Mosaic GPU's
@@ -1757,7 +1728,7 @@ class Transport[Allocated, Opened](abc.ABC):
         at its index (`bodies`: a correction warpgroup's, a launch's reducing warps'), `joined` the value its
         launch was sized by (`kernel`), a switch's branches where `exclusive`, a consumer's at a static index
         where `static_consumers`; the consumers' value. A joined role with no body, or a body of no joined
-        role, is refused as it traces (row 9785: a warpgroup launched beside no body hung its hand-offs)."""
+        role, is refused as it traces (row 9785)."""
         bodies = {} if bodies is None else bodies
         named = {role.name for role, _ in joined}
         if named != set(bodies):
@@ -1785,14 +1756,14 @@ class Transport[Allocated, Opened](abc.ABC):
                 copies: dict[str, int] | None = None, gathered: tuple[str, ...] = (),
                 joined: tuple[str, ...] = (), depths: dict[str, int] | None = None) -> Allocated:
         """The scoped allocations of a stream of each `blocks[name]` `(shape, dtype)` in `stages` slots read
-        by `consumers` (`opened` once scoped), each stream `multicast` names one the programs of a cluster
-        share, loaded once between them (`kernel`'s `cluster`), each `swizzles` names staged at its swizzle
-        (`swizzle_for`; inference's own otherwise), each `copies` names a step's tile loaded in that many
-        copies (`Pieces`; one otherwise), each `gathered` names a step's tile whose rows a table gathers (a
-        family that gathers rows alone, `gathers_rows`), and the streams `joined` names one barrier pair
-        between them where a family's producer loads them by TMA a step at a time (`rings.joined`: sm90's);
-        a family loading otherwise (cp.async's, a TPU's DMAs, tcgen05's rings its products release) holds a
-        pair a stream; a stream `depths` names in that many slots instead (sm90's, else `rings.one_depth`)."""
+        by `consumers` (`opened` once scoped): each stream `multicast` names one the programs of a cluster
+        share, loaded once between them (`kernel`'s `cluster`); each `swizzles` names staged at its swizzle
+        (`swizzle_for`; inference's own otherwise); each `copies` names a step's tile loaded in that many
+        copies (`Pieces`; one otherwise); each `gathered` names a step's tile whose rows a table gathers (a
+        family that gathers rows alone, `gathers_rows`); the streams `joined` names one barrier pair between
+        them where a family's producer loads them by TMA a step at a time (`rings.joined`: sm90's), a family
+        loading otherwise a pair a stream; a stream `depths` names in that many slots instead (sm90's, else
+        `rings.one_depth`)."""
 
     @abc.abstractmethod
     def opened(self, allocated: Allocated, views: dict | None = None) -> Opened:
@@ -1815,8 +1786,8 @@ class Transport[Allocated, Opened](abc.ABC):
         partners read; on one whose consumers feed their rings (`ConsumerFed.walk_own`), every streamed step
         over its own feed (`fed`), a step none of its own masked by its step, `counted` turns past the rings'
         first (`after_walk.Decided`'s second pass); on one whose consumers run one pipeline together
-        (`CpAsync.walk_own`), `common` states that every consumer's segments of its walk are the same steps,
-        which keeps a pipeline a segment. Returns `walk`'s value."""
+        (`CpAsync.walk_own`), `common` states that every consumer's segments are the same steps, which keeps a
+        pipeline a segment. Returns `walk`'s value."""
         del views, wg, common
         lo, hi = own
         first = streamed[0] - counted
@@ -1829,10 +1800,10 @@ class Transport[Allocated, Opened](abc.ABC):
             once: Allocated | None = None) -> None:
         """`walk` on a program's roles: the producer's loads of its views into `allocated`'s streams (opened
         here) where the family has one, lowered to `floor` (`roles`), and its consumer's walk of them, fed by
-        the producer or by its own loads (`fed`), its sums held across the walk and then read
-        (`Walk.sums`, `Walk.read`). Its once streams (`Walk.once`) are `once`'s, one deep (`walked_once`):
-        held apart from its rings where the family can (loaded once, acquired before the first step, given
-        back after the last), each step reading them among its slots."""
+        the producer or by its own loads (`fed`), its sums held across the walk and then read (`Walk.sums`,
+        `Walk.read`). Its once streams (`Walk.once`) are `once`'s, one deep (`walked_once`): held apart from
+        its rings where the family can (loaded once, acquired before the first step, given back after the
+        last), each step reading them among its slots."""
         streams, views, held = self.walked_once(allocated, walk.views, once, walk.once)
 
         def consumer(wg):
@@ -1905,36 +1876,34 @@ class Transport[Allocated, Opened](abc.ABC):
                 pingpong: bool = False, chunks: tuple[int, int] | None = None,
                 once: Allocated | None = None, whole: bool = False, exchanged: bool = False) -> None:
         """A persistent kernel's tiles, the grid `tiles` spread over the launch's programs along `axis`, its
-        streams (`streams`, as `scoped` hands them) running on across them: `schedule(index)` gives a tile's
+        streams (as `scoped` hands them) running on across them: `schedule(index)` gives a tile's
         `persistent.Scheduled`, whether it streams anything, its step count, each stream's view (`viewed`: a
-        ref and the block indices of the tile's step `j`, counted from 0), what its consumers are given and
-        the views of its once streams (`Walk.once`'s, held one deep in `once`'s allocations, each tile's
-        loaded once at its turn: a family whose walk loads its own blocks folds them as `run` does,
-        `walked_once`). Each tile of each consumer role is issued, then finished, once for each value of
-        `active`: `issue(index, tile, walk, active=...)` walks the tile by `walk(step, start, shapes, *,
-        initial=None)` (a `persistent.PersistentWalk`), as `walk` does, `step` its one step function or its
-        segments `(step, lo, hi)` counted from the tile's first step, a step's index the tile's own (where not
-        active it takes none, its accumulators as they start), and returns the accumulators the walk returns
-        (a `Walk`'s whole plan, its prologue, once streams and read among it: `Walk.persisted`);
-        `finish(index, tile, accs, store, active=...)` stores them by `store(output, value, ref, place)`, a
-        consumer's `value` of output `output` (`outputs`' `(shape, dtype)`) to `ref` at `place`, `store_rows`'
-        `(row_start, first, stored, column, most)` and, where the stored rows come in whole multiples,
-        `least`. A family whose products a role of their own issues runs `issue` in that role and `finish` in
-        its consumers'; a register family runs both in each consumer. The family owns the loads, the step
-        counter across tiles, the streams' drain, the outputs' staging and the stores' completion. A cluster's
-        programs run the same tiles: where a stream is multicast (`streams`), `schedule` gives each of them
-        the same `active`, `steps` and view of it. `walk`'s `in_flight` and `unrolled` are its consumers'
-        walks'. `accumulators` are the shapes of the fp32 accumulators a tile's walk issues into, which a
-        family holding them outside its consumers' registers allocates (tcgen05's tensor memory, read out by
-        `Issuer.chunks`); a register family's walk carries its own. Its producer lowers to `producer`
-        registers a thread (`roles`' floor, `resources.producer_floor` where None), the floor its launch plans
-        with; a family without a producer role takes none. With `pingpong`, on a family that takes it
-        (`takes_pingpong`), its two consumers take alternate tiles whole, their products in turn
-        (`persistent.consumed`'s `turns`), each consumer's tile its own share
-        (`gemm.tiling.Tiles.pingpong`). `whole` states, as the launch's tiling decides it, that every store
-        `finish` makes is a whole tile from its window's first row (`first` 0, `stored` its rows): none shifts
-        its window back from the output's end, so a family that would read such a window back before a store
-        stages each output once (`output_staging`'s `whole`)."""
+        ref and the block indices of the tile's step `j`, from 0), what its consumers are given and its once
+        streams' views (`Walk.once`'s, held one deep in `once`'s allocations, each tile's loaded once at its
+        turn; a family whose walk loads its own blocks folds them as `run` does, `walked_once`). Each tile of
+        each consumer role is issued, then finished, once for each value of `active`: `issue(index, tile,
+        walk, active=...)` walks it by `walk(step, start, shapes, *, initial=None)` (a
+        `persistent.PersistentWalk`, as `walk` does: `step` its one step function or its segments `(step, lo,
+        hi)` from the tile's first step, a step's index the tile's own; where not active it takes none, its
+        accumulators as they start) and returns the accumulators the walk returns (a `Walk`'s whole plan:
+        `Walk.persisted`); `finish(index, tile, accs, store, active=...)` stores them by `store(output, value,
+        ref, place)`, a consumer's `value` of output `output` (`outputs`' `(shape, dtype)`) to `ref` at
+        `place`, `store_rows`' `(row_start, first, stored, column, most)` and, where the stored rows come in
+        whole multiples, `least`. A family whose products a role of their own issues runs `issue` there and
+        `finish` in its consumers; a register family runs both in each consumer. The family owns the loads,
+        the step counter across tiles, the streams' drain, the outputs' staging and the stores' completion. A
+        cluster's programs run the same tiles, `schedule` giving each the same `active`, `steps` and view of a
+        multicast stream. `walk`'s `in_flight` and `unrolled` are its consumers'. `accumulators` are the
+        shapes of the fp32 accumulators a tile's walk issues into, which a family holding them outside its
+        consumers' registers allocates (tcgen05's tensor memory, read out by `Issuer.chunks`); a register
+        family's walk carries its own. Its producer lowers to `producer` registers a thread (`roles`' floor,
+        `resources.producer_floor` where None), the floor its launch plans with; a family without a producer
+        role takes none. With `pingpong`, on a family that takes it (`takes_pingpong`), its two consumers take
+        alternate tiles whole, their products in turn (`persistent.consumed`'s `turns`), each consumer's tile
+        its own share (`gemm.tiling.Tiles.pingpong`). `whole` states, as the launch's tiling decides it, that
+        every store `finish` makes is a whole tile from its window's first row (`first` 0, `stored` its rows):
+        none shifts its window back from the output's end, so a family that would read such a window back
+        before a store stages each output once (`output_staging`'s `whole`)."""
 
     @abc.abstractmethod
     def walk[C](self, streams, segments, start: C, shapes: tuple, interpret: bool, *,
@@ -2053,13 +2022,12 @@ class Transport[Allocated, Opened](abc.ABC):
 
     def persist_scratch(self, consumers: int, rewrites: tuple[int, ...] = (), *,
                         pingpong: bool = False, exchanged: bool = False) -> tuple[tuple, int]:
-        """What `persist` scopes in shared memory besides its outputs' staging, which a template's
-        allocations count (`resources.Scope`): its barriers (with `rewrites`, each rewritten ring's slots'
-        publish barriers, by its slot count: `persist`'s `prepared`; with `pingpong`, its consumers' turns,
-        named as a GPU's launch allocates them, `turn_barriers`'), and its address words
-        (`resources.Scope.addresses`); none else where its accumulators live in registers, nor where its
-        partials move as its threads' loads and stores (`exchanged`: `RingFamily`'s bulk exchange scopes its
-        barriers)."""
+        """What `persist` scopes in shared memory besides its outputs' staging, which a template's allocations
+        count (`resources.Scope`): its barriers (with `rewrites`, each rewritten ring's slots' publish
+        barriers, by its slot count: `persist`'s `prepared`; with `pingpong`, its consumers' turns,
+        `turn_barriers`') and its address words (`resources.Scope.addresses`); none else where its
+        accumulators live in registers, nor where its partials move as its threads' loads and stores
+        (`exchanged`: `RingFamily`'s bulk exchange scopes its barriers)."""
         del rewrites, exchanged
         self.pingponged(pingpong)
         return ((self.turn_barriers(consumers, named=True),) if pingpong else ()), 0
@@ -2084,12 +2052,12 @@ class Transport[Allocated, Opened](abc.ABC):
     @abc.abstractmethod
     def stored(self, parts, views, *, smem, wait: bool = True) -> None:
         """Each of `parts` (a register array or `StagedWriter`) written whole to its view of `views`, through
-        `smem` where the family stores so. Unless `wait`, the last copy out of `smem` stays in flight as one
+        `smem` where the family stores so. Unless `wait`, the last copy out of `smem` stays in flight as the
         next work overlaps it, and the caller owns `smem`'s reuse: it waits (`store_wait`) before writing
-        `smem` again, an earlier deferred store's or an add's (`added`) reads of it included, so stores
-        into other tiles stay in flight past the call (`store_wait(stores - 1)` keeps one a tile). A call
-        of several parts still waits for each part's reads before writing the next, every earlier store
-        group with it."""
+        `smem` again, an earlier deferred store's or an add's (`added`) reads of it included, so stores into
+        other tiles stay in flight past the call (`store_wait(stores - 1)` keeps one a tile). A call of
+        several parts still waits for each part's reads, every earlier store group with it, before writing the
+        next."""
 
     def store_wait(self, pending: int) -> None:
         """Waits until at most `pending` of this thread's deferred stores (`stored(wait=False)`) still read
@@ -2117,7 +2085,7 @@ class Transport[Allocated, Opened](abc.ABC):
         interpreted, a read and a write of the view, atomic against other programs' alone (the interpreter
         runs a program's roles at once and a grid's programs in turn). `smem` (`added_staging`'s) is written
         once at most `pending` of the program's earlier adds may still be reading theirs (each through a
-        buffer of its own: a caller's slots of a stage in turn), 0 its own add's last."""
+        buffer of its own), 0 its own add's last."""
 
     def added_staging(self, shape: tuple[int, ...]):
         """A scoped fp32 staging of `shape` for `added`'s adds into global memory: the family's own."""
@@ -2140,43 +2108,37 @@ class Turns(NamedTuple):
     """Two consumers' turns on the tensor cores (FlashAttention 3's warp-scheduler barriers, CUTLASS's
     ping-pong), at `barriers` (`Family.turn_barriers`'): consumer `consumer` takes its turn at its own
     barrier, which its arrival and its partner's open (`take`), before it issues its products, and opens its
-    partner's after issuing them (`give`), so the two issue in turn and each one's softmax or epilogue runs
-    under the other's products; a turn it passes takes and gives alike (`passed`). Consumer 1 opens consumer
-    0's first turn (`start`), and the consumer whose turn is next takes it once more past the last (`end`:
-    consumer 0 where the turns came in pairs), so no barrier ends with an arrival pending. `named`: the
-    barriers named hardware ones (a turn one BAR.SYNC, a hand-off one BAR.ARRIVE), where shared ones take a
-    phase load, a fence, an atomic arrival and a polling loop each; else shared ones (`meeting`'s, an
-    interpreted launch's)."""
+    partner's after (`give`), so the two issue in turn and each one's softmax or epilogue runs under the
+    other's products; a turn it passes takes and gives alike (`passed`). Consumer 1 opens consumer 0's first
+    turn (`start`), and the consumer whose turn is next takes it once more past the last (`end`: consumer 0
+    where the turns came in pairs), so no barrier ends with an arrival pending. `named`: the barriers named
+    hardware ones (a turn one BAR.SYNC, a hand-off one BAR.ARRIVE), where shared ones take a phase load, a
+    fence, an atomic arrival and a polling loop each; else shared ones (`meeting`'s, an interpreted launch's).
+    """
 
     family: "Family"
     barriers: Any
     consumer: jax.Array | int
     named: bool
 
-    def _taken(self, at) -> None:
+    def _met(self, at, *, wait: bool = True) -> None:
         if self.named:
-            plgpu.barrier_arrive_and_wait(self.barriers.at[at])
+            (plgpu.barrier_arrive_and_wait if wait else plgpu.barrier_arrive)(self.barriers.at[at])
         else:
-            self.family.turn(self.barriers.at[at], 2)
-
-    def _given(self, at) -> None:
-        if self.named:
-            plgpu.barrier_arrive(self.barriers.at[at])
-        else:
-            self.family.turn(self.barriers.at[at], 2, wait=False)
+            self.family.turn(self.barriers.at[at], 2, wait=wait)
 
     def take(self) -> None:
-        self._taken(self.consumer)
+        self._met(self.consumer)
 
     def give(self) -> None:
-        self._given(1 - self.consumer)
+        self._met(1 - self.consumer, wait=False)
 
     def passed(self) -> None:
         self.take()
         self.give()
 
     def start(self) -> None:
-        pl.when(self.consumer == 1)(lambda: self._given(0))
+        pl.when(self.consumer == 1)(lambda: self._met(0, wait=False))
 
     def end(self, next_consumer: jax.Array | int = 0) -> None:
         pl.when(self.consumer == next_consumer)(self.take)
@@ -2188,11 +2150,11 @@ class Family[Allocated, Opened, Accumulator](Issuer[Accumulator], Transport[Allo
     instruction, layout or barrier of its own. A policy is a family whose issuer half the issuer composed with
     it gives, its walks reading that issuer's home (`ring_family.RingFamily`, `ConsumerFed`,
     `mosaic_sm80.CpAsync`); a bundle composes the two (`mosaic_sm90.Wgmma`: `WgmmaIssuer` on a
-    `ring_family.RingFamily`). It holds what both halves read: its name, its compute roles (`consumers`), a
-    register step, its shared memory, its tiles' column unit and depths, a register value's way to a product
-    (`staged`) and the programs a multiprocessor holds (`programs`). Generic in its streams' allocations
-    (`Allocated`, `streams`'), its opened streams (`Opened`, `opened`'s) and the accumulator its products
-    issue into in place (`Accumulator`: a warpgroup accumulator ref, or a register array)."""
+    `ring_family.RingFamily`). It holds what both halves read: its name, compute roles (`consumers`), register
+    step, shared memory, tiles' column unit and depths, a register value's way to a product (`staged`) and the
+    programs a multiprocessor holds (`programs`). Generic in its streams' allocations (`Allocated`,
+    `streams`'), its opened streams (`Opened`, `opened`'s) and the accumulator its products issue into in
+    place (`Accumulator`: a warpgroup accumulator ref, or a register array)."""
 
     name: str
 
@@ -2301,9 +2263,7 @@ class Family[Allocated, Opened, Accumulator](Issuer[Accumulator], Transport[Allo
                              "(`converts`)")
         if interpret:
             value = _decoded_codes(codes[...], codes.dtype)
-            if row_scale is not None:
-                value = value * row_scale[:, None]
-            into[...] = value.astype(into.dtype)
+            into[...] = (value if row_scale is None else value * row_scale[:, None]).astype(into.dtype)
             return into
         # Accumulator layout (`as_row`, no 8-bit ldmatrix). Chunk by the 8-bit swizzle width via
         # `column_spans` so staged widths past 256 (e.g. 320, 448) never overrun `pl.ds` (rows 5449, 10140).
@@ -2313,8 +2273,7 @@ class Family[Allocated, Opened, Accumulator](Issuer[Accumulator], Transport[Allo
             span = pl.ds(first, count)
             loaded = plgpu.load(codes.at[:, span], layout=self.layout, optimized=False)
             value = _decoded_codes(loaded, codes.dtype)
-            if scale is not None:
-                value = value * scale
+            value = value if scale is None else value * scale
             plgpu.store(into.at[:, span], value.astype(into.dtype), optimized=False)
         self.published()
         return into
@@ -2342,15 +2301,14 @@ class Family[Allocated, Opened, Accumulator](Issuer[Accumulator], Transport[Allo
         have scheduled (row 4732). `combine(running, partial)` is the algebra's merge of two partials of one
         tile (a sum's addition by default; a split walk's softmax merge, a scan's composition), separable over
         the widest leaf's columns, which the work's declaration supplies. `summed` may be a pytree (a merge's
-        partial of several leaves): `partials` is then a ref a leaf, in its structure. Interpreted (`ready`
+        partial of several leaves), `partials` then a ref a leaf, in its structure. Interpreted (`ready`
         None), the tile's first program combines, which the interpreter walks after every other
         (`tail.ordered`). `partials` and `firsts` are a workspace, a slot written only where programs share a
-        tile (none where one program walks it), in a launch's declared output whose other slots its segments
-        zero (`gemm.mosaic_gpu._workspace`, `tail.clear`).
-        `slot`, where given, is the tile's own slot of `firsts` (a balanced tail's, `tail.Tail.segment`: a
-        slot a tail tile, not a program), which its first program writes and its combiner reads; the first
-        program's index elsewhere. `exchange`, a consumer's buffers its family moves a partial through in bulk
-        (`moved_partials`), the same handoff."""
+        tile, in a launch's declared output whose other slots its segments zero (`gemm.mosaic_gpu._workspace`,
+        `tail.clear`). `slot`, where given, is the tile's own slot of `firsts` (a balanced tail's,
+        `tail.Tail.segment`: a slot a tail tile, not a program), which its first program writes and its
+        combiner reads; the first program's index elsewhere. `exchange`, a consumer's buffers its family moves
+        a partial through in bulk (`moved_partials`), the same handoff."""
         opening = partials if firsts is None else firsts
         opened = first if slot is None else slot
 
@@ -2412,26 +2370,18 @@ class Family[Allocated, Opened, Accumulator](Issuer[Accumulator], Transport[Allo
             left, merged = left_whole, (lambda: combined(read(opening, opened)))
         # A tile one program walks it stores alone; a shared tile's programs hand their partials over.
         pl.when(gathered - first == 1)(lambda: store(summed))
-        if ready is None:
-            # Interpreted, a shared tile's first program walked last (`tail.ordered`): its own partial left in
-            # its slot, then every partial merged.
-            shared = gathered - first > 1
-            pl.when(shared & (program != first))(lambda: left(partials, program))
-
-            @pl.when(shared & (program == first))
-            def _():
-                left(opening, opened)
-                merged()
-            return
 
         @pl.when(gathered - first > 1)
         def _():
             pl.when(program != first)(lambda: left(partials, program))
             pl.when(program == first)(lambda: left(opening, opened))
-            last = across.arrived(ready.at[gathered - 1], gathered - first)
-            # The first program's partial read back from its slot by any last arriver: selected against its
-            # own value, both stayed live through the merge (past the register limit at a 128 x 256 dW tile).
-            pl.when(last == 1)(merged)
+            # Interpreted, a shared tile's first program walked last (`tail.ordered`) and merges every partial
+            # after its own; else the last to arrive merges, the first program's partial read back from its
+            # slot by any last arriver: selected against its own value, both stayed live through the merge
+            # (past the register limit at a 128 x 256 dW tile).
+            last = (program == first) if ready is None else across.arrived(ready.at[gathered - 1],
+                                                                         gathered - first) == 1
+            pl.when(last)(merged)
 
     def moved_partials(self, summed, partials, opening, opened, first, gathered, store, combine, *,
                        interpret: bool, exchange) -> tuple[Callable, Callable] | None:

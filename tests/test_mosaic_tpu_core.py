@@ -148,3 +148,81 @@ def test_the_gemms_kernel_bodies_run_on_a_tpu_core(case):
         jax.jit(call).trace(*abstract).lower(lowering_platforms=("tpu",))
 
 
+def test_tpu_prices_device_rereads_at_memory_rate():
+    """A TPU has no L2 cache: `cost.rates` prices `Work.l2_bytes` rereads at `target.memory_rate`."""
+    from dew.nn.kernels import targets
+    from dew.nn.kernels.templates import cost
+
+    for name in ("v5e", "v6e"):
+        target = targets.TARGETS[name]
+        assert target.memory_rate is not None
+        reread = cost.units(cost.Work(l2_bytes=1 << 20), cost.rates(target, device=True))[0].device
+        compulsory = cost.units(cost.Work(device_bytes=1 << 20), cost.rates(target, device=True))[0].device
+        assert reread == compulsory > 0.0, (name, reread, compulsory)
+
+
+def test_a_tpu_walk_counts_hbm_rereads_and_holds_accumulators():
+    """`emission` counts guaranteed `tpu.dma_wait_p` HBM reads into `Work.l2_bytes` across `VmemRings.walk`
+    both plain (`held=False`) and with scoped VMEM `held=` refs (`held=True`), keeping exact interpreted sums
+    over empty/single/multi-step walks; `VmemRings.atomic_adds` is False."""
+    from dew.nn.kernels import targets
+    from dew.nn.kernels.templates import cost, emission, mosaic_sm90, mosaic_tpu, swizzling
+
+    family = mosaic_tpu.MXU
+    steps, rows, cols, programs = 4, 128, 128, 8
+    x = np.arange(steps * rows * cols, dtype=np.float32).reshape(steps * rows, cols).astype(jnp.bfloat16)
+
+    def make_launch(*, held: bool, dynamic: bool, interpret: bool):
+        def entry(x_hbm, limit_hbm, out_hbm):
+            def body(out_smem, *, streams):
+                prog = family.program_index("programs")
+                views = {"x": (x_hbm, lambda step: (step, 0))}
+                opened = family.opened(streams, views)
+                hi = family.scalar_of(limit_hbm) if dynamic else steps
+
+                def step(index, slots, carry, accs):
+                    del index
+                    tile = family.tile_of(slots["x"]).astype(jnp.float32)
+                    return carry, (accs[0] + tile,)
+
+                if held:
+                    _, (acc,) = swizzling.run_scoped(
+                        lambda home: family.walk(opened, ((step, 0, hi),), (), ((rows, cols),),
+                                                 interpret, held=(home,)),
+                        family.staged_memory((rows, cols), jnp.float32))
+                else:
+                    _, (acc,) = family.walk(opened, ((step, 0, hi),), (), ((rows, cols),), interpret)
+                family.stored((acc,), (out_hbm.at[prog],), smem=out_smem)
+
+            family.program_scoped(body, family.staged_memory((rows, cols), jnp.float32),
+                                  streams=family.streams({"x": ((rows, cols), jnp.bfloat16)}, 2, 1))
+
+        return family.kernel(
+            entry, out_type=jax.ShapeDtypeStruct((programs, rows, cols), jnp.float32),
+            grid=(programs,), grid_names=("programs",), consumers=1, interpret=interpret,
+            cost=cost.Stated(programs * steps), name="tpu_walk_reads")
+
+    x_s = jax.ShapeDtypeStruct(x.shape, x.dtype)
+    lim_s = jax.ShapeDtypeStruct((1,), jnp.int32)
+    v5e = targets.TARGETS["v5e"]
+    assert v5e.memory_rate is not None
+    for held in (False, True):
+        for dynamic in (False, True):
+            # When `dynamic`, every program also reads the 4-byte `limit_hbm` scalar via `scalar_of`.
+            expected_rereads = (programs - 1) * (steps * rows * cols * 2 + (4 if dynamic else 0))
+            with on_a_v5e():
+                traced = jax.make_jaxpr(make_launch(held=held, dynamic=dynamic, interpret=False))(x_s, lim_s)
+                ((_, launched),) = emission.launched_kernels(traced.jaxpr)
+                assert launched.work.l2_bytes == float(expected_rereads), (held, dynamic, launched.work)
+                sec = cost.launch_seconds(launched.work, programs, v5e)
+                assert sec >= (programs * steps * rows * cols * 2) / v5e.memory_rate, (held, dynamic, sec)
+        for count in (0, 1, steps):
+            limit = np.asarray([count], np.int32)
+            with on_the_host():
+                got = jax.jit(make_launch(held=held, dynamic=True, interpret=True))(x, limit)
+            expected = np.broadcast_to(
+                np.asarray(x.reshape(steps, rows, cols)[:count], np.float32).sum(axis=0),
+                (programs, rows, cols))
+            np.testing.assert_array_equal(np.asarray(got), expected)
+
+    assert not mosaic_tpu.MXU.atomic_adds and mosaic_sm90.WGMMA.atomic_adds

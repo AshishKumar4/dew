@@ -735,10 +735,10 @@ def _reduced(mnemonic: str, places: np.ndarray | None, running: np.ndarray, issu
     (a lane's place up to a term every lane holds alike, which the count takes as a whole number of sectors:
     a buffer's base, a tile's origin at whole rows), by its width a lane (`Work.global_reductions` where a
     lane reduces a 32-bit word or less, a scalar's or a packed pair's, those of sectors its lanes fill in
-    part `Work.partial_reductions` too; `Work.pair_reductions` two words, `.v2`; `Work.quad_reductions`
-    four or more, `.v4`); its lanes' bytes once, an `atom`'s returned too (`Work.device_bytes`); and its
-    issue slots, which no unit's rate prices (`Work.control`). Raises `Uncounted` where no lane's place
-    is read (a register the block sets): its requests are the places'
+    part `Work.partial_reductions` too, whole `Work.whole_reductions`; `Work.pair_reductions` two words,
+    `.v2`; `Work.quad_reductions` four or more, `.v4`); its lanes' bytes once, an `atom`'s returned too
+    (`Work.device_bytes`); and its issue slots, which no unit's rate prices (`Work.control`). Raises
+    `Uncounted` where no lane's place is read (a register the block sets): its requests are the places'
     alone. M-NA-66r-gh200's scalar adds of a wgmma accumulator's layout, two lanes' adjacent columns half a
     sector each, made 2.23G sectors of requests for its 35.7 GB, eight a warp's instruction, as this counts
     them, and M-NA-68p-gh200's `.v2.f32` adds eight a warp's instruction, whole sectors (row 14289)."""
@@ -760,13 +760,14 @@ def _reduced(mnemonic: str, places: np.ndarray | None, running: np.ndarray, issu
     moved = width * float(running.sum()) * (2 if mnemonic.startswith("atom.") else 1)
     if width <= 4:
         # A word or less a lane lies in one sector: its requests, and of them the sectors its distinct words
-        # fill in part (`Work.partial_reductions`), the most of each any displacement makes (`cost.most`'s
-        # envelope, a bound).
+        # fill in part (`Work.partial_reductions`) and whole, the most of each any displacement makes
+        # (`cost.most`'s envelope, a bound).
         words = [np.unique(starts) for starts in held if starts.size]
         counts = [_filled(words, shift, width) for shift in shifts]
-        requests, partial = max(total for total, _ in counts), max(part for _, part in counts)
-        return Work(device_bytes=moved, control=issued, global_reductions=float(requests),
-                    partial_reductions=float(partial))
+        return Work(device_bytes=moved, control=issued,
+                    global_reductions=float(max(total for total, _ in counts)),
+                    partial_reductions=float(max(part for _, part in counts)),
+                    whole_reductions=float(max(total - part for total, part in counts)))
     requests = max(sum(len(np.union1d((starts + shift) // SECTOR, (starts + shift + width - 1) // SECTOR))
                        for starts in held if starts.size)
                    for shift in shifts)
