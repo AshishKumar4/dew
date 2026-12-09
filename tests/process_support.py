@@ -1,8 +1,10 @@
 """CPU worker sessions, pool reports, process-group cleanup and the local HTTP server a pool reads."""
 
 import argparse
+import atexit
 import contextlib
 import http.server
+import io
 import json
 import os
 import re
@@ -13,11 +15,12 @@ import sys
 import tempfile
 import threading
 import time
+import warnings
 import weakref
 from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 from types import TracebackType
-from typing import NamedTuple
+from typing import IO, NamedTuple
 
 import pytest
 from lane_environment import MESH_DEVICES, without_deterministic_ops
@@ -219,9 +222,12 @@ def device_flags(devices: int, flags: str | None = None) -> str:
 
 
 def worker_env(devices: int) -> dict[str, str]:
-    """This checkout's source, `devices` CPU devices (`device_flags`) and faulthandler in each worker."""
+    """This checkout's source, `devices` CPU devices (`device_flags`) and faulthandler in each worker, a
+    pool's program compiled once, by its first process, for every process of the pool (JAX's
+    `jax_share_binary_between_hosts`, which the persistent compilation cache the suite keeps carries)."""
     return {**os.environ, "JAX_PLATFORMS": "cpu", "PYTHONPATH": str(REPO_ROOT / "src"),
-            "PYTHONFAULTHANDLER": "1", "XLA_FLAGS": device_flags(devices)}
+            "PYTHONFAULTHANDLER": "1", "XLA_FLAGS": device_flags(devices),
+            "JAX_SHARE_BINARY_BETWEEN_HOSTS": "true"}
 
 
 class Drained:
@@ -231,7 +237,7 @@ class Drained:
     a pipe's 64 KiB blocked mid-write, and its peers waiting on it for ever (row 5434: a rank's 142 KB of
     XLA warnings, its peer in a collective it never reached)."""
 
-    def __init__(self, process: subprocess.Popen[str], sink: Callable[[str], None] | None = None):
+    def __init__(self, process: "Worker", sink: Callable[[str], None] | None = None):
         self.lines: list[str] = []
         self.closed = False
         """Whether its output has closed: every process holding it has ended."""
@@ -241,7 +247,7 @@ class Drained:
         self._reader = threading.Thread(target=self._read, args=(process, sink), daemon=True)
         self._reader.start()
 
-    def _read(self, process: subprocess.Popen[str], sink: Callable[[str], None] | None) -> None:
+    def _read(self, process: "Worker", sink: Callable[[str], None] | None) -> None:
         try:
             for line in process.stdout or ():
                 with self._written:
@@ -274,7 +280,7 @@ class Drained:
             return "".join(self.lines)
 
 
-_DRAINED: "weakref.WeakKeyDictionary[subprocess.Popen[str], Drained]" = weakref.WeakKeyDictionary()
+_DRAINED: "weakref.WeakKeyDictionary[Worker, Drained]" = weakref.WeakKeyDictionary()
 
 
 def owned(command: Sequence[str], environment: Mapping[str, str],
@@ -282,22 +288,279 @@ def owned(command: Sequence[str], environment: Mapping[str, str],
     """`command` from the checkout under `environment`, its merged output read as it comes (`drained`), as a
     group its owner holds (tools/armada/child_groups.py's `start`): its lifeline kills it as its owner dies,
     however it dies."""
-    environment = dict(environment)
-    if (root := environment.get("DEW_TEST_COLD_ROOT")) and not environment.get("JAX_COMPILATION_CACHE_DIR"):
-        # Parent pytest owns the lifetime of this root, including a child that has to be killed.
-        environment["JAX_COMPILATION_CACHE_DIR"] = tempfile.mkdtemp(dir=root, prefix="worker-")
-    process = groups.start(command, cwd=REPO_ROOT, env=environment, stdout=subprocess.PIPE,
+    process = groups.start(command, cwd=REPO_ROOT, env=cold(environment), stdout=subprocess.PIPE,
                            stderr=subprocess.STDOUT, text=True)
     _DRAINED[process] = Drained(process, sink)
     return process
 
 
-def drained(process: subprocess.Popen[str]) -> Drained:
+def cold(environment: Mapping[str, str]) -> dict[str, str]:
+    """`environment`, under a cold yardstick (`DEW_TEST_COLD_ROOT`) with a compilation cache directory of its
+    own where it names none: a worker's, which compiles cold, as each interpreter does."""
+    environment = dict(environment)
+    if (root := environment.get("DEW_TEST_COLD_ROOT")) and not environment.get("JAX_COMPILATION_CACHE_DIR"):
+        # Parent pytest owns the lifetime of this root, including a child that has to be killed.
+        environment["JAX_COMPILATION_CACHE_DIR"] = tempfile.mkdtemp(dir=root, prefix="worker-")
+    return environment
+
+
+FORK_SERVER = Path(__file__).with_name("fork_server.py")
+"""The interpreter a worker is forked from (`ForkServer`)."""
+PRELOADED = ("jax", "numpy", "dew.training.trainer")
+"""What a fork server imports before it forks a worker: what each worker of the suite's pools imports before
+its first computation, 5.7 CPU-s of each one's start on the CPU lane."""
+REAPPLIED = frozenset({"JAX_COMPILATION_CACHE_DIR", "TZ", "NO_PROXY", "no_proxy", "DEW_PROCESS_ID",
+                       "DEW_PROCESS_COUNT", "JAX_COORDINATOR_ADDRESS"})
+"""The variables a forked worker's environment may hold apart from its server's: JAX's compilation cache and
+the time zone, which the worker reads again as it starts (fork_server.py's `became`), and the rest, which are
+read where they are used (a proxy as a request opens, a pool's place as the process joins it). A worker whose
+environment differs from a server's in any other variable is forked from a server of its own
+environment's."""
+SERVERS = 6
+"""The fork servers kept at most: each holds what it imported, which every worker it forks shares."""
+READY_SECONDS = 300.0
+"""How long a fork server may take to import `PRELOADED`."""
+
+
+class ForkRefused(UserWarning):
+    """Workers of an environment start as fresh interpreters, their fork server refused (`forked`)."""
+
+
+class Forked:
+    """A worker a fork server forked for this process (`forked`), read as `subprocess.Popen` reads one: its
+    pid, command line (`args`), merged output (`stdout`) and exit (`poll`, `wait`, `returncode`, -N for
+    death by signal N). Its parent is its server, which keeps it unreaped, its pid and its group's id its
+    own, until `poll` or `wait` reads its exit; its group is a session of its own with a lifeline
+    (`dew._cleanup.adopt`), as an owned process's (`owned`)."""
+
+    def __init__(self, server: "ForkServer", pid: int, args: list[str], stdout: IO[str]):
+        self.pid, self.args, self.stdout = pid, args, stdout
+        self.returncode: int | None = None
+        self._server = server
+
+    def poll(self) -> int | None:
+        """Its exit code once it has ended, reaped then; None while it runs."""
+        if self.returncode is None:
+            code = self._server.exit_of(self.pid, 0.0)
+            if code is not None:
+                self._server.reap(self.pid)
+                self.returncode = code
+        return self.returncode
+
+    def wait(self, timeout: float | None = None) -> int:
+        """Its exit code once it ends, within `timeout` seconds where given (`subprocess.TimeoutExpired`)."""
+        if self.returncode is None and self._server.exit_of(self.pid, timeout) is None:
+            raise subprocess.TimeoutExpired(self.args, timeout or 0.0)
+        code = self.poll()
+        assert code is not None
+        return code
+
+
+type Worker = subprocess.Popen[str] | Forked
+"""A worker of the suite's: an owned process (`owned`) or a forked one (`forked`)."""
+
+
+class ForkServer:
+    """An interpreter that has imported `PRELOADED` in `environment`, which forks the workers asked of it, one
+    running at a time (tests/fork_server.py): each starts without importing them again. Workers that run at
+    once come from servers of their own and so hold hash seeds of their own, as a pool's processes do; one
+    server's workers in turn share its seed. It is an owned group, its lifeline killing it as this process
+    ends, its workers dying with it."""
+
+    def __init__(self, environment: Mapping[str, str]):
+        self.environment = dict(environment)
+        ours, theirs = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
+        try:
+            self.process = groups.start([sys.executable, str(FORK_SERVER), str(theirs.fileno()), *PRELOADED],
+                                        cwd=REPO_ROOT, env=self.environment, stdout=subprocess.PIPE,
+                                        stderr=subprocess.STDOUT, text=True, pass_fds=(theirs.fileno(),))
+        finally:
+            theirs.close()
+        _DRAINED[self.process] = Drained(self.process)
+        self._channel = ours
+        self._heard = threading.Condition()
+        self._asking = threading.Lock()
+        self.ready: dict | None = None
+        """What the server said once it imported `PRELOADED`: whether it forks, why not where it refused."""
+        self.gone = False
+        """Whether its channel has closed: the server ended."""
+        self.live: set[int] = set()
+        """The workers it forked that are not yet reaped."""
+        self.claimed = False
+        """Whether a fork is being asked of it (`forked`)."""
+        self.used = time.monotonic()
+        self._started: list[int] = []
+        self._exits: dict[int, int] = {}
+        self._reaped: set[int] = set()
+        threading.Thread(target=self._listen, daemon=True).start()
+
+    def _listen(self) -> None:
+        """Read what the server says until its channel closes; the workers it left running then are dead
+        (their parent-death signal)."""
+        while message := self._heard_from():
+            said = json.loads(message)
+            with self._heard:
+                if "ready" in said:
+                    self.ready = said
+                elif "started" in said:
+                    self._started.append(said["started"])
+                    self.live.add(said["started"])
+                elif "exited" in said:
+                    self._exits[said["exited"]] = said["code"]
+                elif "reaped" in said:
+                    self._reaped.add(said["reaped"])
+                self._heard.notify_all()
+        with self._heard:
+            self.gone = True
+            for pid in self.live:
+                self._exits.setdefault(pid, -signal.SIGKILL)
+            self._heard.notify_all()
+
+    def _heard_from(self) -> bytes:
+        """The server's next message; none once its channel has closed, or failed, as the server ends."""
+        with contextlib.suppress(OSError):
+            return self._channel.recv(1 << 16)
+        return b""
+
+    @property
+    def usable(self) -> bool:
+        """Whether it forks, or may once it has imported: neither refused nor gone."""
+        return not self.gone and (self.ready is None or bool(self.ready["ready"]))
+
+    def fork(self, command: Sequence[str], environment: Mapping[str, str]) -> Forked | None:
+        """`command` (an interpreter and the script it runs, with its arguments) forked in `environment`, its
+        output merged on one pipe, released once its lifeline watches it; None where the server refused."""
+        with self._heard:
+            self._heard.wait_for(lambda: self.ready is not None or self.gone, READY_SECONDS)
+            if self.ready is None or not self.ready["ready"]:
+                return None
+        output, written = os.pipe()
+        held, release = os.pipe()
+        try:
+            with self._asking:
+                request = {"argv": list(command[1:]), "env": dict(environment), "cwd": str(REPO_ROOT)}
+                socket.send_fds(self._channel, [json.dumps(request).encode()], [written, held])
+                with self._heard:
+                    self._heard.wait_for(lambda: bool(self._started) or self.gone)
+                    if not self._started:
+                        raise OSError("the fork server ended before it forked the worker")
+                    pid = self._started.pop(0)
+        except BaseException:
+            os.close(output)
+            os.close(release)
+            raise
+        finally:
+            os.close(written)
+            os.close(held)
+        # Read as Popen's text mode reads a pipe: buffered, decoded in the locale's encoding.
+        process = Forked(self, pid, list(command), io.TextIOWrapper(io.BufferedReader(io.FileIO(output))))
+        try:
+            _DRAINED[process] = Drained(process)
+            # The lifeline table `start` and `stop` keep: the module child_groups loaded by its path, under
+            # the name `dew._cleanup`, as the server started (tools/armada/child_groups.py's `_cleanup`).
+            sys.modules["dew._cleanup"].adopt(pid)
+        except BaseException:
+            os.close(release)  # unreleased, it exits
+            process.wait()
+            raise
+        # A worker that ended before its release (its server's parent-death check) is handed on ended.
+        with contextlib.suppress(BrokenPipeError):
+            os.write(release, b"1")
+        os.close(release)
+        return process
+
+    def exit_of(self, pid: int, timeout: float | None) -> int | None:
+        """Worker `pid`'s exit code once it ends, within `timeout` seconds; None while it runs."""
+        with self._heard:
+            self._heard.wait_for(lambda: pid in self._exits, timeout)
+            return self._exits.get(pid)
+
+    def reap(self, pid: int) -> None:
+        """Have the server reap worker `pid`, which has ended, freeing its pid: once."""
+        with self._asking:
+            if pid not in self.live:
+                return
+            with contextlib.suppress(OSError):  # a server gone reaps nothing: its workers' new parent does
+                self._channel.send(json.dumps({"reap": pid}).encode())
+                with self._heard:
+                    self._heard.wait_for(lambda: pid in self._reaped or self.gone)
+            # Its records go with it: its pid is free for the server's next child.
+            with self._heard:
+                self.live.discard(pid)
+                self._exits.pop(pid, None)
+                self._reaped.discard(pid)
+            self.used = time.monotonic()
+
+    def close(self) -> None:
+        """End the server: its channel shut, which it ends at, then its group stopped."""
+        with contextlib.suppress(OSError):  # a channel the server already closed
+            self._channel.shutdown(socket.SHUT_RDWR)
+        groups.stop([self.process])
+        self._channel.close()
+
+
+_SERVERS: list[ForkServer] = []
+"""The fork servers this process started (`forked`), the least recently used first."""
+_SEATS = threading.Lock()
+"""`_SERVERS`' and `_REFUSED`'s, as threads ask workers at once."""
+_REFUSED: list[dict[str, str]] = []
+"""The environments whose fork server refused, or ended before it forked: their workers start fresh."""
+
+
+def forked(command: Sequence[str], environment: Mapping[str, str]) -> Forked | None:
+    """`command` forked from a fork server of `environment` (`ForkServer`, `REAPPLIED` aside) where it runs a
+    Python script as a fresh interpreter does, with no interpreter option before it: an idle server's, else
+    a new one's, the servers past `SERVERS` that run no worker ended; None for any other command. A server
+    that refuses, or ends before it forks, leaves the worker to start fresh (`owned`), which is warned
+    (`ForkRefused`): a fork server's environment that opens a backend or starts a thread as it imports."""
+    if len(command) < 2 or command[0] != sys.executable or not command[1].endswith(".py"):
+        return None
+    served = {name: value for name, value in environment.items() if name not in REAPPLIED}
+    with _SEATS:
+        if served in _REFUSED:
+            warnings.warn("a worker starts fresh, its environment's fork server refused", ForkRefused,
+                          stacklevel=2)
+            return None
+        server = next((each for each in _SERVERS if each.environment == served and each.usable
+                       and not each.live and not each.claimed), None)
+        if server is None:
+            server = ForkServer(served)
+            _SERVERS.append(server)
+        server.claimed = True
+        idle = [each for each in _SERVERS if not each.live and not each.claimed]
+        for ended in sorted(idle, key=lambda each: each.used)[:max(len(_SERVERS) - SERVERS, 0)]:
+            _SERVERS.remove(ended)
+            ended.close()
+    try:
+        process = server.fork(command, cold(environment))
+    except OSError as error:
+        process, reason = None, str(error)
+    else:
+        reason = None if process is not None else (server.ready or {}).get("refused") or "did not import"
+    finally:
+        server.claimed = False
+    if process is None:
+        with _SEATS:
+            _REFUSED.append(served)
+        said = "".join(drained(server.process).lines)
+        warnings.warn(f"a worker starts fresh, its fork server refused: {reason}\n{said}", ForkRefused,
+                      stacklevel=2)
+    return process
+
+
+@atexit.register
+def _ended() -> None:
+    """Every fork server ended with this process."""
+    for server in _SERVERS:
+        server.close()
+
+
+def drained(process: "Worker") -> Drained:
     """The output an owned process writes (`owned`), as it is read."""
     return _DRAINED[process]
 
 
-def output(process: subprocess.Popen[str], timeout: float | None = None) -> str:
+def output(process: Worker, timeout: float | None = None) -> str:
     """An owned process's whole output once it exits and its output closes, as `Popen.communicate` reads
     it; `subprocess.TimeoutExpired` where either runs past `timeout`."""
     started = time.monotonic()
@@ -340,15 +603,17 @@ def relayed(command: Sequence[str], environment: Mapping[str, str], *, timeout: 
 
 
 def start_process(command: Sequence[str], devices: int, *,
-                  environment: Mapping[str, str] | None = None) -> subprocess.Popen[str]:
-    """`command` as an owned group (`owned`) on `devices` CPU devices (`worker_env`)."""
-    return owned(command, {**worker_env(devices), **(environment or {})})
+                  environment: Mapping[str, str] | None = None) -> Worker:
+    """`command` on `devices` CPU devices (`worker_env`): forked from a fork server where it runs a Python
+    script (`forked`), else as an owned group (`owned`)."""
+    environment = {**worker_env(devices), **(environment or {})}
+    return forked(command, environment) or owned(command, environment)
 
 
 def spawn(mode: str, out: Path, processes: int = 1, process_id: int = 0,
           coordinator: str | None = None, devices: int | None = None, *,
           script: Path = WORKER, environment: Mapping[str, str] | None = None,
-          **flags) -> subprocess.Popen[str]:
+          **flags) -> Worker:
     command = [sys.executable, str(script), mode, "--out", str(out),
                "--processes", str(processes), "--process-id", str(process_id)]
     if coordinator is not None:
@@ -363,7 +628,7 @@ def spawn(mode: str, out: Path, processes: int = 1, process_id: int = 0,
                          environment=environment)
 
 
-def terminate(processes: Sequence[subprocess.Popen[str]]) -> None:
+def terminate(processes: Sequence[Worker]) -> None:
     """Kill every session `processes` lead, together, even where a leader already exited and left
     descendants, and return once none of them still runs (tools/armada/child_groups.py's `stop`): a pool's
     workers killed one after another's settling saw a peer gone and ended on their own (row 7678)."""
@@ -375,7 +640,7 @@ class ProcessGroup:
     """Own started workers, including those launched before a later start fails."""
 
     def __init__(self) -> None:
-        self.running: list[subprocess.Popen[str]] = []
+        self.running: list[Worker] = []
 
     def __enter__(self) -> "ProcessGroup":
         return self
@@ -390,7 +655,7 @@ class ProcessGroup:
                 output(process, 60)
 
 
-def worker_outputs(pool: Sequence[subprocess.Popen[str]]) -> str:
+def worker_outputs(pool: Sequence[Worker]) -> str:
     outputs = []
     for index, process in enumerate(pool):
         outputs.append(f"--- process {index}, exit {process.returncode}\n{output(process, 60)}")
@@ -406,7 +671,7 @@ class Stuck(pytest.fail.Exception):
         self.exits = exits
 
 
-def stuck(pool: Sequence[subprocess.Popen[str]], what: str) -> Stuck:
+def stuck(pool: Sequence[Worker], what: str) -> Stuck:
     """The failure of a pool that did not `what` in time, to raise: its workers aborted for their faulthandler
     stacks before their whole sessions are killed."""
     for process in pool:
@@ -421,8 +686,8 @@ def stuck(pool: Sequence[subprocess.Popen[str]], what: str) -> Stuck:
                  tuple(process.returncode for process in pool))
 
 
-def report_of(process: subprocess.Popen[str], out: Path, timeout: float = 600,
-              pool: Sequence[subprocess.Popen[str]] | None = None) -> dict:
+def report_of(process: Worker, out: Path, timeout: float = 600,
+              pool: Sequence[Worker] | None = None) -> dict:
     try:
         log = output(process, timeout)
     except subprocess.TimeoutExpired as late:
@@ -438,13 +703,13 @@ def run_worker(mode: str, out: Path, **flags) -> dict:
 
 
 def run_pool(mode: str | Path, directory: Path, processes: int, *, timeout: float = 600,
-             start: Callable[..., subprocess.Popen[str]] = spawn, **flags) -> list[dict]:
+             start: Callable[..., Worker] = spawn, **flags) -> list[dict]:
     """Launch each rank and return reports in rank order, retaining all failure logs."""
     return run_pools((mode, directory, processes, flags), timeout=timeout, start=start)[0]
 
 
 def run_pools(*pools: tuple[str | Path, Path, int, Mapping], timeout: float = 600,
-              start: Callable[..., subprocess.Popen[str]] = spawn) -> list[list[dict]]:
+              start: Callable[..., Worker] = spawn) -> list[list[dict]]:
     """Each pool `(mode, directory, processes, flags)` launched at once, each its own coordinator, and
     each one's reports in rank order (`run_pool`): runs that read nothing of one another's, as a resumed
     run and the run nobody stopped that it is compared with, take the longer one's time, not the sum."""
@@ -462,7 +727,7 @@ def run_pools(*pools: tuple[str | Path, Path, int, Mapping], timeout: float = 60
         return [[next(reports) for _ in outs] for outs in launched]
 
 
-def pool_reports(pool: Sequence[subprocess.Popen[str]], outs: Sequence[Path], timeout: float) -> list[dict]:
+def pool_reports(pool: Sequence[Worker], outs: Sequence[Path], timeout: float) -> list[dict]:
     """Each of `pool`'s workers' report, written to its place in `outs`, in their order, once all have ended
     within one deadline, `timeout` seconds from now: the first to exit non-zero fails the pool at once, with
     its output, and a pool one of whose workers still runs at the deadline is aborted for its stacks

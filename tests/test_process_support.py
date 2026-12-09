@@ -1,15 +1,27 @@
-"""Worker reports and cleanup survive failed starts, failed exits and timeouts."""
+"""Worker reports and cleanup survive failed starts, failed exits and timeouts; a worker forked from a fork
+server runs as a fresh interpreter does."""
 
 import errno
+import json
 import os
 import select
+import signal
 import subprocess
 import sys
 import time
 from pathlib import Path
 
 import pytest
-from process_support import ProcessGroup, drained, output, run_pool, running, start_process
+from process_support import (
+    REPO_ROOT,
+    ProcessGroup,
+    drained,
+    output,
+    run_pool,
+    running,
+    start_process,
+    terminate,
+)
 
 
 def test_finalizer_kills_descendants_after_the_session_leader_exits():
@@ -104,3 +116,150 @@ def test_a_pool_fails_at_its_first_failed_worker_whatever_an_earlier_one_still_r
     with pytest.raises(AssertionError):
         run_pool("none", tmp_path, 2, timeout=60, start=start)
     assert time.monotonic() - began < 30
+
+
+FORKED_REPORT = """\
+import json, os, sys, time
+import jax
+print("to stderr", file=sys.stderr, flush=True)
+json.dump({"argv": sys.argv, "orig_argv": sys.orig_argv, "name": __name__, "path": sys.path[0],
+           "cwd": os.getcwd(), "zone": time.strftime("%z", time.localtime(0)), "parent": os.getppid(),
+           "leads": os.getsid(0) == os.getpid(), "rank": os.environ.get("DEW_PROCESS_ID"),
+           "devices": jax.device_count(), "x64": jax.config.jax_enable_x64, "dev": sys.flags.dev_mode,
+           "hash": hash("dew")}, sys.stdout)
+"""
+"""A worker script's view of how it was started, printed as JSON."""
+
+
+def report(process) -> dict:
+    """The JSON a worker printed last, once it exited 0."""
+    text = output(process, 300)
+    assert process.returncode == 0, text
+    return json.loads(text.splitlines()[-1])
+
+
+def script(tmp_path: Path, name: str, text: str) -> Path:
+    path = tmp_path / name
+    path.write_text(text)
+    return path
+
+
+def test_a_forked_worker_runs_its_script_as_a_fresh_interpreter_does(tmp_path):
+    """A worker started on a Python script is forked from a fork server that imported what it imports
+    (`forked`), and runs as the interpreter `python script args` starts would: its command line, the
+    script's directory leading `sys.path`, `__main__`, the checkout as its directory, its own time zone
+    and variables, its devices, a session of its own, stdout and stderr merged; its exit as Popen reads it
+    (an exit status, an uncaught error's 1 with its traceback, -9 for SIGKILL). With an interpreter option
+    before the script, it starts as a fresh interpreter, the option in effect."""
+    worker = script(tmp_path, "worker.py", FORKED_REPORT)
+    with ProcessGroup() as pool:
+        pool.running.append(process := start_process([sys.executable, str(worker), "a", "b"], devices=2,
+                                                     environment={"TZ": "ZZZ+11", "DEW_PROCESS_ID": "3"}))
+        seen = report(process)
+    assert seen["argv"] == [str(worker), "a", "b"] and seen["orig_argv"][1:] == seen["argv"]
+    assert (seen["name"], seen["path"], seen["cwd"]) == ("__main__", str(tmp_path), str(REPO_ROOT))
+    assert (seen["zone"], seen["rank"], seen["devices"], seen["leads"]) == ("-1100", "3", 2, True)
+    assert seen["parent"] != os.getpid(), "the worker was not forked"
+    assert "to stderr" in drained(process).text()
+    for code, body in ((3, "raise SystemExit(3)"), (1, "raise ValueError('boom')"),
+                       (-signal.SIGKILL, "import os, signal; os.kill(os.getpid(), signal.SIGKILL)")):
+        ended = start_process([sys.executable, str(script(tmp_path, f"ends{code}.py", body))], devices=2)
+        assert ended.wait(300) == code, output(ended, 60)
+        if code == 1:
+            assert "ValueError: boom" in output(ended, 60)
+    fresh = report(start_process([sys.executable, "-X", "dev", str(worker)], devices=2))
+    assert fresh["dev"] and fresh["parent"] == os.getpid()
+
+
+def test_forked_workers_hold_their_own_environments_devices_and_hash_seeds(tmp_path):
+    """Workers forked at once come from fork servers of their own, so each has a fresh interpreter's hash
+    seed, as a pool's processes each have theirs; a worker whose environment sets what JAX reads as it
+    imports (`JAX_ENABLE_X64`), or other devices (XLA_FLAGS), comes from a server of that environment, and
+    holds what it set."""
+    hold = tmp_path / "hold"
+    held = script(tmp_path, "held.py", FORKED_REPORT.replace(
+        "import jax\n", "import jax\nwhile not os.path.exists(sys.argv[1]):\n    time.sleep(0.05)\n"))
+    with ProcessGroup() as pool:
+        pool.running.extend(start_process([sys.executable, str(held), str(hold)], devices=4)
+                            for _ in range(2))
+        hold.touch()
+        first, second = (report(process) for process in pool.running)
+    assert first["parent"] != second["parent"] and first["hash"] != second["hash"], (first, second)
+    worker = script(tmp_path, "worker.py", FORKED_REPORT)
+    wide = report(start_process([sys.executable, str(worker)], devices=1,
+                                environment={"JAX_ENABLE_X64": "1"}))
+    narrow = report(start_process([sys.executable, str(worker)], devices=1))
+    assert (wide["x64"], narrow["x64"], wide["devices"], first["devices"]) == (True, False, 1, 4)
+    assert os.getpid() not in (wide["parent"], narrow["parent"]) and wide["parent"] != narrow["parent"]
+
+
+def test_each_forked_worker_compiles_into_its_own_cache_directory_alone(tmp_path):
+    """Two workers forked one after the other from one fork server, each naming its own compilation cache
+    directory (as a cold yardstick gives each worker, `cold`), compile the same program: each misses in its
+    own directory and writes the program there, reading nothing of the other's or of its server's, which
+    imported JAX under neither."""
+    compiles = script(tmp_path, "compiles.py", """\
+import json, os, sys
+import jax, jax.numpy as jnp
+events = []
+jax.monitoring.register_event_listener(lambda event, **_: events.append(event))
+jax.config.update("jax_persistent_cache_min_compile_time_secs", 0.0)
+jax.config.update("jax_persistent_cache_min_entry_size_bytes", -1)
+jax.jit(lambda x: x * 3 + 1)(jnp.ones(5)).block_until_ready()
+json.dump({"cache": jax.config.jax_compilation_cache_dir, "parent": os.getppid(),
+           "misses": events.count("/jax/compilation_cache/cache_misses"),
+           "hits": events.count("/jax/compilation_cache/cache_hits")}, sys.stdout)
+""")
+    seen, written = [], []
+    for name in ("first", "second"):
+        directory = tmp_path / name
+        directory.mkdir()
+        seen.append(report(start_process([sys.executable, str(compiles)], devices=1,
+                                         environment={"JAX_COMPILATION_CACHE_DIR": str(directory)})))
+        written.append(sorted(path.name for path in directory.iterdir()))
+    assert seen[0]["parent"] == seen[1]["parent"] != os.getpid(), seen
+    for name, record, files in zip(("first", "second"), seen, written, strict=True):
+        assert record["cache"] == str(tmp_path / name) and record["misses"] >= 1 and record["hits"] == 0, seen
+        assert files, f"{name} wrote nothing to its own cache directory"
+    assert sorted(path.name for path in (tmp_path / "first").iterdir()) == written[0]
+
+
+def test_terminating_a_forked_worker_kills_what_it_started(tmp_path):
+    """A forked worker leads a session of its own: ending it (`terminate`) kills the processes it started
+    too, as for an owned one (`test_finalizer_kills_descendants_after_the_session_leader_exits`)."""
+    forks = script(tmp_path, "forks.py", "import os, time\npid = os.fork()\n"
+                                         "if pid == 0:\n    time.sleep(600)\n"
+                                         "print(pid, flush=True)\ntime.sleep(600)\n")
+    with ProcessGroup() as pool:
+        pool.running.append(process := start_process([sys.executable, str(forks)], devices=1))
+        descendant = int(drained(process).line(0, timeout=300))
+        terminate([process])
+    assert process.returncode == -signal.SIGKILL and gone_within(descendant, 30)
+
+
+def test_a_forked_worker_ends_with_its_owner_however_the_owner_dies(tmp_path):
+    """A forked worker, and what it started, end when the harness that owns them dies, by SIGKILL as by a
+    signal that unwinds nothing, as an owned worker does
+    (`test_a_worker_ends_with_its_owner_however_the_owner_dies`): its lifeline kills its group, and it dies
+    with its fork server."""
+    forks = script(tmp_path, "forks.py", "import os, time\npid = os.fork()\n"
+                                         "if pid:\n    print(os.getpid(), pid, flush=True)\n"
+                                         "time.sleep(600)\n")
+    owner = (
+        "import sys, time\n"
+        f"sys.path.insert(0, {str(Path(__file__).resolve().parent)!r})\n"
+        "from process_support import drained, start_process\n"
+        f"worker = start_process([sys.executable, {str(forks)!r}], devices=1)\n"
+        "print(drained(worker).line(0, timeout=300).strip(), worker.pid, flush=True)\n"
+        "time.sleep(600)\n"
+    )
+    for signal_number in (signal.SIGKILL, signal.SIGTERM):
+        harness = subprocess.Popen([sys.executable, "-c", owner], stdout=subprocess.PIPE, text=True,
+                                   start_new_session=True)
+        assert harness.stdout is not None
+        *workers, leader = (int(pid) for pid in harness.stdout.readline().split())
+        assert workers[0] == leader and len(workers) == 2
+        os.kill(harness.pid, signal_number)
+        harness.wait(timeout=30)
+        for worker in workers:
+            assert gone_within(worker, 30), (signal_number, worker)
