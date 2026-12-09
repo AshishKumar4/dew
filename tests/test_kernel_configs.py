@@ -1408,11 +1408,15 @@ TPU_STATED["v6e down kernel gradient at 1152 x 1280 x 512"] = (
 TPU_STATED["v6e grouped kernel gradient at 512 x 512 x 1024"] = (
     "v6e", "kernel gradient", 2560, 9216, tiling.Tiles(512, 512, 1024, 2, 1, family="mxu"),
     (1000, 3000, 2500, 1692))
+TPU_STATED["v5e square forward"] = ("v5e", "forward", 4096, 4096, None, None)
+TPU_STATED["v5e square kernel gradient"] = ("v5e", "kernel gradient", 4096, 4096, None, None)
 """Qwen3.5-4B's up and down projections at 8192 tokens on a TPU v5e and v6e, forward and kernel gradient, at
 the tile each derives, the down projection's kernel gradient at the 1152 x 1280 x 512 tile it held past a
 v6e's scoped VMEM (row 14248), and the up projection's kernel gradient over four groups whose boundaries
 fall within 1024-row steps at 512 x 512 x 1024, whose neighbours' rows its boundary steps zero, past
-its statement selected whole (row 14327); a dense case's groups None."""
+its statement selected whole (row 14327); a 4096-wide square projection's forward on a v5e, whose derived
+1024-deep tile held more than it stated, and its kernel gradient, whose left block the launch reads
+transposed (row 10152); a dense case's groups None."""
 
 
 @COMPILES_FOR_TPU

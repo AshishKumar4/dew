@@ -414,10 +414,12 @@ V5E_TIMED_BY = ("row 10152's TPU GEMM cells: a Colab TPU v5e's wall medians of t
 V5E_TIMED = {
     Made.FORWARD: {(2560, 9216): 1.573, (9216, 2560): 1.253, (2560, 1024): 1.421},
     Made.INPUT_GRADIENT: {(2560, 9216): 1.252, (9216, 2560): 1.566, (2560, 1024): 1.813},
-    Made.KERNEL_GRADIENT: {(2560, 9216): 1.390, (9216, 2560): 1.399, (2560, 1024): 1.226}}
+    Made.KERNEL_GRADIENT: {(2560, 9216): 1.390, (9216, 2560): 1.399, (2560, 1024): 1.226, (4096, 4096): 1.209,
+                           (4096, 28672): 1.219, (12288, 4096): 1.218, (5120, 10240): 1.196}}
 """A TPU v5e's dense products its receipt timed (`V5E_TIMED_BY`), the template's time over XLA's dot's by
-what each makes and its matrix `[in, out]`: Qwen3.5-4B's up, down and key projections at 8,192 tokens, each
-a cell of its own XLA's dot holds over the rows timed; a product it did not time (another matrix, those at
+what each makes and its matrix `[in, out]`: Qwen3.5-4B's up, down and key projections at 8,192 tokens, and
+Llama-3-8B's o and gate_up, Qwen3-8B's down and Qwen3-32B's qkv kernel gradients there, each a cell of its
+own XLA's dot holds over the rows timed; a product it did not time (another matrix, those at
 other rows, another arithmetic) takes the template (kernel-templates.md §7: a receipt is evidence for the
 shapes it measured, where these three had declared every v5e dense kind XLA's)."""
 
