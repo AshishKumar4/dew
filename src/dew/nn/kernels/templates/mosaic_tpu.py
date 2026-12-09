@@ -59,19 +59,14 @@ value_scratch`'s `blocks`): on a compile-only v5e, bisected over its scoped VMEM
 input gradient's tiles held within their statement at steps to this depth and past it at deeper ones, a
 4096-wide projection's derived 1024 x 1024 x 1024 tile refused at its statement's limit (row 10152)."""
 
-DEEP_COPY_SHARE = 1.25
-"""The left blocks a matmul lowering holds once more past `COPY_DEPTH`, a margin over the most a deeper tile
-held there."""
-
 
 def _copied(shape: tuple[int, int]) -> tuple[int, int]:
     """A left block's copy as a matmul lowering holds it (`MxuIssuer.value_scratch`'s `blocks`, each its rows
-    by the depth they contract, `gemm.allocations.Allocations.copied`): on a v5e, whose lowering measured it,
-    `DEEP_COPY_SHARE` of its rows where that depth runs past `COPY_DEPTH`; elsewhere as it lies."""
+    by the depth they contract, `gemm.allocations.Allocations.copied`): its rows the target's
+    `deep_left_copy` of themselves where that depth runs past `COPY_DEPTH`; elsewhere as it lies."""
     rows, depth = shape
-    if depth > COPY_DEPTH and generation.gpu_target().generation == 'v5e':
-        return math.ceil(rows * DEEP_COPY_SHARE), depth
-    return shape
+    share = generation.gpu_target().deep_left_copy
+    return (math.ceil(rows * share), depth) if depth > COPY_DEPTH else shape
 
 
 _GRID_NAMES: contextvars.ContextVar[tuple[str, ...]] = contextvars.ContextVar("tpu_grid_names", default=())
@@ -148,8 +143,8 @@ class MxuIssuer(mosaic.Issuer[jax.Array]):
         """VMEM scratch stand-ins for the operand `blocks` a product holds once more beside its rings (a left
         operand read as its block's transpose, which the MXU contracts over its columns alone, and a product's
         left block, which a v5e's matmul lowering holds up to once more, a v6e's none, and past `COPY_DEPTH`
-        deep, its columns the contraction, `DEEP_COPY_SHARE` of: `gemm.allocations.Allocations.copied`;
-        every other block its rings' double buffer holds as loaded),
+        deep, its columns the contraction, the target's `deep_left_copy` of: `gemm.allocations.Allocations.
+        copied`; every other block its rings' double buffer holds as loaded),
         fp32 `outputs` tiles a walk carries as values (each `VALUES` copies), and fp32 accumulators a
         persistent launch holds in VMEM in place (`held`, each once). An output a launch sums its products
         into in place (`summed`: a kernel gradient's fp32 tile, `tgmm`) holds one fp32 tile more. A

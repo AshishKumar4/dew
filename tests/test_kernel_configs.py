@@ -1852,22 +1852,25 @@ def _assert_launches(target: str, name: str, case, operands: int, launch: str):
 
 
 MX_BLOCKS = {"experts": (4, 12, 8, 4, 4, 8, 8, 16), "dense": (64,)}
-"""An MX projection's groups' 128-row blocks (`_mx_projection`): an MoE layer's eight experts, or a dense
-projection's one matrix over its 8192 rows."""
+"""A block-scaled projection's groups' 128-row blocks (`_block_scaled`): an MoE layer's eight experts, or a
+dense projection's one matrix over its 8192 rows."""
 
 
-def _mx_projection(blocks: tuple[int, ...]):
-    """An MX projection (`gemm.mxfp8_product`: 2048 deep, 768 wide, `blocks` of 128 rows a matrix) through
-    the template named."""
+def _block_scaled(choice: str, of, blocks: tuple[int, ...]):
+    """A block-scaled projection (`of(formats, gemm)`: its operand form and product, `gemm.mxfp8_product`'s
+    or `gemm.nvfp4_block_product`'s; 2048 deep, 768 wide, `blocks` of 128 rows a matrix), both operands of
+    that form, through the template named for `choice`."""
     from dew.nn.kernels import formats, gemm
 
-    def product(rows, matrices):
-        with generation.chosen(mxfp8="mosaic"):
-            return gemm.mxfp8_product(formats.MxFp8.quantized(rows), formats.MxFp8.quantized(matrices),
-                                      jnp.asarray(blocks), out_dtype=jnp.bfloat16)
+    form, product = of(formats, gemm)
+
+    def run(rows, matrices):
+        with generation.chosen(**{choice: "mosaic"}):
+            return product(form.quantized(rows), form.quantized(matrices), jnp.asarray(blocks),
+                           out_dtype=jnp.bfloat16)
 
     f32 = functools.partial(jax.ShapeDtypeStruct, dtype=jnp.float32)
-    return product, (f32((128 * sum(blocks), 2048)), f32((len(blocks), 768, 2048)))
+    return run, (f32((128 * sum(blocks), 2048)), f32((len(blocks), 768, 2048)))
 
 
 @pytest.mark.parametrize("blocks", MX_BLOCKS)
@@ -1877,30 +1880,18 @@ def test_a_blackwells_mx_product_runs_the_template_named_for_it(target, blocks):
     compile-only B200 and B300: its program launches the template's grouped product
     (`kernel_compile.Expected`, its route evidence), each 32 depths of its FP8 operands scaled in the
     block-scaled tensor cores' products (row 4519)."""
-    _assert_launches(target, f"mx {blocks} projection",
-                     functools.partial(_mx_projection, MX_BLOCKS[blocks]), 2, "dew_gmm")
-
-
-def _nvfp4_block_projection():
-    """An NVFP4 MoE projection, both operands E2M1 (`gemm.nvfp4_block_product`: 2048 deep, 768 wide, eight
-    experts of whole 128-row blocks) through the template named."""
-    from dew.nn.kernels import formats, gemm
-
-    def product(rows, matrices):
-        with generation.chosen(nvfp4_block="mosaic"):
-            operands = (formats.NvFp4Block.quantized(rows), formats.NvFp4Block.quantized(matrices))
-            return gemm.nvfp4_block_product(*operands, jnp.asarray([4, 12, 8, 4, 4, 8, 8, 16]),
-                                            out_dtype=jnp.bfloat16)
-
-    f32 = functools.partial(jax.ShapeDtypeStruct, dtype=jnp.float32)
-    return product, (f32((8192, 2048)), f32((8, 768, 2048)))
+    _assert_launches(target, f"mx {blocks} projection", functools.partial(
+        _block_scaled, "mxfp8", lambda formats, gemm: (formats.MxFp8, gemm.mxfp8_product), MX_BLOCKS[blocks]),
+                     2, "dew_gmm")
 
 
 def test_a_blackwells_nvfp4_product_runs_the_template_named_for_it():
     """An NVFP4 MoE projection, the template named, compiled for a compile-only B200: its program launches
     the template's grouped product (`kernel_compile.Expected`), each sixteen depths of its E2M1 operands
     scaled by their E4M3 scales in the block-scaled tensor cores' products (`kind::mxf4nvf4`, row 4519)."""
-    _assert_launches("sm100", "nvfp4 projection", _nvfp4_block_projection, 2, "dew_gmm")
+    _assert_launches("sm100", "nvfp4 projection", functools.partial(
+        _block_scaled, "nvfp4_block", lambda formats, gemm: (formats.NvFp4Block, gemm.nvfp4_block_product),
+        MX_BLOCKS["experts"]), 2, "dew_gmm")
 
 
 def test_each_triton_call_needs_a_launch_of_its_own():

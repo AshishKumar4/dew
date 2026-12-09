@@ -104,7 +104,7 @@ class Allocations:
         # A core holding its values in scratch memory holds them beside (`mosaic.Issuer.value_scratch`): its
         # accumulators held in place by its persistent launch (`Family.persist`'s), or carried.
         stepped = self.accumulators if self.apart and not self.carried else ()
-        values = family.value_scratch({f"copy_{at}": block for at, block in enumerate(self.copied)},
+        values = family.value_scratch(dict(enumerate(self.copied)),
                                       self.accumulators if self.carried else (),
                                       summed=(*(self.outputs if self.summed else ()), *stepped),
                                       held=() if self.carried else self.accumulators)
