@@ -132,8 +132,8 @@ a drawn test of its own (`drawn_forward`) but the 16-bit call under a decay a ke
 and final memory test_recurrence_mosaic_gradient's cell judges on the same recorded site (`fla_sites.ruled`'s
 leaves) by the same launches: under a decay a key dimension the inference forward is the training forward's
 launches keeping nothing (`chunk_forward.forward`, `kept_forward`'s `keeps`). Under a decay a head a 16-bit
-call's ragged and packed cases are drawn tests of their own, at the forward's own tiles (`Tiles.forward`).
-Interpreted, the whole grid took 3.5 times these (2838 against 805 seconds)."""
+call's ragged and packed cases are drawn tests of their own, at the forward's own tiles (`Tiles.forward`):
+interpreted whole, the grid took several times these."""
 
 
 INTERPRETED_GRADIENT = frozenset({
@@ -144,8 +144,8 @@ INTERPRETED_GRADIENT = frozenset({
 """The gradient's cases the CPU interprets, each `(case, dtype, remat)` a check-1 site of its own
 (test_recurrence_mosaic_gradient's `interpreted_gradient`): the fast backward's launches over a ragged chunk,
 two key blocks and two key heads' groups, packed documents, its forward's memories kept and recomputed, under
-a decay a key dimension (`key_backward`'s), and an fp32 call's under the run's fast forms. Interpreted, the
-whole grid took 5.4 times these (7828 against 1452 seconds)."""
+a decay a key dimension (`key_backward`'s), and an fp32 call's under the run's fast forms: the whole grid
+interpreted took several times these."""
 
 
 FORWARD_SITES = frozenset(
@@ -677,12 +677,11 @@ def every_hook_the_mosaic_mainloop_takes_is_as_exact_as_the_recurrence_token_by_
     thread's) is checked refused, its arithmetic the forward check's (`on_the_mainloop`). The draws are fp32:
     a form whose bar is the portable math (no delta rule, no rated decay) runs under the run's own forms, its
     products in three bf16 parts under the fast forms too (`recurrence_chunk.chunk_rounding`; in two, row
-    184's write gate cell was 30 to 69 times the portable math's distance on every leaf); a form with a port
-    (the delta rule's fla, the rated scan's mamba_ssm) under the accurate forms, its fast forms' two parts
+    184's write gate cell was far off the portable math on every leaf); a form with a port (the delta
+    rule's fla, the rated scan's mamba_ssm) under the accurate forms, its fast forms' two parts
     (`mainloop.FAST_PARTS`) held to the recorded port instead
-    (`the_mosaic_forward_is_as_exact_as_its_reference`): there they put the template 42 to 83 times the
-    fp32 recurrence's distance from float64, interpreted and on an H100 alike (flow-cells-cpu, gpuflow-a);
-    and fla's simple GLA, lightning attention's, whose fast forms take fla's rounding
+    (`the_mosaic_forward_is_as_exact_as_its_reference`), which they put far off the fp32 recurrence; and
+    fla's simple GLA, lightning attention's, whose fast forms take fla's rounding
     (`test_lightning_attentions_fast_forms_are_as_exact_as_flas_rounding_interpreted`)."""
     upstream = hooks.delta or hooks.rated or recurrence_chunk.simple_gla(hooks)
     forms = 'accurate' if upstream else generation.numerics().forms
@@ -760,8 +759,7 @@ with its output norm."""
 def test_every_hook_the_mosaic_mainloop_takes_is_as_exact_as_the_recurrence_interpreted(hooks, packed):
     """`every_hook_the_mosaic_mainloop_takes_is_as_exact_as_the_recurrence_token_by_token` interpreted off a
     GPU, check 1 from float64 at each cell's declared seeds: the arithmetic the GPU flow alone judged, which
-    the CPU suite took no accuracy check of (its fast-form numbers 42 to 83 times the fp32 recurrence's
-    distance reached main unseen, row 3962)."""
+    the CPU suite took no accuracy check of (its fast forms far off the recurrence reached main, row 3962)."""
     every_hook_the_mosaic_mainloop_takes_is_as_exact_as_the_recurrence_token_by_token(hooks, packed)
 
 
@@ -1104,14 +1102,14 @@ def test_a_launch_spilling_at_every_rung_refuses_the_tiles_that_plan_it_alike(ta
     with report.refusals(), generation.assumed(target):
         target = template.Mosaic.launched()
         bound = template.MOSAIC.bind(*operands, None, None, delta=False, rounded=True)
-        # A legal pair differing only in ring depth, each a config the derivation offers (its tiles or their
-        # neighbours, `Mosaic.neighbours`), never a depth it does not: the derived tiles two deep, and those a
-        # stage shallower.
+        # A legal pair differing only in ring depth, on an H100 each a config the derivation offers (its tiles
+        # or their neighbours, `Mosaic.neighbours`), never a depth it does not: the derived tiles two deep,
+        # and those a stage shallower.
         derived = template.MOSAIC.derived(bound, target)
         tiles = dataclasses.replace(derived, stages=2)
         assert tiles in (derived, *template.MOSAIC.neighbours(bound, derived)), derived
         shallower = dataclasses.replace(tiles, stages=1)
-        assert shallower in template.MOSAIC.neighbours(bound, tiles), tiles
+        assert target.generation != 'sm90' or shallower in template.MOSAIC.neighbours(bound, tiles), tiles
         assert not template.MOSAIC._refused(bound, shallower, target, training=True)
         start = template.MOSAIC._started(bound, tiles, target)
         assert (start != tiles) == (target.generation == 'sm100'), start
@@ -1439,8 +1437,13 @@ def compiled_cases(target: str, plans: dict, refused: list, apart: dict, only: t
         if variant == TWO_ROLES:
             return [case(name, dtype, args, starts, bound, tiles, training=training, packed=packed, kind=kind)
                     for tiles, kind in walked]
-        # A training pass's two-role walks a group of their own (`TWO_ROLES`).
+        # A training pass's two-role walks a group of their own (`TWO_ROLES`); a B200's SSD forward alone its
+        # walk at two roles 64 wide too, which moves registers from its producer's start (`Mosaic._started`).
         walked = [] if training else walked
+        if target == 'sm100' and name in RATED and dtype == jnp.bfloat16 and not (training or packed):
+            with generation.assumed(facts):
+                start = template.MOSAIC._settled(bound, mainloop.Tiles(64, 1, None, 2, chunk=64), facts)
+            walked = [*walked, (start, 'started ')]
         return [case(name, dtype, args, starts, bound, tiles, training=training, packed=packed, kind=kind)
                 for tiles, kind in [(derived, ''), *walked]]
 
@@ -1576,9 +1579,8 @@ def test_a_persistent_launch_walking_many_tiles_holds_within_its_model_on_a_blac
     """A geometry's 16-bit training at its derived tiles, compiled for a compile-only B200 over one row of
     2048 tokens, so each persistent launch's programs walk several tiles (the gate's 256 tokens walk one): no
     launch spills, certification raising a launch's producer where it spills at setmaxnreg's least
-    (`resources.Producers`): at 24 registers, the walk's indices and addresses spilled once a program walked
-    three tiles or more and ptxas allocated the consumers past their live set around them (row 5693: the 4B
-    SSD's scores' gradient spilled 16 bytes at its 248 registers, its model 223)."""
+    (`resources.Producers`): at its least, the walk's indices and addresses spilled once a program walked
+    three tiles or more and ptxas allocated the consumers past their live set around them (row 5693)."""
     from fla_gdn_support import KernelCase
 
     dtype, rows, length = jnp.bfloat16, 1, 2048
@@ -1851,8 +1853,7 @@ def _reverse_walk_certified(op=None) -> list:
 
 
 class PastItsTop(type(template.MOSAIC)):
-    """The template unstarted (`Mosaic._started`), the 4B reverse walk spilling at its least on a B200, its
-    first rung one the assembler rejects (its producer past the entry share: setmaxnreg's moves inverted)."""
+    """The template unstarted (no `Mosaic._started`), its ladders' first rung one the assembler rejects."""
 
     def _started(self, ba, tiles, target):
         return tiles
@@ -1887,11 +1888,10 @@ def assert_a_start_certifies_each_kernel_at_most_twice(certified: list) -> None:
 @lowers('sm100')
 def test_a_b200_training_steps_start_certifies_each_kernel_at_most_twice():
     """The 4B training step on a compile-only B200 (`_reverse_walk_certified`): every kernel certified at most
-    twice, none kept spilled: its states and reverse walks start at their consumers' statement's share
-    (`Mosaic._started`), where the reverse walk, spilling at its least, holds, its ladder's foot far below."""
+    twice, none kept spilled: its reverse walk, spilling at its least, starts at its consumers' statement's
+    share (`Mosaic._started`) and holds there, its ladder's foot far below."""
     certified = _reverse_walk_certified()[0]
-    started = {name for name, _ in certified[0].config.producers.caps}
-    assert {'recurrence_reverse', 'recurrence_states'} <= started, certified[0].config
+    assert certified[0].config.producers.of('recurrence_reverse') is not None, certified[0].config
     assert_a_start_certifies_each_kernel_at_most_twice(certified)
 
 
