@@ -1961,8 +1961,8 @@ from dew.training.runtime import ready_process
 import test_recurrence_mosaic as gate
 
 served = collections.Counter()
-monitoring.register_event_listener(
-    lambda event, **_: served.update([event.rsplit("/", 1)[-1]]) if "/dew/mosaic_gpu/lowerings/" in event else None)
+monitoring.register_event_listener(lambda event, **_: served.update([event.rsplit("/", 1)[-1]])
+                                   if "/dew/mosaic_gpu/lowerings/" in event else None)
 ready_process()
 certified, refused = gate._reverse_walk_certified(gate.PastItsTop())
 print(json.dumps({"served": dict(served), "kernels": [len(each.kernels) for each in certified],
@@ -2069,8 +2069,8 @@ from dew.training.runtime import ready_process
 import test_recurrence_mosaic as gate
 
 served = collections.Counter()
-monitoring.register_event_listener(
-    lambda event, **_: served.update([event.rsplit("/", 1)[-1]]) if "/dew/mosaic_gpu/lowerings/" in event else None)
+monitoring.register_event_listener(lambda event, **_: served.update([event.rsplit("/", 1)[-1]])
+                                   if "/dew/mosaic_gpu/lowerings/" in event else None)
 ready_process()
 # A step on one B200, compiled ahead for it: its program set on one compile-only device's mesh, as a trainer
 # sets its step's (`jax.set_mesh`).

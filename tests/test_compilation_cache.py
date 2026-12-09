@@ -45,7 +45,7 @@ observer.finish()
 
 
 LOWERED = """
-import collections, json
+import collections, json, sys
 import jax, jax.numpy as jnp
 from jax._src import monitoring
 from jax.sharding import NamedSharding, PartitionSpec
@@ -54,17 +54,17 @@ from dew.nn.kernels.generation import compile_only_gpus
 from dew.training.runtime import ready_process
 
 served = []
-monitoring.register_event_listener(
-    lambda event, **_: served[-1].update([event.rsplit("/", 1)[-1]]) if "/dew/mosaic_gpu/lowerings/" in event else None)
+monitoring.register_event_listener(lambda event, **_: served[-1].update([event.rsplit("/", 1)[-1]])
+                                   if "/dew/mosaic_gpu/lowerings/" in event else None)
 ready_process()
 devices = jax.sharding.Mesh(compile_only_gpus("sm90")[:1], ("data",))
 x = jax.ShapeDtypeStruct((256, 256), jnp.bfloat16, sharding=NamedSharding(devices, PartitionSpec()))
 with generation.chosen(grouped_matmul="mosaic"), generation.assumed("sm90"), \\
         jax.sharding.use_abstract_mesh(generation.gpu_mesh(devices, "sm90")):
-    for program in (lambda a, b: gemm.gemm(a, b, None, out_dtype=jnp.bfloat16),
-                    lambda a, b: gemm.gemm(a, b, None, out_dtype=jnp.bfloat16) + 0):
+    for at, precision in enumerate(sys.argv[1].split(",")):
         served.append(collections.Counter())
-        jax.jit(program).trace(x, x).lower()
+        with jax.default_matmul_precision(None if precision == "default" else precision):
+            jax.jit(lambda a, b: gemm.gemm(a, b, None, out_dtype=jnp.bfloat16) + at).trace(x, x).lower()
 print(json.dumps([dict(counts) for counts in served]))
 """
 
@@ -73,14 +73,31 @@ def test_a_directory_the_user_names_keeps_the_kernels_lowerings_for_another_prog
     """A run whose compilation cache directory the user or a launcher names (JAX_COMPILATION_CACHE_DIR)
     keeps each Pallas Mosaic GPU lowering beside its programs, as Dew's own directory does: a second program
     of the process and a second process read the kernel's lowering back rather than lowering it again,
-    where it lowered every kernel again in every program and process."""
+    where it lowered every kernel again in every program and process. Kept by the kernel's whole identity
+    (`report.lowering_key`): another matmul precision's kernels, named alike, read none, and a process under
+    both serves neither; a torn entry reads as none, replaced, never removed."""
     from process_support import fresh
 
-    first = fresh(LOWERED, cache_dir=tmp_path / "theirs", platforms="cpu")
-    second = fresh(LOWERED, cache_dir=tmp_path / "theirs", platforms="cpu")
+    def lowered(precisions: str, cache: str = "theirs") -> list[dict]:
+        return fresh(LOWERED, precisions, cache_dir=tmp_path / cache, platforms="cpu",
+                     variables={"XDG_CACHE_HOME": str(tmp_path / "home")})
+
+    first = lowered("default,default")
+    for states in (tmp_path / "home").rglob("installations/*"):  # nested past JSON's depth: none
+        states.write_text("[" * 100_000 + "]" * 100_000)
+    second = lowered("default,default")
     assert first[0].get("miss") and not first[0].get("hit")
     assert first[1].get("hit") and not first[1].get("miss")
     assert all(program.get("hit") and not program.get("miss") for program in second)
+    (other,) = lowered("highest")
+    assert other.get("miss") and not other.get("hit")
+    entries = [entry for entry in (tmp_path / "theirs" / "pallas").rglob("*") if entry.is_file()]
+    for entry in entries:
+        entry.write_bytes(b"torn")
+    (torn,) = lowered("default")
+    assert torn.get("miss") and not torn.get("hit") and all(entry.exists() for entry in entries)
+    both = lowered("default,highest,default", cache="both")
+    assert all(program.get("unkeyed") and not program.get("hit") for program in both[1:]), both
 
 
 def test_a_process_whose_cache_directory_cannot_be_written_runs_uncached_saying_why_once(tmp_path):

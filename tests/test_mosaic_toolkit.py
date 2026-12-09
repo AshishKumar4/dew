@@ -17,7 +17,8 @@ from jax.experimental.pallas import mosaic_gpu as plgpu
 from kernel_compile import gate_generations, lowered_for, stated_outputs
 from reference_error import ahead_arm, equations
 
-from dew.nn.kernels import generation, targets
+from dew.nn import programs
+from dew.nn.kernels import generation, launches, targets
 from dew.nn.kernels.templates import (
     across,
     bundles,
@@ -129,9 +130,26 @@ def test_a_ring_streams_tiles_of_their_own_trip_counts(consumers):
 
 @pytest.mark.parametrize("consumers", [1, 2])
 def test_the_ring_lowers_for_an_h100(consumers):
-    """The ring's kernel lowers for an H100 on any host, as the GPU gate runs it."""
+    """The ring's kernel lowers for an H100 on any host, as the GPU gate runs it; so does a clustered grid's
+    coordinate read afresh at each use (`mosaic.fresh_index`), a move of side effects each, of the block's
+    coordinate Mosaic GPU maps its axis to, divided by its cluster's extent there."""
+    def fresh(o_ref):
+        with launches.tracing_body(False):
+            read = functools.partial(mosaic.fresh_index, grid_names=("a", "b", "c"), cluster=(2,))
+            total = sum(read("a") for _ in range(consumers + 1)) + read("b") + read("c")
+            o_ref[...] = jax.lax.broadcast(total, (128,))
+
     x = jax.ShapeDtypeStruct(_stream().shape, jnp.bfloat16)
+    read = plgpu.kernel(fresh, out_type=jax.ShapeDtypeStruct((128,), jnp.int32), grid=(2, 3, 4),
+                        grid_names=("a", "b", "c"), cluster=(2,), cluster_names=("pair",))
+    kept: list = []
     lowered_for(functools.partial(_ring_sums, interpret=False, consumers=consumers), (x,), "sm90")
+    lowered_for(read, (), "sm90", kept=kept)
+    reads = [equation.params["mgpu_fn"] for equation in programs.equations(kept[0].jaxpr.jaxpr)
+             if equation.primitive.name == "inline_mgpu"]
+    # Mosaic GPU reverses a grid (its last axis the block's x) and its cluster's extents alike.
+    expected = [mosaic.BlockRead(2, 1)] * (consumers + 1) + [mosaic.BlockRead(1, 1), mosaic.BlockRead(0, 2)]
+    assert reads == expected, reads
 
 
 @pytest.mark.parametrize("bundle", ["wgmma", "tcgen05", "tcgen05.pair"])

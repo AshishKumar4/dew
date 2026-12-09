@@ -146,9 +146,8 @@ class _Interpreter:
 
     def equation(self, equation, values) -> list:
         name, params = equation.primitive.name, equation.params
-        if name in ("axis_index", "fresh_axis_index"):
-            # A grid, thread or warp axis's index, read once or afresh where it is used
-            # (`plgpu.fresh_axis_index`).
+        if name == "axis_index":
+            # A grid, thread or warp axis's index.
             axis = params["axis_name"]
             if self.warp is not None and axis is self.warp[0]:
                 return [np.int32(self.warp[1])]
@@ -236,6 +235,9 @@ class _Interpreter:
         for a body of a type there is none for, whose waits or arrivals the checker would not see."""
         params = equation.params
         body = params["mgpu_fn"]
+        if isinstance(body, mosaic.BlockRead):
+            # A grid axis's index read afresh where it is used (`mosaic.fresh_index`): `axis_index`'s.
+            return [np.int32(0)]
         read = INLINED.get(type(body))
         if read is None:
             raise ValueError(f"an inlined body the checker reads no events of ({body!r}): state them, or "

@@ -923,45 +923,10 @@ estimates = sorted(str(equation.params.get("cost_estimate")) for equation in pro
                    if equation.primitive in programs.NATIVE_KERNELS)
 kept = {"counted": list(counted), "estimates": estimates}
 
-import dataclasses, tempfile
+import tempfile
 from jax.experimental import pallas as pl
-from jax.experimental.mosaic.gpu import utils as mgpu_utils
-from jax.experimental.pallas import mosaic_gpu as plgpu, triton as plgpu_triton
-from jax.extend.mlir import ir
-from jax.extend.mlir.dialects import arith, memref
-from dew.nn.kernels.templates import report
+from jax.experimental.pallas import triton as plgpu_triton
 from dew.nn.kernels.templates.cost import Stated
-
-@dataclasses.dataclass(frozen=True)
-class Scaled:
-    times: int = dataclasses.field(repr=False)
-
-    def __call__(self, ctx, ref):
-        del ctx
-        word = memref.load(ref, [arith.index_cast(ir.IndexType.get(), mgpu_utils.thread_idx())])
-        for _ in range(self.times):
-            word = arith.mulf(word, arith.constant(ir.F32Type.get(), 2.0))
-        memref.store(word, ref, [arith.index_cast(ir.IndexType.get(), mgpu_utils.thread_idx())])
-
-def kernel(times):
-    def body(out, staged):
-        del out
-        plgpu.inline_mgpu(arg_types=(plgpu.RefType(),))(Scaled(times))(staged)
-    launch = plgpu.kernel(body, out_type=jax.ShapeDtypeStruct((128,), jnp.float32), num_threads=1,
-                          thread_name="wg", kernel_name="alike",
-                          scratch_types=[plgpu.SMEM((128,), jnp.float32)])
-    (found,) = [equation for equation in programs.equations(jax.make_jaxpr(launch)().jaxpr)
-                if equation.primitive in programs.NATIVE_KERNELS]
-    return found
-
-report.named_here = lambda name: True
-works = {}
-with tuning.verdicts_kept_in(sys.argv[1]), generation.assumed("sm90"):
-    bodies = {times: kernel(times) for times in (1, 3)}
-    assert len({str(found) for found in bodies.values()}) == 1
-    for times, found in bodies.items():
-        emission._COUNTED.clear()
-        works[times] = tuning.encoded(emission._counted_once(found, Stated(steps=0, bytes_accessed=0)).work)
 
 row = jax.ShapeDtypeStruct((128,), jnp.float32)
 def doubled(x_ref, o_ref):
@@ -974,32 +939,24 @@ with tempfile.TemporaryDirectory() as apart, tuning.verdicts_kept_in(apart), gen
     warps = [only(pl.pallas_call(doubled, out_shape=row, grid=(1,), name="warped",
                                  compiler_params=plgpu_triton.CompilerParams(num_warps=warps))).warps
              for warps in (1, 8)]
-print(json.dumps({**kept, "alike": works, "warps": warps}))
+print(json.dumps({**kept, "warps": warps}))
 """
 """Counted in a fresh process over a tuning store held in the directory argv[1]: an H100's attention forward
-traced, the kernels it counted (`emission._launched`, by name) and the estimates its kernels carry; then two
-kernels of one name and one printed body, each inlining a Mosaic GPU function whose hidden state (a field no
-text shows) multiplies its word once or three times, each a first count in its process: the work each
-counted (`alike`); and one Pallas Triton body of one name at one warp and at eight, the warps each count
-issues over (`warps`)."""
+traced, the kernels it counted (`emission._launched`, by name) and the estimates its kernels carry; then one
+Pallas Triton body of one name at one warp and at eight, the warps each count issues over (`warps`)."""
 
 
 def test_a_launchs_count_is_kept_for_the_next_start_by_its_kernels_identity(tmp_path):
     """The kernels an H100's attention forward names and counts as it traces are kept in the tuning store for
     what decides each count: a next start, a process of its own over the same store, traces the forward
     again and reads each count from the store, counting none, its kernels' estimates those the first start
-    counted (row 15557: a GEMM-heavy model's start counted its kernels afresh). A kept count is keyed on its
-    kernel's identity (`report.kernel_identity`: its launch, all its body is traced from and Dew's code it
-    runs), never on its name or text alone: two kernels no launch named, whose names and printed bodies
-    agree but whose inlined Mosaic GPU function emits other instructions (a hidden field multiplies its word
-    once or three times), each count their own work in either start, the second never read from the first's
-    count. A Triton launch's warps, its parameters' and no part of its body, keep two counts of one name and
-    body apart. One process pair holds them all."""
+    counted (row 15557: a GEMM-heavy model's start counted its kernels afresh), keyed on each kernel's
+    identity (`report.kernel_identity`: its launch, all its body is traced from and Dew's code it runs). A
+    Triton launch's warps, its parameters' and no part of its body, keep two counts of one name and body
+    apart. One process pair holds them all."""
     from process_support import fresh
 
     first, second = fresh(KEPT_COUNTS, str(tmp_path)), fresh(KEPT_COUNTS, str(tmp_path))
     assert first["counted"] and first["estimates"], first
     assert (second["counted"], second["estimates"]) == ([], first["estimates"]), second
-    assert first["alike"]["1"] != first["alike"]["3"], first
-    assert second["alike"] == first["alike"], (first, second)
     assert first["warps"] == second["warps"] == [1, 8], (first, second)

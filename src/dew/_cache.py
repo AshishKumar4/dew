@@ -323,8 +323,8 @@ def keep_lowerings(path: str) -> None:
     """Keep each Pallas Mosaic GPU lowering of Dew's kernels beside the compiled programs in `path`, in
     `<path>/pallas`, by its full key (`report.MosaicLowerings`: the kernel's launch and all its body is
     traced from, Dew's code it runs, what its lowering is given and reads, and the installed JAX), so
-    another program or process reads it back rather than lowering it again. Without it, a third of Dew's
-    kernels are lowered afresh in every process. A JAX with no Mosaic GPU lowering provider keeps none."""
+    another program or process reads it back rather than lowering it again, where every process lowered
+    its kernels afresh. A JAX with no Mosaic GPU lowering provider keeps none."""
     try:
         from jax._src.pallas.mosaic_gpu import lowering_provider
     except ImportError:

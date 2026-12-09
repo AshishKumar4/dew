@@ -120,13 +120,15 @@ def installation() -> str | None:
     the digest of each distribution's name, version and `RECORD` manifest, where each file a manifest lists a
     hash for holds those bytes (`_verified`). None where JAX's is no installed wheel's (an editable or source
     install, a manifest missing or hashing by other than sha256), a file differs from its manifest or cannot
-    be read, or a `jax` or `jaxlib` module this process imported is no listed file (a copy ahead on the
-    path; one imported later is found through its package's, a listed directory): no key states that code.
-    Read once a process."""
+    be read, or the `jax` or `jaxlib` package this process imported is no listed file (a copy ahead on the
+    path; their modules are found through their packages' paths, listed directories): no key states that
+    code. Read once a process."""
     import hashlib
-    import sys
     import time
     from importlib import metadata
+
+    import jax
+    import jaxlib
 
     found: dict[str, metadata.Distribution] = {}
     for distribution in metadata.distributions():
@@ -146,10 +148,8 @@ def installation() -> str | None:
             if file.hash.mode != "sha256":
                 return None
             listed[os.path.realpath(distribution.locate_file(file))] = file.hash.value
-    for name, module in list(sys.modules.items()):
-        file = getattr(module, "__file__", None)
-        if name.partition(".")[0] in ("jax", "jaxlib") and file and os.path.realpath(file) not in listed:
-            return None
+    if any(os.path.realpath(package.__file__ or "") not in listed for package in (jax, jaxlib)):
+        return None
     identity = digest.hexdigest()
     # One file of states per environment holding the installation: two environments hold other paths.
     place = hashlib.sha256(os.path.realpath(found["jax"].locate_file("")).encode()).hexdigest()[:16]
@@ -180,7 +180,8 @@ def _verified(listed: dict[str, str], remembered: str, settled: int) -> bool:
     try:
         with open(remembered) as file:
             known = json.load(file)
-    except (OSError, ValueError):
+    except (OSError, ValueError, RecursionError):
+        # A file of no states read (torn, nested past the decoder's depth) states none.
         known = {}
     states, unchecked = {}, []
     for path in listed:

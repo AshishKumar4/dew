@@ -171,11 +171,9 @@ def test_a_fed_walks_refills_lower_no_warpgroup_barrier_before_their_copies():
     p, x = (jax.ShapeDtypeStruct(operand.shape, operand.dtype) for operand in _fed_operands())
     # Lowered afresh, not read back from the lowerings another process kept.
     kept = lowering_provider.set_provider(None)
-    try:
-        with mock.patch.object(dialect_lowering, "_auto_barrier_for", recorded):
-            lowered_for(functools.partial(_fed_products, interpret=False), (p, x), "sm90")
-    finally:
-        lowering_provider.set_provider(kept)
+    with mock.patch.object(dialect_lowering, "_auto_barrier_for", recorded):
+        lowered_for(functools.partial(_fed_products, interpret=False), (p, x), "sm90")
+    lowering_provider.set_provider(kept)
     # In the walk's order: its first fills, the rings' `STAGES` steps each, then its refills.
     assert barriered == [True] * 2 * STAGES + [False] * 2, barriered
 

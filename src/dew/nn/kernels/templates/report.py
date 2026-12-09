@@ -116,6 +116,11 @@ class _Pending:
     stated: bool = True
     """Whether its identity and config are the launch's own: not a pullback's read back from a digest another
     launch took first (`relaunching`), whose kernels no store serves (`_KERNELS`)."""
+    entered: contextvars.Context = dataclasses.field(default_factory=contextvars.copy_context)
+    """The context its caller entered it in: the state its kernels' bodies are traced from beside its
+    identity, without what the launch sets as it traces them (`_context_of`)."""
+    context: tuple[object] | None = None
+    """Its portable trace state once asked (`_context_of`), held as `identified` is."""
 
 
 _TRACING: contextvars.ContextVar[_Pending | None] = _cache.untraced(
@@ -229,7 +234,7 @@ def forming(form: Hashable, at: Hashable = None) -> Iterator[None]:
 _KERNELS: dict[str, tuple[str, frozenset[str] | None] | None] = {}
 """Each kernel name `named` gave in this process, by that name: the full digest of all its body is traced from
 (its launch's identity, the part of its config its emission reads, its form, its own name and the portable
-state the trace read, `options.price_context`) and the modules of Dew's whose code it runs
+state its launch was entered in, `_context_of`) and the modules of Dew's whose code it runs
 (`Launch.provenance`). None for a name two kernels traced from other inputs took (the 40 bits of `_digest` a
 name holds being shared), or one traced in a state no process can state: no lowering or count of a kernel
 of that name is served or kept (`kernel_identity`)."""
@@ -560,10 +565,7 @@ def _named(name: str | None, model: "RegisterModel | None", carried: bool) -> st
     traced = f"{identity if body is None else body}|{part!r}|{form!r}"
     own = _digest(traced)
     took = launch_name(kernel, own)
-    # The options module imports this one: read at a call.
-    from dew.nn.kernels import options
-
-    context = options.price_context()
+    context = _context_of(pending)
     stated = None if context is None or not pending.stated else (
         hashlib.sha256(f"{traced}|{kernel}|{context!r}".encode()).hexdigest(), provenance)
     with _GUARD:
@@ -598,6 +600,17 @@ def kernel_identity(name: str) -> str | None:
         return None
     traced, provenance = stated
     return hashlib.sha256(json.dumps([traced, provenance_code(__name__, provenance)]).encode()).hexdigest()
+
+
+def _context_of(pending: _Pending) -> object:
+    """`pending`'s portable trace state (`options.price_context`) in the context its caller entered it in,
+    evaluated once a launch; None where it holds a state no process can state."""
+    # The options module imports this one: read at a call.
+    from dew.nn.kernels import options
+
+    if pending.context is None:
+        pending.context = (pending.entered.run(options.price_context),)
+    return pending.context[0]
 
 
 def _provenance_of(pending: _Pending) -> frozenset[str] | None:

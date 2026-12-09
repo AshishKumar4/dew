@@ -1590,7 +1590,8 @@ def _price_context_from(trace: TraceContext, names: tuple[str, ...]) -> PriceCon
 
 
 def _price_state(value):
-    """Only typed selector data; an unknown extension value or a callable cannot name a store entry."""
+    """Only typed selector data; an unknown extension value or a callable cannot name a store entry, but a
+    class its module defines (a pinned op's, `tuning.pinned`), named by where it is defined."""
     if value is jax_config.config_ext.unset:
         return ("jax unset",)
     if type(value) is object:
@@ -1602,6 +1603,8 @@ def _price_state(value):
         return value
     if isinstance(value, enum.Enum):
         return type(value).__module__, type(value).__qualname__, value.name
+    if isinstance(value, type) and "<locals>" not in value.__qualname__:
+        return "class", value.__module__, value.__qualname__
     if isinstance(value, Assumption):
         # Target capacities and rates have their own key; this slot states only the lowering mode.
         return ("assumption", value.generation, value.interpreted, value.portable)
