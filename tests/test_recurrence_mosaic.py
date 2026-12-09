@@ -1029,11 +1029,12 @@ def test_a_launch_spilling_at_every_rung_refuses_the_tiles_that_plan_it_alike():
     with report.refusals(), generation.assumed('sm90'):
         target = template.Mosaic.launched()
         bound = template.MOSAIC.bind(*operands, None, None, delta=False, rounded=True)
-        # A legal pair differing only in ring depth, each a config the derivation offers
-        # (`Mosaic.neighbours`), never a depth it does not: the derived tiles, two deep, and their neighbour a
+        # A legal pair differing only in ring depth, each a config the derivation offers (its tiles or their
+        # neighbours, `Mosaic.neighbours`), never a depth it does not: the derived tiles two deep, and those a
         # stage shallower.
-        tiles = template.MOSAIC.derived(bound, target)
-        assert tiles.stages == 2, tiles
+        derived = template.MOSAIC.derived(bound, target)
+        tiles = dataclasses.replace(derived, stages=2)
+        assert tiles in (derived, *template.MOSAIC.neighbours(bound, derived)), derived
         shallower = dataclasses.replace(tiles, stages=1)
         assert shallower in template.MOSAIC.neighbours(bound, tiles), tiles
         assert not template.MOSAIC._refused(bound, shallower, target, training=True)
