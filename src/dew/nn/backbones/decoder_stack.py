@@ -345,9 +345,14 @@ class Loop:
     (`sharding.gathered_over`), so each pass's gradient of it stays its devices' partial sum, the passes'
     partial sums are added where they lie, and their total is reduced once, after the loop (one reduce-scatter
     where each pass reduced its own); a vector's (a norm's scale, a bias), held replicated, is reduced each
-    pass, as without it. The copy held whole over those axes throughout the loop, which the block's memory
-    must allow (an opt-in for a block that fits). A loop passing messages takes none (`looping.gatherable`).
-    The gradient is the same sum, summed in another order. It
+    pass, as without it, and so is a residual read's (`ResidualReads`), whose products of its parameters and
+    a pass's weights read no operand the axes split (`looping.summed_reads`). A refined query the forward asks
+    (`looping.run_loop`'s `refining`) runs after the passes under the same copy. A caller that keeps a copy of
+    the block's matrices across its steps (an update's window of microbatches) hands it to each in place of
+    the gather (`protocols.GATHERED_COPY`, `looping.handed_copy`), each step's gradient of it then every
+    device's partial sum, which the caller reduces once. The copy held whole over those axes throughout the
+    loop, which the block's memory must allow (an opt-in for a block that fits). A loop passing messages
+    takes none (`looping.gatherable`). The gradient is the same sum, summed in another order. It
     gathers the parameters as the step reads them: a run's narrow copies (`dew.training.narrow`), the compute
     dtype's, where it holds them, else the stored dtype, a quantized stored kernel's as it is stored. The
     decoder's own parameters the passes read (its step and reinjection norms) are gathered with the block's,
