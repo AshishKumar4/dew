@@ -77,7 +77,10 @@ def _taken_apart(table: jax.Array, ids: jax.Array, dtype: jnp.dtype,
     shards = math.prod(mesh.shape[axis] for axis in vocabulary)
     scattered = ids.shape[0] % (math.prod(mesh.shape[axis] for axis in first) * shards) == 0
     # A negative id counts from the table's end, as the whole take and the gradient's scatter read it (row
-    # 16038), before its shard is found.
+    # 16038), before its shard is found, in a dtype that holds the table's rows (row 16042: an int8 -1 of a
+    # 256-row table).
+    if jnp.issubdtype(ids.dtype, jnp.signedinteger):
+        ids = ids.astype(jnp.promote_types(ids.dtype, jnp.int32))
     ids = jnp.where(ids < 0, ids + table.shape[0], ids)
 
     def local(shard: jax.Array, ids: jax.Array) -> jax.Array:
@@ -217,7 +220,8 @@ def _vocabulary_apart(rows: int, ids: jax.Array, table: jax.Array) -> tuple[str,
     lookup of `rows` bytes of rows moves them (`_gathering`, `_taken_apart`): where they weigh less than the
     table and at least twice a device's shard of it, and no Explicit axis splits the ids; None otherwise."""
     whole = table.size * table.dtype.itemsize
-    if rows >= whole or explicit_spec(ids) is not None:
+    # A scalar id has no rows to split (row 16043).
+    if rows >= whole or ids.ndim == 0 or explicit_spec(ids) is not None:
         return None
     # The vocabulary's axes, none off a mesh, where its rule places it on none.
     vocabulary = mesh_axes((*logical_spec(("vocab", "embed"), table.shape), None)[0])

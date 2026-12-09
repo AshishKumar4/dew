@@ -103,6 +103,43 @@ def test_a_split_lookup_moves_its_rows_not_its_table_where_they_outweigh_twice_i
 
 
 @pytest.mark.mesh(devices=8)
+@pytest.mark.parametrize("vocab, ids, table_dtype, dtype", [
+    (256, np.arange(-128, 128, dtype=np.int8).reshape(16, 16), np.float32, jnp.bfloat16),
+    (4, np.array(-1, np.int32), jnp.bfloat16, jnp.float32)], ids=["int8", "scalar"])
+def test_a_lookup_at_its_threshold_takes_narrow_and_scalar_ids_as_the_whole_take(vocab, ids, table_dtype,
+                                                                                  dtype):
+    """A lookup whose rows weigh twice a device's shard of its table over fsdp 4: int8 ids of a 256-row table,
+    each of its rows read once, its negatives counted from the table's end in a dtype that holds them (row
+    16042: an int8 -1 plus 256 wrapped); and one scalar id of a 4-row bfloat16 table read in float32, whose
+    one row splits over nothing (row 16043). The rows are the whole take's and the table's gradient every
+    id's cotangent added to its row: small integers, exact in any order."""
+    from jax.sharding import Mesh, NamedSharding, PartitionSpec
+
+    from dew.mesh import DEFAULT_RULES
+    from dew.nn.blocks import table_rows
+
+    mesh = Mesh(np.asarray(jax.devices()[:8]).reshape(2, 4), ("data", "fsdp"))
+    rng = np.random.default_rng(vocab)
+    table = np.asarray(jnp.asarray(rng.standard_normal((vocab, 16)), table_dtype))
+    cotangent = rng.integers(-4, 5, (*ids.shape, 16)).astype(np.float32)
+
+    def loss(table, ids, cotangent):
+        return jnp.sum(table_rows(table, ids, dtype).astype(jnp.float32) * cotangent)
+
+    rows_spec = PartitionSpec(("data", "fsdp")) if ids.ndim else PartitionSpec()
+    specs = (PartitionSpec("fsdp"), rows_spec, rows_spec)
+    with jax.set_mesh(mesh), nn.logical_axis_rules(DEFAULT_RULES):
+        placed = [jax.device_put(value, NamedSharding(mesh, spec))
+                  for value, spec in zip((table, ids, cotangent), specs, strict=True)]
+        rows = jax.jit(functools.partial(table_rows, dtype=dtype))(*placed[:2])
+        gradient = jax.jit(jax.grad(loss), out_shardings=placed[0].sharding)(*placed)
+    np.testing.assert_array_equal(np.asarray(rows), np.asarray(jnp.asarray(table)[ids].astype(dtype)))
+    expected = np.zeros(table.shape, np.float32)
+    np.add.at(expected, ids.astype(np.int64), cotangent)
+    np.testing.assert_array_equal(np.asarray(gradient, np.float32), expected)
+
+
+@pytest.mark.mesh(devices=8)
 def test_a_lookup_whose_width_and_rows_share_an_axis_takes_its_rows_whole():
     """A lookup past the threshold whose rules split the table's width over the data axis its rows split too
     (vocab on fsdp, embed on data, rows on data and fsdp; row 16039): one array places no axis twice, so its
