@@ -287,9 +287,9 @@ def unpartition_gpu_pool() -> None:
     `import dew` applies it before the process's first JAX computation, as it
     does `keep_roundings`, so a Trainer built without `prepare_process` (a
     notebook, a tool) gets it too. With the partitioning on, the fit check
-    holds room for a step's temporaries twice, and the 99M MoE at 8 x 1024
-    on an RTX 4080 tiled its head (98.2 against 78.5 ms a step,
-    docs/performance.md)."""
+    holds room for a step's temporaries twice, and a model whose step fits
+    beside one copy of them tiled its head where it need not, slower a step
+    (docs/performance.md)."""
     _gpu_default("xla_gpu_enable_allocator_spatial_partitioning",
                  "--xla_gpu_enable_allocator_spatial_partitioning=false")
 
