@@ -1906,6 +1906,14 @@ def _reverse_walk_certified(op=None) -> list:
     return _step_certified('sm100', 1, packed=False, op=op)
 
 
+class Unstarted(type(template.MOSAIC)):
+    """The template with its walks' producers at setmaxnreg's least (no `Mosaic._started`): the 4B reverse
+    walk on a B200 spills there and takes its ladder's next rung, a ladder each rung of which is asked."""
+
+    def _started(self, ba, tiles, target):
+        return tiles
+
+
 def _certified_bodies(certified: list) -> dict[str, list]:
     """Each kernel's bodies `certified` compiled (each distinct module once, in order) with the binary its
     certification read of each, by the kernel's name."""
@@ -1928,8 +1936,9 @@ def assert_a_start_certifies_each_kernel_at_most_twice(certified: list) -> None:
 @lowers('sm100')
 def test_a_b200_training_steps_start_certifies_each_kernel_at_most_twice():
     """The 4B training step on a compile-only B200 (`_reverse_walk_certified`): every kernel certified at most
-    twice, none kept spilled. Its reverse walk spills 40 bytes at its producer's least and holds at its
-    consumers' statement's share; from the ladder's foot up it took eight, 95 s of the 4B's cold start."""
+    twice, none kept spilled. Its reverse walk, which spills at its producer's least, starts at its
+    consumers' statement's share (`Mosaic._started`) and holds there; from the ladder's foot up it took
+    eight, 95 s of the 4B's cold start."""
     assert_a_start_certifies_each_kernel_at_most_twice(_reverse_walk_certified()[0])
 
 
@@ -2009,14 +2018,14 @@ served = collections.Counter()
 monitoring.register_event_listener(
     lambda event, **_: served.update([event.rsplit("/", 1)[-1]]) if "lowering_cache" in event else None)
 ready_process()
-certified, _ = gate._reverse_walk_certified()
+certified, _ = gate._reverse_walk_certified(gate.Unstarted())
 print(json.dumps({"served": dict(served), "kernels": [len(each.kernels) for each in certified],
                   "raised": [each.config.producers.of("recurrence_reverse") for each in certified]}))
 """
 """A process configured as a run's (`ready_process`: its compilation cache and its kernels' lowerings kept
-beside it) certifying the 4B reverse walk (`_reverse_walk_certified`), which spills at its producer's least
-and takes its ladder's next rung: the lowering cache's hits and misses, each certification's kernels and its
-reverse walk's producer."""
+beside it) certifying the 4B reverse walk from its producer's least (`_reverse_walk_certified`,
+`Unstarted`), where it spills and takes its ladder's next rung: the lowering cache's hits and misses, each
+certification's kernels and its reverse walk's producer."""
 
 
 @lowers('sm100')
@@ -2142,12 +2151,13 @@ def test_a_program_on_one_gpu_reads_back_every_kernel_its_certification_lowered(
 @lowers('sm100')
 def test_a_rung_the_assembler_rejects_is_refused_never_taken_as_holding():
     """A ladder whose first rung the assembler rejects (the reverse walk's producer past its program's entry
-    share, the roles' setmaxnreg moves inverted: ptxas refuses the kernel), the template's own rungs after it:
+    share, the roles' setmaxnreg moves inverted: ptxas refuses the kernel), the template's own rungs after it,
+    from the walk's producer at its least (`Unstarted`), where it spills:
     the rejected rung is refused as a spilling one is, and the derivation takes the template's rung that
     holds, never the one certification could not read (`report.certified`'s None)."""
     from dew.nn.kernels.templates import resources
 
-    class PastItsTop(type(template.MOSAIC)):
+    class PastItsTop(Unstarted):
         def rungs(self, ba, config):
             yield template._limited(config, producers=resources.Producers((('recurrence_reverse', 232),)),
                                     residents=config.residents, keys=mainloop.Keys())
