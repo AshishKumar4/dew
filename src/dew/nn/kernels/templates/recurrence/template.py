@@ -875,7 +875,8 @@ class Mosaic(base.Template[mainloop.Tiles]):
             return tiles
         launches = (*self.launches(ba, tiles, target, backward=True),
                     *self.launches(ba, tiles.forward or tiles, target, backward=False))
-        walking = [launch for launch in launches if launch.walks_roles
+        # A launch no multiprocessor holds (`Launch.resident` zero) its tiles' legality refuses.
+        walking = [launch for launch in launches if launch.walks_roles and launch.resident
                    and tiles.producers.of(launch.name) is None
                    and resources.moves_registers(launch.registers, (launch.family or family).warpgroups(
                        launch.consumers), launch.consumers, launch.resident)]
