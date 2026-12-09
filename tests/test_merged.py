@@ -549,10 +549,11 @@ def _mosaic_expected_bytes(*, rows: int, slices: int, width: int, read_width: in
 
 
 def test_a_gh200s_triton_merge_prices_its_slots_at_its_own_step():
-    """A GH200's merge of one row's 64 channels over 16 slices against 8: its waited path grows by its slots'
-    at the GH200's own in-kernel step (`_triton_slot_steps`, one step a slot on the fast fold path and three
-    on compensated natural, `GpuTarget.kernel_step_seconds`), priced beside its copies' path and never
-    dropped; a chunk's padded slots priced as its others."""
+    """A GH200's merge of one row's 64 channels over 16 slices against 8 and 24 against 16: its waited path
+    grows by its slots' at the GH200's own in-kernel step (`_triton_slot_span`: one pass on single-chunk fast
+    fold, two dependent stats-then-values passes on multi-chunk fast fold, and three on compensated natural,
+    `GpuTarget.kernel_step_seconds`), priced beside its copies' path and never dropped; a chunk's padded slots
+    priced as its others."""
     target = generation.gpu_target("NVIDIA GH200 480GB")
     assert target.kernel_step_seconds is not None
 
@@ -563,16 +564,20 @@ def test_a_gh200s_triton_merge_prices_its_slots_at_its_own_step():
         with generation.chosen(merge="triton"):
             return cost.chained(merged.launch_work(spec, padded, stacked, 1, 64, target), target)
 
-    for spec, passes in ((SPECS["fold"], 1), (SPECS["natural"], 3)):
+    for spec, single_passes, multi_passes in ((SPECS["fold"], 1, 2), (SPECS["natural"], 3, 3)):
         block, *_ = merged._planned_block(algebra.units_of(spec),
                                           jax.ShapeDtypeStruct((1, 16, 1, 1, 64), jnp.float32),
                                           jax.ShapeDtypeStruct((2, 1, 1, 16, 1), jnp.float32), 1, 64, target,
                                           merge="triton")
         held = block * windows.chunk_width(16) / merged.TRITON_THREADS
         step = target.kernel_step_seconds * (held / 4 if held >= 4 else (held / 4) ** 0.27)
-        eight = np.float64(8 * passes * step)
-        assert_computes_the_oracle(np.float64(waited(spec, 16) - waited(spec, 8)), eight,
-                                   f"eight slots' steps ({passes} passes)", roundings=8)
+        jump = np.float64((16 * multi_passes - 8 * single_passes) * step)
+        assert_computes_the_oracle(np.float64(waited(spec, 16) - waited(spec, 8)), jump,
+                                   f"16 vs 8 slots' steps ({single_passes}->{multi_passes} passes)",
+                                   roundings=8)
+        eight = np.float64(8 * multi_passes * step)
+        assert_computes_the_oracle(np.float64(waited(spec, 24) - waited(spec, 16)), eight,
+                                   f"eight multi-chunk slots' steps ({multi_passes} passes)", roundings=8)
     # Nine slices fill whole chunks (`windows.chunk_width`'s), their padded slots priced as the others: the
     # same slot-bound wait as the slots those chunks hold.
     width = windows.chunk_width(9)
@@ -581,9 +586,10 @@ def test_a_gh200s_triton_merge_prices_its_slots_at_its_own_step():
 
 def test_a_padded_merges_launch_work_counts_common_passes_unmasked_bytes_and_span():
     """`merged.launch_work` prices a native `merged_padded` launch on the common path: one kernel, span
-    `chunks` on fast fold (`1` value pass) and `3 * chunks` on compensated natural (`3` passes), non-zero
-    stated arithmetic work, emitted single-stats writer (`c_block == 0`), and predicated padded-column loads
-    on Mosaic GPU vs Triton."""
+    `chunks` on single-chunk fast fold (`1` pass), `2 * chunks` on multi-chunk fast fold (`2` dependent
+    stats-then-values passes), and `3 * chunks` on compensated natural (`3` passes), non-zero stated
+    arithmetic work, emitted single-stats writer (`c_block == 0`), and predicated padded-column loads on
+    Mosaic GPU vs Triton."""
     # A B200's, whose merge Mosaic GPU serves (`merged.MOSAIC_SLOWER`).
     mosaic = generation.gpu_target("sm100")
     sm75 = generation.gpu_target("sm75")
@@ -599,7 +605,8 @@ def test_a_padded_merges_launch_work_counts_common_passes_unmasked_bytes_and_spa
             block = merged._channel_block(spec, padded, stacked, queries, width, mosaic)
             work = merged.launch_work(spec, padded, stacked, queries, width, mosaic)
             assert work.kernels == 1.0
-            assert work.span == float(chunks if fast else 3 * chunks)
+            pass_count = (2 if chunks > 1 else 1) if fast else 3
+            assert work.span == float(pass_count * chunks)
             assert work.operations > 0 and work.exponentials > 0
             assert work.device_bytes == _mosaic_expected_bytes(
                 rows=batch * queries * heads, slices=slices, width=width, read_width=width, block=block,
