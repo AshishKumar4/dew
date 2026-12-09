@@ -258,9 +258,8 @@ INTERPRETED_HEADS = {'one sequence': {'key_heads': 1, 'value_heads': 2, 'value_w
                      'packed documents': {'value_heads': 2}}
 """Where a case is narrowed (`narrowed`), its heads and values narrowed to what each still checks (one
 sequence two key blocks and a key head's group of value heads, packed documents their starts on and off the
-chunks' grid): the interpreted gradient of one sequence took 300 to 390 s and of packed documents 535 to 688,
-past the suite's 240 a test (row 1850); narrowed, 131 s and 336 s: one value head, or two chunks, left the
-packed log decay unresolved within 40 seeds, its extra seeds taking 784 and 934 s."""
+chunks' grid), whole past the suite's bound a test (row 1850); one value head, or two chunks, left the
+packed log decay unresolved within 40 seeds."""
 
 
 def case_hooks(case: str) -> recurrence.Hooks:
@@ -291,8 +290,7 @@ def geometry_on(case: str, interpreted: bool) -> dict:
 PACKED_DOCUMENTS = 5
 """The most documents a row of a packed draw holds (`draw`'s starts: its first row's five), the bound a
 packed call takes as a layer passes its batch's (`max_segments`): the template lays its launches for that
-many sequences a row, where unbounded it lays a row's every token (row 1850: the interpreted gradient's
-template arm 60 s a seed unbounded, 35 bounded)."""
+many sequences a row, where unbounded it lays a row's every token (row 1850)."""
 
 
 def draw(dtype, seed: int, *, rows: int, length: int, key_heads: int, value_heads: int, key_width: int,
@@ -438,8 +436,7 @@ def test_the_mosaic_forward_over_one_fp32_sequence_is_as_exact_as_its_reference(
 @drawn_forward('packed documents', 'bf16')
 def test_the_mosaic_forward_over_packed_documents_is_as_exact_as_its_reference():
     """`the_mosaic_forward_is_as_exact_as_its_reference` at a 16-bit call over packed documents: six draws a
-    task, a draw interpreted on sm100 15 to 17 s (sixteen took 236 to 272 s a shard, two of test_recurrence_
-    mosaic's groups past the task deadline, row 6745)."""
+    task (sixteen took two of the file's groups past the task deadline, row 6745)."""
 
 
 @pytest.mark.check1_shards(seeds=128, per_task=32)
@@ -1091,20 +1088,20 @@ def _route_loss(options: dict):
     return loss
 
 
-@lowers('sm90')
-def test_a_launch_spilling_at_every_rung_refuses_the_tiles_that_plan_it_alike():
-    """Lightning attention's training call, heads 64 wide, on a compile-only H100: where a compile
+@pytest.mark.parametrize('target', [pytest.param(name, marks=lowers(name)) for name in ('sm90', 'sm100')])
+def test_a_launch_spilling_at_every_rung_refuses_the_tiles_that_plan_it_alike(target):
+    """Lightning attention's training call, heads 64 wide, on a compile-only H100 and B200: where a compile
     spills its reverse walk at every rung of its ladder (its producer's and each program fewer,
-    `Mosaic.rungs`) from the derived tiles, the tiles a ring stage shallower, which the walk does not read
-    (`mainloop.Launch.ring`), are refused unasked: their reverse walk plans as it did, so its ladder runs the
-    same (`Mosaic._spilled`), and not before each rung from its base was refused. Read at the tiles alone,
-    whose raise answers them, a launch that moves registers was never read as spilled, and its tiles at
-    another depth took its whole ladder again."""
+    `Mosaic.rungs`) from the derived tiles' start (`Mosaic._started`: a B200's at its consumers' statement's
+    share), the tiles a ring stage shallower, which the walk does not read (`mainloop.Launch.ring`), are
+    refused unasked: their reverse walk plans as it did, so its ladder runs the same (`Mosaic._spilled`), and
+    not before each rung from its start was refused. Read at the tiles alone, or before their start, a launch
+    that moves registers was never read as spilled, and its tiles at another depth took its ladder again."""
     shape = jax.ShapeDtypeStruct
     # Heads 64 wide: at 128 its reverse walk takes a whole 128-token chunk at one program, no rung below it.
     given = shape((2, 256, 4, 64), jnp.bfloat16)
     operands = (given, given, given, shape((2, 256, 4), jnp.float32), shape((2, 256, 4), jnp.bfloat16))
-    with report.refusals(), generation.assumed('sm90'):
+    with report.refusals(), generation.assumed(target):
         target = template.Mosaic.launched()
         bound = template.MOSAIC.bind(*operands, None, None, delta=False, rounded=True)
         # A legal pair differing only in ring depth, each a config the derivation offers (its tiles or their
@@ -1116,15 +1113,17 @@ def test_a_launch_spilling_at_every_rung_refuses_the_tiles_that_plan_it_alike():
         shallower = dataclasses.replace(tiles, stages=1)
         assert shallower in template.MOSAIC.neighbours(bound, tiles), tiles
         assert not template.MOSAIC._refused(bound, shallower, target, training=True)
+        start = template.MOSAIC._started(bound, tiles, target)
+        assert (start != tiles) == (target.generation == 'sm100'), start
         spilled, identity = {'recurrence_reverse'}, report._identity(template.MOSAIC, bound, target)
         # The ladder a compile spilling the reverse walk at every rung walks, in a scope of its own whose
         # refusals go with it: each history below is recorded whole in its own.
         with report.refusals():
-            held, *upper, foot = refused_ladder(identity, bound, tiles, spilled)
+            held, *upper, foot = refused_ladder(identity, bound, start, spilled)
         # Its reverse walk's ladder steps its producer on the way: a rung capping a producer its base does
         # not.
-        assert any(rung.producers != tiles.producers for rung in (held, *upper, foot)), (held, upper, foot)
-        report.refuse([(identity, tiles, spilled)])
+        assert any(rung.producers != start.producers for rung in (held, *upper, foot)), (held, upper, foot)
+        report.refuse([(identity, start, spilled)])
         # Its foot refused alone (a config pinned there) leaves the rungs above it unasked: nothing spent.
         report.refuse([(identity, foot, spilled)])
         assert not template.MOSAIC._refused(bound, shallower, target, training=True)
@@ -1132,36 +1131,9 @@ def test_a_launch_spilling_at_every_rung_refuses_the_tiles_that_plan_it_alike():
         report.refuse([(identity, held, {'recurrence_states'})])
         report.refuse([(identity, rung, spilled) for rung in upper])
         assert not template.MOSAIC._refused(bound, shallower, target, training=True)
-    with report.refusals(), generation.assumed('sm90'):
-        report.refuse([(identity, rung, spilled) for rung in (tiles, held, *upper, foot)])
+    with report.refusals(), generation.assumed(target):
+        report.refuse([(identity, rung, spilled) for rung in (start, held, *upper, foot)])
         assert template.MOSAIC._refused(bound, shallower, target, training=True)
-
-
-@lowers('sm100')
-def test_a_started_walk_spilling_at_every_rung_refuses_the_tiles_it_started_from():
-    """Mamba-2's SSD forward alone at two walkers a 64-wide value block on a compile-only B200: its states
-    walk runs its own roles and moves registers, so its tiles start its producer at its consumers'
-    statement's share (`Mosaic._started`). Where a compile spills the walk at that start and at every rung
-    after, the tiles it started from, which the derivation asks, are refused (`Mosaic._refused`): its ladder
-    is read from its started base (`Mosaic._spent`). Read from the tiles before the start, which no
-    compile refused, the walk was never spent, and the derivation took those tiles and the ladder again."""
-    _, _, bound = _gate_bound('nemotron-h-4b-ssd', jnp.bfloat16, packed=False)
-    base = mainloop.Tiles(64, 1, None, 2, chunk=64)
-    with report.refusals(), generation.assumed('sm100'):
-        target = template.Mosaic.launched()
-        tiles = template.MOSAIC._started(bound, base, target)
-        [states] = [launch for launch in template.MOSAIC.launches(bound, tiles, target, backward=False)
-                    if launch.walks_roles]
-        assert tiles.producers.of(states.name) is not None, tiles.producers
-        spilled, identity = {states.name}, report._identity(template.MOSAIC, bound, target)
-        with report.refusals():
-            *upper, foot = refused_ladder(identity, bound, tiles, spilled)
-        # Its foot refused alone (a config pinned there) leaves the rungs above it unasked: nothing spent.
-        report.refuse([(identity, foot, spilled)])
-        assert not template.MOSAIC._refused(bound, base, target, training=False)
-    with report.refusals(), generation.assumed('sm100'):
-        report.refuse([(identity, rung, spilled) for rung in (tiles, *upper, foot)])
-        assert template.MOSAIC._refused(bound, base, target, training=False)
 
 
 @lowers('sm90')
@@ -1236,8 +1208,7 @@ def test_a_refusal_under_the_remat_rung_reaches_the_route():
                                      **options)
         assert report._identity(template.MOSAIC, bound, generation.gpu_target()) == identity
         # Each derived tiles refused with every rung of its ladder at once (`Mosaic.rungs`): refused a rung a
-        # derivation, the walk derived 355 times, 281 s (row 6551), 598 s once a ladder's foot took a program
-        # fewer (row 6855).
+        # derivation, the walk derived hundreds of times (rows 6551, 6855).
         while (tiles := template.MOSAIC.derived(bound, target)) is not None:
             names = {launch.name for launch in template.MOSAIC.launches(bound, tiles, target, backward=True)}
             refused_ladder(identity, bound, tiles, names)
@@ -1640,32 +1611,6 @@ def test_a_persistent_launch_walking_many_tiles_holds_within_its_model_on_a_blac
 
 
 @COMPILES_ON_CPU
-@lowers('sm100')
-def test_a_walk_of_its_own_roles_on_a_blackwell_starts_its_producer_where_it_holds():
-    """Mamba-2's SSD forward at two walkers a 64-wide value block, compiled for a compile-only B200: its
-    states launch walks its own roles and moves registers (its consumers' statement past the entry share),
-    so its tiles start its producer at its consumers' statement's share (`Mosaic._started`), and it compiles
-    there with nothing spilled and its producer lowered as its model states it; at setmaxnreg's least its
-    producer spilled its own live set (row 16015)."""
-    from fla_gdn_support import KernelCase
-
-    name, dtype = 'nemotron-h-4b-ssd', jnp.bfloat16
-    facts = generation.gpu_target('sm100')
-    family = template.bundle(facts)
-    args, starts, bound = _gate_bound(name, dtype, packed=False)
-    with generation.assumed(facts):
-        tiles = template.MOSAIC._started(bound, mainloop.Tiles(64, 1, None, 2, chunk=64), facts)
-        launches = template.MOSAIC.launches(bound, tiles, facts, backward=False)
-    [states] = [launch for launch in launches if launch.walks_roles]
-    assert tiles.producers.of(states.name) is not None, tiles.producers
-    call = functools.partial(_gate_call, name, dtype, list(args), starts, tiles, family, training=False)
-    for build in each_build('sm100'):
-        case = KernelCase(name, call, _models(launches, family, facts))
-        (record,) = compile_mosaic_kernels([case], 'sm100', builds=(build,))
-        assert not spills([record]), (build, spills([record]))
-        assert not mosaic_failures([record]), (build, mosaic_failures([record]))
-
-
 _PACKED_KDA_SM100_GROUP = ('kimi-linear-kda', jnp.bfloat16, True, True, None)
 
 
@@ -1906,12 +1851,19 @@ def _reverse_walk_certified(op=None) -> list:
     return _step_certified('sm100', 1, packed=False, op=op)
 
 
-class Unstarted(type(template.MOSAIC)):
-    """The template with its walks' producers at setmaxnreg's least (no `Mosaic._started`): the 4B reverse
-    walk on a B200 spills there and takes its ladder's next rung, a ladder each rung of which is asked."""
+class PastItsTop(type(template.MOSAIC)):
+    """The template unstarted (`Mosaic._started`), the 4B reverse walk spilling at its least on a B200, its
+    first rung one the assembler rejects (its producer past the entry share: setmaxnreg's moves inverted)."""
 
     def _started(self, ba, tiles, target):
         return tiles
+
+    def rungs(self, ba, config):
+        from dew.nn.kernels.templates import resources
+
+        yield template._limited(config, producers=resources.Producers((('recurrence_reverse', 232),)),
+                                residents=config.residents, keys=mainloop.Keys())
+        yield from super().rungs(ba, config)
 
 
 def _certified_bodies(certified: list) -> dict[str, list]:
@@ -1936,10 +1888,11 @@ def assert_a_start_certifies_each_kernel_at_most_twice(certified: list) -> None:
 @lowers('sm100')
 def test_a_b200_training_steps_start_certifies_each_kernel_at_most_twice():
     """The 4B training step on a compile-only B200 (`_reverse_walk_certified`): every kernel certified at most
-    twice, none kept spilled. Its reverse walk, which spills at its producer's least, starts at its
-    consumers' statement's share (`Mosaic._started`) and holds there; from the ladder's foot up it took
-    eight, 95 s of the 4B's cold start."""
-    assert_a_start_certifies_each_kernel_at_most_twice(_reverse_walk_certified()[0])
+    twice, none kept spilled: its reverse walk, spilling at its producer's least, starts at its consumers'
+    statement's share (`Mosaic._started`) and holds there (from the ladder's foot it took eight)."""
+    certified = _reverse_walk_certified()[0]
+    assert certified[0].config.producers.of('recurrence_reverse') is not None, certified[0].config
+    assert_a_start_certifies_each_kernel_at_most_twice(certified)
 
 
 @lowers('sm90')
@@ -1986,7 +1939,7 @@ def test_a_training_steps_gradient_lowers_after_one_certification_whatever_its_v
     key heads and 4 value heads of 128, 2 rows of 256 tokens, bf16) on a compile-only A100: its gradient
     lowers, by the template or, where the template's tiles do not hold, the next kernel, and the template's
     start is one certification, as reverse mode runs it, whatever it answers: where no tiles held (its
-    scores' backward 8 bytes past 255 registers, row 6860), it certified 32 tiles, 819 s, and raised
+    scores' backward 8 bytes past 255 registers, row 6860), it certified 32 tiles and raised
     Unfitted from inside the call (row 6816). Which route takes the call is the template's coverage (row
     6860), not this test's."""
     from kernel_compile import lowered_for
@@ -2018,14 +1971,16 @@ served = collections.Counter()
 monitoring.register_event_listener(
     lambda event, **_: served.update([event.rsplit("/", 1)[-1]]) if "lowering_cache" in event else None)
 ready_process()
-certified, _ = gate._reverse_walk_certified(gate.Unstarted())
+certified, refused = gate._reverse_walk_certified(gate.PastItsTop())
 print(json.dumps({"served": dict(served), "kernels": [len(each.kernels) for each in certified],
-                  "raised": [each.config.producers.of("recurrence_reverse") for each in certified]}))
+                  "raised": [each.config.producers.of("recurrence_reverse") for each in certified],
+                  "refused": [config.producers.of("recurrence_reverse") for config in refused],
+                  "kept": bool(certified[-1].refused)}))
 """
 """A process configured as a run's (`ready_process`: its compilation cache and its kernels' lowerings kept
 beside it) certifying the 4B reverse walk from its producer's least (`_reverse_walk_certified`,
-`Unstarted`), where it spills and takes its ladder's next rung: the lowering cache's hits and misses, each
-certification's kernels and its reverse walk's producer."""
+`PastItsTop`), where it spills and walks its ladder: the lowering cache's hits and misses, each
+certification's kernels and its reverse walk's producer, the configs refused, and whether its last was."""
 
 
 @lowers('sm100')
@@ -2034,12 +1989,14 @@ def test_a_ladders_rung_reads_every_kernel_but_the_raised_one_from_the_lowering_
     rung lowers only the kernel its producer changed: every other kernel of the launch is the module it was
     at the floor (its identity, `report.named`), read back from the Pallas lowering cache, whose key holds no
     caller metadata (Dew's JAX build, post93). Named by their launch's whole config, each rung lowered all
-    nine of the launch's kernels again in Python."""
+    nine of the launch's kernels again in Python. A rung the assembler rejects is refused as a spilling one,
+    the template's that holds taken, never the one certification could not read (`report.certified`)."""
     from process_support import fresh
 
     found = fresh(RUNG_LOWERED, cache_dir=tmp_path / "cache", platforms="cpu")
     assert found["raised"][1:] and found["raised"][-1] is not None, found
     assert found["served"].get("hit", 0) >= found["kernels"][-1] - 1, found
+    assert 232 in found["refused"] and 232 not in found["raised"] and not found["kept"], found
 
 
 SHARED_NAME = """
@@ -2146,27 +2103,6 @@ def test_a_program_on_one_gpu_reads_back_every_kernel_its_certification_lowered(
 
     found = fresh(PROGRAM_LOWERED, cache_dir=tmp_path / "cache", platforms="cpu")
     assert found["served"].get("miss", 0) == found["bodies"], found
-
-
-@lowers('sm100')
-def test_a_rung_the_assembler_rejects_is_refused_never_taken_as_holding():
-    """A ladder whose first rung the assembler rejects (the reverse walk's producer past its program's entry
-    share, the roles' setmaxnreg moves inverted: ptxas refuses the kernel), the template's own rungs after it,
-    from the walk's producer at its least (`Unstarted`), where it spills:
-    the rejected rung is refused as a spilling one is, and the derivation takes the template's rung that
-    holds, never the one certification could not read (`report.certified`'s None)."""
-    from dew.nn.kernels.templates import resources
-
-    class PastItsTop(Unstarted):
-        def rungs(self, ba, config):
-            yield template._limited(config, producers=resources.Producers((('recurrence_reverse', 232),)),
-                                    residents=config.residents, keys=mainloop.Keys())
-            yield from super().rungs(ba, config)
-
-    certified, refused = _reverse_walk_certified(PastItsTop())
-    taken = [each.config.producers.of('recurrence_reverse') for each in certified]
-    caps = {config.producers.of('recurrence_reverse') for config in refused}
-    assert 232 in caps and 232 not in taken and not certified[-1].refused, (taken, caps)
 
 
 @functools.cache
