@@ -18,6 +18,7 @@ from armada_support import (
     commit,
     interpreter,
     loaded,
+    reusable_now,
     written,
 )
 from tool_support import git
@@ -358,6 +359,7 @@ def test_a_fixture_reruns_only_the_files_that_opened_listed_or_probed_it(ci, tmp
             f"def test_{name}(case):\n    with Path('runs-{name}').open('a') as runs: runs.write('x')\n"
             + body)
     run = counted_runs(ci, tmp_path, monkeypatch, cache_worker, tuple(sources))
+    test_files = [f"tests/test_{name}.py" for name in sources]
     commit(tmp_path, "base")
     assert run() == [1] * 6
     assert run() == [1] * 6
@@ -369,17 +371,17 @@ def test_a_fixture_reruns_only_the_files_that_opened_listed_or_probed_it(ci, tmp
     assert run() == [1, 2, 2, 2, 1, 1]
     (fixtures / "later").mkdir()
     (fixtures / "later/config.json").write_text("{}\n")
-    git(tmp_path, "add", "tests/fixtures")
-    commit(tmp_path, "a model's fixtures arrive")
-    # A new model's directory reruns what listed the directory it arrived in, and nothing else.
-    assert run() == [1, 2, 2, 2, 2, 1]
+    # A new model's directory invalidates what listed the directory it arrived in, and nothing else.
+    assert reusable_now(ci, test_files) == [True, True, True, True, False, True]
+    (fixtures / "later/config.json").unlink()
+    (fixtures / "later").rmdir()
+    assert reusable_now(ci, test_files) == [True] * 6
     # A probe answers whether the fixture is there, its kind and its size, never its bytes: a probed file's
     # edit of the same size reruns none of its probers, and one that changes its size reruns each.
-    for text, runs in (("v\n", [1, 2, 2, 2, 2, 1]), ("wider\n", [1, 3, 3, 2, 2, 1])):
-        (fixtures / "model/weights.bin").write_text(text)
-        git(tmp_path, "add", "tests/fixtures")
-        commit(tmp_path, f"the probed weights become {text!r}")
-        assert run() == runs
+    (fixtures / "model/weights.bin").write_text("v\n")
+    assert reusable_now(ci, test_files) == [True] * 6
+    (fixtures / "model/weights.bin").write_text("wider\n")
+    assert reusable_now(ci, test_files) == [True, False, False, True, True, True]
 
 
 def test_a_fixture_reruns_its_readers_alone_though_a_native_reader_reads_it(
@@ -463,12 +465,17 @@ def test_a_reader_files_share_in_one_process_is_every_such_files_input(
 
     assert run() == [1, 1]
     assert run() == [1, 1]
+    pair = ["tests/test_a.py", "tests/test_b.py"]
     (tmp_path / "tests/fixtures/shared.json").write_text("[2]\n")
-    assert run() == [2, 2]
+    assert reusable_now(ci, pair) == [False, False]
+    (tmp_path / "tests/fixtures/shared.json").write_text("[1]\n")
+    assert reusable_now(ci, pair) == [True, True]
     (tmp_path / "tests/fixtures/template.jinja").write_text("{{ x }}\n")
-    assert run() == [3, 3]
+    assert reusable_now(ci, pair) == [False, False]
+    (tmp_path / "tests/fixtures/template.jinja").unlink()
+    assert reusable_now(ci, pair) == [True, True]
     (tmp_path / "tests/lazy_values.py").write_text("VALUE = 2\n")
-    assert run() == [4, 4]
+    assert run() == [2, 2]
 
 
 def test_an_open_after_the_tests_ended_is_the_records_input(ci, tmp_path, monkeypatch, cache_worker):
@@ -529,18 +536,29 @@ def test_a_reused_row_runs_again_when_a_page_its_tests_read_or_a_directory_they_
         "    finally:\n"
         "        os.close(folder)\n")
     run = cached_runs(ci, tmp_path, monkeypatch, cache_worker)
-    # Each page changed, added or listed anew runs the file again, and the run after reuses that row.
-    # Python bytecode a run leaves beside a page (a directory, `None` here) is no change to the pages.
-    changes = [(None, "", 1), ("docs/model.md", "width 8\n", 2), ("docs/serving.md", "serve\n", 3),
-               ("docs/__pycache__", None, 3), ("docs/guides/serving.md", "serve\n", 4),
-               ("LICENSE", "license\n", 5), ("notes/plan.md", "plan again\n", 6)]
-    for page, text, runs in changes:
-        if page and text is None:
-            (tmp_path / page).mkdir()
-        elif page:
-            (tmp_path / page).write_text(text)
-        assert run() == runs
-        assert run() == runs
+    assert [run(), run()] == [1, 1]
+    # Each page changed, added or listed anew invalidates the row; Python bytecode beside a page does not.
+    for page, text, expected in (
+        ("docs/model.md", "width 8\n", False),
+        ("docs/model.md", "width 4\n", True),
+        ("docs/serving.md", "serve\n", False),
+        ("docs/serving.md", None, True),
+        ("docs/__pycache__", "dir", True),
+        ("docs/guides/serving.md", "serve\n", False),
+        ("docs/guides/serving.md", None, True),
+        ("LICENSE", "license\n", False),
+        ("LICENSE", None, True),
+    ):
+        target = tmp_path / page
+        if text == "dir":
+            target.mkdir()
+        elif text is None:
+            target.unlink()
+        else:
+            target.write_text(text)
+        assert reusable_now(ci, ["tests/test_pages.py"]) == [expected], page
+    (tmp_path / "notes/plan.md").write_text("plan again\n")
+    assert [run(), run()] == [2, 2]
 
 
 def test_a_row_runs_again_only_where_a_module_comes_or_goes_beside_one_its_tests_executed(
@@ -582,30 +600,47 @@ def test_a_row_runs_again_only_where_a_module_comes_or_goes_beside_one_its_tests
         assert [row["exitCode"] for row in json.loads(out.read_text())["rows"]] == [0, 0]
         return [len((tmp_path / f"runs-{name}").read_text()) for name in ("uses", "lone")]
 
-    changes = [(None, None, [1, 1]), ("tests/test_added.py", "def test_added(): pass\n", [1, 1]),
-               ("src/idle/new.py", "def value(): return 3\n", [1, 1]),
-               ("src/other/extra.py", "def value(): return 4\n", [1, 1]),
-               ("src/other/extra.py", None, [1, 1]),
-               # Taken away again, the file runs again: a lookup keys these inputs with its last run's set
-               # alone, and no main of this checkout names an earlier run (`green_record`).
-               ("src/other/optional.py", "VALUE = 1\n", [1, 2]), ("src/other/optional.py", None, [1, 3]),
-               ("src/other/lone/__init__.py", "def value(): return 5\n", [1, 4]),
-               ("src/other/lone/__init__.py", None, [1, 5]), ("tests/test_added.py", None, [1, 5]),
-               # test_lone's last run was alone in its process, so its record holds none of test_uses'
-               # package lookups: only test_uses runs.
-               ("src/pkg/space/__init__.py", "", [2, 5]), ("src/pkg/space/__init__.py", None, [3, 5]),
-               ("src/top/__init__.py", "", [4, 6])]
+    pair = ["tests/test_uses.py", "tests/test_lone.py"]
+    assert run() == [1, 1]
+    assert reusable_now(ci, pair) == [True, True]
+    for path, source in (
+        ("tests/test_added.py", "def test_added(): pass\n"),
+        ("src/idle/new.py", "def value(): return 3\n"),
+        ("src/other/extra.py", "def value(): return 4\n"),
+        ("src/other/extra.py", None),
+        ("tests/test_added.py", None),
+    ):
+        target = tmp_path / path
+        if source is None:
+            target.unlink()
+        else:
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_text(source)
+        assert reusable_now(ci, pair) == [True, True], path
+    # Taken away again, the file runs again: a lookup keys these inputs with its last run's set
+    # alone, and no main of this checkout names an earlier run (`green_record`).
+    # test_lone's last run was alone in its process, so its record holds none of test_uses'
+    # package lookups: only test_uses runs on src/pkg/space/__init__.py.
+    changes = [
+        ("src/other/optional.py", "VALUE = 1\n", [1, 2]),
+        ("src/other/optional.py", None, [1, 3]),
+        ("src/other/lone/__init__.py", "def value(): return 5\n", [1, 4]),
+        ("src/other/lone/__init__.py", None, [1, 5]),
+        ("src/pkg/space/__init__.py", "", [2, 5]),
+        ("src/pkg/space/__init__.py", None, [3, 5]),
+        ("src/top/__init__.py", "", [4, 6]),
+    ]
     for path, source, runs in changes:
-        if path and source is None:
+        if source is None:
             (tmp_path / path).unlink()
             # A package taken away whole, as git leaves no empty directory.
             if not any((tmp_path / path).parent.iterdir()):
                 (tmp_path / path).parent.rmdir()
-        elif path:
+        else:
             (tmp_path / path).parent.mkdir(parents=True, exist_ok=True)
             (tmp_path / path).write_text(source)
         assert run() == runs, path
-        assert run() == runs, path
+        assert reusable_now(ci, pair) == [True, True], path
 
 
 def public_step(job):

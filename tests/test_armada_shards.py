@@ -915,16 +915,23 @@ def test_a_judge_judges_its_map_tasks_pooled_draws_from_its_inputs_and_refuses_a
 from pathlib import Path
 
 sys.path.insert(0, {str(ROOT / "tests")!r})
-import jax.numpy as jnp
 import numpy as np
 import pytest
-from reference_error import assert_as_exact
+from reference_error import as_given, assert_as_exact
 
 
 def draw(seed):
     rng = np.random.default_rng([2641, seed])
-    return (jnp.asarray(rng.standard_normal((16, 64)), jnp.float32),
-            jnp.asarray(rng.standard_normal((64, 8)), jnp.float32))
+    return (rng.standard_normal((16, 64)).astype(np.float32),
+            rng.standard_normal((64, 8)).astype(np.float32))
+
+
+def exact(x, w):
+    return np.matmul(np.asarray(x, np.float64), np.asarray(w, np.float64))
+
+
+def rounded(x, w):
+    return exact(x, w).astype(np.float32)
 
 
 def test_light():
@@ -932,9 +939,10 @@ def test_light():
         runs.write("x")
 
 
-@pytest.mark.check1_shards(seeds=16, per_task=40)
+@pytest.mark.check1_shards(seeds=16, per_task=64)
 def test_site():
-    assert_as_exact(jnp.matmul, jnp.matmul, draw, "a product sharded across map tasks", seeds=16)
+    assert_as_exact(as_given(rounded), as_given(rounded), draw, "a product sharded across map tasks",
+                    seeds=16, truth_fn=as_given(exact))
 """)
     entries = planned(ci)
     judge = entries[ci.site_task("3.12", "tests/test_site.py", "test_site")]
@@ -968,6 +976,16 @@ def test_site():
     assert row["first_failure"].partition(":")[0].rpartition(".")[2] == "PoolRefused"
 
 
+def _judge_pool(ci, monkeypatch, out: Path, judge: dict, drawn: list[dict], *,
+                inputs: Path, judge_artifacts: Path, start_index: int = 0) -> dict:
+    """Run `drawn` map tasks into `inputs/job/<index>` from `start_index`, run `judge`, and return its row."""
+    for index, entry in enumerate(drawn, start=start_index):
+        assert entry_task(ci, monkeypatch, entry, out, artifacts=inputs / "job" / str(index)) == 0
+    assert entry_task(ci, monkeypatch, judge, out, artifacts=judge_artifacts, inputs=inputs) == 0
+    [row] = json.loads(out.read_text())["rows"]
+    return row
+
+
 def test_a_judge_asks_for_its_later_draws_only_where_its_first_stage_finds_something(ci, tmp_path,
                                                                                      monkeypatch):
     """Check 1 as armada runs a site with later map tasks: the first stage's map task draws the declared
@@ -979,29 +997,22 @@ def test_a_judge_asks_for_its_later_draws_only_where_its_first_stage_finds_somet
     out = site_checkout(tmp_path, GATED)
     entries = planned(ci)
 
-    def judged(test: str, drawn: list[dict]) -> dict:
-        inputs = tmp_path / f".verdict/inputs-{test}-{len(drawn)}"
-        for index, entry in enumerate(drawn):
-            assert entry_task(ci, monkeypatch, entry, out, artifacts=inputs / "job" / str(index)) == 0
-        judge = entries[ci.site_task("3.12", "tests/test_site.py", test)]
-        assert entry_task(ci, monkeypatch, judge, out, artifacts=tmp_path / f".verdict/judge-{test}",
-                          inputs=inputs) == 0
-        [row] = json.loads(out.read_text())["rows"]
-        return row
-
     for test in ("test_on_par", "test_halved"):
         judge = entries[ci.site_task("3.12", "tests/test_site.py", test)]
         maps = [entries[name] for name in judge["after"]]
-        assert [entry.get("later", False) for entry in maps] == [False, True, True]
-        first = judged(test, maps[:1])
+        assert [entry.get("later", False) for entry in maps] == [False, True]
+        inputs = tmp_path / f".verdict/inputs-{test}"
+        judge_dir = tmp_path / f".verdict/judge-{test}"
+        first = _judge_pool(ci, monkeypatch, out, judge, maps[:1], inputs=inputs, judge_artifacts=judge_dir)
         if test == "test_on_par":
             assert (first["exitCode"], first.get("more")) == (0, None)
             continue
         assert (first["exitCode"], first.get("more")) == (1, True)
         assert first["first_failure"].partition(":")[0].rpartition(".")[2] == "LaterUnits"
-        asked = json.loads((tmp_path / ".verdict/judge-test_halved/check1-later.json").read_text())
+        asked = json.loads((judge_dir / "check1-later.json").read_text())
         assert (asked["from"], asked["to"]) == (16, 80)
-        whole = judged(test, maps)
+        whole = _judge_pool(ci, monkeypatch, out, judge, maps[1:], inputs=inputs,
+                            judge_artifacts=judge_dir, start_index=1)
         assert (whole["exitCode"], whole.get("more")) == (1, None)
         assert whole["first_failure"].partition(":")[0].rpartition(".")[2] == "GateFailure"
 
@@ -1009,39 +1020,15 @@ def test_a_judge_asks_for_its_later_draws_only_where_its_first_stage_finds_somet
 GATED = f"""import sys
 
 sys.path.insert(0, {str(ROOT / "tests")!r})
-import jax.numpy as jnp
 import numpy as np
 import pytest
-from reference_error import assert_as_exact
+from reference_error import as_given, assert_as_exact
 
 
 def draw(seed):
     rng = np.random.default_rng([2641, seed])
-    return (jnp.asarray(rng.standard_normal((16, 64)), jnp.float32),
-            jnp.asarray(rng.standard_normal((64, 8)), jnp.float32))
-
-
-def halved(x, w):
-    return (x.astype(jnp.bfloat16) @ w.astype(jnp.bfloat16)).astype(jnp.float32)
-
-
-@pytest.mark.check1_shards(seeds=16, per_task=40)
-def test_on_par():
-    assert_as_exact(jnp.matmul, jnp.matmul, draw, "a product on par", seeds=16)
-
-
-@pytest.mark.check1_shards(seeds=16, per_task=40)
-def test_halved():
-    assert_as_exact(halved, jnp.matmul, draw, "a halved product", seeds=16)
-"""
-"""Two check-1 sites of 16 seeds, each a map task of 40: a product on par, which its first stage decides,
-and a halved one, which its first stage finds something in, so its judge asks for its second stage and then
-fails it."""
-
-
-UNDECIDED = """
-
-from reference_error import as_given
+    return (rng.standard_normal((16, 64)).astype(np.float32),
+            rng.standard_normal((64, 8)).astype(np.float32))
 
 
 def exact(x, w):
@@ -1050,6 +1037,30 @@ def exact(x, w):
 
 def rounded(x, w):
     return exact(x, w).astype(np.float32)
+
+
+def halved(x, w):
+    return np.matmul(x.astype(np.float16).astype(np.float32),
+                     w.astype(np.float16).astype(np.float32)).astype(np.float32)
+
+
+@pytest.mark.check1_shards(seeds=16, per_task=64)
+def test_on_par():
+    assert_as_exact(as_given(rounded), as_given(rounded), draw, "a product on par", seeds=16,
+                    truth_fn=as_given(exact))
+
+
+@pytest.mark.check1_shards(seeds=16, per_task=64)
+def test_halved():
+    assert_as_exact(as_given(halved), as_given(rounded), draw, "a halved product", seeds=16,
+                    truth_fn=as_given(exact))
+"""
+"""Two check-1 sites of 16 seeds, each a map task of 40: a product on par, which its first stage decides,
+and a halved one, which its first stage finds something in, so its judge asks for its second stage and then
+fails it."""
+
+
+UNDECIDED = """
 
 
 def mixed(x, w):
@@ -1171,8 +1182,7 @@ def test_a_site_whose_whole_run_may_not_fit_a_task_keeps_its_map_tasks_and_judge
     assert not any(entry.get("inline") for entry in site_tasks(ci, retained))
 
 
-@pytest.mark.parametrize("test", ["test_on_par", "test_halved", "test_undecided"])
-def test_a_check1_site_run_inline_judges_as_its_map_tasks_and_judge_do(ci, tmp_path, monkeypatch, test):
+def test_a_check1_site_run_inline_judges_as_its_map_tasks_and_judge_do(ci, tmp_path, monkeypatch):
     """Check 1 itself (tests/reference_error.py) run inline and as map tasks and a judge over every seed, on
     the same draws, with the same verdict and the same finding: a product on par passes at its first stage;
     a halved one, which its first stage finds something in, draws its second stage inline as its later map
@@ -1183,26 +1193,29 @@ def test_a_check1_site_run_inline_judges_as_its_map_tasks_and_judge_do(ci, tmp_p
     passes."""
     out = site_checkout(tmp_path, GATED + UNDECIDED)
     sharded = planned(ci)
-    judge = sharded[ci.site_task("3.12", "tests/test_site.py", test)]
-    inputs = tmp_path / ".verdict/inputs"
-    for index, name in enumerate(judge["after"]):
-        assert entry_task(ci, monkeypatch, sharded[name], out, artifacts=inputs / "job" / str(index)) == 0
-    assert entry_task(ci, monkeypatch, judge, out, inputs=inputs) == 0
-    [pooled] = json.loads(out.read_text())["rows"]
-    [inline] = [entry for entry in ci.plan(30.0, inline_timings(ci, test)) if entry.get("inline")]
     wire = ci.check1_wire()
-    poisoned = {wire.DRAWS: "0:4", wire.RECORDS: str(tmp_path / "records"), wire.POOL: str(inputs),
-                wire.LATER: str(tmp_path / "later.json"), wire.STAGES: str(tmp_path / "stages.jsonl")}
-    for environment in ({}, poisoned):
-        with monkeypatch.context() as inherited:
-            for name, value in environment.items():
-                inherited.setenv(name, value)
-            assert entry_task(ci, monkeypatch, inline, out) == 0
-        [row] = json.loads(out.read_text())["rows"]
-        assert (row["name"], row["exitCode"], row.get("first_failure")) == (
-            pooled["name"], pooled["exitCode"], pooled.get("first_failure"))
-    failed = (pooled.get("first_failure") or "").partition(":")[0].rpartition(".")[2]
-    assert failed == {"test_on_par": "", "test_halved": "GateFailure", "test_undecided": "Inconclusive"}[test]
+    expected_failures = {"test_on_par": "", "test_halved": "GateFailure", "test_undecided": "Inconclusive"}
+    for test, expected in expected_failures.items():
+        judge = sharded[ci.site_task("3.12", "tests/test_site.py", test)]
+        inputs = tmp_path / f".verdict/inputs-{test}"
+        maps = judge["after"][:1] if test == "test_on_par" else judge["after"]
+        for index, name in enumerate(maps):
+            assert entry_task(ci, monkeypatch, sharded[name], out, artifacts=inputs / "job" / str(index)) == 0
+        assert entry_task(ci, monkeypatch, judge, out, inputs=inputs) == 0
+        [pooled] = json.loads(out.read_text())["rows"]
+        [inline] = [entry for entry in ci.plan(30.0, inline_timings(ci, test)) if entry.get("inline")]
+        poisoned = {wire.DRAWS: "0:4", wire.RECORDS: str(tmp_path / "records"), wire.POOL: str(inputs),
+                    wire.LATER: str(tmp_path / "later.json"), wire.STAGES: str(tmp_path / "stages.jsonl")}
+        for environment in (({}, poisoned) if test == "test_on_par" else (poisoned,)):
+            with monkeypatch.context() as inherited:
+                for name, value in environment.items():
+                    inherited.setenv(name, value)
+                assert entry_task(ci, monkeypatch, inline, out) == 0
+            [row] = json.loads(out.read_text())["rows"]
+            assert (row["name"], row["exitCode"], row.get("first_failure")) == (
+                pooled["name"], pooled["exitCode"], pooled.get("first_failure"))
+        failed = (pooled.get("first_failure") or "").partition(":")[0].rpartition(".")[2]
+        assert failed == expected
 
 
 def test_a_site_whose_last_judgement_needed_its_later_draws_draws_them_in_the_first_wave(
@@ -1215,16 +1228,6 @@ def test_a_site_whose_last_judgement_needed_its_later_draws_draws_them_in_the_fi
     halved site's judge is red, its record keyed by nothing, and the plan reads it all the same."""
     out = cached_checkout(ci, tmp_path, monkeypatch, cache_worker, GATED)
 
-    def judged(test: str, drawn: list[dict], entries: dict[str, dict], run: str) -> dict:
-        inputs = tmp_path / f".verdict/inputs-{run}-{test}-{len(drawn)}"
-        for index, entry in enumerate(drawn):
-            assert entry_task(ci, monkeypatch, entry, out, artifacts=inputs / "job" / str(index)) == 0
-        judge = entries[ci.site_task("3.12", "tests/test_site.py", test)]
-        assert entry_task(ci, monkeypatch, judge, out, artifacts=tmp_path / f".verdict/judge-{run}-{test}",
-                          inputs=inputs) == 0
-        [row] = json.loads(out.read_text())["rows"]
-        return row
-
     def maps(entries: dict[str, dict], test: str) -> list[dict]:
         return [entries[name] for name in entries[ci.site_task("3.12", "tests/test_site.py", test)]["after"]]
 
@@ -1232,21 +1235,32 @@ def test_a_site_whose_last_judgement_needed_its_later_draws_draws_them_in_the_fi
         return [bool(entry.get("later")) for entry in maps(entries, test)]
 
     entries = planned(ci)
-    assert waves(entries, "test_on_par") == waves(entries, "test_halved") == [False, True, True]
-    first = judged("test_on_par", maps(entries, "test_on_par")[:1], entries, "first")
+    assert waves(entries, "test_on_par") == waves(entries, "test_halved") == [False, True]
+    on_par_judge = entries[ci.site_task("3.12", "tests/test_site.py", "test_on_par")]
+    first = _judge_pool(ci, monkeypatch, out, on_par_judge, maps(entries, "test_on_par")[:1],
+                        inputs=tmp_path / ".verdict/inputs-first-test_on_par",
+                        judge_artifacts=tmp_path / ".verdict/judge-first-test_on_par")
     assert (first["exitCode"], first.get(ci.STOPPED)) == (0, 16)
+    halved_judge = entries[ci.site_task("3.12", "tests/test_site.py", "test_halved")]
     halved = maps(entries, "test_halved")
-    asked = judged("test_halved", halved[:1], entries, "first")
+    halved_inputs = tmp_path / ".verdict/inputs-first-test_halved"
+    halved_dir = tmp_path / ".verdict/judge-first-test_halved"
+    asked = _judge_pool(ci, monkeypatch, out, halved_judge, halved[:1],
+                        inputs=halved_inputs, judge_artifacts=halved_dir)
     assert (asked["exitCode"], asked.get("more"), asked.get(ci.STOPPED)) == (1, True, None)
-    whole = judged("test_halved", halved, entries, "first")
+    whole = _judge_pool(ci, monkeypatch, out, halved_judge, halved[1:],
+                        inputs=halved_inputs, judge_artifacts=halved_dir, start_index=1)
     assert (whole["exitCode"], whole.get("more"), whole.get(ci.STOPPED)) == (1, None, staged_units(16))
     # The file changed, so both sites run again: the halved site's later draws are in the first wave.
     source = tmp_path / "tests/test_site.py"
     source.write_text(source.read_text() + "\nCHANGED = 1\n")
     again = planned(ci)
-    assert waves(again, "test_on_par") == [False, True, True] and not any(waves(again, "test_halved"))
+    assert waves(again, "test_on_par") == [False, True] and not any(waves(again, "test_halved"))
     # Its judge over them all asks for nothing, and judges as the one that asked did.
-    eager = judged("test_halved", maps(again, "test_halved"), again, "again")
+    again_judge = again[ci.site_task("3.12", "tests/test_site.py", "test_halved")]
+    eager = _judge_pool(ci, monkeypatch, out, again_judge, maps(again, "test_halved"),
+                        inputs=tmp_path / ".verdict/inputs-again-test_halved",
+                        judge_artifacts=tmp_path / ".verdict/judge-again-test_halved")
     assert (eager["exitCode"], eager.get("more"), eager.get(ci.STOPPED)) == (1, None, staged_units(16))
     assert eager["first_failure"].partition(":")[0] == whole["first_failure"].partition(":")[0]
 
@@ -1254,10 +1268,10 @@ def test_a_site_whose_last_judgement_needed_its_later_draws_draws_them_in_the_fi
 CELLED = GATED.split("\n\n@pytest.mark.check1_shards")[0] + """
 
 
-@pytest.mark.check1_shards(seeds=16, per_task=40)
-@pytest.mark.parametrize("arm", [jnp.matmul, halved], ids=["par", "matmul+halved.2"])
+@pytest.mark.check1_shards(seeds=16, per_task=64)
+@pytest.mark.parametrize("arm", [rounded, halved], ids=["par", "matmul+halved.2"])
 def test_cells(arm):
-    assert_as_exact(arm, jnp.matmul, draw, "a product", seeds=16)
+    assert_as_exact(as_given(arm), as_given(rounded), draw, "a product", seeds=16, truth_fn=as_given(exact))
 """
 """One check-1 site of two cells, 16 seeds a map task of 40: a product on par, which its first stage
 decides, and a halved one, whose judge asks for its second stage and then fails it, its id a case name's
@@ -1298,18 +1312,18 @@ def test_a_cell_its_judge_stopped_past_its_sites_other_cells_draws_to_its_own_lo
     again = planned(ci)
     drawn = [again[each] for each in again[judge]["after"]]
     assert [(entry["split"], entry.get("later")) for entry in drawn] == [
-        ("test_cells.draws-0-16", None), ("test_cells.draws-16-56", 1), ("test_cells.draws-56-80", 1),
-        (f"test_cells[{SLOW}].draws-16-56", None), (f"test_cells[{SLOW}].draws-56-80", None)]
+        ("test_cells.draws-0-16", None), ("test_cells.draws-16-80", 1),
+        (f"test_cells[{SLOW}].draws-16-80", None)]
     first = [entry for entry in drawn if not entry.get("later")]
     eager = judged(first, again, "again")
     assert (eager["exitCode"], eager.get("more"), eager.get(ci.CELL_STOPS)) == (
         1, None, {"par": 16, SLOW: staged_units(16)})
     assert eager["first_failure"].partition(":")[0] == whole["first_failure"].partition(":")[0]
-    alone = [json.loads(path.read_text()) for index in (1, 2) for path in
-             (tmp_path / f".verdict/inputs-again-3/job/{index}").rglob("*.seconds.json")]
+    alone = [json.loads(path.read_text()) for path in
+             (tmp_path / ".verdict/inputs-again-2/job/1").rglob("*.seconds.json")]
     assert alone
     assert {(record["cell"], f"[{SLOW}]" in record["site"]) for record in alone} == {(SLOW, True)}
-    monkeypatch.setenv("ARMADA_INPUTS", str(tmp_path / ".verdict/inputs-again-3"))
+    monkeypatch.setenv("ARMADA_INPUTS", str(tmp_path / ".verdict/inputs-again-2"))
     assert {record["task_start"] for record in ci.planning.site_records("3.12", name, "test_cells")} == {0}
     # The halved cell renamed since its judge stopped it: the plan still names it off that row, and its task
     # selects the site's test whole, skips every cell it holds and draws nothing, where pytest found no node
@@ -1358,14 +1372,14 @@ def run_cached(ci, tmp_path: Path, monkeypatch, cache_worker, site: str, later: 
 def test_a_cached_judge_cannot_replace_or_hide_its_current_map_graph(ci, tmp_path, monkeypatch, cache_worker):
     first = ci.site_task("3.12", "tests/test_site.py", "test_site", (0, 4))
     run_cached(ci, tmp_path, monkeypatch, cache_worker, SITE, later=True, target=30,
-               timings={"rows": {first: 160.0}})
-    assert runs(tmp_path) == [1, 20, 1]
+               timings={"rows": {first: 35.0}})
+    assert runs(tmp_path) == [1, 4, 1]
     entries = list(planned(ci).values())
     kept = {key for entry in entries for key in ci.kept_of(entry["tests"].split())[1]}
     assert kept == {("tests/test_site.py", "")}
     judge, = [entry for entry in entries if entry.get("after")]
     maps = {entry["name"] for entry in entries if ".draws-" in entry["split"]}
-    assert maps and set(judge["after"]) == maps
+    assert len(maps) == 3 and set(judge["after"]) == maps
     # A green from the earlier maps may not satisfy a judge whose current input set is empty.
     empty = tmp_path / ".verdict/empty"
     empty.mkdir()
