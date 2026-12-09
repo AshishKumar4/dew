@@ -320,14 +320,12 @@ LOWERED = {
 full, and a bias that varies by query (`[1, H, Q, K]` fp32) or none."""
 
 
-@pytest.mark.parametrize("form", ["fast", "accurate"])
-@pytest.mark.parametrize("differentiated", [False, True], ids=["inference", "training"])
 @pytest.mark.parametrize("name", LOWERED)
-def test_a_call_named_onto_the_template_lowers_for_a_gpu(name, differentiated, form):
-    """A call named onto the template (`implementation="template"`) lowered for an H100 or an A100, in either
-    form, inferred or differentiated: fp32 operands at widths 64 and 128, and bf16 under a bias that varies by
-    query, each pass a kernel of a GPU mainloop that takes it (`lowered.kernel_calls`: Pallas's). Its values
-    are check 1's on the template's mainloops
+def test_a_call_named_onto_the_template_lowers_for_a_gpu(name):
+    """A call named onto the template (`implementation="template"`) lowered for an H100 or an A100, in both
+    forms (`fast`, `accurate`), inferred and differentiated: fp32 operands at widths 64 and 128, and bf16
+    under a bias that varies by query, each pass a kernel of a GPU mainloop that takes it
+    (`lowered.kernel_calls`: Pallas's). Its values are check 1's on the template's mainloops
     (test_a_named_template_route_is_on_par_with_the_reference_path_forward_and_backward,
     test_a_dense_bias_named_onto_the_template_is_on_par_with_the_reference_path)."""
     from kernel_compile import lowered_for
@@ -349,10 +347,13 @@ def test_a_call_named_onto_the_template_lowers_for_a_gpu(name, differentiated, f
         out, pull = jax.vjp(attend, query, key, value, *bias)
         return out, pull(dout)
 
-    with run_precision(Numerics(forms=form)):
-        operands = (shape, shape, shape, *bias, *((shape,) if differentiated else ()))
-        lowered = lowered_for(trained if differentiated else attend, operands, generation_name)
-    assert any(call.kind in PALLAS for call in kernel_calls(lowered))
+    for form in ("fast", "accurate"):
+        with run_precision(Numerics(forms=form)):
+            for differentiated in (False, True):
+                operands = (shape, shape, shape, *bias, *((shape,) if differentiated else ()))
+                lowered = lowered_for(trained if differentiated else attend, operands, generation_name)
+                assert any(call.kind in PALLAS for call in kernel_calls(lowered)), (name, form,
+                                                                                    differentiated)
 
 
 def _documents(rows: int, queries: int) -> jax.Array:
@@ -823,36 +824,36 @@ def _launches(fn, *operands) -> set[str]:
 
 
 @pytest.mark.usefixtures("without_deterministic_ops")
-@pytest.mark.parametrize(("rows", "tokens", "width", "causal"), [
-    (1, 4096, 64, True), (2, 8192, 256, False), (1, 4096, 128, False), (2, 8192, 128, True)])
-def test_an_rtx_pro_6000_call_emits_its_qualified_forward_and_pullback(rows, tokens, width, causal):
-    """Default dispatch on a measured G4 cell must emit the receipt's qualified program, not merely
+def test_an_rtx_pro_6000_call_emits_its_qualified_forward_and_pullback():
+    """Default dispatch on measured G4 cells must emit each receipt's qualified program, not merely
     report its name. An inference-only vendor's receipt never qualifies that vendor's backward. Where
     the target's program cannot lower on this host, report that vendor rather than substituting one."""
     from dew.nn import attention_kernels
     from dew.nn.kernels import selection
 
-    query = jax.ShapeDtypeStruct((rows, tokens, 32, width), jnp.bfloat16)
-    key = jax.ShapeDtypeStruct((rows, tokens, 8, width), jnp.bfloat16)
-
-    def call(query, key, value):
-        return scaled_dot_product_attention(query, key, value, causal=causal)
-
     with generation.assumed("sm120"):
-        receipt = attention_kernels.RECEIPTS[attention.attention_case(query, key, causal=causal).cell]
-        # The receipt qualifies either a whole implementation or a vendor forward alone. In the latter
-        # case the template must compute all gradients; a reported split is not proof that it did.
-        implementation = receipt.kernel.name
-        primal = implementation.removesuffix("_inference")
-        backward = "template" if primal != implementation else implementation
-        grad = jax.grad(lambda *args: call(*args).astype(jnp.float32).sum(), argnums=(0, 1, 2))
-        for fn, qualified in ((call, primal), (grad, backward)):
-            if attention_kernels.unlowered(qualified) is None:
-                assert _launches(fn, query, key, key) == (set() if qualified == "xla" else {qualified})
-            else:
-                with pytest.raises(selection.Unlowerable) as refused:
-                    jax.jit(fn).trace(query, key, key).lower(lowering_platforms=("cuda",))
-                assert refused.value.kernel == qualified
+        for rows, tokens, width, causal in ((1, 4096, 64, True), (2, 8192, 256, False),
+                                            (1, 4096, 128, False), (2, 8192, 128, True)):
+            query = jax.ShapeDtypeStruct((rows, tokens, 32, width), jnp.bfloat16)
+            key = jax.ShapeDtypeStruct((rows, tokens, 8, width), jnp.bfloat16)
+
+            def call(query, key, value, *, causal=causal):
+                return scaled_dot_product_attention(query, key, value, causal=causal)
+
+            receipt = attention_kernels.RECEIPTS[attention.attention_case(query, key, causal=causal).cell]
+            # The receipt qualifies either a whole implementation or a vendor forward alone. In the latter
+            # case the template must compute all gradients; a reported split is not proof that it did.
+            implementation = receipt.kernel.name
+            primal = implementation.removesuffix("_inference")
+            backward = "template" if primal != implementation else implementation
+            grad = jax.grad(lambda *args, c=call: c(*args).astype(jnp.float32).sum(), argnums=(0, 1, 2))
+            for fn, qualified in ((call, primal), (grad, backward)):
+                if attention_kernels.unlowered(qualified) is None:
+                    assert _launches(fn, query, key, key) == (set() if qualified == "xla" else {qualified})
+                else:
+                    with pytest.raises(selection.Unlowerable) as refused:
+                        jax.jit(fn).trace(query, key, key).lower(lowering_platforms=("cuda",))
+                    assert refused.value.kernel == qualified
 
 
 def test_a_value_given_as_its_keys_leading_columns_reaches_the_mosaic_forward_on_an_h100():

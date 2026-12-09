@@ -6,23 +6,25 @@ set (`legal`): no table, no sweep, no space ranked. A GPU nobody measured of a f
 (`bundle`) takes its own facts' config. The launches are `attention_mosaic_forward`'s and
 `attention_mosaic_backward`'s; what they share, `attention_mosaic_program`'s."""
 
+import collections
 import dataclasses
 import functools
 import math
-from collections.abc import Callable, Hashable, Sequence, Set
+from collections.abc import Callable, Hashable, Mapping, Sequence, Set
 from typing import ClassVar, Literal, NamedTuple, overload
 
 import jax
 import jax.numpy as jnp
 import tokamax
 
+from dew import _cache
 from dew._devices import deterministic_ops_requested
+from dew._facts import Held
 from dew.nn.kernels import generation, targets, tuning
 from dew.nn.kernels.selection import Refusal
 from dew.nn.kernels.templates import (
     attention_algebra as algebra,
     cost,
-    emission,
     mosaic,
     mosaic_sm90,
     placed,
@@ -77,6 +79,7 @@ from dew.nn.kernels.templates.attention_mosaic_derivation import (
     backward_price_work,
     cheapest,
     cheapest_category,
+    forward_price_work,
     one_launch,
     ranks,
     shared_candidates,
@@ -138,6 +141,7 @@ from dew.nn.kernels.templates.attention_mosaic_program import (
     loads_parts,
     mixed_operands,
     most_consumers,
+    named_layouts,
     placed_scratch,
     reducing,
     refused,
@@ -161,7 +165,7 @@ from dew.nn.kernels.templates.attention_mosaic_registers import (
 )
 from dew.nn.kernels.templates.attention_mosaic_scores import step_live_tiles, uses_anchor_key
 from dew.nn.kernels.templates.attention_mosaic_trig import holds_prologue, prologue_out_widths
-from dew.nn.kernels.templates.base import Template
+from dew.nn.kernels.templates.base import DERIVATIONS_HELD, Template, derivation_contexts
 from dew.nn.kernels.templates.hooks import NO_HOOK, TRACED_TILE, Hook, Side
 from dew.nn.precision_values import asks_default_precision
 
@@ -217,9 +221,10 @@ class _Mainloop[Config: (Tiles, BackwardTiles)](AttentionLaunch, Template[Config
         """The bundles the launch takes (`layouts`)."""
         return layouts(generation_name, dtype, rows)
 
-    def _named(self, generation_name: str | None, dtype, rows: int | None = None) -> dict[str, mosaic.Family]:
+    def _named(self, generation_name: str | None, dtype,
+               rows: int | None = None) -> Mapping[str, mosaic.Family]:
         """Every bundle a config of the launch may name, by name (`legal`): those it takes (`_layouts`)."""
-        return {family.name: family for family in self._layouts(generation_name, dtype, rows)}
+        return named_layouts(generation_name, dtype, rows, backward=False)
 
     def padded(self, ba: tokamax.BoundArguments, config: Config) -> float | None:
         """The share of the score grid, each head's queries by its keys, that the launch's blocks pad
@@ -861,25 +866,14 @@ class MosaicForward(_Mainloop[Tiles]):
                  "output_params", "initial", "drop", "table", "sources", "scales", "query_params")
         operands = tuple(() if name in hooks else tuning.shapes(ba.arguments[name]) for name in names)
         residuals = ba.arguments["residuals"]
-        identity = report._identity(self, ba, target)
         hookless = dataclasses.replace(
             self, **dict.fromkeys(self.HOOKS), score_kinds=(), score_dtypes=(), score_reduces=False,
             output_kinds=(), output_dtypes=(), query_kinds=(), query_dtypes=(), query_widths=(),
             query_trig=(), **({"form": "full"} if self.form == "spans" else {}))
-
         proxy = dataclasses.replace(config, mode=None) if config.mode is not None else config
-
-        def priced(*args):
-            return hookless._main_launch(*args, residuals=residuals, interpret=False, config=proxy,
-                                         pricing=True)
-
-        priced.__name__ = priced.__qualname__ = (
-            f"priced_{type(self).__name__}_l{report._digest(identity)}_c{report._digest(repr(proxy))}")
-        with generation.assumed(target), report.launching(self, ba, proxy):
-            traced = jax.make_jaxpr(priced)(*operands)
-        # Its launches as their emission counted them (`emission.launched_kernels`, the one discovery): None
-        # where one is uncounted or under control flow, its price unknown.
-        if not (found := emission.launched_kernels(traced.jaxpr)):
+        # Its launches as their emission counted them (`forward_price_work`, cached across calls and split
+        # counts): None where one is uncounted or under control flow, its price unknown.
+        if not (found := forward_price_work(hookless, ba, operands, residuals, proxy, target)):
             return None
         # Softmax waits on logits and PV waits on softmax (`serial`) on shared-memory `WgmmaIssuer`; register
         # `mma.sync` warps issue products directly and overlap them.
@@ -888,10 +882,10 @@ class MosaicForward(_Mainloop[Tiles]):
         serial = isinstance(family, mosaic_sm90.WgmmaIssuer)
         # Clamp planned residency to what the compiled kernel can hold (`emission.resident_at`).
         planned = self.resident(ba, proxy, target)
-        return sum(cost.launch_seconds(launched.work, emission.launch_programs(kernel), target,
-                                       resident=emission.resident_at(kernel, planned, target),
-                                       warps=launched.warps if issued else 0.0, serial=serial)
-                   for kernel, launched in found)
+        return sum(cost.launch_seconds(work, programs, target,
+                                       resident=planned if held is None else max(1, min(planned, held)),
+                                       warps=warps if issued else 0.0, serial=serial)
+                   for work, programs, held, warps in found)
 
     def _choose_consumers(self, ba: tokamax.BoundArguments, candidates: list[Tiles], *,
                           target: targets.GpuTarget, launch: Callable[[Tiles], Tiles | None] | None = None
@@ -1179,21 +1173,24 @@ class MosaicForward(_Mainloop[Tiles]):
         cached = self.cached(arguments.get("table"), arguments.get("sources"), arguments.get("scales"))
         reduced = reducing(family, config.consumers, self.score_reduces or plan.output_hook,
                            magnitudes=(cached and self.scales_in_kernel(ba)) or deciding)
-        fwd_spec = dataclasses.replace(
-            fwd_spec, ids=arguments.get("query_ids") is not None,
-            queries=query.shape[1] if padded_q > query.shape[1] or self.per_span > 1 else None,
-            walked_keys=padded_k if padded_k > _keys(ba) else None)
-        start = arguments["start"]
-        span_runs = start.shape[-1] if start is not None and start.ndim == 3 else 1
-        tpu_values = (None if family.budgets_registers else (
-            {"keys": ((config.block_k, width), query.dtype),
-             "values": ((config.block_k, value_width), query.dtype)},
-            (((config.block_q, value_width), jnp.float32),
-             *step_live_tiles(config.block_q, config.block_k, natural_form=config.natural_form,
-                              scaled=self.scales_in_kernel(ba),
-                              dropped=arguments.get("drop") is not None, dtype=query.dtype,
-                              score_mod=self.score_mod, score_types=self.score_types, spec=fwd_spec,
-                              runs=span_runs))))
+        if family.budgets_registers:
+            tpu_values = None
+        else:
+            fwd_spec = dataclasses.replace(
+                fwd_spec, ids=arguments.get("query_ids") is not None,
+                queries=query.shape[1] if padded_q > query.shape[1] or self.per_span > 1 else None,
+                walked_keys=padded_k if padded_k > _keys(ba) else None)
+            start = arguments["start"]
+            span_runs = start.shape[-1] if start is not None and start.ndim == 3 else 1
+            tpu_values = (
+                {"keys": ((config.block_k, width), query.dtype),
+                 "values": ((config.block_k, value_width), query.dtype)},
+                (((config.block_q, value_width), jnp.float32),
+                 *step_live_tiles(config.block_q, config.block_k, natural_form=config.natural_form,
+                                  scaled=self.scales_in_kernel(ba),
+                                  dropped=arguments.get("drop") is not None, dtype=query.dtype,
+                                  score_mod=self.score_mod, score_types=self.score_types, spec=fwd_spec,
+                                  runs=span_runs)))
         return launch_scope(family, allocations, reduced, reduces=forward_reduces(family, reduced),
                             products=products, over_rings=True, values=tpu_values)
 
@@ -1599,6 +1596,19 @@ class _LaunchScope(NamedTuple):
     scope: resources.Scope
 
 
+_BACKWARD_SCOPES: collections.OrderedDict[
+    Hashable, Held[tuple[tuple[_LaunchScope, int], ...]]
+] = collections.OrderedDict()
+"""Cached GPU backward launch scopes paired with precomputed shared bytes (`_scopes_with_bytes`),
+reused across legality, residency, staging, deepening, and pricing."""
+
+_BACKWARD_OFFERED: collections.OrderedDict[
+    Hashable, Held[tuple[BackwardTiles, ...]]
+] = collections.OrderedDict()
+"""Cached legal deepened backward candidates (`MosaicBackward._offered`), shared across `_has_config`,
+`derived_category`, and `derived`."""
+
+
 @dataclasses.dataclass(frozen=True)
 class MosaicBackward(_Mainloop[BackwardTiles]):
     """The template's backward on this mainloop (`gradients`) over the call's own arrays (`backward` gives
@@ -1672,12 +1682,12 @@ class MosaicBackward(_Mainloop[BackwardTiles]):
         del rows
         return backward_layouts(generation_name, dtype)
 
-    def _named(self, generation_name: str | None, dtype, rows: int | None = None) -> dict[str, mosaic.Family]:
+    def _named(self, generation_name: str | None, dtype,
+               rows: int | None = None) -> Mapping[str, mosaic.Family]:
         # Those its launches take, and those whose walks are placed on a role (`walked_layouts`), which a
         # config names where its launch is pinned there (none a derivation offers before a receipt).
         del rows
-        return {family.name: family for family in (*self._layouts(generation_name, dtype),
-                                                   *walked_layouts(generation_name, dtype))}
+        return named_layouts(generation_name, dtype, backward=True)
 
     def _walked_legal(self, ba: tokamax.BoundArguments, config: BackwardTiles, family: mosaic.Family,
                       tiles: BackwardTiles, target: targets.GpuTarget) -> bool:
@@ -1713,96 +1723,74 @@ class MosaicBackward(_Mainloop[BackwardTiles]):
     def legal(self, ba: tokamax.BoundArguments, config: BackwardTiles, target: targets.GpuTarget) -> bool:
         if config.stages < 1 or (config.dkv_stages is not None and (config.fused or config.dkv_stages < 1)):
             return False  # A ring of at least one slot, the dK/dV launch's own apart from the one launch's.
-        # The one launch adds each tile's dQ under the first pass's D: the fast form's, a call's of equal
-        # head widths, its dK/dV program queries first on the dQ launch's layout or keys first on
-        # one whose consumers share a key block (`split_queries`), each consumer's share of a slot's queries
-        # a warpgroup MMA's rows (dQ's product's M). A score hook's and an initial state's only
-        # queries first (at width 256 its consumers sharing a key block, `attention_mosaic_coop`), and a
-        # hook of no parameters, whose gradients no launch writes (Gemma 2's softcap, FlashAttention 3's);
-        # the state's (gpt-oss's sinks) the first pass's D and the keys' share of the weights give
-        # (`gradient.split_mass`), its weights' denominator the forward's. A dropping call's only queries
-        # first, each consumer its own keys and its own draw, under the dropping call's D (FlashAttention
-        # 2's).
         if self.query_only and (config.fused or config.dkv_family or config.dkv_consumers or config.dkv_blocks
                                 or config.dkv_stages or config.columns != 1 or config.staged_logits):
             return False
         hooked, dropped = bool(self.score_kinds), ba.arguments["drop"] is not None
-        if config.fused and (self.score_mod is not None or ba.arguments["initial"] is not None or dropped
-                             ) and not config.queries_first:
+        dtype = jnp.dtype(ba.arguments["query"].dtype)
+        keys_first = config.dkv_apart
+        queries_first = config.fused and not keys_first
+        if config.fused and (
+                not fuses(self.accurate, hooked)
+                or ba.arguments["query"].shape[-1] != ba.arguments["value"].shape[-1]
+                or (dtype == jnp.dtype(jnp.float16) and not queries_first)
+                or ((self.score_mod is not None or ba.arguments["initial"] is not None or dropped)
+                    and not queries_first)
+                or (dropped and config.shared_keys)
+                or (config.staged_logits and not keys_first)
+                or deterministic_ops_requested()):
             return False
-        if config.fused and dropped and config.shared_keys:
-            return False
-        dtype = ba.arguments["query"].dtype
         found = self._named(target.generation, dtype)
-        dkv_family = found.get(config.dkv.family)
-        # A family the device has no bundle of (a pin of an H100's wgmma on an A100) is not read here: the
-        # mainloop's legality refuses it (`_Mainloop.legal`).
-        if dkv_family is None or not whole_tiles(dkv_family, config.dkv):
-            return False
-        # A placement takes the launch it is written for (`placed.walked_launch`): keys first the dK/dV
-        # launch's, queries first the dQ launch's; the one launch's keys first apart from its config's own.
+        dkv = config.dkv
         dq_family = found.get(config.family)
-        # A 1-stage ring requires synchronous register products (`operands_in_registers`, not `in_flight`,
-        # not `places_on_role`) so each load waits on the prior step's release before overwriting the slot.
-        if any(stages < 2 and not (layout is None or (layout.operands_in_registers and not layout.in_flight
-                                                      and not layout.places_on_role))
-               for stages, layout in ((config.stages, dq_family), (config.dkv.stages, dkv_family))):
+        dkv_family = found.get(dkv.family)
+        if dq_family is None or dkv_family is None or not whole_tiles(dkv_family, dkv):
+            return False
+        if ((config.stages < 2
+             and not (dq_family.operands_in_registers and not dq_family.in_flight
+                      and not dq_family.places_on_role))
+                or (dkv.stages < 2
+                    and not (dkv_family.operands_in_registers and not dkv_family.in_flight
+                             and not dkv_family.places_on_role))):
             return False
         walked_dkv = placed.walked_launch(dkv_family) == "dkv" if dkv_family.places_on_role else None
-        if walked_dkv is False or (walked_dkv and not self._walked_legal(ba, config, dkv_family, config.dkv,
-                                                                          target)):
+        if walked_dkv is False or (
+                walked_dkv and not self._walked_legal(ba, config, dkv_family, dkv, target)):
             return False
-        if dq_family is not None and dq_family.places_on_role and (
-                config.fused or placed.walked_launch(dq_family) != "dq"):
+        if dq_family.places_on_role and (config.fused or placed.walked_launch(dq_family) != "dq"):
             return False
-        # Producer-streamed TILE parameters stage one key block (`_dkv_allocations`), limiting holders to 1.
         if (not config.fused and streams_operands(dkv_family) and Kind.TILE in self.score_kinds
-                and holders(dkv_family, config.dkv.consumers) > 1):
+                and holders(dkv_family, dkv.consumers) > 1):
             return False
-        # Fused tiles below `role_rows` require a specialized `fewer_rows` layout (`_role_rows`); placed
-        # keys-first walks use their own `dkv_blocks`. Consumer-fed layouts run fused queries-first only.
         if not dkv_family.places_on_role:
             if (config.fused and min(config.block_q, config.block_k) < dkv_family.role_rows
                     and min(config.block_q, config.block_k) not in fewer_rows(dkv_family)):
                 return False
-            row_unit = backward_family(dkv_family, config.dkv).transposed_rows
+            row_unit = backward_family(dkv_family, dkv).transposed_rows
             if config.block_q % row_unit or config.block_k % row_unit:
                 return False
-        if not config.fused and dq_family is not None and split_queries(dq_family):
+        if not queries_first and split_queries(dq_family):
             return False
-        if (not config.fused and dq_family is not None and dq_family.places_on_role
-                and not self._walked_legal(ba, config, dq_family, config, target)):
+        if not config.fused and dq_family.places_on_role and not self._walked_legal(
+                ba, config, dq_family, config, target):
             return False
-        keys_first = config.dkv_apart
-        if config.fused and (ba.arguments["query"].shape[-1] != ba.arguments["value"].shape[-1] or (
-                keys_first and not dkv_family.places_on_role
+        if (config.fused and keys_first and not dkv_family.places_on_role
                 and not (split_queries(dkv_family)
-                         and (config.block_q // config.dkv.consumers) % dkv_family.rows == 0))
-                or (config.staged_logits and not keys_first)):
+                         and (config.block_q // dkv.consumers) % dkv_family.rows == 0)):
             return False
-        # Fused fp16 stages two scaled parts per operand (`_sixteen_step`, queries-first or shared-keys).
-        sixteen = jnp.dtype(dtype) == jnp.dtype(jnp.float16) and not config.queries_first
-        if ((config.fused and (not fuses(self.accurate, hooked) or sixteen))
-                or not super().legal(ba, config, target)):
-            return False
-        family = bundle_of(config, dtype, target=target)
-        # Consumers past those its family's derivations take (`Family.shared_consumers`'s) the paired fused
-        # launch's alone, queries first over keys each its own, its consumers' dQ summed (`dq_summed`): no
-        # other walk of its family is written for them (a shared key block's, `_coop_launch`, loads by one).
-        if (family is not None and config.consumers > family.consumers
-                and not (config.queries_first
+        family = backward_family(dq_family, config)
+        if (config.consumers > family.consumers
+                and not (queries_first
                          and (dq_summed(family, config.consumers)
                               or (config.shared_keys and config.consumers <= family.shared_consumers)))):
             return False
-        # Deterministic mode rejects fused atomic dQ/dKV launches (cross-program atomic order is undefined);
-        # two-launch backward reduces query-head sums deterministically in XLA.
-        if config.fused and deterministic_ops_requested():
-            return False
-        if (family is not None and min(config.block_q, config.block_k) < family.role_rows
+        if (min(config.block_q, config.block_k) < family.role_rows
                 and not _fewer_hooked(self.score_mod, family)):
-            # takes none fewer (`_fewer_hooked`): a hooked call's tiles of fewer fail to lower there.
             return False
-        return _columns_legal(ba, config, family, dtype)
+        if not (_columns_legal(ba, config, family, dtype) and whole_tiles(dq_family, config)
+                and _band_held(self.score_kinds, config) and self.refusal(ba, dq_family) is None):
+            return False
+        return Template.legal(self, ba, config, target)
 
     def walked(self, ba: tokamax.BoundArguments, target: targets.GpuTarget) -> BackwardTiles | None:
         """The config whose launches tcgen05's walked placements take for the call (`walked_layouts`,
@@ -1858,13 +1846,19 @@ class MosaicBackward(_Mainloop[BackwardTiles]):
         models = [model for _, _, model in self._launch_models(ba, config, target)]
         return (*((model.cap(1), model.moves) for model in models), self.resident(ba, config, target))
 
-    def _offered(self, ba: tokamax.BoundArguments, target: targets.GpuTarget) -> list[BackwardTiles]:
-        """The legal deepened backward schedules `derived` chooses among for `ba` on `target`."""
-        if self._family(ba, target) is None:
-            return []
-        if not self.query_only and (walked := self.walked(ba, target)) is not None:
-            return [self._deepened(ba, walked, target)]
-        return self.candidates(ba, target)
+    def _offered(self, ba: tokamax.BoundArguments, target: targets.GpuTarget) -> tuple[BackwardTiles, ...]:
+        """The legal deepened backward schedules `derived` chooses among for `ba` on `target`, cached across
+        `_has_config`, `derived_category`, and `derived`."""
+        key = (type(self), report.derivation_inputs(self, ba, target), derivation_contexts())
+
+        def build() -> tuple[BackwardTiles, ...]:
+            if self._family(ba, target) is None:
+                return ()
+            if not self.query_only and (walked := self.walked(ba, target)) is not None:
+                return (self._deepened(ba, walked, target),)
+            return tuple(self.candidates(ba, target))
+
+        return _cache.holding(_BACKWARD_OFFERED, key, build, DERIVATIONS_HELD)
 
     def _has_config(self, ba: tokamax.BoundArguments, target: targets.GpuTarget) -> bool:
         """Feasibility check without pricing candidates through `price_config`."""
@@ -1888,6 +1882,19 @@ class MosaicBackward(_Mainloop[BackwardTiles]):
         facts = _priced(target)
         return cheapest_category(candidates, lambda config: self.price_config(ba, config, facts), category)
 
+    def _fits_cache(self, ba: tokamax.BoundArguments,
+                    target: targets.GpuTarget) -> Callable[[BackwardTiles], bool]:
+        """Memoized feasibility predicate shared across backward candidate searches for `(ba, target)`."""
+        seen: dict[BackwardTiles, bool] = {}
+
+        def fits(config: BackwardTiles) -> bool:
+            if (hit := seen.get(config)) is None:
+                hit = self.takes(ba, config, target) and self._staged_helps(ba, config, target)
+                seen[config] = hit
+            return hit
+
+        return fits
+
     def candidates(self, ba: tokamax.BoundArguments, target: targets.GpuTarget) -> list[BackwardTiles]:
         """The legal one-launch and two-launch backward candidates deepened via `_deepened`, trying two ring
         stages first and falling back to one stage (no double buffering) when two stages exceed the block's
@@ -1895,9 +1902,10 @@ class MosaicBackward(_Mainloop[BackwardTiles]):
         family = self._family(ba, target)
         if family is None:
             return []
+        fits = self._fits_cache(ba, target)
         if self.query_only:
             for stages in (2, 1):
-                if config := self._two_launches(ba, target, family, {}, stages=stages):
+                if config := self._two_launches(ba, target, family, {}, stages=stages, fits=fits):
                     return [self._deepened(ba, config, target)]
             return []
         query = ba.arguments["query"]
@@ -1908,17 +1916,20 @@ class MosaicBackward(_Mainloop[BackwardTiles]):
         dkv = ({"dkv_family": fed[0].name, "dkv_consumers": min(fed[0].consumers, BACKWARD_CONSUMERS)}
                if fed else {})
         key = ba.arguments["key"]
-
-        def fits(config: BackwardTiles) -> bool:
-            return self._staged_helps(ba, config, target) and self.takes(ba, config, target)
-
+        can_fuse = (fuses(self.accurate, bool(self.score_kinds))
+                    and query.shape[-1] == ba.arguments["value"].shape[-1]
+                    and not deterministic_ops_requested())
         for stages in (2, 1):
-            shared = shared_candidates(family, query.dtype, key.shape[1], query.shape[1], stages, fits)
+            if can_fuse:
+                shared = shared_candidates(family, query.dtype, key.shape[1], query.shape[1], stages, fits)
+                fused = one_launch(family, query.dtype, key.shape[1], query.shape[1], fed, dkv, stages=stages,
+                                   raised=producer_raised(family, target), fits=fits)
+            else:
+                shared, fused = [], None
             found = [self._deepened(ba, config, target) for config in (
-                one_launch(family, query.dtype, key.shape[1], query.shape[1], fed, dkv, stages=stages,
-                           raised=producer_raised(family, target), fits=fits),
+                fused,
                 *shared,
-                self._two_launches(ba, target, family, dkv, stages=stages)) if config is not None]
+                self._two_launches(ba, target, family, dkv, stages=stages, fits=fits)) if config is not None]
             if found:
                 return found + [held for held in (self._shallower(ba, c, target) for c in found) if held]
         return []
@@ -1992,13 +2003,12 @@ class MosaicBackward(_Mainloop[BackwardTiles]):
         its tiles, the registers a consumer holds (`_launch_registers`), and its register model at them and
         its own shared memory (`resources.register_model`, each term `target`'s whatever GPU is in effect)."""
         dq_regs, dkv_regs = self._launch_registers(ba, config, target=target)
-        by_role = sorted(self._scopes(ba, config, target), key=lambda entry: not entry.dq)
+        by_role = sorted(self._scopes_with_bytes(ba, config, target), key=lambda scoped: not scoped[0].dq)
         return tuple(
             (entry.tiles, dq_regs if entry.dq else dkv_regs, resources.register_model(
                 entry.layout, entry.tiles.consumers, dq_regs if entry.dq else dkv_regs, target=target,
-                shared=(resources.shared_bytes(entry.layout, entry.scope)
-                        if target.shared_limit else None)))
-            for entry in by_role)
+                shared=(shared if target.shared_limit else None)))
+            for entry, shared in by_role)
 
     def _deepened(self, ba: tokamax.BoundArguments, config: BackwardTiles,
                   target: targets.GpuTarget) -> BackwardTiles:
@@ -2066,14 +2076,12 @@ class MosaicBackward(_Mainloop[BackwardTiles]):
                 or self.resident(ba, config, target) > self.resident(ba, unstaged, target))
 
     def _two_launches(self, ba: tokamax.BoundArguments, target: targets.GpuTarget, family: mosaic.Family,
-                      dkv: dict, *, stages: int) -> BackwardTiles | None:
+                      dkv: dict, *, stages: int,
+                      fits: Callable[[BackwardTiles], bool] | None = None) -> BackwardTiles | None:
         """`derived`'s two launches at `stages`, the dQ launch then the keys-first dK/dV one; None where none
         holds."""
         query, key = ba.arguments["query"], ba.arguments["key"]
-
-        def fits(config: BackwardTiles) -> bool:
-            return self._staged_helps(ba, config, target) and self.takes(ba, config, target)
-
+        fits = self._fits_cache(ba, target) if fits is None else fits
         derive = functools.partial(_derived, least_held=_role_rows)
 
         # Search column splits (`BackwardTiles.columns`), `fewer_rows` (whole columns before column splits so
@@ -2084,95 +2092,132 @@ class MosaicBackward(_Mainloop[BackwardTiles]):
                    if not split_queries(layout)), None)
         if dq is None:
             return None
-        residing = [] if dq.products_overlap or (not dq.budgets_registers and dq.programs(1) < 2) else [
-            lambda config: fits(config) and self.resident(ba, config, target) >= 2]
-        for wanted in (*residing, fits):
-            for columns in ((1,) if self.query_only else (1, 2, 4)):
-                fewer = fewer_rows(dq) if _fewer_hooked(self.score_mod, dq) else ()
-                for rows in (None, *fewer):
-                    walks = _query_walk(rows)
-                    for staged in ((False,) if self.query_only else (False, True)):
-                        def tiles(rows: int, walked: int, consumers: int, columns=columns, staged=staged
-                                  ) -> BackwardTiles:
-                            return BackwardTiles(walked, rows, stages, consumers, family=dq.name,
-                                                 columns=columns, staged_logits=staged, **dkv)
+        want_residing = not dq.products_overlap and (dq.budgets_registers or dq.programs(1) >= 2)
+        first_fit: BackwardTiles | None = None
 
-                        if config := derive(dq, query.dtype, key.shape[1], query.shape[1], tiles, wanted,
-                                              overlapped=False, walks=walks, rows=rows):
-                            return config
-        return None
+        def wanted(config: BackwardTiles) -> bool:
+            nonlocal first_fit
+            if not fits(config):
+                return False
+            if not want_residing or self.resident(ba, config, target) >= 2:
+                return True
+            if first_fit is None:
+                first_fit = config
+            return False
+
+        fewer = fewer_rows(dq) if _fewer_hooked(self.score_mod, dq) else ()
+        for columns in ((1,) if self.query_only else (1, 2, 4)):
+            for rows in (None, *fewer):
+                walks = _query_walk(rows)
+                for staged in ((False,) if self.query_only else (False, True)):
+                    def tiles(rows: int, walked: int, consumers: int, columns=columns, staged=staged
+                              ) -> BackwardTiles:
+                        return BackwardTiles(walked, rows, stages, consumers, family=dq.name,
+                                             columns=columns, staged_logits=staged, **dkv)
+
+                    if config := derive(dq, query.dtype, key.shape[1], query.shape[1], tiles, wanted,
+                                          overlapped=False, walks=walks, rows=rows):
+                        return config
+        return first_fit
+
+    def _scopes_with_bytes(self, ba: tokamax.BoundArguments, config: BackwardTiles,
+                           target: targets.GpuTarget) -> tuple[tuple[_LaunchScope, int], ...]:
+        query, key, value = (ba.arguments[name] for name in ("query", "key", "value"))
+        dtype = jnp.dtype(query.dtype)
+        family = bundle_of(config, dtype, target=target)
+        dkv = config.dkv
+        dkv_family = bundle_of(dkv, dtype, target=target)
+        padded_q, padded_k = _padded(query.shape[1], key.shape[1], config)
+        q_stages = min(config.stages, padded_q // config.block_q)
+        dkv_stages = min(dkv.stages, padded_q // dkv.block_q)
+        dq_stages = min(config.stages, padded_k // config.block_k)
+        queries_first = config.queries_first
+        dropped = ba.arguments["drop"] is not None
+        grouped = query.shape[2] != key.shape[2]
+        gpu = family.budgets_registers and dkv_family.budgets_registers
+
+        def build() -> tuple[tuple[_LaunchScope, int], ...]:
+            width, value_width = (_width(array.shape[-1], family, dtype) for array in (query, value))
+            if queries_first:
+                reduced = reducing(family, config.consumers, self.score_reduces,
+                                   scaled=staged_parts(dtype) > 1)
+                if config.shared_keys:
+                    allocs = _coop_allocations(family, config, width, dtype, q_stages, reduced=reduced,
+                                               target=target)
+                else:
+                    allocs = fused_staging(
+                        family, config, width, dtype, q_stages, head=query.shape[-1], reduced=reduced,
+                        grouped=grouped, rounded=self.rounded,
+                        anchored=uses_anchor_key(family, dropped), target=target,
+                        keys=bounding_keys(self.form, self.keys)).allocations
+                reduces = (fused_reduces(family, reduced)
+                           if not config.shared_keys or family.operands_in_registers else True)
+                launches = [(False, family, config, allocs, reduces, False, True, ())]
+            elif self.query_only:
+                launches = []
+            else:
+                summed = _dkv_summed_allocations(
+                    dkv_family, dkv, width, value_width, columns=config.columns,
+                    key_grads=sum(kind == Kind.KEY for kind in self.score_kinds))
+                launches = [(False, dkv_family, dkv, _dkv_allocations(
+                    dkv_family, dkv, width, value_width, dtype, stages=dkv_stages, columns=config.columns,
+                    tiled=any(kind in TILED for kind in self.score_kinds), params=self.score_types),
+                             True, True, config.fused, summed)]
+            if not config.fused:
+                launches.append((True, family, config, _dq_allocations(
+                    family, config, width, value_width, dtype, dq_stages, params=self.score_types),
+                                 True, False, False, ()))
+            scaled = config.fused and staged_parts(dtype) > 1
+            spec = None if gpu else self._spec(
+                query.shape[1], key.shape[1], ids=ba.arguments.get("query_ids") is not None,
+                initial=ba.arguments.get("initial") is not None, config=config)
+            start = None if gpu else ba.arguments["start"]
+            runs = 1 if start is None or start.ndim != 3 else start.shape[-1]
+            entries: list[tuple[_LaunchScope, int]] = []
+            for is_dq, layout, tiles, allocations, reduces, keys_first, is_fused, siblings in launches:
+                if layout.budgets_registers:
+                    values = None
+                else:
+                    assert spec is not None
+                    values = (
+                        {"queries": ((tiles.block_q, width), dtype), "keys": ((tiles.block_k, width), dtype),
+                         "values": ((tiles.block_k, value_width), dtype)},
+                        (((tiles.block_k, width), jnp.float32),
+                         ((tiles.block_k, value_width), jnp.float32),
+                         ((tiles.block_q, width), jnp.float32),
+                         *step_live_tiles(tiles.block_q, tiles.block_k, backward=True, accurate=self.accurate,
+                                          dropped=dropped, dtype=dtype, score_mod=self.score_mod,
+                                          score_types=self.score_types, spec=spec, keys_first=keys_first,
+                                          fused=is_fused, runs=runs)))
+                scope = _dkv_sibling_scope(launch_scope(
+                    layout, allocations, reducing(layout, tiles.consumers, self.score_reduces, scaled=scaled),
+                    reduces=reduces, values=values), siblings)
+                entries.append((_LaunchScope(is_dq, layout, tiles, scope),
+                                resources.shared_bytes(layout, scope)))
+            return tuple(entries)
+
+        if not gpu:
+            return build()
+        if queries_first:
+            mode_key = (("coop", q_stages) if config.shared_keys else (
+                "fused", q_stages, grouped, self.rounded, dropped, bounding_keys(self.form, self.keys)))
+        else:
+            mode_key = ("split", 0 if self.query_only else dkv_stages, 0 if config.fused else dq_stages,
+                        () if self.query_only else self.score_kinds,
+                        () if (self.query_only and config.fused) else self.score_types)
+        scope_key = (target.generation, target.shared_limit, config, dtype, query.shape[-1], value.shape[-1],
+                     self.query_only, self.score_reduces, mode_key)
+        return _cache.holding(_BACKWARD_SCOPES, scope_key, build, DERIVATIONS_HELD)
 
     def _scopes(self, ba: tokamax.BoundArguments, config: BackwardTiles,
-                target: targets.GpuTarget) -> list[_LaunchScope]:
-        family = bundle_of(config, ba.arguments["query"].dtype, target=target)
-        query, key, value = (ba.arguments[name] for name in ("query", "key", "value"))
-        dtype = query.dtype
-        width, value_width = (_width(array.shape[-1], family, dtype) for array in (query, value))
-        padded_q, padded_k = _padded(query.shape[1], key.shape[1], config)
-        # Each launch on its own layout (`BackwardTiles.dkv`).
-        dkv_family = bundle_of(config.dkv, dtype, target=target)
-        q_stages = min(config.stages, padded_q // config.block_q)
-        if config.queries_first:
-            # The fused launch reduces across no warps but a score hook's and fp16's running scale's
-            # (`reducing`), its statistics and D its operands and its sums its products'.
-            # The fused launch resolves its staging plan once against `target` (`fused_staging`).
-            reduced = reducing(family, config.consumers, self.score_reduces, scaled=staged_parts(dtype) > 1)
-            if config.shared_keys:
-                allocs = _coop_allocations(family, config, width, dtype, q_stages, reduced=reduced,
-                                           target=target)
-            else:
-                allocs = fused_staging(family, config, width, dtype, q_stages, head=query.shape[-1],
-                                       reduced=reduced, grouped=query.shape[2] != key.shape[2],
-                                       rounded=self.rounded,
-                                       anchored=uses_anchor_key(family, ba.arguments["drop"] is not None),
-                                       target=target, keys=bounding_keys(self.form, self.keys)).allocations
-            reduces = (fused_reduces(family, reduced)
-                       if not config.shared_keys or family.operands_in_registers else True)
-            launches = [(False, family, config, allocs, reduces, False, True, ())]
-        elif self.query_only:
-            launches = []
-        else:
-            dkv_stages = min(config.dkv.stages, padded_q // config.dkv.block_q)
-            summed = _dkv_summed_allocations(
-                dkv_family, config.dkv, width, value_width, columns=config.columns,
-                key_grads=sum(kind == Kind.KEY for kind in self.score_kinds))
-            launches = [(False, dkv_family, config.dkv, _dkv_allocations(
-                dkv_family, config.dkv, width, value_width, dtype, stages=dkv_stages, columns=config.columns,
-                tiled=any(kind in TILED for kind in self.score_kinds), params=self.score_types), True, True,
-                         config.fused, summed)]
-        if not config.fused:
-            dq_stages = min(config.stages, padded_k // config.block_k)
-            launches.append((True, family, config, _dq_allocations(
-                family, config, width, value_width, dtype, dq_stages, params=self.score_types),
-                             True, False, False, ()))
-        # The fused launch's warpgroups reserve fp16's running scale's reduction scratch too, as it launches
-        # (`reducing`'s `scaled`: `_fused_launch`'s and `_coop_launch`'s).
-        scaled = config.fused and staged_parts(dtype) > 1
-        spec = self._spec(query.shape[1], key.shape[1], ids=ba.arguments.get("query_ids") is not None,
-                          initial=ba.arguments.get("initial") is not None, config=config)
-        start = ba.arguments["start"]
-        return [_LaunchScope(is_dq, layout, tiles, _dkv_sibling_scope(launch_scope(
-            layout, allocations, reducing(layout, tiles.consumers, self.score_reduces, scaled=scaled),
-            reduces=reduces, values=(None if layout.budgets_registers else (
-                {"queries": ((tiles.block_q, width), dtype), "keys": ((tiles.block_k, width), dtype),
-                 "values": ((tiles.block_k, value_width), dtype)},
-                (((tiles.block_k, width), jnp.float32),
-                 ((tiles.block_k, value_width), jnp.float32),
-                 ((tiles.block_q, width), jnp.float32),
-                 *step_live_tiles(tiles.block_q, tiles.block_k, backward=True, accurate=self.accurate,
-                                  dropped=ba.arguments["drop"] is not None, dtype=dtype,
-                                  score_mod=self.score_mod, score_types=self.score_types,
-                                  spec=spec, keys_first=keys_first, fused=is_fused,
-                                  runs=(start.shape[-1] if start is not None and start.ndim == 3
-                                        else 1)))))), siblings))
-            for is_dq, layout, tiles, allocations, reduces, keys_first, is_fused, siblings in launches]
+                target: targets.GpuTarget) -> tuple[_LaunchScope, ...]:
+        return tuple(entry for entry, _ in self._scopes_with_bytes(ba, config, target))
 
     def staged_bytes(self, ba: tokamax.BoundArguments, config: BackwardTiles,
                      target: targets.GpuTarget) -> int:
         """The larger of its launches' programs' shared memory (`_dq_allocations`, `_dkv_allocations`,
         `resources.shared_bytes`); a fused backward's dK/dV program's alone."""
-        return max(resources.shared_bytes(entry.layout, entry.scope)
-                   for entry in self._scopes(ba, config, target))
+        return max(shared for _, shared in self._scopes_with_bytes(ba, config, target))
     def registers(self, ba: tokamax.BoundArguments, config: BackwardTiles, *,
                   target: targets.GpuTarget | None = None) -> int | None:
         # None on a family that budgets none (`Family.budgets_registers`), which holds every config.

@@ -523,67 +523,40 @@ def no_keys(total: jax.Array) -> jax.Array:
 
 
 def nan_massless(spec: Forward, state: Partial) -> Partial:
-    """A whole walk's `state` as its finish takes it: where the call reads a row of no mass NaN
-    (`Forward.massless_nan`), each such row's total NaN, so its output, its residual denominator and every
-    weight its backward recomputes over that denominator are NaN as jax.nn's are (`inverse`, `output_of`,
-    `attention_gradient.dq_finish`); a padding row's sliced off with the call's. Its walk's rewalk test reads
-    the walk's state before it (`reached`). A split walk's slices are no whole walk: their merge finishes the
-    row (`merged_massless`)."""
-    if not spec.massless_nan:
-        return state
-    return _massless_marked(state)
+    """Mark massless rows with NaN total when `spec.massless_nan` holds."""
+    return _massless_marked(state) if spec.massless_nan else state
 
 
 def _massless_marked(state: Partial) -> Partial:
-    """`state` with each row of no mass (`no_keys`) its total NaN: the one mark of a row its call reads NaN,
-    a whole walk's (`nan_massless`) and a finished merge's (`merged_massless`)."""
     return state._replace(total=jnp.where(no_keys(state.total), jnp.nan, state.total))
 
 
 def merged_massless(state: Partial) -> Partial:
-    """A merge's finished `state` (`finished_merged`'s, its output its sums) where its call reads a row of no
-    mass NaN (`Forward.massless_nan`, a merge's `massless`): each such row's total NaN (`_massless_marked`)
-    and its output NaN with it, as a whole walk's finish reads it (`inverse`), before an output hook the
-    merge fuses reads the row (kernel-templates.md's Partial: the hooks run once, after the final merge, on
-    what it finished). The merge's slices exclude the row, each slice's state kept as its launch wrote it,
-    so the row is read here, once, on the law's path and in each launch alike."""
+    """Mark massless merged rows with NaN total and output before any merged output hook runs."""
     marked = _massless_marked(state)
     unread = expand(marked.total != marked.total, marked.acc)
     return marked._replace(acc=jnp.where(unread, jnp.nan, marked.acc))
 
 
 def empty(rows: int, width: int, *, scaled: bool = False) -> Partial:
-    """The softmax before any key: `merge`'s identity, its maximum `LEAST`; with `scaled`, its scale before
-    any key (`SCALED_WALK`)."""
+    """Softmax identity before any key (`LEAST` maximum; `no_scale` when `scaled`)."""
     return Partial(jnp.zeros((rows, width), jnp.float32), jnp.full((rows,), LEAST, jnp.float32),
                    jnp.zeros((rows,), jnp.float32), no_scale(rows) if scaled else None)
 
 
 FOLD_REACH = 2.0 ** 16
-"""The largest folded logit a program's rows take the fold at (`walked`): below it the fold's rounding of a
-logit, and of a row's maximum taken back to natural units for the backward, is under 2^-8 in its exponent,
-a weight moved by under 0.3%. Past it an ulp of a folded logit nears or passes 1, so two logits the
-reference keeps apart can tie and a row's maximum moves its weights by a factor (keys 1 to 4 ulps apart
-near 2^30 weigh 1 and 0 in the reference, 1/2 each folded, and a cotangent near 2^125 then overflows the
-backward's query gradient where the reference's is 0): such a program walks again in the natural form."""
+"""Largest folded logit kept without a natural rewalk (`walked`): past `2^16`, folded rounding exceeds
+`2^-8` and can tie distinct logits or shift weights."""
 
 
 def unfolded(spec: Forward) -> Forward:
-    """The fold's rewalk form (`walked`): natural logits, scaled whatever the scale (`Forward.scaled`), so
-    the backward recomputes its rows' weights as it recomputes the fold's (`PLAIN`: both from the scaled
-    logits and a natural maximum)."""
+    """Natural scaled rewalk form (`walked`) so backward recomputes weights under `PLAIN`."""
     return dataclasses.replace(spec, natural=True, scaled=True)
 
 
 def walked[C: (Partial, tuple), O](spec: Forward, walk: Callable[[Forward], C],
                                    finished: Callable[[Forward, C], O]) -> O:
-    """A program's walk and its outputs under the fold's guard: `walk(form)` its walk in `form` (its carry a
-    `Partial` or a tuple led by one), `finished(form, carry)` its outputs, a row's along their leading axis.
-    Folded, a row whose maximum passes `FOLD_REACH` takes the natural form's walk's outputs (`unfolded`),
-    every other row its fold's, as a masked launch's rows (`walked_launches`). Ordinary inputs take the one
-    walk, their bits and cost unchanged but
-    for this check. A walk's sums are held at each row's scale where they could pass fp32's largest
-    (`SCALED_WALK`), no guard."""
+    """Run `walk(spec)` and rewalk any row whose folded maximum reaches `FOLD_REACH` in natural form."""
     carry = walk(spec)
     if not spec.reaches:
         return finished(spec, carry)
@@ -609,54 +582,34 @@ def select_row(mask: jax.Array, natural: jax.Array, folded: jax.Array,
 
 
 def reached(maxima: jax.Array, *, unseen: bool) -> jax.Array:
-    """How far each of a folded walk's row `maxima` reaches: its magnitude, and one whose maximum the fold
-    took past fp32's largest, or to no number, past every reach, so the row walks again natural, where its
-    logits are finite (a product near fp32's largest before a small scale, times log2(e)). A -inf maximum is
-    a row that saw no key, none, where a row may see none (`unseen`, a 'spans' call); elsewhere every row
-    sees a key, so it is a row whose products all passed fp32 below zero, past every reach
-    (`attention_mosaic_forward._prepared`'s raw products)."""
+    """Folded-logit magnitude for `FOLD_REACH`; NaN triggers rewalk, and `-inf` triggers rewalk unless
+    `unseen` (`spans` allows empty rows)."""
     reach = jnp.where(jnp.isnan(maxima), jnp.inf, jnp.abs(maxima))
     return jnp.where(maxima == -jnp.inf, 0.0, reach) if unseen else reach
 
 
 type Launch[O, F] = Callable[
     ..., tuple[O, jax.Array, None] | tuple[O, None, F] | tuple[O, None, None]]
-"""A whole launch of a call in a form (`walked_launches`), `launch(form, live, into=None)`: its outputs and
-each row's running maximum; or, a launch whose programs state their rows' rewalk flags themselves (`F`, its
-mainloop's own), its outputs, no maxima and those flags, which it takes back as `live`; `into` refs holding
-the plain launch's outputs, which it writes its rows `live` into in place (`walked_launches`' `in_place`)."""
+"""Whole launch `(outputs, maxima, flags)` for `walked_launches`."""
 
 
 def finished_form(spec: Forward) -> Forward:
-    """The form a walk's finished states merge in (`slice_state`, `finished_merged`, `merged_state`): its
-    own where `finish` leaves its maxima in its units (natural, or a raw fold's products), else its fold's
-    natural form (`unfolded`), whose units a folded walk's finished maxima are in (`finished_rows`)."""
+    """Form in which a walk's finished states merge (`spec` if natural/raw, else `unfolded`)."""
     return spec if spec.natural or spec.raw else unfolded(spec)
 
 
 def slice_state(spec: Forward | windows.Units, out: jax.Array, maximum: jax.Array, total: jax.Array
                 ) -> Partial:
-    """A finished slice of a row's keys as a state of their merge (`finished_merged`): its output `out`
-    normalized (`finish`'s), its maximum (in `spec`'s units, `finished_rows`', raw products where its fold
-    keeps them) and its denominator its mass, kept apart: folded into the maximum (`m + log(total)`) it
-    rounded away at a large one (at `2^30`, fp32's spacing is `128`, collapsing slices of denominators 128
-    and 64). Keep a nonfinite maximum as the merge's empty sentinel. A finite maximum with zero total still
-    holds its own weight derivative; negative or NaN totals weigh zero.
-    A row or a launch's block of rows alike."""
+    """Finished slice state `(out, maximum, total)` keeping total separate from `maximum` so large totals do
+    not round away in `m + log(total)`. Negative or NaN totals weigh zero."""
     return Partial(out, maximum, jnp.where(total >= 0, total, 0.0))
 
 
 def initial_state(spec: Forward | windows.Units, initial: Partial, *,
                   raw_scale: float | None = None, normalized: bool = False) -> Partial:
-    """A call's initial state (its sums unnormalized, its maximum natural) as a finished slice's
-    (`slice_state`): normalized where it holds mass, its maximum in `spec`'s units, saturated where a raw
-    fold's passes fp32's largest (`raw_maximum`, as `resumed` takes it: a finite maximum of 1e38 at a scale
-    of 1/8 was infinite, and its merge's mass NaN). Where it holds mass the law's reading says
-    (`means.holding`: a subnormal total's too, which a comparison on a lane that flushes it reads as none
-    while the law's merge weighs it). A `normalized` state's output is its `acc` as it is
-    (`Initial.normalized`)."""
+    """Convert an initial state into a finished slice state (`slice_state`), preserving subnormal totals via
+    `means.holding` and saturating raw-fold maxima (`raw_maximum`)."""
     held = means.holding(initial.total)
-    # The law's finish (`means.finished`): a direct division by a broadcast total flushes past 2^126.
     laid_held = held if initial.acc.ndim == held.ndim else held[..., None]
     out = jnp.where(laid_held, initial.acc if normalized else means.finished(initial.acc, initial.total), 0.0)
     raw = spec.scale if isinstance(spec, Forward) and spec.raw else raw_scale
@@ -666,11 +619,8 @@ def initial_state(spec: Forward | windows.Units, initial: Partial, *,
 
 def merged_state(spec: Forward | windows.Units, out: jax.Array, maximum: jax.Array, total: jax.Array,
                  initial: Initial | None = None, *, raw_scale: float | None = None) -> Partial:
-    """A split walk's slices and the call's initial state merged into one finished state (`finished_merged`
-    of `slice_state`s): their outputs `out` `[B, S, Q, KV, Dv]` (fp32, each normalized), maxima (in natural
-    `spec`'s units, `finished_rows`', a fold's `unfolded`, raw products where it keeps them) and denominators
-    `[B, KV, S, Q]`, and the call's `initial` state `[B, KV, Q]` (its sums unnormalized): `[B, Q, KV]` rows,
-    their output normalized."""
+    """Merge split-walk slices (`out`, `maximum`, `total`) and optional `initial` state into one finished
+    state."""
     if isinstance(spec, Forward) and finished_form(spec) is not spec:
         raise ValueError("a split walk's merge takes its finished form's states (`finished_form`)")
     state = slice_state(spec, out, *(jnp.transpose(array, (0, 2, 3, 1)) for array in (maximum, total)))
@@ -678,16 +628,14 @@ def merged_state(spec: Forward | windows.Units, out: jax.Array, maximum: jax.Arr
         own = initial_state(spec, Partial(jnp.swapaxes(initial.acc, 1, 2), jnp.swapaxes(initial.m, 1, 2),
                                           jnp.swapaxes(initial.total, 1, 2)), raw_scale=raw_scale,
                             normalized=initial.normalized)
-        acc, m, total = (jnp.concatenate([mine, theirs[:, None]], axis=1)
-                         for mine, theirs in zip(state[:3], own[:3], strict=True))
-        state = Partial(acc, m, total)
+        acc, maximum, total = (jnp.concatenate([mine, theirs[:, None]], axis=1)
+                               for mine, theirs in zip(state[:3], own[:3], strict=True))
+        state = Partial(acc, maximum, total)
     return finished_merged(spec, state, axis=1)
 
 
 def units_of(spec: Forward | windows.Units) -> windows.Units:
-    """The units a finished form's states merge in (`windows.Units`), its factor `carried`'s: the accurate
-    form's exponential of the anchors' difference taken exactly, at its raw products' scale where it keeps
-    them; a raw fold's of that difference times `scale log2(e)` rounded, as its walk weighs a key."""
+    """Merge units (`windows.Units`) for `spec`."""
     if isinstance(spec, windows.Units):
         return spec
     if spec.natural:
@@ -710,21 +658,129 @@ def finished_merged(spec: Forward | windows.Units, stacked: Partial, axis: int) 
     return Partial(output, anchor, total)
 
 
-def finished_merged_chunked(spec: Forward | windows.Units, load: Callable[[jax.Array], tuple],
-                            chunks: int) -> Partial:
+def fast_merge_eligible(units: windows.Units) -> bool:
+    """Whether `units` admits the guarded single-pass fast merge (`finished_merged_chunked`): fast folded
+    units (`not compensated`) whose `scale * log2(e)` lies in normal fp32 range."""
+    if units.compensated or not math.isfinite(units.scale):
+        return False
+    magnitude = abs(units.scale)
+    if magnitude < 2.0 ** -60 or magnitude > 2.0 ** 60:
+        return False
+    return math.isfinite(float(np.float32(units.scale * LOG2E)))
+
+
+def _fast_merged_chunked(units: windows.Units, load: Callable[[int | jax.Array], tuple],
+                         load_stats: Callable[[int | jax.Array], tuple] | None, chunks: int,
+                         exact: Callable[[], Partial],
+                         rare: Callable[[jax.Array], jax.Array] | None) -> Partial:
+    """Guarded single-pass merge for ordinary finite folded decode slices, falling back to `exact()`
+    (`means.merged_state_chunked`) on any row with non-normal/subnormal totals, huge outputs, extreme
+    exponent gaps that risk silent underflow, or massless rows."""
+    scale_log2e = np.float32(units.scale * LOG2E)
+    # Bounds keep `total`, `exp2(exp_arg)`, `weights`, `weights * out`, and `o_max * under_tol` in normal
+    # fp32 range so neither products nor the underflow guard silently flush to zero.
+    t_lo, t_hi = np.float32(2.0 ** -20), np.float32(2.0 ** 20)
+    w_lo, w_hi = np.float32(2.0 ** -20), np.float32(2.0 ** 30)
+    o_lo, o_hi = np.float32(2.0 ** -20), np.float32(2.0 ** 20)
+    exp_floor, under_tol = np.float32(-80.0), np.float32(2.0 ** -20)
+    zero, one, neg_inf, pos_inf = (np.float32(0.0), np.float32(1.0),
+                                   np.float32(-jnp.inf), np.float32(jnp.inf))
+
+    def stats_chunk(maximum, total, valid):
+        t_zero = total == zero
+        t_pos = (total >= t_lo) & (total <= t_hi)
+        m_fin = jnp.isfinite(maximum)
+        holds = valid & t_pos & m_fin
+        ok = jnp.all((~valid) | t_zero | (t_pos & m_fin), axis=0)
+        top = jnp.max(jnp.where(holds, maximum, neg_inf), axis=0, keepdims=True)
+        return ok, top
+
+    def val_chunk(out, maximum, total, valid, top):
+        holds = valid & (total >= t_lo) & (total <= t_hi) & jnp.isfinite(maximum)
+        exp_arg = jnp.where(holds, maximum - top, zero) * scale_log2e
+        exp_ok = jnp.all((~holds) | (jnp.isfinite(exp_arg) & (exp_arg <= zero)), axis=0)
+        under = jnp.any(holds & (exp_arg < exp_floor), axis=0)
+        weights = jnp.where(holds, total * jnp.exp2(exp_arg), zero)
+        holds_laid = holds if out.ndim == holds.ndim else holds[..., None]
+        weights_laid = weights if out.ndim == weights.ndim else weights[..., None]
+        abs_out = jnp.abs(out)
+        out_ok = jnp.all((~holds_laid) | (abs_out == zero) | ((abs_out >= o_lo) & (abs_out <= o_hi)), axis=0)
+        out_safe = jnp.where(holds_laid, out, zero)
+        return (jnp.sum(weights, axis=0), jnp.sum(weights_laid * out_safe, axis=0),
+                jnp.min(jnp.where(holds_laid, out_safe, pos_inf), axis=0),
+                jnp.max(jnp.where(holds_laid, out_safe, neg_inf), axis=0),
+                jnp.max(jnp.where(holds_laid, abs_out, zero), axis=0),
+                exp_ok, out_ok, under)
+
+    if chunks == 1:
+        out0, m0, t0, v0 = load(0)
+        slot_ok_1d, top = stats_chunk(m0, t0, v0)
+        total_w, weighted_sum, least, most, o_max, exp_ok_1d, out_ok_1d, under_1d = val_chunk(
+            out0, m0, t0, v0, top)
+    else:
+        read_stats = load_stats if load_stats is not None else (lambda c: load(c)[1:])
+        m0, t0, v0 = read_stats(0)
+        ok0, top0 = stats_chunk(m0, t0, v0)
+
+        def chunk_loop(step, init):
+            return jax.lax.while_loop(
+                lambda s: s[0] < chunks, lambda s: (s[0] + jnp.int32(1), step(s[0], s[1])),
+                (jnp.int32(1), init))[1]
+
+        def stats_step(c, carry):
+            top_c, ok_c = carry
+            c_ok, c_top = stats_chunk(*read_stats(c))
+            return jnp.maximum(top_c, c_top), ok_c & c_ok
+
+        top, slot_ok_1d = chunk_loop(stats_step, (top0, ok0))
+        out0, m0, t0, v0 = load(0)
+
+        def val_step(c, carry):
+            w_c, sum_c, lo_c, hi_c, omax_c, eok_c, ook_c, u_c = carry
+            w_i, sum_i, lo_i, hi_i, omax_i, eok_i, ook_i, u_i = val_chunk(*load(c), top)
+            return (w_c + w_i, sum_c + sum_i, jnp.minimum(lo_c, lo_i), jnp.maximum(hi_c, hi_i),
+                    jnp.maximum(omax_c, omax_i), eok_c & eok_i, ook_c & ook_i, u_c | u_i)
+
+        total_w, weighted_sum, least, most, o_max, exp_ok_1d, out_ok_1d, under_1d = chunk_loop(
+            val_step, val_chunk(out0, m0, t0, v0, top))
+
+    m_out = jnp.squeeze(top, axis=0)
+    stat_ok = slot_ok_1d & exp_ok_1d & (total_w >= w_lo) & (total_w <= w_hi) & jnp.isfinite(m_out)
+    stat_ok_laid = stat_ok if weighted_sum.ndim == stat_ok.ndim else stat_ok[:, None]
+    under_laid = under_1d if weighted_sum.ndim == under_1d.ndim else under_1d[:, None]
+    no_silent_under = (~under_laid) | (jnp.abs(weighted_sum) >= o_max * under_tol)
+    total_w_laid = total_w if weighted_sum.ndim == total_w.ndim else total_w[:, None]
+    safe_w = jnp.where(total_w_laid > zero, total_w_laid, one)
+    fast_acc = jnp.clip(weighted_sum / safe_w, least, most)
+    bad = jnp.any(~(stat_ok_laid & out_ok_1d & no_silent_under))
+    fallback = bad if rare is None else rare(bad)
+    return jax.lax.cond(fallback, exact, lambda: Partial(fast_acc, m_out, total_w))
+
+
+def finished_merged_chunked(spec: Forward | windows.Units, load: Callable[[int | jax.Array], tuple],
+                            chunks: int, *,
+                            load_stats: Callable[[int | jax.Array], tuple] | None = None,
+                            rare: Callable[[jax.Array], jax.Array] | None = None) -> Partial:
     """`finished_merged` of a row's slices `load(c)` gives `windows.CHUNK` at a time along axis 0 (a kernel's
     loads of its refs: the decode merge's, `merged`), `chunks` of them: each chunk's outputs, maxima,
     denominators and the slots it holds (`valid`, laid as the denominators are), its slices' states as
-    `slice_state` takes them, merged by the law's chunked merge (`means.merged_state_chunked`, the value
-    `finished_merged`'s merge computes, bit for bit where its chunks hold the same slices, a row of no mass
-    at the law's anchor of its slices)."""
-    def states(c):
-        out, maximum, total, valid = load(c)
-        state = slice_state(spec, out, maximum, total)
-        return state.acc, state.total, state.m, valid
+    `slice_state` takes them, merged by the guarded single-pass fast merge (`_fast_merged_chunked`) when
+    `fast_merge_eligible`, falling back to `means.merged_state_chunked` on extreme, subnormal, massless, or
+    compensated states."""
+    units = units_of(spec)
 
-    output, total, anchor = means.merged_state_chunked(states, chunks, units_of(spec), 0)
-    return Partial(output, anchor, total)
+    def exact() -> Partial:
+        def states(c):
+            out, maximum, total, valid = load(c)
+            state = slice_state(spec, out, maximum, total)
+            return state.acc, state.total, state.m, valid
+
+        output, total, anchor = means.merged_state_chunked(states, chunks, units, 0)
+        return Partial(output, anchor, total)
+
+    if not fast_merge_eligible(units):
+        return exact()
+    return _fast_merged_chunked(units, load, load_stats, chunks, exact, rare)
 
 
 def rewalks(spec: Forward, maxima: jax.Array, rows: jax.Array | None = None) -> tuple[jax.Array, Forward]:

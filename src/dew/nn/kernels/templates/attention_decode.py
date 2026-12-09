@@ -160,11 +160,29 @@ def launched(query: jax.Array, value: jax.Array,
     return ("plain",)
 
 
+def _split_deciding_feasible(op: attention_mosaic.MosaicForward, ba, config: attention_mosaic.Tiles,
+                             bound: Callable, counts: list[int], dtype,
+                             target: targets.GpuTarget) -> bool:
+    """Whether a split launch on `target` can decide scaling in-kernel (`plan(..., require_decides=True)`)."""
+    family = attention_mosaic.bundle_of(config, dtype, target=target)
+    if not family.budgets_registers or family.places_on_role:
+        return False
+    if op.deciding(ba, config, target=target):
+        return True
+    if not counts:
+        return False
+    probe_op, probe_ba = bound(splits=counts[0])
+    probe_derived = probe_op.derived(probe_ba, target)
+    return probe_derived is not None and any(
+        probe_op.deciding(probe_ba, tile, target=target)
+        for tile in probe_op.streamings(probe_ba, probe_derived, target))
+
+
 def plan(query: jax.Array, key: jax.Array, value: jax.Array, spans: KeySpans, hooks: Hooks | None, *,
          scale: float | None, target: targets.GpuTarget, table: jax.Array | None = None,
          sources: jax.Array | None = None, scales: tuple[jax.Array, jax.Array] | None = None,
          walk: str = "plain", in_key: bool = False, defer_output: bool = False,
-         finished: tuple[Hook, int] | None = None) -> Plan | None:
+         finished: tuple[Hook, int] | None = None, require_decides: bool = False) -> Plan | None:
     """The work list of a packed call (`packed`) under its `hooks` (its initial state among them) on `target`,
     its `walk` (`WALKS`): the forward's derived config at the key tile its memory-bound walk streams at least
     (`MosaicForward.streaming`) and its slices; None where no launch of it derives. Each config is derived
@@ -178,7 +196,9 @@ def plan(query: jax.Array, key: jax.Array, value: jax.Array, spans: KeySpans, ho
     (`MosaicForward.streamed`, at most those its residency holds). Each slice writes its fp32 state,
     which the step merges with the initial state (`merged.merged_split`), at a config derived for them; its
     merge priced as the step's launch runs it (`merge_launch_for`: a finished step's, `finished` the call's
-    output hook and heads, else to its fp32 state)."""
+    output hook and heads, else to its fp32 state). When `require_decides` is set, returns None early if no
+    candidate launch can decide its own scaled rewalk (`MosaicForward.deciding`), avoiding pricing or
+    certifying a plain walk the caller will discard."""
     with generation.as_target(target):
         chosen = WALKS[walk]
         single_hooks = (None if hooks is None else dataclasses.replace(
@@ -200,6 +220,8 @@ def plan(query: jax.Array, key: jax.Array, value: jax.Array, spans: KeySpans, ho
             return Plan(cfg, slices, run_op.deciding(run_ba, cfg, target=target))
 
         def single() -> Plan | None:
+            if require_decides and not chosen_by_caller and not op.deciding(ba, config, target=target):
+                return None
             certified = config if chosen_by_caller or derived is None else _certified_stream(op, ba, target)
             return None if certified is None else planned(certified, op, ba, 1)
 
@@ -215,6 +237,11 @@ def plan(query: jax.Array, key: jax.Array, value: jax.Array, spans: KeySpans, ho
 
         def streamed(splits: int = 1):
             run_op, run_ba = bound(splits=splits)
+            if require_decides and not chosen_by_caller:
+                rem = run_op.remaining(run_ba)
+                if rem is not None and not run_op.deciding(
+                        run_ba, run_op.streaming(run_ba, rem, target), target=target):
+                    return None
             cfg = _certified_stream(run_op, run_ba, target)
             return None if cfg is None else (cfg, run_op, run_ba)
 
@@ -227,6 +254,9 @@ def plan(query: jax.Array, key: jax.Array, value: jax.Array, spans: KeySpans, ho
             *(1 << power for power in range(1, most.bit_length())),
             *(resident * processors // programs for resident in range(1, 5)))
             if 2 <= count <= most})
+        if require_decides and not chosen_by_caller and not _split_deciding_feasible(
+                op, ba, config, bound, counts, query.dtype, target):
+            return None
         every = priced_spans(query, spans)
         priced = None if chosen_by_caller else _priced_slices(
             query, key, value, every, walked, config, counts, scale=scale, target=target, table=table,
@@ -242,6 +272,8 @@ def plan(query: jax.Array, key: jax.Array, value: jax.Array, spans: KeySpans, ho
             sliced_op, sliced_ba = bound(splits=slices)
             launched = sliced_op._launchable(sliced_ba, tile, target)
             if launched is not None:
+                if require_decides and not sliced_op.deciding(sliced_ba, launched, target=target):
+                    return None
                 certified = sliced_op._certified(sliced_ba, launched)
                 if (isinstance(certified, attention_mosaic.Tiles)
                         and sliced_op.takes(sliced_ba, certified, target)
@@ -485,11 +517,12 @@ def planned(query: jax.Array, key: jax.Array, value: jax.Array, spans: KeySpans,
                                      finished=(hooks.output, query.shape[2]) if finished else None)
     # values' bounds choose between (`WALKS`), the one fallback of a launch whose scaled walk's registers its
     # unscaled walk's config does not hold (`MosaicForward.decided`).
-    plain = planned_walk(walk="plain")
+    walks = launched(query, value, scales)
+    plain = planned_walk(walk="plain", require_decides=walks != ("plain",))
     if plain is not None and plain.decides:
         return {"plain": plain}, rows, row_spans, whole
     work = {}
-    for walk in launched(query, value, scales):
+    for walk in walks:
         found = plain if walk == "plain" else planned_walk(walk=walk)
         if found is None:
             return None, rows, row_spans, whole

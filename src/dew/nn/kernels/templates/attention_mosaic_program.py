@@ -82,15 +82,17 @@ def few_rows(family: mosaic.Family, rows: int | None) -> bool:
     return family.specialized(padded, family.role_rows) != family
 
 
+@functools.cache
 def fewer_rows(family: mosaic.Family) -> tuple[int, ...]:
     """The consumer rows below a role's a backward launch takes on `family`, largest first: whole divisors of
     the role's rows in the issuer's, each one its warps arrange themselves by (`Issuer.specialized`:
     mma.sync's two warps of 16 rows at 32, its register operands then relayed through shared memory where
     they cross warps, `Issuer.relay_shape`); none on a family whose role is one issuer's rows (wgmma's)."""
     return tuple(rows for rows in range(family.role_rows - family.rows, 0, -family.rows)
-                 if family.role_rows % rows == 0 and family.specialized(rows, rows) != family)
+                 if family.role_rows % rows == 0 and _specialized_family(family, rows, rows) != family)
 
 
+@functools.cache
 def scopes_products(family: mosaic.Family) -> bool:
     """Whether `family`'s issuer keeps its products' accumulators in scratch a launch scopes
     (`Issuer.product_scratch`: tcgen05's chunks' and rows'), asked of a program with a product of each kind
@@ -109,14 +111,28 @@ def qualified(family: mosaic.Family) -> bool:
     return family.issues_in_consumers or family.places_on_role
 
 
+@functools.cache
+def _bundle(generation_name: str, dtype: jnp.dtype) -> mosaic.Family | None:
+    family = bundles.of(generation_name, dtype, scoped=True, tpu=True)
+    return family if family is not None and qualified(family) else None
+
+
 def bundle(generation_name: str | None, dtype) -> mosaic.Family | None:
     """The bundle the attention mainloop runs on a device of `generation_name` for operands of `dtype`: the
     shared registry's (`bundles.of`) where attention is qualified on it (`qualified`); None elsewhere, whose
     calls another mainloop takes by legality."""
     # Every launch of the mainloop is written against the family's seams, a TPU core's among them (`tpu`),
     # and scopes its issuer's product scratch (`scoped`: tcgen05's chunks, `Family.scoped`'s `products`).
-    family = None if generation_name is None else bundles.of(generation_name, dtype, scoped=True, tpu=True)
-    return family if family is not None and qualified(family) else None
+    return None if generation_name is None else _bundle(generation_name, jnp.dtype(dtype))
+
+
+@functools.cache
+def _layouts(generation_name: str, dtype: jnp.dtype, rows: int | None) -> tuple[mosaic.Family, ...]:
+    found = [family for family in bundles.layouts(generation_name, dtype, rows, scoped=True, tpu=True)
+             if qualified(family)]
+    # A family that places its products on a role first, the others in the bundles' order (tcgen05's rows:
+    # one launch where the chunks take two, each slower).
+    return tuple(sorted(found, key=lambda family: not family.places_on_role))
 
 
 def layouts(generation_name: str | None, dtype, rows: int | None = None) -> tuple[mosaic.Family, ...]:
@@ -124,13 +140,7 @@ def layouts(generation_name: str | None, dtype, rows: int | None = None) -> tupl
     `dtype`, in preference order (`bundles.layouts`: a producer's layout, then on warpgroup MMA the layout
     whose consumers feed their own rings, `mosaic_sm90.FED`; given the launch's `rows`, each issuer the
     device has, by the share of its rows they fill), where its family is qualified (`qualified`)."""
-    if generation_name is None:
-        return ()
-    found = [family for family in bundles.layouts(generation_name, dtype, rows, scoped=True, tpu=True)
-             if qualified(family)]
-    # A family that places its products on a role first, the others in the bundles' order (tcgen05's rows:
-    # one launch where the chunks take two, each slower).
-    return tuple(sorted(found, key=lambda family: not family.places_on_role))
+    return () if generation_name is None else _layouts(generation_name, jnp.dtype(dtype), rows)
 
 
 def runs_backward(family: mosaic.Family) -> bool:
@@ -149,14 +159,17 @@ def fuses(accurate: bool, parametrized: bool) -> bool:
     return not accurate and not parametrized
 
 
+@functools.cache
+def _backward_layouts(generation_name: str, dtype: jnp.dtype) -> tuple[mosaic.Family, ...]:
+    return tuple(filter(runs_backward, bundles.layouts(generation_name, dtype, tpu=True, produced=True)))
+
+
 def backward_layouts(generation_name: str | None, dtype) -> tuple[mosaic.Family, ...]:
     """The bundles the backward's launches take on a device of `generation_name` for operands of `dtype`, in
     preference order (`bundles.layouts`, unscoped, `runs_backward`, its dQ launch streaming through a
     producer, `produced`): a B200's and consumer Blackwell's the mma.sync rings their consumers feed, then
     those a producer fills; none where the device has none."""
-    if generation_name is None:
-        return ()
-    return tuple(filter(runs_backward, bundles.layouts(generation_name, dtype, tpu=True, produced=True)))
+    return () if generation_name is None else _backward_layouts(generation_name, jnp.dtype(dtype))
 
 
 def scheduled_roles(family: mosaic.Family, consumers: int, consumer: Callable[[int], tuple | None],
@@ -192,21 +205,55 @@ def placed_scratch(family: mosaic.Family, walked: int, dtype, fused: tuple[int, 
     return {"products": (family.consumers, fused, ((walked, dtype),), (walked, walked), kept)}
 
 
+@functools.cache
+def _walked_layouts(generation_name: str, dtype: jnp.dtype) -> tuple[mosaic.Family, ...]:
+    return tuple(family for family in bundles.layouts(generation_name, dtype, walked=True)
+                 if family.places_on_role)
+
+
 def walked_layouts(generation_name: str | None, dtype) -> tuple[mosaic.Family, ...]:
     """The bundles the backward's launches take on a device of `generation_name` for operands of `dtype`
     where their products are placed on a role (`bundles.Launch.walked`: a B200's tcgen05, its dK/dV keys
     first `placed.KEYS`, its dQ queries first `placed.QUERIES`, FlashAttention 4's backward); none
     elsewhere."""
-    if generation_name is None:
-        return ()
-    return tuple(family for family in bundles.layouts(generation_name, dtype, walked=True)
-                 if family.places_on_role)
+    return () if generation_name is None else _walked_layouts(generation_name, jnp.dtype(dtype))
 
 
 def backward_bundle(generation_name: str | None, dtype) -> mosaic.Family | None:
     """The bundle the backward's dQ launch, or its one launch, runs on (`backward_layouts`' first), None
     where the device has none."""
     return next(iter(backward_layouts(generation_name, dtype)), None)
+
+
+@functools.cache
+def _named_layouts(generation_name: str, dtype: jnp.dtype, rows: int | None,
+                   backward: bool) -> MappingProxyType[str, mosaic.Family]:
+    if backward:
+        all_layouts = (*_backward_layouts(generation_name, dtype), *_walked_layouts(generation_name, dtype))
+    else:
+        all_layouts = _layouts(generation_name, dtype, rows)
+    return MappingProxyType({family.name: family for family in all_layouts})
+
+
+def named_layouts(generation_name: str | None, dtype, rows: int | None = None, *,
+                  backward: bool = False) -> MappingProxyType[str, mosaic.Family]:
+    """Cached map of legal attention bundle names to families on `generation_name` for `dtype`."""
+    if generation_name is None:
+        return MappingProxyType({})
+    return _named_layouts(generation_name, jnp.dtype(dtype), None if backward else rows, backward)
+
+
+@functools.cache
+def _bundle_map(generation_name: str, dtype: jnp.dtype) -> MappingProxyType[str, mosaic.Family]:
+    return MappingProxyType({
+        family.name: family
+        for family in (*bundles.layouts(generation_name, dtype, 1, scoped=True, tpu=True, produced=True),
+                       *_walked_layouts(generation_name, dtype))})
+
+
+@functools.cache
+def _specialized_family(family: mosaic.Family, rows: int, columns: int) -> mosaic.Family:
+    return family.specialized(rows, columns)
 
 
 def loads_parts(family: mosaic.Family) -> bool:
@@ -237,14 +284,12 @@ def bundle_of(tiles: "Tiles | BackwardTiles", dtype, *,
     # `bundles.layouts`), the backward's dQ launch's producer layout among them (`produced`), and its dK/dV
     # launch's keys first on a role (`walked_layouts`).
     name = generation.gpu_target().generation if target is None else target.generation
-    found = {family.name: family
-             for family in (*bundles.layouts(name, dtype, 1, scoped=True, tpu=True, produced=True),
-                            *walked_layouts(name, dtype))}
+    found = _bundle_map(name, jnp.dtype(dtype))
     family = found.get(tiles.family)
     if family is None:
         raise ValueError(f"{tiles}: this device's attention bundles are {sorted(found)}")
     if isinstance(tiles, Tiles):
-        return (family.specialized(tiles.block_q, tiles.block_k)
+        return (_specialized_family(family, tiles.block_q, tiles.block_k)
                 if tiles.block_q < family.role_rows else family)
     return backward_family(family, tiles)
 
@@ -255,7 +300,7 @@ def backward_family(family: mosaic.Family, tiles: "BackwardTiles") -> mosaic.Fam
     the family stands (four warps along a role's rows hold whole rows of the accumulators the products then
     read from registers)."""
     side = min(tiles.block_q, tiles.block_k // tiles.consumers if tiles.shared_keys else tiles.block_k)
-    return family.specialized(side, side) if side < family.role_rows else family
+    return _specialized_family(family, side, side) if side < family.role_rows else family
 
 
 def stages_after_walks(family: mosaic.Family) -> bool:
@@ -339,6 +384,9 @@ class Tiles:
 
     def main_walk(self) -> "Tiles":
         """The same main walk with no rewalk requested."""
+        if (self.relaunch_k is None and self.relaunch_q is None and self.relaunch_consumers is None
+                and self.relaunch_family is None and self.relaunch_columns is None):
+            return self
         return dataclasses.replace(self, relaunch_k=None, relaunch_q=None, relaunch_consumers=None,
                                    relaunch_family=None, relaunch_columns=None)
 
@@ -406,18 +454,22 @@ class BackwardTiles:
     def dkv(self) -> "BackwardTiles":
         """The dK/dV launch's own tiles: its layout, consumers, blocks and stages (`dkv_family`,
         `dkv_consumers`, `dkv_blocks`, `dkv_stages`, the config's where None)."""
+        if (self.dkv_family is None and self.dkv_consumers is None
+                and self.dkv_blocks is None and self.dkv_stages is None):
+            return self
         block_q, block_k = self.dkv_blocks or (self.block_q, self.block_k)
-        return dataclasses.replace(self, family=self.dkv_family or self.family,
-                                   consumers=self.dkv_consumers or self.consumers, block_q=block_q,
-                                   block_k=block_k, stages=self.dkv_stages or self.stages, dkv_family=None,
-                                   dkv_consumers=None, dkv_blocks=None, dkv_stages=None)
+        return BackwardTiles(
+            block_q, block_k, self.dkv_stages or self.stages, self.dkv_consumers or self.consumers,
+            self.fused, family=self.dkv_family or self.family, columns=self.columns,
+            staged_logits=self.staged_logits, shared_keys=self.shared_keys, narrow=self.narrow)
 
     @property
     def dkv_apart(self) -> bool:
         """Whether the dK/dV launch runs on a layout or a count of consumers of its own (`dkv`): its tiles
         other than the config's own, overrides naming the config's own aside."""
-        return dataclasses.replace(self.dkv, stages=self.stages) != dataclasses.replace(
-            self, dkv_family=None, dkv_consumers=None, dkv_blocks=None, dkv_stages=None)
+        return (bool(self.dkv_family and self.dkv_family != self.family)
+                or bool(self.dkv_consumers and self.dkv_consumers != self.consumers)
+                or bool(self.dkv_blocks and self.dkv_blocks != (self.block_q, self.block_k)))
 
     @property
     def queries_first(self) -> bool:
@@ -512,10 +564,14 @@ def holders(family: mosaic.Family, consumers: int) -> int:
     return 1 if split_queries(family) or family.places_on_role else consumers
 
 
+@functools.cache
+def _dkv_holders(family_name: str, consumers: int) -> int:
+    return holders(bundles.named(family_name, jnp.bfloat16, None), consumers)
+
+
 def dkv_holders(config: BackwardTiles) -> int:
     """The key blocks a program of the dK/dV launch at `config` holds (`holders`), its layout's own."""
-    dkv = config.dkv
-    return holders(bundles.named(dkv.family, jnp.bfloat16, None), dkv.consumers)
+    return _dkv_holders(config.dkv_family or config.family, config.dkv_consumers or config.consumers)
 
 
 def padding_for(family: mosaic.Family) -> Callable:
