@@ -428,7 +428,8 @@ def _realized(operands, form: Ratio) -> jax.Array | None:
     """A ratio's value as a plain evaluation in its operands' format computes it, where one holds its form
     (the derivatives the algebra derives for its sites, `_ratio_jvp`'s and `_ratio_transpose`'s, evaluated
     as fast as their values): a sum of products with no denominator, unreduced, summed over its further axes
-    alone (`Ratio.over`), either
+    (`Ratio.over`, and `Ratio.across`, whose quotients of no denominator are its numerators: a transpose's
+    sum over the axes its operand is broadcast along or summed over, `_summed`), either
     - of operands alone with IEEE products (a contraction's, `contraction.contracted_ratio`), one einsum
       with its coefficient on its first operand before the products, two or more terms of one structure laid
       side by side in one einsum, their products summed once (`_contracted`); or
@@ -440,7 +441,7 @@ def _realized(operands, form: Ratio) -> jax.Array | None:
       the range the whole is in), summed over its further axes in its format after (`_decayed`).
     None where neither holds it, a coefficient the format holds as a subnormal alone among them (each the
     windowed engine's then: unlanded factors, never a float out of range)."""
-    if (form.denominator or form.products or form.reduced or form.across or form.power != 1
+    if (form.denominator or form.products or form.reduced or form.power != 1
             or form.track_directions or form.store_subnormal or not form.numerator):
         return None
     rank = max(operand.ndim for operand in operands)
@@ -459,8 +460,15 @@ def _realized(operands, form: Ratio) -> jax.Array | None:
     if found is None:
         return None
     shape = np.broadcast_shapes(*(operand.shape for operand in laid))
-    return jnp.broadcast_to(found.astype(dtype), tuple(1 if place in form.over else size
+    summed = _summed(form)
+    return jnp.broadcast_to(found.astype(dtype), tuple(1 if place in summed else size
                                                          for place, size in enumerate(shape)))
+
+
+def _summed(form: Ratio) -> tuple[int, ...]:
+    """The axes a ratio of no denominator sums its products over (`_realized`'s): its further ones and
+    those its quotients are summed across, each quotient its numerator."""
+    return tuple(sorted({*form.over, *form.across}))
 
 
 def _contracted(laid: list, form: Ratio) -> jax.Array | None:
@@ -479,7 +487,8 @@ def _contracted(laid: list, form: Ratio) -> jax.Array | None:
     kept = [tuple(place for place in range(rank) if operand.shape[place] != 1) for operand in laid]
     shape = np.broadcast_shapes(*(operand.shape for operand in laid))
     present = sorted({place for axes in kept for place in axes})
-    output = "".join(letters[place] for place in present if place not in form.over)
+    summed = _summed(form)
+    output = "".join(letters[place] for place in present if place not in summed)
 
     def squeezed(index):
         return laid[index].reshape(tuple(laid[index].shape[place] for place in kept[index]))
@@ -506,7 +515,7 @@ def _contracted(laid: list, form: Ratio) -> jax.Array | None:
         parts = [jnp.concatenate([part[..., None] for part in slot], axis=-1) for slot in slots]
         subscripts = ",".join("".join(letters[place] for place in each) + beside for each in axes)
     found = portable_einsum(subscripts + "->" + output, *parts)
-    return found.reshape(tuple(1 if place in form.over or place not in present else size
+    return found.reshape(tuple(1 if place in summed or place not in present else size
                                for place, size in enumerate(shape)))
 
 
@@ -538,7 +547,8 @@ def _decayed(laid: list, form: Ratio) -> jax.Array | None:
         found = scan._times_decayed_value(exponent, *values)
     else:
         found = scan._decayed_core(tuple(terms), exponent, *values)
-    return jnp.sum(found, axis=form.over, keepdims=True) if form.over else found
+    summed = _summed(form)
+    return jnp.sum(found, axis=summed, keepdims=True) if summed else found
 
 
 def _ratio_abstract(*operands, form: Ratio):
