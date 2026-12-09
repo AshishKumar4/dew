@@ -15,9 +15,10 @@ import numpy as np
 from jax.core import Tracer
 from jax.custom_derivatives import SymbolicZero
 
+from dew.algebra import ratios, windows
 from dew.nn import float_bits, precision
 from dew.nn.derivative_kinds import Protected
-from dew.nn.derivatives import contracted, declared_tangent
+from dew.nn.derivatives import Realization, Statement, bind, contracted, declared_tangent
 from dew.nn.kernels import generation
 from dew.nn.kernels.templates import axes as side_axes
 from dew.nn.sharding import (
@@ -135,33 +136,6 @@ def lowered_product(left: jax.Array, right: jax.Array, k: jax.Array | int) -> ja
     return float_bits.owed_product(jnp.asarray(left, jnp.float32), right, -k)
 
 
-def _linear_scaled(tangent: jax.Array, factor: jax.Array, raised: int = 0) -> jax.Array:
-    """`tangent * factor * 2**raised` rounded once as `owed_exactly` rounds it (a subnormal factor's product
-    formed among the normals on a flushing platform, `lowered_product`: `2**126 * 2**-127` is 0.5, row 13703),
-    linear in `tangent`, its transpose the cotangent times the same factor alike (`generation.linear_map`),
-    its derivative in `factor` `scaled_exactly`'s own (the mixed term a higher order meets). The moving
-    operand is widened to fp32 before it is broadcast to the factor's shape and made to vary where it does,
-    so the transposes of that broadcast and that variation sum fp32 cotangents, rounded once to the
-    tangent's own dtype after (a bf16 product over fp32 factors `[256, -255.5]` sums
-    0.5, not the 0 of each term rounded first)."""
-
-    def apply(factor, moving):
-        return owed_exactly(moving, factor, raised)
-
-    def pullback(factor, cotangent):
-        # Placed as the moving operand is on an Explicit mesh (a replicated tangent's cotangent gathered from
-        # a split scale's product), as the plain multiply's transpose places it: by its type's sharding
-        # itself, which no mesh context need hold.
-        return _placed(owed_exactly(cotangent.astype(jnp.float32), factor, raised), placed)
-
-    factor = jnp.asarray(factor, jnp.float32)
-    wide = jnp.asarray(tangent).astype(jnp.float32)
-    moving = varying_like(jnp.broadcast_to(wide, jnp.broadcast_shapes(jnp.shape(wide), jnp.shape(factor))),
-                          factor)
-    placed = jax.typeof(moving).sharding
-    return generation.linear_map(apply, pullback, factor, moving)
-
-
 def _scaled_value(raised: int, product: jax.Array, factor: jax.Array) -> jax.Array:
     """`owed_exactly`'s value, an XLA program's: `lowered_product`'s one rounding, the owed power of two its
     exponent's, so a subnormal factor or result survives whatever the platform flushes (no multiply of a
@@ -193,27 +167,24 @@ def owed_native(product: jax.Array, factor: jax.Array, *, raised: int) -> jax.Ar
     return jnp.where(together, product * whole, product * power * factor)
 
 
-def _scaled_tangent(raised: int, primals, tangents):
-    (product, factor), (d_product, d_factor) = primals, tangents
-    value = _scaled(raised, product, factor)
-    # Each perturbed operand's term alone (`_Transpose.tangent`'s rule): a factor held still meets no
-    # cotangent of its own, so an infinite one gives no NaN, nor an absent term a lost negative zero; each
-    # term linear in its direction (`_linear_scaled`, its transpose the other operand times the cotangent:
-    # the factor's term through the value's bit reading had none), the product's range-
-    # safe in a subnormal factor, the factor's owed its power of two exactly where it is.
-    wide = product.astype(jnp.float32)
-    terms = [*(() if isinstance(d_product, SymbolicZero) else (_linear_scaled(d_product, factor, raised),)),
-             *(() if isinstance(d_factor, SymbolicZero) else
-               (_linear_scaled(d_factor, wide, raised) if raised else wide * d_factor,))]
-    if not terms:
-        return value, jnp.zeros_like(value)
-    return value, jnp.broadcast_to(functools.reduce(jnp.add, terms), value.shape)
+def _scaled_meaning(raised: int, product: jax.Array, factor: jax.Array) -> jax.Array:
+    """What `owed_exactly` computes, as the algebra states it (`ratios.Ratio`, owed): `product * factor *
+    2**raised`, its first derivative's products each rounded once with the power owed in its exponent
+    (`float_bits.owed_product`), so a subnormal factor's or result's survive whatever the platform flushes
+    (`2**126 * 2**-127` is 0.5, row 13703) and a power past the format's is held exactly; each perturbed
+    operand's term alone, so a factor held still meets no cotangent of its own."""
+    product, factor = jnp.broadcast_arrays(product.astype(jnp.float32), jnp.asarray(factor, jnp.float32))
+    form = ratios.Ratio(((2.0 ** raised, (("v", 0), ("v", 1))),), (), 0, reduced=False, units=windows.Units(),
+                        ieee_products=True, owed=True)
+    # A ratio reads its operands' states along an axis, which a scalar's product lacks: one of one state.
+    shape = product.shape
+    return ratios.ratio([product.reshape(shape or (1,)), factor.reshape(shape or (1,))], form).reshape(shape)
 
 
-# A numerics body, as a format's bit decode is (`Protected`): its value is integer arithmetic on the operands'
-# bits (`lowered_product`), which no derivative of a program reaches; its tangent each term's exact product.
-_scaled = contracted("test_a_ternary_weight_product_holds_every_order")(
-    declared_tangent(Protected(), _scaled_value, _scaled_tangent, nondiff_argnums=(0,), symbolic_zeros=True))
+# A numerics body (`Protected`): its value is integer arithmetic on the operands' bits (`lowered_product`),
+# which no derivative of a program reaches; its derivatives its meaning's (`derivatives.bind`).
+_scaled = bind(Statement("test_a_ternary_weight_product_holds_every_order", meaning=_scaled_meaning,
+                         nondiff_argnums=(0,)), Realization(_scaled_value, kind=Protected()))
 
 
 def scaled_exactly(product: jax.Array, factor: jax.Array) -> jax.Array:
