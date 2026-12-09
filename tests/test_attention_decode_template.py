@@ -380,32 +380,6 @@ def test_a_split_launchs_span_is_its_longest_slice(form, queries, keys, consumer
         assert shares[0] == shares[1] if unit == "flops" else shares[0] >= shares[1], unit
 
 
-@COMPILES_ON_CPU
-@pytest.mark.parametrize("generation_name", ["sm80", "sm90", "sm100", "sm120"])
-def test_an_inference_forward_compiles_spill_free_whether_or_not_it_decides(generation_name):
-    """A bf16 inference forward at widths 128 and 256 compiled for a compile-only A100, H100, B200 and
-    RTX PRO 6000 (`kernel_compile.compile_mosaic_kernels`): every kernel spills nothing, whether its launch
-    decides its scaled walk itself (`MosaicForward.decided`: the scaled walk's registers held at the
-    unscaled walk's config, priced at them) or takes the fallback, the scaled op its own launch (row 5274)."""
-    from fla_gdn_support import KernelCase
-    from kernel_compile import compile_mosaic_kernels, mosaic_failures
-
-    spans = template.spans(256, 2048, 1, causal=False)
-
-    def make_case(width: int) -> KernelCase:
-        query = jax.ShapeDtypeStruct((1, 256, 8, width), jnp.bfloat16)
-        key = jax.ShapeDtypeStruct((1, 2048, 2, width), jnp.bfloat16)
-
-        def forward(q, k, v):
-            return attention_mosaic.forward(q, k, v, spans, natural=False)
-
-        return KernelCase(f"inference-{width}", lambda: (forward, (query, key, key)))
-
-    with generation.assumed(generation_name):
-        found = compile_mosaic_kernels([make_case(128), make_case(256)], generation_name)
-    assert not (failed := mosaic_failures(found)), "\n".join(failed)
-
-
 @INTERPRETS
 def test_an_fp32_decode_steps_programs_are_its_walks_grid_and_its_step_is_on_par_interpreted():
     """An fp32 decode step of 8 rows of 16 query heads over 8 key heads and 1024 keys on an H100: at an
@@ -507,52 +481,8 @@ def _hooked_step(step: str) -> tuple:
     return deferred, (q, k, k, param), mod
 
 
-@COMPILES_ON_CPU
-@pytest.mark.parametrize(("generation_name", "steps"), HOOKED_STEP_BATCHES,
-                         ids=[f"{name}-{'+'.join(steps)}" for name, steps in HOOKED_STEP_BATCHES])
-def test_a_decode_step_with_output_hooks_compiles_spill_free(generation_name, steps):
-    """Row 5385: bf16 gated decode steps (`Kind.OUTPUT` bf16 gate + sinks) compile spill-free on
-    sm80/sm90/sm100/sm120 for both batched single-slice and one-row split-KV, with split-KV carrying
-    `output_mod` directly on the `merged_padded` primitive; an H100's head and query gates too (whose one
-    query a merge of one slice finishes). Each case traces and compiles its own step alone, a split step
-    certifying no config of the one-slice launch it never runs."""
-    from fla_gdn_support import KernelCase
-    from jax.core import ShapedArray
-    from kernel_compile import compile_mosaic_kernels, mosaic_failures, runs
-
-    from dew.nn import programs
-
-    specs = [(step, *_hooked_step(step)) for step in steps]
-    cases = []
-    for step, call, operands, merged_mod in specs:
-        def trace_evidence(traced, merged_mod=merged_mod):
-            return [(eq.params.get("output_mod") is merged_mod, eq.invars[0].aval.shape[1]
-                     if isinstance(eq.invars[0].aval, ShapedArray) else None)
-                    for eq in programs.equations(traced.jaxpr.jaxpr)
-                    if eq.primitive is merged.merged_padded_p]
-
-        cases.append(KernelCase(step, lambda call=call, operands=operands: (call, operands),
-                                trace_evidence=trace_evidence))
-    with generation.assumed(generation_name):
-        found = compile_mosaic_kernels(cases, generation_name)
-    assert len(found) == len(specs) and not (failed := mosaic_failures(found)), "\n".join(failed)
-    for record, (step, _, _, merged_mod) in zip(found, specs, strict=True):
-        for run in runs([record]):
-            merges = run["trace_evidence"]
-            if merged_mod is not None:
-                assert len(merges) == 1 and merges[0][0], (step, run["build"], merges)
-            if step.startswith("single-"):
-                assert merges[0][1] == 1, (step, run["build"], merges)
-        if step == "split":
-            # A split plan certifies its split walks alone (`_split` the last of a walk kernel's suffixes, a
-            # scaled or natural one's too), no config of the one-slice launch it never runs.
-            walks = [name.split("__")[0] for certified in record.get("certifications", [])
-                     if certified["op"] == "MosaicForward" for name in certified["kernels"]]
-            assert walks and all(name.endswith("_split") for name in walks), walks
-
-
 def _softcap_or_windowed(case: str) -> tuple:
-    """`test_softcap_and_windowed_decode_compile_spill_free`'s call `case` and its operands."""
+    """`test_decode_and_inference_variants_compile_spill_free`'s softcap/windowed call `case` and operands."""
     capped = template.Hooks(score=Hook(template.Capped(30.0)))
     if case == "softcap-d64-decode":
         spans = template.spans(1, 32768, 32, lengths=jnp.full((32,), 32768, jnp.int32))
@@ -579,38 +509,117 @@ SOFTCAP_OR_WINDOWED = [
 `test_attention_mosaic_compile.FORWARD_GATE`."""
 
 
-@COMPILES_ON_CPU
-@pytest.mark.parametrize(("generation_name", "cases"), SOFTCAP_OR_WINDOWED,
-                         ids=[name for name, _ in SOFTCAP_OR_WINDOWED])
-def test_softcap_and_windowed_decode_compile_spill_free(generation_name, cases):
-    """Row 4045: base-2 folded `Capped(30.0)` and statically unmasked interior decode tiles compile
-    spill-free across sm80/sm90/sm100/sm120 on the softcap d64 (`32 x 32768`), windowed (`128 x 4096`,
-    `starts=3072`), and d256 softcap prefill (`ET-PINSOFT`) shapes."""
-    from fla_gdn_support import KernelCase
-    from kernel_compile import compile_mosaic_kernels, mosaic_failures
-
-    built = []
-    for case in cases:
-        call, operands = _softcap_or_windowed(case)
-        built.append(KernelCase(case, lambda call=call, operands=operands: (call, operands)))
-    with generation.assumed(generation_name):
-        found = compile_mosaic_kernels(built, generation_name)
-    assert not (failed := mosaic_failures(found)), "\n".join(failed)
-
-
-@COMPILES_ON_CPU
-def test_decode_skips_query_pad_and_stats_transpose_with_exact_parity():
-    """Single-position decode loads unpadded `[B, KV, G, D]` queries via `Family.pads_loaded` and hands
-    batch-major `[B, 2, KV, S, R]` stats directly to `merged_padded`: matches `template.reference`
-    interpreted and compiles spill-free across sm80/sm90/sm100/sm120 with no query `pad` and no stats
-    `transpose` between the split walk and merge."""
-    from fla_gdn_support import KernelCase
+def _zero_glue_trace_evidence(traced):
+    """Extract split-walk query shapes, `merged_padded` stat shapes, bf16 pads, and 5D fp32 transposes."""
     from jax._src.pallas import mpmd
     from jax.core import ShapedArray
-    from kernel_compile import compile_mosaic_kernels, mosaic_failures, runs
 
     from dew.nn.kernels.templates import assembled
 
+    eqns = list(programs.equations(traced.jaxpr.jaxpr))
+    split_q_shapes = [
+        tuple(eq.invars[0].aval.shape) for eq in eqns
+        if eq.primitive is mpmd.mpmd_map_p
+        and assembled.kernel_of(eq.params["meshes"][0].kernel_name)[0].startswith("attention_forward")
+        and isinstance(eq.invars[0].aval, ShapedArray)]
+    merge_s_shapes = [
+        tuple(eq.invars[1].aval.shape) for eq in eqns
+        if eq.primitive is merged.merged_padded_p and isinstance(eq.invars[1].aval, ShapedArray)]
+    pads = [tuple(eq.outvars[0].aval.shape) for eq in eqns
+            if eq.primitive is jax.lax.pad_p and isinstance(eq.outvars[0].aval, ShapedArray)
+            and eq.outvars[0].aval.dtype == jnp.bfloat16]
+    stat_transposes = [
+        tuple(eq.outvars[0].aval.shape) for eq in eqns
+        if eq.primitive is jax.lax.transpose_p and isinstance(eq.outvars[0].aval, ShapedArray)
+        and eq.outvars[0].aval.dtype == jnp.float32 and len(eq.outvars[0].aval.shape) == 5]
+    return split_q_shapes, merge_s_shapes, pads, stat_transposes
+
+
+def _decode_variant_cases(generation_name: str):
+    """Build per-generation compile cases for inference decide/fallback, output-hooked decode, softcap and
+    windowed decode, and zero-glue unpadded decode so all four share one per-generation process and caches."""
+    from fla_gdn_support import KernelCase
+    from jax.core import ShapedArray
+
+    cases: list[KernelCase] = []
+    infer_spans = template.spans(256, 2048, 1, causal=False)
+    for width in (128, 256):
+        query = jax.ShapeDtypeStruct((1, 256, 8, width), jnp.bfloat16)
+        key = jax.ShapeDtypeStruct((1, 2048, 2, width), jnp.bfloat16)
+
+        def forward(q, k, v, *, infer_spans=infer_spans):
+            return attention_mosaic.forward(q, k, v, infer_spans, natural=False)
+
+        cases.append(KernelCase(f"inference-{width}", lambda f=forward, ops=(query, key, key): (f, ops)))
+
+    steps = dict(HOOKED_STEP_BATCHES)[generation_name]
+    hooked_specs = [(step, *_hooked_step(step)) for step in steps]
+    for step, call, operands, merged_mod in hooked_specs:
+        def trace_evidence(traced, merged_mod=merged_mod):
+            return [(eq.params.get("output_mod") is merged_mod, eq.invars[0].aval.shape[1]
+                     if isinstance(eq.invars[0].aval, ShapedArray) else None)
+                    for eq in programs.equations(traced.jaxpr.jaxpr)
+                    if eq.primitive is merged.merged_padded_p]
+
+        cases.append(KernelCase(step, lambda call=call, operands=operands: (call, operands),
+                                trace_evidence=trace_evidence))
+
+    for case in dict(SOFTCAP_OR_WINDOWED)[generation_name]:
+        call, operands = _softcap_or_windowed(case)
+        cases.append(KernelCase(case, lambda call=call, operands=operands: (call, operands)))
+
+    q_s = jax.ShapeDtypeStruct((8, 1, 32, 128), jnp.bfloat16)
+    k_s = jax.ShapeDtypeStruct((8, 4096, 8, 128), jnp.bfloat16)
+    lengths_s = jax.ShapeDtypeStruct((8,), jnp.int32)
+
+    def zero_glue(q_, k_, v_, lens_):
+        return attention_decode.attend(q_, k_, v_, template.spans(1, 4096, 8, lengths=lens_), interpret=False)
+
+    cases.append(KernelCase(f"decode-zero-glue-{generation_name}",
+                            lambda: (zero_glue, (q_s, k_s, k_s, lengths_s)),
+                            trace_evidence=_zero_glue_trace_evidence))
+    return cases, hooked_specs
+
+
+@COMPILES_ON_CPU
+@pytest.mark.parametrize("generation_name", ["sm80", "sm90", "sm100", "sm120"])
+def test_decode_and_inference_variants_compile_spill_free(generation_name):
+    """Per-generation compile gate combining inference decide/fallback (row 5274), output-hooked decode
+    (row 5385), base-2 softcap/windowed decode (row 4045), and zero-glue unpadded decode (no bf16 query
+    `pad`, no 5D fp32 stats `transpose`) in one shared `compile_mosaic_kernels` call per generation."""
+    from kernel_compile import compile_mosaic_kernels, mosaic_failures, runs
+
+    cases, hooked_specs = _decode_variant_cases(generation_name)
+    with generation.assumed(generation_name):
+        found = compile_mosaic_kernels(cases, generation_name)
+    assert len(found) == len(cases) and not (failed := mosaic_failures(found)), "\n".join(failed)
+    by_name = {record["name"]: record for record in found}
+    for step, _, _, merged_mod in hooked_specs:
+        record = by_name[step]
+        for run in runs([record]):
+            merges = run["trace_evidence"]
+            if merged_mod is not None:
+                assert len(merges) == 1 and merges[0][0], (step, run["build"], merges)
+            if step.startswith("single-"):
+                assert merges[0][1] == 1, (step, run["build"], merges)
+        if step == "split":
+            walks = [name.split("__")[0] for certified in record.get("certifications", [])
+                     if certified["op"] == "MosaicForward" for name in certified["kernels"]]
+            assert walks and all(name.endswith("_split") for name in walks), walks
+    for run in runs([by_name[f"decode-zero-glue-{generation_name}"]]):
+        split_q_shapes, merge_s_shapes, pads, stat_transposes = run["trace_evidence"]
+        assert split_q_shapes and all(shape == (8, 8, 4, 128) for shape in split_q_shapes), (
+            generation_name, split_q_shapes)
+        assert merge_s_shapes and all(shape[:3] == (8, 2, 8) for shape in merge_s_shapes), (
+            generation_name, merge_s_shapes)
+        assert not pads, (generation_name, pads)
+        assert not stat_transposes, (generation_name, stat_transposes)
+
+
+@INTERPRETS
+def test_decode_skips_query_pad_and_stats_transpose_interpreted():
+    """Single-position decode loads unpadded `[B, KV, G, D]` queries via `Family.pads_loaded` and hands
+    batch-major `[B, 2, KV, S, R]` stats directly to `merged_padded`, matching `template.reference`."""
     b, h, kv, keys, d = 2, 16, 4, 256, 64
     lengths = jnp.asarray([193, 256], jnp.int32)
     spans = template.spans(1, keys, b, lengths=lengths)
@@ -622,45 +631,3 @@ def test_decode_skips_query_pad_and_stats_transpose_with_exact_parity():
     assert_as_exact(jax.jit(ours_interp), jax.jit(lambda q, k, v: template.reference(q, k, v, spans)),
                     functools.partial(_normals, (b, 1, h, d), (b, keys, kv, d), jnp.bfloat16),
                     "unpadded short-query decode", seeds=SEEDS)
-
-    q_s = jax.ShapeDtypeStruct((8, 1, 32, 128), jnp.bfloat16)
-    k_s = jax.ShapeDtypeStruct((8, 4096, 8, 128), jnp.bfloat16)
-    lengths_s = jax.ShapeDtypeStruct((8,), jnp.int32)
-
-    def call(q_, k_, v_, lens_):
-        return attention_decode.attend(q_, k_, v_, template.spans(1, 4096, 8, lengths=lens_), interpret=False)
-
-    def trace_evidence(traced):
-        eqns = list(programs.equations(traced.jaxpr.jaxpr))
-        split_q_shapes = [
-            tuple(eq.invars[0].aval.shape) for eq in eqns
-            if eq.primitive is mpmd.mpmd_map_p
-            and assembled.kernel_of(eq.params["meshes"][0].kernel_name)[0].startswith("attention_forward")
-            and isinstance(eq.invars[0].aval, ShapedArray)]
-        merge_s_shapes = [
-            tuple(eq.invars[1].aval.shape) for eq in eqns
-            if eq.primitive is merged.merged_padded_p and isinstance(eq.invars[1].aval, ShapedArray)]
-        pads = [tuple(eq.outvars[0].aval.shape) for eq in eqns
-                if eq.primitive is jax.lax.pad_p and isinstance(eq.outvars[0].aval, ShapedArray)
-                and eq.outvars[0].aval.dtype == jnp.bfloat16]
-        # No fp32 transpose producing the 5D stacked stats tensor fed into `merged_padded`.
-        stat_transposes = [
-            tuple(eq.outvars[0].aval.shape) for eq in eqns
-            if eq.primitive is jax.lax.transpose_p and isinstance(eq.outvars[0].aval, ShapedArray)
-            and eq.outvars[0].aval.dtype == jnp.float32 and len(eq.outvars[0].aval.shape) == 5]
-        return split_q_shapes, merge_s_shapes, pads, stat_transposes
-
-    for gen in ("sm80", "sm90", "sm100", "sm120"):
-        case = KernelCase(f"decode-zero-glue-{gen}", lambda: (call, (q_s, k_s, k_s, lengths_s)),
-                          trace_evidence=trace_evidence)
-        with generation.assumed(gen):
-            found = compile_mosaic_kernels([case], gen)
-        assert not (failed := mosaic_failures(found)), (gen, "\n".join(failed))
-        for run in runs(found):
-            split_q_shapes, merge_s_shapes, pads, stat_transposes = run["trace_evidence"]
-            assert split_q_shapes and all(shape == (8, 8, 4, 128) for shape in split_q_shapes), (
-                gen, split_q_shapes)
-            assert merge_s_shapes and all(shape[:3] == (8, 2, 8) for shape in merge_s_shapes), (
-                gen, merge_s_shapes)
-            assert not pads, (gen, pads)
-            assert not stat_transposes, (gen, stat_transposes)

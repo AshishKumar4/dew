@@ -942,30 +942,30 @@ def _hooked_backward_lowers(hooks: str, *, accurate: bool | tuple[bool, ...] = F
 
 
 @lowers("sm90")
-@pytest.mark.parametrize("width", [64, 128])
-def test_the_training_forward_under_every_score_hook_lowers_for_an_h100(width):
+def test_the_training_forward_under_every_score_hook_lowers_for_an_h100():
     """The training forward that supplies each hooked backward's residuals lowers for an H100 at the GPU
-    cells' head widths, in both folded and natural forms: a row-indexed hook's unit column of its query
-    places found no layout beside the walk's split on mma.sync (row 5279)."""
+    cells' head widths (64 and 128), in both folded and natural forms: a row-indexed hook's unit column of
+    its query places found no layout beside the walk's split on mma.sync (row 5279)."""
     case = CASES["causal-documents-window"]
     queries, keys = core_geometry(case)
     spans = template.spans(queries, keys, ROWS, **arguments(case))
-    q = jax.ShapeDtypeStruct((ROWS, queries, 4, width), jnp.bfloat16)
-    kv = jax.ShapeDtypeStruct((ROWS, keys, 2, width), jnp.bfloat16)
     mesh = generation.gpu_mesh(Mesh(np.array(jax.devices()[:1]), ("data",)), "sm90")
     with generation.assumed("sm90"), jax.sharding.use_abstract_mesh(mesh):
-        for hooks in ("none", *FORWARD_HOOKS):
-            score_mod, kinds, draw_hooks = score_hooks(SCORE_HOOKS[hooks], queries, keys, width)
-            params, initial = draw_hooks(0)
+        for width in (64, 128):
+            q = jax.ShapeDtypeStruct((ROWS, queries, 4, width), jnp.bfloat16)
+            kv = jax.ShapeDtypeStruct((ROWS, keys, 2, width), jnp.bfloat16)
+            for hooks in ("none", *FORWARD_HOOKS):
+                score_mod, kinds, draw_hooks = score_hooks(SCORE_HOOKS[hooks], queries, keys, width)
+                params, initial = jax.eval_shape(draw_hooks, 0)
 
-            def trained(q, k, v, params, initial, *, score_mod=score_mod, kinds=kinds):
-                sides = tuple(Side(value, kind) for value, kind in zip(params, kinds, strict=True))
-                hooked = template.Hooks(score=Hook(score_mod, sides), initial=initial)
-                return tuple(attention_mosaic.forward(q, k, v, spans, hooked, natural=natural,
-                                                      residuals=template.Kept.SPLIT)
-                             for natural in (False, True))
+                def trained(q, k, v, params, initial, *, score_mod=score_mod, kinds=kinds):
+                    sides = tuple(Side(value, kind) for value, kind in zip(params, kinds, strict=True))
+                    hooked = template.Hooks(score=Hook(score_mod, sides), initial=initial)
+                    return tuple(attention_mosaic.forward(q, k, v, spans, hooked, natural=natural,
+                                                          residuals=template.Kept.SPLIT)
+                                 for natural in (False, True))
 
-            jax.jit(trained).trace(q, kv, kv, params, initial).lower(lowering_platforms=("cuda",))
+                jax.jit(trained).trace(q, kv, kv, params, initial).lower(lowering_platforms=("cuda",))
 
 
 @COMPILES_ON_CPU

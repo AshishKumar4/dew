@@ -1009,12 +1009,15 @@ def _compiled_reports(modules: Mapping[str, str], generation: str, build: str) -
     """Each kernel of `modules` (its module by its name and launch, `assembled.launch_name`) whose PTX Mosaic
     printed (`PTX`): its registers a thread, spilled bytes and notes of a loss as JAX's CUDA `build`'s ptxas
     compiles it as the GPU does (`_assembly`), or, where ptxas takes none, why (`unassembled`, its report's
-    tail: no figures of it); its binary here is this process's compile, which may not be the GPU's."""
+    tail: no figures of it); its binary here is this process's compile, which may not be the GPU's. Native
+    builds already disassemble their executable cubins in `_executable_binaries`, so their report pass skips
+    `nvdisasm` (`decoded=False`); non-native builds reuse `_Rebuilt`'s decoded cache entry."""
     found = {}
+    decoded = build not in cuda_builds()
     for name, module in modules.items():
         if module not in PTX:
             continue
-        made = _assembly(module, generation, build)
+        made = _assembly(module, generation, build, decoded=decoded)
         found[name] = ({"unassembled": made.text[-400:]} if made.binary is None else
                        {"registers": made.read.registers, "spilled": made.read.spilled,
                         "losses": made.read.losses, "ptxas": f"{build}'s compile of its PTX"})
@@ -1409,17 +1412,19 @@ class Assembly(NamedTuple):
 
 
 @functools.cache
-def _assembly(module: str, generation: str, build: str) -> Assembly:
+def _assembly(module: str, generation: str, build: str, *, decoded: bool = True) -> Assembly:
     """The PTX printed of `module` (`PTX`) as JAX's CUDA `build`'s ptxas (`ptxas_of`) compiles it for
     `generation` as the GPU does (`RELOCATABLE`), once a process: its report, read (`ptxas_read`), and its
-    cubin's binary (`assembled.binary_of`, decoded, its notes of a loss ptxas's), None where ptxas took
-    none."""
+    cubin's binary (`assembled.binary_of`, decoded when `decoded`, its notes of a loss ptxas's), None where
+    ptxas took none."""
     ptx = PTX[module]
-    ptxas, disassembler = ptxas_of(build), sass.disassembler()
+    ptxas = ptxas_of(build)
+    disassembler = sass.disassembler() if decoded else None
 
     def made() -> compile_evidence.Evidence:
         text, cubin = _ptxas_cubin(ptx, generation, RELOCATABLE, ptxas)
-        return compile_evidence.Evidence(text, cubin, None if cubin is None else sass.sass_listing(cubin))
+        listing = None if (cubin is None or not decoded) else sass.sass_listing(cubin)
+        return compile_evidence.Evidence(text, cubin, listing)
 
     # What ptxas and nvdisasm say of it, kept by what decides it (`compile_evidence`): read where a run made
     # it before, every check below reading it afresh.
@@ -1429,7 +1434,8 @@ def _assembly(module: str, generation: str, build: str) -> Assembly:
     read = ptxas_read(text)
     if cubin is None or entry is None:
         return Assembly(read, None, text)
-    binary = assembled.binary_of(entry.group(1), cubin, decoded=True, spilled=read.spilled, listing=listing)
+    binary = assembled.binary_of(entry.group(1), cubin, decoded=decoded, spilled=read.spilled,
+                                 listing=listing)
     return Assembly(read, dataclasses.replace(binary, notes=_notes(text)), text)
 
 

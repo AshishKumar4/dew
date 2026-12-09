@@ -837,3 +837,50 @@ def test_sass_listing_skips_dataflow_with_identical_rules_and_memoizes_cubins():
     assert sass.spilled_roles(fast) == sass.spilled_roles(full)
     assert sass.uses_tmem(fast) == sass.uses_tmem(full)
     assert sass.sass_findings_of(fast) == sass.sass_findings_of(full)
+
+
+@COMPILES_ON_CPU
+def test_compiled_reports_skips_redundant_native_sass_disassembly(monkeypatch):
+    """`kernel_compile._compiled_reports` passes `decoded=False` to `_assembly` for the host's native CUDA
+    build (whose executable cubin is already disassembled in `_executable_binaries`), avoiding a discarded
+    second `nvdisasm` pass while preserving every `Report` field (`registers`, `spilled`, `sass`, `cap`)."""
+    import compile_evidence
+    import kernel_compile as kc
+    from fla_gdn_support import KernelCase
+
+    from dew._devices import cuda_builds
+    from dew.nn.kernels.templates import sass
+
+    native = tuple(cuda_builds())
+    assert native
+    query = jax.ShapeDtypeStruct((1, 128, 2, 64), jnp.bfloat16)
+    spans = template.spans(128, 128, 1, causal=True)
+    tiles = attention_mosaic.Tiles(64, 64, 2, 1, family=WGMMA)
+
+    def forward(q, k, v):
+        with _pinned(tiles):
+            return attention_mosaic.forward(q, k, v, spans, natural=True)
+
+    with generation.assumed("sm90"):
+        [record] = kc._compiled_here(
+            [KernelCase("native-single-disasm", lambda: (forward, (query, query, query)))],
+            "sm90", builds=(native[0],))
+    assert not kc.mosaic_failures([record]), kc.mosaic_failures([record])
+    kernels = record["kernels"]
+    assert len(kernels) == 1 and kernels[0]["registers"] and kernels[0]["cap"] is not None, kernels
+
+    calls: list[int] = []
+    real_listing = sass.sass_listing
+
+    def counted_listing(cubin: bytes):
+        calls.append(len(cubin))
+        return real_listing(cubin)
+
+    sass._LISTINGS.clear()
+    kc._assembly.cache_clear()
+    monkeypatch.setattr(compile_evidence.records, "recorded", lambda *_: None)
+    monkeypatch.setattr(sass, "sass_listing", counted_listing)
+    reports = kc._compiled_reports(record["modules"], "sm90", native[0])
+    assert len(reports) == 1 and not calls, (reports, calls)
+    only = next(iter(reports.values()))
+    assert only["registers"] == kernels[0]["registers"] and only["spilled"] == kernels[0]["spilled"]
