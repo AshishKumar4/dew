@@ -279,10 +279,16 @@ def batch_of(fn, args) -> int:
 
 def _chunk(jaxpr) -> int:
     """How many draws of `jaxpr` one batched walk takes (`rounding_scales`): as many as `BATCH_BYTES` holds
-    of their float64 inputs and outputs, each six copies, at most 32."""
-    sizes = [int(np.prod(var.aval.shape)) for var in (*jaxpr.invars, *jaxpr.outvars)
-             if hasattr(var.aval, "shape")]
-    return max(1, min(32, BATCH_BYTES // max(1, 6 * 8 * sum(sizes))))
+    of a draw's working set in float64, at most 32: its inputs and outputs, each six copies, beside its
+    largest value anywhere in the program (`programs.equations`, a call's and a loop's within it), which a
+    walk may hold live across a compiled span's boundary. One where a draw's alone outweighs the budget:
+    those draws are walked a draw at a time, as each was."""
+    def size(var) -> int:
+        return int(np.prod(var.aval.shape)) if hasattr(var.aval, "shape") else 0
+    largest = max((size(var) for equation in programs.equations(jaxpr) for var in equation.outvars),
+                  default=0)
+    held = 8 * (6 * sum(size(var) for var in (*jaxpr.invars, *jaxpr.outvars)) + largest)
+    return max(1, min(32, BATCH_BYTES // max(1, held)))
 
 
 def _batched_scales(fn, closed, key, items: list, seeds: list) -> list:

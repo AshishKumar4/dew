@@ -871,23 +871,31 @@ def _conditioning(reference_fn, truth_fn, draw, seeds, scale=None) -> Conditioni
         return [jax.tree.map(lambda *scale: None if scale[0] is None else np.stack(scale), *split,
                              is_leaf=lambda leaf: leaf is None) for split in each]
 
+    def truth_of(inputs):
+        with jax.enable_x64(new_val=True), arm_arithmetic.on_float64_device():
+            return jax.device_get((truth_fn or unrewritten(reference_fn))(*widened(inputs)))
+
     def modelled():
-        # Its float64 truth beside the scale there, by the truth's leaves, a block of seeds at a time: as many
-        # as one batched walk takes (`rounding_bound.batch_of`), the block's draws alone held at once.
+        # Its float64 truth beside the scale there, by the truth's leaves: the first seed's alone, so a truth
+        # with no leaf to class stops at it (`parity.modelled_heavy_masks`), then a block of seeds at a time,
+        # as many as one batched walk takes (`rounding_bound.batch_of`), the block's draws alone held at once.
         ordered = list(seeds)
         if not ordered:
             return
+        first = draw(ordered[0])
+        truth = truth_of(first)
+        yield truth, jax.tree.structure(truth).flatten_up_to(scale_of(first, ordered[0]))
         block = 1
         if scale is None:
-            first = windows_of(draw(ordered[0]))
+            windows = windows_of(first)
             with summed_as_run():
-                block = max(1, batch_of(scaled, first[0]) // len(first))
-        for start in range(0, len(ordered), block):
-            taken = ordered[start:start + block]
+                block = max(1, batch_of(scaled, windows[0]) // len(windows))
+        rest = ordered[1:]
+        for start in range(0, len(rest), block):
+            taken = rest[start:start + block]
             drawn = [draw(seed) for seed in taken]
             for inputs, scaled_at in zip(drawn, scales_of(drawn, taken), strict=True):
-                with jax.enable_x64(new_val=True), arm_arithmetic.on_float64_device():
-                    truth = jax.device_get((truth_fn or unrewritten(reference_fn))(*widened(inputs)))
+                truth = truth_of(inputs)
                 yield truth, jax.tree.structure(truth).flatten_up_to(scaled_at)
 
     return Conditioning(scale_of, modelled_heavy_masks(modelled()))
