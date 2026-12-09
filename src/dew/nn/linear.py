@@ -1343,16 +1343,16 @@ class GatedDeltaNet(nn.Module):
         state = None if held is None else held.astype(wide)
         if self.householders > 1 and query.shape[1] == 1 and forked is None:
             return self._updates_token(query, key, value, sides, held, valid, hooks, wide)
-        gates = {'gate': sides['a'].astype(wide), 'log_a': self.A_log.astype(wide),
-                 'bias': self.dt_bias.astype(wide), 'beta': sides['b'].astype(wide)}
-        if self.householders > 1:
-            # A token's updates in turn, the chunked op's tokens, its log decay and write gates the layer's
-            # formed (`recurrence.Hooks.substeps`).
-            key, value, beta = (self._updates(x, axis=1) for x in (key, value, sides['beta']))
-            gates = {'log_decay': sides['g'].astype(wide), 'beta': beta.astype(wide)}
         if query.shape[1] > 1 or forked is not None:
             # fla's layer hands its rule the projections' dtype, the queries and keys on their own heads and
-            # the gates beside them.
+            # the gates beside them; a DeltaProduct's updates in turn, the chunked op's tokens, its log decay
+            # and write gates the layer's formed (`recurrence.Hooks.substeps`).
+            if self.householders > 1:
+                key, value, beta = (self._updates(x, axis=1) for x in (key, value, sides['beta']))
+                gates = {'log_decay': sides['g'].astype(wide), 'beta': beta.astype(wide)}
+            else:
+                gates = {'gate': sides['a'].astype(wide), 'log_a': self.A_log.astype(wide),
+                         'bias': self.dt_bias.astype(wide), 'beta': sides['b'].astype(wide)}
             loads, stores, table = (None, None, 0) if forked is None else forked
             return chunk(hooks, Chunk(
                 query, key, value, **gates, state=state, starts=starts,
