@@ -24,6 +24,7 @@ from jax.typing import DTypeLike
 
 from dew.nn.kernels import generation, targets
 from dew.nn.kernels.templates.cost import Work, most, repeated
+from dew.nn.kernels.templates.provenance import mgpu_layout
 
 LANES = 128
 """The threads of a warpgroup, whose lanes a body's ops issue over: an op issues for each warp a lane of which
@@ -274,7 +275,7 @@ def _stand_in(aval, kind, argument):
         return argument
     integral = np.issubdtype(aval.dtype, np.integer) or aval.dtype == np.bool_
     signed = bool(np.issubdtype(aval.dtype, np.signedinteger)) if integral else None
-    layout = kind.to_mgpu() if aval.shape else None
+    layout = mgpu_layout(kind) if aval.shape else None
     return fragmented_array.FragmentedArray.splat(argument, tuple(aval.shape), layout, is_signed=signed)
 
 

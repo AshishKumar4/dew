@@ -55,7 +55,8 @@ def _stored(staged, out, times: int = 1):
 @pytest.mark.parametrize(("mode", "coordinate_ops"), [(None, 5), (plgpu.OOBFillMode.PROMISE_IN_BOUNDS, 0)])
 def test_only_the_tensor_load_forms_opaque_coordinates(mode, coordinate_ops):
     """With default zero-fill, loading the full contiguous row uses the tensor map; an in-bounds bulk
-    copy needs just the pointer and byte count. Both make their own arrival and wait on each turn."""
+    copy needs just the pointer and byte count. Both make their own arrival and wait on each turn, and the
+    row's read back from shared memory issues an instruction a thread (`transfer_work.accessed`)."""
     def body(row, out, staged, barrier):
         for phase in range(2):
             plgpu.copy_gmem_to_smem(row, staged, barrier, oob_mode=mode)
@@ -64,7 +65,7 @@ def test_only_the_tensor_load_forms_opaque_coordinates(mode, coordinate_ops):
 
     with generation.assumed("sm90"):
         work = emission.launch_work(_row_kernel(body), Stated(steps=0))
-    assert work.control == 128 * 2 * (1 + 1 + coordinate_ops + 2)
+    assert work.control == 128 * (2 * (1 + 1 + coordinate_ops + 2) + 1)
 
 
 @pytest.mark.parametrize("armed", [False, True], ids=["walked", "in-data-decided-arms"])

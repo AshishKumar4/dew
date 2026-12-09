@@ -8,6 +8,7 @@ into an accumulator's column vector (`rows_read`)."""
 import contextlib
 import contextvars
 import dataclasses
+import functools
 import math
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 
@@ -34,6 +35,7 @@ UNSWIZZLED = 0
 row (a scan's tokens): staged plain, no tiling or swizzle, which Mosaic GPU indexes at any row."""
 
 
+@functools.cache
 def swizzle_columns(dtype, swizzle: int) -> int:
     """The elements of `dtype` a row of a `swizzle`-byte swizzle spans: a swizzled tile's width, so the least
     slice a load of a block swizzled along that axis takes (a packed dtype's two a byte)."""
@@ -287,6 +289,13 @@ def staged(shape: tuple, dtype, swizzle: int | None = None):
     which inference does not take for a block whose products contract over fewer elements than the widest
     swizzle's row (K32SWZ5: a register operand at a 32-row contraction lowered only so); plain where
     `UNSWIZZLED`."""
+    return _staged(tuple(shape), dtype, swizzle)
+
+
+@functools.cache
+def _staged(shape: tuple, dtype, swizzle: int | None):
+    """`staged`, once a block: its allocation immutable, which a derivation scopes for each config it
+    prices."""
     if swizzle == UNSWIZZLED:
         return plain(shape, dtype)
     if swizzle is None:

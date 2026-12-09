@@ -39,7 +39,14 @@ def estimate(flops: float, *arrays, transcendentals: float = 0) -> pl.CostEstima
 
 def stored_bytes(shape: tuple, dtype) -> int:
     """The bytes an array of `shape` and `dtype` takes in memory, a packed dtype's two elements a byte."""
-    return math.prod(shape) * jax.dtypes.itemsize_bits(dtype) // 8
+    return math.prod(shape) * itemsize_bits(dtype) // 8
+
+
+@functools.cache
+def itemsize_bits(dtype) -> int:
+    """`jax.dtypes.itemsize_bits` of `dtype`, once a dtype: a derivation sizes every array of each config it
+    prices."""
+    return jax.dtypes.itemsize_bits(dtype)
 
 
 def stored(*arrays) -> int:
