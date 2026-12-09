@@ -480,20 +480,27 @@ def scaled_forward(scaled_op, scaled_ba, arguments: tuple, *, residuals: Kept, i
     device `active` predicate when eligible and layouts match, else `jax.lax.cond`."""
     query, key, value = arguments[:3]
     if in_place_eligible and family.rewalks:
-        with tuning.pinned_where_taken(scaled_op, scaled_ba) as taken:
-            scaled_config = (taken.completed(scaled_ba, taken.config) if taken.config is not None
-                             else taken.taken(scaled_ba))
-            if scaled_config is not None:
-                spec, launch, finished, in_place, select = dispatched()
-                raw = algebra.walked_launches(spec, launch, in_place=in_place, select=select)
-                configured = taken.replace(config=scaled_config)
-                if scales_into(scaled_op, scaled_config, query, key, value, spans, hooks, scales, raw,
+        with tuning.pinned_where_taken(scaled_op, scaled_ba) as probe:
+            candidate = (probe.completed(scaled_ba, probe.config) if probe.config is not None
+                         else probe.pinned(scaled_ba) or probe.remaining(scaled_ba))
+        if candidate is not None:
+            spec, launch, finished, in_place, select = dispatched()
+            raw = algebra.walked_launches(spec, launch, in_place=in_place, select=select)
+            in_place_ba = scaled_op.bind(*arguments, residuals=residuals, interpret=interpret,
+                                         into_raw=raw, active=may.astype(jnp.int32)[None])
+            with tuning.pinned_where_taken(scaled_op, in_place_ba) as taken:
+                if scales_into(scaled_op, candidate, query, key, value, spans, hooks, scales, raw,
                                rows=residuals is Kept.OUTPUT, target=target):
-                    return configured(*arguments, residuals=residuals, interpret=interpret,
-                                      into_raw=raw, active=may.astype(jnp.int32)[None])
+                    scaled_config = (taken.completed(in_place_ba, taken.config)
+                                     if taken.config is not None else taken.taken(in_place_ba))
+                    if scaled_config is not None and (
+                            scaled_config == candidate
+                            or scales_into(scaled_op, scaled_config, query, key, value, spans, hooks,
+                                           scales, raw, rows=residuals is Kept.OUTPUT, target=target)):
+                        return taken.run_bound(in_place_ba)
+            with tuning.pinned_where_taken(scaled_op, scaled_ba) as taken:
                 return jax.lax.cond(
-                    may, lambda: configured(*arguments, residuals=residuals, interpret=interpret),
-                    lambda: finished(raw))
+                    may, lambda: taken.run_bound(scaled_ba), lambda: finished(raw))
 
     def rare():
         # When `scaled_op` drops the query prologue (non-in-place calls such as `Kept.SPLIT`), apply it
