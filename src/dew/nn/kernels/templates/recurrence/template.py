@@ -128,9 +128,11 @@ def _dtype(ba: tokamax.BoundArguments) -> jnp.dtype:
 
 
 def bundle(target: targets.GpuTarget, dtype=jnp.bfloat16) -> mosaic.Family | None:
-    """The mainloop's bundle for `target`'s instruction family and a call of `dtype` (`bundles.of`), None
-    where none claims it."""
-    return bundles.of(target.generation, mainloop.bundle_dtype(dtype), scoped=True)
+    """The mainloop's bundle for `target`'s instruction family and a call of `dtype` (`bundles.of`), a TPU
+    core's where the mainloop offers one (`mainloop.tpu_offered`, as `mainloop.issued` runs it), None where
+    none claims it."""
+    return bundles.of(target.generation, mainloop.bundle_dtype(dtype), scoped=True,
+                      tpu=mainloop.tpu_offered())
 
 
 def planned(q, k, v, g, beta, h0=None, *, tiles: mainloop.Tiles, family: mosaic.Family, starts=None,
@@ -189,7 +191,7 @@ def _launches_held(launches: tuple[mainloop.Launch, ...], family: mosaic.Family)
     (`Launch.resident`). The model proposes at the least; a producer raised past it is the assembler's
     (`Mosaic._raised`): a compile that spills the raised launch, consumers or producer, refuses it."""
     return all(launch.resident > 0
-               and launch.registers <= (launch.family or family).registers(launch.consumers)
+               and mainloop.registers_fit(launch.family or family, launch.registers, launch.consumers)
                for launch in launches)
 
 

@@ -57,8 +57,8 @@ def _write_staging(call: Call, bv: int) -> tuple:
     in their form (`Call.write_keys`) where the gate takes the keys' side, which no prediction reads): one
     tile where they are one shape."""
     if call.gated_keys:
-        return staging_tiles(call.write_keys, (call.pair, call.block))
-    return staging_tiles(call.held, *dict.fromkeys(((call.block, bv), (call.chunk, bv))))
+        return staging_tiles(call.family, call.write_keys, (call.pair, call.block))
+    return staging_tiles(call.family, call.held, *dict.fromkeys(((call.block, bv), (call.chunk, bv))))
 
 
 def _prefetched(call: Call, prefix: tuple, beta_ref, head, n) -> tuple:
@@ -69,7 +69,7 @@ def _prefetched(call: Call, prefix: tuple, beta_ref, head, n) -> tuple:
     chunk, pair, family = call.chunk, call.pair, call.family
     last = n * chunk + chunk - 1
     spans = [pl.ds(n * chunk + b * pair, pair) for b in range(call.pair_blocks)]
-    ends, memory = (tuple(jnp.full((rows,), ref[head, last]) for ref in prefix)
+    ends, memory = (tuple(jnp.full((rows,), family.entry_of(ref.at[head], last)) for ref in prefix)
                     for rows in (pair, call.block))
     rows = tuple(tuple(family.rows_of(ref.at[head, span]) for ref in prefix) for span in spans)
     betas = None if beta_ref is None else tuple(family.rows_of(beta_ref.at[head, span]) for span in spans)
@@ -266,7 +266,7 @@ def _states(k, w, u, prefix: tuple, beta, h0, sequences, taken, call: Call, tile
         corrected_ref, final_ref = outputs if stores_corrected else (None, *outputs)
         j, s, h = at["blocks"], at["sequences"], at["heads"]
         key_start = at['key_blocks'] * key_width if key_width != width else 0
-        sequence = tables.unpacked(Walked, lambda i: seq_ref[s, i])
+        sequence = tables.unpacked(Walked, lambda i: family.entry_of(seq_ref.at[s], i))
         row = sequence.row
         roled = role_tiles(staging, landing, walkers)
         memory = functools.partial(_memory_row, call, h, key_start)
@@ -290,7 +290,7 @@ def _states(k, w, u, prefix: tuple, beta, h0, sequences, taken, call: Call, tile
         def _states_step(lands, issue, scratch, column, role, n, slots, state, accumulators, loaded=None):
             span = pl.ds(n * chunk, chunk)
             turned_loads = table_refs[1] if table is not None and table.turning is not None else None
-            load_scale = turn_load_scale(turned_loads, n)
+            load_scale = turn_load_scale(family, turned_loads, n)
 
             # Stored as the call's memories lie (a limbed call's second limb a head's rows on), each slice.
             @stored_unless(call, lambda: sequence.quiet_at(n))
@@ -321,8 +321,11 @@ def _states(k, w, u, prefix: tuple, beta, h0, sequences, taken, call: Call, tile
                     held.store(corrected_ref, corrected, n * chunk, chunk, h * value_width + column, bv,
                                family=family, smem=lands["corrected"], wait=False)
             gated, decay = _gated_write(walk_call, corrected, loaded, load_scale=load_scale)
-            separate = (_last_write(call, keys, k_ref, n * chunk, taken_ref[n] - 1, h // keyed * width,
-                                    column_sums(call, scratch), gated) if held.parts > 1 else None)
+            separate = None
+            if held.parts > 1:
+                # A chunk's last real token read where its peeled write takes it alone (`_last_write`).
+                separate = _last_write(call, keys, k_ref, n * chunk, family.entry_of(taken_ref, n) - 1,
+                                       h // keyed * width, column_sums(call, scratch), gated)
             state = algebra.carried(
                 state, lambda i: stream_tile(slots, "keys", keys, columns=pl.ds(i * call.block, call.block)),
                 gated, decay, held.dtype, issue, last=separate)
