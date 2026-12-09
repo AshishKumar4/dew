@@ -609,7 +609,7 @@ def test_decode_skips_query_pad_and_stats_transpose_with_exact_parity():
     from jax.core import ShapedArray
     from kernel_compile import compile_mosaic_kernels, mosaic_failures, runs
 
-    from dew.nn.kernels import assembled
+    from dew.nn.kernels.templates import assembled
 
     b, h, kv, keys, d = 2, 16, 4, 256, 64
     lengths = jnp.asarray([193, 256], jnp.int32)
