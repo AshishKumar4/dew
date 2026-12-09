@@ -668,7 +668,8 @@ def test_a_barriered_tiles_atomic_add_counts_as_the_tiles_own():
         return emission.work_of(kernel)
 
     barriered, plain = work(barriered=True), work(barriered=False)
-    reductions = ("global_reductions", "partial_reductions", "pair_reductions", "quad_reductions")
+    reductions = ("global_reductions", "partial_reductions", "whole_reductions", "pair_reductions",
+                  "quad_reductions")
     assert [getattr(barriered, name) for name in reductions] == [getattr(plain, name) for name in reductions]
     assert any(getattr(plain, name) for name in reductions)
 
@@ -767,7 +768,8 @@ def test_an_sm80_accumulators_adds_through_shared_memory_request_half_the_sector
     fragments, staged = (_sm80_added_work(choice, staging, tiled) for choice in (False, True))
     assert fragments.global_reductions == fragments.partial_reductions == 2 * staged.global_reductions > 0, (
         fragments, staged)
-    assert staged.partial_reductions == 0, staged
+    assert staged.partial_reductions == fragments.whole_reductions == 0, (fragments, staged)
+    assert staged.whole_reductions == staged.global_reductions, staged
     lowered_for(_sm80_added(staged=True, staging=staging, tiled=tiled), (), "sm80").compile()
 
 

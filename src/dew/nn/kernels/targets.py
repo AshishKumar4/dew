@@ -63,12 +63,12 @@ class Architecture:
     whole_reduction_requests_per_clock: float | None = None
     """The L2 requests a multiprocessor's element-wise reductions into global memory make a clock where an
     instruction's lanes cover each 32-byte sector whole (a warp's 32 consecutive floats of a row, 4 sectors),
-    every element-wise request's rate (`Work.global_reductions`), a sector filled in part taking the rest of
-    the half-filled rate's time (`Work.partial_reductions`, `global_reduction_requests_per_clock`): on an A100
-    measured higher than the half-filled rate, a kernel its coalesced fp32 adds bound through Mosaic GPU's
-    own atomic add, at 1 to 4 warpgroups a program and 1 to 4 programs a multiprocessor; on consumer Blackwell
-    the half-filled accumulator layout measured higher. None where unmeasured, every request then at the
-    half-filled rate."""
+    the faster of it and the half-filled rate (`global_reduction_requests_per_clock`) every element-wise
+    request's rate (`Work.global_reductions`), each of the slower kind taking the rest of its own rate's time
+    (`Work.partial_reductions`, `Work.whole_reductions`): on an A100 measured higher than the half-filled
+    rate, a kernel its coalesced fp32 adds bound through Mosaic GPU's own atomic add, at 1 to 4 warpgroups a
+    program and 1 to 4 programs a multiprocessor; on consumer Blackwell the half-filled accumulator layout
+    measured higher. None where unmeasured, every request then at the half-filled rate."""
     pair_reduction_requests_per_clock: float | None = None
     """The L2 requests a multiprocessor's element-wise reductions into global memory make a clock where each
     lane reduces two 32-bit words (`.v2.f32`, `Work.pair_reductions`), fitted to whole kernels as
