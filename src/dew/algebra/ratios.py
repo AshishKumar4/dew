@@ -478,10 +478,11 @@ def _contracted(laid: list, form: Ratio, domain: tuple[int, ...]) -> jax.Array |
     """`_realized`'s contraction: its terms' operands each read along its axes of more than one entry, one
     einsum to the axes they hold that are not summed, each term's coefficient on its first operand's values;
     terms of one structure (their operands at each place of one layout and placement) laid side by side
-    along an axis of their own, so their products are summed in one contraction (summed apart, a replay's read
-    where both its reader and its state move cancelled past its recurrence's error, Mamba-3's chunked forward
-    mode). None for terms of several structures, and where an axis summed over holds entries no term's
-    operand does (an operand kept for the domain's extent alone, each product then counted once an entry)."""
+    along an axis of their own, so their products are summed in one contraction (summed apart, a replay's
+    read where both its reader and its state move cancelled past its recurrence's error, Mamba-3's chunked
+    forward mode); an axis summed over that no term's operand holds counts each term once (`Ratio.over`'s
+    account: an operand kept for the domain's extent alone multiplies nothing). None for terms of several
+    structures."""
     from dew.nn.kernels.recurrence_algebra import portable_einsum
     from dew.nn.sharding import explicit_placement
 
@@ -498,8 +499,6 @@ def _contracted(laid: list, form: Ratio, domain: tuple[int, ...]) -> jax.Array |
         return None
     (axes,) = structure
     held = sorted({place for each in axes for place in each})
-    if any(domain[place] != 1 and place not in held for place in summed):
-        return None
     output = [place for place in held if place not in summed]
 
     def squeezed(index):
@@ -532,9 +531,10 @@ def _decayed(laid: list, form: Ratio, domain: tuple[int, ...]) -> jax.Array | No
     """`_realized`'s decayed sum: each term's operands' product times its one exponential's factor, the terms
     summed landed once as scaled values (`scan._decayed_core`: no product past the format where the whole is
     in it, a term with a zero operand zero), at the first derivative one term of at most two operands the
-    decay applied first (`scan._times_decayed_value`), each coefficient but one an operand of its own; over
-    the whole domain (an operand kept for its extent alone counting each product once an entry), summed over
-    the further axes after; None where its terms read more than one exponential."""
+    decay applied first (`scan._times_decayed_value`), each coefficient but one an operand of its own; summed
+    over the further axes after, each term over its own extent there (`Ratio.over`'s account, a term of none
+    counted once); None where its terms read more than one exponential, or hold unequal extents along an
+    axis summed over."""
     from dew.algebra import scan
 
     decays = {factor for _, factors in form.numerator for factor in factors if factor[0] == "e"}
@@ -542,6 +542,11 @@ def _decayed(laid: list, form: Ratio, domain: tuple[int, ...]) -> jax.Array | No
                                for _, factors in form.numerator):
         return None
     ((_, left, right),) = decays
+    summed = _summed(form)
+    extents = {tuple(max(laid[index].shape[place] for factor in factors if factor[0] in ("v", "e")
+                         for index in factor[1:]) for place in summed) for _, factors in form.numerator}
+    if len(extents) > 1:
+        return None
     exponent = laid[left] - laid[right]
     values: list = []
     terms = []
@@ -557,8 +562,6 @@ def _decayed(laid: list, form: Ratio, domain: tuple[int, ...]) -> jax.Array | No
         found = scan._times_decayed_value(exponent, *values)
     else:
         found = scan._decayed_core(tuple(terms), exponent, *values)
-    summed = _summed(form)
-    found = jnp.broadcast_to(found, domain)
     return jnp.sum(found, axis=summed, keepdims=True) if summed else found
 
 

@@ -283,8 +283,9 @@ def test_a_decayed_values_mixed_second_order_meets_its_decay_with_both_direction
 def test_a_ratios_derivative_along_an_operand_narrower_than_its_domain_holds_its_extent(summed):
     """A ratio `x + y` of IEEE products (`ratios.Ratio`), `x` of one entry and `y` of three, differentiated in
     `x` alone: its tangent `dx` over the three entries `y` gives the domain (its derivative reading `dx`
-    alone, `y` kept for the extent), and summed over that axis three times `dx` (each of its products counted
-    once an entry), as the windowed engine computes it."""
+    alone, `y` kept for the extent), and summed over that axis `dx` once (`Ratio.over`'s account: a term of
+    no extent along an axis summed over counted once, as the value it differentiates counts `x`), as the
+    windowed engine computes it."""
     from dew.algebra import ratios, windows
 
     terms = ((1.0, (("v", 0),)), (1.0, (("v", 1),)))
@@ -292,5 +293,4 @@ def test_a_ratios_derivative_along_an_operand_narrower_than_its_domain_holds_its
                         ieee_products=True)
     x, y, dx = jnp.ones(1, jnp.float32), jnp.arange(3.0, dtype=jnp.float32), jnp.full(1, 0.5, jnp.float32)
     _, tangent = jax.jvp(lambda x: ratios.ratio([x, y], form), (x,), (dx,))
-    np.testing.assert_array_equal(np.asarray(tangent), np.full(1, 1.5, np.float32) if summed
-                                  else np.full(3, 0.5, np.float32))
+    np.testing.assert_array_equal(np.asarray(tangent), np.full(1 if summed else 3, 0.5, np.float32))
