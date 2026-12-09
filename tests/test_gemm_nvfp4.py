@@ -23,6 +23,15 @@ from dew.nn.kernels.templates.gemm import mosaic_gpu, quantized, tiling
 from dew.nn.kernels.templates.hooks import Hook, Side
 
 
+def _pulled(product, rows, cotangent):
+    """`product(rows)` and its rows' gradient under `cotangent`, as one compiled program: run op by op, an
+    interpreted launch's derivative traced its kernels and compiled their every operation apart."""
+    def run(rows, cotangent):
+        out, pull = jax.vjp(product, rows)
+        return out, pull(cotangent)[0]
+    return jax.jit(run)(rows, cotangent)
+
+
 def test_an_nvfp4_matrix_holds_its_codes_and_the_staged_order_reads_back():
     """A matrix quantized from fp32 (`formats.NvFp4.quantized`) holds `bits.nvfp4_quantized`'s codes and
     scales: its codes read back in the depths' own order (`NvFp4.codes`) are the quantizer's natural words'
@@ -441,9 +450,9 @@ def test_an_nvfp4_banks_gathered_rows_gradient_cancels_across_column_scales(kern
     rows = jnp.ones((tokens, depth), jnp.float32)
     inner = {} if kernel == "packed" else {"grouped_matmul": "xla"}
     with generation.assumed("sm90"), generation.chosen(nvfp4=kernel, **inner):
-        _, pull = jax.vjp(lambda rows: gemm.nvfp4_product(rows, matrix, sizes, gather, out_dtype=jnp.float32,
-                                                          interpret_on_cpu=True), rows)
-        (grad,) = pull(jnp.asarray(cotangent))
+        _, grad = _pulled(lambda rows: gemm.nvfp4_product(rows, matrix, sizes, gather, out_dtype=jnp.float32,
+                                                          interpret_on_cpu=True),
+                          rows, jnp.asarray(cotangent))
     grad = np.asarray(grad)
     np.testing.assert_array_equal(grad[:, 0], expected)
     np.testing.assert_array_equal(grad[:, 1:], 0.0)
@@ -452,10 +461,9 @@ def test_an_nvfp4_banks_gathered_rows_gradient_cancels_across_column_scales(kern
                            jnp.ones((1, depth // 16, width), jnp.float8_e4m3fn), jnp.asarray([2.0 ** -8]))
     cotangent = jnp.zeros((2, width), jnp.float32).at[0, 0].set(256.0).at[1, 0].set(-255.5)
     with generation.assumed("sm90"), generation.chosen(nvfp4=kernel, **inner):
-        _, pull = jax.vjp(lambda rows: gemm.nvfp4_product(
+        _, grad = _pulled(lambda rows: gemm.nvfp4_product(
             rows, one, jnp.asarray([2], jnp.int32), jnp.asarray([0, 0], jnp.int32), out_dtype=jnp.float32,
-            interpret_on_cpu=True), rows[:1])
-        (grad,) = pull(cotangent)
+            interpret_on_cpu=True), rows[:1], cotangent)
     want = np.zeros((1, depth), np.float32)
     want[0, 0] = 2.0 ** -9
     np.testing.assert_array_equal(np.asarray(grad), want)
@@ -507,9 +515,8 @@ def test_an_nvfp4_column_scale_of_2_122_keeps_its_product_and_gradient_finite(ke
     cotangent = jnp.asarray(rng.integers(-1, 2, size=(64, width)), jnp.float32)
     inner = {} if kernel == "packed" else {"grouped_matmul": "xla"}
     with generation.assumed("sm90"), generation.chosen(nvfp4=kernel, **inner):
-        out, pull = jax.vjp(lambda rows: gemm.nvfp4_product(rows, matrix, sizes, out_dtype=jnp.float32,
-                                                            interpret_on_cpu=True), rows)
-        (grad,) = pull(cotangent)
+        out, grad = _pulled(lambda rows: gemm.nvfp4_product(rows, matrix, sizes, out_dtype=jnp.float32,
+                                                            interpret_on_cpu=True), rows, cotangent)
     product, gradient = np.zeros((64, width)), np.zeros((64, depth))
     for group, (first, last) in enumerate(itertools.pairwise(np.cumsum([0, *counts]))):
         product[first:last] = np.asarray(rows[first:last], np.float64) @ values[group]
@@ -817,9 +824,8 @@ def test_an_nvfp4_products_input_gradient_keeps_its_cotangents_precision():
     rows = jnp.zeros((8, 256), jnp.float32)
     cotangent = jnp.zeros((8, 128), jnp.float32).at[:, 0].set(1.0).at[:, 1].set(-511 / 512)
     with generation.assumed("sm90"), generation.chosen(nvfp4="packed"), generation.routes() as routes:
-        _, pullback = jax.vjp(lambda x: gemm.nvfp4_product(x, matrix, out_dtype=jnp.float32,
-                                                           interpret_on_cpu=True), rows)
-        (d_rows,) = pullback(cotangent)
+        _, d_rows = _pulled(lambda x: gemm.nvfp4_product(x, matrix, out_dtype=jnp.float32,
+                                                         interpret_on_cpu=True), rows, cotangent)
     assert {route.kernel for route in routes if route.choice == "nvfp4"} == {"packed"}, routes
     np.testing.assert_array_equal(np.asarray(d_rows), np.full((8, 256), 1 / 512, np.float32))
 
