@@ -5,13 +5,11 @@ from typing import overload
 
 import jax
 import jax.numpy as jnp
-import numpy as np
 from flax import linen as nn
 from jax import lax
 from jax.core import Tracer
 from jax.typing import ArrayLike
 
-from dew.collective import collective_host
 from dew.diffusion.discrete import DiscreteDenoiser
 from dew.diffusion.process import Denoiser
 from dew.nn.autoencoders import AutoEncoder
@@ -19,7 +17,7 @@ from dew.nn.precision import rounding_alone, rounding_as_compiled
 from dew.nn.programs import on_host
 from dew.sampling.guidance import Guidance, Walk, pair_of
 from dew.sampling.solvers import RowKeys, RowSolver, Solver
-from dew.sampling.solvers.common import GRID_READ
+from dew.sampling.solvers.common import holds
 
 
 @overload
@@ -131,11 +129,8 @@ def sample[StateT, RecordT](
             if initial is None:
                 raise ValueError("a traced grid needs the solver state its caller built from the "
                                  "concrete grid (initial=)")
-        else:
-            # Read on the host: checked with jax.numpy, a concrete grid compiled a program for each operation.
-            grid = collective_host(times, phase=GRID_READ)
-            if not np.isfinite(grid).all() or (np.diff(grid) > 0).any():
-                raise ValueError("times must be a finite descending grid")
+        elif not holds(lambda xp, grid: xp.isfinite(grid).all() & ~(xp.diff(grid) > 0).any(), times):
+            raise ValueError("times must be a finite descending grid")
     count = times.shape[0] - 1
     walk = Walk.over(denoise, guidance, count)
     batch = x_T.shape[0]

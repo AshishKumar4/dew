@@ -6,7 +6,6 @@ import jax.numpy as jnp
 from flax import struct
 from jax import lax
 
-from dew.collective import collective_host
 from dew.diffusion.schedules import RectifiedFlow, expand
 from dew.diffusion.schedules.common import ancestral_step
 from dew.nn.derivatives import straight_through
@@ -15,7 +14,7 @@ from dew.nn.precision import divided, summed_once, two_sum
 from dew.nn.programs import on_host
 from dew.nn.sharding import summed_like
 
-from .common import GRID_READ, _check_gaps, _grid_levels, _history_gaps, _push, _sigma_integrator, _unit_noise
+from .common import _check_gaps, _grid_levels, _history_gaps, _push, _sigma_integrator, _unit_noise, holds
 
 
 def _flowed_value(x, coefficient, denoised, dt, sigma_t):
@@ -195,10 +194,10 @@ class Heun:
         schedule = _sigma_integrator("Heun's churn", process)
         gamma = min(self.s_churn / (times.shape[0] - 1), 2 ** 0.5 - 1)
         with on_host():
-            sigmas = collective_host(schedule.sigmas(jnp.asarray(times[:-1], jnp.float32)), phase=GRID_READ)
-            churned = (sigmas >= self.s_tmin) & (sigmas <= self.s_tmax)
+            sigmas = schedule.sigmas(jnp.asarray(times[:-1], jnp.float32))
             top = schedule.sigma_range[1]
-            if (churned & (sigmas * (1 + gamma) > top)).any():
+            if holds(lambda xp, sigmas: ((sigmas >= self.s_tmin) & (sigmas <= self.s_tmax)
+                                         & (sigmas * (1 + gamma) > top)).any(), sigmas):
                 raise ValueError(
                     f"the churn raises sigma past the schedule's top, {top}, "
                     f"where the model has no time; keep s_tmax below "

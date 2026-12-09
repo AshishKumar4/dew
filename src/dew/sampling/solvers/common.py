@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import functools
 from collections.abc import Callable, Iterable, Sequence
-from typing import NamedTuple, Protocol, runtime_checkable
+from typing import Any, NamedTuple, Protocol, runtime_checkable
 
 import jax
 import jax.numpy as jnp
@@ -13,7 +13,6 @@ from flax import struct
 from jax import lax
 from typing_extensions import TypeVar
 
-from dew.collective import collective_host
 from dew.diffusion.process import Process
 from dew.diffusion.schedules import GeneralizedNoiseScheduler
 from dew.nn.aligned import aligned_sum
@@ -96,9 +95,14 @@ class RowSolver(Solver[StateT], Protocol[StateT]):
         ...
 
 
-GRID_READ = "a sampler's concrete grid read on the host"
-"""The phase a sampler's checks and levels read its concrete grid home in (`dew.collective.collective_host`):
-whole on every process, where the grid is laid across the pool's processes too."""
+def holds(test: Callable[..., Any], *arrays: jax.Array | np.ndarray) -> bool:
+    """Whether `test(xp, *arrays)` holds, `xp` the array module it reads them in: NumPy on the host where
+    this process holds each whole (compared with jax.numpy, each comparison compiled a program of its own);
+    jax.numpy where one is laid across processes, its truth reduced on the devices, which every process
+    holding a part computes in step, and no process enters any agreement for a grid it holds alone."""
+    if any(isinstance(array, jax.Array) and not array.is_fully_addressable for array in arrays):
+        return bool(test(jnp, *arrays))
+    return bool(test(np, *(np.asarray(array) for array in arrays)))
 
 
 def _check_endpoint_domain(process: Process, times: jax.Array, *,
@@ -110,11 +114,11 @@ def _check_endpoint_domain(process: Process, times: jax.Array, *,
     """
     if times.shape[0] < 2:
         return
-    # The rates read on the host (`_grid_levels`): compared with jax.numpy, each compiled a program.
-    alpha, sigma = _grid_levels(process, times)
-    if source and (alpha[:-1] == 0).any():
+    with on_host():
+        alpha, sigma = process.sampler_schedule.rates(times)
+    if source and holds(lambda xp, alpha: (alpha[:-1] == 0).any(), alpha):
         raise ValueError("alpha=0 source has no finite update: " + reason)
-    if target and (sigma[1:] == 0).any():
+    if target and holds(lambda xp, sigma: (sigma[1:] == 0).any(), sigma):
         raise ValueError("sigma=0 target has no finite update: " + reason)
 
 
@@ -122,8 +126,8 @@ def _grid_levels(process: Process, times: jax.Array) -> tuple[np.ndarray, np.nda
     """The concrete grid's alpha and sigma at each point, on the host, as a walk that steps in them
     reads them in float32."""
     with on_host():
-        alpha, sigma = collective_host(process.sampler_schedule.rates(jnp.asarray(times)), phase=GRID_READ)
-    return np.asarray(alpha), np.asarray(sigma)
+        alpha, sigma = process.sampler_schedule.rates(jnp.asarray(times))
+        return np.asarray(alpha), np.asarray(sigma)
 
 
 def _solved_levels(process: Process, times: jax.Array) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
