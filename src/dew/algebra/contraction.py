@@ -1,6 +1,7 @@
-"""Scaled multilinear contractions (`scaled_contract`): a scalar times an einsum of operands whose every
-derivative and transpose is the contraction again, its scalar applied before its products, and a subnormal
-scale held apart as an unlanded factor (`subnormal_contract`), as `dew.algebra.scan` reads states."""
+"""Scaled multilinear contractions (`scaled_contract`): a scalar times an einsum of operands, bound as its own
+meaning, whose first-order transposes and forward tangent are the contraction again, its scalar applied
+before its products, and a subnormal scale held apart as an unlanded factor (`subnormal_contract`), as
+`dew.algebra.scan` reads states."""
 
 from __future__ import annotations
 
@@ -12,8 +13,7 @@ import jax.numpy as jnp
 import numpy as np
 
 from dew.algebra import ratios, windows
-from dew.nn.derivative_kinds import Protected
-from dew.nn.derivatives import Realization, Statement, bind, contracted, declared_tangent
+from dew.nn.derivatives import Realization, Statement, bind
 from dew.nn.kernels.templates.axes import laid
 
 
@@ -32,7 +32,9 @@ def subnormal_reader_scale(scale: float | np.floating, dtype) -> np.floating | N
 
 
 def subnormal_contract(axes: Sequence[str], output: str, operands: tuple, scale, dtype):
-    """Contract operands and a subnormal scale as unlanded factors, not as an underflowed input."""
+    """Contract operands and a scale as unlanded factors of one product (`ratios.Ratio`), never a subnormal
+    scale an underflowed input nor a product past the format before the scale meets it: every derivative
+    and transpose of it a ratio again (`ratios._ratio_jvp`, `_ratio_transpose`), so at every order too."""
     reduced = tuple(dict.fromkeys(tag for used in axes for tag in used if tag not in output))
     layout = (*output, *reduced)
     factors = [laid(operand.astype(dtype), used, layout)
@@ -48,10 +50,14 @@ def subnormal_contract(axes: Sequence[str], output: str, operands: tuple, scale,
 @functools.cache
 def scaled_contract(subscripts: str, scale: float | np.floating, scale_dtype: np.dtype | None):
     """A multilinear contraction whose transposes apply its scalar before their products. Equal-valued
-    literals of different dtypes promote differently, so the cache keeps their dtype too."""
-    from jax.custom_derivatives import SymbolicZero
-
-    from dew.nn.kernels import generation
+    literals of different dtypes promote differently, so the cache keeps their dtype too. Bound to its
+    meaning, its scale and operands unlanded factors of one product (`subnormal_contract`, whose every
+    derivative is a ratio again: no order forms a product past the format before the scale meets it,
+    `derivatives.bind`):
+    its value the einsum, the scale on its first operand (the unlanded form at a subnormal scale); its
+    first-order reverse each operand's transposed contraction, its scale applied first and cast to the
+    operand's dtype; its forward mode two moving operands' terms in one contraction (`_joined`), any other
+    count's each term's; every order above the first the meaning's."""
     from dew.nn.sharding import varied_alike
 
     inputs, output = subscripts.split("->")
@@ -64,34 +70,30 @@ def scaled_contract(subscripts: str, scale: float | np.floating, scale_dtype: np
             return subnormal_contract(axes, output, operands, scale, jnp.result_type(factor, *operands))
         return portable_einsum(subscripts, factor * operands[0], *operands[1:])
 
-    def tangent(primals, tangents):
-        out = value(*primals)
-        live = tuple(index for index, part in enumerate(tangents) if not isinstance(part, SymbolicZero))
-        if not live:
-            return out, jnp.zeros_like(out)
-        moving = tuple(tangents[index] for index in live)
+    def tangent(held, live, directions):
+        if len(axes) == len(live) == 2:
+            return _joined(subscripts, scale, scale_dtype)(held, directions)
+        return sum(rule(*(direction if at == index else part for at, part in enumerate(held)))
+                   for index, direction in zip(live, directions, strict=True))
 
-        def applied(held, directions):
-            if len(axes) == len(live) == 2:
-                return _joint_tangent(subscripts, scale, scale_dtype)(held, directions)
-            return sum(rule(*(direction if at == index else part for at, part in enumerate(held)))
-                       for index, direction in zip(live, directions, strict=True))
+    def pulled(saved, held, cotangent, live):
+        del saved
+        cotangents = []
+        for index in live:
+            others = tuple(part for at, part in enumerate(held) if at != index)
+            remaining = [axis for at, axis in enumerate(axes) if at != index]
+            transposed = ",".join((*remaining, output)) + "->" + axes[index]
+            # A strong scalar can widen a contraction whose operand's cotangent stays narrower.
+            cotangents.append(scaled_contract(transposed, scale, scale_dtype)(
+                *others, cotangent).astype(held[index].dtype))
+        return tuple(cotangents)
 
-        def pulled(held, cotangent):
-            cotangents = []
-            for index in live:
-                others = tuple(part for at, part in enumerate(held) if at != index)
-                remaining = [axis for at, axis in enumerate(axes) if at != index]
-                transposed = ",".join((*remaining, output)) + "->" + axes[index]
-                # A strong scalar can widen a contraction whose operand's cotangent stays narrower.
-                cotangents.append(scaled_contract(transposed, scale, scale_dtype)(
-                    *others, cotangent).astype(held[index].dtype))
-            return tuple(cotangents)
+    def meaning(*operands):
+        factor = scale if scale_dtype is None else jnp.asarray(scale, dtype=scale_dtype)
+        return subnormal_contract(axes, output, operands, scale, jnp.result_type(factor, *operands))
 
-        return out, generation.linear_map(applied, pulled, primals, moving)
-
-    rule = contracted("test_the_chunked_delta_rule_holds_every_order")(
-        declared_tangent(Protected(), value, tangent, symbolic_zeros=True))
+    rule = bind(Statement("test_the_chunked_delta_rule_holds_every_order", meaning=meaning),
+                Realization(value, pulled=pulled, tangent=tangent))
 
     def contraction(*operands):
         # The casts' transposes sum a varying cotangent back to each whole operand.
@@ -101,17 +103,16 @@ def scaled_contract(subscripts: str, scale: float | np.floating, scale_dtype: np
 
 
 @functools.cache
-def _joint_tangent(subscripts: str, scale: float | np.floating, scale_dtype: np.dtype | None) -> Callable:
+def _joined(subscripts: str, scale: float | np.floating, scale_dtype: np.dtype | None) -> Callable:
     """The tangent of a two-operand `scaled_contract` moving at both, at its operands `held` along their
     `directions`: one contraction of its two terms (each a direction in its operand's place, the other operand
     held) laid side by side along a label of their own, so their products sum once, where each term's own
     contraction rounded apart and their sum cancelled (a replay's read of its state where both its reader and
     the state move: Mamba-3's chunked forward mode past its token recurrence's error under the gate's
     unfused compile, the 0.12.1 pin). The side-by-side contraction is `scaled_contract`'s own, so its
-    scalar meets the first operand before its products. Its meaning is its terms taken apart, whose
-    derivative is its own (`derivatives.bind`), so a held operand's zero direction never meets an infinite
-    factor. Terms an Explicit mesh places apart at one operand (a direction split where its operand is whole)
-    are taken apart as well: laid side by side, the one array would need one placement of them."""
+    scalar meets the first operand before its products. Terms an Explicit mesh places apart at one operand (a
+    direction split where its operand is whole) are taken apart: laid side by side, the one array would need
+    one placement of them."""
     from dew.nn.sharding import explicit_placement
 
     inputs, output = subscripts.split("->")
@@ -120,20 +121,13 @@ def _joint_tangent(subscripts: str, scale: float | np.floating, scale_dtype: np.
     beside = scaled_contract(",".join(axis + label for axis in axes) + "->" + output, scale, scale_dtype)
     rule = scaled_contract(subscripts, scale, scale_dtype)
 
-    def terms(held, directions):
-        return [[direction if at == index else part for at, part in enumerate(held)]
-                for index, direction in enumerate(directions)]
-
-    def apart(held, directions):
-        return sum(rule(*term) for term in terms(held, directions))
-
     def joined(held, directions):
-        slots = [[term[at] for term in terms(held, directions)] for at in range(len(axes))]
+        terms = [[direction if at == index else part for at, part in enumerate(held)]
+                 for index, direction in enumerate(directions)]
+        slots = [[term[at] for term in terms] for at in range(len(axes))]
         if any(len({explicit_placement(jax.typeof(part)) for part in slot}) > 1 for slot in slots):
-            return apart(held, directions)
+            return sum(rule(*term) for term in terms)
         # Concatenated, not stacked: under vmap an Explicit split of one term's batch reaches the other's.
         return beside(*(jnp.concatenate([part[..., None] for part in slot], axis=-1) for slot in slots))
 
-    # The contraction's own contract: every order of the chunked delta rule's reads meets this tangent.
-    return bind(Statement("test_the_chunked_delta_rule_holds_every_order", meaning=apart),
-                Realization(joined))
+    return joined

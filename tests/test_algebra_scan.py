@@ -191,3 +191,22 @@ def test_a_nan_key_reads_nan_through_a_decay_that_underflows(update_fn, operands
         forms = scan.derive_scan(declared, saturation=SATURATION)
         outputs = forms.mapped(forms.prepare(values), forms.init({}))
     assert np.isnan(np.asarray(outputs[2])).all()
+
+
+def test_a_scaled_reads_forward_over_reverse_scales_its_direction_before_its_products():
+    """A scaled read of a state (`contraction.scaled_contract`, `i,ij->j`, its scale 2^-80) differentiated
+    forward over reverse: the reader's gradient along the state's direction (2^80, a cotangent of 2^80) is
+    the scale times both, 2^80, finite, its products never formed before the scale meets them (2^160 past
+    float32's largest): every order above the first the meaning's, the scale and operands unlanded factors
+    of one product."""
+    from dew.algebra import contraction
+
+    read = contraction.scaled_contract("i,ij->j", np.float32(2.0 ** -80), np.dtype(np.float32))
+    reader, state = jnp.ones(1, jnp.float32), jnp.ones((1, 1), jnp.float32)
+    cotangent, direction = jnp.full(1, 2.0 ** 80, jnp.float32), jnp.full((1, 1), 2.0 ** 80, jnp.float32)
+
+    def readers_gradient(state):
+        return jax.vjp(lambda reader: read(reader, state), reader)[1](cotangent)[0]
+
+    _, tangent = jax.jvp(readers_gradient, (state,), (direction,))
+    np.testing.assert_array_equal(np.asarray(tangent), np.full(1, 2.0 ** 80, np.float32))
