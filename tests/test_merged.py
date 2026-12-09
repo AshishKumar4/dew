@@ -118,8 +118,12 @@ def _finished(spec, partial):
 
 def _merges(form):
     spec = SPECS[form]
-    return (spec, lambda padded, stacked: tuple(merged.merged_padded(spec, padded, stacked, queries=QUERIES,
-                                                                     width=WIDTH)),
+
+    def ours(padded, stacked):
+        part = merged.merged_padded(spec, padded, stacked, queries=QUERIES, width=WIDTH)
+        return part.acc, part.m, part.total
+
+    return (spec, ours,
             functools.partial(merged._value, units=algebra.units_of(spec), queries=QUERIES, width=WIDTH))
 
 

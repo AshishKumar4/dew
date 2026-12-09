@@ -86,7 +86,7 @@ def _value(padded, stacked, *extra, units: windows.Units, queries: int, width: i
     if massless:
         state = algebra.merged_massless(state)
     if out_dtype is None:
-        return tuple(state[:3])
+        return state.acc, state.m, state.total
     assert out_heads is not None
     ungrouped = ungrouped_rows(state.acc, out_heads)
     if output_mod is not None:
