@@ -684,11 +684,8 @@ def word_packed_rules(launch: grouped_quantized.MosaicWordPackedGmm, make_bank, 
         r, w, s, *rest = operands
         with xla_products.interpreted_context(interpret):
             if finite:
-                matrices = decoded(w, *rest)
-                parts = _bf16_parts(cotangent, bf16_part_count(jnp.float32))
-                d_rows = functools.reduce(jnp.add, [
-                    gemm(part, matrices, None if dense else s, transpose_rhs=True, out_dtype=jnp.float32,
-                         precision=jax.lax.Precision.DEFAULT, interpret_on_cpu=interpret) for part in parts])
+                d_rows = wide_transpose(cotangent, decoded(w, *rest), None if dense else s,
+                                        interpret_on_cpu=interpret)
             else:
                 [d_rows] = jax.vjp(lambda rows: portable(rows, w, s, *rest), r)[1](cotangent)
         leaves = (d_rows.astype(r.dtype), *(zero_from_primal(each) for each in (w, s, *rest)))
