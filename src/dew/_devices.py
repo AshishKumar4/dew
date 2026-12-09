@@ -798,11 +798,11 @@ def _convolved(image, kernel):
 
 
 def _solved(left, right):
-    """A product of `left` and `right`, and `right` solved against `left`'s lower triangle: cuBLAS's two
-    calls (`runtime_probe`)."""
+    """`right` solved against `left`'s lower triangle, cuBLAS's own call alone (`runtime_probe`): a product
+    beside it may call cuBLASLt's, whose handle the probe was not asked to make (row 15997)."""
     import jax
 
-    return left @ right, jax.lax.linalg.triangular_solve(left, right, left_side=True, lower=True)
+    return jax.lax.linalg.triangular_solve(left, right, left_side=True, lower=True)
 
 
 def runtime_probe(call: str, device: "Device", element: str
@@ -810,12 +810,12 @@ def runtime_probe(call: str, device: "Device", element: str
     """A program on `device` that calls `call` (`RUNTIME_CALLS`) over operands of `element` (XLA's name of
     their type, `PROBED_TYPES` or a program's own, `program_calls`), compiled through Dew's compile point,
     and the operands it runs on: a matrix product, XLA's Triton GEMMs off so it calls the library, cuBLASLt
-    on for its own call and off for cuBLAS's (an int8 one summed in int32), cuBLAS's beside a triangular
-    solve of a float type (cuBLAS's own call wherever a product is cuBLASLt's: a GH200's every product is,
+    on for its own call and off for cuBLAS's (an int8 one summed in int32), cuBLAS's a triangular solve
+    alone for a float type (cuBLAS's own call wherever a product is cuBLASLt's: a GH200's every product is,
     with it off, row 15870, where a step solving a triangular system calls cuBLAS); or a convolution. Which
     call XLA lowers each to is its own choice of the type and the GPU: a probe that calls none of `call`'s
-    family (`runtime_call`) is never run (`runtime_started`), as it would make none of its handle, or
-    another's."""
+    family (`runtime_call`), or another family beside it, is never run (`runtime_started`), as it would make
+    none of its handle, or another's."""
     import contextlib
 
     import jax
@@ -845,11 +845,12 @@ def runtime_started(devices: Sequence["Device"],
                     probe: RuntimeProbe = runtime_probe) -> dict[int, frozenset[str]]:
     """Make the GPU runtime's handles on each of `devices` that is a GPU of this process, for every library
     call (`RUNTIME_CALLS`) or those `calls()` names (a program's own, read only where one is not yet made,
-    each with the element types its calls read, `program_calls`): cuBLAS's, cuBLASLt's and cuDNN's, each by
-    a program of its own that calls it run once (`probe`), tried in the program's own types and then in
-    `PROBED_TYPES` until one calls it, read before it runs, so no probe lowered to another call or to none
-    runs (a cuBLASLt handle made where only cuBLAS's was asked). The handles take their bytes outside
-    XLA's pool from then on, so every later reading of a GPU's free memory (`gpu_free_bytes`) counts them.
+    each with the element types its calls read, `program_calls`): cuBLAS's, cuBLASLt's and cuDNN's, each by a
+    program of its own that calls it run once (`probe`), tried in the program's own types and then in
+    `PROBED_TYPES` until one calls it alone, read before it runs, so no probe lowered to another call, to none
+    or to one beside it runs (a cuBLASLt handle made where only cuBLAS's was asked, row 15997). The handles
+    take their bytes outside XLA's pool from then on, so every later reading of a GPU's free memory
+    (`gpu_free_bytes`) counts them.
     Each probe is settled as it completes, or as one never run (`dew.communicators.probed`): its admission
     charges no later one, the next probe's included, and the handle its run made is never measured as
     what loading it took. XLA makes the handles as a GPU's first program calling each runs: a step's
@@ -885,7 +886,7 @@ def runtime_started(devices: Sequence["Device"],
                          if each in _PROBE_DTYPES]
                 for element in types if call != "__cudnn$conv" else types[:1]:
                     compiled, operands = probe(call, device, element)
-                    calling = call in program_calls(compiled)
+                    calling = set(program_calls(compiled)) == {call}
                     if calling:
                         jax.block_until_ready(compiled(*operands))
                     probed(compiled)
