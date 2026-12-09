@@ -163,6 +163,13 @@ SCALAR_IDS = ["truncated-quotient", "negative-divisor", "remainder-sign", "int8-
         "clamp-of-a-signed-product", "weak-literal-product", "select-of-a-stated-product",
         "stated-boolean-products"]
 
+UNDEFINED = frozenset({"shift-past-width", "arithmetic-shift-past-width", "quotient-by-zero-unknown",
+                       "remainder-by-zero-unknown", "unsigned-quotient-by-zero-unknown",
+                       "least-quotient-by-minus-one-unknown", "least-remainder-by-minus-one-unknown"})
+"""The `SCALAR_IDS` whose predicate LLVM leaves undefined (a shift past its width, a quotient by zero or of
+the least integer by -1): lowered and folded alone, run in no kernel beside others, whose stores they would
+leave undefined too."""
+
 
 @pytest.mark.parametrize("predicate, exponentials", SCALAR_PREDICATES, ids=SCALAR_IDS)
 def test_scalar_arithmetic_on_the_warpgroup_folds_as_the_program_computes_it(predicate, exponentials):
@@ -201,33 +208,42 @@ def _known(predicate) -> list[bool | None]:
 
 @pytest.mark.gpu(reason="runs each predicate on the warpgroups of this GPU")
 @pytest.mark.generations("sm90", "sm100")
-@pytest.mark.parametrize("predicate, exponentials", SCALAR_PREDICATES, ids=SCALAR_IDS)
-def test_a_folds_known_predicate_is_the_one_each_warpgroup_computes(predicate, exponentials):
+@pytest.mark.parametrize("semantics", [plgpu.LoweringSemantics.Lane, plgpu.LoweringSemantics.Warpgroup],
+                         ids=["lane", "warpgroup"])
+def test_a_folds_known_predicates_are_those_each_warpgroup_computes(semantics):
     """Each predicate the fold knows at a warpgroup (`_known`: its branch alone priced, or the other's alone)
-    is the one that warpgroup computes on this GPU, the kernel lowered by the semantics holding it
-    (`_semantics`), each warpgroup writing its predicate to its own part of the output: the fold priced
-    against the GPU, not against expectations stated by hand (base review 117cc9088 F4, row 8799). An
-    unknown predicate, both branches priced, holds whatever the GPU computes. Its program compiled in a
-    tier's prepare (`ahead_arm`)."""
-    del exponentials
+    is the one that warpgroup computes on this GPU, every predicate a semantics lowers (`_semantics`) in one
+    kernel, each warpgroup writing each predicate to its own part of the predicate's row of the output:
+    the fold priced against the GPU, not against expectations stated by hand (base review 117cc9088 F4, row
+    8799). An unknown predicate, both branches priced, holds whatever the GPU computes; an undefined one
+    (`UNDEFINED`) runs in none, its lowering compiled by
+    `test_scalar_arithmetic_on_the_warpgroup_folds_as_the_program_computes_it`. Its program compiled in a
+    tier's prepare (`ahead_arm`), one a semantics where each predicate compiled one of its own."""
+    named = zip(SCALAR_IDS, (predicate for predicate, _ in SCALAR_PREDICATES), strict=True)
+    held = [(name, predicate, _known(predicate)) for name, predicate in named
+            if name not in UNDEFINED and _semantics(predicate).lowering_semantics == semantics]
+    size = 256 * len(held)
 
     def body(out_gmem, staged):
         wg = lax.axis_index("wg").astype(jnp.int32)
-        at = pl.ds(wg * 128, 128)
-        staged[at] = jnp.full((128,), predicate(wg).astype(jnp.int32))
+        for row, (_, predicate, _) in enumerate(held):
+            staged[pl.ds(row * 256 + wg * 128, 128)] = jnp.full((128,), predicate(wg).astype(jnp.int32))
         plgpu.commit_smem()
-        plgpu.copy_smem_to_gmem(staged.at[at], out_gmem.at[at])
+        for row in range(len(held)):
+            at = pl.ds(row * 256 + wg * 128, 128)
+            plgpu.copy_smem_to_gmem(staged.at[at], out_gmem.at[at])
         plgpu.wait_smem_to_gmem(0)
 
-    named = SCALAR_IDS[[each[0] for each in SCALAR_PREDICATES].index(predicate)]
-    launch = plgpu.kernel(body, out_type=jax.ShapeDtypeStruct((256,), jnp.int32), num_threads=2,
-                          thread_name="wg", scratch_types=[plgpu.SMEM((256,), jnp.int32)],
-                          compiler_params=_semantics(predicate))
-    computed = ahead_arm(jax.jit(launch), f"a warpgroup's predicate: {named}")()
-    on_the_gpu = [bool(value) for value in np.asarray(computed).reshape(2, 128)[:, 0]]
-    known = _known(predicate)
-    assert all(held is None or held == gpu for held, gpu in zip(known, on_the_gpu, strict=True)), (
-        known, on_the_gpu)
+    launch = plgpu.kernel(body, out_type=jax.ShapeDtypeStruct((size,), jnp.int32), num_threads=2,
+                          thread_name="wg", scratch_types=[plgpu.SMEM((size,), jnp.int32)],
+                          compiler_params=plgpu.CompilerParams(lowering_semantics=semantics))
+    computed = ahead_arm(jax.jit(launch), f"warpgroups' predicates: {semantics.name}")()
+    on_the_gpu = np.asarray(computed).reshape(len(held), 2, 128)[:, :, 0].astype(bool)
+    wrong = []
+    for (name, _, known), gpu in zip(held, on_the_gpu, strict=True):
+        if not all(fold is None or fold == bool(value) for fold, value in zip(known, gpu, strict=True)):
+            wrong.append((name, known, gpu.tolist()))
+    assert held and not wrong, wrong
 
 
 @pytest.mark.parametrize("predicate, exponentials", [
