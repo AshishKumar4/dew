@@ -1170,9 +1170,9 @@ def test_two_kernels_of_one_launch_are_two_names_each_certified_on_its_own():
             lowered_two = jax.jit(two).trace(*operands).lower()
         assert len(rebound) == 1, (target, rebound)
         calls[target] = [call for call in kernel_calls(lowered_two, unrun=True) if call.kind == "mosaic_gpu"]
-        assert len({call.name for call in calls[target]}) == 1 < len({report.called(call).identity
-                                                                       for call in calls[target]}), calls
-    assert {call.name for call in calls["sm90"]}.isdisjoint(call.name for call in calls["sm100"]), calls
+        named = {(call.name, call.launch) for call in calls[target]}
+        assert len(named) == 1 < len({report.called(call).identity for call in calls[target]}), calls
+    assert {call.launch for call in calls["sm90"]}.isdisjoint(call.launch for call in calls["sm100"]), calls
 
 
 @CERTIFIES_AT_RUN
