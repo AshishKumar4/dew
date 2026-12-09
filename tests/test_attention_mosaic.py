@@ -1694,8 +1694,9 @@ def test_active_guarded_scaled_forward_matches_ordinary_and_extreme_values_inter
             # Its in-place launches walk both column blocks in one launch of one wave (`_Strided`) and read
             # their values' magnitudes from their slots: no host reduction over V.
             with generation.assumed("sm90"), _pinned(tiles):
-                found = list(equations(jax.make_jaxpr(lambda a, b, c: attention_mosaic.forward(
-                    a, b, c, spans, hooks, residuals=residuals))(q_ord, k_ord, v_ord).jaxpr))
+                found = list(equations(jax.make_jaxpr(functools.partial(
+                    attention_mosaic.forward, spans=spans, hooks=hooks, residuals=residuals))(
+                    q_ord, k_ord, v_ord).jaxpr))
             assert not [e for e in found if e.primitive.name == "reduce_max"
                         and tuple(e.outvars[0].aval.shape) == (1, 2, keys)], found
             guarded = [tuple(mesh.grid) for e in found if e.primitive.name == "mpmd_map"

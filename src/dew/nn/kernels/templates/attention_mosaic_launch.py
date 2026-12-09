@@ -330,9 +330,10 @@ def _entry(program: _Program, layout: fwd._Layout, body_for: Callable, allocatio
     def run():
         if strided is None:
             run_tile(program)
-        else:
-            strided.run(program.family, lambda tile: run_tile(dataclasses.replace(
-                program, place=strided.place(program.family, tile, causal=program.causal))))
+            return
+        stepped = strided
+        stepped.run(program.family, lambda tile: run_tile(dataclasses.replace(
+            program, place=stepped.place(program.family, tile, causal=program.causal))))
 
     if active is not None:
         pl.when(program.family.scalar_of(active) != 0)(run)

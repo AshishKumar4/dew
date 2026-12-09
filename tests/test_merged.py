@@ -295,11 +295,11 @@ def test_a_padded_merge_lowers_on_triton_where_mosaic_measured_slower(where):
     """Rows 9795, 12398, 12480: the generations where Mosaic GPU's merge measured slower
     (`merged.MOSAIC_SLOWER`, an A100's, a GH200's and an RTX PRO 6000's) merge on Pallas Triton's launch,
     as their compiled executables carry it: a plain merge, a finished one with a resumed state (`Initial`),
-    each unhooked with a held config's pin moving none, and a hooked one (a sigmoid output hook). Mosaic serves there a merge
-    named Mosaic, hooked or not (`generation.chosen(merge=...)`), as its executable carries its kernel;
-    Pallas Triton lowers no Mosaic GPU primitive rule's `platform_index`. A merge named Mosaic as it traces
-    lowers on it past the block that names it. Each generation's Triton compiles, and the Hopper's hooked
-    and named Mosaic ones run as separate cases (`where`)."""
+    each unhooked with a held config's pin moving none, and a hooked one (a sigmoid output hook). Mosaic
+    serves there a merge named Mosaic, hooked or not (`generation.chosen(merge=...)`), as its executable
+    carries its kernel; Pallas Triton lowers no Mosaic GPU primitive rule's `platform_index`. A merge named
+    Mosaic as it traces lowers on it past the block that names it. Each generation's Triton compiles, and
+    the Hopper's hooked and named Mosaic ones run as separate cases (`where`)."""
     from fla_gdn_support import KernelCase
     from jax._src.pallas.mosaic_gpu import core as plgpu_core, lowering as mosaic_lowering
     from jax.extend import core as jcore

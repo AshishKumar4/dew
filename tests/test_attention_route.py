@@ -1164,8 +1164,8 @@ def test_an_output_residual_mosaic_call_keeps_only_batch_led_output_and_row_stat
         plain, kept, replayed = (sum(eqn.primitive is mpmd_map_p for eqn in backward_of(form))
                                  for form in (attended, saving, replaying))
         assert kept == plain < replayed, (plain, kept, replayed)
-        # Its backward forms D from the kept output in its launch (`attention_gradient.output_delta`): no gather
-        # of the anchor's values and no fp32 transposed copy of the output (`output_split`).
+        # Its backward forms D from the kept output in its launch (`attention_gradient.output_delta`): no
+        # gather of the anchor's values and no fp32 transposed copy of the output (`output_split`).
         glue = [eqn for eqn in backward_of(attended) if eqn.primitive.name == "gather"
                 or (eqn.primitive.name == "transpose" and eqn.outvars[0].aval.dtype == jnp.float32
                     and tuple(eqn.outvars[0].aval.shape) == (rows, heads, tokens, width))]
