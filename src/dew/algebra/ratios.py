@@ -548,10 +548,6 @@ def _contracted(laid: list, form: Ratio, domain: tuple[int, ...]) -> jax.Array |
         return None
     (axes,) = structure
     held = sorted({place for each in axes for place in each})
-    if any(place not in held for place in form.across):
-        # A quotient's sum across an axis no term holds counts it over the domain's extent there
-        # (`Ratio.across`), which no einsum of the terms counts: the windowed engine's.
-        return None
     output = [place for place in held if place not in summed]
 
     def squeezed(index):

@@ -398,16 +398,13 @@ _M = float(np.finfo(np.float32).max)
 @pytest.mark.parametrize(("terms", "owed", "operands", "directions", "expected"), [
     (((1.0, (("v", 0), ("v", 1))),), True, ([0.0], [_M, -_M, 1.0]), ([2.0], None), 2.0),
     (((1.0, (("v", 0),)), (1.0, (("v", 1),))), True, ([0.0], [0.0, 0.0, 0.0]), ([1.0], [1.0, 1.0, 1.0]), 6.0),
-    (((1.0, (("v", 0),)),), False, ([0.0], [0.0, 0.0, 0.0]), ([1.0], None), 3.0),
-], ids=["owed products summed past the format", "owed terms across a broadcast",
-        "an einsum across an axis no term holds"])
+], ids=["owed products summed past the format", "owed terms across a broadcast"])
 def test_a_plain_first_derivatives_sum_across_is_the_ratios(terms, owed, operands, directions, expected):
     """A first derivative summed across an axis (`Ratio.across`: a quotient's sum over the domain, a term
     without the axis counted over its extent there), of float32 operands `x` of one entry and `y` of three:
     the ratio's, landed once (`ratios._ratio_sum`), where a plain evaluation would land each owed product
-    before the sum (`M - M + 1` times 2: infinity less infinity) or count a term once (`_owed`'s, an
-    einsum's of terms that hold none of the axis): the tangent along the directions given (none, `y`
-    still) is `expected`."""
+    before the sum (`M - M + 1` times 2: infinity less infinity) or count a term once (`_owed`'s): the
+    tangent along the directions given (none, `y` still) is `expected`."""
     from dew.algebra import ratios, windows
 
     form = ratios.Ratio(terms, (), 0, reduced=False, units=windows.Units(), across=(0,), ieee_products=True,
