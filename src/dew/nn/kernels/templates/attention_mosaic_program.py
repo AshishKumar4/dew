@@ -285,11 +285,15 @@ def backward_family(family: mosaic.Family, tiles: "BackwardTiles") -> mosaic.Fam
     """`family` arranged for a backward's `tiles`, whose launches transpose them (dQ's rows its queries,
     dK/dV's its keys): by their smaller side where that is fewer rows than a role's (`fewer_rows`), else as
     the family stands (four warps along a role's rows hold whole rows of the accumulators the products then
-    read from registers)."""
+    read from registers). A shared-keys launch whose consumers load their own row slice through registers
+    (`walks_scoped`) specializes by that slice's rows too, while a TMA shared-keys launch loads the whole
+    key block at once and specializes `rows` against its shared column slice."""
     rows = min(tiles.block_q, tiles.block_k)
     cols = min(rows, tiles.block_k // tiles.consumers) if tiles.shared_keys else rows
     if cols >= family.role_rows:
         return family
+    if tiles.shared_keys and family.walks_scoped:
+        return _specialized_family(family, cols, cols)
     return _specialized_family(family, rows if rows < family.role_rows else cols, cols)
 
 
