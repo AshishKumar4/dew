@@ -47,6 +47,7 @@ import collections
 import contextlib
 import contextvars
 import dataclasses
+import math
 import weakref
 from collections.abc import Callable, Collection, Hashable, Iterator, Sequence
 from typing import TYPE_CHECKING, NamedTuple
@@ -122,6 +123,8 @@ def fused_program(jaxpr: jcore.Jaxpr, *, _base: tuple[Hashable, Hashable] | None
         selected = taken(index, found, _base=base)
         if selected is not None:
             identities[selected] = index.structure(selected.inputs, selected.replayed, selected.outputs)
+        elif (made := decided(index, found, _base=base)).candidate is not None:
+            _listed(made)
     products = list(identities)
     # A norm a product's prologue replays is the product's (`_prologue`), as an epilogue's norm is.
     held |= {place for region in products for place in region.replayed}
@@ -801,6 +804,24 @@ class RegionDecision(NamedTuple):
     """What the region was weighed by (`analyzed`: each stage's route, both prices, residency, a refusal),
     held with the decision, so a search reading it prices no region again; None for no region's (`fewer`'s
     walk of every variant)."""
+    candidate: Candidate | None = None
+    """Where the region, not fused, is a whole step's A/B to decide (`_candidate`), what priced it so: its
+    launch XLA's by a measured cell, its nearest receipt's ratio still pricing it fused cheaper than its
+    product and its epilogue apart; None for every other region. The pass reports it (`_listed`), a step's
+    routes listing it."""
+
+
+@dataclasses.dataclass(frozen=True)
+class Candidate:
+    """A region a whole step's A/B decides (`RegionDecision.candidate`): the template's ratio to XLA's dot its
+    matrix's nearest receipt timed (`grouped_cells.timed_ratio`, of its operands' and stored dtypes: an
+    estimate for this call, timed at `timed_rows`, no measurement of its own cell), and the region's prices
+    in seconds, fused at that ratio and its product and epilogue apart."""
+
+    ratio: float
+    timed_rows: int
+    fused: float
+    apart: float
 
 
 _held: collections.OrderedDict[Hashable, Held[RegionDecision]] = collections.OrderedDict()
@@ -843,7 +864,10 @@ def _takes(index: Index, region: Region) -> RegionDecision:
     part's rates (each stage's units overlapped, plus the fixed launch), not the derived tile's walk: on a
     cell where the launch is not declared for the template (`grouped_matmul.DECLARED`, per generation) they
     favour fusion more than measurement does, so a region whose launch the selector gives XLA is never fused
-    by price alone; a call naming the template (an A/B's arm) fuses it."""
+    by price alone; a call naming the template (an A/B's arm) fuses it. Where that measured cell's receipt
+    states the template's ratio `r` to XLA's dot and the region at it weighs cheaper fused
+    (`found.fused_seconds * r < found.unfused_seconds`), it stays XLA's, a candidate for the whole step's A/B
+    that decides a template behind its reference past parity, its fusions counted (`_candidate`)."""
     found = analyzed(index, region)
 
     def kernel(route) -> bool:
@@ -867,8 +891,51 @@ def _takes(index: Index, region: Region) -> RegionDecision:
     # A neighbour joins the kernel only where the kernel with it keeps its residency (KERNEL-TEMPLATES-13, row
     # 9032: `fused_gemm.Analysis.resident`); refused for it, the region is still weighed without its stages.
     # Fused where it is the cheaper (`fused_gemm.Analysis.cheaper`: no more work no rule prices than XLA's).
-    return RegionDecision(all(map(kernel, stages)) and found.cheaper and found.resident, launchable, launched,
-                          found)
+    taken = all(map(kernel, stages)) and found.cheaper and found.resident
+    candidate = None if taken or not kernel(found.epilogue) else _candidate(index, region, found)
+    return RegionDecision(taken, launchable, launched, found, candidate=candidate)
+
+
+def _candidate(index: Index, region: Region, found) -> Candidate | None:
+    """Whether `region`, its epilogue the kernel's and its residency kept with it, is a whole step's A/B to
+    decide (`RegionDecision.candidate`): its product's launch XLA's by a measured cell (a forward's or an
+    input gradient's, `grouped_matmul.DECLARED`) whose matrix a receipt timed at its operands' dtype and its
+    one output's stored dtype (`grouped_cells.timed_ratio`, the timed rows nearest its own: an estimate for
+    this call), and the region fused at that ratio `r` the cheaper (`found.fused_seconds * r <
+    found.unfused_seconds`: the product and its epilogue apart)."""
+    from dew.nn.kernels import grouped_cells
+
+    launch, fused, apart = found.launch, found.fused_seconds, found.unfused_seconds
+    refusal = None if launch is None else launch.refusal
+    if (launch is None or refusal is None or refusal.code != "measured" or launch.forced is not None
+            or not found.resident or region.form.grouped or region.form.transpose_lhs or fused is None
+            or apart is None or len(region.outputs) != 1):
+        return None
+    lhs, matrix = index.jaxpr.eqns[region.product].invars[:2]
+    (out,) = region.outputs
+    made = grouped_cells.Made.INPUT_GRADIENT if region.form.transpose_rhs else grouped_cells.Made.FORWARD
+    shape = shape_of(matrix)
+    rows = math.prod(shape_of(lhs)[:-1])
+    timed = grouped_cells.timed_ratio(launch.target, made, (shape[0], shape[1]), rows,
+                                      dtype=str(lhs.aval.dtype), stored=str(out.aval.dtype))
+    if timed is None or fused * timed[1] >= apart:
+        return None
+    return Candidate(timed[1], timed[0], fused * timed[1], apart)
+
+
+def _listed(made: RegionDecision) -> None:
+    """The route a region not fused reports where it is a whole step's A/B candidate
+    (`RegionDecision.candidate`): its epilogue XLA's beside the fused launch it prefers, refused for that A/B
+    with its receipt's ratio and both prices, so the step's routes list it (`generation.routes`)."""
+    from dew.nn.kernels.selection import Refusal
+
+    candidate = made.candidate
+    assert candidate is not None
+    generation.route(generation.Choice.GEMM_EPILOGUE, kernel="xla", preferred="fused", refusal=Refusal(
+        "step_ab", f"estimated from its matrix's nearest receipt ({candidate.timed_rows} rows: the template "
+        f"{candidate.ratio:.3f}x XLA's dot), fused {candidate.fused * 1e6:.1f} us against "
+        f"{candidate.apart * 1e6:.1f} us apart: a whole step's A/B to decide",
+        row="kernel-templates.md §6: a template behind its reference past parity", kind="measured"))
 
 
 def _xla_whatever_its_prologue(launch) -> bool:
