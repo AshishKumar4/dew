@@ -815,7 +815,10 @@ def _cotangent_of(index: int, aval, form: Ratio, full: list, held: int, rank: in
     for coefficient, sums, place in holding:
         folding = sums[place].reduced and not form.reduced
         put = ("v", unit if folding else cotangent_at)
-        replaced = tuple((term, tuple(put if factor == ("v", index) else factor for factor in factors))
+        # The operand's place taken last (a term's product is its factors' whatever their order): a plain
+        # evaluation weighs its first factor, as a transpose's did its remaining operand, never the cotangent
+        # (`_contracted`: a scale of 2^80 on a cotangent of 2^80 met before a state of 2^-100 was infinite).
+        replaced = tuple((term, (*(factor for factor in factors if factor != ("v", index)), put))
                          for term, factors in sums[place].terms if ("v", index) in factors)
         # Each other sum's axes, those taken apart at their fresh ones (never 0: past the ratio's rank).
         others = [dataclasses.replace(each, terms=outside(each.terms),

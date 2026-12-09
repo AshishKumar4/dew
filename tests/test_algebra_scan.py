@@ -311,3 +311,16 @@ def test_a_decayed_ratios_sum_over_an_axis_cancels_before_it_lands():
     along = jnp.full(1, 2.0, jnp.float32)
     _, tangent = jax.jvp(lambda x: ratios.ratio([x, y, zero, zero], form), (x,), (along,))
     np.testing.assert_array_equal(np.asarray(tangent), np.full(1, 2.0, np.float32))
+
+
+def test_a_scaled_reads_reader_cotangent_meets_its_scale_with_the_state_first():
+    """A scaled read (`contraction.scaled_contract`, `i,ij->j`, its scale 2^80) of a state of 2^-100 pulled
+    back along a cotangent of 2^80: its reader's cotangent, the scale times the state times the cotangent, is
+    the finite 2^60, the scale met with the state first as the transpose's remaining operand (2^-20), never
+    with the cotangent (2^160, infinite: `ratios._cotangent_of` takes the operand's place last)."""
+    from dew.algebra import contraction
+
+    read = contraction.scaled_contract("i,ij->j", np.float32(2.0 ** 80), np.dtype(np.float32))
+    reader, state = jnp.ones(1, jnp.float32), jnp.full((1, 1), 2.0 ** -100, jnp.float32)
+    (pulled,) = jax.vjp(lambda reader: read(reader, state), reader)[1](jnp.full(1, 2.0 ** 80, jnp.float32))
+    np.testing.assert_array_equal(np.asarray(pulled), np.full(1, 2.0 ** 60, np.float32))
