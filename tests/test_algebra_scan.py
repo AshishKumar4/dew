@@ -334,6 +334,21 @@ def test_a_ratios_power_of_two_scale_meets_its_coefficient_in_the_term(coefficie
     np.testing.assert_array_equal(np.asarray(made), np.full(1, coefficient * (scale * value), np.float64))
 
 
+def test_a_contractions_first_derivative_meets_a_coefficient_past_the_format_with_its_products():
+    """A float32 contraction `c x y` (`ratios.Ratio`, IEEE products) of `c = 2^130`, past float32's largest,
+    and `x = y = 2^-70`, its value `2^-10` and its tangent along `x` (`c y`, `2^60`) within it: the first
+    derivative no plain evaluation holds (its coefficient no float32), a ratio's, never the coefficient
+    rounded to infinity on the first operand."""
+    from dew.algebra import ratios, windows
+
+    form = ratios.Ratio(((2.0**130, (("v", 0), ("v", 1))),), (), 0, reduced=False, units=windows.Units(),
+                        ieee_products=True)
+    x = y = jnp.full(2, 2.0**-70, jnp.float32)
+    value, tangent = jax.jvp(lambda x: ratios.ratio([x, y], form), (x,), (jnp.ones_like(x),))
+    np.testing.assert_array_equal(np.asarray(value), np.full(2, 2.0**-10, np.float32))
+    np.testing.assert_array_equal(np.asarray(tangent), np.full(2, 2.0**60, np.float32))
+
+
 def test_a_decayed_ratios_sum_over_an_axis_cancels_before_it_lands():
     """A decayed ratio `x y exp(e - r)` of no denominator summed across `y`'s axis (`ratios.Ratio`, a
     transpose's sum), `x` of zero and `y` of `[M, -M, 1]` (`M` float32's largest), differentiated in `x`
