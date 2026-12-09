@@ -288,3 +288,46 @@ def test_a_polynomial_weighs_as_horners_rule_rounds_it():
     # Each draw's displacement is read off the value in float64, 2^-29 of the tap at float32's u
     # (rounding_bound's module docstring).
     np.testing.assert_allclose(scales, 2 * 2 * terms * 2.0 ** -24, rtol=2.0 ** -29)
+
+
+def _series(x, w):
+    """`steps` products and tanh's of `x` through `w`, a static program (no branch its values pick)."""
+    for _ in range(4):
+        x = jnp.tanh(x @ w) + x
+    return jnp.sum(x * x, axis=-1)
+
+
+def _picked(x, w):
+    """A program whose branch its values pick: walked a draw at a time."""
+    return jax.lax.cond(jnp.sum(x) > 0, lambda: jnp.tanh(x @ w), lambda: x @ w)
+
+
+@pytest.mark.parametrize("fn", [_series, _picked], ids=["static", "picked by its values"])
+def test_draws_weighed_together_weigh_as_each_alone(fn, monkeypatch):
+    """`rounding_scales` walks the draws of one static program together under `jax.vmap`, a chunk at a time,
+    each keyed by its own seed, and every other program's a draw at a time: each draw's scales are those its
+    own walk gives (`rounding_scale`) at float32, the width check 1 squares them at
+    (`parity.modelled_heavy_masks`), a short last chunk among them, and so too where a program's walk runs
+    its static steps in compiled spans (row 15628)."""
+    import float64_terms
+    import rounding_bound
+    from rounding_bound import released_scales, rounding_scales
+
+    rng = np.random.default_rng(15628)
+    items = [(rng.standard_normal((3, 6)).astype(np.float32), rng.standard_normal((6, 6)).astype(np.float32))
+             for _ in range(5)]
+    seeds = [11, 12, 13, 14, 15]
+
+    def scales_alike():
+        alone = [rounding_scale(fn, *args, seed=seed)[1] for args, seed in zip(items, seeds, strict=True)]
+        together = rounding_scales(fn, items, seeds)
+        for one, batched in zip(alone, together, strict=True):
+            np.testing.assert_array_equal(np.float32(batched), np.float32(one))
+        released_scales()
+
+    monkeypatch.setattr(rounding_bound, "BATCH_BYTES", 2 * 6 * 8 * (3 * 6 + 6 * 6 + 3))
+    scales_alike()
+    # A walk of more steps than a compiled whole holds runs in compiled spans (`float64_terms.SPAN_STEPS`).
+    monkeypatch.setattr(rounding_bound, "SPAN_STEPS", 4)
+    monkeypatch.setattr(float64_terms, "SPAN_STEPS", 4)
+    scales_alike()
