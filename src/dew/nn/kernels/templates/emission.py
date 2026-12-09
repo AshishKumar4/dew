@@ -2139,19 +2139,23 @@ def _count_key(kernel, stated: Stated, forms: Mapping | None, buffers: Mapping) 
 
 
 def _kept(kernel, stated: Stated, key: tuple, forms: Mapping | None, buffers: Mapping) -> "Launched":
-    """A named kernel's count (`_launched`) as a start before kept it in the tuning store for what decides it
-    (`_kept_key`, `tuning.stored_choice`), else counted and kept there. Kept only where the count read no
-    declared fact (`dew._facts.recording`), whose answer no key states; counted each start where no key
-    states what decides it."""
+    """A named kernel's count (`_launched`) by what decides it (`_kept_key`): this process's whichever launch
+    counted it (`_COUNTED`), or a start's in the tuning store (`tuning.stored_choice`), else counted and kept
+    in both where it read no declared fact (`dew._facts.recording`, which no key states); unkeyed, counted."""
     from dew import _facts
     from dew.nn.kernels import tuning
 
     stored_key, bucket = _kept_key(kernel, key), generation.gpu_target().generation
+    with _COUNTING:
+        if stored_key is not None and (counted := _COUNTED.get(stored_key)) is not None:
+            return counted
     if stored_key is not None and isinstance(found := tuning.stored_choice(bucket, stored_key), tuple):
         return Launched(*found)
     with _facts.recording() as reads:
         launched = _launched(kernel, stated, forms, buffers)
     if stored_key is not None and not reads:
+        with _COUNTING:
+            _COUNTED[stored_key] = launched
         # A count holding a value no JSON states (a NumPy scalar of its own type, a NaN) is kept by none.
         with contextlib.suppress(TypeError, ValueError):
             tuning.store_choice(bucket, stored_key, tuple(launched))
@@ -2161,9 +2165,8 @@ def _kept(kernel, stated: Stated, key: tuple, forms: Mapping | None, buffers: Ma
 def _kept_key(kernel, key: tuple) -> str | None:
     """What decides a named kernel's count across starts and launches (`report.stored_key`): its process key
     but its name (`_count_key`), avals by their text, the whole targets it counts for and interprets
-    (`gpu_target`, `interpreted_target`), its body by the lowering cache's structural encoding
-    (`_encoded_body`: every callable it runs, by code, state and package) and this module's counting code.
-    None where a part has no JSON form (`tuning.encoded`), the body none, or installation no seal."""
+    (`gpu_target`, `interpreted_target`), its body's structural encoding (`_encoded_body`) and this module's
+    code. None where a part has no JSON form (`tuning.encoded`), the body none, or installation no seal."""
     from dew.nn.kernels import tuning
 
     name, primitive, avals, buffers, grid, cluster, threads, forms, platform, capability, *_, interpreting, \
@@ -2184,14 +2187,12 @@ def _kept_key(kernel, key: tuple) -> str | None:
 
 def _encoded_body(kernel) -> str | None:
     """The digest of a kernel's body as the Pallas lowering cache encodes it (`lowering_cache._jaxpr_encoded`,
-    its placement kept) but its function's name, its launch's (`report.named`), which no count reads: each
-    equation, operand, constant and parameter by its structure, every callable by its code, what its cells
-    and defaults hold and its package's tree (a declared source's, Dew's; JAX's by the sealed installation).
-    None for a body holding what the encoding cannot identify (`Uncacheable`), whose count no start keeps."""
+    its placement kept: every callable it runs by its code, state and package) but its function's name, its
+    launch's (`report.named`), which no count reads. None for a body holding what the encoding cannot identify
+    (`Uncacheable`), whose count no start keeps."""
     from jax._src.pallas.mosaic_gpu import lowering_cache, lowering_cache_encoding
 
-    body = _body(kernel)
-    unnamed = body.replace(debug_info=body.debug_info._replace(func_src_info="kernel"))
+    unnamed = (body := _body(kernel)).replace(debug_info=body.debug_info._replace(func_src_info="kernel"))
     try:
         return hashlib.sha256(lowering_cache._jaxpr_encoded(unnamed, placed=True)[1]).hexdigest()
     except lowering_cache_encoding.Uncacheable as uncacheable:
@@ -2359,9 +2360,9 @@ _LAUNCHED: "weakref.WeakKeyDictionary[jax_core.Jaxpr, Launched]" = weakref.WeakK
 launch's lowering cache holds (`tuning.lowered_once`) answers with the body it traced once."""
 
 _COUNTED: "collections.OrderedDict[Hashable, Launched]" = collections.OrderedDict()
-"""Each launch-named kernel's count by what it reads (`_count_key`), shared by every trace of the kernel in a
-process (`_counted_once`) so a planner tracing a step's candidates does not recount the same launches; the
-least recently read past `_COUNTED_MOST` dropped."""
+"""Each launch-named kernel's count by what it reads (`_count_key`) and its body's by what decides it
+(`_kept_key`), shared by every trace and launch of it in a process (`_counted_once`, `_kept`) so a planner
+tracing a step's candidates recounts no launch; the least recently read past `_COUNTED_MOST` dropped."""
 _COUNTED_MOST = 4096
 _COUNTING = threading.Lock()
 """`_COUNTED`'s and `_IN_FLIGHT`'s guard: traces on several threads read and fill them."""
