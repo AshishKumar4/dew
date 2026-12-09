@@ -432,10 +432,12 @@ def _realized(operands, form: Ratio) -> jax.Array | None:
     - of operands alone with IEEE products (a contraction's, `contraction.contracted_ratio`), one einsum
       with its coefficient on its first operand before the products, two or more terms of one structure laid
       side by side in one einsum, their products summed once (`_contracted`); or
-    - of operands and one exponential (a decay's, `dew.algebra.scan`'s decayed sums), each term's product
-      with the decay formed as a scaled value's and the terms summed landed once (`scan._decayed_core`), one
-      operand alone its factors applied in turn (`scan._scaled_exp_value`), summed over its further axes in
-      its format after (`_decayed`).
+    - of operands and one exponential (a decay's, `dew.algebra.scan`'s decayed sums), one product of a value
+      and at most one factor in the plain formula's order, the decay applied first
+      (`scan._times_decayed_value`: its partial product the plain `value * exp(exponent) * factor`'s own), a
+      sum of terms or a product of three or more each term's product with the decay formed as a scaled
+      value's and the terms summed landed once (`scan._decayed_core`: a partial product of them could leave
+      the range the whole is in), summed over its further axes in its format after (`_decayed`).
     None where neither holds it, a coefficient the format holds as a subnormal alone among them (each the
     windowed engine's then: unlanded factors, never a float out of range)."""
     if (form.denominator or form.products or form.reduced or form.across or form.power != 1
@@ -509,11 +511,11 @@ def _contracted(laid: list, form: Ratio) -> jax.Array | None:
 
 
 def _decayed(laid: list, form: Ratio) -> jax.Array | None:
-    """`_realized`'s decayed sum: each term's operands' product times its one exponential's factor, the
-    terms summed landed once as scaled values (`scan._decayed_core`: no product past the format where the
-    whole is in it, a term with a zero operand zero), one term of one operand its factors applied in turn
-    (`scan._scaled_exp_value`), each coefficient an operand of its own; summed over the further axes after;
-    None where its terms read more than one exponential."""
+    """`_realized`'s decayed sum: each term's operands' product times its one exponential's factor, one term
+    of at most two operands the decay applied first (`scan._times_decayed_value`), else the terms summed
+    landed once as scaled values (`scan._decayed_core`: no product past the format where the whole is in it),
+    a term with a zero operand zero either way, each coefficient but one an operand of its own; summed over
+    the further axes after; None where its terms read more than one exponential."""
     from dew.algebra import scan
 
     decays = {factor for _, factors in form.numerator for factor in factors if factor[0] == "e"}
@@ -532,8 +534,8 @@ def _decayed(laid: list, form: Ratio) -> jax.Array | None:
             term.append(len(values))
             values.append(jnp.asarray(coefficient, exponent.dtype))
         terms.append(tuple(term))
-    if len(terms) == 1 and len(values) == 1:
-        found = scan._scaled_exp_value(values[0], exponent)
+    if len(terms) == 1 and len(values) <= 2:
+        found = scan._times_decayed_value(exponent, *values)
     else:
         found = scan._decayed_core(tuple(terms), exponent, *values)
     return jnp.sum(found, axis=form.over, keepdims=True) if form.over else found
