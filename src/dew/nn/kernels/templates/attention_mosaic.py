@@ -97,6 +97,7 @@ from dew.nn.kernels.templates.attention_mosaic_forward import (
     folded_form,
     forward_block_plan,
     forward_products,
+    forward_stream_blocks,
     logits_ahead,
     rewalks_in_place,
     ring_stages,
@@ -143,7 +144,6 @@ from dew.nn.kernels.templates.attention_mosaic_program import (
     scaled_drop,
     scopes_products,
     score_places,
-    score_streams,
     split_queries,
     streams_operands,
     value_columns,
@@ -792,16 +792,12 @@ class MosaicForward(_Mainloop[Tiles]):
         if config.consumers > 1 and family.walks_scoped:
             if config.narrow or (page is not None and page < config.block_k):
                 return False
-            stored = query.dtype if codes is None else codes
-            blocks = {"keys": ((self.parts * config.block_k, width), stored)}
-            if not self.reads_key_slot(family):
-                blocks["values"] = ((self.parts * config.block_k, val_columns), stored)
-            hooked = score_streams(family, self.score_types, "keys",
-                                   config.consumers * config.block_q, config.block_k)
+            blocks, _, hooked = forward_stream_blocks(
+                family, config, width, val_columns, query.dtype, parts=self.parts, codes=codes,
+                in_key=self.reads_key_slot(family), params=self.score_types)
             if any(len(shape) > 1 and shape[0] % (config.consumers * 32) != 0
                    for shape, _ in hooked.values()):
                 return False
-            blocks.update(hooked)
             if not family.shares(lambda: blocks, config.consumers):
                 return False
         return page is None or all(_pages_hold(page, tile, family) for tile in tiles)

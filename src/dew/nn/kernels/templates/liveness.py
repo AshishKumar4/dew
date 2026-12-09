@@ -4,6 +4,7 @@ slices that are tiles of a living value's registers (`Views`, `viewed`), and the
 returns as it was given, its operands' own registers (`passed`)."""
 
 import collections
+import functools
 import math
 from collections.abc import Callable, Mapping
 
@@ -17,6 +18,31 @@ from jax.experimental.mosaic.gpu import fragmented_array as fragments
 
 from dew.nn import programs
 
+_LAYOUT_TYPES = (fragments.TiledLayout, fragments.WGStridedFragLayout, fragments.WGSplatFragLayout)
+
+
+@functools.cache
+def _shaped_words(shape: tuple[int, ...], dtype,
+                  layout: (fragments.TiledLayout | fragments.WGStridedFragLayout
+                           | fragments.WGSplatFragLayout | None),
+                  threads: int) -> int:
+    """32-bit registers a thread of `threads` holds an array of `shape`, `dtype`, and `layout` in, cached
+    across `_Counting` runs."""
+    if jnp.issubdtype(dtype, jax.dtypes.extended):
+        return 0
+    itemsize = jnp.dtype(dtype).itemsize
+    if not shape:
+        return max(1, itemsize // 4)
+    if dtype == jnp.bool_:
+        return math.ceil(math.prod(shape) / (32 * threads))
+    if isinstance(layout, fragments.TiledLayout | fragments.WGStridedFragLayout) and lays(layout, shape):
+        vectors = math.prod(layout.registers_shape(shape))
+        length = layout.vector_length if isinstance(layout, fragments.TiledLayout) else layout.vec_size
+        return vectors * math.ceil(length * itemsize / 4)
+    if isinstance(layout, fragments.WGSplatFragLayout):
+        return max(1, itemsize // 4)
+    return math.ceil(math.prod(shape) * itemsize / (4 * threads))
+
 
 def words(variable, laid: Mapping, threads: int, indexed: frozenset = frozenset()) -> int:
     """The 32-bit registers a thread of `threads` holds `variable` in: a warpgroup accumulator's fp32 share;
@@ -28,25 +54,14 @@ def words(variable, laid: Mapping, threads: int, indexed: frozenset = frozenset(
     if variable in indexed:
         return 1
     if isinstance(aval, gpu_core.WGMMAAbstractAccumulatorRef):
-        return math.ceil(math.prod(aval.shape) * jnp.dtype(aval.dtype).itemsize / (4 * threads))
-    if not isinstance(aval, jax_core.ShapedArray) or jnp.issubdtype(aval.dtype, jax.dtypes.extended):
+        return _shaped_words(tuple(aval.shape), aval.dtype, None, threads)
+    if not isinstance(aval, jax_core.ShapedArray):
         return 0
-    itemsize = jnp.dtype(aval.dtype).itemsize
-    if not aval.shape:
-        return max(1, itemsize // 4)
-    if aval.dtype == jnp.bool_:
-        return math.ceil(math.prod(aval.shape) / (32 * threads))
-    layout = laid.get(variable)
+    raw = laid.get(variable)
     # A layout its shape does not take (a 16-row decode tile read as WGMMA's 64-row one) is not the one its
-    # lowering infers: its elements spread over the threads, below.
-    shape = tuple(aval.shape)
-    if isinstance(layout, fragments.TiledLayout | fragments.WGStridedFragLayout) and lays(layout, shape):
-        vectors = math.prod(layout.registers_shape(shape))
-        length = layout.vector_length if isinstance(layout, fragments.TiledLayout) else layout.vec_size
-        return vectors * math.ceil(length * itemsize / 4)
-    if isinstance(layout, fragments.WGSplatFragLayout):
-        return max(1, itemsize // 4)
-    return math.ceil(math.prod(aval.shape) * itemsize / (4 * threads))
+    # lowering infers: its elements spread over the threads inside `_shaped_words`.
+    layout = raw if isinstance(raw, _LAYOUT_TYPES) else None
+    return _shaped_words(tuple(aval.shape), aval.dtype, layout, threads)
 
 
 def lays(layout: fragments.TiledLayout | fragments.WGStridedFragLayout, shape: tuple[int, ...]) -> bool:

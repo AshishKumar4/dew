@@ -12,26 +12,24 @@ from dew.nn.kernels import generation
 pytestmark = [pytest.mark.kernel, COMPILES_ON_CPU]
 
 
-@pytest.mark.parametrize("count", [1, 2, 3])
-def test_a_forward_over_several_runs_compiles_every_config_it_certifies_spill_free(count,
-                                                                                  without_deterministic_ops):
-    """A causal forward over `count` key runs a query (eight heads 64 wide over 2 x 2,048 tokens, runs traced
-    as a call's operand) compiles on a compile-only H100 with no kernel its derivation certifies spilled or
-    refused: its runs' union counted, one select an entry (`attention_algebra.seen`), each run's bounds
-    priced as the rows its walk holds (`attention_mosaic_registers._runs_bounds`), its two-sided interval
-    mask priced as a predicate tile, and two runs' walk charged a logits tile more (row 6766)."""
+def test_a_forward_over_several_runs_compiles_every_config_it_certifies_spill_free(without_deterministic_ops):
+    """A causal forward over 1, 2, and 3 key runs a query (eight heads 64 wide over 2 x 2,048 tokens, runs
+    traced as a call's operand) compiles on a compile-only H100 with no kernel its derivation certifies
+    spilled or refused: its runs' union counted, one select an entry (`attention_algebra.seen`), each run's
+    bounds priced as the rows its walk holds (`attention_mosaic_registers._runs_bounds`), its two-sided
+    interval mask priced as a predicate tile, and two runs' walk charged a logits tile more (row 6766)."""
     from fla_gdn_support import KernelCase
     from kernel_compile import compile_mosaic_kernels, mosaic_failures
 
     q = jax.ShapeDtypeStruct((2, 2048, 8, 64), jnp.bfloat16)
-    runs = jax.ShapeDtypeStruct((2, 2048, count, 2), jnp.int32)
 
     def forward(q, k, v, runs):
         return scaled_dot_product_attention(q, k, v, causal=True, key_runs=runs, implementation="template")
 
+    cases = [KernelCase(f"{count} runs", lambda count=count: (
+        forward, (q, q, q, jax.ShapeDtypeStruct((2, 2048, count, 2), jnp.int32)))) for count in (1, 2, 3)]
     with generation.assumed("sm90"):
-        found = compile_mosaic_kernels([KernelCase(f"{count} runs", lambda: (forward, (q, q, q, runs)))],
-                                       "sm90")
+        found = compile_mosaic_kernels(cases, "sm90")
     assert not (failed := mosaic_failures(found)), "\n".join(failed)
     forwards = [certified for record in found for certified in record.get("certifications", [])
                 if certified["op"] == "MosaicForward"]

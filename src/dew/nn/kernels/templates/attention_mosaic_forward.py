@@ -273,6 +273,22 @@ def _short_query_swizzle(family: mosaic.Family, rows: int, width: int, dtype) ->
     return swizzling.copied_swizzle((rows, width), dtype) if swizzle is None else swizzle
 
 
+def forward_stream_blocks(family: mosaic.Family, tiles: Tiles, width: int, value_width: int, dtype, *,
+                          parts: int = 1, codes=None, in_key: bool = False, peaks: bool = False,
+                          params: tuple[tuple[Kind, int, Any], ...] = ()):
+    """The streamed K/V and score-hook block specs `(blocks, keyed, hooked)` for a forward launch: keys and
+    values as stored (`codes` where quantized, an fp32 call's `parts` stacked), plus score-hook streams."""
+    stored = dtype if codes is None else codes
+    blocks: dict[str, tuple[tuple[int, int], Any]] = {"keys": ((parts * tiles.block_k, width), stored)}
+    if not peaks and not in_key:
+        # A value of the keys' leading columns its tile a view of the key slot's (`MosaicForward.in_key`).
+        blocks["values"] = ((parts * tiles.block_k, value_width), stored)
+    keyed = tuple(blocks)
+    hooked = score_streams(family, params, "keys", tiles.consumers * tiles.block_q, tiles.block_k)
+    blocks.update(hooked)
+    return blocks, keyed, hooked
+
+
 def _forward_allocations(family: mosaic.Family, tiles: Tiles, width: int, value_width: int, dtype,
                          residuals: bool, stages: int, *, peaks: bool = False, out_dtype=None,
                          page: int | None = None, certified: bool = False, codes=None, parts: int = 1,
@@ -347,16 +363,8 @@ def _forward_allocations(family: mosaic.Family, tiles: Tiles, width: int, value_
     if decides:
         # A decided walk's verdicts, a word a consumer, and their barrier (`after_walk.Decided`).
         scoped += list(family.decided_scratch(consumers).values())
-    # Its rings stage the keys and values as stored: quantized `codes` where given, an fp32 call's parts
-    # one above the other.
-    stored = dtype if codes is None else codes
-    blocks = {"keys": ((parts * block_k, width), stored)}
-    if not peaks and not in_key:
-        # A value of the keys' leading columns its tile a view of the key slot's (`MosaicForward.in_key`).
-        blocks["values"] = ((parts * block_k, value_width), stored)
-    keyed = tuple(blocks)
-    hooked = score_streams(family, params, "keys", consumers * block_q, block_k)
-    blocks.update(hooked)
+    blocks, keyed, hooked = forward_stream_blocks(family, tiles, width, value_width, dtype, parts=parts,
+                                                  codes=codes, in_key=in_key, peaks=peaks, params=params)
     # The logits' product reads the keys transposed.
     swizzles = {**transposed_swizzles(tiles, "keys"), **dict.fromkeys(hooked, swizzling.UNSWIZZLED)}
     if page is None or page >= tiles.block_k:

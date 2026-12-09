@@ -725,3 +725,69 @@ def test_tpu_gqa_backward_scales_longest_and_handles_two_column_key_hook(case):
         split_cfg = dataclasses.replace(kh_bwd, columns=2)
         traced_kh = jax.make_jaxpr(lambda *a: kh_op._fwd(*a, interpret=False, config=split_cfg)[0])(*kh_args)
         assert len(traced_kh.out_avals) >= 4, traced_kh.out_avals
+
+
+def test_liveness_words_caches_layout_word_counts_across_calls():
+    """`liveness.words` computes identical 32-bit register counts across layouts and reuses its module-level
+    cache across repeated `emission.emitted_of` counts sharing `(shape, dtype, layout, threads)`."""
+    from dew.nn.kernels.templates import cost, emission, liveness
+
+    query = jax.ShapeDtypeStruct((1, 128, 2, 64), jnp.bfloat16)
+    spans = template.spans(128, 128, 1, causal=True)
+    with generation.assumed("sm90"):
+        op, args = attention_mosaic._forward_call(query, query, query, spans, None, scale=None, natural=False)
+        ba = op.bind(*args, residuals=template.Kept.NONE, interpret=False)
+        config = op.derived(ba, generation.gpu_target())
+        assert config is not None
+        traced = jax.make_jaxpr(lambda *operands: op._fwd(*operands, residuals=template.Kept.NONE,
+                                                          interpret=False, config=config)[0])(*args)
+    found = emission.launched_kernels(traced.jaxpr)
+    assert found
+    kernel, _ = found[0]
+    stated = cost.Stated(steps=4)
+    liveness._shaped_words.cache_clear()
+    first = emission.emitted_of(kernel, stated)
+    assert first.live and max(first.live) > 0
+    after_first = liveness._shaped_words.cache_info()
+    assert after_first.misses > 0 and after_first.hits > 0
+    second = emission.emitted_of(kernel, stated)
+    assert second == first
+    after_second = liveness._shaped_words.cache_info()
+    assert after_second.misses == after_first.misses and after_second.hits > after_first.hits
+
+
+@COMPILES_ON_CPU
+def test_sass_listing_skips_dataflow_with_identical_rules_and_memoizes_cubins():
+    """`sass.sass_listing` passes `--no-dataflow` to `nvdisasm` while preserving labels and every SASS rule
+    reader (`reconfigured`, `spilled_roles`, `uses_tmem`, `sass_findings_of`), and memoizes repeated cubins
+    in-process without invoking `nvdisasm` twice."""
+    import subprocess
+    import tempfile
+
+    from dew.nn.kernels.templates import assembled, sass
+
+    tool = sass.disassembler()
+    assert tool is not None and sass.disassembler() is tool
+    query = jax.ShapeDtypeStruct((1, 128, 2, 64), jnp.bfloat16)
+    spans = template.spans(128, 128, 1, causal=True)
+    with generation.assumed("sm90"):
+        exe = lowered_for(lambda query_in, key_in, value_in: attention_mosaic.forward(
+            query_in, key_in, value_in, spans, natural=False), (query, query, query), "sm90").compile()
+    cubins = [elf for binary, elf in assembled.carried_entries(assembled.executable_thunks(exe))
+              if binary.kind == "mosaic_gpu"]
+    assert cubins
+    elf = cubins[0]
+    sass._LISTINGS.clear()
+    fast = sass.sass_listing(elf)
+    assert fast is not None and sass.sass_listing(elf) is fast
+    with tempfile.NamedTemporaryFile(suffix=".cubin") as cubin:
+        cubin.write(elf)
+        cubin.flush()
+        full = subprocess.run([str(tool), "-c", cubin.name],
+                              capture_output=True, text=True, check=True).stdout
+    assert sass._LABEL.search(full) and sass._LABEL.search(fast)
+    assert sass.reconfigured(fast) == sass.reconfigured(full)
+    assert any(value is not None for value in sass.reconfigured(fast))
+    assert sass.spilled_roles(fast) == sass.spilled_roles(full)
+    assert sass.uses_tmem(fast) == sass.uses_tmem(full)
+    assert sass.sass_findings_of(fast) == sass.sass_findings_of(full)
