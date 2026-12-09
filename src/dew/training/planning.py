@@ -13,7 +13,6 @@ import contextlib
 import dataclasses
 import functools
 import gc
-import itertools
 import json
 import logging
 import math
@@ -1101,16 +1100,13 @@ def _extent(shape: Sequence[int]) -> tuple[int, ...]:
 
 def _held_in_loop(profile: LiveProfile, span: tuple[int, int], copied: int, summed: int,
                   gathered: frozenset[tuple[int, ...]] = frozenset()) -> int:
-    """What a sharded compile's peak (`profile`, its schedule as XLA's buffer assignment states it) rises
-    by where its looped block of layers `span` is read gathered once: the block's copy (`copied` bytes) held
-    from the first of its forward's buffers to the last of its backward's, and its gradient's partial sum
-    (`summed`) over its backward, each in memory of its own, at the most the schedule then holds at any
-    position (the peak may move into the loop); in place of what each pass gathers and reduces of the block
-    apart where `gathered` names a parameter's extent (`_extent`): its buffers of one (a pass's gathered
-    weights, however laid out, and its unreduced gradient, which XLA holds until its reduce-scatter), which
-    a block read from the copy aliases to it and to the partial sum, though XLA's own schedule of the
-    gathered program may hold some (a bound below its rise). The bytes whole where no buffer of the block's
-    states its span."""
+    """What a sharded compile's peak (`profile`, XLA's buffer assignment) rises by where its looped block of
+    layers `span` is read gathered once: its copy (`copied`) held from the block's first forward buffer to
+    its last backward one and its partial sum (`summed`) over its backward, at the most held anywhere (a peak
+    may move into the loop). Where `gathered` names parameters' extents (`_extent`), the block's buffers of
+    one (each pass's gathered weights and unreduced gradient, which the copy and sum alias) are dropped: a
+    bound below, for an ask its own compile measures; a jump, which a mispriced read misses, prices them
+    kept. Whole where no buffer states the block."""
     layers = {f"layers_{index}" for index in range(*span)}
     block = [buffer for buffer in profile.held if layers & set(buffer.op_name.split("/"))]
     forward = [buffer for buffer in block if forward_made(buffer.op_name)]
@@ -1780,9 +1776,7 @@ class FitSearch[LossT, EffectsT]:
             # and the search ends, every rung it asked recorded.
             self.said(named)
             return None
-        # The rung the climb fit at asks its looped block read gathered beside it as the start's does: a 9B
-        # looped decoder that fit at a remat rung with 29 GiB to spare gathered its core's weights again on
-        # every pass of every microbatch (25.5% of its kernels' time in collectives).
+        # The rung the climb fit at asks its looped block read gathered as a fitting start's does (row 16021).
         return None if split is None else self.gathered_beside(self.rung_now(), split)
 
     def climbed(self, candidates: Sequence[int], start: Rung, resumed: tuple[int, int] | None,
@@ -2010,13 +2004,10 @@ class FitSearch[LossT, EffectsT]:
         passes read gathered (`LoopGathering.gathered_reads`), held whole over FSDP and the axes the layout
         may split the step's tokens over (`token_axes`, at most) as its placement holds it over every other
         axis, in the dtype the step reads (its narrow copy's where it holds one), and the gradient's partial
-        sum of each one its passes sum (`LoopGathering.summed_reads`) in its own dtype, past the shard each
-        holds: added to `profile`, a sharded compile's schedule as XLA's buffer assignment states it, on the
-        loop's own span (`_held_in_loop`), what its peak rises by, less what each pass gathers and reduces
-        apart where `aliased` (a bound below it, for an ask its own compile measures; above it where none, for
-        a jump a mispriced gathered read misses); their bytes whole where it states none.
-        None where the search may not read it gathered: the run states its gathering, the state holds stacked
-        runs (`staged`), the decoder loops no one block twice or more, or its passes may not gather
+        sum of each one its passes sum (`LoopGathering.summed_reads`), past the shard each holds: what they
+        raise `profile`'s peak by (`_held_in_loop`; whole without one), `aliased` for an ask. None where the
+        search may not read it gathered: the run states its gathering, the state holds stacked runs
+        (`staged`), the decoder loops no one block twice or more, or its passes may not gather
         (`looping.gatherable`)."""
         from dew.nn.backbones.looping import gatherable, gathered_axes
 
@@ -2047,15 +2038,12 @@ class FitSearch[LossT, EffectsT]:
             if not decoder.gathered_reads(keys):
                 continue
             spec = leaf.sharding.spec if isinstance(leaf.sharding, NamedSharding) else P()
-            sharded, held = [], []
-            for size, entry in itertools.zip_longest(leaf.shape, spec):
-                axes = () if entry is None else (entry,) if isinstance(entry, str) else tuple(entry)
-                sharded.append(size // math.prod(self.mesh.shape[axis] for axis in axes))
-                held.append(size // math.prod(self.mesh.shape[axis] for axis in axes if axis not in dropped))
-            shard, whole = math.prod(sharded), math.prod(held)
+            kept = P(*(tuple(axis for axis in ((entry,) if isinstance(entry, str) else entry or ())
+                             if axis not in dropped) or None for entry in spec))
+            held = NamedSharding(self.mesh, kept).shard_shape(leaf.shape)
             gathered.add(_extent(held))
             copy = at_path(reads, keys)
-            extra = whole - shard
+            extra = math.prod(held) - math.prod(NamedSharding(self.mesh, spec).shard_shape(leaf.shape))
             source = copy if isinstance(copy, jax.Array | jax.ShapeDtypeStruct) else leaf
             copied += extra * source.dtype.itemsize
             summed += extra * leaf.dtype.itemsize if trained and decoder.summed_reads(keys, leaf.ndim) else 0
