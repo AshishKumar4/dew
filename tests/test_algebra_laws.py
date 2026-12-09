@@ -240,10 +240,14 @@ def test_every_structure_of_the_forward_is_certified():
 def test_every_structure_of_the_backward_is_certified():
     """The backward (`attention_backward_algebra.backward_declaration`) at the scale of each head width,
     walked over keys or queries, hooked and dropping or not, at every dtype: four widths' three dtypes a map
-    task, a task's start paid once for twelve units."""
+    task, a task's start paid once for twelve units. At the tiles the mainloops that take its forms
+    (`derived_backward`, through `attention_program`'s sums) walk: the Pallas-Triton mainloop's extents along
+    its queries and its keys (`attention_triton.EXTENTS`), the plain-JAX mainloop's `BLOCK` among them; the
+    Mosaic backward issues its own sums (`attention_mosaic_dq`)."""
     def certify(walked, hooked, dropped, width, dtype):
         declaration, shapes = _backward(walked, hooked, dropped, dtype, width)
-        tiles = tuple((rows, keys, width) for rows, keys in itertools.product(ROWS, KEYS))
+        extents = attention_triton.EXTENTS
+        tiles = tuple((rows, keys, width) for rows, keys in itertools.product(extents, extents))
         _certify_every_structure(declaration, shapes, tiles)
 
     _certified_in_shards("the backward's structures", BACKWARD_CASES, 120, certify)
