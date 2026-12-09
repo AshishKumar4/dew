@@ -309,8 +309,9 @@ def test_a_preview_of_every_row_draws_through_its_evaluations_sampler():
     cache."""
     import logging
 
-    from jax.sharding import Mesh, NamedSharding, PartitionSpec
+    from jax.sharding import Mesh
 
+    from dew.distributed.batches import shard_batch, split_fields, with_host
     from dew.inputs import CharTable, Condition
     from dew.nn.backbones.dit import SimpleDiT
     from dew.objectives.diffusion.objective import VALIDATION_SAMPLES
@@ -322,12 +323,10 @@ def test_a_preview_of_every_row_draws_through_its_evaluations_sampler():
                                   inputs, guidance=None, beta=0.1, steps=3)
     variables = Trainer(objective, optax.sgd(1e-3), key=jax.random.key(95)).initial_state().variables
     mesh = Mesh(np.asarray(jax.devices()[:VALIDATION_SAMPLES]), ("data",))
-    rows = NamedSharding(mesh, PartitionSpec("data"))
     captions = ["red", "blue", "green", "gold"][:VALIDATION_SAMPLES]
-    # The tokens placed; the text they were read from is a host field the draw does not read.
-    tokens = {name: np.asarray(value) for name, value in inputs.tokenize(captions).items()}
-    batch = {name: jax.device_put(value, rows) for name, value in tokens.items()
-             if value.dtype.kind in "biuf"}
+    # The tokens placed across the devices, their text beside them on the host, as a run's batch holds them.
+    device, host = split_fields(inputs.tokenize(captions))
+    batch = with_host(shard_batch(mesh, device), host)
     step = Step(jnp.asarray(0), jax.random.key(96), None)
     stated: list[str] = []
 
