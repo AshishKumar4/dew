@@ -1847,25 +1847,34 @@ def _assert_launches(target: str, name: str, case, operands: int, launch: str):
     assert route_failures(cases, compile_mosaic_kernels(cases, target)) == []
 
 
-def _mx_projection():
-    """An MX MoE projection (`gemm.mxfp8_product`: 2048 deep, 768 wide, eight experts of whole 128-row
-    blocks) through the template named."""
+MX_BLOCKS = {"experts": (4, 12, 8, 4, 4, 8, 8, 16), "dense": (64,)}
+"""An MX projection's groups' 128-row blocks (`_mx_projection`): an MoE layer's eight experts, or a dense
+projection's one matrix over its 8192 rows."""
+
+
+def _mx_projection(blocks: tuple[int, ...]):
+    """An MX projection (`gemm.mxfp8_product`: 2048 deep, 768 wide, `blocks` of 128 rows a matrix) through
+    the template named."""
     from dew.nn.kernels import formats, gemm
 
     def product(rows, matrices):
         with generation.chosen(mxfp8="mosaic"):
             return gemm.mxfp8_product(formats.MxFp8.quantized(rows), formats.MxFp8.quantized(matrices),
-                                      jnp.asarray([4, 12, 8, 4, 4, 8, 8, 16]), out_dtype=jnp.bfloat16)
+                                      jnp.asarray(blocks), out_dtype=jnp.bfloat16)
 
     f32 = functools.partial(jax.ShapeDtypeStruct, dtype=jnp.float32)
-    return product, (f32((8192, 2048)), f32((8, 768, 2048)))
+    return product, (f32((128 * sum(blocks), 2048)), f32((len(blocks), 768, 2048)))
 
 
-def test_a_blackwells_mx_product_runs_the_template_named_for_it():
-    """An MX MoE projection, the template named, compiled for a compile-only B200: its program launches the
-    template's grouped product (`kernel_compile.Expected`, its route evidence), each 32 depths of its FP8
-    operands scaled in the block-scaled tensor cores' products (row 4519)."""
-    _assert_launches("sm100", "mx projection", _mx_projection, 2, "dew_gmm")
+@pytest.mark.parametrize("blocks", MX_BLOCKS)
+@pytest.mark.parametrize("target", ["sm100", "sm103"])
+def test_a_blackwells_mx_product_runs_the_template_named_for_it(target, blocks):
+    """An MX projection (`MX_BLOCKS`: an MoE layer's or a dense one's), the template named, compiled for a
+    compile-only B200 and B300: its program launches the template's grouped product
+    (`kernel_compile.Expected`, its route evidence), each 32 depths of its FP8 operands scaled in the
+    block-scaled tensor cores' products (row 4519)."""
+    _assert_launches(target, f"mx {blocks} projection",
+                     functools.partial(_mx_projection, MX_BLOCKS[blocks]), 2, "dew_gmm")
 
 
 def _nvfp4_block_projection():

@@ -40,7 +40,7 @@ import contextvars
 import dataclasses
 import functools
 import types
-from collections.abc import Callable, Hashable, Sequence
+from collections.abc import Callable, Hashable, Mapping, Sequence
 from typing import TYPE_CHECKING
 
 import jax
@@ -76,9 +76,12 @@ from dew.nn.kernels.formats import (
 from dew.nn.kernels.gemm_xla import XlaConfig, as_tuple, direct_dtype, xla_mainloop
 from dew.nn.kernels.grouped_cells import (
     BLOCKWISE_CELLS,
+    MX_CELLS,
+    NVFP4_BLOCK_CELLS,
     NVFP4_CELLS,
     NVFP4_DECODE_ROWS,
     Blockwise,
+    BlockScaled,
     PackedRows,
 )
 from dew.nn.kernels.templates import product as product_of
@@ -1234,11 +1237,12 @@ BLOCKWISE_ROW = 'ledger 4518'
 class ScaledCase:
     """A scaled product as its selector reads it (`BLOCKWISE_FP8`, `MXFP8`, `NVFP4_BLOCK_OP`): the tile the
     template's launch plans for it on the target (`mosaic_gpu.gmm`'s `step_scales` or `mx_scales`), None
-    where it plans none, and the blockwise product it is (None for another launch), its `cell` with the
-    device's generation (`selection.Celled`, `BLOCKWISE_CELLS`)."""
+    where it plans none, and the product it is (a blockwise one's receipts' operands, a block-scaled one's
+    extents; None for another launch), its `cell` with the device's generation (`selection.Celled`,
+    `BLOCKWISE_CELLS`, `MX_CELLS`)."""
 
     tile: tiling.Tiles | None
-    product: Blockwise | None = None
+    product: Blockwise | BlockScaled | None = None
     hook_handoff: bool = False
 
     @property
@@ -1458,24 +1462,21 @@ MXFP8_ROW = 'ledger 4519'
 """The MX product on Blackwell's block-scaled tensor cores (K51)."""
 
 
-def _block_scaled_op(choice: generation.Choice, product: str) -> selection.Op[ScaledCase]:
+def _block_scaled_op(choice: generation.Choice, product: str,
+                     cells: Mapping[tuple[str, BlockScaled], str]) -> selection.Op[ScaledCase]:
     """A block-scaled product's selector (`_block_scaled`): the template's products scaling each block in
-    the instruction where named (`generation.chosen(<choice>='mosaic')`) and planned, past the measured
-    requirement no receipt has met yet; else the decoded operands' product in XLA. `product` names the
-    format in its refusal."""
-    return selection.Op(choice, (
-        selection.Kernel('mosaic', (_WHOLE_HOOK,
-            selection.Requirement(
-                'planned', lambda case: case.tile is not None,
-                f"the template plans no block-scaled tile here: {product} on a family whose products take "
-                "block scales (tcgen05's), whole 128s of rows, columns and depth", MXFP8_ROW),
-            selection.Requirement(
-                'measured', lambda case: False, "no receipt yet has the block-scaled template beat the "
-                "decoded operands' product", MXFP8_ROW, kind='measured'))),
-        selection.Kernel('xla', (), generic=True)))
+    the instruction where planned and named (`generation.chosen(<choice>='mosaic')`) or a receipt timed it
+    faster at the product's cell (`cells`: `MX_CELLS`, `NVFP4_BLOCK_CELLS`); else the decoded operands'
+    product in XLA. `product` names the format in its refusal."""
+    template = selection.Kernel('mosaic', (_WHOLE_HOOK, selection.Requirement(
+        'planned', lambda case: case.tile is not None,
+        f"the template plans no block-scaled tile here: {product} on a family whose products take block "
+        "scales (tcgen05's), whole 128s of rows, columns and depth", MXFP8_ROW)))
+    return selection.Op(choice, (template, selection.Kernel('xla', (), generic=True)), lambda case: 'xla',
+                        declared={cell: (template, receipt) for cell, receipt in cells.items()})
 
 
-MXFP8 = _block_scaled_op(generation.Choice.MXFP8, "an MX product")
+MXFP8 = _block_scaled_op(generation.Choice.MXFP8, "an MX product", MX_CELLS)
 """An MX product's selector (`mxfp8_product`, `_block_scaled_op`)."""
 
 
@@ -1570,13 +1571,15 @@ def _block_scaled(lhs, matrices, group_blocks: jax.Array, op: selection.Op, inte
         return (out,) if epilogue is None else tuple(out)
 
     operands = (lhs.codes, lhs.scales, matrices.codes, matrices.scales, group_blocks, *tables, *sides)
-    if selection.select(op, _scaled_case(launch, tile, None, bound)).kernel != 'mosaic':
+    groups, width = matrices.codes.shape[-3:-1]
+    cell = BlockScaled(rows_count, lhs.codes.shape[-1], width, groups)
+    if selection.select(op, _scaled_case(launch, tile, cell, bound)).kernel != 'mosaic':
         return portable(*operands)
     assert tile is not None, "the selector names the template where it plans a tile"
     return xla_products.dispatched(mosaic, portable, interpret, *operands)
 
 
-NVFP4_BLOCK_OP = _block_scaled_op(generation.Choice.NVFP4_BLOCK, "an NVFP4 product")
+NVFP4_BLOCK_OP = _block_scaled_op(generation.Choice.NVFP4_BLOCK, "an NVFP4 product", NVFP4_BLOCK_CELLS)
 """An NVFP4 block product's selector (`nvfp4_block_product`, `_block_scaled_op`)."""
 
 
