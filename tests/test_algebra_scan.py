@@ -317,6 +317,23 @@ def test_a_plain_first_derivative_keeps_the_zero_of_a_direction_it_does_not_read
     np.testing.assert_array_equal(np.asarray(along), np.zeros(3, np.float32))
 
 
+@pytest.mark.parametrize(("coefficient", "scale", "value"), [(2.0**700, 2.0**400, 2.0**-400),
+                                                            (2.0**-700, 2.0**-400, 2.0**700)],
+                         ids=["past the largest", "beneath the least"])
+def test_a_ratios_power_of_two_scale_meets_its_coefficient_in_the_term(coefficient, scale, value):
+    """A float64 ratio `c s x` (`ratios.Ratio`), its units' scale `s` a power of two taken into its term's
+    coefficient (`windows._Factors.scale_power`) where `c s` alone passes float64's range (overflows, or
+    rounds to zero) and the term `c s x` is within it: the term, the scale's power of two summed beside the
+    coefficient's exponent, never their product formed apart."""
+    from dew.algebra import ratios, windows
+
+    form = ratios.Ratio(((coefficient, (("s",), ("v", 0))),), (), 0, reduced=False,
+                        units=windows.Units(scale=scale))
+    with jax.enable_x64(new_val=True):
+        made = ratios.ratio([jnp.full(1, value, jnp.float64)], form)
+    np.testing.assert_array_equal(np.asarray(made), np.full(1, coefficient * (scale * value), np.float64))
+
+
 def test_a_decayed_ratios_sum_over_an_axis_cancels_before_it_lands():
     """A decayed ratio `x y exp(e - r)` of no denominator summed across `y`'s axis (`ratios.Ratio`, a
     transpose's sum), `x` of zero and `y` of `[M, -M, 1]` (`M` float32's largest), differentiated in `x`
