@@ -40,7 +40,7 @@ from dew.data.dataset import Loader
 from dew.distributed.placement import Layout
 from dew.interop import Pretrained
 from dew.interop.pretrained import PretrainedFallback
-from dew.interop.torchax_fallback import TorchCausalLM, TransformersTierWarning
+from dew.interop.torchax_fallback import TransformersTierWarning
 from dew.nn.backbones.decoder_stack import Loop
 from dew.objectives.base import Step
 from dew.objectives.lm import LMObjective
