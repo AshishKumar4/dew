@@ -765,9 +765,10 @@ def test_walked_launches_keeps_below_reach_rows_folded_per_row():
                                                 residuals=res, out_dtype=jnp.float32, splits=sp,
                                                 interpret=True)
 
-            check_rows(run_mosaic(q_below, natural=False), run_mosaic(q_below, natural=True),
-                       run_mosaic(q_mixed, natural=False), run_mosaic(q_all_high, natural=False),
-                       split_output=splits > 1)
+            folded_mosaic = jax.jit(lambda q, run=run_mosaic: run(q, natural=False))
+            natural_mosaic = jax.jit(lambda q, run=run_mosaic: run(q, natural=True))
+            check_rows(folded_mosaic(q_below), natural_mosaic(q_below), folded_mosaic(q_mixed),
+                       folded_mosaic(q_all_high), split_output=splits > 1)
 
     with tuning.pinned({attention_triton.TritonForward: triton_tiles}):
         def run_triton(q, *, natural: bool):
@@ -775,8 +776,10 @@ def test_walked_launches_keeps_below_reach_rows_folded_per_row():
                                             residuals=template.Kept.OUTPUT, out_dtype=jnp.float32,
                                             interpret=True)
 
-        check_rows(run_triton(q_below, natural=False), run_triton(q_below, natural=True),
-                   run_triton(q_mixed, natural=False), run_triton(q_all_high, natural=False))
+        folded_triton = jax.jit(lambda q: run_triton(q, natural=False))
+        natural_triton = jax.jit(lambda q: run_triton(q, natural=True))
+        check_rows(folded_triton(q_below), natural_triton(q_below), folded_triton(q_mixed),
+                   folded_triton(q_all_high))
 
 
 

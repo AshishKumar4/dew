@@ -15,7 +15,7 @@ from jax.experimental import pallas as pl
 from jax.extend import core as jax_core
 
 from dew.nn import programs
-from dew.nn.kernels import tuning
+from dew.nn.kernels import generation, tuning
 from dew.nn.kernels.templates import (
     attention_algebra as algebra,
     attention_gradient as gradient,
@@ -446,14 +446,15 @@ def _dq_added(walk: _Backward, dq_ref, out_smem, place: tuple, index, q_first, d
 
 
 def _query_program(program: _Program, streams, k_ref, v_ref, spans, *, score: tuple = ((), ()), heads: int,
-                   kv_heads: int, queries: int, consumers: int) -> tuple:
+                   kv_heads: int, queries: int, consumers: int, grid: tuple[int, ...] = (),
+                   grid_names: tuple[str, ...] = ("heads",)) -> tuple:
     """A program over query tiles' place and key streams (the dQ launch's and dropout's first pass's): its
     batch row and query head, its key and value views (`_views_of`) and those of its score hook's parameters
     that ride them (`score`, their refs and kinds: `score_views`), their streams opened, its consumers'
     first query (`_Program.query_tile`, a tile each) and the key tiles any of them reads (`_Program.reach`,
     `_streamed`)."""
     block_q, family = program.tiles.block_q, program.family
-    row, head = family.program_index("batch"), family.program_index("heads")
+    row, head = batch_head(family, heads, grid, grid_names)
     pair = consumers * block_q
     refs, kinds = score
     views = _views_of(family, {"keys": k_ref, "values": v_ref}, row, lax.div(head, heads // kv_heads),
@@ -648,15 +649,56 @@ CUDA_GRID_Z_MAX = 65_535
 """Maximum extent of CUDA `gridDim.z`, where Mosaic GPU maps the leading axis of a 3D `grid`."""
 
 
+def kv_working_bytes(keys: int, width: int, value_width: int, k_dtype, v_dtype, *, group: int) -> int:
+    """Per-query-head K/V bytes streamed by a `q_tiles` launch (`group` query heads share one KV head)."""
+    return keys * (width * jnp.dtype(k_dtype).itemsize + value_width * jnp.dtype(v_dtype).itemsize) // group
+
+
+def k_working_bytes(queries: int, width: int, value_width: int, q_dtype, do_dtype, *, fused: bool) -> int:
+    """Per-(batch, head) bytes streamed by a `k_tiles` backward program (Q, dO, four fp32/i32 row stats,
+    and fp32 dQ when fused)."""
+    return queries * (width * jnp.dtype(q_dtype).itemsize + value_width * jnp.dtype(do_dtype).itemsize
+                      + 16 + (width * 4 if fused else 0))
+
+
+def _l2_head_group(total: int, max_heads: int, unit: int = 1) -> int:
+    """Largest divisor of `total` that is a multiple of `unit` and at most `max_heads` (`unit` if none)."""
+    limit = min(total, max_heads) // unit * unit
+    for group in range(limit, unit - 1, -unit):
+        if group > 0 and total % group == 0:
+            return group
+    return unit if unit > 1 and total % unit == 0 else 1
+
+
+def batch_head(family: mosaic.Family, heads: int, grid: tuple[int, ...],
+               grid_names: tuple[str, ...]) -> tuple:
+    """Program `(batch, head)` indices for a `launch_grid` launch, grouped along `groups`/`local_heads` or
+    ungrouped along `batch`/`heads`."""
+    if grid_names[0] != "groups":
+        return family.program_index("batch"), family.program_index("heads")
+    bh = family.program_index("groups") * grid[2] + family.program_index("local_heads")
+    return lax.div(bh, heads), lax.rem(bh, heads)
+
+
 def launch_grid(family: mosaic.Family, heads: int, batch: int, tiles: int, tile_name: str, *,
-                causal: bool) -> tuple[tuple[int, int, int], tuple[str, str, str]]:
+                causal: bool, working_bytes: int = 0, unit: int = 1
+                ) -> tuple[tuple[int, int, int], tuple[str, str, str]]:
     """3D grid and axis names for an attention launch: on causal GPU launches (`family.budgets_registers`
     and `causal`, matching `_Program.query_tile`'s longest-first reversal and `_persisted`'s tile-major
     order), place `heads` on the trailing axis (CUDA `gridDim.x`, fastest varying) and `tiles` on the
-    leading axis (`gridDim.z`, slowest) when `tiles` and `batch` fit `CUDA_GRID_Z_MAX`. Longest tiles run
-    in wave 0 and shortest in the tail wave, GQA heads sharing a KV head reuse L2 simultaneously, and fused
-    backward dQ atomics spread across heads. Non-causal and block-spans calls keep `tiles` fastest so one
-    head's Q/dO stays warm in L2."""
+    leading axis (`gridDim.z`, slowest) when `tiles` and `batch` fit `CUDA_GRID_Z_MAX` and the wave's
+    `working_bytes` fits `GpuTarget.l2_bytes`. When all `batch * heads` streams would overflow L2, tile
+    them into L2-fitting head groups `(groups, tiles, local_heads)` in multiples of `unit` (keeping GQA
+    siblings together when `unit = heads // kv_heads`, or `(heads, batch, tiles)` when `group_heads == 1`),
+    preserving longest-first causal order and atomic spread without L2 thrashing. Non-causal and
+    block-spans calls keep `tiles` fastest so one head's Q/dO stays warm in L2."""
     if causal and family.budgets_registers and tiles <= CUDA_GRID_Z_MAX and batch <= CUDA_GRID_Z_MAX:
+        l2 = generation.gpu_target().l2_bytes if working_bytes > 0 else None
+        total = batch * heads
+        if l2 is not None and total * working_bytes > l2:
+            group_heads = _l2_head_group(total, l2 // working_bytes, unit)
+            if group_heads > 1 and total // group_heads <= CUDA_GRID_Z_MAX:
+                return (total // group_heads, tiles, group_heads), ("groups", tile_name, "local_heads")
+            return (heads, batch, tiles), ("heads", "batch", tile_name)
         return (tiles, batch, heads), (tile_name, "batch", "heads")
     return (heads, batch, tiles), ("heads", "batch", tile_name)

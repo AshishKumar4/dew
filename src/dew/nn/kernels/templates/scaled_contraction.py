@@ -181,13 +181,15 @@ def _sum(arrays, form: Form, terms: tuple[Term, ...], out: str, dtype):
     special = ~jnp.isfinite(landed)
     high, low, exponent = _descending(parts)
     plain = jnp.where(special, landed, high + low), jnp.where(special, joined, exponent)
-    # A band past the first in a group of a term a band holds: the sum again a band tuple at a time.
+    # A band past the first in a summed group of a term a band holds: the sum again a band tuple at a time.
+    # Groups with no summed axis have statically zero offsets and need no band walk.
     wide = [functools.reduce(jnp.maximum, [jnp.max(-offset, initial=0) for _, _, offset, _ in parts])
-            >= _band(groups) for (_, groups), parts in zip(terms, held, strict=True) if _band(groups)]
+            >= _band(groups) for (_, groups), parts in zip(terms, held, strict=True)
+            if _band(groups) and any(letter not in out for letters, *_ in parts for letter in letters)]
     if not wide:
         return plain
     banded = jax.lax.cond(functools.reduce(jnp.logical_or, wide),
-                          lambda: _banded(terms, held, scales, contracted), lambda: plain)
+                          lambda: _banded(terms, held, scales, contracted, out), lambda: plain)
     return jnp.where(special, landed, banded[0]), jnp.where(special, joined, banded[1])
 
 
@@ -207,7 +209,8 @@ def _descending(parts: list) -> tuple[jax.Array, jax.Array, jax.Array]:
         for at in range(len(parts))])
 
 
-def _banded(terms: tuple[Term, ...], held: list, scales: list, contracted) -> tuple[jax.Array, jax.Array]:
+def _banded(terms: tuple[Term, ...], held: list, scales: list, contracted,
+            out: str) -> tuple[jax.Array, jax.Array]:
     """`_sum`'s terms contracted a band of each group at a time (`_band`: a finite value whose offset
     beneath its group's largest lies in `[-(i + 1) band, -i band)` in band `i`, raised `2^(i band)`), the
     band tuples its values occupy walked by a carry over their digits (no count of them formed), summed a
@@ -219,7 +222,7 @@ def _banded(terms: tuple[Term, ...], held: list, scales: list, contracted) -> tu
     sums that cancel survives them, and a sum rounds only within its tuple's contraction, as fp32's."""
     specs = []
     for (sign, groups), parts, scale in zip(terms, held, scales, strict=True):
-        width = _band(groups)
+        width = _band(groups) if any(letter not in out for letters, *_ in parts for letter in letters) else 0
         finite = [jnp.where(jnp.isfinite(significand), significand, 0) for _, significand, _, _ in parts]
         offsets = [offset for _, _, offset, _ in parts]
         specs.append((sign, parts, scale, width, finite, offsets,

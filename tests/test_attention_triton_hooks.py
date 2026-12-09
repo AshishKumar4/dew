@@ -19,11 +19,15 @@ once: every parameter kind's gradient beside the initial state's) in each other:
 its dtype's alone where the backward's own products are."""
 
 
-@pytest.mark.parametrize(("hooks", "dtype"), HOOKED_DTYPES,
-                         ids=[f"{name}-{DTYPE_IDS[attention_triton.DTYPES.index(dtype)]}"
-                              for name, dtype in HOOKED_DTYPES])
-def test_the_backward_is_on_par_under_every_score_hook(hooks, dtype):
+_HOOKED_BATCHES = [HOOKED_DTYPES[i:i + 5] for i in range(0, len(HOOKED_DTYPES), 5)]
+
+
+@pytest.mark.parametrize("batch", _HOOKED_BATCHES,
+                         ids=["+".join(f"{name}-{DTYPE_IDS[attention_triton.DTYPES.index(dtype)]}"
+                                       for name, dtype in batch) for batch in _HOOKED_BATCHES])
+def test_the_backward_is_on_par_under_every_score_hook(batch):
     """Each score hook over causal packed documents under a window: the gradients of its parameters and
     of the initial state too, in both default and accurate forms sharing one reference per draw."""
-    check_backward_each(CASES["causal-documents-window"], SCORE_HOOKS[hooks], dtype, [(PINNED[0], None)],
-                        forms=TEMPLATE_FORMS)
+    for hooks, dtype in batch:
+        check_backward_each(CASES["causal-documents-window"], SCORE_HOOKS[hooks], dtype, [(PINNED[0], None)],
+                            forms=TEMPLATE_FORMS)

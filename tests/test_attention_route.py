@@ -161,22 +161,32 @@ SINK_HEADS = (32, 8)
 """The query and key heads of a case with sinks: enough sink gradients a draw to resolve in few seeds."""
 
 
+_PLAIN_ROUTE_CASES = tuple(name for name in CASES if name not in SINK_SITES)
+ROUTE_CASE_BATCHES = [
+    ("plain-a", _PLAIN_ROUTE_CASES[:len(_PLAIN_ROUTE_CASES) // 2]),
+    ("plain-b", _PLAIN_ROUTE_CASES[len(_PLAIN_ROUTE_CASES) // 2:]),
+    *((name, (name,)) for name in SINK_SITES),
+]
+
+
 @pytest.mark.parametrize("dtype", DTYPES, ids=lambda dtype: jnp.dtype(dtype).name)
-@pytest.mark.parametrize("name", CASES)
-def test_a_named_template_route_is_on_par_with_the_reference_path_forward_and_backward(name, dtype):
+@pytest.mark.parametrize("names", [names for _, names in ROUTE_CASE_BATCHES],
+                         ids=[label for label, _ in ROUTE_CASE_BATCHES])
+def test_a_named_template_route_is_on_par_with_the_reference_path_forward_and_backward(names, dtype):
     """The route's output and its gradients of the query, key, value and sinks, on par with the reference
     path (`implementation='reference'`) measured from float64 over the site's draws (check 1), each entry
     sized by its float64 terms over the keys the case keeps (`_terms`): a query that keeps one key has a dQ
     of zero in float64, which the fast form's D, formed from the rounded output, leaves a rounding off (the
     default form claims exact zeros only of a row of no keys, docs/design/testing.md); a case with sinks at
     `SINK_HEADS` over its own seeds (`SINK_SITES`)."""
-    case = CASES[name]
-    queries, keys = geometry(case)
-    heads, kv_heads = SINK_HEADS if name in SINK_SITES else (HEADS, KV_HEADS)
-    seeds = SINK_SITES[name][jnp.dtype(dtype).name] if name in SINK_SITES else SEEDS
-    draw = drawing(queries, keys, dtype, sinks=bool(case.get("sinks")), heads=heads, kv_heads=kv_heads)
-    assert_as_exact(jax.jit(pulled("template", case)), jax.jit(pulled("reference", case)), draw,
-                    f"template route {case} {jnp.dtype(dtype).name}", seeds=seeds, terms=_terms(case))
+    for name in names:
+        case = CASES[name]
+        queries, keys = geometry(case)
+        heads, kv_heads = SINK_HEADS if name in SINK_SITES else (HEADS, KV_HEADS)
+        seeds = SINK_SITES[name][jnp.dtype(dtype).name] if name in SINK_SITES else SEEDS
+        draw = drawing(queries, keys, dtype, sinks=bool(case.get("sinks")), heads=heads, kv_heads=kv_heads)
+        assert_as_exact(jax.jit(pulled("template", case)), jax.jit(pulled("reference", case)), draw,
+                        f"template route {case} {jnp.dtype(dtype).name}", seeds=seeds, terms=_terms(case))
 
 
 MESH_CASES = {
@@ -320,8 +330,16 @@ LOWERED = {
 full, and a bias that varies by query (`[1, H, Q, K]` fp32) or none."""
 
 
-@pytest.mark.parametrize("name", LOWERED)
-def test_a_call_named_onto_the_template_lowers_for_a_gpu(name):
+_LOWERED_BY_GEN = [
+    ("sm90-fp32", "sm90", ("fp32-64-full", "fp32-128-causal")),
+    ("sm90-bias", "sm90", ("bias-sm90-causal",)),
+    ("sm80", "sm80", ("bias-sm80-full",)),
+]
+
+
+@pytest.mark.parametrize(("generation_name", "names"), [(gen, names) for _, gen, names in _LOWERED_BY_GEN],
+                         ids=[label for label, _, _ in _LOWERED_BY_GEN])
+def test_a_call_named_onto_the_template_lowers_for_a_gpu(generation_name, names):
     """A call named onto the template (`implementation="template"`) lowered for an H100 or an A100, in both
     forms (`fast`, `accurate`), inferred and differentiated: fp32 operands at widths 64 and 128, and bf16
     under a bias that varies by query, each pass a kernel of a GPU mainloop that takes it
@@ -334,26 +352,28 @@ def test_a_call_named_onto_the_template_lowers_for_a_gpu(name):
     from dew.nn.kernels.lowered import kernel_calls
     from dew.nn.numerics import Numerics
     from dew.telemetry.instrumentation import PALLAS
-    generation_name, dtype, width, causal, biased = LOWERED[name]
-    shape = jax.ShapeDtypeStruct((1, 512, 2, width), dtype)
-    bias = (jax.ShapeDtypeStruct((1, 2, 512, 512), jnp.float32),) if biased else ()
 
-    def attend(query, key, value, *bias):
-        return scaled_dot_product_attention(query, key, value, bias=bias[0] if bias else None, causal=causal,
-                                            implementation="template")
+    for name in names:
+        _, dtype, width, causal, biased = LOWERED[name]
+        shape = jax.ShapeDtypeStruct((1, 512, 2, width), dtype)
+        bias = (jax.ShapeDtypeStruct((1, 2, 512, 512), jnp.float32),) if biased else ()
 
-    def trained(query, key, value, *rest):
-        *bias, dout = rest
-        out, pull = jax.vjp(attend, query, key, value, *bias)
-        return out, pull(dout)
+        def attend(query, key, value, *bias, causal=causal):
+            return scaled_dot_product_attention(query, key, value, bias=bias[0] if bias else None,
+                                                causal=causal, implementation="template")
 
-    for form in ("fast", "accurate"):
-        with run_precision(Numerics(forms=form)):
-            for differentiated in (False, True):
-                operands = (shape, shape, shape, *bias, *((shape,) if differentiated else ()))
-                lowered = lowered_for(trained if differentiated else attend, operands, generation_name)
-                assert any(call.kind in PALLAS for call in kernel_calls(lowered)), (name, form,
-                                                                                    differentiated)
+        def trained(query, key, value, *rest, attend=attend):
+            *bias, dout = rest
+            out, pull = jax.vjp(attend, query, key, value, *bias)
+            return out, pull(dout)
+
+        for form in ("fast", "accurate"):
+            with run_precision(Numerics(forms=form)):
+                for differentiated in (False, True):
+                    operands = (shape, shape, shape, *bias, *((shape,) if differentiated else ()))
+                    lowered = lowered_for(trained if differentiated else attend, operands, generation_name)
+                    assert any(call.kind in PALLAS for call in kernel_calls(lowered)), (
+                        name, form, differentiated)
 
 
 def _documents(rows: int, queries: int) -> jax.Array:
@@ -1257,6 +1277,6 @@ def test_meanflow_step_differentiates_through_template_attention_jvp():
         )(variables["params"])
 
     assert_as_exact(
-        attending("template")(stepped), attending("xla")(stepped), draw,
+        attending("template")(jax.jit(stepped)), attending("xla")(jax.jit(stepped)), draw,
         "MeanFlow step on template", seeds=FEWEST_SEEDS,
         truth_fn=under_kernels(attention="xla", grouped_matmul="xla")(float64_replay(stepped, compiled=True)))

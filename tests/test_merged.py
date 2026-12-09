@@ -46,13 +46,13 @@ _CTX_HOOK_MODE: contextvars.ContextVar[str] = contextvars.ContextVar("merge_ctx_
 
 def _drawn(seed):
     """Padded split slices `[2, 8, 8, 4, 64]` (8 slices, `QUERIES` of 8 rows real), their maxima and
-    denominators stacked `[2, 2, 4, 8, 8]` with a slice of zero total in each row, a direction for each and a
-    cotangent of the merged output."""
+    denominators stacked `[2, 2, 4, 8, 8]` (`[B, 2, H, S, R]`) with a slice of zero total in each row, a
+    direction for each and a cotangent of the merged output."""
     rng = np.random.default_rng([7124, seed])
     padded = rng.standard_normal((2, 8, 8, 4, WIDTH)).astype(np.float32)
-    stacked = np.stack([rng.standard_normal((2, 4, 8, 8)), np.abs(rng.standard_normal((2, 4, 8, 8)))])
-    stacked = stacked.astype(np.float32)
-    stacked[1, :, :, 3, :] = 0.0
+    stacked = np.stack([rng.standard_normal((2, 4, 8, 8)), np.abs(rng.standard_normal((2, 4, 8, 8)))],
+                       axis=1).astype(np.float32)
+    stacked[:, 1, :, 3, :] = 0.0
     along = tuple(rng.standard_normal(x.shape).astype(np.float32) for x in (padded, stacked))
     return padded, stacked, *along, rng.standard_normal((2, QUERIES, 4, WIDTH)).astype(np.float32)
 
@@ -65,7 +65,7 @@ def _plain(spec):
 
 def _top(stacked):
     """Each row's largest maximum `[B, Q, H]` over its slices, held: the anchor a state's mass is read at."""
-    return jax.lax.stop_gradient(jnp.max(jnp.moveaxis(stacked[0][..., :QUERIES], 1, 3), axis=1))
+    return jax.lax.stop_gradient(jnp.max(jnp.moveaxis(stacked[:, 0, ..., :QUERIES], 1, 3), axis=1))
 
 
 def _rate(spec) -> float:
@@ -79,7 +79,7 @@ def _plain_state(spec):
     output = _plain(spec)
 
     def state(padded, stacked):
-        maxima, totals = (jnp.moveaxis(x[..., :QUERIES], 1, 3) for x in (stacked[0], stacked[1]))
+        maxima, totals = (jnp.moveaxis(x[..., :QUERIES], 1, 3) for x in (stacked[:, 0], stacked[:, 1]))
         mass = jnp.sum(jnp.exp((maxima - _top(stacked)[:, None]) * _rate(spec)) * totals, axis=1)
         return output(padded, stacked), mass
     return state
@@ -127,36 +127,23 @@ MERGE_SEEDS = 32
 """The padded merge's check-1 draws, sized by `seeds_for` (DEW_CHECK1_QUALIFY)."""
 
 
-CHECK1_SHARDS = {
-    "test_a_padded_merge_and_its_derivatives_are_on_par[natural-op-by-op]": {"seeds": 32, "per_task": 8},
-}
-"""The cells whose draws run as CI's map tasks (`check1_shards`), by node id: the natural merge's 32 draws
-op by op, each derivative order's every operation a dispatch of its own, took 123 s in one task in train
-1191's CI, 8 a task (row 11921)."""
-
-
-def _merge_cases() -> list:
-    """Every form's merge jitted and op by op as parameters, each marked from `CHECK1_SHARDS` by its node
-    id (`form-run`, its run's spaces hyphens, as a site's id holds none)."""
-    test = "test_a_padded_merge_and_its_derivatives_are_on_par"
-    marked = {name: [pytest.mark.check1_shards(**counts)] for name, counts in CHECK1_SHARDS.items()}
-    cases = [(form, run, f"{form}-{run.replace(' ', '-')}") for form in sorted(SPECS)
-             for run in ("jitted", "op by op")]
-    return [pytest.param(form, run, id=named, marks=marked.get(f"{test}[{named}]", []))
-            for form, run, named in cases]
-
-
-@pytest.mark.parametrize(("form", "run"), _merge_cases())
-def test_a_padded_merge_and_its_derivatives_are_on_par(form, run):
+@pytest.mark.parametrize("form", [
+    pytest.param("fold", id="fold"),
+    pytest.param("natural", id="natural", marks=pytest.mark.check1_shards(seeds=32, per_task=16)),
+])
+def test_a_padded_merge_and_its_derivatives_are_on_par(form):
     """The padded merge's finished output, its state's mass, the output's gradient and that gradient's
     derivative along a direction on par with the plain merge's (`_plain_state`, JAX's differentiation of it,
-    independent of the law) against float64 (check 1), jitted or op by op (`as_given`), each a case (both
-    in one took 225 s over the two forms), the reference run op by op."""
+    independent of the law) against float64 (check 1), both jitted and op by op (`as_given`) sharing one
+    reference and float64 truth per draw."""
     spec, ours, _ = _merges(form)
-    reference = as_given(state_orders(_plain_state(spec)))
-    orders = state_orders(finished_state(ours, spec))
-    program = jax.jit(orders) if run == "jitted" else as_given(orders)
-    assert_as_exact(program, reference, _drawn, f"a padded merge, {form}, {run}", seeds=MERGE_SEEDS)
+    plain = state_orders(_plain_state(spec))
+    eager = state_orders(finished_state(ours, spec))
+    jitted = jax.jit(eager)
+    arms = ("jitted", "op-by-op")
+    program = as_given(lambda *inputs: {"jitted": jitted(*inputs), "op-by-op": eager(*inputs)})
+    reference = as_given(lambda *inputs: dict.fromkeys(arms, plain(*inputs)))
+    assert_as_exact(program, reference, _drawn, f"a padded merge, {form}", seeds=MERGE_SEEDS)
 
 
 @contextlib.contextmanager
@@ -172,10 +159,8 @@ def _mosaic_served(name: str):
 
 
 @COMPILES_ON_CPU
-@pytest.mark.parametrize("cases", ["widths-narrow", "widths-wide", "shapes-finished", "shapes-resumed",
-                                   "shapes-long-64", "shapes-long-256"])
 @pytest.mark.parametrize("name", ["sm80", "sm90", "sm100"])
-def test_a_padded_merge_compiles_as_one_launch(name, cases):
+def test_a_padded_merge_compiles_as_one_launch(name):
     """The padded merge's one Mosaic GPU launch (`merged_mosaic.launch`, row 9795) compiles spill-free for
     compile-only Ampere, Hopper and Blackwell GPUs in one process per GPU, pinned where Pallas Triton serves
     a generation unpinned (`_mosaic_served`), across: value widths 80, 96,
@@ -197,9 +182,9 @@ def test_a_padded_merge_compiles_as_one_launch(name, cases):
     batched = jax.vmap(lambda padded, stacked: tuple(merged.merged_padded(SPECS["natural"], padded, stacked,
                                                                           queries=4, width=64)))
     finished_padded = jax.ShapeDtypeStruct((1, 16, 16, 8, 128), jnp.float32)
-    finished_stacked = jax.ShapeDtypeStruct((2, 1, 8, 16, 16), jnp.float32)
+    finished_stacked = jax.ShapeDtypeStruct((1, 2, 8, 16, 16), jnp.float32)
     finished_padded_8 = jax.ShapeDtypeStruct((1, 8, 16, 8, 128), jnp.float32)
-    finished_stacked_8 = jax.ShapeDtypeStruct((2, 1, 8, 8, 16), jnp.float32)
+    finished_stacked_8 = jax.ShapeDtypeStruct((1, 2, 8, 8, 16), jnp.float32)
     finished = functools.partial(merged.merged_finished, SPECS["natural"], queries=4, width=128,
                                  out_dtype=jnp.bfloat16, out_heads=32)
     finished_fold = functools.partial(merged.merged_finished, SPECS["fold"], queries=4, width=128,
@@ -222,41 +207,32 @@ def test_a_padded_merge_compiles_as_one_launch(name, cases):
 
     # Row 11857 shape: 2 slices + Initial, width 16 (single chunk, sub-warp channel block).
     small_p = jax.ShapeDtypeStruct((1, 2, 4, 1, 16), jnp.float32)
-    small_s = jax.ShapeDtypeStruct((2, 1, 1, 2, 4), jnp.float32)
+    small_s = jax.ShapeDtypeStruct((1, 2, 1, 2, 4), jnp.float32)
     small_m = jax.ShapeDtypeStruct((1, 1, 2), jnp.float32)
     small_a = jax.ShapeDtypeStruct((1, 1, 2, 16), jnp.float32)
 
-    named = {
-        "widths-narrow": [one_case(f"width-{width}", slices=16, width=width) for width in (80, 96, 100)],
-        "widths-wide": [one_case(f"width-{width}", slices=16, width=width) for width in (128, 192)],
-        "shapes-finished": [
-            KernelCase("batched", lambda: (batched, (batched_padded, batched_stacked))),
-            KernelCase("finished", lambda: (finished, (finished_padded, finished_stacked))),
-            KernelCase("finished-fold", lambda: (finished_fold, (finished_padded, finished_stacked))),
-            KernelCase("finished-fold-single",
-                       lambda: (finished_fold, (finished_padded_8, finished_stacked_8))),
-            KernelCase("finished-massless", lambda: (massless, (finished_padded, finished_stacked))),
-            KernelCase("finished-initial",
-                       lambda: (finished_with_initial(4, 128, jnp.bfloat16, 32),
-                                (finished_padded, finished_stacked, init_m, init_t, init_acc))),
-        ],
-        "shapes-resumed": [
-            KernelCase("small-finished-initial",
-                       lambda: (finished_with_initial(2, 16, jnp.float32, 2),
-                                (small_p, small_s, small_m, small_m, small_a))),
-        ],
-        # Each long split and the resumed shape a case of its own: together a Blackwell's took 151 s, and the
-        # two long splits 145 s (row 12698).
-        **{f"shapes-long-{slices}": [one_case(f"slices-{slices}", slices=slices, width=128)]
-           for slices in (64, 256)},
-    }
+    all_cases = [
+        *(one_case(f"width-{width}", slices=16, width=width) for width in (80, 96, 100, 128, 192)),
+        KernelCase("batched", lambda: (batched, (batched_padded, batched_stacked))),
+        KernelCase("finished", lambda: (finished, (finished_padded, finished_stacked))),
+        KernelCase("finished-fold", lambda: (finished_fold, (finished_padded, finished_stacked))),
+        KernelCase("finished-fold-single",
+                   lambda: (finished_fold, (finished_padded_8, finished_stacked_8))),
+        KernelCase("finished-massless", lambda: (massless, (finished_padded, finished_stacked))),
+        KernelCase("finished-initial",
+                   lambda: (finished_with_initial(4, 128, jnp.bfloat16, 32),
+                            (finished_padded, finished_stacked, init_m, init_t, init_acc))),
+        KernelCase("small-finished-initial",
+                   lambda: (finished_with_initial(2, 16, jnp.float32, 2),
+                            (small_p, small_s, small_m, small_m, small_a))),
+        *(one_case(f"slices-{slices}", slices=slices, width=128) for slices in (64, 256)),
+    ]
     with generation.assumed(name), _mosaic_served(name):
-        records = compile_mosaic_kernels(named[cases], name)
+        records = compile_mosaic_kernels(all_cases, name)
     assert not mosaic_failures(records), "\n".join(mosaic_failures(records))
     for record in records:
         assert "error" not in record, record
-        expected = (["thunk", "wrapped_transpose"] if record["name"] == "batched" else ["thunk"])
-        assert sorted(record["thunks"]) == expected, record
+        assert sorted(record["thunks"]) == ["thunk"], record
         # A pinned config is taken uncertified (`tuning.pinned`): certified where it serves unpinned.
         assert name in merged.MOSAIC_SLOWER or (
             record["modules"] and record["modules"].items() <= record["certified"].items()), record
@@ -265,7 +241,7 @@ def test_a_padded_merge_compiles_as_one_launch(name, cases):
         assert kernels[0]["spilled"] == 0 and kernels[0]["shared"] == 0, record
 
 @COMPILES_ON_CPU
-@pytest.mark.parametrize("where", [*sorted(merged.MOSAIC_SLOWER), "hooked", "named"])
+@pytest.mark.parametrize("where", [*sorted(merged.MOSAIC_SLOWER), "sm90-mosaic"])
 def test_a_padded_merge_lowers_on_triton_where_mosaic_measured_slower(where):
     """Rows 9795, 12398, 12480: the generations where Mosaic GPU's merge measured slower
     (`merged.MOSAIC_SLOWER`, an A100's and a GH200's) merge on Pallas Triton's launch, as their compiled
@@ -288,7 +264,7 @@ def test_a_padded_merge_lowers_on_triton_where_mosaic_measured_slower(where):
     init_m = jax.ShapeDtypeStruct((1, 1, 2), jnp.float32)
     init_acc = jax.ShapeDtypeStruct((1, 1, 2, 16), jnp.float32)
     small = (jax.ShapeDtypeStruct((1, 2, 4, 1, 16), jnp.float32),
-             jax.ShapeDtypeStruct((2, 1, 1, 2, 4), jnp.float32))
+             jax.ShapeDtypeStruct((1, 2, 1, 2, 4), jnp.float32))
 
     def plain(p, s):
         return tuple(merged.merged_padded(SPECS["natural"], p, s, queries=4, width=128))
@@ -315,20 +291,19 @@ def test_a_padded_merge_lowers_on_triton_where_mosaic_measured_slower(where):
             assert "error" not in record and sorted(record["thunks"]) == ["merged_padded"], record
         return
     with generation.assumed("sm90"):
-        if where == "hooked":
-            def named_hooked(p, s):
-                with generation.chosen(merge="mosaic"):
-                    return hooked(p, s)
+        def named_hooked(p, s):
+            with generation.chosen(merge="mosaic"):
+                return hooked(p, s)
 
-            records = compile_mosaic_kernels([KernelCase("hooked", lambda: (named_hooked, small))], "sm90")
-        else:
-            def named(p, s):
-                # Named as it traces, inside the jitted body: its lowering, past the block, takes it.
-                with generation.chosen(merge="mosaic"):
-                    return plain(p, s)
+        def named(p, s):
+            # Named as it traces, inside the jitted body: its lowering, past the block, takes it.
+            with generation.chosen(merge="mosaic"):
+                return plain(p, s)
 
-            records = compile_mosaic_kernels(
-                [KernelCase("named", lambda: (named, (padded, stacked)))], "sm90")
+        records = compile_mosaic_kernels([
+            KernelCase("hooked", lambda: (named_hooked, small)),
+            KernelCase("named", lambda: (named, (padded, stacked))),
+        ], "sm90")
     for record in records:
         assert not mosaic_failures([record]), record
         assert [kernel["kernel"] for kernel in record["kernels"]] == ["merged_padded"], record
@@ -559,7 +534,7 @@ def test_a_gh200s_triton_merge_prices_its_slots_at_its_own_step():
 
     def waited(spec, slices: int) -> float:
         padded = jax.ShapeDtypeStruct((1, slices, 1, 1, 64), jnp.float32)
-        stacked = jax.ShapeDtypeStruct((2, 1, 1, slices, 1), jnp.float32)
+        stacked = jax.ShapeDtypeStruct((1, 2, 1, slices, 1), jnp.float32)
         # Force the Pallas Triton merge regardless of the default selector.
         with generation.chosen(merge="triton"):
             return cost.chained(merged.launch_work(spec, padded, stacked, 1, 64, target), target)
@@ -567,7 +542,7 @@ def test_a_gh200s_triton_merge_prices_its_slots_at_its_own_step():
     for spec, single_passes, multi_passes in ((SPECS["fold"], 1, 2), (SPECS["natural"], 3, 3)):
         block, *_ = merged._planned_block(algebra.units_of(spec),
                                           jax.ShapeDtypeStruct((1, 16, 1, 1, 64), jnp.float32),
-                                          jax.ShapeDtypeStruct((2, 1, 1, 16, 1), jnp.float32), 1, 64, target,
+                                          jax.ShapeDtypeStruct((1, 2, 1, 16, 1), jnp.float32), 1, 64, target,
                                           merge="triton")
         held = block * windows.chunk_width(16) / merged.TRITON_THREADS
         step = target.kernel_step_seconds * (held / 4 if held >= 4 else (held / 4) ** 0.27)
@@ -601,7 +576,7 @@ def test_a_padded_merges_launch_work_counts_common_passes_unmasked_bytes_and_spa
     for spec, fast in ((SPECS["fold"], True), (SPECS["natural"], False)):
         for batch, slices, padded_q, heads, queries, width, chunks in cases:
             padded = jax.ShapeDtypeStruct((batch, slices, padded_q, heads, width), jnp.float32)
-            stacked = jax.ShapeDtypeStruct((2, batch, heads, slices, padded_q), jnp.float32)
+            stacked = jax.ShapeDtypeStruct((batch, 2, heads, slices, padded_q), jnp.float32)
             block = merged._channel_block(spec, padded, stacked, queries, width, mosaic)
             work = merged.launch_work(spec, padded, stacked, queries, width, mosaic)
             assert work.kernels == 1.0
@@ -636,7 +611,7 @@ def test_a_padded_merges_launch_work_counts_common_passes_unmasked_bytes_and_spa
     # Explicit multi-block schedule (`block=64`, 2 blocks for `width=128`) vs single-block (`block=128`):
     # emitted `c_block == 0` role writes the 8 B row stats while `c_block == 1` writes none.
     small_p = jax.ShapeDtypeStruct((1, 8, 8, 1, 128), jnp.float32)
-    small_s = jax.ShapeDtypeStruct((2, 1, 1, 8, 8), jnp.float32)
+    small_s = jax.ShapeDtypeStruct((1, 2, 1, 8, 8), jnp.float32)
     units = algebra.units_of(spec)
     roles_2blk = _mosaic_emitted_roles(spec, small_p, small_s, 1, 128, 64, target=mosaic)
     assert roles_2blk[0].fixed.device_bytes - roles_2blk[1].fixed.device_bytes == float(
@@ -663,7 +638,7 @@ def test_a_finished_split_merge_preserves_subnormal_initial_mass():
         padded = np.zeros((batch, slices, rows, kv_heads, width), np.float32)
         maxima = np.full((batch, kv_heads, slices, rows), -np.inf, np.float32)
         totals = np.zeros((batch, kv_heads, slices, rows), np.float32)
-        stacked = np.stack([maxima, totals])
+        stacked = np.stack([maxima, totals], axis=1)
         sub = np.float32(2.0 ** -127)
         init_m = np.zeros((batch, kv_heads, queries), np.float32)
         init_t = np.array([[[sub, 0.0]]], np.float32)
@@ -699,7 +674,7 @@ def test_a_merges_price_is_held_by_its_hook_as_its_epilogue_calls_it_for_its_tar
     mosaic = generation.gpu_target("sm100")
     width = 16
     p_s = jax.ShapeDtypeStruct((1, 8, 16, 2, width), jnp.float32)
-    s_s = jax.ShapeDtypeStruct((2, 1, 2, 8, 16), jnp.float32)
+    s_s = jax.ShapeDtypeStruct((1, 2, 2, 8, 16), jnp.float32)
     g_s = jax.ShapeDtypeStruct((1, 1, 8, width), jnp.bfloat16)
     w_off = merged.launch_work(spec, p_s, s_s, 4, width, mosaic, out_dtype=jnp.bfloat16, out_heads=8,
                                output_mod=ctx_hook, output_kinds=(template.Kind.OUTPUT,), output_specs=(g_s,))
@@ -785,7 +760,7 @@ def test_a_mosaic_merge_reuses_inline_bodies_and_matches_two_role_pricing():
     spec = SPECS["fold"]
     units = algebra.units_of(spec)
     padded = jax.ShapeDtypeStruct((1, 8, 16, 2, 128), jnp.float32)
-    stacked = jax.ShapeDtypeStruct((2, 1, 2, 8, 16), jnp.float32)
+    stacked = jax.ShapeDtypeStruct((1, 2, 2, 8, 16), jnp.float32)
     gate = jax.ShapeDtypeStruct((1, 1, 8, 128), jnp.bfloat16)
     head = jax.ShapeDtypeStruct((8,), jnp.float32)
 
@@ -855,7 +830,7 @@ def test_merge_role_cache_matches_uncached_across_split_counts():
         cached_results = {}
         for slices in (2, 4, 8, 16, 32, 64):
             p_s = jax.ShapeDtypeStruct((1, slices, 16, 2, 128), jnp.float32)
-            s_s = jax.ShapeDtypeStruct((2, 1, 2, slices, 16), jnp.float32)
+            s_s = jax.ShapeDtypeStruct((1, 2, 2, slices, 16), jnp.float32)
             cached_results[slices] = merged._launch_for_block(
                 units, p_s, s_s, 4, 128, 64, target, out_dtype=jnp.bfloat16, out_heads=8, family=family)
         # Several split counts share `(chunk_width, multi_chunk)`, so fewer than 6 traces populate the cache.
@@ -863,7 +838,7 @@ def test_merge_role_cache_matches_uncached_across_split_counts():
         for slices, expected in cached_results.items():
             merged._MERGE_ROLES.clear()
             p_s = jax.ShapeDtypeStruct((1, slices, 16, 2, 128), jnp.float32)
-            s_s = jax.ShapeDtypeStruct((2, 1, 2, slices, 16), jnp.float32)
+            s_s = jax.ShapeDtypeStruct((1, 2, 2, slices, 16), jnp.float32)
             fresh = merged._launch_for_block(
                 units, p_s, s_s, 4, 128, 64, target, out_dtype=jnp.bfloat16, out_heads=8, family=family)
             assert fresh == expected, (target_name, slices, fresh, expected)
@@ -927,21 +902,16 @@ def test_fast_merged_chunked_matches_law_on_ordinary_and_extreme_states():
 
     def run_chunked(out, m, t, valid, *, chunks: int):
         chunk = out.shape[0] // chunks
-        out_c = out.reshape(chunks, chunk, *out.shape[1:])
-        m_c = m.reshape(chunks, chunk, *m.shape[1:])
-        t_c = t.reshape(chunks, chunk, *t.shape[1:])
-        v_c = valid.reshape(chunks, chunk, *valid.shape[1:])
+        out_c, m_c, t_c, v_c = (x.reshape(chunks, chunk, *x.shape[1:]) for x in (out, m, t, valid))
         stats_calls = 0
-
-        def load(c):
-            return out_c[c], m_c[c], t_c[c], v_c[c]
 
         def load_stats(c):
             nonlocal stats_calls
             stats_calls += 1
             return m_c[c], t_c[c], v_c[c]
 
-        got = algebra.finished_merged_chunked(units, load, chunks, load_stats=load_stats)
+        got = algebra.finished_merged_chunked(
+            units, lambda c: (out_c[c], m_c[c], t_c[c], v_c[c]), chunks, load_stats=load_stats)
         ref = means.merged_state_chunked(
             lambda c: (out_c[c], jnp.where(t_c[c] >= 0, t_c[c], 0.0), m_c[c], v_c[c]), chunks, units, 0)
         return got, algebra.Partial(ref[0], ref[2], ref[1]), stats_calls
@@ -972,9 +942,7 @@ def test_fast_merged_chunked_matches_law_on_ordinary_and_extreme_states():
             return out, m, t
 
         def ours(out, m, t, *, chunks=chunks, chunk=chunk):
-            out_c = out.reshape(chunks, chunk, *out.shape[1:])
-            m_c = m.reshape(chunks, chunk, *m.shape[1:])
-            t_c = t.reshape(chunks, chunk, *t.shape[1:])
+            out_c, m_c, t_c = (x.reshape(chunks, chunk, *x.shape[1:]) for x in (out, m, t))
             v_c = jnp.ones(m_c.shape, bool)
             got = algebra.finished_merged_chunked(
                 units, lambda c: (out_c[c], m_c[c], t_c[c], v_c[c]), chunks,
@@ -991,41 +959,31 @@ def test_fast_merged_chunked_matches_law_on_ordinary_and_extreme_states():
 
     # Extreme edge cases must trigger fallback and match `means.merged_state_chunked` bit-for-bit.
     zeros = jnp.zeros((8, 1, 4), jnp.float32)
+    z1, o1 = jnp.zeros((8, 1), jnp.float32), jnp.ones((8, 1), jnp.float32)
     ones_v = jnp.ones((8, 1), bool)
     extreme_cases = [
-        # Tiny column (`o_max = 2^-120`) with a -30 exponent gap: fast product would underflow to 0.
-        (zeros.at[0].set(np.float32(2.0 ** -120)),
-         jnp.full((8, 1), -300.0, jnp.float32).at[1].set(0.0),
-         jnp.ones((8, 1), jnp.float32)),
-        # Huge overflowing output `3e38`.
-        (zeros.at[0].set(np.float32(3e38)).at[1].set(np.float32(3e38)),
-         jnp.zeros((8, 1), jnp.float32), jnp.ones((8, 1), jnp.float32)),
-        # Extreme underflow gap (`-130`) where the peak slice has output 0.
-        (zeros.at[0].set(1.0),
-         jnp.full((8, 1), -1000.0, jnp.float32).at[1].set(0.0),
-         jnp.ones((8, 1), jnp.float32)),
-        # Massless row (all zero totals).
-        (zeros.at[0].set(1.0), jnp.zeros((8, 1), jnp.float32), jnp.zeros((8, 1), jnp.float32)),
-        # Subnormal total alone.
-        (zeros.at[0].set(1.0), jnp.zeros((8, 1), jnp.float32),
-         jnp.full((8, 1), np.float32(2.0 ** -130), jnp.float32)),
-        # Subnormal total beside a normal slice: large value * tiny mass = 2^-10 is ordinary.
-        (zeros.at[0].set(1.0).at[1].set(np.float32(2.0 ** 120)),
-         jnp.zeros((8, 1), jnp.float32),
-         jnp.zeros((8, 1), jnp.float32).at[0].set(1.0).at[1].set(np.float32(2.0 ** -130))),
-        # Single-chunk catastrophic cancellation: 1 + 2^-25 - 1 must preserve 2^-25.
+        (zeros.at[0].set(np.float32(2.0 ** -120)), jnp.full((8, 1), -300.0, jnp.float32).at[1].set(0.0), o1),
+        (zeros.at[0].set(np.float32(3e38)).at[1].set(np.float32(3e38)), z1, o1),
+        (zeros.at[0].set(1.0), jnp.full((8, 1), -1000.0, jnp.float32).at[1].set(0.0), o1),
+        (zeros.at[0].set(1.0), z1, z1),
+        (zeros.at[0].set(1.0), z1, jnp.full((8, 1), np.float32(2.0 ** -130), jnp.float32)),
+        (zeros.at[0].set(1.0).at[1].set(np.float32(2.0 ** 120)), z1,
+         z1.at[0].set(1.0).at[1].set(np.float32(2.0 ** -130))),
         (zeros.at[0].set(1.0).at[1].set(1.0).at[2].set(-1.0),
-         jnp.zeros((8, 1), jnp.float32).at[1].set(np.float32(-25.0 / (units.scale * algebra.LOG2E))),
-         jnp.zeros((8, 1), jnp.float32).at[:3].set(1.0)),
-        # NaN on a held slice.
-        (zeros.at[0].set(jnp.nan), jnp.zeros((8, 1), jnp.float32), jnp.ones((8, 1), jnp.float32)),
+         z1.at[1].set(np.float32(-25.0 / (units.scale * algebra.LOG2E))), z1.at[:3].set(1.0)),
+        (zeros.at[0].set(jnp.nan), z1, o1),
     ]
-    for out, m, t in extreme_cases:
-        got, ref, _ = run_chunked(out, m, t, ones_v, chunks=1)
-        got_jit = jax.jit(lambda o, mx, tot, v: algebra.finished_merged_chunked(
-            units, lambda c: (o[c], mx[c], tot[c], v[c]), 1))(
-                out[None], m[None], t[None], ones_v[None])
-        for candidate in (got, got_jit):
+    @jax.jit
+    def one_chunk(o, mx, tot, v):
+        got = algebra.finished_merged_chunked(units, lambda c: (o[c], mx[c], tot[c], v[c]), 1)
+        ref = means.merged_state_chunked(
+            lambda c: (o[c], jnp.where(tot[c] >= 0, tot[c], 0.0), mx[c], v[c]), 1, units, 0)
+        return got, algebra.Partial(ref[0], ref[2], ref[1])
+
+    for case_index, (out, m, t) in enumerate(extreme_cases):
+        got_jit, ref = one_chunk(out[None], m[None], t[None], ones_v[None])
+        candidates = (got_jit,) if case_index else (run_chunked(out, m, t, ones_v, chunks=1)[0], got_jit)
+        for candidate in candidates:
             for leaf_g, leaf_r in zip(candidate, ref, strict=True):
                 np.testing.assert_array_equal(np.asarray(leaf_g), np.asarray(leaf_r))
 

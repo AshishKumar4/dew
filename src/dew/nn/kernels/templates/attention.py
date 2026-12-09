@@ -1502,10 +1502,11 @@ def reference(query: jax.Array, key: jax.Array, value: jax.Array, spans: KeySpan
             jnp.where(total[..., None] > 0, acc / jnp.where(total > 0, total, 1)[..., None], 0), acc)
     elif drop is None:
         acc = acc0 * carried[..., None] + valued(p)
-        normalized = jnp.where(total[..., None] > 0, acc / jnp.where(total > 0, total, 1)[..., None], 0)
         if hooks.initial is None or hooks.initial.valueless:
-            normalized = held_mean(acc, total, rounded_to, functools.partial(
-                _scaled_mean, logits, value, m0, total0, acc0, rounded_to))
+            initial = () if hooks.initial is None else (m0, total0, acc0)
+            normalized = held_mean(jnp.dtype(rounded_to).name, acc, total, logits, value, *initial)
+        else:
+            normalized = jnp.where(total[..., None] > 0, acc / jnp.where(total > 0, total, 1)[..., None], 0)
         stored = query.dtype if out_dtype is None else out_dtype
         if hooks.output.fn is None and jnp.dtype(stored).itemsize == 2:
             # Rounded to odd for its narrowing, as the kernels' quotients outside a register epilogue are.
@@ -1560,59 +1561,69 @@ def saturated(x: jax.Array, finite_operands: jax.Array, dtype=None) -> jax.Array
     return jnp.where(past, jnp.where(x > 0, largest, -largest).astype(x.dtype), x)
 
 
-def held_mean(acc: jax.Array, total: jax.Array, dtype, law) -> jax.Array:
-    """The reference's mean `acc / total` (zero where `total` is) saturated (`saturated`): its value, and its
-    derivative at every order `law`'s (`_scaled_mean`), one quotient formed apart from its binades
-    (`scaled_contraction`) whose every order is that quotient again: its sums and total at any magnitude, and
-    any tangent's, take no `total^-2` and no sum past the format (a value of 2^62 over a mass of 2^62 moved by
-    2^100: -2^38, where the quotient's own derivative formed -inf)."""
-    finite = jnp.abs(jax.lax.stop_gradient(acc)) < jnp.inf
-    held = jax.lax.stop_gradient(total)[..., None]
+def _held_mean_value(dtype_name: str, acc: jax.Array, total: jax.Array,
+                     *_ignored: jax.Array) -> jax.Array:
+    """`acc / total` (zero where `total` is) saturated at `dtype_name`'s largest magnitude (`saturated`)."""
+    finite = jnp.abs(acc) < jnp.inf
+    held = total[..., None]
     seen = held > 0
-    out = jnp.where(seen, jax.lax.stop_gradient(acc) / jnp.where(seen, held, 1), 0)
-    return saturated(out, finite, dtype) + derivative_of(law())
+    out = jnp.where(seen, acc / jnp.where(seen, held, 1), 0)
+    return saturated(out, finite, jnp.dtype(dtype_name))
 
 
-def _scaled_mean(logits: jax.Array, value: jax.Array, m0: jax.Array, total0: jax.Array,
-                 acc0: jax.Array, rounded_to=None) -> jax.Array:
-    """The mean of the values `[B, K, Hk, Dv]` at the logits `[B, H, Q, K]` beside a state (its maximum `m0`
-    and mass `total0`, `[B, H, Q]`, and its sums `acc0`, `[B, H, Q, Dv]`, a valueless state's zero), `[B, H,
-    Q, Dv]`, as the reference forms it (`valued`): each key's mass at the row's maximum, held out of the graph
-    (`m`'s, any shift's derivative cancels), weighing the values narrowed to their dtype, the narrowing a
-    stop-gradient operand of its own. Unlike a convex mean of finished states, the numerator includes
-    signed values and raw carried sums. Only the weights' pull through those values rounds at their dtype
-    (`Form.narrowed`); the pull through the mass does not. Keep the value contraction factored across
-    keys and channels in its transpose: broadcasting one ratio domain over both would form [B,H,Q,K,D].
-    An unrounded pull's terms cancel before landing even if each would overflow on its own."""
+def _scaled_mean(dtype_name: str, _acc: jax.Array, _total: jax.Array, logits: jax.Array,
+                 value: jax.Array, *initial: jax.Array) -> jax.Array:
+    """The mean of the values `[B, K, Hk, Dv]` at the logits `[B, H, Q, K]` beside an optional initial state
+    `(m0, total0, acc0)`, `[B, H, Q, Dv]`, as the reference forms it (`valued`): each key's mass at the row's
+    maximum, held out of the graph, weighing the values narrowed to `dtype_name` (omitted when `dtype_name`
+    already matches the accumulation dtype, and initial-state terms omitted when no initial state is given).
+    Keep the value contraction factored across keys and channels in its transpose: broadcasting one ratio
+    domain over both would form `[B, H, Q, K, D]`. Nonfinite means are masked out so derivatives at infinite
+    or NaN values stay zero while `_held_mean_value` preserves the nonfinite primal."""
     batch, heads, queries, keys = logits.shape
     kv_heads, width = value.shape[2], value.shape[3]
     wide = at_least_fp32(value.dtype)
     grouped = (batch, kv_heads, heads // kv_heads, queries)
-    reached = jnp.maximum(m0, jnp.max(logits, axis=-1, initial=-jnp.inf))
+    m0, total0, acc0 = initial if initial else (None, None, None)
+    max_logits = jnp.max(logits, axis=-1, initial=-jnp.inf)
+    reached = max_logits if m0 is None else jnp.maximum(m0, max_logits)
     shift = jax.lax.stop_gradient(jnp.where(jnp.isfinite(reached), reached, 0))
+    carried = None if m0 is None else jnp.where(jnp.isfinite(m0), jnp.exp(m0 - shift), 0)
     masses = jnp.where(jnp.isfinite(logits), jnp.exp(logits - shift[..., None]), 0)
-    # The masses rounded where the values' own dtype rounds them (`rounded_to`: values a caller widened
-    # weigh at their own, `reference`), their cotangents wide.
-    rounded_to = value.dtype if rounded_to is None else rounded_to
-    narrowing = jax.lax.stop_gradient(masses.astype(rounded_to).astype(masses.dtype) - masses)
-    carried = jnp.where(jnp.isfinite(m0), jnp.exp(m0 - shift), 0)
-    seen = jax.lax.stop_gradient(jnp.sum(masses, axis=-1) + total0 * carried) > 0
-    form = scaled_contraction.Form(
-        ("bhgqk", "bhgqk", "bkhd", "bhgqd", "bhgq", "bhgq"),
-        ((1, (((0, 1),), ((2, 1),))), (1, (((1, 1),), ((2, 1),))), (1, (((3, 1), (4, 1)),))), "bhgqd",
-        divisor=((1, (((0, 1),),)), (1, (((4, 1), (5, 1)),))), divided="bhgq",
-        narrowed=((0, 0, jnp.dtype(value.dtype).name),) if jnp.dtype(value.dtype) != jnp.dtype(wide) else ())
-    mean = scaled_contraction.contract(
-        form, masses.reshape(*grouped, keys), narrowing.reshape(*grouped, keys), value.astype(wide),
-        acc0.reshape(*grouped, width), carried.reshape(grouped), total0.reshape(grouped))
-    return jnp.where(seen[..., None], mean.reshape(batch, heads, queries, width), 0)
+    target_dtype = jnp.dtype(dtype_name)
+    seen_mass = jnp.sum(masses, axis=-1) + (0 if total0 is None or carried is None else total0 * carried)
+    seen = jax.lax.stop_gradient(seen_mass) > 0
+    subscripts: list[str] = ["bhgqk", "bkhd"]
+    operands: list[jax.Array] = [masses.reshape(*grouped, keys), value.astype(wide)]
+    terms: list[scaled_contraction.Term] = [(1, (((0, 1),), ((1, 1),)))]
+    divisor: list[scaled_contraction.Term] = [(1, (((0, 1),),))]
+    if target_dtype != masses.dtype:
+        narrowing = jax.lax.stop_gradient(masses.astype(target_dtype).astype(masses.dtype) - masses)
+        operands.append(narrowing.reshape(*grouped, keys))
+        subscripts.append("bhgqk")
+        terms.append((1, (((len(operands) - 1, 1),), ((1, 1),))))
+    if acc0 is not None and carried is not None and total0 is not None:
+        initial_at = len(operands)
+        operands.extend((acc0.reshape(*grouped, width), carried.reshape(grouped), total0.reshape(grouped)))
+        subscripts.extend(("bhgqd", "bhgq", "bhgq"))
+        terms.append((1, (((initial_at, 1), (initial_at + 1, 1)),)))
+        divisor.append((1, (((initial_at + 1, 1), (initial_at + 2, 1)),)))
+    narrowed = ((0, 0, jnp.dtype(value.dtype).name),) if jnp.dtype(value.dtype) != jnp.dtype(wide) else ()
+    form = scaled_contraction.Form(tuple(subscripts), tuple(terms), "bhgqd", divisor=tuple(divisor),
+                                   divided="bhgq", narrowed=narrowed)
+    mean = scaled_contraction.contract(form, *operands)
+    out = jnp.where(seen[..., None], mean.reshape(batch, heads, queries, width), 0)
+    return jnp.where(jnp.isfinite(jax.lax.stop_gradient(out)), out, 0)
 
 
-def derivative_of(out: jax.Array) -> jax.Array:
-    """Zero with `out`'s derivative, where `out` is finite (an infinite one's difference from itself NaN):
-    added to a value formed from `out`'s, it carries `out`'s derivative and leaves the value as it is."""
-    value = jax.lax.stop_gradient(out)
-    return jnp.where(jnp.isfinite(value), out - value, 0.0)
+held_mean = bind(
+    Statement("test_a_fused_attention_kernel_holds_every_order", meaning=_scaled_mean,
+              nondiff_argnums=(0,)),
+    Realization(_held_mean_value),
+)
+"""The reference's mean `acc / total` (zero where `total` is) saturated (`saturated`): its primal evaluates
+without `scaled_contraction`, and its derivatives at every order follow `_scaled_mean`, one quotient formed
+apart from its binades whose every order is that quotient again."""
 
 
 def output_hooked(out: jax.Array, output_mod: Callable | None, output_params: tuple[Side, ...]) -> jax.Array:
@@ -1861,9 +1872,10 @@ class PaddedCall:
 def padded_call(query: jax.Array, key: jax.Array, value: jax.Array, spans: KeySpans, hooks: Hooks,
                 block: int, table: jax.Array | None = None, *, query_block: int | None = None,
                 by_position: bool = False, widths: Callable[[int], int] = power_of_two,
-                pad_score: Callable = padded_side) -> PaddedCall:
+                pad_score: Callable = padded_side, pad_query: bool = True) -> PaddedCall:
     """The operands shared by a mainloop's launches. Keys and values fill whole `block`s; queries fill
-    `query_block`s where given and the same blocks as the keys otherwise; score sides by `pad_score` (a
+    `query_block`s where given and the same blocks as the keys otherwise (unless `pad_query` is False, where
+    a single-block short-query launch zero-fills trailing rows on load); score sides by `pad_score` (a
     backend's layout). Head widths round up under `widths` (a TMA family's `head_width`), the spans an
     interval a query unless the caller's programs read them `by_position` (`KeySpans.per_span`). A paged
     call's (`table`, its page table) `key` and `value` are its pools `[KV, P, page, D]`, flattened, padded
@@ -1880,9 +1892,13 @@ def padded_call(query: jax.Array, key: jax.Array, value: jax.Array, spans: KeySp
         table = jnp.pad(table, ((0, 0), (0, whole(keys, block) // key.shape[2] - table.shape[1])))
 
     def pad(array, rows, columns):
+        if rows == array.shape[1] and columns == array.shape[3]:
+            return array
         return jnp.pad(array, ((0, 0), (0, rows - array.shape[1]), (0, 0), (0, columns - array.shape[3])))
 
     def pad_rows(array: jax.Array, rows: int) -> jax.Array:
+        if rows == array.shape[1]:
+            return array
         return jnp.pad(array, ((0, 0), (0, rows - array.shape[1]), *((0, 0),) * (array.ndim - 2)))
 
     def pad_ids(array: jax.Array | None, rows: int) -> jax.Array | None:
@@ -1890,7 +1906,8 @@ def padded_call(query: jax.Array, key: jax.Array, value: jax.Array, spans: KeySp
 
     def pool(array: jax.Array, columns: int) -> jax.Array:
         flat = array.reshape(array.shape[0], -1, array.shape[-1])
-        return jnp.pad(flat, ((0, 0), (0, 0), (0, columns - flat.shape[-1])))
+        return flat if columns == flat.shape[-1] else jnp.pad(flat, ((0, 0), (0, 0),
+                                                                     (0, columns - flat.shape[-1])))
 
     if table is not None:
         padded_key, padded_value = pool(key, padded_d), pool(value, padded_dv)
@@ -1903,7 +1920,8 @@ def padded_call(query: jax.Array, key: jax.Array, value: jax.Array, spans: KeySp
         spans = spans.per_query()
     start, end = ((spans.start, spans.end) if spans.per_span > 1
                   else (pad_rows(spans.start, padded_q), pad_rows(spans.end, padded_q)))
-    return PaddedCall(pad(query, padded_q, padded_d), padded_key, padded_value, start, end,
+    padded_query = pad(query, padded_q, padded_d) if pad_query else query
+    return PaddedCall(padded_query, padded_key, padded_value, start, end,
                    pad_ids(spans.query_ids, padded_q), pad_ids(spans.key_ids, padded_k),
                    tuple(pad_score(param, padded_q, padded_k, padded_dv) for param in hooks.score.sides),
                    tuple(padded_side(param, padded_q, padded_k, padded_dv, widened=False)

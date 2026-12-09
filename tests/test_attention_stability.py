@@ -1221,22 +1221,27 @@ already carries 32 to 128 independent rows; higher `SEEDS` counts size check-1 b
 
 
 def assert_finite(dew_fn: Callable | Mapping[str, Callable], truth_fn, draw, label: str, *, seeds: int,
-                  empty=None) -> None:
+                  empty=None, evaluated: Mapping[int, tuple] | None = None) -> None:
     """The stability rule's finiteness over `seeds` draws: each leaf of `dew_fn`'s outputs (or of each arm
     in a `{name: fn}` mapping, sharing one float64 truth evaluation per seed) finite wherever the float64
-    truth (`truth_fn` on the inputs widened) rounded to the leaf's dtype is. A reference computing in the
-    call's own dtype is no measure of it: fp16's written-out attention at `logits near 1e4` gives a key
-    gradient of -45376 where the truth's, -68612, rounds past fp16's largest (FS-F16-DK1). The truth runs on
-    the host's CPU device, as the lane runs float64 references (tests/lane_environment.py): a family's draws
-    are small, and XLA:GPU compiled each truth in 7.3 s where XLA:CPU takes 0.2 (MAINGPU-0243234e8's part 2
-    on an H100: 25 truths, 182 s). A family's `empty` rows, each draw's outputs held empty there
-    (`_held_empty`)."""
+    truth (`truth_fn` on the inputs widened, or reused from `evaluated` when already computed for the same
+    family) rounded to the leaf's dtype is. A reference computing in the call's own dtype is no measure of it:
+    fp16's written-out attention at `logits near 1e4` gives a key gradient of -45376 where the truth's,
+    -68612, rounds past fp16's largest (FS-F16-DK1). The truth runs on the host's CPU device, as the lane runs
+    float64 references (tests/lane_environment.py): a family's draws are small, and XLA:GPU compiled each
+    truth in 7.3 s where XLA:CPU takes 0.2 (MAINGPU-0243234e8's part 2 on an H100: 25 truths, 182 s). A
+    family's `empty` rows, each draw's outputs held empty there (`_held_empty`)."""
     arms = dew_fn if isinstance(dew_fn, Mapping) else {"": dew_fn}
-    truth_of = _cached_truth(truth_fn, jax.local_devices(backend="cpu")[0])
+    truth_of = None
     for seed in range(seeds):
-        inputs = draw(seed)
-        with jax.enable_x64(new_val=True):
-            truth = jax.tree.leaves(truth_of(*widened(jax.device_get(inputs))))
+        if evaluated is not None and seed in evaluated:
+            inputs, _, _, truth = evaluated[seed]
+        else:
+            inputs = draw(seed)
+            if truth_of is None:
+                truth_of = _cached_truth(truth_fn, jax.local_devices(backend="cpu")[0])
+            with jax.enable_x64(new_val=True):
+                truth = jax.tree.leaves(truth_of(*widened(jax.device_get(inputs))))
         for arm, fn in arms.items():
             arm_label = f"{label} ({arm})" if arm else label
             outputs = fn(*inputs)
@@ -1354,10 +1359,11 @@ ACCURATE_BATCHES = _bucket_batches(
     order_fn=lambda arm: (arm[1], FAMILIES[arm[0]].dtype))
 
 
-def accurate_is_as_exact(family: str, name: str) -> None:
+def accurate_is_as_exact(family: str, name: str):
     """A template mainloop's output and query, key and value gradients in the accurate form (`ACCURATE`),
     check 1 over the family's draws, merging no ties the reference keeps apart (`assert_merges_no_ties`,
-    row 6302); a row that sees nothing, zero."""
+    row 6302); a row that sees nothing, zero. Returns the evaluated draws so sibling default-form checks can
+    reuse the same float64 truth leaves."""
     seeds, spec = SEEDS[family], FAMILIES[family]
     draw = _cast(spec, spec.draw)
     ref_key = _reference_key(spec)
@@ -1375,15 +1381,37 @@ def accurate_is_as_exact(family: str, name: str) -> None:
                                 held=held, returns=True)
     assert_merges_no_ties(differentiated, reference, truth, draw, label, seeds=seeds, rounded_fn=rounded,
                           evaluated=evaluated)
+    return evaluated
+
+
+assert {family for family, _ in ACCURATE_ARMS} == set(TEMPLATE_FAMILIES)
 
 
 @pytest.mark.parametrize("batch", ACCURATE_BATCHES,
                          ids=[f"batch-{i}-{len(b)}" for i, b in enumerate(ACCURATE_BATCHES)])
-def test_the_accurate_form_is_finite_and_as_exact_as_the_reference_at_fp32s_edges(batch):
-    """`accurate_is_as_exact` across a structure-grouped batch so sibling families share compiled XLA and
-    float64 truth programs on cold runs."""
+def test_the_accurate_and_default_forms_hold_at_fp32s_edges(batch):
+    """`accurate_is_as_exact` and default-form finiteness (`portable`, and for overflowing families `triton`
+    split and unsplit) across each structure-grouped batch, reusing each family's already-evaluated float64
+    truth leaves so neither reference nor float64 truth compiles or runs twice."""
+    seen_default: set[str] = set()
     for family, name in batch:
-        accurate_is_as_exact(family, name)
+        evaluated = accurate_is_as_exact(family, name)
+        if family in seen_default:
+            continue
+        seen_default.add(family)
+        family_spec = FAMILIES[family]
+        mainloops = _mainloops(family_spec, {})
+        arms: dict[str, Callable] = {"portable": mainloops["portable"]}
+        if family_spec.overflows:
+            if family not in GPU_TRITON_FAMILIES:
+                arms["triton"] = mainloops["triton"]
+            if family not in GPU_ONLY["frozen rows"]:
+                arms["triton unsplit"] = _jitted_mainloop("triton", _spans_key(family_spec.spans),
+                                                          (("split", False),), dropping=False)
+        draw = _cast(family_spec, family_spec.draw)
+        truth = _cached_reference_fn(*_reference_key(family_spec), anchored=True)
+        assert_finite(arms, truth, draw, f"{family}: default {family_spec.dtype}",
+                      seeds=min(SEEDS[family], FINITE_SEEDS), empty=family_spec.empty, evaluated=evaluated)
 
 
 def default_is_finite(family_name: str, mainloop_name: str) -> None:
@@ -1422,70 +1450,41 @@ def test_the_default_form_under_dropout_is_finite_where_the_truth_is_at_fp32s_ed
                       empty=family_spec.empty)
 
 
-DEFAULT_BATCHES = _bucket_batches(
-    TEMPLATE_FAMILIES, _structure_key, limit=6,
-    weight_fn=lambda name: _family_weight(name, cap=FINITE_SEEDS,
-                                          factor=2 if FAMILIES[name].overflows else 1),
-    max_weight=128, order_fn=lambda name: (FAMILIES[name].overflows, FAMILIES[name].dtype))
-
-
-@pytest.mark.parametrize("batch", DEFAULT_BATCHES,
-                         ids=[f"batch-{i}-{len(b)}" for i, b in enumerate(DEFAULT_BATCHES)])
-def test_the_default_form_is_finite_where_the_truth_is_at_fp32s_edges(batch):
-    """The plain-JAX mainloop and (for overflowing families run on CPU) the frozen Triton mainloop in both
-    split and unsplit backward passes, finite in the default form over every family (`assert_finite`) while
-    sharing compiled programs and one float64 truth evaluation per seed across structure-grouped batches."""
-    for family in batch:
-        family_spec = FAMILIES[family]
-        mainloops = _mainloops(family_spec, {})
-        arms: dict[str, Callable] = {"portable": mainloops["portable"]}
-        if family_spec.overflows:
-            if family not in GPU_TRITON_FAMILIES:
-                arms["triton"] = mainloops["triton"]
-            if family not in GPU_ONLY["frozen rows"]:
-                arms["triton unsplit"] = _jitted_mainloop("triton", _spans_key(family_spec.spans),
-                                                          (("split", False),), dropping=False)
-        draw = _cast(family_spec, family_spec.draw)
-        truth = _cached_reference_fn(*_reference_key(family_spec), anchored=True)
-        assert_finite(arms, truth, draw, f"{family}: default {family_spec.dtype}",
-                      seeds=min(SEEDS[family], FINITE_SEEDS), empty=family_spec.empty)
-
-
 @pytest.mark.parametrize("interpreted", [
     pytest.param(True, marks=pytest.mark.cpu(reason="interpreted on the CPU lane"), id="interpreted"),
     pytest.param(False, marks=pytest.mark.gpu(reason="native on a GPU"), id="native")])
-@pytest.mark.parametrize("family", ["values at fp32's largest over 2 equal keys",
-                                    "values at fp32's largest over 256 equal keys"])
-def test_the_mosaic_forward_of_values_at_fp32s_largest_is_as_exact_as_the_reference_interpreted(family,
-                                                                                               interpreted):
+def test_the_mosaic_forward_of_values_at_fp32s_largest_is_as_exact_as_the_reference_interpreted(interpreted):
     """The Mosaic forward in fp32, routed through `attention_route.attend` (interpreted on the CPU lane as an
     H100 runs it, or compiled natively on Hopper, gpu-marked; rows 6842, 6869, 6881), over values at fp32's
-    limit: check 1 over the family's draws, where it summed its operands' bf16 parts and its products' pairs
-    largest first and passed fp32's largest before the smaller terms took it back (inf over 2 keys
-    already)."""
+    limit (both 2 and 256 equal keys): check 1 over each family's draws, where it summed its operands' bf16
+    parts and its products' pairs largest first and passed fp32's largest before the smaller terms took it
+    back (inf over 2 keys already)."""
     if not interpreted and not ON_HOPPER:
         pytest.skip("compiled natively on Hopper (row 6881)")
-    seeds, family = SEEDS[family], FAMILIES[family]
-    # A compiled arm owns its numerical span arguments, not the family's host-side draw or tier state.
-    spans_key = _spans_key(family.spans)
+    for family_name in ("values at fp32's largest over 2 equal keys",
+                        "values at fp32's largest over 256 equal keys"):
+        seeds, family = SEEDS[family_name], FAMILIES[family_name]
+        # A compiled arm owns its numerical span arguments, not the family's host-side draw or tier state.
+        spans_key = _spans_key(family.spans)
 
-    def forward(query, key, value, extra):
-        spans = _spans_from_key(spans_key, query, key)
-        # An fp32 call's Mosaic parts are the default precision's alone (`MosaicForward.refusal`); the suite
-        # runs at HIGHEST.
-        if interpreted:
-            with generation.assumed("sm90"), jax.default_matmul_precision("default"):
-                return attention_mosaic.forward(query, key, value, spans, None, interpret=True)
-        with generation.chosen(attention_mainloop="mosaic"), jax.default_matmul_precision("default"):
-            return attention_route.attend(query, key, value, spans, None)
+        def forward(query, key, value, extra, *, spans_key=spans_key):
+            spans = _spans_from_key(spans_key, query, key)
+            # An fp32 call's Mosaic parts are the default precision's alone (`MosaicForward.refusal`); the
+            # suite runs at HIGHEST.
+            if interpreted:
+                with generation.assumed("sm90"), jax.default_matmul_precision("default"):
+                    return attention_mosaic.forward(query, key, value, spans, None, interpret=True)
+            with generation.chosen(attention_mainloop="mosaic"), jax.default_matmul_precision("default"):
+                return attention_route.attend(query, key, value, spans, None)
 
-    with generation.routes() as routes:
-        assert_as_exact(jax.jit(forward), as_given(jax.jit(_reference(family, anchored=False))),
-                        lambda seed: _cast(family, family.draw)(seed)[:4], "mosaic forward at fp32's limit",
-                        seeds=seeds, truth_fn=_reference(family, anchored=True))
-    if not interpreted:
-        assert any(found.choice == "attention_mainloop" and found.kernel == "mosaic"
-                   for found in routes), routes
+        with generation.routes() as routes:
+            assert_as_exact(jax.jit(forward), as_given(jax.jit(_reference(family, anchored=False))),
+                            lambda seed, family=family: _cast(family, family.draw)(seed)[:4],
+                            f"mosaic forward at fp32's limit ({family_name})",
+                            seeds=seeds, truth_fn=_reference(family, anchored=True))
+        if not interpreted:
+            assert any(found.choice == "attention_mainloop" and found.kernel == "mosaic"
+                       for found in routes), routes
 
 
 MAINLOOPS = ("portable", "triton", "decode_kernel", *(("mosaic", "decode") if INTERPRETED else ()))
@@ -1562,7 +1561,7 @@ def test_a_mean_of_an_infinite_value_stays_infinite_through_the_hold():
     """One fp16 query over one key at logit 0 whose value is inf, and over two keys whose values are inf and
     -inf: the reference's mean held at fp16's largest from finite sums (`attention.held_mean`) leaves the
     infinite mean inf and the opposite infinities' NaN, as their mean is, where the held value less the
-    unheld one took inf to NaN."""
+    unheld one took inf to NaN; its value JVP and VJP at an fp32 infinite mean stay zero."""
     query = jnp.zeros((1, 1, 1, 8), jnp.float16)
     one, two = template.spans(1, 1, 1), template.spans(1, 2, 1)
     inf = jnp.full((1, 1, 1, 8), jnp.inf, jnp.float16)
@@ -1570,6 +1569,12 @@ def test_a_mean_of_an_infinite_value_stays_infinite_through_the_hold():
     opposite = template.reference(query, jnp.zeros((1, 2, 1, 8), jnp.float16),
                                   jnp.concatenate([inf, -inf], axis=1), two)
     assert bool(jnp.all(alone == jnp.inf)) and bool(jnp.all(jnp.isnan(opposite)))
+    zeros = jnp.zeros((1, 1, 1, 8), jnp.float32)
+    infinite = jnp.full((1, 1, 1, 8), jnp.inf, jnp.float32)
+    primal, tangent = jax.jvp(lambda values: template.reference(zeros, zeros, values, one),
+                              (infinite,), (jnp.ones_like(infinite),))
+    grad = jax.grad(lambda values: jnp.sum(template.reference(zeros, zeros, values, one)))(infinite)
+    assert bool(jnp.all(primal == jnp.inf)) and bool(jnp.all(tangent == 0)) and bool(jnp.all(grad == 0))
 
 
 NARROWING_TIES = {
@@ -1696,7 +1701,7 @@ def test_a_quantized_calls_codes_past_fp16s_largest_are_no_mean():
         ref = template.reference(query, key, value, spans, hooks)
         return {"inference": ref, "training": ref}
 
-    assert_as_exact(ours, reference, lambda seed: (query, key, value),
+    assert_as_exact(jax.jit(ours), jax.jit(reference), lambda seed: (query, key, value),
                     "a quantized call's codes", seeds=FEWEST_SEEDS)
 
 

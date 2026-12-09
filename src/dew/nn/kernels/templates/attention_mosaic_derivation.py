@@ -184,7 +184,7 @@ def _priced(target: targets.GpuTarget) -> targets.GpuTarget:
 
 
 def _derived[Config: (Tiles, BackwardTiles)](family: mosaic.Family, dtype, held: int, walked: int,
-                                             tiles: Callable[[int, int, int], Config],
+                                             tiles: Callable[[int, int, int, bool], Config],
                                              fits: Callable[[Config], bool], *,
                                              overlapped: bool, walks: Callable = extents,
                                              rows: int | None = None,
@@ -200,10 +200,12 @@ def _derived[Config: (Tiles, BackwardTiles)](family: mosaic.Family, dtype, held:
     trying narrow swizzle fallback (`Tiles.narrow`) on register-operand families. Single-consumer register-
     budgeted `overlapped` launches also consider twice the unit height (FlashAttention-2's 128-row tile)
     alongside the unit height when `choose` ranks them, before stepping down to fewer rows. `tiles(rows,
-    walked, consumers)` builds each candidate; `rows` fixes the consumer height, else `least_held` chooses
-    it (`query_rows` forward, `_role_rows` backward). Returns None if no tile fits."""
+    walked, consumers, narrow)` builds each candidate; `rows` fixes the consumer height, else `least_held`
+    chooses it (`query_rows` forward, `_role_rows` backward). Returns None if no tile fits."""
     unit = least_held(family, dtype, held) if rows is None else rows
-    most = min(most_consumers(family, tiles(unit, family.rows, 1)), family.consumers) if overlapped else 1
+    stages_list = stagings(family)
+    most = (min(most_consumers(family, tiles(unit, family.rows, 1, stages_list[0])),
+                family.shared_consumers) if overlapped else 1)
     # Twice the unit a consumer where the program runs one: a family of one consumer, or a family whose
     # products read registers at its fallback to one (a fed mma.sync's two consumers that hold no tile, its
     # one then FlashAttention 2's 128 rows, as a family of one derives it).
@@ -218,7 +220,6 @@ def _derived[Config: (Tiles, BackwardTiles)](family: mosaic.Family, dtype, held:
 
     def first(groups: Iterable[tuple[int, Iterable[int]]]) -> Config | None:
         picked: list[Config] = []
-        stages_list = stagings(family)
         for grp_rows, tried in groups:
             walked_sizes = walks(family, dtype, max(walked, least_walked(grp_rows)))
             for consumers in tried:
@@ -231,10 +232,8 @@ def _derived[Config: (Tiles, BackwardTiles)](family: mosaic.Family, dtype, held:
                 # Each walked tile that fits, at its first staging, priced against the rest where `choose`
                 # prices: a larger tile is not faster for every call shape.
                 for extent in walked_sizes:
-                    base = tiles(grp_rows, extent, consumers)
                     for narrow in stages_list:
-                        config = (dataclasses.replace(base, narrow=narrow)
-                                  if narrow != base.narrow else base)
+                        config = tiles(grp_rows, extent, consumers, narrow)
                         if fits(config):
                             if choose is None:
                                 return config
@@ -256,11 +255,15 @@ def _derived[Config: (Tiles, BackwardTiles)](family: mosaic.Family, dtype, held:
                 if h > unit and padded(h, 1) - padded(unit, 1) <= held // 8])
     heights.append(unit)
     fewer = range(unit - family.rows, 0, -family.rows) if rows is None and few_rows(family, held) else ()
-    tiers = (
-        ((unit, [count for count in counts(unit) if count > 1]),),
-        tuple((height, [1]) for height in heights),
-        *(((r, counts(r)),) for r in fewer),
-    )
+    above = [count for count in counts(unit) if count > 1]
+    single = tuple((height, [1]) for height in heights)
+    # Families whose collective multi-consumer pipeline is optional (`shared_consumers > consumers`, e.g.
+    # cp.async's 2-consumer shared K/V walk) price shared and single-consumer candidates in the same tier.
+    if family.shared_consumers > family.consumers and above:
+        top_tiers = ((*single, (unit, above)),) if choose is not None else (single, ((unit, above),))
+    else:
+        top_tiers = (((unit, above),), single)
+    tiers = (*top_tiers, *(((r, counts(r)),) for r in fewer))
     return next((config for config in (first(tier) for tier in tiers) if config is not None), None)
 
 
@@ -528,7 +531,7 @@ def backward_price_work(
 
 
 def derive_backward_rows(family: mosaic.Family, dtype, keys: int, queries: int,
-                         make: Callable[[int, int, int], BackwardTiles],
+                         make: Callable[[int, int, int, bool], BackwardTiles],
                          fits: Callable[[BackwardTiles], bool]) -> BackwardTiles | None:
     """Derive a backward tile config on `family`, trying the role's rows then each `fewer_rows` step."""
     for rows in (None, *fewer_rows(family)):
@@ -546,9 +549,9 @@ def shared_candidates(family: mosaic.Family, dtype, keys: int, queries: int, sta
         return []
 
     def at(depth: int) -> BackwardTiles | None:
-        def sharing(rows: int, walked: int, _consumers: int) -> BackwardTiles:
+        def sharing(rows: int, walked: int, _consumers: int, narrow: bool) -> BackwardTiles:
             return BackwardTiles(walked, rows, depth, family.shared_consumers, fused=True,
-                                 family=family.name, shared_keys=True)
+                                 family=family.name, shared_keys=True, narrow=narrow)
 
         return derive_backward_rows(family, dtype, keys, queries, sharing, fits)
 
@@ -566,32 +569,38 @@ def one_launch(family: mosaic.Family, dtype, keys: int, queries: int, fed: Seque
     keys first on the dQ launch's layout, or a key block its consumers share; None where none holds."""
     derive = functools.partial(_derived, least_held=_role_rows)
     producer = [family] if fed and raised else []
-    layouts = (*producer, *(layout for layout in fed if layout.name != family.name))
+    layouts = (*producer, *(layout for layout in fed if layout not in producer))
     for layout in layouts:
-        def fed_fused(rows: int, walked: int, consumers: int, layout=layout) -> BackwardTiles:
-            return BackwardTiles(walked, rows, stages, consumers, fused=True, family=layout.name)
+        def fed_fused(rows: int, walked: int, consumers: int, narrow: bool, layout=layout) -> BackwardTiles:
+            return BackwardTiles(walked, rows, stages, consumers, fused=True, family=layout.name,
+                                 narrow=narrow)
 
-        config = derive(layout, dtype, keys, queries, fed_fused, fits, overlapped=True)
-        if config is not None and config.consumers > 1:
-            return config
+        for rows in (None, *fewer_rows(layout)):
+            config = derive(layout, dtype, keys, queries, fed_fused, fits, overlapped=True,
+                            rows=rows, walks=_query_walk(rows))
+            if config is not None and config.consumers > 1:
+                return config
     if dq_summed(family, family.shared_consumers) and family.shared_consumers > family.consumers:
-        def paired(rows: int, walked: int, _consumers: int) -> BackwardTiles:
+        def paired(rows: int, walked: int, _consumers: int, narrow: bool) -> BackwardTiles:
             return BackwardTiles(walked, rows, stages, family.shared_consumers, fused=True,
-                                 family=family.name)
+                                 family=family.name, narrow=narrow)
 
         if config := derive_backward_rows(family, dtype, keys, queries, paired, fits):
             return config
     for shared in [*({**dkv, "staged_logits": staged} for staged in (False, True) if dkv), {}]:
-        def fused(rows: int, walked: int, consumers: int, shared=shared) -> BackwardTiles:
-            return BackwardTiles(walked, rows, stages, consumers, fused=True, family=family.name, **shared)
+        def fused(rows: int, walked: int, consumers: int, narrow: bool, shared=shared) -> BackwardTiles:
+            return BackwardTiles(walked, rows, stages, consumers, fused=True, family=family.name,
+                                 narrow=narrow, **shared)
 
         if config := derive_backward_rows(family, dtype, keys, queries, fused, fits):
             return config
     for layout in layouts:
-        def sharing(rows: int, walked: int, consumers: int, layout=layout) -> BackwardTiles:
+        def sharing(rows: int, walked: int, consumers: int, narrow: bool, layout=layout) -> BackwardTiles:
             return BackwardTiles(walked, rows, stages, consumers, fused=True, family=layout.name,
-                                 shared_keys=True)
+                                 shared_keys=True, narrow=narrow)
 
-        if config := derive(layout, dtype, keys, queries, sharing, fits, overlapped=True):
-            return config
+        for rows in (None, *fewer_rows(layout)):
+            if config := derive(layout, dtype, keys, queries, sharing, fits, overlapped=True,
+                                rows=rows, walks=_query_walk(rows)):
+                return config
     return None

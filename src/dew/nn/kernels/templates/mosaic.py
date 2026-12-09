@@ -1656,6 +1656,11 @@ class Transport[Allocated, Opened](abc.ABC):
     core has no hardware HBM atomic add (`mosaic_tpu.VmemRings`), so `added` runs blocking read-modify-write
     copies over a serialized grid."""
 
+    pads_loaded: bool = False
+    """Whether `loaded` accepts a 2-D view shorter than its swizzled shared-memory ref along the leading
+    axis and zero-fills trailing rows via `cp.async` `cp_size = 0` (`gathered.load_padded`), issued by the
+    whole calling warpgroup."""
+
     @abc.abstractmethod
     def registers(self, consumers: int, programs: int = 1, producer: int | None = None,
                   joined: handoffs.Joined = ()) -> int:
@@ -1955,11 +1960,14 @@ class Transport[Allocated, Opened](abc.ABC):
     @abc.abstractmethod
     def loaded(self, copies, *, issued: jax.Array | bool = True, axes: tuple | None = None) -> None:
         """Each `(view, ref, barrier)` copied whole into its shared-memory `ref` (its barrier one of
-        `load_barriers`'): where `issued` is a role's own (a traced predicate), that role loads `ref` for
-        every role that shares it and each caller awaits it; by default each caller loads its own. `axes`,
-        each copy's launch axes as its tile holds them (`templates.axes.held`), say which of the
-        accumulator's axes a vector follows, where a family stages its loads through registers in the
-        accumulator's layouts (`mosaic_sm80.Mma`); a vector whose axes go unstated follows its columns."""
+        `load_barriers`'); where `pads_loaded`, a 2-D `view` shorter than its swizzled `ref` along the
+        leading axis copies its rows and zero-fills trailing rows (`gathered.load_padded`), issued by the
+        whole calling warpgroup (so `issued` must be warpgroup-uniform, never an elected-thread predicate).
+        Where `issued` is a role's own (a traced predicate), that role loads `ref` for every role that shares
+        it and each caller awaits it; by default each caller loads its own. `axes`, each copy's launch axes
+        as its tile holds them (`templates.axes.held`), say which of the accumulator's axes a vector follows,
+        where a family stages its loads through registers in the accumulator's layouts (`mosaic_sm80.Mma`); a
+        vector whose axes go unstated follows its columns."""
 
     def loading(self, copies, *, issued: jax.Array | bool = True, axes: tuple | None = None
                 ) -> Callable[[], None]:

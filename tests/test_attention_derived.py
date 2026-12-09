@@ -240,35 +240,42 @@ def test_a_split_decodes_states_merge_and_finish_by_the_derived_forms():
 @COMPILES_ON_CPU
 @pytest.mark.kernel
 @pytest.mark.usefixtures("without_deterministic_ops")
-@pytest.mark.parametrize("width", [256, 64, 128])
-def test_sm90_roofline_forward_and_fused_backward_compile_spill_free(width):
+def test_sm90_roofline_forward_and_fused_backward_compile_spill_free():
     """Row 5272: sm90 compute-bound causal forward (d64/d128, d256 single-launch) and fused dK/dV backward
     (overlapped scaled dP/dV WGMMAs via `product_with` + double-buffered TMA dQ adds at d128) derive and
-    compile spill-free, a width a case (row 12410: the five in one took 131 s)."""
+    compile spill-free in one compile-only H100 session."""
     from fla_gdn_support import KernelCase
     from kernel_compile import compile_mosaic_kernels, mosaic_failures
 
     from dew.nn.kernels.templates import attention_mosaic
 
     spans = template.spans(4096, 4096, 2, causal=True)
-    heads, kv_heads = (16, 4) if width == 256 else (32, 8)
-    q = jax.ShapeDtypeStruct((2, 4096, heads, width), jnp.bfloat16)
-    k = jax.ShapeDtypeStruct((2, 4096, kv_heads, width), jnp.bfloat16)
-    cases = [KernelCase(f"sm90-fwd-d{width}", lambda: (
-        lambda query, key, value: attention_mosaic.forward(
-            query, key, value, spans, None, residuals=template.Kept.NONE), (q, k, k)))]
+    cases: list[KernelCase] = []
+    forward_indices: list[int] = []
     with generation.assumed("sm90"):
-        if width != 256:
-            zero_row = jax.ShapeDtypeStruct((2, heads, 4096), jnp.float32)
-            zero_idx = jax.ShapeDtypeStruct((2, heads, 4096), jnp.int32)
-            res = (zero_row, zero_row, zero_idx, template.Split(
-                jax.ShapeDtypeStruct((2, heads, 4096, width), jnp.float32), zero_row, zero_row, zero_row))
-            cases.append(KernelCase(f"sm90-bwd-d{width}", lambda: (
-                lambda query, key, value, dout, r: attention_mosaic.backward(
-                    query, key, value, spans, None, dout, residuals=r, accurate=False), (q, k, k, q, res))))
-    found = compile_mosaic_kernels(cases, "sm90")
+        for width in (256, 64, 128):
+            heads, kv_heads = (16, 4) if width == 256 else (32, 8)
+            q = jax.ShapeDtypeStruct((2, 4096, heads, width), jnp.bfloat16)
+            k = jax.ShapeDtypeStruct((2, 4096, kv_heads, width), jnp.bfloat16)
+            forward_indices.append(len(cases))
+            cases.append(KernelCase(f"sm90-fwd-d{width}", lambda q=q, k=k: (
+                lambda query, key, value: attention_mosaic.forward(
+                    query, key, value, spans, None, residuals=template.Kept.NONE), (q, k, k))))
+            if width != 256:
+                zero_row = jax.ShapeDtypeStruct((2, heads, 4096), jnp.float32)
+                zero_idx = jax.ShapeDtypeStruct((2, heads, 4096), jnp.int32)
+                res = (zero_row, zero_row, zero_idx, template.Split(
+                    jax.ShapeDtypeStruct((2, heads, 4096, width), jnp.float32),
+                    zero_row, zero_row, zero_row))
+                cases.append(KernelCase(f"sm90-bwd-d{width}", lambda q=q, k=k, res=res: (
+                    lambda query, key, value, dout, r: attention_mosaic.backward(
+                        query, key, value, spans, None, dout, residuals=r, accurate=False),
+                    (q, k, k, q, res))))
+        found = compile_mosaic_kernels(cases, "sm90")
     assert not mosaic_failures(found), "\n".join(mosaic_failures(found))
-    assert any(kernel["kernel"].startswith("attention_forward") for kernel in found[0]["kernels"]), found[0]
+    for index in forward_indices:
+        assert any(kernel["kernel"].startswith("attention_forward")
+                   for kernel in found[index]["kernels"]), found[index]
 
 
 def _offered_at(offered, block_q: int, block_k: int, columns: int | None) -> int | None:

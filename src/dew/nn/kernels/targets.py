@@ -935,8 +935,9 @@ TARGETS = {target.generation: target for target in (
               # datasheet); 1.792 TB/s is the Workstation part's (the RTX PRO Blackwell architecture
               # whitepaper, p.12).
               aliases=('gpu:g4', 'g4'), multiprocessors=188, clock_hz=2617e6, memory_bandwidth=1597e9,
-              # Its 96 GB of GDDR7 (the Server Edition's datasheet).
-              memory=96 * 10 ** 9,
+              # Its 96 GB of GDDR7 (the Server Edition's datasheet) and 128 MB L2 cache (full GB202, NVIDIA
+              # RTX PRO Blackwell GPU Architecture Whitepaper).
+              memory=96 * 10 ** 9, l2_bytes=128 * 2 ** 20,
               # The Server Edition's steps, its clock unlocked, a Workstation part's clock and power its own:
               # on XLA's path a loop iteration; in-kernel a dependent lane reduction; the slope of a chain of
               # 256 to 4,096 waited steps: mma.sync products (64 x 64 by 64 x N, each onto the last's

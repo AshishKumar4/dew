@@ -513,9 +513,10 @@ def test_backward_derivation_caches_and_dkv_properties_match_fresh():
 
 def test_sm80_full_forward_prices_turns_and_warps_to_pick_two_resident_64x64():
     """On an A100 (`sm80`), `MosaicForward` prices non-overlapping `mma.sync` launches with `serial=True`
-    (overlapping turns) and `issued=True` (warp issue-interval hiding), so full-attention `d128` derives
-    2-resident `64x64` (`narrow=False`) instead of 1-resident `64x128 narrow=True`, while `d64` keeps its
-    2-resident non-narrow tile."""
+    (overlapping turns) and `issued=True` (warp issue-interval hiding), so full-attention `d128` and `d256`
+    derive non-narrow 8-warp `64x64` launches (`consumers * resident >= 2`, `consumers == 2` sharing K/V at
+    `stages=2` for `d128` and `stages=1` for `d256` inference and training) instead of 1-resident `64x128
+    narrow=True` or single-consumer `64x64`, while `d64` keeps at least 8 active warps per SM."""
     spans = template.spans(4096, 4096, 1, causal=False)
     with generation.assumed("sm80"):
         sm80 = generation.gpu_target()
@@ -526,10 +527,13 @@ def test_sm80_full_forward_prices_turns_and_warps_to_pick_two_resident_64x64():
                                                         natural=False)
         ba128 = op128.bind(*args128, residuals=template.Kept.NONE, interpret=False)
         cfg128 = op128.derived(ba128, sm80)
-        assert cfg128 is not None and (cfg128.block_q, cfg128.block_k) == (64, 64) and not cfg128.narrow, (
-            cfg128,)
-        assert op128.resident(ba128, cfg128, sm80) >= 2, cfg128
-        wide128 = dataclasses.replace(cfg128, block_k=128, narrow=True, relaunch_k=None, mode=None)
+        assert cfg128 is not None and op128.legal(ba128, cfg128, sm80) and not cfg128.narrow, cfg128
+        fam128 = attention_mosaic.bundle_of(cfg128, jnp.bfloat16, target=sm80)
+        assert (cfg128.block_q, cfg128.block_k) == (fam128.role_rows, fam128.role_rows), cfg128
+        assert cfg128.consumers == fam128.shared_consumers, cfg128
+        assert op128.resident(ba128, cfg128, sm80) * cfg128.consumers >= fam128.shared_consumers, cfg128
+        wide128 = dataclasses.replace(cfg128, block_k=128, consumers=1, narrow=True, relaunch_k=None,
+                                      mode=None)
         p_derived = op128.price_config(ba128, cfg128, facts, issued=True)
         p_wide = op128.price_config(ba128, wide128, facts, issued=True)
         assert p_derived is not None and p_wide is not None and p_derived < p_wide, (p_derived, p_wide)
@@ -539,17 +543,63 @@ def test_sm80_full_forward_prices_turns_and_warps_to_pick_two_resident_64x64():
         op64, args64 = attention_mosaic._forward_call(q64, k64, k64, spans, None, scale=None, natural=False)
         ba64 = op64.bind(*args64, residuals=template.Kept.NONE, interpret=False)
         cfg64 = op64.derived(ba64, sm80)
-        assert cfg64 is not None and not cfg64.narrow and op64.resident(ba64, cfg64, sm80) >= 2, cfg64
+        assert cfg64 is not None and not cfg64.narrow, cfg64
+        assert op64.resident(ba64, cfg64, sm80) * cfg64.consumers >= fam128.shared_consumers, cfg64
+
+        q256 = jax.ShapeDtypeStruct((1, 4096, 16, 256), jnp.bfloat16)
+        k256 = jax.ShapeDtypeStruct((1, 4096, 4, 256), jnp.bfloat16)
+        for causal in (True, False):
+            sp = template.spans(4096, 4096, 1, causal=causal)
+            op256, args256 = attention_mosaic._forward_call(q256, k256, k256, sp, None, scale=None,
+                                                            natural=False)
+            for kept in (template.Kept.NONE, template.Kept.SPLIT):
+                ba256 = op256.bind(*args256, residuals=kept, interpret=False)
+                cfg256 = op256.derived(ba256, sm80)
+                assert cfg256 is not None and op256.legal(ba256, cfg256, sm80) and not cfg256.narrow, (
+                    causal, kept, cfg256)
+                fam256 = attention_mosaic.bundle_of(cfg256, jnp.bfloat16, target=sm80)
+                assert cfg256.consumers == fam256.shared_consumers, (causal, kept, cfg256)
+                assert op256.resident(ba256, cfg256, sm80) * cfg256.consumers >= fam256.shared_consumers, (
+                    causal, kept, cfg256)
+
+
+@INTERPRETS
+def test_sm80_two_consumer_shared_forward_matches_single_consumer():
+    """An A100 two-consumer shared-KV `64x64 s1` `d256` causal forward (inference and `Kept.SPLIT`
+    chunked split-sums training, where consumer 0 and consumer 1 reach different causal diagonals) produces
+    bit-identical outputs and residuals to the single-consumer `64x64 s2` launch."""
+    kq, kk, kv = jax.random.split(jax.random.PRNGKey(19), 3)
+    q = (jax.random.normal(kq, (1, 128, 2, 256)) * 0.2).astype(jnp.bfloat16)
+    k = (jax.random.normal(kk, (1, 128, 1, 256)) * 0.2).astype(jnp.bfloat16)
+    v = (jax.random.normal(kv, (1, 128, 1, 256)) * 0.2).astype(jnp.bfloat16)
+    spans = template.spans(128, 128, 1, causal=True)
+    one = attention_mosaic.Tiles(64, 64, 2, 1, family="mma.sync")
+    two = attention_mosaic.Tiles(64, 64, 1, 2, family="mma.sync")
+    with generation.assumed("sm80", interpreted=True):
+        with _pinned(one):
+            out1 = attention_mosaic.forward(q, k, v, spans, interpret=True)
+            res1 = attention_mosaic.forward(q, k, v, spans, residuals=template.Kept.SPLIT, interpret=True)
+        with _pinned(two):
+            out2 = attention_mosaic.forward(q, k, v, spans, interpret=True)
+            res2 = attention_mosaic.forward(q, k, v, spans, residuals=template.Kept.SPLIT, interpret=True)
+    np.testing.assert_array_equal(out2, out1)
+    np.testing.assert_array_equal(res2[0], res1[0])
+    np.testing.assert_array_equal(res2[1], res1[1])
+    np.testing.assert_array_equal(res2[2], res1[2])
+    split1, split2 = res1[4], res2[4]
+    assert isinstance(split1, template.Split) and isinstance(split2, template.Split)
+    np.testing.assert_array_equal(split2.others, split1.others)
 
 
 def test_sm120_backward_prices_measured_reduction_rates_to_derive_fused_d64():
-    """Consumer Blackwell (`sm120`) states measured global/whole/pair/TMA reduction rates, so `d64` and
-    `S4096 d128` causal/full backwards price fused launches with zero unpriced work and derive
-    `fused=True`."""
+    """Consumer Blackwell (`sm120`) states measured global/whole/pair/TMA reduction rates and searches
+    `fewer_rows` on consumer-fed fused launches (`one_launch`), so `d64`, `S4096 d128`, and `S4096 d256`
+    causal/full backwards price single-launch (`columns == 1`) fused schedules with zero unpriced work
+    (`d128`/`d256` two-consumer `mma.sync.fed`, `d256` `shared_keys=True`)."""
     with generation.assumed("sm120"):
         sm120 = generation.gpu_target()
         facts = attention_mosaic._priced(sm120)
-        for width in (64, 128):
+        for width in (64, 128, 256):
             q = jax.ShapeDtypeStruct((1, 4096, 32, width), jnp.bfloat16)
             k = jax.ShapeDtypeStruct((1, 4096, 8, width), jnp.bfloat16)
             res = jax.tree.map(lambda a: jax.ShapeDtypeStruct(a.shape, a.dtype), _residuals(q.shape))
@@ -559,7 +609,11 @@ def test_sm120_backward_prices_measured_reduction_rates_to_derive_fused_d64():
                     q, k, k, sp, None, q, res, scale=None, natural=False, accurate=False)
                 ba = op.bind(*args, interpret=False)
                 cfg = op.derived(ba, sm120)
-                assert cfg is not None and cfg.fused, (width, causal, cfg)
+                assert cfg is not None and cfg.fused and cfg.columns == 1 and op.legal(ba, cfg, sm120), (
+                    width, causal, cfg)
+                if width == 256:
+                    fam = attention_mosaic.bundle_of(cfg, jnp.bfloat16, target=sm120)
+                    assert cfg.consumers == fam.consumers and cfg.shared_keys, (width, causal, cfg)
                 priced = op.price_config(ba, cfg, facts)
                 assert priced is not None and not priced[0], (width, causal, cfg, priced)
 
@@ -671,3 +725,158 @@ def test_tpu_gqa_backward_scales_longest_and_handles_two_column_key_hook(case):
         split_cfg = dataclasses.replace(kh_bwd, columns=2)
         traced_kh = jax.make_jaxpr(lambda *a: kh_op._fwd(*a, interpret=False, config=split_cfg)[0])(*kh_args)
         assert len(traced_kh.out_avals) >= 4, traced_kh.out_avals
+
+
+def test_cp_async_shared_keys_requires_per_consumer_rows_to_divide_transposed_rows():
+    """On `CpAsync` (`sm80`/`sm86`/`sm89`), shared-keys `_load_shared_kv` loads each consumer's
+    `block_k // consumers` rows through `self.lhs`, so `32x32 c2 shared_keys=True` (`own_k = 16`) is refused
+    by `MosaicBackward.legal`, keeping `sm80` `d256` fp16 on a non-shared fused launch and `bf16` on `64`-key
+    shared-keys while `sm120` TMA `mma.sync.fed` still admits `32x32 c2 shared_keys=True`."""
+    sp = template.spans(1024, 1024, 1, causal=True)
+    for gen, width, dtype in (("sm86", 128, jnp.bfloat16), ("sm89", 128, jnp.bfloat16),
+                              ("sm80", 256, jnp.bfloat16), ("sm80", 256, jnp.float16)):
+        q = jax.ShapeDtypeStruct((1, 1024, 8, width), dtype)
+        res = jax.tree.map(lambda a: jax.ShapeDtypeStruct(a.shape, a.dtype), _residuals(q.shape))
+        with generation.assumed(gen):
+            target = generation.gpu_target()
+            op, args = attention_mosaic._backward_call(
+                q, q, q, sp, None, q, res, scale=None, natural=attention_mosaic.NATURAL, accurate=False)
+            ba = op.bind(*args, interpret=False)
+            bad = attention_mosaic.BackwardTiles(
+                32, 32, 1, 2, fused=True, family="mma.sync", shared_keys=True)
+            assert not op.legal(ba, bad, target), (gen, width, dtype, bad)
+            cfg = op.derived(ba, target)
+            assert cfg is not None and op.legal(ba, cfg, target), (gen, width, dtype, cfg)
+            fam = attention_mosaic.bundle_of(cfg, dtype, target=target)
+            if cfg.shared_keys:
+                assert (cfg.block_k // cfg.consumers) % fam.transposed_rows == 0, (gen, cfg, fam)
+            if (gen, width, dtype) == ("sm80", 256, jnp.bfloat16):
+                good = attention_mosaic.BackwardTiles(
+                    64, 64, 1, 2, fused=True, family="mma.sync", shared_keys=True)
+                assert op.legal(ba, good, target), (gen, width, dtype, good)
+            if (gen, width, dtype) == ("sm80", 256, jnp.float16):
+                assert cfg.fused and not cfg.shared_keys, cfg
+    q256 = jax.ShapeDtypeStruct((1, 4096, 16, 256), jnp.bfloat16)
+    k256 = jax.ShapeDtypeStruct((1, 4096, 4, 256), jnp.bfloat16)
+    res256 = jax.tree.map(lambda a: jax.ShapeDtypeStruct(a.shape, a.dtype), _residuals(q256.shape))
+    sp4k = template.spans(4096, 4096, 1, causal=True)
+    with generation.assumed("sm120"):
+        sm120 = generation.gpu_target()
+        op, args = attention_mosaic._backward_call(
+            q256, k256, k256, sp4k, None, q256, res256, scale=None,
+            natural=attention_mosaic.NATURAL, accurate=False)
+        ba = op.bind(*args, interpret=False)
+        tma_shared = attention_mosaic.BackwardTiles(
+            32, 32, 1, 2, fused=True, family="mma.sync.fed", shared_keys=True)
+        assert op.legal(ba, tma_shared, sm120)
+        assert attention_mosaic.bundle_of(tma_shared, jnp.bfloat16, target=sm120).transposed_rows == 32
+
+
+def test_liveness_words_caches_layout_word_counts_across_calls():
+    """`liveness.words` computes identical 32-bit register counts across layouts and reuses its module-level
+    cache across repeated `emission.emitted_of` counts sharing `(shape, dtype, layout, threads)`."""
+    from dew.nn.kernels.templates import cost, emission, liveness
+
+    query = jax.ShapeDtypeStruct((1, 128, 2, 64), jnp.bfloat16)
+    spans = template.spans(128, 128, 1, causal=True)
+    config = attention_mosaic.Tiles(64, 64, 2, 1, family=WGMMA)
+    with generation.assumed("sm90"):
+        op, args = attention_mosaic._forward_call(query, query, query, spans, None, scale=None, natural=True)
+        traced = jax.make_jaxpr(lambda *operands: op._fwd(*operands, residuals=template.Kept.NONE,
+                                                          interpret=False, config=config)[0])(*args)
+    kernel = next(eq for eq in programs.equations(traced.jaxpr) if eq.primitive in programs.NATIVE_KERNELS)
+    stated = cost.Stated(steps=4)
+    liveness._shaped_words.cache_clear()
+    first = emission.emitted_of(kernel, stated)
+    assert first.live and max(first.live) > 0
+    after_first = liveness._shaped_words.cache_info()
+    assert after_first.misses > 0 and after_first.hits > 0
+    second = emission.emitted_of(kernel, stated)
+    assert second == first
+    after_second = liveness._shaped_words.cache_info()
+    assert after_second.misses == after_first.misses and after_second.hits > after_first.hits
+
+
+@COMPILES_ON_CPU
+def test_sass_listing_skips_dataflow_with_identical_rules_and_memoizes_cubins():
+    """`sass.sass_listing` passes `--no-dataflow` to `nvdisasm` while preserving labels, instructions, and
+    every SASS rule reader (`reconfigured`, `spilled_roles`, `uses_tmem`, `sass_findings_of`), and memoizes
+    repeated cubins in-process without invoking `nvdisasm` twice."""
+    import subprocess
+    import tempfile
+
+    from dew.nn.kernels.templates import assembled, sass
+
+    tool = sass.disassembler()
+    assert tool is not None and sass.disassembler() is tool
+    query = jax.ShapeDtypeStruct((1, 128, 2, 64), jnp.bfloat16)
+    spans = template.spans(128, 128, 1, causal=True)
+    tiles = attention_mosaic.Tiles(64, 64, 2, 2, family=WGMMA)
+    with generation.assumed("sm90"), _pinned(tiles):
+        exe = lowered_for(lambda query_in, key_in, value_in: attention_mosaic.forward(
+            query_in, key_in, value_in, spans, natural=True), (query, query, query), "sm90").compile()
+    cubins = [elf for binary, elf in assembled.carried_entries(assembled.executable_thunks(exe))
+              if binary.kind == "mosaic_gpu"]
+    assert cubins
+    elf = cubins[0]
+    sass._LISTINGS.clear()
+    fast = sass.sass_listing(elf)
+    assert fast is not None and sass.sass_listing(elf) is fast
+    with tempfile.NamedTemporaryFile(suffix=".cubin") as cubin:
+        cubin.write(elf)
+        cubin.flush()
+        full = subprocess.run([str(tool), "-c", cubin.name],
+                              capture_output=True, text=True, check=True).stdout
+    def labels(text: str) -> list[str]:
+        return [found.group(1) for line in text.splitlines() if (found := sass._LABEL.match(line))]
+
+    def instructions(text: str) -> list[str]:
+        return [" ".join(found.group(2).split("(*")[0].split()) for line in text.splitlines()
+                if (found := sass._INSTRUCTION.search(line))]
+
+    assert labels(full) and labels(fast) == labels(full)
+    assert instructions(full) and instructions(fast) == instructions(full)
+    assert sass.reconfigured(fast) == sass.reconfigured(full)
+    assert any(value is not None for value in sass.reconfigured(fast))
+    assert sass.spilled_roles(fast) == sass.spilled_roles(full)
+    assert sass.uses_tmem(fast) == sass.uses_tmem(full)
+    assert sass.sass_findings_of(fast) == sass.sass_findings_of(full)
+
+
+@COMPILES_ON_CPU
+def test_compiled_reports_skips_redundant_native_sass_disassembly(monkeypatch):
+    """`kernel_compile._compiled_reports` passes `decoded=False` to `_assembly` for the host's native CUDA
+    build (whose executable cubin is already disassembled in `_executable_binaries`), avoiding a discarded
+    second `nvdisasm` pass while preserving every `Report` field (`registers`, `spilled`, `sass`, `cap`)."""
+    import compile_evidence
+    import kernel_compile as kc
+    from fla_gdn_support import KernelCase
+
+    from dew._devices import cuda_builds
+    from dew.nn.kernels.templates import assembled, sass
+
+    native = tuple(cuda_builds())
+    assert native
+    query = jax.ShapeDtypeStruct((1, 256, 2, 64), jnp.float16)
+    spans = template.spans(256, 256, 1, causal=True)
+
+    def forward(q, k, v):
+        return attention_mosaic.forward(q, k, v, spans, None, residuals=template.Kept.NONE, natural=True)
+
+    with generation.assumed("sm90"):
+        [record] = kc._compiled_here(
+            [KernelCase("native-single-disasm", lambda: (forward, (query, query, query)))],
+            "sm90", builds=(native[0],))
+    assert not kc.mosaic_failures([record]), kc.mosaic_failures([record])
+    kernels = record["kernels"]
+    assert kernels and all(k["registers"] and k["cap"] is not None for k in kernels), kernels
+
+    assert sass.disassembler() is not None
+    sass._LISTINGS.clear()
+    kc._assembly.cache_clear()
+    monkeypatch.setattr(compile_evidence.records, "recorded", lambda *_: None)
+    reports = kc._compiled_reports(record["modules"], "sm90", native[0])
+    assert len(reports) == len(kernels) and not sass._LISTINGS, (reports, len(sass._LISTINGS))
+    for kernel in kernels:
+        found = reports[assembled.launch_name(kernel["kernel"], kernel["launch"])]
+        assert found["registers"] == kernel["registers"] and found["spilled"] == kernel["spilled"]

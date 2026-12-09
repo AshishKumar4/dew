@@ -59,6 +59,8 @@ from dew.nn.kernels.templates.attention_mosaic_scores import (
     _rescaled_parts,
     _splits_scores,
     _tile_scores,
+    batch_head,
+    k_working_bytes,
     launch_grid,
     uses_anchor_key,
 )
@@ -614,6 +616,9 @@ def _fused_launch(query, key, value, dout, peak, total, anchor, delta, key_index
                 else (batch, keys_padded, kv_heads, width))
     shapes = [kv_shape] * 2
     groups = stacked.groups(shapes)
+    grid, grid_names = launch_grid(
+        family, heads, batch, keys_padded // pair, "k_tiles", causal=walk.spec.form == "causal",
+        working_bytes=k_working_bytes(queries, width, value.shape[-1], query.dtype, dout.dtype, fused=True))
     def body(*refs, streams, after=None):
         (q_ref, k_ref, v_ref, do_ref, *stat_refs), refs = refs[:9], refs[9:]
         (spans_of, drop_of), refs = treedef.unflatten(refs[:len(leaves)]), refs[len(leaves):]
@@ -623,7 +628,7 @@ def _fused_launch(query, key, value, dout, peak, total, anchor, delta, key_index
         else:
             dq_ref, dk_ref, dv_ref, *refs = refs
         held = _held_refs(refs, summed=summed, fused_across=plan.fused_across, shared=plan.shared)
-        row, head = family.program_index("batch"), family.program_index("heads")
+        row, head = batch_head(family, heads, grid, grid_names)
         exchange = held.exchange()
         key_head = lax.div(head, group)
         statistics, rows_of = _statistics(family, stat_refs, row, head, block_q, streamed=plan.streamed,
@@ -686,8 +691,9 @@ def _fused_launch(query, key, value, dout, peak, total, anchor, delta, key_index
 
     def entry(*refs):
         family.scoped(functools.partial(body, *refs), *scoped, streams=rings, after_walks=tuple(after))
-    launch, dq_shape = _fused_kernel(walk, entry, (query, key, value), reduced,
-                                     grouped=grouped, typed=plan.typed, shared=plan.shared)
+    launch, dq_shape = _fused_kernel(walk, entry, (query, key, value), reduced, grid=grid,
+                                     grid_names=grid_names, grouped=grouped, typed=plan.typed,
+                                     shared=plan.shared)
     query, key, value, dout = (head_layout(family, arr) for arr in (query, key, value, dout))
     operands = (query, key, value, dout, peak, total, anchor, delta, key_index, *leaves)
     dq, dk, dv = _fused_called(launch, operands, (shapes, groups), copies=consumers if walk.interpret else 1,
@@ -723,6 +729,7 @@ class _Held(NamedTuple):
 
 
 def _fused_kernel(walk: _Backward, entry: Callable, operands: tuple, reduced: int, *,
+                  grid: tuple[int, int, int], grid_names: tuple[str, str, str],
                   grouped: bool, typed: bool, shared: bool) -> tuple[Callable, tuple]:
     """`_fused_launch`'s kernel of `entry` over its `operands` (query, key and value), its warpgroups
     reserving `reduced`'s reduction scratch, its dK and dV its outputs
@@ -743,8 +750,6 @@ def _fused_kernel(walk: _Backward, entry: Callable, operands: tuple, reduced: in
 
     out_type = () if grouped else (grad_out(key), grad_out(value))
     dq_shape = (*head_slice(family, batch, heads, queries, jnp.float32), width)
-    grid, grid_names = launch_grid(family, heads, batch, keys_padded // (consumers * block_k), "k_tiles",
-                                   causal=walk.spec.form == "causal")
     launch = family.kernel(
         entry, out_type=out_type, grid=grid,
         grid_names=grid_names, consumers=consumers, interpret=walk.interpret,
