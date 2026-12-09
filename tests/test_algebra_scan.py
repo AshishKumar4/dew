@@ -372,16 +372,16 @@ def test_an_owed_scales_first_derivatives_round_each_product_once_with_its_power
 
 
 def test_a_plain_first_derivatives_cotangent_is_placed_as_its_operand_on_an_explicit_mesh():
-    """Reverse mode through an owed ratio `x f` (`ratios.Ratio`) on an Explicit two-device mesh, `x`
-    replicated and `f` split over the devices (2 and 3): `x`'s gradient is the scales, placed replicated as
-    `x` is (`ratios._plain_tangent`'s pullback), not the scale's split, which the transpose's type check
-    refuses."""
+    """Reverse mode through a ratio `x f` of IEEE products (`ratios.Ratio`, its first derivative one einsum)
+    on an Explicit two-device mesh, `x` replicated and `f` split over the devices (2 and 3): `x`'s gradient
+    is `f`, placed replicated as `x` is (`ratios._plain_tangent`'s pullback), not `f`'s split, which the
+    transpose's type check refuses."""
     from jax.sharding import AxisType, NamedSharding, PartitionSpec
 
     from dew.algebra import ratios, windows
 
     form = ratios.Ratio(((1.0, (("v", 0), ("v", 1))),), (), 0, reduced=False, units=windows.Units(),
-                        ieee_products=True, owed=True)
+                        ieee_products=True)
     mesh = jax.make_mesh((2,), ("data",), axis_types=(AxisType.Explicit,), devices=jax.devices()[:2])
     with jax.set_mesh(mesh):
         x = jax.device_put(jnp.ones((2,), jnp.float32), NamedSharding(mesh, PartitionSpec(None)))
@@ -390,6 +390,33 @@ def test_a_plain_first_derivatives_cotangent_is_placed_as_its_operand_on_an_expl
         got = jax.jit(jax.grad(lambda x, scale: jnp.sum(ratios.ratio([x, scale], form))))(x, scale)
     assert got.sharding.spec == PartitionSpec(None), got.sharding
     np.testing.assert_array_equal(np.asarray(got), np.asarray([2.0, 3.0], np.float32))
+
+
+_M = float(np.finfo(np.float32).max)
+
+
+@pytest.mark.parametrize(("terms", "owed", "operands", "directions", "expected"), [
+    (((1.0, (("v", 0), ("v", 1))),), True, ([0.0], [_M, -_M, 1.0]), ([2.0], None), 2.0),
+    (((1.0, (("v", 0),)), (1.0, (("v", 1),))), True, ([0.0], [0.0, 0.0, 0.0]), ([1.0], [1.0, 1.0, 1.0]), 6.0),
+    (((1.0, (("v", 0),)),), False, ([0.0], [0.0, 0.0, 0.0]), ([1.0], None), 3.0),
+], ids=["owed products summed past the format", "owed terms across a broadcast",
+        "an einsum across an axis no term holds"])
+def test_a_plain_first_derivatives_sum_across_is_the_ratios(terms, owed, operands, directions, expected):
+    """A first derivative summed across an axis (`Ratio.across`: a quotient's sum over the domain, a term
+    without the axis counted over its extent there), of float32 operands `x` of one entry and `y` of three:
+    the ratio's, landed once (`ratios._ratio_sum`), where a plain evaluation would land each owed product
+    before the sum (`M - M + 1` times 2: infinity less infinity) or count a term once (`_owed`'s, an
+    einsum's of terms that hold none of the axis): the tangent along the directions given (none, `y`
+    still) is `expected`."""
+    from dew.algebra import ratios, windows
+
+    form = ratios.Ratio(terms, (), 0, reduced=False, units=windows.Units(), across=(0,), ieee_products=True,
+                        owed=owed)
+    x, y = (jnp.asarray(each, jnp.float32) for each in operands)
+    along = [jnp.asarray(each, jnp.float32) if each is not None else jnp.zeros_like(value)
+             for each, value in zip(directions, (x, y), strict=True)]
+    _, tangent = jax.jvp(lambda x, y: ratios.ratio([x, y], form), (x, y), tuple(along))
+    np.testing.assert_array_equal(np.asarray(tangent), np.full(np.shape(tangent), expected, np.float32))
 
 
 def test_a_decayed_ratios_sum_over_an_axis_cancels_before_it_lands():
