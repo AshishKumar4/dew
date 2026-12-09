@@ -324,8 +324,10 @@ def test_a_preview_of_every_row_draws_through_its_evaluations_sampler():
     mesh = Mesh(np.asarray(jax.devices()[:VALIDATION_SAMPLES]), ("data",))
     rows = NamedSharding(mesh, PartitionSpec("data"))
     captions = ["red", "blue", "green", "gold"][:VALIDATION_SAMPLES]
-    batch = {name: jax.device_put(np.asarray(value), rows)
-             for name, value in inputs.tokenize(captions).items()}
+    # The tokens placed, the text they were read from kept on the host as a run's data keeps it.
+    tokens = {name: np.asarray(value) for name, value in inputs.tokenize(captions).items()}
+    batch = {name: jax.device_put(value, rows) if value.dtype.kind in "biuf" else value
+             for name, value in tokens.items()}
     step = Step(jnp.asarray(0), jax.random.key(96), None)
     stated: list[str] = []
 
