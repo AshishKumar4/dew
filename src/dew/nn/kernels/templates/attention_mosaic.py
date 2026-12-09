@@ -83,11 +83,7 @@ from dew.nn.kernels.templates.attention_mosaic_derivation import (
     ranks,
     shared_candidates,
 )
-from dew.nn.kernels.templates.attention_mosaic_dkv import (
-    _dkv_allocations,
-    _dkv_summed_allocations,
-    dq_halves,
-)
+from dew.nn.kernels.templates.attention_mosaic_dkv import _dkv_allocations, _dkv_summed_allocations, dq_halves
 from dew.nn.kernels.templates.attention_mosaic_dq import DQ_KERNEL, _dq_allocations
 from dew.nn.kernels.templates.attention_mosaic_forward import (
     NATURAL_NAME,

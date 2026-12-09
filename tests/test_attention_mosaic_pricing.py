@@ -586,8 +586,9 @@ def test_sm80_two_consumer_shared_forward_matches_single_consumer():
     np.testing.assert_array_equal(res2[0], res1[0])
     np.testing.assert_array_equal(res2[1], res1[1])
     np.testing.assert_array_equal(res2[2], res1[2])
-    assert isinstance(res1[4], template.Split) and isinstance(res2[4], template.Split)
-    np.testing.assert_array_equal(res2[4].others, res1[4].others)
+    split1, split2 = res1[4], res2[4]
+    assert isinstance(split1, template.Split) and isinstance(split2, template.Split)
+    np.testing.assert_array_equal(split2.others, split1.others)
 
 
 def test_sm120_backward_prices_measured_reduction_rates_to_derive_fused_d64():
