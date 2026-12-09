@@ -294,3 +294,20 @@ def test_a_ratios_derivative_along_an_operand_narrower_than_its_domain_holds_its
     x, y, dx = jnp.ones(1, jnp.float32), jnp.arange(3.0, dtype=jnp.float32), jnp.full(1, 0.5, jnp.float32)
     _, tangent = jax.jvp(lambda x: ratios.ratio([x, y], form), (x,), (dx,))
     np.testing.assert_array_equal(np.asarray(tangent), np.full(1 if summed else 3, 0.5, np.float32))
+
+
+def test_a_decayed_ratios_sum_over_an_axis_cancels_before_it_lands():
+    """A decayed ratio `x y exp(e - r)` of no denominator summed across `y`'s axis (`ratios.Ratio`, a
+    transpose's sum), `x` of zero and `y` of `[M, -M, 1]` (`M` float32's largest), differentiated in `x`
+    along 2: its tangent `2M - 2M + 2` is the 2 its sum lands at, each entry never landed apart before the
+    sum (`+inf - inf`, NaN: `ratios._decayed` leaves a summed form to the windowed engine)."""
+    from dew.algebra import ratios, windows
+
+    form = ratios.Ratio(((1.0, (("v", 0), ("v", 1), ("e", 2, 3))),), (), 0, reduced=False,
+                        units=windows.Units(), across=(0,))
+    largest = float(np.finfo(np.float32).max)
+    x, y = jnp.zeros(1, jnp.float32), jnp.asarray([largest, -largest, 1.0], jnp.float32)
+    zero = jnp.zeros(1, jnp.float32)
+    along = jnp.full(1, 2.0, jnp.float32)
+    _, tangent = jax.jvp(lambda x: ratios.ratio([x, y, zero, zero], form), (x,), (along,))
+    np.testing.assert_array_equal(np.asarray(tangent), np.full(1, 2.0, np.float32))

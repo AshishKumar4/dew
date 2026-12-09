@@ -459,7 +459,7 @@ def _realized(operands, form: Ratio) -> jax.Array | None:
     if form.ieee_products and kinds == {"v"} and form.order == 1:
         found = _contracted(laid, form, domain)
     elif not form.ieee_products and "e" in kinds and kinds <= {"v", "e", "s"} and form.units.scale == 1.0:
-        found = _decayed(laid, form, domain)
+        found = _decayed(laid, form)
     else:
         return None
     if found is None:
@@ -527,26 +527,20 @@ def _contracted(laid: list, form: Ratio, domain: tuple[int, ...]) -> jax.Array |
     return found.reshape(tuple(domain[place] if place in output else 1 for place in range(rank)))
 
 
-def _decayed(laid: list, form: Ratio, domain: tuple[int, ...]) -> jax.Array | None:
+def _decayed(laid: list, form: Ratio) -> jax.Array | None:
     """`_realized`'s decayed sum: each term's operands' product times its one exponential's factor, the terms
     summed landed once as scaled values (`scan._decayed_core`: no product past the format where the whole is
     in it, a term with a zero operand zero), at the first derivative one term of at most two operands the
-    decay applied first (`scan._times_decayed_value`), each coefficient but one an operand of its own; summed
-    over the further axes after, each term over its own extent there (`Ratio.over`'s account, a term of none
-    counted once); None where its terms read more than one exponential, or hold unequal extents along an
-    axis summed over."""
+    decay applied first (`scan._times_decayed_value`), each coefficient but one an operand of its own; None
+    where it is summed over an axis (each entry landed before the sum, the windowed engine's sum unlanded:
+    `2M - 2M + 2` landed apart is NaN where it is 2) or its terms read more than one exponential."""
     from dew.algebra import scan
 
     decays = {factor for _, factors in form.numerator for factor in factors if factor[0] == "e"}
-    if len(decays) != 1 or any(sum(factor[0] == "e" for factor in factors) != 1
-                               for _, factors in form.numerator):
+    if _summed(form) or len(decays) != 1 or any(sum(factor[0] == "e" for factor in factors) != 1
+                                                for _, factors in form.numerator):
         return None
     ((_, left, right),) = decays
-    summed = _summed(form)
-    extents = {tuple(max(laid[index].shape[place] for factor in factors if factor[0] in ("v", "e")
-                         for index in factor[1:]) for place in summed) for _, factors in form.numerator}
-    if len(extents) > 1:
-        return None
     exponent = laid[left] - laid[right]
     values: list = []
     terms = []
@@ -559,10 +553,8 @@ def _decayed(laid: list, form: Ratio, domain: tuple[int, ...]) -> jax.Array | No
             values.append(jnp.asarray(coefficient, exponent.dtype))
         terms.append(tuple(term))
     if form.order == 1 and len(terms) == 1 and len(values) <= 2:
-        found = scan._times_decayed_value(exponent, *values)
-    else:
-        found = scan._decayed_core(tuple(terms), exponent, *values)
-    return jnp.sum(found, axis=summed, keepdims=True) if summed else found
+        return scan._times_decayed_value(exponent, *values)
+    return scan._decayed_core(tuple(terms), exponent, *values)
 
 
 def _ratio_abstract(*operands, form: Ratio):
