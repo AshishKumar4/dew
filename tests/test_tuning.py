@@ -23,7 +23,7 @@ from tuned import recorded
 
 from dew.nn.activations import gated_product
 from dew.nn.kernels import generation, norm_swiglu, tuning
-from dew.nn.kernels.templates import assembled
+from dew.nn.kernels.templates import assembled, report
 from dew.nn.norms import stream_rms_normalized
 
 
@@ -134,6 +134,17 @@ def test_a_steps_launches_take_pins_stored_picks_and_heuristics(tmp_path):
     ops = {type(ba.op): ba for ba in found}
     assert set(ops) == {norm_swiglu.RmsForward, norm_swiglu.RmsBackward, norm_swiglu.SwigluForward,
                         norm_swiglu.SwigluBackward}
+    # A norm launch refused at its heuristic takes twice the warps; refused at each step down, its last, kept.
+    with report.refusals():
+        for ba in (ops[norm_swiglu.RmsForward], ops[norm_swiglu.RmsBackward]):
+            op = ba.op
+            assert isinstance(op, (norm_swiglu.RmsForward, norm_swiglu.RmsBackward))
+            first = op.remaining(ba)
+            report.refuse_launch(op, ba, first, {"kernel"})
+            assert op.remaining(ba) == dataclasses.replace(first, warps=2 * first.warps), op
+            for config in norm_swiglu._relieving(first):
+                report.refuse_launch(op, ba, config, {"kernel"})
+            assert not op.keeps(ba, first) and op.keeps(ba, op.remaining(ba)), op
     keys = {kind: dict(ba.autotuning_cache_key) for kind, ba in ops.items()}
     assert keys[norm_swiglu.RmsForward]["x"].shape == (16, 64)
     assert keys[norm_swiglu.RmsBackward]["dy"].shape == (16, 64)

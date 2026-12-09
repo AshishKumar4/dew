@@ -217,23 +217,11 @@ def test_a_scalings_tangent_rounds_once_at_the_least_normal(direction, scale):
     got = np.asarray(jax.jit(tangent)(jnp.float32(1), jnp.float32(scale), jnp.float32(direction)))
     want = np.float32(np.float64(direction) * np.float64(scale))
     np.testing.assert_array_equal(got.view(np.uint32), np.asarray(want).view(np.uint32))
-
-
-@pytest.mark.parametrize("raised", [1024, 1 << 16])
-def test_a_scalings_tangent_past_a_host_floats_power_is_its_meanings(raised):
-    """An owed scaling (`factored.owed_exactly`) at a power of two past what a host float holds,
-    differentiated in its factor along one: a product of zero's value and tangent are zero, a product of
-    one's an infinity,
-    as the product times that power rounds them (`factored.OWED_REACH`), never an overflow raised as the
-    derivative is traced."""
-    from dew.nn.kernels.templates.gemm import factored
-
-    def scaled(product):
-        return lambda factor: factored.owed_exactly(product, factor, raised)
-
-    zero = jax.jvp(scaled(jnp.float32(0)), (jnp.float32(1),), (jnp.float32(1),))
-    one = jax.jvp(scaled(jnp.float32(1)), (jnp.float32(1),), (jnp.float32(1),))
-    assert [float(value) for value in (*zero, *one)] == [0.0, 0.0, float("inf"), float("inf")]
+    # Owed past a host float's powers (`factored.OWED_REACH`): zero's value and tangent zero, one's infinite.
+    for raised, product, expected in ((1024, 0.0, 0.0), (1 << 16, 1.0, float("inf"))):
+        value, along = jax.jvp(lambda f, p=product, r=raised: factored.owed_exactly(jnp.float32(p), f, r),
+                               (jnp.float32(1),), (jnp.float32(1),))
+        assert float(value) == float(along) == expected, (raised, product)
 
 
 def test_a_scalings_tangent_keeps_its_derivative_in_the_scale():

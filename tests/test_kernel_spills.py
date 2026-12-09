@@ -1152,69 +1152,27 @@ def test_two_kernels_of_one_launch_are_two_names_each_certified_on_its_own():
     [certified] = [each for each in report.certifications() if each.op == type(op).__name__]
     assert len(set(names)) == len(names) == len(certified.kernels) == 2, (names, certified.kernels)
     assert set(alone) == set(names), alone
-
-
-@COMPILE_ONLY
-@lowers("sm90")
-def test_two_launches_whose_kernels_read_alike_take_one_held_trace_each_call_carrying_its_own():
-    """Two grouped forwards over one 32-deep row operand, their matrices 16 and 32 wide: two launches
-    (`report._identity`: their matrices' shapes apart) whose kernels pad to one tile and read alike, on a
-    compile-only H100. Their kernel is traced once (`tuning.lowered_once`, a trace a launch an H100 frontier
-    step traced again), named by its body (`report.held_body`) and called twice, each call carrying its own
-    launch (`report.called`), so a compile refusing its kernel refuses each launch at its own identity."""
-    from dew.nn.kernels.generation import compile_only_gpus
-    from dew.nn.kernels.lowered import kernel_calls
-
-    devices = jax.sharding.Mesh(np.array(compile_only_gpus("sm90")), ("data",))
-    placed = jax.sharding.NamedSharding(devices, jax.sharding.PartitionSpec())
-    operands = [jax.ShapeDtypeStruct(shape, jnp.bfloat16, sharding=placed)
-                for shape in ((ROWS, 32), (1, 32, 16), (1, 32, 32))]
-
-    def stepped(x, narrow, wide):
+    # Launches whose kernels pad to one tile take one held trace (`report.renamed` once), its calls their own;
+    # on a B200 apart.
+    def two(x, narrow, wide):
         sizes = jnp.full((1,), ROWS, jnp.int32)
         return [grouped_matmul.MosaicGmm()(x, matrix, sizes, out_dtype="bfloat16", trans_rhs=False,
                                            hooks=Hooks(), interpret=False) for matrix in (narrow, wide)]
 
-    # A launch taking another's held trace names its kernels again for itself (`report.renamed`) outside
-    # any trace's own naming: the kernels this block names, the second launch's taken trace's.
-    with (generation.assumed("sm90"), jax.sharding.use_abstract_mesh(generation.gpu_mesh(devices, "sm90")),
-          report.naming() as rebound):
-        program = jax.jit(stepped).trace(*operands).lower()
-    calls = [call for call in kernel_calls(program, unrun=True) if call.kind == "mosaic_gpu"]
-    launches = [report.called(call) for call in calls]
-    assert [assembled.kernel_of(took)[0] for *_, took in rebound if took is not None] == ["dew_gmm"], rebound
-    assert len(calls) == 2 and len({call.name for call in calls}) == 1, calls
-    assert None not in launches and len({launch.identity for launch in launches}) == 2, launches
-
-
-@COMPILE_ONLY
-@lowers("sm90")
-@lowers("sm100")
-def test_a_launch_held_for_one_gpu_traces_afresh_for_another_and_names_its_kernels_apart():
-    """One grouped forward lowered for a compile-only H100, then for a compile-only B200, in one process: the
-    second takes no trace the first held (`tuning.lowered_once`, whose key no longer holds the launch's
-    identity: its trace's context and the facts it read keep the targets apart), its kernels named apart
-    (`report.held_body`, the target's capacities in each body's name)."""
-    from dew.nn.kernels.generation import compile_only_gpus
-    from dew.nn.kernels.lowered import kernel_calls
-
-    def stepped(x, matrix):
-        sizes = jnp.full((1,), ROWS, jnp.int32)
-        return grouped_matmul.MosaicGmm()(x, matrix, sizes, out_dtype="bfloat16", trans_rhs=False,
-                                          hooks=Hooks(), interpret=False)
-
-    names = {}
+    calls = {}
     for target in ("sm90", "sm100"):
-        devices = jax.sharding.Mesh(np.array(compile_only_gpus(target)), ("data",))
-        placed = jax.sharding.NamedSharding(devices, jax.sharding.PartitionSpec())
+        mesh = jax.sharding.Mesh(np.array(compile_only_gpus(target)), ("data",))
+        placed = jax.sharding.NamedSharding(mesh, jax.sharding.PartitionSpec())
         operands = [jax.ShapeDtypeStruct(shape, jnp.bfloat16, sharding=placed)
-                    for shape in ((ROWS, 64), (1, 64, 64))]
-        mesh = generation.gpu_mesh(devices, target)
-        with generation.assumed(target), jax.sharding.use_abstract_mesh(mesh), report.naming() as rebound:
-            program = jax.jit(stepped).trace(*operands).lower()
-        assert not rebound, (target, rebound)
-        names[target] = {call.name for call in kernel_calls(program, unrun=True) if call.kind == "mosaic_gpu"}
-    assert names["sm90"] and names["sm100"] and not names["sm90"] & names["sm100"], names
+                    for shape in ((ROWS, 32), (1, 32, 16), (1, 32, 32))]
+        abstract = generation.gpu_mesh(mesh, target)
+        with generation.assumed(target), jax.sharding.use_abstract_mesh(abstract), report.naming() as rebound:
+            lowered_two = jax.jit(two).trace(*operands).lower()
+        assert len(rebound) == 1, (target, rebound)
+        calls[target] = [call for call in kernel_calls(lowered_two, unrun=True) if call.kind == "mosaic_gpu"]
+        assert len({call.name for call in calls[target]}) == 1 < len({report.called(call).identity
+                                                                       for call in calls[target]}), calls
+    assert {call.name for call in calls["sm90"]}.isdisjoint(call.name for call in calls["sm100"]), calls
 
 
 @CERTIFIES_AT_RUN

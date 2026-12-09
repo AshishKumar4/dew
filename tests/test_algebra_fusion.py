@@ -881,22 +881,26 @@ def one_float32_term(x, w, a):
     return ((x @ w).astype(jnp.float32) + a).astype(jnp.bfloat16)
 
 
-def cast_product(x, w):
-    """A product whose fp32 sums are cast to bf16 after it: a projection's output in its stored dtype."""
-    return jax.lax.dot_general(x, w, (((1,), (0,)), ((), ())),
-                               preferred_element_type=jnp.float32).astype(jnp.bfloat16)
+@pytest.mark.parametrize(("doubled", "shape", "listed"), [(False, (512, 768, 1024), False),
+                         (True, (12288, 4096, 4096), True), (False, (12288, 4096, 4096), False)])
+def test_a_region_xla_takes_with_its_epilogue_is_weighed_without_it_too(doubled, shape, listed):
+    """A product with a stage after it on an H100, the selector giving its launch to XLA with the epilogue
+    stated: an epilogue keys a cell of its own where a receipt timed it (`grouped_cells.EPILOGUED`), so the
+    search weighs the region without it too (`fusion._fewer`; row 15741), a launch the call names XLA's never.
+    The region is a step A/B's candidate (`RegionDecision.candidate`: a `step_ab` route, kept sealed) where a
+    receipt timed its bare product's dtypes (a 4096 -> 4096 bf16 forward) and prices it fused cheaper."""
+    from dew.algebra import fusion, fusion_prices
+    from dew.nn.kernels import tuning
 
+    def converted(x, w):
+        return jax.lax.dot_general(x, w, (((1,), (0,)), ((), ())),
+                                   preferred_element_type=jnp.float32).astype(jnp.bfloat16)
 
-def test_a_region_xla_takes_with_its_epilogue_is_weighed_without_it_too():
-    """A product with its convert after it on an H100, the selector giving its launch to XLA with the
-    epilogue stated: an epilogue keys a cell of its own where a receipt timed it (`grouped_cells.EPILOGUED`),
-    so the product without it may be another cell's, the template's, and the search weighs the region
-    without its epilogue too (`fusion._fewer`, `RegionDecision.launched`; row 15741); a launch the call
-    names XLA's is XLA's without it, and no such region is weighed."""
-    from dew.algebra import fusion
-
-    x, w = jax.ShapeDtypeStruct((512, 768), jnp.bfloat16), jax.ShapeDtypeStruct((768, 1024), jnp.bfloat16)
-    index = fusion.Index(jax.make_jaxpr(cast_product)(x, w).jaxpr)
+    rows, depth, width = shape
+    shaped = functools.partial(jax.ShapeDtypeStruct, dtype=jnp.bfloat16)
+    traced = jax.make_jaxpr(doubled_product if doubled else converted)(shaped((rows, depth)),
+                                                                        shaped((depth, width))).jaxpr
+    index = fusion.Index(traced)
 
     def fewer(**named):
         with generation.assumed("sm90"), generation.chosen(**named):
@@ -908,6 +912,12 @@ def test_a_region_xla_takes_with_its_epilogue_is_weighed_without_it_too():
     assert decision.analysis is not None and decision.analysis.launch.kernel == "xla", decision
     assert [variant.places for variant in variants] == [(region.product,)], variants
     assert fewer(grouped_matmul="xla")[2] == []
+    assert not decision.taken and (decision.candidate is not None) == listed, decision
+    with generation.assumed("sm90"), generation.routes() as found:
+        fusion.fused_program(traced)
+        restored = fusion_prices._restored(tuning.decoded(tuning.encoded((tuple(decision), ()))), region)
+    assert restored == decision, (restored, decision)
+    assert [route.refusal.code for route in found if route.refusal].count("step_ab") == listed, found
 
 
 @pytest.mark.parametrize("activation", ["silu", "gelu", "dew logistic", "kept apart", "uncontracted",
@@ -983,52 +993,3 @@ def test_a_neighbour_costing_the_launch_a_program_stays_outside_it():
             jax.jit(algebra.rewritten(one_float32_term, kernels=True)).trace(x, w, term)
         assert any(route.choice == "gemm_epilogue" and route.kernel == "fused" for route in found), [
             (route.choice, route.kernel) for route in found]
-
-
-@pytest.mark.parametrize(("program", "width", "listed"),
-                         [(doubled_product, 4096, True), (cast_product, 4096, False),
-                          (doubled_product, 1024, False)], ids=["timed", "summed-in-fp32", "untimed"])
-def test_a_region_a_measured_cell_gives_xla_is_a_candidate_where_its_receipt_prices_it_fused(program, width,
-                                                                                            listed):
-    """A bf16 product of 12,288 rows by a 4096-deep matrix with a stage after it, on an H100: its launch XLA's
-    by the sm90 dense forwards' measured cell at rows no receipt timed (`grouped_cells.GH200_KINDS`). The
-    region stays XLA's, a template behind its reference past parity being a whole step's A/B to decide; it is
-    that A/B's candidate (`RegionDecision.candidate`) where a receipt timed its matrix as a bare product of
-    its dtypes (`grouped_cells.timed_ratio`: a 4096 -> 4096 bf16 forward's, at 8,192 rows) and the region
-    fused at its ratio is the cheaper, which the pass reports as its route (`fused_program`: the epilogue
-    XLA's, the fused launch preferred, refused for that A/B). A dot summing into fp32 its epilogue casts
-    matches no bf16-out receipt, and a matrix no receipt timed (4096 -> 1024) is none's."""
-    from dew.algebra import fusion
-
-    shapes = (jax.ShapeDtypeStruct((12288, 4096), jnp.bfloat16),
-              jax.ShapeDtypeStruct((4096, width), jnp.bfloat16))
-    traced = jax.make_jaxpr(program)(*shapes).jaxpr
-    index = fusion.Index(traced)
-    with generation.assumed("sm90"), generation.routes() as found:
-        (region,) = fusion.regions(index)
-        made = fusion.decided(index, region)
-        fusion.fused_program(traced)
-    assert made.analysis is not None and made.analysis.launch is not None
-    assert made.analysis.launch.kernel == "xla" and not made.taken, made
-    assert (made.candidate is not None) == listed, made
-    listings = [route for route in found if route.refusal is not None and route.refusal.code == "step_ab"]
-    assert [(route.choice, route.kernel, route.preferred) for route in listings] == (
-        [(generation.Choice.GEMM_EPILOGUE, "xla", "fused")] if listed else []), listings
-
-
-def test_a_candidate_regions_sealed_price_restores_its_candidate():
-    """A candidate region's decision (`RegionDecision.candidate`, a 4096 -> 4096 forward doubled on an H100)
-    kept as a sealed price (`fusion_prices.priced`: every field the decision holds, as the store writes it)
-    and read back as a later process reads it (`fusion_prices._restored`): the decision weighed, its
-    candidate with it."""
-    from dew.algebra import fusion, fusion_prices
-    from dew.nn.kernels import tuning
-
-    shapes = (jax.ShapeDtypeStruct((12288, 4096), jnp.bfloat16),
-              jax.ShapeDtypeStruct((4096, 4096), jnp.bfloat16))
-    index = fusion.Index(jax.make_jaxpr(doubled_product)(*shapes).jaxpr)
-    with generation.assumed("sm90"):
-        (region,) = fusion.regions(index)
-        made = fusion.decided(index, region)
-        restored = fusion_prices._restored(tuning.decoded(tuning.encoded((tuple(made), ()))), region)
-    assert made.candidate is not None and restored == made, (restored, made)

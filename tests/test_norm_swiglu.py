@@ -399,39 +399,3 @@ def test_a_custom_derivative_activation_after_the_norm_differentiates_on_a_padde
     compare((functools.partial(plain, jnp.float32), fused, functools.partial(plain, jnp.float64)),
             lambda draw: norm_operands((2, 3, 31), jnp.float32, jnp.float32, draw), ("y", "x", "weight"),
             SEEDS[(2, 3, 31)])
-
-
-def test_a_wide_norm_refused_at_its_derived_config_steps_to_more_warps_and_keeps_its_last():
-    """A 4096-wide pre-norm seam over 12,288 rows on an H100, each of its launches refused at the config its
-    derivation offers, as a compile finding its kernel spilling refuses it (`report.refuse_launch`): each
-    offers its rows at twice the warps, and refused there too, that config again, kept (`keeps`), so no
-    program is relowered for a refusal its derivation cannot take (`report.settled`)."""
-    from dew.nn.kernels.templates import report
-
-    seam = fused_seam(1e-6, jnp.bfloat16, offset=False, after_cast=False)
-
-    def loss(x, scale):
-        return jnp.sum(seam(x, None, scale)[1].astype(jnp.float32))
-
-    shapes = (jax.ShapeDtypeStruct((12288, 4096), jnp.bfloat16), jax.ShapeDtypeStruct((4096,), jnp.bfloat16))
-    with generation.assumed("sm90"), tuning.seen() as launches:
-        jax.make_jaxpr(jax.grad(loss, argnums=(0, 1)))(*shapes)
-    found = {type(observed.arguments.op): observed.arguments for observed in launches}
-    walks = {}
-    with generation.assumed("sm90"), report.refusals():
-        for kind, kernel in ((norm_swiglu.RmsForward, "rms_norm_forward"),
-                             (norm_swiglu.RmsBackward, "rms_norm_backward")):
-            ba = found[kind]
-            op = ba.op
-            assert isinstance(op, kind), op
-            offered = [op.remaining(ba)]
-            while True:
-                report.refuse_launch(op, ba, offered[-1], {kernel})
-                if (config := op.remaining(ba)) == offered[-1]:
-                    break
-                offered.append(config)
-            walks[kernel] = offered, [op.keeps(ba, config) for config in offered]
-    assert walks == {
-        "rms_norm_forward": ([norm_swiglu.RowsConfig(1, 4), norm_swiglu.RowsConfig(1, 8)], [False, True]),
-        "rms_norm_backward": ([norm_swiglu.ReverseConfig(1, 1024, 4), norm_swiglu.ReverseConfig(1, 1024, 8)],
-                              [False, True])}

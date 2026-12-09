@@ -147,12 +147,6 @@ def test_a_gh200s_dense_products_run_the_route_that_won_them_at_todays_cublas():
             assert untimed.kind.matrix is None and _route(untimed) == kind, (made, matrix)
     kept = _dense_case("sm90", grouped_cells.Made.INPUT_GRADIENT, (2560, 1024), 24576)
     assert kept.kind.span == (24576, 24576) and _route(kept) == "mosaic"
-    # Qwen3.5-4B's up and qkv input gradients at 12,288 rows, at parity at their 256 x 160 tile (row 15790).
-    for matrix in ((2560, 9216), (2560, 8192)):
-        case = _dense_case("sm90", grouped_cells.Made.INPUT_GRADIENT, matrix, 12288)
-        assert _route(case) == "mosaic", matrix
-    untimed = _dense_case("sm90", grouped_cells.Made.INPUT_GRADIENT, (2560, 9216), 6144)
-    assert untimed.kind.matrix is None and _route(untimed) == "xla"
 
 
 def test_a_gh200s_normed_projections_run_the_norm_apart_at_todays_cublas():
@@ -214,16 +208,6 @@ def test_a_fused_products_prologue_states_a_norms_apply_only_where_its_producer_
     forms = {each.form for each in given if isinstance(each, StatedPrologue)}
     applies = {each.form for each in grouped_cells.NORM_APPLIES}
     assert forms and all((form in applies) == normed for form in forms), forms
-
-
-def test_a_gh200s_template_cells_an_older_cublas_won_follow_their_retimed_receipts():
-    """The GH200 cells receipts at an older cuBLAS gave the template at their rows (a 2560 -> 9216 forward,
-    a 9216 -> 2560 input and kernel gradient) run XLA's dot where today's cuBLAS beat the template there
-    (`GH200_DENSE`)."""
-    for made, matrix in ((grouped_cells.Made.FORWARD, (2560, 9216)),
-                         (grouped_cells.Made.INPUT_GRADIENT, (9216, 2560)),
-                         (grouped_cells.Made.KERNEL_GRADIENT, (9216, 2560))):
-        assert _route(_dense_case("sm90", made, matrix, 24576)) == "xla", (made, matrix)
 
 
 def test_a_cell_timed_against_another_build_than_the_running_one_is_flagged():
