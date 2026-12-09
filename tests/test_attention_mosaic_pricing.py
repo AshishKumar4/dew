@@ -871,19 +871,12 @@ def test_compiled_reports_skips_redundant_native_sass_disassembly(monkeypatch):
     kernels = record["kernels"]
     assert kernels and all(k["registers"] and k["cap"] is not None for k in kernels), kernels
 
-    calls: list[int] = []
-    real_listing = sass.sass_listing
-
-    def counted_listing(cubin: bytes):
-        calls.append(len(cubin))
-        return real_listing(cubin)
-
+    assert sass.disassembler() is not None
     sass._LISTINGS.clear()
     kc._assembly.cache_clear()
     monkeypatch.setattr(compile_evidence.records, "recorded", lambda *_: None)
-    monkeypatch.setattr(sass, "sass_listing", counted_listing)
     reports = kc._compiled_reports(record["modules"], "sm90", native[0])
-    assert len(reports) == len(kernels) and not calls, (reports, calls)
+    assert len(reports) == len(kernels) and not sass._LISTINGS, (reports, len(sass._LISTINGS))
     for kernel in kernels:
         found = reports[assembled.launch_name(kernel["kernel"], kernel["launch"])]
         assert found["registers"] == kernel["registers"] and found["spilled"] == kernel["spilled"]
