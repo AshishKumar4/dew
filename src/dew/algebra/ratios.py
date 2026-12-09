@@ -828,6 +828,7 @@ def _plain_tangent(primals, moving, form: Ratio, aval) -> jax.Array:
     (`generation.linear_map`, its declared tangent traced: a ratio of the second order); `aval` its type
     (`_plain_aval`'s)."""
     from dew.nn.kernels.generation import linear_map
+    from dew.nn.sharding import placed_like, summed_to
 
     avals = [jax.typeof(tangent) for tangent in moving]
 
@@ -837,8 +838,12 @@ def _plain_tangent(primals, moving, form: Ratio, aval) -> jax.Array:
     def pullback(residuals, cotangent):
         undefined = [ad.UndefinedPrimal(typed) for typed in avals]
         made = _transposed(cotangent, [*residuals, *undefined], form, _plainly)[len(residuals):]
-        return tuple(jnp.zeros(each.aval.shape, each.aval.dtype) if found is None else found
-                     for found, each in zip(made, undefined, strict=True))
+        # Each typed as its tangent is: summed over a manual axis it varies over that the tangent does not,
+        # and placed as the tangent's type places it on an Explicit mesh (a replicated operand's cotangent
+        # made beside a split one's), as a plain multiply's transpose places it.
+        return tuple(placed_like(summed_to(jnp.zeros(typed.shape, typed.dtype) if found is None else found,
+                                           typed), typed)
+                     for found, typed in zip(made, avals, strict=True))
 
     return linear_map(apply, pullback, tuple(primals), tuple(moving), out_aval=aval, traced_tangent=True)
 

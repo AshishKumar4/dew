@@ -371,6 +371,26 @@ def test_an_owed_scales_first_derivatives_round_each_product_once_with_its_power
     np.testing.assert_array_equal(np.asarray(to_scale), np.full((1, 3), 2.0**(owe - 25), np.float32))
 
 
+def test_a_plain_first_derivatives_cotangent_is_placed_as_its_operand_on_an_explicit_mesh():
+    """Reverse mode through an owed ratio `x f` (`ratios.Ratio`) on an Explicit two-device mesh, `x`
+    replicated and `f` split over the devices (2 and 3): `x`'s gradient is the scales, placed replicated as
+    `x` is (`ratios._plain_tangent`'s pullback), not the scale's split, which the transpose's type check
+    refuses."""
+    from jax.sharding import AxisType, NamedSharding, PartitionSpec
+
+    from dew.algebra import ratios, windows
+
+    form = ratios.Ratio(((1.0, (("v", 0), ("v", 1))),), (), 0, reduced=False, units=windows.Units(),
+                        ieee_products=True, owed=True)
+    mesh = jax.make_mesh((2,), ("data",), axis_types=(AxisType.Explicit,), devices=jax.devices()[:2])
+    with jax.set_mesh(mesh):
+        x = jax.device_put(jnp.ones((2,), jnp.float32), NamedSharding(mesh, PartitionSpec(None)))
+        scale = jax.device_put(jnp.asarray([2.0, 3.0], jnp.float32), NamedSharding(mesh, PartitionSpec("data")))
+        got = jax.jit(jax.grad(lambda x, scale: jnp.sum(ratios.ratio([x, scale], form))))(x, scale)
+    assert got.sharding.spec == PartitionSpec(None), got.sharding
+    np.testing.assert_array_equal(np.asarray(got), np.asarray([2.0, 3.0], np.float32))
+
+
 def test_a_decayed_ratios_sum_over_an_axis_cancels_before_it_lands():
     """A decayed ratio `x y exp(e - r)` of no denominator summed across `y`'s axis (`ratios.Ratio`, a
     transpose's sum), `x` of zero and `y` of `[M, -M, 1]` (`M` float32's largest), differentiated in `x`
