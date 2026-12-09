@@ -992,8 +992,10 @@ class DiffusionObjective(Objective[Ratio]):
 
         def setup() -> tuple[int, dict]:
             count, selected = self._rows(batch), self._sampling_batch(batch)
-            if limit is not None:
-                count = min(limit, count)
+            # A preview of every row draws them as they are, through the program its evaluation's draw
+            # compiled: a slice of all of them is placed anew, which compiled the sampler a second time.
+            if limit is not None and limit < count:
+                count = limit
                 selected = jax.tree.map(lambda value: value[:count], selected)
             return count, selected
 

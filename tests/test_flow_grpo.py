@@ -301,6 +301,34 @@ def test_a_clip_reward_scores_each_sample_against_its_prompts_caption():
     np.testing.assert_array_equal(np.asarray(batch["rewards"]), scored.astype(np.float32))
 
 
+@pytest.mark.mesh(devices=8)
+def test_a_preview_of_every_row_draws_through_its_evaluations_sampler(caplog):
+    """A preview that takes every row of its batch (`VALIDATION_SAMPLES`), placed across four devices, draws
+    them through the sampler its evaluation compiled: a slice of all the rows placed them anew, and the
+    sampler compiled a second time."""
+    import logging
+
+    from jax.sharding import Mesh, NamedSharding, PartitionSpec
+
+    from dew.nn.backbones.dit import SimpleDiT
+    from dew.objectives.diffusion.objective import VALIDATION_SAMPLES
+
+    model = SimpleDiT(output_channels=1, patch_size=2, emb_features=8, num_layers=1, num_heads=2, mlp_ratio=2)
+    objective = FlowGRPOObjective(model, Process(FlowMatchingScheduler(), FlowMatchPredictionTransform()),
+                                  InputSpec(Field("image", (4, 4, 1))), guidance=None, beta=0.1, steps=3)
+    variables = Trainer(objective, optax.sgd(1e-3), key=jax.random.key(95)).initial_state().variables
+    mesh = Mesh(np.asarray(jax.devices()[:VALIDATION_SAMPLES]), ("data",))
+    rows = jax.device_put(np.zeros((VALIDATION_SAMPLES, 4, 4, 1), np.uint8),
+                          NamedSharding(mesh, PartitionSpec("data")))
+    step = Step(jnp.asarray(0), jax.random.key(96), None)
+    with caplog.at_level(logging.WARNING), jax.log_compiles(True), jax.set_mesh(mesh):
+        objective.evaluate(variables, {"image": rows}, step)
+        objective.preview(variables, {"image": rows}, step)
+    compiled = [record.getMessage() for record in caplog.records
+                if record.getMessage().startswith("Compiling _sample_impl")]
+    assert len(compiled) == 1, compiled
+
+
 def test_multihost_flow_rollout_reassembles_owned_groups(tmp_path):
     import sys
 
@@ -317,9 +345,12 @@ def test_multihost_flow_rollout_reassembles_owned_groups(tmp_path):
                              environment={"JAX_ENABLE_X64": "0"})
 
     # The pool of two and the one process run at once, each its own coordinator (row 12299: one after the
-    # other took 126 s).
+    # other took twice as long). Cold, the three compile every program they run beside each other on one
+    # host's cores, each its own training step, rollout and evaluation (the pool's two ranks one program,
+    # each before either has written it), with real XLA passes: their bound is the three cold compiles',
+    # not a warm run's.
     reports, [baseline] = run_pools(("flow", tmp_path / "pool", 2, {}), ("flow", tmp_path / "single", 1, {}),
-                                    timeout=120, start=started)
+                                    timeout=300, start=started)
     # Where run_pool has each rank write its report, its parameters beside it.
     outputs = [tmp_path / "pool" / f"process{rank}.json" for rank in range(2)]
     baseline_path = tmp_path / "single" / "process0.json"
