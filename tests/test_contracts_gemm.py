@@ -109,26 +109,34 @@ def test_a_normed_product_holds_every_order(edge):
     rounding order: every order runs in the rows, the norm's weight and the matrix, finite wherever float64
     is a normal float32 and wherever the plain norm times the matrix is, at values whose products near
     float32's ends."""
-    from dew.nn.kernels.normed_product import normed_product
-
     def inputs(seed: int, scale: float) -> tuple:
         (cotangent,) = normal_draw([151, seed], (6, 4))
         return (normal_draw([149, seed], (6, 16), (16,), (16, 4), scale=scale),
                 normal_draw([150, seed], (6, 16), (16,), (16, 4), scale=scale), cotangent)
 
     for offset, after_cast in ((False, True), (True, False)):
-        def fused(rows, scale, matrix, offset=offset, after_cast=after_cast):
-            return normed_product(rows, scale, matrix, epsilon=1e-6, scale_offset=offset,
-                                  scale_after_cast=after_cast, out_dtype=rows.dtype)
-
-        def plain(rows, scale, matrix, offset=offset):
-            wide = rows.astype(jnp.result_type(rows.dtype, jnp.float32))
-            normed = wide * jax.lax.rsqrt(jnp.mean(wide * wide, axis=-1, keepdims=True) + 1e-6)
-            return (normed * (1 + scale if offset else scale)) @ matrix
-
+        fused, plain = _normed(offset, after_cast)
         assert_drawn_contract(fused, inputs, EDGES[edge],
                               f"a normed product ({'1 + w' if offset else 'w'}) {edge}", truth_fn=plain,
                               plain_fn=plain)
+
+
+@functools.cache
+def _normed(offset: bool, after_cast: bool):
+    """The normed product (`normed_product`) at a rounding order and the plain norm times the matrix it is
+    held to, one pair an order, so each order's programs compile once across the edges."""
+    from dew.nn.kernels.normed_product import normed_product
+
+    def fused(rows, scale, matrix):
+        return normed_product(rows, scale, matrix, epsilon=1e-6, scale_offset=offset,
+                              scale_after_cast=after_cast, out_dtype=rows.dtype)
+
+    def plain(rows, scale, matrix):
+        wide = rows.astype(jnp.result_type(rows.dtype, jnp.float32))
+        normed = wide * jax.lax.rsqrt(jnp.mean(wide * wide, axis=-1, keepdims=True) + 1e-6)
+        return (normed * (1 + scale if offset else scale)) @ matrix
+
+    return fused, plain
 
 
 @pytest.mark.parametrize("edge", EDGES)
@@ -144,14 +152,18 @@ def test_an_adapted_product_holds_every_reverse_order(edge):
     direction = normal_draw(1305, *shapes, scale=EDGES[edge])
     (cotangent,) = normal_draw(1306, (8, 12))
 
-    def adapted(rows, kernel, a, b):
-        return low_rank.low_rank(rows, kernel, a, b, 0.5, out_dtype=rows.dtype)
+    assert_contract(_adapted, primals, direction, cotangent, f"an adapted product {edge}",
+                    truth_fn=_adapted_plain, plain_fn=_adapted_plain, without=FORWARD_ORDERS)
 
-    def plain(rows, kernel, a, b):
-        return rows @ kernel + 0.5 * ((rows @ a) @ b)
 
-    assert_contract(adapted, primals, direction, cotangent, f"an adapted product {edge}", truth_fn=plain,
-                    plain_fn=plain, without=FORWARD_ORDERS)
+def _adapted(rows, kernel, a, b):
+    """LoRA's adapted product at a scale of a half (`low_rank.low_rank`)."""
+    return low_rank.low_rank(rows, kernel, a, b, 0.5, out_dtype=rows.dtype)
+
+
+def _adapted_plain(rows, kernel, a, b):
+    """The plain adapted product `x·W + s·(x·A)·B` at a scale of a half."""
+    return rows @ kernel + 0.5 * ((rows @ a) @ b)
 
 
 @pytest.mark.parametrize("edge", EDGES)
