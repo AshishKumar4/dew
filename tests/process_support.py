@@ -532,8 +532,7 @@ def warm(environment: Mapping[str, str], count: int) -> None:
         for ended in others[:max(len(_SERVERS) + needed - SERVERS, 0)]:
             _SERVERS.remove(ended)
             ended.close()
-        for _ in range(min(needed, SERVERS - len(_SERVERS))):
-            _SERVERS.append(ForkServer(served))
+        _SERVERS.extend(ForkServer(served) for _ in range(min(needed, SERVERS - len(_SERVERS))))
 
 
 def forked(command: Sequence[str], environment: Mapping[str, str]) -> Forked | None:
