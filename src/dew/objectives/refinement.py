@@ -28,6 +28,7 @@ import jax
 import jax.numpy as jnp
 
 from dew.batch import Coordinates, Variables
+from dew.nn.backbones.looping import refined_point
 from dew.nn.precision import at_least_fp32
 from dew.nn.protocols import REFINEMENT
 from dew.objectives.base import Ratio, Step, stream, training_rngs
@@ -145,7 +146,7 @@ def query_at(query_times: jax.Array, rows: int, tokens: tuple[int, ...], documen
     """Each token's time τ of the documents' `query_times` (`times`), `[rows, *tokens]`: its row's, or a
     numbered pack's token's document's (`documents`, `segments` each token's, from 1, 0 at none), what a
     forward asks its query at (`dew.nn.backbones.looping.run_loop`'s `refining`) and the walk's point is
-    formed at (`point`)."""
+    formed at (`dew.nn.backbones.looping.refined_point`)."""
     if documents is None:
         return jnp.broadcast_to(query_times.reshape(rows, *(1,) * len(tokens)), (rows, *tokens))
     assert segments is not None, "a numbered pack's documents come with each token's segment"
@@ -210,8 +211,8 @@ def refinement_terms(query: Query | None, ends: Mapping[str, Ends], step: Step, 
     real alone (`real`, `[rows, *tokens]`; every place where None), a padding place in none. One query a
     site, at one time a document (`times`: drawn here, or `query_times` its caller drew before the forward
     that asked its query at them, `query_at`), its point between the site's first and last offsets
-    (`point`): the estimate its forward sowed (`Ends.estimate`), else `query`'s; a site with neither is
-    refused."""
+    (`dew.nn.backbones.looping.refined_point`): the estimate its forward sowed (`Ends.estimate`), else
+    `query`'s; a site with neither is refused."""
     query_times = times(step, rows, documents)[0] if query_times is None else query_times
     count = rows if documents is None else rows * documents.shape[1]
     total = None
@@ -230,7 +231,7 @@ def refinement_terms(query: Query | None, ends: Mapping[str, Ends], step: Step, 
         if walk.estimate is not None:
             estimate = walk.estimate
         elif query is not None:
-            estimate = query(site, walk.anchor, point(walk.first, walk.last, at), query_times)
+            estimate = query(site, walk.anchor, refined_point(walk.first, walk.last, at), query_times)
         else:
             raise ValueError(f"a refinement term reads each site's query, and the forward asked none at "
                              f"{site or 'the model'}: ask it at the documents' times (`query_at`)")
@@ -255,14 +256,6 @@ def query_rngs(key: jax.Array) -> dict[str, jax.Array]:
     """The refinement query's streams from a training step's `key`: the forward's own (`training_rngs`) under
     `REFINEMENT_RNG`, so its dropout never repeats the forward's."""
     return training_rngs(jax.random.fold_in(key, REFINEMENT_RNG))
-
-
-def point(first: jax.Array, last: jax.Array, tau: jax.Array) -> jax.Array:
-    """Z_τ = (1 - τ) X + τ Y, between the first pass's offsets `first` (X) and the last estimate's `last` (Y),
-    each `[blocks, B, *tokens, D]`, at `tau`, one a token `[B, *tokens]`, both ends cut from the gradient."""
-    first, last = jax.lax.stop_gradient(first), jax.lax.stop_gradient(last)
-    tau = tau.astype(first.dtype)[None, ..., None]
-    return first + tau * (last - first)
 
 
 def document_terms(estimate: jax.Array, first: jax.Array, last: jax.Array, documents: jax.Array,

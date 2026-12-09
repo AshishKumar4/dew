@@ -1961,13 +1961,15 @@ class LMObjective(TokenScorer):
     def _query_times(self, prepared: ModelInputs, batch: Batch, step: Step) -> tuple[tuple, jax.Array]:
         """The refinement query's times, drawn once a document (`dew.objectives.refinement.times`), with the
         documents a batch's token rows hold (`token_documents`, a numbered pack's by its `DOCUMENTS_FIELD`)
-        and each token's segment; and each token's time the forward asks its query at (`query_at`), under the
-        block's copy its passes read, no second call reading the block again."""
+        and each token's segment; and the times the forward asks its query at, under the block's copy its
+        passes read, no second call reading the block again: a row's `[B]`, a packed token's `[B, S]` by its
+        segment (`query_at`)."""
         inputs = self._rows(prepared)[0]
         documents, segments = token_documents(batch.get(DOCUMENTS_FIELD),
                                               field_coordinates(_inputs(prepared).token_fields, inputs.shape))
         query_times = times(step, inputs.shape[0], documents)[0]
-        at = query_at(query_times, inputs.shape[0], inputs.shape[1:], documents, segments)
+        at = query_times if documents is None else query_at(query_times, inputs.shape[0], inputs.shape[1:],
+                                                             documents, segments)
         return (query_times, documents, segments), at
 
     def _refined(self, prepared: ModelInputs, walked, drawn: tuple | None, weights: jax.Array, step: Step,

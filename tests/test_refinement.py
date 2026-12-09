@@ -19,10 +19,11 @@ from dew.data.compile import compile
 from dew.data.dataset import Checkpointable, DataPartition
 from dew.data.sources import TokenFiles
 from dew.nn.backbones.decoder_stack import Loop
+from dew.nn.backbones.looping import refined_point as point
 from dew.nn.pass_rules import ResidualReads, TimeReads
 from dew.objectives.base import Aux, Ratio, Step, Weighted
 from dew.objectives.lm.objective import LMObjective
-from dew.objectives.refinement import Ends, RefinementLoss, document_terms, point, refinement_terms
+from dew.objectives.refinement import Ends, RefinementLoss, document_terms, refinement_terms
 
 LOOP = Loop(2, step_norm=False, rule=ResidualReads(1, TimeReads(3)))
 """A walk by time of two passes: its first pass's offsets X and its last estimate's Y."""
