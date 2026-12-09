@@ -2260,9 +2260,10 @@ def _spans_value(cut, live):
 
 def _spans_adjoint(cut, cotangents):
     """`_spans`' transpose: each token's cotangent the sum of the spans' cotangents whose spans cover it,
-    every sum compensated (`_scanned`), never a difference of two: the pairs' `j < s <= i` over their
-    rectangle (each row's columns before the token, then the rows from the token's on), the prefixes' from
-    the token on, the suffixes' before it, and the whole's."""
+    every sum compensated (`_scanned`), never a difference of two: the prefixes' from the token on, the
+    suffixes' before it, the pairs' `j < s <= i` over their rectangle (each row's columns before the token,
+    then the rows from the token's on), and the whole's, added in that order, so a prefix's and a suffix's
+    opposite largest terms meet before a pair's (`(M - M) + M`, where `(M + M) - M` overflowed)."""
     del cut
     pairs, prefix, suffix, total = cotangents
     if pairs.shape[-1] > 1:
@@ -2272,7 +2273,7 @@ def _spans_adjoint(cut, cotangents):
         pairs = lax.optimization_barrier(pairs)
     left = jnp.swapaxes(_earlier(_scanned(jnp.swapaxes(pairs, 0, 1))), 0, 1)
     spanning = jnp.diagonal(_scanned(left, reverse=True), axis1=0, axis2=1).T
-    return spanning + _scanned(prefix, reverse=True) + _earlier(_scanned(suffix)) + total[None]
+    return _scanned(prefix, reverse=True) + _earlier(_scanned(suffix)) + spanning + total[None]
 
 
 def _started(decays: _Decays, resets) -> _Decays:
