@@ -989,26 +989,29 @@ def cast_product(x, w):
                                preferred_element_type=jnp.float32).astype(jnp.bfloat16)
 
 
-@pytest.mark.parametrize(("width", "listed"), [(4096, True), (1024, False)], ids=["timed", "untimed"])
-def test_a_region_a_measured_cell_gives_xla_is_a_candidate_where_its_receipt_prices_it_fused(width, listed):
-    """A bf16 product of 12,288 rows by a 4096-deep matrix, its sums cast to bf16 after it, on an H100: its
-    launch XLA's by the sm90 dense forwards' measured cell at rows no receipt timed
-    (`grouped_cells.GH200_KINDS`). The region stays XLA's, a template behind its reference past parity being a
-    whole step's A/B to decide; it is that A/B's candidate (`RegionDecision.candidate`) where a receipt states
-    the template's ratio for its matrix (`grouped_cells.timed_ratio`: a 4096 -> 4096 forward's at 8,192 rows)
-    and the region fused at it is the cheaper, which the pass reports as its route (`fused_program`: the
-    epilogue XLA's, the fused launch preferred, refused for that A/B); a matrix no receipt timed (4096 ->
-    1024) is none's."""
+@pytest.mark.parametrize(("program", "width", "listed"),
+                         [(doubled_product, 4096, True), (cast_product, 4096, False),
+                          (doubled_product, 1024, False)], ids=["timed", "summed-in-fp32", "untimed"])
+def test_a_region_a_measured_cell_gives_xla_is_a_candidate_where_its_receipt_prices_it_fused(program, width,
+                                                                                            listed):
+    """A bf16 product of 12,288 rows by a 4096-deep matrix with a stage after it, on an H100: its launch XLA's
+    by the sm90 dense forwards' measured cell at rows no receipt timed (`grouped_cells.GH200_KINDS`). The
+    region stays XLA's, a template behind its reference past parity being a whole step's A/B to decide; it is
+    that A/B's candidate (`RegionDecision.candidate`) where a receipt timed its matrix as a bare product of
+    its dtypes (`grouped_cells.timed_ratio`: a 4096 -> 4096 bf16 forward's, at 8,192 rows) and the region
+    fused at its ratio is the cheaper, which the pass reports as its route (`fused_program`: the epilogue
+    XLA's, the fused launch preferred, refused for that A/B). A dot summing into fp32 its epilogue casts
+    matches no bf16-out receipt, and a matrix no receipt timed (4096 -> 1024) is none's."""
     from dew.algebra import fusion
 
     shapes = (jax.ShapeDtypeStruct((12288, 4096), jnp.bfloat16),
               jax.ShapeDtypeStruct((4096, width), jnp.bfloat16))
-    program = jax.make_jaxpr(cast_product)(*shapes).jaxpr
-    index = fusion.Index(program)
+    traced = jax.make_jaxpr(program)(*shapes).jaxpr
+    index = fusion.Index(traced)
     with generation.assumed("sm90"), generation.routes() as found:
         (region,) = fusion.regions(index)
         made = fusion.decided(index, region)
-        assert fusion.fused_program(program) is program
+        assert fusion.fused_program(traced) is traced
     assert made.analysis is not None and made.analysis.launch is not None
     assert made.analysis.launch.kernel == "xla" and not made.taken, made
     assert (made.candidate is not None) == listed, made
@@ -1018,7 +1021,7 @@ def test_a_region_a_measured_cell_gives_xla_is_a_candidate_where_its_receipt_pri
 
 
 def test_a_candidate_regions_sealed_price_restores_its_candidate():
-    """A candidate region's decision (`RegionDecision.candidate`, a 4096 -> 4096 forward's cast on an H100)
+    """A candidate region's decision (`RegionDecision.candidate`, a 4096 -> 4096 forward doubled on an H100)
     kept as a sealed price (`fusion_prices.priced`: every field the decision holds, as the store writes it)
     and read back as a later process reads it (`fusion_prices._restored`): the decision weighed, its
     candidate with it."""
@@ -1027,7 +1030,7 @@ def test_a_candidate_regions_sealed_price_restores_its_candidate():
 
     shapes = (jax.ShapeDtypeStruct((12288, 4096), jnp.bfloat16),
               jax.ShapeDtypeStruct((4096, 4096), jnp.bfloat16))
-    index = fusion.Index(jax.make_jaxpr(cast_product)(*shapes).jaxpr)
+    index = fusion.Index(jax.make_jaxpr(doubled_product)(*shapes).jaxpr)
     with generation.assumed("sm90"):
         (region,) = fusion.regions(index)
         made = fusion.decided(index, region)

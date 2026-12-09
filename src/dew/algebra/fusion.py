@@ -65,7 +65,7 @@ from dew.algebra import forms
 from dew.nn import derivative_kinds
 from dew.nn.kernels import generation
 from dew.nn.nested import nested
-from dew.nn.programs import RaggedLayout, bound, entrywise, ragged_layout, shape_of, with_equations
+from dew.nn.programs import RaggedLayout, bound, dtype_of, entrywise, ragged_layout, shape_of, with_equations
 
 if TYPE_CHECKING:
     from dew.algebra import terms
@@ -899,9 +899,10 @@ def _takes(index: Index, region: Region) -> RegionDecision:
 def _candidate(index: Index, region: Region, found) -> Candidate | None:
     """Whether `region`, its epilogue the kernel's and its residency kept with it, is a whole step's A/B to
     decide (`RegionDecision.candidate`): its product's launch XLA's by a measured cell (a forward's or an
-    input gradient's, `grouped_matmul.DECLARED`) whose matrix a receipt timed at its operands' dtype and its
-    one output's stored dtype (`grouped_cells.timed_ratio`, the timed rows nearest its own: an estimate for
-    this call), and the region fused at that ratio `r` the cheaper (`found.fused_seconds * r <
+    input gradient's, `grouped_matmul.DECLARED`) whose matrix a receipt timed as a bare product of its
+    operands' dtype storing the dot's own result dtype (`grouped_cells.timed_ratio`, the timed rows nearest
+    its own: an estimate for this call; a dot summing into fp32 that its epilogue casts matches no bf16-out
+    receipt), and the region fused at that ratio `r` the cheaper (`found.fused_seconds * r <
     found.unfused_seconds`: the product and its epilogue apart)."""
     from dew.nn.kernels import grouped_cells
 
@@ -909,15 +910,18 @@ def _candidate(index: Index, region: Region, found) -> Candidate | None:
     refusal = None if launch is None else launch.refusal
     if (launch is None or refusal is None or refusal.code != "measured" or launch.forced is not None
             or not found.resident or region.form.grouped or region.form.transpose_lhs or fused is None
-            or apart is None or len(region.outputs) != 1):
+            or apart is None):
         return None
-    lhs, matrix = index.jaxpr.eqns[region.product].invars[:2]
-    (out,) = region.outputs
+    product = index.jaxpr.eqns[region.product]
+    lhs, matrix = product.invars[:2]
+    operands, result = dtype_of(lhs), dtype_of(product.outvars[0])
+    if operands is None or result is None:
+        return None
     made = grouped_cells.Made.INPUT_GRADIENT if region.form.transpose_rhs else grouped_cells.Made.FORWARD
     shape = shape_of(matrix)
     rows = math.prod(shape_of(lhs)[:-1])
     timed = grouped_cells.timed_ratio(launch.target, made, (shape[0], shape[1]), rows,
-                                      dtype=str(lhs.aval.dtype), stored=str(out.aval.dtype))
+                                      dtype=str(operands), stored=str(result))
     if timed is None or fused * timed[1] >= apart:
         return None
     return Candidate(timed[1], timed[0], fused * timed[1], apart)
