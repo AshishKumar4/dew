@@ -1740,12 +1740,16 @@ class FitSearch[LossT, EffectsT]:
         try:
             if self.ruled_out(1):
                 raise _NoneFits
-            return self.climbed(candidates, start, resumed, named)
+            split = self.climbed(candidates, start, resumed, named)
         except _NoneFits:
             # The whole batch's arguments alone past the devices' room (`ruled_out`): no rung or split fits,
             # and the search ends, every rung it asked recorded.
             self.said(named)
             return None
+        # The rung the climb fit at asks its looped block read gathered beside it as the start's does: a 9B
+        # looped decoder that fit at a remat rung with 29 GiB to spare gathered its core's weights again on
+        # every pass of every microbatch (25.5% of its kernels' time in collectives).
+        return None if split is None else self.gathered_beside(self.rung_now(), split)
 
     def climbed(self, candidates: Sequence[int], start: Rung, resumed: tuple[int, int] | None,
                 named: list[str]) -> int | None:
@@ -2024,13 +2028,15 @@ class FitSearch[LossT, EffectsT]:
         return place
 
     def gathered_beside(self, start: Rung, split: int) -> int:
-        """`split`, where the start's rung fits there at its one compile: its looped block read gathered
-        (`gathered_copy`) asked beside it, the search's second compile, where every process's headroom holds
-        the copy, and taken where it fits; the start's own, compiled, where it misses or is not asked (the
-        search's two compiles, row 15418). A start that is a checkpoint's rung asks none: its run trained
-        so."""
+        """`split`, where `start`, the rung the search fit at (its start's at its one compile, or the one its
+        climb reached), fits there at its last compile: its looped block read gathered (`gathered_copy`) asked
+        beside it, one compile more, where every process's headroom holds the copy, and taken where it fits;
+        `start`'s own, compiled, where it misses or is not asked (row 15418). A start that is a checkpoint's
+        rung asks none: its run trained so; nor a rung read gathered already, or asked."""
         fitted = self.probes[-1]
-        if len(self.probes) != 1 or not fitted.fits or self.resumed is not None:
+        gathered = dataclasses.replace(start, loop_gathered=True)
+        if (not fitted.fits or fitted.split != split or self.resumed is not None or start.loop_gathered
+                or gathered in self.asked):
             return split
         copy = self.gathered_copy(self.lowered[(split, self.rung())])
         # Each process's own headroom against its own copy, the copy and partial sum the step's temporaries,
@@ -2038,7 +2044,6 @@ class FitSearch[LossT, EffectsT]:
         holds = copy is not None and fitted.headroom is not None and fitted.headroom >= copy * self.factor
         if not all(self.gather(holds)):
             return split
-        gathered = dataclasses.replace(start, loop_gathered=True)
         self.at(gathered)
         self.asked.append(gathered)
         _log.info("the step fits with %.2f GiB to spare; compiling it again reading its looped block "
