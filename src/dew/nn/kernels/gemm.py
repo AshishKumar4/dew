@@ -80,8 +80,8 @@ from dew.nn.kernels.grouped_cells import (
     NVFP4_BLOCK_CELLS,
     NVFP4_CELLS,
     NVFP4_DECODE_ROWS,
-    Blockwise,
     BlockScaled,
+    Blockwise,
     PackedRows,
 )
 from dew.nn.kernels.templates import product as product_of
@@ -1468,7 +1468,7 @@ def _block_scaled_op(choice: generation.Choice, product: str,
     the instruction where planned and named (`generation.chosen(<choice>='mosaic')`) or a receipt timed it
     faster at the product's cell (`cells`: `MX_CELLS`, `NVFP4_BLOCK_CELLS`); else the decoded operands'
     product in XLA. `product` names the format in its refusal."""
-    template = selection.Kernel('mosaic', (_WHOLE_HOOK, selection.Requirement(
+    template = selection.Kernel[ScaledCase]('mosaic', (_WHOLE_HOOK, selection.Requirement[ScaledCase](
         'planned', lambda case: case.tile is not None,
         f"the template plans no block-scaled tile here: {product} on a family whose products take block "
         "scales (tcgen05's), whole 128s of rows, columns and depth", MXFP8_ROW)))
