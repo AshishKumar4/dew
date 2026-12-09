@@ -54,6 +54,14 @@ def indexed(jaxpr, elementwise: frozenset) -> frozenset:
 
 
 
+
+@functools.cache
+def mgpu_layout(kind):
+    """The Mosaic GPU layout a Pallas layout states (`kind.to_mgpu()`), once a layout: a parameterized one's
+    conversion builds and canonicalizes its tiled layouts each time (an mma.sync operand's, `MMALayouts`),
+    and a count meets each layout as it walks."""
+    return kind.to_mgpu()
+
 @functools.cache
 def _mma_accumulator(dtype, split: int | tuple[int, int]):
     """The layout an mma.sync product's accumulator takes (`MMALayouts`' `acc`), its warps split along its
@@ -74,7 +82,7 @@ def _stated(jaxpr) -> dict:
             for atom, kind in zip(equation.invars, equation.params["flat_arg_types"], strict=False):
                 if isinstance(atom, jax_core.Var) and isinstance(kind, gpu_core.Layout
                                                                  | gpu_core.ParameterizedLayout):
-                    stated[atom] = kind.to_mgpu()
+                    stated[atom] = mgpu_layout(kind)
     return stated
 
 
@@ -156,12 +164,12 @@ class _Layouts(_Facts[fragments.FragmentedLayout]):
         unknown = [None] * len(outs)
         if primitive is gpu_core.layout_cast_p:
             # As its lowering reads it (`new_layout.to_mgpu()`).
-            return [params["new_layout"].to_mgpu()]
+            return [mgpu_layout(params["new_layout"])]
         if primitive is gpu.wgmma_accumulator_deref_p:
             return [fragments.WGMMA_LAYOUT]
         if primitive is gpu.inline_mgpu_p:
             # An inlined body's results in the layouts its return types state (`plgpu.ShapeDtypeStruct`'s).
-            return [returned.layout.to_mgpu() for returned in params["flat_ret_ty"]]
+            return [mgpu_layout(returned.layout) for returned in params["flat_ret_ty"]]
         if primitive in (state.get_p, gpu.load_p) and outs[0].aval.shape:
             # A load's (Lane semantics' `_get_lowering_rule`): the layout a cast of it right after states
             # (`hint`), else an untiled tile's WGMMA layout, else the strided one an array of its shape
@@ -272,7 +280,7 @@ def _propagated(jaxpr, given: Sequence, found: MutableMapping, facts: _Facts) ->
     for at, equation in enumerate(jaxpr.eqns):
         # A layout cast of its first output right after it hints its layout (the lowering's lookahead).
         following = jaxpr.eqns[at + 1] if at + 1 < len(jaxpr.eqns) else None
-        hint = (following.params["new_layout"].to_mgpu() if following is not None
+        hint = (mgpu_layout(following.params["new_layout"]) if following is not None
                 and following.primitive is gpu_core.layout_cast_p and following.invars == equation.outvars[:1]
                 else None)
         for var, fact in zip(equation.outvars, _nested(equation, [of(atom) for atom in equation.invars],
