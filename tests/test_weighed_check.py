@@ -288,3 +288,85 @@ def test_a_polynomial_weighs_as_horners_rule_rounds_it():
     # Each draw's displacement is read off the value in float64, 2^-29 of the tap at float32's u
     # (rounding_bound's module docstring).
     np.testing.assert_allclose(scales, 2 * 2 * terms * 2.0 ** -24, rtol=2.0 ** -29)
+
+
+def _series(x, w):
+    """`steps` products and tanh's of `x` through `w`, a static program (no branch its values pick)."""
+    for _ in range(4):
+        x = jnp.tanh(x @ w) + x
+    return jnp.sum(x * x, axis=-1)
+
+
+def _picked(x, w):
+    """A program whose branch its values pick: walked a draw at a time."""
+    return jax.lax.cond(jnp.sum(x) > 0, lambda: jnp.tanh(x @ w), lambda: x @ w)
+
+
+@pytest.mark.parametrize("fn", [_series, _picked], ids=["static", "picked by its values"])
+def test_draws_weighed_together_weigh_as_each_alone(fn, monkeypatch):
+    """`rounding_scales` walks the draws of one static program together under `jax.vmap`, a chunk at a time,
+    each keyed by its own seed, and every other program's a draw at a time: each draw's scales are those its
+    own walk gives (`rounding_scale`) at float32, the width check 1 squares them at
+    (`parity.modelled_heavy_masks`), a short last chunk among them, and so too where a program's walk runs
+    its static steps in compiled spans (row 15628)."""
+    import float64_terms
+    import rounding_bound
+    from rounding_bound import released_scales, rounding_scales
+
+    rng = np.random.default_rng(15628)
+    items = [(rng.standard_normal((3, 6)).astype(np.float32), rng.standard_normal((6, 6)).astype(np.float32))
+             for _ in range(5)]
+    seeds = [11, 12, 13, 14, 15]
+
+    def scales_alike():
+        alone = [rounding_scale(fn, *args, seed=seed)[1] for args, seed in zip(items, seeds, strict=True)]
+        together = rounding_scales(fn, items, seeds)
+        for one, batched in zip(alone, together, strict=True):
+            np.testing.assert_array_equal(np.float32(batched), np.float32(one))
+        released_scales()
+
+    monkeypatch.setattr(rounding_bound, "BATCH_BYTES", 2 * 6 * 8 * (3 * 6 + 6 * 6 + 3))
+    scales_alike()
+    # A walk of more steps than a compiled whole holds runs in compiled spans (`float64_terms.SPAN_STEPS`).
+    monkeypatch.setattr(rounding_bound, "SPAN_STEPS", 4)
+    monkeypatch.setattr(float64_terms, "SPAN_STEPS", 4)
+    scales_alike()
+
+
+def test_a_draw_holding_a_large_value_inside_its_program_is_walked_alone(monkeypatch):
+    """`rounding_scales` counts a draw's working set by its largest value anywhere in its program beside its
+    inputs and outputs (`rounding_bound._chunk`): a scalar of two vectors' outer product, whose inputs and
+    output are small and whose product is the square of their size, is walked a draw at a time where a batch
+    of its products would outgrow `BATCH_BYTES` (row 15628)."""
+    import rounding_bound
+    from rounding_bound import batch_of, released_scales
+
+    def outer(x, y):
+        return jnp.sum(jnp.tanh(jnp.outer(x, y)))
+
+    size = 64
+    args = (np.ones(size, np.float32), np.ones(size, np.float32))
+    # Room for a batch of the inputs and output alone, never for two draws' products.
+    monkeypatch.setattr(rounding_bound, "BATCH_BYTES", 8 * (6 * (2 * size + 1) + size * size) * 2 - 8)
+    assert batch_of(outer, args) == 1
+    monkeypatch.setattr(rounding_bound, "BATCH_BYTES", 8 * (6 * (2 * size + 1) + size * size) * 2)
+    assert batch_of(outer, args) == 2
+    released_scales()
+
+
+def test_a_conditioning_with_no_leaf_to_class_draws_once():
+    """A reference whose truth holds no leaf to class (a scalar) stops its conditioning at its first draw
+    (`parity.modelled_heavy_masks`): `_conditioning` weighs that draw alone before any block of seeds
+    (row 15628)."""
+    from reference_error import _conditioning
+    from rounding_bound import released_scales
+
+    drawn = []
+
+    def draw(seed):
+        drawn.append(seed)
+        return (np.full(4, seed, np.float32),)
+
+    conditioning = _conditioning(lambda x: jnp.sum(x * x), None, draw, range(8))
+    assert drawn == [0] and conditioning.heavy == [None]
+    released_scales()

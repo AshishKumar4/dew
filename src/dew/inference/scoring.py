@@ -21,9 +21,12 @@ from __future__ import annotations
 
 import collections
 import contextlib
+import contextvars
 import itertools
+import threading
 import time
 from collections.abc import Callable, Iterable, Iterator, Sequence
+from concurrent.futures import Future
 from dataclasses import dataclass
 from typing import Protocol, runtime_checkable
 
@@ -186,6 +189,9 @@ class ScoringServer[Request, Row, Payload, Output, Answer]:
         self.programs: tuple[object, ...] = ()
         """The shapes of the programs compiled ahead of the passes that run them, one each: every pass's up
         front (`from_task`), and those the requests waiting run (`compile_waiting`)."""
+        self._behind: tuple[threading.Thread, Future[None]] | None = None
+        """The thread compiling the programs a warm-up compiles behind its first pass's
+        (`compile_waiting(behind=True)`), and the future it settles, which `run` waits on as it ends."""
 
     @classmethod
     def from_task(cls, task: Scoring[Request, Row, Payload, Output, Answer], variables: Variables, *,
@@ -292,13 +298,29 @@ class ScoringServer[Request, Row, Payload, Output, Answer]:
             request.taken = count
         return placed, plan
 
-    def compile_waiting(self) -> None:
+    def compile_waiting(self, behind: bool = False) -> None:
         """Compile the program each pass over the requests waiting now runs, as the steps would take them
         (`_selected`: oldest first, at most `rows` requests looked at a pass), each once and before any
         step, so serving them compiles none: a known offline workload, submitted whole, then run
         (`run`), compiles its own passes' programs alone, not every shape the task serves at (row
         15396). The task says which (`Scoring.compile_passes`): a decision's text passes', a pass of images
-        compiling on its first. `programs` holds their shapes beside those compiled up front."""
+        compiling on its first. `programs` holds their shapes beside those compiled up front.
+
+        `behind`, the first pass's program alone before it returns, so the first step scores at once, and
+        every other pass's on a thread of its own, under one block that compiles them at once
+        (`compiled_together`), behind the steps: a step whose program the block holds waits on the block,
+        never compiling it again, and `run` waits on the block as it ends, raising where it failed. Their
+        shapes join no `programs`: the block answers a program another thread is compiling by its shapes
+        alone, neither owning nor waiting on that compile, so none it states is known compiled; `programs`
+        holds the first pass's. Refused within a block compiling at once, whole or behind: there it would
+        compile nothing before that block ends, and its thread would share that block's calls."""
+        from dew.nn.kernels.options import compiling_together
+
+        if compiling_together():
+            raise ValueError("a warm-up compiles its programs before it returns, or behind its steps on a "
+                             "thread of its own; within a block compiling at once (compiled_together) it "
+                             "compiles none before the block ends")
+        self._joined()
         # The queue as each step finds it, over counts of its own: a request leaves it when its rows are all
         # taken (a step answers it), and one cancelled as a step drops it, at its first row.
         left = collections.deque(self._waiting.queue)
@@ -325,12 +347,42 @@ class ScoringServer[Request, Row, Payload, Output, Answer]:
                 served = placed[0][0].served
                 rows = [request.scored.rows[index] for request, index in placed]
                 passes.setdefault(id(served), (served, []))[1].append(finalized(plan, rows))
+        pairs = list(passes.values())
+        if behind and pairs:
+            (served, (first, *rest)), *later = pairs
+            self._held(self._compiled([(served, [first])]))
+            self._behind = _behind(self, [(served, rest), *later])
+        else:
+            self._held(self._compiled(pairs))
+
+    def _compiled(self, pairs: Sequence[tuple[tuple[Scoring, Variables], Sequence[Sequence[Row]]]]) -> list:
+        """Compile each pair's passes' programs (`Scoring.compile_passes`) under the server's context: their
+        shapes, for `programs` once their compiles settle (`_held`), which within a block compiling them at
+        once (`compiled_together`) is as it ends, after the shapes are stated."""
+        shapes: list = []
         with self._context():
-            for (task, variables), rows in passes.values():
-                for program in task.compile_passes(variables, rows):
-                    # Matched by equality, as a task states them (`Scoring.compile`), hashable or not.
-                    if program not in self.programs:
-                        self.programs += (program,)
+            for (task, variables), rows in pairs:
+                if rows:
+                    shapes.extend(task.compile_passes(variables, rows))
+        return shapes
+
+    def _held(self, shapes: Sequence[object]) -> None:
+        """`shapes`, programs compiled, among `programs`, each once."""
+        for program in shapes:
+            # Matched by equality, as a task states them (`Scoring.compile`), hashable or not.
+            if program not in self.programs:
+                self.programs += (program,)
+
+    def _joined(self, raising: bool = True) -> None:
+        """Wait on the programs a warm-up compiles behind (`compile_waiting(behind=True)`), raising where they
+        failed and `raising`."""
+        behind, self._behind = self._behind, None
+        if behind is None:
+            return
+        thread, settled_by = behind
+        thread.join()
+        if raising and (failure := settled_by.exception()) is not None:
+            raise failure
 
     def _selected(self, requests: Iterable[_Request[Row, Payload, Output, Answer]],
                   taken: dict[_Request[Row, Payload, Output, Answer], int],
@@ -392,9 +444,16 @@ class ScoringServer[Request, Row, Payload, Output, Answer]:
         return placed[:run]
 
     def run(self) -> None:
-        """Step until no request waits."""
-        while self._waiting.queue:
-            self.step()
+        """Step until no request waits, and wait on the programs a warm-up compiles behind
+        (`compile_waiting`), raising where they failed; a step that raises leaves them settled too, its own
+        failure raised."""
+        try:
+            while self._waiting.queue:
+                self.step()
+        except BaseException:
+            self._joined(raising=False)
+            raise
+        self._joined()
 
     def reload(self, task: Scoring[Request, Row, Payload, Output, Answer], variables: Variables) -> None:
         """Serve `task` with `variables` in place of the current pair, both at once, for every request
@@ -431,3 +490,26 @@ class ScoringServer[Request, Row, Payload, Output, Answer]:
 
 def _nothing() -> None:
     """No engine to wake."""
+
+
+def _behind(server: ScoringServer, pairs) -> tuple[threading.Thread, Future[None]]:
+    """`pairs`' programs compiled on a thread of their own under the caller's context and one block of its
+    own (`compiled_together`, which compiles them at once; the caller holds none open, `compile_waiting`):
+    the thread, started, and the future it settles once the block settled, or with its failure."""
+    from dew.nn.kernels.options import compiled_together
+
+    settled_by: Future[None] = Future()
+    context = contextvars.copy_context()
+
+    def compiled() -> None:
+        try:
+            with compiled_together():
+                server._compiled(pairs)
+        except BaseException as failure:
+            settled_by.set_exception(failure)
+        else:
+            settled_by.set_result(None)
+    thread = threading.Thread(target=context.run, args=(compiled,), name="scoring-compiles-behind",
+                              daemon=True)
+    thread.start()
+    return thread, settled_by

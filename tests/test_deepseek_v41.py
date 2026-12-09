@@ -22,7 +22,7 @@ import pytest
 from deepseek_v41_support import TINY
 from model_support import attending, decode_through, float64_twin
 from quantized_basis import dequantized_in_own_basis
-from reference_error import as_given, assert_as_exact, distance, widened
+from reference_error import as_given, assert_as_exact, dew_path, distance, widened
 
 from dew.nn.deepseek_v4 import DRAFT_CONTEXT, DeepseekV4Attention, DSparkAttention
 from dew.nn.inputs import MixerCall, ModelInputs
@@ -219,7 +219,7 @@ def test_the_decode_ops_draft_what_dspark_drafts_over_the_history(source):
         """The float64 block the draw cleared over (`clears`)."""
         return truths[np.asarray(ids).tobytes()]
 
-    assert_as_exact(drafted, logits(uncached(plain)), selection_margins.clearing(draw, clears),
+    assert_as_exact(drafted, dew_path(logits(uncached(plain))), selection_margins.clearing(draw, clears),
                     "dspark draft", seeds=DRAFT_SEEDS, truth_fn=truth)
 
 
@@ -339,7 +339,8 @@ def test_a_quantized_window_cache_decodes_what_dequantizing_in_the_own_basis_com
     # The cached decode and the computation in the own basis are two programs: check 1, from the latter's
     # float64 twin.
     assert_as_exact(lambda hidden: decode_through(module, variables, hidden, prefill=1)[0],
-                    lambda hidden: uncached_window_steps(module, variables, hidden, quantized), draw,
+                    dew_path(lambda hidden: uncached_window_steps(module, variables, hidden, quantized)),
+                    draw,
                     f"a {quantized} window cache's decode", seeds=WINDOW_CACHE_SEEDS,
                     truth_fn=lambda hidden: uncached_window_steps(wide, held, hidden, quantized))
 

@@ -29,10 +29,6 @@
    "comparisons": 1,
    "lane": "Models, Serving & RL"
   },
-  "tests/test_block_diffusion.py": {
-   "comparisons": 1,
-   "lane": "Models, Serving & RL"
-  },
   "tests/test_capability_matrix.py": {
    "comparisons": 1,
    "lane": "Models, Serving & RL"

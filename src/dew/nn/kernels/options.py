@@ -637,6 +637,12 @@ def compiled_together() -> Iterator[None]:
     for call, executable in zip(held, executables, strict=True):
         _heard(call.program, call.kept_from[-1] if call.kept_from else call.lowered, executable)
 
+
+def compiling_together() -> bool:
+    """Whether calls here compile as a block ends (`compiled_together`), none before: one open in this
+    context, its own or the one a thread's copied context carries."""
+    return _TOGETHER.get() is not None
+
 @dataclasses.dataclass
 class _Kept:
     """An executable a program keeps (`OuterProgram._kept`) with what it was kept by: the facts its trace read

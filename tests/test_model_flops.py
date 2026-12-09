@@ -184,7 +184,11 @@ def convolution_tap(equation, producers):
     activations shifted along time, [B,T,D] (the time-major layout) or [B,D,T].
 
     Dew avoids conv_general_dilated for this op; the two slices still expose
-    its tap geometry independently of the model's declared kernel size.
+    its tap geometry independently of the model's declared kernel size. A
+    tap's weights reach the product through Dew's one broadcast
+    (`short_conv.spread_taps`, `precision.broadcast_summed`), whose spread a
+    platform chooses (`precision.spread`: a CPU's products by ones, an
+    accelerator's broadcast): the walk reads the value the choice spreads.
     """
     if len(equation.outvars[0].aval.shape) != 3:
         return False
@@ -193,9 +197,9 @@ def convolution_tap(equation, producers):
         if isinstance(variable, jaxpr_core.Literal):
             continue
         source = producer(producers, variable)
-        while source is not None and source.primitive.name in (
-                "broadcast_in_dim", "convert_element_type", "squeeze", "reshape"):
-            source = producer(producers, source.invars[0])
+        while source is not None and (source.primitive.name in (
+                "broadcast_in_dim", "convert_element_type", "squeeze", "reshape") or platform_choice(source)):
+            source = producer(producers, source.invars[1] if platform_choice(source) else source.invars[0])
         if source is not None and source.primitive.name == "slice":
             original, selected = source.invars[0].aval.shape, source.outvars[0].aval.shape
             if len(original) == 2 and original[1] > 1 and selected == (original[0], 1):
@@ -204,6 +208,13 @@ def convolution_tap(equation, producers):
             if len(original) == 3 and len(narrowed) == 1 and narrowed[0] in (1, 2):
                 shifted = True
     return tapped and shifted
+
+
+def platform_choice(equation) -> bool:
+    """Whether `equation` is a platform's choice of one value's computation (`jax.lax.platform_dependent`, a
+    `cond` over the platform's branches), its operand after the platform's index the value each branch
+    computes from."""
+    return equation.primitive.name == "cond" and equation.params.get("branches_platforms") is not None
 
 
 @pytest.mark.parametrize("kind", ["gdn", "kda", "ssd", "mamba"])

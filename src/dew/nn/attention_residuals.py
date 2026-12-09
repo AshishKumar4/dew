@@ -50,6 +50,7 @@ states only as that identity (`Pretrained.with_model`).
 from __future__ import annotations
 
 import dataclasses
+import functools
 
 import jax
 import jax.numpy as jnp
@@ -239,6 +240,16 @@ class DepthAttention(nn.Module):
     them, each at unit RMS, rather than as they are (Inkling 2 Mini's
     `attn_res_normalize_values`). Its parameters are declared in `setup`, so
     a site's tree holds them whether or not a call reads it.
+
+    With `anchored`, the weights `ω` a stream already gives each of its
+    `sources` (a residual-read loop's layer, `pass_rules.ResidualReads`),
+    the site returns its sources' departure from that stream rather than a
+    mixture (`anchored_departure`), by a query and a bias for each source at
+    each of its `rows` (a pass's, or a knot's), which a call weighs by `at`
+    `[..., rows]` (one-hot by pass, hat weights by time, `[B, S, rows]` per
+    token where its times differ by token); each query a vector (`query_<r>`)
+    and the biases one `bias` `[rows, sources, D]`, drawn at zero, so the
+    departure starts at zero.
     """
 
     emb_features: int
@@ -248,9 +259,22 @@ class DepthAttention(nn.Module):
     gained: bool = True
     rectified: bool = False
     sources: int = 1
-    """The sources a rectified site reads, a row of its `bias` each."""
+    """The sources a rectified or an anchored site reads, a row of its `bias` each."""
+    anchored: tuple[float, ...] | None = None
+    """The weight the stream gives each source, where the site reads their departure from it."""
+    rows: int = 1
+    """The rows an anchored site's query and biases hold (`anchored`)."""
 
     def setup(self):
+        if self.anchored is not None:
+            if len(self.anchored) != self.sources:
+                raise ValueError(f"an anchored site weighs each of its {self.sources} sources, got "
+                                 f"{len(self.anchored)} weights")
+            self.queries = tuple(self.param(f'query_{row}', nn.initializers.zeros, (self.emb_features,),
+                                            jnp.float32) for row in range(self.rows))
+            self.bias = self.param('bias', nn.initializers.zeros,
+                                   (self.rows, self.sources, self.emb_features), jnp.float32)
+            return
         # An ungained query (`gained=False`) is its kernel alone, its gain none rather than a held one.
         self.scale = (self.param('scale', nn.initializers.ones, (self.emb_features,), jnp.float32)
                       if self.gained else jnp.ones((self.emb_features,), jnp.float32))
@@ -267,32 +291,37 @@ class DepthAttention(nn.Module):
 
     @nn.nowrap
     def value_flops(self, lengths, num_sources: int) -> float:
-        """A softmax's weighted values, a contraction over the sources; a rectified site's weighted sum is
-        elementwise, no product."""
-        return 0.0 if self.rectified else projection_flops(lengths, self.emb_features, num_sources)
+        """A softmax's weighted values, a contraction over the sources; a rectified or an anchored site's
+        weighted sum is elementwise, no product."""
+        return (0.0 if self.rectified or self.anchored is not None
+                else projection_flops(lengths, self.emb_features, num_sources))
 
     @nn.nowrap
     def depth_parameter_flops(self, lengths, num_sources: int) -> float:
         """Only the score contracts a learned matrix; value mixing uses its weights."""
         return projection_flops(lengths, self.emb_features, num_sources)
 
-    def __call__(self, values):
+    def __call__(self, values, at=None):
         # The values' cotangent leaves only with the query's scale and kernel gradients formed, the
         # mixture recomputed from its operands in the reverse mode (a launch of its meaning, `bind`): XLA
         # otherwise puts those reductions over every token off to the step's end, holding the fp32 keys and
         # values live across layers and an exit-gated loop's unrolled passes (row 11713). A call a
-        # quantization may own or a caller watches runs as it is (`watched_or_owned`).
-        read = depth_rectified if self.rectified else depth_attended
-        parameters = (self.scale, self.kernel, *((self.bias,) if self.rectified else ()))
-        if watched_or_owned(self):
-            return read(values, *parameters, norm_eps=self.norm_eps, normalize_values=self.normalize_values,
-                        scaled=self.scaled)
+        # quantization may own or a caller watches runs as it is (`watched_or_owned`). An anchored site's
+        # sources are a tuple of `[B, S, D]` arrays, exactly as many as it reads, and its rows' weights `at`.
+        if self.anchored is not None:
+            starts, eps = self.anchored, self.norm_eps
+            operands = (tuple(values), jnp.asarray(at, jnp.float32), (jnp.stack(self.queries), self.bias))
 
-        def attended(values, parameters):
-            return read(values, *parameters, norm_eps=self.norm_eps, normalize_values=self.normalize_values,
-                        scaled=self.scaled)
+            attended = functools.partial(_anchored, starts=starts, eps=eps)
+        else:
+            read = depth_rectified if self.rectified else depth_attended
+            operands = (values, (self.scale, self.kernel, *((self.bias,) if self.rectified else ())))
+            attended = functools.partial(_read, read, norm_eps=self.norm_eps,
+                                         normalize_values=self.normalize_values, scaled=self.scaled)
+        if watched_or_owned(self):
+            return attended(*operands)
         return bind(Statement("test_a_bound_launch_holds_every_order", meaning=attended),
-                    Realization(attended, launch=True))(values, parameters)
+                    Realization(attended, launch=True))(*operands)
 
 
 def depth_attended(values: jax.Array, scale: jax.Array, kernel: jax.Array, *, norm_eps: float,
@@ -349,3 +378,39 @@ def depth_mixed(keys: jax.Array, queries: jax.Array, values: jax.Array, *, scale
         scores = scores.astype(wide) * jnp.asarray(keys.shape[-1] ** -0.5, wide)
     weights = jax.nn.softmax(scores, axis=2)
     return computed_einsum('bsnq,bsnd->bsqd', weights, values, dtype=compute)
+
+
+def _anchored(values, at, parameters, *, starts, eps):
+    """An anchored site's read (`DepthAttention.__call__`) of its operands."""
+    return anchored_departure(values, starts, at, *parameters, norm_eps=eps)
+
+
+def _read(read, values, parameters, **options):
+    """A mixing site's read (`depth_attended`, `depth_rectified`) of its operands."""
+    return read(values, *parameters, **options)
+
+
+def anchored_departure(values, starts, at, queries, bias, *, norm_eps: float) -> jax.Array:
+    """An anchored site's departure (`DepthAttention.anchored`) from the stream that gives each of its sources
+    `values` (a tuple of `[B, S, D]` arrays) the weight `starts` (`ω`), in at least float32:
+
+        D = Σ_s ((ω_s + β_s) alpha_s - ω_s) v_s,    alpha = n softmax_s(q · RMSNorm(v_s) / √D),
+
+    `q` and `β` its `queries` `[rows, D]` and `bias` `[rows, n, D]` weighed by `at` `[..., rows]`. The softmax
+    is taken over exactly its `n` sources, as each one's exponent over their mean (one at equal scores,
+    exactly, where `n` times a softmax would round), less their stopped maximum. At a zero query and bias
+    every share is one and the departure exactly zero."""
+    wide = at_least_fp32(values[0].dtype)
+    at = at.astype(wide)
+    query = jnp.einsum('...r,rd->...d', at, queries.astype(wide))
+    keys = [unweighted_rmsnorm(value, norm_eps, implementation='xla').astype(wide) for value in values]
+    scale = jnp.asarray(queries.shape[-1] ** -0.5, wide)
+    scores = jnp.stack([jnp.sum(key * query, axis=-1) for key in keys], axis=-1) * scale
+    shares = jnp.exp(scores - jax.lax.stop_gradient(jnp.max(scores, axis=-1, keepdims=True)))
+    shares = shares / jnp.mean(shares, axis=-1, keepdims=True)
+    departed = jnp.zeros(values[0].shape, wide)
+    for index, (value, start) in enumerate(zip(values, starts, strict=True)):
+        weight = jnp.asarray(start, wide) + jnp.einsum('...r,rd->...d', at, bias[:, index].astype(wide))
+        moved = weight * shares[..., index, None] - jnp.asarray(start, wide)
+        departed = departed + moved * value.astype(wide)
+    return departed

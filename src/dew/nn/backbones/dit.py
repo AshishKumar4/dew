@@ -16,7 +16,9 @@ from ..flops import MissingFlopsCount, counted_flops, patch_lengths
 from ..precision import at_least_fp32
 from ..rope import rotary_freqs
 from ..scatter import gather_positions
-from .decoder_stack import DecoderBank, block_sites, blocks_off_stages, pipelined_blocks, pipelines
+from .decoder_counts import read_flops
+from .decoder_stack import DecoderBank, Loop, block_sites, blocks_off_stages, pipelined_blocks, pipelines
+from .looping import read_modules, refined, refuse_unexiting_reads, run_loop
 
 
 def scatter_tokens(held: jax.Array, kept: jax.Array, tokens: jax.Array) -> jax.Array:
@@ -61,15 +63,19 @@ class SimpleDiT(_DiTStackOptions):
     interval: bool = False
     time_scale: float = 16
     attention_residuals: AttentionResiduals | None = None
+    loop: Loop | None = None
+    """The blocks looped by residual reads (`Loop`, `pass_rules.ResidualReads`): its block's later
+    evaluations read the sub-blocks' writes, every evaluation modulated by the noise time's conditioning,
+    the loop's own time its reads' (`TimeReads`), never the noise's."""
 
     block_prefixes: ClassVar[tuple[str, ...]] = ("dit_block_",)
     """The names the stack's blocks are stored under, `{prefix}N`, one prefix a mixer."""
 
     @nn.nowrap
     def counted_blocks(self) -> list[ModulatedBlock]:
-        """The layers `stack` builds, unbound and without lifted remat, for host-side work
-        accounting; a configuration `stack` refuses is refused here too."""
-        return self.stack(counted=True)
+        """The layers `built_blocks` builds, unbound and without lifted remat, for host-side work
+        accounting; a configuration `built_blocks` refuses is refused here too."""
+        return self.built_blocks(counted=True)
 
     @nn.nowrap
     def model_flops(self, lengths) -> float:
@@ -93,6 +99,9 @@ class SimpleDiT(_DiTStackOptions):
                 if start <= index <= end:
                     active = active - np.floor(active * ratio).astype(np.int64)
             total += counted_flops(block, active)
+        if self.loop is not None:
+            # A loop's later evaluations rerun its block's blocks, each with its reads.
+            total += (self.loop.steps - 1) * self.refined_flops(lengths)
         if self.attention_residuals is not None:
             read = self._output_read(parent=None)
             total += read.depth_flops(lengths, read.sources)
@@ -112,12 +121,72 @@ class SimpleDiT(_DiTStackOptions):
                                      bottleneck=self.patch_bottleneck)
         self.conditioning = self._conditioning(self.emb_features, text_pooling=self.text_pooling,
                                               interval=self.interval, time_scale=self.time_scale)
-        self.blocks = self.stack()
+        self.blocks = self.built_blocks()
         if self.attention_residuals is not None:
             self.output_res = self._output_read()
         self.output = self._output(self.patch_size, self.output_channels)
+        if self.loop is not None:
+            self._refuse_loop()
+            self.loop_reads, self.loop_shift = read_modules(
+                self.loop, self.num_layers, self.emb_features, self.norm_epsilon,
+                jnp.dtype(self.dtype or jnp.float32))
 
-    def stack(self, *, counted: bool = False) -> list[ModulatedBlock]:
+    @nn.nowrap
+    def _refuse_loop(self) -> None:
+        """Refuse a loop the DiT does not run (`loop`): one moving its later passes otherwise than by residual
+        reads, exiting before its last pass or gathered, or one beside TREAD's routes, a depth state or a
+        pipeline's stages, each of which takes the blocks' tokens or state some other way."""
+        assert self.loop is not None
+        refuse_unexiting_reads(self.loop, "a DiT")
+        if self.routes or self.attention_residuals is not None:
+            raise ValueError("a DiT's loop reads its blocks' writes of one stream: TREAD's routes and a "
+                             "depth state (attention_residuals) carry the tokens otherwise")
+
+    @property
+    def provides(self) -> bool:
+        """Whether a block publishes what a later one reads: none of a DiT's does."""
+        return False
+
+    @property
+    def residual_in_fp32(self) -> bool:
+        """Whether its blocks' stream is held in float32 whatever its dtype: a DiT's is its dtype's."""
+        return False
+
+    @property
+    def drops_masks(self) -> bool:
+        """Whether its blocks draw dropout masks in a training step (`dropout_rate`)."""
+        return bool(self.dropout_rate)
+
+    def stack(self, x, *, span: tuple[int, int] | None = None, train: bool = False, decode: bool = False,
+              kv_store=None, conditioning=None, rotation=None):
+        """The blocks `span` (every one where None) over the tokens `x`, each modulated by `conditioning` and
+        rotated by `rotation`: what a loop runs of them (`looping.run_loop`), as the forward runs them."""
+        del decode, kv_store
+        first, end = span or (0, self.num_layers)
+        for block in self.blocks[first:end]:
+            x = block(x, conditioning, rotation, train)
+        return x
+
+    @nn.nowrap
+    def refined_flops(self, lengths) -> float:
+        """One `refined` query over `lengths` patch tokens: its loop's block's blocks' work and their reads'
+        (`decoder_counts.read_flops`), the noise time's conditioning none of it."""
+        assert self.loop is not None
+        first, end = self.loop.span(self.num_layers)
+        return (sum(counted_flops(block, np.asarray(lengths)) for block in self.counted_blocks()[first:end])
+                + read_flops(self, lengths, 1))
+
+    def refined(self, anchor, offsets, tau, *, temb, textcontext=None, duration=None, train: bool = False,
+                segments=None):
+        """One evaluation of the loop's block by its residual reads by time (`looping.refined`) at the point
+        `offsets` and time `tau` from its input tokens `anchor`, modulated by the conditioning of the noise
+        time `temb` (the outer time, apart from the loop's own `tau`)."""
+        conditioning = self.conditioning(temb, textcontext, duration)
+        rotation = rope_for_scan(anchor, self.emb_features // self.num_heads, self.scan_order)
+        return refined(self, anchor, offsets, tau, segments=segments, train=train, conditioning=conditioning,
+                       rotation=rotation)
+
+    def built_blocks(self, *, counted: bool = False) -> list[ModulatedBlock]:
         """The layers between the patch embedding and the output, all attention; `counted`,
         unbound and without remat (`counted_blocks`)."""
         return [self.layer(index, kind, counted=counted) for index, kind in enumerate(self.kinds())]
@@ -167,6 +236,15 @@ class SimpleDiT(_DiTStackOptions):
         # The blocks' residual: the tokens, or the depth state they enter (`attention_residuals`).
         depth = self.attention_residuals
         x_seq = x_seq if depth is None else depth.entered(x_seq, self.num_layers)
+        if self.loop is not None:
+            if pipelines(self, self.stage_kinds()):
+                raise LayoutRefused("a DiT's loop runs its blocks' passes on every device; train it on a "
+                                    "mesh without a stage axis")
+            # The noise time's conditioning modulates every evaluation alike; the loop's own time is its
+            # reads'.
+            looped = run_loop(self, x_seq, train=train, decode=False, conditioning=cond_emb,
+                              rotation=freqs_cis)
+            return self.output(looped, inv_idx, H, W)
         if pipelines(self, self.stage_kinds()):
             if starts:
                 raise LayoutRefused(

@@ -340,6 +340,45 @@ def test_a_language_model_run_of_a_decoder_subclass_loads_as_its_native_release(
         adapted.export()
 
 
+@pytest.mark.shared_setup("native_release_run")
+def test_a_decision_run_of_a_decoder_subclass_continues_from_its_native_release(native_release_run, tmp_path,
+                                                                                 monkeypatch):
+    """A decision run whose backbone is a looped decoder subclass (`Doubled` over the run's decoder, a loop
+    of two passes), which no family's layout holds, loop or none, exports as its native release, which
+    loads as the source a run continuing it starts from (`Decide.source_of`): its backbone the subclass,
+    its loop kept, with its weights and as their shapes alone; a run started from it holds the run's final
+    parameters, its head's among them, and trains; and its export is refused, no format holding the
+    subclass (row 16008: the release laid the backbone out without its loop and took it through the bundle
+    of a family's layout, which refused the subclass, so no run continued it)."""
+    from dew.decision.task import Decide
+    from dew.inference.models import ReleasedRun
+    from dew.inference.tasks import saved_model
+    from dew.nn.backbones.decoder_stack import Loop
+    from dew.registry import to_record
+
+    root, first, source, state = native_release_run
+    monkeypatch.setenv("XDG_CACHE_HOME", str(root / "cache"))
+    saved = SavedRun.pinned(str(source))
+    subclass = ModelConfig(functools.partial(Doubled, **{**saved_model(saved.record, None).fields,
+                                                         "loop": Loop(2)}))
+    release = tmp_path / "release"
+    export_run(dataclasses.replace(saved, record={**saved.record, "model": to_record(subclass, ModelConfig)}),
+               release)
+    run = ReleasedRun.of(str(release))
+    placed = {"mesh": None, "layout": None, "dtype": None, "param_dtype": None, "on_host": False}
+    loaded = Decide.source_of(run, **placed)
+    assert type(loaded.model) is Doubled and loaded.model.loop == Loop(2)
+    shapes = Decide.source_of(dataclasses.replace(run, shapes=True), **placed)
+    assert type(shapes.model) is Doubled
+    assert all(isinstance(leaf, jax.ShapeDtypeStruct) for leaf in jax.tree.leaves(shapes.variables))
+    with pytest.raises(ValueError):
+        loaded.export()
+    continued = DecisionRunConfig.cli(["--pretrained", str(release)], default=first)
+    leaves_alike(continued.prepare().objective.init(jax.random.key(0))["params"], state.variables["params"])
+    second, _ = trained(continued, tmp_path, "second", trainer={"checkpoint_final": True})
+    assert int(second.step) == 1
+
+
 def test_a_run_whose_step_declares_no_model_resumes_from_its_source(tmp_path):
     """A run started from a source whose step declares no model to rebuild (its objective records no
     inference declaration) resumes from its source as it started, not from that step's declaration

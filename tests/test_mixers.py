@@ -21,7 +21,7 @@ import numpy as np
 import optax
 import pytest
 from model_support import TINY_DECODER, attending, decode_logits
-from reference_error import assert_as_exact, logits_operands, with_gradients
+from reference_error import assert_as_exact, dew_path, logits_operands, with_gradients
 from residual_orders import orders, permuted, residual_width
 from selection_margins import MARGIN, capturing, clearing, margin
 
@@ -308,7 +308,8 @@ def assert_packed_as_alone(model, what: str, seeds: int):
         return {"logits": logits, "grads": grads}
 
     dew = jax.jit(functools.partial(evaluated, model, packed=True))
-    reference = jax.jit(functools.partial(evaluated, model, packed=False))
+    # Each document alone through the same model: an invariance claim, one of Dew's own paths.
+    reference = dew_path(jax.jit(functools.partial(evaluated, model, packed=False)))
     truth = jax.jit(functools.partial(evaluated, model.clone(dtype=jnp.float64), packed=False))
     selects = jax.tree.leaves(jax.eval_shape(captured, shapes, jax.ShapeDtypeStruct((1, total), jnp.int32)))
     assert_as_exact(dew, reference, clearing(drawn, clears) if selects else drawn, what, seeds=seeds,

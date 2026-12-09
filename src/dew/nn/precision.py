@@ -1024,7 +1024,18 @@ def _summed_wide(product: Callable, preferred_element_type, *operands, counts: i
     # Forward mode differentiates `summed` as it traces, inside its scope; reverse mode runs `pulled`.
     wide = bind(Statement("test_a_wide_cpu_sum_of_products_holds_every_order", meaning=summed),
                 Realization(summed, pulled=pulled))
-    return jax.lax.platform_dependent(*operands, cpu=wide, default=narrow)
+
+    def scoped(*operands):
+        # Named (`WIDE_SUM_SCOPE`), every equation of it and of its derivatives, so a check of each
+        # operation's own arithmetic knows this sum by its name, its arithmetic held by its contract above.
+        with jax.named_scope(WIDE_SUM_SCOPE):
+            return wide(*operands)
+    return jax.lax.platform_dependent(*operands, cpu=scoped, default=narrow)
+
+
+WIDE_SUM_SCOPE = "dew_float64_sum"
+"""The name scope a CPU's float64 sum of float32 products (`_summed_wide`) traces under: every equation of it
+and of its derivatives carries it in its name stack, which check 2 (tests/certified.py) reads it by."""
 
 
 L2NORM_EPS = 1e-6

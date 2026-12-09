@@ -127,6 +127,9 @@ class Replay:
     def held(self, dtype):
         return _wide(dtype)
 
+    def chose(self, equation, inputs: list, chosen: int) -> list | None:
+        return None
+
     def primitive(self, equation, inputs: list) -> list:
         name, params = equation.primitive.name, equation.params
         dtypes = [variable.aval.dtype for variable in (*equation.invars, *equation.outvars)

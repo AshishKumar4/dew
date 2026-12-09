@@ -13,7 +13,7 @@ import numpy as np
 import pytest
 from flax import linen as nn
 from model_support import TINY_DECODER, attending, decode_steps, model_draw, with_logit_cotangent
-from reference_error import assert_as_exact, with_gradients
+from reference_error import assert_as_exact, dew_path, with_gradients
 
 from dew.interop.hf_decoders import translate_config
 from dew.nn.backbones.call_metadata import call_metadata
@@ -110,7 +110,8 @@ def test_a_loop_over_shared_keys_and_values_computes_its_parts_lifetimes():
     # at two rows of twelve left the paired ratio of its key norm's unresolved on 0.12.2.post9, and its
     # one-pass forward sized 16 seeds there.
     draw = model_draw(once, (8, 16), once.vocab_size)
-    assert_as_exact(jax.jit(once.apply), jax.jit(unlooped.apply), draw, "a sharing loop of one pass",
+    assert_as_exact(jax.jit(once.apply), dew_path(jax.jit(unlooped.apply)), draw,
+                    "a sharing loop of one pass",
                     seeds=SEEDS["sharing"], truth_fn=jax.jit(unlooped.clone(dtype=jnp.float64).apply))
     twice = _sharing(2)
 
@@ -122,7 +123,8 @@ def test_a_loop_over_shared_keys_and_values_computes_its_parts_lifetimes():
                        with_gradients(lambda v: forward(v, ids))(variables, cotangent))
 
     drawn = with_logit_cotangent(draw, twice.vocab_size, 0xE94)
-    assert_as_exact(pulled(twice.apply), pulled(unrolled(twice)), drawn, "a sharing loop's backward",
+    assert_as_exact(pulled(twice.apply), dew_path(pulled(unrolled(twice))), drawn,
+                    "a sharing loop's backward",
                     seeds=SEEDS["sharing backward"],
                     truth_fn=pulled(unrolled(twice.clone(dtype=jnp.float64))))
 

@@ -93,7 +93,7 @@ def test_a_rematted_memory_decoder_trains_as_the_plain_loop_reaching_every_memor
     _, draw = memory_draw(plain)
     # One compiled arm, its check's and its gradient's.
     run = scanning(trained(rematted))
-    assert_as_exact(run, unrolled(trained(plain)), draw,
+    assert_as_exact(run, dew_path(unrolled(trained(plain))), draw,
                     "rematted memory decoder gradient", seeds=SEEDS["rematted memory decoder gradient"],
                     truth_fn=unrolled(trained(decoder(dtype=jnp.float64))))
     gradient = run(*draw(0))[1]
@@ -249,7 +249,7 @@ def test_an_adapter_on_a_memorys_inner_kernels_trains_drops_and_merges(name):
     def merged(model):
         return jax.jit(lambda variables, ids: model.apply(adapter.merge(variables), ids))
 
-    assert_as_exact(forward, merged(model), draw,
+    assert_as_exact(forward, dew_path(merged(model)), draw,
                     f"adapted {name} memory", seeds=SEEDS["adapted memory"], truth_fn=merged(wide))
 
 

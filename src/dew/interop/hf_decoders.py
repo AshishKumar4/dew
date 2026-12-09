@@ -94,9 +94,7 @@ from dew.interop.unread import Stored, equal, held
 from dew.interop.weights import checkpoint_dtype, insert, nested
 from dew.interop.wrappers import TextCorrection, WrapperLayout
 from dew.nn import audio as audio_nn, vision as vision_nn
-from dew.nn.attention_residuals import AttentionResiduals
 from dew.nn.backbones.causal_transformer import CausalTransformer
-from dew.nn.gemma3n import AltUp
 from dew.registry import computing_differences, computing_fields, from_record, towers, wrapper_layers
 
 if TYPE_CHECKING:
@@ -108,8 +106,6 @@ GENERATION_CONFIG_FILE = "generation_config.json"
 def _kind_name(record: Mapping[str, object], section: str) -> str:
     """Return the alias a nested value record names its class by."""
     return _records.text(_records.record(record[section], section)['class'], f"{section} class")
-type AltUpFields = NativeFields[AltUp]
-type AttentionResidualsFields = NativeFields[AttentionResiduals]
 
 
 def translate_config(hf_config: Mapping[str, object]) -> DecoderFields:

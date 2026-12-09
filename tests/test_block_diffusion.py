@@ -17,6 +17,7 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
+from flax import linen as nn
 from interop_support import transformers_arms
 from model_support import attending
 from reference_error import assert_as_exact
@@ -247,15 +248,53 @@ def test_canvas_generation_can_resume_at_committed_boundaries(system, budget):
 
 @attending("xla")
 def test_refinements_return_the_last_prediction_without_an_extra_call(system):
-    """Raw final-step error below 1e-4 on the complete reference trajectory."""
+    """The reference trajectory's four calls refine its canvas, and their last prediction is the recorded
+    tokens. What the state returns of that last call is held exactly by the scripted forward
+    (`test_a_refinement_returns_its_last_calls_scores_tempered_at_its_last_step`)."""
     model, variables, process, reference, _ = system
     cache = prefill(model, variables, reference["prompt"])
     state = process.refine(model, variables, cache, jax.random.fold_in(jax.random.key(11), 0),
                            2, jnp.zeros((2,), bool))
-    np.testing.assert_allclose(state.logits * process.temperature(1),
-                               reference["trajectory"][3], atol=1e-4, rtol=0)
     np.testing.assert_array_equal(state.decoder_steps, [4, 4])
     np.testing.assert_array_equal(state.argmax, reference["tokens"][:, 5:9])
+
+
+SCRIPTED_VOCAB, SCRIPTED_TARGET = 16, 5
+
+
+class _Scripted(nn.Module):
+    """A canvas forward whose every call scores one token, SCRIPTED_TARGET, by a lead of 8 plus a quarter of
+    the tempered scores it is handed back (self-conditioning), the rest by that quarter alone: successive
+    calls share one argmax and score it apart, every score exact in float32."""
+
+    @nn.compact
+    def __call__(self, canvas, self_conditioning_logits, self_conditioning_mask, positions=None):
+        lead = jnp.where(jnp.arange(SCRIPTED_VOCAB) == SCRIPTED_TARGET, 8.0, 0.0)
+        return jnp.broadcast_to(lead, (*canvas.shape, SCRIPTED_VOCAB)) + self_conditioning_logits / 4
+
+
+@pytest.mark.parametrize("t_min, t_max", [(2.0, 2.0), (1.0, 2.0)], ids=["constant", "scheduled"])
+def test_a_refinement_returns_its_last_calls_scores_tempered_at_its_last_step(t_min, t_max):
+    """A refinement's state holds its last call's scores tempered at the last step as they are: over the
+    scripted forward (`_Scripted`), whose calls score apart, the state's logits are, bit for bit, what the
+    recurrence replayed in NumPy leaves after the last call, where an earlier call's scores, scores rescaled
+    after the loop, or scores tempered at another step (a constant temperature, and one the steps schedule)
+    would differ. The canvas forward's own logits are check 1's
+    (`test_native_shared_model_forward_matches_reference`)."""
+    from dew.diffusion.block import BlockProcess
+
+    process = BlockProcess(canvas_length=4, vocab_size=SCRIPTED_VOCAB, t_min=t_min, t_max=t_max,
+                           max_steps=4)
+    state = process.refine(_Scripted(), {}, {}, jax.random.key(11), 2, jnp.zeros((2,), bool))
+    lead = np.where(np.arange(SCRIPTED_VOCAB) == SCRIPTED_TARGET, np.float32(8), np.float32(0))
+    handed = np.zeros(SCRIPTED_VOCAB, np.float32)
+    for index in range(process.max_steps):
+        remaining = np.float32(process.max_steps - index)
+        temperature = np.float32(t_min) + np.float32(t_max - t_min) * remaining / np.float32(4)
+        handed = (lead + handed / np.float32(4)) / temperature
+    np.testing.assert_array_equal(state.decoder_steps, [4, 4])
+    np.testing.assert_array_equal(state.argmax, np.full((2, 4), SCRIPTED_TARGET))
+    np.testing.assert_array_equal(state.logits, np.broadcast_to(handed, state.logits.shape))
 
 
 @attending("xla")
