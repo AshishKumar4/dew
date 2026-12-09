@@ -548,18 +548,19 @@ class TritonForward(AttentionLaunch, Template[Tiles]):
 
     def registers(self, ba: tokamax.BoundArguments, config: Tiles) -> int:
         """Live fp32 words a thread holds across the walk: weighted values `[block_q, Dv]` (doubled when
-        compensated), logits `[block_q, block_k]`, and on fp32 calls the resident query `[block_q, D]`,
-        streamed key/value tiles, and materialized `weights @ V` product (tripled when `blocked(block_k)`
-        runs `_compensated_blocks`), plus split-sum and scaled-walk live tiles."""
+        compensated), materialized `weights @ V` product (tripled when fp32 `blocked(block_k)` runs
+        `_compensated_blocks`), logits and weights `[block_q, block_k]`, resident query `[block_q, D]`,
+        streamed fp32 key/value tiles, plus split-sum and scaled-walk live tiles."""
         rows, keys = config.block_q, config.block_k
         query, value = ba.arguments["query"], ba.arguments["value"]
         width, value_width = query.shape[-1], value.shape[-1]
+        size = jnp.dtype(query.dtype).itemsize
+        fp32 = size == 4
         sums = 2 if algebra.compensates(value.dtype) else 1
-        fp32 = jnp.dtype(query.dtype) == jnp.float32
-        words = sums * rows * value_width + (2 if fp32 else 1) * rows * keys
+        product = 3 if fp32 and blocked(keys) else 1
+        words = (sums + product) * rows * value_width + 2 * rows * keys + (rows * width * size) // 4
         if fp32:
-            product = 3 if blocked(keys) else 1
-            words += rows * width + product * rows * value_width + keys * (width + value_width)
+            words += keys * (width + value_width)
         if _kept(ba.arguments.get("residuals")) is Kept.SPLIT:
             words += rows * value_width
         if self._scaled(ba):
@@ -1035,8 +1036,8 @@ class TritonBackward(AttentionLaunch, Template[BackwardTiles]):
 
     def registers(self, ba: tokamax.BoundArguments, config: BackwardTiles) -> int:
         """The larger of the two launches' live fp32 words a thread across the walk: gradient accumulators,
-        three score/weight/cotangent tiles, and on fp32 calls the resident operands (`q`/`dO` in dQ, `k`/`v`
-        in dKV), streamed operand tiles, and materialized `kernel_dot` products (tripled when `blocked`)."""
+        three score/weight/cotangent tiles, resident operands (`q`/`dO` in dQ, `k`/`v` in dKV), streamed
+        operand tiles, and materialized `kernel_dot` products (tripled when fp32 `blocked`)."""
         rows, keys = config.block_q, config.block_k
         query, value = ba.arguments["query"], ba.arguments["value"]
         width, value_width = query.shape[-1], value.shape[-1]
@@ -1049,8 +1050,8 @@ class TritonBackward(AttentionLaunch, Template[BackwardTiles]):
             dkv_words = (3 * keys * (width + value_width) + rows * (width + value_width)
                          + dkv_prod * keys * max(width, value_width) + tile)
         else:
-            dq_words = rows * width + tile
-            dkv_words = keys * (width + value_width) + tile
+            dq_words = 2 * rows * width + (rows + keys) * (width + value_width) // 2 + tile
+            dkv_words = 3 * keys * (width + value_width) // 2 + tile
         return max(dq_words // (32 * config.dq_warps), dkv_words // (32 * config.dkv_warps))
 
     def eligible(self, ba: tokamax.BoundArguments, target: targets.GpuTarget) -> bool:

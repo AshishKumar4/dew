@@ -2,6 +2,7 @@
 disassembler, a cubin's listing, the roles a spill stands in, the registers its roles reconfigure to, whether
 it issues tensor-memory ops, and what it breaks of the SASS rules."""
 
+import collections
 import functools
 import hashlib
 import importlib.util
@@ -12,7 +13,7 @@ import tempfile
 import threading
 from pathlib import Path
 
-_LISTINGS: dict[tuple[Path, bytes], str] = {}
+_LISTINGS: collections.OrderedDict[tuple[Path, bytes], str] = collections.OrderedDict()
 _LISTINGS_LOCK = threading.Lock()
 _MAX_LISTINGS = 512
 
@@ -39,17 +40,19 @@ def sass_listing(elf: bytes) -> str | None:
     key = (tool, hashlib.blake2b(elf, digest_size=16).digest())
     with _LISTINGS_LOCK:
         cached = _LISTINGS.get(key)
-    if cached is not None:
-        return cached
+        if cached is not None:
+            _LISTINGS.move_to_end(key)
+            return cached
     with tempfile.NamedTemporaryFile(suffix=".cubin") as cubin:
         cubin.write(elf)
         cubin.flush()
         listing = subprocess.run([str(tool), "-c", "--no-dataflow", cubin.name],
                                  capture_output=True, text=True, check=True).stdout
     with _LISTINGS_LOCK:
-        if len(_LISTINGS) >= _MAX_LISTINGS:
-            _LISTINGS.clear()
         _LISTINGS[key] = listing
+        _LISTINGS.move_to_end(key)
+        while len(_LISTINGS) > _MAX_LISTINGS:
+            _LISTINGS.popitem(last=False)
     return listing
 
 

@@ -86,7 +86,7 @@ def _value(padded, stacked, *extra, units: windows.Units, queries: int, width: i
     if massless:
         state = algebra.merged_massless(state)
     if out_dtype is None:
-        return tuple(state[:3])
+        return state.acc, state.m, state.total
     assert out_heads is not None
     ungrouped = ungrouped_rows(state.acc, out_heads)
     if output_mod is not None:
@@ -278,7 +278,7 @@ def _meaning(units, queries, width, raw_scale, out_dtype, out_heads, output_mod,
 _merged = bind(
     Statement("test_a_padded_merges_derivatives_are_the_laws", meaning=_meaning,
               nondiff_argnums=(0, 1, 2, 3, 4, 5, 6, 7, 8, 9)),
-    Realization(_launched, kind=KernelGlue()))
+    Realization(_launched, kind=KernelGlue(), differentiated_meaning=True))
 
 
 def _chunks(slices: int, read: Callable[[jax.Array], tuple]) -> tuple[Callable, int]:
