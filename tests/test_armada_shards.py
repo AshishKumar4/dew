@@ -300,8 +300,18 @@ def test_a_sites_map_tasks_hold_as_many_units_as_two_targets_hold_at_its_measure
         ("test_site.draws-0-3", 60.0, False), ("test_site.draws-3-4", 20.0, False),
         *((f"test_site.draws-{start}-{min(start + 3, 20)}", 20.0 * (min(start + 3, 20) - start), True)
           for start in range(4, 20, 3))]
-    # 4 seeds in 4 s: the later stage's 16 fit one task within two targets, twice the declared 8.
-    assert [split for split, _, _ in maps(30.0, 4.0)] == ["test_site.draws-0-4", "test_site.draws-4-20"]
+    # 4 seeds in 4 s with recorded store-free costs (1 s/seed, store_observed=True): the later stage's 16 fit
+    # one task within two targets (60 s), twice the declared 8. With row-only durations (`fitted`,
+    # store_observed=False), cold headroom expands past declared 8 to 13 (4..17, 17..20) and merges all 16
+    # at 0.5 s/seed (4 seeds in 2 s).
+    site = ci.site_task("3.12", "tests/test_site.py", "test_site")
+    recorded = {"files": {ci.costs.costed(site, "setup"): 0.0, ci.costs.costed(site, "unit"): 1.0}}
+    assert [entry["split"] for entry in ci.plan(30.0, recorded)
+            if entry["python"] == "3.12" and ".draws-" in entry["split"]] == [
+        "test_site.draws-0-4", "test_site.draws-4-20"]
+    assert [split for split, _, _ in maps(30.0, 4.0)] == [
+        "test_site.draws-0-4", "test_site.draws-4-17", "test_site.draws-17-20"]
+    assert [split for split, _, _ in maps(30.0, 2.0)] == ["test_site.draws-0-4", "test_site.draws-4-20"]
 
 
 def test_no_task_of_a_plan_is_weighed_past_the_wall_caps_budget(ci, tmp_path):
@@ -403,9 +413,18 @@ def test_a_sites_map_tasks_are_cut_by_their_setup_and_draws_apart_never_task_sec
         return [(entry["split"], entry["weight"]) for entry in ci.plan(256.0, {"rows": measured})
                 if entry["python"] == "3.12" and ".draws-" in entry["split"]]
 
-    # 480 s of setup and 2 s a draw: 488 s for 4 draws, 496 s for 8; the later stage's 16 in 512 s, within
-    # two targets.
+    # 400 s of setup and 2 s a draw: 408 s for 4 draws, 416 s for 8; even under row-only cold headroom
+    # (400 + 16 * 6 = 496 <= 512), separating setup from draws merges the 16 into one 432 s task.
+    assert maps({task((0, 4)): 408.0, task((4, 12)): 416.0}) == [
+        ("test_site.draws-0-4", 408.0), ("test_site.draws-4-20", 432.0)]
+    # 480 s of setup and 2 s a draw: leaves no 3x cold draw headroom past declared 8 for a blind row fit
+    # (480 + 16 * 6 = 576 > 512), so row-only stays at 8 while recorded store-free costs merge all 16.
     assert maps({task((0, 4)): 488.0, task((4, 12)): 496.0}) == [
+        ("test_site.draws-0-4", 488.0), ("test_site.draws-4-12", 496.0), ("test_site.draws-12-20", 496.0)]
+    site = ci.site_task("3.12", "tests/test_site.py", "test_site")
+    recorded = {"files": {ci.costs.costed(site, "setup"): 480.0, ci.costs.costed(site, "unit"): 2.0}}
+    assert [(entry["split"], entry["weight"]) for entry in ci.plan(256.0, recorded)
+            if entry["python"] == "3.12" and ".draws-" in entry["split"]] == [
         ("test_site.draws-0-4", 488.0), ("test_site.draws-4-20", 512.0)]
     # 600 s of setup, past two targets alone, and 60 s a draw: a finer cut would pay its setup again for
     # nothing, so the declared one stands.
@@ -596,11 +615,13 @@ def test_a_heavy_site_cut_to_units_alone_keeps_its_told_rate_and_its_cut(ci):
 
 def test_a_site_whose_draws_read_the_algebras_store_draws_past_its_declared_count_only_by_its_cold_rate(ci):
     """A site whose draws read the algebra's stored derivations (map_judge's `stored_hits` and
-    `stored_misses`) draws past its mark's declared count only by what a unit cost cold (`Cost.cold`): train
-    1633 cut test_algebra_laws' forward units 0 to 50 into one task by its last run's warm 13 s a unit, 671 s,
-    and drew them cold at 28 to 32 s under a change that keyed the store afresh, 1,594 CPU-s. Told cold once,
-    the rate is kept through the warm runs after it (`costs.kept_cold`); a site whose draws read no stored
-    derivation is cut by its rate as before."""
+    `stored_misses`) expands past its mark's declared count conservatively before a cold run measures its
+    cold rate (`Cost.cold_untold`: reserving `COLD_SETUP_SHARE` of the budget for setup plus
+    `COLD_UNIT_FACTOR` times its warm draw seconds), then cuts by its measured cold rate (`Cost.cold`):
+    train 1633 cut test_algebra_laws' forward units 0 to 50 into one task by its last run's warm 13 s a
+    unit, 671 s, and drew them cold at 28 to 32 s under a change that keyed the store afresh, 1,594 CPU-s.
+    Told cold once, the rate is kept through the warm runs after it (`costs.kept_cold`); a site whose draws
+    read no stored derivation is cut by its rate as before."""
     def drawn(task: tuple[int, int], draws: float, hits: int, misses: int) -> dict:
         return {"task_start": task[0], "task_stop": task[1], "before": 7.4, "draws": draws,
                 "stored_hits": hits, "stored_misses": misses}
@@ -616,8 +637,14 @@ def test_a_site_whose_draws_read_the_algebras_store_draws_past_its_declared_coun
         return ci.costs.cut_draws(mark, {False: cost, True: None}, 480.0, 1.0, 675.0)
 
     # Its tasks of three drawn warm, every lookup read from the store: 13.3 s a unit.
+    # Conservative cold expansion (225 s setup floor + 3x warm draws <= 675 s) cuts 11 units a task instead
+    # of 20 tasks of 3, staying well under 675 s even at train 1633's 32 s cold rate (7.4 + 11 * 32 = 359 s),
+    # while `inline_seconds` still waits for observed cold telemetry.
     warm = timed(40.0, 120, 0)
-    assert cut(warm) == ci.costs.evenly(0, 60, 3)
+    warm_cost = ci.costs.recorded("site", warm, weighed=False)
+    assert warm_cost is not None and warm_cost.cold_untold
+    assert cut(warm) == [(0, 11), (11, 22), (22, 33), (33, 44), (44, 55), (55, 60)]
+    assert ci.costs.inline_seconds(mark, {False: warm_cost, True: None}, 5.0) is None
     # The same rate where the draws read no stored derivation: train 1633's cut, as before.
     assert cut(timed(40.0, 0, 0)) == [(0, 50), (50, 60)]
     # Drawn cold, most lookups derived afresh (a task beside it on the node wrote some it read): cut by that
@@ -627,15 +654,75 @@ def test_a_site_whose_draws_read_the_algebras_store_draws_past_its_declared_coun
     # A warm run after it keeps the cold rate its plan's timings held, and is cut as the cold run was.
     assert cut(ci.costs.kept_cold("site", warm, cold)) == [(0, 23), (23, 46), (46, 60)]
     # A fallback fit over row durations alone never observed store telemetry (`store_observed=False`),
-    # so it never expands past `declared` while still cutting finer when slow.
+    # so it expands past `declared` only under the same conservative cold bound while cutting finer when slow.
     warm_fit = ci.costs.fitted([(10, 134.0)] * 6)
     assert warm_fit is not None and warm_fit.cold_untold
     warm_spans = ci.costs.cut_draws(mark, {False: warm_fit, True: None}, 480.0, 1.0, 675.0)
-    assert warm_spans == ci.costs.evenly(0, 60, 3)
+    assert warm_spans == [(0, 11), (11, 22), (22, 33), (33, 44), (44, 55), (55, 60)]
     slow_fit = ci.costs.fitted([(10, 3500.0)] * 6)
     assert slow_fit is not None
     slow_spans = ci.costs.cut_draws(mark, {False: slow_fit, True: None}, 480.0, 1.0, 675.0)
     assert max(b - a for a, b in slow_spans) == 1
+
+
+def test_cold_untold_sites_expand_past_small_declared_cuts_with_cold_setup_and_draw_headroom(ci):
+    """A `cold_untold` site with small declared `per_task` expands past `declared` without repeating cold
+    setup across tiny tasks, while reserving `COLD_SETUP_SHARE` of the budget for unmeasured cold setup
+    (critical when a single-size row fit sets `setup=0`) and `COLD_UNIT_FACTOR` on warm draw seconds."""
+    # Heavy cold setup + mid warm draw (mosaic fp32 forward: draws-0-51=494s, draws-51-64=117s, declared=4;
+    # real cold setup ~286s, cold draw ~22.7s). Both multi-size and single-size row fits stay under 675s cold.
+    mosaic_mark = ci.costs.Mark(units=64, per_task=4, line=1, timed=64)
+    mosaic_two = ci.costs.fitted([(51, 494.0), (13, 117.0)])
+    mosaic_one = ci.costs.fitted([(64, 611.0)])
+    assert mosaic_two is not None and mosaic_two.cold_untold
+    assert mosaic_one is not None and mosaic_one.cold_untold and mosaic_one.setup == 0.0
+    two_spans = ci.costs.cut_draws(mosaic_mark, {False: mosaic_two, True: None}, 480.0, 1.0, 675.0)
+    one_spans = ci.costs.cut_draws(mosaic_mark, {False: mosaic_one, True: None}, 480.0, 1.0, 675.0)
+    assert two_spans == [(0, 15), (15, 30), (30, 45), (45, 60), (60, 64)]
+    assert one_spans == [(0, 15), (15, 30), (30, 45), (45, 60), (60, 64)]
+    mosaic_cold = ci.costs.Cost(setup=286.0, unit=22.7)
+    assert all(mosaic_cold.seconds(a, b) < 675.0 for a, b in two_spans)
+    assert all(mosaic_cold.seconds(a, b) < 675.0 for a, b in one_spans)
+
+    # Heavy setup + cheap draw (recurrence chunk: setup=108s, unit=3.3s, declared=4, 64 draws): merges into 2.
+    chunk_mark = ci.costs.Mark(units=64, per_task=4, line=1, timed=64)
+    chunk_cost = ci.costs.Cost(setup=108.0, unit=3.3, lookups=1.0, cold=None)
+    assert chunk_cost.cold_untold
+    chunk_spans = ci.costs.cut_draws(chunk_mark, {False: chunk_cost, True: None}, 480.0, 1.0, 675.0)
+    assert chunk_spans == [(0, 45), (45, 64)]
+    chunk_cold = ci.costs.Cost(setup=108.0, unit=3.3 * 2.4)
+    assert all(chunk_cold.seconds(a, b) < 675.0 for a, b in chunk_spans)
+
+    # Small setup + cheap draw (selective 48-token: setup=32s, unit=3.1s, declared=2, 8 draws): one task.
+    sel_mark = ci.costs.Mark(units=8, per_task=2, line=1, timed=8)
+    sel_cost = ci.costs.Cost(setup=32.0, unit=3.1, lookups=1.0, cold=None)
+    assert ci.costs.cut_draws(sel_mark, {False: sel_cost, True: None}, 480.0, 1.0, 675.0) == [(0, 8)]
+
+    # Heavy cold setup hidden under a single-size row fit (loop decoding-coda: ~210s cold setup, fast draws)
+    # and mid-size setup (mixers packed row: setup=31.1s, unit=6.1s, declared=8): both expand past declared
+    # while keeping every task under 675s at measured cold setup + 2.4x draw rate.
+    loop_mark = ci.costs.Mark(units=64, per_task=8, line=1, timed=64)
+    loop_fit = ci.costs.fitted([(16, 215.0)])
+    assert loop_fit is not None and loop_fit.cold_untold and loop_fit.setup == 0.0
+    loop_spans = ci.costs.cut_draws(loop_mark, {False: loop_fit, True: None}, 480.0, 1.0, 675.0)
+    assert len(loop_spans) < len(ci.costs.evenly(0, 64, 8))
+    loop_cold = ci.costs.Cost(setup=210.0, unit=0.5 * 2.4)
+    assert all(loop_cold.seconds(a, b) < 675.0 for a, b in loop_spans)
+
+    mixers_mark = ci.costs.Mark(units=64, per_task=8, line=1, timed=64)
+    mixers_cost = ci.costs.Cost(setup=31.1, unit=6.1, lookups=1.0, cold=None)
+    mixers_spans = ci.costs.cut_draws(mixers_mark, {False: mixers_cost, True: None}, 480.0, 1.0, 675.0)
+    assert mixers_spans == [(0, 24), (24, 48), (48, 64)]
+    mixers_cold = ci.costs.Cost(setup=71.0, unit=6.1 * 2.4)
+    assert all(mixers_cold.seconds(a, b) < 675.0 for a, b in mixers_spans)
+
+    # Slow serving CPU class (`pace=2.0`) scales both setup and cold draws on a `cold_untold` site,
+    # clamping back to `declared` when `pace * setup` already exceeds the ceiling.
+    paced_spans = ci.costs.cut_draws(mixers_mark, {False: mixers_cost, True: None}, 480.0, 2.0, 675.0)
+    assert paced_spans == [(0, 12), (12, 24), (24, 36), (36, 48), (48, 60), (60, 64)]
+    heavy_setup = ci.costs.Cost(setup=400.0, unit=1.0, lookups=1.0, cold=None)
+    assert ci.costs.cut_draws(mixers_mark, {False: heavy_setup, True: None}, 480.0, 2.0, 675.0) == (
+        ci.costs.evenly(0, 64, 8))
 
 
 def test_a_sites_cost_counts_what_its_draws_paid_once_with_its_setup(ci):

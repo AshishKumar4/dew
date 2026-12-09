@@ -58,6 +58,14 @@ up to 320 s set the wall of every train past the 15-minute cap, whose bound for 
 held a chain within it; the setups they add fall in a pool that is not the limit (300 to 460 containers of
 688). At the target of 480 s a map task is held by the wall cap's budget first (`ceiling`, 675 s)."""
 
+COLD_SETUP_SHARE = 1 / 3
+"""Minimum share of a map task's budget (`most`) reserved for unmeasured cold setup when expanding a
+`cold_untold` site past its mark's declared count (225 s of a 675 s ceiling)."""
+
+COLD_UNIT_FACTOR = 3.0
+"""Conservative multiplier on warm per-unit draw seconds when expanding a `cold_untold` site past its mark's
+declared count before any run observes its cold rate."""
+
 
 def evenly(first: int, stop: int, each: int) -> list[tuple[int, int]]:
     """Units `first` to `stop` in tasks of `each`, the last of the rest."""
@@ -91,13 +99,14 @@ class Cost:
     store_observed: bool = True
     """Whether `lookups` and `cold` came from map tasks' own `SITE_COSTS` records (`recorded`) rather than a
     fallback fit over row durations alone (`fitted`): a row-only fit never observed whether draws read the
-    algebra's store or ran cold, so `cut` never packs more than `declared` units a task from it."""
+    algebra's store or ran cold, so expanding past `declared` uses the conservative cold bound (`cut`)."""
 
     @property
     def cold_untold(self) -> bool:
         """Whether its draws read the algebra's store (or never observed store telemetry) and no run told what
-        they cost cold (`lookups`, `cold`, `store_observed`): a warm or row-only fit cannot tell whether the
-        measured rate was warm, so it cannot justify packing more than the mark's declared count per task."""
+        they cost cold (`lookups`, `cold`, `store_observed`): expanding past `declared` prices setup at least
+        at `COLD_SETUP_SHARE` of the budget and draws at `COLD_UNIT_FACTOR` times their warm rate (`cut`),
+        and `inline_seconds` waits until a map+judge run records the site's actual store telemetry."""
         return not self.store_observed or (bool(self.lookups) and self.cold is None)
 
     def unit_at(self, index: int) -> float:
@@ -113,6 +122,17 @@ class Cost:
     def seconds(self, start: int, stop: int) -> float:
         """A task's seconds drawing units `start` to `stop`."""
         return self.setup + sum(self.unit_at(index) for index in range(start, stop))
+
+    def _fits(self, start: int, stop: int, declared: int, most: float, pace: float) -> bool:
+        """Whether drawing units `start` to `stop` fits `most`: within `declared` at the measured rate, past
+        `declared` on the slowest serving class (`pace`), and when `cold_untold` under a conservative cold
+        setup floor (`COLD_SETUP_SHARE`) and draw multiplier (`COLD_UNIT_FACTOR`)."""
+        draws = sum(self.unit_at(index) for index in range(start, stop))
+        if stop - start <= declared:
+            return self.setup + draws <= most
+        if not self.cold_untold:
+            return self.setup + draws <= most / pace
+        return max(pace * self.setup, most * COLD_SETUP_SHARE) + pace * COLD_UNIT_FACTOR * draws <= most
 
     def cut(self, first: int, stop: int, declared: int, most: float, least: int = 1, pace: float = 1.0
             ) -> list[tuple[int, int]]:
@@ -134,22 +154,20 @@ class Cost:
         neighbour's task could swing back and forth past `most` run after run; alone, each is measured by
         itself next. A span whose two units fit `most` beside the setup holds no unit that heavy: past it
         only for its count, it is cut by its rate, never to units alone, which measure no later draw and
-        would be cut at the declared again, swinging between the two. A site whose draws read the algebra's
-        store and no run told what they cost cold (`cold_untold`) takes its declared count at most a task,
-        finer where its warm rate says so: a warm rate does not hold where its store's entries are keyed
-        afresh."""
+        would be cut at the declared again, swinging between the two. A `cold_untold` site cuts finer than
+        `declared` where its measured rate says so, and expands past `declared` only while reserving at least
+        `COLD_SETUP_SHARE` of `most` for cold setup plus `COLD_UNIT_FACTOR` times its warm draw seconds so
+        small declared cuts do not multiply cold setup while cold algebra derivations stay within `most`."""
         if self.setup >= most or not self.told:
             return evenly(first, stop, declared)
-        bound = declared if self.cold_untold else stop - first
         # A span past `most` whose two units do not fit beside the setup either (`min` of its count and two).
         alone = {index for start, stop_, rate in self.spans
                  if self.setup + rate * min(stop_ - start, 2) > most for index in range(start, stop_)}
         spans, start = [], first
         while start < stop:
             end = start + 1
-            while end < stop and end - start < bound and (end - start < least or (
-                    self.seconds(start, end + 1) <= (most if end - start < declared else most / pace)
-                    and not {start, end} & alone)):
+            while end < stop and (end - start < least or (
+                    self._fits(start, end + 1, declared, most, pace) and not {start, end} & alone)):
                 end += 1
             spans.append((start, end))
             start = end
