@@ -753,11 +753,26 @@ def _derived_delta_arms(per_key: bool) -> tuple:
     return jax.jit(derived), jax.jit(tokenwise)
 
 
-@pytest.mark.parametrize("edge", EDGES)
-def test_the_derived_delta_rules_chunk_adjoint_holds_its_orders(edge):
+@pytest.mark.shards(units=3, per_task=1)
+def test_the_derived_delta_rules_chunk_adjoint_holds_its_orders():
+    """`assert_derived_adjoint_contract` at each edge (`EDGES`), an edge a unit, one a map task
+    (`map_judge.sharded`): cold, its derivations stored none, its three edges in one task took past its
+    deadline. Run whole, every edge in turn."""
+    edges = list(EDGES)
+    assert len(edges) == 3, "the shards mark counts each edge"
+
+    def held(start: int, stop: int) -> int:
+        for edge in edges[start:stop]:
+            assert_derived_adjoint_contract(edge)
+        return stop - start
+
+    sharded("the derived delta rule's chunk adjoint", held, len(edges))
+
+
+def assert_derived_adjoint_contract(edge: str) -> None:
     """`dew.algebra.scan`'s chunk adjoint (`backward`, its token update replayed per chunk) walked back over
     three chunks of the gated delta rule: the queries' gradient, and every order of it, forward mode among
-    them, finite wherever float64 is a normal float32 and the token-by-token scan's gradient is."""
+    them, finite wherever float64 is a normal float32 and the token-by-token scan's gradient is, at `edge`."""
     tokens, _, keys_, values = DERIVED_ADJOINT_GEOMETRY
     draws = jax.random.split(jax.random.key(3312), 6)
     scale = EDGES[edge]
@@ -1211,8 +1226,21 @@ def _delta_rule_port_arms() -> tuple:
     return jax.jit(ported), jax.jit(recurrent)
 
 
-@pytest.mark.parametrize("edge", EDGES)
+@pytest.mark.parametrize("edge", EDGES_BEYOND)
 def test_the_chunked_op_holds_every_order(edge):
+    """`assert_chunked_op_contract` at an edge of float32's range."""
+    assert_chunked_op_contract(edge, SIZED_SEEDS)
+
+
+@pytest.mark.check1_shards(seeds=8, per_task=8)
+def test_the_chunked_op_holds_every_order_over_normal_draws(request):
+    """`assert_chunked_op_contract` in the normal domain, check 1 over its declared draws (`SIZED_SEEDS`): a
+    site of its own, apart from the file's tasks (cold, its edges compiled one after another in one ran
+    past a task's deadline)."""
+    assert_chunked_op_contract("normal", marked_seeds(request))
+
+
+def assert_chunked_op_contract(edge: str, seeds: int) -> None:
     """The chunked op (`recurrence_chunk.chunk`: its kernel a product, `_per_product`, differentiated
     through the portable math, and the skip `D v`, `recurrence.skipped`, each through
     `generation.linear_tangent`), the gated delta rule with a decay a head, its queries scaled, and the skip,
@@ -1230,7 +1258,7 @@ def test_the_chunked_op_holds_every_order(edge):
                 normal_draw(draw_stream(2680, seed, 5, fixture=2669), value.shape)[0])
     plain = _chunked_op_precedent if edge == "near the largest" else _chunked_op_recurrent
     assert_drawn_contract(_chunked_op, draw, EDGES[edge], f"the chunked op {edge}",
-                          truth_fn=_chunked_op_recurrent, plain_fn=plain, seeds=SIZED_SEEDS)
+                          truth_fn=_chunked_op_recurrent, plain_fn=plain, seeds=seeds)
 
 
 CHUNKED_OP_HOOKS = recurrence.Hooks(decay="scalar", skip=True, scale=8 ** -0.5)
