@@ -38,7 +38,6 @@ hand it their passes, exits and caches (`_Passes.stopping`, `_driven`).
 from __future__ import annotations
 
 import contextlib
-import copy
 import dataclasses
 import functools
 import math
@@ -1129,19 +1128,21 @@ class _Passes:
         metadata = self.inputs.get('attention_metadata')
         return None if metadata is None else metadata.valid
 
-    def exit_of(self, module, x, step: int | None, *, stop: bool):
+    def exit_of(self, module, x, step: int | None, *, stop: bool, operands=None):
         """Pass `step`'s exit (from 0; None inside a scan, whose view its coda writes through) from its block
         output `x`, stopped where `stop`: the state a threshold selects of it (the coda's, or under
         `exit_at='block'` the block's own; a call's own stop keeps the coda's its rule read, `selects_block`),
         its normed exit state where a head or the gate reads it (the coda run on `x` in the pass's own cache,
         `_exit_state`), and the normed block output the gate reads under `exit_at='block'` (None
-        otherwise)."""
+        otherwise). A scan's coda reads the call's inputs and the prelude's publications `operands` hands
+        it (`stepped`'s), the call's own where None."""
         loop = self.loop
         x = _stopped(x, stop)
         gated = module.exit_states(x) if self.gates_block else None
         leaving = output = None
         if self.exit_outputs or loop.exit_at == "coda":
-            leaving = (self.coda(module, x) if step is None else
+            inputs, store = (self.inputs, self.prelude) if operands is None else operands[:2]
+            leaving = (self.coda(module, x, inputs, store) if step is None else
                        _exit_state(module, x, step, train=self.train, decode=self.decode, store=self.left,
                                    **self.inputs))
             output = module.exit_states(leaving)
@@ -1303,16 +1304,16 @@ class _Passes:
         return _passed(module, x, bank, block=block, train=self.train, decode=self.decode, store=store,
                        **inputs)
 
-    def coda(self, module, x):
-        """A pass's exit state from its output `x`: the coda run on it, under the step's view, its layers
-        reading the prelude's publications (a scan's pass, whose own a coda reading them unrolls:
-        `_coda_reads_block`)."""
+    def coda(self, module, x, inputs: dict, store):
+        """A pass's exit state from its output `x`: the coda run on it over the call's `inputs`, under the
+        step's view, its layers reading the prelude's publications `store` (a scan's pass, whose own a coda
+        reading them unrolls: `_coda_reads_block`)."""
         _, end = self.span
         layers = self.model.num_layers
         if end == layers:
             return x
         return module.stack(x, span=(end, layers), train=self.train, decode=self.decode,
-                            kv_store=None if self.prelude is None else dict(self.prelude), **self.inputs)
+                            kv_store=None if store is None else dict(store), **inputs)
 
     def given(self, inputs: dict, store) -> dict:
         """A driven pass's stack keywords (`Loop.drive`): the call's, and a copy of `store`'s publications it
@@ -1604,7 +1605,7 @@ class _Passes:
         if exits and self.loop.exiting:
             # A scan's pass's coda reads the prelude's publications (`coda`), a coda reading the block's
             # having unrolled the passes (`fixed`).
-            selected, output, gated = self.exit_of(module, x, None, stop=exit_stop)
+            selected, output, gated = self.exit_of(module, x, None, stop=exit_stop, operands=operands)
             normed = output if self.span[1] == module.num_layers and module.normed_output else None
             exited = (selected if self.exit_states else None, output if self.exit_outputs else None, gated)
         entered, bank = _entered(module, x, bank, injected, stop=enter_stop, normed=normed, theta=theta)
@@ -1820,9 +1821,8 @@ def _traced_once(passes: _Passes, *, exit_stop: bool, enter_stop: bool) -> Calla
     traced = nested(program, inline=True)
 
     def one_pass(module, carry, theta, operands):
-        own = copy.copy(passes)
-        own.inputs, own.prelude, own.injected = operands
-        return own.stepped(module, carry, theta, exit_stop=exit_stop, enter_stop=enter_stop)[:2]
+        return passes.stepped(module, carry, theta, exit_stop=exit_stop, enter_stop=enter_stop,
+                              operands=operands)[:2]
 
     def transform(each_pass, scope, carry, theta, operands):
         def inner(scope_fn, repack_fn, variable_groups, rng_groups):
