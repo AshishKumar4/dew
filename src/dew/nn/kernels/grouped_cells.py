@@ -744,11 +744,10 @@ GH200_DENSE: dict[Made, dict[tuple[int, int], dict[int, float]]] = {
     },
 }
 """The GH200's dense products re-timed at `GH200_BUILD` (`GH200_EVIDENCE`): by what the product makes and its
-matrix `[in, out]`, each timed rows' template median over XLA's dot (its newest receipt of the derived
-route: the 8,192-row boards, the 4B's 12,288-row board, the 4,096- and 24,576-row spans), each a cell of those
-rows: the template's where at parity (within `generation.PARITY`: kernel-templates.md §1, a template replacing
-its reference at parity), XLA's dot past it, its walk behind cuBLAS's there (row 15790) until it wins them
-back (§7). Its kinds' routes are `GH200_KINDS`'."""
+matrix `[in, out]`, each timed rows' template median over XLA's dot (its newest receipt of the derived route),
+each a cell of those rows: the template's where at parity (within `generation.PARITY`: kernel-templates.md §1,
+a template replacing its reference at parity), XLA's dot past it, its walk behind cuBLAS's there (row 15790)
+until it wins them back (§7). Its kinds' routes are `GH200_KINDS`'."""
 
 GH200_KINDS: dict[Made, str] = dict.fromkeys(
     (Made.FORWARD, Made.INPUT_GRADIENT, Made.KERNEL_GRADIENT),
