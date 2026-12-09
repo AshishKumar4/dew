@@ -10,7 +10,7 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
-from reference_error import assert_as_exact
+from reference_error import assert_as_exact, assert_within_roundings
 
 from dew.algebra import SATURATION, scan
 from dew.nn.kernels import generation
@@ -191,3 +191,232 @@ def test_a_nan_key_reads_nan_through_a_decay_that_underflows(update_fn, operands
         forms = scan.derive_scan(declared, saturation=SATURATION)
         outputs = forms.mapped(forms.prepare(values), forms.init({}))
     assert np.isnan(np.asarray(outputs[2])).all()
+
+
+def test_a_scaled_reads_forward_over_reverse_scales_its_direction_before_its_products():
+    """A scaled read of a state (`contraction.scaled_contract`, `i,ij->j`, its scale 2^-80) differentiated
+    forward over reverse: the reader's gradient along the state's direction (2^80, a cotangent of 2^80) is
+    the scale times both, 2^80, finite, its products never formed before the scale meets them (2^160 past
+    float32's largest): every order above the first the meaning's, the scale and operands unlanded factors
+    of one product."""
+    from dew.algebra import contraction
+
+    read = contraction.scaled_contract("i,ij->j", np.float32(2.0 ** -80), np.dtype(np.float32))
+    reader, state = jnp.ones(1, jnp.float32), jnp.ones((1, 1), jnp.float32)
+    cotangent, direction = jnp.full(1, 2.0 ** 80, jnp.float32), jnp.full((1, 1), 2.0 ** 80, jnp.float32)
+
+    def readers_gradient(state):
+        return jax.vjp(lambda reader: read(reader, state), reader)[1](cotangent)[0]
+
+    _, tangent = jax.jvp(readers_gradient, (state,), (direction,))
+    np.testing.assert_array_equal(np.asarray(tangent), np.full(1, 2.0 ** 80, np.float32))
+
+
+def test_a_scaled_reads_second_order_keeps_a_reduced_states_placement():
+    """A scaled read (`contraction.scaled_contract`, `i,ij->j`) of a state an Explicit mesh holds reduced
+    over its axis, the reader replicated, differentiated in the reader and then in the state: its second
+    order (the meaning's, its scale and operands one product's unlanded factors) traces to the type the read
+    as written does, its einsum's: the product holds no reduced axis, as a dot_general holds none
+    (`ratios._ratio_abstract`, where an unpacked spec was refused by the pin and a kept one disagreed)."""
+    from jax.sharding import AbstractMesh, AxisType, NamedSharding, PartitionSpec
+
+    from dew.algebra import contraction
+
+    scale = np.float32(2.0 ** -80)
+    read = contraction.scaled_contract("i,ij->j", scale, np.dtype(np.float32))
+
+    def written(reader, state):
+        return jnp.einsum("i,ij->j", scale * reader, state)
+
+    def second(function):
+        def taken(reader, state, along_reader, along_state):
+            def in_reader(state):
+                return jax.jvp(lambda moving: function(moving, state), (reader,), (along_reader,))[1]
+            return jax.jvp(in_reader, (state,), (along_state,))[1]
+        return taken
+
+    mesh = AbstractMesh((2,), ("x",), axis_types=(AxisType.Explicit,))
+    with jax.sharding.use_abstract_mesh(mesh):
+        reader = jax.ShapeDtypeStruct((4,), jnp.float32, sharding=NamedSharding(mesh, PartitionSpec()))
+        state = jax.ShapeDtypeStruct((4, 8), jnp.float32,
+                                     sharding=NamedSharding(mesh, PartitionSpec(reduced={"x"})))
+        assert (jax.eval_shape(second(read), reader, state, reader, state)
+                == jax.eval_shape(second(written), reader, state, reader, state))
+
+
+def test_a_scaled_reads_mixed_second_order_meets_its_scale_with_both_directions():
+    """A scaled read (`contraction.scaled_contract`, `i,ij->j`, its scale 2^-80) of one entry differentiated
+    in its state (a direction of 2^100) and then in its reader (one of 2^-80): its mixed second derivative,
+    the scale times both directions, is the finite 2^-60, the scale never met with the reader's direction
+    alone (2^-160, past float32's least subnormal: every derivative above the first the ratio's exact one,
+    `ratios._realized`)."""
+    from dew.algebra import contraction
+
+    read = contraction.scaled_contract("i,ij->j", np.float32(2.0 ** -80), np.dtype(np.float32))
+    reader, state = jnp.ones(1, jnp.float32), jnp.ones((1, 1), jnp.float32)
+
+    def in_state(reader):
+        along = jnp.full((1, 1), 2.0 ** 100, jnp.float32)
+        return jax.jvp(lambda state: read(reader, state), (state,), (along,))[1]
+
+    _, mixed = jax.jvp(in_state, (reader,), (jnp.full(1, 2.0 ** -80, jnp.float32),))
+    np.testing.assert_array_equal(np.asarray(mixed), np.full(1, 2.0 ** -60, np.float32))
+
+
+def test_a_decayed_values_mixed_second_order_meets_its_decay_with_both_directions():
+    """`scan.scaled_exp` of a value of one at an exponent of -60 differentiated in its exponent (a direction
+    of 2^100) and then in its value (one of 2^-100): its mixed second derivative, the decay times both
+    directions, is the normal `e^-60`, the decay never met with the value's direction alone (`2^-100 e^-60`,
+    past float32's least subnormal: every derivative above the first the range-exact scaled product's,
+    `ratios._decayed`)."""
+    value, exponent = jnp.ones(1, jnp.float32), jnp.full(1, -60.0, jnp.float32)
+
+    def in_exponent(value):
+        return jax.jvp(lambda exponent: scan.scaled_exp(value, exponent), (exponent,),
+                       (jnp.full(1, 2.0 ** 100, jnp.float32),))[1]
+
+    _, mixed = jax.jvp(in_exponent, (value,), (jnp.full(1, 2.0 ** -100, jnp.float32),))
+    # The exponential's split factors and the landing: a few roundings of float32's, from float64's `e^-60`.
+    assert_within_roundings(np.asarray(mixed), np.full(1, np.exp(-60.0)), roundings=8, dtype=np.float32)
+
+
+@pytest.mark.parametrize("summed", [False, True], ids=["kept", "summed"])
+def test_a_ratios_derivative_along_an_operand_narrower_than_its_domain_holds_its_extent(summed):
+    """A ratio `x + y` of IEEE products (`ratios.Ratio`), `x` of one entry and `y` of three, differentiated in
+    `x` alone: its tangent `dx` over the three entries `y` gives the domain (its derivative reading `dx`
+    alone, `y` kept for the extent), and summed over that axis `dx` once (`Ratio.over`'s account: a term of
+    no extent along an axis summed over counted once, as the value it differentiates counts `x`), as the
+    windowed engine computes it."""
+    from dew.algebra import ratios, windows
+
+    terms = ((1.0, (("v", 0),)), (1.0, (("v", 1),)))
+    form = ratios.Ratio(terms, (), 0, reduced=False, units=windows.Units(), over=(0,) if summed else (),
+                        ieee_products=True)
+    x, y, dx = jnp.ones(1, jnp.float32), jnp.arange(3.0, dtype=jnp.float32), jnp.full(1, 0.5, jnp.float32)
+    _, tangent = jax.jvp(lambda x: ratios.ratio([x, y], form), (x,), (dx,))
+    np.testing.assert_array_equal(np.asarray(tangent), np.full(1 if summed else 3, 0.5, np.float32))
+
+
+def test_a_plain_first_derivative_keeps_the_zero_of_a_direction_it_does_not_read():
+    """A ratio `x + y` of IEEE products (`ratios.Ratio`), `x` of one entry and `y` of three, differentiated in
+    `x` alone along zero (a first derivative a plain evaluation holds, `ratios._plain_tangent`, reading `y`
+    for its extent alone), then that tangent's square root differentiated in `y`: no term of the tangent
+    reads `y`, so its derivative there is a symbolic zero, which the root's own (`0.5 / 0` at zero) never
+    multiplies: zero, never `0 * inf`'s NaN."""
+    from dew.algebra import ratios, windows
+
+    form = ratios.Ratio(((1.0, (("v", 0),)), (1.0, (("v", 1),))), (), 0, reduced=False, units=windows.Units(),
+                        ieee_products=True)
+    x, y = jnp.ones(1, jnp.float32), jnp.arange(3.0, dtype=jnp.float32)
+
+    def rooted(y):
+        _, tangent = jax.jvp(lambda x: ratios.ratio([x, y], form), (x,), (jnp.zeros_like(x),))
+        return jnp.sqrt(tangent)
+
+    _, along = jax.jvp(rooted, (y,), (jnp.ones_like(y),))
+    np.testing.assert_array_equal(np.asarray(along), np.zeros(3, np.float32))
+
+
+@pytest.mark.parametrize(("coefficient", "scale", "value"), [(2.0**700, 2.0**400, 2.0**-400),
+                                                            (2.0**-700, 2.0**-400, 2.0**700)],
+                         ids=["past the largest", "beneath the least"])
+def test_a_ratios_power_of_two_scale_meets_its_coefficient_in_the_term(coefficient, scale, value):
+    """A float64 ratio `c s x` (`ratios.Ratio`), its units' scale `s` a power of two taken into its term's
+    coefficient (`windows._Factors.scale_power`) where `c s` alone passes float64's range (overflows, or
+    rounds to zero) and the term `c s x` is within it: the term, the scale's power of two summed beside the
+    coefficient's exponent, never their product formed apart."""
+    from dew.algebra import ratios, windows
+
+    form = ratios.Ratio(((coefficient, (("s",), ("v", 0))),), (), 0, reduced=False,
+                        units=windows.Units(scale=scale))
+    with jax.enable_x64(new_val=True):
+        made = ratios.ratio([jnp.full(1, value, jnp.float64)], form)
+    np.testing.assert_array_equal(np.asarray(made), np.full(1, coefficient * (scale * value), np.float64))
+
+
+def test_a_contractions_first_derivative_meets_a_coefficient_past_the_format_with_its_products():
+    """A float32 contraction `c x y` (`ratios.Ratio`, IEEE products) of `c = 2^130`, past float32's largest,
+    and `x = y = 2^-70`, its value `2^-10` and its tangent along `x` (`c y`, `2^60`) within it: the first
+    derivative no plain evaluation holds (its coefficient no float32), a ratio's, never the coefficient
+    rounded to infinity on the first operand."""
+    from dew.algebra import ratios, windows
+
+    form = ratios.Ratio(((2.0**130, (("v", 0), ("v", 1))),), (), 0, reduced=False, units=windows.Units(),
+                        ieee_products=True)
+    x = y = jnp.full(2, 2.0**-70, jnp.float32)
+    value, tangent = jax.jvp(lambda x: ratios.ratio([x, y], form), (x,), (jnp.ones_like(x),))
+    np.testing.assert_array_equal(np.asarray(value), np.full(2, 2.0**-10, np.float32))
+    np.testing.assert_array_equal(np.asarray(tangent), np.full(2, 2.0**60, np.float32))
+
+
+@pytest.mark.parametrize("owe", [0, 100], ids=["unit", "past the format beside its direction"])
+def test_an_owed_scales_first_derivatives_round_each_product_once_with_its_power(owe):
+    """A float32 scale's site `2^owe x f` (`ratios.Ratio`, owed: `templates.gemm.factored`'s), `f = 2^-149` a
+    subnormal scale broadcast along `x`'s two rows of `2^-126`: its tangent along `2^100` and its cotangents
+    of `2^100`, each product rounded once with its power owed (`ratios._owed`), are the exact
+    `2^(owe - 49)`, `2^(owe - 49)` and the rows' sum `2^(owe - 25)`; the power met with the direction
+    first, `2^200`, was infinity where each product is within range (an einsum's coefficient on its first
+    operand)."""
+    from dew.algebra import ratios, windows
+
+    form = ratios.Ratio(((2.0**owe, (("v", 0), ("v", 1))),), (), 0, reduced=False, units=windows.Units(),
+                        ieee_products=True, owed=True)
+    x, scale = jnp.full((2, 3), 2.0**-126, jnp.float32), jnp.full((1, 3), 2.0**-149, jnp.float32)
+    along = jnp.full((2, 3), 2.0**100, jnp.float32)
+    _, tangent = jax.jvp(lambda x: ratios.ratio([x, scale], form), (x,), (along,))
+    _, pull = jax.vjp(lambda x, scale: ratios.ratio([x, scale], form), x, scale)
+    to_x, to_scale = pull(along)
+    np.testing.assert_array_equal(np.asarray(tangent), np.full((2, 3), 2.0**(owe - 49), np.float32))
+    np.testing.assert_array_equal(np.asarray(to_x), np.full((2, 3), 2.0**(owe - 49), np.float32))
+    np.testing.assert_array_equal(np.asarray(to_scale), np.full((1, 3), 2.0**(owe - 25), np.float32))
+
+
+def test_a_plain_first_derivatives_cotangent_is_placed_as_its_operand_on_an_explicit_mesh():
+    """Reverse mode through an owed ratio `x f` (`ratios.Ratio`) on an Explicit two-device mesh, `x`
+    replicated and `f` split over the devices (2 and 3): `x`'s gradient is the scales, placed replicated as
+    `x` is (`ratios._plain_tangent`'s pullback), not the scale's split, which the transpose's type check
+    refuses."""
+    from jax.sharding import AxisType, NamedSharding, PartitionSpec
+
+    from dew.algebra import ratios, windows
+
+    form = ratios.Ratio(((1.0, (("v", 0), ("v", 1))),), (), 0, reduced=False, units=windows.Units(),
+                        ieee_products=True, owed=True)
+    mesh = jax.make_mesh((2,), ("data",), axis_types=(AxisType.Explicit,), devices=jax.devices()[:2])
+    with jax.set_mesh(mesh):
+        x = jax.device_put(jnp.ones((2,), jnp.float32), NamedSharding(mesh, PartitionSpec(None)))
+        scale = jax.device_put(jnp.asarray([2.0, 3.0], jnp.float32),
+                               NamedSharding(mesh, PartitionSpec("data")))
+        got = jax.jit(jax.grad(lambda x, scale: jnp.sum(ratios.ratio([x, scale], form))))(x, scale)
+    assert got.sharding.spec == PartitionSpec(None), got.sharding
+    np.testing.assert_array_equal(np.asarray(got), np.asarray([2.0, 3.0], np.float32))
+
+
+def test_a_decayed_ratios_sum_over_an_axis_cancels_before_it_lands():
+    """A decayed ratio `x y exp(e - r)` of no denominator summed across `y`'s axis (`ratios.Ratio`, a
+    transpose's sum), `x` of zero and `y` of `[M, -M, 1]` (`M` float32's largest), differentiated in `x`
+    along 2: its tangent `2M - 2M + 2` is the 2 its sum lands at, each entry never landed apart before the
+    sum (`+inf - inf`, NaN: `ratios._decayed` leaves a summed form to the windowed engine)."""
+    from dew.algebra import ratios, windows
+
+    form = ratios.Ratio(((1.0, (("v", 0), ("v", 1), ("e", 2, 3))),), (), 0, reduced=False,
+                        units=windows.Units(), across=(0,))
+    largest = float(np.finfo(np.float32).max)
+    x, y = jnp.zeros(1, jnp.float32), jnp.asarray([largest, -largest, 1.0], jnp.float32)
+    zero = jnp.zeros(1, jnp.float32)
+    along = jnp.full(1, 2.0, jnp.float32)
+    _, tangent = jax.jvp(lambda x: ratios.ratio([x, y, zero, zero], form), (x,), (along,))
+    np.testing.assert_array_equal(np.asarray(tangent), np.full(1, 2.0, np.float32))
+
+
+def test_a_scaled_reads_reader_cotangent_meets_its_scale_with_the_state_first():
+    """A scaled read (`contraction.scaled_contract`, `i,ij->j`, its scale 2^80) of a state of 2^-100 pulled
+    back along a cotangent of 2^80: its reader's cotangent, the scale times the state times the cotangent, is
+    the finite 2^60, the scale met with the state first as the transpose's remaining operand (2^-20), never
+    with the cotangent (2^160, infinite: `ratios._cotangent_of` takes the operand's place last)."""
+    from dew.algebra import contraction
+
+    read = contraction.scaled_contract("i,ij->j", np.float32(2.0 ** 80), np.dtype(np.float32))
+    reader, state = jnp.ones(1, jnp.float32), jnp.full((1, 1), 2.0 ** -100, jnp.float32)
+    (pulled,) = jax.vjp(lambda reader: read(reader, state), reader)[1](jnp.full(1, 2.0 ** 80, jnp.float32))
+    np.testing.assert_array_equal(np.asarray(pulled), np.full(1, 2.0 ** 60, np.float32))

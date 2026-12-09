@@ -9,7 +9,7 @@ from __future__ import annotations
 import dataclasses
 import functools
 import math
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 
 import jax
 import jax.numpy as jnp
@@ -114,31 +114,48 @@ def _laid_to(operand: jax.Array, rank: int) -> jax.Array:
     return operand.reshape(operand.shape + (1,) * (rank - operand.ndim))
 
 
-def _factor_values(operands, units: Units, rank: int) -> Callable[[tuple], Scaled]:
-    """Each factor's value (`Ratio`'s, a scaled value) as a ratio's terms read it, formed once a ratio
-    whatever the terms reading it: an operand's (`("v", i)`), the units' scale (`("s",)`) or an
-    exponential (`("e", i, j)`, `_factors_value`), the numerator's and the denominator's alike (the mean's
-    exponential formed once for both)."""
-    held: dict[tuple, Scaled] = {}
+@dataclasses.dataclass
+class _Factors:
+    """Each factor's value (`Ratio`'s, a scaled value) as a ratio's terms read it (`_factor_values`), formed
+    once a ratio whatever the terms reading it: an operand's (`("v", i)`), the units' scale (`("s",)`) or
+    an exponential (`("e", i, j)`, `_factors_value`), the numerator's and the denominator's alike (the
+    mean's exponential formed once for both); `scale_power`, the units' scale where it is a power of two."""
 
-    def value(factor: tuple) -> Scaled:
-        if factor not in held:
+    operands: Sequence
+    units: Units
+    rank: int
+    held: dict = dataclasses.field(default_factory=dict)
+
+    def __call__(self, factor: tuple) -> Scaled:
+        if factor not in self.held:
             if factor[0] in ("v", "m"):
-                held[factor] = scaled.scaled(_laid_to(operands[factor[1]], rank))
+                self.held[factor] = scaled.scaled(_laid_to(self.operands[factor[1]], self.rank))
             elif factor[0] == "s":
-                dtype = at_least_fp32(operands[0].dtype)
-                scale, shift = _units_scale(units, dtype)
-                held[factor] = (Scaled(jnp.asarray(2 * scale, dtype), jnp.asarray(shift - 1, jnp.int32),
-                                       1 - shift) if shift else scaled.scaled(jnp.asarray(scale, dtype)))
+                dtype = at_least_fp32(self.operands[0].dtype)
+                scale, shift = _units_scale(self.units, dtype)
+                self.held[factor] = (Scaled(jnp.asarray(2 * scale, dtype), jnp.asarray(shift - 1, jnp.int32),
+                                            1 - shift) if shift else scaled.scaled(jnp.asarray(scale, dtype)))
             else:
-                significand, power2 = _factors_value(_laid_to(operands[factor[1]], rank),
-                                                     _laid_to(operands[factor[2]], rank), units=units)
-                held[factor] = Scaled(significand, power2, _FACTOR_REACH)
-        return held[factor]
-    return value
+                significand, power2 = _factors_value(_laid_to(self.operands[factor[1]], self.rank),
+                                                     _laid_to(self.operands[factor[2]], self.rank),
+                                                     units=self.units)
+                self.held[factor] = Scaled(significand, power2, _FACTOR_REACH)
+        return self.held[factor]
+
+    @functools.cached_property
+    def scale_power(self) -> tuple[float, int] | None:
+        """The units' scale's (`("s",)`'s) sign and power of two where it is a power of two (its significand
+        +-1, `_units_scale`'s either way), None elsewhere."""
+        fraction, exponent = math.frexp(self.units.scale)
+        return (math.copysign(1.0, fraction), exponent - 1) if abs(fraction) == 0.5 else None
 
 
-def _product(term, value: Callable[[tuple], Scaled], dtype):
+def _factor_values(operands, units: Units, rank: int) -> _Factors:
+    """Each factor's value as a ratio's terms read it (`_Factors`)."""
+    return _Factors(operands, units, rank)
+
+
+def _product(term, value: _Factors, dtype):
     """A term's value (`Ratio`) as a double float at a power of two, `(high, low, exponent)`: the
     coefficient's significand times each factor's (`value`, `_factor_values`) in turn, each product exact
     (`two_product`) and its residual carried, the exponents summed, then renormalized into [1, 2) once: a
@@ -148,22 +165,36 @@ def _product(term, value: Callable[[tuple], Scaled], dtype):
     is read from its bits (`scaled.scaled`); a zero term's exponent is zero. A term with a zero factor is
     zero whatever its others: a state of no mass contributes none, its exponential past its reach (NaN)
     included (else NaN where the merge is 1); a term of its derivative without that factor
-    keeps its own."""
+    keeps its own. The units' scale, where a power of two (`_Factors.scale_power`), is taken into the
+    coefficient's sign and exponent, its product (the double float as it was, its sign moved) formed by
+    none: an exact product by +-1 and its renormalizing sum leave the parts as they were."""
     coefficient, factors = term
+    fraction, power = math.frexp(coefficient)
+    if (stated := value.scale_power) is not None and (scales := sum(factor[0] == "s" for factor in factors)):
+        # The coefficient decomposed first, the scale's powers summed beside its exponent: never their product
+        # on the host, past float64's range where the term is within it.
+        fraction, power = fraction * stated[0] ** scales, power + stated[1] * scales
+        factors = tuple(factor for factor in factors if factor[0] != "s")
     # A single unit-coefficient factor is already normalized into [1, 2) or +0 at exponent 0 (`value`):
     # skip `two_product` and `_renormalized`, which would only multiply by +-1 and re-split it.
-    if len(factors) == 1 and coefficient in (1.0, -1.0):
+    if len(factors) == 1 and abs(fraction) == 0.5 and power == 1:
         factor_value = value(factors[0])
         if factor_value.significand.dtype == dtype:
             significand = factor_value.significand
-            high = (significand if coefficient == 1.0
+            high = (significand if fraction > 0
                     else jnp.where(significand == 0, jnp.zeros_like(significand), -significand))
             return high, jnp.zeros_like(high), factor_value.exponent
-    fraction, power = math.frexp(coefficient)
     high, low = jnp.asarray(2 * fraction, dtype), jnp.zeros((), dtype)
     exponent = jnp.asarray(power - 1, jnp.int32)
-    zero = jnp.asarray(coefficient == 0, bool)
-    for count, factor in enumerate(factors, 1):
+    zero = jnp.asarray(fraction == 0, bool)
+    taken = 0
+    if factors and abs(fraction) == 0.5 and (first := value(factors[0])).significand.dtype == dtype:
+        # A coefficient a power of two: its significand +-1, the first factor's product its significand
+        # exactly, its residual zero, as the exact product forms them (no product to form).
+        high = first.significand if fraction > 0 else -first.significand
+        low, exponent, taken = jnp.zeros_like(high), exponent + first.exponent, 1
+        zero = first.significand == 0
+    for count, factor in enumerate(factors[taken:], 1 + taken):
         factor_value = value(factor)
         zero = zero | (factor_value.significand == 0)
         product, residual = two_product(high, factor_value.significand)
@@ -342,9 +373,15 @@ def _summing(summands, axes, top, ceiling, form: scaled.Format, carry):
     inside = [each & (exponent - top + placement >= form.least + form.mantissa + 1)
               for each, (_, _, exponent) in zip(present, summands, strict=True)]
 
+    # A kept summand's shift lies within the format's normal exponents (beneath `placement`, its exponent
+    # beneath `top`'s; above the least it keeps normal), so one power of two places both its parts, as
+    # `power2` does there: no factor beside it.
+    scales = [exact_power2(jnp.where(each, exponent - top + placement, 0), high.dtype)
+              for each, (high, _, exponent) in zip(inside, summands, strict=True)]
+
     def placed(index):
-        return [jnp.where(each, power2(summand[index], summand[2] - top + placement, reach=_REACH), 0.0)
-                for each, summand in zip(inside, summands, strict=True)]
+        return [jnp.where(each, summand[index] * scale, 0.0)
+                for each, summand, scale in zip(inside, summands, scales, strict=True)]
 
     pairs = [_halved_compensated(each, axes) for each in placed(0)]
     chunk, errors = scaled.compensated([pair for pair, _ in pairs])
@@ -436,7 +473,7 @@ def _is_singleton(each: _Sum, operands) -> bool:
     return all(operands[index].shape[place] == 1 for place in each.over for index in read)
 
 
-def _singleton_value(each: _Sum, operands, value: Callable[[tuple], Scaled], valid, dtype, *,
+def _singleton_value(each: _Sum, operands, value: _Factors, valid, dtype, *,
                      squeezed_axis: int | None = None):
     """A singleton `_Sum`'s single `(high, low, exponent)` without windowed reduction or barriers: delegates
     layout, broadcasting, masking, and dtype alignment to `_Sum._placed_summands`."""
@@ -568,12 +605,19 @@ def joined(a, b):
     (`scaled.compensated_pair`: their high parts' sum exact, its error carried with their low parts), then
     renormalized (`two_sum`); a zero sum where both are. Which is live its high part's presence says, no
     exponent a sentinel: a live one at any int32 exponent is joined as itself."""
-    a, b = _normal(*a), _normal(*b)
-    live = [high != 0 for high, _, _ in (a, b)]
-    top = jnp.where(live[0] & live[1], jnp.maximum(a[2], b[2]), jnp.where(live[0], a[2], b[2]))
-    moved = [tuple(jnp.where(alive, power2(part, jnp.where(alive, exponent - top, 0), reach=_REACH),
-                             jnp.where(live[0] | live[1], 0, part)) for part in (high, low))
-             for (high, low, exponent), alive in zip((a, b), live, strict=True)]
+    def parted(high, low, exponent):
+        # Its high part normalized (exact), its low part as it is beside its own exponent: moved once to the
+        # larger's power (`power2`, one rounding), never first to its high part's, one shift where two were.
+        moved = scaled.scaled(high)
+        return moved.significand, low, exponent, exponent + moved.exponent
+
+    a, b = parted(*a), parted(*b)
+    live = [high != 0 for high, _, _, _ in (a, b)]
+    top = jnp.where(live[0] & live[1], jnp.maximum(a[3], b[3]), jnp.where(live[0], a[3], b[3]))
+    moved = [tuple(jnp.where(alive, power2(part, jnp.where(alive, shift - top, 0), reach=_REACH),
+                             jnp.where(live[0] | live[1], 0, part))
+                   for part, shift in ((high, normalized), (low, exponent)))
+             for (high, low, exponent, normalized), alive in zip((a, b), live, strict=True)]
     high, low = two_sum(*scaled.compensated_pair(*moved[0], *moved[1]))
     return high, low, jnp.where(live[0] | live[1], top, 0)
 
@@ -584,12 +628,13 @@ def _normal(high, low, exponent):
     return moved.significand, power2(low, -moved.exponent, reach=_REACH), exponent + moved.exponent
 
 
-def _quotient(numerator, denominator):
+def _quotient(numerator, denominator, *, normal: bool = False):
     """A double float's quotient by another's (`_summed`'s): the high parts' correctly rounded quotient and
     its exact residual (`two_product`) giving the low part, `(high, low, exponent)`; zero over a zero
-    denominator (a row of no mass)."""
+    denominator (a row of no mass). The denominator taken as it is where `normal` (a power past the first,
+    `_raised`'s: its normal form itself)."""
     n_high, n_low, n_exponent = _normal(*numerator)
-    d_high, d_low, d_exponent = _normal(*denominator)
+    d_high, d_low, d_exponent = denominator if normal else _normal(*denominator)
     none = d_high == 0
     divisor = jnp.where(none, 1.0, d_high).astype(n_high.dtype)
     quotient = (correctly_rounded_divide(n_high, divisor) if n_high.dtype == jnp.float32
@@ -600,12 +645,13 @@ def _quotient(numerator, denominator):
             jnp.where(none, 0, n_exponent - d_exponent))
 
 
-def _times(a, b):
+def _times(a, b, *, normal: bool = False):
     """Two double floats at powers of two multiplied (`_products_summed`), `(high, low, exponent)`: their
     normal forms' high parts' product exact (`two_product`), the low parts' products carried beside it, the
     exponents summed, renormalized into [1, 2): within `2 u^2` of the real product, landing none, so a product
-    of sums past the format, or beneath it, keeps its value; zero where either is."""
-    a_high, a_low, a_exponent = _normal(*a)
+    of sums past the format, or beneath it, keeps its value; zero where either is. `a` taken as it is where
+    `normal` (a product of these, its high part in [1, 2) or zero already: its normal form itself)."""
+    a_high, a_low, a_exponent = a if normal else _normal(*a)
     b_high, b_low, b_exponent = _normal(*b)
     product, residual = two_product(a_high, b_high)
     high, low = two_sum(product, residual + a_high * b_low + a_low * b_high)
@@ -669,8 +715,11 @@ def _binade(summed, axis: int) -> jax.Array:
 def _without_axis(operand, axis: int):
     """`operand`'s type without its states' `axis` (its shape and its sharding's spec), its dtype, weak type,
     memory and manual axes (`shard_map`'s varying ones) its own: a merged result's (a spec kept whole
-    beside a shape without the axis is refused under an explicit mesh)."""
-    spec = (*operand.sharding.spec, *(None,) * (operand.ndim - len(operand.sharding.spec)))
-    kept = PartitionSpec(*spec[:axis], *spec[axis + 1:])
+    beside a shape without the axis is refused under an explicit mesh), its reduced and unreduced mesh axes
+    kept (a spec's partitions read, never its whole unpacked)."""
+    given = operand.sharding.spec
+    spec = (*given.partitions, *(None,) * (operand.ndim - len(given.partitions)))
+    kept = PartitionSpec(*spec[:axis], *spec[axis + 1:], reduced=given.reduced, unreduced=given.unreduced,
+                         unreduced_kind=given.unreduced_kind)
     return operand.update(shape=tuple(size for place, size in enumerate(operand.shape) if place != axis),
                           sharding=operand.sharding.update(spec=kept))

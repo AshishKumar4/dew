@@ -278,19 +278,28 @@ def test_a_declared_derivative_holds_every_order(declare, edge):
                     without=() if declare.endswith("tangent") else REVERSE_ONLY)
 
 
+@pytest.mark.parametrize("reads", [False, True], ids=["its meaning alone", "its meaning reading its value"])
 @pytest.mark.parametrize("edge", EDGES)
-def test_a_bound_meaning_holds_every_order(edge):
+def test_a_bound_meaning_holds_every_order(edge, reads):
     """`dew.nn.derivatives.bind` of a meaning realized otherwise: a cube's value rounded to bfloat16 (its
     realization, bit for bit), its every derivative JAX's of the float32 cube (its meaning), forward mode
     too, a static argument out of order reaching both in place; every order finite wherever float64 is a
-    normal float32 and the cube is, and a second derivative the meaning's, never the rounding's (zero)."""
+    normal float32 and the cube is, and a second derivative the meaning's, never the rounding's (zero).
+    With its meaning reading the value (`Statement.reads_value`): told the realization's rounded cube held
+    still (its derivatives the cube's times one where the value is bfloat16's, zero where it is not, so a
+    meaning told its own float32 cube would read zero), every derivative the same."""
     from dew.nn.derivatives import Realization, Statement, bind
 
     def rounded_cube(scale, x, dtype):
         return (scale * x * x * x).astype(dtype).astype(x.dtype)
 
-    cube = bind(Statement("test_a_bound_meaning_holds_every_order",
-                          meaning=lambda scale, x, dtype: scale * x * x * x, nondiff_argnums=(2, 0)),
+    def cubed(scale, x, dtype, value=None):
+        if value is None:
+            return scale * x * x * x
+        return scale * x * x * x * (value == value.astype(jnp.bfloat16).astype(value.dtype))
+
+    cube = bind(Statement("test_a_bound_meaning_holds_every_order", meaning=cubed, nondiff_argnums=(2, 0),
+                          reads_value=reads),
                 Realization(rounded_cube))
     (x,) = normal_draw(3281, (5,), scale=EDGES[edge] ** (1 / 3))
     (direction,) = normal_draw(3282, (5,), scale=EDGES[edge] ** (1 / 3))

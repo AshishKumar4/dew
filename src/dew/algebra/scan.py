@@ -36,7 +36,6 @@ Every other update or readout is refused, named.
 from __future__ import annotations
 
 import collections
-import contextlib
 import dataclasses
 import functools
 import math
@@ -49,10 +48,9 @@ import numpy as np
 from jax import lax
 from jax._src.lax import lax as lax_internal
 from jax.custom_batching import custom_vmap
-from jax.custom_derivatives import SymbolicZero
 from jax.extend import core as jcore
 
-from dew import _cache, _facts
+from dew import _cache
 from dew._cache import ALGEBRA
 from dew.algebra import (
     carry,
@@ -69,8 +67,7 @@ from dew.algebra import (
 )
 from dew.algebra.forms import Derived, Refused, aval, lazily, scalar_case_batch
 from dew.nn import float_bits, sharding
-from dew.nn.derivative_kinds import Protected
-from dew.nn.derivatives import Realization, Statement, bind, contracted, declared_tangent
+from dew.nn.derivatives import Realization, Statement, bind
 from dew.nn.nested import nested
 from dew.nn.precision import (
     EXACT_FLOAT32,
@@ -1950,8 +1947,8 @@ def scaled_exp(value, exponent):
     least normal exponent and the last the rest, each to fp32's rounding (`precision.accurate_exp`), so the
     product falls monotonically to the value's decayed one and keeps it where that is normal (row 9660: a
     decay of `e^-120` takes 2^100 to `e^-51`, which one exponential's underflow zeroed); an exponent of -inf
-    zeroes a finite value and keeps a NaN or an infinite one NaN. Its derivatives are declared
-    (`_scaled_exp_tangent`): the value's tangent and cotangent decayed alike, and the exponent's the
+    zeroes a finite value and keeps a NaN or an infinite one NaN. Its derivatives are the
+    algebra's (`_scaled_exp`): the value's tangent and cotangent decayed alike, and the exponent's the
     direction or the cotangent times the decayed value, as the plain formula's."""
     return _scaled_exp(value, exponent)
 
@@ -1991,88 +1988,67 @@ def _by_exp(value, exponent):
     return value * accurate_exp(exponent)
 
 
-def _scaled_exp_tangent(primals, tangents):
-    """`scaled_exp`'s value and tangent, a linear map of the moving tangents with its transpose declared
-    (`generation.linear_map`): the value's tangent and cotangent decayed by the same factors (the declared
-    function again), and the exponent's the direction or the cotangent times the decayed value
-    (`_times_decayed`), as the plain formula's `value * exp(exponent)` (row 13750:
-    row 5426's envelope, `tests/contract_support.assert_contract`, finite wherever the plain formula is). A
-    value the decay keeps normal holds the product in range (2^127 by 2^127 under `e^-90` or `e^-150`); one
-    it underflows reads zero (1 under `e^-120` by 2^120). The range-exact product of the three, each term
-    decayed as a scaled value's, ran a GH200's log-linear bf16 training step slower than this form. A
-    symbolic zero tangent moves nothing (an overflowed value's zero
-    tangent times it NaN)."""
-    value, exponent = primals
-    # The declared function again, so a derivative of this one meets this rule, no factor's product.
-    out = _scaled_exp(value, exponent)
-
-    def moved(held, index, direction):
-        value, exponent = held
-        return _scaled_exp(direction, exponent) if index == 0 else _times_decayed(exponent, value, direction)
-
-    def pulled(held, index, cotangent):
-        value, exponent = held
-        return (sharding.summed_like(_scaled_exp(cotangent, exponent), value) if index == 0
-                else sharding.summed_like(_times_decayed(exponent, value, cotangent), exponent))
-
-    return out, _linear_tangent(primals, tangents, out, moved, pulled)
-
-
 def _times_decayed_value(exponent, value, *factors):
     """`value` decayed by `exp(exponent)` (`scaled_exp`), then times each of `factors` in turn: the decay
     applied before any factor meets the value, and the product zero where a factor is (an overflowed
     decayed value times a zero cotangent or direction, `inf * 0`, was NaN: a reset's zero cotangent met
     an overflowed read's decay)."""
-    product = functools.reduce(jnp.multiply, factors, _scaled_exp(value, exponent))
+    product = functools.reduce(jnp.multiply, factors, _scaled_exp_value(value, exponent))
     # A factor storing a zero (`float_bits.stored_zero`, a complex direction's both parts).
     vanishing = functools.reduce(jnp.logical_or, map(float_bits.stored_zero, factors), jnp.zeros((), bool))
     return jnp.where(vanishing, jnp.zeros_like(product), product)
 
 
-def _times_decayed_tangent(primals, tangents):
-    """`_times_decayed`'s value and tangent: its derivatives, `scaled_exp`'s second ones, which no training
-    step takes, the range-exact product's (`_decayed_terms` of its one term: every order a sum of products
-    decayed and landed once as a scaled value's), so no grouping of two directions and a factor, nor a sum of
-    terms, leaves the range where the whole is in it (a cotangent and a direction of 2^100 met before
-    `e^-60`, `2^200`; a value of 2^100 and a direction of 2^100 before a cotangent of `2^-100`, in either
-    order of differentiation)."""
-    exponent, value, *factors = primals
-    out = _times_decayed(exponent, value, *factors)
-    return out, _decayed_terms_linear((tuple(range(1 + len(factors))),), primals, tangents, out)
 
 
-def _linear_tangent(primals, tangents, out, moved, pulled, joined=None):
-    """The tangent of a declared rule whose tangent is a sum of linear maps, one each moving tangent:
-    `moved(primals, index, direction)` the map of tangent `index`, `pulled(primals, index, cotangent)` its
-    transpose (`generation.linear_map`), a symbolic zero tangent none (`out`'s symbolic zero where every
-    tangent is one); `joined(primals, live, directions)`, where given, the maps' sum at once."""
-    from dew.nn.kernels import generation
+def _decayed_ratio(terms, exponent, *operands):
+    """The sum over `terms` of its operands' products times `exp(exponent)` as the decayed rules mean it:
+    the exponential and the operands unlanded factors of one ratio (`ratios.Ratio`, each term's one `e`
+    factor the exponent's, no denominator), every derivative and transpose of which the algebra derives a
+    ratio again (`ratios._ratio_jvp`, `_ratio_transpose`), its first as the rules' values are
+    (`ratios._plain_tangent`), so no order forms a product past the format before the decay meets it, and a
+    term one of whose operands is zero is zero whatever the others. In the operands' promoted dtype, at least
+    fp32, landed to their own; an exponent of -inf a decay past every factor's floor."""
+    dtype = jnp.result_type(exponent, *operands)
+    work = jnp.promote_types(dtype, jnp.float32)
+    placed = sharding.placed_alike([jnp.asarray(x).astype(work) for x in (*operands, exponent)],
+                                   broadcast=True)
+    *factors, exponent = (jnp.atleast_1d(x) for x in sharding.varied_alike(jnp.broadcast_arrays(*placed)))
+    exponent = jnp.where(exponent == -jnp.inf, np.asarray(-2.0 ** 18, work), exponent)
+    count = len(factors)
+    form = ratios.Ratio(tuple((1.0, (*(("v", index) for index in term), ("e", count, count + 1)))
+                              for term in terms), (), 0, reduced=False, units=windows.Units())
+    found = ratios.ratio([*factors, exponent, jnp.zeros((), work)], form)
+    shape = jnp.broadcast_shapes(*(jnp.shape(x) for x in placed))
+    return found.reshape(shape).astype(dtype)
 
-    live = tuple(index for index, part in enumerate(tangents) if not isinstance(part, SymbolicZero))
-    if not live:
-        return SymbolicZero(jax.typeof(out).to_tangent_aval())
 
-    def applied(held, directions):
-        if joined is not None:
-            return joined(held, live, directions).astype(out.dtype)
-        parts = [moved(held, index, direction) for index, direction in zip(live, directions, strict=True)]
-        return functools.reduce(jnp.add, parts).astype(out.dtype)
+@functools.cache
+def _decayed_products(terms: tuple) -> Callable:
+    """The sum over `terms` of its operands' products times `exp(exponent)` (`_decayed_terms_value`), bound to
+    its meaning (`_decayed_ratio`, `derivatives.bind`): every derivative the algebra's."""
+    return bind(Statement("test_a_decayed_sum_of_products_holds_every_order",
+                          meaning=functools.partial(_decayed_ratio, terms)),
+                Realization(functools.partial(_decayed_terms_value, terms)))
 
-    # The map's working dtype, the rule's operands' promoted with fp32: each moving tangent enters the map in
-    # it and its cotangent leaves in it, narrowed once outside, so a batch's or a mesh's sum of a broadcast
-    # operand's cotangent (the map's transpose under `vmap`, a manual axis's) is taken in it: fp32 values
-    # 256 and -255.5 under a shared bf16 exponent summed in bf16 read 0, not 0.5, and float64 values 2^130
-    # and -2^130 + 2^126 summed in fp32 read inf less inf, not 2^126.
-    work = jnp.promote_types(jnp.result_type(*primals), jnp.float32)
-    x64 = _facts.x64()
 
-    def transposed(held, cotangent):
-        # A wide partial sum may have been staged with x64 enabled locally around the forward.
-        with jax.enable_x64() if x64 and not jax.config.x64_enabled else contextlib.nullcontext():
-            return tuple(pulled(held, index, cotangent.astype(work)).astype(work) for index in live)
+_times_decayed = bind(
+    Statement("test_a_decayed_value_times_factors_holds_every_order",
+              meaning=lambda exponent, *operands: _decayed_ratio((tuple(range(len(operands))),), exponent,
+                                                                 *operands)),
+    Realization(_times_decayed_value))
+"""`value` decayed by `exp(exponent)` then times each of `factors` (`_times_decayed_value`), bound to its
+meaning, one decayed product (`_decayed_ratio`): its derivatives, `scaled_exp`'s second ones, the
+algebra's, so no grouping of two directions and a factor leaves the range where the whole is in it."""
 
-    moving = tuple(tangents[index].astype(work) for index in live)
-    return generation.linear_map(applied, transposed, primals, moving)
+
+_scaled_exp = bind(Statement("test_scaled_exp_holds_every_order",
+                             meaning=lambda value, exponent: _decayed_ratio(((0,),), exponent, value)),
+                   Realization(_scaled_exp_value))
+"""`scaled_exp`'s rule: its value the factors applied in turn (`_scaled_exp_value`), bound to its meaning,
+one decayed value (`_decayed_ratio`), every derivative the algebra's: the value's direction and cotangent
+decayed by the same factors, the exponent's times the decayed value as one decayed product's, as the plain
+formula's (row 13750: finite wherever it is)."""
 
 
 def _decayed_terms(terms, exponent, *operands):
@@ -2086,10 +2062,10 @@ def _decayed_terms(terms, exponent, *operands):
     if wide:
         with jax.enable_x64():
             arrays = map(_widened_sum, inputs)
-            found = float_bits.narrowed_float32(_decayed_products(terms, *arrays))
+            found = float_bits.narrowed_float32(_decayed_products(terms)(*arrays))
             return found.astype(dtype)
     arrays = (sharding.resolved_sum(jnp.asarray(x).astype(work)) for x in inputs)
-    return _decayed_products(terms, *arrays).astype(dtype)
+    return _decayed_products(terms)(*arrays).astype(dtype)
 
 
 def _widened_sum(value):
@@ -2134,11 +2110,17 @@ def _decayed_terms_value(terms, exponent, *operands):
     exponent past the cutoff, -inf or fp32's most negative among them, decays a finite sum to zero (a
     non-finite one to NaN, no product of the operands formed: 2^127 by 2^127 at -inf is zero). A term one of
     whose operands is zero is zero, whatever the others (`_times_decayed_value`'s rule at every order)."""
+    exponent, *operands = sharding.placed_alike([exponent, *operands], broadcast=True)
+    return _decayed_core(terms, exponent, *operands)
+
+
+def _decayed_core(terms, exponent, *operands):
+    """`_decayed_terms_value` of operands placed alike, as a ratio's evaluation reads them too
+    (`ratios._decayed`)."""
     used = sorted({index for term in terms for index in term})
     # The decomposition and the sum stay wide: in fp16 the decay's base-two split doubled -10 and its
     # two-product splitter (4097) overflowed.
     work = exponent.dtype
-    exponent, *operands = sharding.placed_alike([exponent, *operands], broadcast=True)
     form = scaled.format_of(work)
     # The least power of two the decay holds: beneath it every sum of `terms` in the format (each product
     # below `2^(n (largest + 1))`, `n` its factors, the sum below the count of them) decays below the
@@ -2171,75 +2153,6 @@ def _decayed_terms_value(terms, exponent, *operands):
         functools.reduce(jnp.logical_or, [~jnp.isfinite(operands[index]) for index in term]) & ~zero
         for term, zero in zip(terms, zeros, strict=True)])
     return jnp.where(gone, jnp.where(unbounded, np.asarray(np.nan, work), 0), found)
-
-
-def _replaced(terms, operand: int, by: int) -> tuple:
-    """`terms`' derivative by operand `operand`, written with operand `by` (its direction or cotangent):
-    each term holding it once for each place it does, that place `by`."""
-    return tuple((*term[:place], by, *term[place + 1:])
-                 for term in terms for place, index in enumerate(term) if index == operand)
-
-
-def _decayed_terms_tangent(terms, primals, tangents):
-    """`_decayed_products`'s wide value and tangent (`_decayed_terms_linear`)."""
-    out = _decayed_products(terms, *primals)
-    return out, _decayed_terms_linear(terms, primals, tangents, out)
-
-
-def _decayed_terms_linear(terms, primals, tangents, out):
-    """The tangent of a sum of `terms`' products decayed by `exp(exponent)` at `primals`, its value `out`
-    (the caller's, staged once), linear maps of the moving tangents (`_linear_tangent`), each the form again
-    over the operands and the direction or cotangent, so every order meets `_decayed_terms`' rule again and
-    no order forms a partial product or sum: an operand's tangent each term's in its place, and the
-    exponent's beside each term's operands; the tangent's terms joined in one such sum, as the plain
-    product's chain sums them before its last factors, where summed after them one term past fp32's
-    largest overflowed (`2^0.5` times a decayed product of `-3.2e38` where float64's tangent is
-    `-1.6e38`), and over `out`'s shape and placement (`_broadcast_to`): the derived terms alone lost a
-    dimension a term without a moving operand gave (a scalar `c`'s tangent in `(a b + c) e^0` over `a` and
-    `b` of two)."""
-
-    def derivative(index, by):
-        return tuple((*term, by) for term in terms) if index == 0 else _replaced(terms, index - 1, by)
-
-    # An operand no term holds moves nothing: its derivative's terms none, a zero.
-    def joined(held, live, directions):
-        exponent, *operands = held
-        extra = [*operands, *directions]
-        derived = tuple(term for place, index in enumerate(live)
-                        for term in derivative(index, len(operands) + place))
-        if not derived:
-            return jnp.zeros_like(out)
-        return _broadcast_to(_decayed_terms(derived, exponent, *extra), out)
-
-    def pulled(held, index, cotangent):
-        exponent, *operands = held
-        like = exponent if index == 0 else operands[index - 1]
-        derived = derivative(index, len(operands))
-        if not derived:
-            return jnp.zeros_like(like, dtype=jnp.promote_types(like.dtype, jnp.float32))
-        return sharding.summed_like(_decayed_terms(derived, exponent, *operands, cotangent), like)
-
-    return _linear_tangent(primals, tangents, out, None, pulled, joined)
-
-
-def _broadcast_to(tangent, like):
-    """`tangent` over `like`'s shape, varying over the manual mesh axes `like` varies over
-    (`sharding.varying_like`), and placed as `like` is where an Explicit axis places it: a tangent formed
-    from fewer operands than its primal, `sharding.summed_like`'s dual."""
-    return sharding.placed_like(sharding.varying_like(jnp.broadcast_to(tangent, like.shape), like), like)
-
-
-_decayed_products = contracted("test_a_decayed_sum_of_products_holds_every_order")(
-    declared_tangent(Protected(), _decayed_terms_value, _decayed_terms_tangent, nondiff_argnums=(0,),
-                     symbolic_zeros=True))
-
-
-_times_decayed = contracted("test_a_decayed_value_times_factors_holds_every_order")(
-    declared_tangent(Protected(), _times_decayed_value, _times_decayed_tangent, symbolic_zeros=True))
-
-
-_scaled_exp = contracted("test_scaled_exp_holds_every_order")(
-    declared_tangent(Protected(), _scaled_exp_value, _scaled_exp_tangent, symbolic_zeros=True))
 
 
 def _decays_of(exponents, base2: bool) -> _Decays:

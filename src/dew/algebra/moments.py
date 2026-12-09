@@ -7,22 +7,18 @@ from __future__ import annotations
 
 import functools
 import math
-from collections.abc import Sequence
 from dataclasses import replace
 from typing import Literal
 
 import jax
 import jax.numpy as jnp
 from jax.custom_batching import custom_vmap
-from jax.custom_derivatives import SymbolicZero
 
 from dew.algebra import derive, engine, ratios, walks, windows
 from dew.algebra.forms import Derived, WalkLaw
-from dew.nn.derivative_kinds import Protected
-from dew.nn.derivatives import contracted, declared_tangent, marked, straight_through
+from dew.nn.derivatives import Realization, Statement, bind, marked, straight_through
 from dew.nn.float_bits import raw_fields, stored_zero, widened_exactly
 from dew.nn.kernels import generation
-from dew.nn.programs import holes
 
 SATURATION = engine.Saturation(growth=64, depth=4)
 """Derivation limits for central-moment walks."""
@@ -350,49 +346,24 @@ def _exact_weighted(x, w, rare, dtype, *, singleton: bool):
     return _cast_back((mean, variance), work, dtype)
 
 
-def _ratio_jvp_only(primals: Sequence[jax.Array], tangents: Sequence,
-                    form: ratios.Ratio, moving: tuple[int, ...]) -> jax.Array:
-    """Take a ratio's derivative only in the moving operands, keeping its transpose linear."""
-    live = frozenset(moving)
-    operands, fill = holes(list(primals), [index in live for index in range(len(primals))])
-
-    def evaluate(*active):
-        return ratios.ratio(fill(active), form)
-
-    _, tangent = jax.jvp(evaluate, tuple(operands), tuple(tangents[index] for index in moving))
-    return tangent
-
-
-def _move_tangent(tangent, shape: tuple[int, ...]):
-    """Broadcast a live tangent to `shape` and move its walked axis to 0, leaving `SymbolicZero` intact."""
-    if isinstance(tangent, SymbolicZero):
-        return tangent
-    return jnp.moveaxis(jnp.broadcast_to(tangent, shape), -1, 0)
-
-
-def _streamed_tangents(
-    x: jax.Array, y: jax.Array, w: jax.Array,
-    dx, dy, dw,
-    mu_x: jax.Array, mu_y: jax.Array, cov: jax.Array, has_mass: jax.Array,
-    *, rare: jax.Array | None = None, store_subnormal: bool = False,
-) -> tuple:
-    """Exact streamed tangents `(d_mx, d_my, d_cov)` sharing one broadcast/centering pass and one
-    unlanded `ratios.Ratio` per output, handling both `n > 0` and `n == 0` boundaries and `SymbolicZero`."""
+def _streamed_ratios(x: jax.Array, y: jax.Array, w: jax.Array, mu_x: jax.Array, mu_y: jax.Array,
+                     has_mass: jax.Array, *, rare: jax.Array | None = None,
+                     store_subnormal: bool = False) -> tuple:
+    """The walk's means and covariance as one unlanded `ratios.Ratio` each over the values centered on its own
+    means `mu_x` and `mu_y` (held still: `straight_through`, so every derivative is the values'), both `n > 0`
+    and `n == 0` boundaries in one form; the means' each less its anchor, the two of a covariance one ratio
+    of their columns side by side. Its derivatives at every order are the algebra's of the ratios
+    (`ratios._ratio_jvp`), each formed once and unlanded."""
     shape = tuple(int(size) for size in jnp.broadcast_shapes(x.shape, y.shape, w.shape))
     x0 = jnp.moveaxis(jnp.broadcast_to(x, shape), -1, 0)
-    same_xy = x is y and dx is dy and mu_x is mu_y
+    same_xy = x is y and mu_x is mu_y
     y0 = x0 if same_xy else jnp.moveaxis(jnp.broadcast_to(y, shape), -1, 0)
     w0 = jnp.moveaxis(jnp.broadcast_to(w, shape), -1, 0)
-    dx0 = _move_tangent(dx, shape)
-    dy0 = dx0 if same_xy else _move_tangent(dy, shape)
-    dw0 = _move_tangent(dw, shape)
     pos = has_mass[None]
     unit0 = (jnp.arange(shape[-1]) == 0).reshape((shape[-1],) + (1,) * (len(shape) - 1)).astype(w0.dtype)
     present = pos.astype(w0.dtype)
     unit = jnp.where(pos, 0.0, unit0)
     sign = jnp.where(pos, jnp.ones_like(present), -jnp.ones_like(present))
-    held = isinstance(dw0, SymbolicZero)
-    fixed = tuple(SymbolicZero(jax.typeof(value).to_tangent_aval()) for value in (present, unit, sign))
 
     # A fixed anchor preserves translation invariance at every derivative order, without subtracting a
     # rounded mean tangent from each sample. `straight_through` keeps the tangent and transpose equal to
@@ -405,41 +376,16 @@ def _streamed_tangents(
             uncentered = uncentered | rare[None]
         return straight_through(vals0, jax.lax.stop_gradient(jnp.where(uncentered, vals0, shifted)))
 
-    def tangent(out: jax.Array, primals: tuple, directions: tuple, form: ratios.Ratio):
-        moving = tuple(i for i, direction in enumerate(directions) if not isinstance(direction, SymbolicZero))
-        if not moving:
-            return SymbolicZero(jax.typeof(out).to_tangent_aval())
-        return _ratio_jvp_only(primals, directions, form, moving)
-
     cx0 = centered(x0, mu_x)
     if same_xy:
         mean_form = _STORED_MEAN if store_subnormal else _MEAN_FORM
         var_form = _STORED_VARIANCE if store_subnormal else _VAR_FORM
-        d_mx = d_my = tangent(mu_x, (cx0, w0, present, unit), (dx0, dw0, *fixed[:2]), mean_form)
-        d_cov = tangent(cov, (cx0, w0, present, unit, sign), (dx0, dw0, *fixed), var_form)
-    else:
-        cy0 = centered(y0, mu_y)
-        if not isinstance(dx0, SymbolicZero) and not isinstance(dy0, SymbolicZero):
-            d_columns = jnp.stack((dx0, dy0), axis=-1)
-        else:
-            d_columns = None
-        shared = d_columns is not None or (not held and isinstance(dx0, SymbolicZero)
-                                           and isinstance(dy0, SymbolicZero))
-        if shared:
-            # The same linear form makes both means with shared weights, one column per mean.
-            centers = jnp.stack((cx0, cy0), axis=-1)
-            d_centers = (SymbolicZero(jax.typeof(centers).to_tangent_aval())
-                         if d_columns is None else d_columns)
-            weight = dw0 if held else dw0[..., None]
-            moving = (1,) if d_columns is None else (0,) if held else (0, 1)
-            means = _ratio_jvp_only((centers, w0[..., None], present[..., None], unit[..., None]),
-                                    (d_centers, weight, *fixed[:2]), _MEAN_FORM, moving)
-            d_mx, d_my = means[..., 0], means[..., 1]
-        else:
-            d_mx = tangent(mu_x, (cx0, w0, present, unit), (dx0, dw0, *fixed[:2]), _MEAN_FORM)
-            d_my = tangent(mu_y, (cy0, w0, present, unit), (dy0, dw0, *fixed[:2]), _MEAN_FORM)
-        d_cov = tangent(cov, (cx0, cy0, w0, present, unit, sign), (dx0, dy0, dw0, *fixed), _COV_FORM)
-    return d_mx, d_my, d_cov
+        mean = ratios.ratio([cx0, w0, present, unit], mean_form)
+        return mean, mean, ratios.ratio([cx0, w0, present, unit, sign], var_form)
+    cy0 = centered(y0, mu_y)
+    means = ratios.ratio([jnp.stack((cx0, cy0), axis=-1), w0[..., None], present[..., None], unit[..., None]],
+                         _MEAN_FORM)
+    return means[..., 0], means[..., 1], ratios.ratio([cx0, cy0, w0, present, unit, sign], _COV_FORM)
 
 
 def _chunked_weighted_primal(
@@ -466,20 +412,35 @@ def _chunked_weighted_primal(
                         x, w, rare, mean, var, has_mass)
 
 
-def _chunked_weighted_jvp(tile: int, mode: Literal["walk", "merge"], subnormal: bool, primals, tangents):
-    x, w, rare = primals
-    dx, dw, _ = tangents
-    mean, var, has_mass = _run_chunked_weighted(x, w, rare, tile, mode, subnormal)
-    d_mean, _, d_var = _streamed_tangents(
-        x, x, w, dx, dx, dw, mean, mean, var, has_mass,
-        rare=rare if subnormal else None, store_subnormal=subnormal)
-    d_mass = SymbolicZero(jax.typeof(has_mass).to_tangent_aval())
-    return (mean, var, has_mass), (d_mean, d_var, d_mass)
+def _weighted_value(x, w, rare, tile: int, mode: Literal["walk", "merge"], subnormal: bool):
+    """The weighted walk's mean, variance and mass, its mass a float (1 where the row holds weight), so every
+    output of its rule has a tangent's type."""
+    mean, var, has_mass = _chunked_weighted_primal(x, w, rare, tile, mode, subnormal)
+    return mean, var, has_mass.astype(mean.dtype)
 
 
-_run_chunked_weighted = contracted("test_the_weighted_moments_walk_holds_every_order")(
-    declared_tangent(Protected(), _chunked_weighted_primal, _chunked_weighted_jvp,
-                     nondiff_argnums=(3, 4, 5), symbolic_zeros=True))
+def _weighted_meaning(x, w, rare, tile: int, mode: Literal["walk", "merge"], subnormal: bool, *, value):
+    """The weighted walk's mean and variance as ratios of the values centered on its own mean (`value`'s, held
+    still: `_streamed_ratios`), its mass as walked."""
+    del tile, mode
+    mean, _, mass = value
+    centered, _, variance = _streamed_ratios(x, x, w, mean, mean, mass > 0, rare=rare if subnormal else None,
+                                             store_subnormal=subnormal)
+    return mean + centered, variance, mass
+
+
+_weighted_rule = bind(Statement("test_the_weighted_moments_walk_holds_every_order", meaning=_weighted_meaning,
+                                nondiff_argnums=(3, 4, 5), reads_value=True),
+                      Realization(_weighted_value))
+
+
+def _run_chunked_weighted(x, w, rare, tile: int, mode: Literal["walk", "merge"], subnormal: bool):
+    """The weighted walk's mean, variance and whether each row holds weight: its value the chunked walk's,
+    every derivative the algebra's of its ratios at the walk's own mean (`_weighted_rule`)."""
+    mean, var, mass = _weighted_rule(x, w, rare, tile, mode, subnormal)
+    return mean, var, mass > 0
+
+
 
 
 def _chunked_cov_primal(
@@ -491,18 +452,31 @@ def _chunked_cov_primal(
     return mean_x, mean_y, cov, n > 0
 
 
-def _chunked_cov_jvp(tile: int, mode: Literal["walk", "merge"], primals, tangents):
-    x, y, w = primals
-    dx, dy, dw = tangents
-    mean_x, mean_y, cov, has_mass = _run_chunked_cov(x, y, w, tile, mode)
-    d_mx, d_my, d_cov = _streamed_tangents(x, y, w, dx, dy, dw, mean_x, mean_y, cov, has_mass)
-    d_mass = SymbolicZero(jax.typeof(has_mass).to_tangent_aval())
-    return (mean_x, mean_y, cov, has_mass), (d_mx, d_my, d_cov, d_mass)
+def _cov_value(x, y, w, tile: int, mode: Literal["walk", "merge"]):
+    """The covariance walk's means, covariance and mass, its mass a float (`_weighted_value`'s account)."""
+    mean_x, mean_y, cov, has_mass = _chunked_cov_primal(x, y, w, tile, mode)
+    return mean_x, mean_y, cov, has_mass.astype(cov.dtype)
 
 
-_run_chunked_cov = contracted("test_the_covariance_merge_holds_every_order")(
-    declared_tangent(Protected(), _chunked_cov_primal, _chunked_cov_jvp,
-                     nondiff_argnums=(3, 4), symbolic_zeros=True))
+def _cov_meaning(x, y, w, tile: int, mode: Literal["walk", "merge"], *, value):
+    """The covariance walk's means and covariance as ratios of the values centered on its own means
+    (`_weighted_meaning`'s account)."""
+    del tile, mode
+    mean_x, mean_y, _, mass = value
+    centered_x, centered_y, cov = _streamed_ratios(x, y, w, mean_x, mean_y, mass > 0)
+    return mean_x + centered_x, mean_y + centered_y, cov, mass
+
+
+_cov_rule = bind(Statement("test_the_covariance_merge_holds_every_order", meaning=_cov_meaning,
+                           nondiff_argnums=(3, 4), reads_value=True),
+                 Realization(_cov_value))
+
+
+def _run_chunked_cov(x, y, w, tile: int, mode: Literal["walk", "merge"]):
+    """The covariance walk's means, covariance and whether each row holds weight (`_cov_rule`,
+    `_run_chunked_weighted`'s account)."""
+    mean_x, mean_y, cov, mass = _cov_rule(x, y, w, tile, mode)
+    return mean_x, mean_y, cov, mass > 0
 
 
 def _floating_dtype(*arrays: jax.Array):

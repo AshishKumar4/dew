@@ -1078,17 +1078,17 @@ def _linear_primitive() -> type:
         return jax.tree.map(lambda aval: hijax.Zero(aval.to_tangent_aval()), out_aval)
 
     def held_jvp(apply, structure, primals, tangents, out_aval):
-        """`apply(*primals)`'s tangent in the leaves `tangents` reaches (neither None nor a symbolic zero,
-        paired by `structure`, the primals' own the primitive holds, which raises where theirs differs),
-        the others held as constants: a zero tangent's leaf beside an infinite one was a 0 inf, NaN (row
-        8757). The primals are flattened once, by `programs.holes`, which selects and rebuilds them."""
+        """`apply(*primals)`'s tangent in the leaves `tangents` reaches (by `structure`), the others held as
+        constants (`programs.holes`: a zero beside an infinite one was 0 inf, NaN, row 8757), an output none
+        reaches its symbolic zero (`programs.reached_tangent`)."""
         directions = structure.flatten_up_to(tangents)
         live = [direction is not None and not zero(direction) for direction in directions]
         moving, fill = programs.holes(primals, live)
         if not moving:
             return nothing(out_aval)
-        return jax.jvp(lambda *moved: apply(*fill(moved)), tuple(moving),
-                       tuple(itertools.compress(directions, live)))[1]
+        return programs.reached_tangent(
+            lambda primals, directions: jax.jvp(lambda *moved: apply(*fill(moved)), primals, directions)[1],
+            moving, itertools.compress(directions, live), nothing(out_aval))
 
     class Linear(hijax.HiPrim):
         apply: Callable
@@ -1142,9 +1142,9 @@ def _linear_primitive() -> type:
                 terms.append(held_jvp(self.apply, self.in_tree, primals, held, self.out_aval))
             if not terms:
                 return self(residuals, moving), nothing(self.out_aval)
-            # Added only where two parts are: a lone part's sign kept (`0 + -0.0` is positive zero).
-            return self(residuals, moving), jax.tree.map(lambda *parts: functools.reduce(jnp.add, parts),
-                                                         *terms)
+            # A lone part kept, its sign (`0 + -0.0` is +0); a symbolic zero dropped beside any other part.
+            return self(residuals, moving), jax.tree.map(lambda *parts: functools.reduce(
+                jnp.add, [part for part in parts if not zero(part)] or parts[:1]), *terms, is_leaf=zero)
 
         lin, linearized = hijax.linearize_from_jvp
         vjp_fwd, vjp_bwd_retval = hijax.vjp_from_jvp
