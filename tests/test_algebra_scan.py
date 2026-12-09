@@ -242,3 +242,55 @@ def test_a_scaled_reads_second_order_keeps_a_reduced_states_placement():
                                      sharding=NamedSharding(mesh, PartitionSpec(reduced={"x"})))
         assert (jax.eval_shape(second(read), reader, state, reader, state)
                 == jax.eval_shape(second(written), reader, state, reader, state))
+
+
+def test_a_scaled_reads_mixed_second_order_meets_its_scale_with_both_directions():
+    """A scaled read (`contraction.scaled_contract`, `i,ij->j`, its scale 2^-80) of one entry differentiated
+    in its state (a direction of 2^100) and then in its reader (one of 2^-80): its mixed second derivative,
+    the scale times both directions, is the finite 2^-60, the scale never met with the reader's direction alone
+    (2^-160, past float32's least subnormal: every derivative above the first the ratio's exact one,
+    `ratios._realized`)."""
+    from dew.algebra import contraction
+
+    read = contraction.scaled_contract("i,ij->j", np.float32(2.0 ** -80), np.dtype(np.float32))
+    reader, state = jnp.ones(1, jnp.float32), jnp.ones((1, 1), jnp.float32)
+
+    def in_state(reader):
+        along = jnp.full((1, 1), 2.0 ** 100, jnp.float32)
+        return jax.jvp(lambda state: read(reader, state), (state,), (along,))[1]
+
+    _, mixed = jax.jvp(in_state, (reader,), (jnp.full(1, 2.0 ** -80, jnp.float32),))
+    np.testing.assert_array_equal(np.asarray(mixed), np.full(1, 2.0 ** -60, np.float32))
+
+
+def test_a_decayed_values_mixed_second_order_meets_its_decay_with_both_directions():
+    """`scan.scaled_exp` of a value of one at an exponent of -60 differentiated in its exponent (a direction
+    of 2^100) and then in its value (one of 2^-100): its mixed second derivative, the decay times both
+    directions, is the normal `e^-60`, the decay never met with the value's direction alone (`2^-100 e^-60`,
+    past float32's least subnormal: every derivative above the first the range-exact scaled product's,
+    `ratios._decayed`)."""
+    value, exponent = jnp.ones(1, jnp.float32), jnp.full(1, -60.0, jnp.float32)
+
+    def in_exponent(value):
+        return jax.jvp(lambda exponent: scan.scaled_exp(value, exponent), (exponent,),
+                       (jnp.full(1, 2.0 ** 100, jnp.float32),))[1]
+
+    _, mixed = jax.jvp(in_exponent, (value,), (jnp.full(1, 2.0 ** -100, jnp.float32),))
+    np.testing.assert_allclose(np.asarray(mixed), np.full(1, np.exp(-60.0), np.float32), rtol=1e-6)
+
+
+@pytest.mark.parametrize("summed", [False, True], ids=["kept", "summed"])
+def test_a_ratios_derivative_along_an_operand_narrower_than_its_domain_holds_its_extent(summed):
+    """A ratio `x + y` of IEEE products (`ratios.Ratio`), `x` of one entry and `y` of three, differentiated in
+    `x` alone: its tangent `dx` over the three entries `y` gives the domain (its derivative reading `dx`
+    alone, `y` kept for the extent), and summed over that axis three times `dx` (each of its products counted
+    once an entry), as the windowed engine computes it."""
+    from dew.algebra import ratios, windows
+
+    terms = ((1.0, (("v", 0),)), (1.0, (("v", 1),)))
+    form = ratios.Ratio(terms, (), 0, reduced=False, units=windows.Units(), over=(0,) if summed else (),
+                        ieee_products=True)
+    x, y, dx = jnp.ones(1, jnp.float32), jnp.arange(3.0, dtype=jnp.float32), jnp.full(1, 0.5, jnp.float32)
+    _, tangent = jax.jvp(lambda x: ratios.ratio([x, y], form), (x,), (dx,))
+    np.testing.assert_array_equal(np.asarray(tangent), np.full(1, 1.5, np.float32) if summed
+                                  else np.full(3, 0.5, np.float32))
