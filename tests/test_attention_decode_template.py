@@ -606,7 +606,7 @@ def test_decode_skips_query_pad_and_stats_transpose_with_exact_parity():
     `transpose` between the split walk and merge."""
     from fla_gdn_support import KernelCase
     from jax.core import ShapedArray
-    from jax.experimental.mosaic.gpu import mpmd
+    from jax._src.pallas import mpmd
     from kernel_compile import compile_mosaic_kernels, mosaic_failures, runs
 
     from dew.nn.kernels import assembled
