@@ -2074,8 +2074,7 @@ def _filled(jaxpr: jax_core.Jaxpr, stated: Stated) -> jax_core.Jaxpr:
     def rewritten(equation):
         if equation.primitive in programs.NATIVE_KERNELS:
             launched = _LAUNCHED[_body(equation)] = _counted_once(equation, stated)
-            work = launched.work
-            return equation.replace(params={**equation.params, "cost_estimate": _estimate(work)})
+            return equation.replace(params={**equation.params, "cost_estimate": _estimate(launched.work)})
         return equation.replace(params={name: _filled(value, stated) if isinstance(value, jax_core.Jaxpr)
                                         else value for name, value in equation.params.items()})
 
@@ -2204,10 +2203,8 @@ def _effective_forms(kernel) -> Mapping | None:
     """The special functions' forms a kernel's count reads (`forms_of` its compiler parameters): a Mosaic GPU
     kernel stating no compiler parameters its defaults' (accurate forms)."""
     forms = forms_of(kernel.params["compiler_params"])
-    if forms is None and kernel.primitive is mpmd.mpmd_map_p and isinstance(
-            kernel.params["meshes"][0], gpu_core.Mesh | gpu_core.WarpMesh):
-        return ACCURATE_FORMS
-    return forms
+    return (ACCURATE_FORMS if forms is None and kernel.primitive is mpmd.mpmd_map_p and isinstance(
+        kernel.params["meshes"][0], gpu_core.Mesh | gpu_core.WarpMesh) else forms)
 
 
 def launch_programs(kernel) -> int:
@@ -2219,19 +2216,15 @@ def launch_programs(kernel) -> int:
 
 def _grid(kernel) -> tuple[int, ...]:
     """A kernel equation's grid: a core map's (its clusters), a `pallas_call`'s."""
-    if kernel.primitive is mpmd.mpmd_map_p:
-        (mesh,) = kernel.params["meshes"]
-        return tuple(mesh.grid)
-    return tuple(kernel.params["grid_mapping"].grid)
+    return (tuple(kernel.params["meshes"][0].grid) if kernel.primitive is mpmd.mpmd_map_p
+            else tuple(kernel.params["grid_mapping"].grid))
 
 
 def _cluster(kernel) -> dict[str, int]:
     """A kernel equation's cluster, its CTAs along each of its axes by name (a core map's); none for a
     `pallas_call`."""
-    if kernel.primitive is not mpmd.mpmd_map_p:
-        return {}
-    (mesh,) = kernel.params["meshes"]
-    return dict(zip(mesh.cluster_names, mesh.cluster, strict=True))
+    return (dict(zip((m := kernel.params["meshes"][0]).cluster_names, m.cluster, strict=True))
+            if kernel.primitive is mpmd.mpmd_map_p else {})
 
 
 def buffers_of(kernel) -> dict[int, tuple[int, jax_core.AbstractValue]]:
@@ -2247,10 +2240,9 @@ def buffers_of(kernel) -> dict[int, tuple[int, jax_core.AbstractValue]]:
     index = mapping.num_index_operands
     aliased = {index + mapping.num_inputs + output: given
                for given, output in kernel.params["input_output_aliases"]}
-    held = {at: (at, body.invars[at].aval) for at in range(index)}
-    for at, block in enumerate(mapping.block_mappings, start=index):
-        held[at] = (aliased.get(at, at), block.array_aval)
-    return held
+    return ({at: (at, body.invars[at].aval) for at in range(index)}
+            | {at: (aliased.get(at, at), block.array_aval)
+               for at, block in enumerate(mapping.block_mappings, index)})
 
 
 def launch_work(kernel, stated: Stated) -> Work:
@@ -2264,52 +2256,73 @@ def launch_work(kernel, stated: Stated) -> Work:
 
 
 def emitted_of(kernel, stated: Stated, *, forms: Mapping | None = None) -> Emitted:
-    """`kernel`'s body `Emitted` at `stated`'s shares, reusing `_BODY_EMITTED` on matching context."""
+    """`kernel`'s body `Emitted` at `stated`'s step-issue and segment shares, cached on `_BODY_EMITTED` by
+    canonical `forms` (uncached for custom tables), mesh/warps shape, lowering platform/capability/target,
+    interpreting flag, and shares; split counts alter only grid and buffer extents, not `Emitted`."""
     forms = _effective_forms(kernel) if forms is None else forms
+    # The share of its walk's steps whose consumer's share issues its products, each where it states none.
     share = 1.0 if stated.issued is None or not stated.steps else stated.issued / stated.steps
     shares, body = stated.segment_shares, _body(kernel)
-    forms_key = next((kind for kind, table in _FORMS_BY_KIND.items() if forms is table), id(forms))
-    tag = (forms_key, generation.lowering_platform(), generation.lowering_capability(),
-           generation.gpu_target(), generation.interpreted_target().generation, launches.interpreting(),
-           share, shares)
-    if (hit := _BODY_EMITTED.get(body)) is not None and hit[0] == tag:
+    fk = () if forms is None else next((k for k, t in _FORMS_BY_KIND.items() if forms is t), None)
+    is_mpmd = kernel.primitive is mpmd.mpmd_map_p
+    mesh, cluster = (kernel.params["meshes"][0], _cluster(kernel)) if is_mpmd else (None, {})
+    threads_n, axis = (mesh.num_threads or 1, mesh.thread_name) if mesh is not None else (1, None)
+    warps = None if is_mpmd else triton_warps(kernel)
+    tag = (None if fk is None else (
+        fk, (threads_n, axis, tuple(cluster.items()) if is_mpmd else warps), share, shares,
+        generation.lowering_platform(), generation.lowering_capability(), generation.gpu_target(),
+        generation.interpreted_target().generation, launches.interpreting()))
+    if tag is not None and (hit := _BODY_EMITTED.get(body)) is not None and hit[0] == tag:
         return hit[1]
-    if kernel.primitive is mpmd.mpmd_map_p:
-        (mesh,) = kernel.params["meshes"]
-        counted = emitted(body, mesh.num_threads or 1, mesh.thread_name, forms=forms, issued=share,
-                          cluster=_cluster(kernel), segments=shares)
+    if is_mpmd:
+        counted = emitted(body, threads_n, axis, forms=forms, issued=share, cluster=cluster, segments=shares)
     else:
-        warps = triton_warps(kernel)
         counted = emitted(body, 1, None, forms=forms, issued=share, segments=shares,
                           threads=resources.THREADS if warps is None else warps * inline_work.WARP)
-    _BODY_EMITTED[body] = (tag, counted)
+    if tag is not None:
+        _BODY_EMITTED[body] = (tag, counted)
     return counted
 
 
 def launched_from(counted: Emitted, stated: Stated, programs: int, buffers: Mapping, *,
                   mosaic: bool, warps: int | None = None) -> "Launched":
-    """`Launched` work and warps from `Emitted`, `stated`, `programs`, and `buffers`: single arithmetic
-    owner shared by `_launched` and split-invariant repricing."""
+    """`launch_work`'s work and issue warps from `counted`, `stated`, `programs` (a cluster's CTAs one
+    program of the count, `Emitted.ctas`), and `buffers`: one arithmetic owner for `_launched` and splits."""
+    # The steps on its critical path: its longest program's walk where it states one, else their mean, a
+    # CTA's.
     walked = stated.steps / (programs * counted.ctas) if stated.longest is None else stated.longest
+    # Its buffers its body touches, each once, an output aliased to an input the input's.
     touched = {buffers[at][0]: buffers[at][1] for at in counted.touched if at in buffers}
+    # Its compulsory bytes: those it states (a buffer it reads a part of, a laid recurrence's), else each
+    # buffer its body touches whole, once.
     compulsory = stored(*touched.values()) if stated.bytes_accessed is None else stated.bytes_accessed
+    # Its copies' reads of each buffer past the buffer's whole, read again from the L2: at most its rereads,
+    # a first read no reread (an operand's, an output's read back) nor a store or a reduction, and one
+    # buffer's rereads hiding no other's reads (row 14209). Its tiles' reads where it states the tiles its
+    # programs visit, none where not: a program may visit none.
     reads: dict[int, float] = collections.defaultdict(float)
     for at in counted.touched & buffers.keys():
         reads[buffers[at][0]] += counted.read(at, stated, programs)
     rereads = sum(max(0.0, read - stored(touched[buffer])) for buffer, read in reads.items())
+    # The tiles on its critical path: its programs' mean share, one where it states none.
     visited = 1 if stated.tiles is None else stated.tiles / programs
+    # Its reads by buffer spent on its L2 bytes, none carried past the launch.
     work = Work(**{u: counted.issued(operator.attrgetter(u), stated.steps, programs, stated.tiles)
-                   for u in ISSUED_UNITS if u != "issue_excess"},
-                device_bytes=compulsory, l2_bytes=rereads, device_reads=(),
-                span=walked, kernels=1, chains=counted.paths(walked, visited))
+                   for u in ISSUED_UNITS if u != "issue_excess"}, device_bytes=compulsory, l2_bytes=rereads,
+                device_reads=(), span=walked, kernels=1, chains=counted.paths(walked, visited))
+    # Its walking roles' issue slots, the most one of them issues a step (`Work.issue_excess`).
     issuing = counted.issued(issue_slots, stated.steps, programs, stated.tiles)
+    # A Mosaic GPU program's warps: a core map's (`plgpu.kernel`) or a call compiled with Mosaic GPU's
+    # parameters (`forms_of`); a Triton program's every warp, each issuing its one body (`triton_warps`);
+    # another backend's unknown.
     issue_warps = _warps(counted) if mosaic else float(warps or 0)
     return Launched(dataclasses.replace(work, issue_excess=max(0.0, issue_slots(work) - issuing)),
                     issue_warps, counted.live)
 
 
 def _launched(kernel, stated: Stated, forms: Mapping | None, buffers: Mapping) -> "Launched":
-    """`launch_work`'s work and issue warps for `kernel`, `stated`, `forms`, and `buffers`."""
+    """`launch_work`'s work, and the warps a program's issue spreads over (`warps_of`), its special functions'
+    `forms` (`_effective_forms`) and the launch's `buffers` its body views (`buffers_of`)."""
     is_mosaic = kernel.primitive is mpmd.mpmd_map_p or forms in KERNEL_FORMS.values()
     return launched_from(emitted_of(kernel, stated, forms=forms), stated, math.prod(_grid(kernel)),
                          buffers, mosaic=is_mosaic, warps=None if is_mosaic else triton_warps(kernel))
@@ -2324,10 +2337,8 @@ def _warps(counted: Emitted) -> float:
     stepped = [step for step in counted.stepped if step is not None]
     slots = ([issue_slots(step) for step in stepped] if stepped
              else [issue_slots(role.fixed + role.tiled) for role in counted.roles])
-    busiest = max(slots, default=0.0)
-    if busiest <= 0:
-        return 0.0
-    return 4 * sum(each for each in slots if 2 * each >= busiest) / busiest / counted.ctas
+    return (0.0 if (busiest := max(slots, default=0.0)) <= 0
+            else 4 * sum(each for each in slots if 2 * each >= busiest) / busiest / counted.ctas)
 
 
 def _estimate(work: Work) -> pl.CostEstimate:
@@ -2350,9 +2361,11 @@ class Launched(NamedTuple):
 
 
 _LAUNCHED: "weakref.WeakKeyDictionary[jax_core.Jaxpr, Launched]" = weakref.WeakKeyDictionary()
-"""Each costed launch's count (`Launched`) by its kernel's body, as `_filled` counted it."""
-_BODY_EMITTED: "weakref.WeakKeyDictionary[jax_core.Jaxpr, tuple[tuple, Emitted]]" = (
-    weakref.WeakKeyDictionary())
+"""Each costed launch's count (`Launched`) by its kernel's body, as `_filled` counted it: a program a
+launch's lowering cache holds (`tuning.lowered_once`) answers with the body it traced once."""
+_BODY_EMITTED: "weakref.WeakKeyDictionary[jax_core.Jaxpr, tuple]" = weakref.WeakKeyDictionary()
+"""Each kernel body's counted `Emitted` (`emitted_of`) by its body jaxpr, tagged by forms, shape, target
+context, and shares so split repricing reuses the traced body's count."""
 
 _COUNTED: "collections.OrderedDict[Hashable, Launched]" = collections.OrderedDict()
 """Each launch-named kernel's count by what it reads (`_count_key`), shared by every trace of the kernel in a
@@ -2373,14 +2386,12 @@ def forms_of(compiler_params) -> Mapping | None:
     or a mapping of one) lowers them to: a Mosaic GPU kernel's approximate forms where they ask
     `approx_math`, its accurate ones elsewhere; a Pallas Triton kernel's own (`TRITON_FORMS`); None for
     another backend's, counted by `operation_work`'s one rule."""
-    held = compiler_params
-    if isinstance(compiler_params, Mapping):
-        held = compiler_params.get("mosaic_gpu") or compiler_params.get("triton")
+    held = (compiler_params.get("mosaic_gpu") or compiler_params.get("triton")
+            if isinstance(compiler_params, Mapping) else compiler_params)
     if isinstance(held, triton_core.CompilerParams):
         return TRITON_FORMS
-    if not isinstance(held, gpu_core.CompilerParams):
-        return None
-    return APPROXIMATE_FORMS if held.approx_math else ACCURATE_FORMS
+    return ((APPROXIMATE_FORMS if held.approx_math else ACCURATE_FORMS)
+            if isinstance(held, gpu_core.CompilerParams) else None)
 
 
 def _body(kernel) -> jax_core.Jaxpr:
@@ -2391,8 +2402,7 @@ def _body(kernel) -> jax_core.Jaxpr:
 def warps_of(kernel) -> float | None:
     """The warps a kernel equation's programs issue over as its costed launch counted them (`_warps`: a
     Mosaic GPU program's; 0 for another backend's), None where no costed launch counted it."""
-    launched = _LAUNCHED.get(_body(kernel))
-    return None if launched is None else launched.warps
+    return None if (launched := _LAUNCHED.get(_body(kernel))) is None else launched.warps
 
 
 def resident_of(kernel) -> int:
@@ -2400,9 +2410,7 @@ def resident_of(kernel) -> int:
     GPU parameters' `min_blocks_per_sm` (`mosaic.compiler_params`' `resident`), one where it states none."""
     params = kernel.params.get("compiler_params")
     held = params.get("mosaic_gpu") if isinstance(params, Mapping) else params
-    if not isinstance(held, gpu_core.CompilerParams):
-        return 1
-    return max(1, held.min_blocks_per_sm)
+    return max(1, held.min_blocks_per_sm) if isinstance(held, gpu_core.CompilerParams) else 1
 
 
 def triton_warps(kernel) -> int | None:
@@ -2411,9 +2419,8 @@ def triton_warps(kernel) -> int | None:
     backend's launch."""
     params = None if kernel.primitive is mpmd.mpmd_map_p else kernel.params.get("compiler_params")
     held = params.get("triton") if isinstance(params, Mapping) else params
-    if not isinstance(held, triton_core.CompilerParams):
-        return None
-    return TRITON_WARPS if held.num_warps is None else held.num_warps
+    return ((TRITON_WARPS if held.num_warps is None else held.num_warps)
+            if isinstance(held, triton_core.CompilerParams) else None)
 
 
 TRITON_WARPS = 4
@@ -2433,9 +2440,7 @@ def held_of(kernel, target: targets.GpuTarget) -> int | None:
         return _triton_held(kernel, warps, target)
     if kernel.primitive is not mpmd.mpmd_map_p:
         return None
-    (mesh,) = kernel.params["meshes"]
-    threads = (mesh.num_threads or 1) * resources.THREADS
-    floor = resident_of(kernel)
+    threads, floor = (kernel.params["meshes"][0].num_threads or 1) * resources.THREADS, resident_of(kernel)
     with generation.as_target(target):
         held = resources.facts()
         registers = held.registers // (resources.thread_share(threads, floor) * threads)
@@ -2447,8 +2452,7 @@ def _triton_held(kernel, warps: int, target: targets.GpuTarget) -> int:
     program: within its resident blocks and threads, and its register file at the registers its count
     finds a thread holding at once (`Launched.live`, in the allocator's steps), a floor on its compile's:
     Triton's compile chooses its registers, which no parameter states."""
-    threads = warps * inline_work.WARP
-    launched = _LAUNCHED.get(_body(kernel))
+    threads, launched = warps * inline_work.WARP, _LAUNCHED.get(_body(kernel))
     live = max(launched.live, default=0) if launched is not None else 0
     with generation.as_target(target):
         held = resources.facts()
@@ -2463,8 +2467,7 @@ def resident_at(kernel, planned: int, target: targets.GpuTarget) -> int:
     """The programs a multiprocessor of `target` runs at once of a kernel equation's launch its plan holds
     `planned` of: at most those its compile can hold (`held_of`), where it compiled for fewer (no
     attention launch states its plan's residency); `planned` for another backend's."""
-    held = held_of(kernel, target)
-    return planned if held is None else max(1, min(planned, held))
+    return planned if (held := held_of(kernel, target)) is None else max(1, min(planned, held))
 
 
 def launched_kernels(jaxpr: jax_core.Jaxpr) -> list[tuple[jax_core.JaxprEqn, Launched]] | None:
@@ -2491,5 +2494,4 @@ def launched_kernels(jaxpr: jax_core.Jaxpr) -> list[tuple[jax_core.JaxprEqn, Lau
 def work_of(kernel) -> Work | None:
     """A kernel equation's work as its costed launch counted it (`launch_work`), None where no costed launch
     counted it (a launch whose cost its emission does not count, `costed`)."""
-    launched = _LAUNCHED.get(_body(kernel))
-    return None if launched is None else launched.work
+    return None if (launched := _LAUNCHED.get(_body(kernel))) is None else launched.work

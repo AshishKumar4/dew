@@ -415,8 +415,8 @@ def test_split_forward_pricing_matches_direct_launched_and_traces_once():
         check_split_caller("sm80-standalone-split", make_amp, sm80)
 
         # Parted fp32 split forward (`parts == 3`): batch must divide by `parts` as `_launch_flops` does.
-        q_fp32 = jax.ShapeDtypeStruct((1, 64, 4, 64), jnp.float32)
-        k_fp32 = jax.ShapeDtypeStruct((1, 1024, 2, 64), jnp.float32)
+        q_fp32 = jnp.zeros((1, 64, 4, 64), jnp.float32)
+        k_fp32 = jnp.zeros((1, 1024, 2, 64), jnp.float32)
 
         def make_amp_fp32(s: int):
             op, args = attention_mosaic._forward_call(
