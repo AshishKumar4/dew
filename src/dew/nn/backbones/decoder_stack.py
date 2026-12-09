@@ -709,11 +709,6 @@ class PassView:
         return out
 
 
-def _by_repeat(period: int, leaf):
-    """A per-layer input's `[B, S, L, ...]` leaf as `[B, S, L / period, period, ...]`."""
-    return leaf.reshape(*leaf.shape[:2], leaf.shape[2] // period, period, *leaf.shape[3:])
-
-
 def _run_module(block: Block, specs: Sequence[LayerSpec], first: int, count: int,
                 period: int) -> "DecoderBlock | PipelineStage":
     """The module a scanned run of `count` layers from `first` repeats: one layer for like layers,
@@ -797,8 +792,11 @@ def _scanned_runs(runs, groups: Sequence[tuple[int, int]], specs: Sequence[Layer
         if periodic:
             store = None
             if inputs is not None:
-                # The layer axis, split into repeats of the period, scans over the repeats.
-                inputs = jax.tree.map(functools.partial(_by_repeat, len(run.specs)), inputs)
+                # The layer axis `[B, S, L, ...]`, split into repeats of the period `[B, S, L / period,
+                # period, ...]`, scans over the repeats.
+                period = len(run.specs)
+                inputs = jax.tree.map(lambda leaf, period=period: leaf.reshape(
+                    *leaf.shape[:2], leaf.shape[2] // period, period, *leaf.shape[3:]), inputs)
 
         def step(layer, carry, per_layer_input, store, *, bank: jax.Array | None = prior_bank):
             # A provider writes its keys and values into the store it is given; inside a lifted
