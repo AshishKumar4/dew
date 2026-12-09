@@ -93,11 +93,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          for py in $(python3 tools/armada/ci.py pythons); do
-            uv venv -q -p "$py" ".venv-$py"
-            VIRTUAL_ENV="$PWD/.venv-$py" sh tools/install_environment.sh cpu -q
-          done
-          ".venv-$(tr -d '\n' < .python-version)/bin/python" tools/fetched_fixtures.py fetch --absent
+          ARMADA_FIXTURES=absent sh tools/armada/install.sh
       - uses: actions/cache/save@v4
         if: steps.restore-uv.outputs.cache-hit != 'true'
         with:
@@ -231,11 +227,8 @@ jobs:
           set -euo pipefail
           default_py=$(tr -d '\n' < .python-version)
           py=${SHARD_PYTHON:-$default_py}
-          uv venv -q -p "$py" ".venv-$py"
-          VIRTUAL_ENV="$PWD/.venv-$py" sh tools/install_environment.sh cpu -q --compile-bytecode
-          if [ "$py" = "$default_py" ]; then
-            ln -sfn ".venv-$py" .venv
-          fi
+          # `collect-*` commands run `fetched_fixtures.py fetch --absent` themselves (tools/check_gates:17-18).
+          ARMADA_INSTALL_PYTHONS="$py" ARMADA_FIXTURES="skip" sh tools/armada/install.sh
       - name: Run shard gates
         env:
           INPUT_BASE: ${{ inputs.base }}
@@ -580,7 +573,6 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          default_py=$(tr -d '\n' < .python-version)
           needed=$(python3 - <<'PY'
           import base64, gzip, json, os
           payload = json.loads(gzip.decompress(base64.b64decode(os.environ["INPUT_SHARDS_JSON"].encode("ascii"))).decode())
@@ -590,20 +582,7 @@ jobs:
           print(" ".join(pys))
           PY
           )
-          for py in $needed; do
-            uv venv -q -p "$py" ".venv-$py"
-            VIRTUAL_ENV="$PWD/.venv-$py" sh tools/install_environment.sh cpu -q --compile-bytecode
-            ".venv-$py/bin/python" -IB -c 'import runpy; runpy.run_path("tools/armada/followed.py")["installed"]()'
-            sh tools/armada/compiled.sh ".venv-$py/bin/python"
-            if [ "$py" = "$default_py" ]; then
-              ln -sfn ".venv-$py" .venv
-            fi
-          done
-          if [ ! -d ".venv-$default_py" ]; then
-            first_py=$(printf '%s\n' $needed | head -n 1)
-            ln -sfn ".venv-$first_py" .venv
-          fi
-          ".venv/bin/python" tools/fetched_fixtures.py fetch --absent
+          ARMADA_INSTALL_PYTHONS="$needed" ARMADA_FIXTURES=absent sh tools/armada/install.sh
       - name: Run shard CPU tasks
         env:
           INPUT_SHA: ${{ inputs.sha }}
@@ -613,8 +592,13 @@ jobs:
         run: |
           set -uo pipefail
           python3 - <<'PY'
-          import base64, gzip, json, os, shutil, subprocess, sys, time
+          import base64, gzip, hashlib, io, json, os, shutil, subprocess, sys, tarfile, time
           from pathlib import Path
+
+          MAX_TASK_ARTIFACT_BYTES = 10 * 1024 * 1024
+          MAX_SHARD_ARTIFACT_BYTES = 50 * 1024 * 1024
+          MAX_TASK_ARTIFACT_FILES = 256
+          MAX_SHARD_ARTIFACT_FILES = 2048
 
           base_repo = Path.cwd().resolve()
           input_sha = os.environ["INPUT_SHA"]
@@ -630,124 +614,210 @@ jobs:
           mainline = str(payload.get("mainline") or "")
           shard = next(s for s in payload["shards"] if int(s["id"]) == sid)
           runner_tmp = Path(os.environ["RUNNER_TEMP"])
+          out_dir = runner_tmp / "shard-out"
+          out_dir.mkdir(parents=True, exist_ok=True)
+          art_tar_path = out_dir / f"shard-{sid}-artifacts.tar.gz"
           tasks_out = {}
 
           venv_links = {p.name: p.resolve(strict=True) for p in base_repo.glob(".venv*")}
           fetched_src = base_repo / "tests" / "fixtures" / "fetched"
+          base_src_caches = sorted((base_repo / "src").rglob("__pycache__")) if (base_repo / "src").is_dir() else []
+          shard_artifact_bytes = 0
+          shard_artifact_files = 0
+          archived_any = False
 
-          for task in shard["tasks"]:
-            idx = int(task["idx"])
-            task_root = runner_tmp / f"task-{idx}"
-            task_tmp = task_root / "tmp"
-            task_art = task_root / "artifacts"
-            task_tree = task_root / "dew"
-            task_tmp.mkdir(parents=True, exist_ok=True)
-            task_art.mkdir(parents=True, exist_ok=True)
-            out_file = task_root / "verdict.json"
-            env = {
-              **os.environ,
-              "JAX_PLATFORMS": "cpu",
-              "PYTHONFAULTHANDLER": "1",
-              "DEW_TEST_CACHE": "off",
-              "DEW_MAINLINE": task.get("main") or mainline,
-              "TMPDIR": str(task_tmp),
-              "ARMADA_ARTIFACTS": str(task_art),
-            }
-            cmd = [
-              "python3",
-              "tools/armada/ci.py",
-              "task",
-              f"--python={task['python']}",
-              f"--tests={task['tests']}",
-              f"--split={task.get('split') or ''}",
-              f"--out={out_file}",
-              "--cache=off",
-              f"--census={task.get('census') or ''}",
-              f"--main={task.get('main') or mainline}",
-            ]
-            t0 = time.monotonic()
-            timed_out = False
-            try:
-              # Isolate each task in its own fresh detached worktree of INPUT_SHA so tracked, untracked,
-              # or sibling writes from an earlier task can never leak into a later task in the same shard.
-              subprocess.run(
-                ["git", "-C", str(base_repo), "worktree", "add", "-q", "--detach", str(task_tree), input_sha],
-                check=True,
-              )
-              for name, target in venv_links.items():
-                link_path = task_tree / name
-                if not os.path.lexists(link_path):
-                  os.symlink(target, link_path)
-              if fetched_src.exists():
-                fetched_dst = task_tree / "tests" / "fixtures" / "fetched"
-                fetched_dst.parent.mkdir(parents=True, exist_ok=True)
-                if not os.path.lexists(fetched_dst):
-                  os.symlink(fetched_src, fetched_dst)
-              proc = subprocess.run(
-                cmd,
-                cwd=str(task_tree),
-                env=env,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.STDOUT,
-                text=True,
-                errors="replace",
-                timeout=1200,
-              )
-              rc = proc.returncode
-              output = proc.stdout
-            except subprocess.TimeoutExpired as exc:
-              timed_out = True
-              rc = 124
-              raw_out = exc.stdout or ""
-              output = raw_out.decode("utf-8", errors="replace") if isinstance(raw_out, bytes) else str(raw_out)
-            finally:
-              subprocess.run(
-                ["git", "-C", str(base_repo), "worktree", "remove", "--force", str(task_tree)],
-                check=False,
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-              )
-              shutil.rmtree(task_tree, ignore_errors=True)
-              subprocess.run(
-                ["git", "-C", str(base_repo), "worktree", "prune"],
-                check=False,
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-              )
-            elapsed = round(time.monotonic() - t0, 2)
-            tail = "\n".join(output.splitlines()[-120:])
-            rows_obj = None
-            if out_file.is_file():
+          with tarfile.open(art_tar_path, "w:gz") as art_tar:
+            for task in shard["tasks"]:
+              idx = int(task["idx"])
+              task_root = runner_tmp / f"task-{idx}"
+              task_tmp = task_root / "tmp"
+              task_art = task_root / "artifacts"
+              task_tree = task_root / "dew"
+              task_tmp.mkdir(parents=True, exist_ok=True)
+              task_art.mkdir(parents=True, exist_ok=True)
+              out_file = task_root / "verdict.json"
+              env = {
+                **os.environ,
+                "JAX_PLATFORMS": "cpu",
+                "PYTHONFAULTHANDLER": "1",
+                "DEW_TEST_CACHE": "off",
+                "DEW_MAINLINE": task.get("main") or mainline,
+                "TMPDIR": str(task_tmp),
+                "ARMADA_ARTIFACTS": str(task_art),
+              }
+              cmd = [
+                "python3",
+                "tools/armada/ci.py",
+                "task",
+                f"--python={task['python']}",
+                f"--tests={task['tests']}",
+                f"--split={task.get('split') or ''}",
+                f"--out={out_file}",
+                "--cache=off",
+                f"--census={task.get('census') or ''}",
+                f"--main={task.get('main') or mainline}",
+              ]
+              t0 = time.monotonic()
+              timed_out = False
               try:
-                rows_obj = json.loads(out_file.read_text())
-              except ValueError:
-                rows_obj = None
-            artifacts = sorted(
-              p.relative_to(task_art).as_posix() for p in task_art.rglob("*") if p.is_file()
-            )
-            print(f"=== shard {sid} idx={idx} {task['name']} exit={rc} ({elapsed:.1f} s)", flush=True)
-            if rc != 0 and tail:
-              print(tail, flush=True)
-            tasks_out[str(idx)] = {
-              "exit": rc,
-              "seconds": elapsed,
-              "tail": tail,
-              "cpu_class": cpu_class,
-              "rows": rows_obj,
-              "artifacts": artifacts,
-              "timed_out": timed_out,
-              "oom_killed": rc in (137, -9),
-            }
+                # Isolate each task in its own fresh detached worktree of INPUT_SHA so tracked, untracked,
+                # or sibling writes from an earlier task can never leak into a later task in the same shard.
+                subprocess.run(
+                  ["git", "-C", str(base_repo), "worktree", "add", "-q", "--detach", str(task_tree), input_sha],
+                  check=True,
+                )
+                for name, target in venv_links.items():
+                  link_path = task_tree / name
+                  if not os.path.lexists(link_path):
+                    os.symlink(target, link_path)
+                if fetched_src.exists():
+                  fetched_dst = task_tree / "tests" / "fixtures" / "fetched"
+                  fetched_dst.parent.mkdir(parents=True, exist_ok=True)
+                  if not os.path.lexists(fetched_dst):
+                    os.symlink(fetched_src, fetched_dst)
+                # Copy checked-hash src/__pycache__ produced by tools/armada/install.sh so each isolated
+                # worktree reuses precompiled Dew bytecode without sharing writable directories across tasks.
+                for cache_dir in base_src_caches:
+                  if cache_dir.is_dir():
+                    rel_cache = cache_dir.relative_to(base_repo)
+                    shutil.copytree(cache_dir, task_tree / rel_cache, dirs_exist_ok=True)
+                proc = subprocess.run(
+                  cmd,
+                  cwd=str(task_tree),
+                  env=env,
+                  stdout=subprocess.PIPE,
+                  stderr=subprocess.STDOUT,
+                  text=True,
+                  errors="replace",
+                  timeout=1200,
+                )
+                rc = proc.returncode
+                output = proc.stdout
+              except subprocess.TimeoutExpired as exc:
+                timed_out = True
+                rc = 124
+                raw_out = exc.stdout or ""
+                output = raw_out.decode("utf-8", errors="replace") if isinstance(raw_out, bytes) else str(raw_out)
+              finally:
+                subprocess.run(
+                  ["git", "-C", str(base_repo), "worktree", "remove", "--force", str(task_tree)],
+                  check=False,
+                  stdout=subprocess.DEVNULL,
+                  stderr=subprocess.DEVNULL,
+                )
+                shutil.rmtree(task_tree, ignore_errors=True)
+                subprocess.run(
+                  ["git", "-C", str(base_repo), "worktree", "prune"],
+                  check=False,
+                  stdout=subprocess.DEVNULL,
+                  stderr=subprocess.DEVNULL,
+                )
+              elapsed = round(time.monotonic() - t0, 2)
+              tail = "\n".join(output.splitlines()[-120:])
+              rows_obj = None
+              if out_file.is_file():
+                try:
+                  rows_obj = json.loads(out_file.read_text())
+                except ValueError:
+                  rows_obj = None
+              # Transfer only regular artifact files that fit within bounded byte and entry-count caps;
+              # scan incrementally via os.scandir so huge directory trees never exhaust memory, and never
+              # report unuploaded files as kept evidence.
+              pending_files = []
+              task_bytes = 0
+              artifact_ok = True
+              file_limit = min(MAX_TASK_ARTIFACT_FILES, MAX_SHARD_ARTIFACT_FILES - shard_artifact_files)
+              entry_limit = max(0, MAX_TASK_ARTIFACT_FILES * 2)
+              scanned_entries = 0
+              stack = [task_art]
+              while stack and artifact_ok:
+                cur_dir = stack.pop()
+                try:
+                  with os.scandir(cur_dir) as it:
+                    for entry in it:
+                      scanned_entries += 1
+                      if scanned_entries > entry_limit:
+                        artifact_ok = False
+                        break
+                      if entry.is_symlink():
+                        artifact_ok = False
+                        break
+                      if entry.is_dir(follow_symlinks=False):
+                        stack.append(Path(entry.path))
+                        continue
+                      if not entry.is_file(follow_symlinks=False):
+                        continue
+                      if len(pending_files) >= file_limit:
+                        artifact_ok = False
+                        break
+                      path = Path(entry.path)
+                      rel = path.relative_to(task_art).as_posix()
+                      if not rel or rel.startswith("/") or ".." in Path(rel).parts:
+                        artifact_ok = False
+                        break
+                      remaining = min(
+                        MAX_TASK_ARTIFACT_BYTES - task_bytes,
+                        MAX_SHARD_ARTIFACT_BYTES - shard_artifact_bytes - task_bytes,
+                      )
+                      try:
+                        st_size = entry.stat(follow_symlinks=False).st_size
+                      except OSError:
+                        artifact_ok = False
+                        break
+                      if st_size > remaining:
+                        artifact_ok = False
+                        break
+                      try:
+                        with path.open("rb") as fh:
+                          raw = fh.read(remaining + 1)
+                      except OSError:
+                        artifact_ok = False
+                        break
+                      if len(raw) > remaining:
+                        artifact_ok = False
+                        break
+                      task_bytes += len(raw)
+                      pending_files.append((rel, raw))
+                except OSError:
+                  artifact_ok = False
+                  break
+              artifact_files = {}
+              if artifact_ok and pending_files:
+                pending_files.sort(key=lambda item: item[0])
+                for rel, raw in pending_files:
+                  info = tarfile.TarInfo(name=f"task-{idx}/{rel}")
+                  info.size = len(raw)
+                  info.mode = 0o644
+                  art_tar.addfile(info, io.BytesIO(raw))
+                  artifact_files[rel] = {"size": len(raw), "sha256": hashlib.sha256(raw).hexdigest()}
+                shard_artifact_bytes += task_bytes
+                shard_artifact_files += len(pending_files)
+                archived_any = True
+              print(f"=== shard {sid} idx={idx} {task['name']} exit={rc} ({elapsed:.1f} s)", flush=True)
+              if rc != 0 and tail:
+                print(tail, flush=True)
+              tasks_out[str(idx)] = {
+                "exit": rc,
+                "seconds": elapsed,
+                "tail": tail,
+                "cpu_class": cpu_class,
+                "rows": rows_obj,
+                "artifacts": sorted(artifact_files),
+                "artifact_files": artifact_files,
+                "artifacts_complete": artifact_ok,
+                "timed_out": timed_out,
+                "oom_killed": rc in (137, -9),
+              }
 
-          out_dir = runner_tmp / "shard-out"
-          out_dir.mkdir(parents=True, exist_ok=True)
+          if not archived_any:
+            art_tar_path.unlink(missing_ok=True)
           (out_dir / f"shard-{sid}.json").write_text(json.dumps(tasks_out, indent=1) + "\n")
           PY
       - uses: actions/upload-artifact@v4
         if: always()
         with:
           name: test-shard-${{ inputs.nonce }}-${{ matrix.shard_id }}
-          path: ${{ runner.temp }}/shard-out/*.json
+          path: ${{ runner.temp }}/shard-out/*
           retention-days: 3
           if-no-files-found: ignore
 
@@ -772,15 +842,98 @@ jobs:
         run: |
           set -euo pipefail
           python3 - <<'PY'
-          import json, os
+          import hashlib, io, json, os, tarfile, zlib
           from pathlib import Path
 
+          MAX_TASK_ARTIFACT_BYTES = 10 * 1024 * 1024
+          MAX_RECEIPT_ARTIFACT_BYTES = 100 * 1024 * 1024
+          MAX_SHARD_ARTIFACT_FILES = 2048
+          MAX_RECEIPT_ARTIFACT_FILES = 4096
           expected = [int(i) for i in json.loads(os.environ.get("EXPECTED_JSON") or "[]")]
           shards_dir = Path(os.environ["RUNNER_TEMP"]) / "shards"
           tasks = {}
           if shards_dir.is_dir():
             for path in sorted(shards_dir.glob("*.json")):
               tasks.update(json.loads(path.read_text()))
+
+          out_dir = Path(os.environ["RUNNER_TEMP"]) / "receipt"
+          out_dir.mkdir(parents=True, exist_ok=True)
+          merged_tar_path = out_dir / "artifacts.tar.gz"
+          verified_by_task = {}
+          merged_any = False
+          merged_bytes = 0
+          merged_files = 0
+          if shards_dir.is_dir():
+            with tarfile.open(merged_tar_path, "w:gz") as merged_tar:
+              for tar_path in sorted(shards_dir.glob("shard-*-artifacts.tar.gz")):
+                if merged_files >= MAX_RECEIPT_ARTIFACT_FILES:
+                  break
+                try:
+                  with tarfile.open(tar_path, "r:gz") as src_tar:
+                    shard_seen = 0
+                    while (member := src_tar.next()) is not None:
+                      src_tar.members.clear()
+                      shard_seen += 1
+                      if shard_seen > MAX_SHARD_ARTIFACT_FILES or merged_files >= MAX_RECEIPT_ARTIFACT_FILES:
+                        break
+                      if not member.isfile():
+                        continue
+                      parts = Path(member.name).parts
+                      if len(parts) < 2 or not parts[0].startswith("task-") or ".." in parts or member.name.startswith("/"):
+                        continue
+                      idx_key = parts[0].removeprefix("task-")
+                      rel = "/".join(parts[1:])
+                      task_entry = tasks.get(idx_key)
+                      if not isinstance(task_entry, dict):
+                        continue
+                      art_files = task_entry.get("artifact_files")
+                      declared = art_files.get(rel) if isinstance(art_files, dict) else None
+                      if not isinstance(declared, dict):
+                        continue
+                      expected_size = declared.get("size")
+                      expected_sha = declared.get("sha256")
+                      if (
+                        not isinstance(expected_size, int)
+                        or isinstance(expected_size, bool)
+                        or expected_size < 0
+                        or expected_size > MAX_TASK_ARTIFACT_BYTES
+                        or merged_bytes + expected_size > MAX_RECEIPT_ARTIFACT_BYTES
+                        or not isinstance(expected_sha, str)
+                        or member.size != expected_size
+                      ):
+                        continue
+                      extracted = src_tar.extractfile(member)
+                      if extracted is None:
+                        continue
+                      raw = extracted.read(expected_size + 1)
+                      if len(raw) != expected_size or hashlib.sha256(raw).hexdigest() != expected_sha:
+                        continue
+                      task_kept = verified_by_task.setdefault(idx_key, {})
+                      if rel in task_kept:
+                        continue
+                      info = tarfile.TarInfo(name=f"task-{idx_key}/{rel}")
+                      info.size = len(raw)
+                      info.mode = 0o644
+                      merged_tar.addfile(info, io.BytesIO(raw))
+                      task_kept[rel] = {"size": len(raw), "sha256": expected_sha}
+                      merged_bytes += len(raw)
+                      merged_files += 1
+                      merged_any = True
+                except (OSError, tarfile.TarError, EOFError, zlib.error):
+                  continue
+          if not merged_any:
+            merged_tar_path.unlink(missing_ok=True)
+
+          # Report ONLY artifacts whose verified bytes are actually present in artifacts.tar.gz.
+          for idx_key, task_entry in tasks.items():
+            if isinstance(task_entry, dict):
+              orig_files = task_entry.get("artifact_files")
+              orig_keys = set(orig_files) if isinstance(orig_files, dict) else set()
+              kept = verified_by_task.get(idx_key, {})
+              complete = bool(task_entry.get("artifacts_complete", True)) and set(kept) == orig_keys
+              task_entry["artifact_files"] = kept
+              task_entry["artifacts"] = sorted(kept)
+              task_entry["artifacts_complete"] = complete
 
           missing = [i for i in expected if str(i) not in tasks]
           failed = [i for i in expected if str(i) in tasks and tasks[str(i)].get("exit") != 0]
@@ -801,8 +954,6 @@ jobs:
             "tasks": tasks,
             "conclusion": conclusion,
           }
-          out_dir = Path(os.environ["RUNNER_TEMP"]) / "receipt"
-          out_dir.mkdir(parents=True, exist_ok=True)
           (out_dir / "receipt.json").write_text(json.dumps(receipt, indent=1) + "\n")
           print(f"shards-finalize: conclusion={conclusion} expected={len(expected)} missing={missing} failed={failed}")
           PY
@@ -810,7 +961,7 @@ jobs:
         if: always()
         with:
           name: gha-receipt-${{ inputs.nonce }}
-          path: ${{ runner.temp }}/receipt/receipt.json
+          path: ${{ runner.temp }}/receipt
           retention-days: 3
       - name: Set workflow conclusion
         shell: bash

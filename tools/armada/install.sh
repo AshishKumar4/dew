@@ -10,9 +10,13 @@
 # between trains once the image's store lacks over 200 MB of main's pins (`fetched_fixtures.py absent`, run
 # in a task on that image): then every task fetched them, 852 MB each by train 1592 (2026-12-02).
 set -eu
-for python in $(python3 tools/armada/ci.py pythons); do
+pythons=${ARMADA_INSTALL_PYTHONS:-$(python3 tools/armada/ci.py pythons)}
+fixtures=${ARMADA_FIXTURES:-fetch}
+first_python=""
+for python in $pythons; do
+  [ -n "$first_python" ] || first_python=$python
   uv venv -q --python "$python" ".venv-$python"
-  VIRTUAL_ENV=".venv-$python" sh tools/install_environment.sh cpu -q --compile-bytecode
+  VIRTUAL_ENV="$PWD/.venv-$python" sh tools/install_environment.sh cpu -q --compile-bytecode
   # A recorded test may start an isolated Python child. Prepare its standard .pth hook before
   # the installed environment becomes read-only; the child selects its own checkout's recorder.
   ".venv-$python/bin/python" -IB -c 'import runpy; runpy.run_path("tools/armada/followed.py")["installed"]()'
@@ -22,5 +26,15 @@ for python in $(python3 tools/armada/ci.py pythons); do
 done
 # The repository's own Python's environment as .venv too, the one pyproject.toml's [tool.pyright] names, so pyright
 # resolves it here as in a developer's checkout.
-ln -sfn ".venv-$(tr -d '\n' < .python-version)" .venv
-".venv-$(tr -d '\n' < .python-version)/bin/python" tools/fetched_fixtures.py fetch
+default_python=$(tr -d '\n' < .python-version)
+if [ -d ".venv-$default_python" ]; then
+  ln -sfn ".venv-$default_python" .venv
+elif [ -n "$first_python" ]; then
+  ln -sfn ".venv-$first_python" .venv
+fi
+case "$fixtures" in
+  fetch)  ".venv/bin/python" tools/fetched_fixtures.py fetch ;;
+  absent) ".venv/bin/python" tools/fetched_fixtures.py fetch --absent ;;
+  skip)   ;;
+  *)      echo "unknown ARMADA_FIXTURES=$fixtures (expected fetch|absent|skip)" >&2; exit 2 ;;
+esac
