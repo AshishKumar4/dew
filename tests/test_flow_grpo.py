@@ -302,31 +302,52 @@ def test_a_clip_reward_scores_each_sample_against_its_prompts_caption():
 
 
 @pytest.mark.mesh(devices=8)
-def test_a_preview_of_every_row_draws_through_its_evaluations_sampler(caplog):
-    """A preview that takes every row of its batch (`VALIDATION_SAMPLES`), placed across four devices, draws
-    them through the sampler its evaluation compiled: a slice of all the rows placed them anew, and the
-    sampler compiled a second time."""
+def test_a_preview_of_every_row_draws_through_its_evaluations_sampler():
+    """A preview that takes every row of its batch (`VALIDATION_SAMPLES`), its captions' tokens placed across
+    four devices, draws them through the sampler its evaluation compiled: a slice of all the rows placed them
+    anew, and the sampler compiled a second time. Each compile JAX states as it makes it or reads it from its
+    cache."""
     import logging
 
     from jax.sharding import Mesh, NamedSharding, PartitionSpec
 
+    from dew.inputs import CharTable, Condition
     from dew.nn.backbones.dit import SimpleDiT
     from dew.objectives.diffusion.objective import VALIDATION_SAMPLES
 
+    inputs = InputSpec(Field("image", (4, 4, 1)), {
+        "textcontext": Condition(CharTable.from_pretrained(tokens=3, features=4))})
     model = SimpleDiT(output_channels=1, patch_size=2, emb_features=8, num_layers=1, num_heads=2, mlp_ratio=2)
     objective = FlowGRPOObjective(model, Process(FlowMatchingScheduler(), FlowMatchPredictionTransform()),
-                                  InputSpec(Field("image", (4, 4, 1))), guidance=None, beta=0.1, steps=3)
+                                  inputs, guidance=None, beta=0.1, steps=3)
     variables = Trainer(objective, optax.sgd(1e-3), key=jax.random.key(95)).initial_state().variables
     mesh = Mesh(np.asarray(jax.devices()[:VALIDATION_SAMPLES]), ("data",))
-    rows = jax.device_put(np.zeros((VALIDATION_SAMPLES, 4, 4, 1), np.uint8),
-                          NamedSharding(mesh, PartitionSpec("data")))
+    rows = NamedSharding(mesh, PartitionSpec("data"))
+    captions = ["red", "blue", "green", "gold"][:VALIDATION_SAMPLES]
+    batch = {name: jax.device_put(np.asarray(value), rows)
+             for name, value in inputs.tokenize(captions).items()}
     step = Step(jnp.asarray(0), jax.random.key(96), None)
-    with caplog.at_level(logging.WARNING), jax.log_compiles(True), jax.set_mesh(mesh):
-        objective.evaluate(variables, {"image": rows}, step)
-        objective.preview(variables, {"image": rows}, step)
-    compiled = [record.getMessage() for record in caplog.records
-                if record.getMessage().startswith("Compiling _sample_impl")]
-    assert len(compiled) == 1, compiled
+    stated: list[str] = []
+
+    class Stated(logging.Handler):
+        def emit(self, record: logging.LogRecord) -> None:
+            stated.append(record.getMessage())
+
+    loggers = [logging.getLogger(name) for name in ("jax._src.dispatch", "jax._src.compiler",
+                                                     "jax._src.interpreters.pxla")]
+    handler = Stated()
+    for logger in loggers:
+        logger.addHandler(handler)
+    try:
+        with jax.log_compiles(True), jax.set_mesh(mesh):
+            objective.evaluate(variables, batch, step)
+            objective.preview(variables, batch, step)
+    finally:
+        for logger in loggers:
+            logger.removeHandler(handler)
+    compiled = [message for message in stated if "_sample_impl" in message
+                and ("XLA compilation of" in message or "compilation cache hit" in message)]
+    assert len(compiled) == 1, [message for message in stated if "_sample_impl" in message]
 
 
 def test_multihost_flow_rollout_reassembles_owned_groups(tmp_path):
