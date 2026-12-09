@@ -220,19 +220,29 @@ def _ring(pipeline: "Pipeline", steps: int | None, *, interpret: bool = False) -
     barrier they meet at (`_Walk.meet`): a named hardware barrier of the block (`plgpu.CtaBarrier`, one
     BAR.SYNC a meet, no shared memory), interpreted the two shared barriers they meet at in turn, so none
     arrives at a barrier's next phase before every one has seen its last."""
+    blocks = tuple((name, (tuple(shape), dtype)) for name, (shape, dtype) in pipeline.blocks.items())
+    return _ring_of(blocks, tuple(pipeline.swizzles.items()), bool(pipeline.gathered), pipeline.consumers,
+                    _depth(pipeline, steps), interpret)
+
+
+@functools.cache
+def _ring_of(blocks: tuple, swizzles: tuple, gathered: bool, consumers: int, depth: int,
+             interpret: bool) -> tuple:
+    """`_ring`'s allocations, once each: a function of its streams' blocks and swizzles, whether a table
+    gathers them, its consumers, its depth and whether it is interpreted alone, its allocations immutable,
+    which a derivation asks of each config it prices."""
     from dew.nn.kernels.templates import gathered as gathered_rows  # it builds on the toolkit's rings
 
-    depth = _depth(pipeline, steps)
-    if pipeline.gathered:
+    named = dict(swizzles)
+    if gathered:
         slots = tuple(swizzling.staged((depth, *shape), dtype, gathered_rows.swizzled(shape, dtype))
-                      for shape, dtype in pipeline.blocks.values())
+                      for _, (shape, dtype) in blocks)
     else:
-        slots = tuple(plgpu.SMEM((depth, *shape), dtype,
-                                 transforms=_staging((shape, dtype), pipeline.swizzles.get(name)))
-                      for name, (shape, dtype) in pipeline.blocks.items())
-    if pipeline.consumers == 1:
+        slots = tuple(plgpu.SMEM((depth, *shape), dtype, transforms=_staging((shape, dtype), named.get(name)))
+                      for name, (shape, dtype) in blocks)
+    if consumers == 1:
         return slots
-    return (*slots, _meeting(pipeline.consumers, interpret))
+    return (*slots, _meeting(consumers, interpret))
 
 
 def _meeting(consumers: int, interpret: bool):
