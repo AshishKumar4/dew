@@ -182,12 +182,12 @@ def test_a_tight_looped_start_compiles_its_jump_sharded_where_the_place_holds_no
     # A head's 1000 peak, a loop of 300 a phase: 500 + 200 fit under it, 900 moves it in by 400; none: whole.
     from dew.training.memory import Held, LiveProfile
     from dew.training.planning import _held_in_loop
-    phases = ((1000, "jit(f)/jvp(f)/head", 0), (300, "jit(f)/jvp(f)/layers_1", 3),
-              (300, "jit(f)/transpose(jvp(f))/layers_1", 6))
-    profile = LiveProfile(tuple(Held(size, scope, (), False, False, 0, start, start + 2, index, index)
+    phases = ((1000, "jvp(f)/head", 0), (300, "jvp(f)/layers_1", 3), (300, "transpose(jvp(f))/layers_1", 6))
+    profile = LiveProfile(tuple(Held(size, f"jit(f)/{scope}", (), scaled=False, residual=False, trace=0,
+                                     start=start, end=start + 2, buffer=index, storage=index)
                                 for index, (size, scope, start) in enumerate(phases)))
-    cases = (((1, 2), 500), ((1, 2), 900), ((5, 6), 900))
-    assert [_held_in_loop(profile, span, copied, 200) for span, copied in cases] == [0, 400, 1100]
+    assert [_held_in_loop(profile, span, copied, 200) for span, copied in (((1, 2), 500), ((1, 2), 900),
+                                                                           ((5, 6), 900))] == [0, 400, 1100]
 
 
 def test_a_looped_adapters_gathered_copy_prices_the_frozen_base_its_passes_gather(tmp_path, monkeypatch):

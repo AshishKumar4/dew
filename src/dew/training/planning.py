@@ -1093,8 +1093,7 @@ def spending(candidate: Candidate | None = None) -> Iterator[dict[str, float]]:
 
 
 def _extent(shape: Sequence[int]) -> tuple[int, ...]:
-    """`shape`'s sizes past its unit axes, in order of size: a parameter's and a buffer XLA lays it or its
-    gradient out in (a grouped matmul's `[1, out, in]`) alike."""
+    """`shape`'s sizes past its unit axes, by size: a parameter's and its buffers' however laid out."""
     return tuple(sorted(size for size in shape if size != 1))
 
 
@@ -1109,14 +1108,14 @@ def _held_in_loop(profile: LiveProfile, span: tuple[int, int], copied: int, summ
     kept. Whole where no buffer states the block."""
     layers = {f"layers_{index}" for index in range(*span)}
     block = [buffer for buffer in profile.held if layers & set(buffer.op_name.split("/"))]
-    forward = [buffer for buffer in block if forward_made(buffer.op_name)]
-    backward = [buffer for buffer in block if backward_made(buffer.op_name)]
+    forward = [buffer.start for buffer in block if forward_made(buffer.op_name)]
     if not forward:
         return copied + summed
-    start, end = min(buffer.start for buffer in forward), max(buffer.end for buffer in [*forward, *backward])
-    begun = min((buffer.start for buffer in backward), default=end)
-    added = [Held(held, "", (), False, False, 0, first, end, -index, -index)
-             for index, (held, first) in enumerate(((copied, start), (summed, begun)), 1) if held]
+    end = max(buffer.end for buffer in block)
+    spans = ((copied, min(forward)), (summed, min((buffer.start for buffer in block
+                                                    if backward_made(buffer.op_name)), default=end)))
+    added = [Held(held, "", (), scaled=False, residual=False, trace=0, start=first, end=end, buffer=~index,
+                  storage=~index) for index, (held, first) in enumerate(spans)]
     apart = {id(buffer) for buffer in block if _extent(buffer.shape) in gathered}
     return max(profile.peak(lambda buffer: id(buffer) not in apart, added=added) - profile.most, 0)
 
@@ -1999,16 +1998,13 @@ class FitSearch[LossT, EffectsT]:
     def gathered_copy(self, candidate: Candidate, profile: LiveProfile | None = None, aliased: bool = False
                       ) -> int | None:
         """The bytes a device of this process holds more where the step reads its looped decoder's block
-        gathered once (`planned_gathering`: one reduce-scatter of its gradient a layer where each pass reduced
-        its own, row 15418): each parameter of the decoder as the step runs it (`Objective.looped`) that its
-        passes read gathered (`LoopGathering.gathered_reads`), held whole over FSDP and the axes the layout
-        may split the step's tokens over (`token_axes`, at most) as its placement holds it over every other
-        axis, in the dtype the step reads (its narrow copy's where it holds one), and the gradient's partial
-        sum of each one its passes sum (`LoopGathering.summed_reads`), past the shard each holds: what they
-        raise `profile`'s peak by (`_held_in_loop`; whole without one), `aliased` for an ask. None where the
-        search may not read it gathered: the run states its gathering, the state holds stacked runs
-        (`staged`), the decoder loops no one block twice or more, or its passes may not gather
-        (`looping.gatherable`)."""
+        gathered once (`planned_gathering`, row 15418): each parameter its passes read gathered
+        (`LoopGathering.gathered_reads`) whole over FSDP and the axes the step's tokens may split over
+        (`token_axes`), in the dtype the step reads, and the partial sum of each one they sum
+        (`summed_reads`), past the shard each holds: what they raise `profile`'s peak by (`_held_in_loop`,
+        `aliased` for an ask; whole without one). None where the search may not read it gathered: the run
+        states its gathering, the state holds stacked runs (`staged`), the decoder loops no block twice, or
+        its passes may not gather (`looping.gatherable`)."""
         from dew.nn.backbones.looping import gatherable, gathered_axes
 
         prepared = candidate.prepared
@@ -2039,7 +2035,7 @@ class FitSearch[LossT, EffectsT]:
                 continue
             spec = leaf.sharding.spec if isinstance(leaf.sharding, NamedSharding) else P()
             kept = P(*(tuple(axis for axis in ((entry,) if isinstance(entry, str) else entry or ())
-                             if axis not in dropped) or None for entry in spec))
+                             if axis not in dropped) for entry in spec))
             held = NamedSharding(self.mesh, kept).shard_shape(leaf.shape)
             gathered.add(_extent(held))
             copy = at_path(reads, keys)
@@ -2061,11 +2057,10 @@ class FitSearch[LossT, EffectsT]:
         return place
 
     def gathered_beside(self, start: Rung, split: int) -> int:
-        """`split`, where `start`, the rung the search fit at (its start's at its one compile, or the one its
-        climb reached), fits there at its last compile: its looped block read gathered (`gathered_copy`) asked
-        beside it, one compile more, where every process's headroom holds the copy, and taken where it fits;
-        `start`'s own, compiled, where it misses or is not asked (row 15418). A start that is a checkpoint's
-        rung asks none: its run trained so; nor a rung read gathered already, or asked."""
+        """`split`, where `start`, the rung the search fit at (its start's, or its climb's), fits there at its
+        last compile: its looped block read gathered (`gathered_copy`) asked beside it, one compile more,
+        where every process's headroom holds the copy, and taken where it fits (row 15418). A checkpoint's
+        rung asks none, its run trained so; nor a rung read gathered already, or asked."""
         fitted = self.probes[-1]
         gathered = dataclasses.replace(start, loop_gathered=True)
         if (not fitted.fits or fitted.split != split or self.resumed is not None or start.loop_gathered
