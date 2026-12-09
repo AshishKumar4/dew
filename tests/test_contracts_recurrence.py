@@ -24,7 +24,7 @@ from contract_support import (
     order_set,
 )
 from generation_support import interprets
-from map_judge import marked_seeds
+from map_judge import marked_seeds, sharded
 from ssd_support import stepwise_scan
 
 from dew.algebra import SATURATION, scan
@@ -674,11 +674,25 @@ def _read(h, q, k, v, g, beta):
     return q @ h
 
 
-@pytest.mark.parametrize("taken", list(ORDER_SETS))
-@pytest.mark.parametrize("per_key", [False, True], ids=["gated_delta", "kimi_delta"])
-def test_the_derived_delta_rule_chunks_hold_their_orders(per_key, taken):
-    """`assert_derived_delta_contract` near float32's least normal."""
-    assert_derived_delta_contract(per_key, "near the least normal", taken)
+DERIVED_DELTA_UNITS = tuple((per_key, taken) for per_key in (False, True) for taken in ORDER_SETS)
+"""The derived delta rule's contract cells near float32's least normal, a form (the gated delta rule's, then
+Kimi's) and an order set each: the units of `test_the_derived_delta_rule_chunks_hold_their_orders`."""
+
+
+@pytest.mark.shards(units=16, per_task=2)
+def test_the_derived_delta_rule_chunks_hold_their_orders():
+    """`assert_derived_delta_contract` near float32's least normal, a form and an order set a unit
+    (`DERIVED_DELTA_UNITS`), two units a map task (`map_judge.sharded`): cold, its derivations stored none,
+    a file task compiling a form's order sets one after another ran past its deadline. Run whole, every unit
+    in turn."""
+    assert len(DERIVED_DELTA_UNITS) == 16, "the shards mark counts each unit"
+
+    def held(start: int, stop: int) -> int:
+        for per_key, taken in DERIVED_DELTA_UNITS[start:stop]:
+            assert_derived_delta_contract(per_key, "near the least normal", taken)
+        return stop - start
+
+    sharded("the derived delta rule's chunks", held, len(DERIVED_DELTA_UNITS))
 
 
 def assert_derived_delta_contract(per_key: bool, edge: str, taken: str, seeds: int | None = None) -> None:
