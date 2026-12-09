@@ -310,8 +310,8 @@ def trained_form(delta: bool, rounded: bool, dtype, *, per_key: bool, wide: bool
     and the output the norm read for the norm's gradient, two arrays a layer under a remat rung keeping the
     recurrence's output, where the norm's gradient takes no other (the gate scales the normalized output
     after the norm: at a gate of zero the output is zero and the gate's gradient is not); apart, the rung
-    keeps the norm's input and forms the norm again in XLA. Qwen3.5-4B's two-device step held 3.42 GiB more
-    a GPU (row 14433), the fusion sparing one norm pass a layer, about 0.1% of the step."""
+    keeps the norm's input and forms the norm again in XLA: the fused form held more a GPU (row 14433) for
+    one norm pass a layer spared."""
     return normed is None and mainloop_backward.fast_backward_form(delta, rounded, dtype, per_key=per_key,
                                                                    wide=wide)
 
@@ -519,13 +519,15 @@ def _waves(states: mainloop.Launch, target: targets.GpuTarget) -> int:
     return -(-states.programs // (target.multiprocessors * max(states.resident, 1)))
 
 
-def _output_hides(launches: tuple[mainloop.Launch, ...], target: targets.GpuTarget) -> bool:
+def _output_hides(launches: tuple[mainloop.Launch, ...], target: targets.GpuTarget, steps: int) -> bool:
     """Whether the output launch of one product's forward `launches` (`Mosaic._product_launches`) hides any
-    latency on `target`: more than one program a multiprocessor running at once (`_spread`) or a ring more
-    than one deep: one program one deep leaves the widest legal block latency-bound, where a narrower block
-    at two programs, or one program two deep, hides it."""
+    latency on `target`, its program walking `steps` value blocks: more than one program a multiprocessor
+    running at once (`_spread`), or a ring more than one deep that a later step fills while an earlier one
+    runs. One program one deep leaves the widest legal block latency-bound, where a narrower block at two
+    programs, or one program two deep over two steps, hides it; a ring over one step holds that step alone,
+    and an SSD's whole-width output so derived ran slower than its narrower blocks."""
     [output] = [launch for launch in launches if launch.name.split("__")[0].endswith("output")]
-    return _spread(output.resident, output.programs, target) > 1 or output.stages > 1
+    return _spread(output.resident, output.programs, target) > 1 or (output.stages > 1 and steps > 1)
 
 
 @dataclasses.dataclass(frozen=True)
@@ -768,10 +770,11 @@ class Mosaic(base.Template[mainloop.Tiles]):
           dividing the padded values: the widest legal (`legal`: every launch's shared memory within a block
           of the device and its registers within a thread's, `registers`), then the widest at which the
           call's fast backward holds where it holds at any narrower (`_backward_holds`: its launches take the
-          states launch's block, an H100's reverse launch 328 registers 64 wide), then the narrowest whose
-          states launch, a program a value block, sequence and value head walking its sequence's chunks in
-          turn, still runs in one wave of the programs the device's multiprocessors hold at once
-          (`states_held`), else that widest one with walk roles (`_walked`): a wave's time is its walk's,
+          states launch's block, an H100's reverse launch past a thread's registers 64 wide), then the
+          narrowest whose states launch, a program a value block, sequence and value head walking its
+          sequence's chunks in turn, still runs in one wave of the programs the device's multiprocessors
+          hold at once (`states_held`), else that widest one with walk roles (`_walked`): a wave's time is
+          its walk's,
           whose steps wait on their loads, about as long a program narrow as wide, so one wave of the most
           programs (as fla's chunk_fwd_h fills a device), and past one wave the fewest programs; the widest
           where the device's multiprocessors are unknown. Narrower in one wave only while the states ring
@@ -916,7 +919,7 @@ class Mosaic(base.Template[mainloop.Tiles]):
         tiles' and its forward's apart, each a level a launch reads), so a producer's raise leaves every other
         kernel of the launch the module it was, which a rung's certification then reads from the lowering
         cache and Mosaic's compile (`rungs`): a rung re-lowered and recompiled every kernel of the 4B's
-        training launch, 7 and 5 s of each 12."""
+        training launch, most of its time."""
         if not self._typed(config):
             return config
         # The tiles its launch is given (`Tiles.at`), its cap and residents by its name, which the launch
@@ -1215,6 +1218,7 @@ class Mosaic(base.Template[mainloop.Tiles]):
         family = bundle(target, _dtype(ba))
         assert family is not None
         widths = self._blocks(ba, family, training=training) if wide is None else [wide]
+        _, columns, _ = _widths(ba, family, training=training)
 
         # Widest first: the first legal width whose output launch hides latency, else the first legal, each
         # width's launches planned once, for its fit, its output's latency and its rings alike.
@@ -1235,7 +1239,7 @@ class Mosaic(base.Template[mainloop.Tiles]):
                 if not self._product_holds(ba, tiles, target, training=training, launches=launches):
                     continue
                 widest = widest or (tiles, launches)
-                if _output_hides(launches, target):
+                if _output_hides(launches, target, columns // width):
                     shallowest = (tiles, launches)
                     break
             if widest is not None:
