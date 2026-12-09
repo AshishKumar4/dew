@@ -93,6 +93,7 @@ __all__ = [
     "capped_logits",
     "compensated_add",
     "compensated_difference",
+    "compensated_spread",
     "compensated_sum",
     "compensated_total",
     "compensates_loops",
@@ -1708,6 +1709,27 @@ def compensated_sum(values: jax.Array, axes: tuple[int, ...], *,
     # The residual in the high word's working dtype, as the sum reads it.
     return _compensated_pair(tuple(axes), values, residual.astype(at_least_fp32(values.dtype)))
 
+
+def compensated_spread(values: jax.Array, shape: tuple[int, ...], dimensions: tuple[int, ...]) -> jax.Array:
+    """`values` broadcast to `shape` (`jax.lax.broadcast_in_dim`, each of their axes the whole of its
+    dimension's in `dimensions`) as a linear map whose transpose is its adjoint: a cotangent summed over
+    every position a value spread to in one compensated reduction rounded once (`compensated_sum`), where
+    XLA's float32 reduction of a broadcast's transpose drifts farther from float64 (a head's sinks, row 4524;
+    a conv's bias, row 1710). Forward mode and every order its derivatives reach the broadcast's."""
+    from dew.nn.kernels import generation
+
+    if values.shape != tuple(shape[dimension] for dimension in dimensions):
+        raise ValueError(f"a spread's values {values.shape} lie along whole dimensions {dimensions} of "
+                         f"{shape}")
+    spread_over = tuple(axis for axis in range(len(shape)) if axis not in dimensions)
+
+    def apply(_, moving):
+        return jax.lax.broadcast_in_dim(moving, shape, dimensions)
+
+    def adjoint(_, cotangent):
+        return compensated_sum(cotangent, spread_over).astype(values.dtype)
+
+    return generation.linear_map(apply, adjoint, (), values)
 
 def _compensated(axes: tuple[int, ...], values: jax.Array, residual: jax.Array) -> jax.Array:
     """The pair's rounded sum, protected (`dew.nn.derivatives.declared_tangent`) so the algebra pass

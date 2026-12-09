@@ -74,3 +74,18 @@ def test_the_decay_takes_the_same_tangent_forward_as_backward():
                     seeds=PAIRING_SEEDS)
 
 
+
+
+def test_a_tokens_cotangent_sums_the_spans_covering_it_without_cancelling_it_away():
+    """At zero exponents (every decay one), the pairs from token 0 through tokens 1, 2 and 3 given the
+    cotangents 1, 2^-25 and -1: each token's exponent's cotangent is the sum of the spans' covering it, each
+    summed compensated and rounded once (`scan._spans`' transpose), so token 1's is 2^-25, where the ordered
+    float32 sum of the three, or a difference of prefixes' transposes, lost it between the 1 and the -1;
+    token 2's is `2^-25 - 1` rounded once and token 3's -1."""
+    cotangent = np.zeros((TOKENS, TOKENS, KEYS), np.float32)
+    cotangent[1:4, 0] = np.asarray([1.0, 2.0 ** -25, -1.0], np.float32)[:, None]
+    _, pull = jax.vjp(between, jnp.zeros((TOKENS, KEYS), jnp.float32))
+    (got,) = pull(jnp.asarray(cotangent))
+    expected = np.zeros((TOKENS, KEYS), np.float32)
+    expected[1:4] = np.asarray([2.0 ** -25, 2.0 ** -25 - 1.0, -1.0], np.float32)[:, None]
+    np.testing.assert_array_equal(np.asarray(got), expected)

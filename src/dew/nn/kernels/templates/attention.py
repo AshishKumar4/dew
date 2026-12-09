@@ -50,7 +50,7 @@ from dew.nn.kernels.templates.narrowing import narrowing_settled
 from dew.nn.nested import nested
 from dew.nn.precision import (
     at_least_fp32,
-    compensated_sum,
+    compensated_spread,
     exact_float32,
     float32_einsum,
     lowered_divide,
@@ -823,31 +823,15 @@ def walked_initial(initial: "Initial | None") -> "Initial | None":
 
 
 def sinks(values: jax.Array, batch: int, queries: int, width: int) -> Initial:
-    """The `Initial` of one value-free logit a query head, `values` `[H]`, each head's gradient its rows'
-    terms summed once rounded (`_spread_sinks`), or one a query and head, `values` `[B, Q, H]` (a sink
-    projected from each query's input), in fp32 or their own wider dtype (`at_least_fp32`)."""
+    """The `Initial` of one value-free logit a query head, `values` `[H]`, read by every batch row and
+    query, each head's gradient its rows' terms summed once rounded (`precision.compensated_spread`: XLA's
+    plain float32 reduction drifts farther from float64, row 4524), or one a query and head, `values`
+    `[B, Q, H]` (a sink projected from each query's input), in fp32 or their own wider dtype
+    (`at_least_fp32`)."""
     wide = at_least_fp32(values.dtype)
-    m = (_spread_sinks((batch, values.shape[0], queries))(values.astype(wide)) if values.ndim == 1
+    m = (compensated_spread(values.astype(wide), (batch, values.shape[0], queries), (1,)) if values.ndim == 1
          else jnp.swapaxes(values, -1, -2).astype(wide))
     return Initial(m, jnp.ones_like(m), jnp.zeros((*m.shape, width), wide), valueless=True)
-
-
-@functools.cache
-def _spread_sinks(shape: tuple[int, int, int]) -> Callable:
-    """A head's sink, `[H]`, read by every batch row and query of `shape` `[B, H, Q]` (`sinks`),
-    differentiated at every order (`derivatives.bind`, a stated reverse): reverse mode sums its rows'
-    cotangents in one compensated reduction, rounded once (`compensated_sum`), forward mode takes the
-    broadcast's own tangent. A sink's gradient sums a term a row, where XLA's plain float32 reduction
-    drifts farther from float64 than one compensated sum rounded once (row 4524)."""
-    def spread(values: jax.Array) -> jax.Array:
-        return jnp.broadcast_to(values[None, :, None], shape)
-
-    def pulled(saved, operands, cotangent, live):
-        del saved, operands
-        return (compensated_sum(cotangent, (0, 2)),) if live else ()
-
-    return bind(Statement("test_a_heads_sinks_hold_every_order", meaning=spread),
-                Realization(spread, pulled=pulled))
 
 
 @dataclasses.dataclass(frozen=True)
