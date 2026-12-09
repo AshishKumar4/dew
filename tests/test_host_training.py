@@ -22,7 +22,6 @@ from steady_state import steady_state
 from dew.batch import FROZEN, freeze, thaw
 from dew.checkpoints import Checkpoints
 from dew.data import Loading, Memory
-from dew.data.pipeline import DeviceStep
 from dew.inference.banks import spread
 from dew.nn.backbones.causal_transformer import CausalTransformer
 from dew.nn.backbones.layer_names import group_layers
@@ -557,16 +556,6 @@ def test_a_tree_of_frozen_dicts_is_placed_as_a_tree_of_dicts_is():
     bank = state.variables[FROZEN]["layers_0_1"]["mlp"]["gate_proj"]["kernel"]
     assert held[FROZEN]["layers_0"]["mlp"]["gate_proj"]["kernel"] is bank
     assert held[FROZEN]["layers_1"]["mlp"]["gate_proj"]["kernel"] is bank
-
-
-class _Scaled(DeviceStep):
-    """A device step whose setting its repr leaves out, as a plain class's repr does."""
-
-    def __init__(self, scale: float):
-        self.scale = scale
-
-    def __call__(self, batch):
-        return {**batch, "x": batch["x"] * self.scale}
 
 
 def streaming_model(dtype=None) -> CausalTransformer:

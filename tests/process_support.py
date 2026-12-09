@@ -848,7 +848,7 @@ def running(pid: int) -> bool:
 
 
 def laid_grid_refusal(mesh) -> str | None:
-    """What a sampler's check of its grid's endpoints (`dew.sampling.solvers.common.read_whole`) says of a
+    """What a sampler's check of its grid's endpoints (`dew.collective.collective_host`) says of a
     grid laid across every device of `mesh`'s pool, a point each, ending at sigma 0 on the last process's
     part: its refusal, which every process reads the whole grid to make; None where it takes the grid."""
     import jax

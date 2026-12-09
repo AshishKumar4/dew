@@ -190,10 +190,9 @@ class Held:
         return self._strong is not None
 
     @property
-    def parted(self) -> bool:
-        """Whether the key holds a transformation by its functions (`PARTED`), which may own device arrays
-        a trace of its `init` captures."""
-        return self._type in PARTED and self._refs is not None
+    def whole(self) -> bool:
+        """Whether the key holds its object itself weakly, not alive nor by its functions (`PARTED`)."""
+        return self._refs is not None and self._type not in PARTED
 
     def __eq__(self, other) -> bool:
         if not isinstance(other, Held) or other._type is not self._type:
@@ -226,11 +225,11 @@ def owning(key: Hashable | None) -> bool:
 
 
 def owner_kept(key: Hashable | None) -> bool:
-    """Whether a draw keyed by `key` is kept by its owner (`OwnedDraws`): its key holds an Optax
-    transformation given built (`Held.strong`, `Held.parted`), whose `init` may close over a device array its
-    trace captures as a constant, which a draw kept for every trainer of its key (`_TRACED`) would keep alive
-    past them (row 16003). A kept step's trace captures none (`dew.training._candidates._bufferless`)."""
-    return any(held.strong or held.parted for held in _held_in(key))
+    """Whether a draw keyed by `key` is kept by its owner (`OwnedDraws`): its key holds a transformation
+    given built (no `Held.whole`), whose `init` may close over a device array its trace captures as a
+    constant, which a draw kept for every trainer of its key (`_TRACED`) would keep alive past them (row
+    16003)."""
+    return not all(held.whole for held in _held_in(key))
 
 
 def held_signature[Tree](tree: Tree) -> Hashable:

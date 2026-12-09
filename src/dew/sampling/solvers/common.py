@@ -11,9 +11,9 @@ import jax.numpy as jnp
 import numpy as np
 from flax import struct
 from jax import lax
-from jax.experimental import multihost_utils
 from typing_extensions import TypeVar
 
+from dew.collective import collective_host
 from dew.diffusion.process import Process
 from dew.diffusion.schedules import GeneralizedNoiseScheduler
 from dew.nn.aligned import aligned_sum
@@ -96,6 +96,11 @@ class RowSolver(Solver[StateT], Protocol[StateT]):
         ...
 
 
+GRID_READ = "a sampler's concrete grid read on the host"
+"""The phase a sampler's checks and levels read its concrete grid home in (`dew.collective.collective_host`):
+whole on every process, where the grid is laid across the pool's processes too."""
+
+
 def _check_endpoint_domain(process: Process, times: jax.Array, *,
                            source: bool = False, target: bool = False, reason: str) -> None:
     """Reject undefined endpoint integrals while the sampling grid is concrete.
@@ -105,31 +110,19 @@ def _check_endpoint_domain(process: Process, times: jax.Array, *,
     """
     if times.shape[0] < 2:
         return
-    with on_host():
-        # The rates as the device computes them, read on the host: compared with jax.numpy, each comparison
-        # compiled a program of its own.
-        alpha, sigma = (read_whole(rate) for rate in process.sampler_schedule.rates(times))
-        if source and (alpha[:-1] == 0).any():
-            raise ValueError("alpha=0 source has no finite update: " + reason)
-        if target and (sigma[1:] == 0).any():
-            raise ValueError("sigma=0 target has no finite update: " + reason)
-
-
-def read_whole(array: jax.Array | np.ndarray) -> np.ndarray:
-    """`array`, a concrete grid or what a schedule computes from it, whole on the host: read where this
-    process holds it (whole on its devices, or a replica of it), gathered from the processes that each hold a
-    part where it is laid across them (`process_allgather`), as every process walks alike."""
-    if isinstance(array, jax.Array) and not (array.is_fully_addressable or array.is_fully_replicated):
-        return np.asarray(multihost_utils.process_allgather(array, tiled=True))
-    return np.asarray(array)
+    # The rates read on the host (`_grid_levels`): compared with jax.numpy, each compiled a program.
+    alpha, sigma = _grid_levels(process, times)
+    if source and (alpha[:-1] == 0).any():
+        raise ValueError("alpha=0 source has no finite update: " + reason)
+    if target and (sigma[1:] == 0).any():
+        raise ValueError("sigma=0 target has no finite update: " + reason)
 
 
 def _grid_levels(process: Process, times: jax.Array) -> tuple[np.ndarray, np.ndarray]:
     """The concrete grid's alpha and sigma at each point, on the host, as a walk that steps in them
     reads them in float32."""
     with on_host():
-        alpha, sigma = process.sampler_schedule.rates(jnp.asarray(times))
-        return read_whole(alpha), read_whole(sigma)
+        return collective_host(process.sampler_schedule.rates(jnp.asarray(times)), phase=GRID_READ)
 
 
 def _solved_levels(process: Process, times: jax.Array) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
