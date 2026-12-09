@@ -210,11 +210,11 @@ CHUNKED_NORMAL_UNITS = tuple((packed, taken) for packed in (False, True) for tak
 the units of `test_the_chunked_delta_rule_holds_every_order_over_normal_draws`."""
 
 
-@pytest.mark.shards(units=16, per_task=4)
+@pytest.mark.shards(units=16, per_task=2)
 def test_the_chunked_delta_rule_holds_every_order_over_normal_draws():
     """`assert_chunked_delta_contract` in the normal domain, a packing and an order set a unit
     (`CHUNKED_NORMAL_UNITS`), each cell's check 1 judged over its declared draws (`_chunked_delta_seeds`)
-    within its unit, four of a packing's units a map task through its cached arms (`map_judge.sharded`): an
+    within its unit, two of a packing's units a map task through its cached arms (`map_judge.sharded`): an
     order set a task, each cold task set its arms up again; the packed sets in one file task ran past its
     deadline. Run whole, every unit in turn."""
     assert len(CHUNKED_NORMAL_UNITS) == 16, "the shards mark counts each unit"
