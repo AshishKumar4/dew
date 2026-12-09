@@ -1505,7 +1505,7 @@ def test_fp32_triton_register_model_counts_resident_operand_tiles():
 
     sm90 = targets.TARGETS["sm90"]
     for width, scaled, spilling, fitting in (
-            (64, False, attention_triton.Tiles(128, 16, 4, 2), attention_triton.Tiles(64, 32, 4, 2)),
+            (64, False, attention_triton.Tiles(64, 32, 4, 2), attention_triton.Tiles(64, 16, 4, 2)),
             (128, False, attention_triton.Tiles(32, 32, 4, 2), attention_triton.Tiles(32, 16, 4, 2)),
             (128, True, attention_triton.Tiles(32, 16, 4, 2), attention_triton.Tiles(32, 16, 8, 2)),
             (256, True, attention_triton.Tiles(16, 16, 4, 2), attention_triton.Tiles(16, 16, 8, 2))):
