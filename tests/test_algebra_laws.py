@@ -27,11 +27,13 @@ from dew.nn.kernels.templates import (
     attention as template,
     attention_algebra,
     attention_backward_algebra,
+    attention_mosaic_derivation,
     attention_mosaic_program,
     attention_triton,
 )
 
-ROWS, KEYS, WIDTHS = (16, 32, 48, 64, 128), (16, 32, 64, 128, 192, 256), (16, 32, 64, 128, 256)
+ROWS, KEYS = (16, 32, 48, 64, 128, 256), (16, 32, 64, 96, 128, 160, 192, 224, 256)
+WIDTHS = (16, 32, 64, 128, 256)
 """A kernel tile's extents: its queries, its keys (the walked axis) and its head widths, each mainloop's
 (`test_every_mainloop_s_tiles_lie_in_the_kernel_extents`)."""
 
@@ -196,7 +198,8 @@ def mosaic_tiles(name: str, dtype) -> set[tuple[int, int, int]]:
     least extent), the issuer's rows a decode step's few rows pad to (`few_rows`), twice the unit where a
     register-budgeted family widens its tile, every extent where registers bound none (a TPU core's), the
     issuer's rows where a family places its products on a role (tcgen05's rows); its walked keys
-    (`walked_extents`, a parted fp32 head's too); each head width's staging (`_width`)."""
+    (`walked_extents`, a parted fp32 head's too); each head width's staging (`_width`) and its column-split
+    launches' shares of it (`_column_blocks_of`)."""
     program = attention_mosaic_program
     found: set[tuple[int, int, int]] = set()
     for family in program.layouts(name, dtype, rows=1):
@@ -215,6 +218,9 @@ def mosaic_tiles(name: str, dtype) -> set[tuple[int, int, int]]:
         keys = {each for part in parts
                 for each in program.walked_extents(family, dtype, max(KEYS), parts=part)}
         staged = {program._width(width, family, dtype) for width in range(1, 257)}
+        # A column-split launch's value tiles (wgmma's, tcgen05's), each a share of its staged width.
+        staged |= {each for width in range(1, 257)
+                   for each in attention_mosaic_derivation._column_blocks_of(family, dtype, width) if each}
         found |= set(itertools.product(rows, keys, staged))
     return found
 
