@@ -406,7 +406,10 @@ def _exceptional_products(operands, form: Ratio, rank: int):
 
 def _ratio_value(*operands, form: Ratio):
     """A ratio's value (`Ratio`): its sum (`_ratio_sum`) landed once (`_landed`), over its operands' whole
-    extent (`_ratio_abstract`'s), each of its sums broadcast to it."""
+    extent (`_ratio_abstract`'s), each of its sums broadcast to it; a form a plain evaluation holds that
+    evaluation's (`_realized`)."""
+    if (realized := _realized(operands, form)) is not None:
+        return realized
     rank = max(operand.ndim for operand in operands)
     if form.ieee_products:
         finite = tuple(jnp.where(jnp.isfinite(operand), operand, 0.0) for operand in operands)
@@ -419,6 +422,121 @@ def _ratio_value(*operands, form: Ratio):
     whole = tuple(1 if place in (*form.over, *form.across) else size for place, size in enumerate(shape)
                   if not (form.reduced and place == form.axis))
     return jnp.broadcast_to(landed, whole)
+
+
+def _realized(operands, form: Ratio) -> jax.Array | None:
+    """A ratio's value as a plain evaluation in its operands' format computes it, where one holds its form
+    (the derivatives the algebra derives for its sites, `_ratio_jvp`'s and `_ratio_transpose`'s, evaluated
+    as fast as their values): a sum of products with no denominator, unreduced, summed over its further axes
+    alone (`Ratio.over`), either
+    - of operands alone with IEEE products (a contraction's, `contraction.contracted_ratio`), one einsum
+      with its coefficient on its first operand before the products, two or more terms of one structure laid
+      side by side in one einsum, their products summed once (`_contracted`); or
+    - of operands and one exponential (a decay's, `dew.algebra.scan`'s decayed sums), each term's product
+      with the decay formed as a scaled value's and the terms summed landed once (`scan._decayed_core`), one
+      operand alone its factors applied in turn (`scan._scaled_exp_value`), summed over its further axes in
+      its format after (`_decayed`).
+    None where neither holds it, a coefficient the format holds as a subnormal alone among them (each the
+    windowed engine's then: unlanded factors, never a float out of range)."""
+    if (form.denominator or form.products or form.reduced or form.across or form.power != 1
+            or form.track_directions or form.store_subnormal or not form.numerator):
+        return None
+    rank = max(operand.ndim for operand in operands)
+    laid = [_laid_to(operand, rank) for operand in operands]
+    dtype = operands[0].dtype
+    tiny = float(jnp.finfo(dtype).tiny)
+    if any(0 < abs(coefficient) < tiny for coefficient, _ in form.numerator):
+        return None
+    kinds = {factor[0] for _, factors in form.numerator for factor in factors}
+    if form.ieee_products and kinds == {"v"}:
+        found = _contracted(laid, form)
+    elif not form.ieee_products and "e" in kinds and kinds <= {"v", "e", "s"} and form.units.scale == 1.0:
+        found = _decayed(laid, form)
+    else:
+        return None
+    if found is None:
+        return None
+    shape = np.broadcast_shapes(*(operand.shape for operand in laid))
+    return jnp.broadcast_to(found.astype(dtype), tuple(1 if place in form.over else size
+                                                         for place, size in enumerate(shape)))
+
+
+def _contracted(laid: list, form: Ratio) -> jax.Array | None:
+    """`_realized`'s contraction: each operand its axes of more than one entry, one einsum summing the
+    further axes, each term's coefficient on its first operand's values; terms of one structure (their
+    operands at each place of one layout and placement) laid side by side along an axis of their own, so
+    their products are summed in one contraction (summed apart, a replay's read where both its reader and
+    its state move cancelled past its recurrence's error, Mamba-3's chunked forward mode); None for terms of
+    several structures."""
+    from dew.nn.kernels.recurrence_algebra import portable_einsum
+    from dew.nn.sharding import explicit_placement
+
+    rank = laid[0].ndim
+    letters = "abcdefghijklmnopqrstuvwxyz"[:rank]
+    beside = "z" if rank < 26 else None
+    kept = [tuple(place for place in range(rank) if operand.shape[place] != 1) for operand in laid]
+    shape = np.broadcast_shapes(*(operand.shape for operand in laid))
+    present = sorted({place for axes in kept for place in axes})
+    output = "".join(letters[place] for place in present if place not in form.over)
+
+    def squeezed(index):
+        return laid[index].reshape(tuple(laid[index].shape[place] for place in kept[index]))
+
+    def weighed(coefficient, array):
+        return array if coefficient == 1.0 else array * np.asarray(coefficient, array.dtype)
+
+    terms = [(coefficient, [index for _, index in factors]) for coefficient, factors in form.numerator]
+    structure = {tuple(kept[index] for index in indices) for _, indices in terms}
+    if len(structure) != 1 or beside is None:
+        return None
+    (axes,) = structure
+    if len(terms) == 1:
+        coefficient, indices = terms[0]
+        parts = [squeezed(index) for index in indices]
+        parts[0] = weighed(coefficient, parts[0])
+        subscripts = ",".join("".join(letters[place] for place in each) for each in axes)
+    else:
+        slots = [[squeezed(indices[place]) for _, indices in terms] for place in range(len(axes))]
+        slots[0] = [weighed(coefficient, part)
+                    for (coefficient, _), part in zip(terms, slots[0], strict=True)]
+        if any(len({explicit_placement(jax.typeof(part)) for part in slot}) > 1 for slot in slots):
+            return None
+        parts = [jnp.concatenate([part[..., None] for part in slot], axis=-1) for slot in slots]
+        subscripts = ",".join("".join(letters[place] for place in each) + beside for each in axes)
+    found = portable_einsum(subscripts + "->" + output, *parts)
+    return found.reshape(tuple(1 if place in form.over or place not in present else size
+                               for place, size in enumerate(shape)))
+
+
+def _decayed(laid: list, form: Ratio) -> jax.Array | None:
+    """`_realized`'s decayed sum: each term's operands' product times its one exponential's factor, the
+    terms summed landed once as scaled values (`scan._decayed_core`: no product past the format where the
+    whole is in it, a term with a zero operand zero), one term of one operand its factors applied in turn
+    (`scan._scaled_exp_value`), each coefficient an operand of its own; summed over the further axes after;
+    None where its terms read more than one exponential."""
+    from dew.algebra import scan
+
+    decays = {factor for _, factors in form.numerator for factor in factors if factor[0] == "e"}
+    if len(decays) != 1 or any(sum(factor[0] == "e" for factor in factors) != 1
+                               for _, factors in form.numerator):
+        return None
+    ((_, left, right),) = decays
+    exponent = laid[left] - laid[right]
+    values: list = []
+    terms = []
+    for coefficient, factors in form.numerator:
+        read = [laid[factor[1]] for factor in factors if factor[0] == "v"]
+        term = list(range(len(values), len(values) + len(read)))
+        values += read
+        if coefficient != 1.0 or not term:
+            term.append(len(values))
+            values.append(jnp.asarray(coefficient, exponent.dtype))
+        terms.append(tuple(term))
+    if len(terms) == 1 and len(values) == 1:
+        found = scan._scaled_exp_value(values[0], exponent)
+    else:
+        found = scan._decayed_core(tuple(terms), exponent, *values)
+    return jnp.sum(found, axis=form.over, keepdims=True) if form.over else found
 
 
 def _ratio_abstract(*operands, form: Ratio):

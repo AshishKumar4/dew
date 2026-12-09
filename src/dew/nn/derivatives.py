@@ -248,16 +248,9 @@ def held_tangent(fn: Callable, operands, live: Sequence[bool], moving, output, *
     given = (tuple(perturbed), tuple(moving))
     closed, shape = jax.make_jaxpr(lambda primals, directions: jvp(at, primals, directions)[1],
                                    return_shape=True)(*given)
-    return _reaching(closed, shape, jax_core.jaxpr_as_fun(closed)(*jax.tree.leaves(given)), zeros,
-                     len(jax.tree.leaves(moving)))
-
-
-def _reaching(closed, shape, flat: Sequence, zeros, directions: int):
-    """`flat`, the outputs of a tangent whose program is `closed` (its outputs' types `shape`, its last
-    `directions` inputs its directions), each output that program reaches from none of them (`_reached`) its
-    symbolic zero of `zeros`: one a rule drops, a `stop_gradient`'s, an instantiated zero."""
+    flat = jax_core.jaxpr_as_fun(closed)(*jax.tree.leaves(given))
     structure = jax.tree.structure(shape)
-    reached = _reached(closed.jaxpr, directions)
+    reached = _reached(closed.jaxpr, len(jax.tree.leaves(moving)))
     return structure.unflatten([each if reaches else zero for each, reaches, zero
                                 in zip(flat, reached, structure.flatten_up_to(zeros), strict=True)])
 
@@ -407,18 +400,24 @@ class Statement:
     tangent, `dew.algebra.tangent_cases`' declaration of that name, or a function of the static arguments
     naming one) or `law` (a stated law replacing the meaning's derivative); `contract` the one test function
     of tests/test_contracts_*.py holding every order of it (tools/lint_derivatives.py reads it here);
-    `nondiff_argnums` its static arguments, as `jax.custom_jvp` takes them."""
+    `nondiff_argnums` its static arguments, as `jax.custom_jvp` takes them; `reads_value`, a meaning told the
+    realization's own value at its operands held still (`meaning(*operands, value=...)`: a walk's anchor, so
+    its derivatives are JAX's of the meaning without walking again), its every derivative the function's
+    whatever that value, which the binder alone differentiates (no launch, no stated reverse)."""
 
     contract: str
     meaning: Callable | None = None
     derived: str | Callable[..., str] | None = None
     law: Law | None = None
     nondiff_argnums: tuple[int, ...] = ()
+    reads_value: bool = False
 
     def __post_init__(self):
         if sum(part is not None for part in (self.meaning, self.derived, self.law)) != 1:
             raise ValueError(f"{self.contract}: a statement states exactly one of a meaning, a derived "
                              "tangent or a law")
+        if self.reads_value and self.meaning is None:
+            raise ValueError(f"{self.contract}: a value is read by a meaning alone")
 
 
 @dataclasses.dataclass(frozen=True)
@@ -442,8 +441,7 @@ class Realization:
     pullback placing its own; without `launch`, a meaning's own first-order reverse beside its value,
     `pulled` and `forward` as a launch's (a stated reverse: an inverse's transpose, a spread's compensated
     sum), its forward mode and every order above the first the meaning's, its span its realization's kind
-    (`Protected` where None), no launch's barriers; `tangent` its forward mode's realization beside a
-    meaning's (`_realized`);
+    (`Protected` where None), no launch's barriers;
     `layout` its operands' layout (`dew.algebra.tangents.tangent`), a rows layout reducing `axes(*static)`
     (every axis where None); `schedule(*tangents)` the operands' tangents as the derivative takes them,
     values unchanged, its reverse mode the dual's (a formation barrier, `with_tangents_formed`);
@@ -470,19 +468,12 @@ class Realization:
     pulled: Callable | None = None
     forward: Callable | None = None
     zero_cotangents: bool = False
-    tangent: Callable | None = None
-    """How a meaning's tangent computes: `tangent(operands, live, directions)` its value along the directions
-    of the leaves at `live` alone (the static operands in their positions), the meaning's own tangent its
-    meaning (`_realized`: a bilinear contraction's two terms in one contraction, where summed apart they
-    cancelled); None, JAX's of the meaning."""
 
     def __post_init__(self):
         policy = (self.unread, not self.nested, self.primal, self.live_forward, self.traced, self.placed)
         if not self.launch and any(policy):
             raise ValueError("a launch's policy (unread, nested, primal, live_forward, traced, placed) is a "
                              "launch's")
-        if self.launch and self.tangent is not None:
-            raise ValueError("a launch's forward mode is its portable's: it realizes no tangent of its own")
         if self.live_forward and (self.nested or self.forward is None):
             raise ValueError("a forward told its live leaves is its own (forward), never nested: a nested "
                              "level's forward, or the value saving nothing, is called without them")
@@ -579,8 +570,9 @@ def bind(statement: Statement, realization: Realization) -> Callable:
     its reverse program, forward mode refused."""
     fixed, law = statement.nondiff_argnums, statement.law
     kind = bound_kind(statement, realization)
-    if realization.tangent is not None and statement.meaning is None:
-        raise ValueError(f"{statement.contract}: a realized tangent is a meaning's (`Realization.tangent`)")
+    if statement.reads_value and (realization.launch or realization.pulled is not None):
+        raise ValueError(f"{statement.contract}: a meaning reading its value is the binder's to "
+                         "differentiate")
     if realization.launch and isinstance(law, Reverse):
         raise ValueError(f"{statement.contract}: a launch's reverse mode is its rule's, not a reverse law's")
     if isinstance(law, Reverse):
@@ -594,13 +586,7 @@ def bind(statement: Statement, realization: Realization) -> Callable:
     if (pulled := realization.pulled) is not None:
         if fixed or statement.meaning is None:
             raise ValueError(f"{statement.contract}: a stated reverse binds a meaning of its operands alone")
-        # Its forward mode its portable's tangent (`generation.linear_tangent`): the meaning's, realized
-        # where the realization states how (`_realized`), and transposed through the meaning either way.
-        portable = statement.meaning if realization.tangent is None else bind(
-            Statement("test_a_bound_meaning_holds_every_order", meaning=statement.meaning),
-            Realization(statement.meaning, kind=realization.kind, tangent=realization.tangent,
-                        intercepted=realization.intercepted))
-        return _stated(portable, realization, pulled, _stated_kind(statement, realization))
+        return _stated(statement.meaning, realization, pulled, _stated_kind(statement, realization))
     scheduled = realization.schedule or (lambda *tangents: tangents)
     if isinstance(law, StraightThrough):
         return contracted("test_a_surrogate_holds_every_order")(surrogate(
@@ -645,75 +631,18 @@ def bind(statement: Statement, realization: Realization) -> Callable:
         # nothing (`with_tangents_formed`: a zero formed beside a moving direction shares a barrier its
         # transpose refuses, a frozen bias's gradient of `precision.biased`); the meaning differentiated over
         # the leaves a tangent reaches alone, each frozen leaf its primal, none moving its value's symbolic
-        # zeros (`live_tangent`).
+        # zeros (`live_tangent`); a meaning reading the value told it held still (`Statement.reads_value`).
         *static, primals, tangents = arguments
         value = bound(*_placed(static, primals, fixed))
         jvp = jax.jvp if realization.intercepted else _cache.unintercepted(jax.jvp)
-        if realization.tangent is not None:
-            return value, _realized(statement, realization, meaning, realization.tangent, static,
+        read = {"value": jax.lax.stop_gradient(value)} if statement.reads_value else {}
+        return value, live_tangent(lambda *leaves: meaning(*_placed(static, leaves, fixed), **read),
                                    tuple(primals), scheduled(*tangents), value, jvp=jvp)
-        return value, live_tangent(lambda *leaves: meaning(*_placed(static, leaves, fixed)), tuple(primals),
-                                   scheduled(*tangents), value, jvp=jvp)
 
     bound = contracted("test_a_bound_meaning_holds_every_order")(
         declared_tangent(_tangent_kind(statement, realization), realization.value, differentiated,
                          nondiff_argnums=fixed, symbolic_zeros=True))
     return bound
-
-
-def _realized(statement: Statement, realization: Realization, meaning: Callable, realize: Callable,
-              static: Sequence, operands: tuple, tangents, output, *, jvp: Callable = jax.jvp):
-    """`meaning`'s tangent at `operands` along `tangents` as its realization computes it (`realize`,
-    `Realization.tangent`, told the indices `live` of the operands' leaves a tangent reaches, among the
-    non-static ones, and their directions alone; `output`'s symbolic zeros where none does, and each output
-    the meaning's tangent reaches from no direction its own, as `live_tangent`'s, `_reaching`): bound with
-    the meaning's own tangent as its meaning, so every order above it differentiates the meaning, and
-    transposed through the meaning (its pullback along those leaves), never the realization's arithmetic
-    transposed."""
-    from jax.custom_derivatives import SymbolicZero, zero_from_primal
-
-    from dew.nn.kernels.generation import linear_map
-
-    fixed = statement.nondiff_argnums
-    directions = _leaves(tangents)
-    mask = [not isinstance(direction, SymbolicZero) for direction in directions]
-    if not any(mask):
-        return zero_from_primal(output, symbolic_zeros=True)
-    live = tuple(index for index, moves in enumerate(mask) if moves)
-    moving = tuple(direction for direction, moves in zip(directions, mask, strict=True) if moves)
-
-    def at(held):
-        """The live leaves of `held` and the meaning of them alone, every other leaf held."""
-        perturbed, fill = programs.holes(held, mask)
-        return tuple(perturbed), lambda *values: meaning(*_placed(static, fill(values), fixed))
-
-    def tangent_meaning(held, along):
-        perturbed, of = at(held)
-        return jvp(of, perturbed, tuple(along))[1]
-
-    def realized(held, along):
-        return realize(_placed(static, held, fixed), live, along)
-
-    # The pullback taken as the tangent is (a realization of Dew's own arithmetic no model's interception
-    # takes, `Realization.intercepted`).
-    vjp = jax.vjp if realization.intercepted else _cache.unintercepted(jax.vjp)
-
-    def pulled(held, cotangent):
-        perturbed, of = at(held)
-        return tuple(vjp(of, *perturbed)[1](cotangent))
-
-    applied = bind(Statement("test_a_bound_meaning_holds_every_order", meaning=tangent_meaning),
-                   Realization(realized, kind=realization.kind, intercepted=realization.intercepted))
-    tangent = linear_map(applied, pulled, operands, moving)
-    if len(jax.tree.leaves(output)) < 2:
-        return tangent
-    # An output the meaning's tangent reaches from no direction its symbolic zero, as `held_tangent`'s
-    # (a realization's instantiated zero met the next infinite factor past the rule: 0 * inf).
-    perturbed, of = at(operands)
-    closed, shape = jax.make_jaxpr(lambda primals, along: jvp(of, primals, along)[1],
-                                   return_shape=True)(perturbed, moving)
-    return _reaching(closed, shape, jax.tree.leaves(tangent), zero_from_primal(output, symbolic_zeros=True),
-                     len(moving))
 
 
 def _stated[Value](meaning: Callable[..., Value], realization: Realization, pulled: Callable,
