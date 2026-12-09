@@ -783,6 +783,13 @@ class StagedStacks(Protocol):
 EXITS = "exits"
 """The collection a looped decoder gathers its passes' exits in, where a caller opens it (`Looped`)."""
 
+REFINEMENT = "refinement"
+"""The collection a residual-read loop (`pass_rules.ResidualReads`) sows its walk's ends into, once a
+forward, where a caller opens it: `anchor`, the block's input, and `first` and `last`, the first pass's and
+the last estimate's sub-block offsets (`[blocks, B, S, D]`, at least float32), each cut from the gradient, so
+an objective reads the walk its own forward ran, its model's `refined` query evaluating the field at a point
+between them."""
+
 EXIT_PASSES = "exit_passes"
 """The collection a looped decoder under an exit threshold (`Loop.exit_threshold`) writes each token's
 1-based exit pass in, `[B, L]` int32, where a caller opens it: the pass the threshold chose, the one whose

@@ -12,7 +12,7 @@ import jax.numpy as jnp
 import numpy as np
 import pytest
 from model_support import allocated_cache, attending, steps_from
-from reference_error import assert_as_exact, declared_seeds, indexed_recording, recording, widened
+from reference_error import assert_as_exact, declared_seeds, dew_path, indexed_recording, recording, widened
 
 from dew.interop import Pretrained
 from dew.interop.hf_decoders import translate_config
@@ -102,7 +102,7 @@ def test_a_cached_decode_at_given_places_scores_as_its_whole_call():
     whole = jax.jit(lambda variables, ids: model.apply(variables, ids, positions=places))
     held = widened(variables)
     truth = jax.jit(lambda _, ids: wide.apply(held, ids, positions=places))
-    assert_as_exact(jax.jit(stepped), whole, lambda seed: (variables, draw(seed)),
+    assert_as_exact(jax.jit(stepped), dew_path(whole), lambda seed: (variables, draw(seed)),
                     'Inkling 2 at given places', seeds=8, truth_fn=truth)
 
 

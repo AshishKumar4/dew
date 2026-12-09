@@ -7,7 +7,7 @@ import jax.numpy as jnp
 import numpy as np
 import pytest
 from process_support import run_pool
-from reference_error import assert_as_exact
+from reference_error import assert_as_exact, dew_path
 from test_indexer_training import SEQ, VOCAB, deepseek_stack
 
 from dew.data.preferences import pair_windows
@@ -99,7 +99,7 @@ def test_policy_losses_score_through_the_scorers_head_and_report_the_policys_qk_
         return leaves(wide)(*jax.tree.map(wider, drawn))
 
     # The gate runs the truth in float64 on the draw widened.
-    assert_as_exact(leaves(headed), leaves(plain), draw, f"{objective.__name__} head",
+    assert_as_exact(leaves(headed), dew_path(leaves(plain)), draw, f"{objective.__name__} head",
                     seeds=HEAD_SEEDS[objective], truth_fn=truth)
     variables, reference, batch = draw(0)
     assert jax.jit(trained(plain))(variables, reference, batch)[1] is None

@@ -250,7 +250,7 @@ def test_prediction_cache_matches_reference_candidate_steps(source):
     step computes (`uncached_steps`), from its float64 twin's uncached forward (check 1, ledger 3912)."""
     from arm_arithmetic import float64_held
     from model_support import float64_twin
-    from reference_error import assert_as_exact
+    from reference_error import assert_as_exact, dew_path
 
     loaded, _, _ = source
     real = encoded_fields(loaded)["attention_mask"] > 0
@@ -262,6 +262,7 @@ def test_prediction_cache_matches_reference_candidate_steps(source):
         return jnp.asarray(wide.apply(held, hidden, tokens, method=prepared_depths,
                                       input_embeddings=embeddings, **depth_layout(real, positions)))[admitted]
 
-    assert_as_exact(cached_steps(loaded, admitted), uncached_steps(loaded, admitted), depth_draw(loaded),
+    assert_as_exact(cached_steps(loaded, admitted), dew_path(uncached_steps(loaded, admitted)),
+                    depth_draw(loaded),
                     f"{loaded.source.name} cached prediction steps",
                     seeds=MTP_CACHE_SEEDS[loaded.source.name], truth_fn=truth)

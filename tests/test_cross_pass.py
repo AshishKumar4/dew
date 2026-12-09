@@ -28,7 +28,7 @@ from model_support import (
     with_logit_cotangent,
 )
 from recorded_truths import assert_truths_as_recorded
-from reference_error import as_given, assert_as_exact, equations, recording, with_gradients
+from reference_error import as_given, assert_as_exact, dew_path, equations, recording, with_gradients
 
 from dew.nn.attention_residuals import AttentionResiduals
 from dew.nn.backbones.causal_transformer import CausalTransformer
@@ -332,7 +332,7 @@ def test_a_loop_passing_messages_decodes_as_it_prefills():
     def decoded(variables, ids):
         return decode_with(steps, variables, ids[:, :4], ids[:, 4:], prefilled=True)
 
-    assert_as_exact(decoded, prefixes_forward(looped, 4), draw, "decode", seeds=SEEDS["decode"],
+    assert_as_exact(decoded, dew_path(prefixes_forward(looped, 4)), draw, "decode", seeds=SEEDS["decode"],
                     truth_fn=prefixes_forward(looped.clone(dtype=jnp.float64), 4))
 
 
@@ -689,8 +689,9 @@ def test_at_its_gates_draw_a_loop_passing_messages_computes_the_decoder_it_repea
         return {"logits": result["logits"], "gradients": {
             **result["gradients"], "params": _without_merges(result["gradients"]["params"])}}
 
-    assert_as_exact(merged, _unlooped(form, jnp.float32), draw, f"{form} at zero gates, {steps} passes",
-                    seeds=SEEDS["zero gates"], truth_fn=_unlooped(form, jnp.float64))
+    assert_as_exact(merged, dew_path(_unlooped(form, jnp.float32)), draw,
+                    f"{form} at zero gates, {steps} passes", seeds=SEEDS["zero gates"],
+                    truth_fn=_unlooped(form, jnp.float64))
 
 
 @attending("reference")
@@ -769,8 +770,8 @@ def test_a_loaded_decoder_gains_messages_that_leave_it_as_it_was_and_train_fresh
         return jax.jit(lambda _, ids: source.model.clone(dtype=dtype).apply(source.variables, ids))
 
     draw = ids_beside(looped.variables, source.model.vocab_size)
-    assert_as_exact(jax.jit(looped.model.apply), plain(jnp.float32), draw, "a loaded decoder retrofitted",
-                    seeds=SEEDS["retrofitted"], truth_fn=plain(jnp.float64))
+    assert_as_exact(jax.jit(looped.model.apply), dew_path(plain(jnp.float32)), draw,
+                    "a loaded decoder retrofitted", seeds=SEEDS["retrofitted"], truth_fn=plain(jnp.float64))
     with pytest.raises(ValueError):
         looped.export()
 

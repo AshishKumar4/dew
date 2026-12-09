@@ -10,6 +10,7 @@ from flax import linen as nn
 from flax.typing import Dtype, PrecisionLike
 
 from dew.batch import Variables
+from dew.mesh import LayoutRefused
 from dew.nn.activations import silu
 from dew.nn.attention_blocks import BasicTransformerBlock
 from dew.nn.blocks import ResidualBlock, sinusoidal_time
@@ -19,8 +20,10 @@ from dew.nn.flops import MissingFlopsCount, projection_flops
 from dew.nn.norms import GroupNorm
 from dew.nn.precision import at_least_fp32, float32_dot_general
 
+from .decoder_counts import read_flops
 from .decoder_stack import (
     DecoderBank,
+    Loop,
     block_sites,
     blocks_off_stages,
     nested_sites,
@@ -28,6 +31,7 @@ from .decoder_stack import (
     pipelines,
 )
 from .joint import embedding, embedding_flops
+from .looping import read_modules, refined, refuse_unexiting_reads, run_loop
 from .spatial import SpatialCount, SpatialForward, SpatialShape
 
 if TYPE_CHECKING:
@@ -41,7 +45,12 @@ class UNetStage:
 
     With `cross_attention`, the level has a spatial attention block, and
     without it the level has none. `cross_only` drops the self-attention
-    inside that block.
+    inside that block. With `loop`, each spatial attention block of the level
+    (the middle block's too, for the last level) loops its transformers by
+    residual reads (`Loop`, `pass_rules.ResidualReads`): its tokens a stream
+    of fixed shape, its norm, projections, resizes and skips outside the loop,
+    every pass reading the level's text alike and its loop's own time apart
+    from the noise's.
     """
 
     features: int
@@ -49,6 +58,18 @@ class UNetStage:
     depth: int = 1
     cross_attention: bool = True
     cross_only: bool = False
+    loop: Loop | None = None
+
+
+def _transformer(stage: UNetStage, dtype: Dtype, precision: PrecisionLike, approximate_gelu: bool,
+                 index: int) -> BasicTransformerBlock:
+    """A spatial attention block's transformer `layer_<index>`: affine layer norms at 1e-5, no query, key or
+    value bias, and under `stage.cross_only` a first attention that reads the text too, what the SD
+    checkpoints hold."""
+    return BasicTransformerBlock(stage.features, stage.heads, stage.features // stage.heads, dtype, precision,
+                                 qkv_bias=False, first_attention="context" if stage.cross_only else "self",
+                                 norm="layer", norm_epsilon=1e-5, approximate_gelu=approximate_gelu,
+                                 name=f"layer_{index}")
 
 
 class _SpatialAttention(nn.Module):
@@ -71,13 +92,31 @@ class _SpatialAttention(nn.Module):
 
     @nn.nowrap
     def cross_flops(self, lengths, context_lengths, text_features: int) -> float:
-        """Spatial input/output maps and every configured transformer sublayer."""
+        """Spatial input/output maps and every configured transformer sublayer, a loop's later passes
+        rerunning its block's, each with its reads (`decoder_counts.read_flops`)."""
         width = self.stage.features
         first = "context" if self.stage.cross_only else "self"
         heads = self.stage.heads
         block = BasicTransformerBlock(width, heads, width // heads, first_attention=first, parent=None)
-        return (2 * projection_flops(lengths, width, width)
-                + self.stage.depth * block.cross_flops(lengths, context_lengths, text_features))
+        once = block.cross_flops(lengths, context_lengths, text_features)
+        total = 2 * projection_flops(lengths, width, width) + self.stage.depth * once
+        loop = self.stage.loop
+        if loop is not None:
+            total += (loop.steps - 1) * self.refined_flops(lengths, context_lengths, text_features)
+        return total
+
+    @nn.nowrap
+    def refined_flops(self, lengths, context_lengths, text_features: int) -> float:
+        """One later evaluation of its looped transformers (`_LoopedLayers.refined`): its block's
+        transformers' work and their reads' (`decoder_counts.read_flops`)."""
+        loop = self.stage.loop
+        assert loop is not None
+        width, heads = self.stage.features, self.stage.heads
+        first = "context" if self.stage.cross_only else "self"
+        block = BasicTransformerBlock(width, heads, width // heads, first_attention=first, parent=None)
+        first_layer, end = loop.span(self.stage.depth)
+        return ((end - first_layer) * block.cross_flops(lengths, context_lengths, text_features)
+                + read_flops(_LoopedLayers(self.stage, self.dtype, parent=None), lengths, 1))
 
     block_prefixes: ClassVar[tuple[str, ...]] = ("layer_",)
     """The names the transformers are stored under, `{prefix}N`."""
@@ -107,14 +146,7 @@ class _SpatialAttention(nn.Module):
             x = Conv(channels, (1, 1), padding="VALID", dtype=self.dtype,
                      precision=self.precision, name="input")(x).reshape(batch, height * width, channels)
         def layer(index: int) -> BasicTransformerBlock:
-            # Affine layer norms at 1e-5, no query, key or value bias, and under `stage.cross_only`
-            # a first attention that reads the text too: what the SD checkpoints hold.
-            return BasicTransformerBlock(
-                self.stage.features, self.stage.heads, self.stage.features // self.stage.heads, self.dtype,
-                self.precision, qkv_bias=False,
-                first_attention="context" if self.stage.cross_only else "self", norm="layer",
-                norm_epsilon=1e-5, approximate_gelu=self.approximate_gelu,
-                name=f"layer_{index}")
+            return _transformer(self.stage, self.dtype, self.precision, self.approximate_gelu, index)
 
         def run(blocks, x, context):
             for block in blocks:
@@ -123,7 +155,15 @@ class _SpatialAttention(nn.Module):
 
         # The level's transformers are like blocks, which a stage axis that
         # splits them runs as a pipeline; SDXL's levels of two and ten do.
-        if pipelines(self, self.kinds()):
+        if self.stage.loop is not None:
+            if pipelines(self, self.kinds()):
+                raise LayoutRefused("a looped spatial attention block runs its transformers' passes on every "
+                                    "device; train it on a mesh without a stage axis")
+            # Its transformers, and their reads, stored in this block as the unlooped ones are.
+            looped = _LoopedLayers(self.stage, self.dtype, self.precision, self.approximate_gelu)
+            nn.share_scope(self, looped)
+            x = looped(x, context)
+        elif pipelines(self, self.kinds()):
             x = pipelined_blocks(self, self.block_prefixes, self.stage.depth, x, layer, run, rows=context)
         else:
             x = run([layer(index) for index in range(self.stage.depth)], x, context)
@@ -135,6 +175,104 @@ class _SpatialAttention(nn.Module):
             x = Conv(channels, (1, 1), padding="VALID", dtype=self.dtype, precision=self.precision,
                      name="output")(x.reshape(batch, height, width, channels))
         return residual + x
+
+
+class _LoopedLayers(nn.Module):
+    """A spatial attention block's transformers looped by residual reads (`UNetStage.loop`): `layer_<i>` as
+    the unlooped block stores them, and a read at each layer of the loop's block (`looping.read_modules`), run
+    by the loops' one driver (`looping.run_loop`) over the block's tokens, each pass reading the text."""
+
+    stage: UNetStage
+    dtype: Dtype
+    precision: PrecisionLike = None
+    approximate_gelu: bool = True
+
+    @property
+    def loop(self) -> Loop | None:
+        return self.stage.loop
+
+    @property
+    def num_layers(self) -> int:
+        return self.stage.depth
+
+    @property
+    def emb_features(self) -> int:
+        return self.stage.features
+
+    @property
+    def provides(self) -> bool:
+        """Whether a transformer publishes what a later one reads: none does."""
+        return False
+
+    @property
+    def residual_in_fp32(self) -> bool:
+        """Whether its transformers' stream is held in float32 whatever its dtype: theirs is its dtype's."""
+        return False
+
+    @property
+    def drops_masks(self) -> bool:
+        """Whether its transformers draw dropout masks: none does, as diffusers builds them."""
+        return False
+
+    def setup(self):
+        assert self.loop is not None
+        refuse_unexiting_reads(self.loop, "a spatial attention block")
+        self.layers = [_transformer(self.stage, self.dtype, self.precision, self.approximate_gelu, index)
+                       for index in range(self.stage.depth)]
+        self.loop_reads, self.loop_shift = read_modules(self.loop, self.stage.depth, self.stage.features,
+                                                        1e-5, jnp.dtype(self.dtype or jnp.float32))
+
+    def stack(self, x, *, span: tuple[int, int] | None = None, train: bool = False, decode: bool = False,
+              kv_store=None, context=None):
+        """The transformers `span` (every one where None) over the tokens `x`, each reading `context`."""
+        del train, decode, kv_store
+        first, end = span or (0, self.stage.depth)
+        for layer in self.layers[first:end]:
+            x = layer(x, context)
+        return x
+
+    def __call__(self, x, context):
+        return run_loop(self, x, train=False, decode=False, context=context)
+
+    def refined(self, anchor, offsets, tau, context, *, segments=None):
+        """One evaluation of the loop's block by its residual reads by time (`looping.refined`) at the point
+        `offsets` and time `tau` from its input tokens `anchor`, every layer reading `context`."""
+        return refined(self, anchor, offsets, tau, segments=segments, context=context)
+
+
+class _AtSite(nn.Module):
+    """A looped spatial attention block's `refined` query (`_LoopedLayers.refined`) at its path in the U-Net
+    (`steps`, `UNet2DCondition.refined_sites`), one module a step of the path, so its transformers and reads
+    are named and scoped as the forward's are."""
+
+    steps: tuple[str, ...]
+    stage: UNetStage
+    dtype: Dtype
+    precision: PrecisionLike = None
+    approximate_gelu: bool = True
+
+    @nn.compact
+    def __call__(self, anchor, offsets, tau, context, segments=None):
+        name, *rest = self.steps
+        if rest:
+            return _AtSite(tuple(rest), self.stage, self.dtype, self.precision, self.approximate_gelu,
+                           name=name)(anchor, offsets, tau, context, segments)
+        looped = _LoopedLayers(self.stage, self.dtype, self.precision, self.approximate_gelu, name=name)
+        return looped.refined(anchor, offsets, tau, context, segments=segments)
+
+
+class _RefinedCount(SpatialCount):
+    """The U-Net's walk counting one `refined` query at each looped spatial attention block over its
+    level's tokens (`UNet2DCondition.refined_flops`), every other module's work none of it."""
+
+    def __init__(self, context_lengths, text_features: int):
+        super().__init__(context_lengths, text_features)
+        self.queries = 0.0
+
+    def attention(self, module, x: SpatialShape, context) -> SpatialShape:
+        if module.stage.loop is not None:
+            self.queries += module.refined_flops(self.positions(x), self.context_lengths, self.text_features)
+        return x
 
 
 class _Level(nn.Module):
@@ -345,6 +483,59 @@ class UNet2DCondition(nn.Module):
         return self.spatial_walk(x, time, conditioning.context, train=train, operations=SpatialForward())
 
     @nn.nowrap
+    def _middle_stage(self) -> UNetStage:
+        """The middle block's stage: the last level's width, heads, depth and loop, its attention over the
+        image and the text."""
+        last = self.stages[-1]
+        return UNetStage(last.features, last.heads, last.depth, loop=last.loop)
+
+    @nn.nowrap
+    def refined_sites(self) -> dict[str, UNetStage]:
+        """Each spatial attention block whose transformers loop by residual reads (`UNetStage.loop`), by its
+        path in the variables (`down_<i>/attention_<j>`, `middle_attention`, `up_<i>/attention_<j>`), which
+        is the path its walk's ends are sown under (`REFINEMENT`), and its stage."""
+        sites = {}
+        for index, stage in enumerate(self.stages):
+            if stage.cross_attention and stage.loop is not None:
+                sites.update({f"down_{index}/attention_{block}": stage
+                              for block in range(self.blocks_per_level)})
+        if self.middle_attention and self.stages[-1].loop is not None:
+            sites["middle_attention"] = self._middle_stage()
+        for index, stage in enumerate(reversed(self.stages)):
+            if stage.cross_attention and stage.loop is not None:
+                sites.update({f"up_{index}/attention_{block}": stage
+                              for block in range(self.blocks_per_level + 1)})
+        return sites
+
+    @nn.nowrap
+    def refined_flops(self, sample_shape: tuple[int, ...], rows: int, context_lengths=None,
+                      text_features: int | None = None) -> float:
+        """One `refined` query at every looped site (`refined_sites`), each over its level's tokens: what a
+        training objective querying each site once adds to the forward's work (`spatial_flops`)."""
+        if len(sample_shape) != 3 or context_lengths is None or text_features is None:
+            raise MissingFlopsCount("UNet2DCondition needs [height,width,channels] and text geometry")
+        height, width, _ = sample_shape
+        operations = _RefinedCount(context_lengths, text_features)
+        self.spatial_walk(SpatialShape((rows, height, width, self.in_channels)),
+                          SpatialShape((rows, self.time_features)), None, operations=operations)
+        return operations.queries
+
+    def refined(self, anchor, offsets, tau, context, *, site: str, segments=None):
+        """One evaluation of the looped spatial attention block `site` (`refined_sites`) by its residual reads
+        by time (`looping.refined`) at the point `offsets` and time `tau` from its input tokens `anchor`, as
+        its walk's ends are sown under `site`, every transformer reading the text `context`: its sub-blocks'
+        offsets in at least float32. The noise time takes no part; the loop's time is its reads'."""
+        sites = self.refined_sites()
+        if site not in sites:
+            raise ValueError(f"{site!r} is no looped spatial attention block of this U-Net; its looped ones "
+                             f"are {sorted(sites)}")
+        # At the site's own path over the model's every variable, so each of its modules is the forward's,
+        # by path (an adapter's factors, a quantization's scales, an interception's dispatch alike).
+        at_site = _AtSite(tuple(site.split("/")), sites[site], self.dtype, self.precision,
+                          self.approximate_gelu, parent=None)
+        return at_site.apply(dict(self.variables), anchor, offsets, tau, context, segments)
+
+    @nn.nowrap
     def spatial_walk(self, x, time, context, *, train=False, operations):
         first = self.stages[0].features
         x = operations.project(self._convolution(first, name="input"), x)
@@ -358,8 +549,7 @@ class UNet2DCondition(nn.Module):
                 name=f"down_{index}"), x, time, context, train=train)
             skips.extend(outputs)
         if self.middle_attention:
-            last = self.stages[-1]
-            stage = UNetStage(last.features, last.heads, last.depth)
+            stage = self._middle_stage()
             x = operations.residual(ResidualBlock(
                 stage.features,
                 norm_groups=self.norm_groups,

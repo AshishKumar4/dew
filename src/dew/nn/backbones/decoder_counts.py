@@ -14,6 +14,7 @@ from ..flops import MissingFlopsCount, counted_flops, parameter_flops, projectio
 from ..gemma3n import AltUpLayer
 from ..hyper_connections import stream_head
 from ..norms import NormSite
+from ..pass_rules import ResidualReads
 from .decoder_block import gate_flops
 from .layer_names import group_layers, layer_index
 
@@ -29,14 +30,41 @@ def model_flops(decoder: CausalTransformer, lengths) -> float:
     """Real-row hidden-state work, summing the same block factories as setup."""
     return (_layer_flops(decoder, lengths, counted_flops)
             + _root_flops(decoder, lengths, DepthAttention.depth_flops)
-            + _message_flops(decoder, lengths, trained=False))
+            + _message_flops(decoder, lengths, trained=False) + _walked_reads(decoder, lengths))
 
 
 def trained_flops(decoder: CausalTransformer, lengths) -> float:
     """Learned matrices' work, apart from attention's and a state's that no parameter does."""
     return (_layer_flops(decoder, lengths, parameter_flops)
             + _root_flops(decoder, lengths, DepthAttention.depth_parameter_flops)
-            + _message_flops(decoder, lengths, trained=True))
+            + _message_flops(decoder, lengths, trained=True) + _walked_reads(decoder, lengths))
+
+
+def read_flops(model, lengths, evaluations: int, features: int | None = None) -> float:
+    """`evaluations` later evaluations' residual reads (`pass_rules.ResidualReads`) of a looped `model` (a
+    decoder, a DiT, a U-Net's middle stage): each layer's scores of its sources against its query, a
+    `features`-wide product a source (the model's `emb_features` where None), as a depth read's are counted
+    (`DepthAttention.depth_parameter_flops`); their weighted sums are elementwise. Zero for any other loop."""
+    loop = model.loop
+    if loop is None or not isinstance(loop.rule, ResidualReads) or evaluations < 1:
+        return 0.0
+    span, width = loop.span(model.num_layers), model.emb_features if features is None else features
+    return evaluations * sum(projection_flops(lengths, width, loop.rule.sources(span, layer))
+                             for layer in range(*span))
+
+
+def refined_flops(decoder: CausalTransformer, lengths) -> float:
+    """One later evaluation of a residual-read loop's block (`CausalTransformer.refined`): its layers' work
+    and their reads', the prelude and the coda none of it."""
+    assert decoder.loop is not None
+    first, end = decoder.loop.span(decoder.num_layers)
+    return sum(layer_counts(decoder.clone(loop=None), lengths, counted_flops)[first:end]) + read_flops(
+        decoder, lengths, 1)
+
+
+def _walked_reads(decoder: CausalTransformer, lengths) -> float:
+    """A residual-read loop's later evaluations' reads in its walk, every evaluation past the first pass."""
+    return 0.0 if decoder.loop is None else read_flops(decoder, lengths, decoder.loop.steps - 1)
 
 
 def _message_flops(decoder: CausalTransformer, lengths, *, trained: bool) -> float:

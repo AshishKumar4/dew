@@ -74,6 +74,7 @@ from ..kv_cache import CacheSpec, KVCache, put_opened
 from ..mixers import AttentionMixer, MixerBase, MixerContext
 from ..ngpt import NGPT
 from ..norms import NormSite
+from ..pass_rules import PassRule
 from ..precision import at_least_fp32, float32_dot_general, l2norm
 from ..progress import Progress
 from ..protocols import (
@@ -118,7 +119,15 @@ from .decoder_stack import DecoderBank, Loop, StackView, StageSplit, banked_coll
 from .embeddings import prepared_embeddings
 from .layer_names import group_layers, layer_index, stacked_by_stage, stage_count
 from .layer_plan import LayerKind, LayerSpec, ResolvedKind, layer_streams, scan_groups
-from .looping import gathered_reads, gathered_span, loop_gathers, run_loop
+from .looping import (
+    gathered_reads,
+    gathered_span,
+    loop_gathers,
+    read_modules,
+    refined,
+    residual_reads,
+    run_loop,
+)
 
 _INTERMEDIATES = "intermediates"
 """The collection flax's `capture_intermediates` fills."""
@@ -884,10 +893,17 @@ class CausalTransformer(LinearProducts):
                                          (*rows, self.emb_features), jnp.float32)
             # A rule's own parameters beside θ, rowed as θ is (`Loop.rule`), each drawn where the rule's pass
             # input is the θ-method's; placed as any parameter is, by its size (`Layout.min_shard`).
-            declared = {} if self.loop.rule is None else self.loop.rule.parameters(self.emb_features)
+            declared = {} if not isinstance(self.loop.rule, PassRule) else self.loop.rule.parameters(
+                self.emb_features)
             self.loop_rule = {name: self.param(f'loop_rule_{name}', held.init, (*rows, *held.shape),
                                                jnp.float32)
                               for name, held in declared.items()}
+        if residual_reads(self.loop) is not None:
+            # A read at each layer of the block (`ResidualReads`), drawn at zero (`looping.read_modules`).
+            computed = jnp.dtype(self.dtype or jnp.float32)
+            self.loop_reads, self.loop_shift = read_modules(
+                self.loop, self.num_layers, self.emb_features, self.norm_eps,
+                at_least_fp32(computed) if self.residual_in_fp32 else computed)
         if self.loop is not None and self.loop.exit_gate:
             # Drawn at zero, every pass's hazard a half, where a loaded decoder gains the gate
             # (`Pretrained.with_model`); Ouro's release stores its own.
@@ -1425,6 +1441,33 @@ class CausalTransformer(LinearProducts):
           (a decision's confidence exit, `DecisionModel.row_stop`); `looped`
           is handed it as its `stop` where given.
         """
+        x, ple, attention_metadata = self._prepared(
+            tokens, train, decode, input_embeddings=input_embeddings, image_groups=image_groups,
+            block_groups=block_groups, rotary_positions=rotary_positions,
+            attention_pairwise_mask=attention_pairwise_mask, attention_key_positions=attention_key_positions,
+            attention_key_runs=attention_key_runs, attention_key_valid=attention_key_valid,
+            routed_experts=routed_experts, routed=routed, media_mask=media_mask, admitted=admitted,
+            coordinates=coordinates, conditioning=conditioning, whole_blocks=whole_blocks, progress=progress)
+        residual = self.looped(
+            self._expand(x),
+            train=train,
+            decode=decode,
+            per_layer_input=ple,
+            attention_metadata=attention_metadata,
+            passes=loop_passes,
+            # A `looped` override that drives its own passes takes a stop only where a call gives one.
+            **({} if loop_stop is None else {"stop": loop_stop}),
+        )
+        return self._exited(residual)
+
+    def _prepared(self, tokens, train: bool, decode: bool, *, input_embeddings=None, image_groups=None,
+                  block_groups=None, rotary_positions=None, attention_pairwise_mask=None,
+                  attention_key_positions=None, attention_key_runs=None, attention_key_valid=None,
+                  routed_experts=None, routed=None, media_mask=None, admitted=None,
+                  coordinates: Coordinates | None = None, conditioning: Mapping[str, jax.Array] | None = None,
+                  whole_blocks: bool = False, progress: Progress | None = None):
+        """What the stack reads of a call (`hidden_and_mtp_inputs`, `refined`): its input `x`, the layers' own
+        inputs and the attention's metadata, each built from the call's inputs as the forward builds them."""
         if decode and coordinates is not None and coordinates.max_segments > 1:
             # A cache keeps a packed row's real tokens alone (`real_slots`): its padding writes no key and
             # moves no recurrent state, its documents' starts counted over its real tokens.
@@ -1438,18 +1481,7 @@ class CausalTransformer(LinearProducts):
         # lookup nor the head is computed whole on the shards of an axis that
         # splits the rows or the positions.
         x = self._entered(tokens, train, decode, input_embeddings, attention_metadata)
-        ple = self._layer_inputs(tokens, x, routed_experts, routed)
-        residual = self.looped(
-            self._expand(x),
-            train=train,
-            decode=decode,
-            per_layer_input=ple,
-            attention_metadata=attention_metadata,
-            passes=loop_passes,
-            # A `looped` override that drives its own passes takes a stop only where a call gives one.
-            **({} if loop_stop is None else {"stop": loop_stop}),
-        )
-        return self._exited(residual)
+        return x, self._layer_inputs(tokens, x, routed_experts, routed), attention_metadata
 
     def _entered(self, tokens, train: bool, decode: bool, input_embeddings,
                  attention_metadata) -> jax.Array:
@@ -1516,6 +1548,31 @@ class CausalTransformer(LinearProducts):
         training step's each traced on its own, which stacks no pass's residuals. A subclass whose passes
         move its state by a rule of its own overrides it with `Loop.drive`, handing on the call's `stop`."""
         return run_loop(self, x, **stack)
+
+    def refined(self, anchor, offsets, tau, tokens, *, train: bool = False, positions=None, segment_ids=None,
+                attention_mask=None, right_padded: bool = False, coordinates: Coordinates | None = None,
+                **call):
+        """One evaluation of the loop's block by its residual reads by time (`looping.refined`), at the point
+        `offsets` (`[blocks, B, S, D]`) and time `tau` from its input `anchor`, as the walk's `REFINEMENT`
+        sows them, over the call `tokens` and its own inputs, exactly those the forward took (its layout,
+        conditioning, progress, ...), so its attention reads each document as the forward's did
+        (`_prepared`): its sub-blocks' offsets in at least float32, the field a training objective regresses
+        (one core query, `refined_flops`). `tau` a scalar, one a row `[B]`, or one a packed example
+        `[B, slots]` read at each token's document (its slot the call's `Coordinates.segments`); a call's
+        own streams (`rngs`) its dropout's."""
+        coordinates = token_coordinates(tokens.shape[:2], coordinates, segments=segment_ids,
+                                        valid=attention_mask, positions=positions, right_padded=right_padded)
+        _, ple, attention_metadata = self._prepared(tokens, train, decode=False, coordinates=coordinates,
+                                                    **call)
+        segments = None if coordinates is None else coordinates.segments
+        return refined(self, anchor, offsets, tau, segments=segments, train=train,
+                       attention_metadata=attention_metadata, per_layer_input=ple)
+
+    @nn.nowrap
+    def refined_flops(self, lengths) -> float:
+        """One `refined` query's work: the block's layers' and their reads'
+        (`decoder_counts.refined_flops`)."""
+        return decoder_counts.refined_flops(self, lengths)
 
     def exit_states(self, x):
         """The stack's one residual `x` as it leaves for the head and the exit gate: through the final norm
@@ -1594,10 +1651,13 @@ class CausalTransformer(LinearProducts):
         if self.loop is None:
             return ((0, self.num_layers),)
         spans, following = [], 0
+        reads = residual_reads(self.loop)
         for first, end in self.loop.schedule(self.num_layers):
-            spans += [*(((following, first),) if following < first else ()),
-                      *(self.loop.messages.blocks(first, end) if self.loop.messages is not None
-                        else ((first, end),) if end > first else ())]
+            # A residual-read loop's later evaluations run its block a layer at a time (`looping._evaluated`).
+            block = (self.loop.messages.blocks(first, end) if self.loop.messages is not None
+                     else tuple((layer, layer + 1) for layer in range(first, end)) if reads is not None
+                     else ((first, end),) if end > first else ())
+            spans += [*(((following, first),) if following < first else ()), *block]
             following = end
         return (*spans, *(((following, self.num_layers),) if following < self.num_layers else ()))
 
@@ -1709,6 +1769,12 @@ class CausalTransformer(LinearProducts):
         after the run its stages repeat run on every stage."""
         types = self.per_layer_types
         return split_stages(self.layer_specs(types, self.layer_kinds(types), self.layer_mixer), stages)
+
+    @property
+    def drops_masks(self) -> bool:
+        """Whether its layers draw dropout masks in a training step (a loop's passes then keep one scan,
+        `looping._Passes.fixed`)."""
+        return bool(self.dropout_rate or self.attention_dropout_rate)
 
     @property
     def provides(self) -> bool:

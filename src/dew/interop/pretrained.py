@@ -445,10 +445,8 @@ class Pretrained(decoders.ReleaseRecord):
             if isinstance(stated, Unwritable):
                 # No family's layout writes it (a wrapper's or a decoder's alike): the run's own model,
                 # in Dew's layout, which a run starts from and whose export states the layout's reason.
-                bundle = PretrainedDecoder(laid, variables, None, {}, None, model_config.fields,
-                                           dict(decoders.GENERATION_DEFAULTS) if generation is None
-                                           else generation,
-                                           export_adapter=_unwritten(stated), tokenizer=tokenizer)
+                bundle = PretrainedDecoder.native(laid, variables, stated, model_config=model_config.fields,
+                                                  tokenizer=tokenizer, generation_config=generation)
             else:
                 # Resolved once: the bundle is written in the layout just found.
                 bundle = PretrainedDecoder.carrying(laid, variables, tokenizer=tokenizer,
@@ -985,16 +983,45 @@ class PretrainedDecoder(Pretrained):
         (`CrossAttending`) or runs a loop no layout holds (`unwritten_loop`) extends its source with what no
         family writes, so it is laid out as the model without it (`from_model`) and carries the model, a run
         starting from it reading it, its loop's parameters among them, and its export refusing it
-        (`Pretrained.export`); any other model is `from_model`'s. `layout`, the laid-out model's where the
-        caller has resolved it already."""
+        (`Pretrained.export`); a model no family's layout holds even so (a subclass of a decoder's class) is
+        held whole in Dew's own layout (`native`), as a run's own release is; any other model is
+        `from_model`'s. `layout`, the laid-out model's where the caller has resolved it already."""
+        from dew.interop.layouts import source_layout
         from dew.nn.protocols import CrossAttending, Looping
 
         crossing = isinstance(model, CrossAttending) and model.cross_attention is not None
         laid: nn.Module = model.with_cross_attention(None) if crossing else model
         looping = layout is None and isinstance(laid, Looping) and unwritten_loop(laid) is not None
-        bundle = cls.from_model(laid.with_loop(None) if looping else laid, variables, tokenizer=tokenizer,
-                                generation_config=generation_config, layout=layout)
+        laid = laid.with_loop(None) if looping else laid
+        resolved = source_layout(laid) if layout is None else layout
+        if isinstance(resolved, Unwritable):
+            return cls.native(model, variables, resolved, tokenizer=tokenizer,
+                              generation_config=generation_config)
+        bundle = cls.from_model(laid, variables, tokenizer=tokenizer, generation_config=generation_config,
+                                layout=resolved)
         return replace(bundle, model=model) if crossing or looping else bundle
+
+    @classmethod
+    def native(cls, model: nn.Module, variables: Variables, layout: Unwritable, *,
+               model_config: Mapping[str, object] | None = None,
+               tokenizer: str | decoders.ExportTokenizer | None = None,
+               generation_config: Mapping[str, object] | None = None) -> PretrainedDecoder:
+        """The bundle of `model` in Dew's own layout, which no family's layout writes (`layout`, saying why):
+        the bundle a run starts from, its export refused stating the layout's reason (`_unwritten`), as a
+        bundle built to be written refuses at once (`from_model`). `model_config`, the model's fields as its
+        run records them, else as `model` states them (`ModelConfig.from_model`). A wrapper, or a decoder as
+        its record witnesses it (`from_record`: a subclass of either is one too, kept as it is); any other
+        model is refused."""
+        try:
+            held = (from_record(MultimodalTransformer, model) if isinstance(model, MediaWrapper)
+                    else from_record(CausalTransformer, model))
+        except ValueError as refused:
+            raise decoder_parts.ExportRefused(
+                f"{type(model).__name__} has no Hugging Face layout Dew writes: {layout.reason}") from refused
+        return cls(held, variables, None, {}, None,
+                   ModelConfig.from_model(model).fields if model_config is None else model_config,
+                   dict(decoders.GENERATION_DEFAULTS) if generation_config is None else generation_config,
+                   export_adapter=_unwritten(layout), tokenizer=tokenizer)
 
     @classmethod
     def _of_layout(cls, model: nn.Module, variables: Variables, layout: SourceLayout,
