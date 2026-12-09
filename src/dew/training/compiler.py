@@ -256,7 +256,7 @@ class Building:
         try:
             outcome, refused = agreed_count("a fresh step's narrow copies", built, lambda held: held is None)
             if refused or outcome is None:
-                return Room(False, None)
+                return Room(fit=False, headroom=None)
             copies, charge, payload = outcome
             # Their bytes, which the allocators now hold: no longer beside the step, nor among the bytes its
             # arguments build in place.
@@ -268,6 +268,27 @@ class Building:
         finally:
             if not made or self.trials.state.compute is not made[-1]:
                 released(made)
+
+
+def placed_plan(compiled: Compiled, planned: Planned, probes: Sequence[Mapping[str, object]], own: int,
+                room: Room, charged: tuple[int, int], mesh: Mesh) -> Compiled:
+    """`compiled`, planned while the state was built (`planned_unplaced`) and judged once it is placed
+    (`Building.fits`, `room`): the search's probes, its own read at the headroom the placed devices hold
+    (what a step's need is read from), its commit apart's beside it (row 15740), with the bytes that
+    judgement placed beside the step, not the unplaced search's charge of a state the devices held none of
+    (row 8962: a headroom and a charge of two judgements in one record); and the placed judgement whole
+    (`placed`): those headrooms with its copies built, and the bytes it held beside the step that the
+    allocators did not."""
+    held_out, built = charged
+    stats = compiled_memory(planned.judged)
+    # Its admitted terms the placed judgement's too (`memory.admission`), beside them as it placed.
+    admitted = None if stats is None else list(admission(stats, held_out, built))
+    placed = {"headroom": room.headroom, **({} if room.commit is None else {"commit": room.commit})}
+    probes = [*probes[:own], {**probes[own], **placed, "beside": None if admitted is None else admitted[1],
+                              "admitted": admitted}, *probes[own + 1:]]
+    memory = memory_record(planned.executable, local_devices(mesh), held_out, fits=True)
+    plan = {**record(compiled.plan, "plan"), "probes": probes, "placed": {**placed, "held": held_out}}
+    return dataclasses.replace(compiled, plan=plan, memory=memory)
 
 
 class Plan(NamedTuple):
@@ -1017,7 +1038,8 @@ class StepCompiler[L, E]:
                         and trials is not None and trials.owned and trials.state.compute is None)
         judging = Building(stepping, trials) if planned_here and trials is not None else None
         held = None if judging is None else held
-        room = Room(False, None) if judging is None or held is None else judging.fits(held.planned)
+        room = (Room(fit=False, headroom=None) if judging is None or held is None
+                else judging.fits(held.planned))
         # The step's headroom placed against the search's unplaced reading of the step, never of its commit.
         fit, headroom = room.fit, room.headroom
         probes, own = ([], 0) if held is None else held.probes()
@@ -1047,28 +1069,9 @@ class StepCompiler[L, E]:
         if judging is not None and held is not None and fit:
             # Planned and compiled while the state was built (`planned_unplaced`), and judged now the state is
             # placed: its plan, kept and its rung recorded, its record holding what the devices read.
-            planned, compiled = held.planned, held.compiled
+            planned = held.planned
             held.keep()
-            plan = record(compiled.plan, "plan")
-            # The search's probes, its own read at the headroom the placed devices hold (what a step's need is
-            # read from) with the bytes that judgement placed beside the step, not the unplaced search's
-            # charge of a state the devices held none of (row 8962: a headroom and a charge of two
-            # judgements in one record); and the placed judgement whole (`placed`): that headroom with its
-            # copies built, and the bytes it held beside the step that the allocators did not.
-            held_out, built = judging.charged
-            stats = compiled_memory(planned.judged)
-            # Its admitted terms the placed judgement's too (`memory.admission`), beside them as it placed.
-            admitted = None if stats is None else list(admission(stats, held_out, built))
-            beside = None if admitted is None else admitted[1]
-            # Its commit apart's headroom placed beside it, rewritten with it (row 15740).
-            committed = {} if room.commit is None else {"commit": room.commit}
-            probes = [*probes[:own], {**probes[own], "headroom": headroom, **committed, "beside": beside,
-                                      "admitted": admitted}, *probes[own + 1:]]
-            memory = memory_record(planned.executable, local_devices(mesh), held_out, fits=True)
-            compiled = dataclasses.replace(
-                compiled, plan={**plan, "probes": probes,
-                                "placed": {"headroom": headroom, **committed, "held": held_out}},
-                memory=memory)
+            compiled = placed_plan(held.compiled, planned, probes, own, room, judging.charged, mesh)
         else:
             # Where the devices, the state placed, hold no block for it, the plan's search runs here, on them.
             planned, compiled, keep = self._plan(stepping, state, batch, trials)
