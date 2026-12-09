@@ -691,9 +691,13 @@ def _plain_launches(walk: _InferenceWalk, q: jax.Array, form: algebra.Forward, a
     planned = (walk.products if (walk.products is not None and walk.family.places_on_role
                                  and form.natural == spec.natural)
                else (None,) * len(blocks))
-    status_ref = (jax.new_ref(jnp.zeros(
+    # Anchor the in-place status buffer to the launch's operands (`launches.filled`) so a nested trace
+    # (`derivatives.marked` under `lax.scan`) creates and freezes its ref inside that trace and HloCSE never
+    # shares one buffer across launches.
+    status_ref = (jax.new_ref(launches.filled(
         (q.shape[0] // parts, 3 if stated and len(blocks) == 1 else 1, q.shape[2], q.shape[1] * splits),
-        jnp.float32)) if into is not None and flags is None and form.reaches else None)
+        jnp.float32, q, k, v, *(() if active is None else (active,))))
+        if into is not None and flags is None and form.reaches else None)
     launched = [mosaic_launch._launch(q, k, v if into is not None and first is not None else values, at_spans,
                         held._replace(output=()) if split else held,
                         spec=form, hooks=dataclasses.replace(hooks, output=NO_HOOK) if split else hooks,
