@@ -34,6 +34,22 @@ def reward_service():
     return reward, callback_rewards, callback_captions
 
 
+class Capture:
+    """The run's tracker: its scalars, and the rows of the previews it was handed."""
+
+    def __init__(self):
+        self.scalars = {}
+        self.preview_rows = 0
+
+    def log(self, scalars, step):
+        self.scalars.update(scalars)
+
+    def artifact(self, artifact, step):
+        if isinstance(artifact, RECORD_TYPES):
+            return
+        self.preview_rows += artifact.images.shape[0]
+
+
 def main() -> None:
     rank, processes = int(sys.argv[1]), int(sys.argv[2])
     coordinator, output = sys.argv[3], Path(sys.argv[4])
@@ -46,7 +62,7 @@ def main() -> None:
     from dew.collective import collective_host
     from dew.data.dataset import Loader
     from dew.diffusion import FlowMatchingScheduler, FlowMatchPredictionTransform, Process
-    from dew.distributed.batches import shard_batch, split_fields, with_host
+    from dew.distributed.batches import shard_batch
     from dew.inputs import CharTable, Condition, Field, InputSpec
     from dew.nn.backbones.dit import SimpleDiT
     from dew.objectives.rl import FlowGRPOObjective, FlowRollout
@@ -78,21 +94,20 @@ def main() -> None:
         def finalize(self, values):
             return values[0] / values[1]
 
-    class Capture:
-        def __init__(self):
-            self.scalars = {}
-            self.preview_rows = 0
+    collected = []
 
-        def log(self, scalars, step):
-            self.scalars.update(scalars)
+    class Collected(FlowRollout):
+        """The run's own rollout, each collection it makes kept for the checks after the run: a collection of
+        the test's own beside it compiled the generation a second time, the run's under its own trace context
+        and options (`Objective.program`), on every one of the test's three cold processes."""
 
-        def artifact(self, artifact, step):
-            if isinstance(artifact, RECORD_TYPES):
-                return
-            self.preview_rows += artifact.images.shape[0]
+        def __call__(self, state, batch, key, *, objective):
+            made = super().__call__(state, batch, key, objective=objective)
+            collected.append(made)
+            return made
 
     tracker, metric = Capture(), PixelMean()
-    rollout = FlowRollout(objective, reward, groups=3, steps=3)
+    rollout = Collected(objective, reward, groups=3, steps=3)
     trainer = Trainer(objective, optax.sgd(1e-3), key=jax.random.key(70),
                       advanced=TrainerAdvanced(rollout=rollout), mesh=MeshSpec(), tracker=tracker)
     captions = ["red", "blue", "green", "gold"]
@@ -108,13 +123,6 @@ def main() -> None:
             rollout(initial, local, jax.random.key(71), objective=objective)
         except ValueError as error:
             refusal = type(error).__name__
-    device, host = split_fields(local)
-    rolled = rollout(initial, with_host(shard_batch(trainer.device_mesh, device), host), jax.random.key(71),
-                     objective=rollout.objective)
-    reassembled = shard_batch(trainer.device_mesh, rolled)
-    scores = objective.log_probs(initial.variables, reassembled)
-    compared = collective_host((scores, reassembled["old_log_probs"], reassembled["rewards"],
-                                reassembled["advantages"]), phase="flow test likelihoods")
     data = Loader(
         train=lambda partition: itertools.repeat(local),
         val=lambda partition: iter((local,)),
@@ -122,11 +130,22 @@ def main() -> None:
         batch=4,
     )
     final = trainer.fit(data, steps=1, log_every=1, eval_every=1, metrics=(metric,), preview=True)
-    change = float(optax.tree.norm(jax.tree.map(
-        lambda a, b: a - b, final.variables["params"], initial.variables["params"])))
+    # The run's one collection, drawn by the policy it started from: its rows, reassembled, rescored by that
+    # policy beside the densities and the rewards the rollout recorded.
+    [rolled] = collected
+    reassembled = shard_batch(trainer.device_mesh, rolled)
+    scores = objective.log_probs(initial.variables, reassembled)
+    compared = collective_host((scores, reassembled["old_log_probs"], reassembled["rewards"],
+                                reassembled["advantages"]), phase="flow test likelihoods")
     frozen = all(np.array_equal(np.asarray(a), np.asarray(b))
                  for a, b in zip(jax.tree.leaves(final.ema), jax.tree.leaves(initial.ema), strict=True))
-    params = collective_host(final.variables["params"], phase="flow test parameters")
+    # The update's size on the host, from both trees gathered once: a norm of device arrays compiled an
+    # operation a leaf.
+    params, started = collective_host((final.variables["params"], initial.variables["params"]),
+                                      phase="flow test parameters")
+    moved = [np.asarray(after, np.float64) - np.asarray(before, np.float64)
+             for after, before in zip(jax.tree.leaves(params), jax.tree.leaves(started), strict=True)]
+    change = float(np.sqrt(sum(np.sum(np.square(step)) for step in moved)))
     np.savez(output.with_suffix(".npz"), **{
         jax.tree_util.keystr(path): np.asarray(value)
         for path, value in jax.tree_util.tree_flatten_with_path(params)[0]})

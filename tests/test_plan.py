@@ -1549,21 +1549,32 @@ SCALE = 2
 """A module setting the wrapped function below reads."""
 
 
-class Refused(jax.errors.JaxRuntimeError):
-    """An XLA refusal with its status code, as a GPU's compiler raises it."""
-    def __init__(self, code: str, message: str):
-        super().__init__(f"{code}: {message}")
-        self.code = code
-
-    @property
-    def error_code_string(self):
-        return self.code
-
-
 def autotuned(*failures: str) -> str:
     """A GPU GEMM autotuner's NOT_FOUND message listing `failures`, as XLA's `PickBestConfig` writes it."""
     return ("All configs failed during profiling or were excluded from selection.\n"
             f"Failures ({len(failures)}):\n" + "\n".join(failures))
+
+
+OUT_OF_MEMORY = "EXECUTION FAILED: RESOURCE_EXHAUSTED: Out of memory while trying to allocate 7.83GiB."
+"""A GPU GEMM autotuner's config that ran out of device memory, as XLA's `ConfigRunner` lists it."""
+
+
+@pytest.mark.parametrize("code, message, refused", [
+    ("RESOURCE_EXHAUSTED", "Out of memory while trying to allocate 7.83GiB.", True),
+    ("NOT_FOUND", autotuned(OUT_OF_MEMORY, OUT_OF_MEMORY), True),
+    # Protobuf's ceiling on the executable's proto, which a compile's audit reached (row 16010).
+    ("RESOURCE_EXHAUSTED", "Failed to serialize message: GpuExecutableProto is 2.28GiB, past 2GiB", False),
+    ("NOT_FOUND", autotuned(OUT_OF_MEMORY, "COMPILATION FAILED: INTERNAL: ptxas exited non-zero"), False),
+], ids=["out of memory", "every autotuned config out of memory", "too large to serialize",
+        "an autotuned config that failed to compile"])
+def test_a_compile_refused_for_device_memory_is_a_miss_and_any_other_failure_is_not(code, message, refused):
+    """A fit candidate's compile XLA refuses for device memory (RESOURCE_EXHAUSTED, or a GPU GEMM autotuner
+    whose every config ran out of it) is a miss, which the search keeps and goes on from
+    (`compiled_if_it_fits`); any other failure is raised, a program too large to serialize among them, which
+    holds no less memory at a rung that holds less (row 16010: it sent a search down the remat ladder)."""
+    from dew.training.memory import refused_for_memory
+
+    assert refused_for_memory(code, message) is refused
 
 
 @pytest.mark.parametrize("width, between", [

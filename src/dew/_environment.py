@@ -24,6 +24,7 @@ VARIABLES = frozenset({
     "DEW_WIDE_CPU_ARITHMETIC",  # dew.nn.precision.WIDE_CPU_ARITHMETIC
     "DEW_WINDOW",  # dew.telemetry.benchmark's window
     "DEW_LINEAGE",  # dew._lineage.FILE
+    "DEW_AGREEMENT_WARN_SECONDS",  # dew._coordination.watched_seconds
 })
 """Dew's own environment variables, each beside the reader it serves."""
 

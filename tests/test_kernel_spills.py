@@ -673,30 +673,31 @@ def _drawn_objective(kind: str):
     return objective, student, objective.model_variables
 
 
-@pytest.mark.parametrize("kind", ["lm", "decision", "ppo", "distillation"])
 @attending("template")
-def test_an_objectives_draw_of_its_variables_selects_no_kernel(kind):
-    """An objective's draw of its variables (`Objective.initializer`, its `init` within `drawing`) runs
-    forwards over one-row batches no step runs, for the variables its modules make, none of their values
-    drawn: within it every selector takes its op's generic program and reports no route
-    (`generation.drawing`), so no launch is derived, traced or certified at the draw's shapes (row 11803),
-    the parts a decision model's tree lacks among them (row 12029), and an objective's own `init` whole, a
-    PPO critic's and a distillation's feature probe, and the draw its parameters'
-    axes read (`Objective.parameter_axes`, row 12090), where its decoder's forward over the drawn variables
-    selects and reports its kernels (row 12093)."""
+def test_an_objectives_draw_of_its_variables_selects_no_kernel():
+    """An objective's draw of its variables (`Objective.initializer`, its `init` within `drawing`), an LM's, a
+    decision model's, PPO's and a distillation's in turn, runs forwards over one-row batches no step runs, for
+    the variables its modules make, none of their values drawn: within it every selector takes its op's
+    generic program and reports no route (`generation.drawing`), so no launch is derived, traced or certified
+    at the draw's shapes (row 11803), the parts a decision model's tree lacks among them (row 12029), and an
+    objective's own `init` whole, a PPO critic's and a distillation's feature probe, and the draw its
+    parameters' axes read (`Objective.parameter_axes`, row 12090), where its decoder's forward over the drawn
+    variables selects and reports its kernels (row 12093). The four in one test, their decoders alike, so
+    their kernels' choices are made once."""
     from dew.nn.kernels.generation import routes
 
-    objective, model, decoders = _drawn_objective(kind)
-    with routes() as drawn_routes:
-        # Its key drawn within the trace too: shapes alone, nothing computed (row 12065).
-        drawn = jax.eval_shape(lambda: objective.initializer(jax.random.key(0)))
-    with routes() as axes_routes:
-        axes = objective.parameter_axes
-    with routes() as applied_routes:
-        jax.eval_shape(model.apply, decoders(drawn), jax.ShapeDtypeStruct((2, 32), jnp.int32))
-    assert not drawn_routes, drawn_routes
-    assert axes and not axes_routes, axes_routes
-    assert applied_routes, "the decoder selects no kernel, so its draw's selecting none says nothing"
+    for kind in ("lm", "decision", "ppo", "distillation"):
+        objective, model, decoders = _drawn_objective(kind)
+        with routes() as drawn_routes:
+            # Its key drawn within the trace too: shapes alone, nothing computed (row 12065).
+            drawn = jax.eval_shape(lambda objective=objective: objective.initializer(jax.random.key(0)))
+        with routes() as axes_routes:
+            axes = objective.parameter_axes
+        with routes() as applied_routes:
+            jax.eval_shape(model.apply, decoders(drawn), jax.ShapeDtypeStruct((2, 32), jnp.int32))
+        assert not drawn_routes, (kind, drawn_routes)
+        assert axes and not axes_routes, (kind, axes_routes)
+        assert applied_routes, f"{kind}'s decoder selects no kernel, so its draw selecting none says nothing"
 
 
 @attending("template")
@@ -759,33 +760,62 @@ def test_a_programs_spilling_triton_launch_is_recorded_with_no_mosaic_kernel_bes
     its launch's spill (a row softmax of a 64 x 512 block at one warp, 1024 values a thread) is read from its
     binary and recorded as any template launch's is (`report.misses`), whatever kernels share its program
     (row 3960: the compile read binaries only beside a Mosaic kernel)."""
+    def softmax(x_ref, o_ref):
+        x = x_ref[...]
+        exponentials = jnp.exp(x - jnp.max(x, axis=1, keepdims=True))
+        o_ref[...] = exponentials / jnp.sum(exponentials, axis=1, keepdims=True)
+
+    lowered, devices = _triton_launch(softmax, (64, 512), "dew_softmax__l0123456789", warps=1)
+    with (report.refusals(), generation.assumed("sm90"),
+          jax.sharding.use_abstract_mesh(generation.gpu_mesh(devices, "sm90"))):
+        report.compiled(lowered(), relower=lowered)
+        missed = [(miss.kernel, miss.spilled > 0) for miss in report.misses()]
+    assert missed == [("dew_softmax", True)]
+
+
+@COMPILE_ONLY
+def test_a_compiled_program_whose_binaries_cannot_be_read_is_uninspected():
+    """A program XLA compiled whose kernels' binaries its compile cannot read (XLA refusing to serialize an
+    executable past protobuf's 2 GiB, as a large program's did) raises `report.Uninspected`, the reading's
+    error its cause, no miss recorded: neither a program found spilling nothing nor a refusal of its compile,
+    which a caller weighing whether a program fits reads alone (`training.memory.refused_for_memory`)."""
+    def doubled(x_ref, o_ref):
+        o_ref[...] = x_ref[...] * 2
+
+    lower, devices = _triton_launch(doubled, (64, 128), "dew_doubled__l0123456789", warps=4)
+    refusal = jax.errors.JaxRuntimeError(
+        "RESOURCE_EXHAUSTED: Failed to serialize message xla.gpu.GpuExecutableProto: larger than 2GiB")
+
+    def unreadable(executable):
+        raise refusal
+
+    with (report.refusals(), generation.assumed("sm90"),
+          jax.sharding.use_abstract_mesh(generation.gpu_mesh(devices, "sm90"))):
+        lowered = lower()
+        with pytest.raises(report.Uninspected) as raised:
+            report.kept(lowered, relower=lambda: lowered, read=unreadable)
+        assert raised.value.__cause__ is refusal and not isinstance(raised.value, jax.errors.JaxRuntimeError)
+        assert not report.misses()
+
+
+def _triton_launch(kernel, shape: tuple[int, int], name: str, *, warps: int):
+    """A program of one Pallas-Triton launch of `kernel` over an fp32 block of `shape`, named `name`, at
+    `warps` warps, for a compile-only H100: a maker of its lowering and its mesh."""
     from jax.experimental import pallas as pl
     from jax.experimental.pallas import triton as pltriton
     from jax.sharding import NamedSharding, PartitionSpec
 
     from dew.nn.kernels.generation import compile_only_gpus
 
-    def softmax(x_ref, o_ref):
-        x = x_ref[...]
-        exponentials = jnp.exp(x - jnp.max(x, axis=1, keepdims=True))
-        o_ref[...] = exponentials / jnp.sum(exponentials, axis=1, keepdims=True)
-
-    shape = jax.ShapeDtypeStruct((64, 512), jnp.float32)
+    block = jax.ShapeDtypeStruct(shape, jnp.float32)
 
     def program(x):
-        return pl.pallas_call(softmax, out_shape=shape, grid=(1,), name="dew_softmax__l0123456789",
-                              compiler_params=pltriton.CompilerParams(num_warps=1, num_stages=1))(x)
+        return pl.pallas_call(kernel, out_shape=block, grid=(1,), name=name,
+                              compiler_params=pltriton.CompilerParams(num_warps=warps, num_stages=1))(x)
 
     devices = jax.sharding.Mesh(np.array(compile_only_gpus("sm90")), ("data",))
-    spec = jax.ShapeDtypeStruct((64, 512), jnp.float32, sharding=NamedSharding(devices, PartitionSpec()))
-    def lowered():
-        return jax.jit(program).trace(spec).lower()
-
-    with (report.refusals(), generation.assumed("sm90"),
-          jax.sharding.use_abstract_mesh(generation.gpu_mesh(devices, "sm90"))):
-        report.compiled(lowered(), relower=lowered)
-        missed = [(miss.kernel, miss.spilled > 0) for miss in report.misses()]
-    assert missed == [("dew_softmax", True)]
+    spec = jax.ShapeDtypeStruct(shape, jnp.float32, sharding=NamedSharding(devices, PartitionSpec()))
+    return (lambda: jax.jit(program).trace(spec).lower()), devices
 
 
 def _paired(launch):
@@ -1394,9 +1424,6 @@ def test_a_program_under_an_eager_transformation_compiles_under_its_own_options(
             called()
     enclosing = owned_program(lambda x: unknown(x) + 1.0)
     np.testing.assert_array_equal(np.asarray(enclosing(rows)), np.full((2, 3), 3.0))
-
-
-REUSED = "register operand A before its group retired"
 
 
 def test_the_compile_gate_reads_machine_code_or_fails_a_kernel_it_could_not_read():

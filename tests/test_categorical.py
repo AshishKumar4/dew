@@ -162,3 +162,55 @@ def test_members_that_agree_have_no_divergence_and_extreme_logits_stay_finite():
     divergence, _ = categorical.group_divergence(logits * 1000, groups, apart, options)
     gradient = jax.grad(lambda x: divergence_of(x, options, groups, apart)[0].sum())(logits * 1000)
     assert bool(jnp.all(jnp.isfinite(divergence))) and bool(jnp.all(jnp.isfinite(gradient)))
+
+
+SUPPORT_SEEDS = 64
+"""Check 1's declared seeds for a recorded support's rescoring against the sampler's own likelihoods."""
+
+
+def supported(seed: int, temperature: float = 0.7):
+    """Two rows of six positions over a sixteen-id vocabulary, logits spread wide enough that most
+    positions' best id holds nearly all of its support, each position's support its six best ids (as a
+    top-k sampler keeps) and its target drawn from them at `temperature`, as the sampler draws it: most
+    often the best, whose likelihood lies near zero."""
+    rng = np.random.default_rng([0x5E9, seed])
+    rows, width, vocab, kept = 2, 6, 16, 6
+    logits = rng.standard_normal((rows, width, vocab)) * 5
+    best = np.argsort(-logits, axis=-1)[..., :kept]
+    scaled = np.take_along_axis(logits, best, axis=-1) / temperature
+    chances = np.exp(scaled - scaled.max(-1, keepdims=True))
+    chances /= chances.sum(-1, keepdims=True)
+    drawn = (rng.random((rows, width, 1)) > np.cumsum(chances, -1)).sum(-1, keepdims=True).clip(0, kept - 1)
+    targets = np.take_along_axis(best, drawn, axis=-1)[..., 0]
+    ids = best.reshape(rows, width * kept)
+    columns = np.repeat(np.arange(width), kept)[None].repeat(rows, axis=0)
+    return (jnp.asarray(logits, jnp.float32), jnp.asarray(targets, jnp.int32), jnp.asarray(ids, jnp.int32),
+            jnp.asarray(columns, jnp.int32))
+
+
+def test_a_supports_rescoring_is_as_exact_as_the_samplers_own_likelihood():
+    """A target's likelihood renormalized over its recorded support (`logits_support_log_probs`, GRPO's
+    packed rescoring of an adapted head) is as exact as the sampler's own over the same logits filtered to
+    it (`token_log_probs`, its behavior likelihood), and so is its gradient under drawn cotangents (check
+    1), most targets nearly all of their support's mass: taken as the target's logit less its support's
+    log partition it rounded at the logits' magnitude, and its support's mass summed its small terms into
+    the maximum's 1, where the sampler rounds at the likelihood's (row 16005: 1.8 times as far from
+    float64 on the policy the rescoring replays)."""
+    from dew.objectives.lm.chunked import logits_support_log_probs
+
+    temperature = 0.7
+
+    def drawn(seed):
+        cotangent = np.random.default_rng([0xC07, seed]).standard_normal((2, 6))
+        return (*supported(seed, temperature), jnp.asarray(cotangent, jnp.float32))
+
+    def rescored(logits, targets, ids, columns, cotangent):
+        return with_gradients(lambda logits: logits_support_log_probs(
+            logits, targets, ids, columns, temperature=temperature)[0])(logits, cotangent)
+
+    def sampled(logits, targets, ids, columns, cotangent):
+        held = jnp.zeros(logits.shape, bool).at[jnp.arange(logits.shape[0])[:, None], columns, ids].set(True)
+        return with_gradients(lambda logits: categorical.token_log_probs(
+            jnp.where(held, logits / temperature, -jnp.inf), targets))(logits, cotangent)
+
+    assert_as_exact(rescored, sampled, drawn, "support rescoring", seeds=SUPPORT_SEEDS)

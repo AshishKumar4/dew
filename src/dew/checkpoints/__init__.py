@@ -582,6 +582,15 @@ def _merged(written: Mapping[str, StateLeaf], whole: Mapping[str, StateLeaf]) ->
                         is_leaf=lambda leaf: leaf is None)
 
 
+def _state_tree(template, stored) -> dict:
+    """The fields of `template` (a state, or a mapping read whole) a step holding `stored` restores: every
+    checkpointed one but an optional one it holds none of (`OPTIONAL`)."""
+    from dew.state import CHECKPOINTED, OPTIONAL
+    if isinstance(template, Mapping):
+        return dict(template)
+    return {name: getattr(template, name) for name in CHECKPOINTED if name in stored or name not in OPTIONAL}
+
+
 def _check_template(template, metadata, stored, *, mapping: bool) -> None:
     """Refuse a train-state template the checkpoint at hand cannot fill.
 
@@ -604,8 +613,7 @@ def _check_template(template, metadata, stored, *, mapping: bool) -> None:
             "Resume it with the Dew that wrote it, or start a fresh run from its weights in a directory of "
             "its own.")
     from dew.state import CHECKPOINTED, OPTIONAL
-    missing = set(CHECKPOINTED).difference(stored, OPTIONAL)
-    if missing:
+    if missing := set(CHECKPOINTED).difference(stored, OPTIONAL):
         raise ValueError(f"training checkpoint lacks required state fields {sorted(missing)}")
     if (metadata["scale"] is None) != (template.scale is None):
         raise ValueError("checkpoint dynamic-scaler configuration differs from this run")
@@ -2085,19 +2093,15 @@ class Checkpoints:
         """Return the persisted pending-array shapes, a DiLoCo run's groups' stacked, without reading them."""
         from dew.state import CHECKPOINTED, OPTIONAL, Accumulation
         metadata = _item_metadata(self._step_metadata(step, local=step == self._local_latest()))
-        missing = set(CHECKPOINTED).difference(metadata.keys(), OPTIONAL)
-        if missing:
+        if missing := set(CHECKPOINTED).difference(metadata.keys(), OPTIONAL):
             raise ValueError(f"training checkpoint lacks required state fields {sorted(missing)}")
         pending = metadata["accumulation"] or (metadata.get("inner") or {}).get("accumulation")
         if pending is None:
             return None
         arrays = jax.tree.map(lambda meta: jax.ShapeDtypeStruct(meta.shape, meta.dtype), dict(pending))
-        arrays["statistics"] = tuple(arrays["statistics"])
-        arrays["effects"] = tuple(arrays["effects"])
-        if arrays.get("batch_statistics") is not None:
-            arrays["batch_statistics"] = tuple(arrays["batch_statistics"])
-        if arrays.get("replayed_statistics") is not None:
-            arrays["replayed_statistics"] = tuple(arrays["replayed_statistics"])
+        for name in ("statistics", "effects", "batch_statistics", "replayed_statistics"):
+            if arrays.get(name) is not None:
+                arrays[name] = tuple(arrays[name])
         if "fill" not in arrays:
             # The previous format kept no occupancy, which `_filled` derives from the clock, at its shape.
             clock = metadata["microstep"] if metadata.get("inner") is None else metadata["inner"]["microstep"]
@@ -2215,10 +2219,7 @@ class Checkpoints:
         elif from_local and self._lost(step):
             restored, held = self._lost_shards(step, template, frozen, snapshot, metadata, where)
         else:
-            from dew.state import CHECKPOINTED, OPTIONAL
-            state_tree = {name: getattr(template, name) for name in CHECKPOINTED
-                          if name in stored or name not in OPTIONAL} \
-                if not isinstance(template, Mapping) else dict(template)
+            state_tree = _state_tree(template, stored)
             held = _held_apart(state_tree, frozen)
             if from_local:
                 self._check_placement(step, state_tree)
@@ -2402,10 +2403,7 @@ class Checkpoints:
         """What a process that lost its copy of local `step` restores before its replicas give it
         their shards (`_recovered`): zeros where its template places each leaf, the template checked
         against what the processes holding the step wrote; and the frozen trees held apart."""
-        from dew.state import CHECKPOINTED, OPTIONAL
-        state_tree = {name: getattr(template, name) for name in CHECKPOINTED
-                      if name in metadata or name not in OPTIONAL} \
-            if not isinstance(template, Mapping) else dict(template)
+        state_tree = _state_tree(template, metadata)
         held = _held_apart(state_tree, frozen)
         self._check_recovered(step, state_tree)
         # Each average is stored as byte planes of its difference from its weights, checked as such.

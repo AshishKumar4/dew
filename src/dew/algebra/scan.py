@@ -2160,8 +2160,9 @@ def _decays_of(exponents, base2: bool) -> _Decays:
     compensated prefix of its segment differenced from both parts (`_decays_value`): every exponent taken is
     at most zero, so each stays finite at any decay, at `tokens^2 keys` elementwise work a chunk (a sub-chunk
     factoring around a reference prefix is the faster equal form, the extraction's choice under a kernel
-    cost)."""
-    return _decays_rule(base2)(exponents)
+    cost). Every derivative is JAX's through them, the spans' sums a linear map whose transpose is its
+    compensated adjoint (`_spans`)."""
+    return _decays_value(exponents, base2)
 
 
 def between(exponents, *, base2: bool = False) -> jax.Array:
@@ -2208,33 +2209,71 @@ def _held(decay: jax.Array) -> jax.Array:
 
 
 def _decays_value(exponents, base2: bool) -> _Decays:
-    """The decays (`_Decays`) of a chunk's tokens' exponents, each from the compensated prefix of its
+    """The decays (`_Decays`) of a chunk's tokens' exponents, each of a span's sum (`_spans`) within a
     segment: a token whose exponent vanishes (`vanishing`, its decay and every decay through it zero) ends
     one and starts the next, taken as 0 within it, so no span's sum holds a vanished token's (a prefix
     holding -2**127 twice is -inf; one holding -2**70 loses a later -1 to its rounding, its decay 1 in place
     of `exp(-1)`), and each span through one is zero."""
     live, cut = vanished(exponents, base2)
-    high, low = compensated(live, restarts=cut)
+    pairs, prefix, suffix, total = _spans(live, cut)
     segments = jnp.cumsum(cut.astype(jnp.int32), axis=0)
     count = exponents.shape[0]
     below = (jnp.arange(count)[:, None] >= jnp.arange(count)[None, :])[:, :, None]
-    gaps = (high[:, None] - high[None, :]) + (low[:, None] - low[None, :])
     # A span holds a vanished token where its ends lie in two segments, or its start in the first's.
     joined = below & (segments[:, None] == segments[None, :])
     started, ending = segments == 0, segments == segments[-1]
     # Each exponent masked before its exponential, as each span's: one across a vanished token is no sum
     # of a live span's (`exp(100)` unselected is infinite, its derivative's zero times it NaN), and its
     # decay negative zero, which no exponential is (`_crossed`).
-    between = jnp.where(joined, _exp(base2, jnp.where(joined, gaps, 0.0)), -0.0)
-    entering = _factors(base2, high + low, started)
-    return _Decays(entering=entering,
-                   to_last=_factors(base2, (high[-1] - high) + (low[-1] - low), ending),
-                   whole=_factors(base2, high[-1] + low[-1], started[-1]), between=between,
+    between = jnp.where(joined, _exp(base2, jnp.where(joined, pairs, 0.0)), -0.0)
+    entering = _factors(base2, prefix, started)
+    return _Decays(entering=entering, to_last=_factors(base2, suffix, ending),
+                   whole=_factors(base2, total, started[-1]), between=between,
                    # A token back, `entering`'s and `between`'s shifted a row: through the tokens before the
                    # reader's alone, so a key whose decay vanishes at the reader is read whole (a document's
                    # start cuts them where the walk declares its resets, `_started`).
                    entering_before=_Split(*(_back(factor, first=1.0) for factor in entering)),
                    between_before=_back(between, first=-0.0))
+
+
+def _spans(live, cut) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array]:
+    """The sums of a chunk's tokens' values `live` `[C, K]` over its spans, one linear map of them: each
+    pair's from after token `j` through token `i` (`[C, C, K]`, zero for `i <= j`), each token's prefix
+    through it, its suffix after it, and the whole. Its value is the compensated prefix's of each segment
+    (`compensated`, `cut` a token starting one): a span's the difference of its ends' prefixes, high and low
+    words apart, each exact within a segment, a span across one the walk's to cut (`_decays_value`). Its
+    transpose is its adjoint (`_spans_adjoint`), never the transpose of that difference, whose prefixes'
+    opposite terms cancel a small cotangent away: every derivative of the decays is JAX's through it."""
+    from dew.nn.kernels import generation
+
+    return generation.linear_map(_spans_value, _spans_adjoint, cut, live)
+
+
+def _spans_value(cut, live):
+    """`_spans`' sums of `live` from the compensated prefix of each segment `cut` starts."""
+    high, low = compensated(live, restarts=cut)
+    count = live.shape[0]
+    below = (jnp.arange(count)[:, None] >= jnp.arange(count)[None, :])[:, :, None]
+    pairs = jnp.where(below, (high[:, None] - high[None, :]) + (low[:, None] - low[None, :]), 0.0)
+    return pairs, high + low, (high[-1] - high) + (low[-1] - low), high[-1] + low[-1]
+
+
+def _spans_adjoint(cut, cotangents):
+    """`_spans`' transpose: each token's cotangent the sum of the spans' cotangents whose spans cover it,
+    every sum compensated (`_scanned`), never a difference of two: the prefixes' from the token on, the
+    suffixes' before it, the pairs' `j < s <= i` over their rectangle (each row's columns before the token,
+    then the rows from the token's on), and the whole's, added in that order, so a prefix's and a suffix's
+    opposite largest terms meet before a pair's (`(M - M) + M`, where `(M + M) - M` overflowed)."""
+    del cut
+    pairs, prefix, suffix, total = cotangents
+    if pairs.shape[-1] > 1:
+        # A key's pairs' terms `[C, C, K]` formed once, ahead of their scans: fused into the first, XLA:CPU
+        # formed them again in its every step, Kimi delta attention's derived forward and backward many
+        # times slower (row 1966); a head's, its pairs a key's alone, is no slower fused.
+        pairs = lax.optimization_barrier(pairs)
+    left = jnp.swapaxes(_earlier(_scanned(jnp.swapaxes(pairs, 0, 1))), 0, 1)
+    spanning = jnp.diagonal(_scanned(left, reverse=True), axis1=0, axis2=1).T
+    return _scanned(prefix, reverse=True) + _earlier(_scanned(suffix)) + spanning + total[None]
 
 
 def _started(decays: _Decays, resets) -> _Decays:
@@ -2256,11 +2295,6 @@ def _back(array, first):
     return jnp.concatenate([jnp.full_like(array[:1], first), array[:-1]], axis=0)
 
 
-def _forward_one(array):
-    """`_back`'s transpose: row `i` row `i + 1`'s, its last row zero (its first row's dropped)."""
-    return jnp.concatenate([array[1:], jnp.zeros_like(array[:1])], axis=0)
-
-
 def _crossed(decay: jax.Array) -> jax.Array:
     """Where a chunk's decay (`_decays_value`'s) is cut: a span through a vanished token (a document's start,
     or a decay that alone underflows), or a pair's future, negative zero, which a live span's decay that
@@ -2271,64 +2305,9 @@ def _crossed(decay: jax.Array) -> jax.Array:
     return (decay == 0) & (bits < 0)
 
 
-@functools.cache
-def _decays_rule(base2: bool) -> Callable:
-    """`_decays_value` differentiated at every order (`derivatives.bind`, a stated reverse): reverse mode by
-    `_decays_backward`, forward mode and every order above it by the decays' own tangent, so a `jax.jvp` of
-    the derived forms runs where a custom VJP alone refused it."""
-    value = functools.partial(_decays_value, base2=base2)
-
-    def forward(exponents):
-        decays = value(exponents)
-        return decays, decays
-
-    def pulled(decays, operands, cotangents, live):
-        del operands
-        whole = jax.tree.leaves(_decays_backward(base2, decays, cotangents))
-        return tuple(whole[index] for index in live)
-
-    return bind(Statement("test_the_derived_delta_rule_chunks_hold_their_orders", meaning=value),
-                Realization(value, pulled=pulled, forward=forward))
-
-
-def _decays_backward(base2: bool, decays: _Decays, cotangents: _Decays):
-    """Each exponent's cotangent as the sum of the terms whose exponent sum holds it, never one added and
-    taken away again (each decay's own derivative its value times its cotangent): `entering`'s from each
-    token on, `to_last`'s from each token before, `whole`'s every one, `between`'s each pair spanning it,
-    `j < s <= i`, summed over the rectangle by compensated scans. A difference of two prefix sums of these
-    terms loses the deep decays' gradients near zero (the oracle's `summed_ranges`)."""
-    weight = math.log(2.0) if base2 else 1.0
-    entering, to_last, whole = (_split_term(decay, cotangent) for decay, cotangent in
-                                ((decays.entering, cotangents.entering), (decays.to_last, cotangents.to_last),
-                                 (decays.whole, cotangents.whole)))
-    # A decay a token back (`entering_before`, `between_before`) is its row before's: its term that row's.
-    entering = entering + _forward_one(_split_term(decays.entering_before, cotangents.entering_before))
-    between = (cotangents.between * decays.between
-               + _forward_one(cotangents.between_before * decays.between_before))
-    if between.shape[-1] > 1:
-        # A decay a key's pairs' terms `[C, C, K]` formed once, ahead of their scans: fused into the first,
-        # XLA:CPU formed them again in its every step, Kimi delta attention's derived forward and backward
-        # many times slower (row 1966); a decay a head's, its pairs a key's alone, is no slower fused.
-        between = lax.optimization_barrier(between)
-    from_on = _scanned(entering, reverse=True)
-    before = _earlier(_scanned(to_last))
-    # Rectangle sums: each row's terms left of a column, then the rows from a column's own row down.
-    left = jnp.swapaxes(_earlier(_scanned(jnp.swapaxes(between, 0, 1))), 0, 1)
-    spanning = jnp.diagonal(_scanned(left, reverse=True), axis1=0, axis2=1).T
-    return ((from_on + before + spanning + whole[None]) * weight,)
-
-
-def _split_term(decay: _Split, cotangent: _Split):
-    """A split decay's term of its exponent's gradient: the factor whose exponent moves with it
-    (`_exponents`), its first's where its exponent is above the floor (the others one), its second's where
-    the remainder is (the first the floor's, a constant), its rest's below both."""
-    moved_first = jnp.where(decay.second < 1, cotangent.second * decay.second, cotangent.first * decay.first)
-    return jnp.where(decay.rest < 1, cotangent.rest * decay.rest, moved_first)
-
-
 def _earlier(sums) -> jax.Array:
     """Inclusive prefix sums along the first axis made exclusive by a shift (zero first), so no term is
-    added and taken away again."""
+    added and taken away again (`_spans_adjoint`)."""
     return jnp.concatenate([jnp.zeros_like(sums[:1]), sums[:-1]])
 
 

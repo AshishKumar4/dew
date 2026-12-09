@@ -43,6 +43,7 @@ from dew.nn.kernels.templates.attention_mosaic_program import (
     stages_after_walks,
     stated,
     transposed_swizzles,
+    walk_held,
 )
 from dew.nn.kernels.templates.attention_mosaic_scores import (
     PART,
@@ -53,6 +54,7 @@ from dew.nn.kernels.templates.attention_mosaic_scores import (
     _relayed,
     _score_params,
     _scores,
+    kv_working_bytes,
     launch_grid,
     walk_streams,
 )
@@ -264,6 +266,11 @@ def _dq_columns(query, key, value, dout, peak, prior, anchor, delta, key_index, 
     mass_only = walk.query_only and not walk.accurate
     rows_count = 1 if mass_only else len(DQ_ROWS) + 2 * sum(summed)
     leaves, treedef = jax.tree.flatten((spans, score_params, drop))
+    group = heads // kv_heads
+    grid, grid_names = launch_grid(
+        family, heads, batch, queries // pair, "q_tiles", causal=walk.spec.form == "causal",
+        working_bytes=kv_working_bytes(key.shape[1], width, value_width, key.dtype, value.dtype, group=group),
+        unit=group)
 
     def body(*refs, streams, after=None):
         (q_ref, k_ref, v_ref, do_ref, peak_ref, prior_ref, anchor_ref, delta_ref, index_ref), refs = (
@@ -278,7 +285,7 @@ def _dq_columns(query, key, value, dout, peak, prior, anchor, delta, key_index, 
         q_loaded, do_loaded, *relay = refs
         row, head, views, streams, pair_first, streamed = _query_program(
             program, streams, k_ref, v_ref, spans_of, score=(score_refs, kinds), heads=heads,
-            kv_heads=kv_heads, queries=queries, consumers=consumers)
+            kv_heads=kv_heads, queries=queries, consumers=consumers, grid=grid, grid_names=grid_names)
 
         def consumer(index):
             first = pair_first + index * block_q
@@ -311,8 +318,8 @@ def _dq_columns(query, key, value, dout, peak, prior, anchor, delta, key_index, 
             # The tiles its partner reads around its own (`Family.walk_own`).
             (residual, mass, grads, weighed, keyed_mass, keyed_shift), accumulated = family.walk_own(
                 streams, views, (lo, hi), streamed, index,
-                lambda streams, lo, hi, counted: family.walk(
-                    streams, program.segmented(step, run, lo, hi), start,
+                lambda streams, lo, hi, counted: walk_held(
+                    family, streams, program.segmented(step, run, lo, hi), start,
                     ((block_q, share[1]),) * (2 if walk.accurate else 1),
                     walk.interpret, first=counted))
             dq, *keyed = accumulated
@@ -347,8 +354,6 @@ def _dq_columns(query, key, value, dout, peak, prior, anchor, delta, key_index, 
                           column_share(query, share[1]))
     stats_shape = outputs.output(jnp.float32, rows_count, rows, heads_of, positions)
     out_type = (sums, sums, stats_shape) if walk.accurate else (sums, stats_shape)
-    grid, grid_names = launch_grid(family, heads, batch, queries // pair, "q_tiles",
-                                   causal=walk.spec.form == "causal")
     launch = family.kernel(
         entry, out_type=out_type, grid=grid, grid_names=grid_names, consumers=consumers,
         interpret=walk.interpret, approx_math=walk.approx_math, name=name,

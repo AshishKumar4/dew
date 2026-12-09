@@ -9,8 +9,8 @@ rules' charges of a forecast against a target distribution beside the logarithmi
 `spherical`, `ranked_probability`) and a target smoothed toward the even one (`smoothed`), the divergence
 among a group's members over the classes they share (`group_divergence`), and, for a head
 that reads its vocabulary in blocks (`dew.objectives.lm.chunked`), the running partition it combines
-block by block (`rescaled`), a label's cross entropy from it (`target_loss`) and the log partition of
-each segment of a ragged row (`segment_log_partition`), a support's.
+block by block (`rescaled`), a label's cross entropy from it (`target_loss`) and the partition of
+each segment of a ragged row (`segment_partition`, `segment_log_partition`), a support's.
 
 Each computes in at least float32 (`dew.nn.precision.at_least_fp32`): a bf16 log partition over a
 vocabulary carries bf16's 8-bit mantissa into every score, error in the second decimal of a log
@@ -35,8 +35,9 @@ from dew.nn.precision import at_least_fp32
 
 __all__ = ["brier", "cross_entropy", "entropy", "group_divergence", "kl_divergence", "label_derivative",
            "label_entry", "label_logit", "label_terms", "log_probs", "partition", "probabilities",
-           "ranked_probability", "rescaled", "segment_log_partition", "smoothed", "soft_cross_entropy",
-           "softmax_tangent", "spherical", "tangent_at_logits", "target_loss", "token_log_probs"]
+           "ranked_probability", "rescaled", "segment_log_partition", "segment_partition", "smoothed",
+           "soft_cross_entropy", "softmax_tangent", "spherical", "supported_likelihoods", "tangent_at_logits",
+           "target_loss", "token_log_probs"]
 
 
 def widened(logits: jax.Array, where: jax.Array | None = None) -> jax.Array:
@@ -713,19 +714,80 @@ def target_loss(peak: jax.Array, mass: jax.Array, target: jax.Array) -> jax.Arra
     return jnp.log(mass) - (target - peak)
 
 
-def segment_log_partition(logits: jax.Array, segments: jax.Array, count: int) -> tuple[jax.Array, jax.Array]:
-    """The log partition `[count]` of each segment of a ragged row of logits `[C]`, `segments` naming
-    each entry's (`count` for an entry of none), and whether each segment holds an entry: its maximum,
-    held off the gradient as `jax.nn.logsumexp` holds it, plus the log of its exponentials' sum scaled to
-    it, a segment of no entry's log partition 0. An entry's log probability within its segment is its
-    logit less its segment's log partition."""
+def segment_partition(logits: jax.Array, segments: jax.Array, count: int
+                      ) -> tuple[jax.Array, jax.Array, jax.Array]:
+    """Each segment's maximum `[count]` of a ragged row of logits `[C]`, `segments` naming each entry's
+    (`count` for an entry of none): its first maximal entry's logit, through which it is differentiated;
+    the sum of its other entries' exponentials scaled to it (its excess over the maximum's own 1), each
+    rounding at its own precision where a mass of 1 plus them rounds them at 1's; and whether the
+    maximum is finite: a segment of no entry, or of -inf entries alone, is absent, its maximum 0 and
+    excess 0. An entry's log probability within its segment is `(logit - maximum) - log1p(excess)`,
+    rounding at the likelihood's magnitude, never the logits' (row 16005); its derivative is each other
+    entry's probability, and at the maximal entry the others' share, never `1 - p`, which cancels once
+    the entry holds nearly all of the mass. The maximal entry is found by comparing the logits with their
+    segment's maximum, as rounded, never by a difference that compiles into a fused multiply-add."""
     logits = widened(logits)
     real = segments < count
-    peak = jax.ops.segment_max(jnp.where(real, jax.lax.stop_gradient(logits), -jnp.inf), segments,
-                               num_segments=count + 1)
-    present = jnp.isfinite(peak)
-    peak = jnp.where(present, peak, 0.0)
-    # An entry of no segment exponentiates -inf, so no overflowed entry reaches the backward.
-    mass = jax.ops.segment_sum(jnp.exp(jnp.where(real, logits - peak[segments], -jnp.inf)), segments,
-                               num_segments=count + 1)[:count]
-    return jnp.log(jnp.where(present[:count], mass, 1.0)) + peak[:count], present[:count]
+    largest = jax.ops.segment_max(jnp.where(real, jax.lax.stop_gradient(logits), -jnp.inf), segments,
+                                  num_segments=count + 1)
+    present = jnp.isfinite(largest)
+    at = jnp.arange(logits.shape[-1])
+    maximal = real & present[segments] & (jax.lax.stop_gradient(logits) == largest[segments])
+    first = jax.ops.segment_min(jnp.where(maximal, at, logits.shape[-1]), segments, num_segments=count + 1)
+    own = maximal & (at == first[segments])
+    peak = jax.ops.segment_sum(jnp.where(own, logits, 0.0), segments, num_segments=count + 1)
+    # An entry of no segment, the maximal entry and a -inf entry exponentiate -inf, so no overflowed
+    # entry reaches the backward.
+    others = jnp.where(real & ~own & present[segments], logits - peak[segments], -jnp.inf)
+    excess = jax.ops.segment_sum(jnp.exp(others), segments, num_segments=count + 1)[:count]
+    return peak[:count], excess, present[:count]
+
+
+def _supported_likelihoods(logits: jax.Array, segments: jax.Array, matched: jax.Array, count: int
+                           ) -> jax.Array:
+    """Each segment's matched entry's log probability within it `[count]`, `(logit - maximum) -
+    log1p(excess)` (`segment_partition`); a segment matching none, its log partition negated."""
+    logits = widened(logits)
+    peak, excess, present = segment_partition(logits, segments, count)
+    # Only a present segment's matched entry is read: an absent one's may be -inf.
+    chosen = matched & jnp.append(present, False)[segments]
+    target = jax.ops.segment_sum(jnp.where(chosen, logits, 0.0), segments, num_segments=count + 1)[:count]
+    return jnp.where(present, (target - peak) - jnp.log1p(excess), 0.0)
+
+
+def _supported_likelihoods_tangent(count, primals, tangents):
+    logits, segments, matched = primals
+    likelihoods = supported_likelihoods(logits, segments, matched, count)
+    logits = widened(logits)
+    peak, excess, present = segment_partition(logits, segments, count)
+    # Each entry's probability within its segment, the absent segment past them none.
+    held = jnp.append(present, False)[segments]
+    scale = jnp.append(1 + excess, 1.0)[segments]
+    shifted = jnp.where(held, logits - jnp.append(peak, 0.0)[segments], 0.0)
+    probability = jnp.where(held, jnp.exp(shifted) / scale, 0.0)
+    share = jax.ops.segment_sum(jnp.where(matched, probability, 0.0), segments, num_segments=count + 1)
+    others = jax.ops.segment_sum(jnp.where(matched, 0.0, probability), segments, num_segments=count + 1)
+    # The matched entry's `-label_entry`: its others' share once it holds past a half (row 16005); an absent
+    # segment's entries none.
+    entry = jnp.where(held, jnp.where(matched, -label_entry(share, others)[segments], -probability), 0.0)
+    return likelihoods, jax.ops.segment_sum(entry * tangents[0], segments, num_segments=count + 1)[:count]
+
+
+supported_likelihoods = contracted("test_the_supported_likelihoods_hold_every_order")(declared_tangent(
+    Protected(), _supported_likelihoods, _supported_likelihoods_tangent, nondiff_argnums=(3,)))
+"""Each segment's matched entry's log probability within its segment of a ragged row of logits `[C]`
+(`segments` naming each entry's, `count` for an entry of none; `matched` each segment's target entry),
+`[count]`, as the sampler's own likelihood takes it (`token_log_probs`): its value `(logit - maximum) -
+log1p(excess)` (`segment_partition`), rounding at the likelihood's magnitude; its derivative each other
+entry's probability negated and, at the matched entry, `label_entry`'s negated, the others' share once it
+holds past a half, never `1 - p`, which cancels there (row 16005: a recorded support's rescoring). A segment
+matching none takes its log partition negated, an absent segment's 0."""
+
+
+def segment_log_partition(logits: jax.Array, segments: jax.Array, count: int) -> tuple[jax.Array, jax.Array]:
+    """The log partition `[count]` of each segment of a ragged row of logits `[C]` (`segment_partition`'s
+    maximum plus `log1p` of its excess), and whether its maximum is finite, an absent segment's log
+    partition 0. An entry's log probability is taken from `segment_partition`'s terms, not as its
+    logit less this, which rounds at the logits' magnitude."""
+    peak, excess, present = segment_partition(logits, segments, count)
+    return jnp.log1p(excess) + peak, present

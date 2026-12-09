@@ -351,6 +351,11 @@ class Rule(Protocol):
         floats float64): a traced loop's carries and a branch's outputs are cast to it, exactly."""
         ...
 
+    def chose(self, equation, inputs: list, chosen: int) -> list | None:
+        """A platform's choice's (`jax.lax.platform_dependent`) outputs where the rule takes them itself from
+        its `inputs`, `chosen` the branch its platform runs; None where the walk walks that branch."""
+        ...
+
     pruned: bool
     """Whether the walk runs only what the outputs read (`_reading`), as an evaluation does; false where
     every equation is the rule's to hold, check 2's (tests/certified.py), whose contract is every equation
@@ -682,6 +687,10 @@ def _applied(equation, inputs, given, wanted: bool, compiling: bool = False, rul
     if walked and primitive is jax.lax.cond_p:
         chosen = (programs.platform_branch(platforms, programs.lowering_platform(_placed()))
                   if platforms is not None else int(inputs[0]))
+        if rule is not None and platforms is not None:
+            taken = rule.chose(equation, inputs, chosen)
+            if taken is not None:
+                return taken, [None] * len(taken)
         branch = programs.branches(equation)[chosen]
         return evaluated(branch.jaxpr, branch.consts, inputs[1:], given[1:], compiling, rule, used)
     if rule is not None:

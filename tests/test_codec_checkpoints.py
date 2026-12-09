@@ -230,7 +230,7 @@ def test_a_modelopt_sources_w4a16_linears_served_packed_are_on_par_with_them_dec
     decoded (check 1 in bf16, the truth the decoded model in float64); and its export the source's own
     bytes."""
     from flax.traverse_util import flatten_dict
-    from reference_error import assert_as_exact
+    from reference_error import assert_as_exact, dew_path
 
     from dew.nn.kernels.formats import NvFp4
     from dew.quantization import QUANTIZATION, decoded_packed
@@ -262,7 +262,7 @@ def test_a_modelopt_sources_w4a16_linears_served_packed_are_on_par_with_them_dec
     truth = _decoded_truth(packed.model, dense)
 
     assert_as_exact(jax.jit(lambda tokens: packed.model.apply(packed.variables, tokens)),
-                    jax.jit(lambda tokens: packed.model.apply(dense, tokens)), draw,
+                    dew_path(jax.jit(lambda tokens: packed.model.apply(dense, tokens))), draw,
                     "a ModelOpt W4A16 model served packed", seeds=8, truth_fn=truth)
     exported = packed.export()
     for name in PACKED_MLP:
@@ -352,7 +352,7 @@ def test_a_modelopt_sources_w4a16_experts_served_packed_stack_each_members_tenso
     decoded (check 1 in bf16, the truth the decoded model in float64); a load without its values holding the
     tree a load of them holds; and its export each member's own bytes."""
     from flax.traverse_util import flatten_dict
-    from reference_error import assert_as_exact
+    from reference_error import assert_as_exact, dew_path
 
     from dew.nn.kernels.formats import NvFp4
     from dew.quantization import QUANTIZATION, decoded_packed
@@ -393,7 +393,7 @@ def test_a_modelopt_sources_w4a16_experts_served_packed_stack_each_members_tenso
     truth = _decoded_truth(packed.model, dense)
 
     assert_as_exact(jax.jit(lambda tokens: packed.model.apply(packed.variables, tokens)),
-                    jax.jit(lambda tokens: packed.model.apply(dense, tokens)), draw,
+                    dew_path(jax.jit(lambda tokens: packed.model.apply(dense, tokens))), draw,
                     "a ModelOpt W4A16 mixture of experts served packed", seeds=EXPERT_SEEDS, truth_fn=truth)
     exported = packed.export()
     for expert in range(EXPERTS):

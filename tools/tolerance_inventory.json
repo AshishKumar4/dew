@@ -29,10 +29,6 @@
    "comparisons": 1,
    "lane": "Models, Serving & RL"
   },
-  "tests/test_block_diffusion.py": {
-   "comparisons": 1,
-   "lane": "Models, Serving & RL"
-  },
   "tests/test_capability_matrix.py": {
    "comparisons": 1,
    "lane": "Models, Serving & RL"
@@ -88,10 +84,6 @@
   "tests/test_source_schedulers.py": {
    "comparisons": 3,
    "lane": "Training"
-  },
-  "tests/test_support_replay.py": {
-   "comparisons": 1,
-   "lane": "Models, Serving & RL"
   },
   "tests/test_training_dtypes.py": {
    "comparisons": 6,

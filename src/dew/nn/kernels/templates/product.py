@@ -7,7 +7,7 @@ import dataclasses
 import functools
 import itertools
 from collections.abc import Callable, Iterator, Sequence
-from typing import NamedTuple
+from typing import NamedTuple, overload
 
 import jax
 import jax.numpy as jnp
@@ -256,9 +256,19 @@ def whole(parts: Sequence[jax.Array]) -> jax.Array:
     return found
 
 
-def stacked(x: jax.Array, count: int) -> jax.Array:
+@overload
+def stacked(x: jax.Array, count: int) -> jax.Array: ...
+
+
+@overload
+def stacked(x: jax.ShapeDtypeStruct, count: int) -> jax.ShapeDtypeStruct: ...
+
+
+def stacked(x: jax.Array | jax.ShapeDtypeStruct, count: int) -> jax.Array | jax.ShapeDtypeStruct:
     """fp32 `x` `[rows, ...]` as its `count` bf16 parts (`formed`) stacked along its first axis `[count *
-    rows, ...]`, the largest first: an operand as a launch reads its parts."""
+    rows, ...]`, the largest first: an operand as a launch reads its parts (or its abstract spec)."""
+    if isinstance(x, jax.ShapeDtypeStruct):
+        return jax.ShapeDtypeStruct((count * x.shape[0], *x.shape[1:]), jnp.bfloat16, sharding=x.sharding)
     return jnp.concatenate(formed(x.astype(jnp.float32), count), 0)
 
 

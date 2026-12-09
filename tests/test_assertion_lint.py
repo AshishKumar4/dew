@@ -244,3 +244,90 @@ CASES = [(code, *case)
 @pytest.mark.parametrize(("code", "files", "where", "lines"), CASES)
 def test_each_lint_reports_its_cases_and_spares_the_rest(code, files, where, lines, tmp_path):
     assert linted(tmp_path, files) == [(where, line, code) for line in lines]
+
+
+def test_module_rules_honor_mutations_synthetic_paths_standalone_parents_and_shared_tolerances(tmp_path):
+    import ast
+    from pathlib import Path
+    from types import SimpleNamespace
+
+    from tools import lint_assertions, lint_slop as slop, lint_tolerances as tolerance_rules
+
+    # 1. Mutating Module.source or Module.tree in place is never masked by cached views.
+    mod = slop.Module(Path("scratch.py"), "tests/test_mut.py", "x = 1\n", ast.parse("x = 1\n"), "sparx")
+    assert list(slop.suppressions(mod)) == []
+    assert list(slop.assertions(mod)) == []
+    assert list(slop.promotions(mod)) == []
+    assert list(slop.check(mod)) == []
+    mod.source = "x = 1  # noqa: F401\n"
+    assert [f.code for f in slop.suppressions(mod)] == ["SLOP003"]
+    mut_code = (
+        "from unittest.mock import patch\n"
+        "import torch\n"
+        "def test_m():\n"
+        "    patch('sparx.a.b')\n"
+        "def promote():\n"
+        "    m = torch.nn.Linear(2, 2)\n"
+        "    m.double()\n"
+    )
+    mod.tree.body.extend(ast.parse(mut_code).body)
+    assert [f.code for f in slop.assertions(mod)] == ["SLOP008"]
+    assert [f.code for f in slop.promotions(mod)] == ["SLOP022"]
+    assert {"SLOP003", "SLOP008", "SLOP022"} <= {f.code for f in slop.check(mod)}
+
+    # 2. Synthetic paths: SLOP020 strips suffix safely; SLOP014/SLOP028 keep depth-based checkout lookup.
+    tol_src = "import math\ndef test_f(a, b):\n    assert math.isclose(a, b)\n"
+    tol_mod = slop.Module(Path("scratch.py"), "tests/test_case.py", tol_src, ast.parse(tol_src), "sparx")
+    assert [f.code for f in slop.tolerances(tol_mod)] == ["SLOP020"]
+
+    inputs_py = tmp_path / "src" / "sparx" / "nn" / "inputs.py"
+    inputs_py.parent.mkdir(parents=True)
+    inputs_py.write_text("class AttentionMetadata:\n    mask: object = field(metadata={MIXES: True})\n")
+    contracts_py = tmp_path / "tests" / "test_contracts_deriv.py"
+    contracts_py.parent.mkdir(parents=True)
+    contracts_py.write_text("def test_deriv_contract():\n    pass\n")
+    actual_py = tmp_path / "fixtures" / "synthetic" / "nn" / "actual.py"
+    actual_py.parent.mkdir(parents=True)
+    actual_src = (
+        "import jax\n"
+        "from sparx.nn.derivatives import contracted\n"
+        "@contracted('test_deriv_contract')\n"
+        "@jax.custom_vjp\n"
+        "def f(x):\n"
+        "    return x\n"
+    )
+    actual_py.write_text(actual_src)
+    src_mod = slop.Module(actual_py, "src/sparx/nn/inputs.py", actual_src, ast.parse(actual_src), "sparx")
+    assert list(slop.calls(src_mod)) == []
+    assert list(slop.derivative_contracts(src_mod)) == []
+
+    # 3. Standalone lint_assertions rules accept 3-field Parsed and honor explicit parent.
+    rel_src = (
+        "from . import mod, importorskip\n"
+        "def test_x(monkeypatch):\n"
+        "    monkeypatch.setattr(mod, 'attr', 1)\n"
+        "    importorskip('sparx.sub')\n"
+    )
+    rel_tree = ast.parse(rel_src)
+    plain = SimpleNamespace(relative="tests/test_p.py", tree=rel_tree, package="sparx")
+    assert [code for _, _, code, _ in lint_assertions.mocks(plain, ["sparx"])] == ["SLOP008"]
+    assert list(lint_assertions.mocks(plain, ["other"])) == []
+    assert [code for _, _, code, _ in lint_assertions.skips(plain, ["pytest"])] == ["SLOP015"]
+    assert list(lint_assertions.skips(plain, ["other"])) == []
+    assert list(lint_assertions.wording(plain, ["sparx"])) == []
+    assert list(lint_assertions.statuses(plain, ["sparx"])) == []
+    mod_p = slop.Module(Path("tests/test_p.py"), "tests/test_p.py", rel_src, rel_tree, "sparx")
+    assert [code for _, _, code, _ in lint_assertions.mocks(mod_p, ["sparx"])] == ["SLOP008"]
+    assert list(lint_assertions.mocks(mod_p, ["other"])) == []
+    assert [code for _, _, code, _ in lint_assertions.skips(mod_p, ["pytest"])] == ["SLOP015"]
+    assert list(lint_assertions.skips(mod_p, ["other"])) == []
+
+    # 4. SLOP020 root file reuses supplied scoped tables and call index without calling the factory.
+    def unexpected_calls(_tree):
+        raise AssertionError("root file must reuse supplied calls_index")
+
+    found = list(tolerance_rules.read(
+        tol_mod.path, tol_mod.tree, tol_mod.parent, unexpected_calls,
+        tables=tol_mod.scoped_tables, calls_index=tol_mod.calls,
+    ))
+    assert len(found) == 1

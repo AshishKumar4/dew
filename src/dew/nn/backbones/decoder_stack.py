@@ -46,7 +46,7 @@ from ..inspection import counted, current_component, current_positions, watched_
 from ..kernels import generation
 from ..kv_cache import cache_at_layer, cache_from_layer, regrouped_rows
 from ..moe import BANKED_EXPERTS, ROUTER_COLLECTION, at_iteration, experts_apart, holds_experts
-from ..pass_rules import PassRule
+from ..pass_rules import SAMPLERS, PassRule, ResidualReads, TimeReads
 from ..residuals import RESIDUALS, with_gathered
 from ..sharding import (
     constrained,
@@ -394,15 +394,33 @@ class Loop:
     or one drawn whole. A source or checkpoint holding θ keeps its own, so a resume compares none
     (`dew._records.RUNS`). At zero, the default, the loop computes what the decoder did before training
     moves θ; another value moves it at the start, where a θ trained from zero may stay small."""
-    rule: PassRule | None = None
+    rule: PassRule | ResidualReads | None = None
     """An implicit loop's later-pass input in place of `a + θ⊙(h - a)` (`dew.nn.pass_rules`): a rule of the
     block's input, the state the pass before left, the pass's θ and parameters of its own the decoder draws
     beside θ (`loop_rule_<name>`), a row for each later pass where θ holds one (`theta_passes`), each pass
     handed its own as it is its θ. Drawn, a rule's input is the θ-method's, so the decoder computes what it
-    did before training moves them. None, the θ-method."""
+    did before training moves them. None, the θ-method.
+
+    Or `ResidualReads`: every layer of a later evaluation reads the sub-blocks' own writes (offsets, held in
+    at least float32) through a read of its own (`DepthAttention`'s anchored departure, the decoder's
+    `loop_read_<layer>`), by pass or by time, and the first pass runs as the decoder runs it, its own output
+    handed on, so the decoder at one pass computes what it computed before and after its reads train, and
+    its reads drawn at zero leave every later evaluation the stream `a + previous_weight · Σ z` would give.
+    Its evaluations' caches are each their own (`PassView`), so a cached decode reads what its prefill
+    wrote; it takes no step norm, reinjection, implicit step, messages, Euler pass, several blocks, shared
+    cache or exit threshold, each of which moves the state some other way or skips an evaluation."""
+    sampler: Literal["fixed", "rising", "euler", "heun"] = "fixed"
+    """How a residual-read loop (`ResidualReads`) walks its later evaluations (`pass_rules.evaluation_plan`):
+    `fixed`, each later evaluation from the last estimate (by time, its second pass at τ = 0 and every later
+    one at τ = 1), the walk that trains; reading by time alone, `rising`, each estimate read on the chord from
+    the first pass's offsets toward it at a later time; `euler`, steps of the flow `z' = G(z, τ) - X` from the
+    first pass's offsets, the coda reading the block's input plus its endpoint; `heun`, that flow's
+    second-order steps, two evaluations each (an odd count of evaluations). `steps` counts every evaluation,
+    the first pass among them, and the times follow from it. Under `euler` and `heun` an evaluation is a step
+    of an integration, no estimate, so only the last exits."""
 
     PASSED: ClassVar[tuple[str, ...]] = ("steps", "backprop_steps", "remat", "implicit", "exit_threshold",
-                                         "exits", "gathered")
+                                         "exits", "gathered", "sampler")
     """The fields a run sets as it runs the loop's passes over the same parameters, a phase of its data its
     own (`dew.nn.protocols.Looping.with_passes`, `dew.training.phase_passes`): how many passes run, train,
     recompute, are taken implicitly, exit and read their parameters gathered, none of which makes the
@@ -415,7 +433,7 @@ class Loop:
         chooses its passes itself (a shared cache, an exit threshold), moves its state by a share of its
         steps (`euler`) or repeats several blocks (`blocks`)."""
         return not (self.shared_cache or self.exit_threshold is not None or self.euler
-                    or self.blocks is not None)
+                    or self.blocks is not None or self.sampler != "fixed")
 
     def schedule(self, num_layers: int) -> tuple[tuple[int, int], ...]:
         """The blocks the loop repeats over a stack of `num_layers` layers, in order: its `blocks`, or its
@@ -450,8 +468,9 @@ class Loop:
         keys and values), the `stack` each pass is handed also holds its publications (`kv_store`), the
         prelude's beside those it writes, and the coda reads the publications of the pass it runs on, as
         `run_loop`'s passes read theirs. Each earlier pass exits through the coda into `exits` where the call
-        opens it and every pass exits (`exiting`), as `run_loop`'s passes do. It runs no exit gate, and keeps
-        no cache a pass of its own: it decodes over one pass alone.
+        opens it and every pass exits (`exiting`), as `run_loop`'s passes do, whose driver runs it
+        (`looping.Driven`): each later pass over its own collections (`PassView`), so a cached call keeps
+        each pass's cache its own and decodes what it prefilled. It runs no exit gate.
 
         Under `stop` (`loop_stopping.RowStop`: an inference call's own, uncached) the tokens it stops after
         each pass it reads keep that pass's exit state, the coda run on it, and each later pass runs only
@@ -519,9 +538,17 @@ class Loop:
             raise ValueError(f"a θ's starting value is an implicit loop's (implicit), within float32's "
                              f"range, θ's storage, got theta_init={self.theta_init} with "
                              f"implicit={self.implicit}")
-        if self.rule is not None and not self.implicit:
+        if isinstance(self.rule, ResidualReads):
+            self._check_residual_reads()
+        elif self.rule is not None and not self.implicit:
             raise ValueError(f"a later pass's rule ({type(self.rule).__name__}) replaces an implicit loop's "
                              "θ-method: it takes implicit")
+        if self.sampler not in SAMPLERS:
+            raise ValueError(f"a sampler is one of {SAMPLERS}, got {self.sampler!r}")
+        if self.sampler != "fixed" and not (isinstance(self.rule, ResidualReads)
+                                            and isinstance(self.rule.read_at, TimeReads)):
+            raise ValueError(f"the {self.sampler!r} sampler reads its evaluations at times between the "
+                             "knots: a loop of residual reads by time (ResidualReads(read_at=TimeReads()))")
         if self.theta_passes is not None and self.steps > self.theta_passes:
             raise ValueError(f"a loop of {self.steps} passes reads a θ row for each later pass, and its θ "
                              f"holds rows for {self.theta_passes} passes: run at most {self.theta_passes}")
@@ -547,6 +574,35 @@ class Loop:
         if (self.exit_at, self.exit_by) != ("coda", "token") and not self.exit_gate:
             raise ValueError(f"exit_at={self.exit_at!r} and exit_by={self.exit_by!r} place and pool the exit "
                              "gate, which the loop does not draw (exit_gate)")
+
+    def _check_residual_reads(self) -> None:
+        """Refuse what a residual-read loop (`ResidualReads`) does not run with: another way of moving the
+        state, several blocks, a shared cache or an exit threshold (which skip an evaluation's cache),
+        more passes than its reads by pass hold, a sampler its reads by pass have no times for, and exits
+        where its evaluations are steps of an integration."""
+        rule = self.rule
+        assert isinstance(rule, ResidualReads)
+        if (self.step_norm or self.reinject or self.implicit or self.euler or self.messages is not None
+                or self.blocks is not None or self.theta_passes is not None):
+            raise ValueError("a residual-read loop starts every later evaluation from the block's input and "
+                             "the sub-blocks' offsets: it takes no step_norm, reinject, implicit, euler, "
+                             "messages, blocks or theta_passes")
+        if self.shared_cache or self.exit_threshold is not None:
+            raise ValueError("a residual-read loop keeps every evaluation's cache its own, so a cached "
+                             "decode reads what its prefill wrote: it takes no shared_cache and no "
+                             "exit_threshold, which skip or overwrite an evaluation")
+        if not isinstance(rule.read_at, TimeReads) and self.steps > rule.read_at.passes:
+            raise ValueError(f"a loop of {self.steps} passes reads by pass, and its reads hold rows for "
+                             f"{rule.read_at.passes} passes: run at most {rule.read_at.passes}")
+        if self.sampler == "heun" and self.steps % 2 == 0:
+            raise ValueError(f"Heun's steps take two evaluations each after the first pass, an odd count, "
+                             f"got steps={self.steps}")
+        if self.sampler != "fixed" and self.backprop_steps is not None:
+            raise ValueError(f"the {self.sampler!r} sampler's evaluations are steps of one walk, each "
+                             "reading the walk so far: it cuts no gradient between them (backprop_steps)")
+        if self.sampler in ("euler", "heun") and self.exiting:
+            raise ValueError(f"under the {self.sampler!r} sampler an evaluation is a step of an integration, "
+                             "no estimate: only the last exits, so it takes no exits and no exit_gate")
 
 
 
@@ -1294,10 +1350,6 @@ def _one_stage(leaf: jax.Array) -> jax.Array:
     return leaf.reshape(leaf.shape[1:])
 
 
-def _rows_on_stages(rows: Sequence[jax.Array], shape: tuple[int, ...]) -> jax.Array:
-    return _on_stage_axis(jnp.asarray(stacked_rows(rows, shape)))
-
-
 def _refuse_unlike(collection: str, trees: Sequence, names: Sequence[str]) -> None:
     """Refuse layers one bank or the pipeline stages' like positions read
     whose `collection` differs in structure, as layers a checkpoint quantizes
@@ -1475,10 +1527,6 @@ class StackView:
             return group_name(first, count)
         return f'{prefix}{first}' if self.stages > 1 else None
 
-    def _outside_names(self, first: int, count: int, prefix: str = 'layers_') -> list[list[str]]:
-        """The stored names of a run's layers, one list per stage."""
-        return self._strided(self.offset + first, self.per_stage, self.stages, count, prefix)
-
     @staticmethod
     def _stacked(collection: str, tree: dict, names: list[list[str]]) -> list | None:
         """The entries `names` holds in `tree`, popped and stacked a list of them each (a single one as
@@ -1502,7 +1550,8 @@ class StackView:
         """Every run the view stacks whole, `(name, layers, count)`: its name inside, its stored layers in
         `stage_form`'s order, and how many of them each stage runs; a periodic run stacks by position
         instead (`_stacked_periods`)."""
-        return [(name, [layer for stage in self._outside_names(first, count, prefix) for layer in stage],
+        return [(name, [layer for stage in self._strided(self.offset + first, self.per_stage, self.stages,
+                                                          count, prefix) for layer in stage],
                  count) for first, count, prefix in self._runs()
                 if (name := self._inside_name(first, count, prefix)) is not None
                 and self._period(first, count) == 1]
@@ -1672,7 +1721,8 @@ class StackView:
                 inside[collection] = tree
                 continue
             if collection not in self.staged:
-                tree = self.stage_form(collection, tree, _rows_on_stages)
+                tree = self.stage_form(collection, tree, lambda rows, shape: _on_stage_axis(
+                    jnp.asarray(stacked_rows(rows, shape))))
             # The layers a pipeline runs outside its stages (`StageSplit`) run beside it, so their
             # entries, a prefix's sown statistics among them, stay out of the stages' scan; the
             # entries the stages write merge back beside them.
@@ -1935,14 +1985,9 @@ class DecoderBank:
 
 
 def _on_stage_axis(leaf):
-    """`leaf`, its leading dimension placed on the stage axis of the mesh in context."""
-    return constrained(leaf, _stage_spec(leaf.ndim))
-
-
-def _stage_spec(ndim: int) -> P:
-    """The leading dimension on the stage axis; the rest as the layout and the
-    batch's placement propagate them."""
-    return P(STAGE_AXIS, *([P.UNCONSTRAINED] * (ndim - 1)))
+    """`leaf`, its leading dimension placed on the stage axis of the mesh in context, the rest as the layout
+    and the batch's placement propagate them."""
+    return constrained(leaf, P(STAGE_AXIS, *([P.UNCONSTRAINED] * (leaf.ndim - 1))))
 
 
 def _whole(value, axis: int):

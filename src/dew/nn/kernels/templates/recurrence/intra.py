@@ -128,8 +128,8 @@ def _scan_zeroed(call: Call, scanned, keys: int) -> None:
     """`scanned`'s `C` zero rows of each half, below the rows the scan writes (`_intra_prefix`), which its
     shifts read and nothing writes again: once a program, before its walk, not every key block."""
     for half in (0, 1):
-        plgpu.store(scanned.at[half, pl.ds(0, call.chunk)], call.family.zeros((call.chunk, keys)),
-                    optimized=False)
+        call.family.written(scanned.at[half, pl.ds(0, call.chunk)], call.family.zeros((call.chunk, keys)),
+                            optimized=False)
 
 
 def _intra_prefix(call: Call, scanned, decays: jax.Array, keys: int) -> tuple:
@@ -145,13 +145,14 @@ def _intra_prefix(call: Call, scanned, decays: jax.Array, keys: int) -> tuple:
 
     def stage(pair):
         _staged_rows(call, scanned, pair)
-        return lambda shift: tuple(_rows_of(half_at(half, pl.ds(chunk - shift, chunk)), keys)
+        return lambda shift: tuple(_rows_of(call.family, half_at(half, pl.ds(chunk - shift, chunk)), keys)
                                    for half in (0, 1))
 
-    mosaic.synced(call.interpret)
-    plgpu.store(half_at(0, pl.ds(chunk, chunk)), decays, optimized=False)
-    mosaic.synced(call.interpret)
-    stage(algebra.scanned_prefix(_rows_of(half_at(0, pl.ds(chunk, chunk)), keys), stage, chunk=chunk))
+    mosaic.synced(call.whole_tiles)
+    call.family.written(half_at(0, pl.ds(chunk, chunk)), decays, optimized=False)
+    mosaic.synced(call.whole_tiles)
+    stage(algebra.scanned_prefix(_rows_of(call.family, half_at(0, pl.ds(chunk, chunk)), keys), stage,
+                                 chunk=chunk))
     return tuple(call.family.tile_of(half_at(half, pl.ds(chunk, chunk))) for half in (0, 1))
 
 
@@ -160,18 +161,17 @@ def _staged_rows(call: Call, scanned, pair: tuple) -> None:
     `_intra_prefix`'s): a thread reads other threads' rows, so their last reads are done before the rows are
     written again, and the writes made visible before they are read (`mosaic.synced`)."""
     chunk = call.chunk
-    mosaic.synced(call.interpret)
+    mosaic.synced(call.whole_tiles)
     for half, value in enumerate(pair):
-        plgpu.store(scanned.at[half, pl.ds(chunk, chunk)], value, optimized=False)
-    mosaic.synced(call.interpret)
+        call.family.written(scanned.at[half, pl.ds(chunk, chunk)], value, optimized=False)
+    mosaic.synced(call.whole_tiles)
 
 
-def _rows_of(ref, keys: int) -> jax.Array:
-    """A `[C, keys]` tile `ref` of plain shared rows read in a row-major layout (`plgpu.Layout.WG_STRIDED`):
-    each thread its consecutive words, a warp's transfer a contiguous run."""
+def _rows_of(family: mosaic.Family, ref, keys: int) -> jax.Array:
+    """A `[C, keys]` tile `ref` of plain shared rows read in a row-major layout (`Issuer.strided`): each
+    thread its consecutive words, a warp's transfer a contiguous run."""
     rows = ref.shape[0]
-    layout = plgpu.Layout.WG_STRIDED((rows, keys), vec_size=min(4, rows * keys // 128))
-    return plgpu.load(ref, layout=layout, optimized=False)
+    return family.tile_of(ref, family.strided((rows, keys), min(4, rows * keys // 128)))
 
 
 def intra_block_stored(call: Call, name: str, block, ref, landing: dict, *, row, head) -> None:
@@ -217,8 +217,8 @@ def _prefix(g, taken, call: Call):
 
         def zeroed():
             # Each column's running pair zero as the chunk starts.
-            if call.interpret:
-                plgpu.store(carried[0], jnp.zeros((2, keys), jnp.float32), optimized=False)
+            if call.whole_tiles:
+                family.written(carried[0], jnp.zeros((2, keys), jnp.float32), optimized=False)
             else:
                 scan.zeroed_columns(carried[0])
 
@@ -232,7 +232,7 @@ def _prefix(g, taken, call: Call):
             if running:
                 # Row-major from the slot, plain (`_plain_decays`), as a step's rows are fewer than a
                 # warpgroup accumulator's tile takes (the gates one fp32 part).
-                _running_prefix(call, rows, carried[0], floored(_rows_of(tile.refs[0], keys)), keys)
+                _running_prefix(call, rows, carried[0], floored(_rows_of(family, tile.refs[0], keys)), keys)
             else:
                 _scan_zeroed(call, rows, keys)
                 found = _intra_prefix(call, rows, floored(tile.value()), keys)
@@ -242,7 +242,7 @@ def _prefix(g, taken, call: Call):
                 # as a step's rows are fewer than a warpgroup accumulator's tile takes, and stored through
                 # their own plain rows (fp32, the gates' form: a family's swizzled slot took no row-major
                 # tile, an sm100's); the doubling's through their own landings.
-                half = _rows_of(rows.at[i], keys) if found is None else found[i]
+                half = _rows_of(call.family, rows.at[i], keys) if found is None else found[i]
                 gates.store(ref, half, row + index * rows_a_step, rows_a_step, column, keys, family=family,
                             smem=rows.at[i] if running else landing[f"prefix{i}"])
             return carry, accumulators
@@ -323,7 +323,8 @@ def _running_prefix(call: Call, rows, running, decays: jax.Array, keys: int) -> 
     mosaic.synced(call.interpret)
     for start in range(0, chunk, sub):
         # Each thread its own elements of a sub-chunk's rows: read, formed and written back in one layout.
-        for half, term in enumerate(algebra.prefix_terms(_rows_of(rows.at[0, pl.ds(start, sub)], keys))):
+        terms = algebra.prefix_terms(_rows_of(call.family, rows.at[0, pl.ds(start, sub)], keys))
+        for half, term in enumerate(terms):
             plgpu.store(rows.at[half, pl.ds(start, sub)], term, optimized=False)
     mosaic.synced(call.interpret)
     layout = scan.striped(keys)
@@ -709,8 +710,9 @@ def _sub_chunk_staged(call: Call, keys: int, *, products: tuple[str, ...]) -> tu
     held = call.held
     landing = {"square": held.landing(sub, chunk),
                **({"inverse": held.landing(sub, chunk)} if "system" in products else {})}
-    lefts = tuple(staging_tiles(pairing, (chunk, keys))[0] for _ in products)
-    raised = staging_tiles(pairing, *((chunk, keys),) * (_later(call) if call.family.products_overlap else 1))
+    lefts = tuple(staging_tiles(call.family, pairing, (chunk, keys))[0] for _ in products)
+    raised = staging_tiles(call.family, pairing,
+                           *((chunk, keys),) * (_later(call) if call.family.products_overlap else 1))
     separated = swizzling.plain((2, chunk, keys), jnp.float32)
     return (lefts, raised, separated), landing
 
@@ -727,7 +729,7 @@ def _read_out_staged(call: Call, products: tuple[str, ...]) -> tuple:
     if "system" not in products:
         return wide, (), (), (), ()
     own = (tuple(swizzling.plain((chunk, sub), inverted.stored) for _ in range(inverted.parts)),)
-    return wide, own, *staging_tiles(inverted, (sub, chunk), (sub, chunk), (chunk, chunk))
+    return wide, own, *staging_tiles(call.family, inverted, (sub, chunk), (sub, chunk), (chunk, chunk))
 
 
 def intra_rows(call: Call, name: str, operand: Callable[[str], jax.Array], beta, *,

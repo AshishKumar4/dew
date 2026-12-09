@@ -263,11 +263,13 @@ def is_prepare_item(item, *, users: bool) -> bool:
 
 def collected_plan(ci, python: str, timings: dict, stamped: dict):
     names = [file for file in ci.test_files() if marked(Path(file).read_text(), "gpu")]
-    selection = ci.collection.selected(python, PREPARE_MARKS, names, tolerant=True)
-    # A failed module has no trustworthy node membership. Run its real collection as its own red row.
+    selection = ci.collection.selected(python, "", names, tolerant=True, prepare_only=True)
+    # A failed or skipped-import module has no trustworthy node membership; grade its real collection row.
+    bad = sorted(set(selection.errors) | set(selection.skipped_imports))
     broken = [{"name": f"{python}-prepare-collect-{i}", "python": python, "tests": name, "split": ci.COLLECT,
-               "rows": [ci.row(python, name, ci.COLLECT)], "weight": ci.COLLECT_SECONDS, **stamped, "cache": "off"}
-              for i, name in enumerate(selection.errors)]
+               "rows": [ci.row(python, name, ci.COLLECT)], "weight": ci.COLLECT_SECONDS, **stamped,
+               "cache": "off"}
+              for i, name in enumerate(bad)]
     return broken, planned(selection.nodes, timings.get("prepare_nodes", {}), python, ci.VARIED, budget(ci))
 
 

@@ -250,6 +250,36 @@ def held_tangent(fn: Callable, operands, live: Sequence[bool], moving, output, *
                                     moving, zeros)
 
 
+def held_jvp(fn: Callable, operands, live: Sequence[bool], moving, *, jvp: Callable = jax.jvp) -> tuple:
+    """`fn(*operands)` and its tangent along `moving` (`held_tangent`'s, the leaves `live` masks alone, an
+    output no direction reaches its symbolic zero), the value the jvp's own primal: one program the value
+    and its derivative both read (`Realization.differentiated_meaning`). Some leaf is live. Its own trace,
+    not `programs.reached_tangent`'s, which would set the value's outputs, which no direction reaches, to
+    zeros."""
+    from jax.custom_derivatives import zero_from_primal
+
+    perturbed, fill = programs.holes(operands, live)
+    given = (tuple(perturbed), tuple(moving))
+    closed, (value_shape, tangent_shape) = jax.make_jaxpr(
+        lambda primals, directions: jvp(lambda *values: fn(*fill(values)), primals, directions),
+        return_shape=True)(*given)
+    flat = jax_core.jaxpr_as_fun(closed)(*jax.tree.leaves(given))
+    count, structure = len(jax.tree.leaves(value_shape)), jax.tree.structure(tangent_shape)
+    value = jax.tree.structure(value_shape).unflatten(flat[:count])
+    zeros = structure.flatten_up_to(zero_from_primal(value, symbolic_zeros=True))
+    reached = programs.reached(closed.jaxpr, len(jax.tree.leaves(moving)))[count:]
+    return value, structure.unflatten(
+        [each if reaches else zero for each, reaches, zero in zip(flat[count:], reached, zeros, strict=True)])
+
+
+def _moves(direction) -> bool:
+    """Whether a tangent rule's `direction` moves its operand: no symbolic zero (`jax.custom_jvp`'s
+    `SymbolicZero`, a frozen leaf's)."""
+    from jax.custom_derivatives import SymbolicZero
+
+    return not isinstance(direction, SymbolicZero)
+
+
 def _launched[Value](meaning: Callable[..., Value], realization: Realization, kind: KernelGlue
                      ) -> Callable[..., Value]:
     """`realization`'s value, a launch of `meaning`, an XLA program whose last operand is a parameter, or a
@@ -422,7 +452,12 @@ class Realization:
     `layout` its operands' layout (`dew.algebra.tangents.tangent`), a rows layout reducing `axes(*static)`
     (every axis where None); `schedule(*tangents)` the operands' tangents as the derivative takes them,
     values unchanged, its reverse mode the dual's (a formation barrier, `with_tangents_formed`);
-    `intercepted` whether a model's interception takes its derivative."""
+    `intercepted` whether a model's interception takes its derivative; `differentiated_meaning`, a
+    differentiated call's value its meaning's own, the tangent's primal (`held_jvp`), the realization's
+    where none is taken: a fused launch whose meaning runs the launches its derivative reads apart, so the
+    meaning's program runs once where differentiated, the fused launch never beside it. Its meaning returns
+    the realization's shapes, dtypes and weak types exactly (`jax.custom_jvp` refuses a rule's primal
+    otherwise, naming no flag)."""
 
     value: Callable
     kind: Kind | None = None
@@ -445,6 +480,7 @@ class Realization:
     pulled: Callable | None = None
     forward: Callable | None = None
     zero_cotangents: bool = False
+    differentiated_meaning: bool = False
 
     def __post_init__(self):
         policy = (self.unread, not self.nested, self.primal, self.live_forward, self.traced, self.placed)
@@ -458,6 +494,9 @@ class Realization:
             raise ValueError("a launch stating its own pullback (pulled) places its own gradients")
         if self.pulled is None and (self.forward is not None or self.zero_cotangents):
             raise ValueError("a reverse's saved values and dropped outputs are its own pullback's (pulled)")
+        if self.differentiated_meaning and (self.launch or self.pulled is not None):
+            raise ValueError("a differentiated meaning's value is the binder's, no launch's or stated "
+                             "reverse's")
 
 
 def bound_kind(statement: Statement, realization: Realization) -> Kind:
@@ -550,6 +589,9 @@ def bind(statement: Statement, realization: Realization) -> Callable:
     if statement.reads_value and (realization.launch or realization.pulled is not None):
         raise ValueError(f"{statement.contract}: a meaning reading its value is the binder's to "
                          "differentiate")
+    if realization.differentiated_meaning and (statement.meaning is None or statement.reads_value):
+        raise ValueError(f"{statement.contract}: a differentiated value is a meaning's own, one reading none "
+                         "of the realization's")
     if realization.launch and isinstance(law, Reverse):
         raise ValueError(f"{statement.contract}: a launch's reverse mode is its rule's, not a reverse law's")
     if isinstance(law, Reverse):
@@ -609,12 +651,21 @@ def bind(statement: Statement, realization: Realization) -> Callable:
         # transpose refuses, a frozen bias's gradient of `precision.biased`); the meaning differentiated over
         # the leaves a tangent reaches alone, each frozen leaf its primal, none moving its value's symbolic
         # zeros (`live_tangent`); a meaning reading the value told it held still (`Statement.reads_value`).
+        # A differentiated meaning's value the jvp's own primal, the realization's never beside it.
         *static, primals, tangents = arguments
-        value = bound(*_placed(static, primals, fixed))
         jvp = jax.jvp if realization.intercepted else _cache.unintercepted(jax.jvp)
+        directions = scheduled(*tangents)
+        if realization.differentiated_meaning:
+            flat = _leaves(directions)
+            live = [_moves(each) for each in flat]
+            if any(live):
+                moving = [each for each, moves in zip(flat, live, strict=True) if moves]
+                return held_jvp(lambda *leaves: meaning(*_placed(static, leaves, fixed)), tuple(primals),
+                                live, moving, jvp=jvp)
+        value = bound(*_placed(static, primals, fixed))
         read = {"value": jax.lax.stop_gradient(value)} if statement.reads_value else {}
         return value, live_tangent(lambda *leaves: meaning(*_placed(static, leaves, fixed), **read),
-                                   tuple(primals), scheduled(*tangents), value, jvp=jvp)
+                                   tuple(primals), directions, value, jvp=jvp)
 
     bound = contracted("test_a_bound_meaning_holds_every_order")(
         declared_tangent(_tangent_kind(statement, realization), realization.value, differentiated,

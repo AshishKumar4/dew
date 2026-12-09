@@ -401,7 +401,7 @@ def stepped_draw(seed: int, packed: bool, shape: tuple = SHAPES["interpreted"]):
 
 @pytest.mark.parametrize("forward", list(STEPPED))
 @pytest.mark.parametrize("packed", [False, True], ids=["one row", "packed"])
-@pytest.mark.check1_shards(seeds=8, per_task=4)
+@pytest.mark.check1_shards(seeds=8, per_task=8)
 def test_a_stepped_call_is_as_exact_as_the_step_formed_before_it_interpreted(forward, packed):
     """The template given the step's pre-activation and its bias (`selective_scan`'s `dt_bias`), its walks
     forming the step as they read it (`Scan.stepped`, mamba_ssm's `delta_bias` with `delta_softplus`): its
@@ -915,7 +915,7 @@ PLANNED_VARIANTS = (selective.Tiles(128, 8, 3), selective.Tiles(128, 1, 7), sele
 
 @pytest.mark.parametrize('tiles', PLANNED_VARIANTS, ids=lambda tiles: (
     f'{tiles.positions} tokens, {tiles.resident} programs, chunk {tiles.chunk}'))
-@pytest.mark.check1_shards(seeds=8, per_task=4)
+@pytest.mark.check1_shards(seeds=8, per_task=8)
 def test_every_tuner_variant_is_as_exact_interpreted(tiles):
     """Each config the opt-in tuner may pick (`Selective.variants`, `kernel-templates.md`: every config a
     tuning run may pick held to the gate) that the scan runs apart, interpreted at 512 tokens: the scan's
@@ -1664,7 +1664,7 @@ def test_a_deep_decay_over_many_tokens_keeps_held_state_finite():
     assert np.isfinite(float(np.asarray(grads[4])[0, -1, 0])) and float(np.asarray(grads[4])[0, -1, 0]) > 0.0
 
 
-@pytest.mark.check1_shards(seeds=8, per_task=2)
+@pytest.mark.check1_shards(seeds=8, per_task=8)
 def test_a_48_token_chunks_deep_held_state_decay_is_as_exact_as_the_portable_scan_interpreted():
     """`selective.selective_scan` in 48-token chunks (`blocked`, a chunk no power of two, not refused) over a
     deep decay (`log_d` about -4 a token) from an entering state about `2^120` (`blocked_forward`, row 7878):

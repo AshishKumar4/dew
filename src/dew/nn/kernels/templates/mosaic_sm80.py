@@ -220,19 +220,29 @@ def _ring(pipeline: "Pipeline", steps: int | None, *, interpret: bool = False) -
     barrier they meet at (`_Walk.meet`): a named hardware barrier of the block (`plgpu.CtaBarrier`, one
     BAR.SYNC a meet, no shared memory), interpreted the two shared barriers they meet at in turn, so none
     arrives at a barrier's next phase before every one has seen its last."""
+    blocks = tuple((name, (tuple(shape), dtype)) for name, (shape, dtype) in pipeline.blocks.items())
+    return _ring_of(blocks, tuple(pipeline.swizzles.items()), bool(pipeline.gathered), pipeline.consumers,
+                    _depth(pipeline, steps), interpret)
+
+
+@functools.cache
+def _ring_of(blocks: tuple, swizzles: tuple, gathered: bool, consumers: int, depth: int,
+             interpret: bool) -> tuple:
+    """`_ring`'s allocations, once each: a function of its streams' blocks and swizzles, whether a table
+    gathers them, its consumers, its depth and whether it is interpreted alone, its allocations immutable,
+    which a derivation asks of each config it prices."""
     from dew.nn.kernels.templates import gathered as gathered_rows  # it builds on the toolkit's rings
 
-    depth = _depth(pipeline, steps)
-    if pipeline.gathered:
+    named = dict(swizzles)
+    if gathered:
         slots = tuple(swizzling.staged((depth, *shape), dtype, gathered_rows.swizzled(shape, dtype))
-                      for shape, dtype in pipeline.blocks.values())
+                      for _, (shape, dtype) in blocks)
     else:
-        slots = tuple(plgpu.SMEM((depth, *shape), dtype,
-                                 transforms=_staging((shape, dtype), pipeline.swizzles.get(name)))
-                      for name, (shape, dtype) in pipeline.blocks.items())
-    if pipeline.consumers == 1:
+        slots = tuple(plgpu.SMEM((depth, *shape), dtype, transforms=_staging((shape, dtype), named.get(name)))
+                      for name, (shape, dtype) in blocks)
+    if consumers == 1:
         return slots
-    return (*slots, _meeting(pipeline.consumers, interpret))
+    return (*slots, _meeting(consumers, interpret))
 
 
 def _meeting(consumers: int, interpret: bool):
@@ -884,7 +894,8 @@ class MmaIssuer(mosaic.Issuer[jax.Array]):
         # `n_warps * 8` (`MMALayouts`' accumulator tiling).
         return 6 | 8 * (4 // self.m_warps - 1)
 
-    def written(self, smem, value: jax.Array) -> None:
+    def written(self, smem, value: jax.Array, *, optimized: bool = True) -> None:
+        del optimized  # its every store is unoptimized
         # Its accumulator's layout at one or two row warps takes no optimized register-to-shared transfer
         # (a tile on TMA rings found no layout, "Failed to infer a possible set of layouts"; written
         # unoptimized it lowers), as its own stores take it.
@@ -1349,6 +1360,7 @@ class CpAsync(mosaic.Family[Pipeline, Streams, jax.Array]):
     fixes_up = True
 
     bounded_loads = False
+    pads_loaded = True
 
     # A step loading ahead of the one consumed leaves cp.async's latency unhidden: two steps 64 deep stalled
     # on barriers far more per issue than XLA's, and 32-deep steps three deep took dense products measured
@@ -1664,6 +1676,11 @@ class CpAsync(mosaic.Family[Pipeline, Streams, jax.Array]):
         if issued is not True:
             raise NotImplementedError(f"{self.name} loads no shared copy for its roles")
         for index, (view, ref, _) in enumerate(copies):
+            if len(ref.shape) == 2 and view.shape[0] < ref.shape[0]:
+                from dew.nn.kernels.templates import gathered  # it builds on the toolkit's rings
+
+                gathered.load_padded(view, ref)
+                continue
             follows = axes[index] if axes is not None else ('columns',)
             layout = self.lhs if len(ref.shape) > 1 else self.row if follows == ('rows',) else self.column
             ref[...] = plgpu.load(view, layout=layout, optimized=False)

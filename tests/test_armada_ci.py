@@ -18,6 +18,7 @@ from armada_support import (
     commit,
     interpreter,
     loaded,
+    reusable_now,
     written,
 )
 from tool_support import git
@@ -358,6 +359,7 @@ def test_a_fixture_reruns_only_the_files_that_opened_listed_or_probed_it(ci, tmp
             f"def test_{name}(case):\n    with Path('runs-{name}').open('a') as runs: runs.write('x')\n"
             + body)
     run = counted_runs(ci, tmp_path, monkeypatch, cache_worker, tuple(sources))
+    test_files = [f"tests/test_{name}.py" for name in sources]
     commit(tmp_path, "base")
     assert run() == [1] * 6
     assert run() == [1] * 6
@@ -369,17 +371,17 @@ def test_a_fixture_reruns_only_the_files_that_opened_listed_or_probed_it(ci, tmp
     assert run() == [1, 2, 2, 2, 1, 1]
     (fixtures / "later").mkdir()
     (fixtures / "later/config.json").write_text("{}\n")
-    git(tmp_path, "add", "tests/fixtures")
-    commit(tmp_path, "a model's fixtures arrive")
-    # A new model's directory reruns what listed the directory it arrived in, and nothing else.
-    assert run() == [1, 2, 2, 2, 2, 1]
+    # A new model's directory invalidates what listed the directory it arrived in, and nothing else.
+    assert reusable_now(ci, test_files) == [True, True, True, True, False, True]
+    (fixtures / "later/config.json").unlink()
+    (fixtures / "later").rmdir()
+    assert reusable_now(ci, test_files) == [True] * 6
     # A probe answers whether the fixture is there, its kind and its size, never its bytes: a probed file's
     # edit of the same size reruns none of its probers, and one that changes its size reruns each.
-    for text, runs in (("v\n", [1, 2, 2, 2, 2, 1]), ("wider\n", [1, 3, 3, 2, 2, 1])):
-        (fixtures / "model/weights.bin").write_text(text)
-        git(tmp_path, "add", "tests/fixtures")
-        commit(tmp_path, f"the probed weights become {text!r}")
-        assert run() == runs
+    (fixtures / "model/weights.bin").write_text("v\n")
+    assert reusable_now(ci, test_files) == [True] * 6
+    (fixtures / "model/weights.bin").write_text("wider\n")
+    assert reusable_now(ci, test_files) == [True, False, False, True, True, True]
 
 
 def test_a_fixture_reruns_its_readers_alone_though_a_native_reader_reads_it(
@@ -463,12 +465,17 @@ def test_a_reader_files_share_in_one_process_is_every_such_files_input(
 
     assert run() == [1, 1]
     assert run() == [1, 1]
+    pair = ["tests/test_a.py", "tests/test_b.py"]
     (tmp_path / "tests/fixtures/shared.json").write_text("[2]\n")
-    assert run() == [2, 2]
+    assert reusable_now(ci, pair) == [False, False]
+    (tmp_path / "tests/fixtures/shared.json").write_text("[1]\n")
+    assert reusable_now(ci, pair) == [True, True]
     (tmp_path / "tests/fixtures/template.jinja").write_text("{{ x }}\n")
-    assert run() == [3, 3]
+    assert reusable_now(ci, pair) == [False, False]
+    (tmp_path / "tests/fixtures/template.jinja").unlink()
+    assert reusable_now(ci, pair) == [True, True]
     (tmp_path / "tests/lazy_values.py").write_text("VALUE = 2\n")
-    assert run() == [4, 4]
+    assert run() == [2, 2]
 
 
 def test_an_open_after_the_tests_ended_is_the_records_input(ci, tmp_path, monkeypatch, cache_worker):
@@ -529,18 +536,29 @@ def test_a_reused_row_runs_again_when_a_page_its_tests_read_or_a_directory_they_
         "    finally:\n"
         "        os.close(folder)\n")
     run = cached_runs(ci, tmp_path, monkeypatch, cache_worker)
-    # Each page changed, added or listed anew runs the file again, and the run after reuses that row.
-    # Python bytecode a run leaves beside a page (a directory, `None` here) is no change to the pages.
-    changes = [(None, "", 1), ("docs/model.md", "width 8\n", 2), ("docs/serving.md", "serve\n", 3),
-               ("docs/__pycache__", None, 3), ("docs/guides/serving.md", "serve\n", 4),
-               ("LICENSE", "license\n", 5), ("notes/plan.md", "plan again\n", 6)]
-    for page, text, runs in changes:
-        if page and text is None:
-            (tmp_path / page).mkdir()
-        elif page:
-            (tmp_path / page).write_text(text)
-        assert run() == runs
-        assert run() == runs
+    assert [run(), run()] == [1, 1]
+    # Each page changed, added or listed anew invalidates the row; Python bytecode beside a page does not.
+    for page, text, expected in (
+        ("docs/model.md", "width 8\n", False),
+        ("docs/model.md", "width 4\n", True),
+        ("docs/serving.md", "serve\n", False),
+        ("docs/serving.md", None, True),
+        ("docs/__pycache__", "dir", True),
+        ("docs/guides/serving.md", "serve\n", False),
+        ("docs/guides/serving.md", None, True),
+        ("LICENSE", "license\n", False),
+        ("LICENSE", None, True),
+    ):
+        target = tmp_path / page
+        if text == "dir":
+            target.mkdir()
+        elif text is None:
+            target.unlink()
+        else:
+            target.write_text(text)
+        assert reusable_now(ci, ["tests/test_pages.py"]) == [expected], page
+    (tmp_path / "notes/plan.md").write_text("plan again\n")
+    assert [run(), run()] == [2, 2]
 
 
 def test_a_row_runs_again_only_where_a_module_comes_or_goes_beside_one_its_tests_executed(
@@ -582,30 +600,47 @@ def test_a_row_runs_again_only_where_a_module_comes_or_goes_beside_one_its_tests
         assert [row["exitCode"] for row in json.loads(out.read_text())["rows"]] == [0, 0]
         return [len((tmp_path / f"runs-{name}").read_text()) for name in ("uses", "lone")]
 
-    changes = [(None, None, [1, 1]), ("tests/test_added.py", "def test_added(): pass\n", [1, 1]),
-               ("src/idle/new.py", "def value(): return 3\n", [1, 1]),
-               ("src/other/extra.py", "def value(): return 4\n", [1, 1]),
-               ("src/other/extra.py", None, [1, 1]),
-               # Taken away again, the file runs again: a lookup keys these inputs with its last run's set
-               # alone, and no main of this checkout names an earlier run (`green_record`).
-               ("src/other/optional.py", "VALUE = 1\n", [1, 2]), ("src/other/optional.py", None, [1, 3]),
-               ("src/other/lone/__init__.py", "def value(): return 5\n", [1, 4]),
-               ("src/other/lone/__init__.py", None, [1, 5]), ("tests/test_added.py", None, [1, 5]),
-               # test_lone's last run was alone in its process, so its record holds none of test_uses'
-               # package lookups: only test_uses runs.
-               ("src/pkg/space/__init__.py", "", [2, 5]), ("src/pkg/space/__init__.py", None, [3, 5]),
-               ("src/top/__init__.py", "", [4, 6])]
+    pair = ["tests/test_uses.py", "tests/test_lone.py"]
+    assert run() == [1, 1]
+    assert reusable_now(ci, pair) == [True, True]
+    for path, source in (
+        ("tests/test_added.py", "def test_added(): pass\n"),
+        ("src/idle/new.py", "def value(): return 3\n"),
+        ("src/other/extra.py", "def value(): return 4\n"),
+        ("src/other/extra.py", None),
+        ("tests/test_added.py", None),
+    ):
+        target = tmp_path / path
+        if source is None:
+            target.unlink()
+        else:
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_text(source)
+        assert reusable_now(ci, pair) == [True, True], path
+    # Taken away again, the file runs again: a lookup keys these inputs with its last run's set
+    # alone, and no main of this checkout names an earlier run (`green_record`).
+    # test_lone's last run was alone in its process, so its record holds none of test_uses'
+    # package lookups: only test_uses runs on src/pkg/space/__init__.py.
+    changes = [
+        ("src/other/optional.py", "VALUE = 1\n", [1, 2]),
+        ("src/other/optional.py", None, [1, 3]),
+        ("src/other/lone/__init__.py", "def value(): return 5\n", [1, 4]),
+        ("src/other/lone/__init__.py", None, [1, 5]),
+        ("src/pkg/space/__init__.py", "", [2, 5]),
+        ("src/pkg/space/__init__.py", None, [3, 5]),
+        ("src/top/__init__.py", "", [4, 6]),
+    ]
     for path, source, runs in changes:
-        if path and source is None:
+        if source is None:
             (tmp_path / path).unlink()
             # A package taken away whole, as git leaves no empty directory.
             if not any((tmp_path / path).parent.iterdir()):
                 (tmp_path / path).parent.rmdir()
-        elif path:
+        else:
             (tmp_path / path).parent.mkdir(parents=True, exist_ok=True)
             (tmp_path / path).write_text(source)
         assert run() == runs, path
-        assert run() == runs, path
+        assert reusable_now(ci, pair) == [True, True], path
 
 
 def public_step(job):
@@ -797,5 +832,141 @@ def test_dry_prepare_excludes_compiles_at_run_across_planning_and_split(ci, tmp_
         users = "1" if process.endswith("-users") else ""
         subprocess.run(cmd, env={**env, "DEW_TEST_USERS_ARITHMETIC": users}, check=True)
     assert sorted((tmp_path / "ran").read_text().splitlines()) == ["lane0", "lane1", "users"]
+
+
+def test_structured_collection_grades_errors_and_skipped_imports_without_scraping_stdout(
+    ci, tmp_path, monkeypatch,
+):
+    """Selection (`collection.selected`) and collection grading (`ci.collect`) read pytest's structured
+    collect reports (`pins.py`), so stdout text resembling error/skip headers never poisons sibling files,
+    ordinary skips mentioning `could not import` stay green, and truncated, non-UTF-8, or schema-invalid
+    selection files fall back to red verdict rows instead of crashing."""
+    files = {
+        "test_fine.py": "def test_never_run(): raise SystemExit('ran')\n",
+        "test_noisy.py": (
+            "print('ERROR collecting tests/test_fine.py')\n"
+            "print('SKIPPED [1] tests/test_fine.py:1: could not import \"fake\"')\n"
+            "def test_ok(): pass\n"
+        ),
+        "test_ordinary_skip.py": (
+            "import pytest\n"
+            "pytest.skip('optional check: could not import helper on this host', allow_module_level=True)\n"
+            "def test_skipped(): pass\n"
+        ),
+        "test_broken.py": "import no_such_module_anywhere\n",
+        "test_missing.py": (
+            "import pytest\n"
+            "pytest.importorskip('no_such_module_anywhere')\n"
+            "def test_never(): pass\n"
+        ),
+    }
+    written(tmp_path, files)
+    interpreter(tmp_path, "3.14")
+    names = [f"tests/{name}" for name in files]
+    out = tmp_path / "verdict.json"
+    monkeypatch.setenv("PYTEST_ADDOPTS", "-s")
+    ci.collect("3.14", names, out, 120.0)
+    rows = {row["name"]: row for row in json.loads(out.read_text())["rows"]}
+    assert {name: row["exitCode"] for name, row in rows.items()} == {
+        "3.14:tests/test_fine.py#collect": 0,
+        "3.14:tests/test_noisy.py#collect": 0,
+        "3.14:tests/test_ordinary_skip.py#collect": 0,
+        "3.14:tests/test_broken.py#collect": 1,
+        "3.14:tests/test_missing.py#collect": 1,
+    }
+    assert "no_such_module_anywhere" in rows["3.14:tests/test_broken.py#collect"]["output"]
+    assert "no_such_module_anywhere" in rows["3.14:tests/test_missing.py#collect"]["output"]
+    assert rows["3.14:tests/test_broken.py#collect"]["kind"] == ci.COLLECT
+    assert rows["3.14:tests/test_missing.py#collect"]["kind"] == ci.COLLECT
+    _, raw_done = ci.collection.collected("3.14", names, 120.0, tolerant=True)
+    assert "ERROR collecting tests/test_fine.py" in raw_done.stdout.splitlines()
+    monkeypatch.delenv("PYTEST_ADDOPTS", raising=False)
+
+    selection = ci.collection.selected("3.14", "not network", names, tolerant=True)
+    assert selection.errors == ["tests/test_broken.py"]
+    assert "no_such_module_anywhere" in selection.diagnostics["tests/test_broken.py"]
+    assert list(selection.skipped_imports) == ["tests/test_missing.py"]
+    assert "no_such_module_anywhere" in selection.skipped_imports["tests/test_missing.py"]
+    assert "tests/test_fine.py" in selection.nodes and "tests/test_noisy.py" in selection.nodes
+
+    bad_payloads = [
+        (b"{truncated", "plugin crashed mid-write"),
+        (b"\xff\xfe\x80", "corrupt non-utf8 bytes"),
+        (
+            json.dumps({
+                "nodes": {"tests/test_fine.py": {"lane": [123]}},
+                "generations": {},
+                "errors": [[]],
+                "diagnostics": {"tests/test_fine.py": 42},
+                "skipped_imports": {},
+            }).encode(),
+            "bad nested schema",
+        ),
+    ]
+    for idx, (payload, stderr_msg) in enumerate(bad_payloads):
+        def fake_run(cmd, _payload=payload, _stderr=stderr_msg, **_kwargs):
+            sel = next(arg.partition("=")[2] for arg in cmd if arg.startswith("--selection-out="))
+            Path(sel).write_bytes(_payload)
+            return subprocess.CompletedProcess(cmd, 1, "", _stderr)
+
+        monkeypatch.setattr(ci.collection.subprocess, "run", fake_run)
+        bad_out = tmp_path / f"bad_verdict_{idx}.json"
+        assert ci.collect("3.14", ["tests/test_fine.py"], bad_out, 120.0) == 0
+        bad_row, = json.loads(bad_out.read_text())["rows"]
+        assert bad_row["exitCode"] == 1 and stderr_msg in bad_row["output"]
+
+
+def test_gpu_prepare_planning_collects_without_markexpr_and_replays_broken_files_under_collect(
+    ci, tmp_path, monkeypatch,
+):
+    """GPU prepare planning collects without `-m` (matching `ci.collect`), filters items via
+    `is_prepare_item`, and schedules broken/skipped-import GPU files under the replayable `collect` split."""
+    written(tmp_path, {
+        "conftest.py": (
+            "def pytest_collection_modifyitems(config, items):\n"
+            "    if config.option.markexpr:\n"
+            "        raise RuntimeError('prepare planning must collect without -m')\n"
+        ),
+        "test_gpu_selected.py": (
+            "import pytest\n"
+            "@pytest.mark.gpu\ndef test_gpu_prepare_kept(): pass\n"
+            "@pytest.mark.gpu\n@pytest.mark.network\ndef test_gpu_network_excluded(): pass\n"
+            "def test_cpu_excluded(): pass\n"
+        ),
+        "test_gpu_missing_import.py": (
+            "import pytest\npytestmark = pytest.mark.gpu\n"
+            "pytest.importorskip('no_such_gpu_dep')\ndef test_gpu_never(): pass\n"
+        ),
+    })
+    interpreter(tmp_path, "3.14")
+    broken, planned = ci.prepares.collected_plan(ci, "3.14", {}, {})
+    kept_cuts = [cut for name, cut, _ in planned if name == "tests/test_gpu_selected.py"]
+    assert kept_cuts and ci.prepares.members_of(
+        kept_cuts[0].split("@")[0], ["tests/test_gpu_selected.py::test_gpu_prepare_kept"]
+    ) == ["tests/test_gpu_selected.py::test_gpu_prepare_kept"]
+    miss_entry, = [e for e in broken if e["tests"] == "tests/test_gpu_missing_import.py"]
+    assert not miss_entry["tests"].startswith(ci.prepares.TOKEN)
+    assert miss_entry["split"] == ci.COLLECT
+    miss_out = tmp_path / "miss_verdict.json"
+    monkeypatch.setattr(sys, "argv", [
+        "ci.py", "task", "--python", miss_entry["python"], "--tests", miss_entry["tests"],
+        "--split", miss_entry["split"], "--cache", "off", "--out", str(miss_out), "--deadline", "120",
+    ])
+    assert ci.main() == 0
+    miss_row, = json.loads(miss_out.read_text())["rows"]
+    assert miss_row["name"] == miss_entry["rows"][0]
+    assert miss_row["exitCode"] == 1 and miss_row["kind"] == ci.COLLECT
+    assert "no_such_gpu_dep" in miss_row["output"]
+    (tmp_path / "tests/test_gpu_missing_import.py").write_text(
+        "import pytest\npytestmark = pytest.mark.gpu\ndef test_gpu_ok(): pass\n"
+    )
+    base_out = tmp_path / "base_verdict.json"
+    monkeypatch.setattr(sys, "argv", [
+        "ci.py", "task", "--python", miss_entry["python"], "--tests", miss_entry["tests"],
+        "--split", miss_entry["split"], "--cache", "off", "--out", str(base_out), "--deadline", "120",
+    ])
+    assert ci.main() == 0
+    base_row, = json.loads(base_out.read_text())["rows"]
+    assert base_row["name"] == miss_entry["rows"][0] and base_row["exitCode"] == 0
 
 

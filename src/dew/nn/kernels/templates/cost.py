@@ -39,7 +39,14 @@ def estimate(flops: float, *arrays, transcendentals: float = 0) -> pl.CostEstima
 
 def stored_bytes(shape: tuple, dtype) -> int:
     """The bytes an array of `shape` and `dtype` takes in memory, a packed dtype's two elements a byte."""
-    return math.prod(shape) * jax.dtypes.itemsize_bits(dtype) // 8
+    return math.prod(shape) * itemsize_bits(dtype) // 8
+
+
+@functools.cache
+def itemsize_bits(dtype) -> int:
+    """`jax.dtypes.itemsize_bits` of `dtype`, once a dtype: a derivation sizes every array of each config it
+    prices."""
+    return jax.dtypes.itemsize_bits(dtype)
 
 
 def stored(*arrays) -> int:
@@ -271,17 +278,21 @@ class Work:
     mma.sync's dQ adds, `atomic_store_p`) where each lane reduces a 32-bit word or less (a scalar, a packed
     pair): a warp instruction's distinct 32-byte sectors its lanes reach (`inline_work._reduced`, read from
     the code Mosaic GPU emits), at the rate its multiprocessor's requests reach L2's reduction input where
-    each sector's bytes are reduced whole (`Architecture.whole_reduction_requests_per_clock`, else
-    `global_reduction_requests_per_clock`), those of them filled in part (`partial_reductions`) priced the
-    rest of a half-filled sector's time; their instructions' issue slots are `control`'s, a TMA
-    reduction's bytes `bulk_reductions` (row 14289: a rate in bytes priced a scalar add and a vector one
-    alike)."""
+    each sector's bytes are reduced whole or in part, whichever is the faster
+    (`Architecture.whole_reduction_requests_per_clock`, `global_reduction_requests_per_clock`), those of the
+    slower kind (`partial_reductions`, `whole_reductions`) priced the rest of their own rate's time; their
+    instructions' issue slots are `control`'s, a TMA reduction's bytes `bulk_reductions` (row 14289: a rate
+    in bytes priced a scalar add and a vector one alike)."""
     partial_reductions: float = 0.0
     """Of `global_reductions`, the requests whose sector the instruction's lanes fill only in part (an
     mma.sync accumulator's 4 lanes' pairs, half a sector), each priced at
-    `Architecture.global_reduction_requests_per_clock` with its whole rate's share in `global_reductions`:
-    a subset, so an envelope of branches (`most`) keeps its every arm's requests and the larger arm's
-    partial ones."""
+    `Architecture.global_reduction_requests_per_clock` with the faster rate's share in `global_reductions`
+    where it is the slower: a subset, so an envelope of branches or origins (`most`) keeps its every arm's
+    requests and the larger arm's partial ones, each priced at a positive rate (a bound)."""
+    whole_reductions: float = 0.0
+    """Of `global_reductions`, the requests whose sector the instruction's lanes fill whole, priced as
+    `partial_reductions` are where the whole rate is the slower (an RTX PRO 6000's, row 16024): the
+    requests and either subset an envelope's bound, whichever of a part's two rates is the faster."""
     pair_reductions: float = 0.0
     """The L2 requests of element-wise reductions into global memory whose lanes each reduce two 32-bit
     words (`.v2.f32`, PTX's `.vec_32_bit` adds of fp32 from sm_90; `.v2.bf16x2`), counted as
@@ -381,6 +392,7 @@ class Rates(NamedTuple):
     l2: float | None
     reductions: float | None
     partial_reductions: float
+    whole_reductions: float
     pair_reductions: float | None
     bulk_reductions: float | None
     issue: float | None
@@ -434,11 +446,15 @@ def rates(target: targets.GpuTarget, *, device: bool) -> Rates:
     staged = target.vmem_rate if tpu else rate(None if held is None else held.shared_bytes_per_clock)
     vector = architecture.vector_per_clock
     lanes = vector / 2 if vector is not None and held is not None else vector
-    # Every element-wise reduction's request at a whole sector's rate, one filled in part the rest of the
-    # half-filled rate's time (`Work.partial_reductions`): none past it where the part states no whole rate.
+    # Every element-wise reduction's request at the faster of a whole sector's rate and a half-filled one's,
+    # each of the slower kind the rest of its own rate's time (`Work.partial_reductions` where a half-filled
+    # sector is the slower, `Work.whole_reductions` where a whole one is): none past it where the part states
+    # no whole rate.
     half = architecture.global_reduction_requests_per_clock
     whole = architecture.whole_reduction_requests_per_clock
-    rest = None if half is None or whole is None or whole == half else 1 / (1 / half - 1 / whole)
+    fast = max(half or 0.0, whole or 0.0)
+    partial, filled = (rate(1 / (1 / slower - 1 / fast)) if slower and slower < fast else None
+                       for slower in (half, whole))
     issue = math.inf if device or held is None else rate(held.issue_per_clock)
     return Rates(tensor=tensor, tf32=rate(target.tensor_rate("tf32")), eight=eight,
                  cuda=rate(lanes), special=rate(architecture.exponentials_per_clock),
@@ -446,10 +462,11 @@ def rates(target: targets.GpuTarget, *, device: bool) -> Rates:
                  integer=rate(architecture.integer_per_clock),
                  multiply_adds=rate(architecture.integer_multiply_adds_per_clock),
                  device=target.memory_rate if device else math.inf,
-                 # A part with no measured L2 prices its rereads at none, as every part did before row
-                 # 14180, rather than leave every candidate with rereads priced in part (`units`' second).
-                 l2=(target.l2_rate or math.inf) if device else math.inf,
-                 reductions=rate(whole or half), partial_reductions=rate(rest) or math.inf,
+                 # A TPU has no L2 cache: every device reread crosses HBM at `memory_rate`. A GPU with no
+                 # measured L2 rate prices its rereads at none rather than leave candidates unpriced.
+                 l2=(target.memory_rate if tpu else (target.l2_rate or math.inf)) if device else math.inf,
+                 reductions=rate(fast or None), partial_reductions=partial or math.inf,
+                 whole_reductions=filled or math.inf,
                  pair_reductions=rate(architecture.pair_reduction_requests_per_clock),
                  bulk_reductions=rate(architecture.l2_reduction_bytes_per_clock), issue=issue,
                  fused=rate(vector) if held is None else math.inf)
@@ -494,6 +511,7 @@ def units(work: Work, at: Rates) -> tuple[UnitSeconds, tuple[float, ...]]:
                # words a lane's requests at none, unmeasured (row 14289).
                "reductions": ((work.global_reductions, at.reductions),
                               (work.partial_reductions, at.partial_reductions),
+                              (work.whole_reductions, at.whole_reductions),
                               (work.pair_reductions, at.pair_reductions), (work.quad_reductions, None),
                               (work.bulk_reductions, at.bulk_reductions)),
                "issue": ((issued(work), at.issue),),

@@ -10,34 +10,105 @@ tools/lint_layers.py holds Dew's layers by it, tools/gen_exports.py writes a laz
 It reads the standard library alone, so a tool loads it by its path without importing Dew."""
 
 import ast
+import contextlib
+import re
 import threading
-from collections.abc import Callable, Iterable, Iterator, Mapping
+from collections.abc import Callable, Collection, Iterable, Iterator, Mapping
 
 _IMPORTERS = frozenset({"import_module", "__import__"})
 _LOADERS = frozenset({"spec_from_file_location", "exec_module", "run_path", "run_module"})
+_SPECIAL = frozenset({"sys", "importlib", "builtins"})
+_SCAN_MARKERS = tuple(name.encode() for name in (*_IMPORTERS, *_LOADERS))
+_NON_ASCII_RUN = re.compile(rb"[\x80-\xff]+")
+_LINE_BREAK = re.compile(rb"\r\n|\r|\n")
+_LEAF_FIELDS = frozenset({
+    "ctx", "op", "ops", "id", "attr", "arg", "name", "names", "module", "level",
+    "is_async", "conversion", "type_ignores", "kind", "rest", "kwd_attrs",
+})
+_CHILD_FIELDS: dict[type[ast.AST], tuple[str, ...]] = {}
+
+type SeededModule = tuple[frozenset[str], tuple[str, ...], frozenset[str], tuple[str, ...]]
+
+
+def _child_fields(kind: type[ast.AST]) -> tuple[str, ...]:
+    """The fields of AST node class `kind` that can hold child nodes, in reverse order for LIFO DFS."""
+    fields = _CHILD_FIELDS.get(kind)
+    if fields is None:
+        fields = () if kind is ast.Constant else tuple(
+            field for field in reversed(kind._fields) if field not in _LEAF_FIELDS
+        )
+        _CHILD_FIELDS[kind] = fields
+    return fields
+
+
+def _push_children(stack: list[ast.AST], node: ast.AST) -> None:
+    """Push `node`'s child AST nodes onto `stack` in reverse field order for LIFO pre-order traversal."""
+    for field in _child_fields(type(node)):
+        value = getattr(node, field, None)
+        if isinstance(value, list):
+            stack.extend(child for child in reversed(value) if isinstance(child, ast.AST))
+        elif isinstance(value, ast.AST):
+            stack.append(value)
+
+
+def _has_coding_declaration(raw: bytes) -> bool:
+    """Whether lines 1-2 (split on LF, CRLF, or bare CR) hold a candidate coding declaration."""
+    return b"coding" in raw and any(b"coding" in line for line in _LINE_BREAK.split(raw, 2)[:2])
+
+
+def _ascii_identifiers(raw: bytes) -> bool:
+    """Whether Python decodes `raw` as UTF-8 and `raw` holds no non-ASCII identifier character (UTF-8
+    punctuation in comments or docstrings still counts as ASCII-only identifiers), so neither a source
+    coding declaration nor Unicode NFKC can spell an ASCII keyword or importer name differently."""
+    if _has_coding_declaration(raw) or raw.startswith(b"\xef\xbb\xbf"):
+        return False
+    if raw.isascii():
+        return True
+    try:
+        for run in _NON_ASCII_RUN.findall(raw):
+            for ch in run.decode("utf-8"):
+                if ("a" + ch).isidentifier():
+                    return False
+        return True
+    except UnicodeDecodeError:
+        return False
 
 
 class Walk:
     """A source tree's import closures: `files`, each of its modules' file by name (a package's its
-    `__init__.py`), `read`, a module's source, and `selected`, each dynamic site a literal table of its module
-    resolves (`module:function:expression` to the table's name, whose dotted names it imports). Each name it
-    looks up in `files` is kept as the footprint of the module whose imports it was reading (`footprint`)."""
+    `__init__.py`), `read`, a module's source, `selected`, each dynamic site a literal table of its module
+    resolves (`module:function:expression` to the table's name, whose dotted names it imports), and optional
+    `packages`, the top-level package names `files` can hold (lookup of any other top-level name is skipped).
+    Each name looked up in `files` is kept as the footprint of the module whose imports it was reading
+    (`footprint`)."""
 
     def __init__(self, files: Mapping[str, str], read: Callable[[str], bytes],
-                 selected: Mapping[str, str] | None = None):
+                 selected: Mapping[str, str] | None = None,
+                 packages: Collection[str] | None = None):
         self.files, self.read, self.selected = files, read, dict(selected or {})
+        self._packages = None if packages is None else frozenset(packages)
         self._parsed: dict[str, ast.Module] = {}
         self._trees: dict[str, ast.Module] = {}
+        self._sources: dict[str, bytes] = {}
         self._tables: dict[str, dict[str, str] | None] = {}
+        self._table_is_package: dict[str, bool] = {}
         self._imports: dict[str, tuple[frozenset[str], tuple[str, ...]]] = {}
         self._looked: dict[str, frozenset[str]] = {}
+        self._tables_used: dict[str, tuple[str, ...]] = {}
         self._table_looked: dict[str, frozenset[str]] = {}
         self._looking: list[set[str]] = []
+        self._using_tables: list[list[str]] = []
+        self._seed: Callable[[str], SeededModule | None] | None = None
         # One closure walked at a time: its lookups land in the footprints of the modules it reads alone.
         self._walking = threading.RLock()
 
+    def _may_belong(self, module: str) -> bool:
+        return self._packages is None or module.partition(".")[0] in self._packages
+
     def _found(self, name: str) -> str | None:
         """`name`'s file in `files`, the lookup kept in each footprint being read (`imports`, `table`)."""
+        if not self._may_belong(name):
+            return None
         for footprint in self._looking:
             footprint.add(name)
         return self.files.get(name)
@@ -50,6 +121,8 @@ class Walk:
 
     def ours(self, module: str) -> set[str]:
         """`module` and each package above it, those the tree holds alone: what importing it runs."""
+        if not self._may_belong(module):
+            return set()
         parts = module.split(".")
         prefixes = (".".join(parts[:end]) for end in range(1, len(parts) + 1))
         return {name for name in prefixes if self.holds(name)}
@@ -61,12 +134,37 @@ class Walk:
         with self._walking:
             return frozenset().union(*(self._looked[module] for module in modules))
 
+    def module_entry(self, module: str) -> tuple[list[str], list[str], list[str], list[str]]:
+        """A walked `module`'s cached summary: imported modules, dynamic sites, looked-up names, and lazy
+        packages whose tables it queried (in first-read order)."""
+        with self._walking:
+            imported, sites = self._imports[module]
+            return (
+                sorted(imported),
+                list(sites),
+                sorted(self._looked[module]),
+                list(self._tables_used[module]),
+            )
+
+    @contextlib.contextmanager
+    def seeding(self, seed: Callable[[str], SeededModule | None]) -> Iterator[None]:
+        """Consult `seed(module)` before parsing a module while inside this block, under `self._walking`."""
+        with self._walking:
+            previous = self._seed
+            self._seed = seed
+            try:
+                yield
+            finally:
+                self._seed = previous
+
     def parsed(self, module: str) -> ast.Module:
         """`module`'s whole tree, its TYPE_CHECKING blocks among it, parsed once a walk: what a type checker
         reads of it (tools/lint_layers.py's named imports), and what `tree` prunes."""
         parsed = self._parsed.get(module)
         if parsed is None:
-            parsed = self._parsed[module] = ast.parse(self.read(module), self._found(module) or module)
+            raw = self.read(module)
+            self._sources[module] = raw
+            parsed = self._parsed[module] = ast.parse(raw, self._found(module) or module)
         return parsed
 
     def tree(self, module: str) -> ast.Module:
@@ -75,7 +173,7 @@ class Walk:
         tree = self._trees.get(module)
         if tree is None:
             whole = self.parsed(module)
-            pruned = list(running(whole, whole.body))
+            pruned = list(_running(whole, whole.body, self._sources.get(module)))
             tree = self._trees[module] = ast.Module(body=pruned, type_ignores=whole.type_ignores)
         return tree
 
@@ -91,12 +189,18 @@ class Walk:
         if package not in self._tables:
             self._looking.append(set())
             try:
-                self._tables[package] = table(self.tree(package), package) if self.is_package(package) else {}
+                is_pkg = self.is_package(package)
+                self._table_is_package[package] = is_pkg
+                self._tables[package] = table(self.tree(package), package) if is_pkg else {}
             finally:
                 self._table_looked[package] = frozenset(self._looking.pop())
         # Its lookups each footprint holds, though read once a walk.
         for footprint in self._looking:
             footprint.update(self._table_looked[package])
+        if self._table_is_package.get(package):
+            for used in self._using_tables:
+                if package not in used:
+                    used.append(package)
         return self._tables[package]
 
     def imports(self, module: str) -> tuple[frozenset[str], tuple[str, ...]]:
@@ -104,28 +208,45 @@ class Walk:
         with self._walking:
             if module in self._imports:
                 return self._imports[module]
+            if self._seed is not None and (seeded := self._seed(module)) is not None:
+                imported, sites, looked, tables_used = seeded
+                self._looked[module] = looked
+                self._tables_used[module] = tables_used
+                self._imports[module] = imported, sites
+                return self._imports[module]
             self._looking.append(set())
+            self._using_tables.append([])
             try:
                 found = _Imports(self, module)
                 # Every binding first, so a name its code reads before the statement that binds it (a
                 # function's, read at its call) resolves as after it.
                 tree = self.tree(module)
-                for node in ast.walk(tree):
-                    if isinstance(node, (ast.Import, ast.ImportFrom)):
-                        found.visit(node)
-                found.visit(tree)
+                raw = self._sources.get(module)
+                for node in _collect_imports(tree.body):
+                    if isinstance(node, ast.Import):
+                        found.visit_Import(node)
+                    else:
+                        found.visit_ImportFrom(node)
+                # Without a package/special alias, non-default importer binding, or dynamic-import token in
+                # ASCII-identifier source, expression scanning can add no module, site, or lookup.
+                if (found.aliases or len(found.importers) > 1
+                        or raw is None or not _ascii_identifiers(raw)
+                        or any(marker in raw for marker in _SCAN_MARKERS)):
+                    found.scan(tree.body)
             finally:
                 looked = frozenset(self._looking.pop())
+                tables_used = tuple(self._using_tables.pop())
             self._looked[module] = looked
+            self._tables_used[module] = tables_used
             self._imports[module] = frozenset(found.modules - {module}), tuple(sorted(found.sites))
             return self._imports[module]
 
     def closure(self, *roots: str) -> tuple[frozenset[str], tuple[str, ...]]:
         """The modules `roots` name and their code can import, and the dynamic import sites among them. A
-        root the tree holds no module of is refused. The syntax trees it parsed are let go once it is done,
-        the imports and tables it read of them kept: a process's walk (`dew._code`'s) held every module's
-        tree past it (1.1M of a cold recurrent step's 4.7M live objects, its full collection 3.9 s and
-        its exit 18 s, row 8420)."""
+        root the tree holds no module of is refused. Each module's syntax tree is let go as soon as its
+        imports are read (and any remaining trees on exit), keeping the imports and tables alone: holding
+        every module's tree past the walk left 1.1M AST nodes live (3.9 s GC, 18 s exit, row 8420) and
+        thrashed cyclic GC during the walk itself."""
         with self._walking:
             absent = [root for root in roots if not self.holds(root)]
             if absent:
@@ -142,10 +263,14 @@ class Walk:
                     imported, found = self.imports(module)
                     sites.update(found)
                     pending.extend(imported - seen)
+                    self._parsed.pop(module, None)
+                    self._trees.pop(module, None)
+                    self._sources.pop(module, None)
             finally:
                 # Let go however the walk ends, a module changed under it among them (`_Changed`).
                 self._parsed.clear()
                 self._trees.clear()
+                self._sources.clear()
             return frozenset(seen), tuple(sorted(sites))
 
 
@@ -220,29 +345,103 @@ def table(tree: ast.Module, package: str) -> dict[str, str] | None:
 def running(tree: ast.Module, body: list[ast.stmt]) -> Iterator[ast.stmt]:
     """A module's top-level statements that run: an `if TYPE_CHECKING:` (`_guarded`) replaced by its `else`,
     itself so read."""
-    for node in body:
-        if isinstance(node, ast.If) and _guarded(tree, node):
-            yield from running(tree, node.orelse)
-        else:
-            yield node
+    yield from _running(tree, body, None)
 
 
-def _guarded(tree: ast.Module, node: ast.If) -> bool:
+def _running(tree: ast.Module, body: list[ast.stmt], source: bytes | None) -> Iterator[ast.stmt]:
+    """`running`, with optional raw `source` bytes so `_bound_once` can prove a single binding without
+    walking every AST node when the guarded identifier appears only at its import and top-level `if`s."""
+    tc_uses = typing_uses = 0
+    if source is not None:
+        pending = list(body)
+        while pending:
+            stmt = pending.pop()
+            if isinstance(stmt, ast.If):
+                test = stmt.test
+                if isinstance(test, ast.Name) and test.id == "TYPE_CHECKING":
+                    tc_uses += 1
+                    pending.extend(stmt.orelse)
+                elif (isinstance(test, ast.Attribute) and test.attr == "TYPE_CHECKING"
+                      and isinstance(test.value, ast.Name) and test.value.id == "typing"):
+                    typing_uses += 1
+                    pending.extend(stmt.orelse)
+
+    def _prune(stmts: list[ast.stmt]) -> Iterator[ast.stmt]:
+        for node in stmts:
+            if isinstance(node, ast.If) and _guarded(tree, node, source, tc_uses, typing_uses):
+                yield from _prune(node.orelse)
+            else:
+                yield node
+
+    yield from _prune(body)
+
+
+def _guarded(tree: ast.Module, node: ast.If, source: bytes | None = None,
+             tc_uses: int = 0, typing_uses: int = 0) -> bool:
     """Whether `node`, a statement of a module's top level, is an `if TYPE_CHECKING:`, whose body never
     runs: its test `TYPE_CHECKING` as the module imports it from `typing`, or `typing.TYPE_CHECKING` with
     `typing` imported, each bound by that import alone. One nested deeper, or under any other binding, is
     kept whole, both branches read."""
-    bindings = [target for each in ast.walk(tree) for target in _bound(each)]
-    if isinstance(node.test, ast.Name) and node.test.id == "TYPE_CHECKING":
+    test = node.test
+    if isinstance(test, ast.Name) and test.id == "TYPE_CHECKING":
         imported = any(isinstance(each, ast.ImportFrom) and each.module == "typing"
                        and any(alias.name == "TYPE_CHECKING" and alias.asname is None for alias in each.names)
                        for each in tree.body)
-        return imported and bindings.count("TYPE_CHECKING") == 1
-    if ast.unparse(node.test) == "typing.TYPE_CHECKING":
-        imported = any(isinstance(each, ast.Import) and any(alias.name == "typing" and alias.asname is None
-                                                            for alias in each.names) for each in tree.body)
-        return imported and bindings.count("typing") == 1
+        return imported and _bound_once(tree, "TYPE_CHECKING", source, tc_uses)
+    if (isinstance(test, ast.Attribute) and test.attr == "TYPE_CHECKING"
+            and isinstance(test.value, ast.Name) and test.value.id == "typing"):
+        imported = any(isinstance(each, ast.Import)
+                       and any(alias.name == "typing" and alias.asname is None for alias in each.names)
+                       for each in tree.body)
+        return imported and _bound_once(tree, "typing", source, typing_uses)
     return False
+
+
+def _bound_once(tree: ast.Module, target: str, source: bytes | None = None, top_uses: int = 0) -> bool:
+    """Whether `target` is bound exactly once anywhere in `tree` (same binding rules as `_bound`)."""
+    if source is not None and _ascii_identifiers(source) and source.count(target.encode()) == 1 + top_uses:
+        return True
+    count = 0
+    stack: list[ast.AST] = list(reversed(tree.body))
+    while stack:
+        node = stack.pop()
+        if isinstance(node, (ast.Constant, ast.Pass, ast.Break, ast.Continue)):
+            continue
+        for name in _bound(node):
+            if name == target:
+                count += 1
+                if count > 1:
+                    return False
+        if isinstance(node, (ast.Name, ast.Import, ast.ImportFrom, ast.Global, ast.Nonlocal)):
+            continue
+        _push_children(stack, node)
+    return count == 1
+
+
+def _collect_imports(stmts: list[ast.stmt]) -> list[ast.Import | ast.ImportFrom]:
+    """Every `Import` and `ImportFrom` statement reachable under `stmts` in source order (imports are
+    statements and cannot appear inside expressions)."""
+    found: list[ast.Import | ast.ImportFrom] = []
+    stack: list[ast.stmt] = list(reversed(stmts))
+    while stack:
+        node = stack.pop()
+        if isinstance(node, (ast.Import, ast.ImportFrom)):
+            found.append(node)
+        elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.With, ast.AsyncWith)):
+            stack.extend(reversed(node.body))
+        elif isinstance(node, (ast.If, ast.For, ast.AsyncFor, ast.While)):
+            stack.extend(reversed(node.orelse))
+            stack.extend(reversed(node.body))
+        elif isinstance(node, (ast.Try, ast.TryStar)):
+            stack.extend(reversed(node.finalbody))
+            stack.extend(reversed(node.orelse))
+            for clause in reversed(node.handlers):
+                stack.extend(reversed(clause.body))
+            stack.extend(reversed(node.body))
+        elif isinstance(node, ast.Match):
+            for case in reversed(node.cases):
+                stack.extend(reversed(case.body))
+    return found
 
 
 def _binds(statement: ast.stmt) -> list[str]:
@@ -308,7 +507,7 @@ def literal(node: ast.expr) -> dict[str, str] | list[str] | str | None:
     return held
 
 
-class _Imports(ast.NodeVisitor):
+class _Imports:
     """What a module's code imports: the modules of Dew's (`modules`) and its dynamic sites (`sites`)."""
 
     def __init__(self, walk: "Walk", module: str):
@@ -330,15 +529,23 @@ class _Imports(ast.NodeVisitor):
         self.sites.add(f"{self.module}:{'.'.join(self.within) or '<module>'}:{stated}")
 
     def bind(self, name: str, module: str) -> None:
-        self.aliases.setdefault(name, set()).add(module)
+        """Bind `name` to `module` when reading attributes or values of `module` can resolve further
+        modules or dynamic sites (any module under `Walk._packages` — including `.py` files that may set
+        `__path__` — or `sys`/`importlib`/`builtins`)."""
+        if module in _SPECIAL or self.walk._may_belong(module):
+            self.aliases.setdefault(name, set()).add(module)
 
     def attribute(self, module: str, name: str) -> str | None:
         """The module reading `name` of `module` imports, its submodule or what its lazy table names, each
         module a lazy package's export of it is read through read (`dew._exports.lookup`'s `getattr` reads a
         package's export of the name in turn); None where it imports none. A table no literal states is a
         site."""
+        if not self.walk._may_belong(module):
+            return None
         if self.walk.holds(f"{module}.{name}"):
             return f"{module}.{name}"
+        if not self.walk.is_package(module):
+            return None
         seen: set[str] = set()
         found = None
         while module not in seen:
@@ -366,12 +573,101 @@ class _Imports(ast.NodeVisitor):
         for each in (table or {}).values():
             self.read(each)
 
-    def visit_FunctionDef(self, node: ast.FunctionDef | ast.AsyncFunctionDef) -> None:
-        self.within.append(node.name)
-        self.generic_visit(node)
-        self.within.pop()
+    def _may_resolve(self, node: ast.expr) -> bool:
+        """Whether `node` (an attribute chain's receiver) can possibly resolve to a module via `resolved`."""
+        cur: ast.expr = node
+        while isinstance(cur, ast.Attribute):
+            cur = cur.value
+        if isinstance(cur, ast.Name):
+            return cur.id in self.aliases
+        if isinstance(cur, ast.Call):
+            func = cur.func
+            return self.importing(cur) or (
+                isinstance(func, ast.Name) and func.id == "getattr" and len(cur.args) >= 2
+            )
+        return False
 
-    visit_AsyncFunctionDef = visit_FunctionDef
+    def _visit_call(self, node: ast.Call) -> None:
+        function = node.func
+        called = (function.attr if isinstance(function, ast.Attribute)
+                  else function.id if isinstance(function, ast.Name) else "")
+        if self.importing(node):
+            self.calling.add(id(function))
+            if id(node) not in self.calling:
+                self.calling.add(id(node))
+                for module in self.imported(node):
+                    self.whole(module)
+        elif called in _LOADERS:
+            self.site(None)
+        elif called == "getattr" and len(node.args) >= 2:
+            name = node.args[1]
+            stated = name.value if isinstance(name, ast.Constant) and isinstance(name.value, str) else None
+            escaped = id(node) not in self.read_whole
+            receivers = self.resolved(node.args[0])
+            if receivers & _SPECIAL and (stated is None or stated in {"modules", *_IMPORTERS}):
+                self.site(node)
+            for module in receivers:
+                found = None if stated is None else self.attribute(module, stated)
+                if stated is None:
+                    self.whole(module)
+                elif found is not None:
+                    self.read(found)
+                    if escaped and found == f"{module}.{stated}":
+                        self.whole(found)
+
+    def scan(self, stmts: list[ast.stmt]) -> None:
+        """Iterative pre-order scan of `stmts` (imports already bound in pass 1), matching `ast.NodeVisitor`
+        semantics without `iter_fields` overhead."""
+        pop_within = ast.Pass()
+        stack: list[ast.AST] = list(reversed(stmts))
+        aliases = self.aliases
+        importers = self.importers
+        read_whole = self.read_whole
+        calling = self.calling
+        while stack:
+            node = stack.pop()
+            if node is pop_within:
+                self.within.pop()
+                continue
+            if isinstance(node, ast.Name):
+                nid = node.id
+                if nid in importers and id(node) not in calling:
+                    self.site(node)
+                if nid in aliases and isinstance(node.ctx, ast.Load) and id(node) not in read_whole:
+                    for module in aliases[nid]:
+                        self.whole(module)
+                continue
+            if isinstance(node, (ast.Constant, ast.Import, ast.ImportFrom, ast.Pass,
+                                 ast.Break, ast.Continue, ast.Global, ast.Nonlocal)):
+                continue
+            if isinstance(node, ast.Attribute):
+                if node.attr in _IMPORTERS and id(node) not in calling:
+                    self.site(node)
+                if id(node) not in read_whole and self._may_resolve(node.value):
+                    for module in self.resolved(node):
+                        self.whole(module)
+                stack.append(node.value)
+                continue
+            if isinstance(node, ast.Call):
+                self._visit_call(node)
+                stack.extend(kw.value for kw in reversed(node.keywords))
+                stack.extend(reversed(node.args))
+                stack.append(node.func)
+                continue
+            if isinstance(node, ast.Assign):
+                if (len(node.targets) == 1 and isinstance(node.targets[0], ast.Name)
+                        and isinstance(node.value, (ast.Name, ast.Attribute, ast.Call))
+                        and self._may_resolve(node.value)):
+                    for module in self.resolved(node.value):
+                        self.bind(node.targets[0].id, module)
+                        self.whole(module)
+                stack.append(node.value)
+                stack.extend(reversed(node.targets))
+                continue
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                self.within.append(node.name)
+                stack.append(pop_within)
+            _push_children(stack, node)
 
     def visit_Import(self, node: ast.Import) -> None:
         for alias in node.names:
@@ -422,67 +718,11 @@ class _Imports(ast.NodeVisitor):
                     held.add(found)
         return held
 
-    def visit_Attribute(self, node: ast.Attribute) -> None:
-        if node.attr in _IMPORTERS and id(node) not in self.calling:
-            self.site(node)
-        if id(node) not in self.read_whole:
-            for module in self.resolved(node):
-                self.whole(module)
-        self.generic_visit(node)
-
-    def visit_Name(self, node: ast.Name) -> None:
-        if node.id in self.importers and id(node) not in self.calling:
-            self.site(node)
-        if id(node) not in self.read_whole and isinstance(node.ctx, ast.Load):
-            for module in self.aliases.get(node.id, ()):
-                self.whole(module)
-
-    def visit_Assign(self, node: ast.Assign) -> None:
-        # A module bound to a name (`package = import_module("dew.data")`): the name reads as the module,
-        # and, held as a value, every name of its table may be read.
-        if len(node.targets) == 1 and isinstance(node.targets[0], ast.Name) and isinstance(
-                node.value, (ast.Name, ast.Attribute, ast.Call)):
-            for module in self.resolved(node.value):
-                self.bind(node.targets[0].id, module)
-                self.whole(module)
-        self.generic_visit(node)
-
     def importing(self, node: ast.Call) -> bool:
         """Whether `node` calls `import_module` or `__import__`, by any name the module binds them to."""
         function = node.func
         return ((isinstance(function, ast.Attribute) and function.attr in _IMPORTERS)
                 or (isinstance(function, ast.Name) and function.id in self.importers))
-
-    def visit_Call(self, node: ast.Call) -> None:
-        function = node.func
-        called = (function.attr if isinstance(function, ast.Attribute)
-                  else function.id if isinstance(function, ast.Name) else "")
-        if self.importing(node):
-            self.calling.add(id(function))
-            if id(node) not in self.calling:
-                self.calling.add(id(node))
-                # Its module held as a value: every name of its table may be read.
-                for module in self.imported(node):
-                    self.whole(module)
-        elif called in _LOADERS:
-            self.site(None)
-        elif called == "getattr" and len(node.args) >= 2:
-            name = node.args[1]
-            stated = name.value if isinstance(name, ast.Constant) and isinstance(name.value, str) else None
-            escaped = id(node) not in self.read_whole
-            receivers = self.resolved(node.args[0])
-            if receivers & {"sys", "importlib", "builtins"} and (stated is None or stated in {
-                    "modules", *_IMPORTERS}):
-                self.site(node)
-            for module in receivers:
-                found = None if stated is None else self.attribute(module, stated)
-                if stated is None:
-                    self.whole(module)
-                elif found is not None:
-                    self.read(found)
-                    if escaped and found == f"{module}.{stated}":
-                        self.whole(found)
-        self.generic_visit(node)
 
     def imported(self, node: ast.Call) -> set[str]:
         """An `import_module` or `__import__` call: the modules it may return, the one it names read; none,
@@ -558,6 +798,3 @@ class _Imports(ast.NodeVisitor):
                      for each in node.values]
             return None if None in parts else "".join(part for part in parts if part is not None)
         return None
-
-
-

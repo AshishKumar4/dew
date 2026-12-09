@@ -21,7 +21,7 @@ import numpy as np
 import pytest
 from attention_oracle import attention_terms, kept, traced_attention_terms
 from flax import linen as nn
-from generation_support import here
+from generation_support import COMPILES_ON_CPU, here
 from jax.sharding import Mesh, PartitionSpec
 from reference_error import FEWEST_SEEDS, assert_as_exact, with_gradients
 from sharded import MOVES, assert_runs_per_shard
@@ -161,22 +161,32 @@ SINK_HEADS = (32, 8)
 """The query and key heads of a case with sinks: enough sink gradients a draw to resolve in few seeds."""
 
 
+_PLAIN_ROUTE_CASES = tuple(name for name in CASES if name not in SINK_SITES)
+ROUTE_CASE_BATCHES = [
+    ("plain-a", _PLAIN_ROUTE_CASES[:len(_PLAIN_ROUTE_CASES) // 2]),
+    ("plain-b", _PLAIN_ROUTE_CASES[len(_PLAIN_ROUTE_CASES) // 2:]),
+    *((name, (name,)) for name in SINK_SITES),
+]
+
+
 @pytest.mark.parametrize("dtype", DTYPES, ids=lambda dtype: jnp.dtype(dtype).name)
-@pytest.mark.parametrize("name", CASES)
-def test_a_named_template_route_is_on_par_with_the_reference_path_forward_and_backward(name, dtype):
+@pytest.mark.parametrize("names", [names for _, names in ROUTE_CASE_BATCHES],
+                         ids=[label for label, _ in ROUTE_CASE_BATCHES])
+def test_a_named_template_route_is_on_par_with_the_reference_path_forward_and_backward(names, dtype):
     """The route's output and its gradients of the query, key, value and sinks, on par with the reference
     path (`implementation='reference'`) measured from float64 over the site's draws (check 1), each entry
     sized by its float64 terms over the keys the case keeps (`_terms`): a query that keeps one key has a dQ
     of zero in float64, which the fast form's D, formed from the rounded output, leaves a rounding off (the
     default form claims exact zeros only of a row of no keys, docs/design/testing.md); a case with sinks at
     `SINK_HEADS` over its own seeds (`SINK_SITES`)."""
-    case = CASES[name]
-    queries, keys = geometry(case)
-    heads, kv_heads = SINK_HEADS if name in SINK_SITES else (HEADS, KV_HEADS)
-    seeds = SINK_SITES[name][jnp.dtype(dtype).name] if name in SINK_SITES else SEEDS
-    draw = drawing(queries, keys, dtype, sinks=bool(case.get("sinks")), heads=heads, kv_heads=kv_heads)
-    assert_as_exact(jax.jit(pulled("template", case)), jax.jit(pulled("reference", case)), draw,
-                    f"template route {case} {jnp.dtype(dtype).name}", seeds=seeds, terms=_terms(case))
+    for name in names:
+        case = CASES[name]
+        queries, keys = geometry(case)
+        heads, kv_heads = SINK_HEADS if name in SINK_SITES else (HEADS, KV_HEADS)
+        seeds = SINK_SITES[name][jnp.dtype(dtype).name] if name in SINK_SITES else SEEDS
+        draw = drawing(queries, keys, dtype, sinks=bool(case.get("sinks")), heads=heads, kv_heads=kv_heads)
+        assert_as_exact(jax.jit(pulled("template", case)), jax.jit(pulled("reference", case)), draw,
+                        f"template route {case} {jnp.dtype(dtype).name}", seeds=seeds, terms=_terms(case))
 
 
 MESH_CASES = {
@@ -320,14 +330,20 @@ LOWERED = {
 full, and a bias that varies by query (`[1, H, Q, K]` fp32) or none."""
 
 
-@pytest.mark.parametrize("form", ["fast", "accurate"])
-@pytest.mark.parametrize("differentiated", [False, True], ids=["inference", "training"])
-@pytest.mark.parametrize("name", LOWERED)
-def test_a_call_named_onto_the_template_lowers_for_a_gpu(name, differentiated, form):
-    """A call named onto the template (`implementation="template"`) lowered for an H100 or an A100, in either
-    form, inferred or differentiated: fp32 operands at widths 64 and 128, and bf16 under a bias that varies by
-    query, each pass a kernel of a GPU mainloop that takes it (`lowered.kernel_calls`: Pallas's). Its values
-    are check 1's on the template's mainloops
+_LOWERED_BY_GEN = [
+    ("sm90-fp32", "sm90", ("fp32-64-full", "fp32-128-causal")),
+    ("sm90-bias", "sm90", ("bias-sm90-causal",)),
+    ("sm80", "sm80", ("bias-sm80-full",)),
+]
+
+
+@pytest.mark.parametrize(("generation_name", "names"), [(gen, names) for _, gen, names in _LOWERED_BY_GEN],
+                         ids=[label for label, _, _ in _LOWERED_BY_GEN])
+def test_a_call_named_onto_the_template_lowers_for_a_gpu(generation_name, names):
+    """A call named onto the template (`implementation="template"`) lowered for an H100 or an A100, in both
+    forms (`fast`, `accurate`), inferred and differentiated: fp32 operands at widths 64 and 128, and bf16
+    under a bias that varies by query, each pass a kernel of a GPU mainloop that takes it
+    (`lowered.kernel_calls`: Pallas's). Its values are check 1's on the template's mainloops
     (test_a_named_template_route_is_on_par_with_the_reference_path_forward_and_backward,
     test_a_dense_bias_named_onto_the_template_is_on_par_with_the_reference_path)."""
     from kernel_compile import lowered_for
@@ -336,23 +352,28 @@ def test_a_call_named_onto_the_template_lowers_for_a_gpu(name, differentiated, f
     from dew.nn.kernels.lowered import kernel_calls
     from dew.nn.numerics import Numerics
     from dew.telemetry.instrumentation import PALLAS
-    generation_name, dtype, width, causal, biased = LOWERED[name]
-    shape = jax.ShapeDtypeStruct((1, 512, 2, width), dtype)
-    bias = (jax.ShapeDtypeStruct((1, 2, 512, 512), jnp.float32),) if biased else ()
 
-    def attend(query, key, value, *bias):
-        return scaled_dot_product_attention(query, key, value, bias=bias[0] if bias else None, causal=causal,
-                                            implementation="template")
+    for name in names:
+        _, dtype, width, causal, biased = LOWERED[name]
+        shape = jax.ShapeDtypeStruct((1, 512, 2, width), dtype)
+        bias = (jax.ShapeDtypeStruct((1, 2, 512, 512), jnp.float32),) if biased else ()
 
-    def trained(query, key, value, *rest):
-        *bias, dout = rest
-        out, pull = jax.vjp(attend, query, key, value, *bias)
-        return out, pull(dout)
+        def attend(query, key, value, *bias, causal=causal):
+            return scaled_dot_product_attention(query, key, value, bias=bias[0] if bias else None,
+                                                causal=causal, implementation="template")
 
-    with run_precision(Numerics(forms=form)):
-        operands = (shape, shape, shape, *bias, *((shape,) if differentiated else ()))
-        lowered = lowered_for(trained if differentiated else attend, operands, generation_name)
-    assert any(call.kind in PALLAS for call in kernel_calls(lowered))
+        def trained(query, key, value, *rest, attend=attend):
+            *bias, dout = rest
+            out, pull = jax.vjp(attend, query, key, value, *bias)
+            return out, pull(dout)
+
+        for form in ("fast", "accurate"):
+            with run_precision(Numerics(forms=form)):
+                for differentiated in (False, True):
+                    operands = (shape, shape, shape, *bias, *((shape,) if differentiated else ()))
+                    lowered = lowered_for(trained if differentiated else attend, operands, generation_name)
+                    assert any(call.kind in PALLAS for call in kernel_calls(lowered)), (
+                        name, form, differentiated)
 
 
 def _documents(rows: int, queries: int) -> jax.Array:
@@ -823,36 +844,36 @@ def _launches(fn, *operands) -> set[str]:
 
 
 @pytest.mark.usefixtures("without_deterministic_ops")
-@pytest.mark.parametrize(("rows", "tokens", "width", "causal"), [
-    (1, 4096, 64, True), (2, 8192, 256, False), (1, 4096, 128, False), (2, 8192, 128, True)])
-def test_an_rtx_pro_6000_call_emits_its_qualified_forward_and_pullback(rows, tokens, width, causal):
-    """Default dispatch on a measured G4 cell must emit the receipt's qualified program, not merely
+def test_an_rtx_pro_6000_call_emits_its_qualified_forward_and_pullback():
+    """Default dispatch on measured G4 cells must emit each receipt's qualified program, not merely
     report its name. An inference-only vendor's receipt never qualifies that vendor's backward. Where
     the target's program cannot lower on this host, report that vendor rather than substituting one."""
     from dew.nn import attention_kernels
     from dew.nn.kernels import selection
 
-    query = jax.ShapeDtypeStruct((rows, tokens, 32, width), jnp.bfloat16)
-    key = jax.ShapeDtypeStruct((rows, tokens, 8, width), jnp.bfloat16)
-
-    def call(query, key, value):
-        return scaled_dot_product_attention(query, key, value, causal=causal)
-
     with generation.assumed("sm120"):
-        receipt = attention_kernels.RECEIPTS[attention.attention_case(query, key, causal=causal).cell]
-        # The receipt qualifies either a whole implementation or a vendor forward alone. In the latter
-        # case the template must compute all gradients; a reported split is not proof that it did.
-        implementation = receipt.kernel.name
-        primal = implementation.removesuffix("_inference")
-        backward = "template" if primal != implementation else implementation
-        grad = jax.grad(lambda *args: call(*args).astype(jnp.float32).sum(), argnums=(0, 1, 2))
-        for fn, qualified in ((call, primal), (grad, backward)):
-            if attention_kernels.unlowered(qualified) is None:
-                assert _launches(fn, query, key, key) == (set() if qualified == "xla" else {qualified})
-            else:
-                with pytest.raises(selection.Unlowerable) as refused:
-                    jax.jit(fn).trace(query, key, key).lower(lowering_platforms=("cuda",))
-                assert refused.value.kernel == qualified
+        for rows, tokens, width, causal in ((1, 4096, 64, True), (2, 8192, 256, False),
+                                            (1, 4096, 128, False), (2, 8192, 128, True)):
+            query = jax.ShapeDtypeStruct((rows, tokens, 32, width), jnp.bfloat16)
+            key = jax.ShapeDtypeStruct((rows, tokens, 8, width), jnp.bfloat16)
+
+            def call(query, key, value, *, causal=causal):
+                return scaled_dot_product_attention(query, key, value, causal=causal)
+
+            receipt = attention_kernels.RECEIPTS[attention.attention_case(query, key, causal=causal).cell]
+            # The receipt qualifies either a whole implementation or a vendor forward alone. In the latter
+            # case the template must compute all gradients; a reported split is not proof that it did.
+            implementation = receipt.kernel.name
+            primal = implementation.removesuffix("_inference")
+            backward = "template" if primal != implementation else implementation
+            grad = jax.grad(lambda *args, c=call: c(*args).astype(jnp.float32).sum(), argnums=(0, 1, 2))
+            for fn, qualified in ((call, primal), (grad, backward)):
+                if attention_kernels.unlowered(qualified) is None:
+                    assert _launches(fn, query, key, key) == (set() if qualified == "xla" else {qualified})
+                else:
+                    with pytest.raises(selection.Unlowerable) as refused:
+                        jax.jit(fn).trace(query, key, key).lower(lowering_platforms=("cuda",))
+                    assert refused.value.kernel == qualified
 
 
 def test_a_value_given_as_its_keys_leading_columns_reaches_the_mosaic_forward_on_an_h100():
@@ -1206,3 +1227,74 @@ def test_recomputed_attention_does_not_hold_output_live_at_mlp_backward_peak():
                  if b.kind != "parameter" and (Residual.ATTENTION_OUTPUT in b.names
                                                or Residual.CONTEXT in b.names)]
     assert not offending, offending
+
+
+def test_meanflow_step_differentiates_through_template_attention_jvp():
+    """A MeanFlow training step differentiates the model in forward mode (`jax.jvp`) inside `value_and_grad`:
+    under `implementation='template'` (`attention_route._route` via `derivatives.bind`), its loss and
+    parameter gradients are on par with `implementation='xla'` from float64."""
+    from float64_replay import float64_replay
+    from model_support import attending, under_kernels
+    from reference_error import FEWEST_SEEDS, assert_as_exact
+
+    from dew.diffusion import presets
+    from dew.inputs import CharTable, Condition, Field, InputSpec
+    from dew.nn.backbones import SimpleDiT
+    from dew.objectives.base import Step
+    from dew.objectives.diffusion.few_step import SMOOTH_TIME_SCALE, MeanFlowObjective
+
+    model = SimpleDiT(patch_size=2, emb_features=16, num_layers=1, num_heads=2, mlp_ratio=1, interval=True,
+                      dtype="bfloat16", time_scale=SMOOTH_TIME_SCALE)
+    inputs = InputSpec(Field("image", (4, 4, 3)),
+                       {"textcontext": Condition(CharTable.from_pretrained("char_table"))})
+    task = MeanFlowObjective(model, presets.MeanFlow()(), inputs, instantaneous=0.5, ema_decay=None)
+    tokens = task.inputs.tokenize(["a", "b", "c", "d"])
+
+    @attending("xla")
+    @jax.jit
+    def draw(seed):
+        k_img, k_step, k_init, k_fill = jax.random.split(jax.random.PRNGKey(seed), 4)
+        variables = task.init(k_init)
+        tree = jax.tree.structure(variables["params"])
+        fill_keys = jax.tree.unflatten(tree, list(jax.random.split(k_fill, tree.num_leaves)))
+
+        def init_nonzero(leaf, k):
+            if leaf.ndim < 2:
+                return leaf
+            fan_in = max(1, leaf.size // leaf.shape[-1])
+            drawn = (jax.random.normal(k, leaf.shape, leaf.dtype) * (fan_in ** -0.5)).astype(leaf.dtype)
+            return jnp.where(jnp.any(leaf != 0), leaf, drawn)
+
+        params = jax.tree.map(init_nonzero, variables["params"], fill_keys)
+        pixels = jax.random.randint(k_img, (4, 4, 4, 3), 0, 256).astype(jnp.uint8)
+        return {**variables, "params": params}, pixels, k_step
+
+    def stepped(variables, pixels, key):
+        batch = {"image": pixels, **tokens}
+        step = Step(step=jnp.asarray(0), key=jnp.asarray(key), ema=None)
+        return jax.value_and_grad(
+            lambda p: task.scalar_loss({**variables, "params": p}, batch, step)[0]
+        )(variables["params"])
+
+    assert_as_exact(
+        attending("template")(jax.jit(stepped)), attending("xla")(jax.jit(stepped)), draw,
+        "MeanFlow step on template", seeds=FEWEST_SEEDS,
+        truth_fn=under_kernels(attention="xla", grouped_matmul="xla")(float64_replay(stepped, compiled=True)))
+
+
+@COMPILES_ON_CPU
+def test_dense_peak_measures_xla_step_without_algebra_passes():
+    """`attention_kernels._dense_peak` measures XLA dense attention's training memory with algebra passes
+    disabled so it compiles XLA's step directly without triggering recognition or rewrites."""
+    from dew.algebra import records
+    from dew.nn import attention_kernels
+
+    attention_kernels._dense_peak_of.cache_clear()
+    query = jax.ShapeDtypeStruct((2, 16, 4, 8), jnp.float32)
+    key = jax.ShapeDtypeStruct((2, 16, 2, 8), jnp.float32)
+    with generation.assumed("sm90"):
+        case = attention.attention_case(query, key, causal=True)
+        with records.recording(records.Recorded()) as recorded:
+            peak = attention_kernels._dense_peak(case)
+    assert peak is not None and peak > 0
+    assert not recorded.passes and not recorded.rewritten, recorded

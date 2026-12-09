@@ -18,6 +18,7 @@ from ..dex import HeadOutputs
 from ..mixers import AttentionMixer, MixerBase
 from ..mixers.mlp import MLPMixer
 from ..norms import NormSite
+from ..pass_rules import ResidualReads
 from ..rope import rope_scaling_from_record
 from .decoder_block import remat_policy
 
@@ -251,6 +252,9 @@ def refuse_unbuildable(model: CausalTransformer, kinds: Mapping[str, ResolvedKin
                          "others beside it; a model with them runs its stack once (loop=None)")
     if messages is not None:
         _messaged_blocks(model, messages)
+    if model.loop is not None and isinstance(model.loop.rule, ResidualReads):
+        # Its sub-blocks cut the block evenly (`ResidualReads.sub_blocks`, which refuses another cut).
+        model.loop.rule.sub_blocks(model.loop.span(model.num_layers))
     if model.loop is not None and model.loop.schedule(model.num_layers)[-1][1] > model.num_layers:
         raise ValueError(f"the loop's block {model.loop.schedule(model.num_layers)[-1]} ends past layer "
                          f"{model.num_layers}")

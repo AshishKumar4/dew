@@ -311,7 +311,7 @@ def test_a_quantized_text_task_matches_qwix_direct_logits_and_generation(dtype, 
     expected_logits = jax.jit(reference.apply)(expected_variables, prompt)
     logits = jax.jit(served.model.apply)(served.variables, prompt)
     np.testing.assert_array_equal(logits, expected_logits)
-    assert not np.array_equal(logits, model.apply(variables, prompt))
+    assert not np.array_equal(logits, jax.jit(model.apply)(variables, prompt))
     assert jnp.dtype(qtype) in {leaf.dtype for leaf in jax.tree.leaves(served.variables)}
     assert jnp.dtype(qtype) not in {leaf.dtype for leaf in jax.tree.leaves(task.variables)}
     actual = served(prompt, key=7).host()

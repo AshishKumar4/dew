@@ -86,7 +86,7 @@ GRADIENT_COVERING: dict[str, tuple[str, int]] = {
     "linear and recurrent mixers": ("mamba2-tiny", 8),
     "hybrid stacks": ("qwen35-tiny", 8),
     "vision towers": ("gemma4-unified-native-tiny", 8),
-    "hyper-connections": ("deepseek-v4-tiny", 32),
+    "hyper-connections": ("deepseek-v4-tiny", 8),
     "attention residuals": ("causal_transformer+attention_residuals", 32),
     "looped (Dory)": ("dory-tiny", 64),
     "diffusion language models": ("dream-tiny", 8),
@@ -95,7 +95,8 @@ GRADIENT_COVERING: dict[str, tuple[str, int]] = {
 }
 """The architecture classes whose top remat rung's gradient holds check 1 against the model's, each by one
 member, the gate's covering (ledger 1385), with the seeds `seeds_for` sized it at, paired, on
-armada. Each member stands for the others of its class:
+armada (DeepSeek V4's at 8 where it declared 32, DEW_CHECK1_QUALIFY at f96c2935a6). Each member stands for the
+others of its class:
 
 - dense attention: gpt-neo, gptj, falcon, phi, phi3, starcoder2, gpt-bigcode, olmo3-yarn, gemma3-native,
   k2-horizon, modernbert;

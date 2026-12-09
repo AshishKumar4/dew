@@ -48,6 +48,7 @@ from dew.data.pipeline import (
     Slice,
     Windows,
     Workers,
+    document_ids,
 )
 from dew.data.prompts import PROMPT_LONG, PROMPT_PAD
 from dew.data.text import SavedTokenizer
@@ -144,12 +145,13 @@ def lm(dataset: Dataset, tokenizer: str | SavedTokenizer | None, *, seq_len: int
        field: str = "text", eos: bool | None = None,
        pack: Literal["first-fit", "best-fit", "concat"] | None = PACK_POLICY, bins: int = PACK_BINS,
        segments: int | None = None, stride: int | None = None, cache: str | Cached | None = None,
-       records: int | None = None, host: tuple[HostStep, ...] = ()) -> Pipeline:
+       records: int | None = None, host: tuple[HostStep, ...] = (), numbered: bool = False) -> Pipeline:
     """Documents in `field` tokenized, ended by the tokenizer's EOS where it has one (`eos=True`
     always, `False` never), cut into pieces that keep every next-token target, and packed into
     rows of `seq_len + 1` tokens (the last a target) by `pack`, first-fit with `bins` open rows,
     best-fit, or concatenated, `segments` documents at most a row (`segments=1`: one a row, the rest
-    padding, a padded run's rows), in batches of `batch` rows (`records` and `host` as `images` takes
+    padding, a padded run's rows), each row naming its documents where `numbered` (`Pack.numbered`, as a
+    refinement term reads them), in batches of `batch` rows (`records` and `host` as `images` takes
     them). `pack=None` joins the documents into one stream of tokens instead and cuts it into
     windows `stride` apart (`windows`), which carry no document coordinates. With
     `tokenizer=None` the documents are token ids already, under "text", such as a token store's,
@@ -164,15 +166,16 @@ def lm(dataset: Dataset, tokenizer: str | SavedTokenizer | None, *, seq_len: int
 
     if pack is not None and stride is not None:
         raise ValueError("stride places fixed windows, pack=None; a pack lays documents out whole")
-    if segments is not None and pack is None:
-        raise ValueError("segments caps the documents a pack lays in a row; pack=None lays no document whole")
+    if (segments is not None or numbered) and pack is None:
+        raise ValueError("segments and numbered say what a pack lays in a row; pack=None lays no document "
+                         "whole")
     documents = dataset if tokenizer is None else dataset.map(text_steps.tokenize(tokenizer, field=field,
                                                                                   eos=eos))
     if pack is None:
         windows = _cached(documents, cache).windows(seq_len, stride=stride)
     else:
-        windows = _next_token_windows(documents, Pack(seq_len + 1, bins=bins, policy=pack, segments=segments),
-                                      cache=cache)
+        laid = Pack(seq_len + 1, bins=bins, policy=pack, segments=segments, numbered=numbered)
+        windows = _next_token_windows(documents, laid, cache=cache)
     return _finished(windows, batch=batch, records=records, host=host)
 
 
@@ -234,9 +237,16 @@ def _next_token_windows(documents: Dataset, pack: Pack, *, cache: str | Cached |
     plan takes the pack's place. `lm` and `sft`'s conversations cut into pieces prepare text
     through it."""
     if pack.policy == "concat":
-        return _cached(documents, cache)._then(dataclasses.replace(pack, overlap=1))
+        return _numbered(_cached(documents, cache), pack)._then(dataclasses.replace(pack, overlap=1))
     pieces = documents.flat_map(text_steps.Chunks(pack.seq_len, fields=pack.fields, overlap=1))
-    return _cached(pieces, cache)._then(pack)
+    return _numbered(_cached(pieces, cache), pack)._then(pack)
+
+
+def _numbered(documents: Dataset, pack: Pack) -> Dataset:
+    """`documents` each stamped with its source position as its id where `pack` numbers them
+    (`Pack.numbered`, `document_ids`): a piece cut of a document shares the document's, however cached or
+    shuffled."""
+    return documents.map_with_index(document_ids) if pack.numbered else documents
 
 
 def _conversation_windows(rendered: Dataset, pack: Pack, *, long: Literal["truncate", "drop", "chunk"],

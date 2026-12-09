@@ -17,6 +17,7 @@ uses; the preview hook limits itself to the display count.
 from __future__ import annotations
 
 import json
+import math
 from abc import abstractmethod
 from collections.abc import Hashable, Mapping, Sequence
 from dataclasses import replace
@@ -43,10 +44,12 @@ from dew.inputs.condition import ConditionEncoder
 from dew.lora import unadapted
 from dew.nn.autoencoders import AutoEncoder
 from dew.nn.autoencoders.kl import posterior_latent
-from dew.nn.flops import MissingFlopsCount
+from dew.nn.flops import ConditionWork, MissingFlopsCount
+from dew.nn.inputs import DenoisingCondition
 from dew.nn.mp import Uncertainty
 from dew.nn.programs import on_host
 from dew.nn.protocols import (
+    REFINEMENT,
     CountedCondition,
     CountedConditionedSpatial,
     CountedConditionLayout,
@@ -74,6 +77,18 @@ from dew.objectives.base import (
 )
 from dew.objectives.diffusion.alignment import ALIGNMENT, REPRESENTATION, Alignment
 from dew.objectives.diffusion.end_to_end import AUTOENCODER, LATENT_STATS, PERCEPTUAL, EndToEnd
+from dew.objectives.refinement import (
+    QueriesSites,
+    Query,
+    RefinementLoss,
+    estimate,
+    mass_weighted,
+    query_flops,
+    query_rngs,
+    refinement_terms,
+    walks,
+    with_term,
+)
 from dew.sampling.guidance import CFG, Guidance
 from dew.sampling.solvers import DDIM, Consistency, Solver
 from dew.sampling.walks import sampling_modules, walk_and_decode
@@ -346,12 +361,55 @@ class DiffusionObjective(Objective[Ratio]):
         return denoiser + encoder
 
     def training_flops(self, model, batch: Batch) -> float:
-        """The denoiser trains; the frozen condition encoder executes only forward."""
+        """The denoiser trains, and the refinement term's one query where the objective states one
+        (`refinement`); the frozen condition encoder executes only forward."""
         denoiser, encoder = self._forward_flops(model, batch)
-        return 3 * denoiser + encoder
+        return 3 * denoiser + encoder + 3 * self._query_flops(model, batch)
+
+    def _query_flops(self, model, batch: Batch) -> float:
+        """The refinement term's query's forward work (`refinement`), none without the term: a spatial
+        U-Net's query of each looped site at its level's tokens, a transformer's over its patch tokens."""
+        if self.refinement is None:
+            return 0.0
+        model = self.model if model is None else model
+        rows, context, work, _ = self._geometry(model, batch)
+        if isinstance(model, QueriesSites):
+            return model.refined_flops(self.latent_shape, rows, context_lengths=context,
+                                       text_features=None if work is None else work.features)
+        return query_flops(model).refined_flops(model.image_lengths(self.latent_shape, rows))
 
     def _forward_flops(self, model, batch: Batch) -> tuple[float, float]:
         model = self.model if model is None else model
+        rows, context, work, encoded = self._geometry(model, batch)
+        features = None if work is None else work.features
+        if isinstance(model, CountedConditionedSpatial) and work is not None:
+            return model.conditioned_spatial_flops(self.latent_shape, rows, work), encoded
+        if isinstance(model, CountedSpatial):
+            return model.spatial_flops(self.latent_shape, rows, context, features), encoded
+        if isinstance(model, CountedVideo):
+            frames, patches = model.video_lengths(self.latent_shape, rows)
+            return model.spatiotemporal_flops(frames, patches, self.latent_shape[-1], features), encoded
+        if isinstance(model, CountedMultimodal):
+            lengths = model.image_lengths(self.latent_shape, rows)
+            return model.multimodal_flops(lengths, np.zeros(lengths.shape, np.int64)
+                                          if context is None else context,
+                                          self.latent_shape[-1], features or 0), encoded
+        if isinstance(model, CountedSequences):
+            if context is None or work is None or features is None:
+                raise MissingFlopsCount(f"{type(model).__name__} needs real text context lengths")
+            lengths = model.image_lengths(self.latent_shape, rows)
+            return model.multisequence_flops(lengths, context, input_channels=self.latent_shape[-1],
+                                             text_features=features,
+                                             pooled_features=work.pooled_features), encoded
+        if not isinstance(model, CountedImages):
+            raise MissingFlopsCount(f"{type(model).__name__} has no declared image_flops geometry")
+        return model.image_flops(model.image_lengths(self.latent_shape, rows),
+                                  self.latent_shape[-1], features), encoded
+
+    def _geometry(self, model, batch: Batch) -> tuple[int, np.ndarray | None, ConditionWork | None, float]:
+        """The batch's rows, its condition's context lengths and work where it reads one, and that work's
+        forward FLOPs: what the denoiser's count (`_forward_flops`) and the refinement query's
+        (`_query_flops`) read; refused where no count is declared."""
         if type(self) is not DiffusionObjective or self.alignment is not None or self.end_to_end is not None:
             raise MissingFlopsCount(f"{type(self).__name__} needs counts for its "
                                     "additional forwards and heads")
@@ -384,31 +442,7 @@ class DiffusionObjective(Objective[Ratio]):
                 elif np.any(context != blank_context):
                     raise MissingFlopsCount("DiffusionObjective needs post-dropout context lengths; "
                                             "the host count does not know the conditioning-dropout draw")
-        features = None if work is None else work.features
-        rows = np.shape(batch[self.inputs.sample.key])[0]
-        if isinstance(model, CountedConditionedSpatial) and work is not None:
-            return model.conditioned_spatial_flops(self.latent_shape, rows, work), encoded
-        if isinstance(model, CountedSpatial):
-            return model.spatial_flops(self.latent_shape, rows, context, features), encoded
-        if isinstance(model, CountedVideo):
-            frames, patches = model.video_lengths(self.latent_shape, rows)
-            return model.spatiotemporal_flops(frames, patches, self.latent_shape[-1], features), encoded
-        if isinstance(model, CountedMultimodal):
-            lengths = model.image_lengths(self.latent_shape, rows)
-            return model.multimodal_flops(lengths, np.zeros(lengths.shape, np.int64)
-                                          if context is None else context,
-                                          self.latent_shape[-1], features or 0), encoded
-        if isinstance(model, CountedSequences):
-            if context is None or work is None or features is None:
-                raise MissingFlopsCount(f"{type(model).__name__} needs real text context lengths")
-            lengths = model.image_lengths(self.latent_shape, rows)
-            return model.multisequence_flops(lengths, context, input_channels=self.latent_shape[-1],
-                                             text_features=features,
-                                             pooled_features=work.pooled_features), encoded
-        if not isinstance(model, CountedImages):
-            raise MissingFlopsCount(f"{type(model).__name__} has no declared image_flops geometry")
-        return model.image_flops(model.image_lengths(self.latent_shape, rows),
-                                  self.latent_shape[-1], features), encoded
+        return np.shape(batch[self.inputs.sample.key])[0], context, work, encoded
 
     def traced_by(self, settings: TracedSetting) -> Hashable | None:
         """`Objective.traced_by` with its inputs (`_inputs`) keyed as its loss reads them (`_keyed_inputs`):
@@ -446,6 +480,7 @@ class DiffusionObjective(Objective[Ratio]):
         alignment: Alignment | None = None,
         end_to_end: EndToEnd | None = None,
         grid: SourceGrid | None | Omitted = OMITTED,
+        refinement: RefinementLoss | None = None,
     ):
         """Build a denoising objective over `model` for the `inputs` field.
 
@@ -532,6 +567,7 @@ class DiffusionObjective(Objective[Ratio]):
         # A held tree enters plain: a draw's boxes (`nn.with_logical_partitioning`) are its table's.
         self.variables = dicts(unboxed(variables))
         self.uncertainty = None if uncertainty is None else Uncertainty(uncertainty)
+        self.refinement = refinement
         _check_end_to_end(end_to_end, alignment, autoencoder, inputs)
         check_solver(self.process, solver, steps, grid)
         # Refusals come first: resolving the alignment's encoder may download its weights.
@@ -866,16 +902,28 @@ class DiffusionObjective(Objective[Ratio]):
         # The representation's features of the clean images, which both alignments read.
         targets = (None if self.alignment is None
                    else self.alignment.targets(variables[REPRESENTATION], images))
-        losses, aligned, (qk, inspected, amax) = self._denoised(
-            variables, self.model_variables(variables), samples, t, noise, call, targets, batch, step)
+        refining = step.training and self.refinement is not None
+        losses, aligned, (qk, inspected, amax), walked = self._denoised(
+            variables, self.model_variables(variables), samples, t, noise, call, targets, batch, step,
+            refine=refining)
         weighted = losses * expand(step.boundary("loss weights", self.process.weight(t)), losses)
         if self.uncertainty is not None:
             head = {collection: variables[collection][UNCERTAINTY] for collection in ("params", "constants")}
             logvar = expand(self.uncertainty.apply(head, schedule.model_time(t)), losses)
             weighted = weighted * jnp.exp(-logvar) + logvar / 2
         denoising = self.row_mean(weighted, batch)
-        total, mass = denoising.total, denoising.mass
         metrics: dict[str, jax.Array | Pooled] = {}
+        if refining:
+            assert walked is not None and self.refinement is not None
+            terms = refinement_terms(self._query(self.model_variables(variables), conditions, t, step),
+                                     walks(walked), step, rows=count)
+            # Each example its own document, weighed by its row's share of the denoising mean's mass: its
+            # elements, a filled row's none.
+            elements = math.prod(losses.shape[1:])
+            refined = mass_weighted(terms, self.row_weights(batch, count) * elements)
+            denoising = with_term(denoising, refined, self.refinement.weight)
+            metrics["refinement"] = refined
+        total, mass = denoising.total, denoising.mass
         if self.alignment is not None and aligned is not None:
             # REPA adds proj_coeff times its mean to the denoising mean; the
             # denoising term here is halved, as Dew's L2 is, and so is this.
@@ -891,9 +939,9 @@ class DiffusionObjective(Objective[Ratio]):
         # target are its own, so its step marks no boundary a tape replaces.
         latents = self.end_to_end.normalized(end_to_end.raw, variables[LATENT_STATS])
         frozen = jax.lax.stop_gradient(variables)
-        _, through, _ = self._denoised(frozen, self.model_variables(frozen), latents, t, noise,
-                                    {**given, "train": False}, targets, batch,
-                                    Step(step.step, step.key, None))
+        _, through, _, _ = self._denoised(frozen, self.model_variables(frozen), latents, t, noise,
+                                       {**given, "train": False}, targets, batch,
+                                       Step(step.step, step.key, None))
         assert through is not None
         metrics.update(end_to_end.terms, autoencoder_alignment=through)
         autoencoder = end_to_end.regularizer + self.end_to_end.align_weight * through.mean()[0]
@@ -902,11 +950,13 @@ class DiffusionObjective(Objective[Ratio]):
         return Ratio(total, mass), Aux(metrics=metrics, variables=updates, qk_stats=qk, inspected=inspected,
                                        amax=amax)
 
-    def _denoised(self, params, variables, samples, t, noise, call, targets, batch: Batch, step: Step):
+    def _denoised(self, params, variables, samples, t, noise, call, targets, batch: Batch, step: Step, *,
+                  refine: bool = False):
         """The per-element denoising loss at `(t, noise)`; under `alignment`, the REPA loss of the
-        model's hidden tokens against the representation's `targets`; and what the watched modules sowed
-        where the step watches (`Step.watched`, else None). The noised input and the target are where the
-        model's computation starts (`Step.boundary`)."""
+        model's hidden tokens against the representation's `targets`; what the watched modules sowed
+        where the step watches (`Step.watched`, else None); and the walk the forward ran where `refine`
+        asks for it (`REFINEMENT`, else None). The noised input and the target are where the model's
+        computation starts (`Step.boundary`)."""
         schedule = self.process.schedule
         noisy, _, target = self.process.prediction.forward_diffusion(
             samples, noise, broadcast_rates(schedule, t, samples))
@@ -922,7 +972,8 @@ class DiffusionObjective(Objective[Ratio]):
         c_in = self.process.prediction.get_input_scale(rates)
         inputs = (variables, noisy * c_in, schedule.model_time(t))
         aligned = None
-        opened = step.sown(*(["intermediates"] if self.alignment is not None else []))
+        opened = step.sown(*(["intermediates"] if self.alignment is not None else []),
+                           *([REFINEMENT] if refine else []))
         preds, captured = self.model.apply(*inputs, **call, mutable=opened, capture_intermediates=(
             False if self.alignment is None else self.alignment.captures))
         if self.alignment is not None:
@@ -930,7 +981,30 @@ class DiffusionObjective(Objective[Ratio]):
                                                 self._captured(captured), targets, batch)
         observed = step.observed(captured)
         preds = self.process.prediction.pred_transform(noisy, preds, rates, t)
-        return optax.l2_loss(preds, target), aligned, observed
+        return optax.l2_loss(preds, target), aligned, observed, captured.get(REFINEMENT) if refine else None
+
+    def _query(self, variables, conditions: Mapping[str, object], t: jax.Array, step: Step) -> Query:
+        """The model's refinement query (`dew.objectives.refinement`): a spatial U-Net's at each looped site,
+        reading its text context (`DenoisingCondition.context`), the noise time no part of it; a transformer's
+        modulated by the noise time `t` and the forward's own conditions, its dropout a stream of its own."""
+        time = self.process.schedule.model_time(t)
+        if isinstance(self.model, QueriesSites):
+            held = conditions.get("conditioning")
+            context = held.context if isinstance(held, DenoisingCondition) else None
+
+            def at_site(site, anchor, at, tau):
+                def asked(module, *point):
+                    return module.refined(*point, context, site=site)
+                return estimate(self.model.apply(variables, anchor, at, tau, method=asked), at)
+            return at_site
+        given = {name: conditions[name] for name in ("textcontext", "duration") if name in conditions}
+
+        def query(_site, anchor, at, tau):
+            def asked(module, *point):
+                return module.refined(*point, temb=time, train=True, **given)
+            return estimate(self.model.apply(variables, anchor, at, tau, rngs=query_rngs(step.key),
+                                             method=asked), at)
+        return query
 
     def _end_to_end_latents(self, params, images, key, step: Step, batch: Batch) -> TunedLatents:
         """The trained autoencoder's posterior draw of `images` and what the

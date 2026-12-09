@@ -46,7 +46,7 @@ def test_a_layers_paired_and_scaled_expert_products_are_one_launch_as_exact_as_a
     """
     from generation_support import here
     from map_judge import marked_seeds
-    from reference_error import as_given, assert_as_exact, with_gradients
+    from reference_error import as_given, assert_as_exact, dew_path, with_gradients
 
     from dew.nn import moe
     from dew.nn.kernels import gemm, generation, grouped_matmul
@@ -113,12 +113,13 @@ def test_a_layers_paired_and_scaled_expert_products_are_one_launch_as_exact_as_a
         label = "a layer's paired experts over scaled rows"
         if part == "gradients":
             # The gradients eagerly, as the Mosaic interpreters' ordered callbacks need (`as_given`).
-            assert_as_exact(as_given(with_gradients(launched)), jax.jit(with_gradients(plain)), draw,
+            assert_as_exact(as_given(with_gradients(launched)), dew_path(jax.jit(with_gradients(plain))),
+                            draw,
                             f"{label}, gradients", seeds=marked_seeds(request),
                             truth_fn=with_gradients(truth))
             return
         with generation.routes() as routes:
-            assert_as_exact(jax.jit(valued(launched)), jax.jit(valued(plain)), draw, label, seeds=8,
+            assert_as_exact(jax.jit(valued(launched)), dew_path(jax.jit(valued(plain))), draw, label, seeds=8,
                             truth_fn=valued(truth))
         assert {route.kernel for route in routes if route.choice == "grouped_matmul"} == {"mosaic"}
 

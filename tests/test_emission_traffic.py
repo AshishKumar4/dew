@@ -2,7 +2,10 @@
 read past each buffer's whole (its L2 traffic), the bytes a launch stating none moves, and the work of its
 walks' trips its place, its parity, its roles' steps, its cluster's CTAs and its programs decide."""
 
+import cProfile
 import functools
+import tempfile
+import types
 
 import jax
 import jax.numpy as jnp
@@ -12,7 +15,7 @@ from jax.experimental import pallas as pl
 from jax.experimental.pallas import mosaic_gpu as plgpu
 
 from dew.nn import programs
-from dew.nn.kernels import generation
+from dew.nn.kernels import generation, tuning
 from dew.nn.kernels.templates import emission, mosaic
 from dew.nn.kernels.templates.cost import Stated
 
@@ -55,7 +58,8 @@ def _stored(staged, out, times: int = 1):
 @pytest.mark.parametrize(("mode", "coordinate_ops"), [(None, 5), (plgpu.OOBFillMode.PROMISE_IN_BOUNDS, 0)])
 def test_only_the_tensor_load_forms_opaque_coordinates(mode, coordinate_ops):
     """With default zero-fill, loading the full contiguous row uses the tensor map; an in-bounds bulk
-    copy needs just the pointer and byte count. Both make their own arrival and wait on each turn."""
+    copy needs just the pointer and byte count. Both make their own arrival and wait on each turn, and the
+    row's read back from shared memory issues an instruction a thread (`transfer_work.accessed`)."""
     def body(row, out, staged, barrier):
         for phase in range(2):
             plgpu.copy_gmem_to_smem(row, staged, barrier, oob_mode=mode)
@@ -64,7 +68,27 @@ def test_only_the_tensor_load_forms_opaque_coordinates(mode, coordinate_ops):
 
     with generation.assumed("sm90"):
         work = emission.launch_work(_row_kernel(body), Stated(steps=0))
-    assert work.control == 128 * 2 * (1 + 1 + coordinate_ops + 2)
+    assert work.control == 128 * (2 * (1 + 1 + coordinate_ops + 2) + 1)
+
+
+def test_a_walks_end_trip_its_guard_reads_no_parity_of_is_counted_once():
+    """A walk of a data-decided trip count whose every step but its first and its last takes a row's
+    exponentials: its guard reads which trip it is, never its parity, so its last trip, at a parity its stop
+    leaves open, is counted once, the other parity's the same count to the bit (as a steady trip's other
+    parity is, `ranges.Place.consulted`): a steady trip and its first, last and one trips, where both of the
+    last trip's parities were counted."""
+    def body(row, out, staged, barrier):
+        _read(row, staged, barrier)
+        _middle_walk(staged, staged[0].astype(jnp.int32))
+        _stored(staged, out)
+
+    kernel, profile = _row_kernel(body), cProfile.Profile()
+    with tempfile.TemporaryDirectory() as apart, tuning.verdicts_kept_in(apart):
+        emission._COUNTED.clear()
+        work = profile.runcall(emission.launch_work, kernel, Stated(steps=8))
+    trips = sum(entry.callcount for entry in profile.getstats() if isinstance(entry.code, types.CodeType)
+                and entry.code.co_name == "trip" and entry.code.co_filename.endswith("emission.py"))
+    assert (trips, work.exponentials) == (4, 128 * 6), (trips, work)
 
 
 @pytest.mark.parametrize("armed", [False, True], ids=["walked", "in-data-decided-arms"])

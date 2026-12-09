@@ -45,6 +45,7 @@ from dew.artifacts import Artifact, TextSamples, TokenScores
 from dew.batch import (
     BLOCKS_FIELD,
     COORDINATES_FIELD,
+    DOCUMENTS_FIELD,
     FROZEN,
     TEXT_KEY,
     VALID_ROWS,
@@ -52,6 +53,7 @@ from dew.batch import (
     Coordinates,
     PathFilter,
     Variables,
+    field_coordinates,
     freeze,
     laid_coordinates,
     leaves_by_path,
@@ -85,6 +87,7 @@ from dew.nn.precision import at_least_fp32
 from dew.nn.progress import END, Progress, progressed
 from dew.nn.protocols import (
     EXITS,
+    REFINEMENT,
     BankedStacks,
     Bounded,
     CountedLogits,
@@ -146,6 +149,19 @@ from dew.objectives.lm.chunked import (
 from dew.objectives.lm.head import HeadedObjective
 from dew.objectives.lm.stacking import stacked_scores
 from dew.objectives.passes import PassReports, PassWeighting, PassWeights, exiting, weighed
+from dew.objectives.refinement import (
+    RefinementLoss,
+    estimate,
+    mass_weighted,
+    owned_masses,
+    owners,
+    query_flops,
+    query_rngs,
+    refinement_terms,
+    token_documents,
+    walks,
+    with_term,
+)
 from dew.objectives.routing import ExpertBalance, RoutedStatistics, apply_routed, reduce_routed
 from dew.sampling.text import Sampling
 
@@ -536,6 +552,9 @@ class Scores(NamedTuple):
     amax: dict | None = None
     """What the delayed-scaling NVFP4 projections recorded (`dew.nn.dense.NVFP4_AMAX`), where `token_scores`
     was asked for it (`amax`), else None."""
+    refinement: dict | None = None
+    """What the forward sowed of its residual-read walk (`dew.nn.protocols.REFINEMENT`), where `token_scores`
+    was asked for it (`refinement`), else None."""
 
 
 def _refuse_stacked(collections: Sequence[str], *, depths: bool, layers: Sequence[int], routes,
@@ -630,6 +649,10 @@ class TokenScorer(HeadedObjective[Ratio | RoutedStatistics, Variables]):
     adaptation: ChunkAdaptation | None = None
     """How the model's continuum level steps in context by the loss it scores (`LMObjective`);
     None reads the level as it is trained."""
+
+    refinement: RefinementLoss | None = None
+    """The residual-read loop's refinement term beside the prediction (`dew.objectives.refinement`); None
+    trains none."""
 
     scored_fields: ClassVar[tuple[str, ...] | None] = None
     """The batch fields `_evaluation_scores` reads, which alone enter its compiled program (`evaluate`),
@@ -783,8 +806,9 @@ class TokenScorer(HeadedObjective[Ratio | RoutedStatistics, Variables]):
         targets = self._prediction_lengths(batch)
         lengths = self.real_lengths(batch)
         if self._trains_cross_attention_alone(model):
-            if self.mtp_weight:
-                raise MissingFlopsCount("a frozen trunk's prediction depths have no frozen training count")
+            if self.mtp_weight or self.refinement is not None:
+                raise MissingFlopsCount("a frozen trunk's prediction depths and refinement query have no "
+                                        "frozen training count")
             # Every trunk and head matrix frozen: its forward and its input's gradient, no weight's; so
             # too a block's reads through its layer's own matrices (`CrossBlocks.held_flops`).
             trunk = counted_flops(model, lengths)
@@ -793,7 +817,7 @@ class TokenScorer(HeadedObjective[Ratio | RoutedStatistics, Variables]):
                     + frozen_training_flops(head, head)
                     + frozen_training_flops(crossed, self._context_flops(model, batch, held=True)))
         if not isinstance(model, CountedLogitsTraining):
-            return super().training_flops(model, batch)
+            return super().training_flops(model, batch) + self._refinement_flops(model, lengths)
         # Every cross-attention matrix trains: its forward, its input's gradient and its own.
         heads = self._head_passes(model) * model.logits_training_flops(targets)
         count = model.training_flops(lengths) + heads + 3 * crossed
@@ -803,7 +827,12 @@ class TokenScorer(HeadedObjective[Ratio | RoutedStatistics, Variables]):
                                         "for adapted depths")
             count += model.prediction_training_flops(
                 lengths, prediction_lengths=self._prediction_rows(model, batch))
-        return count
+        return count + self._refinement_flops(model, lengths)
+
+    def _refinement_flops(self, model, lengths) -> float:
+        """The refinement term's one query's training work (`refinement`): its forward and its two backward
+        products, the model's `refined_flops` thrice; none without the term."""
+        return 0.0 if self.refinement is None else 3 * query_flops(model).refined_flops(lengths)
 
     def _head_passes(self, model) -> int:
         """How many passes' states the head scores: each pass's where the loss reads every exit
@@ -986,15 +1015,15 @@ class TokenScorer(HeadedObjective[Ratio | RoutedStatistics, Variables]):
                      routes: tuple[jax.Array | Mapping[str, jax.Array], jax.Array | None] | None = None,
                      predict: bool | None = None, z_loss: float | None = None, logits: bool = False,
                      progress: Progress = END, rows: jax.Array | None = None, exits: bool = False,
-                     loop_passes: jax.Array | None = None, amax: bool = False):
+                     loop_passes: jax.Array | None = None, amax: bool = False, refinement: bool = False):
         """Score per-token next-token cross entropy over a `[B, seq_len + 1]` batch.
 
-        Returns `Scores`: the losses, the weight of each target, whether each prediction was right, the
-        states behind them, and what `routing`, `depths`, `qk_stats`, `indexer`, `layers` and `amax` (the
-        delayed-scaling NVFP4 projections' recorded largest magnitudes, `Step.amax`) asked for. `layers`
-        names the model's layers whose output states to keep, `layers_N` in its tree, as a feature
-        distillation reads them. `rows` weighs each row (`Objective.row_weights`), a filled row's targets
-        at nothing.
+        Returns `Scores`: the losses, the weight of each target, whether each prediction was right, the states
+        behind them, and what `routing`, `depths`, `qk_stats`, `indexer`, `layers`, `amax` (the
+        delayed-scaling NVFP4 projections' recorded largest magnitudes, `Step.amax`) and `refinement` (the
+        residual-read walk the forward ran, `REFINEMENT`) asked for. `layers` names the model's layers whose
+        output states to keep, `layers_N` in its tree, as a feature distillation reads them. `rows` weighs
+        each row (`Objective.row_weights`), a filled row's targets at nothing.
 
         A packed batch carries its rows' `coordinates` (`dew.batch.coordinates`),
         their documents and per-document positions. The last token of a
@@ -1056,7 +1085,8 @@ class TokenScorer(HeadedObjective[Ratio | RoutedStatistics, Variables]):
             if covered is not None:
                 replay["routed"] = jnp.asarray(covered, bool)[:, :-finals]
         collections = [name for name, asked in ((ROUTER_COLLECTION, routing), (QK, qk_stats),
-                       (INDEXER_COLLECTION, indexer), (INSPECTED, watched), (NVFP4_AMAX, amax)) if asked]
+                       (INDEXER_COLLECTION, indexer), (INSPECTED, watched), (NVFP4_AMAX, amax),
+                       (REFINEMENT, refinement)) if asked]
         stream_depth = depths and _streamed_depths(self.model)
         opened = [*collections, *(['prediction_inputs'] if stream_depth else []), *([EXITS] if exits else [])]
         adaptation = self.adaptation
@@ -1075,11 +1105,10 @@ class TokenScorer(HeadedObjective[Ratio | RoutedStatistics, Variables]):
         if before is not None:
             # Each target's state its predecessor's, a document's first token's its parent's last.
             hidden = _predicted(hidden, before)
-        sown = gathered.get(ROUTER_COLLECTION, {}) if routing else None
-        qk = gathered.get(QK, {}) if qk_stats else None
+        sown, qk, inspected, recorded, walked = (
+            gathered.get(name, {}) if asked else None for name, asked in ((ROUTER_COLLECTION, routing),
+            (QK, qk_stats), (INSPECTED, watched), (NVFP4_AMAX, amax), (REFINEMENT, refinement)))
         kls = gathered.get(INDEXER_COLLECTION) if indexer else None
-        inspected = gathered.get(INSPECTED, {}) if watched else None
-        recorded = gathered.get(NVFP4_AMAX, {}) if amax else None
         kept = tuple(self._layer_states().layer_state(gathered, index) for index in layers)
         predict = self.token_accuracy if predict is None else predict
         table = self.fused_head(params) if z_loss is not None else None
@@ -1098,7 +1127,7 @@ class TokenScorer(HeadedObjective[Ratio | RoutedStatistics, Variables]):
                     collections=collections, packing=packing)
         passes = self._exit_scores(params, gathered, targets, (losses, correct), before) if exits else None
         return Scores(losses, weights, log_z, correct, hidden, kept, sown, depth_scores, qk, kls, total,
-                      whole, inspected, moved, passes, recorded)
+                      whole, inspected, moved, passes, recorded, walked)
 
     def _depth_pass(self, params, source, inputs, targets, prepared, roles, dtype, table, rows, records,
                     asked, *, train, rngs, collections: list[str], packing: dict):
@@ -1560,6 +1589,7 @@ class LMObjective(TokenScorer):
         token_accuracy: bool = True,
         processor: Processor | None | Omitted = OMITTED,
         adaptation: ChunkAdaptation | None = None,
+        refinement: RefinementLoss | None = None,
     ):
         """Build the objective; the class docstring describes each argument."""
         super().__init__(model, seq_len, head_chunks=head_chunks, head_tile=head_tile, samples=samples,
@@ -1596,6 +1626,10 @@ class LMObjective(TokenScorer):
                 raise ValueError("adaptation steps a continuum level, which this model does not have "
                                  "(CausalTransformer.continuum, `SteppedInContext`)")
         self.adaptation = adaptation
+        if refinement is not None and adaptation is not None and adaptation.layers:
+            raise ValueError("a refinement term reads the walk the decoder's own block runs, and adaptation "
+                             "steps its blocks chunk by chunk through its cache; state one")
+        self.refinement = refinement
         self.loss_role = loss_role
         if samples is not None and self._undrawn() is not None:
             # A preview's generation steps the level as the forward does (`InContextDecoder`) where one
@@ -1766,7 +1800,7 @@ class LMObjective(TokenScorer):
         if self._warmup:
             return self._warmup_loss(variables, batch, step)
         statistics, aux, _, _ = self._scored_loss(variables, batch, step, train=step.training,
-                                                  summed=step.training)
+                                                  summed=step.training, refine=step.training)
         return statistics, aux
 
     @property
@@ -1800,7 +1834,8 @@ class LMObjective(TokenScorer):
                                            final=scores.hidden if self.predicts_by_head else None)
 
     def _scored_loss(self, params, batch, step: Step, *, train: bool, layers: Sequence[int] = (),
-                     summed: bool = False, logits: bool = False, predict: bool | None = None) -> _Scored:
+                     summed: bool = False, logits: bool = False, predict: bool | None = None,
+                     refine: bool = False) -> _Scored:
         """Compute the loss's statistics and reports, with the scores they came from and each
         token's share of the prediction's total (`_Scored.units`): each term's share is read from the
         values and weights its total sums, weighted as the total weighs it, at the positions that
@@ -1810,7 +1845,9 @@ class LMObjective(TokenScorer):
         their weighted sums alone (`token_scores`'s `z_loss`), which a
         training step's loss is: a sum of a batch's rows, each counted once.
         `logits` scores them from the whole logits and keeps those
-        (`token_scores`'s `logits`). `predict` is `token_scores`'.
+        (`token_scores`'s `logits`). `predict` is `token_scores`'. `refine`
+        adds the refinement term (`refinement`) where the objective states
+        one, a training step's loss alone.
         """
         prepared = self._text(batch)
         balance = self.balance
@@ -1818,6 +1855,7 @@ class LMObjective(TokenScorer):
         # so a summed loss counts each real row once.
         rows = (self.row_weights(batch, jnp.shape(prepared.tokens)[0]) if VALID_ROWS in batch else None)
         exits = self._reads_exits(self.model)
+        refining = refine and self.refinement is not None
         scores = self.token_scores(
             params, prepared, train=train, rngs=model_rngs(step.key, training=train),
             progress=self.progress(step),
@@ -1826,8 +1864,9 @@ class LMObjective(TokenScorer):
             qk_stats=step.qk_stats, indexer=self.indexer is not None, layers=layers,
             watched=step.watched is not None,
             z_loss=self.z_loss if summed and not exits else None, logits=logits,
-            predict=predict, rows=rows, exits=exits, loop_passes=loop_passes_given(batch), amax=step.amax)
-        losses, weights, log_z, correct, _, _, routing, depths, qk, kls, sums, _, _, _, passes, _ = scores
+            predict=predict, rows=rows, exits=exits, loop_passes=loop_passes_given(batch), amax=step.amax,
+            refinement=refining)
+        losses, weights, log_z, correct, _, _, routing, depths, qk, kls, sums, _, _, _, passes, _, _ = scores
         width, length = at_least_fp32(losses.dtype), losses.shape[1]
 
         def shares(values: jax.Array, counts: jax.Array) -> jax.Array:
@@ -1877,6 +1916,10 @@ class LMObjective(TokenScorer):
                 shares(depth_losses, depth_weights) for depth_losses, depth_weights, _ in depths)
             reported["mtp_ce"] = Ratio(mtp_total, mass)
             prediction = Ratio(prediction.total + self.mtp_weight * mtp_total, mass)
+        if refining:
+            assert scores.refinement is not None
+            prediction, units, reported["refinement"] = self._refined(params, prepared, scores.refinement,
+                                                                      weights, batch, step, prediction, units)
         indexed = None
         if self.indexer is not None:
             # The KL per counted query, the paper's quantity, which the loss weighs by its own count: the
@@ -1908,6 +1951,41 @@ class LMObjective(TokenScorer):
                 reported["qk/max_logit"] = peak
         return _Scored(statistics, Aux(reported, qk_stats=qk, effects=effects, inspected=scores.inspected,
                                        amax=scores.amax), scores, units)
+
+    def _refined(self, params, prepared: ModelInputs, walked, weights: jax.Array, batch: Batch, step: Step,
+                 prediction: Ratio, units: jax.Array) -> tuple[Ratio, jax.Array, Ratio]:
+        """`prediction` with the refinement term joined (`dew.objectives.refinement`), its tokens' `units`
+        with each document's term weighed at its targets' `weights`, and the term's own report: the
+        documents' target-weighted mean term. A numbered pack's documents are its rows' segments
+        (`DOCUMENTS_FIELD`), each weighed by its own targets; an unpacked row is one document. A packed
+        batch that names no documents is refused: its rows' documents would share a draw."""
+        term = self.refinement
+        assert term is not None
+        inputs, _ = self._rows(prepared)
+        fields = _inputs(prepared).token_fields
+        packing = _inputs(prepared).kwargs()
+        laid = field_coordinates(fields, weights.shape)
+        documents, segments = token_documents(batch.get(DOCUMENTS_FIELD), laid)
+        # The variables and the run's progress the forward read them at (`token_scores`).
+        variables, progress = thaw(params), progressed(self.model, self.progress(step))
+
+        def query(_site, anchor, at, tau):
+            def asked(module, *point):
+                return module.refined(*point, train=True, **packing, **progress)
+            return estimate(self.model.apply(variables, anchor, at, tau, inputs, rngs=query_rngs(step.key),
+                                             method=asked), at)
+
+        rows = weights.shape[0]
+        terms = refinement_terms(query, walks(walked), step, rows=rows, documents=documents,
+                                 segments=segments, real=real_slots(fields, weights.shape))
+        owned = owners(rows, documents, weights if segments is None else segments)
+        masses = owned_masses(weights, owned, terms.shape[0])
+        # Each token's share of its document's term, at its own target's weight (`_Scored.units`).
+        shared = jnp.where(owned >= 0, jnp.take(terms, jnp.maximum(owned, 0)), 0)
+        shared = shared * weights.astype(terms.dtype)
+        units = units + term.weight * jnp.pad(shared, ((0, 0), (0, units.shape[1] - shared.shape[1])))
+        refined = mass_weighted(terms, masses)
+        return with_term(prediction, refined, term.weight), units, refined
 
     def evaluate(self, params, batch, step: Step):
         """Score the complete batch teacher-forced, using EMA when present; the

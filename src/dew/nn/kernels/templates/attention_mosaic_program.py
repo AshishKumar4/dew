@@ -11,7 +11,7 @@ import functools
 import math
 import operator
 import weakref
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Sequence
 from types import MappingProxyType
 from typing import Any, NamedTuple
 
@@ -82,15 +82,17 @@ def few_rows(family: mosaic.Family, rows: int | None) -> bool:
     return family.specialized(padded, family.role_rows) != family
 
 
+@functools.cache
 def fewer_rows(family: mosaic.Family) -> tuple[int, ...]:
     """The consumer rows below a role's a backward launch takes on `family`, largest first: whole divisors of
     the role's rows in the issuer's, each one its warps arrange themselves by (`Issuer.specialized`:
     mma.sync's two warps of 16 rows at 32, its register operands then relayed through shared memory where
     they cross warps, `Issuer.relay_shape`); none on a family whose role is one issuer's rows (wgmma's)."""
     return tuple(rows for rows in range(family.role_rows - family.rows, 0, -family.rows)
-                 if family.role_rows % rows == 0 and family.specialized(rows, rows) != family)
+                 if family.role_rows % rows == 0 and _specialized_family(family, rows, rows) != family)
 
 
+@functools.cache
 def scopes_products(family: mosaic.Family) -> bool:
     """Whether `family`'s issuer keeps its products' accumulators in scratch a launch scopes
     (`Issuer.product_scratch`: tcgen05's chunks' and rows'), asked of a program with a product of each kind
@@ -109,16 +111,20 @@ def qualified(family: mosaic.Family) -> bool:
     return family.issues_in_consumers or family.places_on_role
 
 
+@functools.cache
 def bundle(generation_name: str | None, dtype) -> mosaic.Family | None:
     """The bundle the attention mainloop runs on a device of `generation_name` for operands of `dtype`: the
     shared registry's (`bundles.of`) where attention is qualified on it (`qualified`); None elsewhere, whose
     calls another mainloop takes by legality."""
+    if generation_name is None:
+        return None
     # Every launch of the mainloop is written against the family's seams, a TPU core's among them (`tpu`),
     # and scopes its issuer's product scratch (`scoped`: tcgen05's chunks, `Family.scoped`'s `products`).
-    family = None if generation_name is None else bundles.of(generation_name, dtype, scoped=True, tpu=True)
+    family = bundles.of(generation_name, jnp.dtype(dtype), scoped=True, tpu=True)
     return family if family is not None and qualified(family) else None
 
 
+@functools.cache
 def layouts(generation_name: str | None, dtype, rows: int | None = None) -> tuple[mosaic.Family, ...]:
     """The bundles a launch of the attention mainloop takes on a device of `generation_name` for operands of
     `dtype`, in preference order (`bundles.layouts`: a producer's layout, then on warpgroup MMA the layout
@@ -126,8 +132,8 @@ def layouts(generation_name: str | None, dtype, rows: int | None = None) -> tupl
     device has, by the share of its rows they fill), where its family is qualified (`qualified`)."""
     if generation_name is None:
         return ()
-    found = [family for family in bundles.layouts(generation_name, dtype, rows, scoped=True, tpu=True)
-             if qualified(family)]
+    found = [family for family in bundles.layouts(generation_name, jnp.dtype(dtype), rows,
+                                                  scoped=True, tpu=True) if qualified(family)]
     # A family that places its products on a role first, the others in the bundles' order (tcgen05's rows:
     # one launch where the chunks take two, each slower).
     return tuple(sorted(found, key=lambda family: not family.places_on_role))
@@ -149,6 +155,7 @@ def fuses(accurate: bool, parametrized: bool) -> bool:
     return not accurate and not parametrized
 
 
+@functools.cache
 def backward_layouts(generation_name: str | None, dtype) -> tuple[mosaic.Family, ...]:
     """The bundles the backward's launches take on a device of `generation_name` for operands of `dtype`, in
     preference order (`bundles.layouts`, unscoped, `runs_backward`, its dQ launch streaming through a
@@ -156,7 +163,8 @@ def backward_layouts(generation_name: str | None, dtype) -> tuple[mosaic.Family,
     those a producer fills; none where the device has none."""
     if generation_name is None:
         return ()
-    return tuple(filter(runs_backward, bundles.layouts(generation_name, dtype, tpu=True, produced=True)))
+    return tuple(filter(runs_backward, bundles.layouts(generation_name, jnp.dtype(dtype),
+                                                       tpu=True, produced=True)))
 
 
 def scheduled_roles(family: mosaic.Family, consumers: int, consumer: Callable[[int], tuple | None],
@@ -192,6 +200,7 @@ def placed_scratch(family: mosaic.Family, walked: int, dtype, fused: tuple[int, 
     return {"products": (family.consumers, fused, ((walked, dtype),), (walked, walked), kept)}
 
 
+@functools.cache
 def walked_layouts(generation_name: str | None, dtype) -> tuple[mosaic.Family, ...]:
     """The bundles the backward's launches take on a device of `generation_name` for operands of `dtype`
     where their products are placed on a role (`bundles.Launch.walked`: a B200's tcgen05, its dK/dV keys
@@ -199,7 +208,7 @@ def walked_layouts(generation_name: str | None, dtype) -> tuple[mosaic.Family, .
     elsewhere."""
     if generation_name is None:
         return ()
-    return tuple(family for family in bundles.layouts(generation_name, dtype, walked=True)
+    return tuple(family for family in bundles.layouts(generation_name, jnp.dtype(dtype), walked=True)
                  if family.places_on_role)
 
 
@@ -207,6 +216,31 @@ def backward_bundle(generation_name: str | None, dtype) -> mosaic.Family | None:
     """The bundle the backward's dQ launch, or its one launch, runs on (`backward_layouts`' first), None
     where the device has none."""
     return next(iter(backward_layouts(generation_name, dtype)), None)
+
+
+@functools.cache
+def named_layouts(generation_name: str | None, dtype, rows: int | None = None, *,
+                  backward: bool = False) -> MappingProxyType[str, mosaic.Family]:
+    """Cached map of legal attention bundle names to families on `generation_name` for `dtype`."""
+    if generation_name is None:
+        return MappingProxyType({})
+    dt = jnp.dtype(dtype)
+    all_layouts = ((*backward_layouts(generation_name, dt), *walked_layouts(generation_name, dt))
+                   if backward else layouts(generation_name, dt, rows))
+    return MappingProxyType({family.name: family for family in all_layouts})
+
+
+@functools.cache
+def _bundle_map(generation_name: str, dtype: jnp.dtype) -> MappingProxyType[str, mosaic.Family]:
+    return MappingProxyType({
+        family.name: family
+        for family in (*bundles.layouts(generation_name, dtype, 1, scoped=True, tpu=True, produced=True),
+                       *walked_layouts(generation_name, dtype))})
+
+
+@functools.cache
+def _specialized_family(family: mosaic.Family, rows: int, columns: int) -> mosaic.Family:
+    return family.specialized(rows, columns)
 
 
 def loads_parts(family: mosaic.Family) -> bool:
@@ -237,14 +271,12 @@ def bundle_of(tiles: "Tiles | BackwardTiles", dtype, *,
     # `bundles.layouts`), the backward's dQ launch's producer layout among them (`produced`), and its dK/dV
     # launch's keys first on a role (`walked_layouts`).
     name = generation.gpu_target().generation if target is None else target.generation
-    found = {family.name: family
-             for family in (*bundles.layouts(name, dtype, 1, scoped=True, tpu=True, produced=True),
-                            *walked_layouts(name, dtype))}
+    found = _bundle_map(name, jnp.dtype(dtype))
     family = found.get(tiles.family)
     if family is None:
         raise ValueError(f"{tiles}: this device's attention bundles are {sorted(found)}")
     if isinstance(tiles, Tiles):
-        return (family.specialized(tiles.block_q, tiles.block_k)
+        return (_specialized_family(family, tiles.block_q, tiles.block_k)
                 if tiles.block_q < family.role_rows else family)
     return backward_family(family, tiles)
 
@@ -253,9 +285,16 @@ def backward_family(family: mosaic.Family, tiles: "BackwardTiles") -> mosaic.Fam
     """`family` arranged for a backward's `tiles`, whose launches transpose them (dQ's rows its queries,
     dK/dV's its keys): by their smaller side where that is fewer rows than a role's (`fewer_rows`), else as
     the family stands (four warps along a role's rows hold whole rows of the accumulators the products then
-    read from registers)."""
-    side = min(tiles.block_q, tiles.block_k // tiles.consumers if tiles.shared_keys else tiles.block_k)
-    return family.specialized(side, side) if side < family.role_rows else family
+    read from registers). A shared-keys launch whose consumers load their own row slice through registers
+    (`walks_scoped`) specializes by that slice's rows too, while a TMA shared-keys launch loads the whole
+    key block at once and specializes `rows` against its shared column slice."""
+    rows = min(tiles.block_q, tiles.block_k)
+    cols = min(rows, tiles.block_k // tiles.consumers) if tiles.shared_keys else rows
+    if cols >= family.role_rows:
+        return family
+    if tiles.shared_keys and family.walks_scoped:
+        return _specialized_family(family, cols, cols)
+    return _specialized_family(family, rows if rows < family.role_rows else cols, cols)
 
 
 def stages_after_walks(family: mosaic.Family) -> bool:
@@ -334,11 +373,14 @@ class Tiles:
     wherever its walk takes it (`attention_mosaic_launch.persists`) by default, never where False."""
 
     def __post_init__(self):
-        if self.stages < 2:
-            raise ValueError(f"{self}: two stages or more")
+        if self.stages < 1:
+            raise ValueError(f"{self}: one stage or more")
 
     def main_walk(self) -> "Tiles":
         """The same main walk with no rewalk requested."""
+        if (self.relaunch_k is None and self.relaunch_q is None and self.relaunch_consumers is None
+                and self.relaunch_family is None and self.relaunch_columns is None):
+            return self
         return dataclasses.replace(self, relaunch_k=None, relaunch_q=None, relaunch_consumers=None,
                                    relaunch_family=None, relaunch_columns=None)
 
@@ -356,11 +398,25 @@ class Tiles:
     @property
     def relaunch(self) -> "Tiles":
         """The natural form's rewalk's tiles (`algebra.walked_launches`), its schedule its own."""
-        return dataclasses.replace(
-            self.main_walk(), block_q=self.relaunch_q or self.block_q, natural_form=True, mode=None,
-            consumers=self.relaunch_consumers or self.consumers, family=self.relaunch_family or self.family,
-            block_k=self.relaunch_k or self.block_k, columns=self.relaunch_columns, ahead=None, turns=None,
-            persistent=None, shared=(self.query_multiple, self.key_multiple))
+        return _tiles_relaunch(self)
+
+
+@functools.lru_cache(maxsize=4096)
+def _tiles_relaunch(tiles: "Tiles") -> "Tiles":
+    return dataclasses.replace(
+        tiles.main_walk(), block_q=tiles.relaunch_q or tiles.block_q, natural_form=True, mode=None,
+        consumers=tiles.relaunch_consumers or tiles.consumers, family=tiles.relaunch_family or tiles.family,
+        block_k=tiles.relaunch_k or tiles.block_k, columns=tiles.relaunch_columns, ahead=None, turns=None,
+        persistent=None, shared=(tiles.query_multiple, tiles.key_multiple))
+
+
+@functools.lru_cache(maxsize=4096)
+def _dkv_tiles(tiles: "BackwardTiles") -> "BackwardTiles":
+    block_q, block_k = tiles.dkv_blocks or (tiles.block_q, tiles.block_k)
+    return BackwardTiles(
+        block_q, block_k, tiles.dkv_stages or tiles.stages, tiles.dkv_consumers or tiles.consumers,
+        tiles.fused, family=tiles.dkv_family or tiles.family, columns=tiles.columns,
+        staged_logits=tiles.staged_logits, shared_keys=tiles.shared_keys, narrow=tiles.narrow)
 
 
 @dataclasses.dataclass(frozen=True, order=True)
@@ -406,18 +462,18 @@ class BackwardTiles:
     def dkv(self) -> "BackwardTiles":
         """The dK/dV launch's own tiles: its layout, consumers, blocks and stages (`dkv_family`,
         `dkv_consumers`, `dkv_blocks`, `dkv_stages`, the config's where None)."""
-        block_q, block_k = self.dkv_blocks or (self.block_q, self.block_k)
-        return dataclasses.replace(self, family=self.dkv_family or self.family,
-                                   consumers=self.dkv_consumers or self.consumers, block_q=block_q,
-                                   block_k=block_k, stages=self.dkv_stages or self.stages, dkv_family=None,
-                                   dkv_consumers=None, dkv_blocks=None, dkv_stages=None)
+        if (self.dkv_family is None and self.dkv_consumers is None
+                and self.dkv_blocks is None and self.dkv_stages is None):
+            return self
+        return _dkv_tiles(self)
 
     @property
     def dkv_apart(self) -> bool:
         """Whether the dK/dV launch runs on a layout or a count of consumers of its own (`dkv`): its tiles
         other than the config's own, overrides naming the config's own aside."""
-        return dataclasses.replace(self.dkv, stages=self.stages) != dataclasses.replace(
-            self, dkv_family=None, dkv_consumers=None, dkv_blocks=None, dkv_stages=None)
+        return (bool(self.dkv_family and self.dkv_family != self.family)
+                or bool(self.dkv_consumers and self.dkv_consumers != self.consumers)
+                or bool(self.dkv_blocks and self.dkv_blocks != (self.block_q, self.block_k)))
 
     @property
     def queries_first(self) -> bool:
@@ -512,10 +568,14 @@ def holders(family: mosaic.Family, consumers: int) -> int:
     return 1 if split_queries(family) or family.places_on_role else consumers
 
 
+@functools.cache
+def _dkv_holders(family_name: str, consumers: int) -> int:
+    return holders(bundles.named(family_name, jnp.bfloat16, None), consumers)
+
+
 def dkv_holders(config: BackwardTiles) -> int:
     """The key blocks a program of the dK/dV launch at `config` holds (`holders`), its layout's own."""
-    dkv = config.dkv
-    return holders(bundles.named(dkv.family, jnp.bfloat16, None), dkv.consumers)
+    return _dkv_holders(config.dkv_family or config.family, config.dkv_consumers or config.consumers)
 
 
 def padding_for(family: mosaic.Family) -> Callable:
@@ -538,16 +598,17 @@ def _padded(queries: int, keys: int, config: Tiles | BackwardTiles) -> tuple[int
 
 def launch_scope(family: mosaic.Family, allocations: tuple, reducing_warpgroups: int, *, reduces: bool = True,
                  products: tuple | None = None, over_rings: bool = False,
-                 values: tuple[dict, tuple] | None = None) -> resources.Scope:
+                 values: tuple[dict, tuple] | None = None, held_values: tuple = ()) -> resources.Scope:
     """A launch's `allocations` (`(scoped, streams)`, `Family.scoped`'s, and those it scopes after its walks
     where it has them, `after_walks`) by lifetime (`Family.lifetimes`), its issuer's product scratch where its
     `products` take one (`Family.product_held`, its tensor memory's addresses `Issuer.product_addresses`), its
-    issuer's scratch values where `values` are given (`Issuer.value_scratch`: TPU VMEM live tiles),
-    with the algebra's reductions' scratch where it `reduces` (a launch reducing its scores, weights or
-    cotangents across warps) and its `reducing_warpgroups`' scratch (`resources.Scope`)."""
+    issuer's scratch values where `values` are given (`Issuer.value_scratch`: TPU VMEM live tiles and
+    in-place `held_values` accumulators), with the algebra's reductions' scratch where it `reduces` (a launch
+    reducing its scores, weights or cotangents across warps) and its `reducing_warpgroups`' scratch
+    (`resources.Scope`)."""
     scoped, streams, *after = allocations
     after_walks = tuple(after[0]) if after else ()
-    scratch = () if values is None else family.value_scratch(*values)
+    scratch = () if values is None else family.value_scratch(*values, held=held_values)
     if after_walk.uses_over_rings(family, after_walks, over_rings=over_rings):
         added, rest, _ = after_walk.over_rings_plan(streams, after_walks)
         held, walks = family.lifetimes(rest)
@@ -589,12 +650,14 @@ def walked_extents(family: mosaic.Family, dtype, extent: int, *, parts: int = 1)
 
 def _multiples(family: mosaic.Family, unit: int, extent: int) -> tuple[int, ...]:
     """Whole multiples of `unit`, largest first, at most what one of `family`'s copies moves and the call's
-    `extent` in whole multiples (`extents`)."""
+    `extent` in whole multiples (`extents`); power-of-two multiples on VMEM-budgeted families (TPU)."""
     top = -(-max(extent, 1) // unit)
     if family.copy_extent is not None:
         # Stricter than the tiled box's own limit along its rows (rows / 8 at most `copy_extent`), kept until
         # longer tiles are measured: lifting it lets a derivation offer tiles past 256 rows.
         top = min(top, family.copy_extent // unit)
+    if not family.budgets_registers:
+        return tuple(unit << shift for shift in range(top.bit_length() - 1, -1, -1))
     return tuple(range(top * unit, 0, -unit))
 
 
@@ -605,10 +668,10 @@ The forward's walk takes the family's every consumer (FlashAttention 3's d64 til
 
 
 def most_consumers(family: mosaic.Family, tiles: "Tiles | BackwardTiles") -> int:
-    """The consumers a launch of `tiles` takes at most on `family`: a forward's the family's own
-    (`Family.consumers`), a backward's those a launch may name there (`Family.shared_consumers`: an A100's
-    paired fused launch's two, `MosaicBackward.legal`), at most `BACKWARD_CONSUMERS`."""
-    return (family.consumers if isinstance(tiles, Tiles)
+    """The consumers a launch of `tiles` takes at most on `family`: the family's shared-pipeline consumers
+    (`Family.shared_consumers`: an A100's paired cp.async forward and backward launches' two), capped at
+    `BACKWARD_CONSUMERS` for backward launches."""
+    return (family.shared_consumers if isinstance(tiles, Tiles)
             else min(family.shared_consumers, BACKWARD_CONSUMERS))
 
 
@@ -714,7 +777,8 @@ def approximate(hooks: Hooks, tile: tuple[int, int], value_width: int, *, differ
     can drift past check 1 beside an initial state. `output` is the output hook's program traced once
     (`output_program`), reused where given."""
     traced = _hook_jaxprs(hooks, tile, value_width, differentiated=differentiated, query=query, output=output)
-    return not any(_primitives(jaxpr) & operation_work.APPROXIMATED for jaxpr in traced)
+    return not any(eqn.primitive in operation_work.APPROXIMATED
+                   for jaxpr in traced for eqn in equations(jaxpr))
 
 
 def reducing(family: mosaic.Family, consumers: int, hooked: bool, *, scaled: bool = False,
@@ -930,7 +994,8 @@ def _tangent_reach(jaxpr: jax_core.Jaxpr, starts: set) -> tuple[bool, set]:
             reached.update(out for out, inner_out in zip(equation.outvars, inner[0].outvars, strict=True)
                            if inner_out in outputs)
             continue
-        if any(jax_core.primitives.custom_vjp_call_p in _primitives(program) for program in inner):
+        if any(eqn.primitive is jax_core.primitives.custom_vjp_call_p
+               for program in inner for eqn in equations(program)):
             return True, set()
         reached.update(equation.outvars)
     return False, {var for var in jaxpr.outvars if not isinstance(var, jax_core.Literal) and var in reached}
@@ -1001,15 +1066,11 @@ def _entrywise(jaxpr: jax_core.Jaxpr, inputs: set[int], tile: tuple[int, int]) -
     return True
 
 
-def _primitives(jaxpr: jax_core.Jaxpr) -> set[jax_core.Primitive]:
-    """The operations of `jaxpr` and of every jaxpr inside it (`dew.nn.programs.equations`)."""
-    return {eqn.primitive for eqn in equations(jaxpr)}
-
-
 def _columns(array: jax.Array, unit: int) -> jax.Array:
     """`array` with its last axis padded to whole rows of `unit` entries, as the family's swizzled tiles hold
     them (`Family.column_unit`)."""
-    return jnp.pad(array, ((0, 0),) * (array.ndim - 1) + ((0, -array.shape[-1] % unit),))
+    extra = -array.shape[-1] % unit
+    return array if not extra else jnp.pad(array, ((0, 0),) * (array.ndim - 1) + ((0, extra),))
 
 
 class _Hooked(NamedTuple):
@@ -2338,11 +2399,6 @@ ENTRYWISE_HELD = 256
 identity (`_Identity`), the least recently read dropped first."""
 
 
-def _scalar_literals(atoms) -> bool:
-    """Whether every literal among `atoms` is a scalar."""
-    return all(np.ndim(atom.val) == 0 for atom in atoms if isinstance(atom, jax_core.Literal))
-
-
 def _acts_by_entry(jaxpr: jax_core.Jaxpr, tile: tuple[int, int]) -> bool:
     """Whether every equation of `jaxpr` reads and writes `tile`s and scalars alone, each entrywise
     (`layout.entrywise`: JAX's own statement of its operation, or a scalar's broadcast) or a call or a
@@ -2350,10 +2406,10 @@ def _acts_by_entry(jaxpr: jax_core.Jaxpr, tile: tuple[int, int]) -> bool:
     nests reads, and every literal it returns, a scalar (an array's is read by place)."""
     if any(np.ndim(const) != 0 for const in jaxpr.consts):
         return False
-    if not _scalar_literals(jaxpr.outvars):
+    if any(isinstance(a, jax_core.Literal) and np.ndim(a.val) != 0 for a in jaxpr.outvars):
         return False
     for eqn in jaxpr.eqns:
-        if not _scalar_literals(eqn.invars):
+        if any(isinstance(a, jax_core.Literal) and np.ndim(a.val) != 0 for a in eqn.invars):
             # A folded array literal is read whole rather than per column block.
             return False
         shapes = [tuple(getattr(var.aval, "shape", ())) for var in (*eqn.invars, *eqn.outvars)]
@@ -2397,3 +2453,26 @@ def streamed_statistics_order(count: int | None = None, *, anchored: bool = True
     return names if count is None else names[:count]
 
 
+def walk_held[C](family: mosaic.Family, streams, segments, start: C, shapes: tuple, interpret: bool, *,
+                 first: jax.Array | int = 0, in_flight: int = 0, initial: tuple | None = None,
+                 unrolled: bool = False, products: Sequence[mosaic.Product] = (),
+                 deferred: Sequence[str] = (), drain: Callable | None = None,
+                 held: tuple | None = None) -> tuple[C, tuple[jax.Array, ...]]:
+    """`family.walk` holding fp32 accumulators in scoped VMEM on `mosaic_tpu.VmemRings` (reusing caller
+    `held` refs when supplied, else scoping `family.staged_memory`) so Mosaic TPU fuses adds into MXU
+    accumulation; delegates directly to `family.walk` on GPU transports."""
+    if not family.budgets_registers and shapes:
+        from dew.nn.kernels.templates import mosaic_tpu
+
+        if isinstance(family, mosaic_tpu.VmemRings):
+            if held is not None:
+                return family.walk(streams, segments, start, shapes, interpret, first=first,
+                                   in_flight=in_flight, initial=initial, unrolled=unrolled,
+                                   products=products, deferred=deferred, drain=drain, held=held)
+            return swizzling.run_scoped(
+                lambda *homes: family.walk(streams, segments, start, shapes, interpret, first=first,
+                                           in_flight=in_flight, initial=initial, unrolled=unrolled,
+                                           products=products, deferred=deferred, drain=drain, held=homes),
+                *(family.staged_memory(shape, jnp.float32) for shape in shapes))
+    return family.walk(streams, segments, start, shapes, interpret, first=first, in_flight=in_flight,
+                       initial=initial, unrolled=unrolled, products=products, deferred=deferred, drain=drain)

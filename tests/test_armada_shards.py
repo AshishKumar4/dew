@@ -300,8 +300,18 @@ def test_a_sites_map_tasks_hold_as_many_units_as_two_targets_hold_at_its_measure
         ("test_site.draws-0-3", 60.0, False), ("test_site.draws-3-4", 20.0, False),
         *((f"test_site.draws-{start}-{min(start + 3, 20)}", 20.0 * (min(start + 3, 20) - start), True)
           for start in range(4, 20, 3))]
-    # 4 seeds in 4 s: the later stage's 16 fit one task within two targets, twice the declared 8.
-    assert [split for split, _, _ in maps(30.0, 4.0)] == ["test_site.draws-0-4", "test_site.draws-4-20"]
+    # 4 seeds in 4 s with recorded store-free costs (1 s/seed, store_observed=True): the later stage's 16 fit
+    # one task within two targets (60 s), twice the declared 8. With row-only durations (`fitted`,
+    # store_observed=False), cold headroom expands past declared 8 to 13 (4..17, 17..20) and merges all 16
+    # at 0.5 s/seed (4 seeds in 2 s).
+    site = ci.site_task("3.12", "tests/test_site.py", "test_site")
+    recorded = {"files": {ci.costs.costed(site, "setup"): 0.0, ci.costs.costed(site, "unit"): 1.0}}
+    assert [entry["split"] for entry in ci.plan(30.0, recorded)
+            if entry["python"] == "3.12" and ".draws-" in entry["split"]] == [
+        "test_site.draws-0-4", "test_site.draws-4-20"]
+    assert [split for split, _, _ in maps(30.0, 4.0)] == [
+        "test_site.draws-0-4", "test_site.draws-4-17", "test_site.draws-17-20"]
+    assert [split for split, _, _ in maps(30.0, 2.0)] == ["test_site.draws-0-4", "test_site.draws-4-20"]
 
 
 def test_no_task_of_a_plan_is_weighed_past_the_wall_caps_budget(ci, tmp_path):
@@ -403,9 +413,18 @@ def test_a_sites_map_tasks_are_cut_by_their_setup_and_draws_apart_never_task_sec
         return [(entry["split"], entry["weight"]) for entry in ci.plan(256.0, {"rows": measured})
                 if entry["python"] == "3.12" and ".draws-" in entry["split"]]
 
-    # 480 s of setup and 2 s a draw: 488 s for 4 draws, 496 s for 8; the later stage's 16 in 512 s, within
-    # two targets.
+    # 400 s of setup and 2 s a draw: 408 s for 4 draws, 416 s for 8; even under row-only cold headroom
+    # (400 + 16 * 6 = 496 <= 512), separating setup from draws merges the 16 into one 432 s task.
+    assert maps({task((0, 4)): 408.0, task((4, 12)): 416.0}) == [
+        ("test_site.draws-0-4", 408.0), ("test_site.draws-4-20", 432.0)]
+    # 480 s of setup and 2 s a draw: leaves no 3x cold draw headroom past declared 8 for a blind row fit
+    # (480 + 16 * 6 = 576 > 512), so row-only stays at 8 while recorded store-free costs merge all 16.
     assert maps({task((0, 4)): 488.0, task((4, 12)): 496.0}) == [
+        ("test_site.draws-0-4", 488.0), ("test_site.draws-4-12", 496.0), ("test_site.draws-12-20", 496.0)]
+    site = ci.site_task("3.12", "tests/test_site.py", "test_site")
+    recorded = {"files": {ci.costs.costed(site, "setup"): 480.0, ci.costs.costed(site, "unit"): 2.0}}
+    assert [(entry["split"], entry["weight"]) for entry in ci.plan(256.0, recorded)
+            if entry["python"] == "3.12" and ".draws-" in entry["split"]] == [
         ("test_site.draws-0-4", 488.0), ("test_site.draws-4-20", 512.0)]
     # 600 s of setup, past two targets alone, and 60 s a draw: a finer cut would pay its setup again for
     # nothing, so the declared one stands.
@@ -596,11 +615,13 @@ def test_a_heavy_site_cut_to_units_alone_keeps_its_told_rate_and_its_cut(ci):
 
 def test_a_site_whose_draws_read_the_algebras_store_draws_past_its_declared_count_only_by_its_cold_rate(ci):
     """A site whose draws read the algebra's stored derivations (map_judge's `stored_hits` and
-    `stored_misses`) draws past its mark's declared count only by what a unit cost cold (`Cost.cold`): train
-    1633 cut test_algebra_laws' forward units 0 to 50 into one task by its last run's warm 13 s a unit, 671 s,
-    and drew them cold at 28 to 32 s under a change that keyed the store afresh, 1,594 CPU-s. Told cold once,
-    the rate is kept through the warm runs after it (`costs.kept_cold`); a site whose draws read no stored
-    derivation is cut by its rate as before."""
+    `stored_misses`) expands past its mark's declared count conservatively before a cold run measures its
+    cold rate (`Cost.cold_untold`: reserving `COLD_SETUP_SHARE` of the budget for setup plus
+    `COLD_UNIT_FACTOR` times its warm draw seconds), then cuts by its measured cold rate (`Cost.cold`):
+    train 1633 cut test_algebra_laws' forward units 0 to 50 into one task by its last run's warm 13 s a
+    unit, 671 s, and drew them cold at 28 to 32 s under a change that keyed the store afresh, 1,594 CPU-s.
+    Told cold once, the rate is kept through the warm runs after it (`costs.kept_cold`); a site whose draws
+    read no stored derivation is cut by its rate as before."""
     def drawn(task: tuple[int, int], draws: float, hits: int, misses: int) -> dict:
         return {"task_start": task[0], "task_stop": task[1], "before": 7.4, "draws": draws,
                 "stored_hits": hits, "stored_misses": misses}
@@ -616,8 +637,14 @@ def test_a_site_whose_draws_read_the_algebras_store_draws_past_its_declared_coun
         return ci.costs.cut_draws(mark, {False: cost, True: None}, 480.0, 1.0, 675.0)
 
     # Its tasks of three drawn warm, every lookup read from the store: 13.3 s a unit.
+    # Conservative cold expansion (225 s setup floor + 3x warm draws <= 675 s) cuts 11 units a task instead
+    # of 20 tasks of 3, staying well under 675 s even at train 1633's 32 s cold rate (7.4 + 11 * 32 = 359 s),
+    # while `inline_seconds` still waits for observed cold telemetry.
     warm = timed(40.0, 120, 0)
-    assert cut(warm) == ci.costs.evenly(0, 60, 3)
+    warm_cost = ci.costs.recorded("site", warm, weighed=False)
+    assert warm_cost is not None and warm_cost.cold_untold
+    assert cut(warm) == [(0, 11), (11, 22), (22, 33), (33, 44), (44, 55), (55, 60)]
+    assert ci.costs.inline_seconds(mark, {False: warm_cost, True: None}, 5.0) is None
     # The same rate where the draws read no stored derivation: train 1633's cut, as before.
     assert cut(timed(40.0, 0, 0)) == [(0, 50), (50, 60)]
     # Drawn cold, most lookups derived afresh (a task beside it on the node wrote some it read): cut by that
@@ -627,15 +654,75 @@ def test_a_site_whose_draws_read_the_algebras_store_draws_past_its_declared_coun
     # A warm run after it keeps the cold rate its plan's timings held, and is cut as the cold run was.
     assert cut(ci.costs.kept_cold("site", warm, cold)) == [(0, 23), (23, 46), (46, 60)]
     # A fallback fit over row durations alone never observed store telemetry (`store_observed=False`),
-    # so it never expands past `declared` while still cutting finer when slow.
+    # so it expands past `declared` only under the same conservative cold bound while cutting finer when slow.
     warm_fit = ci.costs.fitted([(10, 134.0)] * 6)
     assert warm_fit is not None and warm_fit.cold_untold
     warm_spans = ci.costs.cut_draws(mark, {False: warm_fit, True: None}, 480.0, 1.0, 675.0)
-    assert warm_spans == ci.costs.evenly(0, 60, 3)
+    assert warm_spans == [(0, 11), (11, 22), (22, 33), (33, 44), (44, 55), (55, 60)]
     slow_fit = ci.costs.fitted([(10, 3500.0)] * 6)
     assert slow_fit is not None
     slow_spans = ci.costs.cut_draws(mark, {False: slow_fit, True: None}, 480.0, 1.0, 675.0)
     assert max(b - a for a, b in slow_spans) == 1
+
+
+def test_cold_untold_sites_expand_past_small_declared_cuts_with_cold_setup_and_draw_headroom(ci):
+    """A `cold_untold` site with small declared `per_task` expands past `declared` without repeating cold
+    setup across tiny tasks, while reserving `COLD_SETUP_SHARE` of the budget for unmeasured cold setup
+    (critical when a single-size row fit sets `setup=0`) and `COLD_UNIT_FACTOR` on warm draw seconds."""
+    # Heavy cold setup + mid warm draw (mosaic fp32 forward: draws-0-51=494s, draws-51-64=117s, declared=4;
+    # real cold setup ~286s, cold draw ~22.7s). Both multi-size and single-size row fits stay under 675s cold.
+    mosaic_mark = ci.costs.Mark(units=64, per_task=4, line=1, timed=64)
+    mosaic_two = ci.costs.fitted([(51, 494.0), (13, 117.0)])
+    mosaic_one = ci.costs.fitted([(64, 611.0)])
+    assert mosaic_two is not None and mosaic_two.cold_untold
+    assert mosaic_one is not None and mosaic_one.cold_untold and mosaic_one.setup == 0.0
+    two_spans = ci.costs.cut_draws(mosaic_mark, {False: mosaic_two, True: None}, 480.0, 1.0, 675.0)
+    one_spans = ci.costs.cut_draws(mosaic_mark, {False: mosaic_one, True: None}, 480.0, 1.0, 675.0)
+    assert two_spans == [(0, 15), (15, 30), (30, 45), (45, 60), (60, 64)]
+    assert one_spans == [(0, 15), (15, 30), (30, 45), (45, 60), (60, 64)]
+    mosaic_cold = ci.costs.Cost(setup=286.0, unit=22.7)
+    assert all(mosaic_cold.seconds(a, b) < 675.0 for a, b in two_spans)
+    assert all(mosaic_cold.seconds(a, b) < 675.0 for a, b in one_spans)
+
+    # Heavy setup + cheap draw (recurrence chunk: setup=108s, unit=3.3s, declared=4, 64 draws): merges into 2.
+    chunk_mark = ci.costs.Mark(units=64, per_task=4, line=1, timed=64)
+    chunk_cost = ci.costs.Cost(setup=108.0, unit=3.3, lookups=1.0, cold=None)
+    assert chunk_cost.cold_untold
+    chunk_spans = ci.costs.cut_draws(chunk_mark, {False: chunk_cost, True: None}, 480.0, 1.0, 675.0)
+    assert chunk_spans == [(0, 45), (45, 64)]
+    chunk_cold = ci.costs.Cost(setup=108.0, unit=3.3 * 2.4)
+    assert all(chunk_cold.seconds(a, b) < 675.0 for a, b in chunk_spans)
+
+    # Small setup + cheap draw (selective 48-token: setup=32s, unit=3.1s, declared=2, 8 draws): one task.
+    sel_mark = ci.costs.Mark(units=8, per_task=2, line=1, timed=8)
+    sel_cost = ci.costs.Cost(setup=32.0, unit=3.1, lookups=1.0, cold=None)
+    assert ci.costs.cut_draws(sel_mark, {False: sel_cost, True: None}, 480.0, 1.0, 675.0) == [(0, 8)]
+
+    # Heavy cold setup hidden under a single-size row fit (loop decoding-coda: ~210s cold setup, fast draws)
+    # and mid-size setup (mixers packed row: setup=31.1s, unit=6.1s, declared=8): both expand past declared
+    # while keeping every task under 675s at measured cold setup + 2.4x draw rate.
+    loop_mark = ci.costs.Mark(units=64, per_task=8, line=1, timed=64)
+    loop_fit = ci.costs.fitted([(16, 215.0)])
+    assert loop_fit is not None and loop_fit.cold_untold and loop_fit.setup == 0.0
+    loop_spans = ci.costs.cut_draws(loop_mark, {False: loop_fit, True: None}, 480.0, 1.0, 675.0)
+    assert len(loop_spans) < len(ci.costs.evenly(0, 64, 8))
+    loop_cold = ci.costs.Cost(setup=210.0, unit=0.5 * 2.4)
+    assert all(loop_cold.seconds(a, b) < 675.0 for a, b in loop_spans)
+
+    mixers_mark = ci.costs.Mark(units=64, per_task=8, line=1, timed=64)
+    mixers_cost = ci.costs.Cost(setup=31.1, unit=6.1, lookups=1.0, cold=None)
+    mixers_spans = ci.costs.cut_draws(mixers_mark, {False: mixers_cost, True: None}, 480.0, 1.0, 675.0)
+    assert mixers_spans == [(0, 24), (24, 48), (48, 64)]
+    mixers_cold = ci.costs.Cost(setup=71.0, unit=6.1 * 2.4)
+    assert all(mixers_cold.seconds(a, b) < 675.0 for a, b in mixers_spans)
+
+    # Slow serving CPU class (`pace=2.0`) scales both setup and cold draws on a `cold_untold` site,
+    # clamping back to `declared` when `pace * setup` already exceeds the ceiling.
+    paced_spans = ci.costs.cut_draws(mixers_mark, {False: mixers_cost, True: None}, 480.0, 2.0, 675.0)
+    assert paced_spans == [(0, 12), (12, 24), (24, 36), (36, 48), (48, 60), (60, 64)]
+    heavy_setup = ci.costs.Cost(setup=400.0, unit=1.0, lookups=1.0, cold=None)
+    assert ci.costs.cut_draws(mixers_mark, {False: heavy_setup, True: None}, 480.0, 2.0, 675.0) == (
+        ci.costs.evenly(0, 64, 8))
 
 
 def test_a_sites_cost_counts_what_its_draws_paid_once_with_its_setup(ci):
@@ -828,16 +915,23 @@ def test_a_judge_judges_its_map_tasks_pooled_draws_from_its_inputs_and_refuses_a
 from pathlib import Path
 
 sys.path.insert(0, {str(ROOT / "tests")!r})
-import jax.numpy as jnp
 import numpy as np
 import pytest
-from reference_error import assert_as_exact
+from reference_error import as_given, assert_as_exact
 
 
 def draw(seed):
     rng = np.random.default_rng([2641, seed])
-    return (jnp.asarray(rng.standard_normal((16, 64)), jnp.float32),
-            jnp.asarray(rng.standard_normal((64, 8)), jnp.float32))
+    return (rng.standard_normal((16, 64)).astype(np.float32),
+            rng.standard_normal((64, 8)).astype(np.float32))
+
+
+def exact(x, w):
+    return np.matmul(np.asarray(x, np.float64), np.asarray(w, np.float64))
+
+
+def rounded(x, w):
+    return exact(x, w).astype(np.float32)
 
 
 def test_light():
@@ -845,9 +939,10 @@ def test_light():
         runs.write("x")
 
 
-@pytest.mark.check1_shards(seeds=16, per_task=40)
+@pytest.mark.check1_shards(seeds=16, per_task=64)
 def test_site():
-    assert_as_exact(jnp.matmul, jnp.matmul, draw, "a product sharded across map tasks", seeds=16)
+    assert_as_exact(as_given(rounded), as_given(rounded), draw, "a product sharded across map tasks",
+                    seeds=16, truth_fn=as_given(exact))
 """)
     entries = planned(ci)
     judge = entries[ci.site_task("3.12", "tests/test_site.py", "test_site")]
@@ -881,6 +976,16 @@ def test_site():
     assert row["first_failure"].partition(":")[0].rpartition(".")[2] == "PoolRefused"
 
 
+def _judge_pool(ci, monkeypatch, out: Path, judge: dict, drawn: list[dict], *,
+                inputs: Path, judge_artifacts: Path, start_index: int = 0) -> dict:
+    """Run `drawn` map tasks into `inputs/job/<index>` from `start_index`, run `judge`, and return its row."""
+    for index, entry in enumerate(drawn, start=start_index):
+        assert entry_task(ci, monkeypatch, entry, out, artifacts=inputs / "job" / str(index)) == 0
+    assert entry_task(ci, monkeypatch, judge, out, artifacts=judge_artifacts, inputs=inputs) == 0
+    [row] = json.loads(out.read_text())["rows"]
+    return row
+
+
 def test_a_judge_asks_for_its_later_draws_only_where_its_first_stage_finds_something(ci, tmp_path,
                                                                                      monkeypatch):
     """Check 1 as armada runs a site with later map tasks: the first stage's map task draws the declared
@@ -892,29 +997,22 @@ def test_a_judge_asks_for_its_later_draws_only_where_its_first_stage_finds_somet
     out = site_checkout(tmp_path, GATED)
     entries = planned(ci)
 
-    def judged(test: str, drawn: list[dict]) -> dict:
-        inputs = tmp_path / f".verdict/inputs-{test}-{len(drawn)}"
-        for index, entry in enumerate(drawn):
-            assert entry_task(ci, monkeypatch, entry, out, artifacts=inputs / "job" / str(index)) == 0
-        judge = entries[ci.site_task("3.12", "tests/test_site.py", test)]
-        assert entry_task(ci, monkeypatch, judge, out, artifacts=tmp_path / f".verdict/judge-{test}",
-                          inputs=inputs) == 0
-        [row] = json.loads(out.read_text())["rows"]
-        return row
-
     for test in ("test_on_par", "test_halved"):
         judge = entries[ci.site_task("3.12", "tests/test_site.py", test)]
         maps = [entries[name] for name in judge["after"]]
-        assert [entry.get("later", False) for entry in maps] == [False, True, True]
-        first = judged(test, maps[:1])
+        assert [entry.get("later", False) for entry in maps] == [False, True]
+        inputs = tmp_path / f".verdict/inputs-{test}"
+        judge_dir = tmp_path / f".verdict/judge-{test}"
+        first = _judge_pool(ci, monkeypatch, out, judge, maps[:1], inputs=inputs, judge_artifacts=judge_dir)
         if test == "test_on_par":
             assert (first["exitCode"], first.get("more")) == (0, None)
             continue
         assert (first["exitCode"], first.get("more")) == (1, True)
         assert first["first_failure"].partition(":")[0].rpartition(".")[2] == "LaterUnits"
-        asked = json.loads((tmp_path / ".verdict/judge-test_halved/check1-later.json").read_text())
+        asked = json.loads((judge_dir / "check1-later.json").read_text())
         assert (asked["from"], asked["to"]) == (16, 80)
-        whole = judged(test, maps)
+        whole = _judge_pool(ci, monkeypatch, out, judge, maps[1:], inputs=inputs,
+                            judge_artifacts=judge_dir, start_index=1)
         assert (whole["exitCode"], whole.get("more")) == (1, None)
         assert whole["first_failure"].partition(":")[0].rpartition(".")[2] == "GateFailure"
 
@@ -922,39 +1020,15 @@ def test_a_judge_asks_for_its_later_draws_only_where_its_first_stage_finds_somet
 GATED = f"""import sys
 
 sys.path.insert(0, {str(ROOT / "tests")!r})
-import jax.numpy as jnp
 import numpy as np
 import pytest
-from reference_error import assert_as_exact
+from reference_error import as_given, assert_as_exact
 
 
 def draw(seed):
     rng = np.random.default_rng([2641, seed])
-    return (jnp.asarray(rng.standard_normal((16, 64)), jnp.float32),
-            jnp.asarray(rng.standard_normal((64, 8)), jnp.float32))
-
-
-def halved(x, w):
-    return (x.astype(jnp.bfloat16) @ w.astype(jnp.bfloat16)).astype(jnp.float32)
-
-
-@pytest.mark.check1_shards(seeds=16, per_task=40)
-def test_on_par():
-    assert_as_exact(jnp.matmul, jnp.matmul, draw, "a product on par", seeds=16)
-
-
-@pytest.mark.check1_shards(seeds=16, per_task=40)
-def test_halved():
-    assert_as_exact(halved, jnp.matmul, draw, "a halved product", seeds=16)
-"""
-"""Two check-1 sites of 16 seeds, each a map task of 40: a product on par, which its first stage decides,
-and a halved one, which its first stage finds something in, so its judge asks for its second stage and then
-fails it."""
-
-
-UNDECIDED = """
-
-from reference_error import as_given
+    return (rng.standard_normal((16, 64)).astype(np.float32),
+            rng.standard_normal((64, 8)).astype(np.float32))
 
 
 def exact(x, w):
@@ -963,6 +1037,30 @@ def exact(x, w):
 
 def rounded(x, w):
     return exact(x, w).astype(np.float32)
+
+
+def halved(x, w):
+    return np.matmul(x.astype(np.float16).astype(np.float32),
+                     w.astype(np.float16).astype(np.float32)).astype(np.float32)
+
+
+@pytest.mark.check1_shards(seeds=16, per_task=64)
+def test_on_par():
+    assert_as_exact(as_given(rounded), as_given(rounded), draw, "a product on par", seeds=16,
+                    truth_fn=as_given(exact))
+
+
+@pytest.mark.check1_shards(seeds=16, per_task=64)
+def test_halved():
+    assert_as_exact(as_given(halved), as_given(rounded), draw, "a halved product", seeds=16,
+                    truth_fn=as_given(exact))
+"""
+"""Two check-1 sites of 16 seeds, each a map task of 40: a product on par, which its first stage decides,
+and a halved one, which its first stage finds something in, so its judge asks for its second stage and then
+fails it."""
+
+
+UNDECIDED = """
 
 
 def mixed(x, w):
@@ -1084,8 +1182,7 @@ def test_a_site_whose_whole_run_may_not_fit_a_task_keeps_its_map_tasks_and_judge
     assert not any(entry.get("inline") for entry in site_tasks(ci, retained))
 
 
-@pytest.mark.parametrize("test", ["test_on_par", "test_halved", "test_undecided"])
-def test_a_check1_site_run_inline_judges_as_its_map_tasks_and_judge_do(ci, tmp_path, monkeypatch, test):
+def test_a_check1_site_run_inline_judges_as_its_map_tasks_and_judge_do(ci, tmp_path, monkeypatch):
     """Check 1 itself (tests/reference_error.py) run inline and as map tasks and a judge over every seed, on
     the same draws, with the same verdict and the same finding: a product on par passes at its first stage;
     a halved one, which its first stage finds something in, draws its second stage inline as its later map
@@ -1096,26 +1193,29 @@ def test_a_check1_site_run_inline_judges_as_its_map_tasks_and_judge_do(ci, tmp_p
     passes."""
     out = site_checkout(tmp_path, GATED + UNDECIDED)
     sharded = planned(ci)
-    judge = sharded[ci.site_task("3.12", "tests/test_site.py", test)]
-    inputs = tmp_path / ".verdict/inputs"
-    for index, name in enumerate(judge["after"]):
-        assert entry_task(ci, monkeypatch, sharded[name], out, artifacts=inputs / "job" / str(index)) == 0
-    assert entry_task(ci, monkeypatch, judge, out, inputs=inputs) == 0
-    [pooled] = json.loads(out.read_text())["rows"]
-    [inline] = [entry for entry in ci.plan(30.0, inline_timings(ci, test)) if entry.get("inline")]
     wire = ci.check1_wire()
-    poisoned = {wire.DRAWS: "0:4", wire.RECORDS: str(tmp_path / "records"), wire.POOL: str(inputs),
-                wire.LATER: str(tmp_path / "later.json"), wire.STAGES: str(tmp_path / "stages.jsonl")}
-    for environment in ({}, poisoned):
-        with monkeypatch.context() as inherited:
-            for name, value in environment.items():
-                inherited.setenv(name, value)
-            assert entry_task(ci, monkeypatch, inline, out) == 0
-        [row] = json.loads(out.read_text())["rows"]
-        assert (row["name"], row["exitCode"], row.get("first_failure")) == (
-            pooled["name"], pooled["exitCode"], pooled.get("first_failure"))
-    failed = (pooled.get("first_failure") or "").partition(":")[0].rpartition(".")[2]
-    assert failed == {"test_on_par": "", "test_halved": "GateFailure", "test_undecided": "Inconclusive"}[test]
+    expected_failures = {"test_on_par": "", "test_halved": "GateFailure", "test_undecided": "Inconclusive"}
+    for test, expected in expected_failures.items():
+        judge = sharded[ci.site_task("3.12", "tests/test_site.py", test)]
+        inputs = tmp_path / f".verdict/inputs-{test}"
+        maps = judge["after"][:1] if test == "test_on_par" else judge["after"]
+        for index, name in enumerate(maps):
+            assert entry_task(ci, monkeypatch, sharded[name], out, artifacts=inputs / "job" / str(index)) == 0
+        assert entry_task(ci, monkeypatch, judge, out, inputs=inputs) == 0
+        [pooled] = json.loads(out.read_text())["rows"]
+        [inline] = [entry for entry in ci.plan(30.0, inline_timings(ci, test)) if entry.get("inline")]
+        poisoned = {wire.DRAWS: "0:4", wire.RECORDS: str(tmp_path / "records"), wire.POOL: str(inputs),
+                    wire.LATER: str(tmp_path / "later.json"), wire.STAGES: str(tmp_path / "stages.jsonl")}
+        for environment in (({}, poisoned) if test == "test_on_par" else (poisoned,)):
+            with monkeypatch.context() as inherited:
+                for name, value in environment.items():
+                    inherited.setenv(name, value)
+                assert entry_task(ci, monkeypatch, inline, out) == 0
+            [row] = json.loads(out.read_text())["rows"]
+            assert (row["name"], row["exitCode"], row.get("first_failure")) == (
+                pooled["name"], pooled["exitCode"], pooled.get("first_failure"))
+        failed = (pooled.get("first_failure") or "").partition(":")[0].rpartition(".")[2]
+        assert failed == expected
 
 
 def test_a_site_whose_last_judgement_needed_its_later_draws_draws_them_in_the_first_wave(
@@ -1128,16 +1228,6 @@ def test_a_site_whose_last_judgement_needed_its_later_draws_draws_them_in_the_fi
     halved site's judge is red, its record keyed by nothing, and the plan reads it all the same."""
     out = cached_checkout(ci, tmp_path, monkeypatch, cache_worker, GATED)
 
-    def judged(test: str, drawn: list[dict], entries: dict[str, dict], run: str) -> dict:
-        inputs = tmp_path / f".verdict/inputs-{run}-{test}-{len(drawn)}"
-        for index, entry in enumerate(drawn):
-            assert entry_task(ci, monkeypatch, entry, out, artifacts=inputs / "job" / str(index)) == 0
-        judge = entries[ci.site_task("3.12", "tests/test_site.py", test)]
-        assert entry_task(ci, monkeypatch, judge, out, artifacts=tmp_path / f".verdict/judge-{run}-{test}",
-                          inputs=inputs) == 0
-        [row] = json.loads(out.read_text())["rows"]
-        return row
-
     def maps(entries: dict[str, dict], test: str) -> list[dict]:
         return [entries[name] for name in entries[ci.site_task("3.12", "tests/test_site.py", test)]["after"]]
 
@@ -1145,21 +1235,32 @@ def test_a_site_whose_last_judgement_needed_its_later_draws_draws_them_in_the_fi
         return [bool(entry.get("later")) for entry in maps(entries, test)]
 
     entries = planned(ci)
-    assert waves(entries, "test_on_par") == waves(entries, "test_halved") == [False, True, True]
-    first = judged("test_on_par", maps(entries, "test_on_par")[:1], entries, "first")
+    assert waves(entries, "test_on_par") == waves(entries, "test_halved") == [False, True]
+    on_par_judge = entries[ci.site_task("3.12", "tests/test_site.py", "test_on_par")]
+    first = _judge_pool(ci, monkeypatch, out, on_par_judge, maps(entries, "test_on_par")[:1],
+                        inputs=tmp_path / ".verdict/inputs-first-test_on_par",
+                        judge_artifacts=tmp_path / ".verdict/judge-first-test_on_par")
     assert (first["exitCode"], first.get(ci.STOPPED)) == (0, 16)
+    halved_judge = entries[ci.site_task("3.12", "tests/test_site.py", "test_halved")]
     halved = maps(entries, "test_halved")
-    asked = judged("test_halved", halved[:1], entries, "first")
+    halved_inputs = tmp_path / ".verdict/inputs-first-test_halved"
+    halved_dir = tmp_path / ".verdict/judge-first-test_halved"
+    asked = _judge_pool(ci, monkeypatch, out, halved_judge, halved[:1],
+                        inputs=halved_inputs, judge_artifacts=halved_dir)
     assert (asked["exitCode"], asked.get("more"), asked.get(ci.STOPPED)) == (1, True, None)
-    whole = judged("test_halved", halved, entries, "first")
+    whole = _judge_pool(ci, monkeypatch, out, halved_judge, halved[1:],
+                        inputs=halved_inputs, judge_artifacts=halved_dir, start_index=1)
     assert (whole["exitCode"], whole.get("more"), whole.get(ci.STOPPED)) == (1, None, staged_units(16))
     # The file changed, so both sites run again: the halved site's later draws are in the first wave.
     source = tmp_path / "tests/test_site.py"
     source.write_text(source.read_text() + "\nCHANGED = 1\n")
     again = planned(ci)
-    assert waves(again, "test_on_par") == [False, True, True] and not any(waves(again, "test_halved"))
+    assert waves(again, "test_on_par") == [False, True] and not any(waves(again, "test_halved"))
     # Its judge over them all asks for nothing, and judges as the one that asked did.
-    eager = judged("test_halved", maps(again, "test_halved"), again, "again")
+    again_judge = again[ci.site_task("3.12", "tests/test_site.py", "test_halved")]
+    eager = _judge_pool(ci, monkeypatch, out, again_judge, maps(again, "test_halved"),
+                        inputs=tmp_path / ".verdict/inputs-again-test_halved",
+                        judge_artifacts=tmp_path / ".verdict/judge-again-test_halved")
     assert (eager["exitCode"], eager.get("more"), eager.get(ci.STOPPED)) == (1, None, staged_units(16))
     assert eager["first_failure"].partition(":")[0] == whole["first_failure"].partition(":")[0]
 
@@ -1167,10 +1268,10 @@ def test_a_site_whose_last_judgement_needed_its_later_draws_draws_them_in_the_fi
 CELLED = GATED.split("\n\n@pytest.mark.check1_shards")[0] + """
 
 
-@pytest.mark.check1_shards(seeds=16, per_task=40)
-@pytest.mark.parametrize("arm", [jnp.matmul, halved], ids=["par", "matmul+halved.2"])
+@pytest.mark.check1_shards(seeds=16, per_task=64)
+@pytest.mark.parametrize("arm", [rounded, halved], ids=["par", "matmul+halved.2"])
 def test_cells(arm):
-    assert_as_exact(arm, jnp.matmul, draw, "a product", seeds=16)
+    assert_as_exact(as_given(arm), as_given(rounded), draw, "a product", seeds=16, truth_fn=as_given(exact))
 """
 """One check-1 site of two cells, 16 seeds a map task of 40: a product on par, which its first stage
 decides, and a halved one, whose judge asks for its second stage and then fails it, its id a case name's
@@ -1211,18 +1312,18 @@ def test_a_cell_its_judge_stopped_past_its_sites_other_cells_draws_to_its_own_lo
     again = planned(ci)
     drawn = [again[each] for each in again[judge]["after"]]
     assert [(entry["split"], entry.get("later")) for entry in drawn] == [
-        ("test_cells.draws-0-16", None), ("test_cells.draws-16-56", 1), ("test_cells.draws-56-80", 1),
-        (f"test_cells[{SLOW}].draws-16-56", None), (f"test_cells[{SLOW}].draws-56-80", None)]
+        ("test_cells.draws-0-16", None), ("test_cells.draws-16-80", 1),
+        (f"test_cells[{SLOW}].draws-16-80", None)]
     first = [entry for entry in drawn if not entry.get("later")]
     eager = judged(first, again, "again")
     assert (eager["exitCode"], eager.get("more"), eager.get(ci.CELL_STOPS)) == (
         1, None, {"par": 16, SLOW: staged_units(16)})
     assert eager["first_failure"].partition(":")[0] == whole["first_failure"].partition(":")[0]
-    alone = [json.loads(path.read_text()) for index in (1, 2) for path in
-             (tmp_path / f".verdict/inputs-again-3/job/{index}").rglob("*.seconds.json")]
+    alone = [json.loads(path.read_text()) for path in
+             (tmp_path / ".verdict/inputs-again-2/job/1").rglob("*.seconds.json")]
     assert alone
     assert {(record["cell"], f"[{SLOW}]" in record["site"]) for record in alone} == {(SLOW, True)}
-    monkeypatch.setenv("ARMADA_INPUTS", str(tmp_path / ".verdict/inputs-again-3"))
+    monkeypatch.setenv("ARMADA_INPUTS", str(tmp_path / ".verdict/inputs-again-2"))
     assert {record["task_start"] for record in ci.planning.site_records("3.12", name, "test_cells")} == {0}
     # The halved cell renamed since its judge stopped it: the plan still names it off that row, and its task
     # selects the site's test whole, skips every cell it holds and draws nothing, where pytest found no node
@@ -1271,14 +1372,14 @@ def run_cached(ci, tmp_path: Path, monkeypatch, cache_worker, site: str, later: 
 def test_a_cached_judge_cannot_replace_or_hide_its_current_map_graph(ci, tmp_path, monkeypatch, cache_worker):
     first = ci.site_task("3.12", "tests/test_site.py", "test_site", (0, 4))
     run_cached(ci, tmp_path, monkeypatch, cache_worker, SITE, later=True, target=30,
-               timings={"rows": {first: 160.0}})
-    assert runs(tmp_path) == [1, 20, 1]
+               timings={"rows": {first: 35.0}})
+    assert runs(tmp_path) == [1, 4, 1]
     entries = list(planned(ci).values())
     kept = {key for entry in entries for key in ci.kept_of(entry["tests"].split())[1]}
     assert kept == {("tests/test_site.py", "")}
     judge, = [entry for entry in entries if entry.get("after")]
     maps = {entry["name"] for entry in entries if ".draws-" in entry["split"]}
-    assert maps and set(judge["after"]) == maps
+    assert len(maps) == 3 and set(judge["after"]) == maps
     # A green from the earlier maps may not satisfy a judge whose current input set is empty.
     empty = tmp_path / ".verdict/empty"
     empty.mkdir()

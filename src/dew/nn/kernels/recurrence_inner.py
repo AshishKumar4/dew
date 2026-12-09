@@ -383,50 +383,25 @@ def _prefix_added_value(axis: int, entering: jax.Array, steps: jax.Array) -> jax
     return jnp.where(jnp.isfinite(sliced_sp), _recombine_bands(sliced), sliced_sp)
 
 
-def _prefix_added_rev(axis: int, zero_aval, cotangent: jax.Array) -> jax.Array:
-    """Reverse prefix sum of `cotangent` as a linear map whose lowering strips `custom_jvp`."""
-    def applied(_, ct):
-        zero_e = _zeros_as(zero_aval, ct)
-        return jnp.flip(_prefix_added(axis, zero_e, jnp.flip(ct, axis)), axis)
+@contracted("test_a_mini_batched_memorys_prefixes_and_norm_hold_every_order")
+def _prefix_added(axis: int, entering: jax.Array, steps: jax.Array) -> jax.Array:
+    """`entering + cumsum(steps, axis)` in two-band double-float coordinates (`_prefix_added_value`, row
+    14200) as a linear map of both whose transpose is its adjoint, the reverse prefix in the same
+    coordinates: each step's cotangent the cotangents from its own on, the entering value's all of them, so a
+    small cotangent between cancelling large ones is kept, where JAX's transpose of the bands' arithmetic, or
+    a reverse running sum in fp32, cancels it away. Every order of it is the map's, its transpose's the
+    prefix's again."""
+    entering_aval, steps_aval = jax.typeof(entering), jax.typeof(steps)
 
-    def pulled(_, direction):
-        zero_e = _zeros_as(zero_aval, direction)
-        return _prefix_added(axis, zero_e, direction)
-    return generation.linear_map(applied, pulled, (), cotangent, traced_tangent=True)
+    def apply(_, moving):
+        return _prefix_added_value(axis, *moving)
 
+    def adjoint(_, cotangent):
+        flipped = jnp.flip(cotangent, axis)
+        reverse = jnp.flip(_prefix_added(axis, _zeros_as(entering_aval, flipped), flipped), axis)
+        return (_match_like(jnp.take(reverse, 0, axis=axis), entering_aval), _match_like(reverse, steps_aval))
 
-def _prefix_added_tangent(axis: int, primals: tuple[jax.Array, jax.Array],
-                          tangents: tuple) -> tuple[jax.Array, jax.Array]:
-    """Exact linear tangent and range-safe reverse-prefix transpose of `_prefix_added`."""
-    from jax.custom_derivatives import SymbolicZero
-
-    entering, steps = primals
-    value = _prefix_added(axis, entering, steps)
-    live = tuple(i for i, t in enumerate(tangents) if not isinstance(t, SymbolicZero))
-    if not live:
-        return value, jnp.zeros_like(value)
-    primal_avals = (jax.typeof(entering), jax.typeof(steps))
-    val_aval = jax.typeof(value)
-
-    def applied(_, dirs):
-        dm = dict(zip(live, dirs, strict=True))
-        de = dm.get(0, _zeros_as(primal_avals[0], *dirs))
-        ds = dm.get(1, _zeros_as(primal_avals[1], *dirs))
-        return sharding.placed_like(_prefix_added(axis, de, ds), val_aval)
-
-    def pulled(_, cotangent):
-        rev = _prefix_added_rev(axis, primal_avals[0], cotangent)
-        return [_match_like(jnp.take(rev, 0, axis=axis) if slot == 0 else rev, primal_avals[slot])
-                for slot in live]
-
-    tangent = generation.linear_map(applied, pulled, (), [tangents[i] for i in live],
-                                    out_aval=val_aval.to_tangent_aval(), traced_tangent=True)
-    return value, tangent
-
-
-_prefix_added = contracted("test_a_mini_batched_memorys_prefixes_and_norm_hold_every_order")(
-    declared_tangent(Protected(), _prefix_added_value, _prefix_added_tangent, nondiff_argnums=(0,),
-                     symbolic_zeros=True))
+    return generation.linear_map(apply, adjoint, (), (entering, steps))
 
 
 def _compose_lower_tri(extra: int, first: tuple, second: tuple) -> tuple:

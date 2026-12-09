@@ -832,7 +832,7 @@ def _conditioning(reference_fn, truth_fn, draw, seeds, scale=None) -> Conditioni
     classes needs (`Conditioning.digest`). A recording that keeps no outputs gives its conditioning whole
     (`recorded_weighing`: the scale, the heavy elements and the reference's weighed evidence, each read when
     it was made), and nothing here is run."""
-    from rounding_bound import rounding_scale
+    from rounding_bound import batch_of, rounding_scale, rounding_scales
     if isinstance(scale, Conditioning):
         return scale
     scaled = reference_fn.fn if isinstance(reference_fn, _Windowed) else reference_fn
@@ -850,14 +850,55 @@ def _conditioning(reference_fn, truth_fn, draw, seeds, scale=None) -> Conditioni
             return jax.tree.map(lambda *scale: None if scale[0] is None else np.stack(scale), *each,
                                 is_leaf=lambda leaf: leaf is None)
 
-    def modelled(seed):
-        # Its float64 truth beside the scale there, by the truth's leaves.
-        inputs = draw(seed)
-        with jax.enable_x64(new_val=True), arm_arithmetic.on_float64_device():
-            truth = jax.device_get((truth_fn or unrewritten(reference_fn))(*widened(inputs)))
-        return truth, jax.tree.structure(truth).flatten_up_to(scale_of(inputs, seed))
+    def windows_of(inputs) -> list:
+        # A window loop's draw by its windows, each weighed at the draw's seed as the loop runs it.
+        return ([inputs] if not isinstance(reference_fn, _Windowed) else
+                [jax.tree.map(lambda leaf, at=at: leaf[at], inputs) for at in range(_window_count(inputs))])
 
-    return Conditioning(scale_of, modelled_heavy_masks(map(modelled, seeds)))
+    def scales_of(drawn: list, block: list) -> list:
+        # The scale at each draw of `block`, its windows' stacked, the draws' walks batched where their
+        # program allows (`rounding_bound.rounding_scales`).
+        with summed_as_run():
+            if scale is not None:
+                return [scale(inputs, seed) for inputs, seed in zip(drawn, block, strict=True)]
+            windows = [windows_of(inputs) for inputs in drawn]
+            flat = iter(rounding_scales(
+                scaled, [each for split in windows for each in split],
+                [seed for split, seed in zip(windows, block, strict=True) for _ in split]))
+            each = [[next(flat) for _ in split] for split in windows]
+        if not isinstance(reference_fn, _Windowed):
+            return [first for (first,) in each]
+        return [jax.tree.map(lambda *scale: None if scale[0] is None else np.stack(scale), *split,
+                             is_leaf=lambda leaf: leaf is None) for split in each]
+
+    def truth_of(inputs):
+        with jax.enable_x64(new_val=True), arm_arithmetic.on_float64_device():
+            return jax.device_get((truth_fn or unrewritten(reference_fn))(*widened(inputs)))
+
+    def modelled():
+        # Its float64 truth beside the scale there, by the truth's leaves: the first seed's alone, so a truth
+        # with no leaf to class stops at it (`parity.modelled_heavy_masks`), then a block of seeds at a time,
+        # as many as one batched walk takes (`rounding_bound.batch_of`), the block's draws alone held at once.
+        ordered = list(seeds)
+        if not ordered:
+            return
+        first = draw(ordered[0])
+        truth = truth_of(first)
+        yield truth, jax.tree.structure(truth).flatten_up_to(scale_of(first, ordered[0]))
+        block = 1
+        if scale is None:
+            windows = windows_of(first)
+            with summed_as_run():
+                block = max(1, batch_of(scaled, windows[0]) // len(windows))
+        rest = ordered[1:]
+        for start in range(0, len(rest), block):
+            taken = rest[start:start + block]
+            drawn = [draw(seed) for seed in taken]
+            for inputs, scaled_at in zip(drawn, scales_of(drawn, taken), strict=True):
+                truth = truth_of(inputs)
+                yield truth, jax.tree.structure(truth).flatten_up_to(scaled_at)
+
+    return Conditioning(scale_of, modelled_heavy_masks(modelled()))
 
 
 def _truth_and_terms(truth_fn, terms_fn, inputs):

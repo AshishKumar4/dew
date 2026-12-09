@@ -29,6 +29,9 @@ from dew.nn.numerics import (
 VOCAB, WIDTH = 256, 128
 SEEDS = 64
 """The recipe's check-1 seeds, the projection's and the step's (the step's sized by `seeds_for` on armada)."""
+PROJECTION_SEEDS = 8
+"""A recipe's projection's check-1 seeds against its fake-quantized reference, each recipe's MLP and experts
+sized by `seeds_for` on armada (DEW_CHECK1_QUALIFY at f96c2935a6, where they declared `SEEDS`)."""
 RECIPE_NUMERICS = {numerics.low_precision.recipe: numerics for numerics in NUMERICS_PRESETS.values()
                    if numerics.low_precision is not None}
 """Each low-precision recipe's run numerics, as the presets name them (`numerics.NUMERICS_PRESETS`)."""
@@ -700,7 +703,8 @@ def test_the_recipes_projection_is_on_par_with_its_fake_quantized_reference(role
         return with_gradients(run)
 
     assert_as_exact(jax.jit(with_gradients(projected)), jax.jit(reference(jnp.float32)), draw,
-                    f"{recipe} recipe projection {role}", seeds=SEEDS, truth_fn=_float64_truth(reference))
+                    f"{recipe} recipe projection {role}", seeds=PROJECTION_SEEDS,
+                    truth_fn=_float64_truth(reference))
 
 
 def fake_quantized(dtype):

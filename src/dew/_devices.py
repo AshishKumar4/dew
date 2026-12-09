@@ -287,9 +287,9 @@ def unpartition_gpu_pool() -> None:
     `import dew` applies it before the process's first JAX computation, as it
     does `keep_roundings`, so a Trainer built without `prepare_process` (a
     notebook, a tool) gets it too. With the partitioning on, the fit check
-    holds room for a step's temporaries twice, and the 99M MoE at 8 x 1024
-    on an RTX 4080 tiled its head (98.2 against 78.5 ms a step,
-    docs/performance.md)."""
+    holds room for a step's temporaries twice, and a model whose step fits
+    beside one copy of them tiled its head where it need not, slower a step
+    (docs/performance.md)."""
     _gpu_default("xla_gpu_enable_allocator_spatial_partitioning",
                  "--xla_gpu_enable_allocator_spatial_partitioning=false")
 
@@ -315,35 +315,41 @@ def dispatch_asynchronously() -> None:
         os.environ.setdefault(ASYNC_DISPATCH, "1")
 
 
-MULTI_GPU_UNGRAPHED = "--xla_gpu_enable_command_buffer="
-"""XLA's commands graphed none: every thunk run from the host (`ungraph_multi_gpu`)."""
+MULTI_GPU_GRAPHED = "--xla_gpu_enable_command_buffer=FUSION,CUBLAS,CUBLASLT,CUDNN"
+"""XLA's commands a process of more than one GPU graphs (`graph_multi_gpu`): those each executable records
+as it first initializes, before its GPUs' rendezvous (XLA's `RendezvousAfterInitialization`), none that
+asks a run of its own first (`requires_warmup`: a custom call's, a collective's, a convolution's), whose
+graph is recorded and instantiated at a later run, under no rendezvous."""
 
 
-def ungraph_multi_gpu() -> None:
-    """Keep every command out of XLA's CUDA graphs in a process that drives more than one GPU, unless the run
-    named which commands XLA graphs (`--xla_gpu_enable_command_buffer`); a process of one GPU keeps XLA's.
+def graph_multi_gpu() -> None:
+    """Graph only the commands an executable records before its GPUs' rendezvous (`MULTI_GPU_GRAPHED`) in a
+    process that drives more than one GPU, unless the run named which commands XLA graphs
+    (`--xla_gpu_enable_command_buffer`); a process of one GPU keeps XLA's.
 
     In one process driving two H100s a sharded model's first validation never ended: as its scores' program
     first ran, both GPUs' host threads were in `cuGraphInstantiateWithFlags`, one spinning with its GPU busy,
-    the other waiting on the CUDA driver's lock. It hung so with XLA's conditionals and one-shot collective
-    kernels already left out of its graphs, and with only fusions, cuBLAS, cuDNN, custom calls and dynamic
-    slices graphed; which of XLA's callers instantiates there, and what the busy GPU waits on, is not yet
-    established (row 12714). `import dew` sets it before the backend opens, as `unpartition_gpu_pool`."""
+    the other waiting on the CUDA driver's lock (row 12714). XLA records a command buffer as its executable
+    first initializes and then joins its GPUs' rendezvous, so no GPU instantiates a graph while another runs
+    NCCL kernels, except a buffer holding a command that asks a run of its own first (a custom call, a
+    collective, a convolution), which runs as thunks, then records and instantiates at a later run with no
+    rendezvous: each configuration that hung graphed custom calls. `import dew` sets it before the backend
+    opens, as `unpartition_gpu_pool`."""
     if backend_open() or not cuda_plugin():
         return
-    if multi_gpu_ungraphed(os.environ, _pool.local_gpus):
-        _gpu_default("xla_gpu_enable_command_buffer", MULTI_GPU_UNGRAPHED)
+    if multi_gpu_graphs_held(os.environ, _pool.local_gpus):
+        _gpu_default("xla_gpu_enable_command_buffer", MULTI_GPU_GRAPHED)
 
 
-def multi_gpu_ungraphed(env: Mapping[str, str],
-                        opens: Callable[[str, Mapping[str, str]], tuple[int, ...] | None]) -> bool:
-    """Whether a CUDA process of environment `env` graphs no command (`ungraph_multi_gpu`): its XLA_FLAGS
-    name no commands to graph, and it may open more than one GPU, those `opens` counts as its restriction
-    already stands (`dew._pool.local_gpus`: its CUDA_VISIBLE_DEVICES, else every GPU its driver counts; None
-    uncounted). A place a pool would pin it to (`dew launch`'s JAX_LOCAL_DEVICE_IDS, a Slurm task's local
-    rank) narrows nothing: the process takes it only where it joins its pool, which a one-task Slurm step and
-    a run stating `multi_host=False` do not, and a process that opens two GPUs alone hung (row 12761's
-    review)."""
+def multi_gpu_graphs_held(env: Mapping[str, str],
+                          opens: Callable[[str, Mapping[str, str]], tuple[int, ...] | None]) -> bool:
+    """Whether a CUDA process of environment `env` graphs only `MULTI_GPU_GRAPHED` (`graph_multi_gpu`): its
+    XLA_FLAGS name no commands to graph, and it may open more than one GPU, those `opens` counts as its
+    restriction already stands (`dew._pool.local_gpus`: its CUDA_VISIBLE_DEVICES, else every GPU its driver
+    counts; None uncounted). A place a pool would pin it to (`dew launch`'s JAX_LOCAL_DEVICE_IDS, a Slurm
+    task's local rank) narrows nothing: the process takes it only where it joins its pool, which a one-task
+    Slurm step and a run stating `multi_host=False` do not, and a process that opens two GPUs alone hung (row
+    12761's review)."""
     if _flag(env.get("XLA_FLAGS", ""), "xla_gpu_enable_command_buffer") is not None:
         return False
     gpus = opens(_pool.ALL_GPUS, env)
@@ -798,11 +804,11 @@ def _convolved(image, kernel):
 
 
 def _solved(left, right):
-    """A product of `left` and `right`, and `right` solved against `left`'s lower triangle: cuBLAS's two
-    calls (`runtime_probe`)."""
+    """`right` solved against `left`'s lower triangle, cuBLAS's own call alone (`runtime_probe`): a product
+    beside it may call cuBLASLt's, whose handle the probe was not asked to make (row 15997)."""
     import jax
 
-    return left @ right, jax.lax.linalg.triangular_solve(left, right, left_side=True, lower=True)
+    return jax.lax.linalg.triangular_solve(left, right, left_side=True, lower=True)
 
 
 def runtime_probe(call: str, device: "Device", element: str
@@ -810,12 +816,12 @@ def runtime_probe(call: str, device: "Device", element: str
     """A program on `device` that calls `call` (`RUNTIME_CALLS`) over operands of `element` (XLA's name of
     their type, `PROBED_TYPES` or a program's own, `program_calls`), compiled through Dew's compile point,
     and the operands it runs on: a matrix product, XLA's Triton GEMMs off so it calls the library, cuBLASLt
-    on for its own call and off for cuBLAS's (an int8 one summed in int32), cuBLAS's beside a triangular
-    solve of a float type (cuBLAS's own call wherever a product is cuBLASLt's: a GH200's every product is,
+    on for its own call and off for cuBLAS's (an int8 one summed in int32), cuBLAS's a triangular solve
+    alone for a float type (cuBLAS's own call wherever a product is cuBLASLt's: a GH200's every product is,
     with it off, row 15870, where a step solving a triangular system calls cuBLAS); or a convolution. Which
     call XLA lowers each to is its own choice of the type and the GPU: a probe that calls none of `call`'s
-    family (`runtime_call`) is never run (`runtime_started`), as it would make none of its handle, or
-    another's."""
+    family (`runtime_call`), or another family beside it, is never run (`runtime_started`), as it would make
+    none of its handle, or another's."""
     import contextlib
 
     import jax
@@ -845,11 +851,12 @@ def runtime_started(devices: Sequence["Device"],
                     probe: RuntimeProbe = runtime_probe) -> dict[int, frozenset[str]]:
     """Make the GPU runtime's handles on each of `devices` that is a GPU of this process, for every library
     call (`RUNTIME_CALLS`) or those `calls()` names (a program's own, read only where one is not yet made,
-    each with the element types its calls read, `program_calls`): cuBLAS's, cuBLASLt's and cuDNN's, each by
-    a program of its own that calls it run once (`probe`), tried in the program's own types and then in
-    `PROBED_TYPES` until one calls it, read before it runs, so no probe lowered to another call or to none
-    runs (a cuBLASLt handle made where only cuBLAS's was asked). The handles take their bytes outside
-    XLA's pool from then on, so every later reading of a GPU's free memory (`gpu_free_bytes`) counts them.
+    each with the element types its calls read, `program_calls`): cuBLAS's, cuBLASLt's and cuDNN's, each by a
+    program of its own that calls it run once (`probe`), tried in the program's own types and then in
+    `PROBED_TYPES` until one calls it alone, read before it runs, so no probe lowered to another call, to none
+    or to one beside it runs (a cuBLASLt handle made where only cuBLAS's was asked, row 15997). The handles
+    take their bytes outside XLA's pool from then on, so every later reading of a GPU's free memory
+    (`gpu_free_bytes`) counts them.
     Each probe is settled as it completes, or as one never run (`dew.communicators.probed`): its admission
     charges no later one, the next probe's included, and the handle its run made is never measured as
     what loading it took. XLA makes the handles as a GPU's first program calling each runs: a step's
@@ -885,7 +892,7 @@ def runtime_started(devices: Sequence["Device"],
                          if each in _PROBE_DTYPES]
                 for element in types if call != "__cudnn$conv" else types[:1]:
                     compiled, operands = probe(call, device, element)
-                    calling = call in program_calls(compiled)
+                    calling = set(program_calls(compiled)) == {call}
                     if calling:
                         jax.block_until_ready(compiled(*operands))
                     probed(compiled)

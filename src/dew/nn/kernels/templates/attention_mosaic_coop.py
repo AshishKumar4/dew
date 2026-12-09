@@ -51,6 +51,8 @@ from dew.nn.kernels.templates.attention_mosaic_scores import (
     _parts_dq,
     _rescaled_parts,
     _tile_scores,
+    batch_head,
+    k_working_bytes,
     launch_grid,
 )
 
@@ -275,6 +277,9 @@ def _coop_launch(query, key, value, dout, peak, total, anchor, delta, key_index,
     # dK's and dV's zeros one ref of both, the program's views and the host's read of one grouping.
     shapes = [(batch, keys_padded, kv_heads, width)] * 2
     groups = stacked.groups(shapes)
+    grid, grid_names = launch_grid(
+        family, heads, batch, keys_padded // block_k, "k_tiles", causal=walk.spec.form == "causal",
+        working_bytes=k_working_bytes(queries, width, value.shape[-1], query.dtype, dout.dtype, fused=True))
 
     def body(*refs, streams):
         (q_ref, k_ref, v_ref, do_ref, *stat_refs), refs = refs[:9], refs[9:]
@@ -282,7 +287,7 @@ def _coop_launch(query, key, value, dout, peak, total, anchor, delta, key_index,
         dq_ref, dkv_ref, k_smem, v_smem, exchanged, out_smem, loads, staged_meet, read_meet, *exponents = refs
         dk_ref, dv_ref = stacked.views([dkv_ref], groups)
         exchange = mosaic.Exchange(staged_meet, read_meet)
-        row, head = family.program_index("batch"), family.program_index("heads")
+        row, head = batch_head(family, heads, grid, grid_names)
         key_head = lax.div(head, heads // kv_heads)
         statistics, rows_of = _statistics(family, stat_refs, row, head, block_q, streamed=stats_streamed,
                                           anchored=False)
@@ -350,8 +355,6 @@ def _coop_launch(query, key, value, dout, peak, total, anchor, delta, key_index,
     def entry(*refs):
         family.scoped(functools.partial(body, *refs), *scoped, streams=rings)
 
-    grid, grid_names = launch_grid(family, heads, batch, keys_padded // block_k, "k_tiles",
-                                   causal=walk.spec.form == "causal")
     launch = family.kernel(
         entry, out_type=(), grid=grid,
         grid_names=grid_names, consumers=consumers, interpret=walk.interpret,

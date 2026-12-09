@@ -22,6 +22,7 @@ from dew.nn.kernels import generation, tuning
 from dew.nn.kernels.templates import (
     attention_algebra as algebra,
     attention_mosaic_forward as fwd,
+    axes,
     handoffs,
     mosaic,
     persistent as persisting,
@@ -76,7 +77,8 @@ def _key_views(family: mosaic.Family, named: dict, row, head, sources, table, *,
     launch walks one (`column_block`, the block's index among the columns' blocks), a step's block index
     the block's."""
     if page is None:
-        views = _views_of(family, named, row if sources is None else sources[row], head, heads=kv_heads)
+        key_row = row if sources is None else family.entry_of(sources, row)
+        views = _views_of(family, named, key_row, head, heads=kv_heads)
     else:
         views = _paged_views(named, table, row, head, page, block_k)
     if column_block is None or "values" not in views:
@@ -203,13 +205,14 @@ def _launch(query, key, value, spans: _Spans | None, hooked: _Hooked, *,
                      products=products, total_value_width=total_value_width, query_trig=query_trig)
 
 
-def _extents(query, key, value, read: fwd._Read, *, page: int | None, column_width: int | None, parts: int
-             ) -> tuple[int, ...]:
+def _extents(query, key, value, read: fwd._Read, *, page: int | None, column_width: int | None, parts: int,
+             query_multiple: int = 1) -> tuple[int, ...]:
     """A forward launch's extents (`_launched`'s): its batch rows (an fp32 call's parts stacked along them,
-    `MosaicForward.parts`), queries, heads and head width; its values' columns (a block's where it walks
-    one in place, `_launch`'s `column_width`); its keys and key heads (a paged call's its table's slots of
-    its pools `[KV, P·size, D]`)."""
-    batch, queries, heads, width = query.shape
+    `MosaicForward.parts`), padded queries (`query_multiple`), heads and head width; its values' columns (a
+    block's where it walks one in place, `_launch`'s `column_width`); its keys and key heads (a paged call's
+    its table's slots of its pools `[KV, P·size, D]`)."""
+    batch, raw_queries, heads, width = query.shape
+    queries = axes.whole(max(raw_queries, 1), query_multiple)
     value_width = value.shape[-1] if column_width is None else column_width
     keys_count, kv_heads = ((read.table.shape[1] * page, key.shape[0]) if read.table is not None and page
                             else (key.shape[1], key.shape[2]))
@@ -223,9 +226,14 @@ def _query_barriers(barriers, index, parts: int):
     return tuple(barriers.at[index * parts + part] for part in range(parts))
 
 
-def _query_view(family: mosaic.Family, q, row, rows, head, *, batch: int, parts: int, heads: int):
+def _query_view(family: mosaic.Family, q, row, rows, head, *, batch: int, parts: int, heads: int,
+                short_query: bool = False):
     """A consumer's query block's view (its batch `row`, `rows` and `head`), or an fp32 call's `parts`' views
-    from each part's batch rows (`rings.Pieces`, `MosaicForward.parts`)."""
+    from each part's batch rows (`rings.Pieces`, `MosaicForward.parts`). A `short_query` launch passes `[B,
+    H, Q, D]` unpadded so `q.at[row, head]` gives the contiguous `[Q, D]` view whose trailing rows
+    `Family.loaded` zero-fills."""
+    if short_query:
+        return q.at[row, head]
     width = ref_width(q, heads)
     if parts == 1:
         return q.at[head_slice(family, row, head, rows, q.dtype, width=width)]
@@ -297,7 +305,7 @@ def _launch_body(program: _Program, layout, spec: algebra.Forward, hooks: Hooks,
                  kv_heads: int, group: int, page: int | None, batch: int, queries: int, kinds: tuple,
                  peaks: bool, training: bool, finishes: bool, certified: bool, interpret: bool,
                  value_width: int, turns: bool, joined: tuple = (), segmented: bool = False,
-                 persistent: bool = False) -> Callable:
+                 persistent: bool = False, short_query: bool = False) -> Callable:
     """`_launched`'s kernel body: its rings opened, each consumer's walk over its query block and the
     producer's loads, the roles scheduled as its family runs them; a `persistent` launch's tiles each in
     turn on its program's roles (`_persisted`)."""
@@ -333,7 +341,7 @@ def _launch_body(program: _Program, layout, spec: algebra.Forward, hooks: Hooks,
             stages = (refs.q_smem.at[index], _query_barriers(refs.q_loaded, index, parts))
             # The query block's view, an fp32 call's its parts' (`_query_view`).
             q_view = _query_view(family, refs.q, row, pl.ds(block.first, block_q), head, batch=batch,
-                                 parts=parts, heads=heads)
+                                 parts=parts, heads=heads, short_query=short_query)
             row_smem = None if refs.row_smem is None else refs.row_smem.at[index]
             if peaks:
                 fwd._peak_consumer(program, spec, index, q_view,
@@ -364,8 +372,9 @@ def _launch_body(program: _Program, layout, spec: algebra.Forward, hooks: Hooks,
                       relay=None if refs.relay is None else refs.relay.at[index],
                       codes=None if refs.converted is None or read.hooked.scales is None else fwd._Codes.of(
                           family, tuple(tile.at[index] for tile in refs.converted), read.hooked.scales,
-                          row if read.sources is None else read.sources[row], lax.div(head, group),
-                              tiles.block_k, interpret), value_width=value_width, decided=refs.decided,
+                          row if read.sources is None else family.entry_of(read.sources, row),
+                          lax.div(head, group), tiles.block_k, interpret), value_width=value_width,
+                      decided=refs.decided,
                       past_walks=walked, segmented=segmented, walking=walking, reach=reach,
                       column_offset=column_offset,
                       pingpong=(mosaic.Turns(family, refs.schedule, index, named=not interpret)
@@ -413,7 +422,9 @@ def _launched(query, key, value, read: fwd._Read, *, hooks: Hooks, spec: algebra
     static facts so devices of the same generation share one lowered kernel."""
     leaves, treedef = jax.tree.flatten(read)
     batch, queries, heads, width, value_width, keys_count, kv_heads = _extents(
-        query, key, value, read, page=page, column_width=column_width, parts=parts)
+        query, key, value, read, page=page, column_width=column_width, parts=parts,
+        query_multiple=tiles.query_multiple)
+    short_query = query.shape[1] < tiles.block_q
     group, consumers = heads // kv_heads, tiles.consumers
     block_q, block_k = tiles.block_q, tiles.block_k
     # The launch's output hook traced once at the whole tile (`output_program`), which its approximate math
@@ -448,13 +459,15 @@ def _launched(query, key, value, read: fwd._Read, *, hooks: Hooks, spec: algebra
                                          certified=certified, codes=codes, parts=parts,
                                          interpret=bool(interpret), params=params,
                                          in_key=value_columns is not None, decides=decides,
-                                         deferred=program.deferred)
-    heads_flat, heads_first = head_flat(family, out_dtype, value_width), head_first(family, out_dtype,
-                                                                                    value_width)
-    out_type = fwd._out_types(query, value, column_width, out_dtype, parts=parts, splits=splits,
-                          peaks=peaks, training=training, finishes=finishes,
-                          certified=steps if certified else 0, flags=flags,
-                          in_place=read.into is not None, heads_first=heads_first, heads_flat=heads_flat)
+                                         deferred=program.deferred, short_query=short_query)
+    heads_flat = head_flat(family, out_dtype, value_width)
+    heads_first = head_first(family, out_dtype, value_width)
+    query_in = jnp.swapaxes(query, 1, 2) if short_query else head_layout(family, query)
+    out_type = fwd._out_types(query_in if short_query else query, value, column_width, out_dtype,
+                              parts=parts, splits=splits, peaks=peaks, training=training,
+                              finishes=finishes, certified=steps if certified else 0, flags=flags,
+                              in_place=read.into is not None, heads_first=heads_first,
+                              heads_flat=heads_flat, queries_padded=queries, query_heads_first=short_query)
     # The query loads' and turns' barriers last, a decided walk's verdicts and their barrier after them.
     verdicts = len(family.decided_scratch(tiles.consumers)) if decides else 0
     layout = fwd._Layout(treedef.num_leaves, treedef.unflatten, len(out_type), len(scoped) - 2 - verdicts,
@@ -467,38 +480,34 @@ def _launched(query, key, value, read: fwd._Read, *, hooks: Hooks, spec: algebra
     tmem = family.product_columns(products) if scopes_products(family) else 0
     tmem_limit = (tmem_columns if tmem_columns is not None else generation.gpu_target().tmem_columns) or 0
     joined = placed_mod.correction_roles(family, consumers, tmem, tmem_limit)
-    # Segment causal forwards into unmasked + masked loops whenever both segment bodies fit within the
-    # family's register budget (plus loop-boundary coordinates), or unconditionally on TPU.
-    segmented = (not family.budgets_registers
-                 or (registers is not None
-                     and registers + 2 * family.row_registers(block_q, jnp.int32)
-                     <= family.registers(consumers)))
-    turns = not program.deferred and (not program.ahead if tiles.turns is None else tiles.turns)
+    # Segment causal forwards when loop bounds fit registers (skip multi-consumer collective walks_scoped).
+    segmented = (not (consumers > 1 and family.walks_scoped)
+                 and (not family.budgets_registers or (registers is not None and registers
+                      + 2 * family.row_registers(block_q, jnp.int32) <= family.registers(consumers))))
+    turns = (family.takes_pingpong and not program.deferred
+             and (not program.ahead if tiles.turns is None else tiles.turns))
     programs = _persistent_programs(program, read, kinds, layout, peaks=peaks, training=training,
                                     certified=certified, decides=decides, flags=flags, splits=splits,
                                     page=page, walk_rows=walk_rows, coded=codes is not None, turns=turns)
     body = _launch_body(program, layout, spec, hooks, heads=heads, kv_heads=kv_heads, group=group, page=page,
                         batch=batch, queries=queries, kinds=kinds, peaks=peaks, training=training,
                         finishes=finishes, certified=certified, interpret=interpret, value_width=value_width,
-                        turns=turns, joined=joined, segmented=segmented, persistent=programs is not None)
+                        turns=turns, joined=joined, segmented=segmented, persistent=programs is not None,
+                        short_query=short_query)
     entry = functools.partial(_entry, program, layout, body, (scoped, rings, after, products),
                               queries=queries, walk_rows=walk_rows)
     grid, grid_names = launch_grid(family, heads, batch, queries // pair * splits, "q_tiles",
                                    causal=spec.form == "causal" and splits == 1)
     if programs is not None:
         grid, grid_names = (min(math.prod(grid), programs),), ("tiles",)
-    # Its walk's whole tiles a loop apart from its masked ones where its plain inference walk segments them
-    # (the consumer's `walked`: `_Program.segmented` of a causal call's `forward_whole_run`; a peak walk's,
-    # a decided one's and a certified one's walk theirs whole), stated so; a persistent launch's tiles one
-    # loop of its count (`persistent.tiled`'s marker), its programs' visits stated (`stated`'s `programs`).
+    # Whole tiles segment apart from masked ones on plain causal inference; persistent launches state visits.
     cost, model = _launch_flops(spec, family, query, keys_count, value_width, tiles, peaks=peaks,
                                 training=training, counted=counted, shared_by=shared_by, splits=splits,
                                 segmented=(segmented and not (training or peaks or decides or certified
                                                               or programs is not None)
                                            and not program.ahead and spec.form == "causal"), parts=parts,
-                                programs=grid[0] if programs is not None else None)
+                                programs=grid[0] if programs is not None else None, queries=queries)
     reduced = reducing(family, consumers, hook_reduces(hooks) or hooks.output.fn is not None,
-                       # A decided walk's second, scaled, reads its keys' magnitudes in the kernel too.
                        magnitudes=(spec.headroom or decides) and not peaks and read.hooked.magnitudes is None,
                        joined=joined)
     reduces = forward_reduces(family, reduced)
@@ -506,14 +515,13 @@ def _launched(query, key, value, read: fwd._Read, *, hooks: Hooks, spec: algebra
                                                           reduces=reduces, products=products,
                                                           over_rings=True))
               if family.budgets_registers else None)
-    query = head_layout(family, query)
     if page is None:
         key, value = head_layout(family, key), head_layout(family, value)
     return family.kernel(entry, out_type=out_type, grid=grid, grid_names=grid_names, consumers=consumers,
-                         interpret=interpret,
-                         approx_math=spec.approximate, name=name, cost=cost, model_flops=model,
-                         registers=registers, shared=shared, tmem=tmem, reducing_warpgroups=reduced,
-                         reduces=reduces, joined=joined)(query, key, value, *leaves)
+                         interpret=interpret, approx_math=spec.approximate, name=name, cost=cost,
+                         model_flops=model, registers=registers, shared=shared, tmem=tmem,
+                         reducing_warpgroups=reduced, reduces=reduces, joined=joined)(
+                             query_in, key, value, *leaves)
 
 def _persistent_programs(program: _Program, read: fwd._Read, kinds: tuple, layout, *, peaks: bool,
                          training: bool, certified: bool, decides: bool, flags: bool, splits: int,
@@ -694,8 +702,8 @@ def _program_views(program: _Program, refs, read: fwd._Read, *, peaks: bool, kv_
 
 def _launch_flops(spec: algebra.Forward, family: mosaic.Family, query, keys_count: int, value_width: int,
                   tiles: Tiles, *, peaks: bool, training: bool, counted: bool, shared_by: int,
-                  splits: int = 1, segmented: bool = False, parts: int = 1, programs: int | None = None
-                  ) -> tuple:
+                  splits: int = 1, segmented: bool = False, parts: int = 1, programs: int | None = None,
+                  queries: int | None = None) -> tuple:
     """A launch's cost and the model's FLOPs it owns (`_launched`'s `cost` and `model_flops`): its walk's
     statement, its work and bytes its emission's (`stated`: each buffer its body touches once, a peak walk's
     no values, a launch whose values are its keys' columns the key buffer once, a paged launch's gather table
@@ -709,7 +717,8 @@ def _launch_flops(spec: algebra.Forward, family: mosaic.Family, query, keys_coun
     model's products are its logical batch's, its `parts` stacked along the batch its steps' products
     (`MosaicForward.parts`): counted at the stacked batch, its every unit and its model's FLOPs were `parts`
     times its own. A persistent launch's `programs` visit its tiles in turn (`stated`'s)."""
-    packed, queries, heads, width = query.shape
+    packed, raw_queries, heads, width = query.shape
+    queries = raw_queries if queries is None else queries
     batch = packed // parts
     owned_value = 0 if peaks else value_width
     owned_query = 0 if training and not peaks else width

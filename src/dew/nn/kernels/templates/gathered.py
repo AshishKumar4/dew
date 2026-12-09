@@ -22,7 +22,8 @@ from jax.experimental.pallas import mosaic_gpu as plgpu
 from jax.extend.mlir import ir as mgpu_ir
 from jax.extend.mlir.dialects import arith as mgpu_arith, memref as mgpu_memref, vector as mgpu_vector
 
-from dew.nn.kernels.templates import across, rings, stores, swizzling
+from dew.nn.kernels import launches
+from dew.nn.kernels.templates import across, mosaic, rings, stores, swizzling
 from dew.nn.kernels.templates.mosaic import READ
 
 
@@ -274,12 +275,14 @@ class _Tiled:
         return mgpu_arith.addi(mgpu_utils.dyn_dot(self.layout.lane_indices(), tiled),
                                mgpu_utils.dyn_dot(self.layout.warp_indices(), tiled))
 
-    def copied(self, smem_ptr, gmem_ptr) -> None:
+    def copied(self, smem_ptr, gmem_ptr, *, cp_size=None) -> None:
         """One piece's cp.async: past L1 (`.cg`) where it is 16 bytes, the only width `.cg` copies; through
-        it (`.ca`) where narrower, as Mosaic GPU's own copy chooses (`LaunchContext.async_copy`)."""
+        it (`.ca`) where narrower, as Mosaic GPU's own copy chooses (`LaunchContext.async_copy`). Optional
+        `cp_size` (i32 bytes in `[0, self.width]`) passes PTX's `src-size` operand so zero-byte pieces
+        hardware-zero-fill shared memory without reading global memory."""
         modifier = (mgpu_nvvm.LoadCacheModifierKind.CG if self.width == 16
                     else mgpu_nvvm.LoadCacheModifierKind.CA)
-        mgpu_nvvm.cp_async_shared_global(smem_ptr, gmem_ptr, self.width, modifier)
+        mgpu_nvvm.cp_async_shared_global(smem_ptr, gmem_ptr, self.width, modifier, cp_size=cp_size)
 
 
 def row_copies(source, rows, slot, *, swizzle: int) -> None:
@@ -305,18 +308,61 @@ def row_copies(source, rows, slot, *, swizzle: int) -> None:
 
 def block_copies(source, slot, *, swizzle: int) -> None:
     """A warpgroup's cp.async copies of a block: `slot` (`[height, width]`, 8-row tiles at `swizzle` bytes)
-    `source`'s rows (`[height, width]` of a wider operand, its rows strided), each thread its 16-byte pieces
-    in the tiled copy's layout (`_Tiled`), issued and not awaited, behind no barrier: each thread's address
-    its own base, computed once, plus each piece's constant offset (an immediate of the copy); the walk that
-    refills the slot orders the slot's reads ahead of every copy itself (`mosaic_sm80._Walk`)."""
-    i64 = mgpu_ir.IntegerType.get_signless(64)
+    `source`'s rows (`[src_rows, width]` of a wider operand, its rows strided), each thread its 16-byte pieces
+    in the tiled copy's layout (`_Tiled`), issued and not awaited, behind no barrier. When `src_rows ==
+    height` each thread computes one base address plus immediate piece offsets (`mosaic_sm80._Walk`); when
+    `0 < src_rows < height`, rows past `src_rows` clamp their address inside `source` and pass `cp_size = 0`
+    so `cp.async` zero-fills trailing rows in shared memory without reading out of bounds."""
+    i32, i64 = mgpu_ir.IntegerType.get_signless(32), mgpu_ir.IntegerType.get_signless(64)
     tiled = _Tiled.of(source, slot, swizzle)
     row_stride, column_stride = tiled.strides
-    thread = mgpu_arith.extui(i64, tiled.thread(tiled.strides))
-    base = mgpu_utils.getelementptr(tiled.base, [thread], tiled.gep)
-    for (row, column), smem_ptr in tiled.transfers():
-        tiled.copied(smem_ptr, mgpu_utils.getelementptr(base, [row * row_stride + column * column_stride],
-                                                        tiled.gep))
+    src_rows = mgpu_ir.MemRefType(source.type).shape[0]
+    slot_shape = tuple(mgpu_ir.MemRefType(slot.type).shape)
+    slot_rows = slot_shape[0] * slot_shape[2]
+    if src_rows == slot_rows:
+        thread = mgpu_arith.extui(i64, tiled.thread(tiled.strides))
+        base = mgpu_utils.getelementptr(tiled.base, [thread], tiled.gep)
+        for (row, column), smem_ptr in tiled.transfers():
+            tiled.copied(smem_ptr, mgpu_utils.getelementptr(base, [row * row_stride + column * column_stride],
+                                                            tiled.gep))
+        return
+    if not 0 < src_rows < slot_rows:
+        raise ValueError(f"block_copies expects 0 < source rows <= slot rows, got {src_rows} and {slot_rows}")
+    thread_row, thread_column = tiled.thread((1, 0)), tiled.thread((0, 1))
+    limit, last = mgpu_utils.c(src_rows, i32), mgpu_utils.c(src_rows - 1, i32)
+    full_bytes, zero_bytes = mgpu_utils.c(tiled.width, i32), mgpu_utils.c(0, i32)
+    for (row_constant, column_constant), smem_ptr in tiled.transfers():
+        column = mgpu_arith.extui(i64, mgpu_arith.addi(thread_column,
+                                                       mgpu_arith.constant(i32, column_constant)))
+        col_offset = mgpu_arith.muli(column, mgpu_utils.c(column_stride, i64))
+        if row_constant >= src_rows:
+            tiled.copied(smem_ptr, mgpu_utils.getelementptr(tiled.base, [col_offset], tiled.gep),
+                         cp_size=zero_bytes)
+            continue
+        row = mgpu_arith.addi(thread_row, mgpu_arith.constant(i32, row_constant))
+        in_bounds = mgpu_arith.cmpi(mgpu_arith.CmpIPredicate.ult, row, limit)
+        safe_row = mgpu_arith.extui(i64, mgpu_arith.select(in_bounds, row, last))
+        offset = mgpu_arith.addi(mgpu_arith.muli(safe_row, mgpu_utils.c(row_stride, i64)), col_offset)
+        cp_size = mgpu_arith.select(in_bounds, full_bytes, zero_bytes)
+        tiled.copied(smem_ptr, mgpu_utils.getelementptr(tiled.base, [offset], tiled.gep), cp_size=cp_size)
+
+
+def load_padded(source, slot) -> None:
+    """Copy a 2-D `source` shorter than its swizzled `slot` along the leading axis, zero-filling rows past
+    `source.shape[0]` via `BlockCopies` (`cp.async` `cp_size = 0`) and awaiting the warpgroup's completion."""
+    if len(slot.shape) != 2 or not 0 < source.shape[0] < slot.shape[0] or source.shape[1:] != slot.shape[1:]:
+        raise ValueError(f"row-padded load requires 0 < source rows < slot rows and matching columns, "
+                         f"got {source.shape} into {slot.shape}")
+    if launches.interpreting():
+        slot[...] = jnp.pad(source[...], ((0, slot.shape[0] - source.shape[0]), (0, 0)))
+        return
+    swizzle = swizzling.swizzle_of(slot)
+    if swizzle == swizzling.UNSWIZZLED or not swizzling.copy_tiles(slot.shape, slot.dtype, swizzle):
+        raise ValueError(f"row-padded load requires a cp.async-tileable swizzled slot, got {slot.shape} "
+                         f"{slot.dtype} at {swizzle}-byte swizzle")
+    BlockCopies(swizzle).copied(source, slot)
+    plgpu.inline_mgpu()(WaitGroup(0))()
+    mosaic.synced(interpret=False)
 
 
 @dataclasses.dataclass(frozen=True)

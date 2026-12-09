@@ -2,14 +2,23 @@
 disassembler, a cubin's listing, the roles a spill stands in, the registers its roles reconfigure to, whether
 it issues tensor-memory ops, and what it breaks of the SASS rules."""
 
+import collections
+import functools
+import hashlib
 import importlib.util
 import re
 import shutil
 import subprocess
 import tempfile
+import threading
 from pathlib import Path
 
+_LISTINGS: collections.OrderedDict[tuple[Path, bytes], str] = collections.OrderedDict()
+_LISTINGS_LOCK = threading.Lock()
+_MAX_LISTINGS = 512
 
+
+@functools.cache
 def disassembler() -> Path | None:
     """NVIDIA's nvdisasm, which the SASS rules read a kernel's machine code through (`sass_listing`): the
     nvdisasm wheel's (`nvidia/cu13/bin`), which the `ci` extra installs in every lock the suite runs on, or
@@ -23,16 +32,28 @@ def disassembler() -> Path | None:
 
 
 def sass_listing(elf: bytes) -> str | None:
-    """nvdisasm's listing of the machine code of the cubin `elf`; None where no disassembler is installed
-    (`disassembler`)."""
+    """nvdisasm's listing of the machine code of the cubin `elf` without dataflow analysis (`--no-dataflow`),
+    memoized per process by cubin digest; None where no disassembler is installed (`disassembler`)."""
     tool = disassembler()
     if tool is None:
         return None
+    key = (tool, hashlib.blake2b(elf, digest_size=16).digest())
+    with _LISTINGS_LOCK:
+        cached = _LISTINGS.get(key)
+        if cached is not None:
+            _LISTINGS.move_to_end(key)
+            return cached
     with tempfile.NamedTemporaryFile(suffix=".cubin") as cubin:
         cubin.write(elf)
         cubin.flush()
-        listing = subprocess.run([str(tool), "-c", cubin.name], capture_output=True, text=True, check=True)
-    return listing.stdout
+        listing = subprocess.run([str(tool), "-c", "--no-dataflow", cubin.name],
+                                 capture_output=True, text=True, check=True).stdout
+    with _LISTINGS_LOCK:
+        _LISTINGS[key] = listing
+        _LISTINGS.move_to_end(key)
+        while len(_LISTINGS) > _MAX_LISTINGS:
+            _LISTINGS.popitem(last=False)
+    return listing
 
 
 PRODUCER, CONSUMERS = "producer", "consumers"

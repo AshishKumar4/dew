@@ -71,15 +71,15 @@ def test_a_fused_attention_kernel_holds_every_order(implementation, taken):
                               plain_fn=plain_attention, taking=None if taken is None else ORDER_SETS[taken])
 
 
-@pytest.mark.parametrize("edge", EDGES)
-def test_the_paged_decode_kernel_holds_every_order(edge, kernel="gpu_paged"):
+def test_the_paged_decode_kernel_holds_every_order(edge: str | None = None, kernel: str = "gpu_paged"):
     """`kv_cache.gpu_paged` (the Pallas paged decode kernel's value), interpreted off a GPU, and
     `kv_cache.template_paged` (the attention template's decode's, at its pages of 64 keys, on an H100 in the
     GPU flow, tests/test_gpu_attention_kernels.py: Mosaic GPU's interpreter runs its kernel through ordered
     callbacks, which no rematerialization differentiates), the gathered attention's derivatives through
     `generation.linear_tangent`: every order runs in the query, the key and value pages and the sinks, finite
     wherever float64 is a normal float32 and the plain formula, one query a row over its row's first `lengths`
-    keys gathered from its pages with the sinks in the softmax, is."""
+    keys gathered from its pages with the sinks in the softmax, is. Runs every edge in one call when `edge`
+    is None so each order compiles once across edges."""
     page = 16 if kernel == "gpu_paged" else 64
     # Made on the host: a GPU tier prepare's compile-only GPU computes nothing.
     with ahead_on_the_host(wherever=True):
@@ -123,19 +123,23 @@ def test_the_paged_decode_kernel_holds_every_order(edge, kernel="gpu_paged"):
 
     # Declared seed count so prepared GPU-tier runs (`test_gpu_attention_kernels.py`'s `template_paged` cell)
     # never call `seeds_for` under `COMPILED` (row 9656).
-    assert_drawn_contract(paged, inputs, EDGES[edge], f"the paged decode kernel {edge} {kernel}",
-                          truth_fn=plain, plain_fn=plain, seeds=8)
+    for edge_name in (EDGES if edge is None else (edge,)):
+        assert_drawn_contract(paged, inputs, EDGES[edge_name],
+                              f"the paged decode kernel {edge_name} {kernel}",
+                              truth_fn=plain, plain_fn=plain, seeds=8)
 
 
-@pytest.mark.parametrize("taken", list(ORDER_SETS))
-def test_a_padded_merges_derivatives_are_the_laws(taken):
+_ORDER_LIST = tuple(ORDER_SETS)
+_ORDER_PAIRS = [_ORDER_LIST[i:i + 2] for i in range(0, len(_ORDER_LIST), 2)]
+
+
+@pytest.mark.parametrize("taken_pair", _ORDER_PAIRS, ids=["+".join(pair) for pair in _ORDER_PAIRS])
+def test_a_padded_merges_derivatives_are_the_laws(taken_pair):
     """`merged.merged_padded` (a split decode step's slices merged where its launch wrote them; its value one
     launch on a GPU, its tangent the law's path's, a custom JVP): every order runs, finite wherever float64
     is a normal float32 and the plain merge (`attention_oracle.plain_merged`, independent of the law) is, at
     padded outputs and maxima near float32's ends, two slices' totals drawn positive, the plain merge its
-    truth; each order set a case of its own (`ORDER_SETS`: every order in one case, the law's path its plain
-    formula and truth, held its group to 1,798 s), every edge in one, its programs traced once for them all
-    (`test_a_fused_attention_kernel_holds_every_order`)."""
+    truth; paired order sets share `plain_merged` and tracing caches while staying well under the cap."""
     spec = algebra.finished_form(algebra.Forward("full", 3, ids=False, scale=1.0, natural=True))
 
     def inputs(seed: int, scale: float) -> tuple:
@@ -143,29 +147,33 @@ def test_a_padded_merges_derivatives_are_the_laws(taken):
         # width) and maxima at `scale`, totals drawn positive, their directions and a cotangent.
         padded, maxima, totals = normal_draw([7124, seed], (1, 2, 3, 1, 12), (1, 1, 2, 3), (1, 1, 2, 3),
                                              scale=scale)
-        direction = normal_draw([7125, seed], (1, 2, 3, 1, 12), (2, 1, 1, 2, 3), scale=scale)
+        direction = normal_draw([7125, seed], (1, 2, 3, 1, 12), (1, 2, 1, 2, 3), scale=scale)
         (cotangent,) = normal_draw([7126, seed], (1, 2, 1, 8))
-        return (padded, jnp.stack([maxima, jnp.abs(totals)])), direction, cotangent
+        return (padded, jnp.stack([maxima, jnp.abs(totals)], axis=1)), direction, cotangent
 
     def merge(padded, stacked):
         return merged.merged_padded(spec, padded, stacked, queries=2, width=8).acc
 
     plain = functools.partial(plain_merged, rate=1.0, queries=2, width=8)
+    taking = tuple(order for taken in taken_pair for order in ORDER_SETS[taken])
     for edge, scale in EDGES.items():
-        assert_drawn_contract(merge, inputs, scale, f"a padded merge {edge} ({taken})", truth_fn=plain,
-                              plain_fn=plain, seeds=FEWEST_SEEDS, taking=ORDER_SETS[taken])
+        assert_drawn_contract(merge, inputs, scale, f"a padded merge {edge} ({'+'.join(taken_pair)})",
+                              truth_fn=plain, plain_fn=plain, seeds=FEWEST_SEEDS, taking=taking)
 
 
 # The interpreter's remat orders apart: no CPU takes them (`INTERPRETED_REMAT`).
-@pytest.mark.parametrize("taken", [taken for taken, orders in ORDER_SETS.items()
-                                   if set(orders) - set(INTERPRETED_REMAT)])
-def test_the_sparse_latent_kernel_holds_every_order(taken):
+_SPARSE_ORDERS = tuple(taken for taken, orders in ORDER_SETS.items() if set(orders) - set(INTERPRETED_REMAT))
+_SPARSE_PAIRS = [_SPARSE_ORDERS[i:i + 2] for i in range(0, len(_SPARSE_ORDERS), 2)]
+
+
+@pytest.mark.parametrize("taken_pair", _SPARSE_PAIRS, ids=["+".join(pair) for pair in _SPARSE_PAIRS])
+def test_the_sparse_latent_kernel_holds_every_order(taken_pair):
     """`sparse_selection.templated_context` (the attention template's decode over each query's selected
     latents, its value, interpreted off a GPU), the blocked XLA path's derivatives through
     `generation.linear_tangent`: every order runs in the absorbed queries, the rope queries, the latents and
     the rope heads, finite wherever float64 is a normal float32 and the plain formula, each query's softmax
-    over its selected latents and rope heads, is; a slot naming no key reads nothing. Each order set a case
-    of its own (`ORDER_SETS`; every order in one case at the normal edge took 136 to 152 s, row 14373)."""
+    over its selected latents and rope heads, is; a slot naming no key reads nothing. Paired order sets share
+    tracing and plain-reference compiles across edges."""
     from dew.nn import sparse_selection
 
     shapes = ((1, 3, 2, 32), (1, 3, 2, 32), (1, 3, 32), (1, 3, 32))
@@ -193,10 +201,12 @@ def test_the_sparse_latent_kernel_holds_every_order(taken):
         logits = jnp.where(selected[:, :, None, :] >= 0, logits, -jnp.inf)
         return jnp.einsum("bqhk,bqkr->bqhr", jax.nn.softmax(logits, axis=-1), keys)
 
+    taking = tuple(order for taken in taken_pair for order in ORDER_SETS[taken])
     with generation.assumed("sm80"):
         for edge, size in EDGES.items():
-            assert_drawn_contract(sparse, inputs, size, f"the sparse latent kernel {edge} ({taken})",
-                                  truth_fn=plain, plain_fn=plain, seeds=8, taking=ORDER_SETS[taken])
+            assert_drawn_contract(sparse, inputs, size,
+                                  f"the sparse latent kernel {edge} ({'+'.join(taken_pair)})",
+                                  truth_fn=plain, plain_fn=plain, seeds=8, taking=taking)
 
 
 def plain_parallax(query, second, key, second_key, value):

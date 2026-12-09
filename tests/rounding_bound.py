@@ -113,6 +113,9 @@ class TapRule:
     def held(self, dtype):
         return _wide(dtype)
 
+    def chose(self, equation, inputs: list, chosen: int) -> list | None:
+        return None
+
     def primitive(self, equation, inputs: list) -> list:
         primitive, params = equation.primitive, dict(equation.params)
         for key in ("new_dtype", "preferred_element_type", "dtype"):
@@ -226,6 +229,95 @@ def rounding_scale(fn, *args, seed: int = 0):
                 closed.jaxpr, consts, leaves, TapRule(key, jnp.float64(scale)), compiling=True), keys)
     return (tree.unflatten([np.asarray(value) for value in outputs]),
             tree.unflatten([None if scale is None else np.asarray(scale) for scale in scales]))
+
+
+BATCH_BYTES = 2**28
+"""The float64 bytes a batch of draws' walks may hold at once (`rounding_scales`): its items' inputs and
+outputs, each a few copies (the untapped outputs, one draw's, the running fold)."""
+
+
+def rounding_scales(fn, items, seeds) -> list:
+    """Each item's rounding scales (`rounding_scale`'s second result), `items` the arguments of `fn` at each
+    draw and `seeds` each one's seed. Items of one program (one trace key, `_key`) that is static (no branch
+    or loop its values pick, `static`: its walk reads no value) are walked together under `jax.vmap`, a
+    chunk at a time (`_chunk`, from the program's shapes alone, so every host chunks alike), each item's
+    rule keyed by its own seed as alone: one walk of the program a chunk, where each draw's was a walk of
+    its own (a gradient's 1,776 steps over eight windows took 5.5 s a seed, row 15628). Any other item is
+    weighed alone (`rounding_scale`). The scales are those each item gives alone, up to float64 rounding of
+    the batched arithmetic, which check 1 squares at float32 (`parity.modelled_heavy_masks`)."""
+    items, seeds = [tuple(args) for args in items], list(seeds)
+    scales: list = [None] * len(items)
+    groups: dict = {}
+    for index, args in enumerate(items):
+        groups.setdefault(_key(args), []).append(index)
+    for key, indices in groups.items():
+        closed, tree = _traced(fn, items[indices[0]], key)
+        chunk = _chunk(closed.jaxpr) if static(closed.jaxpr) else 1
+        if chunk == 1 or len(indices) == 1:
+            for index in indices:
+                scales[index] = rounding_scale(fn, *items[index], seed=seeds[index])[1]
+            continue
+        for start in range(0, len(indices), chunk):
+            taken = indices[start:start + chunk]
+            # A short last chunk repeats its last item, so every chunk runs the one batch's programs.
+            padded = taken + [taken[-1]] * (chunk - len(taken))
+            batched = _batched_scales(fn, closed, key, [items[index] for index in padded],
+                                      [seeds[index] for index in padded])
+            for at, index in enumerate(taken):
+                scales[index] = tree.unflatten([None if scale is None else np.asarray(scale[at])
+                                                for scale in batched])
+    return scales
+
+
+def batch_of(fn, args) -> int:
+    """How many draws of `fn` at `args`' shapes `rounding_scales` walks together: its chunk where the program
+    is static (`_chunk`), else one."""
+    key = _key(args)
+    closed, _ = _traced(fn, args, key)
+    return _chunk(closed.jaxpr) if static(closed.jaxpr) else 1
+
+
+def _chunk(jaxpr) -> int:
+    """How many draws of `jaxpr` one batched walk takes (`rounding_scales`): as many as `BATCH_BYTES` holds
+    of a draw's working set in float64, at most 32: its inputs and outputs, each six copies, beside its
+    largest value anywhere in the program (`programs.equations`, a call's and a loop's within it), which a
+    walk may hold live across a compiled span's boundary. One where a draw's alone outweighs the budget:
+    those draws are walked a draw at a time, as each was."""
+    def size(var) -> int:
+        return int(np.prod(var.aval.shape)) if hasattr(var.aval, "shape") else 0
+    largest = max((size(var) for equation in programs.equations(jaxpr) for var in equation.outvars),
+                  default=0)
+    held = 8 * (6 * sum(size(var) for var in (*jaxpr.invars, *jaxpr.outvars)) + largest)
+    return max(1, min(32, BATCH_BYTES // max(1, held)))
+
+
+def _batched_scales(fn, closed, key, items: list, seeds: list) -> list:
+    """The scales of `items`, draws of one static program `closed` (`rounding_scales`), walked together: each
+    leaf stacked along a new first axis, each draw's keys its own seed's (`_keys`), under `jax.vmap`."""
+    moved = [on_float64_host(jax.tree.leaves(args)) for args in items]
+    with on_float64_device(), evaluated_on(moved[0]), jax.enable_x64(new_val=True), \
+            jax.default_matmul_precision("highest"):
+        leaves = [jnp.stack([jnp.asarray(_widened(each[at])) for each in moved])
+                  for at in range(len(moved[0]))]
+        consts = [_widened(value) for value in on_float64_host(closed.consts)]
+        keyed = [_keys(seed) for seed in seeds]
+        keys = (jnp.asarray(np.array([plain for plain, _ in keyed], np.uint64)),
+                [jnp.asarray(np.array([drawn[at] for _, drawn in keyed], np.uint64)) for at in range(DRAWS)])
+        jaxpr = closed.jaxpr
+        if steps(jaxpr) <= SPAN_STEPS:
+            held = SCALES.setdefault(fn, {})
+            compiled = (key, _target(), len(items))
+            if compiled not in held:
+                held[compiled] = jax.jit(jax.vmap(lambda consts, leaves, key, scale: walked(
+                    jaxpr, consts, leaves, TapRule(key, scale)), in_axes=(None, 0, 0, None)))
+            tapped = functools.partial(held[compiled], consts, leaves)
+        else:
+            # Its runs of static steps compiled (`_span`), each batched as the walk under the map calls it.
+            def tapped(keys, scale):
+                return jax.vmap(lambda leaves, key: walked(
+                    jaxpr, consts, leaves, TapRule(key, jnp.float64(scale)), compiling=True))(leaves, keys)
+        _, scales = _scaled(jaxpr, tapped, keys)
+    return scales
 
 
 def _key(args) -> Hashable:

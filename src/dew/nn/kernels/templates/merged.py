@@ -9,7 +9,7 @@ and denominator padded to its launch's tile of rows. The law merges them (`atten
 across separate launches. `merged_padded` takes the launch's padded arrays in place; on a CUDA GPU it lowers
 as one Pallas launch (`merged_mosaic`'s Mosaic GPU or Pallas Triton) that runs the law's own functions on each
 row (`slice_state`, `finished_merged`), and on non-CUDA platforms and under differentiation as the law's path
-(`_value`), which its derivative always is (a `jax.custom_jvp` whose rule is `jax.jvp` of `_value`).
+(`_value`), which its derivative always is (bound to `_value` via `dew.nn.derivatives.bind`).
 
 Each program merges a row's slices, a (batch, query, key head) row's, over a block of its channels
 (`_channel_block`: all of them where one block holds the row's width, else blocks of it), each forming the
@@ -28,7 +28,6 @@ import jax.numpy as jnp
 import numpy as np
 from jax._src import api_util, dispatch
 from jax._src.interpreters import partial_eval as pe
-from jax.custom_derivatives import SymbolicZero
 from jax.experimental import pallas as pl
 from jax.experimental.mosaic.gpu import utils as mgpu_utils
 from jax.extend import core as jcore
@@ -40,9 +39,10 @@ from dew.algebra import windows
 from dew.nn import programs
 from dew.nn.decode_geometry import ungrouped_rows
 from dew.nn.derivative_kinds import KernelGlue
-from dew.nn.derivatives import contracted, declared_tangent
+from dew.nn.derivatives import Realization, Statement, bind
 from dew.nn.kernels import generation, launches, selection, targets, tuning
 from dew.nn.kernels.templates import (
+    after_walk,
     attention_algebra as algebra,
     cost,
     emission,
@@ -74,19 +74,19 @@ def _value(padded, stacked, *extra, units: windows.Units, queries: int, width: i
            output_mod: Callable | None = None, output_kinds: tuple[Kind, ...] = (),
            merge: str | None = None, normalized: bool = False, massless: bool = False):
     """The law's merge of a split walk's padded slices (`padded` `[B, S, R, H, Dv]` and `stacked`
-    `[2, B, H, S, R]` trimmed to `queries` rows and `width` columns), optional raw `Initial` state, and
+    `[B, 2, H, S, R]` trimmed to `queries` rows and `width` columns), optional raw `Initial` state, and
     optional fused `output_mod`/`output_params`, delegated directly to `algebra.merged_state`, a row of no
     mass NaN where the call reads it so (`massless`, `algebra.merged_massless`). When `out_dtype` and
     `out_heads` are given, finishes, ungroups, applies `output_mod` with its parameters as a
     launch keeps them (`kept_dtype`, `template.padded_call`'s), and casts to `[B, T, out_heads, width]`."""
     init_args, out_args = merged_mosaic.split_extra(extra, output_kinds)
     initial = Initial(*init_args, normalized=normalized) if init_args else None
-    state = algebra.merged_state(units, padded[:, :, :queries, :, :width], stacked[0, ..., :queries],
-                                 stacked[1, ..., :queries], initial=initial, raw_scale=raw_scale)
+    state = algebra.merged_state(units, padded[:, :, :queries, :, :width], stacked[:, 0, ..., :queries],
+                                 stacked[:, 1, ..., :queries], initial=initial, raw_scale=raw_scale)
     if massless:
         state = algebra.merged_massless(state)
     if out_dtype is None:
-        return tuple(state[:3])
+        return state.acc, state.m, state.total
     assert out_heads is not None
     ungrouped = ungrouped_rows(state.acc, out_heads)
     if output_mod is not None:
@@ -127,7 +127,7 @@ mlir.register_lowering(merged_padded_p, mlir.lower_fun(_value, multiple_results=
 
 def _batched(args, dims, **params):
     """A batch of splits merged as one launch (`merged_padded_p` again, kept for a GPU's lowering): the
-    batch folded into the splits' leading rows, `padded`'s `[N B, ...]`, `stacked`'s `[2, N B, ...]`, any
+    batch folded into the splits' leading rows, `padded`'s `[N B, ...]`, `stacked`'s `[N B, 2, ...]`, any
     initial state's `[N B, ...]` and any output hook parameters, an operand the batch does not map (JAX's
     `not_mapped`) broadcast or kept shared along it; each result unfolded."""
     padded, stacked, *extra = args
@@ -161,7 +161,7 @@ def _batched(args, dims, **params):
                 moved = jnp.broadcast_to(moved, (size, batch, *moved.shape[2:]))
             folded_extra.append(moved.reshape(size * batch, *moved.shape[2:]))
     folded = merged_padded_p.bind(padded.reshape(size * batch, *padded.shape[2:]),
-                                  jnp.moveaxis(stacked, 0, 1).reshape(2, size * batch, *stacked.shape[3:]),
+                                  stacked.reshape(size * batch, *stacked.shape[2:]),
                                   *folded_extra, **params)
     return tuple(merge.reshape(size, batch, *merge.shape[1:]) for merge in folded), (0,) * len(folded)
 
@@ -201,7 +201,7 @@ def merge_launch(spec: algebra.Forward, padded, stacked, *, queries: int, width:
                  initial: Initial | None = None, out_dtype: DTypeLike | None = None,
                  out_heads: int | None = None, output: Hook = NO_HOOK) -> MergeLaunch:
     """A split walk's merge's launch (`MergeLaunch`) of its slices `padded` `[B, S, R, H, Dv]` and their
-    maxima and denominators `stacked` `[2, B, H, S, R]` (arrays or their types), with an optional raw
+    maxima and denominators `stacked` `[B, 2, H, S, R]` (arrays or their types), with an optional raw
     `Initial` state, finished to `out_dtype` over `out_heads` through `output` where they are given: a
     finished row of no mass NaN before `output` reads it where the call, from no initial state, reads it so
     (`algebra.Forward.massless_nan`, `algebra.merged_massless`). A merge to a state keeps such a
@@ -236,7 +236,7 @@ def _launch_merge(launch: MergeLaunch, padded: jax.Array, stacked: jax.Array,
 def merged_padded(spec: algebra.Forward, padded: jax.Array, stacked: jax.Array, *, queries: int,
                   width: int, initial: Initial | None = None) -> algebra.Partial:
     """A split walk's slices as its launch wrote them, padded (`padded` `[B, S, R, H, Dv]`, its maxima and
-    denominators stacked `[2, B, H, S, R]`), merged with an optional raw `Initial` state (`[B, H, Q]` and
+    denominators stacked `[B, 2, H, S, R]`), merged with an optional raw `Initial` state (`[B, H, Q]` and
     `[B, H, Q, Dv]`, normalized inside the launch) into one finished state of their first `queries`
     rows and `width` columns (`merge_launch`)."""
     launch = merge_launch(spec, padded, stacked, queries=queries, width=width, initial=initial)
@@ -267,27 +267,18 @@ def _launched(units, queries, width, raw_scale, out_dtype, out_heads, output_mod
                                       massless=massless))
 
 
-def _tangent(units, queries, width, raw_scale, out_dtype, out_heads, output_mod, output_kinds, normalized,
-             massless, primals, tangents):
-    """The law's path's value and tangent (`jax.jvp` of `_value`) along the operands that move alone, one
-    whose tangent is a symbolic zero held as the law's own rule holds it (`means._merged_state_jvp`): a
-    differentiated step merges as the law does, keeping symbolic zeros uninstantiated so the law's
-    ratio never moves along an exponential operand."""
-    value = functools.partial(_value, units=units, queries=queries, width=width, raw_scale=raw_scale,
-                              out_dtype=out_dtype, out_heads=out_heads, output_mod=output_mod,
-                              output_kinds=output_kinds, normalized=normalized, massless=massless)
-    live = [not isinstance(tangent, SymbolicZero) for tangent in tangents]
-    if not any(live):
-        out = value(*primals)
-        return out, tuple(SymbolicZero(jax.typeof(x).to_tangent_aval()) for x in out)
-    perturbed, fill = programs.holes(primals, live)
-    moving = tuple(tangent for tangent, is_live in zip(tangents, live, strict=True) if is_live)
-    return jax.jvp(lambda *active: value(*fill(active)), tuple(perturbed), moving)
+def _meaning(units, queries, width, raw_scale, out_dtype, out_heads, output_mod, output_kinds, normalized,
+             massless, *operands):
+    """The law's merge in `_merged`'s positional signature for `derivatives.bind`."""
+    return _value(*operands, units=units, queries=queries, width=width, raw_scale=raw_scale,
+                  out_dtype=out_dtype, out_heads=out_heads, output_mod=output_mod,
+                  output_kinds=output_kinds, normalized=normalized, massless=massless)
 
 
-_merged = contracted("test_a_padded_merges_derivatives_are_the_laws")(
-    declared_tangent(KernelGlue(), _launched, _tangent, nondiff_argnums=(0, 1, 2, 3, 4, 5, 6, 7, 8, 9),
-                     symbolic_zeros=True))
+_merged = bind(
+    Statement("test_a_padded_merges_derivatives_are_the_laws", meaning=_meaning,
+              nondiff_argnums=(0, 1, 2, 3, 4, 5, 6, 7, 8, 9)),
+    Realization(_launched, kind=KernelGlue(), differentiated_meaning=True))
 
 
 def _chunks(slices: int, read: Callable[[jax.Array], tuple]) -> tuple[Callable, int]:
@@ -342,6 +333,65 @@ def _sector_bytes(shape: tuple[int, ...], used: tuple[int, ...], element_bytes: 
     return sectors(len(stripes), 0) * SECTOR
 
 
+def _merge_block_roles(units: windows.Units, padded: jax.ShapeDtypeStruct, stacked: jax.ShapeDtypeStruct,
+                       extra_s: tuple[jax.ShapeDtypeStruct, ...], *, queries: int, width: int, block: int,
+                       channels: int, blocks: int, total_slices: int, target: targets.GpuTarget,
+                       has_initial: bool, raw_scale: float | None, out_dtype, out_heads: int | None,
+                       family: str | None, output_mod: Callable | None, output_kinds: tuple[Kind, ...],
+                       output_specs: tuple[jax.ShapeDtypeStruct, ...], normalized: bool,
+                       massless: bool) -> tuple[emitted.Role, ...]:
+    """Cached emitted body roles for `_launch_for_block`, shared across split counts of one chunk geometry."""
+    from dew.algebra import fusion
+
+    _, slices, _, heads, read_width = padded.shape
+    same_blocks = (family is None or blocks == 1
+                   or (out_dtype is not None and 2 * block <= min(width, read_width)))
+    body_chunk = (max(windows.chunk_width(total_slices), 2) if family is not None
+                  else windows.chunk_width(total_slices))
+    body_chunks = -(-total_slices // body_chunk)
+    chunk_key: bool | int = (body_chunks > 1) if algebra.fast_merge_eligible(units) else body_chunks
+    first_chunk = min(slices, body_chunk)
+    body_cols = min(width, read_width) if family is not None else min(channels, read_width)
+    with generation.as_target(target):
+        epilogue = _epilogue_programs(output_mod, output_kinds, output_specs, (block,),
+                                      mosaic=family is not None)
+    role_key = (units, body_chunk, first_chunk, chunk_key, same_blocks, block, width, body_cols,
+                padded.dtype, stacked.dtype, has_initial, raw_scale, out_dtype, out_heads, heads,
+                output_kinds, output_specs, epilogue, family, normalized, massless, target,
+                fusion.choice_context())
+
+    def trace_roles() -> tuple[emitted.Role, ...]:
+        target_launch = (functools.partial(merged_mosaic.launch, family=family)
+                         if family is not None else _launch)
+        launch = functools.partial(
+            target_launch, units=units, queries=queries, width=width, block=block, raw_scale=raw_scale,
+            out_dtype=out_dtype, out_heads=out_heads, output_mod=output_mod, output_kinds=output_kinds,
+            normalized=normalized, massless=massless)
+        with generation.as_target(target):
+            (kernel,) = (equation for equation in programs.equations(
+                jax.make_jaxpr(launch)(padded, stacked, *extra_s, *output_specs).jaxpr)
+                if programs.opaque(equation))
+            body = kernel.params["jaxprs"][0] if "jaxprs" in kernel.params else kernel.params["jaxpr"]
+            forms = emission.forms_of(kernel.params.get("compiler_params"))
+            return emission.emitted(body, 1 if same_blocks else 2, "block" if family is not None else None,
+                                    device=range(len(body.invars)), forms=forms).roles
+
+    return _cache.holding(_MERGE_ROLES, role_key, trace_roles, PLANNED_HELD)
+
+
+def _merge_role_work(role: emitted.Role, chunks: int, *, fast: bool) -> cost.Work:
+    """Per-program emitted work of a merge role across `chunks` chunks on the fast or compensated path."""
+    if fast:
+        return role.fixed + sum((emission.repeated(walk, chunks - 1) for walk in role.walks), cost.Work())
+    if len(role.walks) == 3:
+        joining_walk, mean_walk, _ = role.walks
+    elif role.walks:
+        joining_walk, mean_walk = cost.Work(), role.walks[0]
+    else:
+        joining_walk = mean_walk = cost.Work()
+    return role.fixed + emission.repeated(joining_walk, chunks - 1) + emission.repeated(mean_walk, 2 * chunks)
+
+
 def _launch_for_block(units: windows.Units, padded: jax.ShapeDtypeStruct, stacked: jax.ShapeDtypeStruct,
                       queries: int, width: int, block: int, target: targets.GpuTarget,
                       has_initial: bool = False, raw_scale: float | None = None, out_dtype=None,
@@ -370,70 +420,53 @@ def _launch_for_block(units: windows.Units, padded: jax.ShapeDtypeStruct, stacke
     extra_s = ((jax.ShapeDtypeStruct((batch, heads, queries), stacked.dtype),
                 jax.ShapeDtypeStruct((batch, heads, queries), stacked.dtype),
                 jax.ShapeDtypeStruct((batch, heads, queries, width), padded.dtype)) if has_initial else ())
-    target_launch = functools.partial(merged_mosaic.launch, family=family) if family is not None else _launch
-    launch = functools.partial(
-        target_launch, units=units, queries=queries, width=width, block=block, raw_scale=raw_scale,
-        out_dtype=out_dtype, out_heads=out_heads, output_mod=output_mod, output_kinds=output_kinds,
+    block_roles = _merge_block_roles(
+        units, padded, stacked, extra_s, queries=queries, width=width, block=block, channels=channels,
+        blocks=blocks, total_slices=total_slices, target=target, has_initial=has_initial,
+        raw_scale=raw_scale, out_dtype=out_dtype, out_heads=out_heads, family=family,
+        output_mod=output_mod, output_kinds=output_kinds, output_specs=output_specs,
         normalized=normalized, massless=massless)
-    with generation.as_target(target):
-        (kernel,) = (equation for equation in programs.equations(
-            jax.make_jaxpr(launch)(padded, stacked, *extra_s, *output_specs).jaxpr)
-            if programs.opaque(equation))
-    body = kernel.params["jaxprs"][0] if "jaxprs" in kernel.params else kernel.params["jaxpr"]
-    forms = emission.forms_of(kernel.params.get("compiler_params"))
-    # Finished Mosaic merges omit `c_block == 0` stats stores, and when `2 * block <= min(width, read_width)`
-    # both block 0 and block 1 stay fully in-bounds on every load/store, so both roles emit identical work.
-    same_blocks = (family is None or blocks == 1
-                   or (out_dtype is not None and 2 * block <= min(width, read_width)))
-    block_roles = emission.emitted(body, 1 if same_blocks else 2, "block" if family is not None else None,
-                                   device=range(len(body.invars)), forms=forms).roles
-
-    def _role_work(role: emitted.Role) -> cost.Work:
-        if len(role.walks) == 3:
-            joining_walk, mean_walk, _ = role.walks
-        elif role.walks:
-            joining_walk, mean_walk = cost.Work(), role.walks[0]
-        else:
-            joining_walk = mean_walk = cost.Work()
-        return (role.fixed + emission.repeated(joining_walk, chunks - 1)
-                + emission.repeated(mean_walk, 2 * chunks))
-
-    passes = 3 * chunks
+    fast = algebra.fast_merge_eligible(units)
+    pass_count = (2 if chunks > 1 else 1) if fast else 3
+    passes = pass_count * chunks
     padded_item, stacked_item = padded.dtype.itemsize, stacked.dtype.itemsize
     if family is not None:
-        role0 = _role_work(block_roles[0])
-        role1 = role0 if len(block_roles) == 1 else _role_work(block_roles[1])
+        role0 = _merge_role_work(block_roles[0], chunks, fast=fast)
+        role1 = role0 if len(block_roles) == 1 else _merge_role_work(block_roles[1], chunks, fast=fast)
         row_work = role0 + emission.repeated(role1, blocks - 1) if blocks > 1 else role0
         emitted_total = emission.repeated(row_work, rows)
         cols = min(width, read_width)  # Mosaic masks each lane past the logical width.
         stats_writers = (0 if out_dtype is not None else 1 if len(block_roles) == 1
                          or block_roles[0].fixed.device_bytes > block_roles[1].fixed.device_bytes else blocks)
     else:
-        emitted_total = emission.repeated(_role_work(block_roles[0]), launched)
+        emitted_total = emission.repeated(_merge_role_work(block_roles[0], chunks, fast=fast), launched)
         cols = min(channels, read_width)  # Triton's BlockSpec stops at its physical extent.
         stats_writers = 0 if out_dtype is not None else 1
-    pass_bytes = rows * slices * (cols * padded_item + blocks * 2 * stacked_item)
+    padded_pass = rows * slices * cols * padded_item
+    stacked_pass = rows * slices * blocks * 2 * stacked_item
+    pass_bytes = padded_pass + stacked_pass
     initial_bytes = rows * (width * padded_item + blocks * 2 * stacked_item) if has_initial else 0
-    read_bytes = 3 * pass_bytes + initial_bytes
+    read_bytes = ((padded_pass + pass_count * stacked_pass if fast else pass_count * pass_bytes)
+                  + initial_bytes)
     side_bytes = sum(rows * (width if kind is Kind.OUTPUT else blocks) * spec.dtype.itemsize
                      for kind, spec in zip(output_kinds, output_specs, strict=True))
     out_item = padded_item if out_dtype is None else jnp.dtype(out_dtype).itemsize
     written = rows * (width * out_item + stats_writers * 2 * stacked_item)
     total_device_bytes = read_bytes + side_bytes + written
-    # A program's passes each wait on its chunk's loads before the next (`means.merged_state_chunked`'s
-    # joining, placing and summing passes, a chunk a trip): the copies its dependent path waits on, a
-    # part's copy latency each, over a program's reads (its blocks read alike) and none of its stores.
+    # A program's dependent passes each wait on chunk loads before the next (1 pass on single-chunk fast,
+    # 2 passes stats-then-values on multi-chunk fast, or 3 passes on compensated `merged_state_chunked`).
     waited = cost.Chain(whole_copies=float(passes), whole_copy_bytes=read_bytes / launched)
     # A Triton launch's per-slot slope (`_triton_slot_span`), the copies' path's alternative rather than
     # added to its waits.
-    slots = () if family is not None else (cost.Chain(span=_triton_slot_span(block, total_slices)),)
+    slots = (() if family is not None
+             else (cost.Chain(span=_triton_slot_span(block, total_slices, passes=pass_count)),))
     rereads = 0
     if target.l2_rate and target.l2_bytes:
         # Each partial value and stat is cold once; later passes and other channel blocks can reuse it
         # if the touched slices, inputs and outputs fit the part's L2 together. This assumes locality,
         # not guaranteed hits. No measured rate or insufficient capacity: keep all passes at DRAM.
         values = _sector_bytes(padded.shape, (batch, slices, queries, heads, cols), padded_item)
-        stats = _sector_bytes(stacked.shape, (2, batch, heads, slices, queries), stacked_item)
+        stats = _sector_bytes(stacked.shape, (batch, 2, heads, slices, queries), stacked_item)
         other = whole(rows * width * out_item, SECTOR)
         if out_dtype is None:
             other += 2 * whole(rows * stacked_item, SECTOR)
@@ -443,7 +476,7 @@ def _launch_for_block(units: windows.Units, padded: jax.ShapeDtypeStruct, stacke
             # Work.l2_bytes prices repeated payload only, not all L2 sector transfers: the cold fills
             # also pass through L2. Leave side reads, initial-state reads and stores at their old price.
             unique = rows * slices * (cols * padded_item + 2 * stacked_item)
-            rereads = 3 * pass_bytes - unique
+            rereads = max(0, (read_bytes - initial_bytes) - unique)
             total_device_bytes = values + stats + initial_bytes + side_bytes + written
     total = dataclasses.replace(emitted_total, device_bytes=total_device_bytes, l2_bytes=rereads, kernels=1.0,
                                 span=float(passes), chains=(*emitted_total.chains, waited, *slots))
@@ -455,12 +488,12 @@ TRITON_THREADS = emission.TRITON_WARPS * mgpu_utils.WARP_SIZE
 `emission.TRITON_WARPS`)."""
 
 
-def _triton_slot_span(block: int, total_slices: int) -> float:
-    """A Pallas Triton merge's waited span across its three chunked passes: one step per padded chunk slot
-    scaled by values-per-thread relative to 4 (`held / 4` above 4, `(held / 4) ** 0.27` below), reflecting
-    the per-slot serialization of Triton's reduction over `windows.chunk_width(total_slices)` slots."""
+def _triton_slot_span(block: int, total_slices: int, *, passes: int = 3) -> float:
+    """A Pallas Triton merge's waited span across its dependent chunked `passes` (1 on single-chunk fast,
+    2 on multi-chunk fast stats-then-values, 3 on compensated `means.merged_state_chunked`), scaled by
+    values-per-thread relative to 4 (`held / 4` above 4, `(held / 4) ** 0.27` below)."""
     width = windows.chunk_width(total_slices)
-    steps = float(3 * -(-total_slices // width) * width)
+    steps = float(passes * -(-total_slices // width) * width)
     held = block * width / TRITON_THREADS
     return steps * (held / 4 if held >= 4 else (held / 4) ** 0.27)
 
@@ -554,8 +587,9 @@ def _epilogue_programs(output_mod: Callable | None, output_kinds: tuple[Kind, ..
 
 
 _PLANNED: collections.OrderedDict = collections.OrderedDict()
+_MERGE_ROLES: collections.OrderedDict = collections.OrderedDict()
 PLANNED_HELD = 256
-"""The merge blocks `_planned_block` holds, the least recently read dropped first."""
+"""The merge blocks `_planned_block` and emitted role tuples `_launch_for_block` hold, LRU-evicted."""
 
 
 def _channel_block(units: algebra.Forward | windows.Units, padded: jax.ShapeDtypeStruct,
@@ -783,20 +817,30 @@ def _launch(padded, stacked, *extra, units: windows.Units, queries: int, width: 
         else:
             init_state = None
 
+        def _with_initial(start, maximum, total, out=None):
+            if init_state is None:
+                return (maximum, total) if out is None else (out, maximum, total)
+            slice_pos = start + jax.lax.broadcasted_iota(jnp.int32, (chunk, 1), 0)
+            is_init = slice_pos == slices
+            maximum = jnp.where(is_init, init_state.m, maximum)
+            total = jnp.where(is_init, init_state.total, total)
+            return (maximum, total) if out is None else (jnp.where(is_init[..., None], init_state.acc, out),
+                                                         maximum, total)
+
+        def read_stats(start):
+            at = pl.ds(start, chunk)
+            return _with_initial(start, maxima_ref[0, at].reshape(chunk, 1),
+                                 totals_ref[0, at].reshape(chunk, 1))
+
         def read(start):
             at = pl.ds(start, chunk)
-            out = out_ref[at]
-            maximum = maxima_ref[0, at].reshape(chunk, 1)
-            total = totals_ref[0, at].reshape(chunk, 1)
-            if init_state is not None:
-                slice_pos = start + jax.lax.broadcasted_iota(jnp.int32, (chunk, 1), 0)
-                is_init = slice_pos == slices
-                out = jnp.where(is_init[..., None], init_state.acc, out)
-                maximum = jnp.where(is_init, init_state.m, maximum)
-                total = jnp.where(is_init, init_state.total, total)
-            return out, maximum, total
+            return _with_initial(start, maxima_ref[0, at].reshape(chunk, 1),
+                                 totals_ref[0, at].reshape(chunk, 1), out_ref[at])
 
-        state = algebra.finished_merged_chunked(units, *_chunks(total_slices, read))
+        load_chunk, num_chunks = _chunks(total_slices, read)
+        load_stats = _chunks(total_slices, read_stats)[0]
+        state = algebra.finished_merged_chunked(
+            units, load_chunk, num_chunks, load_stats=load_stats, rare=after_walk.rare)
         if massless:
             state = algebra.merged_massless(state)
         if out_dtype is not None:
@@ -822,8 +866,8 @@ def _launch(padded, stacked, *extra, units: windows.Units, queries: int, width: 
 
     rows = (batch, queries, heads)
     in_specs = [pl.BlockSpec((None, tile, None, 1, block), lambda b, q, h, c: (b, 0, q, h, c)),
-                pl.BlockSpec((None, None, 1, tile, None), lambda b, q, h, c: (0, b, h, 0, q)),
-                pl.BlockSpec((None, None, 1, tile, None), lambda b, q, h, c: (1, b, h, 0, q))]
+                pl.BlockSpec((None, None, 1, tile, None), lambda b, q, h, c: (b, 0, h, 0, q)),
+                pl.BlockSpec((None, None, 1, tile, None), lambda b, q, h, c: (b, 1, h, 0, q))]
     if has_initial:
         init_row = pl.BlockSpec((None, 1, None), lambda b, q, h, c: (b, h, q))
         in_specs.extend([init_row, init_row,

@@ -294,15 +294,33 @@ def _certified_native(query, key, value, *, form: str, site: str):
     return int(np.asarray(block_k)), found
 
 
+@functools.cache
+def _certified_interpreted(form: str):
+    """Cached `jax.jit` of interpreted `attention_mosaic.certified` for `form` so repeated draws compile the
+    interpreted forward once per form."""
+    import jax
+    import jax.numpy as jnp
+
+    from dew.nn.kernels import generation
+
+    @jax.jit
+    def run(q, k, v):
+        with generation.assumed("sm90"):
+            tiles, result = attention_mosaic.certified(q, k, v, spans_of(form, q.shape[0]),
+                                                       hooks_of(form), interpret=True)
+            return jnp.asarray(tiles.block_k, jnp.int32), result
+
+    return run
+
+
 def launched(query, key, value, form: str, *, interpret: bool, site: str = "witness") -> dict:
     """The certify launch's own records (`attention_mosaic.certified`) under `form` (`FORMS`), as
     float64, and the key tile it walked (`tile`), each record's tiles that wide."""
     if not interpret:
         block_k, (out, rows, sums) = _certified_native(query, key, value, form=form, site=site)
     else:
-        spans = spans_of(form, query.shape[0])
-        tiles, (out, rows, sums) = certified(query, key, value, spans, hooks_of(form))
-        block_k = tiles.block_k
+        raw_k, (out, rows, sums) = _certified_interpreted(form)(query, key, value)
+        block_k = int(np.asarray(raw_k))
     return {"out": np.asarray(out, np.float64), "m": np.asarray(rows[0], np.float64),
             "l": np.asarray(rows[1], np.float64), "acc": np.asarray(sums, np.float64), "tile": block_k}
 
@@ -450,6 +468,97 @@ def backward_launched(query, key, value, dout, form: str, *, interpret: bool, si
     return {**records, "accurate": np.asarray(accurate), "fused": records["fused"] != 0}
 
 
+def _backward_enclosures(query, key, value, dout, kept, records: dict, *, lane: Lane | None = None,
+                         softcap: float | None = None, sloped: bool = True
+                         ) -> tuple[list[tuple[int, int, int, dict[str, Iv], np.ndarray, np.ndarray]],
+                                    dict[str, list[tuple[np.ndarray, np.ndarray]]]]:
+    """Compute the `(dq, dk, dv)` BF16 enclosures and non-gradient row verdicts (`_fast_rows`) for
+    `backward_witnessed` without reading `records['dq']`, `records['dk']`, or `records['dv']`, so
+    gradient-only fault checks reuse one enclosure pass."""
+    lane = attention_lane() if lane is None else lane
+    lane = dataclasses.replace(lane, block=0)
+    q, k, v, do = (np.asarray(np.asarray(x, np.float32), np.float64) for x in (query, key, value, dout))
+    power, left = template.prescale(np.dtype(query.dtype), q.shape[3], None)
+    grad_scale = power * left
+    accurate = bool(records["accurate"])
+    grad_bounds: list[tuple[int, int, int, dict[str, Iv], np.ndarray, np.ndarray]] = []
+    extra_held: dict[str, list[tuple[np.ndarray, np.ndarray]]] = {}
+    for b in range(q.shape[0]):
+        keeps = np.broadcast_to(kept, (q.shape[0], 1, *kept.shape[2:]))[b, 0]
+        for h in range(q.shape[2]):
+            kv = h * k.shape[2] // q.shape[2]
+            products = dot(point(q[b, :, h]), point(k[b, :, kv].T), lane)
+            exponents, slope, natural = exponents_of(
+                products, records["m"][b, h], lane, natural=accurate, power=power, left=left,
+                softcap=softcap, sloped=sloped)
+            if natural is not None:
+                forward = natural_exp(natural.forward, lane)
+                forward = Iv(np.where(keeps, forward.lo, 0.0), np.where(keeps, forward.hi, 0.0))
+                unnormalized = exp(natural.recomputed, lane)
+                unnormalized = Iv(np.where(keeps, unnormalized.lo, 0.0),
+                                  np.where(keeps, unnormalized.hi, 0.0))
+            else:
+                exponents = Iv(np.where(keeps, exponents.lo, 0.0), np.where(keeps, exponents.hi, 0.0))
+                unnormalized = forward = exp2(exponents, lane)
+
+            def over(denominators: np.ndarray, unnormalized: Iv = unnormalized, keeps=keeps) -> Iv:
+                inverse = nearest(np.where(denominators > 0, 1.0 / np.where(denominators > 0, denominators,
+                                                                            1.0), 0.0), FLOAT32)
+                low, high = inverse, inverse
+                for _ in range(2):
+                    low, high = stepped(low, FLOAT32, -np.inf), stepped(high, FLOAT32, np.inf)
+                found = fp32(mul(unnormalized, Iv(low[:, None], high[:, None])), lane)
+                return Iv(np.where(keeps, found.lo, 0.0), np.where(keeps, found.hi, 0.0))
+
+            total = records["l"][b, h]
+            own = None if bool(records["fused"]) else records["denominator"][b, h]
+            outside = _unbounded_denominators(forward, unnormalized, exponents, keeps, total, own, lane,
+                                              online=not accurate)
+            unbounded = outside["total"] | outside["denominator"]
+            weights = over(total)
+            weighed = over(records["denominator"][b, h])
+            pulled = dot(point(do[b, :, h]), point(v[b, :, kv].T), lane)
+            cotangents = _scored(fp32(mul(weighed, _centred(pulled, records, b, h, lane)), lane), slope,
+                                 grad_scale, keeps, lane)
+            dv = dot(cast(Iv(weighed.lo.T, weighed.hi.T), BFLOAT16), point(do[b, :, h]), lane)
+            if accurate:
+                dk = dot(Iv(cotangents.lo.T, cotangents.hi.T), point(q[b, :, h]), lane, parts=(3, 1))
+                dq = _accurate_dq(pulled, weights, slope, grad_scale, keeps, k[b, :, kv], records, b, h, lane)
+            else:
+                cotangents = cast(cotangents, BFLOAT16)
+                dk = dot(Iv(cotangents.lo.T, cotangents.hi.T), point(q[b, :, h]), lane)
+                dq = _fast_dq(pulled, weights, slope, grad_scale, keeps, k[b, :, kv], records, b, h, lane)
+                for name, inside in _fast_rows(pulled, weights, ~outside["denominator"], keeps, do[b, :, h],
+                                               records["out"][b, :, h], v[b, :, kv], records, b, h,
+                                               lane).items():
+                    extra_held.setdefault(name, []).append((np.ones(inside.shape, bool), inside))
+            weighs = (keeps & unbounded[:, None]).any(0)
+            bounds = {name: cast(found, BFLOAT16) for name, found in (("dq", dq), ("dk", dk), ("dv", dv))}
+            grad_bounds.append((b, h, kv, bounds, unbounded, weighs))
+    return grad_bounds, extra_held
+
+
+def _check_backward_enclosures(
+    enclosures: tuple[list[tuple[int, int, int, dict[str, Iv], np.ndarray, np.ndarray]],
+                      dict[str, list[tuple[np.ndarray, np.ndarray]]]],
+    records: dict,
+) -> dict[str, tuple[np.ndarray, np.ndarray]]:
+    """Judge `records`' gradients against precomputed `_backward_enclosures`."""
+    grad_bounds, extra_held = enclosures
+    held: dict[str, list[tuple[np.ndarray, np.ndarray]]] = {
+        name: list(items) for name, items in extra_held.items()}
+    for name in ("dq", "dk", "dv"):
+        held.setdefault(name, [])
+    for b, h, kv, bounds, unbounded, weighs in grad_bounds:
+        for name in ("dq", "dk", "dv"):
+            stored = records[name][b, :, h if name == "dq" else kv]
+            read = unbounded if name == "dq" else weighs
+            inside = within(stored, bounds[name]) & ~read[:, None]
+            held[name].append((np.ones(stored.shape, bool), inside))
+    return {name: (np.concatenate([rows.ravel() for rows, _ in found]),
+                   np.concatenate([inside.ravel() for _, inside in found])) for name, found in held.items()}
+
+
 def backward_witnessed(query, key, value, dout, kept, records: dict, *, lane: Lane | None = None,
                        softcap: float | None = None, sloped: bool = True
                        ) -> dict[str, tuple[np.ndarray, np.ndarray]]:
@@ -477,84 +586,10 @@ def backward_witnessed(query, key, value, dout, kept, records: dict, *, lane: La
     held to the weights' own sum (`_unbounded_denominators`), a row outside refusing the gradients it
     weighs. For each gradient, the
     entries held and those inside."""
-    lane = attention_lane() if lane is None else lane
-    lane = dataclasses.replace(lane, block=0)
-    q, k, v, do = (np.asarray(np.asarray(x, np.float32), np.float64) for x in (query, key, value, dout))
-    power, left = template.prescale(np.dtype(query.dtype), q.shape[3], None)
-    grad_scale = power * left
-    accurate = bool(records["accurate"])
-    held = {name: [] for name in ("dq", "dk", "dv")}
-    for b in range(q.shape[0]):
-        keeps = np.broadcast_to(kept, (q.shape[0], 1, *kept.shape[2:]))[b, 0]
-        for h in range(q.shape[2]):
-            kv = h * k.shape[2] // q.shape[2]
-            products = dot(point(q[b, :, h]), point(k[b, :, kv].T), lane)
-            exponents, slope, natural = exponents_of(
-                products, records["m"][b, h], lane, natural=accurate, power=power, left=left,
-                softcap=softcap, sloped=sloped)
-            if natural is not None:
-                # The accurate form's weights natural exponentials: the forward's of its differences' exact
-                # products (`natural_exp`), its total's, and the backward's `exp` of their rounded ones
-                # (`attention_gradient.below`, no approximation), every other's.
-                forward = natural_exp(natural.forward, lane)
-                forward = Iv(np.where(keeps, forward.lo, 0.0), np.where(keeps, forward.hi, 0.0))
-                unnormalized = exp(natural.recomputed, lane)
-                unnormalized = Iv(np.where(keeps, unnormalized.lo, 0.0),
-                                  np.where(keeps, unnormalized.hi, 0.0))
-            else:
-                # A weight past one where its logit passes the stored maximum by a rounding: the forward's
-                # fold keeps its product's residual (`exp2(fma(s, c, -m))`, `attention_algebra`), the
-                # backward recomputes `logits - peak` unclamped (`attention_backward_algebra`).
-                exponents = Iv(np.where(keeps, exponents.lo, 0.0), np.where(keeps, exponents.hi, 0.0))
-                unnormalized = forward = exp2(exponents, lane)
-
-            def over(denominators: np.ndarray, unnormalized: Iv = unnormalized, keeps=keeps) -> Iv:
-                # The weights over `denominators`, their reciprocal within two steps (`div.full`'s reach).
-                inverse = nearest(np.where(denominators > 0, 1.0 / np.where(denominators > 0, denominators,
-                                                                            1.0), 0.0), FLOAT32)
-                low, high = inverse, inverse
-                for _ in range(2):
-                    low, high = stepped(low, FLOAT32, -np.inf), stepped(high, FLOAT32, np.inf)
-                found = fp32(mul(unnormalized, Iv(low[:, None], high[:, None])), lane)
-                return Iv(np.where(keeps, found.lo, 0.0), np.where(keeps, found.hi, 0.0))
-
-            # The dQ launch's weights over the forward's denominator; the dK/dV launch's over its launch's own
-            # (`BackwardRows.denominator`: two launches' the dQ pass's `T'`, `attention_gradient.dq_finish`;
-            # a fused launch's the forward's), about the D it took (the refined one, or the fused launch's).
-            # Each held to the weights' own sum (`_unbounded_denominators`): the forward's an online walk's
-            # where the form is fast, two launches' `T'` the sum of the weights its dQ launch recomputes.
-            total = records["l"][b, h]
-            own = None if bool(records["fused"]) else records["denominator"][b, h]
-            outside = _unbounded_denominators(forward, unnormalized, exponents, keeps, total, own, lane,
-                                              online=not accurate)
-            unbounded = outside["total"] | outside["denominator"]
-            weights = over(total)
-            weighed = over(records["denominator"][b, h])
-            pulled = dot(point(do[b, :, h]), point(v[b, :, kv].T), lane)
-            cotangents = _scored(fp32(mul(weighed, _centred(pulled, records, b, h, lane)), lane), slope,
-                                 grad_scale, keeps, lane)
-            dv = dot(cast(Iv(weighed.lo.T, weighed.hi.T), BFLOAT16), point(do[b, :, h]), lane)
-            if accurate:
-                # The accurate form's cotangents fp32, as three bf16 parts summing to each exactly
-                # (`attention_algebra.formed_parts`, `product.bf16_parts`), each part's product exact.
-                dk = dot(Iv(cotangents.lo.T, cotangents.hi.T), point(q[b, :, h]), lane, parts=(3, 1))
-                dq = _accurate_dq(pulled, weights, slope, grad_scale, keeps, k[b, :, kv], records, b, h, lane)
-            else:
-                cotangents = cast(cotangents, BFLOAT16)
-                dk = dot(Iv(cotangents.lo.T, cotangents.hi.T), point(q[b, :, h]), lane)
-                dq = _fast_dq(pulled, weights, slope, grad_scale, keeps, k[b, :, kv], records, b, h, lane)
-                for name, inside in _fast_rows(pulled, weights, ~outside["denominator"], keeps, do[b, :, h],
-                                               records["out"][b, :, h], v[b, :, kv], records, b, h,
-                                               lane).items():
-                    held.setdefault(name, []).append((np.ones(inside.shape, bool), inside))
-            weighs = (keeps & unbounded[:, None]).any(0)
-            for name, found in (("dq", dq), ("dk", dk), ("dv", dv)):
-                stored = records[name][b, :, h if name == "dq" else kv]
-                read = unbounded if name == "dq" else weighs
-                inside = within(stored, cast(found, BFLOAT16)) & ~read[:, None]
-                held[name].append((np.ones(stored.shape, bool), inside))
-    return {name: (np.concatenate([rows.ravel() for rows, _ in found]),
-                   np.concatenate([inside.ravel() for _, inside in found])) for name, found in held.items()}
+    return _check_backward_enclosures(
+        _backward_enclosures(query, key, value, dout, kept, records, lane=lane, softcap=softcap,
+                             sloped=sloped),
+        records)
 
 
 class Natural(NamedTuple):
@@ -978,15 +1013,29 @@ def assert_backward_faults_refused(*, interpret: bool, lane: Lane | None = None,
     if not interpret and tier_wire.preparing():
         return
     mask = mask_of("causal")
+    cached: dict[str, tuple] = {}
+
+    def enclosures_of(name: str) -> tuple:
+        if name not in cached:
+            cached[name] = _backward_enclosures(q, k, v, do, mask, runs[name], lane=lane)
+        return cached[name]
+
     for fault in faults:
         names, check = BACKWARD_FAULTS[fault]
-        check(q, k, v, do, mask, *(runs[name] for name in names), lane=lane)
+        if check is _bent_refused:
+            _bent_refused(q, k, v, do, mask, runs[names[0]], lane=lane, enclosures=enclosures_of(names[0]))
+        elif check is _parts_refused:
+            _parts_refused(q, k, v, do, mask, runs[names[0]], runs[names[1]], lane=lane,
+                           enclosures=enclosures_of(names[1]))
+        else:
+            check(q, k, v, do, mask, *(runs[name] for name in names), lane=lane)
 
 
-def _bent_refused(q, k, v, do, mask, records: dict, *, lane) -> None:
+def _bent_refused(q, k, v, do, mask, records: dict, *, lane, enclosures=None) -> None:
     """A run's dK at twice its scale, dQ and dV a sixty-fourth off, each refused at its gradient."""
+    enc = _backward_enclosures(q, k, v, do, mask, records, lane=lane) if enclosures is None else enclosures
     for name, bent in (("dk", 2.0), ("dq", 1.0 + 2.0 ** -6), ("dv", 1.0 - 2.0 ** -6)):
-        held = backward_witnessed(q, k, v, do, mask, dict(records, **{name: records[name] * bent}), lane=lane)
+        held = _check_backward_enclosures(enc, dict(records, **{name: records[name] * bent}))
         assert refused(held, name), name
 
 
@@ -1013,15 +1062,16 @@ def _cap_refused(q, k, v, do, mask, capped: dict, *, lane) -> None:
         assert [bool(refused(held, name)) for name in ("dq", "dk", "dv")] == [not sloped, not sloped, False]
 
 
-def _parts_refused(q, k, v, do, mask, causal: dict, accurate: dict, *, lane) -> None:
+def _parts_refused(q, k, v, do, mask, causal: dict, accurate: dict, *, lane, enclosures=None) -> None:
     """The accurate dK of the exact cotangents whole held, cast to one bf16 part first refused; the fast
     form's dQ and dK held as the accurate form's refused."""
+    enc = _backward_enclosures(q, k, v, do, mask, accurate, lane=lane) if enclosures is None else enclosures
     scores = _exact_scores(q, k, v, do, mask)
     one_part = nearest(nearest(scores, FLOAT32), BFLOAT16)
     for cotangents, wrong in ((scores, False), (one_part, True)):
         exact = dict(accurate, dk=_exact_dk(q, k, cotangents))
-        assert bool(refused(backward_witnessed(q, k, v, do, mask, exact, lane=lane), "dk")) == wrong
-    held = backward_witnessed(q, k, v, do, mask, dict(accurate, dq=causal["dq"], dk=causal["dk"]), lane=lane)
+        assert bool(refused(_check_backward_enclosures(enc, exact), "dk")) == wrong
+    held = _check_backward_enclosures(enc, dict(accurate, dq=causal["dq"], dk=causal["dk"]))
     assert refused(held, "dq") and refused(held, "dk")
 
 

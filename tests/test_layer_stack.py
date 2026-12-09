@@ -26,6 +26,7 @@ from reference_error import (
     GateFailure,
     as_given,
     assert_as_exact,
+    dew_path,
     seeds_for,
     widened,
     without_ynn,
@@ -322,8 +323,8 @@ def scans_as_the_loop(shape: str) -> None:
     scanned, plain, truth = case.arms()
     conditioning = SCAN_CONDITIONING.get(shape)
     if conditioning is None:
-        assert_as_exact(scanned, plain, case.draw, f"{shape} scanned stack", seeds=SCAN_SEEDS[shape],
-                        truth_fn=truth)
+        assert_as_exact(scanned, dew_path(plain), case.draw, f"{shape} scanned stack",
+                        seeds=SCAN_SEEDS[shape], truth_fn=truth)
         return
     held = [_held(arm) for arm in (scanned, plain, truth)]
     for site in case.sites():
@@ -431,7 +432,8 @@ def test_a_scanned_moe_stack_sows_and_balances_like_the_plain_loop():
             return unrolled(truth)(text)[:2]
 
     draw = token_rows_draw(BATCH, 12, 0xD5)
-    assert_as_exact(scored(sown(scanned, variables)), scored(unrolled(sown(plain, variables))), draw,
+    assert_as_exact(scored(sown(scanned, variables)), dew_path(scored(unrolled(sown(plain, variables)))),
+                    draw,
                     "a scanned MoE stack's loss and metrics", seeds=MOE_SOWN_SEEDS, truth_fn=truth_scored)
     (text,) = draw(0)
     moe, scanned_moe = unrolled(sown(plain, variables))(text)[2], sown(scanned, variables)(text)[2]
@@ -511,7 +513,7 @@ def test_a_one_stage_state_holds_a_scanned_stack_as_its_scan_reads_it():
 
     # Two programs, the stage form read in place and the per-layer store restacked: on par (check 1).
     wide = model.clone(dtype=jnp.float64)
-    assert_as_exact(read(model, staged, stage=True), read(model, params, stage=False), draw,
+    assert_as_exact(read(model, staged, stage=True), dew_path(read(model, params, stage=False)), draw,
                     "a one-stage state's stack", seeds=ONE_STAGE_SEEDS,
                     truth_fn=read(wide, float64_held(params), stage=False))
     staged_temporaries, layered_temporaries = (
@@ -585,7 +587,7 @@ def test_a_banked_decode_keeps_its_cache_banked_and_reads_its_layers_as_the_per_
         cache = jax.jit(functools.partial(wide.init, decode=True))(jax.random.key(0), first)["cache"]
         truth = floating(decoded(wide, float64_held(variables), float64_held(cache)))
 
-    assert_as_exact(floating(bank), floating(layers), drawn_ids(0x4550, 10), "banked decode",
+    assert_as_exact(floating(bank), dew_path(floating(layers)), drawn_ids(0x4550, 10), "banked decode",
                     seeds=BANKED_DECODE_SEEDS, truth_fn=truth)
 
 
@@ -691,7 +693,7 @@ def test_a_pipeline_trains_an_exchange_dispatch():
     variables = nn.unbox(model.init(jax.random.key(0), jnp.ones((1, SEQ_LEN), jnp.int32)))
     objective = LMObjective(model, SEQ_LEN)
     assert_as_exact(stepped(objective, variables, MeshSpec(expert=2, stage=2), microbatches=4),
-                    stepped(objective, variables, MeshSpec(expert=2, fsdp=2)),
+                    dew_path(stepped(objective, variables, MeshSpec(expert=2, fsdp=2))),
                     token_rows_draw(PIPELINED_ROWS, SEQ_LEN + 1, 0xE7C), "an exchange dispatch piped",
                     seeds=PIPELINE_SEEDS["exchange"],
                     truth_fn=stepped_twin(model, variables, SEQ_LEN, spec=MeshSpec(expert=2, fsdp=2)))
@@ -706,7 +708,7 @@ def test_a_scanned_pipeline_has_the_loss_and_gradient_of_the_plain_loop():
     variables = nn.unbox(model.init(jax.random.key(0), jnp.ones((1, SEQ_LEN), jnp.int32)))
     objective = LMObjective(model, SEQ_LEN)
     assert_as_exact(stepped(objective, variables, MeshSpec(fsdp=2, stage=2), microbatches=2),
-                    unrolled(stepped(objective, variables, MeshSpec(fsdp=4))),
+                    dew_path(unrolled(stepped(objective, variables, MeshSpec(fsdp=4)))),
                     token_rows_draw(BATCH, SEQ_LEN + 1, 0x5CA), "a scanned pipeline",
                     seeds=PIPELINE_SEEDS["scanned"],
                     truth_fn=stepped_twin(model, variables, SEQ_LEN, unroll=True))
@@ -723,7 +725,7 @@ def test_a_pipeline_under_a_bf16_policy_trains_the_loss_of_the_plain_loop():
     objective = LMObjective(model, SEQ_LEN)
     piped = stepped(objective, variables, MeshSpec(fsdp=2, stage=2), microbatches=4)
     draw = token_rows_draw(PIPELINED_ROWS, SEQ_LEN + 1, 0xBF1)
-    assert_as_exact(piped, unrolled(stepped(objective, variables, MeshSpec(fsdp=4))), draw,
+    assert_as_exact(piped, dew_path(unrolled(stepped(objective, variables, MeshSpec(fsdp=4)))), draw,
                     "a pipeline under a bf16 policy", seeds=PIPELINE_SEEDS["bf16"],
                     truth_fn=stepped_twin(model, variables, SEQ_LEN, unroll=True))
     assert all(np.isfinite(leaf).all() for leaf in jax.tree.leaves(piped(*draw(0))[1]))
@@ -747,7 +749,7 @@ def test_a_pipeline_whose_rows_no_axis_splits_computes_the_whole_stacks_step(spe
     variables = nn.unbox(model.init(jax.random.key(0), jnp.ones((1, 16), jnp.int32)))
     objective, four = LMObjective(model, 16), jax.devices()[:4]
     assert_as_exact(stepped(objective, variables, spec, microbatches=4, devices=four),
-                    stepped(objective, variables, MeshSpec(), devices=four),
+                    dew_path(stepped(objective, variables, MeshSpec(), devices=four)),
                     token_rows_draw(BATCH, 17, 0x57A), f"a pipeline over {cell}", seeds=PIPELINE_SEEDS[cell],
                     truth_fn=stepped_twin(model, variables, 16))
 
@@ -779,7 +781,7 @@ def test_a_pipeline_of_delta_nets_split_over_the_sequence_leaves_the_stage_axis_
     four, objective = jax.devices()[:4], LMObjective(model, 16)
     draw = token_rows_draw(BATCH, 17, 0x5EA)
     piped = stepped(objective, variables, MeshSpec(stage=2, sequence=2), microbatches=4, devices=four)
-    plain = stepped(objective, variables, MeshSpec(), devices=four)
+    plain = dew_path(stepped(objective, variables, MeshSpec(), devices=four))
     truth = stepped_twin(model, variables, 16)
     label = "delta nets piped over the sequence"
     with nn.logical_axis_rules((("activation_heads", "stage"), *DEFAULT_RULES)):
@@ -815,7 +817,8 @@ def test_a_scanned_glm5_next_computes_its_unrolled_forward():
         return (np.random.default_rng([0x615, seed]).integers(1, 32, (2, 12)).astype(np.int32),)
 
     scanned, plain = jax.jit(model.apply), unrolled(jax.jit(model.apply))
-    assert_as_exact(lambda tokens: scanned(variables, tokens), lambda tokens: plain(variables, tokens), draw,
+    assert_as_exact(lambda tokens: scanned(variables, tokens),
+                    dew_path(lambda tokens: plain(variables, tokens)), draw,
                     "GLM-5-Next's scanned forward", seeds=GLM5_SCAN_SEEDS, truth_fn=truth)
 
 
@@ -890,9 +893,7 @@ def test_a_scanned_stack_in_host_memory_reads_and_writes_its_callers_state_as_a_
         """The fixed tokens at seed 0, else tokens drawn uniformly from the vocabulary."""
         if seed == 0:
             return (tokens,)
-        # A JAX array: a draw holding NumPy runs each arm once first (`arm_forms._refuse_numpy_arms`).
-        drawn = np.random.default_rng(seed).integers(0, model.vocab_size, tokens.shape)
-        return (jnp.asarray(drawn, jnp.int32),)
+        return (np.random.default_rng(seed).integers(0, model.vocab_size, tokens.shape).astype(np.int32),)
 
     def run(model, tree, tokens):
         calls = []
@@ -941,7 +942,8 @@ def test_a_scanned_stack_in_host_memory_reads_and_writes_its_callers_state_as_a_
     def truth_fn(tokens):
         return floating(layered(wide_run(wide_variables, tokens)))
 
-    assert_as_exact(dew_fn, reference_fn, draw, "host-resident scanned stack", seeds=HOST_STACK_SEEDS,
+    assert_as_exact(dew_fn, dew_path(reference_fn), draw, "host-resident scanned stack",
+                    seeds=HOST_STACK_SEEDS,
                     truth_fn=truth_fn)
 
 

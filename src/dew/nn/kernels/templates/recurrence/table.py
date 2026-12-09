@@ -25,10 +25,11 @@ decay: scaling by `1 / 4` before rotating keeps the rotated sum and any entry wr
 unturned calls."""
 
 
-def turn_load_scale(loads_ref, chunk):
-    """The power-of-two load scale (`TURN_LOAD_SCALE` or `1.0`) for `chunk` when `loads_ref` is given, else
-    None."""
-    return None if loads_ref is None else jnp.where(loads_ref[chunk] >= 0, TURN_LOAD_SCALE, 1.0)
+def turn_load_scale(family, loads_ref, chunk):
+    """The power-of-two load scale (`TURN_LOAD_SCALE` or `1.0`) for `chunk` when `loads_ref` is given, its
+    entry read through `family` (`Issuer.entry_of`), else None."""
+    return None if loads_ref is None else jnp.where(family.entry_of(loads_ref, chunk) >= 0, TURN_LOAD_SCALE,
+                                                    1.0)
 
 
 @jax.tree_util.register_dataclass

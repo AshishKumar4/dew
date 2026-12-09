@@ -33,10 +33,11 @@ import threading
 import types
 from collections.abc import Callable, Collection, Mapping, Sequence
 from pathlib import Path
+from typing import overload
 
 from dew import _environment
 from dew._cache import VERSION_FILE, keep, kept_beside, read_kept
-from dew._imports import Walk
+from dew._imports import SeededModule, Walk
 from dew._records import JSON
 from dew._sources import function_reads, own_source
 
@@ -408,6 +409,9 @@ def _listed() -> list[str]:
     return files
 
 
+_VERSION_RELATIVE = f"dew/{VERSION_FILE}"
+
+
 class _Tree(Mapping[str, str]):
     """Dew's modules by name, each looked up as it is asked for, its file's path under `SOURCE`: no directory
     is listed, so a closure's walk reads, and its run is keyed by, the files of its closure alone. Each name's
@@ -416,10 +420,26 @@ class _Tree(Mapping[str, str]):
     def __init__(self) -> None:
         self.looked: dict[str, str | None] = {}
 
-    def __getitem__(self, module: str) -> str:
+    def _lookup(self, module: str) -> str | None:
         if module not in self.looked:
             self.looked[module] = _located(module)
-        found = self.looked[module]
+        return self.looked[module]
+
+    @overload
+    def get(self, key: str, /) -> str | None: ...
+
+    @overload
+    def get(self, key: str, /, default: str) -> str: ...
+
+    @overload
+    def get[T](self, key: str, /, default: T) -> str | T: ...
+
+    def get[T](self, key: str, default: T | None = None) -> str | T | None:
+        found = self._lookup(key)
+        return default if found is None else found
+
+    def __getitem__(self, module: str) -> str:
+        found = self._lookup(module)
         if found is None:
             raise KeyError(module)
         return found
@@ -437,19 +457,27 @@ def _located(module: str) -> str | None:
     """Dew's `module`'s file under `SOURCE`, by its name, or None: a package's `__init__.py` where a module
     file of its name is beside it, as the import system finds it; the release's version (`VERSION_FILE`),
     which no code of Dew's computes from, none, so a release that moves it alone keeps every record."""
+    if module.partition(".")[0] not in PACKAGES:
+        return None
     parts = module.split(".")
     # Any name importlib takes (`dew.extra-name` among them), none that would leave the package's directory.
-    if parts[0] not in PACKAGES or any(not part or part in (".", "..") or "/" in part or "\\" in part
-                                       for part in parts):
-        return None
-    for relative in (Path(*parts, "__init__.py"), Path(*parts).with_suffix(".py")):
-        if relative != Path("dew", VERSION_FILE) and (SOURCE / relative).is_file():
-            return relative.as_posix()
+    for part in parts:
+        if not part or part in (".", "..") or "/" in part or "\\" in part:
+            return None
+    root = os.fspath(SOURCE)
+    joined = "/".join(parts)
+    init = f"{joined}/__init__.py"
+    if os.path.isfile(f"{root}/{init}"):
+        return init
+    py = f"{joined}.py"
+    if py != _VERSION_RELATIVE and os.path.isfile(f"{root}/{py}"):
+        return py
     return None
 
 
 _trees: list[_Tree] = []
 _walks: list[Walk] = []
+_cross_seeds: dict[tuple[Path, str], dict[str, JSON] | None] = {}
 _making = threading.Lock()
 
 
@@ -473,33 +501,60 @@ def _kept_closure(roots: tuple[str, ...]) -> tuple[frozenset[str], tuple[str, ..
     shared mount's trim removes them), nor replaced (`keep`'s `once`), nor touched by a read. A start reads
     its roots' records the most recently published first (their modification time, which publication sets
     and nothing changes after), the first its tree holds (`_sound`) serving it, walking nothing. Where none
-    holds, or nothing is kept (a bucket's cache, a read-only home: `dew._cache.keep`), the walk's closure
-    serves the process."""
+    holds (an edited module or another root in the same cache directory), unchanged modules in the closure
+    are lazily reused from the most recent kept record's per-module `entries` (`_seed_from`) and only edited
+    or unseen modules are parsed. Where nothing is kept (a bucket's cache, a read-only home:
+    `dew._cache.keep`), the walk's closure serves the process."""
     directory = kept_beside("dew-code", variable="DEW_CODE_DIR")
     if directory is None:
         return closure(*roots)
     shared = bool(_environment.read("DEW_CODE_DIR"))
-    named = "{}.{}-{}".format(*sys.version_info[:2],
-                              hashlib.sha256(json.dumps([roots, _policy()]).encode()).hexdigest()[:16])
-    for kept in _kept(directory, named) if shared else [directory / named]:
+    prefix = f"{sys.version_info[0]}.{sys.version_info[1]}-{_policy()[:16]}"
+    named = f"{prefix}-{hashlib.sha256(json.dumps(roots).encode()).hexdigest()[:16]}"
+    candidates = _kept(directory, named) if shared else [directory / named]
+    seed: dict[str, JSON] | None = None
+    for kept in candidates:
         found = read_kept(kept)
-        if isinstance(found, dict) and _sound(found, roots):
-            held, at = found["modules"], found["sites"]
-            assert isinstance(held, list) and isinstance(at, list)
-            return frozenset(map(str, held)), tuple(map(str, at))
-    modules, sites = closure(*roots)
-    record: dict[str, JSON] = {"roots": [*roots], "modules": [*sorted(modules)], "sites": [*sites],
-                               "digests": {module: _contents(module) for module in sorted(modules)},
+        if isinstance(found, dict):
+            if _sound(found, roots):
+                held, at = found["modules"], found["sites"]
+                assert isinstance(held, list) and isinstance(at, list)
+                return frozenset(map(str, held)), tuple(map(str, at))
+            if seed is None and isinstance(found.get("entries"), dict):
+                seed = found
+    if seed is None:
+        seed = _seed_record(directory, prefix, set(candidates))
+    if seed is not None:
+        with _walk().seeding(_seed_from(seed)):
+            modules, sites = closure(*roots)
+    else:
+        modules, sites = closure(*roots)
+    walk = _walk()
+    sorted_modules = sorted(modules)
+    entries: dict[str, JSON] = {module: [[*part] for part in walk.module_entry(module)]
+                                for module in sorted_modules}
+    record: dict[str, JSON] = {"roots": [*roots], "policy": _policy(),
+                               "modules": [*sorted_modules], "sites": [*sites],
+                               "digests": {module: _contents(module) for module in sorted_modules},
                                "looked": {name: _snapshot().get(name)
-                                          for name in sorted(_walk().footprint(modules))}}
+                                          for name in sorted(walk.footprint(sorted_modules))},
+                               "entries": entries}
     own = hashlib.sha256(json.dumps([record["digests"], record["looked"]], sort_keys=True).encode())
     keep(directory / (f"{named}-{own.hexdigest()[:16]}" if shared else named), record,
          f"the closure of {', '.join(roots)}", once=shared)
+    with _making:
+        cached = _cross_seeds.get((directory, prefix))
+        cached_entries = None if cached is None else cached.get("entries")
+        if not isinstance(cached_entries, dict) or len(entries) >= len(cached_entries):
+            _cross_seeds[(directory, prefix)] = record
     return modules, sites
 
 
 def _kept(directory: Path, named: str) -> list[Path]:
     """The records of the roots `named` kept in `directory`, the most recently published first."""
+    if not directory.is_dir():
+        return []
+
     def recency(path: Path) -> float:
         try:
             return path.stat().st_mtime
@@ -509,13 +564,92 @@ def _kept(directory: Path, named: str) -> list[Path]:
     return sorted(directory.glob(f"{named}-*"), key=recency, reverse=True)
 
 
+def _seed_record(directory: Path, prefix: str, tried: set[Path]) -> dict[str, JSON] | None:
+    """The largest kept record in `directory` sharing `prefix` (same Python minor and `_policy`), selected
+    once per `(directory, prefix)` in this process so multiple new roots do not rescan the directory."""
+    cache_key = (directory, prefix)
+    with _making:
+        if cache_key in _cross_seeds:
+            return _cross_seeds[cache_key]
+    if not directory.is_dir():
+        return None
+    best_path: Path | None = None
+    best_key = (-1, -1.0)
+    for path in directory.glob(f"{prefix}-*"):
+        if path in tried:
+            continue
+        try:
+            stat = path.stat()
+        except OSError:
+            continue
+        key = (stat.st_size, stat.st_mtime)
+        if key > best_key:
+            best_key = key
+            best_path = path
+    found = None if best_path is None else read_kept(best_path)
+    selected = found if isinstance(found, dict) and isinstance(found.get("entries"), dict) else None
+    with _making:
+        _cross_seeds.setdefault(cache_key, selected)
+    return selected
+
+
+def _seed_from(record: dict[str, JSON]) -> Callable[[str], SeededModule | None]:
+    """A lazy per-module validator over `record`'s `entries`: called only for modules the active closure
+    reaches, verifying `module`'s path, contents, looked-up names, and queried lazy-package tables (in
+    first-read order, so no file is opened that a fresh walk of `module` would not open)."""
+    digests = record.get("digests")
+    looked_map = record.get("looked")
+    entries = record.get("entries")
+    if (record.get("policy") != _policy() or not isinstance(digests, dict)
+            or not isinstance(looked_map, dict) or not isinstance(entries, dict)):
+        return lambda module: None
+    tree = _snapshot()
+
+    def lookup(module: str) -> SeededModule | None:
+        expected = digests.get(module)
+        entry = entries.get(module)
+        if not isinstance(expected, str) or not isinstance(entry, list) or len(entry) != 4:
+            return None
+        parts: list[list[str]] = []
+        for raw in entry:
+            if not isinstance(raw, list):
+                return None
+            strings = [each for each in raw if isinstance(each, str)]
+            if len(strings) != len(raw):
+                return None
+            parts.append(strings)
+        imported, sites, looked_names, tables_used = parts
+        if module not in looked_map or tree.get(module) is None or tree.get(module) != looked_map[module]:
+            return None
+        if _contents(module) != expected:
+            return None
+        for name in looked_names:
+            if name not in looked_map:
+                return None
+            where = looked_map[name]
+            if where is not None and not isinstance(where, str):
+                return None
+            if tree.get(name) != where:
+                return None
+        for package in tables_used:
+            package_digest = digests.get(package)
+            if not isinstance(package_digest, str) or tree.get(package) is None:
+                return None
+            if _contents(package) != package_digest:
+                return None
+        return frozenset(imported), tuple(sites), frozenset(looked_names), tuple(tables_used)
+
+    return lookup
+
+
 @functools.cache
 def _policy() -> str:
-    """The digest of how a closure is walked: the walker's code (`dew._imports`) and the sites it follows by
-    their tables (`SELECTED`), which a kept closure's name holds, so a change to either walks every closure
-    again, though no closure imports the walker."""
+    """The digest of how a closure is walked: the walker's code (`dew._imports`), the packages it follows
+    (`PACKAGES`), and the sites it follows by their tables (`SELECTED`), which a kept closure's name and
+    record hold, so a change to any of them walks every closure again, though no closure imports the
+    walker."""
     walker = _read("dew/_imports.py")
-    return hashlib.sha256(walker + json.dumps(SELECTED, sort_keys=True).encode()).hexdigest()
+    return hashlib.sha256(walker + json.dumps([PACKAGES, SELECTED], sort_keys=True).encode()).hexdigest()
 
 
 def _sound(found: dict[str, JSON], roots: tuple[str, ...]) -> bool:
@@ -553,7 +687,7 @@ def _walk() -> Walk:
     tree = _snapshot()
     with _making:
         if not _walks:
-            _walks.append(Walk(tree, _source, SELECTED))
+            _walks.append(Walk(tree, _source, SELECTED, packages=PACKAGES))
         return _walks[0]
 
 

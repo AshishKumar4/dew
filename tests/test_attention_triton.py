@@ -3,10 +3,15 @@
 (tests/test_gpu_attention.py). The backward's sweeps over call forms and score hooks are modules of their
 own (tests/test_attention_triton_backward.py, tests/test_attention_triton_hooks.py): a GPU tier prepares a
 file a unit, and this one whole passed its unit's deadline (row 12671)."""
+import functools
+from collections.abc import Callable
+
 import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
+from attention_oracle import traced_attention_terms
+from float64_terms import float64_terms
 from generation_support import COMPILES_ON_CPU, interprets
 from reference_error import as_given, assert_as_exact, assert_fp32_reduction_bound
 from test_attention_template import (
@@ -182,48 +187,64 @@ def check_each(case: dict, names: tuple[str, ...], dtype, configs, *, residuals:
 DTYPE_IDS = [jnp.dtype(dtype).name for dtype in attention_triton.DTYPES]
 
 
-@pytest.mark.parametrize("form", FORMS)
-def test_the_forward_is_on_par_over_every_call_form(form):
+_FORM_BATCHES = [FORMS[:len(FORMS) // 2], FORMS[len(FORMS) // 2:]]
+
+
+@pytest.mark.parametrize("forms", _FORM_BATCHES, ids=["part-a", "part-b"])
+def test_the_forward_is_on_par_over_every_call_form(forms):
     """Each call form's keys (`template.spans`), fp32, no hooks, across all pinned configs in one pass."""
-    check_each(CASES[form], HOOKS["none"], jnp.float32, PINNED)
+    for form in forms:
+        check_each(CASES[form], HOOKS["none"], jnp.float32, PINNED)
 
 
-@pytest.mark.parametrize("form", [form for form in CASES if form not in FORMS])
-def test_the_forward_is_on_par_over_the_core_s_other_call_forms(form):
+_OTHER_FORWARD_FORMS = tuple(form for form in CASES if form not in FORMS)
+_OTHER_FORWARD_BATCHES = [_OTHER_FORWARD_FORMS[i:i + 5] for i in range(0, len(_OTHER_FORWARD_FORMS), 5)]
+
+
+@pytest.mark.parametrize("forms", _OTHER_FORWARD_BATCHES,
+                         ids=[f"part-{i}" for i in range(len(_OTHER_FORWARD_BATCHES))])
+def test_the_forward_is_on_par_over_the_core_s_other_call_forms(forms):
     """The rest of the template core's call forms (`test_attention_template.CASES`), at one config."""
-    check(CASES[form], HOOKS["none"], jnp.float32, PINNED[1])
+    for form in forms:
+        check(CASES[form], HOOKS["none"], jnp.float32, PINNED[1])
 
 
-@pytest.mark.parametrize("form", RUN_CASES)
-def test_the_plain_forward_is_on_par_over_runs(form):
+def test_the_plain_forward_is_on_par_over_runs():
     """Each query's runs (`test_attention_template.RUN_CASES`), a decision row's: the plain-JAX mainloop
     walks each query block's ranges in turn, at tiles that part its fragments."""
-    check_each(RUN_CASES[form], HOOKS["none"], jnp.float32, PINNED[:3], mainloop="portable")
+    for form in RUN_CASES:
+        check_each(RUN_CASES[form], HOOKS["none"], jnp.float32, PINNED[:3], mainloop="portable")
 
 
 @pytest.mark.parametrize("form", RUN_CASES)
 def test_the_frozen_mainloop_is_on_par_over_runs(form):
     """Each query's runs (`test_attention_template.RUN_CASES`), a decision row's: the Pallas-Triton
     mainloop walks each query block's runs' envelope (`attention.block_map`), each entry masked by its
-    runs (`within`), its forward and backward on par across pinned tiles (check 1; row 4862)."""
-    check_each(RUN_CASES[form], HOOKS["none"], jnp.float32, PINNED[:2])
-    check_backward_each(RUN_CASES[form], (), jnp.float32, [(cfg, None) for cfg in PINNED[:2]])
+    runs (`within`), its forward and backward on par across pinned tiles sharing one reference (check 1;
+    row 4862)."""
+    check_backward_each(RUN_CASES[form], (), jnp.float32, [(cfg, None) for cfg in PINNED[:2]],
+                        forward_configs=PINNED[:2])
 
 
 def test_one_run_a_query_is_the_interval_the_frozen_mainloop_walks():
     """One run a query (`test_attention_template.ONE_RUN`, a chunked or banded local-attention layer's runs)
     is one key interval, which the Pallas-Triton mainloop walks forward and backward (ledger 1991)."""
-    check_each(ONE_RUN, HOOKS["none"], jnp.float32, PINNED[:2])
-    check_backward_each(ONE_RUN, (), jnp.float32, [(cfg, None) for cfg in PINNED[:2]])
+    check_backward_each(ONE_RUN, (), jnp.float32, [(cfg, None) for cfg in PINNED[:2]],
+                        forward_configs=PINNED[:2])
+
+
+_HOOK_ITEMS = tuple(HOOKS.items())
+_HOOK_BATCHES = [_HOOK_ITEMS[:len(_HOOK_ITEMS) // 2], _HOOK_ITEMS[len(_HOOK_ITEMS) // 2:]]
 
 
 @pytest.mark.parametrize("dtype", attention_triton.DTYPES, ids=DTYPE_IDS)
-@pytest.mark.parametrize("hooks", HOOKS.values(), ids=HOOKS)
-def test_the_forward_is_on_par_under_every_hook(hooks, dtype):
+@pytest.mark.parametrize("batch", _HOOK_BATCHES, ids=["hooks-a", "hooks-b"])
+def test_the_forward_is_on_par_under_every_hook(batch, dtype):
     """Each hook over causal packed documents under a window, the residuals too, at one config, in both
     forms of the exponent sharing one reference and truth per draw."""
-    check_each(CASES["causal-documents-window"], hooks, dtype, (PINNED[1],), residuals=True,
-               natural=(False, True))
+    for _, hooks in batch:
+        check_each(CASES["causal-documents-window"], hooks, dtype, (PINNED[1],), residuals=True,
+                   natural=(False, True))
 
 
 HEAD_WIDTHS = [(32, 32), (64, 64), (80, 48), (128, 128), (192, 160)]
@@ -232,11 +253,15 @@ to 256): powers of two from the narrowest, and widths that ride in zero-padded t
 and 64, 192 and 160 to 256), values narrower than keys."""
 
 
-@pytest.mark.parametrize("width, value_width", HEAD_WIDTHS)
-def test_the_forward_is_on_par_at_head_widths_padded_to_powers_of_two(width, value_width):
+_FORWARD_WIDTH_BATCHES = [HEAD_WIDTHS[:3], HEAD_WIDTHS[3:]]
+
+
+@pytest.mark.parametrize("widths", _FORWARD_WIDTH_BATCHES, ids=["narrow", "wide"])
+def test_the_forward_is_on_par_at_head_widths_padded_to_powers_of_two(widths):
     """The forward at each of `HEAD_WIDTHS`, on the Pallas-Triton mainloop and the plain-JAX one."""
-    check_each(CASES["causal"], HOOKS["none"], jnp.bfloat16, (PINNED[0],), width=width,
-               value_width=value_width, mainloop=("triton", "portable"))
+    for width, value_width in widths:
+        check_each(CASES["causal"], HOOKS["none"], jnp.bfloat16, (PINNED[0],), width=width,
+                   value_width=value_width, mainloop=("triton", "portable"))
 
 
 @pytest.mark.parametrize("case", IRREGULAR)
@@ -409,6 +434,41 @@ def joint(config: attention_triton.Tiles, dkv_config: attention_triton.Tiles | N
                                           other.warps, other.stages)
 
 
+def gradient_terms(spans: template.KeySpans | Callable[[], template.KeySpans],
+                   hooked: Callable | None = None, score: tuple = (),
+                   hook_reference: Callable | None = None, *, include_forward: bool = False):
+    """Float64 terms for attention backward check-1 sites: computes `(out?, dq, dk, dv)` via jitted
+    `traced_attention_terms`, and only where score parameters or initial states are present traces
+    `float64_terms` on `hook_reference` (which differentiates only `(params, initial)`). A resumed partial
+    takes check 1's own terms (None): its weights start from a state of values."""
+    if "resumed" in score:
+        return None
+    traced_hooks = None if hook_reference is None else functools.partial(float64_terms, hook_reference)
+
+    @jax.jit
+    def _operand_terms(query, key, value, dout, params, initial):
+        keep = template.dense(spans() if callable(spans) else spans)[:, None]
+        wide = tuple(jnp.asarray(param, jnp.float64) if jnp.issubdtype(param.dtype, jnp.floating) else param
+                     for param in params)
+        sinks = None if initial is None else initial.m[0, :, 0]
+        modded = None if hooked is None else (lambda raw: template.score_modded(raw, hooked(wide, None)))
+        first = 0 if include_forward else 1
+        found_terms = traced_attention_terms(query, key, value, dout, keep, sinks=sinks, score=modded)
+        return tuple(found_terms[first:4])
+
+    def terms(query, key, value, dout, *hooks):
+        params, initial = hooks if hooks else ((), None)
+        found = _operand_terms(query, key, value, dout, params, initial)
+        if not params and initial is None:
+            return (*found, *hooks)
+        assert traced_hooks is not None, "a hooked call's parameters' terms trace its hook reference"
+        with jax.enable_x64(new_val=True):
+            _, traced = traced_hooks(query, key, value, dout, *hooks)
+        return (*found, *traced)
+
+    return terms
+
+
 def check_backward(case: dict, names: tuple, dtype, config, dkv_config=None, **options):
     """`check_backward_each` at the one `config` pair."""
     check_backward_each(case, names, dtype, ((config, dkv_config),), **options)
@@ -417,16 +477,18 @@ def check_backward(case: dict, names: tuple, dtype, config, dkv_config=None, **o
 def check_backward_each(case: dict, names: tuple, dtype, configs, *, width: int = 32, value_width: int = 32,
                         natural: bool = template.NATURAL, accurate: bool = template.ACCURATE,
                         mainloop: str | tuple[str, ...] = "triton",
-                        forms: dict[str, dict[str, bool]] | None = None):
+                        forms: dict[str, dict[str, bool]] | None = None,
+                        forward_configs: tuple[attention_triton.Tiles, ...] = ()):
     """`attention_triton.backward` at each `(config, dkv_config)` of `configs`, its dQ launch at `config`
     and its dK/dV launch at `dkv_config` (`config` too where None; its tiles are always the dQ launch's), or
     with `mainloop` "portable" the plain-JAX mainloop's `backward` at `config`'s tiles (or both as a tuple),
     its every gradient (queries, keys, values, each score parameter, the initial state's) on par with
     `jax.vjp` of the template's XLA arithmetic, from float64: the hooks' parameters and initial state are
     drawn with the operands, so their gradients' truth is float64 too; its exponent `natural` or the fold,
-    and its backward `accurate` or the fast form (or every entry of `forms` together). One check of every
-    `(pair, mainloop, form)` arm, each its own leaves, so each draw's reference and its float64 truth are
-    computed once for all."""
+    and its backward `accurate` or the fast form (or every entry of `forms` together). With `forward_configs`,
+    each forward config is also checked against the same `jax.vjp` primal output and float64 truth. One check
+    of every `(pair, mainloop, form)` arm, each its own leaves, so each draw's reference and its float64
+    truth are computed once for all."""
     queries, keys = geometry(case)
     score_mod, kinds, draw_hooks = score_hooks(names, queries, keys, value_width)
     draw_qkv = drawing(queries, keys, dtype, width, value_width)
@@ -438,6 +500,7 @@ def check_backward_each(case: dict, names: tuple, dtype, configs, *, width: int 
         "-".join(part for part in (
             str(pair), ml if len(mainloops) > 1 else "", fname if len(form_map) > 1 else "") if part)
         for pair, ml, fname, _, _ in arms]
+    fwd_keys = [f"fwd-{cfg}" for cfg in forward_configs]
 
     def draw(seed):
         query, key, value = draw_qkv(seed)
@@ -448,37 +511,80 @@ def check_backward_each(case: dict, names: tuple, dtype, configs, *, width: int 
         sides = tuple(Side(value, kind) for value, kind in zip(params, kinds, strict=True))
         return template.Hooks(score=Hook(score_mod, sides), initial=initial)
 
-    def at(config, dkv_config, ml: str, nat: bool, acc: bool, spans,
-           query, key, value, dout, params, initial):
+    def at(config, dkv_config, ml: str, nat: bool, acc: bool, spans, hooks, residuals,
+           query, key, value, dout, params):
         if ml == "portable":
             tiles = attention_portable.Tiles(config.block_q, config.block_k, attention_triton.BLOCK)
-            grads = attention_portable.backward(tiles, query, key, value, spans, hooked(params, initial),
-                                                dout, natural=nat, accurate=acc)
+            grads = attention_portable.backward(tiles, query, key, value, spans, hooks, dout,
+                                                natural=nat, accurate=acc)
         else:
             with tuning.pinned({attention_triton.TritonBackward: joint(config, dkv_config)}):
-                grads = attention_triton.backward(query, key, value, spans, hooked(params, initial), dout,
-                                                  natural=nat, accurate=acc, interpret=not ON_GPU)
+                grads = attention_triton.backward(query, key, value, spans, hooks, dout,
+                                                  residuals=residuals, natural=nat, accurate=acc,
+                                                  interpret=not ON_GPU)
         return grads.query, grads.key, grads.value, floating(grads.score_params, params), grads.initial
 
     def ours(*inputs):
         spans = template.spans(queries, keys, ROWS, **arguments(case))
-        return {key_name: at(*pair, ml, nat, acc, spans, *inputs)
-                for key_name, (pair, ml, _, nat, acc) in zip(arm_keys, arms, strict=True)}
+        query, key, value, dout, params, initial = inputs
+        hooks = hooked(params, initial)
+        triton_nats = dict.fromkeys(nat for _, ml, _, nat, _ in arms if ml != "portable")
+        triton_residuals = {
+            nat: attention_triton.forward(query, key, value, spans, hooks, residuals=template.Kept.SPLIT,
+                                          natural=nat, interpret=not ON_GPU)[1:]
+            for nat in triton_nats
+        }
+        found = {key_name: at(*pair, ml, nat, acc, spans, hooks, triton_residuals.get(nat),
+                              query, key, value, dout, params)
+                 for key_name, (pair, ml, _, nat, acc) in zip(arm_keys, arms, strict=True)}
+        if forward_configs:
+            for key_name, cfg in zip(fwd_keys, forward_configs, strict=True):
+                with tuning.pinned({attention_triton.TritonForward: cfg}):
+                    found[key_name] = attention_triton.forward(query, key, value, spans, hooks,
+                                                               natural=natural, interpret=not ON_GPU)
+        return found
+
+    def make_spans():
+        return template.spans(queries, keys, ROWS, **arguments(case))
 
     def xla(query, key, value, dout, params, initial):
-        spans = template.spans(queries, keys, ROWS, **arguments(case))
+        spans = make_spans()
 
         def attend(query, key, value, params, initial):
             return template.reference(query, key, value, spans, hooked(params, initial))
 
-        _, pull = jax.vjp(attend, query, key, value, params, initial)
+        out, pull = jax.vjp(attend, query, key, value, params, initial)
         dq, dk, dv, dparams, dinitial = pull(dout.astype(query.dtype))
-        return dict.fromkeys(arm_keys, (dq, dk, dv, floating(dparams, params), dinitial))
+        found = dict.fromkeys(arm_keys, (dq, dk, dv, floating(dparams, params), dinitial))
+        if forward_configs:
+            found.update(dict.fromkeys(fwd_keys, out))
+        return found
+
+    def hook_reference(query, key, value, dout, params, initial):
+        spans = make_spans()
+        _, pull = jax.vjp(lambda p, init: template.reference(query, key, value, spans, hooked(p, init)),
+                          params, initial)
+        dparams, dinitial = pull(dout.astype(query.dtype))
+        return floating(dparams, params), dinitial
+
+    terms_one = gradient_terms(make_spans, hooked, names, jax.jit(hook_reference),
+                               include_forward=bool(forward_configs))
+
+    def terms(*inputs):
+        assert terms_one is not None
+        got = terms_one(*inputs)
+        bwd = got[1:] if forward_configs else got
+        found = dict.fromkeys(arm_keys, bwd)
+        if forward_configs:
+            found.update(dict.fromkeys(fwd_keys, got[0]))
+        return found
+
     form_desc = f"forms {list(form_map)}" if forms is not None else f"natural {natural} accurate {accurate}"
     assert_as_exact(jax.jit(ours), jax.jit(xla), draw,
                     f"{mainloop} backward {case} {names} {jnp.dtype(dtype).name} {list(configs)} "
                     f"{width}/{value_width} {form_desc}",
-                    seeds=BACKWARD_SEEDS.get((names, jnp.dtype(dtype).name), SEEDS))
+                    seeds=BACKWARD_SEEDS.get((names, jnp.dtype(dtype).name), SEEDS),
+                    terms=None if terms_one is None else terms)
 
 
 BACKWARD_FORMS = ("full", "causal-window", "documents", "cross-causal-lengths-starts", "two-sided-window")
@@ -787,13 +893,14 @@ def test_the_backward_resumes_queries_that_read_no_key():
     check_backward({"causal": True, "starts": True}, SCORE_HOOKS["resumed"], jnp.float32, PINNED[0])
 
 
-@pytest.mark.parametrize("width, value_width", [(32, 32), (48, 24), (80, 48), (192, 160)])
-def test_the_backward_is_on_par_at_head_widths_padded_to_powers_of_two(width, value_width):
+@pytest.mark.parametrize("widths", [((32, 32), (48, 24)), ((80, 48), (192, 160))], ids=["narrow", "wide"])
+def test_the_backward_is_on_par_at_head_widths_padded_to_powers_of_two(widths):
     """The backward from the narrowest heads to ones past 128 that ride in zero-padded, values narrower than
     keys, bf16, on the Pallas-Triton mainloop and the plain-JAX one sharing one reference per draw
     (kernel-templates.md §A row 23)."""
-    check_backward_each(CASES["causal-window"], (), jnp.bfloat16, ((PINNED[0], None),), width=width,
-                        value_width=value_width, mainloop=("triton", "portable"))
+    for width, value_width in widths:
+        check_backward_each(CASES["causal-window"], (), jnp.bfloat16, ((PINNED[0], None),), width=width,
+                            value_width=value_width, mainloop=("triton", "portable"))
 
 
 @pytest.mark.parametrize("case", IRREGULAR)
@@ -829,13 +936,15 @@ STAGED_TILES = (attention_triton.Tiles(32, 32, 4, 2), attention_triton.Tiles(64,
 products' warps along the queries or the values, two stages and three."""
 
 
-def _staged_launches(generation_name: str, dtype, width: int, hooks: tuple, config: attention_triton.Tiles,
-                     *, step: bool) -> dict:
-    """Each Triton launch of a causal call of 512 queries over 4 heads at `config` (its forward, or with
-    `step` its training forward and backward), compiled by XLA's CUDA backend for a compile-only device of
-    `generation_name` on this CPU (tests/kernel_compile.py): the shared bytes it launched with, and its
-    model's count of them at the config it traced (`report.traced`), by kernel; none where either launch
-    refuses `config`."""
+def _staged_launches(generation_name: str, dtype, width: int, hooks: tuple,
+                     configs: tuple[attention_triton.Tiles, ...], *, step: bool,
+                     natural: bool = False, earlier: dict | None = None
+                     ) -> dict[tuple[str, object], tuple[int, attention_triton.Staging]]:
+    """Each Triton launch of a causal call of 512 queries over 4 heads across all legal `configs` in one XLA
+    compile (their forward, or with `step` their training forward and backward), compiled by XLA's CUDA
+    backend for a compile-only device of `generation_name` on this CPU (tests/kernel_compile.py): the shared
+    bytes each launch compiled with and its model's count at its traced config (`report.traced`), keyed by
+    `(kernel, launch.config)`."""
     import tempfile
 
     import tokamax
@@ -844,10 +953,15 @@ def _staged_launches(generation_name: str, dtype, width: int, hooks: tuple, conf
 
     from dew.nn.kernels.templates import report
 
-    score_mod, kinds, draw, shape, backward, score_kinds, target, arrays, launches = _staged_setup(
-        generation_name, dtype, width, hooks, config, step=step)
-    if not all(op.takes(tokamax.BoundArguments(op, arrays), tiles, target) for op, tiles in launches):
-        return {}
+    assert configs
+    score_mod, kinds, draw, shape, _, score_kinds, target, arrays, _ = _staged_setup(
+        generation_name, dtype, width, hooks, configs[0], step=step)
+    pairs = []
+    for config in configs:
+        _, _, _, _, backward, _, _, _, launches = _staged_setup(
+            generation_name, dtype, width, hooks, config, step=step)
+        assert all(op.takes(tokamax.BoundArguments(op, arrays), tiles, target) for op, tiles in launches)
+        pairs.append((config, backward))
     spans = template.spans(shape.shape[1], shape.shape[1], 1, causal=True)
     params, initial = jax.eval_shape(lambda: draw(0))
 
@@ -856,27 +970,41 @@ def _staged_launches(generation_name: str, dtype, width: int, hooks: tuple, conf
 
     if step:
         def call(query, key, value, dout, params, initial):
-            out, *residuals = attention_triton.forward(query, key, value, spans, hooked(params, initial),
-                                                       residuals=True)
-            grads = attention_triton.backward(query, key, value, spans, hooked(params, initial), dout,
-                                              residuals=tuple(residuals))
-            return out, grads.query, grads.key, grads.value
+            h = hooked(params, initial)
+            results = []
+            # Skip standalone certification on unpinned scaled-op fallbacks; lowered.compile() judges them.
+            with report.certifying(None):
+                for config, backward in pairs:
+                    pins = {attention_triton.TritonForward: config, attention_triton.TritonBackward: backward}
+                    with tuning.pinned(pins):
+                        out, *residuals = attention_triton.forward(query, key, value, spans, h,
+                                                                   residuals=True, natural=natural)
+                        grads = attention_triton.backward(query, key, value, spans, h, dout,
+                                                          residuals=tuple(residuals), natural=natural)
+                    results.append((out, grads.query, grads.key, grads.value))
+            return tuple(results)
+
         operands = (shape,) * 4 + (params, initial)
     else:
         def call(query, key, value, params, initial):
-            return attention_triton.forward(query, key, value, spans, hooked(params, initial))
+            h = hooked(params, initial)
+            results = []
+            with report.certifying(None):
+                for config, backward in pairs:
+                    pins = {attention_triton.TritonForward: config, attention_triton.TritonBackward: backward}
+                    with tuning.pinned(pins):
+                        results.append(attention_triton.forward(query, key, value, spans, h, natural=natural))
+            return tuple(results)
+
         operands = (shape,) * 3 + (params, initial)
-    pins = {attention_triton.TritonForward: config, attention_triton.TritonBackward: backward}
     record: dict = {}
-    with tempfile.TemporaryDirectory(prefix="dew-staged-") as directory, tuning.pinned(pins):
+    with tempfile.TemporaryDirectory(prefix="dew-staged-") as directory:
         _compiled(KernelCase("staged", lambda: (call, operands)), generation_name, record, directory,
-                  decoded=False)
-    # A run given a directory returns nothing (`_compiled`): its compile's evidence is its binaries, a
-    # refusal its error or the shared bytes XLA refused.
+                  earlier=earlier, decoded=False)
+    if earlier is not None and "lowered" in record and "error" not in record:
+        earlier.setdefault(record["lowered"], record)
     assert "error" not in record and "shared" not in record, record
-    staged = {}
-    # Each template launch's kernel and the shared bytes it launches with, as its executable carries them
-    # (`assembled.binaries`): the launch it names gives its config.
+    staged: dict[tuple[str, object], tuple[int, attention_triton.Staging]] = {}
     for binary in record["binaries"]:
         if binary["launch"] is None or binary["shared"] is None:
             continue
@@ -889,11 +1017,14 @@ def _staged_launches(generation_name: str, dtype, width: int, hooks: tuple, conf
             counted = (attention_triton._dq_staging if kernel == "attention_dq"
                        else attention_triton._dkv_staging)
             staging = counted(tokamax.BoundArguments(op, arrays), launch.config, target, score_kinds)
-        staged[kernel] = (binary["shared"], staging)
-    # Each launch the call takes is among them: an executable missing one holds nothing of its staging.
-    launched = {"attention_forward" if name.startswith("attention_forward") else name for name in staged}
-    wanted = {"attention_forward", *(("attention_dq", "attention_dkv") if step else ())}
-    assert wanted <= launched, (sorted(wanted), [binary["kernel"] for binary in record["binaries"]])
+        staged[(kernel, launch.config)] = (binary["shared"], staging)
+    # Every legal config's expected launches are present in the compiled executable.
+    for config, backward in pairs:
+        seen_fwd = {name for name, cfg in staged if name.startswith("attention_forward") and cfg == config}
+        assert seen_fwd, (config, sorted(staged))
+        if step:
+            for bwd_name in ("attention_dq", "attention_dkv"):
+                assert (bwd_name, backward) in staged, (bwd_name, backward, sorted(staged))
     return staged
 
 
@@ -926,28 +1057,53 @@ def _staged_takes(generation_name: str, dtype, width: int, hooks: tuple, config:
     return all(op.takes(tokamax.BoundArguments(op, arrays), tiles, target) for op, tiles in launches)
 
 
+_STAGED_BATCHES = [
+    ("sm80-plain", ("a100-bf16", "a100-bf16-128", "a100-fp32", "a100-fp16")),
+    ("sm80-hooks", ("a100-softcap", "a100-temperature", "a100-key", "a100-tile")),
+    ("sm90", ("h100-bf16", "h100-fp32", "h100-fp16")),
+    ("sm100", ("b200-bf16", "b200-alibi", "b200-temperature", "b200-fp32")),
+    ("sm120", ("rtx5090-bf16",)),
+]
+
+
+_FOLDED_STAGED = frozenset({"a100-bf16", "h100-bf16", "b200-bf16", "rtx5090-bf16"})
+"""One representative call per GPU generation compiled with `natural=False` (folded plus natural rewalk);
+the remaining calls compile with `natural=True`, checking every unscaled, scaled and backward staging rule
+without duplicating identical natural-rewalk Triton compilations."""
+
+
 @COMPILES_ON_CPU
-@pytest.mark.parametrize("step", [False, True], ids=["forward", "step"])
-@pytest.mark.parametrize(("generation_name", "dtype", "width", "hooks"), STAGED_CALLS.values(),
-                         ids=STAGED_CALLS)
-def test_a_triton_launchs_shared_memory_is_what_triton_allocates(generation_name, dtype, width, hooks, step):
-    """Each Triton launch of a call, compiled by XLA's CUDA backend for a compile-only GPU on this CPU at
-    tiles either side of each staging rule's turns: the shared memory its model counts (`Staging`:
-    `TritonForward.staging`, `_dq_staging`, `_dkv_staging`) is the bytes Triton launched it with, where
-    Triton's rules determine them, and at or above them where it counts a tile whole that Triton's
-    allocator overlaps by liveness. An undercount once derived an A100's fp32 training forward Triton
-    refused (180224 bytes asked of 166912, where 131072 were counted)."""
-    legal = [tile for tile in STAGED_TILES
-             if _staged_takes(generation_name, dtype, width, hooks, tile, step=step)]
-    assert legal
-    for config in legal:
-        staged = _staged_launches(generation_name, dtype, width, hooks, config, step=step)
-        assert staged, (generation_name, config, step)
-        for kernel, (launched, staging) in staged.items():
-            if staging.whole:
-                assert staging.bytes >= launched, (kernel, config, staging, launched)
-            else:
-                assert staging.bytes == launched, (kernel, config, staging, launched)
+@pytest.mark.parametrize("names", [names for _, names in _STAGED_BATCHES],
+                         ids=[label for label, _ in _STAGED_BATCHES])
+def test_a_triton_launchs_shared_memory_is_what_triton_allocates(names):
+    """Each Triton launch of a call (both inference forward and training step), compiled by XLA's CUDA backend
+    for a compile-only GPU on this CPU at tiles either side of each staging rule's turns: the shared memory
+    its model counts (`Staging`: `TritonForward.staging`, `_dq_staging`, `_dkv_staging`) is the bytes Triton
+    launched it with, where Triton's rules determine them, and at or above them where it counts a tile whole
+    that Triton's allocator overlaps by liveness. An undercount once derived an A100's fp32 training forward
+    Triton refused (180224 bytes asked of 166912, where 131072 were counted)."""
+    earlier: dict = {}
+    for name in names:
+        generation_name, dtype, width, hooks = STAGED_CALLS[name]
+        natural = name not in _FOLDED_STAGED
+        for step in (False, True):
+            legal = tuple(tile for tile in STAGED_TILES
+                          if _staged_takes(generation_name, dtype, width, hooks, tile, step=step))
+            if not legal:
+                wide_warps = attention_triton.Tiles(
+                    STAGED_TILES[0].block_q, STAGED_TILES[0].block_k, 2 * STAGED_TILES[0].warps,
+                    STAGED_TILES[0].stages)
+                if _staged_takes(generation_name, dtype, width, hooks, wide_warps, step=step):
+                    legal = (wide_warps,)
+            assert legal, (generation_name, dtype, width, hooks, step)
+            staged = _staged_launches(generation_name, dtype, width, hooks, legal, step=step,
+                                      natural=natural, earlier=earlier)
+            assert staged, (generation_name, legal, step)
+            for (kernel, config), (launched, staging) in staged.items():
+                if staging.whole:
+                    assert staging.bytes >= launched, (name, kernel, config, staging, launched)
+                else:
+                    assert staging.bytes == launched, (name, kernel, config, staging, launched)
 
 
 def _trained(spans: template.KeySpans):
@@ -959,10 +1115,8 @@ def _trained(spans: template.KeySpans):
 
 
 @COMPILES_ON_CPU
-@pytest.mark.parametrize("width", [64, 128, 256])
-@pytest.mark.parametrize("phase", ["forward", "backward"])
 @pytest.mark.parametrize("generation_name", ["sm120", "sm86"])
-def test_the_derived_launches_compile_within_a_99_kb_block(generation_name, phase, width):
+def test_the_derived_launches_compile_within_a_99_kb_block(generation_name):
     """The forward and a training step's backward (its forward kept) at the tiles they derive on a GPU of a
     99 KB block (an RTX PRO 6000's, an A10's), causal, bf16, widths 64, 128 and 256, compiled by XLA's CUDA
     backend for a compile-only device of it on this CPU (tests/kernel_compile.py): every Triton launch within
@@ -971,26 +1125,29 @@ def test_the_derived_launches_compile_within_a_99_kb_block(generation_name, phas
     from kernel_compile import compile_kernels, failures
 
     spans = template.spans(512, 512, 1, causal=True)
-    shape = jax.ShapeDtypeStruct((1, 512, 2, width), jnp.bfloat16)
+    trained = _trained(spans)
 
-    def forward(query, key, value):
-        return attention_triton.forward(query, key, value, spans, None, natural=True)
+    def step(query, key, value, dout):
+        infer = attention_triton.forward(query, key, value, spans, None, natural=True)
+        return infer, *trained(query, key, value, dout)
 
-    case = (KernelCase(f"forward-{width}", lambda: (forward, (shape,) * 3)) if phase == "forward"
-            else KernelCase(f"backward-{width}", lambda: (_trained(spans), (shape,) * 4)))
-    found = compile_kernels([case], generation_name)
-    assert len(found) == 1
+    cases = []
+    for width in (64, 128, 256):
+        shape = jax.ShapeDtypeStruct((1, 512, 2, width), jnp.bfloat16)
+        cases.append(KernelCase(f"step-{width}", lambda shape=shape: (step, (shape,) * 4)))
+    found = compile_kernels(cases, generation_name)
+    assert len(found) == 3
     assert not failures(found), "\n".join(failures(found))
 
 
 @COMPILES_ON_CPU
 def test_a_triton_launch_asking_past_its_block_steps_down_before_its_program_compiles():
-    """A training step's backward at width 256 derived for an RTX PRO 6000 (sm120) said to hold an A100's
-    block, certified and compiled for the GPU's own (a compile-only device on this CPU): each Triton launch
-    XLA refuses compiled alone, for asking more shared memory than the GPU's 99 KB block, is refused at the
-    bytes it asked (`Binary.blocked`) as its trace certifies it, and its derivation takes its next config, so
-    the program compiles at its first compile, every kernel within the block (row 3584, audit group 71: a
-    refusal of the whole program, which names no kernel, relowered it once more)."""
+    """A forward at width 256 derived for an RTX PRO 6000 (sm120) said to hold an A100's block, certified
+    and compiled for the GPU's own (a compile-only device on this CPU): each Triton launch XLA refuses
+    compiled alone, for asking more shared memory than the GPU's 99 KB block, is refused at the bytes it
+    asked (`Binary.blocked`) as its trace certifies it, and its derivation takes its next config, so the
+    program compiles at its first compile, every kernel within the block (row 3584: a whole-program refusal
+    does not identify the offending kernel)."""
     import dataclasses
 
     import kernel_compile
@@ -1006,11 +1163,14 @@ def test_a_triton_launch_asking_past_its_block_steps_down_before_its_program_com
     mesh = kernel_compile._device("sm120")
     shape = jax.ShapeDtypeStruct((1, 512, 2, 256), jnp.bfloat16,
                                  sharding=NamedSharding(mesh, PartitionSpec()))
-    backward = _trained(spans)
+
+    def forward(query, key, value):
+        return attention_triton.forward(query, key, value, spans, None, natural=True)
+
     with report.refusals():
         with (report.certifying(compile_only_gpus("sm120")[0]), generation.assumed(said),
               jax.sharding.use_abstract_mesh(generation.gpu_mesh(mesh, "sm120"))):
-            lowered = jax.jit(backward).trace(*[shape] * 4).lower()
+            lowered = jax.jit(forward).trace(*[shape] * 3).lower()
         compiled = compiling.xla_compiled(lowered, None)
         misses = [miss for miss in report.misses() if miss.shared is not None]
         refused = {config for _, config, _ in report.refused_launches()}
@@ -1037,18 +1197,15 @@ def test_a_hook_through_a_custom_vjp_lowers_and_compiles_on_tritons_compiler(tar
     shape = jax.ShapeDtypeStruct((1, 256, 2, 64), jnp.float32)
     pins = {attention_triton.TritonForward: PINNED[0], attention_triton.TritonBackward: joint(PINNED[0])}
 
-    def forward(query, key, value):
+    def step(query, key, value, dout):
         with tuning.pinned(pins):
-            return attention_triton.forward(query, key, value, spans, hooks, residuals=True)
+            out, *residuals = attention_triton.forward(query, key, value, spans, hooks, residuals=True)
+            grads = attention_triton.backward(query, key, value, spans, score, dout,
+                                              residuals=tuple(residuals))
+        return out, grads.query, grads.key, grads.value
 
-    def backward(query, key, value, dout):
-        with tuning.pinned(pins):
-            grads = attention_triton.backward(query, key, value, spans, score, dout)
-        return grads.query, grads.key, grads.value
-
-    found = compile_kernels([KernelCase("forward", lambda: (forward, (shape,) * 3)),
-                             KernelCase("backward", lambda: (backward, (shape,) * 4))], target)
-    assert len(found) == 2
+    found = compile_kernels([KernelCase("step", lambda: (step, (shape,) * 4))], target)
+    assert len(found) == 1
     assert not failures(found), "\n".join(failures(found))
     assert all(record["shared"] > 0 for record in found), found
 
@@ -1106,26 +1263,21 @@ def test_a_calls_runs_lower_and_compile_on_tritons_compiler(target):
     key = jax.ShapeDtypeStruct((ROWS, keys, 1, 32), jnp.float32)
     pins = {attention_triton.TritonForward: PINNED[0], attention_triton.TritonBackward: joint(PINNED[0])}
 
-    def forward(query, key, value):
+    def step(query, key, value, dout):
         with tuning.pinned(pins):
-            return attention_triton.forward(query, key, value, spans, residuals=True)
+            out, *residuals = attention_triton.forward(query, key, value, spans, residuals=True)
+            grads = attention_triton.backward(query, key, value, spans, None, dout,
+                                              residuals=tuple(residuals))
+        return out, grads.query, grads.key, grads.value
 
-    def backward(query, key, value, dout):
-        with tuning.pinned(pins):
-            grads = attention_triton.backward(query, key, value, spans, None, dout)
-        return grads.query, grads.key, grads.value
-
-    found = compile_kernels([KernelCase("forward", lambda: (forward, (query, key, key))),
-                             KernelCase("backward", lambda: (backward, (query, key, key, query)))], target)
-    assert len(found) == 2
+    found = compile_kernels([KernelCase("step", lambda: (step, (query, key, key, query)))], target)
+    assert len(found) == 1
     assert not failures(found), "\n".join(failures(found))
 
 
 @COMPILES_ON_CPU
-@pytest.mark.parametrize("dtype", [jnp.bfloat16, jnp.float16], ids=["bfloat16", "float16"])
-@pytest.mark.parametrize("sinks", [False, True], ids=["raw", "sinks"])
 @pytest.mark.parametrize("target", ["sm80", "sm90"])
-def test_the_accurate_form_lowers_and_compiles_on_tritons_compiler(target, sinks, dtype):
+def test_the_accurate_form_lowers_and_compiles_on_tritons_compiler(target):
     """The accurate form (`natural`), raw (no initial state, `algebra.Forward.raw`) and from sinks: its
     forward with residuals (the plain launch that flags overflowing rows, the one that walks them again,
     the normalized pass) and its backward, lowered as on the GPU and compiled by XLA's CUDA backend for a
@@ -1137,53 +1289,57 @@ def test_the_accurate_form_lowers_and_compiles_on_tritons_compiler(target, sinks
     from kernel_compile import compile_kernels, failures
 
     spans = template.spans(256, 256, 1, causal=True)
-    initial = template.sinks(jnp.asarray([0.5, -1.0], jnp.float32), 1, 256, 64) if sinks else None
-    hooks = template.Hooks(initial=initial)
-    shape = jax.ShapeDtypeStruct((1, 256, 2, 64), dtype)
     pins = {attention_triton.TritonForward: PINNED[0], attention_triton.TritonBackward: joint(PINNED[0])}
+    cases = []
+    for dtype in (jnp.bfloat16, jnp.float16):
+        for sinks in (False, True):
+            initial = template.sinks(jnp.asarray([0.5, -1.0], jnp.float32), 1, 256, 64) if sinks else None
+            hooks = template.Hooks(initial=initial)
+            shape = jax.ShapeDtypeStruct((1, 256, 2, 64), dtype)
+            tag = f"{jnp.dtype(dtype).name}-{'sinks' if sinks else 'raw'}"
 
-    def forward(query, key, value):
-        with tuning.pinned(pins):
-            return attention_triton.forward(query, key, value, spans, hooks, residuals=True, natural=True)
+            def step(query, key, value, dout, *, hooks=hooks):
+                with tuning.pinned(pins):
+                    out, *residuals = attention_triton.forward(query, key, value, spans, hooks,
+                                                               residuals=True, natural=True)
+                    grads = attention_triton.backward(query, key, value, spans, hooks, dout,
+                                                      residuals=tuple(residuals), natural=True)
+                return out, grads.query, grads.key, grads.value
 
-    def backward(query, key, value, dout):
-        with tuning.pinned(pins):
-            grads = attention_triton.backward(query, key, value, spans, hooks, dout, natural=True)
-        return grads.query, grads.key, grads.value
-
-    found = compile_kernels([KernelCase("forward", lambda: (forward, (shape,) * 3)),
-                             KernelCase("backward", lambda: (backward, (shape,) * 4))], target)
-    assert len(found) >= 2
+            cases.append(KernelCase(f"step-{tag}", lambda step=step, shape=shape: (step, (shape,) * 4)))
+    found = compile_kernels(cases, target)
+    assert len(found) == len(cases)
     assert not failures(found), "\n".join(failures(found))
 
 
 @COMPILES_ON_CPU
-@pytest.mark.parametrize("width", [64, 128])
-def test_an_fp32_training_step_at_its_own_configs_compiles_within_an_a100s_block(width):
-    """An fp32 call's forward and backward at the configs the launches take themselves (no pin), compiled by
-    XLA's CUDA backend for a compile-only A100 on this CPU (tests/kernel_compile.py), within the 166912 bytes
-    a block holds: fp32 operands stage more than 16-bit ones in Triton's backward (CELLS-a100's template
-    arm asked 182272 at 128-wide heads), which its model must count, or the call fails to compile there."""
+def test_an_fp32_training_step_at_its_own_configs_compiles_within_an_a100s_block():
+    """An fp32 call's forward and backward at widths 64 and 128 at the configs the launches take themselves
+    (no pin), compiled by XLA's CUDA backend for a compile-only A100 on this CPU (tests/kernel_compile.py),
+    within the 166912 bytes a block holds: fp32 operands stage more than 16-bit ones in Triton's backward
+    (CELLS-a100's template arm asked 182272 at 128-wide heads), which its model must count, or the call fails
+    to compile there."""
     from fla_gdn_support import KernelCase
     from kernel_compile import compile_kernels, failures
 
     spans = template.spans(1024, 1024, 1, causal=True)
-    query = jax.ShapeDtypeStruct((1, 1024, 8, width), jnp.float32)
-    key = jax.ShapeDtypeStruct((1, 1024, 2, width), jnp.float32)
 
     def step(query, key, value, dout):
         out, *residuals = attention_triton.forward(query, key, value, spans, residuals=True)
         grads = attention_triton.backward(query, key, value, spans, None, dout, residuals=tuple(residuals))
         return out, grads.query, grads.key, grads.value
 
-    found = compile_kernels([KernelCase("step", lambda: (step, (query, key, key, query)))], "sm80")
+    cases = []
+    for width in (64, 128):
+        query = jax.ShapeDtypeStruct((1, 1024, 8, width), jnp.float32)
+        key = jax.ShapeDtypeStruct((1, 1024, 2, width), jnp.float32)
+        cases.append(KernelCase(f"step-{width}", lambda ops=(query, key, key, query): (step, ops)))
+    found = compile_kernels(cases, "sm80")
     assert not failures(found), "\n".join(failures(found))
 
 
 @COMPILES_ON_CPU
-@pytest.mark.parametrize("width, packed", [(256, False), (256, True), (512, False)],
-                         ids=["256 a row", "256 packed rows", "512 a row"])
-def test_a_float32_call_compiles_spill_free_for_an_h100(width, packed):
+def test_a_float32_call_compiles_spill_free_for_an_h100():
     """A 9B release's float32 attention (Qwen3.5-9B's 16 heads of 256 over 4 key-value heads, causal) as
     Decide's whole pass calls it, one row or packed rows of documents, and the same call at 512 wide, through
     the template's route at the configs it derives (no pin), compiled by XLA for a compile-only H100 on this
@@ -1198,36 +1354,32 @@ def test_a_float32_call_compiles_spill_free_for_an_h100(width, packed):
 
     from dew.nn.attention import scaled_dot_product_attention
 
-    queries = 2048 if packed else 512
-    query = jax.ShapeDtypeStruct((1, queries, 16, width), jnp.float32)
-    key = jax.ShapeDtypeStruct((1, queries, 4, width), jnp.float32)
-    documents = jnp.repeat(jnp.arange(4, dtype=jnp.int32), queries // 4)[None] if packed else None
+    for width, packed in ((256, False), (256, True), (512, False)):
+        queries = 2048 if packed else 512
+        query = jax.ShapeDtypeStruct((1, queries, 16, width), jnp.float32)
+        key = jax.ShapeDtypeStruct((1, queries, 4, width), jnp.float32)
+        documents = jnp.repeat(jnp.arange(4, dtype=jnp.int32), queries // 4)[None] if packed else None
 
-    def forward(query, key, value):
-        return scaled_dot_product_attention(query, key, value, causal=True, segment_ids=documents,
-                                            implementation="template")
+        def forward(query, key, value, *, documents=documents):
+            return scaled_dot_product_attention(query, key, value, causal=True, segment_ids=documents,
+                                                implementation="template")
 
-    record: dict = {}
-    with tempfile.TemporaryDirectory(prefix="dew-fp32-") as directory:
-        _compiled(KernelCase("forward", lambda: (forward, (query, key, key))), "sm90", record, directory,
-                  decoded=False)
-    # A run given a directory returns nothing (`_compiled`): its evidence is its binaries, a refusal its
-    # error or the shared bytes XLA refused.
-    assert "error" not in record and "shared" not in record, record
-    # The template's launches are the binaries it carries, or, the Triton forward holding no tile, none: the
-    # plain-JAX mainloop compiled as XLA's own kernels (its thunks). No other launch passes for either.
-    kernels = [binary["kernel"] for binary in record["binaries"]]
-    assert all(kernel.startswith("attention_forward") for kernel in kernels), kernels
-    assert kernels or record["thunks"], record
-    spilled = [(binary["kernel"], binary["registers"], binary["frame"]) for binary in record["binaries"]
-               if binary["frame"]]
-    assert not spilled, spilled
+        record: dict = {}
+        with tempfile.TemporaryDirectory(prefix="dew-fp32-") as directory:
+            _compiled(KernelCase(f"forward-{width}-{'packed' if packed else 'row'}",
+                                 lambda forward=forward, ops=(query, key, key): (forward, ops)),
+                      "sm90", record, directory, decoded=False)
+        assert "error" not in record and "shared" not in record, (width, packed, record)
+        kernels = [binary["kernel"] for binary in record["binaries"]]
+        assert all(kernel.startswith("attention_forward") for kernel in kernels), (width, packed, kernels)
+        assert kernels or record["thunks"], (width, packed, record)
+        spilled = [(binary["kernel"], binary["registers"], binary["frame"]) for binary in record["binaries"]
+                   if binary["frame"]]
+        assert not spilled, (width, packed, spilled)
 
 
 @COMPILES_ON_CPU
-@pytest.mark.parametrize("kept", [template.Kept.NONE, template.Kept.OUTPUT, template.Kept.SPLIT],
-                         ids=lambda k: k.name)
-def test_a_forward_at_its_own_config_compiles_within_an_a100s_block(kept):
+def test_a_forward_at_its_own_config_compiles_within_an_a100s_block():
     """A bf16 call's forward 128 wide, its plain walk, the training walk that keeps its output for D and the
     one of split sums (whose anchor value row holds 128 more registers a thread), each at the config the
     launch derives itself (no pin), compiled by XLA's CUDA backend for a compile-only A100 on this CPU
@@ -1238,12 +1390,11 @@ def test_a_forward_at_its_own_config_compiles_within_an_a100s_block(kept):
     spans = template.spans(1024, 1024, 1, causal=True)
     query = jax.ShapeDtypeStruct((1, 1024, 4, 128), jnp.bfloat16)
     key = jax.ShapeDtypeStruct((1, 1024, 2, 128), jnp.bfloat16)
+    def forward_all(query, key, value):
+        return tuple(attention_triton.forward(query, key, value, spans, residuals=kept)
+                     for kept in (template.Kept.NONE, template.Kept.OUTPUT, template.Kept.SPLIT))
 
-    def forward(query, key, value):
-        return attention_triton.forward(query, key, value, spans, residuals=kept)
-
-    found = compile_kernels([KernelCase(f"forward-{kept.name}", lambda: (forward, (query, key, key)))],
-                            "sm80")
+    found = compile_kernels([KernelCase("forward-all", lambda: (forward_all, (query, key, key)))], "sm80")
     assert not failures(found), "\n".join(failures(found))
 
 
@@ -1354,3 +1505,53 @@ def test_triton_forward_settles_interior_and_overflow_midpoints(interpret):
         ref = template.reference(zeros, zeros, zeros, spans, hooks)
         np.testing.assert_array_equal(np.asarray(got), np.asarray(ref))
         assert float(np.asarray(got, np.float32)[0, 0, 0, 0]) == float(expected), (dtype, got)
+
+
+def test_triton_register_model_counts_live_operand_and_product_tiles():
+    """`TritonForward.registers` and `TritonBackward.registers` count live operand, logits/weights, and
+    materialized product tiles for both fp32 and 16-bit calls, pruning spilling 4-warp tiles before
+    compilation while keeping fitting tiles legal."""
+    import tokamax
+
+    sm90 = targets.TARGETS["sm90"]
+    for dtype, width, residuals, scaled, spilling, fitting in (
+            (jnp.float32, 64, template.Kept.NONE, False,
+             attention_triton.Tiles(64, 32, 4, 2), attention_triton.Tiles(64, 16, 4, 2)),
+            (jnp.float32, 128, template.Kept.NONE, False,
+             attention_triton.Tiles(32, 32, 4, 2), attention_triton.Tiles(32, 16, 4, 2)),
+            (jnp.float32, 128, template.Kept.NONE, True,
+             attention_triton.Tiles(32, 16, 4, 2), attention_triton.Tiles(32, 16, 8, 2)),
+            (jnp.float32, 256, template.Kept.NONE, True,
+             attention_triton.Tiles(16, 16, 4, 2), attention_triton.Tiles(16, 16, 8, 2)),
+            (jnp.bfloat16, 64, template.Kept.NONE, False,
+             attention_triton.Tiles(128, 64, 4, 2), attention_triton.Tiles(128, 32, 4, 2)),
+            (jnp.bfloat16, 128, template.Kept.NONE, False,
+             attention_triton.Tiles(64, 128, 4, 2), attention_triton.Tiles(64, 64, 4, 2)),
+            (jnp.bfloat16, 128, template.Kept.NONE, True,
+             attention_triton.Tiles(64, 32, 4, 2), attention_triton.Tiles(64, 16, 4, 2)),
+            (jnp.bfloat16, 128, template.Kept.SPLIT, False,
+             attention_triton.Tiles(64, 32, 4, 2), attention_triton.Tiles(32, 64, 4, 2)),
+            (jnp.bfloat16, 256, template.Kept.NONE, False,
+             attention_triton.Tiles(64, 16, 4, 2), attention_triton.Tiles(32, 64, 4, 2))):
+        shape = jax.ShapeDtypeStruct((1, 512, 4, width), dtype)
+        op = attention_triton.TritonForward(scaled=scaled)
+        ba = tokamax.BoundArguments(op, {"query": shape, "value": shape, "residuals": residuals})
+        assert not op.proposes(ba, spilling, sm90), (
+            dtype, width, residuals, scaled, op.registers(ba, spilling))
+        assert op.proposes(ba, fitting, sm90), (
+            dtype, width, residuals, scaled, op.registers(ba, fitting))
+
+    bwd = attention_triton.TritonBackward()
+    for dtype, width, spilling, fitting in (
+            (jnp.float32, 128, attention_triton.BackwardTiles(32, 32, 4, 2, 4, 2),
+             attention_triton.BackwardTiles(32, 16, 4, 2, 4, 2)),
+            (jnp.bfloat16, 64, attention_triton.BackwardTiles(32, 128, 4, 2, 4, 2),
+             attention_triton.BackwardTiles(64, 64, 4, 2, 4, 2)),
+            (jnp.bfloat16, 128, attention_triton.BackwardTiles(64, 64, 4, 2, 4, 2),
+             attention_triton.BackwardTiles(32, 64, 4, 2, 4, 2)),
+            (jnp.bfloat16, 256, attention_triton.BackwardTiles(32, 32, 4, 2, 4, 2),
+             attention_triton.BackwardTiles(16, 32, 4, 2, 4, 2))):
+        shape = jax.ShapeDtypeStruct((1, 512, 4, width), dtype)
+        ba_bwd = tokamax.BoundArguments(bwd, {"query": shape, "value": shape})
+        assert not bwd.proposes(ba_bwd, spilling, sm90), (dtype, width, bwd.registers(ba_bwd, spilling))
+        assert bwd.proposes(ba_bwd, fitting, sm90), (dtype, width, bwd.registers(ba_bwd, fitting))

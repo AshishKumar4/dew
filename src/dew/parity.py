@@ -149,16 +149,25 @@ def _shown(log: float) -> str:
     return f"{float(np.exp(np.minimum(log, LOG_LARGEST))):.3e}"
 
 
-def _scaled_rms(rows, xp=np):
-    """Each row's root mean square of its magnitudes (`_laid`), the row scaled by its largest first, so no
-    square overflows (row 1628): zero for a row of zeros, NaN for a row holding an infinity or a NaN,
-    selected, never computed. In numpy, or in `xp` (jax.numpy, inside check 1's programs,
-    `_computed_here`)."""
+def _row_squares(rows, xp=np):
+    """Each row's magnitudes (`_laid`) read once: its largest `[rows, 1]`, whether that is finite, the scale
+    each row is read over (its largest, one for a row of zeros or one not finite) and the sum of its scaled
+    squares, its non-finite rows' none, so no square overflows. What a row's RMS (`_scaled_rms`) and its
+    largest element's share (`_largest_share`) read."""
     rows = xp.asarray(xp.abs(rows), xp.float64)
     largest = xp.max(rows, axis=1, keepdims=True) if rows.shape[1] else xp.zeros((len(rows), 1))
     finite = xp.isfinite(largest)
     scale = xp.where(finite & (largest > 0), largest, 1.0)
-    rms = scale[:, 0] * xp.sqrt(xp.mean(xp.square(xp.where(finite, rows, 0.0) / scale), axis=1))
+    return largest, finite, scale, xp.sum(xp.square(xp.where(finite, rows, 0.0) / scale), axis=1)
+
+
+def _scaled_rms(rows, xp=np, squares=None):
+    """Each row's root mean square of its magnitudes (`_laid`), the row scaled by its largest first, so no
+    square overflows (row 1628): zero for a row of zeros, NaN for a row holding an infinity or a NaN,
+    selected, never computed. In numpy, or in `xp` (jax.numpy, inside check 1's programs,
+    `_computed_here`); `squares`, the rows' `_row_squares` where the caller read them already."""
+    _, finite, scale, summed = _row_squares(rows, xp) if squares is None else squares
+    rms = scale[:, 0] * xp.sqrt(summed / xp.shape(rows)[1])
     return xp.where(finite[:, 0], rms, xp.nan)
 
 
@@ -1013,8 +1022,9 @@ def _error_rows(references, truths, *, xp):
         width = _width(truth)
         rows = errors.reshape(-1, width) if width else xp.zeros((0, 1))
         truth_rows = truth.reshape(-1, width) if width else xp.zeros((0, 1))
-        found.append((log_mean_square(errors, xp), xp.isfinite(values).all(), _scaled_rms(rows, xp),
-                      _largest_share(rows, xp), _collinear_share(rows, truth_rows, xp)))
+        squares = _row_squares(rows, xp)
+        found.append((log_mean_square(errors, xp), xp.isfinite(values).all(), _scaled_rms(rows, xp, squares),
+                      _largest_share(rows, xp, squares), _collinear_share(rows, truth_rows, xp, squares[0])))
     return found
 
 
@@ -1032,35 +1042,37 @@ def log_mean_square(errors, xp=np):
     return xp.where(finite, scaled, xp.where(largest == 0, -xp.inf, unscaled))
 
 
-def _largest_share(rows, xp=np):
+def _largest_share(rows, xp=np, squares=None):
     """Each row's largest element's share of the row's squared error, the row scaled by its largest first so
     no square overflows: one for a row one element holds alone, zero for a row of zeros or one holding an
-    infinity or a NaN. In numpy, or in `xp` (jax.numpy, inside check 1's programs)."""
-    rows = xp.asarray(xp.abs(rows), xp.float64)
-    largest = xp.max(rows, axis=1, keepdims=True) if rows.shape[1] else xp.zeros((len(rows), 1))
-    finite = xp.isfinite(largest)
-    scaled = xp.square(xp.where(finite, rows, 0.0) / xp.where(finite & (largest > 0), largest, 1.0))
-    total = xp.sum(scaled, axis=1)
+    infinity or a NaN. In numpy, or in `xp` (jax.numpy, inside check 1's programs); `squares`, the rows'
+    `_row_squares` where the caller read them already."""
+    total = (_row_squares(rows, xp) if squares is None else squares)[3]
     return xp.where(total > 0, 1.0 / xp.where(total > 0, total, 1.0), 0.0)
 
 
-def _collinear_share(rows, truth_rows, xp=np):
+def _collinear_share(rows, truth_rows, xp=np, e_max=None):
     """Each row's share of its squared error along its truth row, `<e, t>^2 / (<e, e> <t, t>)`, each row read
     over its largest magnitude first so no sum overflows or underflows: one for a row whose error is a scalar
     multiple of its truth (one value its whole row is scaled by, row 9780), zero where either row is zero or
-    not finite."""
+    not finite. `e_max`, the error rows' largest magnitudes where the caller read them already
+    (`_row_squares`); a real row is its own conjugate, taken for a complex one alone."""
     e = xp.asarray(rows)
     t = xp.asarray(truth_rows)
-    e_max = xp.max(xp.abs(e), axis=1, keepdims=True) if e.shape[1] else xp.zeros((len(e), 1))
+    if e_max is None:
+        e_max = xp.max(xp.abs(e), axis=1, keepdims=True) if e.shape[1] else xp.zeros((len(e), 1))
     t_max = xp.max(xp.abs(t), axis=1, keepdims=True) if t.shape[1] else xp.zeros((len(t), 1))
     ok = xp.isfinite(e_max) & xp.isfinite(t_max) & (e_max > 0) & (t_max > 0)
     eu = xp.where(ok, e, 0.0) / xp.where(ok, e_max, 1.0)
     tu = xp.where(ok, t, 0.0) / xp.where(ok, t_max, 1.0)
-    ee = xp.sum(xp.real(eu * xp.conj(eu)), axis=1)
-    tt = xp.sum(xp.real(tu * xp.conj(tu)), axis=1)
-    et = xp.sum(eu * xp.conj(tu), axis=1)
+
+    def conj(value):
+        return xp.conj(value) if xp.iscomplexobj(value) else value
+    ee = xp.sum(xp.real(eu * conj(eu)), axis=1)
+    tt = xp.sum(xp.real(tu * conj(tu)), axis=1)
+    et = xp.sum(eu * conj(tu), axis=1)
     denom = ee * tt
-    return xp.where(denom > 0, xp.real(et * xp.conj(et)) / xp.where(denom > 0, denom, 1.0), 0.0)
+    return xp.where(denom > 0, xp.real(et * conj(et)) / xp.where(denom > 0, denom, 1.0), 0.0)
 
 
 @dataclasses.dataclass(frozen=True)

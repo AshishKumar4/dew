@@ -34,7 +34,7 @@ from multimodal_families import (
 )
 from one_draw import assert_as_exact_as_the_reference
 from recorded_runs import assert_arms_as_recorded
-from reference_error import GateFailure, Inconclusive, as_given, assert_as_exact, widened
+from reference_error import GateFailure, Inconclusive, as_given, assert_as_exact, dew_path, widened
 from safetensors.numpy import load_file
 
 from dew.batch import VALIDITY_FIELD
@@ -151,7 +151,7 @@ def assert_trainer_takes_the_plain_step(loaded, inputs, trainer, fitted, logits)
         rng = np.random.default_rng([1305, seed])
         return (pixels + rng.standard_normal(pixels.shape).astype(np.float32) * 0.01,)
 
-    assert_as_exact(trained, plain(loaded.model, loaded.variables), draw, "gemma3 trainer step",
+    assert_as_exact(trained, dew_path(plain(loaded.model, loaded.variables)), draw, "gemma3 trainer step",
                     seeds=TRAINER_STEP_SEEDS, truth_fn=plain(exact, widened(loaded.variables)))
 
 

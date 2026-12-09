@@ -24,7 +24,7 @@ from interop_support import (
     token_draw,
 )
 from model_support import attending, scanning, stacked
-from reference_error import GateFailure, Inconclusive, as_given, assert_as_exact
+from reference_error import GateFailure, Inconclusive, as_given, assert_as_exact, dew_path
 from serving_support import assert_same_draws
 
 import dew
@@ -69,7 +69,8 @@ def assert_view(view, model, variables, reference, label, *, draw=None):
     draw = draw or token_draw(0xF4, int(reference["ids"].max()) + 1, reference["ids"].shape)
     # The whole model widened, a wrapper's decoder with it (`ModelConfig.with_dtype`).
     wide = ModelConfig.from_model(model).with_dtype("float64").build()
-    assert_as_exact(view, lambda ids: model.apply(variables, ids), draw, label, seeds=VIEW_SEEDS,
+    # The plain loop is one of Dew's own paths: each view's claim is invariance.
+    assert_as_exact(view, dew_path(lambda ids: model.apply(variables, ids)), draw, label, seeds=VIEW_SEEDS,
                     truth_fn=as_given(lambda ids: np.asarray(float64_forward(wide, variables, ids)[0])))
 
 

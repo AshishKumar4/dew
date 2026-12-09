@@ -100,6 +100,33 @@ def test_the_label_terms_hold_every_order(edge):
                           f"whole logits' losses {edge}", truth_fn=plain, plain_fn=plain)
 
 
+@pytest.mark.parametrize("edge", EDGES)
+def test_the_supported_likelihoods_hold_every_order(edge):
+    """`categorical.supported_likelihoods` (a custom JVP, a recorded support's rescoring, which GRPO's packed
+    rescoring of an adapted head reads): each segment's matched entry's log probability within its segment of
+    a ragged row, beside a segment of no entry, one whose entries, its matched one among them, are all
+    -inf (each absent, 0 in value and derivative) and entries of none, every order finite wherever float64
+    is a normal float32 and the plain formula, jax.nn's log-softmax over each segment's entries as written
+    and 0 for an absent one, is."""
+    segments = jnp.asarray([0, 0, 0, 1, 1, 2, 2, 2, 3, 3, 5, 5], jnp.int32)
+    matched = jnp.asarray([False, True, False, True, False, False, False, True, False, True, False, False])
+    targets = ((0, 1), (1, 3), (2, 7))
+
+    def filtered(logits):
+        return jnp.where(segments == 3, -jnp.inf, logits)
+
+    def supported(logits):
+        return categorical.supported_likelihoods(filtered(logits), segments, matched, 5)
+
+    def plain(logits):
+        present = [jax.nn.log_softmax(jnp.where(segments == segment, logits, -jnp.inf))[target]
+                   for segment, target in targets]
+        return jnp.stack([*present, jnp.zeros((), logits.dtype), jnp.zeros((), logits.dtype)])
+
+    assert_drawn_contract(supported, contract_draw(2741, ((12,),), (5,)), EDGES[edge],
+                          f"supported likelihoods {edge}", truth_fn=plain, plain_fn=plain)
+
+
 @pytest.mark.parametrize(("edge", "head"), [
     pytest.param("normal", "whole", id="normal-whole",
                  marks=pytest.mark.check1_shards(seeds=512, per_task=256)),

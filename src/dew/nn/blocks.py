@@ -1,7 +1,8 @@
 """The convolutional and embedding pieces the UNets and the DiT sandwich share."""
 
 import functools
-from collections.abc import Callable
+import math
+from collections.abc import Callable, Collection
 from functools import partial
 from typing import TYPE_CHECKING, NamedTuple, overload
 
@@ -12,6 +13,7 @@ from flax import linen as nn
 from flax.typing import Dtype, PrecisionLike
 from jax.typing import DTypeLike
 
+from dew.mesh import kept_axes, logical_spec, mesh_axes, spec_axes
 from dew.nn.dense import Dense, DenseGeneral
 from dew.nn.derivatives import Realization, Statement, bind
 from dew.nn.dropout import Dropout
@@ -22,7 +24,7 @@ from .flops import projection_flops
 from .norms import GroupNorm, RMSNorm
 from .precision import EXACT_FLOAT32, at_least_fp32, float32_dot_general, float32_einsum
 from .rope import sinusoid_frequencies, sinusoids
-from .sharding import LogicalAxes, constrain, explicit_spec, rows_taken, whole_spec
+from .sharding import LogicalAxes, constrain, constrained, explicit_spec, manual_map, rows_taken, whole_spec
 
 if TYPE_CHECKING:
     from dew.nn.wrapping import HeadedModel
@@ -44,8 +46,66 @@ def _table_rows(table: jax.Array, ids: jax.Array, dtype: Dtype) -> jax.Array:
     """`table[ids]` in `dtype`, the table's rows gathered before the cast so
     the gradient accumulates in the table's dtype: casting the table first
     would scatter-add repeated tokens' cotangents in bf16. Under an Explicit
-    axis splitting the ids, the rows are placed as the ids are (`rows_taken`)."""
-    return rows_taken(table, ids).astype(dtype)
+    axis splitting the ids, the rows are placed as the ids are (`rows_taken`);
+    where the rows outweigh twice a device's shard of the vocabulary, each
+    device takes them from its own shard (`_taken_apart`)."""
+    rows = math.prod(ids.shape) * table.shape[-1] * jnp.dtype(dtype).itemsize
+    vocabulary = _vocabulary_apart(rows, ids, table)
+    if vocabulary is None:
+        return rows_taken(table, ids).astype(dtype)
+    return _taken_apart(table, ids, jnp.dtype(dtype), vocabulary)
+
+
+def _taken_apart(table: jax.Array, ids: jax.Array, dtype: jnp.dtype,
+                 vocabulary: tuple[str, ...]) -> jax.Array:
+    """`table[ids]` in `dtype` with the table's rows left where they are (row 16021: GSPMD gathered a 9B's
+    whole float32 table, 3.9 GB a device a step, to take a step's rows): each device takes, of its group's
+    ids (gathered over the `vocabulary` axes alone, `_rows_placed`), the rows its shard holds,
+    a zero selected for each row another shard holds, and the shards' rows are summed back to each device's
+    own over the `vocabulary` axes: a sum of one row and zeros, the whole take's value for value (a negative
+    zero summed to a positive one), a NaN or infinity elsewhere in the table never spread, as a product with
+    a mask would spread it. Where its group's rows do not split evenly over those axes, every device keeps
+    all its group's rows."""
+    placed = _rows_placed(ids, vocabulary)
+    width = mesh_axes((*logical_spec(("vocab", "embed"), table.shape), None, None)[1])
+    if set(width) & spec_axes(placed):
+        # One array places no axis twice: a table whose width an axis splits that the rows split too is taken
+        # as GSPMD takes it (row 16039).
+        return rows_taken(table, ids).astype(dtype)
+    mesh = jax.sharding.get_abstract_mesh()
+    first = mesh_axes(placed[0])
+    shards = math.prod(mesh.shape[axis] for axis in vocabulary)
+    scattered = ids.shape[0] % (math.prod(mesh.shape[axis] for axis in first) * shards) == 0
+    # A negative id counts from the table's end, as the whole take and the gradient's scatter read it (row
+    # 16038), before its shard is found, in a dtype that holds the table's rows (row 16042: an int8 -1 of a
+    # 256-row table).
+    if jnp.issubdtype(ids.dtype, jnp.signedinteger):
+        ids = ids.astype(jnp.promote_types(ids.dtype, jnp.int32))
+    ids = jnp.where(ids < 0, ids + table.shape[0], ids)
+
+    def local(shard: jax.Array, ids: jax.Array) -> jax.Array:
+        size = shard.shape[0]
+        at = ids - jax.lax.axis_index(vocabulary) * size
+        held = (at >= 0) & (at < size)
+        taken = jnp.take(shard, jnp.clip(at, 0, size - 1), axis=0)
+        rows = jnp.where(held[..., None], taken, jnp.zeros((), taken.dtype)).astype(dtype)
+        if scattered:
+            return jax.lax.psum_scatter(rows, vocabulary, scatter_dimension=0, tiled=True)
+        return jax.lax.psum(rows, vocabulary)
+
+    rows = jax.sharding.PartitionSpec((*first, *vocabulary) if scattered else placed[0], *placed[1:],
+                                      width or None)
+    table_spec = jax.sharding.PartitionSpec(vocabulary, width or None)
+    return manual_map(local, in_specs=(table_spec, placed), out_specs=rows)(table, ids)
+
+
+def _rows_placed(x: jax.Array, apart: Collection[str]) -> jax.sharding.PartitionSpec:
+    """Where a lookup's rows or their ids `x` (`[B, S, ...]`) are placed apart from the `apart` axes: as an
+    activation's rows are (`activation_batch`, `activation_length`), less those axes (`kept_axes`), over
+    which every device holds its group's rows whole; an entry each of `x`'s dimensions."""
+    names = ("activation_batch", "activation_length", *(None,) * (x.ndim - 2))[:x.ndim]
+    spec = kept_axes(logical_spec(names, x.shape), lambda axis: axis not in apart)
+    return jax.sharding.PartitionSpec(*(*spec, *(None,) * x.ndim)[:x.ndim])
 
 
 class TokenTable(NamedTuple):
@@ -117,16 +177,11 @@ def _table_rows_backward(saved: tuple[jax.Array, jax.Array], operands: tuple, co
     untouched = jax.custom_derivatives.zero_from_primal(ids)
     if 0 not in live:
         return tuple(untouched for _ in live)
-    # The gradient adds each token's cotangent to its row. Under a batch
-    # split GSPMD scattered each device's tokens into a table-sized buffer
-    # and summed the buffers across devices: a table's worth of traffic
-    # decided by the rows. Where the rows are the smaller, every device
-    # gathers all of them, in the compute dtype, and scatters them itself,
-    # into its copy of the table or its shard of the vocabulary, and the
-    # gradient needs no sum. An Explicit axis splitting the rows is in their
-    # type, which a constraint leaves alone, so they are resharded whole.
-    if cotangent.size * cotangent.dtype.itemsize < table.size * table.dtype.itemsize:
-        cotangent, ids = _whole(cotangent), _whole(ids)
+    # The gradient adds each token's cotangent to its row, its rows gathered first as their bytes and the
+    # table's decide (`_gathering`).
+    gathered = _gathering(cotangent, ids, table)
+    if gathered is not None:
+        cotangent, ids = gathered(cotangent), gathered(ids)
     rows = cotangent.astype(table.dtype)
     placed = explicit_spec(ids)
     if placed is None:
@@ -136,6 +191,49 @@ def _table_rows_backward(saved: tuple[jax.Array, jax.Array], operands: tuple, co
         summed = jax.sharding.NamedSharding(placed.mesh, jax.typeof(table).sharding.spec)
         gradient = jnp.zeros_like(table).at[ids].add(rows, out_sharding=summed)
     return tuple(gradient if index == 0 else untouched for index in live)
+
+
+def _gathering(cotangent: jax.Array, ids: jax.Array,
+               table: jax.Array) -> Callable[[jax.Array], jax.Array] | None:
+    """How a lookup's reverse pass gathers its rows (`cotangent` and `ids`) before it scatters them into
+    `table`'s gradient, a choice of their shapes and the mesh in context alone. Under a batch split GSPMD
+    scattered each device's tokens into a table-sized buffer and summed the buffers across devices, a
+    table's worth of traffic decided by the rows: None, that, where the rows outweigh the table. Where the
+    rows are the smaller, every device gathers them all (`_whole`) and scatters them into its copy of the
+    table or its shard of the vocabulary, and the gradient needs no sum, where that costs less than summing a
+    shard of the table across the axes that split the rows and not the table: where the rows' bytes are
+    under twice a shard's, the vocabulary split as its rule (`vocab`) places it on the mesh. Past that the
+    rows gather over the axes the vocabulary splits alone, the rest of their split kept (`_kept_apart`):
+    each device scatters its group's rows into its own shard, and the shards' sums are added across the
+    axes kept, one all-reduce (row 16021: a 9B's step on four nodes gathered 3 GB of rows a device over
+    its data axis, its table's shard 0.5 GB). An Explicit axis splitting the rows is in their type, which a
+    constraint leaves alone, so they are resharded whole wherever they are the smaller."""
+    rows = cotangent.size * cotangent.dtype.itemsize
+    if rows >= table.size * table.dtype.itemsize:
+        return None
+    vocabulary = _vocabulary_apart(rows, ids, table)
+    return _whole if vocabulary is None else _kept_apart(frozenset(vocabulary))
+
+
+def _vocabulary_apart(rows: int, ids: jax.Array, table: jax.Array) -> tuple[str, ...] | None:
+    """The mesh axes splitting `table`'s vocabulary, as its rule (`vocab`) places it, over which alone a
+    lookup of `rows` bytes of rows moves them (`_gathering`, `_taken_apart`): where they weigh less than the
+    table and at least twice a device's shard of it, and no Explicit axis splits the ids; None otherwise."""
+    whole = table.size * table.dtype.itemsize
+    # A scalar id has no rows to split (row 16043).
+    if rows >= whole or ids.ndim == 0 or explicit_spec(ids) is not None:
+        return None
+    # The vocabulary's axes, none off a mesh, where its rule places it on none.
+    vocabulary = mesh_axes((*logical_spec(("vocab", "embed"), table.shape), None)[0])
+    shards = math.prod(jax.sharding.get_abstract_mesh().shape[axis] for axis in vocabulary)
+    return vocabulary if rows * shards >= 2 * whole else None
+
+
+def _kept_apart(gathered: frozenset[str]) -> Callable[[jax.Array], jax.Array]:
+    """`x`, a lookup's rows or their ids, placed apart from the `gathered` axes (`_rows_placed`)."""
+    def apart(x: jax.Array) -> jax.Array:
+        return constrained(x, _rows_placed(x, gathered))
+    return apart
 
 
 def _whole(x: jax.Array) -> jax.Array:

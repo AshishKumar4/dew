@@ -244,13 +244,15 @@ def test_a_fit_whose_state_fits_but_not_with_its_copies_trains_without_them(monk
     def need(*, copies: bool) -> int:
         """The bytes the run's fit needs placed with or without its copies (its state and the batches it
         prefetches among them), as its plan measured them: each run apart, nothing of the one before it
-        live."""
+        live. Its window of two steps commits in a program of its own (row 15740), which the plan runs
+        beside the state as it runs the step, so its need is the larger of the two programs'."""
         gc.collect()
         allocating(monkeypatch, limit, limit, limit - free)
         run, _ = built()
         with chosen(narrow_copies='on' if copies else 'off'):
             run.fit(streamed(), steps=1)
-        return free - run.plan["probes"][0]["headroom"]
+        probe = run.plan["probes"][0]
+        return free - min(probe["headroom"], probe["commit"])
 
     with_copies, without = need(copies=True), need(copies=False)
     narrow, _, _ = _trained(ADAM_3, copies=True, steps=1, accumulation=2, split=1, remat="full")

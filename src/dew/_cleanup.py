@@ -24,6 +24,7 @@ import time
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import AbstractContextManager
 from pathlib import Path
+from typing import Protocol
 
 POLL_SECONDS = 0.05
 """How often a group's end asks whether a process is left in it."""
@@ -57,21 +58,38 @@ def attempted(steps: Sequence[tuple[str, Callable[[], None]]], *,
         raise error
 
 
+class Leader(Protocol):
+    """A group's leader as `stop` reads it: a `subprocess.Popen`, or a process another process forked for
+    this one, which reaps it there as `poll` or `wait` reads its exit (tests/process_support.py's
+    `Forked`)."""
+
+    pid: int
+    returncode: int | None
+
+    def poll(self) -> int | None: ...
+
+    def wait(self, timeout: float | None = None) -> int: ...
+
+
 UNREAPED = sys.platform != "darwin" or sys.version_info >= (3, 13)
 """Whether Python reads a child's exit without reaping it (`os.waitid`), which it does not on macOS
 before Python 3.13."""
 
 
-def exit_code(process: subprocess.Popen) -> int | None:
+def exit_code(process: Leader) -> int | None:
     """The code `process` exited with, as Popen reports it (-N for death by signal N), or None while
     it runs, read without reaping it: a leader not yet reaped keeps its pid, and so its group's id,
-    from every other process until `end_group` reaps it. Where Python cannot (`UNREAPED`), the read
-    reaps it, after which its group is no longer signalled."""
+    from every other process until `end_group` reaps it. Where Python cannot (`UNREAPED`), or another
+    process is the leader's parent (a fork server's child, `adopt`), the read reaps it, after which its
+    group is no longer signalled."""
     if process.returncode is not None:
         return process.returncode
     if not UNREAPED:
         return process.poll()
-    exited = os.waitid(os.P_PID, process.pid, os.WEXITED | os.WNOHANG | os.WNOWAIT)
+    try:
+        exited = os.waitid(os.P_PID, process.pid, os.WEXITED | os.WNOHANG | os.WNOWAIT)
+    except ChildProcessError:
+        return process.poll()
     if exited is None:
         return None
     return -exited.si_status if exited.si_code in (os.CLD_KILLED, os.CLD_DUMPED) else exited.si_status
@@ -86,14 +104,14 @@ def _killpg(group: int, signum: int) -> bool:
     return True
 
 
-def signal_group(process: subprocess.Popen, signum: int) -> bool:
+def signal_group(process: Leader, signum: int) -> bool:
     """Send `signum` to the process group `process` leads, whether a process of it was there to take
     it. Its id is the leader's pid, which no other process takes while the leader is unreaped
     (`exit_code`), so a leader already reaped (its `returncode` set) is not signalled."""
     return process.returncode is None and _killpg(process.pid, signum)
 
 
-def groups_ended(processes: Sequence[subprocess.Popen], grace: float, forced: threading.Event | None = None
+def groups_ended(processes: Sequence[Leader], grace: float, forced: threading.Event | None = None
                  ) -> None:
     """Wait up to `grace` seconds, or until `forced` is set, for every leader of `processes` to exit,
     left unreaped (`exit_code`)."""
@@ -286,17 +304,8 @@ def _started(command: Sequence[str], **options) -> subprocess.Popen:
     unheld: subprocess.Popen | None = None
     process = None
     try:
-        owned.extend(os.pipe2(os.O_CLOEXEC))
-        owned.extend(os.pipe2(os.O_CLOEXEC))
-        read, write, watching, watches = owned
-        # Isolated (-I): run as a script, this file's own directory would otherwise lead sys.path, where
-        # dew's io.py and logging.py stand in for the standard library's.
-        line = subprocess.Popen([sys.executable, "-I", __file__, str(read), str(watches)],
-                                pass_fds=(read, watches), start_new_session=True, stdin=subprocess.DEVNULL,
-                                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        line, write, watching = _lifeline_started(owned)
         unheld = line
-        _close(owned, read)
-        _close(owned, watches)
         owned.extend(os.pipe2(os.O_CLOEXEC))
         owned.extend(os.pipe2(os.O_CLOEXEC))
         held, release, told, failed = owned[2:]
@@ -306,16 +315,8 @@ def _started(command: Sequence[str], **options) -> subprocess.Popen:
         _close(owned, held)
         _close(owned, failed)
         process.args = command
-        os.write(write, f"{process.pid}\n".encode())
-        with _HELD:
-            _LIFELINES[process.pid] = (write, line)
-            owned.remove(write)
-            unheld = None
-        # Released once the lifeline watches the leader (`lifeline`'s first read of the group): a group read
-        # first after its leader forked and exited could miss the process it left, as /proc is listed before
-        # each process in it is read, and the lifeline would end and leave that process (row 15341).
-        if not os.read(watching, 1):
-            raise OSError("the group's lifeline ended before it watched the group")
+        _lifeline_held(process.pid, line, write, watching, owned)
+        unheld = None
         os.write(release, b"1")
         # Closed by the command's execution, or written with its error.
         number = b"".join(iter(lambda: os.read(told, 64), b""))
@@ -337,6 +338,64 @@ def _started(command: Sequence[str], **options) -> subprocess.Popen:
     return process
 
 
+def _lifeline_started(owned: list[int]) -> tuple[subprocess.Popen, int, int]:
+    """A group's lifeline (`lifeline`), started in a session of its own before it is told the group: its
+    process, the owner pipe's write end, and the descriptor it writes once it watches the group, both of them
+    in `owned`, which holds what a failed start closes."""
+    owned.extend(os.pipe2(os.O_CLOEXEC))
+    owned.extend(os.pipe2(os.O_CLOEXEC))
+    read, write, watching, watches = owned[-4:]
+    # Isolated (-I): run as a script, this file's own directory would otherwise lead sys.path, where
+    # dew's io.py and logging.py stand in for the standard library's.
+    line = subprocess.Popen([sys.executable, "-I", __file__, str(read), str(watches)],
+                            pass_fds=(read, watches), start_new_session=True, stdin=subprocess.DEVNULL,
+                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    _close(owned, read)
+    _close(owned, watches)
+    return line, write, watching
+
+
+def _lifeline_held(leader: int, line: subprocess.Popen, write: int, watching: int, owned: list[int]) -> None:
+    """The group `leader` leads told to its lifeline `line` through the owner pipe `write`, which `_LIFELINES`
+    then holds, `owned` no more; returns once the lifeline watches the leader (`lifeline`'s first read of the
+    group): a group read first after its leader forked and exited could miss the process it left, as /proc is
+    listed before each process in it is read, and the lifeline would end and leave that process (row
+    15341)."""
+    os.write(write, f"{leader}\n".encode())
+    with _HELD:
+        _LIFELINES[leader] = (write, line)
+        owned.remove(write)
+    if not os.read(watching, 1):
+        raise OSError("the group's lifeline ended before it watched the group")
+
+
+def adopt(leader: int) -> None:
+    """Give the group `leader` leads, a session of its own this process did not start (a fork server's child,
+    held before it runs its command), the lifeline a `start`ed group has: it kills the group once this process
+    is gone however it went, or `stop` stops it. Returns once the lifeline watches the group, so the command
+    released after it runs watched."""
+    owned: list[int] = []
+    unheld: subprocess.Popen | None = None
+    try:
+        line, write, watching = _lifeline_started(owned)
+        unheld = line
+        _lifeline_held(leader, line, write, watching, owned)
+        unheld = None
+    except BaseException:
+        with _HELD:
+            held = _LIFELINES.pop(leader, None)
+        if held is not None:
+            os.close(held[0])
+            held[1].wait()
+        if unheld is not None:
+            unheld.kill()
+            unheld.wait()
+        raise
+    finally:
+        for end in owned:
+            os.close(end)
+
+
 SIGNALS = ("SIGPIPE", "SIGXFZ", "SIGXFSZ")
 """The signals Popen's `restore_signals` sets to their defaults in the process it executes: those Python
 ignores, which a Python process, the gate among them, would otherwise pass on ignored."""
@@ -356,7 +415,7 @@ def _close(owned: list[int], end: int) -> None:
     os.close(end)
 
 
-def stop(processes: Sequence[subprocess.Popen], grace: float = 0.0, interrupt: int = signal.SIGTERM,
+def stop(processes: Sequence[Leader], grace: float = 0.0, interrupt: int = signal.SIGTERM,
          settle: float = SETTLE_SECONDS) -> list[int]:
     """Stop the groups `processes` lead, together, in their order: with a `grace`, `interrupt` to every
     process in each and up to `grace` seconds for their leaders to exit, left unreaped; then SIGKILL to

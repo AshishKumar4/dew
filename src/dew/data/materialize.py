@@ -45,6 +45,7 @@ from dew.data.mixing import CorpusCounts
 from dew.data.pipeline import (
     ACCOUNTS,
     CONSUMED,
+    DOCUMENT_INDEX,
     Artifact,
     Batched,
     BatchedGroups,
@@ -340,11 +341,25 @@ def _memory_pack(stage: Pack, rows: list[tuple[tuple[int, ...], Record]], source
                  ) -> tuple[list[tuple[tuple[int, ...], Record]], Mapping[str, int] | None, int]:
     """A memory read's windows of `rows` as `stage`, the `at`-th stage the chain wrote, packs them, their
     targets' counts, and the most documents a window holds; the plan's facts go into `derived`."""
-    from dew.data.packing import _Held, _PackedRows, packed_documents, refuse_overlong
+    from dew.data.packing import (
+        _Held,
+        _PackedRows,
+        identified,
+        named_window,
+        packed_documents,
+        refuse_overlong,
+    )
 
     derived[f"accepted_before_pack_{at}"] = fingerprint([list(identifier) for identifier, _ in rows])
     rule = LayoutRule.of(record(value, "layout document") for _, value in rows)
     marked = any(isinstance(value, Mapping) and CONSUMED in value for _, value in rows)
+    named = None
+    if stage.numbered:
+        # A numbered pack's documents lay their ids beside their tokens, as a streamed read's (`identified`).
+        rows = [(identifier, identified(record(value, "numbered document"), stage.fields[0]))
+                for identifier, value in rows]
+        named = functools.partial(named_window, field=stage.fields[0], slots=stage.slots)
+        stage = dataclasses.replace(stage, fields=(*stage.fields, DOCUMENT_INDEX))
     stage, documents = _documents(stage, rows, marked=marked)
     sizes = np.asarray([len(value[stage.fields[0]]) for value in documents], np.int64)
     refuse_overlong(sizes, stage, source.describe())
@@ -368,6 +383,7 @@ def _memory_pack(stage: Pack, rows: list[tuple[tuple[int, ...], Record]], source
         # Only first-fit of tokens alone has an indexed plan; the rest is packed once over
         # the corpus as an indexed read streams it (`packed_documents`).
         packed = list(packed_documents(pygrain.MapDataset.source(documents).to_iter_dataset(), stage))
+        packed = packed if named is None else [named(window) for window in packed]
         derived["packing"] = fingerprint(sizes)
         rows, targets = _targeted([((index,), value) for index, value in enumerate(packed)], counter,
                                   stage.fields[0], rule)

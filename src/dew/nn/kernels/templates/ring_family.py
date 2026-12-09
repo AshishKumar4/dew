@@ -119,6 +119,7 @@ class RingFamily[Accumulator](Family[dict, dict[str, Ring], Accumulator]):
         return ((*scratch, *(exchange_barriers(consumers),) * moving, *rings_published(rewrites)),
                 addresses)
     bounded_loads = True
+    pads_loaded = True
     fixes_up = True
     gathers_rows = True
     selects_sources = True
@@ -565,14 +566,22 @@ class RingFamily[Accumulator](Family[dict, dict[str, Ring], Accumulator]):
 
     def loading(self, copies, *, issued: jax.Array | bool = True, axes: tuple | None = None
                 ) -> Callable[[], None]:
-        # Each copy issued by TMA now, its barrier awaited where the caller awaits (`Family.loading`).
-        del axes  # copied by TMA, bytes whatever their layout
+        # Each copy issued by TMA now (or cp.async zero-fill where a 2-D view is shorter than its ref along
+        # the leading axis), its barrier awaited where the caller awaits (`Family.loading`).
+        del axes  # copied into shared memory, bytes whatever their layout
         copies = list(copies)
 
         @pl.when(issued)
         def _():
             for view, ref, barrier in copies:
-                plgpu.copy_gmem_to_smem(view, ref, barrier)
+                if len(ref.shape) == 2 and view.shape[0] < ref.shape[0]:
+                    from dew.nn.kernels.templates import gathered  # it builds on `Ring`
+
+                    gathered.load_padded(view, ref)
+                    self.published()
+                    plgpu.barrier_arrive(barrier)
+                else:
+                    plgpu.copy_gmem_to_smem(view, ref, barrier)
 
         def awaited() -> None:
             for _, _, barrier in copies:

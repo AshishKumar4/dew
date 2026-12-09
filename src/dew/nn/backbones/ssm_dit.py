@@ -68,7 +68,7 @@ class HybridSSMAttentionDiT(SimpleDiT):
             )
         return build(ModulatedBlock, 'dots', mixer='attention', name=f"dit_block_{index}")
 
-    def stack(self, *, counted: bool = False) -> list[ModulatedBlock]:
+    def built_blocks(self, *, counted: bool = False) -> list[ModulatedBlock]:
         """Return the layers' blocks, each the block that `ssm_attention_ratio` or `block_pattern` names;
         `counted`, unbound and without remat (`counted_blocks`).
 
@@ -82,7 +82,7 @@ class HybridSSMAttentionDiT(SimpleDiT):
         if self.routes and self.use_2d_fusion:
             raise ValueError("TREAD's routes leave a token subset, which 2D state fusion cannot "
                              "lay out on the image grid; set use_2d_fusion=False to route")
-        return super().stack(counted=counted)
+        return super().built_blocks(counted=counted)
 
     @nn.nowrap
     def kinds(self) -> list[str]:

@@ -209,6 +209,18 @@ def _a_backward_256_wide_of_one_stage_on_par():
     mosaic._check_backward("causal", (1, 512, 4, 2), width=256, form=None, interpret=False)
 
 
+@pytest.mark.parametrize("backward", [False, True], ids=["forward", "backward"])
+def _a_gated_call_256_wide_whole_on_par_on_a_b200(backward):
+    """Row 15423: native check 1 of a causal call 256 wide under a sigmoid output gate, four query heads over
+    one, at its derived config on a B200: the forward one launch over every value column on tcgen05's chunks,
+    its gate in its epilogue, and the backward of that training forward, each on par with the reference path
+    from float64."""
+    from dew.nn.kernels.templates import attention as template
+
+    mosaic._check_spans("causal", template.spans(1024, 1024, 1, causal=True), (1, 1024, 4, 1),
+                        interpret=False, backward=backward, gate=True, width=256)
+
+
 def _a_documents_shared_keys_producer_backward_is_on_par_on_an_h100():
     """Row 15735: native float64 check-1 parity for shared-keys dedicated-producer (`wgmma`) backward with
     split-score overlap over packed causal windowed documents covering both fully visible and mixed tiles."""
@@ -377,6 +389,21 @@ def test_the_mosaic_template_holds_on_an_h100(part):
     never derives (`MosaicBackward.derived`), so held to a bitwise repeat there (check 1's
     `_repeat_promised`) they failed as unpaired draws (row 3171)."""
     run_cells(parted(covering(mosaic_cells()), part, MOSAIC_PARTS))
+
+
+B200_CELLS = cells_of(_a_gated_call_256_wide_whole_on_par_on_a_b200, "sm100",
+                      fault=lambda backward: "row 15423: the gated forward 256 wide in one launch over every "
+                                             "value column on tcgen05's chunks, native")
+"""The Mosaic template's B200 cells a flow of their own holds, each its own node: a B200 window, real or
+emulated, runs the one it names, where the H100 flow's parts deal theirs by turn."""
+
+
+@pytest.mark.usefixtures("without_deterministic_ops")
+@pytest.mark.parametrize("cell", B200_CELLS, ids=lambda cell: cell.label.rsplit(": ", 1)[-1])
+def test_the_mosaic_template_holds_on_a_b200(cell):
+    """A B200 cell of the Mosaic template (`B200_CELLS`), without XLA's deterministic ops, as the H100
+    flow's cells run."""
+    run_cells([cell])
 
 
 def test_a_finished_split_merge_preserves_subnormal_initial_mass_on_this_gpu():

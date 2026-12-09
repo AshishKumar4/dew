@@ -564,12 +564,6 @@ def running(around: Around) -> Iterator[None]:
         _RUNNING.reset(token)
 
 
-def _abstractly_placed(tree) -> bool:
-    """Whether a leaf of `tree` sits on an abstract mesh: a target's devices this process holds none of."""
-    return any(isinstance(getattr(leaf, "sharding", None), NamedSharding)
-               and isinstance(leaf.sharding.mesh, AbstractMesh) for leaf in jax.tree.leaves(tree))
-
-
 type Relowered = list[tuple[jax.stages.Wrapped, jax.stages.Lowered, tuple, Facts]]
 """The relowerings a spill made of a call (`OuterProgram.compiled`'s), each with the jit it traced by, the
 launches refused when it traced (`report.refusal_snapshot`) and the facts its trace read
@@ -636,6 +630,12 @@ def compiled_together() -> Iterator[None]:
     # Heard once every compile is settled, so a listener that raises leaves no call waiting.
     for call, executable in zip(held, executables, strict=True):
         _heard(call.program, call.kept_from[-1] if call.kept_from else call.lowered, executable)
+
+
+def compiling_together() -> bool:
+    """Whether calls here compile as a block ends (`compiled_together`), none before: one open in this
+    context, its own or the one a thread's copied context carries."""
+    return _TOGETHER.get() is not None
 
 @dataclasses.dataclass
 class _Kept:
@@ -969,8 +969,12 @@ class OuterProgram:
         if (lowering := _LOWERING.get()) is not None:
             platforms, lowerings = lowering
             traced = self.trace(*args, **kwargs)
-            target = platforms if _abstractly_placed((args, kwargs)) else None
-            lowered = traced.lower(lowering_platforms=target)
+            # Its platforms named where a leaf sits on an abstract mesh, a target's devices this process holds
+            # none of.
+            abstract = any(isinstance(getattr(leaf, "sharding", None), NamedSharding)
+                           and isinstance(leaf.sharding.mesh, AbstractMesh)
+                           for leaf in jax.tree.leaves((args, kwargs)))
+            lowered = traced.lower(lowering_platforms=platforms if abstract else None)
             lowerings.append((self.called, lowered))
             return _outputs(lowered.out_info, _weak_types(traced))
         # The launches refused, read once a call: the executable it runs is found holding under one snapshot.

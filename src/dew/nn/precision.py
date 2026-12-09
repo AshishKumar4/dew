@@ -93,6 +93,7 @@ __all__ = [
     "capped_logits",
     "compensated_add",
     "compensated_difference",
+    "compensated_spread",
     "compensated_sum",
     "compensated_total",
     "compensates_loops",
@@ -1024,7 +1025,18 @@ def _summed_wide(product: Callable, preferred_element_type, *operands, counts: i
     # Forward mode differentiates `summed` as it traces, inside its scope; reverse mode runs `pulled`.
     wide = bind(Statement("test_a_wide_cpu_sum_of_products_holds_every_order", meaning=summed),
                 Realization(summed, pulled=pulled))
-    return jax.lax.platform_dependent(*operands, cpu=wide, default=narrow)
+
+    def scoped(*operands):
+        # Named (`WIDE_SUM_SCOPE`), every equation of it and of its derivatives, so a check of each
+        # operation's own arithmetic knows this sum by its name, its arithmetic held by its contract above.
+        with jax.named_scope(WIDE_SUM_SCOPE):
+            return wide(*operands)
+    return jax.lax.platform_dependent(*operands, cpu=scoped, default=narrow)
+
+
+WIDE_SUM_SCOPE = "dew_float64_sum"
+"""The name scope a CPU's float64 sum of float32 products (`_summed_wide`) traces under: every equation of it
+and of its derivatives carries it in its name stack, which check 2 (tests/certified.py) reads it by."""
 
 
 L2NORM_EPS = 1e-6
@@ -1697,6 +1709,27 @@ def compensated_sum(values: jax.Array, axes: tuple[int, ...], *,
     # The residual in the high word's working dtype, as the sum reads it.
     return _compensated_pair(tuple(axes), values, residual.astype(at_least_fp32(values.dtype)))
 
+
+def compensated_spread(values: jax.Array, shape: tuple[int, ...], dimensions: tuple[int, ...]) -> jax.Array:
+    """`values` broadcast to `shape` (`jax.lax.broadcast_in_dim`, each of their axes the whole of its
+    dimension's in `dimensions`) as a linear map whose transpose is its adjoint: a cotangent summed over
+    every position a value spread to in one compensated reduction rounded once (`compensated_sum`), where
+    XLA's float32 reduction of a broadcast's transpose drifts farther from float64 (a head's sinks, row 4524;
+    a conv's bias, row 1710). Forward mode and every order its derivatives reach the broadcast's."""
+    from dew.nn.kernels import generation
+
+    if values.shape != tuple(shape[dimension] for dimension in dimensions):
+        raise ValueError(f"a spread's values {values.shape} lie along whole dimensions {dimensions} of "
+                         f"{shape}")
+    spread_over = tuple(axis for axis in range(len(shape)) if axis not in dimensions)
+
+    def apply(_, moving):
+        return jax.lax.broadcast_in_dim(moving, shape, dimensions)
+
+    def adjoint(_, cotangent):
+        return compensated_sum(cotangent, spread_over).astype(values.dtype)
+
+    return generation.linear_map(apply, adjoint, (), values)
 
 def _compensated(axes: tuple[int, ...], values: jax.Array, residual: jax.Array) -> jax.Array:
     """The pair's rounded sum, protected (`dew.nn.derivatives.declared_tangent`) so the algebra pass

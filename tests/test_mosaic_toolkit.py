@@ -1562,11 +1562,10 @@ def test_a_launch_runs_a_flags_branch_and_its_negations_branch_each_alone(semant
 
 
 @pytest.mark.gpu(reason="a warp's lanes hold values of their own only on the device")
-@pytest.mark.parametrize("read", ["uniform", "own"])
-def test_a_uniform_read_gives_each_lane_its_warps_lane_zero_value(read):
+def test_a_uniform_read_gives_each_lane_its_warps_lane_zero_value():
     """`across.uniform` of a scalar each lane of a warpgroup holds its own of (its thread's index plus 7, as
     a word each lane reads may differ) gives every lane its warp's lane 0's: one shuffle from a constant
-    lane. Read as each lane holds it, each lane's own (the control)."""
+    lane. Read as each lane holds it, each lane's own (the control), the two in one kernel."""
     from jax.experimental.mosaic.gpu import fragmented_array, utils
     from jax.extend.mlir import ir
     from jax.extend.mlir.dialects import arith, vector
@@ -1589,19 +1588,19 @@ def test_a_uniform_read_gives_each_lane_its_warps_lane_zero_value(read):
             _registers=np.asarray([held], dtype=object),
             _layout=fragmented_array.WGStridedFragLayout((128,), 1), _is_signed=True)
 
-    def body(out_gmem):
+    def body(uniform_gmem, own_gmem):
         held = plgpu.inline_mgpu(
             return_type=plgpu.ShapeDtypeStruct((), jnp.dtype(jnp.int32), layout=scalar))(own)()
-        read_value = across.uniform(held) if read == "uniform" else held
         each = plgpu.ShapeDtypeStruct((128,), jnp.dtype(jnp.int32), layout=lanes)
-        out_gmem[...] = plgpu.inline_mgpu(arg_types=(scalar,), return_type=each)(spread)(read_value)
+        for out_gmem, read_value in ((uniform_gmem, across.uniform(held)), (own_gmem, held)):
+            out_gmem[...] = plgpu.inline_mgpu(arg_types=(scalar,), return_type=each)(spread)(read_value)
 
-    kernel = jax.jit(plgpu.kernel(body, out_type=jax.ShapeDtypeStruct((128,), jnp.int32), grid=(1,),
-                                  grid_names=("programs",)))
-    out = ahead_arm(kernel, f"uniform read {read}")()
+    row = jax.ShapeDtypeStruct((128,), jnp.int32)
+    kernel = jax.jit(plgpu.kernel(body, out_type=(row, row), grid=(1,), grid_names=("programs",)))
+    uniform, each_own = ahead_arm(kernel, "uniform read")()
     threads = np.arange(128, dtype=np.int32)
-    expected = (threads // 32 * 32 if read == "uniform" else threads) + 7
-    np.testing.assert_array_equal(np.asarray(out), expected)
+    np.testing.assert_array_equal(np.asarray(uniform), threads // 32 * 32 + 7)
+    np.testing.assert_array_equal(np.asarray(each_own), threads + 7)
 
 
 ONCE_BUNDLES = [pytest.param("wgmma", marks=INTERPRETS), pytest.param("fed", marks=INTERPRETS), "mxu"]
@@ -1968,3 +1967,51 @@ def test_a_share_storing_no_rows_issues_no_write_and_no_group(staging):
         explore(threads, arrivals)
 
 
+def _padded_loaded(x, *, generation_name: str, slot_rows: int, interpret):
+    """Load `x` (`[src_rows, width]`, `src_rows < slot_rows`) into a swizzled `[slot_rows, width]` stage
+    via `Family.loaded` (`pads_loaded`) and store the whole stage out so trailing zeros are observed."""
+    family = bundles.of(generation_name, jnp.bfloat16).specialized(slot_rows, x.shape[1])
+    shape = (slot_rows, x.shape[1])
+
+    def body(x_gmem, out_gmem):
+        def scoped(smem, out_smem, barriers):
+            def consumer(_wg):
+                family.loaded(((x_gmem, smem, barriers.at[0]),))
+                family.stored((family.tile_of(smem),), (out_gmem,), smem=out_smem)
+
+            family.scheduled(1, consumer, lambda: None, exclusive=True)
+
+        swizzle = swizzling.copied_swizzle(shape, jnp.bfloat16)
+        family.program_scoped(lambda *refs, streams: scoped(*refs),
+                              family.staged_memory(shape, jnp.bfloat16, swizzle),
+                              family.staged_memory(shape, jnp.bfloat16),
+                              family.load_barriers(1), streams={})
+
+    out = jax.ShapeDtypeStruct(shape, jnp.bfloat16)
+    return family.kernel(body, out_type=out, grid=(1,), grid_names=("programs",), consumers=1,
+                         interpret=interpret, name="padded_loaded")(x)
+
+
+@pytest.mark.parametrize(("generation_name", "slot_rows"), [("sm80", 16), ("sm90", 64)],
+                         ids=["sm80", "sm90"])
+def test_a_family_loads_shorter_rows_zero_filled(generation_name, slot_rows):
+    """`Family.loaded` accepts a 2-D view shorter than its swizzled ref along the leading axis (`pads_loaded`)
+    and zero-fills rows past the view: exact interpreted on CPU and compiled spill-free via ptxas on
+    sm80 and sm90."""
+    if here() != "cpu":
+        pytest.skip(f"interpreted and compiled off-GPU on a CPU, not on this {here()}")
+    from fla_gdn_support import KernelCase
+    from kernel_compile import compile_mosaic_kernels, mosaic_failures
+
+    rng = np.random.default_rng(11)
+    src = rng.integers(1, 8, (5, 64)).astype(jnp.bfloat16)
+    expected = np.pad(np.asarray(src, np.float32), ((0, slot_rows - src.shape[0]), (0, 0)))
+    with generation.assumed(generation_name):
+        got = _padded_loaded(src, generation_name=generation_name, slot_rows=slot_rows, interpret=INTERPRETED)
+    np.testing.assert_array_equal(np.asarray(got, np.float32), expected)
+    shape = [jax.ShapeDtypeStruct(src.shape, src.dtype)]
+    compiled = functools.partial(_padded_loaded, generation_name=generation_name, slot_rows=slot_rows,
+                                 interpret=False)
+    found = compile_mosaic_kernels([KernelCase(f"padded-loaded-{generation_name}",
+                                               lambda: (compiled, shape))], generation_name)
+    assert not (failed := mosaic_failures(found)), "\n".join(failed)

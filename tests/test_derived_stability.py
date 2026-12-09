@@ -72,27 +72,36 @@ def _assert_finite_arms(arms: list[tuple[str, str, Callable]], truth_fn, draw, *
                     "values not finite where the truth's rounded to their dtype are")
 
 
-@pytest.mark.parametrize("name", list(attention_suite.TEMPLATE_FAMILIES))
-def test_the_derived_attention_is_finite_where_the_truth_is_on_every_family(name):
+DERIVED_FAMILY_BATCHES = attention_suite._bucket_batches(
+    attention_suite.TEMPLATE_FAMILIES, attention_suite._structure_key, limit=6,
+    weight_fn=lambda name: attention_suite._family_weight(name, factor=3), max_weight=256,
+    order_fn=lambda name: attention_suite.FAMILIES[name].dtype)
+
+
+@pytest.mark.parametrize("batch", DERIVED_FAMILY_BATCHES,
+                         ids=[f"batch-{i}-{len(b)}" for i, b in enumerate(DERIVED_FAMILY_BATCHES)])
+def test_the_derived_attention_is_finite_where_the_truth_is_on_every_family(batch):
     """The plain-JAX mainloop's derived forms under both `fast` and `accurate` as drawn, and `fast` in fp16,
     forward and backward, finite wherever the float64 truth rounded to their dtype is (`assert_finite`) over
-    the family's draws, sharing one float64 truth compile across dtypes and one evaluation per seed across
-    `fast` and `accurate`."""
-    base = attention_suite.FAMILIES[name]
-    seeds = attention_suite.SEEDS[name]
-    for dtype, forms_list in ((None, FORMS), ("float16", ("fast",))):
-        family = base if dtype is None else base.retyped(dtype)
-        draw = attention_suite._cast(family, family.draw)
-        truth = attention_suite._cached_reference_fn(*attention_suite._reference_key(family), anchored=True)
-        spans_key = attention_suite._spans_key(family.spans)
-        arms = []
-        for forms in forms_list:
-            with derived(forms):
-                natural, accurate = attention_route.run_forms()
-                differentiated = attention_suite._jitted_mainloop(
-                    "portable", spans_key, (("accurate", accurate), ("natural", natural)), dropping=False)
-            arms.append((f"portable derived {forms} {family.dtype} {name}", forms, differentiated))
-        _assert_finite_arms(arms, truth, draw, seeds=seeds, empty=family.empty)
+    each family's draws, sharing compiled XLA programs and float64 truths across structure-grouped batches."""
+    for name in batch:
+        base = attention_suite.FAMILIES[name]
+        seeds = attention_suite.SEEDS[name]
+        for dtype, forms_list in ((None, FORMS), ("float16", ("fast",))):
+            family = base if dtype is None else base.retyped(dtype)
+            draw = attention_suite._cast(family, family.draw)
+            truth = attention_suite._cached_reference_fn(*attention_suite._reference_key(family),
+                                                         anchored=True)
+            spans_key = attention_suite._spans_key(family.spans)
+            arms = []
+            for forms in forms_list:
+                with derived(forms):
+                    natural, accurate = attention_route.run_forms()
+                    differentiated = attention_suite._jitted_mainloop(
+                        "portable", spans_key, (("accurate", accurate), ("natural", natural)),
+                        dropping=False)
+                arms.append((f"portable derived {forms} {family.dtype} {name}", forms, differentiated))
+            _assert_finite_arms(arms, truth, draw, seeds=seeds, empty=family.empty)
 
 def _rows(rows, dtype, width: int = 8):
     """A call's operand of one batch row and head, `rows` its first components (each row's rest zero)."""
@@ -147,6 +156,8 @@ def _edges(dtype) -> dict:
 
 EDGE_DTYPES = ("float16", "bfloat16", "float32")
 EDGE_NAMES = list(_edges(jnp.float32))
+# "values at the least" shares causal spans, no hooks, and shapes with "values at the largest".
+_SHARED_EDGE_FORM = {"values at the least": "values at the largest"}
 
 
 @functools.cache
@@ -178,22 +189,25 @@ def _edge_derived(name: str, forms: str):
 
     return run
 
-@pytest.mark.parametrize("name", EDGE_NAMES)
-def test_the_derived_attention_is_finite_where_the_reference_is_at_each_edge(name):
-    """The plain-JAX mainloop's derived forms under both `fast` and `accurate` at the edge `name` across
-    fp16, bf16 and fp32, sharing one reference evaluation per dtype: output and gradients finite wherever the
+def test_the_derived_attention_is_finite_where_the_reference_is_at_each_edge():
+    """The plain-JAX mainloop's derived forms under both `fast` and `accurate` across every edge in
+    `EDGE_NAMES` and fp16, bf16 and fp32, sharing one reference evaluation per dtype and sharing compiled
+    programs across edges with identical spans and hooks: output and gradients finite wherever the
     reference's are."""
-    reference = _edge_reference(name)
-    for dtype in EDGE_DTYPES:
-        query, key, value, dout, _, _ = _edges(jnp.dtype(dtype))[name]
-        theirs = reference(query, key, value, dout)
-        for forms in FORMS:
-            with derived(forms):
-                mine = _edge_derived(name, forms)(query, key, value, dout)
-            for leaf, ours, exact in zip(("output", "dq", "dk", "dv"), mine, theirs, strict=True):
-                finite = np.isfinite(np.asarray(exact, np.float32))
-                assert np.isfinite(np.asarray(ours, np.float32))[finite].all(), (
-                    f"{name} {dtype} {forms} {leaf}")
+    by_dtype = {dtype: _edges(jnp.dtype(dtype)) for dtype in EDGE_DTYPES}
+    for name in EDGE_NAMES:
+        form = _SHARED_EDGE_FORM.get(name, name)
+        reference = _edge_reference(form)
+        for dtype in EDGE_DTYPES:
+            query, key, value, dout, _, _ = by_dtype[dtype][name]
+            theirs = reference(query, key, value, dout)
+            for forms in FORMS:
+                with derived(forms):
+                    mine = _edge_derived(form, forms)(query, key, value, dout)
+                for leaf, ours, exact in zip(("output", "dq", "dk", "dv"), mine, theirs, strict=True):
+                    finite = np.isfinite(np.asarray(exact, np.float32))
+                    assert np.isfinite(np.asarray(ours, np.float32))[finite].all(), (
+                        f"{name} {dtype} {forms} {leaf}")
 
 
 DECAY_EDGES = {"no decay": [0.0] * 4, "every token vanishing": [-(2.0 ** 127)] * 4,

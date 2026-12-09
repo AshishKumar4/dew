@@ -1059,12 +1059,13 @@ def _attention_candidates(q: jcore.Var, k: jcore.Var, v: jcore.Var, output: jcor
             continue
 
         def attend(query, key, value, *given, causal=causal, softcap=softcap, wide=wide, after=after,
-                   fill=fill, window=window, implementation: AttentionImpl = 'auto'):
+                   fill=fill, window=window, implementation: AttentionImpl = 'auto', deciding=None):
             extra_ = given[0] if given else None
             return scaled_dot_product_attention(
                 query, key, value, implementation=implementation, causal=causal, softcap=softcap,
                 sliding_window=window, force_fp32_for_softmax=wide, scale_logits=after, mask_fill=fill,
-                mask=extra_ if boolean else None, bias=None if boolean else extra_).astype(dtype)
+                mask=extra_ if boolean else None, bias=None if boolean else extra_,
+                deciding=deciding).astype(dtype)
 
         operands = (q, k, v, *([extra] if extra is not None else []))
         options = (causal, softcap, wide, after, fill, window, boolean, dtype)
@@ -1173,10 +1174,11 @@ recognition traced the call 832 times for 113 regions, 37 of its 46 s, row 6799)
 
 
 def _traced_taken(attend: Callable, operands: Sequence[jcore.Var], rows: Mapping[str, bool]) -> bool:
-    """`_attention_taken`'s answer: the call traced over its operands' shapes, its attention route read
-    (`generation.routes`), a kernel of Dew's that keeps the reference's rows; not where a kernel a call names
-    refuses it (`KernelRefused`); where this host cannot lower the GPU's kernel (`Unlowerable`), as the GPU
-    takes it."""
+    """`_attention_taken`'s answer: the call's route decided over its operands' shapes where its dispatch
+    decides it (`deciding`, `attention.dispatched_route`'s: no kernel's body traced, nothing reported), a
+    kernel of Dew's that keeps the reference's rows; not where a kernel a call names refuses it
+    (`KernelRefused`); where this host cannot lower the GPU's kernel (`Unlowerable`), as the GPU takes it.
+    Each kernel's body traced to read its route alone took a step trace's recognition most of its time."""
     from dew.nn.attention_kernels import keeps_reference_rows, reverse_only
     from dew.nn.kernels.selection import KernelRefused, Unlowerable
 
@@ -1188,18 +1190,18 @@ def _traced_taken(attend: Callable, operands: Sequence[jcore.Var], rows: Mapping
     def keeps(kernel: str) -> bool:
         return keeps_reference_rows(kernel, **rows) and (differentiable or not reverse_only(kernel))
 
-    with generation.routes(alone=True) as found:
-        try:
-            with meshed(operands):
-                jax.eval_shape(attend, *(typed(var) for var in operands))
-        except KernelRefused:
-            # A kernel a call names that does not take the call: the program's own math runs it.
-            return False
-        except Unlowerable as unlowered:
-            # A kernel the GPU runs and this host cannot lower: the GPU's selector takes it, so a region its
-            # proof finds equal is the GPU's call, whose writing refuses the compile here (row 4616); one that
-            # reads a row otherwise the GPU does not take, the program as written there and here alike.
-            return keeps(unlowered.kernel)
+    found: list = []
+    try:
+        with meshed(operands):
+            jax.eval_shape(functools.partial(attend, deciding=found), *(typed(var) for var in operands))
+    except KernelRefused:
+        # A kernel a call names that does not take the call: the program's own math runs it.
+        return False
+    except Unlowerable as unlowered:
+        # A kernel the GPU runs and this host cannot lower: the GPU's selector takes it, so a region its
+        # proof finds equal is the GPU's call, whose writing refuses the compile here (row 4616); one that
+        # reads a row otherwise the GPU does not take, the program as written there and here alike.
+        return keeps(unlowered.kernel)
     return any(route.choice == Choice.ATTENTION and route.kernel not in KEPT and keeps(route.kernel)
                for route in found)
 

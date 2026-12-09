@@ -225,7 +225,8 @@ def test_a_scanned_step_updating_in_its_backward_trains_as_a_layer_at_a_time(opt
     updating = rounding_alone()(stepped(scanned, optimizer, one_stage, 2, initial, ema=None))
     whole = rounding_alone()(unrolled(stepped(plain, optimizer, one_stage, 2, initial, ema=None)))
     truth = unrolled(stepped(plain, optimizer, MeshSpec(), 1, initial, exact=True, ema=None))
-    assert_as_exact(updating, whole, draw, "a scanned step updating in its backward", seeds=PLANNED_SEEDS,
+    assert_as_exact(updating, dew_path(whole), draw, "a scanned step updating in its backward",
+                    seeds=PLANNED_SEEDS,
                     truth_fn=truth)
 
 
@@ -471,7 +472,7 @@ def test_a_decision_step_over_a_scanned_backbone_trains_as_its_ordinary_backward
             return jax.device_get({"params": stored.variables["params"], "opt_state": moments})
         return run
 
-    assert_as_exact(stepped(scan=True), stepped(scan=False), lambda drawn: (np.int64(drawn),),
+    assert_as_exact(stepped(scan=True), dew_path(stepped(scan=False)), lambda drawn: (np.int64(drawn),),
                     "a decision step over a scanned backbone", seeds=seeds,
                     truth_fn=stepped(scan=False, exact=True))
 
@@ -791,7 +792,8 @@ def _on_par_unrolled(dtype: str, clip: float, objective: str, *, periodic: bool,
             batches.append(rows)
         return np.stack(batches), np.int64(seed)
 
-    assert_as_exact(stepped(scan=True), stepped(scan=False), draw, f"a scanned step over {objective}",
+    assert_as_exact(stepped(scan=True), dew_path(stepped(scan=False)), draw,
+                    f"a scanned step over {objective}",
                     seeds=seeds, truth_fn=stepped(scan=False, exact=True))
 
 

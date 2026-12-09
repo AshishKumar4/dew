@@ -153,9 +153,10 @@ _ORDINALS = itertools.count(1 << 20)
 process's admission ledger nor its record of the handles made holds anything of another's there."""
 
 
-def _probed(lowered: dict[str, str | None]) -> tuple[dict, list[str], list[int], int]:
-    """`runtime_started` on a GPU of this process whose handles none were made, asked for cuBLASLt's, each
-    probe a program of the element type whose module calls `lowered[element]` (no library where None),
+def _probed(lowered: dict[str, tuple[str, ...]], call: str = "__cublas$lt$matmul",
+            ) -> tuple[dict, list[str], list[int], int]:
+    """`runtime_started` on a GPU of this process whose handles none were made, asked for `call`'s, each
+    probe a program of the element type whose module calls each of `lowered[element]` (no library where none),
     admitted as Dew's compile point admits a program on a GPU (`Resident.admit`) into the process's ledger:
     the calls it left unmade, the element types whose probes ran, the load every other program admitted and
     not run charged each probe's admission on its GPU, and what one after them all is charged there."""
@@ -180,11 +181,14 @@ def _probed(lowered: dict[str, str | None]) -> tuple[dict, list[str], list[int],
             return operands
 
     def probe(call: str, device, element: str):
-        target = lowered[element]
-        root = (f"ROOT p = ({element}[8,4]{{1,0}}, s8[1024]{{0}}) custom-call(x, w), "
-                f'custom_call_target="{target}"' if target else f"ROOT p = {element}[8,16]{{1,0}} negate(x)")
+        shape = f"({element}[8,4]{{1,0}}, s8[1024]{{0}})"
+        calls = "".join(f'  c{index} = {shape} custom-call(x, w), custom_call_target="{target}"\n'
+                        for index, target in enumerate(lowered[element]))
+        root = (f"ROOT p = ({', '.join([shape] * len(lowered[element]))}) "
+                f"tuple({', '.join(f'c{index}' for index in range(len(lowered[element])))})"
+                if lowered[element] else f"ROOT p = {element}[8,16]{{1,0}} negate(x)")
         program = Probe(f"HloModule probe\n\nENTRY main {{\n  x = {element}[8,16]{{1,0}} parameter(0)\n"
-                        f"  w = {element}[16,4]{{1,0}} parameter(1)\n  {root}\n}}\n")
+                        f"  w = {element}[16,4]{{1,0}} parameter(1)\n{calls}  {root}\n}}\n")
         program.element = element
         held.append(program)
         charged.append(resident.ahead((gpu,), None)[1][gpu])
@@ -192,7 +196,7 @@ def _probed(lowered: dict[str, str | None]) -> tuple[dict, list[str], list[int],
         return program, ()
 
     device = SimpleNamespace(platform="gpu", process_index=jax.process_index(), id=gpu)
-    unmade = runtime_started([device], lambda: {"__cublas$lt$matmul": ()}, probe)
+    unmade = runtime_started([device], lambda: {call: ()}, probe)
     after = resident.ahead((gpu,), None)[1][gpu]
     # Released, as a real probe's executable is once it goes (`Resident.watch`): the ledger forgets them.
     resident.released.extend(id(program) for program in held)
@@ -203,7 +207,7 @@ def test_a_probe_lowered_to_another_library_call_is_never_run():
     """A probe for cuBLASLt's handle whose bfloat16 program XLA lowered to cuBLAS's call never runs, so it
     makes no handle no program asked for; the float32 one, which calls cuBLASLt, runs and makes its handle
     (`runtime_started` reads each probe's calls before it runs it)."""
-    unmade, runs, _, _ = _probed({"bf16": "__cublas$gemm", "f32": "__cublas$lt$matmul"})
+    unmade, runs, _, _ = _probed({"bf16": ("__cublas$gemm",), "f32": ("__cublas$lt$matmul",)})
     assert (unmade, runs) == ({}, ["f32"])
 
 
@@ -213,8 +217,17 @@ def test_a_probe_is_charged_to_no_admission_once_settled():
     it, which calls no library, and an admission after both none for either, as a later program's on a GPU
     of little room free outside XLA's pool is (a probe left admitted and not run is charged a program's
     load to every admission on its GPU while its executable lives)."""
-    _, _, charged, after = _probed({"bf16": None, "f32": "__cublas$lt$matmul"})
+    _, _, charged, after = _probed({"bf16": (), "f32": ("__cublas$lt$matmul",)})
     assert (charged, after) == ([0, 0], 0)
+
+
+def test_a_probe_calling_another_library_beside_the_one_asked_is_never_run():
+    """A probe for cuBLAS's handle whose program calls cuBLASLt's beside it (a product beside a triangular
+    solve, row 15997) never runs, so it makes no handle it was not asked for; the float32 one, which calls
+    cuBLAS's alone, runs and makes its handle."""
+    unmade, runs, _, _ = _probed({"bf16": ("__cublas$gemm", "__cublas$lt$matmul"), "f32": ("__cublas$gemm",)},
+                                 call="__cublas$gemm")
+    assert (unmade, runs) == ({}, ["f32"])
 
 
 # A fresh process holding a sizing: a program solving a triangular system, compiled as Dew compiles it,

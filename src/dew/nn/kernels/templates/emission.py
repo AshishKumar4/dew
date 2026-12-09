@@ -343,10 +343,6 @@ _TO_TENSOR_MEMORY = frozenset({gpu.async_copy_smem_to_tmem_p, gpu.async_copy_sca
 """Copies from shared into tensor memory, a block-scaled product's scales among them
 (`_smem_to_tmem_bytes`)."""
 
-def _surely(value) -> bool:
-    """Whether a predicate the count holds as `value` is known true here (`programs.integral_scalar`)."""
-    return programs.integral_scalar(value) and bool(value)
-
 
 def _unread(work: Work) -> Work:
     """`work` with no copies' reads counted (`Work.device_reads`): a trip's that no bound every trip makes
@@ -642,15 +638,10 @@ def _rewalked(ending: Ending | Choice, walk: Callable[[int], int | None]) -> End
 
 
 def _walked_at(walk: int | None, at: int) -> int | None:
-    """A warp's walk's index among its warpgroup's, whichever of its own (`at`) an ending names."""
+    """A walk's index among its caller's (`None` where unaligned), whichever of its own (`at`) an ending
+    names."""
     del at
     return walk
-
-
-def _unwalked(at: int) -> None:
-    """No walk's index: a conditional's arms whose loops align with none of the others', their ends every
-    step's."""
-    del at
 
 
 def _past(work: Work, base: Work) -> Work:
@@ -1158,10 +1149,13 @@ class _Counting:
             self.add(self.copy(equation, values))
         elif primitive in _TO_TENSOR_MEMORY:
             self.add(Work(shared_bytes=_smem_to_tmem_bytes(equation)))
-        elif primitive is tpu.dma_start_p:
-            # A TPU core's copy between HBM and VMEM: its destination's bytes as its transforms read it.
+        elif primitive in (tpu.dma_start_p, tpu.dma_wait_p):
+            # A TPU core's copy between HBM and VMEM: bytes at start, guaranteed HBM->VMEM reads at wait.
             copied = _bytes(params["tree"].unflatten([variable.aval for variable in equation.invars])[1])
-            self.add(Work(device_bytes=copied, shared_bytes=copied))
+            if primitive is tpu.dma_start_p:
+                self.add(Work(device_bytes=copied, shared_bytes=copied))
+            elif not params.get("is_wait_send") and self.guaranteed and isinstance(values[0], _Buffer):
+                self.add(Work(device_reads=(0.0,) * values[0].at + (copied,)))
         elif primitive is gpu.atomic_store_p:
             self.add(self.atomic(equation, values))
         elif primitive in transfer_work.ACCESSES and transfer_work.staged(equation.invars[0]):
@@ -1310,7 +1304,9 @@ class _Counting:
             # A cp.async copy, a group of its own (an sm80 walk's step, every stream's block one).
             self.grouped(transfer_work.ring_slots(equation), copied)
         moved = copied / sharers
-        surely = not equation.params.get("has_user_predicate") or _surely(values[-1])
+        predicate = values[-1]
+        surely = (not equation.params.get("has_user_predicate")
+                  or (programs.integral_scalar(predicate) and bool(predicate)))
         # A read counts only from a buffer the count names, its own whole the bytes its rereads pass.
         named = isinstance(values[0], _Buffer)
         reads = equation.primitive is gpu.copy_gmem_to_smem_p and self.guaranteed and surely and named
@@ -1424,10 +1420,13 @@ class _Counting:
         corrected = ranged is not None and steady.loops[-1].marks > 0 and not self.loops
         # Each end's trips (`ranges.ENDS`: its first, its last and its one, each at the parities it may
         # take), where a guard read which trip it is: their accesses touch, which no count of its work takes.
-        ends = {at: [trip(at, parity, landing=corrected and at != "only")
-                     for parity in ranges.parities(at, *ranged[1:3])]
-                for at in ranges.ENDS
-                if "at" in consulted and ranged is not None and ranges.takes(at, *ranged[1:3])}
+        ends, bounds = {}, (ranged[1:3] if "at" in consulted and ranged is not None else ())
+        for at in ranges.ENDS if bounds else ():
+            # Its other parity's trip its first's where no trip read the parity (as `odd` is `steady`'s).
+            for parity in ranges.parities(at, *bounds) if ranges.takes(at, *bounds) else ():
+                taken = ends.setdefault(at, [])
+                taken.append(taken[0] if taken and "parity" not in consulted
+                             else trip(at, parity, landing=corrected and at != "only"))
         # Its reads a bound every run makes (`Work.device_reads`): each buffer's least over every trip it may
         # take, its place's and parity's as they decide (one trip may be every place at once); none where it
         # may never run (a loop no walk marks counts its one trip where it stands, which may run none where
@@ -1591,10 +1590,7 @@ class _Counting:
 
     def held(self) -> Work:
         """Its work outside its walks and what it hoisted out of its loops (`hoisted`), together."""
-        total = self.fixed
-        for work in self.hoisted.values():
-            total = total + work
-        return total
+        return sum(self.hoisted.values(), self.fixed)
 
     def expanded(self, equation) -> tuple[jax_core.Jaxpr, Sequence, Sequence[int] | None] | None:
         """`equation`'s expansion (`_expanded`), traced once for the count: a loop's trips and trials
@@ -1721,7 +1717,8 @@ class _Counting:
             held = [trial.held() for trial in trials]
             self.fixed = self.fixed + taken(held)
             if any(trial.endings for trial in trials):
-                walk = functools.partial(operator.add, len(self.walks)) if aligned else _unwalked
+                walk = (functools.partial(operator.add, len(self.walks)) if aligned
+                        else functools.partial(_walked_at, None))
                 arms = tuple(tuple(_rewalked(ending, walk) for ending in trial.endings) for trial in trials)
                 issued = self.shared.issued
                 self.endings.append(Choice(arms, tuple(held),
@@ -2014,8 +2011,7 @@ def _emitted_equations(jaxpr: jax_core.Jaxpr, returned: tuple) -> tuple:
             continue
         kept.append(equation)
         read.update(atom for atom in equation.invars if isinstance(atom, jax_core.Var))
-    found = found_for[key] = tuple(reversed(kept))
-    return found
+    return found_for.setdefault(key, tuple(reversed(kept)))
 
 
 def _static(equation, given: Sequence[Number]) -> bool:
@@ -2087,7 +2083,7 @@ def _counted_once(kernel, stated: Stated) -> "Launched":
     trace of the same kernel reads it (`_COUNTED`), a trace counting it meanwhile on another thread
     waited for rather than counted again; a count within a count counted on its own, waiting on none,
     so no thread waits on the count it is taking. A kernel `_count_key` cannot key counted afresh."""
-    forms, buffers = _effective_forms(kernel), _buffers(kernel)
+    forms, buffers = _effective_forms(kernel), buffers_of(kernel)
     key = _count_key(kernel, stated, forms, buffers)
     if key is None or _COUNTING_HERE.get():
         return _launched(kernel, stated, forms, buffers)
@@ -2119,15 +2115,15 @@ def _counted_once(kernel, stated: Stated) -> "Launched":
 
 def _count_key(kernel, stated: Stated, forms: Mapping | None, buffers: Mapping) -> tuple | None:
     """What a kernel equation's count reads (`_launched`): its kernel by its `report.named` name in this
-    process (`report.named_here`), its operand buffers (`_buffers`), grid, cluster, threads and their axis,
-    special-function forms (`_effective_forms`), platform, architecture and target counted for (`gpu_target`
-    whole: `_Counting.exposed` reads its rates and latencies), whether it interprets, its launch's statement;
-    None for a kernel no launch named here or a statement holding a traced value."""
+    process (`report.named_here`), operand buffers (`_buffers`), grid, cluster, threads and their axis or a
+    Triton program's warps (`triton_warps`), forms (`_effective_forms`), platform, architecture, target
+    (`gpu_target` whole: `_Counting.exposed` reads its rates and latencies), whether it interprets and its
+    statement; None for a kernel no launch named here or a statement holding a traced value."""
     if kernel.primitive is mpmd.mpmd_map_p:
         (mesh,) = kernel.params["meshes"]
         name, threads = mesh.kernel_name, (mesh.num_threads, mesh.thread_name)
     else:
-        name, threads = kernel.params["name"], None
+        name, threads = kernel.params["name"], triton_warps(kernel)
     if not isinstance(name, str) or not report.named_here(name):
         return None
     if any(isinstance(leaf, jax_core.Tracer) for leaf in jax.tree.leaves(dataclasses.astuple(stated))):
@@ -2143,9 +2139,8 @@ def _count_key(kernel, stated: Stated, forms: Mapping | None, buffers: Mapping) 
 
 def _kept(kernel, stated: Stated, key: tuple, forms: Mapping | None, buffers: Mapping) -> "Launched":
     """A named kernel's count (`_launched`) as a start before kept it in the tuning store for what decides it
-    (`_kept_key`, `tuning.stored_choice`), else counted and kept there. Kept only where the count read no
-    declared fact (`dew._facts.recording`), whose answer no key states; counted each start where no key
-    states what decides it."""
+    (`_kept_key`, `tuning.stored_choice`), else counted and kept there where it read no declared fact
+    (`dew._facts.recording`, which no key states); counted each start where no key states what decides it."""
     from dew import _facts
     from dew.nn.kernels import tuning
 
@@ -2162,11 +2157,10 @@ def _kept(kernel, stated: Stated, key: tuple, forms: Mapping | None, buffers: Ma
 
 
 def _kept_key(kernel, key: tuple) -> str | None:
-    """What decides a named kernel's count across starts (`report.stored_key`): process key (`_count_key`),
-    each aval by its type's text, the whole targets it counts for and interprets (`generation.gpu_target`,
-    `interpreted_target`), its body by the lowering cache's structural encoding (`_encoded_body`: every
-    callable it runs, by code, state and package) and this module's counting code, importing every part of the
-    count. None where a part has no JSON form (`tuning.encoded`), the body none, or installation no seal."""
+    """What decides a named kernel's count across starts (`report.stored_key`): its process key but its name,
+    which its body's encoding holds (`_count_key`), avals by their text, the whole targets it counts for and
+    interprets (`gpu_target`, `interpreted_target`), its body's structural encoding (`_encoded_body`) and this
+    module's code. None where a part has no JSON form (`tuning.encoded`), the body none, or no seal."""
     from dew.nn.kernels import tuning
 
     name, primitive, avals, buffers, grid, cluster, threads, forms, platform, capability, *_, interpreting, \
@@ -2174,7 +2168,7 @@ def _kept_key(kernel, key: tuple) -> str | None:
     if (body := _encoded_body(kernel)) is None:
         return None
     try:
-        fields = (name, primitive, [str(aval) for aval in avals],
+        fields = (primitive, [str(aval) for aval in avals],
                   [[at, given, str(aval)] for at, (given, aval) in buffers], [*grid],
                   [[axis, size] for axis, size in cluster], tuning.encoded(threads), forms, platform,
                   tuning.encoded(capability), tuning.encoded(generation.gpu_target()),
@@ -2186,11 +2180,11 @@ def _kept_key(kernel, key: tuple) -> str | None:
 
 
 def _encoded_body(kernel) -> str | None:
-    """The digest of a kernel's body as the Pallas lowering cache encodes it to key the module it lowers
-    (`lowering_cache._jaxpr_encoded`, its placement kept): each equation, operand, constant and parameter by
-    its structure, every callable by its code, what its cells and defaults hold and its package's tree
-    (a declared source's, Dew's, whose globals its code reads; JAX's by the sealed installation). None for a
-    body holding what the encoding cannot identify (`Uncacheable`), whose count no start keeps."""
+    """The digest of a kernel's body as the Pallas lowering cache encodes it (`lowering_cache._jaxpr_encoded`,
+    its placement kept: every callable it runs by its code, state and package), the body itself, so its
+    lowering reads the encoding this made (its function named for its launch, `report.named`, a copy
+    renamed apart was encoded twice). None for a body holding what the encoding cannot identify
+    (`Uncacheable`), whose count no start keeps."""
     from jax._src.pallas.mosaic_gpu import lowering_cache, lowering_cache_encoding
 
     try:
@@ -2234,7 +2228,7 @@ def _cluster(kernel) -> dict[str, int]:
     return dict(zip(mesh.cluster_names, mesh.cluster, strict=True))
 
 
-def _buffers(kernel) -> dict[int, tuple[int, jax_core.AbstractValue]]:
+def buffers_of(kernel) -> dict[int, tuple[int, jax_core.AbstractValue]]:
     """Each input of a kernel equation's body that is a buffer of the launch's, by its place: the buffer it
     is (its place; an output aliased to an input, that input's, `input_output_aliases`) and its whole aval.
     A core map's every input whole (`plgpu.kernel` allocates its scratch in its body); a pallas_call's index
@@ -2263,28 +2257,26 @@ def launch_work(kernel, stated: Stated) -> Work:
     return _counted_once(kernel, stated)[0]
 
 
-def _launched(kernel, stated: Stated, forms: Mapping | None, buffers: Mapping) -> "Launched":
-    """`launch_work`'s work, and the warps a program's issue spreads over (`warps_of`), its special functions'
-    `forms` (`_effective_forms`) and the launch's `buffers` its body views (`_buffers`)."""
-    body = _body(kernel)
+def emitted_of(kernel, stated: Stated, *, forms: Mapping | None = None) -> Emitted:
+    """`kernel`'s body `Emitted` at `stated`'s step-issue and segment shares (`_effective_forms` where
+    `forms` is None); split counts alter only grid and buffer extents, not the body's `Emitted`."""
+    forms = _effective_forms(kernel) if forms is None else forms
     # The share of its walk's steps whose consumer's share issues its products, each where it states none.
     share = 1.0 if stated.issued is None or not stated.steps else stated.issued / stated.steps
-    shares = stated.segment_shares
+    shares, body = stated.segment_shares, _body(kernel)
     if kernel.primitive is mpmd.mpmd_map_p:
         (mesh,) = kernel.params["meshes"]
-        counted = emitted(body, mesh.num_threads or 1, mesh.thread_name, forms=forms, issued=share,
-                          cluster=_cluster(kernel), segments=shares)
-    else:
-        warps = triton_warps(kernel)
-        counted = emitted(body, 1, None, forms=forms, issued=share, segments=shares,
-                          threads=resources.THREADS if warps is None else warps * inline_work.WARP)
-    # Its programs as its count's: a cluster's CTAs one program of the count (`Emitted.ctas`), each CTA a
-    # multiprocessor's program (`launch_programs`).
-    programs = math.prod(_grid(kernel))
+        return emitted(body, mesh.num_threads or 1, mesh.thread_name, forms=forms, issued=share,
+                       cluster=_cluster(kernel), segments=shares)
+    warps = triton_warps(kernel)
+    return emitted(body, 1, None, forms=forms, issued=share, segments=shares,
+                   threads=resources.THREADS if warps is None else warps * inline_work.WARP)
 
-    def issued(field: str) -> float:
-        return counted.issued(lambda work: getattr(work, field), stated.steps, programs, stated.tiles)
 
+def launched_from(counted: Emitted, stated: Stated, programs: int, buffers: Mapping, *,
+                  mosaic: bool, warps: int | None = None) -> "Launched":
+    """`launch_work`'s work and issue warps from `counted`, `stated`, `programs` (`Emitted.ctas`), and
+    `buffers`: one arithmetic owner shared by `_launched` and split-invariant repricing."""
     # The steps on its critical path: its longest program's walk where it states one, else their mean, a
     # CTA's.
     walked = stated.steps / (programs * counted.ctas) if stated.longest is None else stated.longest
@@ -2304,18 +2296,23 @@ def _launched(kernel, stated: Stated, forms: Mapping | None, buffers: Mapping) -
     # The tiles on its critical path: its programs' mean share, one where it states none.
     visited = 1 if stated.tiles is None else stated.tiles / programs
     # Its reads by buffer spent on its L2 bytes, none carried past the launch.
-    work = Work(**{unit: issued(unit) for unit in ISSUED_UNITS if unit != "issue_excess"},
-                device_bytes=compulsory, l2_bytes=rereads, device_reads=(),
-                span=walked, kernels=1, chains=counted.paths(walked, visited))
+    work = Work(**{u: counted.issued(operator.attrgetter(u), stated.steps, programs, stated.tiles)
+                   for u in ISSUED_UNITS if u != "issue_excess"}, device_bytes=compulsory, l2_bytes=rereads,
+                device_reads=(), span=walked, kernels=1, chains=counted.paths(walked, visited))
     # Its walking roles' issue slots, the most one of them issues a step (`Work.issue_excess`).
     issuing = counted.issued(issue_slots, stated.steps, programs, stated.tiles)
     # A Mosaic GPU program's warps: a core map's (`plgpu.kernel`) or a call compiled with Mosaic GPU's
     # parameters (`forms_of`); a Triton program's every warp, each issuing its one body (`triton_warps`);
     # another backend's unknown.
+    return Launched(dataclasses.replace(work, issue_excess=max(0.0, issue_slots(work) - issuing)),
+                    _warps(counted) if mosaic else float(warps or 0), counted.live)
+
+
+def _launched(kernel, stated: Stated, forms: Mapping | None, buffers: Mapping) -> "Launched":
+    """`launch_work`'s work and warps (`warps_of`), with `forms` (`_effective_forms`) and `buffers`."""
     mosaic = kernel.primitive is mpmd.mpmd_map_p or forms in KERNEL_FORMS.values()
-    warps = _warps(counted) if mosaic else float(triton_warps(kernel) or 0)
-    return Launched(dataclasses.replace(work, issue_excess=max(0.0, issue_slots(work) - issuing)), warps,
-                    counted.live)
+    return launched_from(emitted_of(kernel, stated, forms=forms), stated, math.prod(_grid(kernel)),
+                         buffers, mosaic=mosaic, warps=None if mosaic else triton_warps(kernel))
 
 
 def _warps(counted: Emitted) -> float:

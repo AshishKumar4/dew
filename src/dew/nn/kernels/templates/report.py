@@ -106,9 +106,13 @@ class _Pending:
     """Its identity once asked (`_identity_of`), held for the launch's other askers."""
 
 
-_TRACING: contextvars.ContextVar[_Pending | None] = contextvars.ContextVar("tracing_launch", default=None)
-"""The pending launch whose Mosaic kernels acquire their digest through `named`."""
-_NAMING: contextvars.ContextVar[list | None] = contextvars.ContextVar("kernel_naming", default=None)
+_TRACING: contextvars.ContextVar[_Pending | None] = _cache.untraced(
+    contextvars.ContextVar("tracing_launch", default=None))
+"""The pending launch whose Mosaic kernels acquire their digest through `named`. Untraced so
+`options.trace_context` leaves it out: kernels it names are keyed by their launch's identity wherever a
+trace is held (`tuning.lowered_once`), and a held `_Pending` would pin its launch's arguments."""
+_NAMING: contextvars.ContextVar[list | None] = _cache.untraced(
+    contextvars.ContextVar("kernel_naming", default=None))
 """The kernels named within a `naming` block, in order, as `named` was asked and answered."""
 _BODY: contextvars.ContextVar[str | None] = contextvars.ContextVar("held_body", default=None)
 """The body a held trace traces (`held_body`), which a kernel whose call carries its launch is named by."""
@@ -308,6 +312,12 @@ def reading(entries: tuple, *, frozen: bool = False) -> Iterator[Reading]:
 class Exhausted(ValueError):
     """A derivation that finds no config left for a launch (`base.Unfitted`): a relowering after a spill
     that ends so refuses the program (`compiled`), which no compile keeps spilling."""
+
+
+class Uninspected(RuntimeError):
+    """A program XLA compiled whose kernels' binaries could not be read (`_refused_binaries`), its cause the
+    reading's error: never a program found spilling nothing, nor a refusal of its compile (a device memory
+    miss among them), so a caller weighing whether a program fits reads only its compile's own failures."""
 
 
 @dataclasses.dataclass(frozen=True)
@@ -2171,4 +2181,8 @@ def _refused_binaries(lowered: jax.stages.Lowered, executable: jax.stages.Compil
     `read` (`binaries` where None), where it runs a template's (`reads_binaries`)."""
     if not reads_binaries(lowered):
         return []
-    return [found for found in (read or binaries)(executable) if found.refused]
+    try:
+        read_binaries = (read or binaries)(executable)
+    except Exception as error:
+        raise Uninspected(f"the compiled program's kernel binaries could not be read: {error}") from error
+    return [found for found in read_binaries if found.refused]

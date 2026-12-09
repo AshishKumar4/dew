@@ -18,6 +18,7 @@ family's, the attention mainloop's); every other template's Mosaic launch is ine
 call takes the next route by legality."""
 
 import dataclasses
+import functools
 import types
 from collections.abc import Callable, Mapping
 from typing import ClassVar
@@ -146,13 +147,21 @@ def groups(generation_name: str, dtype, *, stated: bool = False, scoped: bool = 
     take the launch (`Launch`: `stated`, `scoped`, `tpu`, `produced`, `walked`) and the device runs
     (`legal`), in the issuer's order. A launch takes the first group whose bundles take its call. None where
     the device issues none of them."""
+    return _groups(generation_name, jnp.dtype(dtype), stated, scoped, tpu, produced, walked)
+
+
+@functools.cache
+def _groups(generation_name: str, dtype: jnp.dtype, stated: bool, scoped: bool, tpu: bool, produced: bool,
+            walked: bool) -> tuple[tuple[mosaic.Family, ...], ...]:
+    """`groups`, once a device, dtype and launch: a function of them and the declarations alone, its bundles
+    frozen, which a derivation asks of each config it prices."""
+    launch = Launch(stated=stated, scoped=scoped, tpu=tpu, produced=produced, walked=walked)
     architecture = targets.architecture(generation_name)
     if architecture is None or (architecture.family != "tpu"
                                 and targets.capability(generation_name) is None):
         return ()
-    launch = Launch(stated=stated, scoped=scoped, tpu=tpu, produced=produced, walked=walked)
     found = (tuple(family.for_generation(generation_name)
-                   for family in (composition.build(jnp.dtype(dtype))
+                   for family in (composition.build(dtype)
                                   for composition in COMPOSITIONS[issuer] if composition.takes(launch))
                    if legal(family, architecture))
              for issuer in architecture.issuers)
@@ -207,8 +216,14 @@ def named(name: str, dtype, target: targets.GpuTarget | None) -> mosaic.Family:
     one device runs it (register terms at the largest any device holds, `MmaFed.held_registers`): a caller
     reading a register term names its target, so a tile proposed for a device is held to that device's
     (row 11885)."""
+    return _named(name, jnp.dtype(dtype), None if target is None else target.generation)
+
+
+@functools.cache
+def _named(name: str, dtype: jnp.dtype, generation: str | None) -> mosaic.Family:
+    """`named`, once a name, dtype and generation, as `_groups` is."""
     for compositions in COMPOSITIONS.values():
         for composition in compositions:
-            if (family := composition.build(jnp.dtype(dtype))).name == name:
-                return family if target is None else family.for_generation(target.generation)
+            if (family := composition.build(dtype)).name == name:
+                return family if generation is None else family.for_generation(generation)
     raise ValueError(f"no Mosaic GPU bundle is named {name!r}")

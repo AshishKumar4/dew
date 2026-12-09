@@ -39,7 +39,7 @@ from dew.nn.kernels import (
     targets,
     tuning,
 )
-from dew.nn.kernels.templates import assembled, bundles, copies, report, resources, swizzling
+from dew.nn.kernels.templates import assembled, bundles, compiling, copies, report, resources, swizzling
 from dew.nn.kernels.templates.gemm import mosaic_gpu, mosaic_tgmm, pricing, tiling
 from dew.nn.kernels.templates.gemm.hooks import Hooks
 
@@ -113,19 +113,26 @@ def _config_cases(target: str) -> dict:
             if case.name.split("/")[4] in TRITON_SHAPES}
 
 
-CONFIG_TESTS = [(target, name) for target in TRITON_TARGETS for name in _config_cases(target)]
-"""A test each declared config at each declared shape and dtype it compiles at (`support.kernel_cases`, an
-fp32 call's keys no wider than `fla_gdn.WIDEST`)."""
+CONFIG_BATCHES = [
+    (target, f"{target}-part{part + 1}", names[part::4])
+    for target in TRITON_TARGETS
+    for names in (tuple(_config_cases(target)),)
+    for part in range(min(4, len(names)))
+]
+"""Batched declared configs at each declared shape and dtype (`support.kernel_cases`, an fp32 call's keys no
+wider than `fla_gdn.WIDEST`), strided across 4 balanced batches per target to share compile setup."""
 
 
-@pytest.mark.parametrize(("target", "name"), CONFIG_TESTS)
-def test_every_declared_kernel_config_compiles_on_tritons_compiler_within_its_block(target, name):
-    """Each declared config at each declared shape and dtype, a test each, lowered as on the GPU and compiled
-    by XLA's CUDA backend for a compile-only device on this CPU (tests/kernel_compile.py): it compiles, to
-    no more shared memory than its GPU's block holds. A kernel that does not compile (a two-result inline
-    asm, a mixed-dtype dot) fails here and never reaches a GPU."""
-    found = compile_kernels([_config_cases(target)[name]], target)
-    assert found, "the compile gate must not be vacuous"
+@pytest.mark.parametrize(("target", "names"), [(target, names) for target, _, names in CONFIG_BATCHES],
+                         ids=[label for _, label, _ in CONFIG_BATCHES])
+def test_every_declared_kernel_config_compiles_on_tritons_compiler_within_its_block(target, names):
+    """Each declared config at each declared shape and dtype, lowered as on the GPU and compiled by XLA's
+    CUDA backend for a compile-only device on this CPU (tests/kernel_compile.py): it compiles, to no more
+    shared memory than its GPU's block holds. A kernel that does not compile (a two-result inline asm, a
+    mixed-dtype dot) fails here and never reaches a GPU."""
+    cases = _config_cases(target)
+    found = compile_kernels([cases[name] for name in names], target)
+    assert len(found) == len(names), "the compile gate must not be vacuous"
     assert not failures(found), "\n".join(failures(found))
 
 
@@ -149,8 +156,6 @@ def test_the_cooperative_grouped_matmul_compiles_for_hopper_within_its_resources
     compile-only H100 on this CPU through ptxas (tests/kernel_compile.py): within the multiprocessor's
     shared memory, no register spilled. The resource gate every Mosaic GPU mainloop takes."""
     from kernel_compile import compile_mosaic_kernels, mosaic_failures
-
-    from dew.nn.kernels.templates.gemm import tiling
 
     bf16 = functools.partial(jax.ShapeDtypeStruct, dtype=jnp.bfloat16)
     args = (bf16((1024, 512)), bf16((4, 512, 1024)), jax.ShapeDtypeStruct((4,), jnp.int32))
@@ -183,8 +188,6 @@ def test_a_kernel_gradients_planner_sizes_the_ring_its_kernel_allocates():
     and walk (row 15607: its planner read the empty pair as a gather: no A100 bundle took the call, and its
     ring was whole and its stage rewritten)."""
     from kernel_compile import compile_mosaic_kernels, mosaic_failures
-
-    from dew.nn.kernels.templates.gemm import tiling
 
     bf16 = functools.partial(jax.ShapeDtypeStruct, dtype=jnp.bfloat16)
     launch = grouped_matmul.MosaicTgmm()
@@ -237,7 +240,6 @@ def test_a_compile_beside_other_threads_mosaic_compiles_reads_only_its_own_kerne
     from concurrent.futures import ThreadPoolExecutor
 
     from dew.nn.kernels.generation import compile_only_gpus
-    from dew.nn.kernels.templates import report
 
     devices = jax.sharding.Mesh(np.array(compile_only_gpus("sm90")), ("data",))
     mesh = generation.gpu_mesh(devices, "sm90")
@@ -2058,8 +2060,7 @@ def _grouped_call(launch, *, width: int = 4096):
 
 
 class _Named(logging.Handler):
-    """The compile watchdog's lines naming `_unrun_kernels_program`'s program (`compiling.InFlight`), an event
-    set once `wanted` are in."""
+    """Captures compile watchdog lines naming `_unrun_kernels_program` until `wanted` arrive."""
 
     def __init__(self, wanted: int):
         super().__init__(logging.WARNING)
@@ -2075,7 +2076,7 @@ class _Named(logging.Handler):
 
 @contextlib.contextmanager
 def _watchdog_lines(wanted: int):
-    """The watchdog's lines (`_Named`), from a watchdog no earlier compile left running."""
+    """Attach `_Named(wanted)` to `dew.kernels` after any earlier watchdog exits."""
     _watcher_ended()
     handler, logger = _Named(wanted), logging.getLogger("dew.kernels")
     logger.addHandler(handler)
@@ -2086,16 +2087,13 @@ def _watchdog_lines(wanted: int):
 
 
 def _minutes_pass(monkeypatch):
-    """Each reading of the watchdog's clock (`compiling`'s `time.monotonic`) a minute and a second past the
-    last, so a compile it holds falls due at once and again at each look."""
-    from dew.nn.kernels.templates import compiling
-
+    """Advance `compiling.time.monotonic` by 61 s per reading so watchdog intervals fire immediately."""
     readings = itertools.count(step=61.0)
     monkeypatch.setattr(compiling.time, "monotonic", lambda: next(readings))
 
 
 def _watcher_ended():
-    """This process's compile watchdog (`InFlight`'s thread, which ends as its last compile does) ended."""
+    """Wait for the compile watchdog thread to exit after its last compile ends."""
     for thread in threading.enumerate():
         if thread.name == "dew-compiles-watched":
             thread.join(30)
@@ -2103,44 +2101,32 @@ def _watcher_ended():
 
 
 def _compile_held(monkeypatch, until: threading.Event) -> list[bool]:
-    """XLA's compile (`jax.stages.Lowered.compile`, which `compiling.xla_compiled` calls) held until `until`
-    is set, compiling nothing: each compile's wait, whether `until` came within 30 s, appended."""
+    """Hold `jax.stages.Lowered.compile` until `until` fires, recording each wait outcome."""
     waited: list[bool] = []
-
-    def held(lowered, *args, **options):
-        waited.append(until.wait(30))
-
-    monkeypatch.setattr(jax.stages.Lowered, "compile", held)
+    monkeypatch.setattr(jax.stages.Lowered, "compile", lambda *a, **kw: waited.append(until.wait(30)))
     return waited
 
 
 def _unrun_kernels_program():
-    """A program whose one kernel no run reaches, which XLA compiles all the same: a Pallas kernel in a
-    function only a loop of no trips calls, its condition a constant false (`kernel_calls` leaves it out,
-    with `unrun` holds it), lowered for an H100."""
+    """Lower an sm90 program containing an unreachable Pallas kernel inside a 0-trip `while_loop`."""
     from jax.experimental import pallas as pl
 
     def added(x_ref, out_ref):
         out_ref[...] = x_ref[...] + 1
 
-    unrun = jax.jit(pl.pallas_call(added, out_shape=jax.ShapeDtypeStruct((128,), jnp.float32),
-                                   name="unrun_kernel"))
+    shape = jax.ShapeDtypeStruct((128,), jnp.float32)
+    unrun = jax.jit(pl.pallas_call(added, out_shape=shape, name="unrun_kernel"))
 
     def stepped(x):
-        return jax.lax.while_loop(lambda carried: False, unrun, x) * 2
+        return jax.lax.while_loop(lambda _: False, unrun, x) * 2
 
-    return lowered_for(stepped, (jax.ShapeDtypeStruct((128,), jnp.float32),), "sm90")
+    return lowered_for(stepped, (shape,), "sm90")
 
 
 def test_a_compile_that_runs_past_its_interval_is_named_each_interval_with_every_kernel_xla_compiles(
         monkeypatch):
-    """A compile XLA runs (`compiling.xla_compiled`, Dew's one native compile) is named each interval it runs
-    past one, its program, every kernel XLA compiles of it (one no run reaches too: a hang may sit in it,
-    row 15392) and its options, and one ended within an interval never: a compile that never
-    returns names itself, whichever thread waits on it (row 15392: compilations hung in XLA without
-    diagnostics)."""
-    from dew.nn.kernels.templates import compiling
-
+    """`compiling.xla_compiled` logs each overdue interval with all XLA-compiled kernels (including unrun
+    ones) and options, and logs nothing when a compile finishes within the interval (row 15392)."""
     lowered, options = _unrun_kernels_program(), {"xla_gpu_autotune_level": 0}
     with _watchdog_lines(2) as named:
         waited = _compile_held(monkeypatch, until=named.reached)
@@ -2158,11 +2144,8 @@ def test_a_compile_that_runs_past_its_interval_is_named_each_interval_with_every
 
 
 def test_a_watchdog_line_a_handler_holds_holds_no_compile(monkeypatch):
-    """A compile starts and ends while a log handler holds the watchdog's line (a full stderr, a handler that
-    compiles): the line is written outside the lock a compile starts and ends under, so a watchdog that
-    blocks never makes the hang it watches for (row 15783)."""
-    from dew.nn.kernels.templates import compiling
-
+    """Watchdog logging runs outside the compile lock so a blocked log handler never stalls compiles
+    (row 15783)."""
     class Held(logging.Handler):
         def __init__(self):
             super().__init__(logging.WARNING)
@@ -2180,7 +2163,6 @@ def test_a_watchdog_line_a_handler_holds_holds_no_compile(monkeypatch):
         _minutes_pass(monkeypatch)
         logger.addHandler(handler)
         try:
-            # The first compile ends, and the next starts and ends, each while the handler holds the line.
             first.start()
             assert handler.holding.wait(30)
             first.join(10)
@@ -2197,15 +2179,11 @@ def test_a_watchdog_line_a_handler_holds_holds_no_compile(monkeypatch):
 
 
 def test_a_compile_that_ends_as_the_watchdog_reads_its_program_is_never_named(monkeypatch):
-    """A compile that ends while the watchdog reads its program (its module, `Lowered.compiler_ir`, read
-    outside its lock) is not named: the line is written only where its compile still runs (row 15392's
-    review: a finished compile named as the stalled one would send a hang's reader to the wrong program)."""
-    from dew.nn.kernels.templates import compiling
-
+    """A compile that finishes while the watchdog reads `Lowered.compiler_ir` outside the lock is never
+    logged (row 15392)."""
     reading, ended, read = threading.Event(), threading.Event(), jax.stages.Lowered.compiler_ir
 
     def held(lowered, *args, **options):
-        # The watchdog's reading of the program, held until its compile has ended; any other thread's not.
         if threading.current_thread().name == "dew-compiles-watched":
             reading.set()
             ended.wait(30)
@@ -2223,15 +2201,12 @@ def test_a_compile_that_ends_as_the_watchdog_reads_its_program_is_never_named(mo
 
 
 def test_a_price_is_keyed_by_the_environment_variables_dew_reads_alone(monkeypatch):
-    """A fusion price's context (`options.price_context`) holds the environment's variables Dew reads
-    (`dew._environment.VARIABLES`) and no other: processes whose environments differ in a probe's variable
-    alone key one price, where the second weighed every region of a 4B step again and measured far slower
-    (row 15720); one Dew reads keys its own: a CPU's wide arithmetic, and the releases a family is verified
-    against (`dew._lineage.FILE`, row 15733)."""
+    """`options.price_context` keys only on `dew._environment.VARIABLES` (ignoring probe env vars, keying on
+    wide arithmetic and `DEW_LINEAGE`; rows 15720, 15733)."""
     from dew.nn.kernels import options
 
-    monkeypatch.delenv("DEW_PROBE_PROFILE", raising=False)
-    monkeypatch.delenv("DEW_LINEAGE", raising=False)
+    for key in ("DEW_PROBE_PROFILE", "DEW_LINEAGE"):
+        monkeypatch.delenv(key, raising=False)
     monkeypatch.setenv("DEW_WIDE_CPU_ARITHMETIC", "0")
     alone = options.price_context()
     monkeypatch.setenv("DEW_PROBE_PROFILE", "1")
@@ -2240,15 +2215,12 @@ def test_a_price_is_keyed_by_the_environment_variables_dew_reads_alone(monkeypat
     widened = options.price_context()
     monkeypatch.setenv("DEW_LINEAGE", "candidate-lineage.json")
     verified = options.price_context()
-    assert alone is not None and probed == alone
-    assert widened is not None and widened != alone
+    assert alone is not None and probed == alone and widened is not None and widened != alone
     assert verified is not None and verified != widened
 
 
 def test_a_trace_held_by_its_state_is_held_in_any_recordings_scope():
-    """The state a held trace is keyed by (`options.trace_context`, the algebra's written regions') is the
-    same in two fresh recordings (`_facts.recording`): a recording is what a trace records into, no
-    trace reads it, so identical regions traced in two of them share one trace (row 6668)."""
+    """`options.trace_context` ignores `_facts.recording` so separate recordings share traces (row 6668)."""
     from dew.nn.kernels import options
 
     with _facts.recording():
@@ -2259,10 +2231,7 @@ def test_a_trace_held_by_its_state_is_held_in_any_recordings_scope():
 
 
 def test_a_price_traced_held_by_stage_keys_the_stage_local_sites():
-    """A fusion price traced over a state held by stage (`sharding.held_by_stage`) is keyed, by the sites its
-    trace reads its leaves by (`options.price_context`'s placement): alike for like sites built anew, apart
-    for others. Their variable went unstated, every such price unkeyed, so each compile process of a GH200
-    4B step priced each region again (row 15691)."""
+    """`options.price_context` keys on `sharding.held_by_stage` placements (row 15691)."""
     from dew.nn import sharding
     from dew.nn.backbones.decoder_stack import DecoderBank, StackView
     from dew.nn.kernels import options
@@ -2274,22 +2243,15 @@ def test_a_price_traced_held_by_stage_keys_the_stage_local_sites():
 
     assert options.price_context() is not None
     held, other = priced(((0, 4), (4, 4))), priced(((0, 8),))
-    assert held is not None and held == priced(((0, 4), (4, 4)))
-    assert other is not None and other != held
+    assert held is not None and held == priced(((0, 4), (4, 4))) and other is not None and other != held
 
 
 def test_a_derivation_for_a_target_reads_that_targets_refusals():
-    """A grouped GEMM launch derived for a B200 within a block assuming an H100 steps past the tile a B200's
-    compile refused: its derivation reads the refusals of the target it derives for
-    (`report.derivation_inputs`, `report.refused`), where it read the assumed GPU's and derived the refused
-    tile again (row 10986). Shapes only."""
-    from dew.nn.kernels.templates import report
-
+    """`MosaicGmm.derived` reads refusals of its argument target, not the ambient assumed GPU (row 10986)."""
     launch = grouped_matmul.MosaicGmm()
     arguments = _grouped_call(launch)
     b200 = targets.TARGETS["sm100"]
     with report.refusals():
-        # The B200's identity of the launch, as a B200's certification records its refusal.
         with generation.assumed(b200):
             identity, *_ = report.derivation_inputs(launch, arguments, b200)
         with generation.assumed(targets.TARGETS["sm90"]):
@@ -2451,7 +2413,6 @@ def test_a_programs_lowering_over_a_hosts_own_gpus_derives_for_its_kind_and_admi
 
     from dew.nn import attention_kernels
     from dew.nn.kernels.generation import assumption, built_target, gpu_target
-    from dew.nn.kernels.templates import report
     from dew.training.ahead import host_gpus, lowering_for
 
     own = host_gpus("sm90", node_topology(tmp_path / "topology.bin", gpu="sm90"), 1)
@@ -2470,12 +2431,10 @@ def test_a_build_pinned_to_a_kind_loads_on_no_list_mixing_kinds_in_either_order(
     132) states no one kind (`held_kind`), whichever comes first: a build pinned to the H100 is refused
     there, a generation's canonical build is not, and none is made over them as a host's own (`host_kind`,
     which every build over a host's GPUs is pinned by) (row 13276)."""
-    from dataclasses import dataclass
-
     from dew.nn.kernels.generation import built_target
     from dew.training.ahead import BuildTarget, held_kind, host_kind
 
-    @dataclass(frozen=True)
+    @dataclasses.dataclass(frozen=True)
     class Gpu:
         device_kind: str
         platform: str = "gpu"

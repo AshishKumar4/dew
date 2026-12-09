@@ -61,42 +61,59 @@ def test_what_a_conftest_starts_before_any_test_is_every_files_input(ci, tmp_pat
     assert reused() == [False, False]
 
 
-@pytest.mark.parametrize("late", [
-    "import pytest\n@pytest.fixture(scope='session', autouse=True)\ndef held():\n    yield\n"
-    "    import late\n",
-    "import pytest\n@pytest.hookimpl(trylast=True)\ndef pytest_sessionfinish(session):\n    import late\n",
-    "import atexit\natexit.register(lambda: __import__('late'))\n",
-], ids=["a session fixture's finalizer", "a trylast sessionfinish", "an atexit"])
-def test_what_runs_after_the_last_test_is_every_files_input(ci, tmp_path, monkeypatch, cache_worker, late):
+def test_what_runs_after_the_last_test_is_every_files_input(ci, tmp_path, monkeypatch, cache_worker):
     """What a session runs after its last test, which no test file owns (a session fixture's finalizer,
     a late sessionfinish hook, an atexit a conftest registered), is every file's input: an edit to it
     reruns them all."""
-    reused = lifetime_task(ci, tmp_path, monkeypatch, cache_worker, {"conftest.py": ON_SRC + late,
-                                                                     **PASSING},
-                           {"late.py": "VALUE = 1\n"})
+    conftest = (
+        ON_SRC
+        + "import atexit, pytest\n"
+        + "@pytest.fixture(scope='session', autouse=True)\ndef held():\n    yield\n    import late_fixture\n"
+        + "@pytest.hookimpl(trylast=True)\ndef pytest_sessionfinish(session):\n    import late_finish\n"
+        + "atexit.register(lambda: __import__('late_atexit'))\n"
+    )
+    modules = ("late_fixture.py", "late_finish.py", "late_atexit.py")
+    reused = lifetime_task(
+        ci, tmp_path, monkeypatch, cache_worker,
+        {"conftest.py": conftest, **PASSING},
+        dict.fromkeys(modules, "VALUE = 1\n"),
+    )
     assert reused() == [True, True]
-    (tmp_path / "src/late.py").write_text("VALUE = 2\n")
-    assert reused() == [False, False]
+    for name in modules:
+        (tmp_path / "src" / name).write_text("VALUE = 2\n")
+        assert reused() == [False, False], name
+        (tmp_path / "src" / name).write_text("VALUE = 1\n")
+        assert reused() == [True, True], name
 
 
-@pytest.mark.parametrize("hook", [
-    "def pytest_fixture_post_finalizer(fixturedef, request):\n    if fixturedef.scope == 'session':\n"
-    "        import late\n",
-    "@pytest.hookimpl(hookwrapper=True)\ndef pytest_fixture_post_finalizer(fixturedef, request):\n"
-    "    yield\n    if fixturedef.scope == 'session':\n        import late\n",
-], ids=["a hook", "a hook wrapper"])
 def test_what_a_session_fixtures_post_finalizer_hook_runs_is_every_files_input(ci, tmp_path, monkeypatch,
-                                                                                cache_worker, hook):
+                                                                                cache_worker):
     """What a hook runs once a session fixture's ending is done (pytest_fixture_post_finalizer, a hook of the
     root's conftest, whose session node it serves), a plain hook or a wrapper around the others, is every
     file's input: an edit to it reruns them all."""
     (tmp_path / "conftest.py").write_text(
         ON_SRC + "import pytest\n@pytest.fixture(scope='session', autouse=True)\ndef held():\n    yield\n"
-        + hook)
-    reused = lifetime_task(ci, tmp_path, monkeypatch, cache_worker, PASSING, {"late.py": "VALUE = 1\n"})
+        "def pytest_fixture_post_finalizer(fixturedef, request):\n    if fixturedef.scope == 'session':\n"
+        "        import late_hook\n"
+        "class _Wrapper:\n"
+        "    @pytest.hookimpl(hookwrapper=True)\n"
+        "    def pytest_fixture_post_finalizer(self, fixturedef, request):\n"
+        "        yield\n"
+        "        if fixturedef.scope == 'session':\n"
+        "            import late_wrapper\n"
+        "def pytest_configure(config):\n"
+        "    config.pluginmanager.register(_Wrapper())\n"
+    )
+    reused = lifetime_task(
+        ci, tmp_path, monkeypatch, cache_worker, PASSING,
+        {"late_hook.py": "VALUE = 1\n", "late_wrapper.py": "VALUE = 1\n"},
+    )
     assert reused() == [True, True]
-    (tmp_path / "src/late.py").write_text("VALUE = 2\n")
-    assert reused() == [False, False]
+    for name in ("late_hook.py", "late_wrapper.py"):
+        (tmp_path / "src" / name).write_text("VALUE = 2\n")
+        assert reused() == [False, False], name
+        (tmp_path / "src" / name).write_text("VALUE = 1\n")
+        assert reused() == [True, True], name
 
 
 @pytest.mark.parametrize("rewritten", [False, True], ids=["plain", "under pytest's assertion rewriting"])
@@ -172,57 +189,75 @@ class Shape:
 """
 
 
-@pytest.mark.parametrize(("edit", "rerun"), [
-    (("def unused(x):\n    return x - 1", "def unused(x):\n    return x - 2"), [False, False]),
-    (("    return x * by", "    return by * x + 0"), [True, False]),
-    (("        return side * side", "        return side ** 2"), [False, True]),
-    (("        return self.sides * side", "        return side * self.sides"), [False, False]),
-    (("def scaled(x, by=2):", "def scaled(x, by=3):"), [True, True]),
-    (("LIMIT = 3", "LIMIT = 4"), [True, True]),
-    (("    sides = 4", "    sides = 5"), [True, True]),
-    (("import functools\n", "import functools\n\n\n# a note above\n\n"), [False, False]),
-], ids=["a function no test ran", "a function the first file ran", "a method the last file ran",
-        "a method no test ran", "a default", "a module's constant", "a class's attribute", "lines moved"])
 def test_an_edit_reruns_the_files_whose_run_executed_what_it_changed(ci, tmp_path, monkeypatch,
-                                                                       cache_worker, edit, rerun):
+                                                                       cache_worker):
     """A file's key covers the code its run executed, each function it ran and the top level of each module
     it imported (all but function bodies: its imports, constants, classes' attributes and methods'
     signatures, defaults and decorators), not a module's whole text: an edit to a function no run executed,
     or one that only moves lines, reruns no file, and an edit to what a run executed reruns it alone, each
     file of a task run in a process of its own (ci.py's `task`)."""
+    edits = [
+        ("a function no test ran",
+         ("def unused(x):\n    return x - 1", "def unused(x):\n    return x - 2"), [False, False]),
+        ("a function the first file ran", ("    return x * by", "    return by * x + 0"), [True, False]),
+        ("a method the last file ran",
+         ("        return side * side", "        return side ** 2"), [False, True]),
+        ("a method no test ran",
+         ("        return self.sides * side", "        return side * self.sides"), [False, False]),
+        ("a default", ("def scaled(x, by=2):", "def scaled(x, by=3):"), [True, True]),
+        ("a module's constant", ("LIMIT = 3", "LIMIT = 4"), [True, True]),
+        ("a class's attribute", ("    sides = 4", "    sides = 5"), [True, True]),
+        ("lines moved", ("import functools\n", "import functools\n\n\n# a note above\n\n"), [False, False]),
+    ]
     reused = lifetime_task(ci, tmp_path, monkeypatch, cache_worker, {
         "test_a.py": ON_SRC + "import m\ndef test_a():\n    assert m.scaled(2) == 4\n",
         "test_b.py": ON_SRC + "import m\ndef test_b():\n    assert m.Shape().area(3) == 9\n"},
         {"m.py": MODULE})
     assert reused() == [True, True]
-    old, changed = edit
-    (tmp_path / "src/m.py").write_text(MODULE.replace(old, changed))
-    assert reused() == [not each for each in rerun]
+    for label, (old, changed), rerun in edits:
+        (tmp_path / "src/m.py").write_text(MODULE.replace(old, changed))
+        assert reused() == [not each for each in rerun], label
+    (tmp_path / "src/m.py").write_text(MODULE)
+    assert reused() == [True, True]
 
 
-@pytest.mark.parametrize(("seen", "edit"), [
-    ("assert m.unused.__doc__ == 'Less one.'", ('"""Less one."""', '"""Less two."""')),
-    ("import inspect\n    assert inspect.isgeneratorfunction(m.counted)", ("    yield x", "    return x")),
-    ("assert 'one' in m.unused.__code__.co_consts", ("    return x, 'one'", "    return x, 'two'")),
-    ("namespace = {}\n    exec(m.__spec__.loader.get_source('m'), namespace)\n"
-     "    assert namespace['unused'](2) == (2, 'one')", ("    return x, 'one'", "    return x, 'two'")),
-    ("pass", ("    return x, 'one'", "    return x, 'one'\n    break")),
-], ids=["a docstring", "a generator's kind", "a function's code", "a module's text it executed itself",
-        "a body that no longer compiles"])
-def test_what_a_run_sees_of_code_it_never_entered_is_its_input(ci, tmp_path, monkeypatch, cache_worker,
-                                                               seen, edit):
+def test_what_a_run_sees_of_code_it_never_entered_is_its_input(ci, tmp_path, monkeypatch, cache_worker):
     """What a run sees of a function it never entered is its input as the code it ran is: the function
     value's docstring and kind (a generator's), its code object (`__code__`), the module's text it compiled
     itself, and whether the module still compiles, which a body left out would hide."""
     # The body's constant a string, which every Python keeps in co_consts (3.14 loads a small int inline).
-    module = ('import sys\n\n\ndef unused(x):\n    """Less one."""\n    return x, \'one\'\n\n\n'
+    module = ('import sys\n# note\n\n\ndef unused(x):\n    """Less one."""\n    return x, \'one\'\n\n\n'
               'def counted(x):\n    yield x\n')
-    reused = lifetime_task(ci, tmp_path, monkeypatch, cache_worker, {
-        "test_seen.py": ON_SRC + f"import m\ndef test_seen():\n    {seen}\n"}, {"m.py": module})
-    assert reused() == [True]
-    old, changed = edit
-    (tmp_path / "src/m.py").write_text(module.replace(old, changed))
-    assert reused() == [False]
+    # Order files so plain-import `syntax` runs before `exec` ever calls `loader.get_source('m')`.
+    cases = [
+        ("syntax", "pass", ("    return x, 'one'", "    return x, 'one'\n    break")),
+        ("doc", "assert m.unused.__doc__ == 'Less one.'", ('"""Less one."""', '"""Less two."""')),
+        ("gen", "import inspect\n    assert inspect.isgeneratorfunction(m.counted)",
+         ("    yield x", "    return x")),
+        ("code", "assert 'one' in m.unused.__code__.co_consts",
+         ("    return x, 'one'", "    return x, 'two'")),
+        ("exec", "namespace = {}\n    exec(m.__spec__.loader.get_source('m'), namespace)\n"
+                 "    assert namespace['unused'](2) == (2, 'one')",
+         ("# note", "# edited")),
+    ]
+    files = {f"test_{idx}_{name}.py": ON_SRC + f"import m\ndef test_{name}():\n    {seen}\n"
+             for idx, (name, seen, _) in enumerate(cases)}
+    reused = lifetime_task(ci, tmp_path, monkeypatch, cache_worker, files, {"m.py": module}, together=True)
+    assert reused() == [True] * len(cases)
+    # A valid edit inside an unused body misses `code` and `exec` but keeps plain-import `syntax` green,
+    # proving `syntax` is not tainted by `exec`'s later explicit `get_source` read.
+    (tmp_path / "src/m.py").write_text(module.replace("    return x, 'one'", "    return x, 'two'"))
+    assert reused() == [True, True, True, False, False]
+    # A comment-only edit leaves bytecode/co_consts intact so only `exec`'s full-source read misses.
+    (tmp_path / "src/m.py").write_text(module.replace("# note", "# edited"))
+    assert reused() == [True, True, True, True, False]
+    (tmp_path / "src/m.py").write_text(module)
+    assert reused() == [True] * len(cases)
+    for idx, (name, _, (old, changed)) in enumerate(cases):
+        (tmp_path / "src/m.py").write_text(module.replace(old, changed))
+        assert not reused()[idx], name
+        (tmp_path / "src/m.py").write_text(module)
+        assert reused() == [True] * len(cases), name
 
 
 COMPILED = (
@@ -233,23 +268,25 @@ COMPILED = (
     "def outer():\n    def inner(x=(yield 1)):\n        pass\n    return inner\n")
 
 
-@pytest.mark.parametrize(("seen", "edit"), [
-    ("assert isinstance(m.outer(), types.GeneratorType)", ("x=(yield 1)", "x=1")),
-    ("assert not m.Plain.celled", ("        return 1", "        return super()")),
-], ids=["a yield in a nested default", "a method's super()"])
 def test_what_compiling_a_body_makes_of_the_code_around_it_is_its_modules_input(ci, tmp_path,
-                                                                                 monkeypatch, cache_worker,
-                                                                                 seen, edit):
+                                                                                 monkeypatch, cache_worker):
     """What compiling a function's body makes of the code around it, seen without entering the body, is
     its module's top level's input: whether calling the function builds a generator (a yield in a nested
     definition's default, which runs in its scope), and the cell a class body makes for a method's super()."""
     reused = lifetime_task(ci, tmp_path, monkeypatch, cache_worker, {
-        "test_seen.py": ON_SRC + f"import types\nimport m\ndef test_seen():\n    {seen}\n"},
+        "test_seen.py": ON_SRC + "import types\nimport m\ndef test_seen():\n"
+                                 "    assert isinstance(m.outer(), types.GeneratorType)\n"
+                                 "    assert not m.Plain.celled\n"},
         {"m.py": COMPILED})
     assert reused() == [True]
-    old, changed = edit
-    (tmp_path / "src/m.py").write_text(COMPILED.replace(old, changed))
-    assert reused() == [False]
+    for label, old, changed in (
+        ("a yield in a nested default", "x=(yield 1)", "x=1"),
+        ("a method's super()", "        return 1", "        return super()"),
+    ):
+        (tmp_path / "src/m.py").write_text(COMPILED.replace(old, changed))
+        assert reused() == [False], label
+        (tmp_path / "src/m.py").write_text(COMPILED)
+        assert reused() == [True], label
 
 
 def test_a_module_imported_from_its_bytecode_alone_is_its_files_input(ci, tmp_path, monkeypatch,

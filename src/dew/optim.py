@@ -197,7 +197,7 @@ def declaring(optimizer: optax.GradientTransformation,
     its init and update are traced: Muon finds each matrix's sides in its update too, which optax resolves
     from the updates it is handed (optax/contrib/_muon.py, `update_fn`), and a step, a plan's footprint
     and a lowering ahead each trace it apart. `table` is read at each trace, so a trainer hands the axes
-    its objective's init boxes once it has traced them (`Trainer._boxed_axes`). A caller of Dew's
+    its objective's init boxes once it has traced them (`Objective.parameter_axes`). A caller of Dew's
     optimizers outside a trainer gives its unboxed parameters and gradients the same way, under
     `boxed(boxed_axes(variables))`."""
     def init(params):

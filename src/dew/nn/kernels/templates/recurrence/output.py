@@ -9,7 +9,6 @@ from collections.abc import Callable, Sequence
 import jax
 import jax.numpy as jnp
 from jax.experimental import pallas as pl
-from jax.experimental.pallas import mosaic_gpu as plgpu
 
 from dew.nn.kernels import recurrence_algebra as algebra
 from dew.nn.kernels.templates import mosaic, operands, product, resources, swizzling
@@ -28,6 +27,7 @@ from dew.nn.kernels.templates.recurrence.mainloop import (
     masks,
     prefix_reader,
     product_fragments,
+    registers_fit,
     staging_tiles,
     stream_blocks,
     stream_tile,
@@ -80,14 +80,14 @@ def _output_streams(call: Call, bv: int) -> tuple[dict, tuple]:
     if call.per_key:
         given = {"scores": ((chunk, chunk), held)}
         # The local product's staged scores, then each key block's gated queries.
-        staging = (staging_tiles(held, (chunk, chunk)) + staging_tiles(call.given, *[(chunk, call.block)]
-                                                                       * (width // call.block)),)
+        staging = (staging_tiles(call.family, held, (chunk, chunk))
+                   + staging_tiles(call.family, call.given, *[(chunk, call.block)] * (width // call.block)),)
     else:
         # The chunk's scores staged a block of its pairs `[pair, pair]` each, its lower triangle's
         # (`Call.pair`, `triangle`).
         given = {"keys": ((chunk, width), call.given)}
         blocks = call.pair_blocks
-        staging = staging_tiles(held, *[(call.pair, call.pair)] * (blocks * (blocks + 1) // 2))
+        staging = staging_tiles(call.family, held, *[(call.pair, call.pair)] * (blocks * (blocks + 1) // 2))
     blocks = stream_blocks(**queries, entered=((width, bv), memories), values=((chunk, bv), held), **given)
     return blocks, staging
 
@@ -146,9 +146,9 @@ def _output_swizzle(call: Call, bv: int, staging: tuple, landing: dict, *,
     swizzle = resources.widest_swizzle(call.given.stored, call.width)
     if not family.operands_in_registers:
         swizzle = min(swizzle, family.right_swizzle(call.entered.stored, bv))
-    while swizzle > swizzling.NARROWEST_SWIZZLE_BYTES and (
-            _output_held(call, bv, swizzle, normed=normed).registers(family, addressed(staging, landing))
-            > family.registers(1)):
+    while swizzle > swizzling.NARROWEST_SWIZZLE_BYTES and not registers_fit(
+            family, _output_held(call, bv, swizzle, normed=normed).registers(family,
+                                                                            addressed(staging, landing))):
         swizzle //= 2
     return swizzle
 
@@ -302,7 +302,7 @@ def _sides(normed: Normed, family, refs: tuple, place: tuple, block, bv: int,
     def loaded(axes, ref):
         view = ref.at[tuple(at[axis] for axis in axes)]
         if 'rows' in axes:
-            return plgpu.load(view, layout=family.layout, optimized=False)
+            return family.tile_of(view)
         return family.columns_of(view)
 
     return tuple(loaded(normed.axes[side], refs[1 + side]).astype(jnp.float32) for side in taken)
@@ -484,7 +484,7 @@ def output_launch(q, k, h, corrected, prefix: tuple, taken, beta, call: Call, ti
         first = n * chunk
         span = pl.ds(first, chunk)
         staged, rows = (staging[0], staging[1:]) if call.per_key else (staging[:paired], staging[paired:])
-        load_scale = turn_load_scale(loads_ref, n)
+        load_scale = turn_load_scale(family, loads_ref, n)
         if call.per_key:
             given = {"scores": held.views(k_ref, first, chunk, h * chunk, chunk)}
         else:

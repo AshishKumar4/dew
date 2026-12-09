@@ -257,14 +257,15 @@ def test_turned_forked_adds_cancelling_given_slots_do_not_overflow_on_template()
 
 @pytest.mark.parametrize("topology", [
     pytest.param((((1, 0, 0), (1, 2, 0)), ((1, 0, 0), (1, 2, 0)), ((0, 2, 2), (0, 0, 2))), id="zero-load",
-                 marks=pytest.mark.check1_shards(seeds=32, per_task=8)),
+                 marks=pytest.mark.check1_shards(seeds=32, per_task=32)),
     pytest.param((((1, 2, 2), (1, 2, 3)), ((1, 0, 0), (1, 2, 0)), ((0, 2, 2), (0, 0, 3))), id="same-slot",
-                 marks=pytest.mark.check1_shards(seeds=32, per_task=8)),
+                 marks=pytest.mark.check1_shards(seeds=32, per_task=32)),
 ])
 def test_turned_forked_adds_edge_topologies_hold_first_and_second_order(topology):
     """Turned forked calls where a document loads slot zero while adding a stored slot (`zero-load`) or loads
     and adds the same stored slot (`same-slot`, doubling its state and storing-document turn gradient): both
-    first-order VJP and second-order JVP of the turn gradient hold check 1 against each document alone."""
+    first-order VJP and second-order JVP of the turn gradient hold check 1 against each document alone.
+    Thirty-two draws a map task: compiling its programs dominates a cold task, its draws little beside it."""
     loads, stores, adds = topology
 
     def draw(seed):

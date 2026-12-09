@@ -75,14 +75,22 @@ def launched(program) -> list[list]:
             for eqn in equations(program.jaxpr) if eqn.primitive.name == "pallas_call"]
 
 
+def stored_here(text: str) -> str:
+    """The picks `text` (a store's JSON) written where this process reads its device's (`kernel_picks_path`,
+    beside its compilation cache): the path."""
+    from dew import _cache
+    from dew._files import write_atomically
+
+    path = _cache.kernel_picks_path(json.loads(text)["device_kind"])
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    write_atomically(path, text)
+    return path
+
+
 STORED = """
-import json, os, sys
-from dew import _cache
-from dew._files import write_atomically
-path = _cache.kernel_picks_path(json.loads(sys.argv[1])["device_kind"])
-os.makedirs(os.path.dirname(path), exist_ok=True)
-write_atomically(path, sys.argv[1])
-print(json.dumps([path]))
+import json, sys
+from test_tuning import stored_here
+print(json.dumps([stored_here(sys.argv[1])]))
 """
 
 FOREIGN = "dew.nn.kernels.another_branch:Kernel"
@@ -102,16 +110,18 @@ def with_foreign(text: str) -> str:
 
 
 READ = """
-import json
-from test_tuning import launches, operands, step
+import json, sys
+from test_tuning import launches, operands, step, stored_here
 from dew.nn.kernels import tuning
+# The picks argv[1] holds stored first, where given, and the path they are stored at.
+path = stored_here(sys.argv[1]) if len(sys.argv) > 1 else None
 with tuning.reading():
     found = {rows: launches(step(), *operands(rows)) for rows in (13, 15, 40)}
     # Whether every launch of the step has a stored pick, every process taking process 0's (`_settle`).
     with tuning.seen() as traced:
         step().lower(*operands(15))
     settled = tuning._settle(traced, measurer=None) == 0
-print(json.dumps([found, settled]))
+print(json.dumps([found, settled, path]))
 """
 
 
@@ -194,9 +204,8 @@ def test_a_steps_launches_take_pins_stored_picks_and_heuristics(tmp_path):
         *((ba, tuning.Timings({picked[type(ba.op)]: timing})) for ba in found),
         (alone, tuning.Timings({norm_swiglu.RowsConfig(16, 8): timing}))))
     flags = f"{keeping_picks()} {READ_ONLY}".strip()
-    [path] = fresh(STORED, with_foreign(picks), cache_dir=tmp_path / "cache", flags=flags)
+    stored, tuned, path = fresh(READ, with_foreign(picks), cache_dir=tmp_path / "cache", flags=flags)
     assert path.startswith(str(tmp_path / "cache" / "autotune" / "jaxlib-")) and path.endswith(".json")
-    stored, tuned = fresh(READ, cache_dir=tmp_path / "cache", flags=flags)
     heuristics = {str(rows): launches(step(), *operands(rows)) for rows in (13, 15, 40)}
     heuristics = json.loads(json.dumps(heuristics))
     for rows in ("13", "15"):
@@ -207,7 +216,7 @@ def test_a_steps_launches_take_pins_stored_picks_and_heuristics(tmp_path):
     assert stored["40"] == heuristics["40"]
     assert tuned is True
     assert os.listdir(os.path.dirname(path)) == [os.path.basename(path)]
-    repeatable, _ = fresh(READ, cache_dir=tmp_path / "cache", flags=f"{flags} {DETERMINISTIC_OPS}")
+    repeatable, _, _ = fresh(READ, cache_dir=tmp_path / "cache", flags=f"{flags} {DETERMINISTIC_OPS}")
     assert repeatable == heuristics
     assert repeatable != stored
 
@@ -656,11 +665,6 @@ def _facted_calls(*placements: tuning.Placement, rows: int = 15) -> list[tuning.
     return [tuning.Observed(op, keyed, None, arguments, None, placed) for placed in placements]
 
 
-def _timed(ms: float) -> tokamax.BenchmarkData:
-    return tokamax.BenchmarkData(compile_time_ms=0.0, lower_time_ms=0.0, evaluation_times_ms=(ms,),
-                                 metadata={})
-
-
 def test_a_launchs_candidates_are_read_taken_and_compiled_at_its_placement():
     """A launch measured at its call's placement (`tuning._candidate_compiles`, `_measured`'s): its space is
     read there and each candidate asked of there (`KernelOp.pinnable`), against its GPU's facts, so a config
@@ -684,28 +688,6 @@ def test_a_launchs_candidates_are_read_taken_and_compiled_at_its_placement():
     assert {_Facted.REFUSED, _Facted.UNSPACED} <= set(tuning._measurable(plain.op, plain.keyed, [plain]))
 
 
-@dataclasses.dataclass(frozen=True)
-class _Scaled:
-    """A hook of a value alone: equal for equal factors, which a cache may hold."""
-
-    by: float
-
-    def __call__(self, x):
-        return x * self.by
-
-
-def _doubled(x):
-    return 2 * x
-
-
-@dataclasses.dataclass
-class _Lazy:
-    """A hook's options, one field set only once it is computed (`init=False`), unset here."""
-
-    factor: float
-    computed: float = dataclasses.field(init=False, repr=False, compare=False)
-
-
 @pytest.mark.parametrize("viewed", [False, True], ids=["list", "read-only view of a dict"])
 def test_a_launch_whose_hooks_mutable_default_changes_computes_it_as_it_is_then(viewed):
     """A hook function of no closure reading a default that may change (a list, or a read-only view of a
@@ -727,11 +709,6 @@ def test_a_launch_whose_hooks_mutable_default_changes_computes_it_as_it_is_then(
     assert jnp.array_equal(launch(x, hook=hook), 2 * x)
     scales[0] = 3.0
     assert jnp.array_equal(launch(x, hook=hook), 3 * x)
-
-
-def _foreign(lowered) -> tuple[str, ...]:
-    # The foreign kernels a run of `lowered` may reach, no launch traced (`tuning.reach`).
-    return tuning.reach(tuning.Seen(), lowered).foreign
 
 
 def _certified(spilled: int) -> dict:

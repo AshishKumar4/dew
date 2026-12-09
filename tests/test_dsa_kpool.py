@@ -28,7 +28,7 @@ import numpy as np
 import torch
 import torch.nn.functional as F
 from flax import linen as nn
-from reference_error import assert_as_exact, widened
+from reference_error import assert_as_exact, dew_path, widened
 from selection_margins import indexer_margins
 from transformers.models.glm5_next.configuration_glm5_next import Glm5NextTextConfig
 from transformers.models.glm5_next.modeling_glm5_next import Glm5NextTextAttention
@@ -289,5 +289,5 @@ def test_a_parallel_prediction_mixer_hands_its_kpool_branch_the_chains_phases():
 
     together = jax.jit(lambda variables, hidden, valid: chain(parallel, variables, hidden, valid,
                                                              phased=True))
-    assert_as_exact(together, apart(jnp.float32), draw, 'parallel prediction chain',
+    assert_as_exact(together, dew_path(apart(jnp.float32)), draw, 'parallel prediction chain',
                     seeds=SEEDS['parallel chain'], truth_fn=apart(jnp.float64))

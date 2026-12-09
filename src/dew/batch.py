@@ -85,6 +85,34 @@ trainer's transaction reads it for the examples' draws (`Step.example_index`) an
 batch the objective sees."""
 
 
+DOCUMENTS_FIELD = "document_index"
+"""A numbered pack's windows' documents (`dew.data.pipeline.Pack.numbered`): `[rows, slots, 2]` int32, a row's
+slot k - 1 the document its segment id k is, by the high and the low 32-bit halves of the document's 64-bit
+id, and -1 in both where the row holds no segment k. An id is the document's place in the order its corpus's
+documents are read (`dew.data.dataset.DataPartition`'s share of it scaled as `EXAMPLE_ROWS` is), the same
+however a run packs them: what a draw a document makes once is keyed by (`Step.sample`'s `documents`). A row
+of no segments, unpacked or a causal window, is its own document, its place `EXAMPLE_ROWS`'s."""
+
+
+def document_slots(laid: np.ndarray, segments: np.ndarray, slots: int) -> np.ndarray:
+    """A window's documents (`DOCUMENTS_FIELD`, `[slots, 2]`) from its tokens' laid ids (`laid`, each token's
+    document's id plus one, 0 at a token of none) and its segment ids (`segments`, from 1, 0 at none), each
+    segment's id its first token's. Raises `ValueError` for a window of more segments than `slots`, or a
+    segment whose tokens carry no id."""
+    held = np.full((slots, 2), -1, np.int32)
+    present = segments > 0
+    numbers, first = np.unique(segments[present], return_index=True)
+    if numbers.size and int(numbers[-1]) > slots:
+        raise ValueError(f"a window holds segment {int(numbers[-1])}, past the {slots} documents its pack "
+                         "numbers (Pack.segments)")
+    ids = np.asarray(laid)[present][first].astype(np.int64) - 1
+    if (ids < 0).any():
+        raise ValueError("a numbered window's segment carries no document id")
+    held[numbers - 1, 0] = (ids >> 32).astype(np.int32)
+    held[numbers - 1, 1] = (ids & 0xFFFFFFFF).astype(np.uint32).view(np.int32)
+    return held
+
+
 LOOP_PASSES = "loop_passes"
 """A training batch's column of the pass count each row's microbatch runs its looped model's block, int32,
 one value across a microbatch's rows: the count a run that draws its pass count per microbatch drew for it

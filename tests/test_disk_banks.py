@@ -11,7 +11,7 @@ import jax.numpy as jnp
 import numpy as np
 import pytest
 from model_support import attending
-from reference_error import assert_as_exact, widened
+from reference_error import assert_as_exact, dew_path, widened
 
 from dew.inference.banks import HeldBanks
 from dew.interop.hf_decoders import translate_config, translate_weights
@@ -56,8 +56,9 @@ def assert_streamed_as_resident(model, streamed, resident, config: dict, shape: 
     def draw(seed):
         return (np.random.default_rng([2540, seed]).integers(0, vocab, shape, np.int32),)
 
-    assert_as_exact(lambda drawn: model.apply(streamed, drawn), lambda drawn: model.apply(resident, drawn),
-                    draw, label, seeds=BANKED_SEEDS, truth_fn=truth)
+    assert_as_exact(lambda drawn: model.apply(streamed, drawn),
+                    dew_path(lambda drawn: model.apply(resident, drawn)), draw, label, seeds=BANKED_SEEDS,
+                    truth_fn=truth)
 
 
 @attending("reference")

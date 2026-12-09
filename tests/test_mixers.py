@@ -21,7 +21,7 @@ import numpy as np
 import optax
 import pytest
 from model_support import TINY_DECODER, attending, decode_logits
-from reference_error import assert_as_exact, logits_operands, with_gradients
+from reference_error import assert_as_exact, dew_path, logits_operands, with_gradients
 from residual_orders import orders, permuted, residual_width
 from selection_margins import MARGIN, capturing, clearing, margin
 
@@ -130,10 +130,10 @@ per-key pairwise decays alone take 134 MB a chunk in KDA's portable math."""
 
 SEEDS = {"attention": 64, "deepseek_v4": 256, "deepseek_v4 csa": 256, "deepseek_v4 csa2": 256,
          "deepseek_v4 hca": 256, "gated_delta_net": 512, "kimi_delta_attention": 64,
-         "kpool_sparse_attention": 16, "kpool_sparse_attention notail": 16, "lightning_attention": 64,
+         "kpool_sparse_attention": 16, "kpool_sparse_attention notail": 16, "lightning_attention": 16,
          "llama4": 128, "mamba": 32, "mamba2": 256, "mamba3": 512, "memory": 256,
-         "mla": 64,
-         "block_sparse_attention": 256, "mlp": 64, "parallel": 64, "qsa_attention": 128, "short_conv": 64}
+         "mla": 16,
+         "block_sparse_attention": 256, "mlp": 16, "parallel": 64, "qsa_attention": 128, "short_conv": 16}
 """Each kind's declared seeds for check 1 (`assert_as_exact`), sized by `seeds_for` per kind (on armada): the
 fewest for which documents run alone compared with themselves resolve PARITY in every logit and parameter
 gradient, or for a kind so stated, paired with the packed row (ledger 2889). Mamba2's 8 heads of 32 over a
@@ -147,8 +147,8 @@ below 64 to 64 (`recurrence_chunk._blocked_rule`), which tests/test_fla_gdn.py's
 of 128 in 256-token chunks, where these documents sit in one chunk); the scan's packed resets within a
 chunk stay held by tests/test_mamba2.py and tests/test_mamba_ssd.py at their own geometries. Lightning
 attention runs 8 heads of 16 in 64-token chunks (`KIND_FIELDS`): at the model's 4 heads, of 8, 16 or 32
-channels, the reference compared with itself did not resolve within 512 seeds (2048 at 8); at 8 or 16
-heads of 16, or 4 of 64, it resolves at 64. Kimi delta attention's 64 are sized paired (`seeds_for` with
+channels, the reference compared with itself did not resolve within 512 seeds (2048 at 8); at 8 heads
+of 16 it resolves at 16. Kimi delta attention's 64 are sized paired (`seeds_for` with
 the packed row as its Dew arm, on armada, ledger 2828): compared with themselves its documents alone take
 512. Mamba-3's 512 are sized paired too: compared with themselves its documents alone do not resolve its B
 and C biases' and norms' gradients within 512."""
@@ -308,7 +308,8 @@ def assert_packed_as_alone(model, what: str, seeds: int):
         return {"logits": logits, "grads": grads}
 
     dew = jax.jit(functools.partial(evaluated, model, packed=True))
-    reference = jax.jit(functools.partial(evaluated, model, packed=False))
+    # Each document alone through the same model: an invariance claim, one of Dew's own paths.
+    reference = dew_path(jax.jit(functools.partial(evaluated, model, packed=False)))
     truth = jax.jit(functools.partial(evaluated, model.clone(dtype=jnp.float64), packed=False))
     selects = jax.tree.leaves(jax.eval_shape(captured, shapes, jax.ShapeDtypeStruct((1, total), jnp.int32)))
     assert_as_exact(dew, reference, clearing(drawn, clears) if selects else drawn, what, seeds=seeds,

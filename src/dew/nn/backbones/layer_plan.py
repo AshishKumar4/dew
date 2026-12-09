@@ -75,7 +75,7 @@ class LayerKind:
     a windowed one."""
     sinks: bool | None = None
     """Whether this kind's attention adds a learned sink logit per head
-    (`dew.nn.attention_sinks`); None takes the model's `attention_sinks`.
+    (`dew.nn.attention.sink_softmax`); None takes the model's `attention_sinks`.
     MiMo-V2-Flash sinks its windowed layers alone."""
     qk_norm: bool | None = None
     """Whether this kind's attention norms its queries and keys; None takes

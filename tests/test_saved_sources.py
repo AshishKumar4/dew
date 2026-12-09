@@ -340,6 +340,45 @@ def test_a_language_model_run_of_a_decoder_subclass_loads_as_its_native_release(
         adapted.export()
 
 
+@pytest.mark.shared_setup("native_release_run")
+def test_a_decision_run_of_a_decoder_subclass_continues_from_its_native_release(native_release_run, tmp_path,
+                                                                                 monkeypatch):
+    """A decision run whose backbone is a looped decoder subclass (`Doubled` over the run's decoder, a loop
+    of two passes), which no family's layout holds, loop or none, exports as its native release, which
+    loads as the source a run continuing it starts from (`Decide.source_of`): its backbone the subclass,
+    its loop kept, with its weights and as their shapes alone; a run started from it holds the run's final
+    parameters, its head's among them, and trains; and its export is refused, no format holding the
+    subclass (row 16008: the release laid the backbone out without its loop and took it through the bundle
+    of a family's layout, which refused the subclass, so no run continued it)."""
+    from dew.decision.task import Decide
+    from dew.inference.models import ReleasedRun
+    from dew.inference.tasks import saved_model
+    from dew.nn.backbones.decoder_stack import Loop
+    from dew.registry import to_record
+
+    root, first, source, state = native_release_run
+    monkeypatch.setenv("XDG_CACHE_HOME", str(root / "cache"))
+    saved = SavedRun.pinned(str(source))
+    subclass = ModelConfig(functools.partial(Doubled, **{**saved_model(saved.record, None).fields,
+                                                         "loop": Loop(2)}))
+    release = tmp_path / "release"
+    export_run(dataclasses.replace(saved, record={**saved.record, "model": to_record(subclass, ModelConfig)}),
+               release)
+    run = ReleasedRun.of(str(release))
+    placed = {"mesh": None, "layout": None, "dtype": None, "param_dtype": None, "on_host": False}
+    loaded = Decide.source_of(run, **placed)
+    assert type(loaded.model) is Doubled and loaded.model.loop == Loop(2)
+    shapes = Decide.source_of(dataclasses.replace(run, shapes=True), **placed)
+    assert type(shapes.model) is Doubled
+    assert all(isinstance(leaf, jax.ShapeDtypeStruct) for leaf in jax.tree.leaves(shapes.variables))
+    with pytest.raises(ValueError):
+        loaded.export()
+    continued = DecisionRunConfig.cli(["--pretrained", str(release)], default=first)
+    leaves_alike(continued.prepare().objective.init(jax.random.key(0))["params"], state.variables["params"])
+    second, _ = trained(continued, tmp_path, "second", trainer={"checkpoint_final": True})
+    assert int(second.step) == 1
+
+
 def test_a_run_whose_step_declares_no_model_resumes_from_its_source(tmp_path):
     """A run started from a source whose step declares no model to rebuild (its objective records no
     inference declaration) resumes from its source as it started, not from that step's declaration
@@ -900,22 +939,37 @@ def test_a_gated_runs_resume_keeps_the_exit_weight_its_record_states(tmp_path):
     assert int(trained(run, tmp_path, "stated", trainer={**stated, "steps": 2})[0].step) == 2
 
 
-def test_a_run_removing_an_adapted_runs_loop_trains_its_factors_alone(tmp_path, monkeypatch):
+@pytest.fixture(scope="module")
+def adapted_loop_run(tmp_path_factory):
+    """A language model's run that trained an adapter over an implicitly looped decoder of two passes and
+    saved: its root, its config and its state, trained once for the runs each cell reading it starts from
+    it, under a root of their own each, which their mark keeps in one group (`shared_setup`)."""
+    from dew.nn.backbones.decoder_stack import Loop
+
+    root = tmp_path_factory.mktemp("adapted-loop")
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setenv("XDG_CACHE_HOME", str(root / "cache"))
+        # A fresh decoder states its loop in its model (a run's loop runs a checkpoint's block).
+        looped = ModelConfig(functools.partial(CausalTransformer, emb_features=16, num_layers=1, num_heads=2,
+                                               dtype="float32", loop=Loop(2, implicit=True, step_norm=False)))
+        first = dataclasses.replace(lm(root, drawn=False), model=looped)
+        adapter, _ = trained(first, root, "adapted", trainer={"checkpoint_final": True},
+                             lora=LoRA(rank=2, modules=("q_proj",)))
+    return root, first, adapter
+
+
+@pytest.mark.shared_setup("adapted_loop_run")
+def test_a_run_removing_an_adapted_runs_loop_trains_its_factors_alone(adapted_loop_run, tmp_path,
+                                                                       monkeypatch):
     """A language model's run that trained an adapter over a looped decoder starts another that removes the
     loop (REMOVED) and names no adapter of its own: its base stays frozen, the loop's θ dropped from it and
     every other base weight as the adapter run left it, and it trains the adapter's factors alone (train
     1654's review: the removal merged the frozen base into what trains)."""
     from dew.config import REMOVED
-    from dew.nn.backbones.decoder_stack import Loop
 
+    root, first, adapter = adapted_loop_run
     monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "cache"))
-    # A fresh decoder states its loop in its model (a run's loop runs a checkpoint's block).
-    looped = ModelConfig(functools.partial(CausalTransformer, emb_features=16, num_layers=1, num_heads=2,
-                                           dtype="float32", loop=Loop(2, implicit=True, step_norm=False)))
-    first = dataclasses.replace(lm(tmp_path, drawn=False), model=looped)
-    adapter, _ = trained(first, tmp_path, "adapted", trainer={"checkpoint_final": True},
-                         lora=LoRA(rank=2, modules=("q_proj",)))
-    plain = dataclasses.replace(first, pretrained=str(tmp_path / "runs" / "adapted"),
+    plain = dataclasses.replace(first, pretrained=str(root / "runs" / "adapted"),
                                 source=SourceOptions(step="latest"), loop=REMOVED,
                                 model=ModelConfig(functools.partial(CausalTransformer, dtype="float32")))
     unlooped, _ = trained(plain, tmp_path, "unlooped")
@@ -932,7 +986,9 @@ def test_a_run_removing_an_adapted_runs_loop_trains_its_factors_alone(tmp_path, 
         np.testing.assert_array_equal(held[name], leaf, err_msg=name)
 
 
-def test_a_run_changing_an_adapted_runs_loop_trains_its_factors_over_the_loop_it_now_runs(tmp_path,
+@pytest.mark.shared_setup("adapted_loop_run")
+def test_a_run_changing_an_adapted_runs_loop_trains_its_factors_over_the_loop_it_now_runs(adapted_loop_run,
+                                                                                          tmp_path,
                                                                                           monkeypatch):
     """A language model's run that trained an adapter over an implicitly looped decoder starts another that
     changes the loop (three passes, a θ row for each later pass: `Loop.theta_passes`) and names no adapter
@@ -943,14 +999,10 @@ def test_a_run_changing_an_adapted_runs_loop_trains_its_factors_over_the_loop_it
 
     from dew.nn.backbones.decoder_stack import Loop
 
+    root, first, adapter = adapted_loop_run
     monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "cache"))
-    looped = ModelConfig(functools.partial(CausalTransformer, emb_features=16, num_layers=1, num_heads=2,
-                                           dtype="float32", loop=Loop(2, implicit=True, step_norm=False)))
-    first = dataclasses.replace(lm(tmp_path, drawn=False), model=looped)
-    adapter, _ = trained(first, tmp_path, "adapted", trainer={"checkpoint_final": True},
-                         lora=LoRA(rank=2, modules=("q_proj",)))
     loop = Loop(3, implicit=True, step_norm=False, theta_passes=3)
-    changed = dataclasses.replace(first, pretrained=str(tmp_path / "runs" / "adapted"),
+    changed = dataclasses.replace(first, pretrained=str(root / "runs" / "adapted"),
                                   source=SourceOptions(step="latest"), loop=loop,
                                   model=ModelConfig(functools.partial(CausalTransformer, dtype="float32")))
     started = changed.prepare().objective
@@ -1118,8 +1170,9 @@ def test_a_decision_run_whose_backbone_loops_starts_the_next_with_or_without_its
     assert unlooped.model.loop is None and unlooped.export()
 
 
+@pytest.mark.shared_setup("adapted_loop_run")
 def test_an_earlier_dews_loop_change_over_an_adapted_run_trains_its_factors_over_the_loop_it_now_runs(
-        tmp_path, monkeypatch):
+        adapted_loop_run, tmp_path, monkeypatch):
     """A run an earlier Dew recorded changing an adapted run's loop one choice at a time (its flat
     `loop_theta_per_pass` and `loop_steps`, `config.earlier._LoopChange`) and naming no adapter of its own
     starts as a run stating that loop does: its adapter bound to the decoder the loop now runs, its base
@@ -1131,15 +1184,10 @@ def test_an_earlier_dews_loop_change_over_an_adapted_run_trains_its_factors_over
 
     from dew.checkpoints import RUN_FILE
     from dew.config import RunConfig
-    from dew.nn.backbones.decoder_stack import Loop
 
+    root, first, adapter = adapted_loop_run
     monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "cache"))
-    looped = ModelConfig(functools.partial(CausalTransformer, emb_features=16, num_layers=1, num_heads=2,
-                                           dtype="float32", loop=Loop(2, implicit=True, step_norm=False)))
-    first = dataclasses.replace(lm(tmp_path, drawn=False), model=looped)
-    adapter, _ = trained(first, tmp_path, "adapted", trainer={"checkpoint_final": True},
-                         lora=LoRA(rank=2, modules=("q_proj",)))
-    stated = dataclasses.replace(first, pretrained=str(tmp_path / "runs" / "adapted"),
+    stated = dataclasses.replace(first, pretrained=str(root / "runs" / "adapted"),
                                  source=SourceOptions(step="latest"),
                                  model=ModelConfig(functools.partial(CausalTransformer, dtype="float32")))
     directory = tmp_path / "earlier"

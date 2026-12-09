@@ -5,6 +5,7 @@ forward, peak, prologue, and backward consumer register counts (`forward_registe
 
 import collections
 import dataclasses
+import functools
 from collections.abc import Callable, Sequence
 from typing import Any
 
@@ -16,7 +17,7 @@ from jax import lax
 from jax._src.interpreters import partial_eval
 from jax.core import ShapedArray
 
-from dew.nn.kernels import targets
+from dew.nn.kernels import generation, targets
 from dew.nn.kernels.templates import mosaic, resources, swizzling
 from dew.nn.kernels.templates.attention import TILED, Kind
 from dew.nn.kernels.templates.attention_mosaic_program import (
@@ -97,6 +98,10 @@ PREDICATE_REGISTERS = 7
 """The predicate registers a GPU thread holds (P0 to P6): a step's predicates past them ptxas saves to
 general registers (P2R) until the selects that read them (`_dq_registers`)."""
 
+READ_BACK_COLUMNS = 32
+"""The columns of a tensor-memory product a walk carrying its sums in registers holds at once as it adds the
+product in (`_scoped_phases`): its loads land a block of columns at a time, each added as it lands."""
+
 
 def _mask_places(family: mosaic.Family, block_q: int, block_k: int) -> list:
     """The int32 tiles a step's masks hold where its key tile's indices do not fold (`Family.folds_indices`):
@@ -158,12 +163,25 @@ def forward_registers(family: mosaic.Family, tiles: Tiles, value_width: int, dty
     deferring weighted values (`ahead`) carry the previous step's 16-bit weights."""
     block_q, block_k = tiles.block_q, tiles.block_k
     logits, weights = (block_q, block_k, jnp.float32), (block_q, block_k, dtype)
-    if family.places_on_role:
-        role_phases = [[logits, weights]] + ([[logits, logits, (block_q, block_k, jnp.int32)]] if natural
-                                             else [])
-        return resources.live_registers(family, [(block_q, 1, jnp.float32)] * 2, *role_phases)
-    hooked, vectors = _hook_live(family, block_q, block_k, params, held=True)
     bits = (block_q, block_k, jnp.int32)
+    if family.places_on_role:
+        # Placed consumer runs its step beside `placed.stored`'s epilogue (reading one swizzle tile of
+        # columns from TMEM, scaling under `algebra.quotient`, and narrowing to `ed`), plus held row state.
+        ed = dtype if block_plan is None or block_plan.out_dtype is None else block_plan.out_dtype
+        read = min(value_width, swizzling.swizzle_columns(ed, swizzling.swizzle_for(ed, value_width)))
+        role_step = [logits, weights] + ([(block_q, block_k, jnp.int8)] if runs >= 1 else [])
+        if runs == 2:
+            role_step.append(logits)
+        role_phases = [role_step, [(block_q, read, jnp.float32)] * 2 + [(block_q, read, ed)]]
+        if natural:
+            role_phases.append([logits] * 2 + [bits])
+        held_regs = (_held_registers(family, block_q, params, residuals=residuals, natural=natural)
+                     + _runs_bounds(family, block_q, runs))
+        walked = resources.live_registers(family, [(block_q, 1, jnp.float32)] * 2, *role_phases) + held_regs
+        if not positions:
+            return walked
+        return max(walked, family.scalar_registers() + 4 * min(positions, block_q // per_span + 1))
+    hooked, vectors = _hook_live(family, block_q, block_k, params, held=True)
     drop_tiles = ([bits, logits] if weight_parts > 1 else [bits]) if dropped else []
     masks = _mask_places(family, block_q, block_k)
     # Register-operand inference narrows weights one fragment depth at a time beside the logits.
@@ -196,14 +214,17 @@ def forward_registers(family: mosaic.Family, tiles: Tiles, value_width: int, dty
     if family.operands_in_registers:
         phases.append([logits, held if sliced else (block_q, block_k * family.lhs_copies, dtype)])
     if natural:
-        phases.append([logits] * 2 + [bits] + ([*core, *scaled_terms] if scaled else []))
+        # TMEM-scoped families (`scopes_products`) read logits back and convert layout into `natural_exp`;
+        # `scaled` already carries `core`'s logits beside the exponential tiles.
+        nat_logits = 3 if scopes_products(family) and not scaled else 2
+        phases.append([logits] * nat_logits + [bits] + ([*core, *scaled_terms] if scaled else []))
         if residuals:
             phases.append([logits, weights, weights, bits, bits, *drop_tiles])
     kept = residuals and family.keeps_sums(value_width)
     if scopes_products(family):
-        phases = _scoped_phases(phases, logits, weights, sums, kept=kept, rescaled=scaled,
-                                parted=parts > 1 and not scaled,
-                                added=scaled or jnp.dtype(dtype) == jnp.dtype(jnp.float16), merged=merged)
+        phases = _scoped_phases(
+            phases, logits, weights, sums, kept=kept, rescaled=scaled, parted=parts > 1 and not scaled,
+            added=scaled or scaled_products or jnp.dtype(dtype) == jnp.dtype(jnp.float16), merged=merged)
     depth = value_width if width is None else width
     products = _products(
         family, dtype,
@@ -248,7 +269,11 @@ def _scoped_phases(phases: list[list[tuple]], logits: tuple, weights: tuple, sum
             phases.append([sums] * 2)
     elif parted:
         phases[0] += [sums] * 2
-    phases.append([sums])
+    # Carried in registers (`not kept`), `Tcgen05ChunksIssuer._summed` writes the carry into TMEM and
+    # accumulates onto it (`onto=True`), so plain read-back never holds two full tiles (`READ_BACK_COLUMNS`,
+    # row 15423); fresh `added` products (`scaled`, `scaled_products`, fp16) read a whole transient beside
+    # the live carry.
+    phases.append([sums if kept or added else (sums[0], min(sums[1], READ_BACK_COLUMNS), sums[2])])
     return [*phases, [sums] * 2] if merged else phases
 
 
@@ -272,6 +297,12 @@ def peaks_registers(family: mosaic.Family, tiles: Tiles, dtype, *, params: tuple
     scored = resources.live_registers(family, carried, [logits, *hooked]) + vectors
     return (max(resources.live_registers(family, carried, step, *products), scored)
             + _held_registers(family, block_q, params))
+
+
+@functools.lru_cache(maxsize=4096)
+def _forward_registers_cached(spec: "ForwardRegisters", family: mosaic.Family, tiles: Tiles, peaks: bool,
+                              columns: int | None, masked: bool) -> int:
+    return spec._at(family, tiles, peaks=peaks, columns=columns, masked=masked)
 
 
 @dataclasses.dataclass(frozen=True)
@@ -313,6 +344,9 @@ class ForwardRegisters:
     """The output hook its consumers apply as they finish, `(hook, kinds, dtypes)`: each candidate prices
     its own output program on the chunk its epilogue replays (`BlockPlan.sliced`)."""
 
+    def __post_init__(self):
+        object.__setattr__(self, "dtype", jnp.dtype(self.dtype))
+
     def at(self, family: mosaic.Family, tiles: Tiles, *, peaks: bool = False,
            columns: int | None = None, masked: bool = False) -> int | None:
         """A consumer's registers at `tiles` on `family`: its walk's over the values' columns its launch
@@ -321,6 +355,12 @@ class ForwardRegisters:
         (`Family.budgets_registers`)."""
         if not family.budgets_registers:
             return None
+        if self.prologue is None and self.output is None:
+            return _forward_registers_cached(self, family, tiles, peaks, columns, masked)
+        return self._at(family, tiles, peaks=peaks, columns=columns, masked=masked)
+
+    def _at(self, family: mosaic.Family, tiles: Tiles, *, peaks: bool,
+            columns: int | None, masked: bool) -> int:
         width = _width(self.width, family, self.dtype)
         in_kernel_prescale = self.prescaled or (tiles.natural_form and self.rewalk_prescaled)
         if self.prologue is not None:
@@ -689,6 +729,22 @@ def _keys_first_registers(family: mosaic.Family, config: BackwardTiles, width: i
     return phases + statistics + vectors
 
 
+def _backward_registers_for(spec: "BackwardRegisters", tiles: BackwardTiles, dq: bool,
+                            target: targets.GpuTarget | None) -> int:
+    family = bundle_of(tiles, spec.dtype, target=target)
+    width, value_width = (_width(each, family, spec.dtype) for each in (spec.width, spec.value_width))
+    return backward_registers(family, tiles, width, value_width, spec.dtype, accurate=spec.accurate,
+                              dq=dq, split=split_queries(family) and not spec.queries_first,
+                              params=spec.params, slopes=spec.slopes[0 if dq else 1],
+                              dropped=spec.dropped, hooked=spec.hooked, keys=spec.keys, head=spec.width)
+
+
+@functools.lru_cache(maxsize=4096)
+def _backward_registers_cached(spec: "BackwardRegisters", tiles: BackwardTiles, dq: bool,
+                               generation_name: str) -> int:
+    return _backward_registers_for(spec, tiles, dq, targets.TARGETS[generation_name])
+
+
 @dataclasses.dataclass(frozen=True)
 class BackwardRegisters:
     """A backward call's facts its launches' consumer registers read (`backward_registers`), the one
@@ -710,14 +766,15 @@ class BackwardRegisters:
     hooked: tuple[bool, bool]
     keys: int | None
 
+    def __post_init__(self):
+        object.__setattr__(self, "dtype", jnp.dtype(self.dtype))
+
     def at(self, tiles: BackwardTiles, *, dq: bool,
            target: targets.GpuTarget | None = None) -> int:
         """A consumer's registers in the dQ launch (`dq`) or the dK/dV launch at `tiles`, on the bundle they
         run on (`bundle_of`)."""
-        family = bundle_of(tiles, self.dtype, target=target)
-        width, value_width = (_width(each, family, self.dtype) for each in (self.width, self.value_width))
-        return backward_registers(family, tiles, width, value_width, self.dtype, accurate=self.accurate,
-                                  dq=dq, split=split_queries(family) and not self.queries_first,
-                                  params=self.params, slopes=self.slopes[0 if dq else 1],
-                                  dropped=self.dropped, hooked=self.hooked, keys=self.keys, head=self.width)
+        gen = generation.gpu_target().generation if target is None else target.generation
+        if gen in targets.TARGETS:
+            return _backward_registers_cached(self, tiles, dq, gen)
+        return _backward_registers_for(self, tiles, dq, target)
 

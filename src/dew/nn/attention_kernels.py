@@ -657,13 +657,14 @@ def _dense_peak_of(rows: int, queries: int, heads: int, keys: int, kv_heads: int
     prepare's compile ahead judges a call as its device run does): a device's arguments, its outputs past
     those they alias, and its temporaries (`compiled_memory`)."""
     del mesh, assumed
+    from dew import algebra
     from dew.nn.kernels import options
     from dew.nn.kernels.templates import compiling
     from dew.telemetry.instrumentation import compiled_memory
 
     query = jax.ShapeDtypeStruct((rows, queries, heads, width), dtype, sharding=placed)
     key = jax.ShapeDtypeStruct((rows, keys, kv_heads, width), dtype, sharding=placed)
-    with compiling.read_offline():
+    with compiling.read_offline(), algebra.passes(on=False):
         compiled = compiling.xla_compiled(
             options.jit(_dense_step(causal)).lower(query, key, key, query), None)
     memory = compiled_memory(compiled)
