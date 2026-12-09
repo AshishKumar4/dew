@@ -157,6 +157,7 @@ from dew.data.pipeline import (
     member_of,
     member_record,
     members_held,
+    namespaced,
 )
 from dew.data.plan import Manifest
 from dew.data.readers import WorkerMirrors, _FillShare
@@ -919,11 +920,13 @@ class _Ruled(pygrain.IterDataset):
 
     def __iter__(self) -> pygrain.DatasetIterator:
         # Imported where a pack or windows lower, so a chain that packs nothing imports no packer.
-        from dew.data.packing import packed_documents
+        from dew.data.packing import numbered, packed_documents
         from dew.data.steps.windows import CausalWindows
 
         seen = LayoutRule()
         documents, stage = self._documents.map(seen), self._stage
+        # A numbered pack's documents lay their ids beside their tokens (`numbered`).
+        documents, stage, named = numbered(documents, stage)
         held = Documents() if self._consumed and (self._members or self._drawn) else None
         if self._consumed:
             documents = documents.map(_ConsumedAt(stage.fields[0], held))
@@ -932,7 +935,7 @@ class _Ruled(pygrain.IterDataset):
         windows = (packed_documents(documents.map(stage.document), stage, consumed=self._consumed)
                    if isinstance(stage, Pack) else CausalWindows(documents, stage, held))
         return _RuledIterator(iter(windows), seen, stage.fields[0], consumed=self._consumed, documents=held,
-                              drawn=self._drawn)
+                              drawn=self._drawn, named=named)
 
 
 @dataclasses.dataclass(frozen=True)
@@ -966,13 +969,16 @@ class _ConsumedAt:
 
 class _RuledIterator(pygrain.DatasetIterator):
     def __init__(self, windows: pygrain.DatasetIterator, seen: LayoutRule, field: str, *,
-                 consumed: bool = False, documents: Documents | None = None, drawn: bool = False):
+                 consumed: bool = False, documents: Documents | None = None, drawn: bool = False,
+                 named: Callable[[Batch], Batch] | None = None):
         super().__init__(windows)
         self._windows, self._seen, self._field, self._consumed = windows, seen, field, consumed
-        self._documents, self._drawn = documents, drawn
+        self._documents, self._drawn, self._named = documents, drawn, named
 
     def __next__(self) -> Batch:
         window = counted_window(next(self._windows), self._seen.rule, self._field)
+        if self._named is not None:
+            window = self._named(window)
         if not self._consumed:
             return window
         # The window consumes the source examples its documents' last tokens hold.
@@ -1463,7 +1469,8 @@ class _Build:
         builds = [dataclasses.replace(build, loading=dataclasses.replace(
             build.loading, threads=build.loading.threads // len(nested),
             read_buffer=build.loading.read_buffer // len(nested))) for build in builds]
-        return builds, [build.records(child, partition) for build, child in zip(builds, nested, strict=True)]
+        return builds, [namespaced(build.records(child, partition), build.corpus)
+                        for build, child in zip(builds, nested, strict=True)]
 
     def concatenated(self, pipeline: Pipeline, partition: DataPartition) -> Rows:
         """The rows of the chains `pipeline` joins (`Concatenated`), one member after another: each as its

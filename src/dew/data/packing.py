@@ -20,10 +20,10 @@ import grain.python as pygrain
 import numpy as np
 
 from dew._records import integer, integers, record
-from dew.batch import Batch
+from dew.batch import DOCUMENTS_FIELD, Batch, document_slots
 from dew.data.dataset import Records
 from dew.data.generation import Generation
-from dew.data.pipeline import ACCOUNTS, DOCUMENT, ExpandStep, Pack
+from dew.data.pipeline import ACCOUNTS, DOCUMENT, DOCUMENT_ID, DOCUMENT_INDEX, ExpandStep, Pack, Windows
 from dew.data.placement import FirstFit, first_fit
 from dew.data.plan import fingerprint
 from dew.data.sources.base import (
@@ -111,6 +111,40 @@ def plan_windows(lengths: np.ndarray, pack: Pack, overlap: int | None = 0) -> Ma
     kept = np.flatnonzero(targets > 0)
     placed = dict(zip(_FIELDS, (documents, offsets, chunk_sizes, order, starts, targets, kept), strict=True))
     return {**placed, "totals": np.asarray([targets[kept].sum(), np.count_nonzero(targets == 0)], np.int64)}
+
+
+def identified(document: Batch, field: str) -> Batch:
+    """A numbered pack's `document` with its id (`DOCUMENT_ID`) plus one at each of its `field`'s tokens
+    (`DOCUMENT_INDEX`), which a window it lays names it by (`named_window`). A document that carries none is
+    refused: a numbered pack's documents are stamped by their source positions
+    (`map_with_index(document_ids)`), never by the order they reach it, which a shuffle or a cut changes."""
+    document = dict(document)
+    if DOCUMENT_ID not in document:
+        raise ValueError("a numbered pack names each document by its id, and this one carries none: stamp "
+                         "its documents with map_with_index(document_ids) before the pack, as "
+                         "presets.lm(numbered=True) does")
+    ident = int(document.pop(DOCUMENT_ID))
+    return {**document, DOCUMENT_INDEX: np.full(len(document[field]), ident + 1, np.int64)}
+
+
+def numbered(documents: pygrain.IterDataset, stage: Pack | Windows
+             ) -> tuple[pygrain.IterDataset, Pack | Windows, Callable[[Batch], Batch] | None]:
+    """A numbered pack's documents (`Pack.numbered`) as `stage` packs them: each laying its id beside its
+    tokens (`identified`), the stage laying it too (`DOCUMENT_INDEX`), and what makes each window it lays name
+    its documents (`named_window`); any other stage's as they are, naming none."""
+    if not (isinstance(stage, Pack) and stage.numbered):
+        return documents, stage, None
+    return (documents.map(functools.partial(identified, field=stage.fields[0])),
+            dataclasses.replace(stage, fields=(*stage.fields, DOCUMENT_INDEX)),
+            functools.partial(named_window, field=stage.fields[0], slots=stage.slots))
+
+
+def named_window(window: Batch, *, field: str, slots: int) -> Batch:
+    """A numbered pack's `window` with the documents it holds, a slot a segment (`DOCUMENTS_FIELD`), its
+    tokens' ids (`DOCUMENT_INDEX`) dropped."""
+    held = {name: value for name, value in window.items() if name != DOCUMENT_INDEX}
+    segments = np.asarray(window[f"{field}_segment_ids"])
+    return {**held, DOCUMENTS_FIELD: document_slots(np.asarray(window[DOCUMENT_INDEX]), segments, slots)}
 
 
 class FirstFitPacked(pygrain.IterDataset[Batch]):
@@ -451,16 +485,20 @@ class _PackedRows:
         chunks = []
         for position in range(start, stop):
             chunk = self._at("order", position)
-            document = self._pack.document(record(self._documents[self._at("documents", chunk)],
-                                                  "packed document"))
+            raw = record(self._documents[self._at("documents", chunk)], "packed document")
+            document = self._pack.document(raw)
             offset, size = self._at("offsets", chunk), self._at("sizes", chunk)
-            chunks.append(
-                {name: np.asarray(document[name])[offset : offset + size] for name in self._pack.fields}
-            )
-        return {
-            **packed_window(chunks, self._pack.seq_len),
-            "_dew_valid_targets": self._at("targets", window),
-        }
+            laid = {name: np.asarray(document[name])[offset : offset + size] for name in self._pack.fields}
+            if self._pack.numbered and DOCUMENT_INDEX not in laid:
+                # Each chunk named by its document's own id, however the plan cut and placed it; a memory
+                # read's documents lay theirs already (`identified`).
+                ids = identified(raw, self._pack.fields[0])[DOCUMENT_INDEX]
+                laid[DOCUMENT_INDEX] = ids[offset : offset + size]
+            chunks.append(laid)
+        packed = packed_window(chunks, self._pack.seq_len)
+        if self._pack.numbered:
+            packed = named_window(packed, field=self._pack.fields[0], slots=self._pack.slots)
+        return {**packed, "_dew_valid_targets": self._at("targets", window)}
 
 
 @dataclasses.dataclass(frozen=True)

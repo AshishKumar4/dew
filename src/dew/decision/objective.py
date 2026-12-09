@@ -13,8 +13,19 @@ from flax import linen as nn
 
 from dew._records import record
 from dew.artifacts import Decisions
-from dew.batch import FROZEN, Batch, Variables, counted_passes, dicts, loop_passes_given, part, thaw, unboxed
-from dew.data.pipeline import Configured, ObjectiveData
+from dew.batch import (
+    DOCUMENTS_FIELD,
+    FROZEN,
+    Batch,
+    Variables,
+    counted_passes,
+    dicts,
+    loop_passes_given,
+    part,
+    thaw,
+    unboxed,
+)
+from dew.data.pipeline import Configured, MapWithIndex, ObjectiveData
 from dew.data.text import HFTokenizer, Tokenizer
 from dew.decision.calibration import Temperatures
 from dew.decision.head import DecisionHead, Head
@@ -24,6 +35,7 @@ from dew.decision.model import BackboneContext, DecisionModel, PassLogits
 from dew.decision.questions import KINDS, Score
 from dew.decision.rows import (
     ConfigureLayout,
+    DecisionIds,
     Fit,
     PackedRows,
     QuestionRows,
@@ -48,6 +60,7 @@ from dew.nn.flops import MissingFlopsCount, counted_flops, frozen_training_flops
 from dew.nn.inputs import ModelInputs
 from dew.nn.precision import at_least_fp32
 from dew.nn.protocols import (
+    REFINEMENT,
     CountedCondition,
     CountedDecisions,
     CountedLogits,
@@ -73,6 +86,16 @@ from dew.objectives.base import (
     model_rngs,
 )
 from dew.objectives.passes import PassReports, PassWeighting, PassWeights, exiting, weighed
+from dew.objectives.refinement import (
+    RefinementLoss,
+    mass_weighted,
+    owned_masses,
+    owners,
+    query_rngs,
+    refinement_terms,
+    walks,
+    with_term,
+)
 
 if TYPE_CHECKING:
     from dew.state import TrainState
@@ -346,6 +369,11 @@ class DecisionObjective(Objective[Ratio | Weighted]):
         three passes of everything."""
         model = self.model if model is None else model
         lengths = self.real_lengths(batch)
+        return self._training_flops(model, batch, lengths) + (
+            0.0 if self.refinement is None else 3 * model.refined_flops(lengths))
+
+    def _training_flops(self, model, batch: Batch, lengths: np.ndarray) -> float:
+        """`training_flops` but the refinement term's query."""
         context = self._context_lengths(batch)
         # The rows' passes (`_reads`): the decision pass, every exit where the loss weighs them, and the
         # second pass where `input_lm` reads them again (`input_terms`), trained as the first.
@@ -396,8 +424,9 @@ class DecisionObjective(Objective[Ratio | Weighted]):
                  consistency: float = 0.0, context_window: int | None = None,
                  none_of_the_above_options: int = 3, input_lm: float = 0.0,
                  pass_weights: PassWeighting | None = None, exit_entropy: float | None = None,
-                 context_trained: bool = False):
+                 context_trained: bool = False, refinement: RefinementLoss | None = None):
         held: Variables | None = None
+        self.refinement = refinement
         options: int | None = None
         self.image_processor = None
         match backbone:
@@ -604,17 +633,60 @@ class DecisionObjective(Objective[Ratio | Weighted]):
     def loss(self, variables: Variables, batch: Batch, step: Step):
         inputs = self._laid_out(batch)
         counted = loop_passes_given(batch)
+        refining = step.training and self.refinement is not None
         passes, gates, ran, sown = self._pass_logits(
             variables, inputs, train=step.training, rngs=model_rngs(step.key, training=step.training),
-            progress=self.progress(step), opened=step.sown(), loop_passes=counted)
+            progress=self.progress(step), opened=step.sown(*((REFINEMENT,) if refining else ())),
+            loop_passes=counted)
         # Each earlier pass weighed where it ran, where the call gives its count.
         loss, aux = self._charged(passes, inputs, batch, gates, () if counted is None else ran)
+        if refining:
+            loss, aux = self._refined(variables, inputs, sown, batch, step, loss, aux)
         term = self.input_terms(variables, inputs, batch, step) if self.input_lm else None
         loss = self._with_input_term(loss, term)
         if term is not None:
             aux = replace(aux, metrics={**aux.metrics, "input_ce": term})
         qk, inspected, amax = step.observed(sown)
         return loss, replace(aux, qk_stats=qk, inspected=inspected, amax=amax)
+
+    def _refined(self, variables: Variables, inputs: DecisionInputs, sown: Variables, batch: Batch,
+                 step: Step, loss: Ratio | Weighted, aux: Aux) -> tuple[Ratio | Weighted, Aux]:
+        """`loss` with the refinement term joined to its label loss (`dew.objectives.refinement`), each row's
+        term weighed by its scored questions, and its own report beside the metrics: the rows'
+        question-weighted mean term. A window's rows are its documents, each by its id
+        (`DOCUMENTS_FIELD`, numbered as its pack numbers them, `numbered`), a window of one row its own.
+        Rows asking their questions over one shared state are refused: their reading continues one copy."""
+        term = self.refinement
+        assert term is not None
+        if inputs.documents is not None:
+            raise ValueError("a refinement term reads each row's walk, and these rows ask their questions "
+                             "over one shared copy of their state")
+        documents = batch.get(DOCUMENTS_FIELD)
+        if documents is None and inputs.max_segments > 1:
+            raise ValueError("a refinement term draws a time a row, and these windows pack rows without "
+                             "naming them: a refinement objective numbers its windows' rows (`data`)")
+        segments = None if documents is None else inputs.segments
+
+        def query(_site, anchor, at, tau):
+            return self.model.refined(variables, anchor, at, tau, inputs, train=True,
+                                      rngs=query_rngs(step.key), progress=self.progress(step))
+
+        rows = inputs.tokens.shape[0]
+        # A window's tokens of no row (its padding, segment 0) are no row's.
+        terms = refinement_terms(query, walks(sown), step, rows=rows, documents=documents, segments=segments,
+                                 real=inputs.segments > 0)
+        scored = jnp.asarray(batch["scored"]).astype(terms.dtype) * self.row_weights(batch, rows)[:, None]
+        # Each question weighs its own row (`question_rows`), a window of one row its window.
+        if documents is None:
+            owned = owners(rows, None, scored)
+        else:
+            assert inputs.question_rows is not None, "a window of rows says each question's row"
+            owned = owners(rows, documents, inputs.question_rows)
+        refined = mass_weighted(terms, owned_masses(scored, owned, terms.shape[0]))
+        aux = replace(aux, metrics={**aux.metrics, "refinement": refined})
+        if isinstance(loss, Weighted):
+            return replace(loss, terms=(with_term(loss.terms[0], refined, term.weight), *loss.terms[1:])), aux
+        return with_term(loss, refined, term.weight), aux
 
     def _with_input_term(self, loss: Ratio | Weighted, term: Ratio | None) -> Ratio | Weighted:
         """`loss` with the rows' own next-token term (`input_terms`) beside it at `input_lm`'s weight;
@@ -943,12 +1015,19 @@ class DecisionObjective(Objective[Ratio | Weighted]):
         expand = (QuestionRows(),)
         options = bounds.options if layout.joint else None
         compact = None if options is None else -(-options // OPTION_TILE) * OPTION_TILE
+        # A refinement term draws a time a row, by its id: each fitted unit is stamped with one before its
+        # layout is drawn (`DecisionIds`), the pack numbers its documents by them, and each window its rows
+        # (`PackedRows.numbered`).
+        numbered = self.refinement is not None
+        pack = dataclasses.replace(packing(layout, bounds, self.context_window, grouped), numbered=numbered)
+        ids = (MapWithIndex(DecisionIds(), "decision ids"),) if numbered else ()
         return ObjectiveData(
-            train=(fit, *expand, Configured(training, needs=("slots",), scope="run", random=True)),
-            evaluate=(held, *expand, Configured(evaluating, needs=("slots",), scope="run")),
-            pack=packing(layout, bounds, self.context_window, grouped),
+            train=(fit, *expand, *ids, Configured(training, needs=("slots",), scope="run", random=True)),
+            evaluate=(held, *expand, *ids, Configured(evaluating, needs=("slots",), scope="run")),
+            pack=pack,
             packed=(PackedRows(layout.max_len, compact, self.spans_in_context,
-                               documents=forked_documents(layout, bounds)),),
+                               documents=forked_documents(layout, bounds),
+                               numbered=bounds.segments if numbered else None),),
         )
 
     def bind_widths(self, widths: Mapping[str, object]) -> None:

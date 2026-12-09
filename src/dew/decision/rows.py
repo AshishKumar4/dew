@@ -14,9 +14,9 @@ import grain.python as pygrain
 import numpy as np
 
 from dew._records import ADDED, EARLIER_LAYOUTS, JSON, integer, record
-from dew.batch import Batch, coordinates, document_spans
+from dew.batch import DOCUMENTS_FIELD, Batch, coordinates, document_spans
 from dew.data.forked_rows import window_forks
-from dew.data.pipeline import Pack, Rejected, composed, cut_counts
+from dew.data.pipeline import DOCUMENT_ID, Pack, Rejected, composed, cut_counts
 from dew.data.text import Tokenizer
 from dew.decision.data import Example, GroupedExamples, grouped_by
 from dew.decision.head import Head
@@ -392,6 +392,9 @@ class FittedRow:
     context: int = 0
     """The context tokens the row reads beside its own: its example's, or its schema where the schema is
     its context (`Encoded.spans_in_context`)."""
+    ordinal: int = 0
+    """Its example's place among the grouped examples of its record that train apart (`Fit._apart`), which
+    names the row with its questions (`DecisionIds`); 0 for an example alone."""
 
 
 def drawn_refusal(layout: Layout, row: Encoded, context_length: int | None,
@@ -579,7 +582,7 @@ class Fit(pygrain.MapTransform, ReadsEarlierLayouts):
         with the tokens its cuts removed (`_dew_left_out_cut`), or refused with every member's where
         none is kept."""
         rows, reasons, removed = [], collections.Counter(), collections.Counter()
-        for example in grouped.examples:
+        for ordinal, example in enumerate(grouped.examples):
             labels = example.labels()
             if not labels:
                 reasons["unlabelled"] += 1
@@ -591,7 +594,7 @@ class Fit(pygrain.MapTransform, ReadsEarlierLayouts):
                 reasons[fitted.reason] += 1
                 removed.update(fitted.cut)
                 continue
-            rows.extend(fitted)
+            rows.extend(dataclasses.replace(row, ordinal=ordinal) for row in fitted)
         if rows:
             return {"decision_rows": tuple(rows), "_dew_truncated": any(row.truncated for row in rows),
                     "_dew_cut": _cuts(rows), "_dew_declined": _declined(rows), "_dew_rejected": dict(reasons),
@@ -753,9 +756,10 @@ class LayoutRows(pygrain.RandomMapTransform, ReadsEarlierLayouts):
 
     def random_map(self, element: Batch, rng: np.random.Generator) -> Batch:
         if "decision_unit" in element:
-            return _encoded_unit(self.encoding, element["decision_unit"], rng)
+            return _identified(element, _encoded_unit(self.encoding, element["decision_unit"], rng))
         fitted = _fitted(element)
-        return self.encoding(fitted.example, fitted.names, rng, fitted.tokens, admitted=fitted.cuts)
+        return _identified(element, self.encoding(fitted.example, fitted.names, rng, fitted.tokens,
+                                                  admitted=fitted.cuts))
 
     def shortest(self, record: Batch, field: str) -> int:
         """The fewest `field` tokens any draw of this read lays `record` out to (`dew.data.pipeline.
@@ -774,9 +778,14 @@ class EvaluateRows(pygrain.MapTransform, ReadsEarlierLayouts):
 
     def map(self, element: Batch) -> Batch:
         if "decision_unit" in element:
-            return _encoded_unit(self.encoding, element["decision_unit"], None)
+            return _identified(element, _encoded_unit(self.encoding, element["decision_unit"], None))
         fitted = _fitted(element)
-        return self.encoding(fitted.example, fitted.names, None, fitted.tokens)
+        return _identified(element, self.encoding(fitted.example, fitted.names, None, fitted.tokens))
+
+
+def _identified(fitted: Batch, laid: Batch) -> Batch:
+    """`laid`, the layout `fitted` drew, with the id `fitted` was stamped with (`DecisionIds`), if any."""
+    return laid if DOCUMENT_ID not in fitted else {**laid, DOCUMENT_ID: fitted[DOCUMENT_ID]}
 
 
 @dataclass(frozen=True)
@@ -960,6 +969,49 @@ def _row_starts(along: np.ndarray, owners: np.ndarray) -> np.ndarray:
     return np.concatenate([[0], before]).astype(np.int32)[owners]
 
 
+@dataclasses.dataclass(frozen=True)
+class DecisionIds:
+    """A fitted unit's id (`DOCUMENT_ID`), which a numbered pack names it by (`Pack.numbered`), stamped
+    before its layout is drawn (`LayoutRows`, which carries it): its source record's position, and the place
+    of its example among the record's grouped examples (0 for an example alone) with the questions it asks
+    (a unit of several rows, each row's), hashed below 2**62, so each row a record's examples and questions
+    make (`QuestionRows`, sharing the record's position) has its own, the same however its options are
+    shuffled, packed or resumed (row 16030)."""
+
+    def __call__(self, index: int, element: Batch) -> Batch:
+        unit = element.get("decision_unit")
+        if isinstance(unit, FittedUnit):
+            asked = tuple((at, row.names) for at, row in unit.rows)
+        else:
+            fitted = _fitted(element)
+            asked = ((fitted.ordinal, fitted.names),)
+        keyed = hashlib.blake2b(repr((index, asked)).encode(), digest_size=8).digest()
+        return {**element, DOCUMENT_ID: int.from_bytes(keyed, "big") >> 2}
+
+
+def row_documents(element: Batch, units: np.ndarray, segments: np.ndarray, slots: int) -> np.ndarray:
+    """A numbered window's rows (`DOCUMENTS_FIELD`, `[slots, 2]`, slot r - 1 the row `segments` numbers r)
+    from its packer's documents (`units`, each token's; the window's `DOCUMENTS_FIELD` a slot each): a unit
+    of one row its unit's id, a unit of several (`row`, each token's row in its unit) its unit's id and its
+    row there hashed below 2**62, so a row's id is the same however the units are packed."""
+    held = np.full((slots, 2), -1, np.int32)
+    present = segments > 0
+    numbers, first = np.unique(segments[present], return_index=True)
+    if numbers.size and int(numbers[-1]) > slots:
+        raise ValueError(f"a window holds row {int(numbers[-1])}, past the {slots} rows it numbers")
+    halves = np.asarray(element[DOCUMENTS_FIELD])[units[present][first] - 1]
+    if "row" in element:
+        ids = (halves[:, 0].astype(np.int64) << 32) | halves[:, 1].view(np.uint32).astype(np.int64)
+        inner = np.asarray(element["row"])[present][first]
+        mixed = np.asarray([int.from_bytes(hashlib.blake2b(repr((int(unit), int(row))).encode(),
+                                                           digest_size=8).digest(), "big") >> 2
+                            for unit, row in zip(ids, inner, strict=True)], np.int64)
+        halves = np.stack([(mixed >> 32).astype(np.int32),
+                           (mixed & 0xFFFFFFFF).astype(np.uint32).view(np.int32)], axis=-1)
+    held[numbers - 1] = halves
+    return held
+
+
 def forked_documents(layout: Layout, bounds: Bounds) -> int | None:
     """The most documents a window of `layout`'s rows holds where they ask questions over one state
     (`SegmentLayout.shares`): a shared part a row and an own part a question, within `bounds`; None for
@@ -987,6 +1039,9 @@ class PackedRows(pygrain.MapTransform):
     """The most documents a window of rows over one state holds (`Encoded.forked`): its rows' shared parts
     and their questions' own parts, a shape a window keeps fixed (`DecisionInputs.parents`). Added since runs
     were saved, so a window of none writes the step a run always recorded (`dew._records.ADDED`)."""
+    numbered: int | None = dataclasses.field(default=None, repr=False, metadata={ADDED: True})
+    """The most rows a numbered window names (`dew.batch.DOCUMENTS_FIELD`, a slot a row: `row_documents`),
+    where its pack numbers its documents (`Pack.numbered`); None names none. Added as `documents` was."""
 
     def map(self, element: Batch) -> Batch:
         units = np.asarray(element["tokens_segment_ids"])
@@ -1042,6 +1097,8 @@ class PackedRows(pygrain.MapTransform):
             laid["tokens_segment_ids"] = units
         if self.option_slots is not None:
             laid["option_slots"], laid["slotted"] = compacted(options, self.option_slots)
+        if self.numbered is not None:
+            laid[DOCUMENTS_FIELD] = row_documents(element, units, segments, self.numbered)
         return laid
 
     @staticmethod

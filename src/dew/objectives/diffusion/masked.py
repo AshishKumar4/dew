@@ -33,14 +33,24 @@ import jax.numpy as jnp
 from flax import linen as nn
 
 from dew.artifacts import TokenScores
-from dew.batch import TEXT_KEY, Batch, Variables, counted_passes, flat_field, real_slots, thaw
+from dew.batch import (
+    DOCUMENTS_FIELD,
+    TEXT_KEY,
+    Batch,
+    Variables,
+    counted_passes,
+    field_coordinates,
+    flat_field,
+    real_slots,
+    thaw,
+)
 from dew.diffusion.discrete import MDLM_STEPS, REVEALED_UNDEFINED, Confident, DiscreteProcess, Unmask, aligned
 from dew.inference.tasks import MaskedGeneration, MaskedSettings, processor_settings
 from dew.inputs import Field, InputSpec, OutsideTable
 from dew.nn.moe import ROUTER_COLLECTION
 from dew.nn.precision import at_least_fp32
 from dew.nn.progress import progressed
-from dew.nn.protocols import Lacks, TokenModel
+from dew.nn.protocols import REFINEMENT, Lacks, TokenModel
 from dew.objectives.base import (
     OMITTED,
     Aux,
@@ -57,6 +67,19 @@ from dew.objectives.base import (
 from dew.objectives.lm.chunked import final_read, read_method, refuse_without_logits
 from dew.objectives.lm.head import HeadedObjective
 from dew.objectives.lm.objective import batch_text, text_preview
+from dew.objectives.refinement import (
+    RefinementLoss,
+    estimate,
+    mass_weighted,
+    owned_masses,
+    owners,
+    query_flops,
+    query_rngs,
+    refinement_terms,
+    token_documents,
+    walks,
+    with_term,
+)
 from dew.objectives.routing import ExpertBalance, RoutedStatistics, apply_routed, reduce_routed
 from dew.sampling.walks import sample
 
@@ -115,6 +138,7 @@ class MaskedDiffusionObjective(HeadedObjective[Ratio | RoutedStatistics, Variabl
         variables: Variables | None | Omitted = OMITTED,
         processor: Processor | None | Omitted = OMITTED,
         eos_token_ids: Sequence[int] | Omitted = OMITTED,
+        refinement: RefinementLoss | None = None,
     ):
         """Build an MDLM objective over `model` for `seq_len`-token rows.
 
@@ -160,6 +184,7 @@ class MaskedDiffusionObjective(HeadedObjective[Ratio | RoutedStatistics, Variabl
         self.process = process
         self.seq_len = seq_len
         self.balance = balance
+        self.refinement = refinement
         self.use_head(head_chunks, head_tile)
         self.solver = solver
         self.steps = steps
@@ -200,8 +225,16 @@ class MaskedDiffusionObjective(HeadedObjective[Ratio | RoutedStatistics, Variabl
         return self.inputs.sample.held(batch)[-1] if self.inputs is not None else None
 
     def loss(self, variables, batch, step: Step):
-        nelbo, aux, _ = self._scored(variables, batch, step, train=step.training)
+        nelbo, aux, _ = self._scored(variables, batch, step, train=step.training, refine=step.training)
         return nelbo, aux
+
+    def training_flops(self, model, batch: Batch) -> float:
+        """Three passes of the model's forward, and three of the refinement term's one query where the
+        objective states one (`refinement`)."""
+        model = self.model if model is None else model
+        lengths = self.real_lengths(batch)
+        query = 0.0 if self.refinement is None else 3 * query_flops(model).refined_flops(lengths)
+        return super().training_flops(model, batch) + query
 
     def _evaluation_scores(self, params, batch, step) -> TokenScores:
         """Return the negative ELBO of every token in the batch.
@@ -233,13 +266,15 @@ class MaskedDiffusionObjective(HeadedObjective[Ratio | RoutedStatistics, Variabl
     def apply_effects(self, variables: Variables, effects: Variables) -> Variables:
         return apply_routed(self.balance, variables, effects)
 
-    def _scored(self, params, batch, step: Step, *, train: bool
+    def _scored(self, params, batch, step: Step, *, train: bool, refine: bool = False
                 ) -> tuple[Ratio | RoutedStatistics, Aux[Variables], TokenScores]:
         """The negative ELBO, its reports and the per-token scores, from one corruption of the batch,
         with the attention logit maxima of its forward where the step asks for them (`Step.qk_stats`),
-        and the routers' balance terms where the objective balances them (`balance`)."""
-        tokens, losses, weights, counted, predicted, real, sown = self._token_losses(params, batch, step,
-                                                                                   train=train)
+        the routers' balance terms where the objective balances them (`balance`), and the refinement term
+        where `refine` asks for the one it states (`refinement`), each document weighed by its real
+        tokens, as the ELBO's mass weighs them."""
+        tokens, losses, weights, counted, predicted, real, sown, refined = self._token_losses(
+            params, batch, step, train=train, refine=refine and self.refinement is not None)
         prediction = Ratio(self.row_mean(losses, batch, weights=weights).total,
                            self.row_mean(real.astype(at_least_fp32(losses.dtype)), batch).total)
         correct = predicted == tokens
@@ -247,6 +282,10 @@ class MaskedDiffusionObjective(HeadedObjective[Ratio | RoutedStatistics, Variabl
             "masked_accuracy": self.accuracy(correct.astype(losses.dtype), batch, counted),
             "masked_fraction": Ratio(jnp.sum(counted, dtype=losses.dtype), jnp.sum(real, dtype=losses.dtype)),
         }
+        if refined is not None:
+            assert self.refinement is not None
+            prediction = with_term(prediction, refined, self.refinement.weight)
+            reported["refinement"] = refined
         statistics: Ratio | RoutedStatistics = prediction
         effects = None
         if self.balance is not None:
@@ -261,9 +300,10 @@ class MaskedDiffusionObjective(HeadedObjective[Ratio | RoutedStatistics, Variabl
         aux = Aux(metrics=reported, qk_stats=qk, effects=effects, inspected=inspected, amax=amax)
         return statistics, aux, TokenScores(losses * weights, real.astype(losses.dtype), correct)
 
-    def _token_losses(self, params, batch, step: Step, *, train: bool):
+    def _token_losses(self, params, batch, step: Step, *, train: bool, refine: bool = False):
         """Corrupt the batch once, each row's noise level and mask its example's own (`Step.sample`),
-        and score it.
+        and score it, with its documents' refinement terms and masses where `refine` asks for them
+        (`_refined`, its weighted `Ratio`), else None, last.
 
         Returns the rows, their per-token cross entropies under that
         corruption, the time weight of each masked token, the mask itself,
@@ -306,7 +346,8 @@ class MaskedDiffusionObjective(HeadedObjective[Ratio | RoutedStatistics, Variabl
         masked = jnp.where(is_masked, self.process.mask_id, tokens)
 
         # Each position's prediction, as the checkpoint's logits line up with its inputs.
-        opened = step.sown(*([ROUTER_COLLECTION] if self.balance is not None else []))
+        opened = step.sown(*([ROUTER_COLLECTION] if self.balance is not None else []),
+                           *([REFINEMENT] if refine else []))
         observed = final_read(self.model, params, masked, train=train,
                               rngs=model_rngs(dropout_key, training=train),
                               mutable=opened or False, capture_intermediates=False,
@@ -323,7 +364,32 @@ class MaskedDiffusionObjective(HeadedObjective[Ratio | RoutedStatistics, Variabl
         losses = jnp.where(real, losses, 0.0)
         counted = is_masked.astype(losses.dtype)
         weights = step.boundary("loss weights", self.process.weight(t))
-        return (tokens, losses, counted * weights[:, None], counted, predicted, real, sown)
+        refined = self._refined(params, sown, masked, prepared, real, batch, step) if refine else None
+        return (tokens, losses, counted * weights[:, None], counted, predicted, real, sown, refined)
+
+    def _refined(self, params, sown, masked: jax.Array, prepared, real: jax.Array, batch: Batch,
+                 step: Step) -> Ratio:
+        """The refinement term of each document the corrupted rows `masked` hold
+        (`dew.objectives.refinement`, a numbered pack's by `DOCUMENTS_FIELD`, a row its own else), its query
+        over the forward's own inputs, its `real` tokens alone, each document weighed by them as the ELBO's
+        mass counts them, a filled row's none (`row_weights`)."""
+        documents, segments = token_documents(batch.get(DOCUMENTS_FIELD),
+                                              field_coordinates(prepared.token_fields, masked.shape))
+
+        given = {**prepared.kwargs(), **progressed(self.model, self.progress(step))}
+
+        def query(_site, anchor, at, tau):
+            def asked(module, *point):
+                return module.refined(*point, train=True, **given)
+            return estimate(self.model.apply(params, anchor, at, tau, masked, rngs=query_rngs(step.key),
+                                             method=asked), at)
+
+        rows = masked.shape[0]
+        terms = refinement_terms(query, walks(sown), step, rows=rows, documents=documents, segments=segments,
+                                 real=real)
+        counted = real.astype(jnp.float32) * self.row_weights(batch, rows)[:, None]
+        owned = owners(rows, documents, counted if segments is None else segments)
+        return mass_weighted(terms, owned_masses(counted, owned, terms.shape[0]))
 
     def _sample_impl(self, params, key, *, count: int):
         """`count` rows sampled from noise, and whether a position stayed masked, its scores holding
