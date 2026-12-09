@@ -16,6 +16,7 @@ import inspect
 import json
 import logging
 import operator
+import os
 import re
 import threading
 from collections.abc import Callable, Hashable, Iterable, Iterator, Mapping, Sequence
@@ -26,7 +27,7 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 
-from dew import _cache, _facts, communicators
+from dew import _builds, _cache, _facts, _files, communicators
 from dew._code import op_provenance, provenance_code
 from dew._devices import deterministic_ops_requested
 from dew.algebra import records
@@ -110,6 +111,11 @@ class _Pending:
     (`hook_called`)."""
     kernels: list[str] = dataclasses.field(default_factory=list)
     """The names' digests of the kernels it named (`named`)."""
+    provenanced: tuple[frozenset[str] | None] | None = None
+    """Its provenance once asked (`_provenance_of`), held as `identified` is."""
+    stated: bool = True
+    """Whether its identity and config are the launch's own: not a pullback's read back from a digest another
+    launch took first (`relaunching`), whose kernels no store serves (`_KERNELS`)."""
 
 
 _TRACING: contextvars.ContextVar[_Pending | None] = _cache.untraced(
@@ -218,6 +224,20 @@ def forming(form: Hashable, at: Hashable = None) -> Iterator[None]:
         yield
     finally:
         _FORM.reset(token)
+
+
+_KERNELS: dict[str, tuple[str, frozenset[str] | None] | None] = {}
+"""Each kernel name `named` gave in this process, by that name: the full digest of all its body is traced from
+(its launch's identity, the part of its config its emission reads, its form, its own name and the portable
+state the trace read, `options.price_context`) and the modules of Dew's whose code it runs
+(`Launch.provenance`). None for a name two kernels traced from other inputs took (the 40 bits of `_digest` a
+name holds being shared), or one traced in a state no process can state: no lowering or count of a kernel
+of that name is served or kept (`kernel_identity`)."""
+
+_LAUNCHED: dict[str, tuple[str, Hashable, bool] | None] = {}
+"""Each launch digest `launch_digest` gave in this process, by it: the identity, config and mode of the launch
+it gave it, None where launches of two took it (the 40 bits of `_digest`), whose kernels a pullback traces
+for it (`relaunching`) no store serves."""
 
 
 def unnamed(value) -> bool:
@@ -484,8 +504,11 @@ def relaunched(digest: str | None) -> Iterator[None]:
         yield
         return
     assert launch.emitted is not None
+    with _GUARD:
+        stated = _LAUNCHED.get(digest) == (launch.identity, launch.config, launch.reverse)
     token = _TRACING.set(_Pending(lambda: launch.identity, launch.op, launch.config, lambda: launch.padded,
-                                  launch.emitted, digest, launch.reverse, lambda: launch.provenance))
+                                  launch.emitted, digest, launch.reverse, lambda: launch.provenance,
+                                  stated=stated))
     body, read = _BODY.set(None), _READ.set(None)
     try:
         yield
@@ -525,31 +548,63 @@ def _named(name: str | None, model: "RegisterModel | None", carried: bool) -> st
     kernel = name or "kernel"
     pending = _TRACING.get()
     assert pending is not None
+    # Read from the launch tracing, never through its registry entry: a digest two launches took holds the
+    # first one's.
+    identity, provenance = _identity_of(pending), _provenance_of(pending)
+    form, at = _FORM.get()
+    part = pending.emitted(pending.config if at is None else at, kernel)
+    # Within a held trace (`held_body`) its body names the kernel in place of its launch's identity.
+    body = _BODY.get() if carried else None
+    if not carried:
+        read_launch()
+    traced = f"{identity if body is None else body}|{part!r}|{form!r}"
+    own = _digest(traced)
+    took = launch_name(kernel, own)
+    # The options module imports this one: read at a call.
+    from dew.nn.kernels import options
+
+    context = options.price_context()
+    stated = None if context is None or not pending.stated else (
+        hashlib.sha256(f"{traced}|{kernel}|{context!r}".encode()).hexdigest(), provenance)
     with _GUARD:
         launch = _LAUNCHES[digest]
         if model is not None:
             launch.kernels[kernel] = model
-        form, at = _FORM.get()
-        part = pending.emitted(pending.config if at is None else at, kernel)
-        body = _BODY.get() if carried else None
-        if not carried:
-            read_launch()
-        own = _digest(f"{launch.identity if body is None else body}|{part!r}|{form!r}")
         pending.kernels.append(own)
+        _KERNELS[took] = stated if _KERNELS.get(took, stated) == stated else None
         # The kernel's identity names its launch too (`traced`), for a reader holding its name alone, in the
         # mode it traced in; a body's name its body (`held_body`), one identity whichever launch named it.
         _LAUNCHES.setdefault(own, dataclasses.replace(launch, reverse=pending.reverse,
-                                                      identity=launch.identity if body is None else body))
-    return launch_name(kernel, own)
+                                                      identity=identity if body is None else body))
+    return took
 
 
 def named_here(name: str) -> bool:
-    """Whether `name` is a kernel's name `named` gave in this process: its digest that of a launch's
-    identity, the part of its config its kernel's emission reads and its form, which the kernel's body is
-    traced from."""
-    digest = kernel_of(name)[1]
+    """Whether `name` is a kernel's name `named` gave in this process to kernels traced from one identity
+    alone (`_KERNELS`): its launch's identity, the part of its config its kernel's emission reads, its form
+    and the state its trace read, which the kernel's body is traced from."""
     with _GUARD:
-        return digest is not None and digest in _LAUNCHES
+        return _KERNELS.get(name) is not None
+
+
+def kernel_identity(name: str) -> str | None:
+    """What decides the body of the kernel this process named `name` (`named`), the same in every process:
+    the full digest of all it is traced from (`_KERNELS`) and of Dew's code it runs (`provenance_code`). None
+    for a name `named` gave no kernel, or gave kernels traced from other inputs, or in a state no process can
+    state: no store serves or keeps what a body of that name made."""
+    with _GUARD:
+        stated = _KERNELS.get(name)
+    if stated is None:
+        return None
+    traced, provenance = stated
+    return hashlib.sha256(json.dumps([traced, provenance_code(__name__, provenance)]).encode()).hexdigest()
+
+
+def _provenance_of(pending: _Pending) -> frozenset[str] | None:
+    """`pending`'s provenance (`op_provenance`), evaluated once a launch."""
+    if pending.provenanced is None:
+        pending.provenanced = (pending.provenance(),)
+    return pending.provenanced[0]
 
 
 def _identity_of(pending: _Pending) -> str:
@@ -653,10 +708,12 @@ def _tracing_digest() -> str | None:
     if pending.digest is None:
         identity = _identity_of(pending)
         digest = _launched(identity, pending.config, pending.reverse)
+        launch = Launch(identity, pending.op, pending.config, pending.padded(), emitted=pending.emitted,
+                        reverse=pending.reverse, provenance=_provenance_of(pending))
+        given = (identity, pending.config, pending.reverse)
         with _GUARD:
-            _LAUNCHES.setdefault(digest, Launch(identity, pending.op, pending.config, pending.padded(),
-                                                emitted=pending.emitted, reverse=pending.reverse,
-                                                provenance=pending.provenance()))
+            _LAUNCHES.setdefault(digest, launch)
+            _LAUNCHED[digest] = given if _LAUNCHED.get(digest, given) == given else None
         pending.digest = digest
     return pending.digest
 
@@ -1383,12 +1440,13 @@ def verdict_target(device) -> str:
 def _lowered_verdict_key(calls) -> str | None:
     """What decides a lowered launch's certification on a GPU model, as its stored verdict's key once lowered
     (`tuning.stored_verdict`): each Mosaic GPU and Pallas-Triton kernel it compiles by name, IR digest and
-    config, the installed JAX, jaxlib and CUDA plugins whose compiler assembles them (the Pallas lowering
-    cache's seal), its kernels' kinds' assemblers (`assemblers.named`: another ptxas's spills and serialized
-    products are another verdict) and the environment a kernel's compile reads (that cache's policy); the
-    store's file names the GPU model. Its kernels decide its verdict, not the Dew tree: a tree whose own key
-    (`_verdict_key`) finds none lowers the launch and reads its verdict, compiling nothing. None where the
-    installation has no seal (its kernels' IR read and hashed for none) or an assembler is unknown."""
+    config, the installed JAX, jaxlib and CUDA plugins whose compiler assembles them
+    (`dew._builds.installation`), its kernels' kinds' assemblers (`assemblers.named`: another ptxas's spills
+    and serialized products are another verdict) and the environment a kernel's compile reads
+    (`_keyed_environment`); the store's file names the GPU model. Its kernels decide its verdict, not the Dew
+    tree: a tree whose own key (`_verdict_key`) finds none lowers the launch and reads its verdict, compiling
+    nothing. None where the installation has no identity (its kernels' IR read and hashed for none) or an
+    assembler is unknown."""
     def stated() -> tuple | None:
         kernels = sorted((call.kind, call.name, hashlib.sha256(call.ir).hexdigest(), call.config)
                          for call in calls if call.kind in ("mosaic_gpu", "triton"))
@@ -1403,9 +1461,9 @@ def _lowered_verdict_key(calls) -> str | None:
 def stored_key(provenance: frozenset[str] | None, *fields) -> str | None:
     """What decides a stored launch decision (`base._derivation_key`, a launch's derived config) for a compile
     target before it traces: its code (`dew._code.provenance_code`: an edit invalidates the stored entry),
-    the installed JAX, jaxlib and CUDA plugins, whose Mosaic GPU and XLA lower and compile it (the Pallas
-    lowering cache's seal of them), caller-specific `fields`, and the environment a kernel's lowering and
-    compile read (that cache's policy). None where the installation has no seal (an edited or source JAX
+    the installed JAX, jaxlib and CUDA plugins, whose Mosaic GPU and XLA lower and compile it
+    (`dew._builds.installation`), caller-specific `fields`, and the environment a kernel's lowering and
+    compile read (`_keyed_environment`). None where the installation has no identity (an edited or source JAX
     install, whose code no key states): decisions are not stored."""
     return _sealed_key(lambda: (provenance_code(__name__, provenance), *fields))
 
@@ -1413,18 +1471,141 @@ def stored_key(provenance: frozenset[str] | None, *fields) -> str | None:
 def _sealed_key(stated: Callable[[], tuple | None]) -> str | None:
     """A stored decision's key in the installation's sealed frame, its one owner (`stored_key`'s, a
     verdict's): what `stated()` gives (head, code provenance or kind name, fields) beside the installed JAX,
-    jaxlib and CUDA plugins (the Pallas lowering cache's seal) and the environment a kernel's lowering and
-    compile read (that cache's policy); None without a seal (`stated` then uncalled, row 12009) or where
-    `stated` gives None."""
-    from jax._src.pallas.mosaic_gpu.lowering_cache import _keyed_environment
-    from jax._src.pallas.mosaic_gpu.lowering_cache_seal import seal
-
-    installed = seal().digest
+    jaxlib and CUDA plugins (`dew._builds.installation`) and the environment a kernel's lowering and compile
+    read (`_keyed_environment`); None without an installation's identity (`stated` then uncalled, row 12009)
+    or where `stated` gives None."""
+    installed = _builds.installation()
     if installed is None or (state := stated()) is None:
         return None
     head, *fields = state
-    keyed = [head, installed.hex(), *fields, _keyed_environment()]
+    keyed = [head, installed, *fields, _keyed_environment()]
     return hashlib.sha256(json.dumps(keyed, sort_keys=True).encode()).hexdigest()
+
+
+_KEYED_VARIABLES = re.compile(r"^(JAX|XLA|MOSAIC|NVSHMEM|CUDA|TRITON)")
+"""The environment variables naming a backend or a compiler, which a kernel's lowering and compile may
+read."""
+
+_UNREAD_VARIABLES = re.compile(
+    # Where a process keeps its compiled programs and how its client allocates device memory, each a process's
+    # own (a test runner's share of one GPU, its job's cache directory).
+    r"^(XLA_PYTHON_CLIENT_|JAX_COMPILATION_CACHE_|JAX_PERSISTENT_CACHE_"
+    # A profiler's injection libraries (Nsight Systems', CUPTI's), which observe a run.
+    r"|CUDA_INJECTION64_PATH$|NVTX_INJECTION64_PATH$"
+    # Which devices a process sees: a compile-only target is lowered for alike on a host with none.
+    r"|JAX_PLATFORMS$|JAX_PLATFORM_NAME$|CUDA_VISIBLE_DEVICES$|CUDA_DEVICE_ORDER$"
+    # Where and what JAX and Mosaic GPU dump of a compile, which change none of it.
+    r"|JAX_DUMP_IR_|MOSAIC_GPU_DUMP)")
+"""Of `_KEYED_VARIABLES`, those that change no kernel's lowering or compile."""
+
+_UNREAD_XLA_FLAGS = re.compile(
+    r"--xla_gpu_per_fusion_autotune_cache_dir=\S*|--xla_gpu_kernel_cache_file=\S*|--xla_dump_\S*")
+"""Of XLA's flags, its cache files, each its job's own, and its dumps: every other one a compile may read."""
+
+
+def _keyed_environment() -> dict[str, str]:
+    """The environment a stored decision is keyed by (`_sealed_key`): each variable naming a backend or a
+    compiler (`_KEYED_VARIABLES`) but those no lowering or compile reads (`_UNREAD_VARIABLES`), XLA's flags
+    but its cache files and dumps (`_UNREAD_XLA_FLAGS`), so processes alike in all a compile reads share a
+    stored decision whatever their jobs' directories, GPU shares and dumps."""
+    keyed = {}
+    for name, value in os.environ.items():
+        if not _KEYED_VARIABLES.match(name) or _UNREAD_VARIABLES.match(name):
+            continue
+        if name == "XLA_FLAGS" and not (value := " ".join(_UNREAD_XLA_FLAGS.sub("", value).split())):
+            continue
+        keyed[name] = value
+    return keyed
+
+
+_LOWERING_EVENTS = "/dew/mosaic_gpu/lowerings/"
+"""The prefix of the events `MosaicLowerings` records in JAX's monitoring: `hit`, `miss` and `unkeyed`."""
+
+
+class MosaicLowerings:
+    """The Mosaic GPU lowerings of Dew's kernels kept in `directory` for every process, as JAX's lowering
+    provider asks for and hands them (`jax._src.pallas.mosaic_gpu.lowering_provider`), each by its full key
+    (`lowering_key`). A kernel no launch named alone is lowered as it is with none kept. An entry holds its
+    artifact's digest, which a read checks: one of other bytes (torn, of another version) reads as none,
+    and the lowering then made is published over whatever holds its name by then (`_files.write_atomically`),
+    never removed, so a reader repairing it never removes another's repair."""
+
+    def __init__(self, directory: str) -> None:
+        self.directory = directory
+
+    def lookup(self, request) -> bytes | None:
+        if (key := lowering_key(request)) is None:
+            jax.monitoring.record_event(_LOWERING_EVENTS + "unkeyed")
+            return None
+        try:
+            with open(self._path(key), "rb") as entry:
+                held = entry.read()
+        except OSError:
+            held = b""
+        digest, artifact = held[:32], held[32:]
+        if len(digest) == 32 and hashlib.sha256(artifact).digest() == digest:
+            jax.monitoring.record_event(_LOWERING_EVENTS + "hit")
+            return artifact
+        jax.monitoring.record_event(_LOWERING_EVENTS + "miss")
+        return None
+
+    def store(self, request, artifact: bytes) -> None:
+        if (key := lowering_key(request)) is None:
+            return
+        path = self._path(key)
+        try:
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            # Its digest checked as it is read: published with no flush to the disk (`_files.replacing`).
+            _files.write_atomically(path, hashlib.sha256(artifact).digest() + artifact, durable=False)
+        except OSError as unwritten:
+            _log.debug("the lowering of %s is kept by no process: %s", request.name, unwritten)
+
+    def _path(self, key: str) -> str:
+        return os.path.join(self.directory, key[:2], key)
+
+
+def lowering_key(request) -> str | None:
+    """The full key of the Mosaic GPU lowering `request` asks for (`MosaicLowerings`): its kernel's identity
+    (`kernel_identity`: the launch that named it, all its body is traced from and Dew's code it runs), what
+    the lowering is given (its operands' and results' types, its compiler parameters and meshes) and reads
+    of the process (`request.inputs`: the GPU it targets, its shared memory, topology and NVSHMEM), and the
+    installed JAX, jaxlib and CUDA plugins (`dew._builds.installation`). None where no process may serve it:
+    a kernel no launch named alone, an installation of no identity, a value given of no exact form
+    (`_typed`)."""
+    if (identity := kernel_identity(request.name)) is None or (installed := _builds.installation()) is None:
+        return None
+    try:
+        given = [_typed(value) for value in (request.in_shapes, request.out_shapes, request.params,
+                                              request.gpu_mesh, request.jax_mesh)]
+        read = {field.name: _typed(getattr(request.inputs, field.name))
+                for field in dataclasses.fields(request.inputs)}
+    except TypeError as unstated:
+        _log.debug("the lowering of %s is kept by no process: %s", request.name, unstated)
+        return None
+    keyed = ["mosaic gpu lowering", installed, identity, request.name, given, read]
+    return hashlib.sha256(json.dumps(keyed, sort_keys=True).encode()).hexdigest()
+
+
+def _typed(value) -> object:
+    """`value`, given to or read by a Mosaic GPU lowering, as JSON states it exactly (`tuning.encoded`): an
+    abstract value by its shape, dtype, weak type, sharding, varying axes and memory space, a mesh by its
+    axes, their types and its devices. Raises TypeError for a value of no exact form."""
+    from dew.nn.kernels import tuning
+
+    if isinstance(value, tuple | list):
+        return [_typed(part) for part in value]
+    if isinstance(value, jax.core.ShapedArray):
+        varying = sorted(map(str, getattr(value, "vma", ())))
+        return {"aval": [[*value.shape], str(value.dtype), value.weak_type, repr(value.sharding), varying,
+                         repr(getattr(value, "memory_space", None))]}
+    if isinstance(value, jax.sharding.Mesh):
+        return {"mesh": [[*value.shape.items()], [*map(str, value.axis_types)], value.device_ids.tolist()]}
+    if isinstance(value, jax.sharding.AbstractMesh):
+        device = value.abstract_device
+        held = None if device is None else [device.platform, device.device_kind, device.num_cores,
+                                            getattr(device, "compute_capability", None)]
+        return {"abstract mesh": [[*value.shape.items()], [*map(str, value.axis_types)], held]}
+    return tuning.encoded(value)
 
 
 def _verdict_key(identity: str, config: Hashable, reverse: bool, provenance: frozenset[str] | None,
@@ -1720,7 +1901,7 @@ def _certifying_placement(device) -> tuple[jax.sharding.Mesh, frozenset]:
     axes manual where the call is in a `sharding.manual_map` holding them) where that holds `device` and the
     call holds every axis of more than one device manual, as a kernel's launch needs (`sharding.per_shard`),
     so the launch lowers to the jaxpr and mesh its program's call does and the program reads its kernels'
-    lowerings back (the Pallas lowering cache keys both); else a mesh of its own on `device`."""
+    lowerings back (`MosaicLowerings` keys both); else a mesh of its own on `device`."""
     from jax._src import mesh as mesh_lib
 
     placed = mesh_lib.get_concrete_mesh()

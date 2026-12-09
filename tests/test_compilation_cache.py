@@ -55,7 +55,7 @@ from dew.training.runtime import ready_process
 
 served = []
 monitoring.register_event_listener(
-    lambda event, **_: served[-1].update([event.rsplit("/", 1)[-1]]) if "lowering_cache" in event else None)
+    lambda event, **_: served[-1].update([event.rsplit("/", 1)[-1]]) if "/dew/mosaic_gpu/lowerings/" in event else None)
 ready_process()
 devices = jax.sharding.Mesh(compile_only_gpus("sm90")[:1], ("data",))
 x = jax.ShapeDtypeStruct((256, 256), jnp.bfloat16, sharding=NamedSharding(devices, PartitionSpec()))
@@ -73,7 +73,7 @@ def test_a_directory_the_user_names_keeps_the_kernels_lowerings_for_another_prog
     """A run whose compilation cache directory the user or a launcher names (JAX_COMPILATION_CACHE_DIR)
     keeps each Pallas Mosaic GPU lowering beside its programs, as Dew's own directory does: a second program
     of the process and a second process read the kernel's lowering back rather than lowering it again,
-    where it lowered every kernel again in every program and process (FS-TRACE-REAL)."""
+    where it lowered every kernel again in every program and process."""
     from process_support import fresh
 
     first = fresh(LOWERED, cache_dir=tmp_path / "theirs", platforms="cpu")

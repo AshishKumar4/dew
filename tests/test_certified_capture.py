@@ -200,7 +200,7 @@ events = {"hit": 0, "miss": 0}
 
 def heard(event, *args, **kwargs):
     kind = event.rsplit("/", 1)[-1]
-    if "/pallas/mosaic_gpu/lowering_cache/" in event and kind in events:
+    if "/dew/mosaic_gpu/lowerings/" in event and kind in events:
         events[kind] += 1
 
 

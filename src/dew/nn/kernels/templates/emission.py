@@ -10,7 +10,6 @@ import contextlib
 import contextvars
 import dataclasses
 import functools
-import hashlib
 import itertools
 import logging
 import math
@@ -2160,15 +2159,16 @@ def _kept(kernel, stated: Stated, key: tuple, forms: Mapping | None, buffers: Ma
 
 
 def _kept_key(kernel, key: tuple) -> str | None:
-    """What decides a named kernel's count across starts (`report.stored_key`): its process key but its name,
-    which its body's encoding holds (`_count_key`), avals by their text, the whole targets it counts for and
-    interprets (`gpu_target`, `interpreted_target`), its body's structural encoding (`_encoded_body`) and this
-    module's code. None where a part has no JSON form (`tuning.encoded`), the body none, or no seal."""
+    """What decides a named kernel's count across starts (`report.stored_key`): its process key (`_count_key`)
+    but its name, for which its body's identity stands (`report.kernel_identity`: its launch, all its body is
+    traced from and Dew's code it runs), avals by their text, the whole targets it counts for and interprets
+    (`gpu_target`, `interpreted_target`) and this module's code. None where a part has no JSON form
+    (`tuning.encoded`), the name no identity, or the installation none."""
     from dew.nn.kernels import tuning
 
     name, primitive, avals, buffers, grid, cluster, threads, forms, platform, capability, *_, interpreting, \
         stated = key
-    if (body := _encoded_body(kernel)) is None:
+    if (body := report.kernel_identity(name)) is None:
         return None
     try:
         fields = (primitive, [str(aval) for aval in avals],
@@ -2180,21 +2180,6 @@ def _kept_key(kernel, key: tuple) -> str | None:
         _log.debug("%s's count is kept by no start: %s", name, unencoded)
         return None
     return report.stored_key(frozenset({__name__}), *fields)
-
-
-def _encoded_body(kernel) -> str | None:
-    """The digest of a kernel's body as the Pallas lowering cache encodes it (`lowering_cache._jaxpr_encoded`,
-    its placement kept: every callable it runs by its code, state and package), the body itself, so its
-    lowering reads the encoding this made (its function named for its launch, `report.named`, a copy
-    renamed apart was encoded twice). None for a body holding what the encoding cannot identify
-    (`Uncacheable`), whose count no start keeps."""
-    from jax._src.pallas.mosaic_gpu import lowering_cache, lowering_cache_encoding
-
-    try:
-        return hashlib.sha256(lowering_cache._jaxpr_encoded(_body(kernel), placed=True)[1]).hexdigest()
-    except lowering_cache_encoding.Uncacheable as uncacheable:
-        _log.debug("%s's count is kept by no start: %s", kernel.primitive.name, uncacheable)
-        return None
 
 
 def _effective_forms(kernel) -> Mapping | None:

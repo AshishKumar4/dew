@@ -320,18 +320,18 @@ def _set(name: str, value: Setting) -> None:
 
 
 def keep_lowerings(path: str) -> None:
-    """Keep each Pallas Mosaic GPU lowering beside the compiled programs in `path`, in `<path>/pallas`, keyed
-    by the installed code and all the lowering reads (Dew's JAX build's `jax_pallas_lowering_cache_dir`), so
-    another program or process reads it back rather than lowering it again; a directory the user named for
-    them (`JAX_PALLAS_LOWERING_CACHE_DIR`) is theirs. Dew's code a kernel holds as it lowers (an inline_mgpu
-    body, a marked call) is named in that cache by Dew's source, its whole tree's digest (Dew's JAX build's
-    declared source packages, `JAX_PALLAS_LOWERING_CACHE_SOURCES`): Dew's code a lowering runs reads nothing
-    but its arguments, its closure and Dew's code. Without it, a third of Dew's kernels are lowered afresh
-    in every process (FS-LCACHE-2)."""
-    if 'JAX_PALLAS_LOWERING_CACHE_DIR' not in os.environ:
-        jax.config.update('jax_pallas_lowering_cache_dir', os.path.join(path, 'pallas'))
-    declared = {name for name in os.environ.get('JAX_PALLAS_LOWERING_CACHE_SOURCES', '').split(',') if name}
-    os.environ['JAX_PALLAS_LOWERING_CACHE_SOURCES'] = ','.join(sorted(declared | {'dew'}))
+    """Keep each Pallas Mosaic GPU lowering of Dew's kernels beside the compiled programs in `path`, in
+    `<path>/pallas`, by its full key (`report.MosaicLowerings`: the kernel's launch and all its body is
+    traced from, Dew's code it runs, what its lowering is given and reads, and the installed JAX), so
+    another program or process reads it back rather than lowering it again. Without it, a third of Dew's
+    kernels are lowered afresh in every process. A JAX with no Mosaic GPU lowering provider keeps none."""
+    try:
+        from jax._src.pallas.mosaic_gpu import lowering_provider
+    except ImportError:
+        return
+    from dew.nn.kernels.templates import report
+
+    lowering_provider.set_provider(report.MosaicLowerings(os.path.join(path, 'pallas')))
 
 
 UNCACHED = ("jax_enable_compilation_cache",)
