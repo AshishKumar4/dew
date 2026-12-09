@@ -602,8 +602,8 @@ def test_decode_skips_query_pad_and_stats_transpose_with_exact_parity():
     interpreted and compiles spill-free across sm80/sm90/sm100/sm120 with no query `pad` and no stats
     `transpose` between the split walk and merge."""
     from fla_gdn_support import KernelCase
-    from jax.core import ShapedArray
     from jax._src.pallas import mpmd
+    from jax.core import ShapedArray
     from kernel_compile import compile_mosaic_kernels, mosaic_failures, runs
 
     from dew.nn.kernels import assembled
