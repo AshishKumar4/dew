@@ -9,7 +9,7 @@ from __future__ import annotations
 import dataclasses
 import functools
 import math
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 
 import jax
 import jax.numpy as jnp
@@ -119,9 +119,9 @@ class _Factors:
     """Each factor's value (`Ratio`'s, a scaled value) as a ratio's terms read it (`_factor_values`), formed
     once a ratio whatever the terms reading it: an operand's (`("v", i)`), the units' scale (`("s",)`) or
     an exponential (`("e", i, j)`, `_factors_value`), the numerator's and the denominator's alike (the
-    mean's exponential formed once for both); `power`, a factor the program states as a power of two."""
+    mean's exponential formed once for both); `scale_power`, the units' scale where it is a power of two."""
 
-    operands: list
+    operands: Sequence
     units: Units
     rank: int
     held: dict = dataclasses.field(default_factory=dict)
@@ -142,18 +142,17 @@ class _Factors:
                 self.held[factor] = Scaled(significand, power2, _FACTOR_REACH)
         return self.held[factor]
 
-    def power(self, factor: tuple) -> tuple[float, int] | None:
-        """`factor`'s sign and power of two where the program states it so (the units' scale a power of
-        two: its significand +-1, `_units_scale`'s either way), None elsewhere."""
-        if factor[0] != "s":
-            return None
+    @functools.cached_property
+    def scale_power(self) -> tuple[float, int] | None:
+        """The units' scale's (`("s",)`'s) sign and power of two where it is a power of two (its significand
+        +-1, `_units_scale`'s either way), None elsewhere."""
         fraction, exponent = math.frexp(self.units.scale)
         return (math.copysign(1.0, fraction), exponent - 1) if abs(fraction) == 0.5 else None
 
 
 def _factor_values(operands, units: Units, rank: int) -> _Factors:
     """Each factor's value as a ratio's terms read it (`_Factors`)."""
-    return _Factors(list(operands), units, rank)
+    return _Factors(operands, units, rank)
 
 
 def _product(term, value: _Factors, dtype):
@@ -166,28 +165,28 @@ def _product(term, value: _Factors, dtype):
     is read from its bits (`scaled.scaled`); a zero term's exponent is zero. A term with a zero factor is
     zero whatever its others: a state of no mass contributes none, its exponential past its reach (NaN)
     included (else NaN where the merge is 1); a term of its derivative without that factor
-    keeps its own. A factor the program states as a power of two (`_Factors.power`) is taken into the
-    coefficient, its product (the double float as it was, its sign moved) formed by none: an exact product
-    by +-1 and its renormalizing sum leave the parts as they were."""
+    keeps its own. The units' scale, where a power of two (`_Factors.scale_power`), is taken into the
+    coefficient's sign and exponent, its product (the double float as it was, its sign moved) formed by
+    none: an exact product by +-1 and its renormalizing sum leave the parts as they were."""
     coefficient, factors = term
-    stated = [(factor, value.power(factor)) for factor in factors]
-    for _, power in stated:
-        if power is not None:
-            coefficient = math.ldexp(coefficient * power[0], power[1])
-    factors = tuple(factor for factor, power in stated if power is None)
+    fraction, power = math.frexp(coefficient)
+    if (stated := value.scale_power) is not None and (scales := sum(factor[0] == "s" for factor in factors)):
+        # The coefficient decomposed first, the scale's powers summed beside its exponent: never their product
+        # on the host, past float64's range where the term is within it.
+        fraction, power = fraction * stated[0] ** scales, power + stated[1] * scales
+        factors = tuple(factor for factor in factors if factor[0] != "s")
     # A single unit-coefficient factor is already normalized into [1, 2) or +0 at exponent 0 (`value`):
     # skip `two_product` and `_renormalized`, which would only multiply by +-1 and re-split it.
-    if len(factors) == 1 and coefficient in (1.0, -1.0):
+    if len(factors) == 1 and abs(fraction) == 0.5 and power == 1:
         factor_value = value(factors[0])
         if factor_value.significand.dtype == dtype:
             significand = factor_value.significand
-            high = (significand if coefficient == 1.0
+            high = (significand if fraction > 0
                     else jnp.where(significand == 0, jnp.zeros_like(significand), -significand))
             return high, jnp.zeros_like(high), factor_value.exponent
-    fraction, power = math.frexp(coefficient)
     high, low = jnp.asarray(2 * fraction, dtype), jnp.zeros((), dtype)
     exponent = jnp.asarray(power - 1, jnp.int32)
-    zero = jnp.asarray(coefficient == 0, bool)
+    zero = jnp.asarray(fraction == 0, bool)
     taken = 0
     if factors and abs(fraction) == 0.5 and (first := value(factors[0])).significand.dtype == dtype:
         # A coefficient a power of two: its significand +-1, the first factor's product its significand
