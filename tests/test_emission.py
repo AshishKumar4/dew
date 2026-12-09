@@ -965,10 +965,12 @@ def only(launch):
                 if equation.primitive in programs.NATIVE_KERNELS]
     return emission._counted_once(found, Stated(steps=0, bytes_accessed=0))
 before, named = len(counted), []
-for name in ("first", "second"):
-    with tempfile.TemporaryDirectory() as apart, tuning.verdicts_kept_in(apart), generation.assumed("sm90"):
+empty = tempfile.TemporaryDirectory()
+for name, store in (("first", sys.argv[1]), ("second", empty.name)):
+    with tuning.verdicts_kept_in(store), generation.assumed("sm90"):
         named.append(only(plgpu.kernel(doubled, out_type=row, num_threads=1, thread_name="wg",
                                        kernel_name=name)).work)
+empty.cleanup()
 renamed = [len(counted) - before, named[0] == named[1]]
 with tempfile.TemporaryDirectory() as apart, tuning.verdicts_kept_in(apart), generation.assumed("sm90"):
     warps = [only(pl.pallas_call(doubled, out_shape=row, grid=(1,), name=f"warps{warps}",
@@ -980,9 +982,9 @@ print(json.dumps({**kept, "alike": works, "renamed": renamed, "warps": warps}))
 traced, the kernels it counted (`emission._launched`, by name) and the estimates its kernels carry; then two
 kernels of one name and one printed body, each inlining a Mosaic GPU function whose hidden state (a field no
 text shows) multiplies its word once or three times, each a first count in its process: the work each
-counted (`alike`); one body launched under two names, each over a store of its own, the counts they took
-and whether their works agree (`renamed`); and one Pallas Triton body at one warp and at eight, each its own
-name, the warps each count issues over (`warps`)."""
+counted (`alike`); one body launched under two names, the first over argv[1]'s store and the second over
+an empty one, the counts they took and whether their works agree (`renamed`); and one Pallas Triton body at
+one warp and at eight, each its own name, the warps each count issues over (`warps`)."""
 
 
 def test_a_launchs_count_is_kept_for_the_next_start_by_its_bodys_structure(tmp_path):
@@ -996,8 +998,10 @@ def test_a_launchs_count_is_kept_for_the_next_start_by_its_bodys_structure(tmp_p
     keyed on the body's structure and every callable it runs (`emission._kept_key`), never on the body's
     text, which keyed the second kernel on the first's count. A body two launches name apart is counted once
     in a process, whichever store each keeps its verdicts in, as a launch's name (`report.named`: its
-    identity's digest) is no part of its count, though a Triton launch's warps, its parameters' and no part
-    of its body, keep two counts apart. One process pair holds them all."""
+    identity's digest) is no part of its count, and a next start reading the first launch's count from its
+    store counts the second's none, though the second's store is empty (row 16033: it was read from the
+    store alone, and the second counted again); a Triton launch's warps, its parameters' and no part of its
+    body, keep two counts apart. One process pair holds them all."""
     from process_support import fresh
 
     first, second = fresh(KEPT_COUNTS, str(tmp_path)), fresh(KEPT_COUNTS, str(tmp_path))
@@ -1005,5 +1009,5 @@ def test_a_launchs_count_is_kept_for_the_next_start_by_its_bodys_structure(tmp_p
     assert (second["counted"], second["estimates"]) == ([], first["estimates"]), second
     assert first["alike"]["1"] != first["alike"]["3"], first
     assert second["alike"] == first["alike"], (first, second)
-    assert first["renamed"] == second["renamed"] == [1, True], (first, second)
+    assert (first["renamed"], second["renamed"]) == ([1, True], [0, True]), (first, second)
     assert first["warps"] == second["warps"] == [1, 8], (first, second)

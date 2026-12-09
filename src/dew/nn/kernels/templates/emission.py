@@ -1587,10 +1587,7 @@ class _Counting:
 
     def held(self) -> Work:
         """Its work outside its walks and what it hoisted out of its loops (`hoisted`), together."""
-        total = self.fixed
-        for work in self.hoisted.values():
-            total = total + work
-        return total
+        return sum(self.hoisted.values(), self.fixed)
 
     def expanded(self, equation) -> tuple[jax_core.Jaxpr, Sequence, Sequence[int] | None] | None:
         """`equation`'s expansion (`_expanded`), traced once for the count: a loop's trips and trials
@@ -2011,8 +2008,7 @@ def _emitted_equations(jaxpr: jax_core.Jaxpr, returned: tuple) -> tuple:
             continue
         kept.append(equation)
         read.update(atom for atom in equation.invars if isinstance(atom, jax_core.Var))
-    found = found_for[key] = tuple(reversed(kept))
-    return found
+    return found_for.setdefault(key, tuple(reversed(kept)))
 
 
 def _static(equation, given: Sequence[Number]) -> bool:
@@ -2140,8 +2136,8 @@ def _count_key(kernel, stated: Stated, forms: Mapping | None, buffers: Mapping) 
 
 def _kept(kernel, stated: Stated, key: tuple, forms: Mapping | None, buffers: Mapping) -> "Launched":
     """A named kernel's count (`_launched`) by what decides it (`_kept_key`): this process's whichever launch
-    counted it (`_COUNTED`), or a start's in the tuning store (`tuning.stored_choice`), else counted and kept
-    in both where it read no declared fact (`dew._facts.recording`, which no key states); unkeyed, counted."""
+    counted or read it (`_COUNTED`), or a start's in the tuning store (`tuning.stored_choice`), else counted
+    and kept in both where it read no declared fact (`dew._facts.recording`, which no key states)."""
     from dew import _facts
     from dew.nn.kernels import tuning
 
@@ -2150,7 +2146,8 @@ def _kept(kernel, stated: Stated, key: tuple, forms: Mapping | None, buffers: Ma
         if stored_key is not None and (counted := _COUNTED.get(stored_key)) is not None:
             return counted
     if stored_key is not None and isinstance(found := tuning.stored_choice(bucket, stored_key), tuple):
-        return Launched(*found)
+        with _COUNTING:
+            return _COUNTED.setdefault(stored_key, Launched(*found))
     with _facts.recording() as reads:
         launched = _launched(kernel, stated, forms, buffers)
     if stored_key is not None and not reads:
