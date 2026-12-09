@@ -13,6 +13,7 @@ import jax
 import jax.numpy as jnp
 import tokamax
 from jax._src.pallas import mpmd
+from jax._src.state import types as state_types
 from jax.core import ShapedArray
 
 from dew import _cache
@@ -410,12 +411,19 @@ def _split_forward_templates(base_op, ba: tokamax.BoundArguments, operands: tupl
             base_programs = math.prod(mesh.grid)
             if q_tiles % 2 or base_programs % 2:
                 return False
+            if kernel.params.get("input_output_aliases"):
+                return False
             num_inputs = len(kernel.invars)
             buffers = emission.buffers_of(kernel)
-            if any(buf < num_inputs or not isinstance(aval, ShapedArray)
-                   or jnp.issubdtype(aval.dtype, jax.dtypes.extended) or math.prod(aval.shape) % 2
-                   for at, (buf, aval) in buffers.items() if at >= num_inputs):
-                return False
+            output_avals: dict[int, ShapedArray] = {}
+            for at, (buf, aval) in buffers.items():
+                if at >= num_inputs:
+                    inner = aval.inner_aval if isinstance(aval, state_types.AbstractRef) else aval
+                    if (buf < num_inputs or not isinstance(inner, ShapedArray)
+                            or jnp.issubdtype(inner.dtype, jax.dtypes.extended)
+                            or math.prod(inner.shape) % 2):
+                        return False
+                    output_avals[at] = inner
             queries = (q_tiles // 2) * config.consumers * config.block_q
             tile_walk = TileWalk((queries, keys_count), (config.block_q, config.block_k), config.consumers,
                                  common=family.feeds_itself, splits=2)
@@ -428,7 +436,7 @@ def _split_forward_templates(base_op, ba: tokamax.BoundArguments, operands: tupl
                                       mosaic=True) != traced_launched:
                 return False
             cluster_size = math.prod(mesh.cluster)
-            templates.append((counted, base_programs, cluster_size, buffers, num_inputs,
+            templates.append((counted, base_programs, cluster_size, buffers, output_avals,
                               emission.held_of(kernel, target), spec, batch, heads, tile_walk))
         return tuple(templates)
 
@@ -465,15 +473,15 @@ def forward_price_work(
             if templates is not False:
                 splits = hookless.splits
                 priced_launches = []
-                for (counted, base_programs, cluster_size, buffers, num_inputs, held, spec, batch, heads,
+                for (counted, base_programs, cluster_size, buffers, output_avals, held, spec, batch, heads,
                      tile_walk) in templates:
                     stated_s = stated(spec, batch, heads, tile_walk=tile_walk._replace(splits=splits))
                     if stated_s is None:
                         return _trace_forward_direct(hookless, ba, operands, residuals, config, target)
                     programs_s = (base_programs // 2) * splits
                     buffers_s = {
-                        at: (buf, aval if at < num_inputs
-                             else ShapedArray((math.prod(aval.shape) // 2 * splits,), aval.dtype))
+                        at: (buf, ShapedArray((math.prod(out.shape) // 2 * splits,), out.dtype)
+                             if (out := output_avals.get(at)) is not None else aval)
                         for at, (buf, aval) in buffers.items()}
                     launched = emission.launched_from(counted, stated_s, programs_s, buffers_s, mosaic=True)
                     priced_launches.append((launched.work, programs_s * cluster_size, held, launched.warps))

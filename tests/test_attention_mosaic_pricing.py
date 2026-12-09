@@ -354,7 +354,7 @@ def test_split_forward_pricing_matches_direct_launched_and_traces_once():
              "output_params", "initial", "drop", "table", "sources", "scales", "query_params")
     hooks = ("score_params", "output_params", "query_params")
 
-    def check_split_caller(label: str, make_op_ba, target):
+    def check_split_caller(label: str, make_op_ba, target, *, expect_template: bool):
         op2, ba2 = make_op_ba(2)
         cfg = op2.derived(ba2, target)
         assert cfg is not None, label
@@ -376,6 +376,9 @@ def test_split_forward_pricing_matches_direct_launched_and_traces_once():
             assert cached == direct, (label, splits, cached, direct)
             assert op_s.price_config(ba_s, tile, target, issued=True) is not None
         assert len(_FORWARD_SPLIT_EMITTED) == 1, (label, len(_FORWARD_SPLIT_EMITTED))
+        stored = next(iter(_FORWARD_SPLIT_EMITTED.values()))[0]
+        assert (isinstance(stored, tuple) and bool(stored)) if expect_template else stored is False, (
+            label, stored)
 
     with generation.assumed("sm90"):
         sm90 = generation.gpu_target()
@@ -387,7 +390,7 @@ def test_split_forward_pricing_matches_direct_launched_and_traces_once():
             lambda s: attention_decode._stream_op(
                 q_dense, k_dense, k_dense, sp_dense, None, scale=None, table=None, sources=None,
                 out_dtype=jnp.float32, splits=s),
-            sm90)
+            sm90, expect_template=True)
 
         q_paged = jax.ShapeDtypeStruct((2, 4, 2, 64), jnp.bfloat16)
         pool = jax.ShapeDtypeStruct((2, 256, 16, 64), jnp.bfloat16)
@@ -398,7 +401,7 @@ def test_split_forward_pricing_matches_direct_launched_and_traces_once():
             lambda s: attention_decode._stream_op(
                 q_paged, pool, pool, sp_paged, None, scale=None, table=table, sources=None,
                 out_dtype=jnp.float32, splits=s),
-            sm90)
+            sm90, expect_template=True)
 
         # Parted fp32 split forward (`parts == 3` on `sm90` `wgmma`, where `loads_parts` holds): logical
         # batch must divide by `parts` as `_launch_flops` does.
@@ -413,7 +416,7 @@ def test_split_forward_pricing_matches_direct_launched_and_traces_once():
             return op, op.bind(*args, residuals=template.Kept.NONE, interpret=False)
 
         with jax.default_matmul_precision("default"):
-            check_split_caller("sm90-fp32-parted-split", make_sm90_fp32, sm90)
+            check_split_caller("sm90-fp32-parted-split", make_sm90_fp32, sm90, expect_template=True)
 
     # Second distinct caller: standalone split forward on Ampere (`sm80`, `Kept.NONE` full-form split).
     with generation.assumed("sm80"):
@@ -427,7 +430,7 @@ def test_split_forward_pricing_matches_direct_launched_and_traces_once():
                 q_amp, k_amp, k_amp, sp_amp, None, scale=None, natural=False, splits=s)
             return op, op.bind(*args, residuals=template.Kept.NONE, interpret=False)
 
-        check_split_caller("sm80-standalone-split", make_amp, sm80)
+        check_split_caller("sm80-standalone-split", make_amp, sm80, expect_template=False)
 
     # `require_decides=True` skips non-deciding `plain` walks (compute-bound packed rows on `sm100` where
     # `streams` is False) while `attention_decode.planned` still plans `("scaled", "bounded")`.
