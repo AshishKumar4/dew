@@ -51,6 +51,43 @@ def test_repeated_token_gradients_accumulate_in_master_precision(dtype):
     np.testing.assert_array_equal(gradient, expected)
 
 
+@pytest.mark.mesh(devices=8)
+@pytest.mark.parametrize("vocab, whole", [(256, True), (64, False)])
+def test_a_split_lookups_rows_cross_its_data_axis_only_where_that_beats_summing_its_shard(vocab, whole):
+    """A lookup's gradient over rows split over data and fsdp, its vocabulary over fsdp (row 16021): where
+    the rows' bytes are under twice a device's shard of the table (a 256-row table's), every device gathers
+    every row and sums nothing; past that (a 64-row table's), the rows gather over fsdp alone, each data
+    replica scattering its own into its shards, summed over data. Either way the table's gradient is every
+    token's cotangent added to its row: small integers, exact in float32 in any order."""
+    from jax.sharding import Mesh, NamedSharding, PartitionSpec
+    from sharded import collective_axes
+
+    from dew.mesh import DEFAULT_RULES
+    from dew.nn.blocks import table_rows
+
+    mesh = Mesh(np.asarray(jax.devices()[:8]).reshape(2, 4), ("data", "fsdp"))
+    rng = np.random.default_rng(vocab)
+    table = rng.standard_normal((vocab, 32)).astype(np.float32)
+    ids = rng.integers(0, vocab, (8, 8)).astype(np.int32)
+    cotangent = rng.integers(-4, 5, (8, 8, 32)).astype(np.float32)
+
+    def loss(table, ids, cotangent):
+        return jnp.sum(table_rows(table, ids, jnp.bfloat16).astype(jnp.float32) * cotangent)
+
+    specs = (PartitionSpec("fsdp"), PartitionSpec(("data", "fsdp")), PartitionSpec(("data", "fsdp")))
+    with jax.set_mesh(mesh), nn.logical_axis_rules(DEFAULT_RULES):
+        placed = [jax.device_put(value, NamedSharding(mesh, spec))
+                  for value, spec in zip((table, ids, cotangent), specs, strict=True)]
+        step = jax.jit(jax.grad(loss), out_shardings=NamedSharding(mesh, PartitionSpec("fsdp"))).lower(
+            *placed).compile()
+        gradient = step(*placed)
+    expected = np.zeros_like(table)
+    np.add.at(expected, ids, cotangent)
+    np.testing.assert_array_equal(gradient, expected)
+    gathered = [axes for op, axes in collective_axes(step, mesh, values=True) if op == "all-gather"]
+    assert any("data" in axes for axes in gathered) == whole, collective_axes(step, mesh, values=True)
+
+
 @pytest.mark.parametrize("dtype", [jnp.float32, jnp.bfloat16])
 def test_token_lookup_takes_forward_mode_and_nested_derivatives(dtype):
     """The lookup under `jax.jvp` and `jax.linearize` with respect to its table takes the gather's own

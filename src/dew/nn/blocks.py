@@ -1,6 +1,7 @@
 """The convolutional and embedding pieces the UNets and the DiT sandwich share."""
 
 import functools
+import math
 from collections.abc import Callable
 from functools import partial
 from typing import TYPE_CHECKING, NamedTuple, overload
@@ -12,6 +13,7 @@ from flax import linen as nn
 from flax.typing import Dtype, PrecisionLike
 from jax.typing import DTypeLike
 
+from dew.mesh import logical_spec, mesh_axes
 from dew.nn.dense import Dense, DenseGeneral
 from dew.nn.derivatives import Realization, Statement, bind
 from dew.nn.dropout import Dropout
@@ -22,7 +24,7 @@ from .flops import projection_flops
 from .norms import GroupNorm, RMSNorm
 from .precision import EXACT_FLOAT32, at_least_fp32, float32_dot_general, float32_einsum
 from .rope import sinusoid_frequencies, sinusoids
-from .sharding import LogicalAxes, constrain, explicit_spec, rows_taken, whole_spec
+from .sharding import LogicalAxes, constrain, constrained, explicit_spec, rows_taken, whole_spec
 
 if TYPE_CHECKING:
     from dew.nn.wrapping import HeadedModel
@@ -117,16 +119,11 @@ def _table_rows_backward(saved: tuple[jax.Array, jax.Array], operands: tuple, co
     untouched = jax.custom_derivatives.zero_from_primal(ids)
     if 0 not in live:
         return tuple(untouched for _ in live)
-    # The gradient adds each token's cotangent to its row. Under a batch
-    # split GSPMD scattered each device's tokens into a table-sized buffer
-    # and summed the buffers across devices: a table's worth of traffic
-    # decided by the rows. Where the rows are the smaller, every device
-    # gathers all of them, in the compute dtype, and scatters them itself,
-    # into its copy of the table or its shard of the vocabulary, and the
-    # gradient needs no sum. An Explicit axis splitting the rows is in their
-    # type, which a constraint leaves alone, so they are resharded whole.
-    if cotangent.size * cotangent.dtype.itemsize < table.size * table.dtype.itemsize:
-        cotangent, ids = _whole(cotangent), _whole(ids)
+    # The gradient adds each token's cotangent to its row, its rows gathered first as their bytes and the
+    # table's decide (`_gathering`).
+    gathered = _gathering(cotangent, ids, table)
+    if gathered is not None:
+        cotangent, ids = gathered(cotangent), gathered(ids)
     rows = cotangent.astype(table.dtype)
     placed = explicit_spec(ids)
     if placed is None:
@@ -136,6 +133,42 @@ def _table_rows_backward(saved: tuple[jax.Array, jax.Array], operands: tuple, co
         summed = jax.sharding.NamedSharding(placed.mesh, jax.typeof(table).sharding.spec)
         gradient = jnp.zeros_like(table).at[ids].add(rows, out_sharding=summed)
     return tuple(gradient if index == 0 else untouched for index in live)
+
+
+def _gathering(cotangent: jax.Array, ids: jax.Array,
+               table: jax.Array) -> Callable[[jax.Array], jax.Array] | None:
+    """How a lookup's reverse pass gathers its rows (`cotangent` and `ids`) before it scatters them into
+    `table`'s gradient, a choice of their shapes and the mesh in context alone. Under a batch split GSPMD
+    scattered each device's tokens into a table-sized buffer and summed the buffers across devices, a
+    table's worth of traffic decided by the rows: None, that, where the rows outweigh the table. Where the
+    rows are the smaller, every device gathers them all (`_whole`) and scatters them into its copy of the
+    table or its shard of the vocabulary, and the gradient needs no sum, where that costs less than summing a
+    shard of the table across the axes that split the rows and not the table: where the rows' bytes are
+    under twice a shard's, the vocabulary split as its rule (`vocab`) places it on the mesh. Past that the
+    rows gather over the axes the vocabulary splits alone, the rest of their split kept (`_kept_apart`):
+    each device scatters its group's rows into its own shard, and the shards' sums are added across the
+    axes kept, one all-reduce (row 16021: a 9B's step on four nodes gathered 3 GB of rows a device over
+    its data axis, its table's shard 0.5 GB). An Explicit axis splitting the rows is in their type, which a
+    constraint leaves alone, so they are resharded whole wherever they are the smaller."""
+    rows, whole = cotangent.size * cotangent.dtype.itemsize, table.size * table.dtype.itemsize
+    if rows >= whole:
+        return None
+    if explicit_spec(ids) is not None:
+        return _whole
+    vocabulary = mesh_axes(logical_spec(("vocab", "embed"), table.shape)[0])
+    shards = math.prod(jax.sharding.get_abstract_mesh().shape[axis] for axis in vocabulary)
+    return _whole if rows * shards < 2 * whole else _kept_apart(frozenset(vocabulary))
+
+
+def _kept_apart(gathered: frozenset[str]) -> Callable[[jax.Array], jax.Array]:
+    """`x`, a lookup's rows or their ids `[B, S, ...]`, placed as an activation's rows are, less the
+    `gathered` axes, over which every device holds its group's rows whole (`_gathering`)."""
+    def apart(x: jax.Array) -> jax.Array:
+        names = ("activation_batch", "activation_length", *(None,) * (x.ndim - 2))[:x.ndim]
+        kept = [[axis for axis in mesh_axes(entry) if axis not in gathered]
+                for entry in logical_spec(names, x.shape)]
+        return constrained(x, jax.sharding.PartitionSpec(*(tuple(axes) if axes else None for axes in kept)))
+    return apart
 
 
 def _whole(x: jax.Array) -> jax.Array:
