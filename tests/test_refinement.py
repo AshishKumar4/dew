@@ -221,6 +221,45 @@ def test_two_microbatches_of_unequal_mass_pool_to_the_whole_update():
     np.testing.assert_array_equal(swapped.total, reported(part(refined, [2, 3])[1]).total)
 
 
+@pytest.mark.mesh(devices=2)
+def test_a_gathered_loops_query_reads_the_block_its_passes_gathered():
+    """A loop of residual reads by time that reads its block gathered once (`Loop.gathered`) answers the
+    refinement term's query in its own forward, under the copy its passes read (`loop_refining`): its step's
+    gradient moves the decoder's matrices in no more collectives than the same step without the term, where a
+    second call of the model asking the query gathered and reduced each of them again."""
+    from flax import linen as nn
+
+    from dew.batch import unboxed
+    from dew.distributed.placement import Layout
+    from dew.mesh import DEFAULT_RULES
+    from dew.nn.sharding import placing
+    from dew.telemetry.instrumentation import hlo_instructions
+    from dew.training import MeshSpec
+
+    mesh, layout = MeshSpec(fsdp=2).build(jax.devices()[:2]), Layout(min_shard=1)
+    batch, at = {TEXT_KEY: ids(2, 13, seed=5)}, step(2)
+
+    def moved(refinement: RefinementLoss | None) -> int:
+        looped = decoder(Loop(2, step_norm=False, rule=ResidualReads(1, TimeReads(3)), gathered=True))
+        objective = LMObjective(looped, 12, pad_id=0, refinement=refinement, token_accuracy=False)
+        variables = unboxed(objective.init(jax.random.key(0)))
+        with jax.set_mesh(mesh), nn.logical_axis_rules(DEFAULT_RULES), placing(layout):
+            def placed(path, leaf):
+                keys = (jax.tree_util.DictKey("params"), *path)
+                return jax.device_put(leaf, layout.leaf_spec(mesh, keys, leaf))
+            params = jax.tree_util.tree_map_with_path(placed, variables["params"])
+
+            def loss(params):
+                return objective.reduce_loss(objective.loss({**variables, "params": params}, batch, at)[0])[0]
+            compiled = jax.jit(jax.grad(loss)).lower(params).compile()
+        matrices = {tuple(leaf.shape) for leaf in jax.tree.leaves(variables["params"]) if leaf.ndim >= 2}
+        return sum(1 for instruction in hlo_instructions(compiled).values()
+                   if {"all-gather", "reduce-scatter", "all-reduce"} & {instruction.op, *instruction.fused}
+                   and matrices & {tuple(shape) for shape in instruction.shapes})
+
+    assert moved(RefinementLoss(0.5)) == moved(None)
+
+
 def test_the_term_costs_one_query_of_the_field():
     """A refinement term's training work is one query of the loop's field, its forward and both backward
     products (`refined_flops` thrice), beside the objective's own: no rollout is replayed."""

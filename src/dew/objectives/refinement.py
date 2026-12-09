@@ -5,7 +5,9 @@ A residual-read loop by time (`dew.nn.pass_rules.ResidualReads`, `TimeReads`) so
 forward where its caller opens `REFINEMENT`: `anchor`, the block's input, and `first` and `last`, the first
 pass's sub-block offsets and the last estimate's (`[blocks, B, S, D]`, at least float32, each cut from the
 gradient). The term draws a time τ for each document, forms the point Z_τ = (1 - τ) X + τ Y between the first
-offsets X and the last Y, and evaluates the field there once (the model's `refined` query, trainable): G. A
+offsets X and the last Y, and evaluates the field there once (trainable): G, which a forward asked the query
+at the documents' times (`query_at`) sows beside the walk's ends as `estimate`, under the block's copy its
+passes read, and the model's `refined` query answers for a forward that sowed none. A
 document's term is, over its blocks, ‖G - Y‖² over ‖Y - X‖², each over its own tokens and features, a block it
 did not travel (‖Y - X‖² = 0) left out. The walk's ends are the teacher, and only the query trains: no rollout
 is replayed.
@@ -52,11 +54,14 @@ class RefinementLoss:
 
 class Ends(NamedTuple):
     """A walk's ends as a forward sows them (`REFINEMENT`): the block's input `anchor` (`[B, S, D]`), and the
-    first pass's offsets `first` (X) and the last estimate's `last` (Y), each `[blocks, B, S, D]`."""
+    first pass's offsets `first` (X) and the last estimate's `last` (Y), each `[blocks, B, S, D]`; and the
+    query's estimate G at the walk's point (`[blocks, B, S, D]`, trainable) where the forward asked it at the
+    documents' times (`query_at`), else None."""
 
     anchor: jax.Array
     first: jax.Array
     last: jax.Array
+    estimate: jax.Array | None = None
 
 
 @runtime_checkable
@@ -94,8 +99,9 @@ type Query = Callable[[str, jax.Array, jax.Array, jax.Array], jax.Array]
 def walks(sown: Variables) -> dict[str, Ends]:
     """The walks' ends a forward sowed (`sown`, its `REFINEMENT` collection, or the collections it opened), by
     the path of the module that ran each (`/`-joined, `""` for the model's own), each cut from the gradient
-    as the model sows it. Raises `ValueError` where the forward sowed none: its model runs no residual-read
-    loop by time, or its call ran a single pass."""
+    as the model sows it, and the estimate its query sowed beside them, trainable, where it asked one.
+    Raises `ValueError` where the forward sowed none: its model runs no residual-read loop by time, or its
+    call ran a single pass."""
     tree = sown.get(REFINEMENT, sown)
     found: dict[str, Ends] = {}
 
@@ -103,7 +109,8 @@ def walks(sown: Variables) -> dict[str, Ends]:
         if {"anchor", "first", "last"} <= set(node):
             # Flax keeps a sown value in a tuple, one an application.
             found["/".join(path)] = Ends(*(jax.lax.stop_gradient(node[name][0])
-                                           for name in ("anchor", "first", "last")))
+                                           for name in ("anchor", "first", "last")),
+                                         estimate=node["estimate"][0] if "estimate" in node else None)
             return
         for name, child in node.items():
             if isinstance(child, Mapping):
@@ -131,6 +138,18 @@ def times(step: Step, rows: int, documents: jax.Array | None) -> tuple[jax.Array
         return drawn, drawn
     drawn = step.sample(REFINEMENT_TIME, uniform, rows=rows, documents=documents)
     return jnp.pad(drawn, ((0, 0), (1, 0))), drawn
+
+
+def query_at(query_times: jax.Array, rows: int, tokens: tuple[int, ...], documents: jax.Array | None = None,
+             segments: jax.Array | None = None) -> jax.Array:
+    """Each token's time τ of the documents' `query_times` (`times`), `[rows, *tokens]`: its row's, or a
+    numbered pack's token's document's (`documents`, `segments` each token's, from 1, 0 at none), what a
+    forward asks its query at (`dew.nn.backbones.looping.run_loop`'s `refining`) and the walk's point is
+    formed at (`point`)."""
+    if documents is None:
+        return jnp.broadcast_to(query_times.reshape(rows, *(1,) * len(tokens)), (rows, *tokens))
+    assert segments is not None, "a numbered pack's documents come with each token's segment"
+    return jnp.take_along_axis(query_times, segments.astype(jnp.int32), axis=1)
 
 
 def token_documents(documents: jax.Array | None, laid: Coordinates | None
@@ -182,32 +201,39 @@ def with_term(prediction: Ratio, term: Ratio, weight: float) -> Ratio:
     return dataclasses.replace(prediction, total=total)
 
 
-def refinement_terms(query: Query, ends: Mapping[str, Ends], step: Step, *, rows: int,
+def refinement_terms(query: Query | None, ends: Mapping[str, Ends], step: Step, *, rows: int,
                      documents: jax.Array | None = None, segments: jax.Array | None = None,
-                     real: jax.Array | None = None) -> jax.Array:
+                     real: jax.Array | None = None, query_times: jax.Array | None = None) -> jax.Array:
     """Each document's term (`document_terms`) over every site's walk (`walks`), summed: a numbered pack's
     `[rows * slots]`, a row's slot k - 1 its segment k (`documents` `[rows, slots, 2]`, `segments` `[rows, S]`
     each token's, from 1, 0 at none), or one a row, `[rows]`, over the places the primary forward read as
     real alone (`real`, `[rows, *tokens]`; every place where None), a padding place in none. One query a
-    site, at one time a document (`times`), its point between the site's first and last offsets
-    (`point`)."""
-    query_times, _ = times(step, rows, documents)
+    site, at one time a document (`times`: drawn here, or `query_times` its caller drew before the forward
+    that asked its query at them, `query_at`), its point between the site's first and last offsets
+    (`point`): the estimate its forward sowed (`Ends.estimate`), else `query`'s; a site with neither is
+    refused."""
+    query_times = times(step, rows, documents)[0] if query_times is None else query_times
     count = rows if documents is None else rows * documents.shape[1]
     total = None
     for site, walk in ends.items():
         tokens = walk.anchor.shape[1:-1]
+        at = query_at(query_times, rows, tokens, documents, segments)
         if documents is None:
-            at = jnp.broadcast_to(query_times.reshape(rows, *(1,) * len(tokens)), (rows, *tokens))
-            owned = owners(rows, None, jnp.zeros((rows, *tokens), jnp.int32))
+            owned = owners(rows, None, at)
         else:
             assert segments is not None, "a numbered pack's documents come with each token's segment"
-            at = jnp.take_along_axis(query_times, segments.astype(jnp.int32), axis=1)
             owned = owners(rows, documents, segments)
         if real is not None:
             owned = jnp.where(real, owned, -1)
         flat = (walk.first.shape[0], rows, -1, walk.first.shape[-1])
         first, last = walk.first.reshape(flat), walk.last.reshape(flat)
-        estimate = query(site, walk.anchor, point(walk.first, walk.last, at), query_times)
+        if walk.estimate is not None:
+            estimate = walk.estimate
+        elif query is not None:
+            estimate = query(site, walk.anchor, point(walk.first, walk.last, at), query_times)
+        else:
+            raise ValueError(f"a refinement term reads each site's query, and the forward asked none at "
+                             f"{site or 'the model'}: ask it at the documents' times (`query_at`)")
         terms = document_terms(estimate.reshape(flat), first, last, owned.reshape(rows, -1), count)
         total = terms if total is None else total + terms
     assert total is not None

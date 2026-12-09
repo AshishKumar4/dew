@@ -1249,8 +1249,8 @@ class Trainer(Generic[Loss, Effects]):
         `checkpoint_final=True` also writes the final state, independently of that cadence. A duration is
         checked at each `log_every` step, so they are written at the first log step after that much time, and
         every `checkpoints.local_every` steps to the local directory. A preemption notice (a scheduler's
-        SIGTERM; `PreemptionNotice`) stops the run at the next step every process agrees on. That step's state
-        and data position are written, the final validation is skipped, and fit raises `Preempted`, which ends
+        SIGTERM; `PreemptionNotice`) stops the run at the first step from the one every process agrees on that
+        closes its update's window. That step's state and data position are written, the final validation is skipped, and fit raises `Preempted`, which ends
         the program with status 143 unless caught. Run it again and fit resumes from there.
 
         Previews are generated only when `preview=True` and a tracker receives them; scalar reporting never
@@ -2055,9 +2055,12 @@ class Trainer(Generic[Loss, Effects]):
                                                                              shardings, position, branch)
         # Asked at every step on every process, as JAX's agreement needs, before the step's save, so a
         # stop's save is its one save, whole; the last step ends the run. A pause falls on the same step
-        # on every process, so where it is reached none asks.
+        # on every process, so where it is reached none asks. A notice reached inside an update's window
+        # stops the run where that window closes, every process at once: its save holds no window
+        # (`without_empty_window`), none of whose sums a run of several microbatches an update then writes.
         assert run.notice is not None
-        stopping = paused or cut or (not ending and run.notice.reached())
+        reached = not ending and run.notice.reached()
+        stopping = paused or cut or (reached and not occupied(state.window, phase="preemption window"))
         if not ending:
             self._saves(plan, run, interval, state, position, scores, evaluation_due=evaluation_due,
                         full=stopping)

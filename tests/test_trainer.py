@@ -11,7 +11,6 @@ Local resume combines Dew's run and data-position policies; Orbax oracles the st
 
 import collections
 import dataclasses
-import itertools
 import os
 import subprocess
 import sys
@@ -23,16 +22,14 @@ import jax.numpy as jnp
 import numpy as np
 import optax
 import pytest
-from affine_run import BATCH, FEATURES, Counting, Features, Regression, dataset, raw_leaf, val_batches
+from affine_run import Counting, Features, Regression, dataset, raw_leaf, val_batches
 from flax.core import freeze as frozen_dict
 from recording import RecordingTracker, preempting
 from reference_error import as_given, assert_as_exact
 from token_support import write_token_corpus
 
-from dew.data import Memory, presets
+from dew.data import presets
 from dew.data.compile import compile
-from dew.data.dataset import Loader
-from dew.data.pipeline import Pipeline
 from dew.data.sources.tokens import TokenFiles
 from dew.nn.backbones.causal_transformer import CausalTransformer
 from dew.objectives.base import Aux, Objective
@@ -126,59 +123,21 @@ def test_a_runs_start_reports_each_phase_it_took_once():
 
 
 LOOSE = TrainerAdvanced(layout=Layout(min_shard=1, tolerance=1.0))
-LM_CONTEXT = 6
-LM_ROWS = 8
 
 
-def lm_data() -> Pipeline:
-    """Batches of eight rows of seven real ids, read again and again: each step commits its rows'
-    48 targets, the most they hold (`Objective.row_tokens`)."""
-    rows = (np.arange(2 * LM_ROWS * (LM_CONTEXT + 1), dtype=np.int32) % 13).reshape(-1, LM_CONTEXT + 1)
-    return Pipeline(Memory({"text": rows})).repeat().batch(LM_ROWS)
-
-
-# The threads Orbax writes checkpoints on, by the names orbax-checkpoint 0.12 gives them: its
-# asynchronous save, its metadata stores' executors, its deleter and the event loops it runs.
-WRITERS = ("async_save", "metadata_store", "DeleterThread", "ScanThread", "_run_loop", "_run_event_loop")
-
-
-class Keyed(Regression):
-    """Loss scaled by the step key, so the key stream is observable in the parameters.
-
-    Scaling multiplies the gradients, which a constant offset would not, so two
-    runs that draw different keys land in different places.
-    """
-
-    def loss(self, variables, batch, step):
-        base, aux = super().loss(variables, batch, step)
-        factor = 1.0 + 0.01 * jax.random.normal(step.key, ())
-        return base * factor, aux
-
-
-def drawn(seed=0, opened=None, diverge=None):
-    """A plain generator, without a position of its own: each batch drawn
-    from `seed`'s stream, or from fresh entropy with `seed=None`. With
-    `opened` (a list counting the generator's openings) and `diverge`, the
-    batches past index `diverge` differ on each opening."""
-    if opened is not None:
-        opened.append(None)
-    rng = np.random.default_rng(seed)
-    for index in itertools.count():
-        if diverge is not None and index == diverge + 1:
-            rng = np.random.default_rng([seed, len(opened)])
-        x = rng.normal(size=(BATCH, FEATURES)).astype(np.float32)
-        yield {"x": x, "y": 2 * x[:, :2]}
-
-
-def stream(reader):
-    return Loader(reader, None, batch=BATCH, records=None)
-
-
-def preempted(tmp_path, data, at=3, steps=6):
-    """`data` trained toward `steps` and preempted when step `at` is logged, its checkpoint written."""
+def test_a_notice_inside_a_window_saves_where_it_closes_and_resumes_as_the_run_never_stopped(tmp_path):
+    """A preemption notice reaching a run of three-microbatch updates in the middle of a window stops the run
+    where that window closes, past the step it reached: the step it saves holds no window
+    (`without_empty_window`), so its save writes none of the window's sums, and the run resumed from it ends
+    where the run never stopped ends, bit for bit."""
+    whole = make_trainer(accumulation=3).fit(dataset(), steps=12)
     with pytest.raises(Preempted):
-        make_trainer(tmp_path).fit(data, steps=steps, log_every=1, observe=preempting(at))
-    assert Checkpoints(str(tmp_path / "run")).latest is not None
+        make_trainer(tmp_path, accumulation=3).fit(dataset(), steps=12, log_every=1, observe=preempting(3))
+    checkpoints = Checkpoints(str(tmp_path / "run"))
+    saved = checkpoints.latest
+    assert saved is not None and saved > 4 and checkpoints.accumulation_template(saved) is None, saved
+    resumed = make_trainer(tmp_path, accumulation=3).fit(dataset(), steps=12)
+    jax.tree.map(np.testing.assert_array_equal, resumed.variables, whole.variables)
 
 
 # --------------------------------------------------------------------------

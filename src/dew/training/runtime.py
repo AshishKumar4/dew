@@ -396,6 +396,8 @@ class PreemptionNotice:
         # The notice's checks, each process's in step with its peers': the pool's sync points count
         # them, so a run's cooldown branches ask between their own steps too (`reached`).
         self._asked = 0
+        # Whether a pool agreed to stop at a check: held from then on, as a stop may wait for its window.
+        self._reached = False
         self._previous: Callable[[int, types.FrameType | None], object] | int | None = None
         self._installed = False
         # Only the main thread may set a handler; a fit run on another thread
@@ -416,20 +418,23 @@ class PreemptionNotice:
         self._signalled = True
 
     def reached(self) -> bool:
-        """Return whether to stop here, at this check.
+        """Return whether to stop here, at this check, or at any check since one that did.
 
-        In a pool, that is whether every process agreed to stop at this check,
-        the sync point counting each check every process makes in step (each
-        step's, and each step of a cooldown branch), so it grows across a
-        run however its steps run; a pool without the preemption service
-        never stops. A process outside a pool stops once SIGTERM has arrived.
+        In a pool, that is whether every process agreed to stop at this check
+        or an earlier one, the sync point counting each check every process
+        makes in step (each step's, and each step of a cooldown branch), so it
+        grows across a run however its steps run; a pool without the
+        preemption service never stops. A process outside a pool stops once
+        SIGTERM has arrived. A run whose stop waits for its update's window to
+        close (`Trainer.fit`) reads it held there.
         """
         if not self._pool:
             return self._signalled
-        if not preemption_service():
-            return False
+        if self._reached or not preemption_service():
+            return self._reached
         self._asked += 1
-        return multihost_utils.reached_preemption_sync_point(self._asked)
+        self._reached = multihost_utils.reached_preemption_sync_point(self._asked)
+        return self._reached
 
 
 class SignalWake:
