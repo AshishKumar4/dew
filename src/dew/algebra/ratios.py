@@ -577,9 +577,11 @@ def _contracted(laid: list, form: Ratio, domain: tuple[int, ...]) -> jax.Array |
 
 def _split_apart(laid: list, kept: dict) -> bool:
     """Whether two of `laid`'s operands a contraction reads (`kept`, each's axes) hold one axis placed apart
-    on an Explicit mesh (one split along it, another not, or split otherwise): an einsum's product refuses
-    their batch axes placed apart, where the windowed engine's elementwise products take them as JAX's
-    multiply does (`_contracted`'s None)."""
+    on an Explicit mesh (one split along it, another not, or split otherwise), each placement read from its
+    spec's partitions, or one is held unreduced over a mesh axis, a partial sum an einsum's product keeps no
+    account of: an einsum's product refuses batch axes placed apart, where the windowed engine's
+    elementwise products take them as JAX's multiply does and its typing states an unreduced operand's
+    partial sums (`_contracted`'s None). A reduced operand, which a contraction takes as written, stays."""
     from dew.nn.sharding import explicit_placement
 
     found: dict[int, object] = {}
@@ -587,9 +589,11 @@ def _split_apart(laid: list, kept: dict) -> bool:
         placed = explicit_placement(jax.typeof(laid[index]))
         if placed is None:
             continue
+        if placed.spec.unreduced:
+            return True
+        partitions = (*placed.spec.partitions, *(None,) * (laid[index].ndim - len(placed.spec.partitions)))
         for place in places:
-            entry = placed.spec[place] if place < len(placed.spec) else None
-            if found.setdefault(place, entry) != entry:
+            if found.setdefault(place, partitions[place]) != partitions[place]:
                 return True
     return False
 
@@ -842,7 +846,6 @@ def _plain_tangent(primals, moving, form: Ratio, aval) -> jax.Array:
     (`generation.linear_map`, its declared tangent traced: a ratio of the second order); `aval` its type
     (`_plain_aval`'s)."""
     from dew.nn.kernels.generation import linear_map
-    from dew.nn.sharding import placed_like, summed_to
 
     avals = [jax.typeof(tangent) for tangent in moving]
 
@@ -852,11 +855,7 @@ def _plain_tangent(primals, moving, form: Ratio, aval) -> jax.Array:
     def pullback(residuals, cotangent):
         undefined = [ad.UndefinedPrimal(typed) for typed in avals]
         made = _transposed(cotangent, [*residuals, *undefined], form, _plainly)[len(residuals):]
-        # Each typed as its tangent is: summed over a manual axis it varies over that the tangent does not,
-        # and placed as the tangent's type places it on an Explicit mesh (a replicated operand's cotangent
-        # made beside a split one's), as a plain multiply's transpose places it.
-        return tuple(placed_like(summed_to(jnp.zeros(typed.shape, typed.dtype) if found is None else found,
-                                           typed), typed)
+        return tuple(_typed_as(jnp.zeros(typed.shape, typed.dtype), typed) if found is None else found
                      for found, typed in zip(made, avals, strict=True))
 
     return linear_map(apply, pullback, tuple(primals), tuple(moving), out_aval=aval, traced_tangent=True)
@@ -879,7 +878,8 @@ def _transposed(cotangent, operands, form: Ratio, evaluate: Callable) -> list:
     quotients across it (`Ratio.across`: landed apart, opposite quotients past the format were NaN),
     landed once; one product of one sum is written as that
     sum (`_classic`), its form the law's own. Each cotangent `evaluate(operands, form)`'s: a ratio's
-    (`ratio`), or a plain evaluation's operations (`_plainly`, a first derivative's, `_plain_tangent`)."""
+    (`ratio`), or a plain evaluation's operations (`_plainly`, a first derivative's, `_plain_tangent`),
+    typed as its operand (`_typed_as`)."""
     linear = [ad.is_undefined_primal(operand) for operand in operands]
 
     def holds(each):
@@ -907,11 +907,24 @@ def _transposed(cotangent, operands, form: Ratio, evaluate: Callable) -> list:
     laid = jnp.broadcast_to(_laid_to(laid, rank), tuple(1 if place in form.over else size
                                                          for place, size in enumerate(domain)))
 
-# The transposed ratio's operands: the known ones, the cotangent (`held`) and a one (`unit`), which
+    # The transposed ratio's operands: the known ones, the cotangent (`held`) and a one (`unit`), which
     # takes an operand's place in a sum over the states whose cotangent is summed apart (`_cotangent_of`).
     full, held = [*known, laid, jnp.ones((), cotangent.dtype)], len(known)
-    return [_cotangent_of(index, operands[index].aval, form, full, held, rank, domain, evaluate) if moving
+    made = [_cotangent_of(index, operands[index].aval, form, full, held, rank, domain, evaluate) if moving
             else None for index, moving in enumerate(linear)]
+    return [None if found is None else _typed_as(found, operand.aval)
+            for found, operand in zip(made, operands, strict=True)]
+
+
+def _typed_as(cotangent: jax.Array, aval) -> jax.Array:
+    """An operand's `cotangent` typed as the operand (`aval`): summed over a manual axis it varies over that
+    the operand does not, and placed as the operand's type places it on an Explicit mesh (a replicated
+    operand's cotangent made beside a split one's), as a plain multiply's transpose places it, so JAX's
+    check of a transpose's cotangent type takes it (`_transposed`'s, a ratio's and a plain first
+    derivative's alike)."""
+    from dew.nn.sharding import placed_like, summed_to
+
+    return placed_like(summed_to(cotangent, aval), aval)
 
 
 def _extent(full: list, rank: int, form: Ratio, terms, summed: Summed | None = None) -> tuple[int, ...]:

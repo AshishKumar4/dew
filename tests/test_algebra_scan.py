@@ -10,6 +10,7 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
+from algebra_support import assert_placed_as_its_operand
 from reference_error import assert_as_exact, assert_within_roundings
 
 from dew.algebra import SATURATION, scan
@@ -371,26 +372,18 @@ def test_an_owed_scales_first_derivatives_round_each_product_once_with_its_power
     np.testing.assert_array_equal(np.asarray(to_scale), np.full((1, 3), 2.0**(owe - 25), np.float32))
 
 
+@pytest.mark.mesh(devices=2)
 def test_a_plain_first_derivatives_cotangent_is_placed_as_its_operand_on_an_explicit_mesh():
     """Reverse mode through a ratio `x f` of IEEE products (`ratios.Ratio`) on an Explicit two-device mesh,
-    `x` replicated and `f` split over the devices (2 and 3): its first derivative takes the windowed
-    engine's elementwise products, which JAX's multiply places, where one einsum refuses its batch axis
-    placed apart (`ratios._split_apart`), and `x`'s gradient is `f`, placed replicated as `x` is
-    (`ratios._plain_tangent`'s pullback), not `f`'s split, which the transpose's type check refuses."""
-    from jax.sharding import AxisType, NamedSharding, PartitionSpec
-
+    `x` replicated and `f` split over the devices (`assert_placed_as_its_operand`): its first derivative
+    takes the windowed engine's elementwise products, which JAX's multiply places, where one einsum refuses
+    its batch axis placed apart (`ratios._split_apart`), and `x`'s gradient is `f`, placed replicated as `x`
+    is (`ratios._typed_as`), not `f`'s split, which the transpose's type check refuses."""
     from dew.algebra import ratios, windows
 
     form = ratios.Ratio(((1.0, (("v", 0), ("v", 1))),), (), 0, reduced=False, units=windows.Units(),
                         ieee_products=True)
-    mesh = jax.make_mesh((2,), ("data",), axis_types=(AxisType.Explicit,), devices=jax.devices()[:2])
-    with jax.set_mesh(mesh):
-        x = jax.device_put(jnp.ones((2,), jnp.float32), NamedSharding(mesh, PartitionSpec(None)))
-        scale = jax.device_put(jnp.asarray([2.0, 3.0], jnp.float32),
-                               NamedSharding(mesh, PartitionSpec("data")))
-        got = jax.jit(jax.grad(lambda x, scale: jnp.sum(ratios.ratio([x, scale], form))))(x, scale)
-    assert got.sharding.spec == PartitionSpec(None), got.sharding
-    np.testing.assert_array_equal(np.asarray(got), np.asarray([2.0, 3.0], np.float32))
+    assert_placed_as_its_operand(lambda x, scale: ratios.ratio([x, scale], form))
 
 
 _M = float(np.finfo(np.float32).max)
