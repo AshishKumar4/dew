@@ -171,7 +171,7 @@ def test_a_tight_looped_start_compiles_its_jump_sharded_where_the_place_holds_no
     step needs recomputing as `minimal` states: its start misses, and its second compile is the place its
     schedule reads as fitting, read sharded, as before row 15418; it fits, the jump its plan. 180 MiB less,
     the climb's rung asks and takes its block gathered: the copy and partial sum priced where they live in its
-    schedule (`planning._held_in_loop`), not whole on its peak (row 16021: a 9B run never gathered)."""
+    schedule (`memory.gathered_rise`), not whole on its peak (row 16021: a 9B run never gathered)."""
     monkeypatch.setenv("DEW_RUNG_RECORDS", str(tmp_path))
     minimal = planned(*looped_decoder(ROOMY, REMAT_POLICIES["minimal"], heavy=True))
     room = ROOMY - minimal["probes"][0]["headroom"]
@@ -180,13 +180,12 @@ def test_a_tight_looped_start_compiles_its_jump_sharded_where_the_place_holds_no
     climbed = planned(*looped_decoder(room - 180 * 2 ** 20, heavy=True))
     assert read(climbed)[-1] == (True, True) and climbed.get("loop_gathered") is True, read(climbed)
     # A head's 1000 peak, a loop of 300 a phase: 500 + 200 fit under it, 900 moves it in by 400; none: whole.
-    from dew.training.memory import Held, LiveProfile
-    from dew.training.planning import _held_in_loop
+    from dew.training.memory import Held, LiveProfile, gathered_rise
     phases = ((1000, "jvp(f)/head", 0), (300, "jvp(f)/layers_1", 3), (300, "transpose(jvp(f))/layers_1", 6))
     profile = LiveProfile(tuple(Held(size, f"jit(f)/{scope}", (), scaled=False, residual=False, trace=0,
                                      start=start, end=start + 2, buffer=index, storage=index)
                                 for index, (size, scope, start) in enumerate(phases)))
-    assert [_held_in_loop(profile, span, copied, 200) for span, copied in (((1, 2), 500), ((1, 2), 900),
+    assert [gathered_rise(profile, span, copied, 200) for span, copied in (((1, 2), 500), ((1, 2), 900),
                                                                            ((5, 6), 900))] == [0, 400, 1100]
 
 

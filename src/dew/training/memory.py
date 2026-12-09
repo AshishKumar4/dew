@@ -1193,6 +1193,35 @@ def backward_made(op_name: str) -> bool:
     return _first_scope(op_name).startswith("transpose(")
 
 
+def extent(shape: Sequence[int]) -> tuple[int, ...]:
+    """`shape`'s sizes past its unit axes, by size: a parameter's and its buffers' however laid out."""
+    return tuple(sorted(size for size in shape if size != 1))
+
+
+def gathered_rise(profile: LiveProfile, span: tuple[int, int], copied: int, summed: int,
+                  gathered: frozenset[tuple[int, ...]] = frozenset()) -> int:
+    """What a sharded compile's peak (`profile`, XLA's buffer assignment) rises by where its looped block of
+    layers `span` is read gathered once: its copy (`copied`) held from the block's first forward buffer to
+    its last backward one and its partial sum (`summed`) over its backward, at the most held anywhere (a peak
+    may move into the loop). Where `gathered` names parameters' extents (`extent`), the block's buffers of
+    one (each pass's gathered weights and unreduced gradient, which the copy and sum alias) are dropped: a
+    bound below, for an ask its own compile measures. Whole where no buffer states the block, the partial
+    sum whole where none of its backward does."""
+    layers = {f"layers_{index}" for index in range(*span)}
+    block = [buffer for buffer in profile.held if layers & set(buffer.op_name.split("/"))]
+    forward = [buffer.start for buffer in block if forward_made(buffer.op_name)]
+    if not forward:
+        return copied + summed
+    end = max(buffer.end for buffer in block)
+    backward = [buffer.start for buffer in block if backward_made(buffer.op_name)]
+    spans = [(copied, min(forward))] + [(summed, min(backward))] * bool(backward)
+    added = [Held(held, "", (), scaled=False, residual=False, trace=0, start=first, end=end, buffer=~index,
+                  storage=~index) for index, (held, first) in enumerate(spans)]
+    apart = {id(buffer) for buffer in block if extent(buffer.shape) in gathered}
+    rise = max(profile.peak(lambda buffer: id(buffer) not in apart, added=added) - profile.most, 0)
+    return rise + (0 if backward else summed)
+
+
 def fits_everywhere(read: Callable[[], int | None]) -> tuple[bool, int | None]:
     """Whether every process's headroom, which each `read`s of its own devices alone (a compile's measure),
     is non-negative, with the same answer on every process, and this process's: a process that reads none
