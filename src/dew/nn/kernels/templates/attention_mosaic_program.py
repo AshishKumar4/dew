@@ -369,8 +369,8 @@ class Tiles:
     wherever its walk takes it (`attention_mosaic_launch.persists`) by default, never where False."""
 
     def __post_init__(self):
-        if self.stages < 2:
-            raise ValueError(f"{self}: two stages or more")
+        if self.stages < 1:
+            raise ValueError(f"{self}: one stage or more")
 
     def main_walk(self) -> "Tiles":
         """The same main walk with no rewalk requested."""

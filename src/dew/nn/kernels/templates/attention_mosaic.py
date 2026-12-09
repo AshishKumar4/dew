@@ -522,6 +522,9 @@ class MosaicForward(_Mainloop[Tiles]):
                                                      sources, scales, initial, drop, start, priced=False,
                                                      target=target)
         family = bundle_of(config, query.dtype, target=target)
+        if config.stages < 2 and not (family.operands_in_registers and not family.in_flight
+                                      and not family.places_on_role):
+            return False
         products = None
         if family.places_on_role and residuals is not Kept.SPLIT and self.parts == 1:
             ba = self.bind(query, key, value, start, end, query_ids, key_ids, score_params, output_params,
@@ -729,6 +732,9 @@ class MosaicForward(_Mainloop[Tiles]):
         if self._named(target.generation, query.dtype, query.shape[1]).get(config.family) is None:
             return False
         family = bundle_of(config, query.dtype, target=target)
+        if config.stages < 2 and not (family.operands_in_registers and not family.in_flight
+                                      and not family.places_on_role):
+            return False
         # A family that places its products on a role issues its logits ahead (`_ahead`: tcgen05's rows,
         # whose issuer warp is a step ahead of its consumer), which past its tensor memory it does not: its
         # products' scratch then none it takes (`Issuer.product_scratch`). Checked before `super().legal`
@@ -854,6 +860,9 @@ class MosaicForward(_Mainloop[Tiles]):
         forwards up to `max(consumers, 2) + 1`, and streaming decode walks via `streaming` up to `want`."""
         query = ba.arguments["query"]
         family = bundle_of(config, query.dtype, target=target)
+        if config.stages < 2 and not (family.operands_in_registers and not family.in_flight
+                                      and not family.places_on_role):
+            return False
         if not family.budgets_registers or (want is None and streams(query, target)):
             return config
         cap = min(max(config.consumers, 2) + 1, -(-_keys(ba) // config.block_k)) if want is None else want
@@ -1102,6 +1111,9 @@ class MosaicForward(_Mainloop[Tiles]):
         both at staged `_width` across the `stages - 1` loading slots (excluding the slot currently read)."""
         query, value = ba.arguments["query"], ba.arguments["value"]
         family = bundle_of(config, query.dtype, target=target)
+        if config.stages < 2 and not (family.operands_in_registers and not family.in_flight
+                                      and not family.places_on_role):
+            return False
         itemsize = jnp.dtype(query.dtype).itemsize
         per_key = sum(_width(array.shape[3], family, query.dtype) for array in (query, value)) * itemsize
         return max(1, config.stages - 1) * config.block_k * per_key
@@ -1122,6 +1134,9 @@ class MosaicForward(_Mainloop[Tiles]):
             return config
         query, value = ba.arguments["query"], ba.arguments["value"]
         family = bundle_of(config, query.dtype, target=target)
+        if config.stages < 2 and not (family.operands_in_registers and not family.in_flight
+                                      and not family.places_on_role):
+            return False
         if not family.rewalks:
             return self._rewalked_apart(ba, config, family, target, priced=priced)
         decides = self.deciding(ba, config, target=target)
@@ -2065,6 +2080,9 @@ class MosaicBackward(_Mainloop[BackwardTiles]):
         `resources.plan`, preserving streamed `peak`/`total`/`delta` statistics on fused launches."""
         query = ba.arguments["query"]
         family = bundle_of(config, query.dtype, target=target)
+        if config.stages < 2 and not (family.operands_in_registers and not family.in_flight
+                                      and not family.places_on_role):
+            return False
         if not family.budgets_registers:
             return config
         q_block = config.dkv_blocks[0] if config.dkv_blocks is not None else config.block_q
