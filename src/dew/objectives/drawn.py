@@ -18,7 +18,8 @@ import jax
 from jax._src import config as jax_config
 
 from dew._cache import holding
-from dew._facts import Held, replay, still
+from dew import _facts
+from dew._facts import replay, still
 from dew._records import JSON
 from dew._stated import tree_shape
 from dew.algebra.program import replaying
@@ -126,7 +127,7 @@ class TracedDraw[Tree, Built, Rest]:
 KEPT_DRAWS = 8
 """The traced draws a process keeps for a later call to read (`traced_draw`'s `kept`), the latest of them."""
 
-_TRACED: collections.OrderedDict[Hashable, Held[TracedDraw]] = collections.OrderedDict()
+_TRACED: collections.OrderedDict[Hashable, _facts.Held[TracedDraw]] = collections.OrderedDict()
 
 
 
@@ -137,7 +138,7 @@ class OwnedDraws:
     it and nothing they hold keeps it alive from another's keeping, and read by every owner of their keys
     while they live (`_OWNERS`, row 16003). Each is itself, its draws aside (`eq=False`)."""
 
-    draws: collections.OrderedDict[Hashable, Held[TracedDraw]] = dataclasses.field(
+    draws: collections.OrderedDict[Hashable, _facts.Held[TracedDraw]] = dataclasses.field(
         default_factory=collections.OrderedDict)
 
 
@@ -148,20 +149,72 @@ _OWNING = threading.Lock()
 """Held while an owner's draws are registered (`_OWNERS`) and others' are read."""
 
 
+class Held:
+    """An object a trace is kept by whose value states nothing and whose identity states everything it
+    traces (an Optax transformation given built, `Trainer._step_key`): equal only to the same object while it
+    lives, held weakly, so a key kept for a refit keeps no released trainer's objects alive. A tuple is held
+    by its parts where each takes a weak reference (an Optax transformation's `init` and `update`), equal to
+    one of its type over the same parts (row 16049: held strongly, a given transformation's refits kept no
+    trace and traced their ladders again); strongly where a part takes none (`strong`). Two transformations
+    built alike key apart."""
+
+    __slots__ = ("_hash", "_refs", "_strong", "_type")
+
+    def __init__(self, value: Hashable):
+        self._type, self._strong, self._hash = type(value), None, id(value)
+        try:
+            self._refs = (weakref.ref(value),)
+        except TypeError:
+            try:
+                self._refs = tuple(map(weakref.ref, value)) if isinstance(value, tuple) else None
+            except TypeError:
+                self._refs = None
+            if self._refs is None:
+                self._strong = value
+            else:
+                self._hash = hash((self._type, *map(id, value)))
+
+    def _parts(self) -> list | None:
+        """The objects held weakly while each lives, else None (a strongly held one's too)."""
+        parts = None if self._refs is None else [ref() for ref in self._refs]
+        return None if parts is None or any(part is None for part in parts) else parts
+
+    @property
+    def value(self) -> Hashable | None:
+        """The object, None once a weakly held one is released; a tuple held by its parts made again."""
+        if self._refs is None:
+            return self._strong
+        parts = self._parts()
+        if parts is None or not issubclass(self._type, tuple):
+            return None if parts is None else parts[0]
+        return self._type(*parts) if hasattr(self._type, "_fields") else self._type(parts)
+
+    @property
+    def strong(self) -> bool:
+        """Whether the key holds its object alive: one that takes no weak reference, nor its parts."""
+        return self._strong is not None
+
+    def __eq__(self, other) -> bool:
+        if not isinstance(other, Held) or other._type is not self._type:
+            return False
+        if self._refs is None or other._refs is None:
+            return self._strong is not None and other._strong is self._strong
+        mine, theirs = self._parts(), other._parts()
+        return (mine is not None and theirs is not None and len(mine) == len(theirs)
+                and all(a is b for a, b in zip(mine, theirs, strict=True)))
+
+    def __hash__(self) -> int:
+        return self._hash
+
+
 def owning(key: Hashable | None) -> bool:
-    """Whether `key` holds an object strongly (`dew.objectives.base.Held`, of one no weak reference takes:
+    """Whether `key` holds an object strongly (`Held`, of one no weak reference takes, nor its parts:
     an Optax transformation given built, a tuple), whose functions may own device arrays a trace under it
     never names (its `init`'s): kept past its step's release (`dew.training._candidates`), or in a cache
     every trainer of its key reads (`_TRACED`), the key would keep them alive past their trainer, so a step
     so keyed leaves no trace and a draw so keyed is kept by its owner (`OwnedDraws`, row 16003)."""
-    from dew.objectives import base
-
-    if isinstance(key, base.Held):
-        try:
-            weakref.ref(key.value)
-        except TypeError:
-            return key.value is not None
-        return False
+    if isinstance(key, Held):
+        return key.strong
     return isinstance(key, tuple) and any(map(owning, key))
 
 

@@ -332,38 +332,50 @@ def test_a_program_calls_the_host_wherever_a_branch_of_it_does(branch):
 
 
 @pytest.mark.mesh(devices=4)
-def test_a_step_keyed_by_an_optimizer_it_holds_keeps_no_trace_past_its_lowering():
-    """A step keyed by an Optax transformation given built (a tuple, which its key holds strongly: `Held`)
-    keeps no trace once its lowering is let go, so a refit in the same process traces it again: the kept
-    key would keep the transformation, and every array its functions own (its `init`'s, which the step's
-    trace never names), alive past its trainer (`dew.objectives.drawn.owning`)."""
-    import jax.numpy as jnp
+def test_a_refit_by_an_optimizer_given_built_reads_its_step_and_keeps_none_of_it_alive():
+    """A step keyed by an Optax transformation given built (a tuple, its key holding its `init` and `update`
+    weakly: `Held`) keeps its trace once its lowering is let go, so a refit in the same process by the same
+    transformation lowers it again and traces no step (row 16049: held strongly, every refit traced its
+    ladder again). Its key keeps nothing alive past the transformation: once it and its trainers go, what its
+    `init` owns, which the step's trace never names, goes too (`dew.objectives.drawn.owning`, row 16003)."""
+    import gc
+    import weakref
+
     import optax
 
     from dew.data.dataset import Loader
     from dew.telemetry.compiles import Compiles
     from dew.training import Trainer, _candidates
 
-    owned = jnp.ones(3)
+    class Owned:
+        """What the transformation's `init` owns, which no trace names."""
 
-    def init(params):
-        return optax.EmptyState() if owned.shape else None
+    owned = Owned()
+
+    def init(params, owned=owned):
+        return optax.EmptyState()
 
     def update(updates, state, params=None):
         return jax.tree.map(lambda update: -1e-2 * update, updates), state
 
     optimizer = optax.GradientTransformation(init, update)
     rows = {"text": np.random.default_rng(0).integers(0, 8, size=(8, 17)).astype(np.int32)}
-    traced = []
+    traced, states = [], []
     for _ in range(2):
         trainer = Trainer(LMObjective(tiny(max_seq_len=16), 16), optimizer, key=jax.random.key(0))
         data = Loader(train=lambda partition: iter([rows] * 4), val=None, records=None, batch=8)
         with Compiles("step") as compiles:
-            trainer.fit(data, steps=1)
+            states.append(trainer.fit(data, steps=1))
         traced.append(sum(program.kind == "traced" for program in compiles.programs))
+        # Every step it kept let go of its lowering, as a search lets go of its losing rungs'.
         _candidates.forget_unplanned(
             [kept.candidate.lowered for kept in list(_candidates._CANDIDATES.values())], None)
-    assert (traced[0] > 0, traced[1] > 0) == (True, True), traced
+    assert traced[0] > 0 and traced[1] == 0, traced
+    jax.tree.map(np.testing.assert_array_equal, states[1].variables, states[0].variables)
+    gone = weakref.ref(owned)
+    del trainer, optimizer, init, owned, states, data
+    gc.collect()
+    assert gone() is None
 
 
 @pytest.mark.mesh(devices=4)
@@ -439,13 +451,14 @@ def test_a_trainer_its_optimizer_holds_goes_with_its_kept_draws():
 
 
 def _owned_key(index: int):
-    """A draw's key owning what it holds (`owning`): a tuple, which no weak reference takes, and an index."""
+    """A draw's key owning what it holds (`owning`): a tuple of a value no weak reference takes, which its key
+    holds strongly, and an index."""
     from dew.objectives.base import Held
 
     return (Held(_OWNED_TUPLE), index)
 
 
-_OWNED_TUPLE = (np.zeros(1, np.float32),)
+_OWNED_TUPLE = ((np.zeros(1, np.float32),),)
 
 
 def _drawn(held, key):
