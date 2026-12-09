@@ -1102,9 +1102,8 @@ class Issuer[Accumulator](abc.ABC):
         """`value`, a tile in the issuer's register layout, written to the shared buffer `smem` in its dtype
         (an output's staging): by an optimized transfer where the layout takes one and `optimized`, else as
         it lies (a scratch tile's rows, a split row's halves)."""
-        if optimized:
-            return written(smem, value)
-        plgpu.store(smem, value, optimized=False)
+        store = written if optimized else functools.partial(plgpu.store, optimized=False)
+        store(smem, value)
 
     def chunk_columns(self, columns: int) -> int:
         """The columns of a tile's accumulator a consumer holds in registers at once (`chunks`): all of them,
