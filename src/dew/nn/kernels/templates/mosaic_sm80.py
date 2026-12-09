@@ -884,7 +884,8 @@ class MmaIssuer(mosaic.Issuer[jax.Array]):
         # `n_warps * 8` (`MMALayouts`' accumulator tiling).
         return 6 | 8 * (4 // self.m_warps - 1)
 
-    def written(self, smem, value: jax.Array) -> None:
+    def written(self, smem, value: jax.Array, *, optimized: bool = True) -> None:
+        del optimized  # its every store is unoptimized
         # Its accumulator's layout at one or two row warps takes no optimized register-to-shared transfer
         # (a tile on TMA rings found no layout, "Failed to infer a possible set of layouts"; written
         # unoptimized it lowers), as its own stores take it.

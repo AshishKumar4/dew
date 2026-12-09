@@ -91,14 +91,14 @@ def test_a_bf16_gradient_over_one_sequence_is_as_exact_as_its_reference():
     memories kept."""
 
 
-@pytest.mark.check1_shards(seeds=128, per_task=16)
+@pytest.mark.check1_shards(seeds=128, per_task=32)
 @interpreted_gradient('a decay a key dimension', 'bf16', 'kept')
 def test_a_bf16_gradient_under_a_decay_a_key_dimension_is_as_exact_as_its_reference():
     """`the_mosaic_gradient_is_as_exact_as_its_reference` under a decay a key dimension in bf16, from the
     forward's memories kept."""
 
 
-@pytest.mark.check1_shards(seeds=128, per_task=12)
+@pytest.mark.check1_shards(seeds=128, per_task=16)
 @interpreted_gradient('a decay a key dimension', 'fp32', 'kept')
 def test_an_fp32_gradient_under_a_decay_a_key_dimension_is_as_exact_as_its_reference():
     """`the_mosaic_gradient_is_as_exact_as_its_reference` under a decay a key dimension in fp32 under the
@@ -435,7 +435,7 @@ def test_a_saved_fp32_gradient_under_the_highest_precision_runs_the_numbers_its_
     pytest.param("scalar delta", False, id="scalar delta-one sequence"),
     pytest.param("scalar delta", True, id="scalar delta-packed"),
     pytest.param("rated", False, id="rated-one sequence"),
-    pytest.param("rated", True, id="rated-packed", marks=pytest.mark.check1_shards(seeds=128, per_task=12)),
+    pytest.param("rated", True, id="rated-packed", marks=pytest.mark.check1_shards(seeds=128, per_task=64)),
 ])
 def test_an_fp32_call_on_the_template_trains_as_the_portable_math_under_the_accurate_forms_interpreted(
         form, packed, request):

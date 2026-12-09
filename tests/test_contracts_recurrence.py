@@ -142,18 +142,18 @@ its interpreted kernels evaluated."""
 
 
 CHECK1_SHARDS = {
-    "test_the_selective_scan_holds_its_orders_over_normal_draws[first-orders]": {"seeds": 8, "per_task": 4},
-    "test_the_selective_scan_holds_its_orders_over_normal_draws[jvp-of-grad]": {"seeds": 8, "per_task": 4},
+    "test_the_selective_scan_holds_its_orders_over_normal_draws[first-orders]": {"seeds": 8, "per_task": 8},
+    "test_the_selective_scan_holds_its_orders_over_normal_draws[jvp-of-grad]": {"seeds": 8, "per_task": 8},
     "test_the_selective_scan_holds_its_orders_over_normal_draws[second-jvp]": {"seeds": 8, "per_task": 8},
-    "test_the_selective_scan_holds_its_orders_over_normal_draws[grad-of-grad]": {"seeds": 8, "per_task": 4},
+    "test_the_selective_scan_holds_its_orders_over_normal_draws[grad-of-grad]": {"seeds": 8, "per_task": 8},
     "test_the_selective_scan_holds_its_orders_over_normal_draws[jvp-of-grad-remat]":
-        {"seeds": 8, "per_task": 4},
+        {"seeds": 8, "per_task": 8},
     "test_the_selective_scan_holds_its_orders_over_normal_draws[second-jvp-remat]":
-        {"seeds": 8, "per_task": 4},
+        {"seeds": 8, "per_task": 8},
     "test_the_selective_scan_holds_its_orders_over_normal_draws[jvp-of-grad-nested-jit]":
-        {"seeds": 8, "per_task": 4},
+        {"seeds": 8, "per_task": 8},
     "test_the_selective_scan_holds_its_orders_over_normal_draws[jvp-of-grad-scanned]":
-        {"seeds": 8, "per_task": 4},
+        {"seeds": 8, "per_task": 8},
     "test_the_delta_rule_ports_hold_their_orders_over_normal_draws[fla_gdn-first-orders]":
         {"seeds": 8, "per_task": 8},
     "test_the_delta_rule_ports_hold_their_orders_over_normal_draws[fla_gdn-jvp-of-grad]":
@@ -221,8 +221,8 @@ CHECK1_SHARDS = {
 }
 """The selective scan's normal-draw sites, an order set each (`ORDER_SETS`), by node id, a literal the CI plan
 reads as it reads a mark's (tools/armada/ci.py): a map task compiles a set's programs once for its draws (an
-interpreted second order's compile outweighs several draws, and the five sets in two tasks ran past a task's
-budget), four draws a task but the second jvp's eight; and the template rule's normal-draw sites, an order
+interpreted second order's compile outweighs all eight draws, and the five sets in two tasks ran past a
+task's budget), the eight in one task; and the template rule's normal-draw sites, an order
 set each (`TEMPLATE_ORDER_SETS`), sized each run in one cell past a task's budget (row 12405), four draws a
 task; and the derived delta rule's, a form and an order set each (`derived_delta_cases`): Kimi's second
 orders, its per-key derivatives' scaled pairs compiled once a map task, past a task's budget a case over

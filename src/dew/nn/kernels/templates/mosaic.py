@@ -985,6 +985,11 @@ class Issuer[Accumulator](abc.ABC):
         group after it)."""
         raise NotImplementedError(f"{self.name} issues no product ahead of its read")
 
+    addresses_threads: bool = True
+    """Whether a body may address its threads: per-thread inline code (`plgpu.inline_mgpu`), warp shuffles.
+    Where not (a TPU core's vector units), a template takes its whole-tile form of the same work, the form it
+    takes for a program the Mosaic GPU interpreter runs too."""
+
     places_on_role: bool = False
     """Whether its products are issued by a role of their own (`issuing`, `Family.scheduled`'s `issuer`), a
     step ahead of the consumers that read their results and give them their left operands (`scored`,
@@ -1094,9 +1099,13 @@ class Issuer[Accumulator](abc.ABC):
         """The accumulator `acc` a walk carries with `value` (fp32, its shape, a scaled product restored,
         `operands.Issuer.summed`) added in."""
 
-    def written(self, smem, value: jax.Array) -> None:
+    def written(self, smem, value: jax.Array, *, optimized: bool = True) -> None:
         """`value`, a tile in the issuer's register layout, written to the shared buffer `smem` in its dtype
-        (an output's staging): by an optimized transfer where the layout takes one."""
+        (an output's staging): by an optimized transfer where the layout takes one; not `optimized`, as the
+        value lies, in whatever layout it holds (a scratch tile's rows, a split row's halves)."""
+        if not optimized:
+            plgpu.store(smem, value, optimized=False)
+            return
         written(smem, value)
 
     def chunk_columns(self, columns: int) -> int:
@@ -1418,9 +1427,19 @@ class Issuer[Accumulator](abc.ABC):
         """A column vector read from `ref` (`[columns]`) in a column's layout (a tile's keys')."""
         return plgpu.load(ref, layout=self.column, optimized=False)
 
-    def tile_of(self, ref) -> jax.Array:
-        """A tile read from `ref` (`[rows, columns]`) in the accumulator's layout."""
-        return plgpu.load(ref, layout=self.layout, optimized=False)
+    def tile_of(self, ref, layout=None) -> jax.Array:
+        """A tile read from `ref` (`[rows, columns]`) in the accumulator's layout, or `layout` where given."""
+        return plgpu.load(ref, layout=self.layout if layout is None else layout, optimized=False)
+
+    def strided(self, shape: tuple[int, ...], vec_size: int) -> plgpu_core.SomeLayout | None:
+        """A row-major layout over `shape` (a scratch tile's plain rows, a vector's lanes): on a GPU each
+        thread's run of `vec_size` consecutive elements in turn (`plgpu.Layout.WG_STRIDED`), on a TPU core
+        none, its `vec_size` unread."""
+        return plgpu.Layout.WG_STRIDED(shape, vec_size=vec_size)
+
+    def cast(self, value: jax.Array, layout) -> jax.Array:
+        """`value` in `layout`, whatever its own."""
+        return plgpu.layout_cast(value, layout)
 
     def left_of(self, ref) -> jax.Array:
         """A product's left operand read straight from shared memory `ref` in the issuer's own operand
@@ -1431,6 +1450,14 @@ class Issuer[Accumulator](abc.ABC):
         """The scalar at `ref[0]` (a block's index a launch reads from global memory): a GPU thread's load, a
         TPU core's copy into its scalar memory."""
         return ref[0]
+
+    def vector_of(self, ref) -> jax.Array:
+        """`ref`'s whole value from global memory: a GPU thread's load, a TPU core's copy into its VMEM."""
+        return ref[...]
+
+    def vector_written(self, ref, value: jax.Array) -> None:
+        """`value` written whole to `ref` in global memory: a GPU thread's store, a TPU core's copy out."""
+        ref[...] = value
 
     def entry_of(self, row, index) -> jax.Array:
         """One entry of a 1-D integer table. A GPU loads the scalar; a TPU stages its containing word."""
@@ -1479,12 +1506,12 @@ class Issuer[Accumulator](abc.ABC):
 
     def as_row(self, vector: jax.Array) -> jax.Array:
         """`vector` `[rows]` in a row's layout, whatever its own."""
-        return plgpu.layout_cast(vector, self.row)
+        return self.cast(vector, self.row)
 
     def as_tile(self, value: jax.Array) -> jax.Array:
         """`value` `[rows, columns]` in the accumulator's layout, whatever its own (a walk's carry, a TF32
         product's accumulator on mma.sync)."""
-        return plgpu.layout_cast(value, self.layout)
+        return self.cast(value, self.layout)
 
 
 def _column_sums(ctx, tile, scratch):

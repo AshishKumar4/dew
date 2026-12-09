@@ -11,6 +11,7 @@ from typing import Protocol
 
 import jax
 import jax.numpy as jnp
+from jax._src.state import types as state_types
 from jax.experimental import pallas as pl
 
 from dew.nn.kernels.templates import mosaic, product
@@ -67,6 +68,16 @@ def _in_memory(x) -> bool:
     return isinstance(x, Parts) or (isinstance(x, product.Transposed) and _in_memory(x.value))
 
 
+def _transposed(ref):
+    """`ref.T`, or the stored block a view read as its transpose (its last transform `.transpose((1, 0))`)
+    views."""
+    transforms = ref.transforms if isinstance(ref, state_types.TransformedRef) else ()
+    if transforms and isinstance(transforms[-1], state_types.TransposeTransform) and (
+            transforms[-1].permutation == (1, 0)):
+        return state_types.TransformedRef(ref.ref, transforms[:-1]) if transforms[:-1] else ref.ref
+    return ref.T
+
+
 class Parts:
     """A tile in shared memory as the 16-bit parts its products take (one, or an fp32 tile's three,
     `product.formed`), each a view of a stream's slot, and `dtype` the tile's own."""
@@ -80,7 +91,10 @@ class Parts:
 
     @property
     def T(self) -> "Parts":
-        return Parts((ref.T for ref in self.refs), self.dtype)
+        """Its transpose, each part's view: a part already read transposed gives back its stored block, so
+        no view stacks two transposes, which Pallas TPU's interpreter cannot index
+        (`mainloop_backward._coarse_read_issue`)."""
+        return Parts((_transposed(ref) for ref in self.refs), self.dtype)
 
     def rows(self, start, count: int) -> "Parts":
         """Its rows `start` to `start + count`, each part's: a product of a block of them, the rest of the

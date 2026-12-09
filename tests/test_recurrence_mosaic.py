@@ -44,7 +44,7 @@ from recurrence_gate_support import (
     probe_spilled,
     probed_case,
 )
-from reference_error import assert_as_exact, declared_seeds
+from reference_error import assert_as_exact, declared_seeds, with_gradients
 from test_recurrence_chunk import (
     FORMED,
     HOOKS,
@@ -424,13 +424,14 @@ def drawn_forward(case: str, dtype: str) -> Callable:
                   COVERED[case, dtype, 'forward'])
 
 
-@pytest.mark.check1_shards(seeds=256, per_task=4)
+@pytest.mark.check1_shards(seeds=256, per_task=8)
 @drawn_forward('one sequence', 'fp32')
 def test_the_mosaic_forward_over_one_fp32_sequence_is_as_exact_as_its_reference():
     """`the_mosaic_forward_is_as_exact_as_its_reference` at an fp32 call over one sequence, under either
     forms. On sm80's and sm100's routes the witness of programs over rows by heads, a row past the first, at
-    the GPU's geometry (`ROWS_WITNESSES`): four draws a task, an fp32 draw over its three routes (None, sm80,
-    sm100) its two arms interpreted each: eight draws a task exceeded a task's budget (row 7459)."""
+    the GPU's geometry (`ROWS_WITNESSES`): eight draws a task, an fp32 draw over its three routes (None, sm80,
+    sm100) its two arms interpreted each, beside the setup that compiles those six programs, most of a cold
+    task: at four a task a cold run paid it twice as often for the same draws."""
 
 
 @pytest.mark.check1_shards(seeds=256, per_task=6)
@@ -441,7 +442,7 @@ def test_the_mosaic_forward_over_packed_documents_is_as_exact_as_its_reference()
     mosaic's groups past the task deadline, row 6745)."""
 
 
-@pytest.mark.check1_shards(seeds=128, per_task=8)
+@pytest.mark.check1_shards(seeds=128, per_task=32)
 @drawn_forward('a decay a key dimension, packed', 'bf16')
 def test_the_packed_mosaic_forward_over_a_decay_a_key_dimension_is_as_exact_as_its_reference():
     """`the_mosaic_forward_is_as_exact_as_its_reference` at a 16-bit call of packed documents under a decay a
@@ -765,6 +766,42 @@ def test_every_hook_the_mosaic_mainloop_takes_is_as_exact_as_the_recurrence_inte
     the CPU suite took no accuracy check of (its fast-form numbers 42 to 83 times the fp32 recurrence's
     distance reached main unseen, row 3962)."""
     every_hook_the_mosaic_mainloop_takes_is_as_exact_as_the_recurrence_token_by_token(hooks, packed)
+
+
+@pytest.mark.parametrize('packed', [False, True], ids=['one', 'packed'])
+@pytest.mark.check1_shards(seeds=16, per_task=8)
+def test_the_gated_delta_rule_trains_on_a_tpu_cores_bundle_as_exactly_as_the_recurrence_interpreted(packed):
+    """The gated delta rule (`FORMED[0]`: a decay a head, unit keys and queries) on the mainloop at a TPU
+    core's bundle (`mosaic_tpu.MXU`, a v5e's facts), Pallas TPU's interpreter off a TPU: its output, final
+    memory and every operand's gradient on par with the recurrence a token at a time's from float64 (check
+    1), over one sequence and packed documents (each document's memory reset at its first token), under the
+    accurate forms, as `every_hook_the_mosaic_mainloop_takes_is_as_exact_as_the_recurrence_token_by_token`
+    holds its forward on a GPU's bundles."""
+    hooks = FORMED[0]
+    bound = {'max_segments': MOST_DOCUMENTS} if packed else {}
+    (sample,) = hooked_draw(hooks, packed, 0)
+    leaves, tree = jax.tree.flatten(sample)
+    # Its floating operands differentiated; the others (its documents' starts, alike every draw) held.
+    moving = [jnp.issubdtype(jnp.result_type(leaf), jnp.floating) for leaf in leaves]
+
+    def stepped(call):
+        def run(*values):
+            given = iter(values)
+            return call(jax.tree.unflatten(tree, [next(given) if moves else held
+                                                  for held, moves in zip(leaves, moving, strict=True)]))
+        return jax.jit(with_gradients(run))
+
+    def drawn(seed):
+        (operands,) = hooked_draw(hooks, packed, seed)
+        values = [leaf for leaf, moves in zip(jax.tree.leaves(operands), moving, strict=True) if moves]
+        return (*values, cotangents(operands, seed))
+
+    dew = stepped(formed('accurate', functools.partial(chunk_on, 'mosaic_gpu', hooks, **bound)))
+    reference = stepped(functools.partial(token_by_token, hooks))
+
+    with generation.assumed('v5e', interpreted=True):
+        assert_as_exact(dew, reference, drawn, f'the gated delta rule on a TPU core, packed={packed}',
+                        seeds=16)
 
 
 @pytest.mark.check1_shards(seeds=128, per_task=16)
