@@ -113,6 +113,9 @@ class TapRule:
     def held(self, dtype):
         return _wide(dtype)
 
+    def chose(self, equation, inputs: list, chosen: int) -> list | None:
+        return None
+
     def primitive(self, equation, inputs: list) -> list:
         primitive, params = equation.primitive, dict(equation.params)
         for key in ("new_dtype", "preferred_element_type", "dtype"):

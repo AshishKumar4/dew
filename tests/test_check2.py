@@ -979,3 +979,28 @@ def test_the_recurrence_step_witness_refuses_rounded_cumulative_sums_and_an_off_
     (`rw.assert_step_faults_refused`): decays from a difference of fp32 cumulative sums (row 2066's defect)
     and each chunk's boundary a token early."""
     rw.assert_step_faults_refused(rw.interpreted_lane())
+
+
+def test_a_cpus_float64_sum_is_taken_whole_only_as_dews_own():
+    """Check 2 takes a platform's choice whole only where its platform's branch is Dew's CPU float64 sum of a
+    float32 product and nothing else (`precision.float64_summed`, every equation of it within
+    `precision.WIDE_SUM_SCOPE`): Dew's own sum of a product certifies, its result held to the float32
+    product's contract; a CPU branch summing the same product in float64 beside a float64 operation of its
+    own, its final product within that contract, is walked equation by equation and its float64 arithmetic
+    refused (row 15976's sum, the cut loop's step's)."""
+    from dew.nn.precision import float64_summed
+
+    rng = np.random.default_rng(15976)
+    x, y = (jnp.asarray(rng.standard_normal(shape), jnp.float32) for shape in ((3, 8), (8, 4)))
+    assert ct.certified(lambda a, b: float64_summed(jnp.matmul, a, b), x, y)[1] == []
+
+    def own(a, b):
+        def wide(a, b):
+            with jax.enable_x64(new_val=True):
+                widened = a.astype(jnp.float64)
+                moved = widened + 0.0 * jnp.sin(widened)
+                return jnp.matmul(moved, b.astype(jnp.float64),
+                                  precision=jax.lax.Precision.HIGHEST).astype(jnp.float32)
+        return jax.lax.platform_dependent(a, b, cpu=wide, default=jnp.matmul)
+    findings = ct.certified(own, x, y)[1]
+    assert findings and all("float64" in finding for finding in findings)

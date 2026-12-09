@@ -11,7 +11,7 @@ import math
 
 import jax
 import numpy as np
-from jax.extend.core import primitives
+from jax.extend.core import jaxpr_as_fun, primitives
 from op_certificates import (
     DTYPES,
     EXP_RANGE,
@@ -2224,6 +2224,30 @@ class Certifying:
     def held(self, dtype):
         return dtype
 
+    def chose(self, equation, inputs: list, chosen: int) -> list | None:
+        """A platform's choice whose platform's branch is Dew's CPU float64 sum of float32 products and
+        nothing else (`precision.float64_summed`, row 15976: every equation of it within
+        `precision.WIDE_SUM_SCOPE`, `_dews_wide_sum`), taken whole: that branch run natively, its result
+        what every later equation reads, the sum's float64 arithmetic held by its own contract
+        (test_a_wide_cpu_sum_of_products_holds_every_order), and where the default branch is one float32
+        product of the branch's own operands (`_sole_product`) the result held to that product's contract
+        (`_held`), which its sum rounded once is within. None for any other choice, whose platform's
+        branch the walk certifies equation by equation."""
+        from dew.nn import programs
+
+        branches, platforms = programs.branches(equation), equation.params["branches_platforms"]
+        if None not in platforms or platforms.index(None) == chosen:
+            return None
+        ran = branches[chosen]
+        if not _dews_wide_sum(ran.jaxpr):
+            return None
+        with jax.enable_x64(new_val=True):
+            outputs = list(jaxpr_as_fun(ran)(*inputs[1:]))
+        product = _sole_product(branches[platforms.index(None)].jaxpr)
+        if product is not None:
+            _held(product, list(inputs[1:]), outputs, self.findings, "/".join(self.path))
+        return outputs
+
     def primitive(self, eqn, operands: list) -> list:
         # An equation traced in float64 (a marked span's own wide arithmetic, an aligned contraction's
         # scaled sum) bound as it was traced, under x64: outside it a float64 literal reads as float32 beside
@@ -2233,6 +2257,31 @@ class Certifying:
         results = list(results) if eqn.primitive.multiple_results else [results]
         _held(eqn, operands, results, self.findings, "/".join(self.path))
         return results
+
+
+def _sole_product(jaxpr):
+    """`jaxpr`'s one equation where it is a `dot_general` of the program's own operands giving its outputs (a
+    float32 product's program), else None."""
+    if len(jaxpr.eqns) != 1:
+        return None
+    (equation,) = jaxpr.eqns
+    whole = list(equation.invars) == list(jaxpr.invars) and list(equation.outvars) == list(jaxpr.outvars)
+    return equation if equation.primitive is jax.lax.dot_general_p and whole else None
+
+
+def _dews_wide_sum(jaxpr) -> bool:
+    """Whether `jaxpr` is Dew's CPU float64 sum and nothing else: each of its own equations traced within
+    `precision.WIDE_SUM_SCOPE` (a program it runs within it, the sum's span, names its own from where it
+    traced, as JAX's name stacks do), a float64 one among them or within them (`_traced_wide`)."""
+    from dew.nn import programs
+    from dew.nn.precision import WIDE_SUM_SCOPE
+
+    def walked(jaxpr) -> list:
+        return [each for eqn in jaxpr.eqns
+                for each in (eqn, *(inner for body in programs.bodies(eqn)
+                                    for inner in walked(getattr(body, "jaxpr", body))))]
+    return (bool(jaxpr.eqns) and all(WIDE_SUM_SCOPE in str(eqn.source_info.name_stack) for eqn in jaxpr.eqns)
+            and any(_traced_wide(eqn) for eqn in walked(jaxpr)))
 
 
 def _traced_wide(eqn) -> bool:
