@@ -901,9 +901,10 @@ estimates = sorted(str(equation.params.get("cost_estimate")) for equation in pro
                    if equation.primitive in programs.NATIVE_KERNELS)
 kept = {"counted": list(counted), "estimates": estimates}
 
-import dataclasses
+import dataclasses, tempfile
+from jax.experimental import pallas as pl
 from jax.experimental.mosaic.gpu import utils as mgpu_utils
-from jax.experimental.pallas import mosaic_gpu as plgpu
+from jax.experimental.pallas import mosaic_gpu as plgpu, triton as plgpu_triton
 from jax.extend.mlir import ir
 from jax.extend.mlir.dialects import arith, memref
 from dew.nn.kernels.templates import report
@@ -939,13 +940,32 @@ with tuning.verdicts_kept_in(sys.argv[1]), generation.assumed("sm90"):
     for times, found in bodies.items():
         emission._COUNTED.clear()
         works[times] = tuning.encoded(emission._counted_once(found, Stated(steps=0, bytes_accessed=0)).work)
-print(json.dumps({**kept, "alike": works}))
+
+row = jax.ShapeDtypeStruct((128,), jnp.float32)
+def doubled(x_ref, o_ref):
+    o_ref[...] = x_ref[...] * 2.0
+def only(launch):
+    (found,) = [equation for equation in programs.equations(jax.make_jaxpr(launch)(row).jaxpr)
+                if equation.primitive in programs.NATIVE_KERNELS]
+    return emission._counted_once(found, Stated(steps=0, bytes_accessed=0))
+with tempfile.TemporaryDirectory() as apart, tuning.verdicts_kept_in(apart), generation.assumed("sm90"):
+    before = len(counted)
+    named = [only(plgpu.kernel(doubled, out_type=row, num_threads=1, thread_name="wg", kernel_name=name)).work
+             for name in ("first", "second")]
+    renamed = [len(counted) - before, named[0] == named[1]]
+with tempfile.TemporaryDirectory() as apart, tuning.verdicts_kept_in(apart), generation.assumed("sm90"):
+    warps = [only(pl.pallas_call(doubled, out_shape=row, grid=(1,), name=f"warps{warps}",
+                                 compiler_params=plgpu_triton.CompilerParams(num_warps=warps))).warps
+             for warps in (1, 8)]
+print(json.dumps({**kept, "alike": works, "renamed": renamed, "warps": warps}))
 """
 """Counted in a fresh process over a tuning store held in the directory argv[1]: an H100's attention forward
 traced, the kernels it counted (`emission._launched`, by name) and the estimates its kernels carry; then two
 kernels of one name and one printed body, each inlining a Mosaic GPU function whose hidden state (a field no
 text shows) multiplies its word once or three times, each a first count in its process: the work each
-counted (`alike`)."""
+counted (`alike`); one body launched under two names over a store of their own, the counts they took and
+whether their works agree (`renamed`); and one Pallas Triton body at one warp and at eight, each its own
+name, the warps each count issues over (`warps`)."""
 
 
 def test_a_launchs_count_is_kept_for_the_next_start_by_its_bodys_structure(tmp_path):
@@ -957,7 +977,10 @@ def test_a_launchs_count_is_kept_for_the_next_start_by_its_bodys_structure(tmp_p
     agree but whose inlined Mosaic GPU function emits other instructions (a hidden field multiplies its word
     once or three times) each count their own work, and the next start reads each its own: a kept count is
     keyed on the body's structure and every callable it runs (`emission._kept_key`), never on the body's
-    text, which keyed the second kernel on the first's count. One process pair holds both."""
+    text, which keyed the second kernel on the first's count. A body two launches name apart is counted once
+    and read back for the second, as a launch's name (`report.named`: its identity's digest) is no part of its
+    count, though a Triton launch's warps, its parameters' and no part of its body, keep two counts apart.
+    One process pair holds them all."""
     from process_support import fresh
 
     first, second = fresh(KEPT_COUNTS, str(tmp_path)), fresh(KEPT_COUNTS, str(tmp_path))
@@ -965,3 +988,5 @@ def test_a_launchs_count_is_kept_for_the_next_start_by_its_bodys_structure(tmp_p
     assert (second["counted"], second["estimates"]) == ([], first["estimates"]), second
     assert first["alike"]["1"] != first["alike"]["3"], first
     assert second["alike"] == first["alike"], (first, second)
+    assert first["renamed"] == second["renamed"] == [1, True], (first, second)
+    assert first["warps"] == second["warps"] == [1, 8], (first, second)

@@ -2116,15 +2116,15 @@ def _counted_once(kernel, stated: Stated) -> "Launched":
 
 def _count_key(kernel, stated: Stated, forms: Mapping | None, buffers: Mapping) -> tuple | None:
     """What a kernel equation's count reads (`_launched`): its kernel by its `report.named` name in this
-    process (`report.named_here`), its operand buffers (`_buffers`), grid, cluster, threads and their axis,
-    special-function forms (`_effective_forms`), platform, architecture and target counted for (`gpu_target`
-    whole: `_Counting.exposed` reads its rates and latencies), whether it interprets, its launch's statement;
-    None for a kernel no launch named here or a statement holding a traced value."""
+    process (`report.named_here`), operand buffers (`_buffers`), grid, cluster, threads and their axis or a
+    Triton program's warps (`triton_warps`), forms (`_effective_forms`), platform, architecture, target
+    (`gpu_target` whole: `_Counting.exposed` reads its rates and latencies), whether it interprets and its
+    statement; None for a kernel no launch named here or a statement holding a traced value."""
     if kernel.primitive is mpmd.mpmd_map_p:
         (mesh,) = kernel.params["meshes"]
         name, threads = mesh.kernel_name, (mesh.num_threads, mesh.thread_name)
     else:
-        name, threads = kernel.params["name"], None
+        name, threads = kernel.params["name"], triton_warps(kernel)
     if not isinstance(name, str) or not report.named_here(name):
         return None
     if any(isinstance(leaf, jax_core.Tracer) for leaf in jax.tree.leaves(dataclasses.astuple(stated))):
@@ -2159,11 +2159,11 @@ def _kept(kernel, stated: Stated, key: tuple, forms: Mapping | None, buffers: Ma
 
 
 def _kept_key(kernel, key: tuple) -> str | None:
-    """What decides a named kernel's count across starts (`report.stored_key`): process key (`_count_key`),
-    each aval by its type's text, the whole targets it counts for and interprets (`generation.gpu_target`,
-    `interpreted_target`), its body by the lowering cache's structural encoding (`_encoded_body`: every
-    callable it runs, by code, state and package) and this module's counting code, importing every part of the
-    count. None where a part has no JSON form (`tuning.encoded`), the body none, or installation no seal."""
+    """What decides a named kernel's count across starts and launches (`report.stored_key`): its process key
+    but its name (`_count_key`), avals by their text, the whole targets it counts for and interprets
+    (`gpu_target`, `interpreted_target`), its body by the lowering cache's structural encoding
+    (`_encoded_body`: every callable it runs, by code, state and package) and this module's counting code.
+    None where a part has no JSON form (`tuning.encoded`), the body none, or installation no seal."""
     from dew.nn.kernels import tuning
 
     name, primitive, avals, buffers, grid, cluster, threads, forms, platform, capability, *_, interpreting, \
@@ -2171,7 +2171,7 @@ def _kept_key(kernel, key: tuple) -> str | None:
     if (body := _encoded_body(kernel)) is None:
         return None
     try:
-        fields = (name, primitive, [str(aval) for aval in avals],
+        fields = (primitive, [str(aval) for aval in avals],
                   [[at, given, str(aval)] for at, (given, aval) in buffers], [*grid],
                   [[axis, size] for axis, size in cluster], tuning.encoded(threads), forms, platform,
                   tuning.encoded(capability), tuning.encoded(generation.gpu_target()),
@@ -2183,15 +2183,17 @@ def _kept_key(kernel, key: tuple) -> str | None:
 
 
 def _encoded_body(kernel) -> str | None:
-    """The digest of a kernel's body as the Pallas lowering cache encodes it to key the module it lowers
-    (`lowering_cache._jaxpr_encoded`, its placement kept): each equation, operand, constant and parameter by
-    its structure, every callable by its code, what its cells and defaults hold and its package's tree
-    (a declared source's, Dew's, whose globals its code reads; JAX's by the sealed installation). None for a
-    body holding what the encoding cannot identify (`Uncacheable`), whose count no start keeps."""
+    """The digest of a kernel's body as the Pallas lowering cache encodes it (`lowering_cache._jaxpr_encoded`,
+    its placement kept) but its function's name, its launch's (`report.named`), which no count reads: each
+    equation, operand, constant and parameter by its structure, every callable by its code, what its cells
+    and defaults hold and its package's tree (a declared source's, Dew's; JAX's by the sealed installation).
+    None for a body holding what the encoding cannot identify (`Uncacheable`), whose count no start keeps."""
     from jax._src.pallas.mosaic_gpu import lowering_cache, lowering_cache_encoding
 
+    body = _body(kernel)
+    unnamed = body.replace(debug_info=body.debug_info._replace(func_src_info="kernel"))
     try:
-        return hashlib.sha256(lowering_cache._jaxpr_encoded(_body(kernel), placed=True)[1]).hexdigest()
+        return hashlib.sha256(lowering_cache._jaxpr_encoded(unnamed, placed=True)[1]).hexdigest()
     except lowering_cache_encoding.Uncacheable as uncacheable:
         _log.debug("%s's count is kept by no start: %s", kernel.primitive.name, uncacheable)
         return None
