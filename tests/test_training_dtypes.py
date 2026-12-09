@@ -63,9 +63,10 @@ def test_a_split_lookup_moves_its_rows_not_its_table_where_they_outweigh_twice_i
     over four shards, fsdp 4 or fsdp 2 by tensor 2), the rows move over the vocabulary's axes alone: the
     lookup takes them from each device's shard with no gather of a float (the table's or the rows'), and the
     gradient scatters each data replica's own into its shards, summed over data. Either way the rows equal
-    the whole take's (a normal draw's table holds no negative zero, the one value the sum over shards turns,
-    to a positive zero), and the table's gradient is every token's cotangent added to its row: small
-    integers, whose sums are exact in float32 in any order."""
+    the whole take's, a negative id's its row counted from the table's end (row 16038; a normal draw's table
+    holds no negative zero, the one value the sum over shards turns, to a positive zero), and the table's
+    gradient is every token's cotangent added to its row: small integers, whose sums are exact in float32 in
+    any order."""
     from jax.sharding import Mesh, NamedSharding, PartitionSpec
     from sharded import collective_axes
 
@@ -76,6 +77,7 @@ def test_a_split_lookup_moves_its_rows_not_its_table_where_they_outweigh_twice_i
     rng = np.random.default_rng(vocab)
     table = rng.standard_normal((vocab, 32)).astype(np.float32)
     ids = rng.integers(0, vocab, (8, 8)).astype(np.int32)
+    ids[0, 0] = -1
     cotangent = rng.integers(-4, 5, (8, 8, 32)).astype(np.float32)
 
     def loss(table, ids, cotangent):
@@ -98,6 +100,41 @@ def test_a_split_lookup_moves_its_rows_not_its_table_where_they_outweigh_twice_i
         assert not [axes for op, axes in collective_axes(lookup, mesh, values=True) if op == "all-gather"]
     gathered = [axes for op, axes in collective_axes(step, mesh, values=True) if op == "all-gather"]
     assert any("data" in axes for axes in gathered) != apart, collective_axes(step, mesh, values=True)
+
+
+@pytest.mark.mesh(devices=8)
+def test_a_lookup_whose_width_and_rows_share_an_axis_takes_its_rows_whole():
+    """A lookup past the threshold whose rules split the table's width over the data axis its rows split too
+    (vocab on fsdp, embed on data, rows on data and fsdp; row 16039): one array places no axis twice, so its
+    rows are taken as GSPMD takes them, every row its width whole and the whole take's, a negative id's its
+    row from the table's end, and the gradient every token's cotangent added to its row."""
+    from jax.sharding import Mesh, NamedSharding, PartitionSpec
+
+    from dew.nn.blocks import table_rows
+
+    mesh = Mesh(np.asarray(jax.devices()[:8]).reshape(2, 4), ("data", "fsdp"))
+    rules = (("vocab", "fsdp"), ("embed", "data"), ("activation_batch", ("data", "fsdp")))
+    rng = np.random.default_rng(16039)
+    table = rng.standard_normal((64, 32)).astype(np.float32)
+    ids = rng.integers(0, 64, (8, 8)).astype(np.int32)
+    ids[0, 0] = -1
+    cotangent = rng.integers(-4, 5, (8, 8, 32)).astype(np.float32)
+
+    def loss(table, ids, cotangent):
+        return jnp.sum(table_rows(table, ids, jnp.bfloat16).astype(jnp.float32) * cotangent)
+
+    batch = PartitionSpec(("data", "fsdp"))
+    specs = (PartitionSpec("fsdp", "data"), batch, batch)
+    with jax.set_mesh(mesh), nn.logical_axis_rules(rules):
+        placed = [jax.device_put(value, NamedSharding(mesh, spec))
+                  for value, spec in zip((table, ids, cotangent), specs, strict=True)]
+        rows = jax.jit(functools.partial(table_rows, dtype=jnp.bfloat16))(*placed[:2])
+        gradient = jax.jit(jax.grad(loss), out_shardings=placed[0].sharding)(*placed)
+    assert rows.shape == (8, 8, 32)
+    np.testing.assert_array_equal(np.asarray(rows), np.asarray(jnp.asarray(table)[ids].astype(jnp.bfloat16)))
+    expected = np.zeros_like(table)
+    np.add.at(expected, ids, cotangent)
+    np.testing.assert_array_equal(gradient, expected)
 
 
 @pytest.mark.parametrize("dtype", [jnp.float32, jnp.bfloat16])

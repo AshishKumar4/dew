@@ -2,7 +2,7 @@
 
 import functools
 import math
-from collections.abc import Callable
+from collections.abc import Callable, Collection
 from functools import partial
 from typing import TYPE_CHECKING, NamedTuple, overload
 
@@ -13,7 +13,7 @@ from flax import linen as nn
 from flax.typing import Dtype, PrecisionLike
 from jax.typing import DTypeLike
 
-from dew.mesh import logical_spec, mesh_axes
+from dew.mesh import kept_axes, logical_spec, mesh_axes, spec_axes
 from dew.nn.dense import Dense, DenseGeneral
 from dew.nn.derivatives import Realization, Statement, bind
 from dew.nn.dropout import Dropout
@@ -60,23 +60,25 @@ def _taken_apart(table: jax.Array, ids: jax.Array, dtype: jnp.dtype,
                  vocabulary: tuple[str, ...]) -> jax.Array:
     """`table[ids]` in `dtype` with the table's rows left where they are (row 16021: GSPMD gathered a 9B's
     whole float32 table, 3.9 GB a device a step, to take a step's rows): each device takes, of its group's
-    ids (gathered over the `vocabulary` axes alone, as `_kept_apart` places them), the rows its shard holds,
+    ids (gathered over the `vocabulary` axes alone, `_rows_placed`), the rows its shard holds,
     a zero selected for each row another shard holds, and the shards' rows are summed back to each device's
     own over the `vocabulary` axes: a sum of one row and zeros, the whole take's value for value (a negative
     zero summed to a positive one), a NaN or infinity elsewhere in the table never spread, as a product with
     a mask would spread it. Where its group's rows do not split evenly over those axes, every device keeps
     all its group's rows."""
-    names = ("activation_batch", "activation_length", *(None,) * (ids.ndim - 2))[:ids.ndim]
-    # A spec's entries, each dimension's, the trailing ones it leaves out none.
-    kept = [tuple(axis for axis in mesh_axes(entry) if axis not in vocabulary)
-            for entry in (*logical_spec(names, ids.shape), *(None,) * ids.ndim)[:ids.ndim]]
-    width = (*logical_spec(("vocab", "embed"), table.shape), None, None)[1]
-    shards = math.prod(jax.sharding.get_abstract_mesh().shape[axis] for axis in vocabulary)
-    groups = math.prod(jax.sharding.get_abstract_mesh().shape[axis] for axis in kept[0])
-    scattered = ids.shape[0] % (groups * shards) == 0
-
-    def spec(entries) -> jax.sharding.PartitionSpec:
-        return jax.sharding.PartitionSpec(*(tuple(axes) if axes else None for axes in entries))
+    placed = _rows_placed(ids, vocabulary)
+    width = mesh_axes((*logical_spec(("vocab", "embed"), table.shape), None, None)[1])
+    if set(width) & spec_axes(placed):
+        # One array places no axis twice: a table whose width an axis splits that the rows split too is taken
+        # as GSPMD takes it (row 16039).
+        return rows_taken(table, ids).astype(dtype)
+    mesh = jax.sharding.get_abstract_mesh()
+    first = mesh_axes(placed[0])
+    shards = math.prod(mesh.shape[axis] for axis in vocabulary)
+    scattered = ids.shape[0] % (math.prod(mesh.shape[axis] for axis in first) * shards) == 0
+    # A negative id counts from the table's end, as the whole take and the gradient's scatter read it (row
+    # 16038), before its shard is found.
+    ids = jnp.where(ids < 0, ids + table.shape[0], ids)
 
     def local(shard: jax.Array, ids: jax.Array) -> jax.Array:
         size = shard.shape[0]
@@ -88,11 +90,19 @@ def _taken_apart(table: jax.Array, ids: jax.Array, dtype: jnp.dtype,
             return jax.lax.psum_scatter(rows, vocabulary, scatter_dimension=0, tiled=True)
         return jax.lax.psum(rows, vocabulary)
 
-    rows_entries = [*kept, mesh_axes(width)]
-    if scattered:
-        rows_entries[0] = (*kept[0], *vocabulary)
-    table_spec = jax.sharding.PartitionSpec(vocabulary, width)
-    return manual_map(local, in_specs=(table_spec, spec(kept)), out_specs=spec(rows_entries))(table, ids)
+    rows = jax.sharding.PartitionSpec((*first, *vocabulary) if scattered else placed[0], *placed[1:],
+                                      width or None)
+    table_spec = jax.sharding.PartitionSpec(vocabulary, width or None)
+    return manual_map(local, in_specs=(table_spec, placed), out_specs=rows)(table, ids)
+
+
+def _rows_placed(x: jax.Array, apart: Collection[str]) -> jax.sharding.PartitionSpec:
+    """Where a lookup's rows or their ids `x` (`[B, S, ...]`) are placed apart from the `apart` axes: as an
+    activation's rows are (`activation_batch`, `activation_length`), less those axes (`kept_axes`), over
+    which every device holds its group's rows whole; an entry each of `x`'s dimensions."""
+    names = ("activation_batch", "activation_length", *(None,) * (x.ndim - 2))[:x.ndim]
+    spec = kept_axes(logical_spec(names, x.shape), lambda axis: axis not in apart)
+    return jax.sharding.PartitionSpec(*(*spec, *(None,) * x.ndim)[:x.ndim])
 
 
 class TokenTable(NamedTuple):
@@ -216,13 +226,9 @@ def _vocabulary_apart(rows: int, ids: jax.Array, table: jax.Array) -> tuple[str,
 
 
 def _kept_apart(gathered: frozenset[str]) -> Callable[[jax.Array], jax.Array]:
-    """`x`, a lookup's rows or their ids `[B, S, ...]`, placed as an activation's rows are, less the
-    `gathered` axes, over which every device holds its group's rows whole (`_gathering`)."""
+    """`x`, a lookup's rows or their ids, placed apart from the `gathered` axes (`_rows_placed`)."""
     def apart(x: jax.Array) -> jax.Array:
-        names = ("activation_batch", "activation_length", *(None,) * (x.ndim - 2))[:x.ndim]
-        kept = [[axis for axis in mesh_axes(entry) if axis not in gathered]
-                for entry in logical_spec(names, x.shape)]
-        return constrained(x, jax.sharding.PartitionSpec(*(tuple(axes) if axes else None for axes in kept)))
+        return constrained(x, _rows_placed(x, gathered))
     return apart
 
 
