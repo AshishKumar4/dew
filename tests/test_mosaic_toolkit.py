@@ -1562,11 +1562,10 @@ def test_a_launch_runs_a_flags_branch_and_its_negations_branch_each_alone(semant
 
 
 @pytest.mark.gpu(reason="a warp's lanes hold values of their own only on the device")
-@pytest.mark.parametrize("read", ["uniform", "own"])
-def test_a_uniform_read_gives_each_lane_its_warps_lane_zero_value(read):
+def test_a_uniform_read_gives_each_lane_its_warps_lane_zero_value():
     """`across.uniform` of a scalar each lane of a warpgroup holds its own of (its thread's index plus 7, as
     a word each lane reads may differ) gives every lane its warp's lane 0's: one shuffle from a constant
-    lane. Read as each lane holds it, each lane's own (the control)."""
+    lane. Read as each lane holds it, each lane's own (the control), the two in one kernel."""
     from jax.experimental.mosaic.gpu import fragmented_array, utils
     from jax.extend.mlir import ir
     from jax.extend.mlir.dialects import arith, vector
@@ -1589,19 +1588,19 @@ def test_a_uniform_read_gives_each_lane_its_warps_lane_zero_value(read):
             _registers=np.asarray([held], dtype=object),
             _layout=fragmented_array.WGStridedFragLayout((128,), 1), _is_signed=True)
 
-    def body(out_gmem):
+    def body(uniform_gmem, own_gmem):
         held = plgpu.inline_mgpu(
             return_type=plgpu.ShapeDtypeStruct((), jnp.dtype(jnp.int32), layout=scalar))(own)()
-        read_value = across.uniform(held) if read == "uniform" else held
         each = plgpu.ShapeDtypeStruct((128,), jnp.dtype(jnp.int32), layout=lanes)
-        out_gmem[...] = plgpu.inline_mgpu(arg_types=(scalar,), return_type=each)(spread)(read_value)
+        for out_gmem, read_value in ((uniform_gmem, across.uniform(held)), (own_gmem, held)):
+            out_gmem[...] = plgpu.inline_mgpu(arg_types=(scalar,), return_type=each)(spread)(read_value)
 
-    kernel = jax.jit(plgpu.kernel(body, out_type=jax.ShapeDtypeStruct((128,), jnp.int32), grid=(1,),
-                                  grid_names=("programs",)))
-    out = ahead_arm(kernel, f"uniform read {read}")()
+    row = jax.ShapeDtypeStruct((128,), jnp.int32)
+    kernel = jax.jit(plgpu.kernel(body, out_type=(row, row), grid=(1,), grid_names=("programs",)))
+    uniform, each_own = ahead_arm(kernel, "uniform read")()
     threads = np.arange(128, dtype=np.int32)
-    expected = (threads // 32 * 32 if read == "uniform" else threads) + 7
-    np.testing.assert_array_equal(np.asarray(out), expected)
+    np.testing.assert_array_equal(np.asarray(uniform), threads // 32 * 32 + 7)
+    np.testing.assert_array_equal(np.asarray(each_own), threads + 7)
 
 
 ONCE_BUNDLES = [pytest.param("wgmma", marks=INTERPRETS), pytest.param("fed", marks=INTERPRETS), "mxu"]
