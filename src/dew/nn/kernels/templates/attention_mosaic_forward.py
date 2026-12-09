@@ -504,15 +504,17 @@ def scaled_forward(scaled_op, scaled_ba, arguments: tuple, *, residuals: Kept, i
         in_place_ba = scaled_op.bind(*arguments, residuals=residuals, interpret=interpret,
                                      into_raw=raw, active=may.astype(jnp.int32)[None])
         with tuning.pinned_where_taken(scaled_op, scaled_ba) as taken:
+            def out_of_place():
+                return jax.lax.cond(may, lambda: taken.run_bound(scaled_ba), lambda: finished(raw))
+
             pinned = (taken.completed(in_place_ba, taken.config) if taken.config is not None
                       else taken.pinned(in_place_ba))
-            if pinned is None or taken.pinnable(in_place_ba, pinned):
-                try:
-                    return taken.run_bound(in_place_ba)
-                except report.Exhausted:
-                    pass
-            return jax.lax.cond(
-                may, lambda: taken.run_bound(scaled_ba), lambda: finished(raw))
+            if pinned is not None and not taken.pinnable(in_place_ba, pinned):
+                return out_of_place()
+            try:
+                return taken.run_bound(in_place_ba)
+            except report.Exhausted:
+                return out_of_place()
 
     def rare():
         # When `scaled_op` drops the query prologue (non-in-place calls such as `Kept.SPLIT`), apply it
