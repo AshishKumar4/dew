@@ -8,6 +8,7 @@ form that confuses two axes of one extent shows it in its values (the keys-first
 square tiles alone). The proofs are reduced-tile proofs, shared by the kernel tiles of their structure
 (`algebra_laws`)."""
 
+import collections
 import contextlib
 import dataclasses
 import functools
@@ -133,13 +134,15 @@ def small(walked: int) -> tuple[tuple[int, int, int], ...]:
                         key=lambda tile: (sum(tile), tile)))
 
 
-def witness(declaration, shapes, kernel_tile: tuple[int, int, int], found: tuple,
-            walked: int = 2) -> tuple[int, int, int]:
+def witness(declaration, shapes, kernel_tile: tuple[int, int, int], found: tuple, walked: int = 2,
+            classes: collections.OrderedDict | None = None) -> tuple[int, int, int]:
     """The smallest tile of `walked` keys whose extents are equal and unequal as the kernel tile's are (an
-    unused axis, 0, apart) and whose forms' structure is `found`, the kernel tile's."""
+    unused axis, 0, apart) and whose forms' structure is `found`, the kernel tile's (the declaration's size
+    classes held in `classes`, `laws.skeletons`)."""
     for rows, keys, width in small(walked):
         tile = (rows, keys, width if kernel_tile[2] else 0)
-        if _pattern(tile) == _pattern(kernel_tile) and laws.skeletons(declaration, shapes(*tile)) == found:
+        if (_pattern(tile) == _pattern(kernel_tile)
+                and laws.skeletons(declaration, shapes(*tile), classes) == found):
             return tile
     raise AssertionError(f"no small tile takes the structure and the equal extents of {kernel_tile}")
 
@@ -160,15 +163,19 @@ def _certify_every_structure(declaration, shapes, tiles, walked: tuple[int, ...]
     """Each distinct structure `declaration`'s forms take over the kernel `tiles`, with each pattern of equal
     extents it takes it at, certified at its witness of each of `walked` keys a tile, and its extraction
     held to the exact optimum at the first kernel tile that takes it (the oracle, `exact_oracle`), whose
-    forms are the greedy extraction's it holds: the witnesses, no kernel's tiles, derived greedily alone."""
+    forms are the greedy extraction's it holds: the witnesses, no kernel's tiles, derived greedily alone.
+    Each tile's forms are the ones `walks.derive` binds there, one derivation a size class of the
+    declaration's (`laws.skeletons`)."""
     structures: dict = {}
+    classes: collections.OrderedDict = collections.OrderedDict()
     with _greedy():
         for tile in tiles:
-            structures.setdefault((laws.skeletons(declaration, shapes(*tile)), _pattern(tile)), tile)
-        witnesses = [witness(declaration, shapes, tile, found, keys)
+            structure = laws.skeletons(declaration, shapes(*tile), classes)
+            structures.setdefault((structure, _pattern(tile)), tile)
+        witnesses = [witness(declaration, shapes, tile, found, keys, classes)
                      for (found, _), tile in structures.items() for keys in walked]
     for tile in structures.values():
-        laws.skeletons(declaration, shapes(*tile))
+        laws.skeletons(declaration, shapes(*tile), classes)
     with _greedy():
         for tile in witnesses:
             laws.certified(declaration, shapes(*tile))
