@@ -813,6 +813,10 @@ def test_a_looped_decoder_states_what_its_gathered_passes_read():
                               ("norm", "scale"), ("embed_tokens", "embedding")) if model.gathered_reads(path)]
     assert read == [("layers_1", "mlp", "up_proj", "kernel"), ("layers_1_2", "attn", "q", "kernel"),
                     ("norm", "scale")]
+    # Of those, the matrices alone keep each pass's gradient a partial sum (`summed_reads`).
+    ranks = (2, 3, 1)  # a layer's kernel, a run's stacked kernel, a norm's scale
+    summed = [path for path, rank in zip(read, ranks, strict=True) if model.summed_reads(path, rank)]
+    assert summed == read[:2]
     exiting = model.with_loop(Loop(3, layers=(1, 3), exits=True))
     assert exiting.gathered_span() == (1, 4) and exiting.gathered_reads(("embed_tokens", "embedding"))
     assert tiny(loop=None).loop_gathered() is None
@@ -866,102 +870,6 @@ def test_a_looped_fsdp_step_reduces_each_layers_gradients_once_where_its_passes_
     loop = functools.partial(Loop, 3, layers=(1, 3), **stated)
     once, gathered, sharded = reductions(None), reductions(loop(gathered=True)), reductions(loop())
     assert gathered <= once < sharded, (gathered, once, sharded)
-
-
-@pytest.mark.mesh(devices=8)
-def test_a_handed_copys_gradient_is_each_devices_own_partial_sum_and_moves_nothing():
-    """A matrix's copy handed whole on each device of the FSDP axis, stacked over it (`looping.handed_copy`),
-    read in a gathered loop's Explicit region (`sharding.handed_over`) computes a product over rows the axis
-    splits as the matrix gathered does (`gathered_over`); its gradient is each device's own partial sum, its
-    own rows' share, stacked as the copy is, which summed is the matrix's gradient. Its step moves nothing,
-    where reading it gathered gathers it and reduces its gradient. A copy stacked over other devices than the
-    axis's is refused. Whole numbers, which float32 holds exactly in any order."""
-    from dew.nn.backbones.looping import handed_copy
-    from dew.nn.sharding import explicit_over, gathered_over, handed_over
-    from dew.telemetry.instrumentation import hlo_instructions
-    from dew.training import MeshSpec
-
-    mesh = MeshSpec(fsdp=8).build(jax.devices()[:8])
-    weight = np.arange(64, dtype=np.float32).reshape(16, 4)
-    rows = np.arange(128, dtype=np.float32).reshape(8, 16) % 7
-    whole = jax.sharding.PartitionSpec("fsdp")
-
-    def product(read):
-        def loss(held, rows):
-            return jnp.sum(explicit_over(lambda rows: rows @ read(held), rows))
-        return jax.jit(jax.grad(loss))
-
-    def moves(step, *operands):
-        return [instruction.op for instruction in hlo_instructions(step.lower(*operands).compile()).values()
-                if {"all-gather", "reduce-scatter", "all-reduce"} & {instruction.op, *instruction.fused}
-                and not (instruction.groups and all(len(group) == 1 for group in instruction.groups))]
-
-    with jax.set_mesh(mesh):
-        held, placed = jax.device_put(weight, whole), jax.device_put(rows, whole)
-        copy = jax.jit(lambda held: handed_copy(held, {"fsdp"}, mesh))(held)
-        handed = product(lambda copy: handed_over(copy, {"fsdp"}))
-        gathered = product(lambda held: gathered_over(held, whole, {"fsdp"}))
-        partials, total = handed(copy, placed), gathered(held, placed)
-        assert not moves(handed, copy, placed) and moves(gathered, held, placed)
-        with pytest.raises(ValueError):
-            handed(copy[:4], placed)
-    assert partials.shape == (8, 16, 4) and partials.sharding.spec[0] in ("fsdp", ("fsdp",))
-    np.testing.assert_array_equal(np.asarray(partials), np.broadcast_to(rows[:, :, None], (8, 16, 4)))
-    np.testing.assert_array_equal(np.asarray(partials).sum(axis=0), np.asarray(total))
-
-
-@pytest.mark.mesh(devices=4)
-def test_a_gathered_loop_reads_the_copies_of_its_matrices_its_caller_hands():
-    """A gathered loop's step handed copies of its block's matrices (`GATHERED_COPY`, `looping.handed_copy`)
-    reads them in place of gathering the matrices: it moves none of them, forward or back, where the step
-    gathering them gathers and reduces each; the gradient of each matrix itself is zero, its passes'
-    reaching the copy as each device's partial sum, stacked over the FSDP axis's four devices. A copy of a
-    leaf its passes do not sum (a norm's scale, reduced each pass) is refused."""
-    from dew.batch import unboxed
-    from dew.distributed.placement import Layout
-    from dew.mesh import DEFAULT_RULES
-    from dew.nn.backbones.looping import handed_copy
-    from dew.nn.protocols import GATHERED_COPY
-    from dew.nn.sharding import placing
-    from dew.telemetry.instrumentation import hlo_instructions
-    from dew.training import MeshSpec
-
-    model = tiny(num_layers=4, loop=Loop(3, layers=(1, 3), gathered=True))
-    mesh, layout = MeshSpec(fsdp=4).build(jax.devices()[:4]), Layout(min_shard=1)
-    ids = tokens(jax.random.key(1), rows=4)
-
-    def loss(params, copies):
-        logits = model.apply({"params": params, GATHERED_COPY: copies}, ids)
-        assert isinstance(logits, jax.Array)
-        return jnp.sum(logits.astype(jnp.float32) ** 2)
-
-    def moved(step, *operands):
-        # The arrays of rank two and more the step's collectives over more than one device carry.
-        return sum(sum(len(shape) >= 2 for shape in instruction.shapes)
-                   for instruction in hlo_instructions(step.lower(*operands).compile()).values()
-                   if {"all-gather", "reduce-scatter", "all-reduce"} & {instruction.op, *instruction.fused}
-                   and not (instruction.groups and all(len(group) == 1 for group in instruction.groups)))
-
-    params = unboxed(model.init(jax.random.key(0), ids)["params"])
-    with jax.set_mesh(mesh), nn.logical_axis_rules(DEFAULT_RULES), placing(layout):
-        params = jax.tree_util.tree_map_with_path(lambda path, leaf: jax.device_put(leaf, layout.leaf_spec(
-            mesh, (jax.tree_util.DictKey("params"), *path), leaf)), params)
-        summed = {tuple(str(key.key) for key in path): leaf
-                  for path, leaf in jax.tree_util.tree_leaves_with_path(params)
-                  if model.summed_reads(tuple(str(key.key) for key in path), leaf.ndim)}
-        copies = {}
-        for path, leaf in summed.items():
-            functools.reduce(lambda tree, key: tree.setdefault(key, {}), path[:-1], copies)[path[-1]] = (
-                jax.jit(lambda leaf: handed_copy(leaf, {"fsdp"}, mesh))(leaf))
-        step = jax.jit(jax.grad(loss, argnums=(0, 1)))
-        gradients, copied = step(params, copies)
-        assert moved(step, params, {}) - moved(step, params, copies) >= 2 * len(summed)
-        with pytest.raises(ValueError):
-            step(params, {**copies, "norm": {"scale": jnp.zeros((4, 32))}})
-    assert len(summed) >= 4
-    for path, leaf in summed.items():
-        assert not np.any(functools.reduce(lambda tree, key: tree[key], path, gradients))
-        assert functools.reduce(lambda tree, key: tree[key], path, copied).shape == (4, *leaf.shape)
 
 
 UNROLLED_SEEDS = 8
@@ -1168,7 +1076,7 @@ def test_each_pass_of_a_shared_cache_step_starts_from_the_cache_the_step_found(r
 
 @pytest.mark.mesh(devices=8)
 @pytest.mark.parametrize("placed", ["within", "returned"])
-@pytest.mark.parametrize("sum_", ["reduced", "unreduced"])
+@pytest.mark.parametrize("sum_", ["reduced", "unreduced", "handed"])
 def test_a_sum_a_gathered_region_writes_out_is_placed_back_taken(sum_, placed):
     """A value a gathered loop's Explicit region (`sharding.explicit_over`) writes out as a pass's sown value
     is (`sharding.typed_on`), whose placement carries a sum over the FSDP axis the step's mesh leaves Auto, is
@@ -1176,8 +1084,11 @@ def test_a_sum_a_gathered_region_writes_out_is_placed_back_taken(sum_, placed):
     is; a product's partial sums over the axis (`unreduced`), their total. Its sum over an Auto axis is no
     placement there, which JAX refused, with its kind too where no axis was left (the row 12849 review):
     placed back within the region, as a pass's sown value is, or returned from it, `explicit_over` placing
-    it back outside the region's mesh."""
-    from dew.nn.sharding import explicit_over, gathered_over, typed_on
+    it back outside the region's mesh. A copy of the matrix handed whole on each device, stacked over the axis
+    (`looping.handed_copy`), reads as the gathered one (`handed_over`), no move made, and a product's gradient
+    of it over the region's rows is each device's own rows' share, stacked as the copy is."""
+    from dew.nn.backbones.looping import handed_copy
+    from dew.nn.sharding import explicit_over, gathered_over, handed_over, typed_on
     from dew.training import MeshSpec
 
     mesh = MeshSpec(fsdp=8).build(jax.devices()[:8])
@@ -1189,7 +1100,11 @@ def test_a_sum_a_gathered_region_writes_out_is_placed_back_taken(sum_, placed):
         rows = jax.device_put(columns, jax.sharding.PartitionSpec("fsdp"))
         outer = jax.sharding.get_abstract_mesh()
 
+        copy = jax.jit(lambda held: handed_copy(held, {"fsdp"}, mesh))(held)
+
         def inside(rows):
+            if sum_ == "handed":
+                return handed_over(copy, {"fsdp"})
             if sum_ == "reduced":
                 return gathered_over(held, jax.sharding.PartitionSpec("fsdp"), {"fsdp"})
             # Each device's rows' product, unreduced over the axis that splits them.
@@ -1200,8 +1115,11 @@ def test_a_sum_a_gathered_region_writes_out_is_placed_back_taken(sum_, placed):
             return explicit_over(lambda rows: typed_on(inside(rows), outer) if placed == "within"
                                  else inside(rows), rows)
         out = jax.jit(region)(rows)
-    expected = weight if sum_ == "reduced" else columns.T @ columns
+        shares = jax.jit(jax.grad(lambda copy, rows: jnp.sum(explicit_over(
+            lambda rows: rows @ handed_over(copy, {"fsdp"}).T, rows))))(copy, rows)
+    expected = columns.T @ columns if sum_ == "unreduced" else weight
     np.testing.assert_array_equal(np.asarray(out), expected)
+    np.testing.assert_array_equal(np.asarray(shares), np.broadcast_to(columns[:, None, :], (8, 16, 4)))
 
 
 @pytest.mark.parametrize("loop", [

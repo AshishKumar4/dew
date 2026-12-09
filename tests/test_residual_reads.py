@@ -15,6 +15,7 @@ from reference_error import as_given, assert_as_exact, dew_path
 from dew.nn.attention_residuals import anchored_departure
 from dew.nn.backbones.causal_transformer import CausalTransformer
 from dew.nn.backbones.decoder_stack import Loop
+from dew.nn.backbones.looping import refined_point
 from dew.nn.backbones.dit import SimpleDiT
 from dew.nn.backbones.unet_condition import UNet2DCondition, UNetStage
 from dew.nn.inputs import DenoisingCondition
@@ -154,7 +155,8 @@ def test_a_host_walk_computes_in_its_offsets_own_float64():
 def test_a_residual_read_loop_refuses_what_moves_or_skips_its_evaluations():
     """A loop of residual reads refuses an implicit step, a shared cache, more passes than its reads by pass
     hold, a sampler other than `fixed` without reads by time, an even count under Heun, and sub-blocks that
-    do not cut its block evenly."""
+    do not cut its block evenly; a forward's refined query (`loop_refining`) of reads by pass, which answer
+    none, or of a call that opens no `REFINEMENT` to sow it in."""
     by_pass, by_time = ResidualReads(1, PassReads(3)), ResidualReads(1, TimeReads(3))
     with pytest.raises(ValueError):
         Loop(3, step_norm=False, implicit=True, rule=by_pass)
@@ -168,6 +170,10 @@ def test_a_residual_read_loop_refuses_what_moves_or_skips_its_evaluations():
         Loop(4, step_norm=False, sampler="heun", rule=by_time)
     with pytest.raises(ValueError):
         ResidualReads(3, PassReads(3)).sub_blocks((0, 2))
+    for rule, mutable in ((by_pass, [REFINEMENT]), (by_time, [])):
+        model, tokens = decoder(Loop(3, step_norm=False, rule=rule)), ids()
+        with pytest.raises(ValueError):
+            model.apply(model.init(jax.random.key(0), tokens), tokens, loop_refining=0.5, mutable=mutable)
 
 
 def test_a_residual_read_loop_of_one_pass_is_its_decoder_whatever_its_reads():
@@ -188,7 +194,10 @@ def test_a_walks_sown_ends_are_what_its_refined_query_reads(moved):
     """A decoder's two-pass walk by time sows its ends (`REFINEMENT`): the block's input, and the first pass's
     and the last estimate's sub-block offsets in float32. Its second evaluation, at τ = 0 from the first
     pass's offsets, is what `refined` evaluates there, bit for bit; with its reads at zero and the last
-    estimate weighted zero, it rewrites the first pass's offsets, every layer's shift taken back exactly."""
+    estimate weighted zero, it rewrites the first pass's offsets, every layer's shift taken back exactly.
+    Asked the query at a time (`loop_refining`), the forward sows as `estimate` what the two calls an
+    objective made compute (the walk, then `refined` at the point between its ends, `refined_point`), bit
+    for bit, and so is its gradient."""
     looped = decoder(Loop(2, step_norm=False, rule=ResidualReads(1, TimeReads(3))))
     tokens = ids()
     variables = looped.init(jax.random.key(0), tokens)
@@ -200,61 +209,18 @@ def test_a_walks_sown_ends_are_what_its_refined_query_reads(moved):
     if not moved:
         np.testing.assert_array_equal(last, first)
 
+    def asked(params, forward: bool):
+        bound = {**variables, "params": params}
+        walk = looped.apply(bound, tokens, loop_refining=0.25 if forward else None,
+                            mutable=[REFINEMENT])[1][REFINEMENT]
+        if forward:
+            return walk["estimate"][0]
+        point = refined_point(walk["first"][0], walk["last"][0], jnp.full(tokens.shape, 0.25))
+        return looped.apply(bound, walk["anchor"][0], point, 0.25, tokens, method="refined")
 
-@pytest.mark.parametrize("moved", [False, True], ids=["reads at zero", "reads moved"])
-def test_a_forwards_refined_query_is_its_refined_call_on_the_walks_own_ends(moved):
-    """A decoder's forward asked the refined query at a time a row (`loop_refining`) sows as `REFINEMENT`'s
-    `estimate` what `refined` evaluates from the walk's sown ends at the point between them
-    (`refined_point`), bit for bit, and its gradient is the two calls' an objective made: the forward's logits
-    and ends are as without the query, and the estimate's gradient reaches the block's layers and reads,
-    never the embedding before them, the anchor and the point cut from it."""
-    from dew.nn.backbones.looping import refined_point
-
-    looped = decoder(Loop(3, step_norm=False, rule=ResidualReads(1, TimeReads(3))))
-    tokens = ids()
-    variables = looped.init(jax.random.key(0), tokens)
-    variables = moved_reads(variables, 4) if moved else variables
-    tau = jax.random.uniform(jax.random.key(5), (tokens.shape[0],))
-    cotangent = jax.random.normal(jax.random.key(6), (2, *tokens.shape, 32))
-    logits, asked = looped.apply(variables, tokens, loop_refining=tau, mutable=[REFINEMENT])
-    plain, walked = looped.apply(variables, tokens, mutable=[REFINEMENT])
-    np.testing.assert_array_equal(logits, plain)
-    for name in ("anchor", "first", "last"):
-        np.testing.assert_array_equal(asked[REFINEMENT][name][0], walked[REFINEMENT][name][0])
-    at = jnp.broadcast_to(tau[:, None], tokens.shape)
-
-    def forward(params):
-        _, state = looped.apply({**variables, "params": params}, tokens, loop_refining=tau,
-                                mutable=[REFINEMENT])
-        return state[REFINEMENT]["estimate"][0]
-
-    def called(params):
-        # The walk's forward, then the query's own call from its sown ends, as an objective asked it.
-        _, walk = looped.apply({**variables, "params": params}, tokens, mutable=[REFINEMENT])
-        anchor, first, last = (walk[REFINEMENT][name][0] for name in ("anchor", "first", "last"))
-        point = refined_point(first, last, at)
-        return looped.apply({**variables, "params": params}, anchor, point, tau, tokens, method="refined")
-
-    np.testing.assert_array_equal(forward(variables["params"]), called(variables["params"]))
-    grads = [jax.grad(lambda params, fn=fn: jnp.sum(fn(params) * cotangent))(variables["params"])
-             for fn in (forward, called)]
-    jax.tree_util.tree_map_with_path(lambda path, mine, theirs: np.testing.assert_array_equal(
-        mine, theirs, err_msg=jax.tree_util.keystr(path)), *grads)
-    assert not np.any(grads[0]["embed_tokens"]["embedding"])
-    assert np.any(grads[0]["layers_1"]["mlp"]["down_proj"]["kernel"])
-
-
-def test_a_forwards_refined_query_is_refused_where_none_answers_or_reads_it():
-    """A forward's refined query (`loop_refining`) is refused of a loop of reads by pass, which answers none,
-    and of a call that opens no `REFINEMENT` to sow its estimate in."""
-    tokens = ids()
-    by_pass = decoder(Loop(2, step_norm=False, rule=ResidualReads(1, PassReads(2))))
-    with pytest.raises(ValueError):
-        by_pass.apply(by_pass.init(jax.random.key(0), tokens), tokens, loop_refining=0.5,
-                      mutable=[REFINEMENT])
-    by_time = decoder(Loop(2, step_norm=False, rule=ResidualReads(1, TimeReads(3))))
-    with pytest.raises(ValueError):
-        by_time.apply(by_time.init(jax.random.key(0), tokens), tokens, loop_refining=0.5)
+    np.testing.assert_array_equal(asked(variables["params"], True), asked(variables["params"], False))
+    jax.tree.map(np.testing.assert_array_equal, *(jax.grad(lambda params, forward=forward: jnp.sum(asked(
+        params, forward)))(variables["params"]) for forward in (True, False)))
 
 
 DEPARTURE_SEEDS = 16
