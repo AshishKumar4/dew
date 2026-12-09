@@ -14,6 +14,7 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
+from algebra_support import assert_placed_as_its_operand
 from fla_gdn_support import KernelCase
 from generation_support import lowers
 from kernel_compile import compile_mosaic_kernels
@@ -250,18 +251,10 @@ def test_a_scalings_tangent_sums_a_device_local_scale_in_a_checked_map():
 @pytest.mark.mesh(devices=2)
 def test_a_scalings_tangent_places_a_replicated_products_gradient_on_an_explicit_mesh():
     """Reverse mode through `factored.scaled_exactly`'s tangent rule on an Explicit two-device mesh, a
-    replicated product and a scale split over the devices (2 and 3): the product's gradient is the scales,
-    placed replicated as the product is (row 13703: its pullback handed back the scale's split)."""
-    from jax.sharding import AxisType, NamedSharding, PartitionSpec
-
-    mesh = jax.make_mesh((2,), ("data",), axis_types=(AxisType.Explicit,), devices=jax.devices()[:2])
-    with jax.set_mesh(mesh):
-        product = jax.device_put(jnp.ones((2,), jnp.float32), NamedSharding(mesh, PartitionSpec(None)))
-        scale = jax.device_put(jnp.asarray([2.0, 3.0], jnp.float32),
-                               NamedSharding(mesh, PartitionSpec("data")))
-        got = jax.jit(jax.grad(lambda p, s: jnp.sum(factored.scaled_exactly(p, s))))(product, scale)
-    assert got.sharding.spec == PartitionSpec(None), got.sharding
-    np.testing.assert_array_equal(np.asarray(got), np.asarray([2.0, 3.0], np.float32))
+    replicated product and a scale split over the devices (`assert_placed_as_its_operand`): the product's
+    gradient is the scales, placed replicated as the product is (row 13703: its pullback handed back the
+    scale's split)."""
+    assert_placed_as_its_operand(factored.scaled_exactly)
 
 
 def test_a_scalings_bf16_product_sums_its_broadcast_cotangents_wide():
