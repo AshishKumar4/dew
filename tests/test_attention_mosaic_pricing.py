@@ -807,7 +807,7 @@ def test_sass_listing_skips_dataflow_with_identical_rules_and_memoizes_cubins():
     assert tool is not None and sass.disassembler() is tool
     query = jax.ShapeDtypeStruct((1, 128, 2, 64), jnp.bfloat16)
     spans = template.spans(128, 128, 1, causal=True)
-    tiles = attention_mosaic.Tiles(64, 64, 2, 1, family=WGMMA)
+    tiles = attention_mosaic.Tiles(64, 64, 2, 2, family=WGMMA)
     with generation.assumed("sm90"), _pinned(tiles):
         exe = lowered_for(lambda query_in, key_in, value_in: attention_mosaic.forward(
             query_in, key_in, value_in, spans, natural=True), (query, query, query), "sm90").compile()
