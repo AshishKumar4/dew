@@ -14,7 +14,10 @@ import jax.numpy as jnp
 import numpy as np
 import optax
 from affine_run import dataset
+from arm_arithmetic import summed_as_run, widened
 from flax import linen as nn
+from model_support import float64_twin
+from reference_error import as_given, assert_as_exact
 
 from dew.batch import FROZEN
 from dew.lora import LoRA
@@ -22,17 +25,16 @@ from dew.nn.backbones.causal_transformer import CausalTransformer
 from dew.objectives.lm import LMObjective
 from dew.objectives.lm.chunked import model_logits
 from dew.objectives.rl.grpo import GRPOObjective
-from dew.objectives.rl.sessions import Call, Session, Status, pack, packed_rows
+from dew.objectives.rl.sessions import Call, Session, Status, pack
 from dew.sampling.text import Sampling
 from dew.training import Layout, MeshSpec, Trainer, TrainerAdvanced
 
 VOCAB, PROMPT, NEW = 48, 3, 6
 
 
-def sampled(softcap=None, temperature=0.7, adapted=False):
-    """Draws at `temperature` with top-k 12 and top-p 0.8, and each drawn
-    id's support, read off the same logits the sampler filtered. `adapted`
-    puts LoRA factors on the head, moved off zero, so no matrix alone is it."""
+def policy(softcap=None, temperature=0.7, adapted=False):
+    """The objective, its variables and its sampling at `temperature` with top-k 12 and top-p 0.8.
+    `adapted` puts LoRA factors on the head, moved off zero, so no matrix alone is it."""
     sampling = Sampling(temperature=temperature, top_k=12, top_p=0.8)
     model = CausalTransformer(vocab_size=VOCAB, emb_features=32, num_layers=2, num_heads=2,
                               num_kv_heads=1, mlp_features=64, max_seq_len=16,
@@ -50,11 +52,19 @@ def sampled(softcap=None, temperature=0.7, adapted=False):
     if adapted:
         params = {**params, "params": jax.tree.map(
             lambda leaf: jax.random.normal(jax.random.key(2), leaf.shape, leaf.dtype), params["params"])}
-    drawn = obj.policy(params, sampling)([[1, 2, 3], [4, 5, 6]], NEW, key=7).host()
+    return obj, params, sampling
+
+
+def sampled(obj, params, sampling, key: int):
+    """Full-length draws under `key` of `REPLAY_PROMPTS` prompts drawn by it, each a session of one call
+    holding the sampler's filtered likelihoods and each drawn id's support, read off the same logits the
+    sampler filtered."""
+    prompts = np.random.default_rng(key).integers(1, VOCAB, (REPLAY_PROMPTS, PROMPT)).tolist()
+    drawn = obj.policy(params, sampling)(prompts, NEW, key=key).host()
     assert (drawn.lengths == NEW).all(), "the fixture wants full-length draws"
     tokens = jnp.asarray(drawn.tokens)
     hidden = obj.token_scores(params, tokens).hidden
-    logits = model_logits(model, params, hidden)
+    logits = model_logits(obj.model, params, hidden)
     flat = logits.reshape(-1, VOCAB)
     for transform in sampling.transforms():
         flat = transform(None, flat)
@@ -73,24 +83,51 @@ def sampled(softcap=None, temperature=0.7, adapted=False):
             support=support,
         )
         rollouts.append(Session("t", "g", row, 0, (call,), Status.COMPLETED, float(row)))
-    return obj, params, drawn, sampling, rollouts
+    return rollouts
+
+
+REPLAY_SEEDS = 64
+"""Check 1's declared draws of the packed rescoring against the sampler's own filtered likelihoods, sized by
+`seeds_for` paired: the two read one model's logits, so they share their upstream rounding."""
+REPLAY_PROMPTS = 16
+"""The prompts a draw generates from: two prompts' twelve likelihoods a draw resolved no ratio in 512."""
 
 
 def test_an_adapted_head_rescores_its_support_and_trains_its_factors_alone():
     """No matrix alone is a head with LoRA factors on it, so the packed GRPO
-    scoring renormalizes the whole exact logits over each recorded support:
-    the sampler's own filtered likelihoods. A Trainer step on GRPO's loss
-    moves every factor and leaves the frozen base as it was."""
-    obj, params, _, sampling, rollouts = sampled(adapted=True)
-    grpo = GRPOObjective(obj.model, obj.seq_len, sampling_temperature=sampling.temperature,
-                         variables=params)
-    # As many rows as the chains need, in whole rows for every device.
-    needed = packed_rows(rollouts, PROMPT + NEW, truncation="mask")
-    rows = -(-needed // jax.device_count()) * jax.device_count()
-    batch = pack(rollouts, PROMPT + NEW, rows=rows, support_capacity=12 * NEW)
-    drawn_ids = batch["response_mask"] != 0
-    scored = np.asarray(grpo.packed_log_probs(params, batch))[drawn_ids]
-    np.testing.assert_allclose(scored, batch["behavior_log_probs"][drawn_ids], atol=2e-5)
+    scoring renormalizes the whole exact logits over each recorded support,
+    as exact as the sampler's own filtered likelihoods over drawn generations
+    (check 1, the truth the scoring in float64). A Trainer step on GRPO's
+    loss moves every factor and leaves the frozen base as it was."""
+    obj, params, sampling = policy(adapted=True)
+    grpo = GRPOObjective(obj.model, obj.seq_len, sampling_temperature=sampling.temperature, variables=params)
+    wide = GRPOObjective(float64_twin(obj.model), obj.seq_len, sampling_temperature=sampling.temperature,
+                         variables=widened(params))
+    # A row a prompt, in whole rows for every device: each draw's sessions are full length (`sampled`), each
+    # filling a row of PROMPT + NEW alone.
+    rows = -(-REPLAY_PROMPTS // jax.device_count()) * jax.device_count()
+
+    def draw(seed):
+        # The sampler records the reference inside the draw, so it samples in the arithmetic check 1 runs
+        # Dew's arm in (`summed_as_run`: fp32 product sums, as its users run it), not the suite's wide sums,
+        # which would hold the sampler's likelihoods nearer float64 than any user's run of it (row 16016).
+        with summed_as_run():
+            rollouts = sampled(obj, params, sampling, seed)
+        return (pack(rollouts, PROMPT + NEW, rows=rows, support_capacity=12 * NEW),)
+
+    def rescored(objective, variables):
+        def scored(batch):
+            return jnp.where(batch["response_mask"] != 0, objective.packed_log_probs(variables, batch), 0)
+        return scored
+
+    @as_given
+    def recorded(batch):
+        return np.where(batch["response_mask"] != 0, batch["behavior_log_probs"], 0)
+
+    assert_as_exact(rescored(grpo, params), recorded, draw, "support rescoring", seeds=REPLAY_SEEDS,
+                    truth_fn=rescored(wide, widened(params)))
+
+    (batch,) = draw(0)
 
     data = dataset(lambda: iter([batch]), batch=rows)
     trainer = Trainer(grpo, optax.sgd(0.1), key=jax.random.key(3), mesh=MeshSpec(),
