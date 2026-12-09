@@ -1343,17 +1343,19 @@ class GatedDeltaNet(nn.Module):
         state = None if held is None else held.astype(wide)
         if self.householders > 1 and query.shape[1] == 1 and forked is None:
             return self._updates_token(query, key, value, sides, held, valid, hooks, wide)
+        gates = {'gate': sides['a'].astype(wide), 'log_a': self.A_log.astype(wide),
+                 'bias': self.dt_bias.astype(wide), 'beta': sides['b'].astype(wide)}
         if self.householders > 1:
-            # A token's updates in turn, the chunked op's tokens (`recurrence.Hooks.substeps`).
-            key, value, b = (self._updates(x, axis=1) for x in (key, value, sides['b']))
-            sides = {**sides, 'b': b}
+            # A token's updates in turn, the chunked op's tokens, its log decay and write gates the layer's
+            # formed (`recurrence.Hooks.substeps`).
+            key, value, beta = (self._updates(x, axis=1) for x in (key, value, sides['beta']))
+            gates = {'log_decay': sides['g'].astype(wide), 'beta': beta.astype(wide)}
         if query.shape[1] > 1 or forked is not None:
             # fla's layer hands its rule the projections' dtype, the queries and keys on their own heads and
             # the gates beside them.
             loads, stores, table = (None, None, 0) if forked is None else forked
             return chunk(hooks, Chunk(
-                query, key, value, gate=sides['a'].astype(wide), log_a=self.A_log.astype(wide),
-                bias=self.dt_bias.astype(wide), beta=sides['b'].astype(wide), state=state, starts=starts,
+                query, key, value, **gates, state=state, starts=starts,
                 firsts=firsts if forked is None else None, loads=loads, stores=stores, held=table,
                 valid=valid,                **weight, **({'z': sides['z']} if 'z' in sides else {})),
                 chunk_size=self.chunk_size, max_segments=max_segments, dtype=normed_dtype)
@@ -1386,7 +1388,7 @@ class GatedDeltaNet(nn.Module):
         key, value, beta = (self._updates(x, axis=2)[:, 0] for x in (key, value, sides['beta']))
         if held is None:
             held = jnp.zeros((query.shape[0], self.num_v_heads, self.head_k_dim, self.head_v_dim), wide)
-        out, _, final = recurrence.step(dataclasses.replace(hooks, gates=None), recurrence.Step(
+        out, _, final = recurrence.step(hooks, recurrence.Step(
             held, query=query[:, 0], key=key, value=value, log_decay=sides['g'][:, 0], beta=beta,
             active=None if valid is None else valid[:, 0]))
         return out[:, None], final
@@ -1473,12 +1475,13 @@ class GatedDeltaNet(nn.Module):
 
     def _chunk_hooks(self, operand, normed: bool) -> recurrence.Hooks:
         """The sequence's chunked op (`chunk`) on the decode token's hooks (`_fused_hooks`), the conv and the
-        l2 norm before it (the conv's pieces, `held_scan`): the gates from their pre-activations and, where
-        `normed`, the gated norm in its epilogue, under the layer's declared bounds (`declared`)."""
+        l2 norm before it (the conv's pieces, `held_scan`): the gates from their pre-activations (a
+        DeltaProduct's formed, `Hooks.substeps`) and, where `normed`, the gated norm in its epilogue, under
+        the layer's declared bounds (`declared`)."""
         fused = self._fused_hooks(operand)
         return dataclasses.replace(fused, conv=None, l2norm=False, scale=self.head_k_dim ** -0.5,
                                    output=fused.output if normed else None, substeps=self.householders,
-                                   **self.declared)
+                                   gates=fused.gates if self.householders == 1 else None, **self.declared)
 
     def _fused_token(self, z, b, a, valid, operand):
         """A decode token's conv, gates, update and gated norm in one launch (`fused_token`): the
