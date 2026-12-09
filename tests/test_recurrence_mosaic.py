@@ -1610,7 +1610,6 @@ def test_a_persistent_launch_walking_many_tiles_holds_within_its_model_on_a_blac
         assert not mosaic_failures([record]), (build, mosaic_failures([record]))
 
 
-@COMPILES_ON_CPU
 _PACKED_KDA_SM100_GROUP = ('kimi-linear-kda', jnp.bfloat16, True, True, None)
 
 
@@ -1888,10 +1887,11 @@ def assert_a_start_certifies_each_kernel_at_most_twice(certified: list) -> None:
 @lowers('sm100')
 def test_a_b200_training_steps_start_certifies_each_kernel_at_most_twice():
     """The 4B training step on a compile-only B200 (`_reverse_walk_certified`): every kernel certified at most
-    twice, none kept spilled: its reverse walk, spilling at its producer's least, starts at its consumers'
-    statement's share (`Mosaic._started`) and holds there (from the ladder's foot it took eight)."""
+    twice, none kept spilled: its states and reverse walks start at their consumers' statement's share
+    (`Mosaic._started`), where the reverse walk, spilling at its least, holds, its ladder's foot far below."""
     certified = _reverse_walk_certified()[0]
-    assert certified[0].config.producers.of('recurrence_reverse') is not None, certified[0].config
+    started = {name for name, _ in certified[0].config.producers.caps}
+    assert {'recurrence_reverse', 'recurrence_states'} <= started, certified[0].config
     assert_a_start_certifies_each_kernel_at_most_twice(certified)
 
 
@@ -1939,7 +1939,7 @@ def test_a_training_steps_gradient_lowers_after_one_certification_whatever_its_v
     key heads and 4 value heads of 128, 2 rows of 256 tokens, bf16) on a compile-only A100: its gradient
     lowers, by the template or, where the template's tiles do not hold, the next kernel, and the template's
     start is one certification, as reverse mode runs it, whatever it answers: where no tiles held (its
-    scores' backward 8 bytes past 255 registers, row 6860), it certified 32 tiles and raised
+    scores' backward past the registers a thread holds, row 6860), it certified tile after tile and raised
     Unfitted from inside the call (row 6816). Which route takes the call is the template's coverage (row
     6860), not this test's."""
     from kernel_compile import lowered_for
