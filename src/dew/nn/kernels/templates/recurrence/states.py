@@ -121,10 +121,11 @@ def _gated_write(call: Call, corrected, loaded, *, load_scale=None) -> tuple:
         return corrected, decays if load_scale is None else [d * load_scale for d in decays]
     # One block of rows: a call whose chunk is its pairs' (`Call.pair`), its values gated.
     (ending, ending_low), ((gate, low),), _, memory = loaded
-    decays = algebra.raised(*memory)[:, None]
+    decays = (algebra.plain_decay(memory) if call.plain_decays else algebra.raised(*memory))[:, None]
     if load_scale is not None:
         decays = decays * load_scale
-    return algebra.scalar_write(corrected, ending, gate, ending_low, low), [decays] * slices
+    return (algebra.scalar_write(corrected, ending, gate, ending_low, low, plain=call.plain_decays),
+            [decays] * slices)
 
 
 def _last_write(call: Call, keys: Operand, k_ref, row, final_token, key_columns, columns, gated) -> tuple:

@@ -535,6 +535,7 @@ class Call:
     fla's lightning backward (`chunk_bwd_dqkwg` under `g_gamma`) forms none."""
     local_scores: bool = False
     head_slope: bool = False
+    """Whether its decay is a head's, the same at every token (a slope: MiniMax's lightning)."""
     unit_write: bool = False
     grouped_terms: bool = False
     """Its tiles' (`Tiles.grouped_terms`): what its issuers read (`operands.Issuing`)."""
@@ -573,6 +574,14 @@ class Call:
         where the forms written in per-thread code (`plgpu.inline_mgpu`) take their whole-tile forms and no
         barrier orders its threads' shared-memory reads and writes (`mosaic.synced`)."""
         return self.interpret or not self.family.addresses_threads
+
+    @property
+    def plain_decays(self) -> bool:
+        """Whether its forward's decays take one fp32 exponent (`algebra.plain_decay`): a head's slope
+        (`head_slope`) where no gradient reaches it (`decayed`, or a forward alone's), as fla's `g_gamma`
+        forms them, where a decay a gradient reads takes exact exponents (`algebra.range_decay`) at several
+        instructions an exponent more."""
+        return self.head_slope and (self.alone or not self.decayed)
 
     @property
     def gated_keys(self) -> bool:
