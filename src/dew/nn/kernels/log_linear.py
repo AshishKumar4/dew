@@ -79,10 +79,12 @@ def log_linear_attention(query, key, value, g, level_scales, *, scale: float | N
     # fla's chunked form scales the within and the levels' reads once, summed (its `b_o * SCALE`): scaled
     # apart, a pair of them cancelling read infinity less infinity.
     fla = starts is None and _fla_levels(dtype)
-    out = _within(q, k, v, g, weights, positions, scale=1.0 if fla else scale, documents=documents,
-                  packed=starts is not None)
     if fla:
+        # fla's within: the operands as given, their products' sums fp32 (`_rounded`), never widened first.
+        out = _within(query, key, value, g, weights, positions, scale=1.0, documents=documents, packed=False,
+                      issue=_rounded)
         return (scale * _levels_above(query, key, value, g, weights, within=out)).astype(dtype)
+    out = _within(q, k, v, g, weights, positions, scale=scale, documents=documents, packed=starts is not None)
     hooks = recurrence.Hooks(decay='scalar', delta=False, scale=scale)
     for level in range(WITHIN.bit_length(), levels(length)):
         half = 1 << (level - 1)
@@ -499,14 +501,24 @@ def _level_pairs(weight, count: int):
     return generation.linear_map(gathered, selected, jnp.asarray(_levels(count)), weight)
 
 
-def _within(q, k, v, g, weights, positions, *, scale: float, documents: int, packed: bool):
+def _rounded(name: str, left, right):
+    """A within block's products as fla's chunked form issues them (fla/ops/log_linear_attn/chunk.py at
+    413ad2c): the scores from the 16-bit queries and keys, the decayed weighted scores rounded to the 16-bit
+    dtype before they apply to the values (fla's `b_s`, rounded once where fla rounds the decayed scores, then
+    their product with the level weights), each product's sums fp32 (`scan.spread`'s `issue`)."""
+    if name == "apply":
+        left = left.astype(right.dtype)
+    return jnp.dot(left, right, preferred_element_type=jnp.float32)
+
+
+def _within(q, k, v, g, weights, positions, *, scale: float, documents: int, packed: bool, issue=None):
     """The pairs within each `WITHIN`-aligned block of a document's `positions` `[B, T]`, levels zero to
     `log2 WITHIN`: each token laid at its block's slot (a row's blocks in order, at most `ceil(T / WITHIN)`
     and its `documents` more), each block's reads the derived scan's (`scan.spread`, its decays
     `scan.between`), each pair's read times its query's weight of the pair's level, its output read back at
     each token's slot; where no document is `packed` the row's tokens are its slots, its blocks the row padded
     to whole blocks (no scatter or gather of every operand and the output, each a pass over the row of its
-    own)."""
+    own). `issue` the blocks' products (`scan.spread`'s; the portable math's where None)."""
     rows, length, groups, _ = q.shape
     heads = v.shape[2]
     if packed:
@@ -549,7 +561,7 @@ def _within(q, k, v, g, weights, positions, *, scale: float, documents: int, pac
     # pair's weight its query's at its level (`_level_pairs`).
     def head(query, key, value, decay, weight):
         pairs = _level_pairs(weight, weight.shape[-1])
-        return scan.spread(query, key, value, scan.between(decay[:, None]), weights=pairs)
+        return scan.spread(query, key, value, scan.between(decay[:, None]), weights=pairs, issue=issue)
 
     # A key head's value heads, its queries and keys unmapped among them, so their scores are formed once a
     # key head (each value head repeating them formed log-linear-mamba2's 64 a block, an fp32 product each);
