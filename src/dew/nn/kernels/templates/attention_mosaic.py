@@ -1820,7 +1820,9 @@ class MosaicBackward(_Mainloop[BackwardTiles]):
                     and min(config.block_q, config.block_k) not in fewer_rows(dkv_family)):
                 return False
             row_unit = backward_family(dkv_family, dkv).transposed_rows
-            if config.block_q % row_unit or config.block_k % row_unit:
+            key_rows = (config.block_k // config.consumers
+                        if config.shared_keys and dkv_family.walks_scoped else config.block_k)
+            if config.block_q % row_unit or key_rows % row_unit:
                 return False
         if not queries_first and split_queries(dq_family):
             return False

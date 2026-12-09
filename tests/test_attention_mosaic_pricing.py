@@ -725,3 +725,44 @@ def test_tpu_gqa_backward_scales_longest_and_handles_two_column_key_hook(case):
         split_cfg = dataclasses.replace(kh_bwd, columns=2)
         traced_kh = jax.make_jaxpr(lambda *a: kh_op._fwd(*a, interpret=False, config=split_cfg)[0])(*kh_args)
         assert len(traced_kh.out_avals) >= 4, traced_kh.out_avals
+
+
+def test_cp_async_shared_keys_requires_per_consumer_rows_to_divide_transposed_rows():
+    """On `CpAsync` (`sm80`/`sm86`/`sm89`), shared-keys `_load_shared_kv` loads each consumer's
+    `block_k // consumers` rows through `self.lhs`, so `32x32 c2 shared_keys=True` (`own_k = 16`) is refused
+    by `MosaicBackward.legal`, keeping `sm80` `d256` fp16 on a non-shared fused launch and `bf16` on `64`-key
+    shared-keys while `sm120` TMA `mma.sync.fed` still admits `32x32 c2 shared_keys=True`."""
+    sp = template.spans(1024, 1024, 1, causal=True)
+    for gen, width, dtype in (("sm86", 128, jnp.bfloat16), ("sm89", 128, jnp.bfloat16),
+                              ("sm80", 256, jnp.bfloat16), ("sm80", 256, jnp.float16)):
+        q = jax.ShapeDtypeStruct((1, 1024, 8, width), dtype)
+        res = jax.tree.map(lambda a: jax.ShapeDtypeStruct(a.shape, a.dtype), _residuals(q.shape))
+        with generation.assumed(gen):
+            target = generation.gpu_target()
+            op, args = attention_mosaic._backward_call(
+                q, q, q, sp, None, q, res, scale=None, natural=attention_mosaic.NATURAL, accurate=False)
+            ba = op.bind(*args, interpret=False)
+            bad = attention_mosaic.BackwardTiles(
+                32, 32, 1, 2, fused=True, family="mma.sync", shared_keys=True)
+            assert not op.legal(ba, bad, target), (gen, width, dtype, bad)
+            cfg = op.derived(ba, target)
+            assert cfg is not None and op.legal(ba, cfg, target), (gen, width, dtype, cfg)
+            fam = attention_mosaic.bundle_of(cfg, dtype, target=target)
+            if cfg.shared_keys:
+                assert (cfg.block_k // cfg.consumers) % fam.transposed_rows == 0, (gen, cfg, fam)
+            if (gen, width, dtype) == ("sm80", 256, jnp.float16):
+                assert cfg.fused and not cfg.shared_keys, cfg
+    q256 = jax.ShapeDtypeStruct((1, 4096, 16, 256), jnp.bfloat16)
+    k256 = jax.ShapeDtypeStruct((1, 4096, 4, 256), jnp.bfloat16)
+    res256 = jax.tree.map(lambda a: jax.ShapeDtypeStruct(a.shape, a.dtype), _residuals(q256.shape))
+    sp4k = template.spans(4096, 4096, 1, causal=True)
+    with generation.assumed("sm120"):
+        sm120 = generation.gpu_target()
+        op, args = attention_mosaic._backward_call(
+            q256, k256, k256, sp4k, None, q256, res256, scale=None,
+            natural=attention_mosaic.NATURAL, accurate=False)
+        ba = op.bind(*args, interpret=False)
+        tma_shared = attention_mosaic.BackwardTiles(
+            32, 32, 1, 2, fused=True, family="mma.sync.fed", shared_keys=True)
+        assert op.legal(ba, tma_shared, sm120)
+        assert attention_mosaic.bundle_of(tma_shared, jnp.bfloat16, target=sm120).transposed_rows == 32
