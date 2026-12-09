@@ -127,7 +127,7 @@ SLURM_TASK = {"SLURM_JOB_ID": "7", "SLURM_STEP_NODELIST": "node-0", "SLURM_NTASK
 """A Slurm step's task of eight on one node, its GPU the one at its local rank, as JAX places it."""
 
 
-@pytest.mark.parametrize(("env", "counted", "ungraphed"), [
+@pytest.mark.parametrize(("env", "counted", "held"), [
     ({"CUDA_VISIBLE_DEVICES": "0,1"}, None, True),
     ({"CUDA_VISIBLE_DEVICES": "0"}, None, False),
     # A place a pool would pin the process to narrows nothing (row 12761's review): `dew launch`'s rank and
@@ -144,23 +144,24 @@ SLURM_TASK = {"SLURM_JOB_ID": "7", "SLURM_STEP_NODELIST": "node-0", "SLURM_NTASK
      False),
     ({"CUDA_VISIBLE_DEVICES": "0,1", "XLA_FLAGS": "--xla_gpu_enable_command_buffer="}, None, False),
 ])
-def test_a_process_that_may_open_more_than_one_gpu_graphs_nothing_unless_its_run_named_the_commands(
-        env, counted, ungraphed):
-    """`import dew` keeps every command out of XLA's CUDA graphs in a process that may open more than one
-    GPU, where both GPUs' host threads hung instantiating graphs (row 12714): its visible GPUs, else those its
-    CUDA driver counts
+def test_a_process_that_may_open_more_than_one_gpu_graphs_only_its_held_commands_unless_its_run_named_them(
+        env, counted, held):
+    """`import dew` graphs only the commands an executable records before its GPUs' rendezvous
+    (`MULTI_GPU_GRAPHED`) in a process that may open more than one GPU, where both GPUs' host threads hung
+    instantiating graphs (row 12714): its visible GPUs, else those its CUDA driver counts
     (`dew._pool.local_gpus`), never a place a pool it may not join would pin it to; one GPU, an uncounted
     host or a run naming the commands keeps XLA's list. An environment that names its GPUs is read by Dew's
     own count; one that names none, by the driver's count `counted` (None uncounted).
     `prepare_process(multi_host=False)` under a Slurm step of eight tasks joins no pool, so its process opens
     every GPU it sees, as the eight-task row reads it."""
     from dew import _pool
-    from dew._devices import multi_gpu_ungraphed
+    from dew._devices import MULTI_GPU_GRAPHED, multi_gpu_graphs_held
 
+    assert MULTI_GPU_GRAPHED == "--xla_gpu_enable_command_buffer=FUSION,CUBLAS,CUBLASLT,CUDNN"
     named = "CUDA_VISIBLE_DEVICES" in env
     uncounted = None if counted is None else tuple(range(counted))
     opens = _pool.local_gpus if named else lambda selected, environ: uncounted
-    assert multi_gpu_ungraphed(env, opens) is ungraphed
+    assert multi_gpu_graphs_held(env, opens) is held
 
 
 
