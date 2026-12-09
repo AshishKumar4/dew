@@ -788,6 +788,44 @@ def test_a_programs_spilling_triton_launch_is_recorded_with_no_mosaic_kernel_bes
     assert missed == [("dew_softmax", True)]
 
 
+@COMPILE_ONLY
+def test_a_compiled_program_whose_binaries_cannot_be_read_is_uninspected():
+    """A program XLA compiled whose kernels' binaries its compile cannot read (XLA refusing to serialize an
+    executable past protobuf's 2 GiB, as a large program's did) raises `report.Uninspected`, the reading's
+    error its cause, no miss recorded: neither a program found spilling nothing nor a refusal of its compile,
+    which a caller weighing whether a program fits reads alone (`training.memory.refused_for_memory`)."""
+    from jax.experimental import pallas as pl
+    from jax.experimental.pallas import triton as pltriton
+    from jax.sharding import NamedSharding, PartitionSpec
+
+    from dew.nn.kernels.generation import compile_only_gpus
+
+    def doubled(x_ref, o_ref):
+        o_ref[...] = x_ref[...] * 2
+
+    shape = jax.ShapeDtypeStruct((64, 128), jnp.float32)
+
+    def program(x):
+        return pl.pallas_call(doubled, out_shape=shape, grid=(1,), name="dew_doubled__l0123456789",
+                              compiler_params=pltriton.CompilerParams(num_warps=4, num_stages=1))(x)
+
+    devices = jax.sharding.Mesh(np.array(compile_only_gpus("sm90")), ("data",))
+    spec = jax.ShapeDtypeStruct((64, 128), jnp.float32, sharding=NamedSharding(devices, PartitionSpec()))
+    refusal = jax.errors.JaxRuntimeError(
+        "RESOURCE_EXHAUSTED: Failed to serialize message xla.gpu.GpuExecutableProto: larger than 2GiB")
+
+    def unreadable(executable):
+        raise refusal
+
+    with (report.refusals(), generation.assumed("sm90"),
+          jax.sharding.use_abstract_mesh(generation.gpu_mesh(devices, "sm90"))):
+        lowered = jax.jit(program).trace(spec).lower()
+        with pytest.raises(report.Uninspected) as raised:
+            report.kept(lowered, relower=lambda: lowered, read=unreadable)
+        assert raised.value.__cause__ is refusal and not isinstance(raised.value, jax.errors.JaxRuntimeError)
+        assert not report.misses()
+
+
 def _paired(launch):
     """A compile-only H100's mesh, a maker of one paired SwiGLU step through `launch` (a function of its own
     each call, which JAX's trace cache keys anew), and its operands placed on the mesh."""

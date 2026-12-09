@@ -269,6 +269,12 @@ class Exhausted(ValueError):
     that ends so refuses the program (`compiled`), which no compile keeps spilling."""
 
 
+class Uninspected(RuntimeError):
+    """A program XLA compiled whose kernels' binaries could not be read (`_refused_binaries`), its cause the
+    reading's error: never a program found spilling nothing, nor a refusal of its compile (a device memory
+    miss among them), so a caller weighing whether a program fits reads only its compile's own failures."""
+
+
 @dataclasses.dataclass(frozen=True)
 class Miss:
     """A kernel its compile refused (`Binary.refused`: spilling, or its warpgroup MMAs serialized), or a
@@ -2081,4 +2087,8 @@ def _refused_binaries(lowered: jax.stages.Lowered, executable: jax.stages.Compil
     `read` (`binaries` where None), where it runs a template's (`reads_binaries`)."""
     if not reads_binaries(lowered):
         return []
-    return [found for found in (read or binaries)(executable) if found.refused]
+    try:
+        read_binaries = (read or binaries)(executable)
+    except Exception as error:
+        raise Uninspected(f"the compiled program's kernel binaries could not be read: {error}") from error
+    return [found for found in read_binaries if found.refused]
