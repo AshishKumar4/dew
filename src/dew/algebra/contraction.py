@@ -35,8 +35,8 @@ def contracted_ratio(axes: Sequence[str], output: str, operands: tuple, scale, d
     its operands with the scale its coefficient (`ratios.Ratio`, IEEE products): the scale and the operands
     unlanded factors of one product, so neither a subnormal scale underflows an input nor a product leaves the
     format before the scale meets it, and every derivative and transpose a ratio again
-    (`ratios._ratio_jvp`, `_ratio_transpose`), evaluated as one einsum where the scale is normal
-    (`ratios._realized`)."""
+    (`ratios._ratio_jvp`, `_ratio_transpose`), its first, where the scale is normal, one einsum's own
+    operations (`ratios._plain_tangent`)."""
     reduced = tuple(dict.fromkeys(tag for used in axes for tag in used if tag not in output))
     layout = (*output, *reduced)
     factors = [laid(operand.astype(dtype), used, layout)

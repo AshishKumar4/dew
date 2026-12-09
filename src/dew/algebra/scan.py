@@ -2005,9 +2005,9 @@ def _decayed_ratio(terms, exponent, *operands):
     """The sum over `terms` of its operands' products times `exp(exponent)` as the decayed rules mean it:
     the exponential and the operands unlanded factors of one ratio (`ratios.Ratio`, each term's one `e`
     factor the exponent's, no denominator), every derivative and transpose of which the algebra derives a
-    ratio again (`ratios._ratio_jvp`, `_ratio_transpose`), evaluated as the rules' values are
-    (`ratios._realized`), so no order forms a product past the format before the decay meets it, and a term
-    one of whose operands is zero is zero whatever the others. In the operands' promoted dtype, at least
+    ratio again (`ratios._ratio_jvp`, `_ratio_transpose`), its first as the rules' values are
+    (`ratios._plain_tangent`), so no order forms a product past the format before the decay meets it, and a
+    term one of whose operands is zero is zero whatever the others. In the operands' promoted dtype, at least
     fp32, landed to their own; an exponent of -inf a decay past every factor's floor."""
     dtype = jnp.result_type(exponent, *operands)
     work = jnp.promote_types(dtype, jnp.float32)
