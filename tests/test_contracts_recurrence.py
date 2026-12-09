@@ -13,6 +13,7 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
+from check1_wire import DRAWS, RECORDS
 from contract_support import (
     EDGES,
     FORWARD_ORDERS,
@@ -26,7 +27,6 @@ from contract_support import (
     order_set,
 )
 from generation_support import interprets
-from check1_wire import DRAWS, RECORDS
 from map_judge import marked_seeds, sharded
 from ssd_support import stepwise_scan
 
