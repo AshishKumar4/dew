@@ -334,3 +334,178 @@ def test_backward_price_work_keys_on_typed_operand_signature():
         second = backward_price_work(typed_op, ba, weak, fused, target, DQ_KERNEL)
         assert first is not None and second is not None
         assert len(first) == 1 and len(second) == 2, (first, second)
+
+
+def test_split_forward_pricing_matches_direct_launched_and_traces_once():
+    """Pricing a full-form split inference forward (`splits >= 2`) via `forward_price_work` and
+    `emission.launched_from` traces and emits `splits=2` once and matches direct `_launched` bit-for-bit
+    at `s in {4, 8, 16}` on both a dense bf16 decode walk and a paged bf16 decode walk (and skips wasted
+    `plain` planning on `tcgen05.rows` via `require_decides`)."""
+    from dew.nn.kernels import tuning
+    from dew.nn.kernels.templates import attention_decode, emission
+    from dew.nn.kernels.templates.attention_mosaic_derivation import (
+        _FORWARD_PRICE_WORK,
+        _FORWARD_SPLIT_EMITTED,
+        _trace_forward_direct,
+        forward_price_work,
+    )
+
+    names = ("query", "key", "value", "start", "end", "query_ids", "key_ids", "score_params",
+             "output_params", "initial", "drop", "table", "sources", "scales", "query_params")
+    hooks = ("score_params", "output_params", "query_params")
+
+    def check_split_caller(label: str, make_op_ba, target):
+        op2, ba2 = make_op_ba(2)
+        cfg = op2.derived(ba2, target)
+        assert cfg is not None, label
+        tile = op2.streamings(ba2, cfg, target)[0]
+        proxy = dataclasses.replace(tile, mode=None) if tile.mode is not None else tile
+        _FORWARD_PRICE_WORK.clear()
+        _FORWARD_SPLIT_EMITTED.clear()
+        for splits in (2, 4, 8, 16):
+            op_s, ba_s = make_op_ba(splits)
+            operands = tuple(() if n in hooks else tuning.shapes(ba_s.arguments[n]) for n in names)
+            hookless = dataclasses.replace(
+                op_s, **dict.fromkeys(op_s.HOOKS), score_kinds=(), score_dtypes=(), score_reduces=False,
+                output_kinds=(), output_dtypes=(), query_kinds=(), query_dtypes=(), query_widths=(),
+                query_trig=(), **({"form": "full"} if op_s.form == "spans" else {}))
+            cached = forward_price_work(hookless, ba_s, operands, ba_s.arguments["residuals"], proxy, target)
+            direct = _trace_forward_direct(hookless, ba_s, operands, ba_s.arguments["residuals"], proxy,
+                                           target)
+            assert cached is not None and direct is not None, (label, splits)
+            assert cached == direct, (label, splits, cached, direct)
+            assert op_s.price_config(ba_s, tile, target, issued=True) is not None
+        assert len(_FORWARD_SPLIT_EMITTED) == 1, (label, len(_FORWARD_SPLIT_EMITTED))
+        stored = next(iter(_FORWARD_SPLIT_EMITTED.values()))[0]
+        assert isinstance(stored, tuple) and bool(stored), (label, stored)
+
+    with generation.assumed("sm90"):
+        sm90 = generation.gpu_target()
+        q_dense = jax.ShapeDtypeStruct((1, 4, 2, 128), jnp.bfloat16)
+        k_dense = jax.ShapeDtypeStruct((1, 2048, 2, 128), jnp.bfloat16)
+        sp_dense = template.spans(4, 2048, 1, causal=False)
+        check_split_caller(
+            "dense-decode",
+            lambda s: attention_decode._stream_op(
+                q_dense, k_dense, k_dense, sp_dense, None, scale=None, table=None, sources=None,
+                out_dtype=jnp.float32, splits=s),
+            sm90)
+
+        q_paged = jax.ShapeDtypeStruct((2, 4, 2, 64), jnp.bfloat16)
+        pool = jax.ShapeDtypeStruct((2, 256, 16, 64), jnp.bfloat16)
+        table = jax.ShapeDtypeStruct((2, 128), jnp.int32)
+        sp_paged = template.spans(4, 2048, 2, causal=False)
+        check_split_caller(
+            "paged-decode",
+            lambda s: attention_decode._stream_op(
+                q_paged, pool, pool, sp_paged, None, scale=None, table=table, sources=None,
+                out_dtype=jnp.float32, splits=s),
+            sm90)
+
+        # Parted fp32 split forward (`parts == 3` on `sm90` `wgmma`, where `loads_parts` holds): logical
+        # batch must divide by `parts` as `_launch_flops` does.
+        q_fp32 = jnp.zeros((1, 128, 2, 64), jnp.float32)
+        k_fp32 = jnp.zeros((1, 1024, 2, 64), jnp.float32)
+        sp_fp32 = template.spans(128, 1024, 1, causal=False)
+
+        def make_sm90_fp32(s: int):
+            op, args = attention_mosaic._forward_call(
+                q_fp32, k_fp32, k_fp32, sp_fp32, None, scale=None, natural=False, splits=s)
+            assert op.parts > 1
+            return op, op.bind(*args, residuals=template.Kept.NONE, interpret=False)
+
+        with jax.default_matmul_precision("default"):
+            check_split_caller("sm90-fp32-parted-split", make_sm90_fp32, sm90)
+
+    # Second distinct caller: standalone split forward on Ampere (`sm80`, `Kept.NONE` full-form split).
+    with generation.assumed("sm80"):
+        sm80 = generation.gpu_target()
+        q_amp = jax.ShapeDtypeStruct((1, 64, 4, 128), jnp.bfloat16)
+        k_amp = jax.ShapeDtypeStruct((1, 1024, 2, 128), jnp.bfloat16)
+        sp_amp = template.spans(64, 1024, 1, causal=False)
+
+        def make_amp(s: int):
+            op, args = attention_mosaic._forward_call(
+                q_amp, k_amp, k_amp, sp_amp, None, scale=None, natural=False, splits=s)
+            return op, op.bind(*args, residuals=template.Kept.NONE, interpret=False)
+
+        check_split_caller("sm80-standalone-split", make_amp, sm80)
+
+    # `require_decides=True` skips non-deciding `plain` walks (compute-bound packed rows on `sm100` where
+    # `streams` is False) while `attention_decode.planned` still plans `("scaled", "bounded")`.
+    assert hasattr(emission, "launched_from") and hasattr(emission, "emitted_of")
+    with generation.assumed("sm100"):
+        sm100 = generation.gpu_target()
+        q_b200 = jnp.zeros((1, 64, 64, 128), jnp.bfloat16)
+        k_b200 = jax.ShapeDtypeStruct((1, 2048, 8, 128), jnp.bfloat16)
+        sp_b200 = template.spans(64, 2048, 1, causal=False)
+        rows, row_spans, _ = attention_decode.packed(q_b200, sp_b200, 8)
+        assert attention_decode.plan(
+            rows, k_b200, k_b200, row_spans, template.Hooks(), scale=None, target=sm100,
+            walk="plain", require_decides=True) is None
+        work, *_ = attention_decode.planned(q_b200, k_b200, k_b200, sp_b200, template.Hooks())
+        assert work is not None and set(work) == {"scaled", "bounded"}, work
+
+
+def test_backward_derivation_caches_and_dkv_properties_match_fresh():
+    """`BackwardTiles.dkv`/`dkv_apart`, `MosaicBackward._BACKWARD_SCOPES`, and `BackwardRegisters.at`
+    preserve exact parity with fresh uncached derivation across sm80/sm90 fused, shared-keys, and two-launch
+    candidates while reusing scopes across calls sharing GPU staging facts."""
+    from dew.nn.kernels.templates import attention_mosaic_registers, resources
+
+    plain = attention_mosaic.BackwardTiles(64, 64, 2, 1, fused=False, family=WGMMA)
+    assert plain.dkv is plain and not plain.dkv_apart and not plain.queries_first
+    for cfg in (
+        dataclasses.replace(plain, dkv_stages=3),
+        dataclasses.replace(plain, dkv_family=WGMMA, dkv_consumers=1, dkv_blocks=(64, 64)),
+        dataclasses.replace(plain, dkv_family="wgmma.fed", dkv_consumers=2),
+        dataclasses.replace(plain, fused=True),
+        dataclasses.replace(plain, fused=True, dkv_family="wgmma.fed", dkv_consumers=2),
+        dataclasses.replace(plain, dkv_blocks=(64, 128), dkv_stages=3),
+    ):
+        bq, bk = cfg.dkv_blocks or (cfg.block_q, cfg.block_k)
+        expected_dkv = dataclasses.replace(
+            cfg, family=cfg.dkv_family or cfg.family, consumers=cfg.dkv_consumers or cfg.consumers,
+            block_q=bq, block_k=bk, stages=cfg.dkv_stages or cfg.stages,
+            dkv_family=None, dkv_consumers=None, dkv_blocks=None, dkv_stages=None)
+        expected_apart = dataclasses.replace(expected_dkv, stages=cfg.stages) != dataclasses.replace(
+            cfg, dkv_family=None, dkv_consumers=None, dkv_blocks=None, dkv_stages=None)
+        assert cfg.dkv == expected_dkv, cfg
+        assert cfg.dkv_apart == expected_apart, cfg
+        assert cfg.queries_first == (cfg.fused and not expected_apart), cfg
+
+    spans_causal = template.spans(1024, 1024, 1, causal=True)
+    spans_full = template.spans(1024, 1024, 1, causal=False)
+    for gen in ("sm80", "sm90"):
+        with generation.assumed(gen):
+            target = generation.gpu_target()
+            attention_mosaic._BACKWARD_SCOPES.clear()
+            attention_mosaic._BACKWARD_OFFERED.clear()
+            attention_mosaic_registers._backward_registers_cached.cache_clear()
+            for width, kv_heads, dtype, accurate, spans in (
+                (128, 8, jnp.bfloat16, False, spans_causal),
+                (128, 2, jnp.bfloat16, False, spans_full),
+                (256, 4, jnp.bfloat16, False, spans_causal),
+                (128, 4, jnp.float16, True, spans_causal),
+            ):
+                q = jax.ShapeDtypeStruct((1, 1024, 8, width), dtype)
+                k = jax.ShapeDtypeStruct((1, 1024, kv_heads, width), dtype)
+                res = jax.tree.map(lambda a: jax.ShapeDtypeStruct(a.shape, a.dtype), _residuals(q.shape))
+                op, args = attention_mosaic._backward_call(
+                    q, k, k, spans, None, q, res, scale=None,
+                    natural=accurate, accurate=accurate)
+                ba = op.bind(*args, interpret=False)
+                offered = op._offered(ba, target)
+                assert offered and op._offered(ba, target) is offered, (gen, width, kv_heads, dtype, accurate)
+                cands = op.candidates(ba, target)
+                assert cands, (gen, width, kv_heads, dtype, accurate)
+                for cfg in cands:
+                    cached_bytes = op.staged_bytes(ba, cfg, target)
+                    cached_models = op._launch_models(ba, cfg, target)
+                    attention_mosaic._BACKWARD_SCOPES.clear()
+                    attention_mosaic_registers._backward_registers_cached.cache_clear()
+                    fresh_scopes = op._scopes_with_bytes(ba, cfg, target)
+                    fresh_bytes = max(resources.shared_bytes(e.layout, e.scope) for e, _ in fresh_scopes)
+                    assert cached_bytes == fresh_bytes, (gen, cfg, cached_bytes, fresh_bytes)
+                    assert op._launch_models(ba, cfg, target) == cached_models, (gen, cfg)
+            assert len(attention_mosaic._BACKWARD_SCOPES) > 0 and len(attention_mosaic._BACKWARD_OFFERED) > 0

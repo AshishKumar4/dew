@@ -76,7 +76,8 @@ def _key_views(family: mosaic.Family, named: dict, row, head, sources, table, *,
     launch walks one (`column_block`, the block's index among the columns' blocks), a step's block index
     the block's."""
     if page is None:
-        views = _views_of(family, named, row if sources is None else sources[row], head, heads=kv_heads)
+        key_row = row if sources is None else family.entry_of(sources, row)
+        views = _views_of(family, named, key_row, head, heads=kv_heads)
     else:
         views = _paged_views(named, table, row, head, page, block_k)
     if column_block is None or "values" not in views:
@@ -364,8 +365,9 @@ def _launch_body(program: _Program, layout, spec: algebra.Forward, hooks: Hooks,
                       relay=None if refs.relay is None else refs.relay.at[index],
                       codes=None if refs.converted is None or read.hooked.scales is None else fwd._Codes.of(
                           family, tuple(tile.at[index] for tile in refs.converted), read.hooked.scales,
-                          row if read.sources is None else read.sources[row], lax.div(head, group),
-                              tiles.block_k, interpret), value_width=value_width, decided=refs.decided,
+                          row if read.sources is None else family.entry_of(read.sources, row),
+                          lax.div(head, group), tiles.block_k, interpret), value_width=value_width,
+                      decided=refs.decided,
                       past_walks=walked, segmented=segmented, walking=walking, reach=reach,
                       column_offset=column_offset,
                       pingpong=(mosaic.Turns(family, refs.schedule, index, named=not interpret)

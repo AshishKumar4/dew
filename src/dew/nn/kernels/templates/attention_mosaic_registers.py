@@ -5,6 +5,7 @@ forward, peak, prologue, and backward consumer register counts (`forward_registe
 
 import collections
 import dataclasses
+import functools
 from collections.abc import Callable, Sequence
 from typing import Any
 
@@ -16,7 +17,7 @@ from jax import lax
 from jax._src.interpreters import partial_eval
 from jax.core import ShapedArray
 
-from dew.nn.kernels import targets
+from dew.nn.kernels import generation, targets
 from dew.nn.kernels.templates import mosaic, resources, swizzling
 from dew.nn.kernels.templates.attention import TILED, Kind
 from dew.nn.kernels.templates.attention_mosaic_program import (
@@ -689,6 +690,22 @@ def _keys_first_registers(family: mosaic.Family, config: BackwardTiles, width: i
     return phases + statistics + vectors
 
 
+def _backward_registers_for(spec: "BackwardRegisters", tiles: BackwardTiles, dq: bool,
+                            target: targets.GpuTarget | None) -> int:
+    family = bundle_of(tiles, spec.dtype, target=target)
+    width, value_width = (_width(each, family, spec.dtype) for each in (spec.width, spec.value_width))
+    return backward_registers(family, tiles, width, value_width, spec.dtype, accurate=spec.accurate,
+                              dq=dq, split=split_queries(family) and not spec.queries_first,
+                              params=spec.params, slopes=spec.slopes[0 if dq else 1],
+                              dropped=spec.dropped, hooked=spec.hooked, keys=spec.keys, head=spec.width)
+
+
+@functools.lru_cache(maxsize=4096)
+def _backward_registers_cached(spec: "BackwardRegisters", tiles: BackwardTiles, dq: bool,
+                               generation_name: str) -> int:
+    return _backward_registers_for(spec, tiles, dq, targets.TARGETS[generation_name])
+
+
 @dataclasses.dataclass(frozen=True)
 class BackwardRegisters:
     """A backward call's facts its launches' consumer registers read (`backward_registers`), the one
@@ -710,14 +727,15 @@ class BackwardRegisters:
     hooked: tuple[bool, bool]
     keys: int | None
 
+    def __post_init__(self):
+        object.__setattr__(self, "dtype", jnp.dtype(self.dtype))
+
     def at(self, tiles: BackwardTiles, *, dq: bool,
            target: targets.GpuTarget | None = None) -> int:
         """A consumer's registers in the dQ launch (`dq`) or the dK/dV launch at `tiles`, on the bundle they
         run on (`bundle_of`)."""
-        family = bundle_of(tiles, self.dtype, target=target)
-        width, value_width = (_width(each, family, self.dtype) for each in (self.width, self.value_width))
-        return backward_registers(family, tiles, width, value_width, self.dtype, accurate=self.accurate,
-                                  dq=dq, split=split_queries(family) and not self.queries_first,
-                                  params=self.params, slopes=self.slopes[0 if dq else 1],
-                                  dropped=self.dropped, hooked=self.hooked, keys=self.keys, head=self.width)
+        gen = generation.gpu_target().generation if target is None else target.generation
+        if gen in targets.TARGETS:
+            return _backward_registers_cached(self, tiles, dq, gen)
+        return _backward_registers_for(self, tiles, dq, target)
 

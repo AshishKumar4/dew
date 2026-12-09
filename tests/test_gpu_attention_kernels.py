@@ -126,9 +126,7 @@ def _kernels(part: int) -> None:
           for family in stability.GPU_TRITON_FAMILIES),
         # The stability cases whose kernel interpreted passes the CPU suite's target (`GPU_ONLY`), compiled.
         *(Cell(f"the accurate form is finite and as exact as the reference at fp32's edges: {family} {name}",
-               functools.partial(
-                   stability.test_the_accurate_form_is_finite_and_as_exact_as_the_reference_at_fp32s_edges,
-                   family, name))
+               functools.partial(stability.accurate_is_as_exact, family, name))
           for family, name in sorted(stability.GPU_ONLY["accurate"])),
         *(Cell(f"the Pallas-Triton backward reads a scaled forward's rows whatever its pass: {family}",
                functools.partial(
@@ -136,8 +134,7 @@ def _kernels(part: int) -> None:
                    family), at_run=FINITE_AT_RUN)
           for family in sorted(stability.GPU_ONLY["frozen rows"])),
         *(Cell(f"decode is finite and as exact as the reference at fp32's edges: {family} {form}",
-               functools.partial(stability.test_decode_is_finite_and_as_exact_as_the_reference_at_fp32s_edges,
-                                 family, form))
+               functools.partial(stability.decode_is_as_exact, family, form))
           for family, form in sorted(stability.GPU_ONLY["decode"])),
         *(Cell(f"the Mosaic mainloop's default is finite at fp32's edges: {family}",
                functools.partial(stability.default_is_finite, family, "mosaic"), "sm90", at_run=FINITE_AT_RUN)

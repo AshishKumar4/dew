@@ -2087,7 +2087,7 @@ def _counted_once(kernel, stated: Stated) -> "Launched":
     trace of the same kernel reads it (`_COUNTED`), a trace counting it meanwhile on another thread
     waited for rather than counted again; a count within a count counted on its own, waiting on none,
     so no thread waits on the count it is taking. A kernel `_count_key` cannot key counted afresh."""
-    forms, buffers = _effective_forms(kernel), _buffers(kernel)
+    forms, buffers = _effective_forms(kernel), buffers_of(kernel)
     key = _count_key(kernel, stated, forms, buffers)
     if key is None or _COUNTING_HERE.get():
         return _launched(kernel, stated, forms, buffers)
@@ -2234,7 +2234,7 @@ def _cluster(kernel) -> dict[str, int]:
     return dict(zip(mesh.cluster_names, mesh.cluster, strict=True))
 
 
-def _buffers(kernel) -> dict[int, tuple[int, jax_core.AbstractValue]]:
+def buffers_of(kernel) -> dict[int, tuple[int, jax_core.AbstractValue]]:
     """Each input of a kernel equation's body that is a buffer of the launch's, by its place: the buffer it
     is (its place; an output aliased to an input, that input's, `input_output_aliases`) and its whole aval.
     A core map's every input whole (`plgpu.kernel` allocates its scratch in its body); a pallas_call's index
@@ -2263,28 +2263,26 @@ def launch_work(kernel, stated: Stated) -> Work:
     return _counted_once(kernel, stated)[0]
 
 
-def _launched(kernel, stated: Stated, forms: Mapping | None, buffers: Mapping) -> "Launched":
-    """`launch_work`'s work, and the warps a program's issue spreads over (`warps_of`), its special functions'
-    `forms` (`_effective_forms`) and the launch's `buffers` its body views (`_buffers`)."""
-    body = _body(kernel)
+def emitted_of(kernel, stated: Stated, *, forms: Mapping | None = None) -> Emitted:
+    """`kernel`'s body `Emitted` at `stated`'s step-issue and segment shares (`_effective_forms` where
+    `forms` is None); split counts alter only grid and buffer extents, not the body's `Emitted`."""
+    forms = _effective_forms(kernel) if forms is None else forms
     # The share of its walk's steps whose consumer's share issues its products, each where it states none.
     share = 1.0 if stated.issued is None or not stated.steps else stated.issued / stated.steps
-    shares = stated.segment_shares
+    shares, body = stated.segment_shares, _body(kernel)
     if kernel.primitive is mpmd.mpmd_map_p:
         (mesh,) = kernel.params["meshes"]
-        counted = emitted(body, mesh.num_threads or 1, mesh.thread_name, forms=forms, issued=share,
-                          cluster=_cluster(kernel), segments=shares)
-    else:
-        warps = triton_warps(kernel)
-        counted = emitted(body, 1, None, forms=forms, issued=share, segments=shares,
-                          threads=resources.THREADS if warps is None else warps * inline_work.WARP)
-    # Its programs as its count's: a cluster's CTAs one program of the count (`Emitted.ctas`), each CTA a
-    # multiprocessor's program (`launch_programs`).
-    programs = math.prod(_grid(kernel))
+        return emitted(body, mesh.num_threads or 1, mesh.thread_name, forms=forms, issued=share,
+                       cluster=_cluster(kernel), segments=shares)
+    warps = triton_warps(kernel)
+    return emitted(body, 1, None, forms=forms, issued=share, segments=shares,
+                   threads=resources.THREADS if warps is None else warps * inline_work.WARP)
 
-    def issued(field: str) -> float:
-        return counted.issued(lambda work: getattr(work, field), stated.steps, programs, stated.tiles)
 
+def launched_from(counted: Emitted, stated: Stated, programs: int, buffers: Mapping, *,
+                  mosaic: bool, warps: int | None = None) -> "Launched":
+    """`launch_work`'s work and issue warps from `counted`, `stated`, `programs` (`Emitted.ctas`), and
+    `buffers`: one arithmetic owner shared by `_launched` and split-invariant repricing."""
     # The steps on its critical path: its longest program's walk where it states one, else their mean, a
     # CTA's.
     walked = stated.steps / (programs * counted.ctas) if stated.longest is None else stated.longest
@@ -2304,18 +2302,23 @@ def _launched(kernel, stated: Stated, forms: Mapping | None, buffers: Mapping) -
     # The tiles on its critical path: its programs' mean share, one where it states none.
     visited = 1 if stated.tiles is None else stated.tiles / programs
     # Its reads by buffer spent on its L2 bytes, none carried past the launch.
-    work = Work(**{unit: issued(unit) for unit in ISSUED_UNITS if unit != "issue_excess"},
-                device_bytes=compulsory, l2_bytes=rereads, device_reads=(),
-                span=walked, kernels=1, chains=counted.paths(walked, visited))
+    work = Work(**{u: counted.issued(operator.attrgetter(u), stated.steps, programs, stated.tiles)
+                   for u in ISSUED_UNITS if u != "issue_excess"}, device_bytes=compulsory, l2_bytes=rereads,
+                device_reads=(), span=walked, kernels=1, chains=counted.paths(walked, visited))
     # Its walking roles' issue slots, the most one of them issues a step (`Work.issue_excess`).
     issuing = counted.issued(issue_slots, stated.steps, programs, stated.tiles)
     # A Mosaic GPU program's warps: a core map's (`plgpu.kernel`) or a call compiled with Mosaic GPU's
     # parameters (`forms_of`); a Triton program's every warp, each issuing its one body (`triton_warps`);
     # another backend's unknown.
+    return Launched(dataclasses.replace(work, issue_excess=max(0.0, issue_slots(work) - issuing)),
+                    _warps(counted) if mosaic else float(warps or 0), counted.live)
+
+
+def _launched(kernel, stated: Stated, forms: Mapping | None, buffers: Mapping) -> "Launched":
+    """`launch_work`'s work and warps (`warps_of`), with `forms` (`_effective_forms`) and `buffers`."""
     mosaic = kernel.primitive is mpmd.mpmd_map_p or forms in KERNEL_FORMS.values()
-    warps = _warps(counted) if mosaic else float(triton_warps(kernel) or 0)
-    return Launched(dataclasses.replace(work, issue_excess=max(0.0, issue_slots(work) - issuing)), warps,
-                    counted.live)
+    return launched_from(emitted_of(kernel, stated, forms=forms), stated, math.prod(_grid(kernel)),
+                         buffers, mosaic=mosaic, warps=None if mosaic else triton_warps(kernel))
 
 
 def _warps(counted: Emitted) -> float:

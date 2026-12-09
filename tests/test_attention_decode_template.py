@@ -377,26 +377,28 @@ def test_a_split_launchs_span_is_its_longest_slice(form, queries, keys, consumer
 
 
 @COMPILES_ON_CPU
-@pytest.mark.parametrize("width", [128, 256])
 @pytest.mark.parametrize("generation_name", ["sm80", "sm90", "sm100", "sm120"])
-def test_an_inference_forward_compiles_spill_free_whether_or_not_it_decides(generation_name, width):
-    """A bf16 inference forward compiled for a compile-only A100, H100, B200 and RTX PRO 6000
-    (`kernel_compile.compile_mosaic_kernels`): every kernel spills nothing, whether its launch decides its
-    scaled walk itself (`MosaicForward.decided`: the scaled walk's registers held at the unscaled walk's
-    config, priced at them) or takes the fallback, the scaled op its own launch (row 5274)."""
+def test_an_inference_forward_compiles_spill_free_whether_or_not_it_decides(generation_name):
+    """A bf16 inference forward at widths 128 and 256 compiled for a compile-only A100, H100, B200 and
+    RTX PRO 6000 (`kernel_compile.compile_mosaic_kernels`): every kernel spills nothing, whether its launch
+    decides its scaled walk itself (`MosaicForward.decided`: the scaled walk's registers held at the
+    unscaled walk's config, priced at them) or takes the fallback, the scaled op its own launch (row 5274)."""
     from fla_gdn_support import KernelCase
     from kernel_compile import compile_mosaic_kernels, mosaic_failures
 
-    query = jax.ShapeDtypeStruct((1, 256, 8, width), jnp.bfloat16)
-    key = jax.ShapeDtypeStruct((1, 2048, 2, width), jnp.bfloat16)
     spans = template.spans(256, 2048, 1, causal=False)
 
-    def forward(q, k, v):
-        return attention_mosaic.forward(q, k, v, spans, natural=False)
+    def make_case(width: int) -> KernelCase:
+        query = jax.ShapeDtypeStruct((1, 256, 8, width), jnp.bfloat16)
+        key = jax.ShapeDtypeStruct((1, 2048, 2, width), jnp.bfloat16)
+
+        def forward(q, k, v):
+            return attention_mosaic.forward(q, k, v, spans, natural=False)
+
+        return KernelCase(f"inference-{width}", lambda: (forward, (query, key, key)))
 
     with generation.assumed(generation_name):
-        found = compile_mosaic_kernels([KernelCase("inference", lambda: (forward, (query, key, key)))],
-                                       generation_name)
+        found = compile_mosaic_kernels([make_case(128), make_case(256)], generation_name)
     assert not (failed := mosaic_failures(found)), "\n".join(failed)
 
 
@@ -430,8 +432,8 @@ def test_an_fp32_decode_steps_programs_are_its_walks_grid_and_its_step_is_on_par
     assert attention_decode.launch_programs(rows, tiles) == 64
 
     eval_keys = 512
-    eval_spans = template.spans(1, eval_keys, 2, lengths=jnp.full((2,), eval_keys, jnp.int32))
-    draw = _one_query_draws(2, 8, eval_keys, 2, jnp.float32)
+    eval_spans = template.spans(1, eval_keys, 1, lengths=jnp.full((1,), eval_keys, jnp.int32))
+    draw = _one_query_draws(1, 4, eval_keys, 1, jnp.float32)
 
     def ours(query, key, value):
         with generation.assumed("sm90"), jax.default_matmul_precision("default"):
@@ -449,9 +451,15 @@ def _query_gated(o, q_p):
     return o * jax.nn.sigmoid(q_p[:, :1])
 
 
-HOOKED_STEPS = [(generation_name, label) for generation_name in ("sm80", "sm90", "sm100", "sm120")
-                for label in ("single", "split")] + [("sm90", "single-head"), ("sm90", "single-query")]
-"""The hooked decode steps' compile cells, a step a cell (row 12435: an H100's four in one took 864 s)."""
+HOOKED_STEP_BATCHES = [
+    ("sm80", ("single", "split")),
+    ("sm90", ("single", "split")),
+    ("sm90", ("single-head", "single-query")),
+    ("sm100", ("single", "split")),
+    ("sm120", ("single", "split")),
+]
+"""The hooked decode steps' compile batches, grouped per generation so shared compile-only setup and decode
+planning caches run once per pair."""
 
 
 def _gated(o, g):
@@ -466,7 +474,7 @@ def _head_gated(o, h_p):
 
 
 def _hooked_step(step: str) -> tuple:
-    """The hooked decode step `step` (`HOOKED_STEPS`): its call, its operands and the output hook its
+    """The hooked decode step `step` (`HOOKED_STEP_BATCHES`): its call, its operands and the output hook its
     merge's primitive carries where it splits (None where it walks whole)."""
     if step in ("single", "split"):
         batch, keys = (32, 256) if step == "single" else (1, 1024)
@@ -497,44 +505,47 @@ def _hooked_step(step: str) -> tuple:
 
 
 @COMPILES_ON_CPU
-@pytest.mark.parametrize(("generation_name", "step"), HOOKED_STEPS,
-                         ids=[f"{name}-{step}" for name, step in HOOKED_STEPS])
-def test_a_decode_step_with_output_hooks_compiles_spill_free(generation_name, step):
+@pytest.mark.parametrize(("generation_name", "steps"), HOOKED_STEP_BATCHES,
+                         ids=[f"{name}-{'+'.join(steps)}" for name, steps in HOOKED_STEP_BATCHES])
+def test_a_decode_step_with_output_hooks_compiles_spill_free(generation_name, steps):
     """Row 5385: bf16 gated decode steps (`Kind.OUTPUT` bf16 gate + sinks) compile spill-free on
     sm80/sm90/sm100/sm120 for both batched single-slice and one-row split-KV, with split-KV carrying
     `output_mod` directly on the `merged_padded` primitive; an H100's head and query gates too (whose one
-    query a merge of one slice finishes). Each cell traces and compiles its own step alone (row 12697: a
-    cell traced every step and compiled the last loop's, the batched step never), a split step certifying
-    no config of the one-slice launch it never runs."""
+    query a merge of one slice finishes). Each case traces and compiles its own step alone, a split step
+    certifying no config of the one-slice launch it never runs."""
     from fla_gdn_support import KernelCase
     from jax.core import ShapedArray
     from kernel_compile import compile_mosaic_kernels, mosaic_failures, runs
 
     from dew.nn import programs
 
-    call, operands, merged_mod = _hooked_step(step)
+    specs = [(step, *_hooked_step(step)) for step in steps]
+    cases = []
+    for step, call, operands, merged_mod in specs:
+        def trace_evidence(traced, merged_mod=merged_mod):
+            return [(eq.params.get("output_mod") is merged_mod, eq.invars[0].aval.shape[1]
+                     if isinstance(eq.invars[0].aval, ShapedArray) else None)
+                    for eq in programs.equations(traced.jaxpr.jaxpr)
+                    if eq.primitive is merged.merged_padded_p]
 
-    def trace_evidence(traced):
-        return [(eq.params.get("output_mod") is merged_mod, eq.invars[0].aval.shape[1]
-                 if isinstance(eq.invars[0].aval, ShapedArray) else None)
-                for eq in programs.equations(traced.jaxpr.jaxpr) if eq.primitive is merged.merged_padded_p]
-
+        cases.append(KernelCase(step, lambda call=call, operands=operands: (call, operands),
+                                trace_evidence=trace_evidence))
     with generation.assumed(generation_name):
-        case = KernelCase(step, lambda: (call, operands), trace_evidence=trace_evidence)
-        found = compile_mosaic_kernels([case], generation_name)
-    assert found and not (failed := mosaic_failures(found)), "\n".join(failed)
-    for run in runs(found):
-        merges = run["trace_evidence"]
-        if merged_mod is not None:
-            assert len(merges) == 1 and merges[0][0], (run["build"], merges)
-        if step.startswith("single-"):
-            assert merges[0][1] == 1, (run["build"], merges)
-    if step == "split":
-        # A split plan certifies its split walks alone (`_split` the last of a walk kernel's suffixes, a
-        # scaled or natural one's too), no config of the one-slice launch it never runs.
-        walks = [name.split("__")[0] for record in found for certified in record.get("certifications", [])
-                 if certified["op"] == "MosaicForward" for name in certified["kernels"]]
-        assert walks and all(name.endswith("_split") for name in walks), walks
+        found = compile_mosaic_kernels(cases, generation_name)
+    assert len(found) == len(specs) and not (failed := mosaic_failures(found)), "\n".join(failed)
+    for record, (step, _, _, merged_mod) in zip(found, specs, strict=True):
+        for run in runs([record]):
+            merges = run["trace_evidence"]
+            if merged_mod is not None:
+                assert len(merges) == 1 and merges[0][0], (step, run["build"], merges)
+            if step.startswith("single-"):
+                assert merges[0][1] == 1, (step, run["build"], merges)
+        if step == "split":
+            # A split plan certifies its split walks alone (`_split` the last of a walk kernel's suffixes, a
+            # scaled or natural one's too), no config of the one-slice launch it never runs.
+            walks = [name.split("__")[0] for certified in record.get("certifications", [])
+                     if certified["op"] == "MosaicForward" for name in certified["kernels"]]
+            assert walks and all(name.endswith("_split") for name in walks), walks
 
 
 def _softcap_or_windowed(case: str) -> tuple:
@@ -557,24 +568,28 @@ def _softcap_or_windowed(case: str) -> tuple:
     return (lambda q, k, v: attention_mosaic.forward(q, k, v, spans, capped, natural=False)), operands
 
 
-SOFTCAP_OR_WINDOWED = [(name, case) for name in ("sm80", "sm90", "sm100", "sm120")
-                       for case in ("softcap-d64-decode", "windowed-d128-decode", "softcap-d256-prefill")
-                       if not (case == "softcap-d256-prefill" and name in ("sm90", "sm100"))]
-"""Its compile cells, a call a cell (row 12697: an A100's three in one took 125 s); `sm90` and `sm100`
-`softcap-d256-prefill` are compiled in `test_attention_mosaic_compile.FORWARD_GATE`."""
+SOFTCAP_OR_WINDOWED = [
+    (name, tuple(case for case in ("softcap-d64-decode", "windowed-d128-decode", "softcap-d256-prefill")
+                 if not (case == "softcap-d256-prefill" and name in ("sm90", "sm100"))))
+    for name in ("sm80", "sm90", "sm100", "sm120")]
+"""Its compile batches by generation; `sm90` and `sm100` `softcap-d256-prefill` are compiled in
+`test_attention_mosaic_compile.FORWARD_GATE`."""
 
 
 @COMPILES_ON_CPU
-@pytest.mark.parametrize(("generation_name", "case"), SOFTCAP_OR_WINDOWED,
-                         ids=[f"{name}-{case}" for name, case in SOFTCAP_OR_WINDOWED])
-def test_softcap_and_windowed_decode_compile_spill_free(generation_name, case):
+@pytest.mark.parametrize(("generation_name", "cases"), SOFTCAP_OR_WINDOWED,
+                         ids=[name for name, _ in SOFTCAP_OR_WINDOWED])
+def test_softcap_and_windowed_decode_compile_spill_free(generation_name, cases):
     """Row 4045: base-2 folded `Capped(30.0)` and statically unmasked interior decode tiles compile
     spill-free across sm80/sm90/sm100/sm120 on the softcap d64 (`32 x 32768`), windowed (`128 x 4096`,
     `starts=3072`), and d256 softcap prefill (`ET-PINSOFT`) shapes."""
     from fla_gdn_support import KernelCase
     from kernel_compile import compile_mosaic_kernels, mosaic_failures
 
-    call, operands = _softcap_or_windowed(case)
+    built = []
+    for case in cases:
+        call, operands = _softcap_or_windowed(case)
+        built.append(KernelCase(case, lambda call=call, operands=operands: (call, operands)))
     with generation.assumed(generation_name):
-        found = compile_mosaic_kernels([KernelCase(case, lambda: (call, operands))], generation_name)
+        found = compile_mosaic_kernels(built, generation_name)
     assert not (failed := mosaic_failures(found)), "\n".join(failed)

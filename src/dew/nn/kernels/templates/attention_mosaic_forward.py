@@ -1139,7 +1139,8 @@ def _walked_program(program: _Program, walks, row, head, queries: int, granule: 
     pair = tiles.consumers * tiles.block_q
     pair_first = program.query_tile(queries // pair) * pair
     per = walks.shape[-1] // program.splits
-    reads = [walks[row, head, split * per + pair_first + offset] != 0
+    row_walks = walks.at[row, head]
+    reads = [program.family.entry_of(row_walks, split * per + pair_first + offset) != 0
              for split in range(program.splits) for offset in range(0, pair, granule)]
     return functools.reduce(jnp.logical_or, reads)
 
@@ -1717,7 +1718,8 @@ def _kept_rows(family: mosaic.Family, keep: jax.Array | None, value: jax.Array, 
         return value
     tile = value.ndim == 2
     plain = family.tile_of(view) if tile else family.rows_of(view)
-    return jnp.where(keep[:, None] if tile else keep, value.astype(plain.dtype), plain)
+    mask = algebra.expand(keep.astype(jnp.int32), plain) != 0 if tile else keep
+    return jnp.where(mask, value.astype(plain.dtype), plain)
 
 
 def _certified_step(family: mosaic.Family, certified: tuple, index, state: algebra.Partial, row_smem
