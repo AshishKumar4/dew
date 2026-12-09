@@ -20,7 +20,7 @@ from dew.nn.kernels import generation, targets
 from dew.nn.kernels.multiprocessor import Multiprocessor
 from dew.nn.kernels.templates import copies
 from dew.nn.kernels.templates.axes import whole
-from dew.nn.kernels.templates.cost import stored_bytes
+from dew.nn.kernels.templates.cost import itemsize_bits, stored_bytes
 
 if TYPE_CHECKING:
     from jax._src.pallas.core import MemoryRef
@@ -163,7 +163,7 @@ def allocated(*sizes: int) -> int:
 
 
 def _register_words(tiles) -> float:
-    return sum(rows * columns * jax.dtypes.itemsize_bits(dtype) / 32 for rows, columns, dtype in tiles)
+    return sum(rows * columns * itemsize_bits(dtype) / 32 for rows, columns, dtype in tiles)
 
 
 def largest_live_set(*phases):
@@ -319,7 +319,7 @@ def tile_registers(family: "Family", consumers: int, block: tuple[int, int, int]
     walk = live_registers(family, [accumulator], fragments)
     if not (family.stores_through_registers and stored):
         return walk
-    widest = max(stored, key=jax.dtypes.itemsize_bits)
+    widest = max(stored, key=itemsize_bits)
     copied = (min(share, copied_rows(columns, widest)), columns, widest)
     return max(walk, live_registers(family, [accumulator, copied]))
 
@@ -592,7 +592,7 @@ def vector_registers(layout, length: int, dtype) -> int:
     tiled = layout.to_mgpu()
     tile = tiled.tiling.tiles[0][0]
     entries = math.prod(tiled.registers_shape((whole(length, tile),))) * tiled.vector_length
-    return -(-entries * jax.dtypes.itemsize_bits(dtype) // 32)
+    return -(-entries * itemsize_bits(dtype) // 32)
 
 
 def scratch_bytes(family: "Family", scope: Scope) -> int:
@@ -926,7 +926,7 @@ def plan(launches, family: "Family", target, *, programs: int | None = None) -> 
 def widest_swizzle(dtype, columns: int) -> int:
     """The widest swizzle, in bytes, a row of `columns` elements of `dtype` fills (`plgpu.find_swizzle`): the
     one a block staged at its rows' width takes, as layout inference and jax's Ampere examples stage it."""
-    return plgpu.find_swizzle(columns * jax.dtypes.itemsize_bits(dtype))
+    return plgpu.find_swizzle(columns * itemsize_bits(dtype))
 
 
 def addresses(tiles) -> int:

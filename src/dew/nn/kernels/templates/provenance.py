@@ -53,6 +53,15 @@ def indexed(jaxpr, elementwise: frozenset) -> frozenset:
     return frozenset(held)
 
 
+
+@functools.cache
+def _mma_accumulator(dtype, m_warps: int | None, m: int, n: int):
+    """The layout an mma.sync product's accumulator of `m` x `n` takes (`MMALayouts`' `acc`), its warps
+    split `m_warps` along its rows where it states them, else as Mosaic GPU splits that shape: once a
+    product, a count meeting each as it walks."""
+    split = MMALayouts(dtype, m_warps=m_warps) if m_warps is not None else MMALayouts.for_shape(dtype, m, n)
+    return split.acc
+
 def _stated(jaxpr) -> dict:
     """Each value an inlined Mosaic GPU body (`inline_mgpu`) takes as an operand of a layout its arguments
     state, that layout (its own, a load's that feeds it directly), through every nested body
@@ -169,10 +178,7 @@ class _Layouts(_Facts[fragments.FragmentedLayout]):
             return unknown
         if primitive is gpu.mma_p:
             m, n = outs[0].aval.shape
-            held = params.get("m_warps")
-            split = (MMALayouts(outs[0].aval.dtype, m_warps=held) if held is not None
-                     else MMALayouts.for_shape(outs[0].aval.dtype, m, n))
-            return [split.acc]
+            return [_mma_accumulator(jnp.dtype(outs[0].aval.dtype), params.get("m_warps"), m, n)]
         if primitive in self.reductions:
             layout, shape = given[0], tuple(equation.invars[0].aval.shape)
             if not isinstance(layout, fragments.TiledLayout):
