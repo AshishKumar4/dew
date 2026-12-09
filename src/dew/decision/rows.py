@@ -392,6 +392,9 @@ class FittedRow:
     context: int = 0
     """The context tokens the row reads beside its own: its example's, or its schema where the schema is
     its context (`Encoded.spans_in_context`)."""
+    ordinal: int = 0
+    """Its example's place among the grouped examples of its record that train apart (`Fit._apart`), which
+    names the row with its questions (`DecisionIds`); 0 for an example alone."""
 
 
 def drawn_refusal(layout: Layout, row: Encoded, context_length: int | None,
@@ -578,7 +581,7 @@ class Fit(pygrain.MapTransform, ReadsEarlierLayouts):
         left out as it would be alone, its siblings kept, and counted under its reason (`_dew_rejected`)
         with the tokens its cuts removed (`_dew_left_out_cut`), or refused with every member's where
         none is kept."""
-        rows, ordinals, reasons, removed = [], [], collections.Counter(), collections.Counter()
+        rows, reasons, removed = [], collections.Counter(), collections.Counter()
         for ordinal, example in enumerate(grouped.examples):
             labels = example.labels()
             if not labels:
@@ -591,12 +594,9 @@ class Fit(pygrain.MapTransform, ReadsEarlierLayouts):
                 reasons[fitted.reason] += 1
                 removed.update(fitted.cut)
                 continue
-            rows.extend(fitted)
-            ordinals.extend([ordinal] * len(fitted))
+            rows.extend(dataclasses.replace(row, ordinal=ordinal) for row in fitted)
         if rows:
-            # Each row's example's place among its siblings, naming it with its questions (`DecisionIds`).
-            return {"decision_rows": tuple(rows), "decision_examples": tuple(ordinals),
-                    "_dew_truncated": any(row.truncated for row in rows),
+            return {"decision_rows": tuple(rows), "_dew_truncated": any(row.truncated for row in rows),
                     "_dew_cut": _cuts(rows), "_dew_declined": _declined(rows), "_dew_rejected": dict(reasons),
                     "_dew_left_out_cut": dict(removed)}
         return Rejected(next((reason for reason in ("unfit", "options_alike") if reason in reasons),
@@ -728,11 +728,9 @@ class QuestionRows:
         if "decision_rows" not in element:
             # A joint layout's row, or a unit of rows the packer places whole.
             return (element,)
-        rows = element["decision_rows"]
-        ordinals = element.get("decision_examples", (0,) * len(rows))
         return tuple(
-            {"decision": row, "decision_example": ordinal, "_dew_length": row.length,
-             "_dew_truncated": row.truncated, "_dew_cut": _cuts((row,)), "_dew_declined": _declined((row,))}
+            {"decision": row, "_dew_length": row.length, "_dew_truncated": row.truncated,
+             "_dew_cut": _cuts((row,)), "_dew_declined": _declined((row,))}
             | {
                 "_dew_bounds": {
                     "slots": {
@@ -741,7 +739,7 @@ class QuestionRows:
                     }
                 }
             }
-            for row, ordinal in zip(rows, ordinals, strict=True)
+            for row in element["decision_rows"]
         )
 
 
@@ -982,8 +980,11 @@ class DecisionIds:
 
     def __call__(self, index: int, element: Batch) -> Batch:
         unit = element.get("decision_unit")
-        asked = (tuple((at, row.names) for at, row in unit.rows) if isinstance(unit, FittedUnit)
-                 else ((element.get("decision_example", 0), _fitted(element).names),))
+        if isinstance(unit, FittedUnit):
+            asked = tuple((at, row.names) for at, row in unit.rows)
+        else:
+            fitted = _fitted(element)
+            asked = ((fitted.ordinal, fitted.names),)
         keyed = hashlib.blake2b(repr((index, asked)).encode(), digest_size=8).digest()
         return {**element, DOCUMENT_ID: int.from_bytes(keyed, "big") >> 2}
 
