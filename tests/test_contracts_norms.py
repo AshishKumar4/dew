@@ -318,8 +318,11 @@ def test_a_bound_meaning_holds_every_order(edge, realized):
         def held_pair(x):
             return x, jnp.zeros_like(x)
 
+        def pair_tangent(operands, live, directions):
+            return held_pair(directions[0])
+
         pair = bind(Statement("test_a_bound_meaning_holds_every_order", meaning=held_pair),
-                    Realization(held_pair, tangent=lambda operands, live, directions: held_pair(directions[0])))
+                    Realization(held_pair, tangent=pair_tangent))
         # Its second output the meaning's tangent reaches from no direction, its symbolic zero: a square root
         # past it meets no zero direction times its infinite slope at its finite primal (0 * inf, NaN).
         _, rooted = jax.jvp(lambda x: jnp.sqrt(pair(x)[1]), (x,), (direction,))
