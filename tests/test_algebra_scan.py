@@ -354,8 +354,9 @@ def test_an_owed_scales_first_derivatives_round_each_product_once_with_its_power
     """A float32 scale's site `2^owe x f` (`ratios.Ratio`, owed: `templates.gemm.factored`'s), `f = 2^-149` a
     subnormal scale broadcast along `x`'s two rows of `2^-126`: its tangent along `2^100` and its cotangents
     of `2^100`, each product rounded once with its power owed (`ratios._owed`), are the exact
-    `2^(owe - 49)`, `2^(owe - 49)` and the rows' sum `2^(owe - 25)`; the power met with the direction first,
-    `2^200`, was infinity where each product is within range (an einsum's coefficient on its first operand)."""
+    `2^(owe - 49)`, `2^(owe - 49)` and the rows' sum `2^(owe - 25)`; the power met with the direction
+    first, `2^200`, was infinity where each product is within range (an einsum's coefficient on its first
+    operand)."""
     from dew.algebra import ratios, windows
 
     form = ratios.Ratio(((2.0**owe, (("v", 0), ("v", 1))),), (), 0, reduced=False, units=windows.Units(),
