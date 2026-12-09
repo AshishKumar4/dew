@@ -1246,7 +1246,7 @@ class ScaledCase:
     hook_handoff: bool = False
 
     @property
-    def cell(self) -> tuple[str, Blockwise | None]:
+    def cell(self) -> tuple[str, Blockwise | BlockScaled | None]:
         return generation.device_generation(), self.product
 
 
@@ -1572,7 +1572,8 @@ def _block_scaled(lhs, matrices, group_blocks: jax.Array, op: selection.Op, inte
 
     operands = (lhs.codes, lhs.scales, matrices.codes, matrices.scales, group_blocks, *tables, *sides)
     groups, width = matrices.codes.shape[-3:-1]
-    cell = BlockScaled(rows_count, lhs.codes.shape[-1], width, groups)
+    cell = BlockScaled(rows_count, lhs.codes.shape[-1], width, groups, gathered=gather is not None,
+                       epilogued=epilogue is not None)
     if selection.select(op, _scaled_case(launch, tile, cell, bound)).kernel != 'mosaic':
         return portable(*operands)
     assert tile is not None, "the selector names the template where it plans a tile"

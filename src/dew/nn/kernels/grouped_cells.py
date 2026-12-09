@@ -850,12 +850,16 @@ launches, untimed."""
 class BlockScaled(NamedTuple):
     """A block-scaled product as a receipt times it (`MX_CELLS`, `NVFP4_BLOCK_CELLS`, `gemm.ScaledCase`): the
     `rows` its launch walks (each group's whole 128-row blocks, or a gather's), the `depth` its scales block,
-    its `width` and its `groups`' matrices, its launch's one for every output dtype (it sums in fp32)."""
+    its `width` and its `groups`' matrices, whether its rows are a table's gather and whether an epilogue
+    finishes its outputs (`gemm.nvfp4_block_finished`'s quantizing one): each another launch, timed apart.
+    Its launch's one for every output dtype (it sums in fp32)."""
 
     rows: int
     depth: int
     width: int
     groups: int
+    gathered: bool = False
+    epilogued: bool = False
 
 
 MX_CELLS: dict[tuple[str, BlockScaled], str] = {}
