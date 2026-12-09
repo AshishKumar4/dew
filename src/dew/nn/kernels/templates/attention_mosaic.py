@@ -85,7 +85,6 @@ from dew.nn.kernels.templates.attention_mosaic_derivation import (
 )
 from dew.nn.kernels.templates.attention_mosaic_dkv import (
     _dkv_allocations,
-    _dkv_sibling_scope,
     _dkv_summed_allocations,
     dq_halves,
 )
@@ -641,13 +640,11 @@ class MosaicForward(_Mainloop[Tiles]):
     def tuning_config(self, config: Hashable) -> Hashable:
         return dataclasses.replace(config, mode=None) if isinstance(config, Tiles) and config.mode else config
 
-    def _output_spec(self) -> tuple | None:
-        return None if self.output_mod is None else (self.output_mod, self.output_kinds, self.output_dtypes)
-
     def _pointwise_output(self, family: mosaic.Family, config: Tiles, query, value) -> bool:
-        spec = self._output_spec()
+        if self.output_mod is None:
+            return False
         tile = (config.block_q, _width(value.shape[-1], family, query.dtype))
-        return spec is not None and entrywise_hook(spec[0], spec[1], spec[2], tile) is not None
+        return entrywise_hook(self.output_mod, self.output_kinds, self.output_dtypes, tile) is not None
 
     def rewalks_in_place(self, family: mosaic.Family, config: Tiles, query, value,
                          target: targets.GpuTarget | None = None) -> bool:
@@ -676,9 +673,8 @@ class MosaicForward(_Mainloop[Tiles]):
         derived 64 x 128 at width 128 defers, faster than taking turns alone on causal and full calls; its
         64 x 256 at width 64 holds two weights tiles and its logits beside its sums, past 240 registers
         (spilling in ptxas), and does not. A call its spans bound (`KeySpans.form` "spans") or reading values
-        from the key slot (`reads_key_slot`) does not either: a spanned query tile may walk no key tile
-        (`_defers_beyond_its_walks`), and a borrowed-key walk reads its value slice from the key slot within
-        the same step (`_launch_legal`)."""
+        from the key slot (`reads_key_slot`) does not either: a spanned query tile may walk no key tile, and
+        a borrowed-key walk reads its value slice from the key slot within the step (`_launch_legal`)."""
         if (config.ahead is not None or config.natural_form or scopes_products(family)
                 or ba.arguments.get("drop") is not None or self.form == "spans"
                 or self.reads_key_slot(family)):
@@ -739,9 +735,10 @@ class MosaicForward(_Mainloop[Tiles]):
         # because `staged_bytes` calls `_products` -> `product_scratch`, which requires `ahead=True`.
         if family.places_on_role and not self._ahead(ba, config, target):
             return False
-        # A launch reading values from the key slot (`reads_key_slot`) reads that slot in the current step,
-        # which is incompatible with issuing logits ahead (`_ahead`) from the prior step (`rings.Slots`).
-        if self._defers_beyond_its_walks(family, config):
+        # A deferring register walk issues its last step's product from the drain unguarded, which on a
+        # zero-step spanned tile would read an unloaded value slot; a borrowed-key walk reads its value slice
+        # from the key slot within the same step (`rings.Slots`).
+        if config.ahead is True and not scopes_products(family) and self.form == "spans":
             return False
         if self.reads_key_slot(family) and self._ahead(ba, config, target):
             return False
@@ -797,12 +794,15 @@ class MosaicForward(_Mainloop[Tiles]):
             if config.narrow or (page is not None and page < config.block_k):
                 return False
             stored = query.dtype if codes is None else codes
-            params = tuple(zip(self.score_kinds, self.score_dtypes, strict=True))
             blocks = {"keys": ((self.parts * config.block_k, width), stored)}
             if not self.reads_key_slot(family):
                 blocks["values"] = ((self.parts * config.block_k, val_columns), stored)
-            blocks.update(score_streams(family, params, "keys",
-                                        config.consumers * config.block_q, config.block_k))
+            hooked = score_streams(family, self.score_types, "keys",
+                                   config.consumers * config.block_q, config.block_k)
+            if any(len(shape) > 1 and shape[0] % (config.consumers * 32) != 0
+                   for shape, _ in hooked.values()):
+                return False
+            blocks.update(hooked)
             if not family.shares(lambda: blocks, config.consumers):
                 return False
         return page is None or all(_pages_hold(page, tile, family) for tile in tiles)
@@ -863,8 +863,8 @@ class MosaicForward(_Mainloop[Tiles]):
         products = self._products(ba, config, target)
         decides, _, regs = self._decides_and_registers(ba, config, target)
         planned = _planned_stages(
-            family, lambda s: self._scope(ba, dataclasses.replace(config, stages=s), target,
-                                          products=products, decides=decides),
+            family, lambda s: self._scope_with_bytes(ba, dataclasses.replace(config, stages=s), target,
+                                                     products=products, decides=decides)[0],
             target, consumers=config.consumers, registers=regs,
             floor=config.stages, most=cap, resident=base_resident)
         for stages in range(planned, config.stages, -1):
@@ -1007,13 +1007,11 @@ class MosaicForward(_Mainloop[Tiles]):
             if (first := search(tiles, fits, choose=pick)) is not None and choose is None:
                 return first
             seen = {(c.block_q, c.block_k, c.consumers) for c in picked}
-
-            def fits_s1(candidate: Tiles, seen=seen) -> bool:
-                return (candidate.consumers > 1
-                        and (candidate.block_q, candidate.block_k, candidate.consumers) not in seen
-                        and fits(candidate))
-
-            second = search(functools.partial(tiles, stages=1), fits_s1, choose=pick)
+            second = search(
+                functools.partial(tiles, stages=1),
+                lambda c, seen=seen: (c.consumers > 1 and (c.block_q, c.block_k, c.consumers) not in seen
+                                      and fits(c)),
+                choose=pick)
             if choose is None:
                 if second is not None:
                     return second
@@ -1200,8 +1198,8 @@ class MosaicForward(_Mainloop[Tiles]):
                      decides: bool | None = None) -> int:
         """The program's shared memory (`_forward_allocations`, `resources.shared_bytes`), at the call's
         widths as the launch stages them (`_width`)."""
-        return self._staged_bytes(ba, config, target, products=self._products(ba, config, target),
-                                  decides=decides)
+        return self._scope_with_bytes(ba, config, target, products=self._products(ba, config, target),
+                                      decides=decides)[1]
 
     def _scope_with_bytes(self, ba: tokamax.BoundArguments, config: Tiles, target: targets.GpuTarget, *,
                           products: tuple, decides: bool | None = None) -> tuple[resources.Scope, int]:
@@ -1213,9 +1211,11 @@ class MosaicForward(_Mainloop[Tiles]):
         value_width = value_columns(full_v, config.columns)
         training = arguments.get("residuals") is Kept.SPLIT
         out_dtype = None if self.out_dtype is None else jnp.dtype(self.out_dtype)
+        output_spec = (None if self.output_mod is None
+                       else (self.output_mod, self.output_kinds, self.output_dtypes))
         plan = forward_block_plan(full_v, config.columns, out_dtype,
                                   has_output_mod=self.output_mod is not None, training=training,
-                                  output=self._output_spec(), rows=config.block_q)
+                                  output=output_spec, rows=config.block_q)
         page = _page(ba)
         deciding = self.deciding(ba, config, target=target) if decides is None else decides
         stages = ring_stages(family, config, self.keys)
@@ -1268,13 +1268,6 @@ class MosaicForward(_Mainloop[Tiles]):
                      deciding, stages, reduced, products, tpu_key)
         return _cache.holding(_FORWARD_SCOPES, scope_key, build, DERIVATIONS_HELD)
 
-    def _scope(self, ba: tokamax.BoundArguments, config: Tiles, target: targets.GpuTarget, *,
-               products: tuple, decides: bool | None = None) -> resources.Scope:
-        return self._scope_with_bytes(ba, config, target, products=products, decides=decides)[0]
-
-    def _staged_bytes(self, ba: tokamax.BoundArguments, config: Tiles, target: targets.GpuTarget, *,
-                      products: tuple, decides: bool | None = None) -> int:
-        return self._scope_with_bytes(ba, config, target, products=products, decides=decides)[1]
     def _products(self, ba: tokamax.BoundArguments, config: Tiles,
                   target: targets.GpuTarget) -> tuple:
         """The launch's products at `config` as its program scopes them (`forward_products`): its logits a
@@ -1301,7 +1294,8 @@ class MosaicForward(_Mainloop[Tiles]):
                 tmem_limit = target.tmem_columns or 0
 
                 def most(products):
-                    staged = (self._staged_bytes(ba, config, target, products=products, decides=decides)
+                    staged = (self._scope_with_bytes(ba, config, target, products=products,
+                                                     decides=decides)[1]
                               if target.shared_limit else None)
                     tmem = family.product_columns(products)
                     joined = placed.correction_roles(family, config.consumers, tmem, tmem_limit)
@@ -1321,13 +1315,6 @@ class MosaicForward(_Mainloop[Tiles]):
     def tmem_columns(self, ba: tokamax.BoundArguments, config: Tiles, target: targets.GpuTarget) -> int:
         family = bundle_of(config, ba.arguments["query"].dtype, target=target)
         return family.product_columns(self._products(ba, config, target))
-
-    def _defers_beyond_its_walks(self, family: mosaic.Family, config: Tiles) -> bool:
-        """Whether `config` defers its register family's weighted values (`Tiles.ahead`,
-        `attention_mosaic_forward._deferred_step`) on a call its spans bound (`KeySpans.form` "spans"), where
-        a query tile may walk no key tile: a deferring walk issues its last step's product from the drain,
-        unguarded, which on a zero-step walk would read an unloaded value slot (`RingFamily._walked`)."""
-        return config.ahead is True and not scopes_products(family) and self.form == "spans"
 
     def _ahead(self, ba: tokamax.BoundArguments, config: Tiles, target: targets.GpuTarget) -> bool:
         """Whether the launch at `config` issues its logits a step ahead of their read (`logits_ahead`)."""
@@ -1403,7 +1390,8 @@ class MosaicForward(_Mainloop[Tiles]):
                                 prescaled=spec.prescale != 1.0, rewalk_prescaled=taken != 1.0,
                                 out_dtype=self.out_dtype,
                                 has_output_mod=self.output_mod is not None,
-                                output=self._output_spec())
+                                output=(None if self.output_mod is None
+                                        else (self.output_mod, self.output_kinds, self.output_dtypes)))
 
     def refusal(self, ba: tokamax.BoundArguments, family: mosaic.Family) -> Refusal | None:
         query, value = ba.arguments["query"], ba.arguments["value"]
@@ -1895,19 +1883,16 @@ class MosaicBackward(_Mainloop[BackwardTiles]):
         if layout is None:
             return ()
         walk = _query_walk(config.block_k if config.block_k in fewer_rows(layout) else None)
-        regime = self._regime(ba, config, target)
+
+        def regime_of(cfg: BackwardTiles) -> tuple:
+            models = [m for _, _, m in self._launch_models(ba, cfg, target)]
+            return (*((m.cap(1), m.moves) for m in models), self.resident(ba, cfg, target))
+
+        regime = regime_of(config)
         smaller = (dataclasses.replace(config, block_q=block)
                    for block in walk(layout, query.dtype, query.shape[1]) if block < config.block_q)
         return tuple(rung for rung in smaller
-                     if self.takes(ba, rung, target) and self._regime(ba, rung, target) == regime)
-
-    def _regime(self, ba: tokamax.BoundArguments, config: BackwardTiles, target: targets.GpuTarget
-                ) -> tuple:
-        """The assembler's conditions at `config`: each launch's register cap and whether its program moves
-        registers, as its kernels' models state them (`resources.register_model` at the registers its
-        emission states, `_launch_registers`), and the launch's residency."""
-        models = [model for _, _, model in self._launch_models(ba, config, target)]
-        return (*((model.cap(1), model.moves) for model in models), self.resident(ba, config, target))
+                     if self.takes(ba, rung, target) and regime_of(rung) == regime)
 
     def _offered(self, ba: tokamax.BoundArguments, target: targets.GpuTarget) -> tuple[BackwardTiles, ...]:
         """The legal deepened backward schedules `derived` chooses among for `ba` on `target`, cached across
@@ -2113,11 +2098,11 @@ class MosaicBackward(_Mainloop[BackwardTiles]):
             base_stats = streamed_at(config.stages)
             while want > config.stages and streamed_at(want) < min(3, base_stats):
                 want -= 1
-        base_scopes = self._scopes(ba, config, target)
+        base_scopes = [entry for entry, _ in self._scopes_with_bytes(ba, config, target)]
         dq_regs, dkv_regs = self._launch_registers(ba, config, target=target)
         planned = min(
             _planned_stages(entry.layout, lambda s, role=entry.dq: next(
-                candidate.scope for candidate in self._scopes(
+                candidate.scope for candidate, _ in self._scopes_with_bytes(
                     ba, dataclasses.replace(config, stages=s), target) if candidate.dq == role),
                 target, consumers=entry.tiles.consumers, registers=dq_regs if entry.dq else dkv_regs,
                 floor=config.stages, most=want, resident=base_resident)
@@ -2135,11 +2120,7 @@ class MosaicBackward(_Mainloop[BackwardTiles]):
         refused for register spills, staging logits in shared memory cannot reduce registers."""
         if not config.staged_logits:
             return True
-        unstaged = BackwardTiles(
-            config.block_q, config.block_k, config.stages, config.consumers, config.fused,
-            family=config.family, columns=config.columns, dkv_family=config.dkv_family,
-            dkv_consumers=config.dkv_consumers, staged_logits=False, shared_keys=config.shared_keys,
-            narrow=config.narrow, dkv_blocks=config.dkv_blocks, dkv_stages=config.dkv_stages)
+        unstaged = dataclasses.replace(config, staged_logits=False)
         return (self.staged_bytes(ba, unstaged, target) > self.program_shared(unstaged, target)
                 or self.resident(ba, config, target) > self.resident(ba, unstaged, target))
 
@@ -2271,9 +2252,12 @@ class MosaicBackward(_Mainloop[BackwardTiles]):
                                        ((tiles.block_k, share_v), jnp.float32))
                         outputs = ((((tiles.block_q, width), jnp.float32),) if is_fused else ()) + live
                     values = (blocks, outputs)
-                scope = _dkv_sibling_scope(launch_scope(
+                scope = launch_scope(
                     layout, allocations, reducing(layout, tiles.consumers, self.score_reduces, scaled=scaled),
-                    reduces=reduces, values=values, held_values=held_values), siblings)
+                    reduces=reduces, values=values, held_values=held_values)
+                if siblings:
+                    scope = dataclasses.replace(scope, program=(),
+                                                walks=((scope.program, *scope.walks), *siblings))
                 entries.append((_LaunchScope(is_dq, layout, tiles, scope),
                                 resources.shared_bytes(layout, scope)))
             return tuple(entries)
@@ -2296,10 +2280,6 @@ class MosaicBackward(_Mainloop[BackwardTiles]):
         scope_key = (target.generation, target.shared_limit, config, dtype, query.shape[-1], value.shape[-1],
                      self.query_only, self.score_reduces, mode_key, tpu_key)
         return _cache.holding(_BACKWARD_SCOPES, scope_key, build, DERIVATIONS_HELD)
-
-    def _scopes(self, ba: tokamax.BoundArguments, config: BackwardTiles,
-                target: targets.GpuTarget) -> tuple[_LaunchScope, ...]:
-        return tuple(entry for entry, _ in self._scopes_with_bytes(ba, config, target))
 
     def staged_bytes(self, ba: tokamax.BoundArguments, config: BackwardTiles,
                      target: targets.GpuTarget) -> int:

@@ -27,7 +27,14 @@ from jax.typing import DTypeLike
 
 from dew import _cache
 from dew.nn.derivative_kinds import KernelGlue, Protected
-from dew.nn.derivatives import contracted, declared_tangent, with_tangents_formed_at
+from dew.nn.derivatives import (
+    Realization,
+    Statement,
+    bind,
+    contracted,
+    declared_tangent,
+    with_tangents_formed_at,
+)
 from dew.nn.kernels.templates.hooks import Hook, Side
 from dew.nn.programs import holes, own_preset
 from dew.nn.residuals import Residual
@@ -67,7 +74,6 @@ from .attention_parallel import (
     tensor_shards,
     visibility_refused,
 )
-from .attention_sinks import sink_column, sink_softmax
 from .attention_tpu import splash_mask_descriptor, tpu_attention
 from .decode_geometry import folded_attention, folds, grouped_query
 from .documents import (
@@ -1164,6 +1170,27 @@ def _weighted(weights: jax.Array, value: jax.Array, *, skipped, sinks, precision
     groups = weights.astype(value.dtype).reshape(*rows, kv_heads, heads // kv_heads, length, keys)
     return float32_einsum('...kgts,...skd->...tkgd', groups, value, precision=precision).reshape(
         *rows, length, heads, value.shape[-1])
+
+
+def sink_softmax(logits: jax.Array, sinks: jax.Array, dtype: DTypeLike | None = None) -> jax.Array:
+    """Softmax of `logits` `[..., heads, queries, keys]` with a value-free sink logit in its denominator
+    (`sink_column`), evaluated at `dtype` when given. Reverse mode recomputes weights and forces the sink
+    gradient before returning the logit cotangent so per-layer softmax weights do not stay live."""
+    def portable(logits, sinks):
+        combined = jnp.concatenate((logits, sink_column(sinks, logits.shape)), axis=-1)
+        if dtype is not None:
+            combined = combined.astype(dtype)
+        return jax.nn.softmax(combined, axis=-1)[..., :-1]
+
+    return bind(Statement("test_a_bound_launch_holds_every_order", meaning=portable),
+                Realization(portable, launch=True))(logits, sinks)
+
+
+def sink_column(sinks: jax.Array, shape: tuple[int, ...]) -> jax.Array:
+    """`sinks` as `[..., heads, queries, 1]` beside logits of `shape`: `[heads]` or
+    `[batch, queries, heads]`."""
+    column = sinks[:, None, None] if sinks.ndim == 1 else jnp.swapaxes(sinks, -1, -2)[..., None]
+    return jnp.broadcast_to(column, (*shape[:-1], 1))
 
 
 def _floored_softmax(logits: jax.Array, floor, sinks: jax.Array | None = None) -> jax.Array:

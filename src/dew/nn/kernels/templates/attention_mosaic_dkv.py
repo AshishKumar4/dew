@@ -23,7 +23,6 @@ from dew.nn.kernels.templates import (
     mosaic_sm100,
     outputs,
     placed,
-    resources,
     rings,
     stacked,
     stores,
@@ -581,13 +580,6 @@ def _dkv_summed_allocations(family: mosaic.Family, config: BackwardTiles, width:
     return tuple(_summed_allocations(family, shape, config.consumers) for shape in shapes)
 
 
-def _dkv_sibling_scope(scope: resources.Scope, siblings: tuple) -> resources.Scope:
-    """Budget post-walk `_summed_stored` scopes as sibling maxima of `scope`'s whole walk allocation."""
-    if not siblings:
-        return scope
-    return dataclasses.replace(scope, program=(), walks=((scope.program, *scope.walks), *siblings))
-
-
 def _summed_stored(family: mosaic.Family, sums: tuple, views: tuple, consumers: int) -> None:
     """The sums of the `consumers` sharing a key block (each over its share of the queries) added in a fixed
     order and stored once to their `views` (`across.summed_across`), dK's and dV's and the key gradients'
@@ -762,9 +754,10 @@ def _dkv_columns(query, key, value, dout, peak, total, anchor, delta, key_index,
         dq_ref, dk_ref, dv_ref = outputs
         q_ref, k_ref, v_ref, do_ref, *stat_refs = inputs
         k_smem, v_smem, out_smem, dv_smem, rows_smem, k_loaded, v_loaded, *rest = held
-        relay, tile_stage, fused_stages, logits_stages = _held_stages(
-            rest, relayed=bool(family.relay_shape(block_k, count)), tiled=tiled,
-            fused=(4 if placing else 2) if walk.fused else 0)
+        relay, rest = (rest[-1:], rest[:-1]) if family.relay_shape(block_k, count) else ([], rest)
+        tile_stage, rest = (rest[-1], rest[:-1]) if tiled else (None, rest)
+        fused_n = (4 if placing else 2) if walk.fused else 0
+        fused_stages, logits_stages = rest[:fused_n], rest[fused_n:]
         row, head = batch_head(family, heads, grid, grid_names)
         named = {"queries": q_ref, "douts": do_ref, **({} if l_ref is None else {"logits": l_ref})}
         views, streams_opened = ({}, streams) if group_dkv else _query_streams(
@@ -844,14 +837,6 @@ def _dkv_columns(query, key, value, dout, peak, total, anchor, delta, key_index,
                                         *leaves), graded, buffers, groups,
                          dq_shape=(query.shape[0], queries, heads, width), query_first=query_first,
                          dkv_heads=kv_heads if group_dkv else heads)
-
-def _held_stages(rest: list, *, relayed: bool, tiled: bool, fused: int) -> tuple:
-    """A dK/dV program's stages past its resident blocks and output stages, as `_dkv_allocations` lays them:
-    its consumers' relay tiles where `relayed` and its tile gradients' stage where `tiled` (the last), a
-    fused launch's `fused` stages and barriers (its placed walk's dQ ring, `_PlacedDq`), then its logits'."""
-    relay, rest = (rest[-1:], rest[:-1]) if relayed else ([], rest)
-    tile_stage, rest = (rest[-1], rest[:-1]) if tiled else (None, rest)
-    return relay, tile_stage, rest[:fused], rest[fused:]
 
 
 def _keys_first_issued(walk: _Backward, streams, reached: Callable, walked: placed.Tcgen05Walked, *, first,

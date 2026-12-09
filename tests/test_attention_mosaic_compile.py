@@ -1873,3 +1873,36 @@ def test_sm120_d256_and_d128_two_consumer_fused_backward_compile_spill_free():
     for run in runs(found):
         binaries = run.get("binaries", ())
         assert binaries and all(item.get("spilled") == 0 for item in binaries), (run["build"], binaries)
+
+
+@COMPILES_ON_CPU
+def test_sm80_two_consumer_shared_forward_compiles_spill_free():
+    """On an A100 (`sm80`), derived two-consumer shared-KV `64x64` forwards (`d128` at `stages=2` and `d256`
+    at `stages=1`, both inference and `Kept.SPLIT` chunked split-sums training) compile spill-free on `sm80`
+    `ptxas`."""
+    from fla_gdn_support import KernelCase
+    from kernel_compile import compile_mosaic_kernels, mosaic_failures, runs
+
+    with generation.assumed("sm80"):
+        target = generation.gpu_target()
+        spans = template.spans(4096, 4096, 1, causal=True)
+        cases = []
+        for width, kept in ((128, template.Kept.NONE), (256, template.Kept.NONE), (256, template.Kept.SPLIT)):
+            q = jax.ShapeDtypeStruct((1, 4096, 16, width), jnp.bfloat16)
+            k = jax.ShapeDtypeStruct((1, 4096, 4, width), jnp.bfloat16)
+            op, args = attention_mosaic._forward_call(q, k, k, spans, None, scale=None, natural=False)
+            ba = op.bind(*args, residuals=kept, interpret=False)
+            cfg = op.derived(ba, target)
+            assert cfg is not None and cfg.consumers == 2 and (cfg.block_q, cfg.block_k) == (64, 64), (
+                width, kept, cfg)
+
+            def fwd(query, key, value, *, kept=kept):
+                return attention_mosaic.forward(query, key, value, spans, None, residuals=kept)
+
+            cases.append(KernelCase(f"sm80-c2-d{width}-{kept.name.lower()}",
+                                    lambda f=fwd, ops=(q, k, k): (f, ops)))
+        found = compile_mosaic_kernels(cases, "sm80")
+    assert not mosaic_failures(found), "\n".join(mosaic_failures(found))
+    for run in runs(found):
+        binaries = run.get("binaries", ())
+        assert binaries and all(item.get("spilled") == 0 for item in binaries), (run["build"], binaries)
