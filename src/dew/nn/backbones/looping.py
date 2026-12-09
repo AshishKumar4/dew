@@ -217,7 +217,7 @@ def _gate_stop(loop: Loop) -> RowStop:
     `exit_choice` reads it), a row's alike where its gate pools the row (`Loop.exit_by='row'`)."""
     assert loop.exit_threshold is not None, "a gate stops at its threshold"
     return RowStop(functools.partial(_gate_reached, threshold=loop.exit_threshold),
-                   frozenset(range(1, loop.steps)))
+                   frozenset(range(1, loop.steps)), slotted=True)
 
 
 def _gate_reached(exits: Sequence[PassExit], *, threshold: float) -> jax.Array:
@@ -1327,8 +1327,8 @@ class _Passes:
         while start - 1 > stopping.first_read and stopping.reads(start - 2) == after_read:
             start -= 1
         rolled = range(start, loop.steps)
-        if (len(rolled) > 1 and not self.decode and self.shared is None and self.driven is None
-                and not _coda_reads_block(model, self.span)):
+        if (len(rolled) > 1 and stopping.rolls and not self.decode and self.shared is None
+                and self.driven is None and not _coda_reads_block(model, self.span)):
             state, normed = stopping.passes(model, state, range(rolled.start), run=run, exiting=exiting,
                                             compacting=compacting, ran=ran)
             state = self.stop_scanned(stopping, state, rolled, run=run, exiting=exiting,

@@ -1123,3 +1123,26 @@ def test_a_looped_decoders_program_holds_one_pass_whatever_its_count(loop):
 
     (four, loops), (eight, _) = lowered(4), lowered(8)
     assert loops >= 1 and eight - four < four / 10
+
+
+def test_a_calls_own_stop_reads_every_exit_it_read_whole():
+    """A call's own stop's rule reads the exits its stop has read, whole and in pass order, the last the one
+    just read (`RowStop.rule`): a three-pass loop's stop reading after its first and second passes reads
+    the first pass's exit states beside the second's at its second read, where it compares them (row
+    16028: the loop's threshold's slots of logits alone, handed to every rule, left a rule reading an
+    earlier exit's states nothing)."""
+    from dew.nn.backbones.loop_stopping import RowStop
+
+    model = tiny(num_layers=4, loop=Loop(3, layers=(1, 3), exit_gate=True))
+    ids = jnp.zeros((2, 12), jnp.int32)
+    variables = model.init(jax.random.key(0), ids)
+    read = []
+
+    def rule(exits):
+        read.append([each.states.shape for each in exits])
+        earlier = exits[-2].states if len(exits) > 1 else exits[-1].states
+        return jnp.all(earlier == exits[-1].states, axis=-1) & False
+    model.apply(variables, ids, loop_stop=RowStop(rule, frozenset({1, 2})))
+    # The second read's rule traced once a branch its switch traces (`sown_switch`), each alike.
+    (first, *second) = read
+    assert len(first) == 1 and second and all(each == first * 2 for each in second)
