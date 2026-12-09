@@ -13,23 +13,29 @@ reads none of.
 from __future__ import annotations
 
 import atexit
+import contextlib
 import hashlib
 import itertools
 import json
+import logging
 import os
 import socket
 import sys
 import threading
+import time
 import types
 from collections.abc import Callable, Iterable, Iterator, Sequence
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, NamedTuple
 
 import jax
 
+from dew import _environment
 from dew._records import JSON
 
 if TYPE_CHECKING:
     from jax._src.distributed import State
+
+_log = logging.getLogger(__name__)
 
 
 def byte_groups[T](arrays: Sequence[T], budget: int, *, nbytes: Callable[[T], int],
@@ -55,7 +61,7 @@ def from_every_process(value) -> list:
     shares; a device array goes through a collective."""
     if jax.process_count() == 1:
         return [json.loads(json.dumps(value))]
-    return [json.loads(word) for word in _round(json.dumps(value))]
+    return [json.loads(word) for word in _round(json.dumps(value), "every process's value")]
 
 
 def spans_part_of_pool(devices: Iterable) -> bool:
@@ -207,7 +213,7 @@ def agreed_same[T](phase: str, find: Callable[[], T]) -> T:
     other = next((rank for rank, digest in enumerate(digests) if digest != digests[0]), None)
     if other is not None:
         # Every rank saw the same digests, so all take this second round, which names the values.
-        shown = _round(_shown(found))
+        shown = _round(_shown(found), phase)
         raise PoolDiffers(f"the {phase} differs between the processes: process {other} has "
                           f"{shown[other]}, and process 0 has {shown[0]}", phase=phase, process=other)
     assert held is not None
@@ -290,7 +296,8 @@ def _agree(phase: str, error: BaseException | None, word: str) -> list[str]:
     withdrawn once every rank has met the agreement.
     """
     published = error is not None and publish_failure(error, f"phase {phase}")
-    words = _round(f"! {_shown(f'{type(error).__name__}: {error}')}" if error is not None else f"= {word}")
+    words = _round(f"! {_shown(f'{type(error).__name__}: {error}')}" if error is not None else f"= {word}",
+                   phase)
     failed = [rank for rank, said in enumerate(words) if said.startswith("!")]
     if not failed:
         return [said[2:] for said in words]
@@ -304,8 +311,8 @@ def _agree(phase: str, error: BaseException | None, word: str) -> list[str]:
     raise PeerFailure(context, phase=phase, rank=failed[0])
 
 
-def _round(word: str) -> list[str]:
-    """Every rank's `word` for one agreement, in rank order.
+def _round(word: str, phase: str) -> list[str]:
+    """Every rank's `word` for one agreement at `phase`, in rank order.
 
     The ranks meet on the host, at the coordination service: each writes its
     word, meets the service's barrier, reads every rank's and meets a second
@@ -320,7 +327,8 @@ def _round(word: str) -> list[str]:
     client, number = _client(), next(_agreements)
     directory, patience = f"dew/agreement/{number}", int(_patience_seconds * 1000)
     client.key_value_set(f"{directory}/{jax.process_index()}", word)
-    client.wait_at_barrier(directory, patience)
+    with _watched(directory, phase):
+        client.wait_at_barrier(directory, patience)
     said = dict(client.key_value_dir_get(directory))
     client.wait_at_barrier(f"{directory}/read", patience)
     if jax.process_index() == 0:
@@ -337,6 +345,120 @@ FAILURE_GRACE_SECONDS = 60.0
 
 FAILURE_POLL_SECONDS = 5.0
 """How often a pool's failure watch reads the coordination service."""
+
+
+WATCHED_SECONDS = (60.0, 300.0, 1800.0, 3600.0)
+"""How long a rank has waited at an agreement each time it says which ranks have not reached it (`_watched`):
+a minute, five, thirty, an hour, then each hour after; `DEW_AGREEMENT_WARN_SECONDS` (its waits,
+comma-separated seconds, the last repeated) states others (`watched_seconds`)."""
+
+
+def watched_seconds() -> tuple[float, ...]:
+    """The waits a rank warns at (`WATCHED_SECONDS`), as `DEW_AGREEMENT_WARN_SECONDS` states them where it
+    does, read as a wait begins. A statement of no positive finite waits, in increasing order, is refused."""
+    stated = _environment.read("DEW_AGREEMENT_WARN_SECONDS")
+    if stated is None:
+        return WATCHED_SECONDS
+    try:
+        waits = tuple(float(part) for part in stated.split(","))
+    except ValueError:
+        waits = ()
+    if not waits or not all(0 < wait < float("inf") for wait in waits) or list(waits) != sorted(set(waits)):
+        raise ValueError(f"DEW_AGREEMENT_WARN_SECONDS states increasing positive seconds, comma-separated, "
+                         f"not {stated!r}")
+    return waits
+
+
+class _Wait(NamedTuple):
+    """A thread's wait at an agreement (`_watched`): its directory, its phase, when it began, the waits still
+    to warn at and the wait each warning after them is apart (the last stated)."""
+
+    directory: str
+    phase: str
+    began: float
+    marks: list[float]
+    step: float
+
+
+_waiting: dict[int, _Wait] = {}
+"""The agreements this process's threads wait at, by thread (`_watched`)."""
+_watching = threading.Condition()
+_watcher: list[threading.Thread] = []
+_stopped = threading.Event()
+"""Set as the program ends, before jax's clients close (`stop_at_exit`): the watcher reads no more."""
+WATCH_READ_MS = 100
+"""How long the watcher's read of one rank's word waits (`_watch`): each read ends within it, so an exit,
+which waits up to five seconds for the watcher, finds it out of jaxlib after at most one."""
+
+
+@contextlib.contextmanager
+def _watched(directory: str, phase: str) -> Iterator[None]:
+    """The block a rank waits for every rank's word at `directory` in, the agreement at `phase`: once it has
+    waited each of its waits (`watched_seconds`), it warns which ranks have stated none yet, read off the
+    coordination service by one watcher thread beside the wait, so a rank stalled elsewhere (inside a compile
+    its peers never enter, a hung read) is named while its peers wait for it, a few times a day, where they
+    waited silent up to the agreement's patience (row 16011). A wait that ends before its first wait reads
+    nothing. The watcher ends with the program (`stop_at_exit`), and starts again in a child a fork left
+    without it."""
+    with _watching:
+        waits = watched_seconds()
+        _waiting[threading.get_ident()] = _Wait(directory, phase, time.monotonic(), list(waits), waits[-1])
+        if not (_watcher and _watcher[0].is_alive()) and not _stopped.is_set():
+            watcher = threading.Thread(target=_watch, name="agreement watcher", daemon=True)
+            _watcher[:] = [watcher]
+            watcher.start()
+            # Its reads are milliseconds where the service answers; the bound is for one that stopped.
+            stop_at_exit(watcher, _stop_watching, timeout=5.0)
+        _watching.notify()
+    try:
+        yield
+    finally:
+        with _watching:
+            del _waiting[threading.get_ident()]
+
+
+def _stop_watching() -> None:
+    """End the watcher (`_watch`) at its next turn."""
+    with _watching:
+        _stopped.set()
+        _watching.notify_all()
+
+
+def _watch() -> None:
+    """Warn of each wait past its next mark (`_watched`), sleeping until the soonest mark, until the program
+    ends (`_stopped`), which it reads before each read of a rank's word, each bounded (`WATCH_READ_MS`). A
+    wait is warned of only where it still waits once its ranks are read, and only of the ranks whose word it
+    did not find; the watcher goes on whatever a read meets."""
+    while True:
+        with _watching:
+            if _stopped.is_set():
+                return
+            now = time.monotonic()
+            due = [(thread, wait) for thread, wait in _waiting.items() if now - wait.began >= wait.marks[0]]
+            for _, wait in due:
+                passed = wait.marks.pop(0)
+                if not wait.marks:
+                    wait.marks.append(passed + wait.step)
+            soonest = min((wait.began + wait.marks[0] for wait in _waiting.values()), default=None)
+            if not due:
+                _watching.wait(None if soonest is None else max(soonest - now, 0.0))
+                continue
+        for thread, wait in due:
+            silent = []
+            for rank in range(jax.process_count()):
+                # The pool's coordination service is read while it is up and the program goes on.
+                if _stopped.is_set() or not jax.distributed.is_initialized():
+                    return
+                try:
+                    _client().blocking_key_value_get(f"{wait.directory}/{rank}", WATCH_READ_MS)
+                except jax.errors.JaxRuntimeError:  # its word not there within the read, or the service gone
+                    silent.append(rank)
+            with _watching:
+                # An agreement that completed while it was read (its directory then deleted) says nothing.
+                live = _waiting.get(thread) is wait and not _stopped.is_set()
+            if live and silent:
+                _log.warning("rank %d has waited %.0f s at the agreement on %s for ranks %s",
+                             jax.process_index(), time.monotonic() - wait.began, wait.phase, silent)
 
 
 def _distributed() -> State:

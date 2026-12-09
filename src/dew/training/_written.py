@@ -86,7 +86,8 @@ def checkpoint_envelope[L, E](trainer: Trainer[L, E], state: TrainState,
                  training={**trainer.phase_passes.training_record(trainer.objective,
                                                                   trained=trainer.phase_passes.trained),
                            **numerics_record()},
-                 boxed=trainer._boxed_axes(), held_apart=trainer._staging.apart, staging=trainer._staging)
+                 boxed=trainer.objective.parameter_axes, held_apart=trainer._staging.apart,
+                 staging=trainer._staging)
     # A stream's place typed after each batch (`dew.data.dataset.Cursored`), encoded here, where it is stored.
     saved = _position.stored(position)
     return {"state": state, "saved": saved, "share": share, "control": control,
