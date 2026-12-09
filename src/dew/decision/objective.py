@@ -1015,14 +1015,15 @@ class DecisionObjective(Objective[Ratio | Weighted]):
         expand = (QuestionRows(),)
         options = bounds.options if layout.joint else None
         compact = None if options is None else -(-options // OPTION_TILE) * OPTION_TILE
-        # A refinement term draws a time a row, by its id: each unit is stamped with one (`DecisionIds`), the
-        # pack numbers its documents by them, and each window its rows (`PackedRows.numbered`).
+        # A refinement term draws a time a row, by its id: each fitted unit is stamped with one before its
+        # layout is drawn (`DecisionIds`), the pack numbers its documents by them, and each window its rows
+        # (`PackedRows.numbered`).
         numbered = self.refinement is not None
         pack = dataclasses.replace(packing(layout, bounds, self.context_window, grouped), numbered=numbered)
-        ids = (MapWithIndex(DecisionIds(pack.fields[0]), "decision ids"),) if numbered else ()
+        ids = (MapWithIndex(DecisionIds(), "decision ids"),) if numbered else ()
         return ObjectiveData(
-            train=(fit, *expand, Configured(training, needs=("slots",), scope="run", random=True), *ids),
-            evaluate=(held, *expand, Configured(evaluating, needs=("slots",), scope="run"), *ids),
+            train=(fit, *expand, *ids, Configured(training, needs=("slots",), scope="run", random=True)),
+            evaluate=(held, *expand, *ids, Configured(evaluating, needs=("slots",), scope="run")),
             pack=pack,
             packed=(PackedRows(layout.max_len, compact, self.spans_in_context,
                                documents=forked_documents(layout, bounds),

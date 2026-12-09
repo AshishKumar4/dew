@@ -753,9 +753,10 @@ class LayoutRows(pygrain.RandomMapTransform, ReadsEarlierLayouts):
 
     def random_map(self, element: Batch, rng: np.random.Generator) -> Batch:
         if "decision_unit" in element:
-            return _encoded_unit(self.encoding, element["decision_unit"], rng)
+            return _identified(element, _encoded_unit(self.encoding, element["decision_unit"], rng))
         fitted = _fitted(element)
-        return self.encoding(fitted.example, fitted.names, rng, fitted.tokens, admitted=fitted.cuts)
+        return _identified(element, self.encoding(fitted.example, fitted.names, rng, fitted.tokens,
+                                                  admitted=fitted.cuts))
 
     def shortest(self, record: Batch, field: str) -> int:
         """The fewest `field` tokens any draw of this read lays `record` out to (`dew.data.pipeline.
@@ -774,9 +775,14 @@ class EvaluateRows(pygrain.MapTransform, ReadsEarlierLayouts):
 
     def map(self, element: Batch) -> Batch:
         if "decision_unit" in element:
-            return _encoded_unit(self.encoding, element["decision_unit"], None)
+            return _identified(element, _encoded_unit(self.encoding, element["decision_unit"], None))
         fitted = _fitted(element)
-        return self.encoding(fitted.example, fitted.names, None, fitted.tokens)
+        return _identified(element, self.encoding(fitted.example, fitted.names, None, fitted.tokens))
+
+
+def _identified(fitted: Batch, laid: Batch) -> Batch:
+    """`laid`, the layout `fitted` drew, with the id `fitted` was stamped with (`DecisionIds`), if any."""
+    return laid if DOCUMENT_ID not in fitted else {**laid, DOCUMENT_ID: fitted[DOCUMENT_ID]}
 
 
 @dataclass(frozen=True)
@@ -962,15 +968,17 @@ def _row_starts(along: np.ndarray, owners: np.ndarray) -> np.ndarray:
 
 @dataclasses.dataclass(frozen=True)
 class DecisionIds:
-    """A laid unit's id (`DOCUMENT_ID`), which a numbered pack names it by (`Pack.numbered`): its example's
-    source position and its `field`'s tokens hashed below 2**62, so each row an example's questions make
-    (`QuestionRows`, sharing their example's position) has its own, the same however packed or resumed."""
-
-    field: str
+    """A fitted unit's id (`DOCUMENT_ID`), which a numbered pack names it by (`Pack.numbered`), stamped
+    before its layout is drawn (`LayoutRows`, which carries it): its example's source position and the
+    questions it asks (a unit of several rows, each row's example and questions) hashed below 2**62, so each
+    row an example's questions make (`QuestionRows`, sharing their example's position) has its own, the same
+    however its options are shuffled, packed or resumed (row 16030)."""
 
     def __call__(self, index: int, element: Batch) -> Batch:
-        tokens = np.ascontiguousarray(np.asarray(element[self.field]))
-        keyed = hashlib.blake2b(repr(index).encode() + tokens.tobytes(), digest_size=8).digest()
+        unit = element.get("decision_unit")
+        asked = (tuple((at, row.names) for at, row in unit.rows) if isinstance(unit, FittedUnit)
+                 else _fitted(element).names)
+        keyed = hashlib.blake2b(repr((index, asked)).encode(), digest_size=8).digest()
         return {**element, DOCUMENT_ID: int.from_bytes(keyed, "big") >> 2}
 
 

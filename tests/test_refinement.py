@@ -494,29 +494,53 @@ def test_a_decision_windows_rows_take_ids_their_units_give_them_however_packed()
     np.testing.assert_array_equal(alone[:2], halves(40, 2**40 + 1))
 
 
+def decision_objective(refinement: RefinementLoss | None):
+    """A looped decision objective over byte tokens, its rows one question each, its options shuffled as a
+    training read draws them (`DecisionObjective.shuffle_options`), refining at `refinement`."""
+    from dew.data.text import ByteTokenizer
+    from dew.decision import DecisionObjective, Specials
+    from dew.decision.layout import SegmentLayout
+    from dew.nn.backbones.causal_transformer import CausalTransformer
+
+    backbone = CausalTransformer(vocab_size=256, emb_features=32, num_layers=2, num_heads=4, mlp_features=64,
+                                 max_seq_len=32, loop=LOOP)
+    layout = SegmentLayout.state_first_row(max_len=32, head_max_len=24, option_tokens=6)
+    return DecisionObjective(backbone, tokenizer=ByteTokenizer(), layout=layout, refinement=refinement,
+                             specials=Specials(None, 10, 0, "\x00", 255))
+
+
+def test_a_decision_rows_id_is_its_questions_however_its_options_are_drawn():
+    """A decision row's id names its source example and the questions it asks, stamped before its layout
+    draws its options' order (row 16030): one example read under eight seeds lays its options in more than
+    one order and names its row by one id under all of them, which ids hashed from the laid tokens would
+    not."""
+    from decision_support import decision_rows
+
+    from dew.decision import Choice, Example
+
+    team = Choice("Which team?", ["billing", "technical", "sales", "legal"])
+    refined = decision_objective(RefinementLoss(0.5))
+    field = refined.data().pack.fields[0]
+    read = [next(decision_rows([Example("charged twice", {"team": team}, {"team": 0})], 1,
+                               objective=refined.data(), seed=seed).train(DataPartition()))
+            for seed in range(8)]
+    assert len({np.asarray(batch[field]).tobytes() for batch in read}) > 1
+    assert int(np.asarray(read[0][DOCUMENTS_FIELD])[..., 0].max()) >= 0
+    assert len({np.asarray(batch[DOCUMENTS_FIELD]).tobytes() for batch in read}) == 1
+
+
 def test_a_decision_objectives_rows_each_take_their_term_at_their_questions_mass():
     """A decision objective that refines numbers its windows' rows (its pack and `PackedRows`), so each row
     draws its own time; its rows' terms join the label loss at the questions' mass, the label loss's
     numerator its own plus the weight times the rows' question-weighted term."""
     from decision_support import decision_rows
 
-    from dew.data.text import ByteTokenizer
-    from dew.decision import Choice, DecisionObjective, Example, Specials
-    from dew.decision.layout import SegmentLayout
-    from dew.nn.backbones.causal_transformer import CausalTransformer
+    from dew.decision import Choice, Example
 
     team = Choice("Which team?", ["billing", "technical"])
     examples = [Example(text, {"team": team}, {"team": label})
                 for text, label in (("charged twice", 0), ("site down", 1), ("refund me", 0))] * 2
-
-    def objective(refinement):
-        backbone = CausalTransformer(vocab_size=256, emb_features=32, num_layers=2, num_heads=4,
-                                     mlp_features=64, max_seq_len=32, loop=LOOP)
-        layout = SegmentLayout.state_first_row(max_len=32, head_max_len=24, option_tokens=6)
-        return DecisionObjective(backbone, tokenizer=ByteTokenizer(), layout=layout, refinement=refinement,
-                                 specials=Specials(None, 10, 0, "\x00", 255))
-
-    refined, plain = objective(RefinementLoss(0.5)), objective(None)
+    refined, plain = decision_objective(RefinementLoss(0.5)), decision_objective(None)
     batch = next(decision_rows(examples, 2, objective=refined.data()).train(DataPartition()))
     named = np.asarray(batch[DOCUMENTS_FIELD])
     held = [tuple(row) for window in named for row in window if row[0] >= 0]
