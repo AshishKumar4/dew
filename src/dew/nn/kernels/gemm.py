@@ -107,6 +107,7 @@ from dew.nn.kernels.templates.gemm.hooks import (
     Residualized,
     StatedPrologue,
     column_local,
+    consumer_form,
     given_hook,
     held_outputs,
     kept_outputs,
@@ -1571,13 +1572,33 @@ def _block_scaled(lhs, matrices, group_blocks: jax.Array, op: selection.Op, inte
         return (out,) if epilogue is None else tuple(out)
 
     operands = (lhs.codes, lhs.scales, matrices.codes, matrices.scales, group_blocks, *tables, *sides)
-    groups, width = matrices.codes.shape[-3:-1]
-    cell = BlockScaled(rows_count, lhs.codes.shape[-1], width, groups, gathered=gather is not None,
-                       epilogued=epilogue is not None)
+    cell = block_scaled_cell(lhs, matrices, gather=gather, dense=dense, epilogue=epilogue, sides=sides,
+                             dtypes=dtypes, out_forms=out_forms)
     if selection.select(op, _scaled_case(launch, tile, cell, bound)).kernel != 'mosaic':
         return portable(*operands)
     assert tile is not None, "the selector names the template where it plans a tile"
     return xla_products.dispatched(mosaic, portable, interpret, *operands)
+
+
+def block_scaled_cell(lhs, matrices, *, gather=None, dense: bool = False, epilogue: Callable | None = None,
+                      sides: tuple = (), dtypes: tuple = (jnp.dtype(jnp.float32),),
+                      out_forms: tuple | None = None) -> BlockScaled:
+    """A block-scaled product's cell (`_block_scaled`'s, `grouped_cells.BlockScaled`): its walked rows (a
+    gather's where `gather` names them), depth, width and groups, its launch's walk (`dense`: one group's
+    rows, no row table walked), and its epilogue as the hook's program states it (`hooks.consumer_form` of
+    `epilogue` over its `sides` and the fp32 sums) with the outputs' dtypes and forms it stores; None where
+    it has none."""
+    rows = lhs.codes.shape[0] if gather is None else gather.shape[0]
+    groups, width = matrices.codes.shape[-3:-1]
+    finish = None
+    if epilogue is not None:
+        values = tuple(jax.ShapeDtypeStruct(side.shape, side.dtype) for side in sides)
+        traced = jax.make_jaxpr(lambda *read: epilogue(read[-1], *read[:-1]))(
+            *values, jax.ShapeDtypeStruct((rows, width), jnp.float32))
+        finish = (consumer_form(traced.jaxpr, len(values)), tuple(jnp.dtype(dtype).name for dtype in dtypes),
+                  out_forms)
+    return BlockScaled(rows, lhs.codes.shape[-1], width, groups, gathered=gather is not None, dense=dense,
+                       epilogue=finish)
 
 
 NVFP4_BLOCK_OP = _block_scaled_op(generation.Choice.NVFP4_BLOCK, "an NVFP4 product", NVFP4_BLOCK_CELLS)
