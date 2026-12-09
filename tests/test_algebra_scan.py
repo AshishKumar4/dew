@@ -247,8 +247,8 @@ def test_a_scaled_reads_second_order_keeps_a_reduced_states_placement():
 def test_a_scaled_reads_mixed_second_order_meets_its_scale_with_both_directions():
     """A scaled read (`contraction.scaled_contract`, `i,ij->j`, its scale 2^-80) of one entry differentiated
     in its state (a direction of 2^100) and then in its reader (one of 2^-80): its mixed second derivative,
-    the scale times both directions, is the finite 2^-60, the scale never met with the reader's direction alone
-    (2^-160, past float32's least subnormal: every derivative above the first the ratio's exact one,
+    the scale times both directions, is the finite 2^-60, the scale never met with the reader's direction
+    alone (2^-160, past float32's least subnormal: every derivative above the first the ratio's exact one,
     `ratios._realized`)."""
     from dew.algebra import contraction
 
