@@ -1959,7 +1959,8 @@ def test_in_place_scaled_forward_filters_incompatible_raw_storage_before_certifi
     spans = template.spans(q_len, k_len, b, causal=False)
     active = jax.ShapeDtypeStruct((1,), jnp.int32)
 
-    op, args = attention_mosaic._forward_call(q, k, k, spans, template.Hooks(), scaled=True)
+    op, args = attention_mosaic._forward_call(q, k, k, spans, template.Hooks(), scale=None,
+                                              natural=attention_mosaic.NATURAL, scaled=True)
     bad_raw = (jax.ShapeDtypeStruct((b, 64, h, d), jnp.bfloat16),)
     raw_192 = (jax.ShapeDtypeStruct((b, 192, h, d), jnp.bfloat16),)
     bad_ba = op.bind(*args, residuals=template.Kept.NONE, interpret=False, into_raw=bad_raw, active=active)
