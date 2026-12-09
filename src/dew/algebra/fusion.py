@@ -129,9 +129,20 @@ def fused_program(jaxpr: jcore.Jaxpr, *, _base: tuple[Hashable, Hashable] | None
     if not products and not written:
         return jaxpr
     written += [Written(region.places, region.inputs, region.outputs, region.at,
-                        _fusing(jaxpr, region, fused_gemm),
+                        _fusing(jaxpr, region, fused_gemm, _launch_of(index, region, base)),
                         ("product", identities[region])) for region in products]
     return _spliced(jaxpr, written, _base=base)
+
+
+def _launch_of(index: Index, region: Region, base: tuple[Hashable, Hashable]):
+    """The launch a bare product's weighing decided (`decided`'s analysis, `fused_gemm.analysis`'s
+    `launch`), which its written call runs as it is (`gemm.gemm`'s `selected`: its selection, a kernel's
+    derivation and certification, made once a region, not again where it is written; re-selected there
+    where the call no longer fits it); None for any other region and a decision holding no analysis."""
+    if not _is_direct(region) or region.form.transpose_lhs:
+        return None
+    analysis = decided(index, region, _base=base).analysis
+    return None if analysis is None else analysis.launch
 
 
 def eligible(index: Index, *, _base: tuple[Hashable, Hashable] | None = None
@@ -223,10 +234,11 @@ def _is_direct(region: Region) -> bool:
     return (len(region.places) == 1 and not region.prologue) or region.form.transpose_lhs
 
 
-def _fusing(jaxpr: jcore.Jaxpr, region: Region, fused_gemm) -> Callable:
-    """A product region's call: `_replayed` directly where it needs no fuser pass (`_is_direct`), else
-    `fused_gemm.fused` over the region as the program wrote it (`_replayed`)."""
-    replay = _replayed(jaxpr, region, fused_gemm)
+def _fusing(jaxpr: jcore.Jaxpr, region: Region, fused_gemm, selected=None) -> Callable:
+    """A product region's call: `_replayed` directly where it needs no fuser pass (`_is_direct`), its bare
+    product running the launch `selected` where given (`_launch_of`), else `fused_gemm.fused` over the
+    region as the program wrote it (`_replayed`)."""
+    replay = _replayed(jaxpr, region, fused_gemm, selected)
     return replay if _is_direct(region) else (lambda *inputs: fused_gemm.fused(replay, *inputs))
 
 
@@ -712,10 +724,11 @@ def _alone(index: Index, prologue: Sequence[int], computed: set[int]) -> tuple[i
     return tuple(place for place in prologue if place not in held)
 
 
-def _replayed(jaxpr: jcore.Jaxpr, region: Region, fused_gemm):
+def _replayed(jaxpr: jcore.Jaxpr, region: Region, fused_gemm, selected=None):
     """The region as the program wrote it, a function of its inputs returning its outputs, its product
     `fused_gemm.product` where stages may fuse, or `gemm.gemm` / `gemm.gemm_t` directly for direct regions
-    (`_is_direct`), declared at its dot's precision and result dtype."""
+    (`_is_direct`), declared at its dot's precision and result dtype, a bare product's launch `selected`
+    where given."""
     direct = _is_direct(region)
 
     def replay(*inputs):
@@ -731,7 +744,7 @@ def _replayed(jaxpr: jcore.Jaxpr, region: Region, fused_gemm):
                 # At its traced result's dtype, the dot's own (JAX's rule, not a promotion of its operands').
                 (traced,) = _shapes(equation.outvars)
                 made = [_product(region.form, operands, equation.params["precision"], traced.dtype,
-                                 fused_gemm, direct=direct)]
+                                 fused_gemm, direct=direct, selected=selected)]
             elif (activation := activation_name(equation)) is not None:
                 # A gated product's arithmetic as an epilogue traces it, whatever route its span's body took.
                 from dew.nn import activations
@@ -750,12 +763,12 @@ def _replayed(jaxpr: jcore.Jaxpr, region: Region, fused_gemm):
 
 
 def _product(form: Form, operands: list, precision, out_dtype, fused_gemm, *,
-             direct: bool = False) -> jax.Array:
+             direct: bool = False, selected=None) -> jax.Array:
     """A product of `form` over its equation's `operands` as the template computes it, at the dot's own
     precision and result dtype: `fused_gemm.product` where its consumers may be the launch's epilogue (x @
     W and dy @ Wᵀ, each group's rows times its matrix where grouped), `gemm.gemm` directly when `direct`
-    (a bare product with no prologue or epilogue), and `gemm.gemm_t` for a kernel gradient (its consumers
-    after it in XLA), whose dense product is its one group's."""
+    (a bare product with no prologue or epilogue; its launch `selected` where given), and `gemm.gemm_t`
+    for a kernel gradient (its consumers after it in XLA), whose dense product is its one group's."""
     from dew.nn.kernels import gemm
 
     lhs, rhs, *sizes = operands
@@ -763,7 +776,8 @@ def _product(form: Form, operands: list, precision, out_dtype, fused_gemm, *,
         # Rows held in several axes (`product_form`): the product of them flattened, laid back over them.
         rows, depth = lhs.shape[:-1], lhs.shape[-1]
         rhs = rhs.reshape(-1, rhs.shape[-1]) if form.transpose_lhs else rhs
-        made = _product(form, [lhs.reshape(-1, depth), rhs], precision, out_dtype, fused_gemm, direct=direct)
+        made = _product(form, [lhs.reshape(-1, depth), rhs], precision, out_dtype, fused_gemm, direct=direct,
+                        selected=selected)
         return made if form.transpose_lhs else made.reshape(*rows, made.shape[-1])
     assumed = generation.assumption()
     interpret_on_cpu = assumed is not None and assumed.interpreted
@@ -773,7 +787,8 @@ def _product(form: Form, operands: list, precision, out_dtype, fused_gemm, *,
         return made if form.grouped else made[0]
     if direct:
         return gemm.gemm(lhs, rhs, sizes[0] if form.grouped else None, transpose_rhs=form.transpose_rhs,
-                         out_dtype=out_dtype, precision=precision, interpret_on_cpu=interpret_on_cpu)
+                         out_dtype=out_dtype, precision=precision, interpret_on_cpu=interpret_on_cpu,
+                         selected=selected)
     return fused_gemm.product(lhs, rhs, *sizes, transpose_rhs=form.transpose_rhs, precision=precision,
                               out_dtype=out_dtype, interpret_on_cpu=interpret_on_cpu)
 
