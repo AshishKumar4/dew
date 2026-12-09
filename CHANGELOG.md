@@ -7,6 +7,15 @@ tools/changelog_releases.json, and a new entry goes under `## Unreleased`.
 
 ## Unreleased
 
+- Dew's JAX build is 0.12.2.post14 across `jax`, `jaxlib` (Linux x86_64 and aarch64, macOS arm64,
+  and Windows x86_64), and the Linux CUDA 12 and CUDA 13 plugins and PJRT plugins. Multi-GPU
+  profiler traces larger than protobuf's 2 GiB single-message limit stream across the plugin C API
+  boundary and write to Riegeli archives instead of failing collection or locking the profiler
+  session. Concurrent GPU FFI instantiations run on a dedicated thread pool rather than the shared
+  kernel compile pool, preventing compile deadlocks under the LLVM options lock. The Pallas GPU
+  interpreter runs load and store callbacks as host callbacks without entering device meshes or
+  building unused log records.
+
 - A Dew kernel's reverse-mode derivative sums its cotangent routes in float32. Its forward is
   computed as the kernel's meaning computes it, with every rounding kept. Where routes meet (a row
   gathered twice, a value two products read), each route reaches the sum unrounded, the sum runs in
