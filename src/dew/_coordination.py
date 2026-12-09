@@ -446,7 +446,8 @@ def _watch() -> None:
         for thread, wait in due:
             silent = []
             for rank in range(jax.process_count()):
-                if _stopped.is_set():
+                # The pool's coordination service is read while it is up and the program goes on.
+                if _stopped.is_set() or not jax.distributed.is_initialized():
                     return
                 try:
                     _client().blocking_key_value_get(f"{wait.directory}/{rank}", WATCH_READ_MS)

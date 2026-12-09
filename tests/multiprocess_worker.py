@@ -2401,24 +2401,18 @@ def mode_matrix(args) -> dict:
 
 
 def mode_watched_agreement(args) -> dict:
-    """An agreement rank 1 reaches only once rank 0, waiting at it, has warned which rank it waits for
-    (every half second, as the pool's environment states, `DEW_AGREEMENT_WARN_SECONDS`): rank 0's warning
-    hands rank 1 on through the coordination service, within a minute, so the warning comes before the
-    agreement completes whatever either rank's speed. What this process warned of."""
-    import logging
-
+    """An agreement rank 1 reaches once rank 0, waiting at it, warned of it (every half second, as the pool's
+    environment states), the warning handed on through the coordination service: what this process warned."""
     from dew import _coordination
 
-    warned: list[str] = []
-    client = _coordination._client()
+    client, warned = _coordination._client(), []
 
-    class Kept(logging.Handler):
-        def emit(self, record: logging.LogRecord) -> None:
-            warned.append(record.getMessage())
-            if len(warned) == 1:
-                client.key_value_set("dew/test/warned", "1")
+    def kept(record) -> None:
+        warned.append(record.getMessage())
+        if len(warned) == 1:
+            client.key_value_set("dew/test/warned", "1")
 
-    logging.getLogger(_coordination.__name__).addHandler(Kept(logging.WARNING))
+    _coordination._log.addFilter(kept)
     if args.process_id == 1:
         client.blocking_key_value_get("dew/test/warned", 60_000)
     _coordination.agree_process_phase(None, phase="a slow rank's agreement")
@@ -2426,15 +2420,12 @@ def mode_watched_agreement(args) -> dict:
 
 
 MODES = {"matrix": mode_matrix, "token_budget": mode_token_budget, "schedule_fit": mode_schedule_fit,
-         "watched_agreement": mode_watched_agreement,
-         "decision_publish": mode_decision_publish,
-         "host_training": mode_host_training,
-         "streamed_refused": mode_streamed_refused,
+         "decision_publish": mode_decision_publish, "watched_agreement": mode_watched_agreement,
+         "host_training": mode_host_training, "streamed_refused": mode_streamed_refused,
          "update_priced_apart": mode_update_priced_apart,
          "whole_validation": mode_whole_validation, "host_fields": mode_host_fields,
          "topology": mode_topology, "data": mode_data, "online_data": mode_online_data,
-         "packed": mode_packed,
-         "masked_generation": mode_masked_generation,
+         "packed": mode_packed, "masked_generation": mode_masked_generation,
          "packed_fit": mode_packed_fit, "reads": mode_reads,
          "inference_pipeline": mode_inference_pipeline,
          "continuations": mode_continuations,
