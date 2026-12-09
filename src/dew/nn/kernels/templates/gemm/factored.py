@@ -167,6 +167,14 @@ def owed_native(product: jax.Array, factor: jax.Array, *, raised: int) -> jax.Ar
     return jnp.where(together, product * whole, product * power * factor)
 
 
+OWED_REACH = 2 * 149 + 128
+"""The power of two past which `_scaled_meaning`'s owed power is this one, its derivatives every bit theirs:
+the least nonzero product of two float32 values, `2**-149 * 2**-149`, times `2**OWED_REACH` is `2**128`, past
+float32's largest, so every nonzero product of a derivative's terms, and every exact sum of them (whose
+nonzero values are whole multiples of the least), rounds to an infinity of its sign at it as at any power
+beyond, and a zero to zero; a host float holds the power, which `2**1024` and past overflow."""
+
+
 def _scaled_meaning(raised: int, product: jax.Array, factor: jax.Array) -> jax.Array:
     """What `owed_exactly` computes, as the algebra states it (`ratios.Ratio`, owed): `product * factor *
     2**raised`, its first derivative's products each rounded once with the power owed in its exponent
@@ -174,8 +182,8 @@ def _scaled_meaning(raised: int, product: jax.Array, factor: jax.Array) -> jax.A
     (`2**126 * 2**-127` is 0.5, row 13703) and a power past the format's is held exactly; each perturbed
     operand's term alone, so a factor held still meets no cotangent of its own."""
     product, factor = jnp.broadcast_arrays(product.astype(jnp.float32), jnp.asarray(factor, jnp.float32))
-    form = ratios.Ratio(((2.0 ** raised, (("v", 0), ("v", 1))),), (), 0, reduced=False, units=windows.Units(),
-                        ieee_products=True, owed=True)
+    form = ratios.Ratio(((2.0 ** min(raised, OWED_REACH), (("v", 0), ("v", 1))),), (), 0, reduced=False,
+                        units=windows.Units(), ieee_products=True, owed=True)
     # A ratio reads its operands' states along an axis, which a scalar's product lacks: one of one state.
     shape = product.shape
     return ratios.ratio([product.reshape(shape or (1,)), factor.reshape(shape or (1,))], form).reshape(shape)

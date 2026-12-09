@@ -218,6 +218,23 @@ def test_a_scalings_tangent_rounds_once_at_the_least_normal(direction, scale):
     np.testing.assert_array_equal(got.view(np.uint32), np.asarray(want).view(np.uint32))
 
 
+@pytest.mark.parametrize("raised", [1024, 1 << 16])
+def test_a_scalings_tangent_past_a_host_floats_power_is_its_meanings(raised):
+    """An owed scaling (`factored.owed_exactly`) at a power of two past what a host float holds,
+    differentiated in its factor along one: a product of zero's value and tangent are zero, a product of
+    one's an infinity,
+    as the product times that power rounds them (`factored.OWED_REACH`), never an overflow raised as the
+    derivative is traced."""
+    from dew.nn.kernels.templates.gemm import factored
+
+    def scaled(product):
+        return lambda factor: factored.owed_exactly(product, factor, raised)
+
+    zero = jax.jvp(scaled(jnp.float32(0)), (jnp.float32(1),), (jnp.float32(1),))
+    one = jax.jvp(scaled(jnp.float32(1)), (jnp.float32(1),), (jnp.float32(1),))
+    assert [float(value) for value in (*zero, *one)] == [0.0, 0.0, float("inf"), float("inf")]
+
+
 def test_a_scalings_tangent_keeps_its_derivative_in_the_scale():
     """The derivative in the scale of `factored.scaled_exactly`'s tangent along a unit product direction, at a
     product of 1 and a normal scale of 2, is 1, the mixed derivative of `product * scale` (row 13703: a
