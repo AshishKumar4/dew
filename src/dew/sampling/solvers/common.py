@@ -4,13 +4,14 @@ from __future__ import annotations
 
 import functools
 from collections.abc import Callable, Iterable, Sequence
-from typing import Any, NamedTuple, Protocol, runtime_checkable
+from typing import NamedTuple, Protocol, runtime_checkable
 
 import jax
 import jax.numpy as jnp
 import numpy as np
 from flax import struct
 from jax import lax
+from jax.typing import ArrayLike
 from typing_extensions import TypeVar
 
 from dew.diffusion.process import Process
@@ -95,7 +96,7 @@ class RowSolver(Solver[StateT], Protocol[StateT]):
         ...
 
 
-def holds(test: Callable[..., Any], *arrays: jax.Array | np.ndarray) -> bool:
+def holds(test: Callable[..., ArrayLike], *arrays: jax.Array | np.ndarray) -> bool:
     """Whether `test(xp, *arrays)` holds, `xp` the array module it reads them in: NumPy on the host where
     this process holds each whole (compared with jax.numpy, each comparison compiled a program of its own);
     jax.numpy where one is laid across processes, its truth reduced on the devices, which every process
