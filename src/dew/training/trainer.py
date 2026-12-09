@@ -1249,9 +1249,10 @@ class Trainer(Generic[Loss, Effects]):
         `checkpoint_final=True` also writes the final state, independently of that cadence. A duration is
         checked at each `log_every` step, so they are written at the first log step after that much time, and
         every `checkpoints.local_every` steps to the local directory. A preemption notice (a scheduler's
-        SIGTERM; `PreemptionNotice`) stops the run at the first step from the one every process agrees on that
-        closes its update's window. That step's state and data position are written, the final validation is skipped, and fit raises `Preempted`, which ends
-        the program with status 143 unless caught. Run it again and fit resumes from there.
+        SIGTERM; `PreemptionNotice`) stops the run at the first step from the one every process agrees on
+        that closes its update's window. That step's state and data position are written, the final
+        validation is skipped, and fit raises `Preempted`, which ends the program with status 143 unless
+        caught. Run it again and fit resumes from there.
 
         Previews are generated only when `preview=True` and a tracker receives them; scalar reporting never
         triggers preview work. `scored_to`, a directory, takes every validation batch's scoring artifacts at
