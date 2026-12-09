@@ -107,7 +107,6 @@ from dew.nn.kernels.templates.gemm.hooks import (
     Residualized,
     StatedPrologue,
     column_local,
-    consumer_form,
     given_hook,
     held_outputs,
     kept_outputs,
@@ -1572,8 +1571,10 @@ def _block_scaled(lhs, matrices, group_blocks: jax.Array, op: selection.Op, inte
         return (out,) if epilogue is None else tuple(out)
 
     operands = (lhs.codes, lhs.scales, matrices.codes, matrices.scales, group_blocks, *tables, *sides)
-    cell = block_scaled_cell(lhs, matrices, gather=gather, dense=dense, epilogue=epilogue, sides=sides,
-                             dtypes=dtypes, out_forms=out_forms)
+    # Its cell read only where a receipt declares cells and no choice names the kernel (`selection.Op`).
+    declared = op.declared and op.choice not in dict(_cache.KERNEL_CHOICES.value)
+    cell = (block_scaled_cell(lhs, matrices, gather=gather, dense=dense, epilogue=epilogue, sides=sides,
+                              dtypes=dtypes, out_forms=out_forms) if declared else None)
     if selection.select(op, _scaled_case(launch, tile, cell, bound)).kernel != 'mosaic':
         return portable(*operands)
     assert tile is not None, "the selector names the template where it plans a tile"
@@ -1585,9 +1586,9 @@ def block_scaled_cell(lhs, matrices, *, gather=None, dense: bool = False, epilog
                       out_forms: tuple | None = None) -> BlockScaled:
     """A block-scaled product's cell (`_block_scaled`'s, `grouped_cells.BlockScaled`): its walked rows (a
     gather's where `gather` names them), depth, width and groups, its launch's walk (`dense`: one group's
-    rows, no row table walked), and its epilogue as the hook's program states it (`hooks.consumer_form` of
-    `epilogue` over its `sides` and the fp32 sums) with the outputs' dtypes and forms it stores; None where
-    it has none."""
+    rows, no row table walked), and its epilogue as the program it lowers (`epilogue` over its `sides`, in
+    their order, and the fp32 sums: every operation, a rearrangement's among them, and its constants) with
+    the outputs' dtypes and forms it stores (`forms_of`'s); None where it has none."""
     rows = lhs.codes.shape[0] if gather is None else gather.shape[0]
     groups, width = matrices.codes.shape[-3:-1]
     finish = None
@@ -1595,8 +1596,10 @@ def block_scaled_cell(lhs, matrices, *, gather=None, dense: bool = False, epilog
         values = tuple(jax.ShapeDtypeStruct(side.shape, side.dtype) for side in sides)
         traced = jax.make_jaxpr(lambda *read: epilogue(read[-1], *read[:-1]))(
             *values, jax.ShapeDtypeStruct((rows, width), jnp.float32))
-        finish = (consumer_form(traced.jaxpr, len(values)), tuple(jnp.dtype(dtype).name for dtype in dtypes),
-                  out_forms)
+        constants = tuple((np.shape(value), np.asarray(value).dtype.name, np.asarray(value).tobytes())
+                          for value in traced.consts)
+        finish = (str(traced.jaxpr), constants, tuple(jnp.dtype(dtype).name for dtype in dtypes),
+                  quantized.forms_of(out_forms, dtypes))
     return BlockScaled(rows, lhs.codes.shape[-1], width, groups, gathered=gather is not None, dense=dense,
                        epilogue=finish)
 

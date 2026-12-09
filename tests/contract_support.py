@@ -390,15 +390,16 @@ class _Run:
 
     def compiled_as(self) -> tuple:
         """What its program's jit keys a compile on: the program (`_mesh_program`'s, one a function and an
-        order), its arguments' types and placements, and the trace context it runs in (JAX's configuration,
-        x64 among it, the mesh in place and every context of Dew's, `generation.assumed`'s and a kernel
-        choice's among them: `options.trace_context`), so a run alike in all of them is the program another
-        case compiled (`_compiled_ahead`)."""
+        order), its arguments' types, placements, commitment and layouts, and the trace context it runs in
+        (JAX's configuration, x64 among it, the mesh in place and every context of Dew's,
+        `generation.assumed`'s and a kernel choice's among them: `options.trace_context`), so a run alike in
+        all of them is the program another case compiled (`_compiled_ahead`)."""
         from dew.nn.kernels.options import trace_context
 
         with self.context():
             context = trace_context()
-        arguments = tuple((jax.typeof(leaf), getattr(leaf, "sharding", None))
+        arguments = tuple((jax.typeof(leaf), getattr(leaf, "sharding", None),
+                           getattr(leaf, "committed", None), repr(getattr(leaf, "format", None)))
                           for leaf in jax.tree.leaves(self.arguments))
         return self.program, jax.tree.structure(self.arguments), arguments, context
 
@@ -508,7 +509,14 @@ def _on_float64():
 
 _AHEAD: collections.OrderedDict[tuple, None] = collections.OrderedDict()
 """The programs this process compiled ahead (`_compiled_ahead`), each by what its jit keys its compile on
-(`_Run.compiled_as`), the most recent `_mesh_program`'s cache holds at most."""
+(`_Run.compiled_as`), the most recent `_mesh_program`'s cache holds at most, let go with JAX's caches
+(`released`)."""
+
+
+def released() -> None:
+    """Let go of the programs compiled ahead (`_AHEAD`) as conftest's `release` lets go of JAX's caches: a run
+    after it compiles ahead again."""
+    _AHEAD.clear()
 
 
 def _compiled_ahead(runs: list[_Run]) -> None:

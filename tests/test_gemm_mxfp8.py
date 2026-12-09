@@ -54,11 +54,11 @@ def test_a_block_scaled_products_receipt_cell_runs_the_template_unnamed():
 
 def test_a_block_scaled_products_cell_is_its_launch_walk_and_its_epilogues_program():
     """The cell a block-scaled product reaches its selector with (`gemm.block_scaled_cell`, row 16025): its
-    dense walk's apart from its grouped one's, an epilogue's by the program it states (`hooks.consumer_form`),
-    two functions of one program one cell and another program or none another."""
+    dense walk's apart from its grouped one's, an epilogue's by the program it lowers, two functions of one
+    program one cell and another program (a transpose of the same arithmetic among them) or none another."""
     from dew.nn.kernels import formats, gemm
 
-    lhs = formats.NvFp4Block.quantized(jnp.ones((256, 256), jnp.float32))
+    lhs = formats.NvFp4Block.quantized(jnp.ones((128, 256), jnp.float32))
     matrices = formats.NvFp4Block.quantized(jnp.ones((1, 128, 256), jnp.float32))
 
     def scaled(acc, scale):
@@ -70,11 +70,14 @@ def test_a_block_scaled_products_cell_is_its_launch_walk_and_its_epilogues_progr
     def activated(acc, scale):
         return jax.nn.relu(acc * scale[:, None]).astype(jnp.bfloat16)
 
+    def transposed(acc, scale):
+        return (acc * scale[:, None]).T.astype(jnp.bfloat16)
+
     def cell(**options):
-        return gemm.block_scaled_cell(lhs, matrices, sides=(jnp.ones((256,), jnp.float32),),
+        return gemm.block_scaled_cell(lhs, matrices, sides=(jnp.ones((128,), jnp.float32),),
                                       dtypes=(jnp.dtype(jnp.bfloat16),), **options)
 
     dense = cell(dense=True, epilogue=scaled)
     assert cell(dense=True, epilogue=scaled_again) == dense
     assert len({dense, cell(dense=False, epilogue=scaled), cell(dense=True, epilogue=activated),
-                cell(dense=True)}) == 4
+                cell(dense=True, epilogue=transposed), cell(dense=True)}) == 5

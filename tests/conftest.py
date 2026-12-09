@@ -460,6 +460,8 @@ def release() -> None:
         terms.released()
     if (options := sys.modules.get("dew.nn.kernels.options")) is not None:
         options.release()
+    if (contracts := sys.modules.get("contract_support")) is not None:
+        contracts.released()
     jax.clear_caches()
     gc.collect()
 
