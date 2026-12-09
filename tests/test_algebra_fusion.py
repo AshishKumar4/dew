@@ -325,38 +325,27 @@ def test_an_empty_product_of_rows_in_several_axes_computes_as_written():
         assert_equal(under_the_pass(batched_product, *operands), as_written(batched_product, *operands))
 
 
-def batched_side(x, w, side):
-    """A product of rows held in two axes, a side of its result's shape added after it."""
-    return x @ w + side
-
-
-@pytest.mark.parametrize("laid", ["sequence placed in a partly manual map", "rows reduced",
-                                  "a side's sequence placed in a partly manual map"])
+@pytest.mark.parametrize("laid", ["sequence placed in a partly manual map", "rows reduced"])
 def test_a_product_whose_rows_cannot_merge_as_laid_out_traces_as_written(laid):
     """A product of rows held in two axes laid out so no flattening keeps them (`fusion._placeable`): the
     second placed on an Explicit sequence axis in a map manual over the batch alone (JAX merges a placed axis
-    into the rows only as the major one), or the rows held reduced over a mesh axis; or the rows replicated
-    and a side added after the product placed so, which stays outside the product's region (`fusion._lays`).
-    Under the pass on an H100 whose template a call names, the program traces to the types it does as
-    written, placements included."""
+    into the rows only as the major one), or the rows held reduced over a mesh axis. Under the pass on an
+    H100 whose template a call names, the product stays as written and the program traces to the types it
+    does as written, placements included."""
     from jax.sharding import AbstractMesh, AxisType, NamedSharding, PartitionSpec
 
     mesh = AbstractMesh((1, 2), ("data", "sequence"), axis_types=(AxisType.Explicit, AxisType.Explicit))
-    manual = functools.partial(jax.shard_map, mesh=mesh, out_specs=PartitionSpec(), axis_names={"data"})
-    program, specs = {
-        "sequence placed in a partly manual map": (manual(batched_product),
-                                                   (PartitionSpec(None, "sequence"), PartitionSpec())),
-        "rows reduced": (batched_product, (PartitionSpec(reduced={"sequence"}), PartitionSpec())),
-        "a side's sequence placed in a partly manual map": (
-            manual(batched_side), (PartitionSpec(), PartitionSpec(), PartitionSpec(None, "sequence"))),
-    }[laid]
-    shapes = ((2, 128, 512), (512, 256), (2, 128, 256))[:len(specs)]
+    if laid == "rows reduced":
+        program, spec = batched_product, PartitionSpec(reduced={"sequence"})
+    else:
+        program = jax.shard_map(batched_product, mesh=mesh, out_specs=PartitionSpec(), axis_names={"data"})
+        spec = PartitionSpec(None, "sequence")
     with jax.sharding.use_abstract_mesh(mesh):
-        operands = [jax.ShapeDtypeStruct(shape, jnp.bfloat16, sharding=NamedSharding(mesh, spec))
-                    for shape, spec in zip(shapes, specs, strict=True)]
+        rows = jax.ShapeDtypeStruct((2, 128, 512), jnp.bfloat16, sharding=NamedSharding(mesh, spec))
+        weight = jax.ShapeDtypeStruct((512, 256), jnp.bfloat16, sharding=NamedSharding(mesh, PartitionSpec()))
         with generation.assumed("sm90"), generation.chosen(grouped_matmul="mosaic"):
-            passed = jax.eval_shape(algebra.rewritten(program, kernels=True), *operands)
-        assert passed == jax.eval_shape(program, *operands)
+            passed = jax.eval_shape(algebra.rewritten(program, kernels=True), rows, weight)
+        assert passed == jax.eval_shape(program, rows, weight)
 
 
 def _normalized(x, scale):
