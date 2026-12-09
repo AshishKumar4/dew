@@ -127,19 +127,18 @@ def freshly_held(state: TrainState) -> TrainState:
     """`state` as a fresh state holds it at an update's end (a phase of other passes planned afresh,
     `dew.training.trainer.Trainer._compiled_for`), its narrow copies released, their buffers deleted, for
     the run holds the state it hands over until the new step returns: only dropped, they stayed on the
-    devices while the new step was planned (5.3 GiB of a Qwen3.5-4B's on a GH200, M-MC-3k)."""
+    devices while the new step was planned."""
     released([state.compute])
     return fresh(state)
 
 
 def fresh(state: TrainState) -> TrainState:
     """`state` as a fresh state holds it at an update's end, its arrays or its shapes: without the narrow
-    copies another program's step made (`TrainState.compute`, made again from the variables, a pure
-    function of them), its empty window kept, which the new step's window is built over, its buffers
-    donated (`laid_out`), so a plan counts none of the window built beside the step but its leaves of
-    other shapes (`taken`), where building one afresh beside the old one's 16.7 GiB refused a run's third
-    phase (M-MC-3q). The boundary's state (`freshly_held`) and a later phase's planned off the loop
-    (`dew.training.ahead.LaterPlans`) alike."""
+    copies another program's step made (`TrainState.compute`, made again from the variables, a pure function
+    of them), its empty window kept, which the new step's window is built over, its buffers donated
+    (`laid_out`), so a plan counts none of the window built beside the step but its leaves of other shapes
+    (`taken`), where building one afresh beside the old one refused a run's later phase. The boundary's state
+    (`freshly_held`) and a later phase's planned off the loop (`dew.training.ahead.LaterPlans`) alike."""
     return dataclasses.replace(state, compute=None)
 
 
@@ -206,14 +205,14 @@ def held_beside(stepping: Stepping, candidate: Candidate, current: TrainState, w
 class Building:
     """A fresh run's state (its owned `trials`', which its loop steps, holding no copies), on which its first
     step's plan, made before the state was placed, builds its narrow copies (`narrowing`, a pure function of
-    its variables) and is judged on the allocators holding them where they landed, beside its step what
-    they do not hold yet (its window, its batches) at worst (`memory.placeable_beside`): M-MC-24c's H100
-    admitted a 4B step whose 7.27 GB of copies then took the one 21.64 GB block its 20.76 GB of temporaries
-    were admitted to. Their making is agreed across processes (`_coordination.agreed_count`: an allocator's
-    refusal anywhere a miss everywhere, any other failure, an interrupt among them, the compile's end
-    everywhere); a miss deletes them on every process, the state as it was handed (nothing of it was
-    touched); a fit's first step runs on them (`Trials.state`, `held_beside` reusing copies it holds). Its
-    window is the runner's to lay out, as every step's is."""
+    its variables) and is judged on the allocators holding them where they landed, beside its step what they
+    do not hold yet (its window, its batches) at worst (`memory.placeable_beside`): a step admitted before its
+    copies were built had its copies take the one block its temporaries were admitted to. Their making is
+    agreed across processes (`_coordination.agreed_count`: an allocator's refusal anywhere a miss everywhere,
+    any other failure, an interrupt among them, the compile's end everywhere); a miss deletes them on every
+    process, the state as it was handed (nothing of it was touched); a fit's first step runs on them
+    (`Trials.state`, `held_beside` reusing copies it holds). Its window is the runner's to lay out, as every
+    step's is."""
     stepping: Stepping
     trials: Trials
     before: TrainState | None = None

@@ -165,12 +165,12 @@ def enqueued(capture, annotation: str) -> dict[int, set[int]]:
     in `capture` (`newest`'s), by device ordinal: each run id its `DoEnqueueProgram`s state, which the
     device's run of it on `XLA Modules` states too. A v5e's XProf links the call to them by its flows: the
     annotation's own thread holds, within it, the PJRT C API's execute linkage (its `_pt`/`_p` flow), the
-    runtime's thread the execute that consumes it (its `_ct`/`_c`), and the call's work is that execute's
-    span and, flow by flow, the span of each event consuming a flow an event of it produces, on whatever
-    thread: an enqueue the execute issues itself (M-FS-104) or one a queue's thread issues once its inputs'
-    transfer is done (`tpu::System::Execute` to `=>IssueSequencedEvent`, M-FS-105, M-FS-106: an executable
-    taking a tuple index table). Another call's linkage, on another thread, roots none of it. The host's
-    clock is not the device's, so the host's events alone are read by time (`_flows`)."""
+    runtime's thread the execute that consumes it (its `_ct`/`_c`), and the call's work is that execute's span
+    and, flow by flow, the span of each event consuming a flow an event of it produces, on whatever thread: an
+    enqueue the execute issues itself or one a queue's thread issues once its inputs' transfer is done
+    (`tpu::System::Execute` to `=>IssueSequencedEvent`: an executable taking a tuple index table). Another
+    call's linkage, on another thread, roots none of it. The host's clock is not the device's, so the host's
+    events alone are read by time (`_flows`)."""
     roots, consumers, marks = _flows(capture, annotation)
     work = [(thread, event) for flow in roots for thread, event in consumers.get(flow, ())
             if event.name == EXECUTE]

@@ -1063,7 +1063,7 @@ def test_a_host_step_under_autopgle_runs_its_programs_guided_by_a_trials_profile
 def test_a_streamed_step_on_gpus_is_priced_over_the_hosts_cpu_companion():
     """The streamed step of a bf16 decoder on GPUs (one compile-only H100) is admitted over this host's CPUs
     as its companion (`streaming.streamed`): the companion read outside the GPUs' mesh, whose trace no CPU
-    program may run in (M-MC-24b: a GH200's fit refused there)."""
+    program may run in (a GPU fit refused there)."""
     from dew.distributed.batches import placed_abstract
     from dew.nn.kernels.generation import compile_only_gpus
     from dew.training import streaming

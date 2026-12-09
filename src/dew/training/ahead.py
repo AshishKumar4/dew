@@ -957,7 +957,7 @@ def keeping() -> Iterator[Keeping]:
     (`dew._cache.uncached`): an executable XLA:CPU loaded from that cache serializes without its kernels (it
     then loads and fails at its first call, "Function ... not found"; plain JAX, 2026-11-09), so each kept
     one is compiled here. A GPU's served from the cache serializes whole, its Pallas kernels among it (row
-    6641: served, saved and run in a third process on a GH200, M-MC-30b), so a GPU process keeping its
+    6641: served, saved and run in a third process), so a GPU process keeping its
     programs reads the cache as any compile does, where it compiled each again."""
     kept = Keeping()
     served_whole = jax.default_backend() != "cpu"
@@ -1519,11 +1519,11 @@ class LaterPlans:
     executable it compiled, those that missed on the devices the running phase holds among them
     (`FitSearch.provisional`), so the boundary's plan, made there against the devices' allocators as they
     stand, finds each candidate's trace (`candidate_for`) and executable (`FitSearch.executables`, the run's
-    compiler's) made: the GPUs no longer idle while it compiles (336 s at a 4B decision run's second phase on
-    a GH200, M-MC-3q). One thread, joined: each phase's at its boundary, every phase's as the run ends,
-    however it ends, those not begun then never begun. A phase whose plan failed off the loop says so at its
-    boundary, which plans it as it would have. A pooled run, a host-master or rollout run, one that tunes its
-    kernels or runs PGLE plans its phases at their boundaries."""
+    compiler's) made: the GPUs no longer idle while it compiles. One thread, joined: each phase's at its
+    boundary, every phase's as the run ends, however it ends, those not begun then never begun. A phase whose
+    plan failed off the loop says so at its boundary, which plans it as it would have. A pooled run, a
+    host-master or rollout run, one that tunes its kernels or runs PGLE plans its phases at their
+    boundaries."""
 
     def __init__(self, futures: Mapping[int, Future[tuple[Hashable, Release] | None]],
                  stop: threading.Event, pool: concurrent.futures.ThreadPoolExecutor) -> None:

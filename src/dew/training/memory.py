@@ -467,8 +467,8 @@ def _admitted(devices: Sequence, memory: Sequence[Mapping[str, int]], beside: in
     a step's copies and window where no search built them, `Building.fits`), so the temporaries need
     one free block that large once those are placed wherever they may land (`placeable_beside`); with the
     temporaries they need the free bytes in all (`available`). A search that builds what its step builds
-    before it runs reads where those landed (M-MC-24c: an H100's 7.27 GB of copies took the one 21.64 GB
-    block its 20.76 GB of temporaries were admitted to by a reading made before them). Where the state is
+    before it runs reads where those landed (copies built after a reading took the one block the
+    temporaries were admitted to by it). Where the state is
     not `placed` yet, placing it reshapes the blocks, so the free bytes in all judge the temporaries too."""
     if not stated(memory):
         return None
