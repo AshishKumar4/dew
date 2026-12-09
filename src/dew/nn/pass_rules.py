@@ -223,6 +223,21 @@ class ResidualReads:
         return knot_weights(tau, self.read_at.knots)
 
 
+def answers_refined(loop) -> bool:
+    """Whether `loop` (a `Loop`, or None) answers a refined query (`looping.refined`): residual reads by time
+    (`TimeReads`), whose field a time between its knots reads. A loop by pass runs its forward alike, and
+    answers none."""
+    return (loop is not None and isinstance(loop.rule, ResidualReads)
+            and isinstance(loop.rule.read_at, TimeReads))
+
+
+def refuse_refined(loop) -> None:
+    """Refuse a refined query of a loop that answers none (`answers_refined`)."""
+    if not answers_refined(loop):
+        raise ValueError("a refined query evaluates a loop of residual reads by time "
+                         "(Loop(rule=ResidualReads(read_at=TimeReads()))) at a time between its knots")
+
+
 @dataclasses.dataclass(frozen=True)
 class Evaluation:
     """One later evaluation of a residual-read loop's block (`evaluation_plan`): the time `tau` its reads

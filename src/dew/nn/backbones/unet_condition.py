@@ -18,6 +18,7 @@ from dew.nn.conv import Conv
 from dew.nn.dense import Dense
 from dew.nn.flops import MissingFlopsCount, projection_flops
 from dew.nn.norms import GroupNorm
+from dew.nn.pass_rules import answers_refined
 from dew.nn.precision import at_least_fp32, float32_dot_general
 
 from .decoder_counts import read_flops
@@ -270,7 +271,7 @@ class _RefinedCount(SpatialCount):
         self.queries = 0.0
 
     def attention(self, module, x: SpatialShape, context) -> SpatialShape:
-        if module.stage.loop is not None:
+        if answers_refined(module.stage.loop):
             self.queries += module.refined_flops(self.positions(x), self.context_lengths, self.text_features)
         return x
 
@@ -491,18 +492,19 @@ class UNet2DCondition(nn.Module):
 
     @nn.nowrap
     def refined_sites(self) -> dict[str, UNetStage]:
-        """Each spatial attention block whose transformers loop by residual reads (`UNetStage.loop`), by its
-        path in the variables (`down_<i>/attention_<j>`, `middle_attention`, `up_<i>/attention_<j>`), which
+        """Each spatial attention block whose transformers loop by residual reads by time (`UNetStage.loop`,
+        `answers_refined`: a block looping by pass runs its forward alike and answers no query), by its path
+        in the variables (`down_<i>/attention_<j>`, `middle_attention`, `up_<i>/attention_<j>`), which
         is the path its walk's ends are sown under (`REFINEMENT`), and its stage."""
         sites = {}
         for index, stage in enumerate(self.stages):
-            if stage.cross_attention and stage.loop is not None:
+            if stage.cross_attention and answers_refined(stage.loop):
                 sites.update({f"down_{index}/attention_{block}": stage
                               for block in range(self.blocks_per_level)})
-        if self.middle_attention and self.stages[-1].loop is not None:
+        if self.middle_attention and answers_refined(self.stages[-1].loop):
             sites["middle_attention"] = self._middle_stage()
         for index, stage in enumerate(reversed(self.stages)):
-            if stage.cross_attention and stage.loop is not None:
+            if stage.cross_attention and answers_refined(stage.loop):
                 sites.update({f"up_{index}/attention_{block}": stage
                               for block in range(self.blocks_per_level + 1)})
         return sites

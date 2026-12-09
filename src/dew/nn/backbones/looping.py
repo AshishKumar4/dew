@@ -60,7 +60,16 @@ from ..attention_residuals import DepthAttention
 from ..dropout import adapter_dropout
 from ..kv_cache import row_axis
 from ..nested import nested
-from ..pass_rules import AnchorShift, ResidualReads, TimeReads, evaluation_plan, theta_moved, walk
+from ..pass_rules import (
+    AnchorShift,
+    ResidualReads,
+    TimeReads,
+    answers_refined,
+    evaluation_plan,
+    refuse_refined,
+    theta_moved,
+    walk,
+)
 from ..precision import at_least_fp32, softplus
 from ..protocols import EXIT_PASSES, EXITS, REFINEMENT, fixed_remat
 from ..sharding import explicit_over, gathered_over, placed_layout, typed_on
@@ -396,7 +405,8 @@ def _walked_weights(reads: ResidualReads, step: int) -> jax.Array:
 def _forms_offsets(module) -> bool:
     """Whether a residual-read loop's first pass records its sub-blocks' offsets: where a later evaluation
     reads them, or a caller collects the walk's ends (`REFINEMENT`); a call of one pass forms none."""
-    collecting = module.is_mutable_collection(REFINEMENT) and not module.is_initializing()
+    collecting = (answers_refined(module.loop) and module.is_mutable_collection(REFINEMENT)
+                  and not module.is_initializing())
     return module.loop.steps > 1 or collecting
 
 
@@ -496,10 +506,9 @@ def refined(model, anchor, offsets, tau, *, segments=None, train: bool = False, 
     at each token's `segments` `[B, S]` (its slot its segment id). Its layers read no publication from outside
     the block, so a decoder whose layers publish any is refused."""
     loop = model.loop
+    refuse_refined(loop)
     reads = residual_reads(loop)
-    if reads is None or not isinstance(reads.read_at, TimeReads):
-        raise ValueError("a refined query evaluates a loop of residual reads by time "
-                         "(Loop(rule=ResidualReads(read_at=TimeReads()))) at a time between its knots")
+    assert reads is not None
     if model.provides:
         raise ValueError("a refined query runs the block alone, its layers reading no publication the "
                          "prelude left: a decoder whose layers publish keys, values or selections is refused")
@@ -938,7 +947,8 @@ class _Passes:
     """A caller's own passes (`Loop.drive`), run in place of the block's, each later one traced alone."""
     first_offsets: jax.Array | None = None
     """A residual-read loop's first pass's sub-blocks' offsets (`_read_pass`), which a sampler reads beside
-    each estimate and the walk's ends sow (`REFINEMENT`); None for any other loop."""
+    each estimate and the walk's ends sow (`REFINEMENT`, a loop answering a refined query alone:
+    `answers_refined`); None for any other loop."""
     span: tuple[int, int] = dataclasses.field(init=False)
     """The block the passes repeat (`repeated`)."""
     shared: SharedPassView | None = dataclasses.field(init=False)
@@ -1091,9 +1101,10 @@ class _Passes:
             x, bank = self.sampled(module, x, bank)
         else:
             x, bank = self.counted(x, bank, passes) if passes is not None else self.fixed(x, bank)
-        if (reads is not None and module.is_mutable_collection(REFINEMENT) and not module.is_initializing()
-                and bank is not None):
-            # The walk's ends, cut from the gradient: what an objective reads of the forward it ran.
+        if (answers_refined(loop) and module.is_mutable_collection(REFINEMENT)
+                and not module.is_initializing() and bank is not None):
+            # The walk's ends, cut from the gradient: what an objective reads of the forward it ran, sown
+            # where a refined query answers it (`answers_refined`), a loop by pass sowing none.
             for name, value in (("anchor", self.injected), ("first", self.first_offsets), ("last", bank)):
                 module.sow(REFINEMENT, name, jax.lax.stop_gradient(value))
         return x
