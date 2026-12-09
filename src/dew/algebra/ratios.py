@@ -493,30 +493,26 @@ def _owed(laid: list, form: Ratio) -> jax.Array | None:
     """`_realized`'s owed products (`Ratio.owed`): each term's one or two float32 operands' product times its
     coefficient, a power of two, rounded once into float32 (`float_bits.owed_product`: a subnormal operand or
     result kept on a platform that flushes, the power owed in the exponent however far past the format), its
-    sign the coefficient's, summed over its further axes it holds (a summed axis it holds none of counts it
-    once, `Ratio.over`'s account), then the terms summed in turn. None where a term's operands are other than
-    float32 or bfloat16 then float32, more than two, a coefficient no power of two, or a term's product
-    broadcast past its largest operand (a contraction's products, whose matrix of products `_contracted`'s
-    one einsum never forms)."""
+    sign the coefficient's, the terms summed in turn: a scale's tangent and its operand's cotangent, each
+    entry's products alone. None where the form sums over further axes (each product landed before its sum
+    ran past the format where the sum is within it; the windowed engine's sum lands once), and where a
+    term's operands are other than float32 or bfloat16 then float32, more than two, or a coefficient no
+    power of two."""
     from dew.nn.float_bits import owed_product
 
-    summed = set(_summed(form))
+    if _summed(form):
+        return None
     found = None
     for coefficient, factors in form.numerator:
         operands = [laid[index] for _, index in factors]
         fraction, exponent = math.frexp(coefficient)
         if abs(fraction) != 0.5 or not 1 <= len(operands) <= 2:
             return None
-        shape = np.broadcast_shapes(*(operand.shape for operand in operands))
-        if math.prod(shape) > max(math.prod(operand.shape) for operand in operands):
-            return None
         left, right = (operands if len(operands) == 2 else (operands[0], jnp.ones((), jnp.float32)))
         if left.dtype not in (jnp.float32, jnp.bfloat16) or right.dtype != jnp.float32:
             return None
         product = owed_product(left, right, exponent - 1)
         product = product if fraction > 0 else -product
-        held = tuple(place for place in summed if shape[place] != 1)
-        product = jnp.sum(product, axis=held, keepdims=True) if held else product
         found = product if found is None else found + product
     return found
 
@@ -552,6 +548,10 @@ def _contracted(laid: list, form: Ratio, domain: tuple[int, ...]) -> jax.Array |
         return None
     (axes,) = structure
     held = sorted({place for each in axes for place in each})
+    if any(place not in held for place in form.across):
+        # A quotient's sum across an axis no term holds counts it over the domain's extent there
+        # (`Ratio.across`), which no einsum of the terms counts: the windowed engine's.
+        return None
     output = [place for place in held if place not in summed]
 
     def squeezed(index):
