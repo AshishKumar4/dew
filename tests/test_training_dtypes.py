@@ -1,4 +1,6 @@
 """Training and checkpoint precision against native Linen/Optax updates."""
+import functools
+
 import jax
 import jax.numpy as jnp
 import numpy as np
@@ -52,20 +54,25 @@ def test_repeated_token_gradients_accumulate_in_master_precision(dtype):
 
 
 @pytest.mark.mesh(devices=8)
-@pytest.mark.parametrize("vocab, whole", [(256, True), (64, False)])
-def test_a_split_lookups_rows_cross_its_data_axis_only_where_that_beats_summing_its_shard(vocab, whole):
-    """A lookup's gradient over rows split over data and fsdp, its vocabulary over fsdp (row 16021): where
-    the rows' bytes are under twice a device's shard of the table (a 256-row table's), every device gathers
-    every row and sums nothing; past that (a 64-row table's), the rows gather over fsdp alone, each data
-    replica scattering its own into its shards, summed over data. Either way the table's gradient is every
-    token's cotangent added to its row: small integers, exact in float32 in any order."""
+@pytest.mark.parametrize("shape, vocab, apart", [((2, 4, 1), 256, False), ((2, 4, 1), 64, True),
+                                                 ((2, 2, 2), 64, True), ((4, 2, 1), 64, False)])
+def test_a_split_lookup_moves_its_rows_not_its_table_where_they_outweigh_twice_its_shard(shape, vocab, apart):
+    """A lookup over rows split over data and fsdp, its vocabulary over fsdp and tensor (row 16021): where the
+    rows' bytes are under twice a device's shard of the table (a 256-row table's over fsdp 4; any over
+    fsdp 2), every device gathers every row for the gradient and sums nothing; past that (a 64-row table's
+    over four shards, fsdp 4 or fsdp 2 by tensor 2), the rows move over the vocabulary's axes alone: the
+    lookup takes them from each device's shard with no gather of a float (the table's or the rows'), and the
+    gradient scatters each data replica's own into its shards, summed over data. Either way the rows equal
+    the whole take's (a normal draw's table holds no negative zero, the one value the sum over shards turns,
+    to a positive zero), and the table's gradient is every token's cotangent added to its row: small
+    integers, whose sums are exact in float32 in any order."""
     from jax.sharding import Mesh, NamedSharding, PartitionSpec
     from sharded import collective_axes
 
     from dew.mesh import DEFAULT_RULES
     from dew.nn.blocks import table_rows
 
-    mesh = Mesh(np.asarray(jax.devices()[:8]).reshape(2, 4), ("data", "fsdp"))
+    mesh = Mesh(np.asarray(jax.devices()[:8]).reshape(shape), ("data", "fsdp", "tensor"))
     rng = np.random.default_rng(vocab)
     table = rng.standard_normal((vocab, 32)).astype(np.float32)
     ids = rng.integers(0, vocab, (8, 8)).astype(np.int32)
@@ -74,18 +81,23 @@ def test_a_split_lookups_rows_cross_its_data_axis_only_where_that_beats_summing_
     def loss(table, ids, cotangent):
         return jnp.sum(table_rows(table, ids, jnp.bfloat16).astype(jnp.float32) * cotangent)
 
-    specs = (PartitionSpec("fsdp"), PartitionSpec(("data", "fsdp")), PartitionSpec(("data", "fsdp")))
+    batch = PartitionSpec(("data", "fsdp"))
+    specs = (PartitionSpec(("fsdp", "tensor")), batch, batch)
     with jax.set_mesh(mesh), nn.logical_axis_rules(DEFAULT_RULES):
         placed = [jax.device_put(value, NamedSharding(mesh, spec))
                   for value, spec in zip((table, ids, cotangent), specs, strict=True)]
-        step = jax.jit(jax.grad(loss), out_shardings=NamedSharding(mesh, PartitionSpec("fsdp"))).lower(
-            *placed).compile()
+        lookup = jax.jit(functools.partial(table_rows, dtype=jnp.bfloat16)).lower(*placed[:2]).compile()
+        rows = lookup(*placed[:2])
+        step = jax.jit(jax.grad(loss), out_shardings=placed[0].sharding).lower(*placed).compile()
         gradient = step(*placed)
+    np.testing.assert_array_equal(np.asarray(rows), np.asarray(jnp.asarray(table)[ids].astype(jnp.bfloat16)))
     expected = np.zeros_like(table)
     np.add.at(expected, ids, cotangent)
     np.testing.assert_array_equal(gradient, expected)
+    if apart:
+        assert not [axes for op, axes in collective_axes(lookup, mesh, values=True) if op == "all-gather"]
     gathered = [axes for op, axes in collective_axes(step, mesh, values=True) if op == "all-gather"]
-    assert any("data" in axes for axes in gathered) == whole, collective_axes(step, mesh, values=True)
+    assert any("data" in axes for axes in gathered) != apart, collective_axes(step, mesh, values=True)
 
 
 @pytest.mark.parametrize("dtype", [jnp.float32, jnp.bfloat16])
