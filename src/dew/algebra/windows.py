@@ -163,7 +163,14 @@ def _product(term, value: Callable[[tuple], Scaled], dtype):
     high, low = jnp.asarray(2 * fraction, dtype), jnp.zeros((), dtype)
     exponent = jnp.asarray(power - 1, jnp.int32)
     zero = jnp.asarray(coefficient == 0, bool)
-    for count, factor in enumerate(factors, 1):
+    taken = 0
+    if factors and abs(fraction) == 0.5 and (first := value(factors[0])).significand.dtype == dtype:
+        # A coefficient a power of two: its significand +-1, the first factor's product its significand
+        # exactly, its residual zero, as the exact product forms them (no product to form).
+        high = first.significand if fraction > 0 else -first.significand
+        low, exponent, taken = jnp.zeros_like(high), exponent + first.exponent, 1
+        zero = first.significand == 0
+    for count, factor in enumerate(factors[taken:], 1 + taken):
         factor_value = value(factor)
         zero = zero | (factor_value.significand == 0)
         product, residual = two_product(high, factor_value.significand)
@@ -342,9 +349,15 @@ def _summing(summands, axes, top, ceiling, form: scaled.Format, carry):
     inside = [each & (exponent - top + placement >= form.least + form.mantissa + 1)
               for each, (_, _, exponent) in zip(present, summands, strict=True)]
 
+    # A kept summand's shift lies within the format's normal exponents (beneath `placement`, its exponent
+    # beneath `top`'s; above the least it keeps normal), so one power of two places both its parts, as
+    # `power2` does there: no factor beside it.
+    scales = [exact_power2(jnp.where(each, exponent - top + placement, 0), high.dtype)
+              for each, (high, _, exponent) in zip(inside, summands, strict=True)]
+
     def placed(index):
-        return [jnp.where(each, power2(summand[index], summand[2] - top + placement, reach=_REACH), 0.0)
-                for each, summand in zip(inside, summands, strict=True)]
+        return [jnp.where(each, summand[index] * scale, 0.0)
+                for each, summand, scale in zip(inside, summands, scales, strict=True)]
 
     pairs = [_halved_compensated(each, axes) for each in placed(0)]
     chunk, errors = scaled.compensated([pair for pair, _ in pairs])
@@ -568,12 +581,19 @@ def joined(a, b):
     (`scaled.compensated_pair`: their high parts' sum exact, its error carried with their low parts), then
     renormalized (`two_sum`); a zero sum where both are. Which is live its high part's presence says, no
     exponent a sentinel: a live one at any int32 exponent is joined as itself."""
-    a, b = _normal(*a), _normal(*b)
-    live = [high != 0 for high, _, _ in (a, b)]
-    top = jnp.where(live[0] & live[1], jnp.maximum(a[2], b[2]), jnp.where(live[0], a[2], b[2]))
-    moved = [tuple(jnp.where(alive, power2(part, jnp.where(alive, exponent - top, 0), reach=_REACH),
-                             jnp.where(live[0] | live[1], 0, part)) for part in (high, low))
-             for (high, low, exponent), alive in zip((a, b), live, strict=True)]
+    def parted(high, low, exponent):
+        # Its high part normalized (exact), its low part as it is beside its own exponent: moved once to the
+        # larger's power (`power2`, one rounding), never first to its high part's, one shift where two were.
+        moved = scaled.scaled(high)
+        return moved.significand, low, exponent, exponent + moved.exponent
+
+    a, b = parted(*a), parted(*b)
+    live = [high != 0 for high, _, _, _ in (a, b)]
+    top = jnp.where(live[0] & live[1], jnp.maximum(a[3], b[3]), jnp.where(live[0], a[3], b[3]))
+    moved = [tuple(jnp.where(alive, power2(part, jnp.where(alive, shift - top, 0), reach=_REACH),
+                             jnp.where(live[0] | live[1], 0, part))
+                   for part, shift in ((high, normalized), (low, exponent)))
+             for (high, low, exponent, normalized), alive in zip((a, b), live, strict=True)]
     high, low = two_sum(*scaled.compensated_pair(*moved[0], *moved[1]))
     return high, low, jnp.where(live[0] | live[1], top, 0)
 
