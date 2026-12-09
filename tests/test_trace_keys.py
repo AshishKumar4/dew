@@ -337,51 +337,42 @@ def test_a_refit_by_an_optimizer_given_built_reads_its_step_and_keeps_none_of_it
     weakly: `Held`) keeps its trace once its lowering is let go, so a refit in the same process by the same
     transformation lowers it again and traces no step (row 16049: held strongly, every refit traced its
     ladder again). Its key keeps nothing alive past the transformation: once it and its trainers go, what its
-    `init` owns, which the step's trace never names, goes too (`dew.objectives.drawn.owning`, row 16003)."""
+    `init` owns, which the step's trace never names, goes too (`dew.objectives.drawn.owning`, row 16003). A
+    subclass's two transformations over the same functions, each holding a rate its `update` reads, step
+    apart, the second by its own rate: a key holds by its functions Optax's own types alone (`PARTED`)."""
     import gc
     import weakref
 
     import optax
 
+    from dew.data.dataset import Loader
+    from dew.telemetry.compiles import Compiles
+    from dew.training import Trainer, _candidates
+
     class Owned:
         """What the transformation's `init` owns, which no trace names."""
 
     owned = Owned()
+    rows = {"text": np.random.default_rng(0).integers(0, 8, size=(8, 17)).astype(np.int32)}
 
     def init(params, owned=owned):
         return optax.EmptyState()
-
-    def update(updates, state, params=None):
-        return jax.tree.map(lambda update: -1e-2 * update, updates), state
-
-    optimizer = optax.GradientTransformation(init, update)
-    (first, traced_first), (refit, traced_refit) = _stepped(optimizer), _stepped(optimizer)
-    assert traced_first > 0 and traced_refit == 0, (traced_first, traced_refit)
-    jax.tree.map(np.testing.assert_array_equal, refit.variables, first.variables)
-    gone = weakref.ref(owned)
-    del optimizer, init, owned, first, refit
-    gc.collect()
-    assert gone() is None
-
-
-@pytest.mark.mesh(devices=4)
-def test_two_transformations_of_an_optax_subclass_alike_but_for_a_setting_of_their_own_step_apart():
-    """Two transformations of a subclass of Optax's, over the same `init` and `update` but each holding a
-    rate of its own that its `update` reads: the second's fit steps by its own rate, as one of Optax's own
-    type over its rate's functions does, never by the first's kept step (`Held`: a key holds by its two
-    functions a transformation of Optax's own types alone, which they state whole)."""
-    import optax
-
-    def init(params):
-        return optax.EmptyState()
-
-    def unscaled(updates, state, params=None):
-        return updates, state
 
     def scaled(rate: float):
         def update(updates, state, params=None):
             return jax.tree.map(lambda update: -rate * update, updates), state
         return update
+
+    def stepped(optimizer):
+        # One step, and how many steps its fit traced; every step kept then lets go of its lowering, as a
+        # search lets go of its losing rungs'.
+        trainer = Trainer(LMObjective(tiny(max_seq_len=16), 16), optimizer, key=jax.random.key(0))
+        data = Loader(train=lambda partition: iter([rows] * 4), val=None, records=None, batch=8)
+        with Compiles("step") as compiles:
+            state = trainer.fit(data, steps=1)
+        kept = [held.candidate.lowered for held in list(_candidates._CANDIDATES.values())]
+        _candidates.forget_unplanned(kept, None)
+        return state, sum(program.kind == "traced" for program in compiles.programs)
 
     class Rated(optax.GradientTransformation):
         """A transformation holding a rate beside its fields, which its `update` reads."""
@@ -392,39 +383,29 @@ def test_two_transformations_of_an_optax_subclass_alike_but_for_a_setting_of_the
         def update(self):
             return scaled(self.rate)
 
-    slow, fast = Rated(init, unscaled), Rated(init, unscaled)
+    optimizer = optax.GradientTransformation(init, scaled(1e-2))
+    (first, traced_first), (refit, traced_refit) = stepped(optimizer), stepped(optimizer)
+    assert traced_first > 0 and traced_refit == 0, (traced_first, traced_refit)
+    jax.tree.map(np.testing.assert_array_equal, refit.variables, first.variables)
+    slow, fast = Rated(init, scaled(0.0)), Rated(init, scaled(0.0))
     slow.rate, fast.rate = 1e-2, 1e-1
-    _stepped(slow)
-    stepped, _ = _stepped(fast)
-    expected, _ = _stepped(optax.GradientTransformation(init, scaled(1e-1)))
-    jax.tree.map(np.testing.assert_array_equal, stepped.variables, expected.variables)
-
-
-def _stepped(optimizer):
-    """The state a tiny decoder's trainer given `optimizer` built steps to in one step, and how many of its
-    steps its fit traced; every step kept then lets go of its lowering, as a search lets go of its losing
-    rungs'."""
-    from dew.data.dataset import Loader
-    from dew.telemetry.compiles import Compiles
-    from dew.training import Trainer, _candidates
-
-    rows = {"text": np.random.default_rng(0).integers(0, 8, size=(8, 17)).astype(np.int32)}
-    trainer = Trainer(LMObjective(tiny(max_seq_len=16), 16), optimizer, key=jax.random.key(0))
-    data = Loader(train=lambda partition: iter([rows] * 4), val=None, records=None, batch=8)
-    with Compiles("step") as compiles:
-        state = trainer.fit(data, steps=1)
-    _candidates.forget_unplanned([kept.candidate.lowered for kept in list(_candidates._CANDIDATES.values())],
-                                 None)
-    return state, sum(program.kind == "traced" for program in compiles.programs)
+    stepped(slow)
+    jax.tree.map(np.testing.assert_array_equal, stepped(fast)[0].variables,
+                 stepped(optax.GradientTransformation(init, scaled(1e-1)))[0].variables)
+    gone = weakref.ref(owned)
+    del optimizer, init, owned, first, refit, slow, fast
+    gc.collect()
+    assert gone() is None
 
 
 @pytest.mark.mesh(devices=4)
 def test_a_fresh_state_drawn_for_an_optimizer_it_holds_keeps_none_of_it():
     """A trainer's fresh state, drawn once for its step key (`drawn_once`), whose key holds an Optax
-    transformation given built (a tuple), is kept in the trainer's own draws (`OwnedDraws`, row 16003):
-    once the trainer goes, nothing the transformation's functions own outlives it, neither an object no
-    trace names nor the device array its `init` starts its state from, which the draw's trace captures,
-    where a draw kept for every trainer of its key held them while kept."""
+    transformation given built (a tuple), here of the trainer's own methods, is kept in the trainer's own
+    draws (`OwnedDraws`, row 16003): once the trainer goes it is freed, where a weak map of its owners' draws
+    kept it alive through its own key, and nothing the transformation's functions own outlives it, neither an
+    object no trace names nor the device array its `init` starts its state from, which the draw's trace
+    captures, where a draw kept for every trainer of its key held them while kept."""
     import gc
     import weakref
 
@@ -435,62 +416,28 @@ def test_a_fresh_state_drawn_for_an_optimizer_it_holds_keeps_none_of_it():
     class Owned:
         """What the transformation's `init` owns, which no trace names."""
 
-    class Init:
-        """An Optax `init` owning an object and a device array (of a shape no other array of the process
-        takes, so the live arrays tell it apart) it starts its state from."""
-
-        def __init__(self):
-            self.owned, self.captured = Owned(), jax.numpy.full((3, 7, 5), 0.5, np.float32)
-
-        def __call__(self, params):
-            return {"captured": self.captured}
-
-    def update(updates, state, params=None):
-        return updates, state
-
-    init = Init()
-    gone = weakref.ref(init.owned)
-    trainer = Trainer(LMObjective(tiny(max_seq_len=16), 16), optax.GradientTransformation(init, update),
-                      key=jax.random.key(0))
-    trainer.initial_state()
-    del trainer, init
-    gc.collect()
-    assert gone() is None
-    assert not [array for array in jax.live_arrays() if array.shape == (3, 7, 5)]
-
-
-@pytest.mark.mesh(devices=4)
-def test_a_trainer_its_optimizer_holds_goes_with_its_kept_draws():
-    """A trainer whose Optax transformation, given built, holds the trainer (its functions the trainer's
-    own methods) is freed once dropped, its fresh state's draw kept (row 16003): the draw, whose key holds
-    that transformation, is held by the trainer's own draws alone (`OwnedDraws`), where a weak map of its
-    owners' draws kept the trainer alive through its own key."""
-    import gc
-    import weakref
-
-    import optax
-
-    from dew.training import Trainer
-
     class Bound(Trainer):
-        """A trainer whose transformation's functions are its own methods."""
+        """A trainer whose transformation's functions are its own methods, its `init` owning an object and
+        starting its state from a device array of a shape no other array of the process takes."""
 
         def __init__(self):
             super().__init__(LMObjective(tiny(max_seq_len=16), 16),
                              optax.GradientTransformation(self.started, self.updated), key=jax.random.key(0))
+            self.owned, self.captured = Owned(), jax.numpy.full((3, 7, 5), 0.5, np.float32)
 
         def started(self, params):
-            return optax.EmptyState()
+            return {"captured": self.captured}
 
         def updated(self, updates, state, params=None):
             return updates, state
 
     trainer = Bound()
     trainer.initial_state()
-    gone = weakref.ref(trainer)
+    gone = [weakref.ref(trainer), weakref.ref(trainer.owned)]
     del trainer
     gc.collect()
-    assert gone() is None
+    assert [ref() for ref in gone] == [None, None]
+    assert not [array for array in jax.live_arrays() if array.shape == (3, 7, 5)]
 
 
 def _owned_key(index: int):
