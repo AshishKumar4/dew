@@ -309,7 +309,17 @@ class ScoringServer[Request, Row, Payload, Output, Answer]:
         `behind`, the first pass's program alone before it returns, so the first step scores at once, and
         every other pass's on a thread of its own, under one block that compiles them at once
         (`compiled_together`), behind the steps: a step whose program the block holds waits on the block,
-        never compiling it again, and `run` waits on the block as it ends, raising where it failed."""
+        never compiling it again, and `run` waits on the block as it ends, raising where it failed. Their
+        shapes join no `programs`: the block answers a program another thread is compiling by its shapes
+        alone, neither owning nor waiting on that compile, so none it states is known compiled; `programs`
+        holds the first pass's. Refused within a block compiling at once, whole or behind: there it would
+        compile nothing before that block ends, and its thread would share that block's calls."""
+        from dew.nn.kernels.options import compiling_together
+
+        if compiling_together():
+            raise ValueError("a warm-up compiles its programs before it returns, or behind its steps on a "
+                             "thread of its own; within a block compiling at once (compiled_together) it "
+                             "compiles none before the block ends")
         self._joined()
         # The queue as each step finds it, over counts of its own: a request leaves it when its rows are all
         # taken (a step answers it), and one cancelled as a step drops it, at its first row.
@@ -340,22 +350,28 @@ class ScoringServer[Request, Row, Payload, Output, Answer]:
         pairs = list(passes.values())
         if behind and pairs:
             (served, (first, *rest)), *later = pairs
-            self._compiled([(served, [first])])
+            self._held(self._compiled([(served, [first])]))
             self._behind = _behind(self, [(served, rest), *later])
         else:
-            self._compiled(pairs)
+            self._held(self._compiled(pairs))
 
-    def _compiled(self, pairs: Sequence[tuple[tuple[Scoring, Variables], Sequence[Sequence[Row]]]]) -> None:
-        """Compile each pair's passes' programs (`Scoring.compile_passes`) under the server's context, their
-        shapes kept in `programs`."""
+    def _compiled(self, pairs: Sequence[tuple[tuple[Scoring, Variables], Sequence[Sequence[Row]]]]) -> list:
+        """Compile each pair's passes' programs (`Scoring.compile_passes`) under the server's context: their
+        shapes, for `programs` once their compiles settle (`_held`), which within a block compiling them at
+        once (`compiled_together`) is as it ends, after the shapes are stated."""
+        shapes: list = []
         with self._context():
             for (task, variables), rows in pairs:
-                if not rows:
-                    continue
-                for program in task.compile_passes(variables, rows):
-                    # Matched by equality, as a task states them (`Scoring.compile`), hashable or not.
-                    if program not in self.programs:
-                        self.programs += (program,)
+                if rows:
+                    shapes.extend(task.compile_passes(variables, rows))
+        return shapes
+
+    def _held(self, shapes: Sequence[object]) -> None:
+        """`shapes`, programs compiled, among `programs`, each once."""
+        for program in shapes:
+            # Matched by equality, as a task states them (`Scoring.compile`), hashable or not.
+            if program not in self.programs:
+                self.programs += (program,)
 
     def _joined(self, raising: bool = True) -> None:
         """Wait on the programs a warm-up compiles behind (`compile_waiting(behind=True)`), raising where they
@@ -477,8 +493,9 @@ def _nothing() -> None:
 
 
 def _behind(server: ScoringServer, pairs) -> tuple[threading.Thread, Future[None]]:
-    """`pairs`' programs compiled on a thread of their own under the caller's context and one block
-    (`compiled_together`, which compiles them at once): the thread, started, and the future it settles."""
+    """`pairs`' programs compiled on a thread of their own under the caller's context and one block of its
+    own (`compiled_together`, which compiles them at once; the caller holds none open, `compile_waiting`):
+    the thread, started, and the future it settles once the block settled, or with its failure."""
     from dew.nn.kernels.options import compiled_together
 
     settled_by: Future[None] = Future()

@@ -7,6 +7,7 @@ answered."""
 import threading
 from dataclasses import dataclass, field
 
+import jax
 import jax.numpy as jnp
 import pytest
 
@@ -169,20 +170,24 @@ class Threaded(Named):
         if self.failing and not on_caller:
             raise RuntimeError("a compile behind failed")
         self.warmed.append((on_caller, [list(each) for each in passes]))
-        return [len(each) for each in passes]
+        return ["".join(each) for each in passes]
 
 
 def test_a_warm_up_behind_compiles_the_first_pass_at_once_and_the_rest_behind_the_steps():
     """A warm-up behind (`compile_waiting(behind=True)`) compiles the first pass's program on the caller's
     thread before it returns and every other pass's on a thread of its own, once each; the server answers
-    as it does warmed whole, and `run` waits on the compiles behind as it ends (row 16020)."""
+    as it does warmed whole, and `run` waits on the compiles behind as it ends; `programs` holds the first
+    pass's alone, a block stating a program another thread compiles by its shapes alone (rows 16020,
+    16022)."""
     task = Threaded("a", width=2)
     server = ScoringServer(task, weights(1.0))
     answers = [server.submit(text) for text in ("xy", "zw", "uv")]
     server.compile_waiting(behind=True)
     assert task.warmed[0] == (True, [["x", "y"]])
+    assert server.programs == ("xy",)
     server.run()
     assert sorted(task.warmed[1:]) == [(False, [["z", "w"], ["u", "v"]])]
+    assert server.programs == ("xy",)
     assert [answer.result() for answer in answers] == [("a", "a", text, 1.0) for text in ("xy", "zw", "uv")]
 
 
@@ -203,3 +208,49 @@ def test_a_warm_up_behind_that_fails_raises_from_run_and_a_failed_step_leaves_it
     with pytest.raises(ValueError):
         stepped.run()
     assert not any(thread.name == "scoring-compiles-behind" for thread in threading.enumerate())
+
+
+@dataclass(frozen=True)
+class Lowered(Named):
+    """`Named` whose passes each compile a Dew program (`options.program`) under one block: a pass holding
+    `!` a call of a target XLA implements none of, which lowers and fails as it compiles."""
+
+    def compile_passes(self, variables, passes):
+        from dew.nn.kernels.options import compiled_together, program
+
+        def failing(x):
+            return jax.ffi.ffi_call("dew_no_such_target", jax.ShapeDtypeStruct(x.shape, x.dtype))(x)
+        with compiled_together():
+            for each in passes:
+                program(failing if "!" in each else (lambda x: x + 1))(jnp.ones(len(each)))
+        return [("fails" if "!" in each else "runs", len(each)) for each in passes]
+
+
+def test_a_warm_up_behind_holds_its_first_passs_program_alone_and_run_raises_a_failed_compile():
+    """A warm-up behind (`compile_waiting(behind=True)`) holds among `programs` the first pass's program,
+    compiled before it returns, and none of those it compiles behind: a pass whose real compile fails after
+    it lowered (a call of a target XLA implements none of) is never held, and `run` raises the failure once
+    its steps answer (row 16022)."""
+    server = ScoringServer(Lowered("a", width=2), weights(1.0))
+    answers = [server.submit(text) for text in ("ab", "c!")]
+    server.compile_waiting(behind=True)
+    with pytest.raises(jax.errors.JaxRuntimeError):
+        server.run()
+    assert server.programs == (("runs", 2),)
+    assert [answer.result() for answer in answers] == [("a", "a", "ab", 1.0), ("a", "a", "c!", 1.0)]
+
+
+def test_a_warm_up_within_a_block_compiling_at_once_is_refused():
+    """A warm-up compiles its programs before it returns, or behind its steps on a thread of its own: within
+    a block compiling calls at once (`compiled_together`), which compiles nothing before it ends and whose
+    calls a thread of its context would share, it is refused, whole or behind, holding no program
+    (row 16022)."""
+    from dew.nn.kernels.options import compiled_together
+
+    server = ScoringServer(Lowered("a", width=1), weights(1.0))
+    server.submit("a")
+    with compiled_together():
+        for behind in (False, True):
+            with pytest.raises(ValueError):
+                server.compile_waiting(behind=behind)
+    assert server.programs == ()
