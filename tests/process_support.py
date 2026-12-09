@@ -222,12 +222,9 @@ def device_flags(devices: int, flags: str | None = None) -> str:
 
 
 def worker_env(devices: int) -> dict[str, str]:
-    """This checkout's source, `devices` CPU devices (`device_flags`) and faulthandler in each worker, a
-    pool's program compiled once, by its first process, for every process of the pool (JAX's
-    `jax_share_binary_between_hosts`, which the persistent compilation cache the suite keeps carries)."""
+    """This checkout's source, `devices` CPU devices (`device_flags`) and faulthandler in each worker."""
     return {**os.environ, "JAX_PLATFORMS": "cpu", "PYTHONPATH": str(REPO_ROOT / "src"),
-            "PYTHONFAULTHANDLER": "1", "XLA_FLAGS": device_flags(devices),
-            "JAX_SHARE_BINARY_BETWEEN_HOSTS": "true"}
+            "PYTHONFAULTHANDLER": "1", "XLA_FLAGS": device_flags(devices)}
 
 
 class Drained:
@@ -309,13 +306,21 @@ FORK_SERVER = Path(__file__).with_name("fork_server.py")
 PRELOADED = ("jax", "numpy", "dew.training.trainer")
 """What a fork server imports before it forks a worker: what each worker of the suite's pools imports before
 its first computation, 5.7 CPU-s of each one's start on the CPU lane."""
-REAPPLIED = frozenset({"JAX_COMPILATION_CACHE_DIR", "TZ", "NO_PROXY", "no_proxy", "DEW_PROCESS_ID",
-                       "DEW_PROCESS_COUNT", "JAX_COORDINATOR_ADDRESS"})
-"""The variables a forked worker's environment may hold apart from its server's: JAX's compilation cache and
-the time zone, which the worker reads again as it starts (fork_server.py's `became`), and the rest, which are
-read where they are used (a proxy as a request opens, a pool's place as the process joins it). A worker whose
-environment differs from a server's in any other variable is forked from a server of its own
-environment's."""
+REAPPLIED = frozenset({"JAX_COMPILATION_CACHE_DIR", "TZ", "NO_PROXY", "no_proxy", "JAX_COORDINATOR_ADDRESS",
+                       "PYTEST_CURRENT_TEST"})
+"""The variables a forked worker's environment may hold apart from its server's, beside Dew's own
+(`reapplied`): JAX's compilation cache and the time zone, which the worker reads again as it starts
+(fork_server.py's `became`), and the rest, which are read where they are used (a proxy as a request opens, a
+pool's coordinator as the process joins it, the test pytest runs). A worker whose environment differs from a
+server's in any other variable is forked from a server of its own environment's."""
+
+
+def reapplied(name: str) -> bool:
+    """Whether a forked worker's environment may hold variable `name` apart from its server's (`REAPPLIED`):
+    one of those, or one of Dew's own, which Dew reads where it uses it (`dew._environment.read`: a test's own
+    rung records, data cache and Hub answers, `lane_environment.per_test_settings`; a pool's place), but the
+    policy flags `import dew` marks as its own as it imports (`dew._devices.APPLIED`)."""
+    return name in REAPPLIED or (name.startswith("DEW_") and name != "DEW_XLA_POLICY_APPLIED")
 SERVERS = 6
 """The fork servers kept at most: each holds what it imported, which every worker it forks shares."""
 READY_SECONDS = 300.0
@@ -507,15 +512,39 @@ _REFUSED: list[dict[str, str]] = []
 """The environments whose fork server refused, or ended before it forked: their workers start fresh."""
 
 
+def served_environment(environment: Mapping[str, str]) -> dict[str, str]:
+    """The environment of the fork server a worker of `environment` is forked from (`reapplied` aside)."""
+    return {name: value for name, value in environment.items() if not reapplied(name)}
+
+
+def warm(environment: Mapping[str, str], count: int) -> None:
+    """Start fork servers of `environment`'s (`served_environment`) until `count` of them run no worker, each
+    importing as it starts, so a pool's ranks find their servers imported at once rather than one after
+    another; within `SERVERS`, servers of other environments that run no worker ended to make room."""
+    served = served_environment(environment)
+    with _SEATS:
+        if served in _REFUSED:
+            return
+        idle = [each for each in _SERVERS if not each.live and not each.claimed]
+        needed = count - len([each for each in idle if each.environment == served and each.usable])
+        # Room made by ending the least recently used servers of other environments that run no worker.
+        others = sorted((each for each in idle if each.environment != served), key=lambda each: each.used)
+        for ended in others[:max(len(_SERVERS) + needed - SERVERS, 0)]:
+            _SERVERS.remove(ended)
+            ended.close()
+        for _ in range(min(needed, SERVERS - len(_SERVERS))):
+            _SERVERS.append(ForkServer(served))
+
+
 def forked(command: Sequence[str], environment: Mapping[str, str]) -> Forked | None:
-    """`command` forked from a fork server of `environment` (`ForkServer`, `REAPPLIED` aside) where it runs a
+    """`command` forked from a fork server of `environment` (`ForkServer`, `reapplied` aside) where it runs a
     Python script as a fresh interpreter does, with no interpreter option before it: an idle server's, else
     a new one's, the servers past `SERVERS` that run no worker ended; None for any other command. A server
     that refuses, or ends before it forks, leaves the worker to start fresh (`owned`), which is warned
     (`ForkRefused`): a fork server's environment that opens a backend or starts a thread as it imports."""
     if len(command) < 2 or command[0] != sys.executable or not command[1].endswith(".py"):
         return None
-    served = {name: value for name, value in environment.items() if name not in REAPPLIED}
+    served = served_environment(environment)
     with _SEATS:
         if served in _REFUSED:
             warnings.warn("a worker starts fresh, its environment's fork server refused", ForkRefused,
@@ -624,8 +653,11 @@ def spawn(mode: str, out: Path, processes: int = 1, process_id: int = 0,
             command.append(flag)
         elif value is not None:
             command += [flag, str(value)]
-    return start_process(command, MESH_DEVICES // processes if devices is None else devices,
-                         environment=environment)
+    devices = MESH_DEVICES // processes if devices is None else devices
+    if process_id == 0 and processes > 1:
+        # A server for each rank, importing at once (`warm`).
+        warm({**worker_env(devices), **(environment or {})}, processes)
+    return start_process(command, devices, environment=environment)
 
 
 def terminate(processes: Sequence[Worker]) -> None:
