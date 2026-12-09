@@ -1183,11 +1183,11 @@ def test_sm90_d256_forward_fits_single_launch_without_spills(gen):
 
             def evidence(traced):
                 return [
-                    tuple(tuple(var.aval.shape) for var in eq.invars[:3]
+                    tuple(tuple(var.aval.shape) for var in eq.invars
                           if isinstance(var.aval, ShapedArray))
                     for eq in programs.equations(traced.jaxpr.jaxpr)
                     if eq.primitive is mpmd.mpmd_map_p
-                    and eq.params["meshes"][0].kernel_name == "attention_forward"
+                    and assembled.kernel_of(eq.params["meshes"][0].kernel_name)[0] == "attention_forward"
                 ]
 
             mode_meta.append((label, residuals, op, ba, whole_cfg))
