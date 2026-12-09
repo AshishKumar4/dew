@@ -297,6 +297,26 @@ def test_a_ratios_derivative_along_an_operand_narrower_than_its_domain_holds_its
     np.testing.assert_array_equal(np.asarray(tangent), np.full(1 if summed else 3, 0.5, np.float32))
 
 
+def test_a_plain_first_derivative_keeps_the_zero_of_a_direction_it_does_not_read():
+    """A ratio `x + y` of IEEE products (`ratios.Ratio`), `x` of one entry and `y` of three, differentiated in
+    `x` alone along zero (a first derivative a plain evaluation holds, `ratios._plain_tangent`, reading `y`
+    for its extent alone), then that tangent's square root differentiated in `y`: no term of the tangent
+    reads `y`, so its derivative there is a symbolic zero, which the root's own (`0.5 / 0` at zero) never
+    multiplies: zero, never `0 * inf`'s NaN."""
+    from dew.algebra import ratios, windows
+
+    form = ratios.Ratio(((1.0, (("v", 0),)), (1.0, (("v", 1),))), (), 0, reduced=False, units=windows.Units(),
+                        ieee_products=True)
+    x, y = jnp.ones(1, jnp.float32), jnp.arange(3.0, dtype=jnp.float32)
+
+    def rooted(y):
+        _, tangent = jax.jvp(lambda x: ratios.ratio([x, y], form), (x,), (jnp.zeros_like(x),))
+        return jnp.sqrt(tangent)
+
+    _, along = jax.jvp(rooted, (y,), (jnp.ones_like(y),))
+    np.testing.assert_array_equal(np.asarray(along), np.zeros(3, np.float32))
+
+
 def test_a_decayed_ratios_sum_over_an_axis_cancels_before_it_lands():
     """A decayed ratio `x y exp(e - r)` of no denominator summed across `y`'s axis (`ratios.Ratio`, a
     transpose's sum), `x` of zero and `y` of `[M, -M, 1]` (`M` float32's largest), differentiated in `x`

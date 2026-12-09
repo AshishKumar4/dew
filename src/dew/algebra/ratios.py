@@ -15,7 +15,7 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 from jax._src.lax import lax as lax_internal
-from jax.custom_derivatives import SymbolicZero
+from jax.custom_derivatives import SymbolicZero, zero_from_primal
 from jax.interpreters import ad, batching
 from jax.sharding import PartitionSpec, UnreducedKind
 
@@ -726,38 +726,43 @@ def _tangent(primals, tangents, form: Ratio) -> jax.Array | None:
     derived_form = _classic(dataclasses.replace(form, numerator=(), products=products,
                                                 power=form.power + bool(moved), directions=directions,
                                                 order=form.order + 1))
-    if _plainly_held(operands, derived_form):
-        return _plain_tangent(operands[:len(primals)], operands[len(primals):], derived_form)
+    if (aval := _plain_aval(operands, derived_form)) is not None:
+        return _plain_tangent(operands[:len(primals)], operands[len(primals):], derived_form, aval)
     return ratio(operands, derived_form)
 
 
-def _plainly_held(operands, form: Ratio) -> bool:
-    """Whether a plain evaluation holds `form` at `operands` (`_realized`), read off their types alone."""
-    return jax.eval_shape(lambda *values: _realized(values, form), *operands) is not None
+def _plain_aval(operands, form: Ratio):
+    """The type of `form`'s plain evaluation at `operands` (`_realized`, traced once, its sharding included),
+    None where none holds it: every order but the first, read off the form before any trace."""
+    if form.order != 1:
+        return None
+    traced, shape = jax.make_jaxpr(lambda *values: _realized(values, form), return_shape=True)(*operands)
+    return None if shape is None else traced.out_avals[0]
 
 
-def _plainly(operands, form: Ratio) -> jax.Array:
+def _plainly(operands, form: Ratio, *, held: bool = False) -> jax.Array:
     """`form`'s value at `operands` as its plain evaluation's own operations compute it where one holds it
-    (`_realized`), its every derivative the form's (`_ratio_jvp`: a ratio, the order above the first): the
-    operations are their equations, each held to its own contract, and no order differentiates them. A ratio
-    (`ratio`) where none holds it: a transpose's sum of decayed terms over the axes its operand is
-    broadcast along, the windowed engine's."""
-    if not _plainly_held(operands, form):
+    (`_realized`; `held` where the caller read so, `_plain_aval`), its every derivative the form's
+    (`_ratio_jvp`: a ratio, the order above the first, and a direction none of its terms reads its symbolic
+    zero): the operations are their equations, each held to its own contract, and no order differentiates
+    them. A ratio (`ratio`) where none holds it: a transpose's sum of decayed terms over the axes its operand
+    is broadcast along, the windowed engine's."""
+    if not held and _plain_aval(operands, form) is None:
         return ratio(operands, form)
     operands, form = _compacted(list(operands), form)
 
     def value(*values) -> jax.Array:
         found = _realized(values, form)
         if found is None:
-            raise TypeError("a plain evaluation holds no form it was not read to hold (`_plainly_held`)")
+            raise TypeError("a plain evaluation holds no form it was not read to hold (`_plain_aval`)")
         return found
 
     def tangent(primals, tangents):
-        held = [ad.Zero(jax.typeof(primal).to_tangent_aval()) if type(each) is SymbolicZero else each
-                for primal, each in zip(primals, tangents, strict=True)]
+        directions = [ad.Zero(jax.typeof(primal).to_tangent_aval()) if type(each) is SymbolicZero else each
+                      for primal, each in zip(primals, tangents, strict=True)]
         made = value(*primals)
-        derived = _tangent(primals, held, form)
-        return made, jnp.zeros_like(made) if derived is None else derived
+        derived = _tangent(primals, directions, form)
+        return made, zero_from_primal(made, symbolic_zeros=True) if derived is None else derived
 
     # Kept as written (the decay applied first), its derivatives the forms' at every order, as the chunked
     # delta rule's contraction and decayed sums hold them (each a site whose first derivative is so).
@@ -766,25 +771,26 @@ def _plainly(operands, form: Ratio) -> jax.Array:
     return plain(*operands)
 
 
-def _plain_tangent(primals, moving, form: Ratio) -> jax.Array:
+def _plain_tangent(primals, moving, form: Ratio, aval) -> jax.Array:
     """A first derivative a plain evaluation holds (`_realized`), linear in its tangents `moving`, as that
     evaluation's operations: forward mode its value (`_plainly`), reverse mode its transpose's (each
     operand's cotangent a ratio's form, `_transposed`, evaluated so), every order above the forms'
-    (`generation.linear_map`, its declared tangent traced: a ratio of the second order)."""
+    (`generation.linear_map`, its declared tangent traced: a ratio of the second order); `aval` its type
+    (`_plain_aval`'s)."""
     from dew.nn.kernels.generation import linear_map
 
     avals = [jax.typeof(tangent) for tangent in moving]
 
     def apply(residuals, tangents):
-        return _plainly([*residuals, *tangents], form)
+        return _plainly([*residuals, *tangents], form, held=True)
 
     def pullback(residuals, cotangent):
-        undefined = [ad.UndefinedPrimal(aval) for aval in avals]
+        undefined = [ad.UndefinedPrimal(typed) for typed in avals]
         made = _transposed(cotangent, [*residuals, *undefined], form, _plainly)[len(residuals):]
         return tuple(jnp.zeros(each.aval.shape, each.aval.dtype) if found is None else found
                      for found, each in zip(made, undefined, strict=True))
 
-    return linear_map(apply, pullback, tuple(primals), tuple(moving), traced_tangent=True)
+    return linear_map(apply, pullback, tuple(primals), tuple(moving), out_aval=aval, traced_tangent=True)
 
 
 def _ratio_transpose(cotangent, *operands, form: Ratio):
