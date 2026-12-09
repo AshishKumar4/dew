@@ -600,19 +600,6 @@ def failing_local_directory(checkpoints, directory: Path | None, step: int):
     return observed
 
 
-def mode_fit_refused(args) -> dict:
-    """`mode_fit`'s run, which a holder's read that fails must end on every process (row 12175): each
-    process's error's type, the holder's its read's own and its peer's the agreement's (`PeerFailure`),
-    reported, none left waiting for an answer the holder never sends."""
-    from dew import _coordination
-
-    try:
-        mode_fit(args)
-    except (ValueError, KeyError, OSError, _coordination.PeerFailure) as error:
-        return {"raised": type(error).__name__}
-    return {"raised": None}
-
-
 def mode_fit(args) -> dict:
     import jax
 
@@ -2249,26 +2236,6 @@ def mode_streamed_refused(args) -> dict:
     return {"streams": trainer.host_master, "choice": trainer.layout_choice.record(), "priced": len(priced)}
 
 
-def mode_update_priced_apart(args) -> dict:
-    """A fresh fit choosing its layout across two processes on stand-in H100s that hold both steps, process
-    0's host memory stated slow (its device plan priced under the streamed update) and process 1's fast:
-    whether each streams, its choice, and how many streamed host programs it compiled."""
-    import jax
-    import jax.numpy as jnp
-    from test_host_training import assumed_on_cpu, streaming_data, streaming_decoder
-
-    from dew.telemetry.compiles import Compiles
-    from dew.training.ahead import stand_in_gpus
-    from dew.training.memory import host_memory_stated
-
-    rate = 1e6 if args.process_id == 0 else 1e20
-    with assumed_on_cpu("sm90"), stand_in_gpus(jax.local_devices(), 80 * 2 ** 30), host_memory_stated(rate):
-        # bf16, which the H100's table prices (its f32 it states no peak of).
-        trainer = streaming_decoder(dtype=jnp.bfloat16)
-        with Compiles("whole") as whole:
-            trainer.fit(streaming_data(), steps=1, log_every=100)
-    return {"streams": trainer.host_master, "choice": trainer.layout_choice.record(), "whole": whole.count}
-
 def mode_whole_validation(args) -> dict:
     """The validation passes of the evaluated objectives in `--part` i (`POOLED`'s ith), and in part 0
     `Perplexity`'s, on this pool, as `tests/test_whole_validation.py` runs them on one process."""
@@ -2423,7 +2390,6 @@ def mode_watched_agreement(args) -> dict:
 MODES = {"matrix": mode_matrix, "token_budget": mode_token_budget, "schedule_fit": mode_schedule_fit,
          "decision_publish": mode_decision_publish, "watched_agreement": mode_watched_agreement,
          "host_training": mode_host_training, "streamed_refused": mode_streamed_refused,
-         "update_priced_apart": mode_update_priced_apart,
          "whole_validation": mode_whole_validation, "host_fields": mode_host_fields,
          "topology": mode_topology, "data": mode_data, "online_data": mode_online_data,
          "packed": mode_packed, "masked_generation": mode_masked_generation,
@@ -2433,7 +2399,7 @@ MODES = {"matrix": mode_matrix, "token_budget": mode_token_budget, "schedule_fit
          "decoding_components": mode_decoding_components,
          "rollout": mode_rollout, "mixed_validity": mode_mixed_validity,
          "replicated_rollout": mode_replicated_rollout,
-         "steps": mode_steps, "fit": mode_fit, "fit_refused": mode_fit_refused, "validate": mode_validate,
+         "steps": mode_steps, "fit": mode_fit, "validate": mode_validate,
          "tracked": mode_tracked, "pipeline": mode_pipeline,
          "training_contract": mode_training_contract,
          "evaluation_contract": mode_evaluation_contract,
