@@ -11,9 +11,8 @@ from jax import lax
 
 from dew.diffusion.schedules.discrete import DiscreteNoiseScheduler
 from dew.nn.precision import divided, scaled
-from dew.nn.programs import on_host
 
-from .common import _check_endpoint_domain, _push, _unit_noise, read_whole
+from .common import _check_endpoint_domain, _grid_levels, _push, _unit_noise
 
 
 def transition_variance(rates_t, rates_s):
@@ -153,11 +152,10 @@ class PNDM:
         # The transfer is DDIM's rationalized for alpha^2 + sigma^2 = 1, Diffusers' beta tables: with
         # alpha 1 (variance exploding) its eps term vanishes and every step returns x unchanged.
         if times.shape[0] >= 2:
-            with on_host():
-                alpha, sigma = (read_whole(rate) for rate in process.sampler_schedule.rates(times))
-                if not (np.abs(alpha ** 2 + sigma ** 2 - 1) < 1e-4).all():
-                    raise ValueError("PNDM's transfer is DDIM's for a variance-preserving process, "
-                                     f"not {type(process.sampler_schedule).__name__}'s rates")
+            alpha, sigma = _grid_levels(process, times)
+            if not (np.abs(alpha ** 2 + sigma ** 2 - 1) < 1e-4).all():
+                raise ValueError("PNDM's transfer is DDIM's for a variance-preserving process, "
+                                 f"not {type(process.sampler_schedule).__name__}'s rates")
         return jnp.zeros((4, *x.shape), x.dtype), jnp.zeros((), jnp.int32)
 
     def step(self, x, t, t_next, denoised, eps, state, key, process, denoise):
