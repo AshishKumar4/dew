@@ -914,14 +914,14 @@ def _candidate(index: Index, region: Region, found) -> Candidate | None:
         return None
     product = index.jaxpr.eqns[region.product]
     lhs, matrix = product.invars[:2]
-    operands, result = dtype_of(lhs), dtype_of(product.outvars[0])
-    if operands is None or result is None:
+    operands, stored = dtype_of(lhs), dtype_of(product.outvars[0])
+    if operands is None or stored is None:
         return None
     made = grouped_cells.Made.INPUT_GRADIENT if region.form.transpose_rhs else grouped_cells.Made.FORWARD
     shape = shape_of(matrix)
     rows = math.prod(shape_of(lhs)[:-1])
     timed = grouped_cells.timed_ratio(launch.target, made, (shape[0], shape[1]), rows,
-                                      dtype=str(operands), stored=str(result))
+                                      dtype=str(operands), stored=str(stored))
     if timed is None or fused * timed[1] >= apart:
         return None
     return Candidate(timed[1], timed[0], fused * timed[1], apart)
