@@ -335,18 +335,16 @@ def _states(k, w, u, prefix: tuple, beta, h0, sequences, taken, call: Call, tile
                     held.store(corrected_ref, corrected, n * chunk, chunk, h * value_width + column, bv,
                                family=family, smem=lands["corrected"], wait=False)
             gated, decay = _gated_write(walk_call, corrected, loaded, load_scale=load_scale)
-            separate = None
-            if held.parts > 1:
-                # A chunk's last real token read where its peeled write takes it alone (`_last_write`).
-                separate = _last_write(call, keys, k_ref, n * chunk, family.entry_of(taken_ref, n) - 1,
-                                       h // keyed * width, column_sums(call, scratch), gated)
+            # A chunk's last real token read where its peeled write takes it alone (`_last_write`).
+            separate = (_last_write(call, keys, k_ref, n * chunk, family.entry_of(taken_ref, n) - 1,
+                                    h // keyed * width, column_sums(call, scratch), gated)
+                        if held.parts > 1 else None)
             state = algebra.carried(
                 state, lambda i: stream_tile(slots, "keys", keys, columns=pl.ds(i * call.block, call.block)),
                 gated, decay, held.dtype, issue, last=separate)
             return state, accumulators
 
-        sequence_walk(walk_call, initial, 'initial', entering, chunks,
-                      step, sequence,
+        sequence_walk(walk_call, initial, 'initial', entering, chunks, step, sequence,
                       lambda role, i: final_ref.at[pl.ds(memory(row, i), call.block),
                                                    pl.ds(walked + role * bv, bv)], bv,
                       prefetch=prefetch,
