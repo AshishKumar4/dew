@@ -46,18 +46,20 @@ def _on_platform(kernel, fallback, interpret_on_cpu: bool):
     everywhere else: a TPU's program, which never runs on CUDA, holds no CUDA branch, and a GPU's no TPU
     branch. A test's `interpret_on_cpu` interprets the kernel in a CPU process, as the GPU or TPU it
     emulates (`generation.assumed`), which it must state: interpreted for no device's facts, a launch
-    would have none to derive its tile from, and the call would quietly run `fallback`. A new family
-    member runs its template after the hardware-free checks, its native qualification an open item until
-    measured."""
+    would have none to derive its tile from, and the call would quietly run `fallback`. Interpreted, the
+    program holds that branch alone: placed on a CPU (`interpreted`), it lowers for the CPU, a device's
+    lowering placing its program on that device (`generation.gpu_mesh`), so a device's branch beside it
+    would derive and trace the kernel again for no lowering, as a device's program holds no interpreted
+    branch (row 8099). A new family member runs its template after the hardware-free checks, its native
+    qualification an open item until measured."""
     target = generation.gpu_target()
     tpu = targets.tpu(target)
-    branches = {'tpu' if tpu else 'cuda': functools.partial(kernel, interpret=False)}
-    if interpreted(interpret_on_cpu):
-        if not tpu and targets.capability(target.generation) is None:
-            raise ValueError("interpret_on_cpu interprets the kernel as the GPU or TPU this CPU process "
-                             "emulates; state it with generation.assumed(...)")
-        branches['cpu'] = functools.partial(kernel, interpret=True)
-    return branches, fallback
+    if not interpreted(interpret_on_cpu):
+        return {'tpu' if tpu else 'cuda': functools.partial(kernel, interpret=False)}, fallback
+    if not tpu and targets.capability(target.generation) is None:
+        raise ValueError("interpret_on_cpu interprets the kernel as the GPU or TPU this CPU process "
+                         "emulates; state it with generation.assumed(...)")
+    return {'cpu': functools.partial(kernel, interpret=True)}, fallback
 
 
 def committed_device(operands):

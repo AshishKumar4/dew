@@ -186,13 +186,19 @@ def test_an_nvfp4_products_packed_kernel_is_its_decoded_product(generation_name)
         with generation.chosen(nvfp4=kernel):
             return gemm.nvfp4_product(x, matrix, out_dtype=jnp.float32, interpret_on_cpu=True)
 
+    def pulled(x, cotangent, kernel):
+        # One program a route, its value and its rows' gradient: run op by op, the decoded product's own
+        # unpacking compiled each operation apart.
+        value, pull = jax.vjp(lambda x: product(x, kernel), x)
+        return value, pull(cotangent)[0]
+
     with generation.assumed(generation_name):
         with generation.routes() as routes:
-            got, pull = jax.vjp(lambda x: product(x, "packed"), rows)
+            got, d_got = jax.jit(functools.partial(pulled, kernel="packed"))(rows, cotangent)
         assert {route.kernel for route in routes if route.choice == "nvfp4"} == {"packed"}, routes
-        want, pull_xla = jax.vjp(lambda x: product(x, "xla"), rows)
+        want, d_want = jax.jit(functools.partial(pulled, kernel="xla"))(rows, cotangent)
         np.testing.assert_array_equal(np.asarray(got), np.asarray(want))
-        np.testing.assert_array_equal(np.asarray(pull(cotangent)[0]), np.asarray(pull_xla(cotangent)[0]))
+        np.testing.assert_array_equal(np.asarray(d_got), np.asarray(d_want))
     np.testing.assert_array_equal(np.asarray(got, np.float64), np.asarray(rows, np.float64) @ values)
 
 
