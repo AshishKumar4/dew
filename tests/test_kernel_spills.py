@@ -1187,6 +1187,36 @@ def test_two_launches_whose_kernels_read_alike_take_one_held_trace_each_call_car
     assert None not in launches and len({launch.identity for launch in launches}) == 2, launches
 
 
+@COMPILE_ONLY
+@lowers("sm90")
+@lowers("sm100")
+def test_a_launch_held_for_one_gpu_traces_afresh_for_another_and_names_its_kernels_apart():
+    """One grouped forward lowered for a compile-only H100, then for a compile-only B200, in one process: the
+    second takes no trace the first held (`tuning.lowered_once`, whose key no longer holds the launch's
+    identity: its trace's context and the facts it read keep the targets apart), its kernels named apart
+    (`report.held_body`, the target's capacities in each body's name)."""
+    from dew.nn.kernels.generation import compile_only_gpus
+    from dew.nn.kernels.lowered import kernel_calls
+
+    def stepped(x, matrix):
+        sizes = jnp.full((1,), ROWS, jnp.int32)
+        return grouped_matmul.MosaicGmm()(x, matrix, sizes, out_dtype="bfloat16", trans_rhs=False,
+                                          hooks=Hooks(), interpret=False)
+
+    names = {}
+    for target in ("sm90", "sm100"):
+        devices = jax.sharding.Mesh(np.array(compile_only_gpus(target)), ("data",))
+        placed = jax.sharding.NamedSharding(devices, jax.sharding.PartitionSpec())
+        operands = [jax.ShapeDtypeStruct(shape, jnp.bfloat16, sharding=placed)
+                    for shape in ((ROWS, 64), (1, 64, 64))]
+        mesh = generation.gpu_mesh(devices, target)
+        with generation.assumed(target), jax.sharding.use_abstract_mesh(mesh), report.naming() as rebound:
+            program = jax.jit(stepped).trace(*operands).lower()
+        assert not rebound, (target, rebound)
+        names[target] = {call.name for call in kernel_calls(program, unrun=True) if call.kind == "mosaic_gpu"}
+    assert names["sm90"] and names["sm100"] and not names["sm90"] & names["sm100"], names
+
+
 @CERTIFIES_AT_RUN
 @lowers("sm90")
 @pytest.mark.parametrize("placed", ["its mesh", "its run's target"])
