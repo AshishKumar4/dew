@@ -437,7 +437,8 @@ def _launch_for_block(units: windows.Units, padded: jax.ShapeDtypeStruct, stacke
         output_mod=output_mod, output_kinds=output_kinds, output_specs=output_specs,
         normalized=normalized, massless=massless)
     fast = algebra.fast_merge_eligible(units)
-    passes = chunks if fast else 3 * chunks
+    pass_count = (2 if chunks > 1 else 1) if fast else 3
+    passes = pass_count * chunks
     padded_item, stacked_item = padded.dtype.itemsize, stacked.dtype.itemsize
     if family is not None:
         role0 = _merge_role_work(block_roles[0], chunks, fast=fast)
@@ -455,21 +456,20 @@ def _launch_for_block(units: windows.Units, padded: jax.ShapeDtypeStruct, stacke
     stacked_pass = rows * slices * blocks * 2 * stacked_item
     pass_bytes = padded_pass + stacked_pass
     initial_bytes = rows * (width * padded_item + blocks * 2 * stacked_item) if has_initial else 0
-    read_bytes = ((padded_pass + (2 if chunks > 1 else 1) * stacked_pass if fast else 3 * pass_bytes)
+    read_bytes = ((padded_pass + pass_count * stacked_pass if fast else pass_count * pass_bytes)
                   + initial_bytes)
     side_bytes = sum(rows * (width if kind is Kind.OUTPUT else blocks) * spec.dtype.itemsize
                      for kind, spec in zip(output_kinds, output_specs, strict=True))
     out_item = padded_item if out_dtype is None else jnp.dtype(out_dtype).itemsize
     written = rows * (width * out_item + stats_writers * 2 * stacked_item)
     total_device_bytes = read_bytes + side_bytes + written
-    # A program's passes each wait on its chunk's loads before the next (`means.merged_state_chunked`'s
-    # joining, placing and summing passes, or the fast path's single value pass): the copies its dependent
-    # path waits on, a part's copy latency each, over a program's reads and none of its stores.
+    # A program's dependent passes each wait on chunk loads before the next (1 pass on single-chunk fast,
+    # 2 passes stats-then-values on multi-chunk fast, or 3 passes on compensated `merged_state_chunked`).
     waited = cost.Chain(whole_copies=float(passes), whole_copy_bytes=read_bytes / launched)
     # A Triton launch's per-slot slope (`_triton_slot_span`), the copies' path's alternative rather than
     # added to its waits.
     slots = (() if family is not None
-             else (cost.Chain(span=_triton_slot_span(block, total_slices, passes=1 if fast else 3)),))
+             else (cost.Chain(span=_triton_slot_span(block, total_slices, passes=pass_count)),))
     rereads = 0
     if target.l2_rate and target.l2_bytes:
         # Each partial value and stat is cold once; later passes and other channel blocks can reuse it
@@ -499,9 +499,9 @@ TRITON_THREADS = emission.TRITON_WARPS * mgpu_utils.WARP_SIZE
 
 
 def _triton_slot_span(block: int, total_slices: int, *, passes: int = 3) -> float:
-    """A Pallas Triton merge's waited span across its `passes` chunked passes (one on the guarded fast fold
-    path, three on compensated `means.merged_state_chunked`), scaled by values-per-thread relative to 4
-    (`held / 4` above 4, `(held / 4) ** 0.27` below)."""
+    """A Pallas Triton merge's waited span across its dependent chunked `passes` (1 on single-chunk fast,
+    2 on multi-chunk fast stats-then-values, 3 on compensated `means.merged_state_chunked`), scaled by
+    values-per-thread relative to 4 (`held / 4` above 4, `(held / 4) ** 0.27` below)."""
     width = windows.chunk_width(total_slices)
     steps = float(passes * -(-total_slices // width) * width)
     held = block * width / TRITON_THREADS

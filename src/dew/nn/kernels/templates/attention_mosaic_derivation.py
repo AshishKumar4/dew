@@ -393,11 +393,14 @@ def _split_forward_templates(base_op, ba: tokamax.BoundArguments, operands: tupl
         if not (found := emission.launched_kernels(traced.jaxpr)):
             return None
         family = bundle_of(config, q_in.dtype, target=target)
-        batch, heads = q_in.shape[0], q_in.shape[2]
+        if q_in.shape[0] % base_op.parts:
+            return False
+        # Match `_launch_flops`'s canonical logical batch (`packed // parts`).
+        batch, heads = q_in.shape[0] // base_op.parts, q_in.shape[2]
         keys_count = axes.whole(raw_keys, config.block_k)
         spec = algebra.Forward("full", raw_keys, ids=False, scale=1.0)
         templates = []
-        for kernel, _ in found:
+        for kernel, traced_launched in found:
             if kernel.primitive is not mpmd.mpmd_map_p:
                 return False
             (mesh,) = kernel.params["meshes"]
@@ -420,6 +423,10 @@ def _split_forward_templates(base_op, ba: tokamax.BoundArguments, operands: tupl
             if stated_2 is None:
                 return False
             counted = emission.emitted_of(kernel, stated_2)
+            # Reject template extraction if the reconstructed `Stated` disagrees with the traced launch.
+            if emission.launched_from(counted, stated_2, base_programs, buffers,
+                                      mosaic=True) != traced_launched:
+                return False
             cluster_size = math.prod(mesh.cluster)
             templates.append((counted, base_programs, cluster_size, buffers, num_inputs,
                               emission.held_of(kernel, target), spec, batch, heads, tile_walk))

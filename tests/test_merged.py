@@ -860,6 +860,15 @@ def test_merge_role_cache_matches_uncached_across_split_counts():
             fresh = merged._launch_for_block(
                 units, p_s, s_s, 4, 128, 64, target, out_dtype=jnp.bfloat16, out_heads=8, family=family)
             assert fresh == expected, (target_name, slices, fresh, expected)
+            chunks = -(-slices // windows.chunk_width(slices))
+            pass_count = 2 if chunks > 1 else 1
+            work = fresh[0]
+            assert work.span == float(pass_count * chunks), (target_name, slices, work.span)
+            waited = work.chains[-1] if family is not None else work.chains[-2]
+            assert waited.whole_copies == float(pass_count * chunks), (target_name, slices, waited)
+            if family is None:
+                expected_slot = merged._triton_slot_span(64, slices, passes=pass_count)
+                assert work.chains[-1].span == expected_slot, (slices, work.chains[-1].span, expected_slot)
 
 
 def test_fast_merged_chunked_matches_law_on_ordinary_and_extreme_states():
@@ -954,13 +963,53 @@ def test_fast_merged_chunked_matches_law_on_ordinary_and_extreme_states():
          jnp.ones((8, 1), jnp.float32)),
         # Massless row (all zero totals).
         (zeros.at[0].set(1.0), jnp.zeros((8, 1), jnp.float32), jnp.zeros((8, 1), jnp.float32)),
-        # Subnormal total.
+        # Subnormal total alone.
         (zeros.at[0].set(1.0), jnp.zeros((8, 1), jnp.float32),
          jnp.full((8, 1), np.float32(2.0 ** -130), jnp.float32)),
+        # Subnormal total beside a normal slice: large value * tiny mass = 2^-10 is ordinary.
+        (zeros.at[0].set(1.0).at[1].set(np.float32(2.0 ** 120)),
+         jnp.zeros((8, 1), jnp.float32),
+         jnp.zeros((8, 1), jnp.float32).at[0].set(1.0).at[1].set(np.float32(2.0 ** -130))),
+        # Single-chunk catastrophic cancellation: 1 + 2^-25 - 1 must preserve 2^-25.
+        (zeros.at[0].set(1.0).at[1].set(1.0).at[2].set(-1.0),
+         jnp.zeros((8, 1), jnp.float32).at[1].set(np.float32(-25.0 / (units.scale * algebra.LOG2E))),
+         jnp.zeros((8, 1), jnp.float32).at[:3].set(1.0)),
         # NaN on a held slice.
         (zeros.at[0].set(jnp.nan), jnp.zeros((8, 1), jnp.float32), jnp.ones((8, 1), jnp.float32)),
     ]
     for out, m, t in extreme_cases:
         got, ref, _ = run_chunked(out, m, t, ones_v, chunks=1)
-        for leaf_g, leaf_r in zip(got, ref, strict=True):
+        got_jit = jax.jit(lambda o, mx, tot, v: algebra.finished_merged_chunked(
+            units, lambda c: (o[c], mx[c], tot[c], v[c]), 1))(
+                out[None], m[None], t[None], ones_v[None])
+        for candidate in (got, got_jit):
+            for leaf_g, leaf_r in zip(candidate, ref, strict=True):
+                np.testing.assert_array_equal(np.asarray(leaf_g), np.asarray(leaf_r))
+
+    # Multi-chunk cancellation (3 chunks, folded exponent args 0, -25, 0) and double cancellation:
+    # sequential carry must never swallow the small middle term.
+    step_25 = np.float32(-25.0 / (units.scale * algebra.LOG2E))
+    step_50 = np.float32(-50.0 / (units.scale * algebra.LOG2E))
+    for chunks, vals, mags in (
+        (3, (1.0, 1.0, -1.0), (0.0, step_25, 0.0)),
+        (5, (1.0, 1.0, 1.0, -1.0, -1.0), (0.0, step_25, step_50, 0.0, step_25)),
+    ):
+        o_mc = jnp.zeros((chunks, 2, 1, 4), jnp.float32)
+        m_mc = jnp.zeros((chunks, 2, 1), jnp.float32)
+        t_mc = jnp.zeros((chunks, 2, 1), jnp.float32)
+        v_mc = jnp.ones((chunks, 2, 1), bool)
+        for idx, (val, mag) in enumerate(zip(vals, mags, strict=True)):
+            o_mc = o_mc.at[idx, 0].set(np.float32(val))
+            m_mc = m_mc.at[idx, 0].set(np.float32(mag))
+            t_mc = t_mc.at[idx, 0].set(np.float32(1.0))
+        def run_mc(o, mx, tot, v, n=chunks):
+            return algebra.finished_merged_chunked(
+                units, lambda c: (o[c], mx[c], tot[c], v[c]), n,
+                load_stats=lambda c: (mx[c], tot[c], v[c]))
+
+        got_mc = jax.jit(run_mc)(o_mc, m_mc, t_mc, v_mc)
+        ref_mc = means.merged_state_chunked(
+            lambda c: (o_mc[c], t_mc[c], m_mc[c], v_mc[c]), chunks, units, 0)
+        for leaf_g, leaf_r in zip(got_mc[:3], (ref_mc[0], ref_mc[2], ref_mc[1]), strict=True):
             np.testing.assert_array_equal(np.asarray(leaf_g), np.asarray(leaf_r))
+        assert float(np.asarray(got_mc.acc)[0, 0]) > 0.0

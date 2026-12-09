@@ -414,14 +414,26 @@ def test_split_forward_pricing_matches_direct_launched_and_traces_once():
 
         check_split_caller("sm80-standalone-split", make_amp, sm80)
 
-    # `require_decides=True` skips non-deciding `plain` walks on `tcgen05.rows` (`sm100`) without failing
-    # `attention_decode.planned`, which still plans `("scaled", "bounded")`.
+        # Parted fp32 split forward (`parts == 3`): batch must divide by `parts` as `_launch_flops` does.
+        q_fp32 = jax.ShapeDtypeStruct((1, 64, 4, 64), jnp.float32)
+        k_fp32 = jax.ShapeDtypeStruct((1, 1024, 2, 64), jnp.float32)
+
+        def make_amp_fp32(s: int):
+            op, args = attention_mosaic._forward_call(
+                q_fp32, k_fp32, k_fp32, sp_amp, None, scale=None, natural=False, splits=s)
+            assert op.parts > 1
+            return op, op.bind(*args, residuals=template.Kept.NONE, interpret=False)
+
+        check_split_caller("sm80-fp32-parted-split", make_amp_fp32, sm80)
+
+    # `require_decides=True` skips non-deciding `plain` walks (compute-bound packed rows on `sm100` where
+    # `streams` is False) while `attention_decode.planned` still plans `("scaled", "bounded")`.
     assert hasattr(emission, "launched_from") and hasattr(emission, "emitted_of")
     with generation.assumed("sm100"):
         sm100 = generation.gpu_target()
-        q_b200 = jnp.zeros((2, 16, 32, 256), jnp.bfloat16)
-        k_b200 = jax.ShapeDtypeStruct((2, 2048, 8, 256), jnp.bfloat16)
-        sp_b200 = template.spans(16, 2048, 2, causal=False)
+        q_b200 = jnp.zeros((1, 64, 64, 128), jnp.bfloat16)
+        k_b200 = jax.ShapeDtypeStruct((1, 2048, 8, 128), jnp.bfloat16)
+        sp_b200 = template.spans(64, 2048, 1, causal=False)
         rows, row_spans, _ = attention_decode.packed(q_b200, sp_b200, 8)
         assert attention_decode.plan(
             rows, k_b200, k_b200, row_spans, template.Hooks(), scale=None, target=sm100,

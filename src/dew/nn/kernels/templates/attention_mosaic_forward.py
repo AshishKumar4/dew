@@ -1718,7 +1718,8 @@ def _kept_rows(family: mosaic.Family, keep: jax.Array | None, value: jax.Array, 
         return value
     tile = value.ndim == 2
     plain = family.tile_of(view) if tile else family.rows_of(view)
-    return jnp.where(keep[:, None] if tile else keep, value.astype(plain.dtype), plain)
+    mask = algebra.expand(keep.astype(jnp.int32), plain) != 0 if tile else keep
+    return jnp.where(mask, value.astype(plain.dtype), plain)
 
 
 def _certified_step(family: mosaic.Family, certified: tuple, index, state: algebra.Partial, row_smem

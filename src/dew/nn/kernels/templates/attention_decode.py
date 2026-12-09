@@ -164,8 +164,7 @@ def _split_deciding_feasible(op: attention_mosaic.MosaicForward, ba, config: att
                              bound: Callable, counts: list[int], dtype,
                              target: targets.GpuTarget) -> bool:
     """Whether a split launch on `target` can decide scaling in-kernel (`plan(..., require_decides=True)`)."""
-    family = attention_mosaic.bundle_of(config, dtype, target=target)
-    if not family.budgets_registers or family.places_on_role:
+    if not attention_mosaic.bundle_of(config, dtype, target=target).budgets_registers:
         return False
     if op.deciding(ba, config, target=target):
         return True
