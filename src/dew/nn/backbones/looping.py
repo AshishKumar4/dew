@@ -1585,7 +1585,9 @@ class _Passes:
         where None (`_theta`)."""
         inputs, store, injected = (self.inputs, self.prelude, self.injected) if operands is None else operands
         if self.driven is not None:
+            # A driven loop's passes run each over its own collections (`form`'s `unrolled`).
             driven = self.driven
+            assert view is not None
 
             def later(module, carry, given):
                 carry = driven.later(module, step, injected, carry, given)

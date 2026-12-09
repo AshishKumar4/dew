@@ -11,7 +11,6 @@ import jax.numpy as jnp
 import numpy as np
 import optax
 from flax import linen as nn
-from interop_support import scaled_gap
 from model_support import moved
 from recorded_inputs import normals
 from reference_error import as_given
@@ -158,8 +157,12 @@ def karras_raw(x_scaled, sigma, sigma_data):
 
 
 def relative_gap(actual, expected) -> float:
-    """The largest per leading index of `scaled_gap`, so a small row is held to its own magnitude."""
-    return max(scaled_gap(a, e) for a, e in zip(np.asarray(actual), np.asarray(expected), strict=True))
+    """The largest over the leading index of each row's largest float64 error scaled by max(1, its
+    reference's magnitude), so a small row is held to its own: the one-draw parity of a walk check 1 cannot
+    hold over seeds, its entries within rounding of a clip bound whatever the draw (DDIM's thresholding
+    past its seeded steps, tools/diffusers_source_reference.py's `SEEDED_STEPS`)."""
+    rows = zip(np.asarray(actual, np.float64), np.asarray(expected, np.float64), strict=True)
+    return max(float(np.abs(row - held).max() / max(1.0, float(np.abs(held).max()))) for row, held in rows)
 
 
 SCHEDULE_JITTER = 64
