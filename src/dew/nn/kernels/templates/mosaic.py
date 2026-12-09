@@ -117,11 +117,6 @@ def kernel(entry, *, out_type, grid: tuple, grid_names: tuple, warpgroups: int,
                    out_type=out_type)
 
 
-def _is_ref(operand) -> bool:
-    """Whether a launch's operand is a ref it adds into in place (`jax.new_ref`'s)."""
-    return isinstance(jax.typeof(operand), state_types.AbstractRef)
-
-
 def model_declared(model_flops: int | None) -> dict[str, str]:
     """The frontend attribute a launch's call declares `model_flops` in, the model's share of the work its
     cost states (`instrumentation.MODEL_FLOPS`, which Dew's FLOP count reads); none where it states none."""
@@ -143,13 +138,12 @@ def checked(built: Callable, kernel: str, resident: int = 1, model_flops: int | 
 
     def launch(*operands):
         stated = {**declared, **outputs.declared(out_type, operands)}
-        if stated:
-            with set_xla_metadata(**stated):
-                return checked_launch(*operands)
-        return checked_launch(*operands)
+        with set_xla_metadata(**stated) if stated else contextlib.nullcontext():
+            return checked_launch(*operands)
 
     def checked_launch(*operands):
-        refs = [jax.typeof(operand) for operand in operands if _is_ref(operand)]
+        # The refs it adds into in place (`jax.new_ref`'s).
+        refs = [aval for aval in map(jax.typeof, operands) if isinstance(aval, state_types.AbstractRef)]
         kinds = [(ref.shape, ref.dtype) for ref in refs]
         if len(set(kinds)) < len(kinds):
             raise ValueError(f"{kernel} adds into two refs of one shape and dtype ({kinds}): XLA may take "
@@ -2158,30 +2152,24 @@ class Turns(NamedTuple):
     consumer: jax.Array | int
     named: bool
 
-    def _taken(self, at) -> None:
+    def _met(self, at, *, wait: bool = True) -> None:
         if self.named:
-            plgpu.barrier_arrive_and_wait(self.barriers.at[at])
+            (plgpu.barrier_arrive_and_wait if wait else plgpu.barrier_arrive)(self.barriers.at[at])
         else:
-            self.family.turn(self.barriers.at[at], 2)
-
-    def _given(self, at) -> None:
-        if self.named:
-            plgpu.barrier_arrive(self.barriers.at[at])
-        else:
-            self.family.turn(self.barriers.at[at], 2, wait=False)
+            self.family.turn(self.barriers.at[at], 2, wait=wait)
 
     def take(self) -> None:
-        self._taken(self.consumer)
+        self._met(self.consumer)
 
     def give(self) -> None:
-        self._given(1 - self.consumer)
+        self._met(1 - self.consumer, wait=False)
 
     def passed(self) -> None:
         self.take()
         self.give()
 
     def start(self) -> None:
-        pl.when(self.consumer == 1)(lambda: self._given(0))
+        pl.when(self.consumer == 1)(lambda: self._met(0, wait=False))
 
     def end(self, next_consumer: jax.Array | int = 0) -> None:
         pl.when(self.consumer == next_consumer)(self.take)
@@ -2306,9 +2294,7 @@ class Family[Allocated, Opened, Accumulator](Issuer[Accumulator], Transport[Allo
                              "(`converts`)")
         if interpret:
             value = _decoded_codes(codes[...], codes.dtype)
-            if row_scale is not None:
-                value = value * row_scale[:, None]
-            into[...] = value.astype(into.dtype)
+            into[...] = (value if row_scale is None else value * row_scale[:, None]).astype(into.dtype)
             return into
         # Accumulator layout (`as_row`, no 8-bit ldmatrix). Chunk by the 8-bit swizzle width via
         # `column_spans` so staged widths past 256 (e.g. 320, 448) never overrun `pl.ds` (rows 5449, 10140).
@@ -2318,8 +2304,7 @@ class Family[Allocated, Opened, Accumulator](Issuer[Accumulator], Transport[Allo
             span = pl.ds(first, count)
             loaded = plgpu.load(codes.at[:, span], layout=self.layout, optimized=False)
             value = _decoded_codes(loaded, codes.dtype)
-            if scale is not None:
-                value = value * scale
+            value = value if scale is None else value * scale
             plgpu.store(into.at[:, span], value.astype(into.dtype), optimized=False)
         self.published()
         return into
@@ -2417,26 +2402,18 @@ class Family[Allocated, Opened, Accumulator](Issuer[Accumulator], Transport[Allo
             left, merged = left_whole, (lambda: combined(read(opening, opened)))
         # A tile one program walks it stores alone; a shared tile's programs hand their partials over.
         pl.when(gathered - first == 1)(lambda: store(summed))
-        if ready is None:
-            # Interpreted, a shared tile's first program walked last (`tail.ordered`): its own partial left in
-            # its slot, then every partial merged.
-            shared = gathered - first > 1
-            pl.when(shared & (program != first))(lambda: left(partials, program))
-
-            @pl.when(shared & (program == first))
-            def _():
-                left(opening, opened)
-                merged()
-            return
 
         @pl.when(gathered - first > 1)
         def _():
             pl.when(program != first)(lambda: left(partials, program))
             pl.when(program == first)(lambda: left(opening, opened))
-            last = across.arrived(ready.at[gathered - 1], gathered - first)
-            # The first program's partial read back from its slot by any last arriver: selected against its
-            # own value, both stayed live through the merge (past the register limit at a 128 x 256 dW tile).
-            pl.when(last == 1)(merged)
+            # Interpreted, a shared tile's first program walked last (`tail.ordered`) and merges every partial
+            # after its own; else the last to arrive merges, the first program's partial read back from its
+            # slot by any last arriver: selected against its own value, both stayed live through the merge
+            # (past the register limit at a 128 x 256 dW tile).
+            last = (program == first) if ready is None else across.arrived(ready.at[gathered - 1],
+                                                                         gathered - first) == 1
+            pl.when(last)(merged)
 
     def moved_partials(self, summed, partials, opening, opened, first, gathered, store, combine, *,
                        interpret: bool, exchange) -> tuple[Callable, Callable] | None:
