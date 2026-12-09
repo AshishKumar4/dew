@@ -1578,7 +1578,8 @@ def _scaled_mean(dtype_name: str, _acc: jax.Array, _total: jax.Array, logits: ja
     maximum, held out of the graph, weighing the values narrowed to `dtype_name` (omitted when `dtype_name`
     already matches the accumulation dtype, and initial-state terms omitted when no initial state is given).
     Keep the value contraction factored across keys and channels in its transpose: broadcasting one ratio
-    domain over both would form `[B, H, Q, K, D]`."""
+    domain over both would form `[B, H, Q, K, D]`. Nonfinite means are masked out so derivatives at infinite
+    or NaN values stay zero while `_held_mean_value` preserves the nonfinite primal."""
     batch, heads, queries, keys = logits.shape
     kv_heads, width = value.shape[2], value.shape[3]
     wide = at_least_fp32(value.dtype)
@@ -1611,7 +1612,8 @@ def _scaled_mean(dtype_name: str, _acc: jax.Array, _total: jax.Array, logits: ja
     form = scaled_contraction.Form(tuple(subscripts), tuple(terms), "bhgqd", divisor=tuple(divisor),
                                    divided="bhgq", narrowed=narrowed)
     mean = scaled_contraction.contract(form, *operands)
-    return jnp.where(seen[..., None], mean.reshape(batch, heads, queries, width), 0)
+    out = jnp.where(seen[..., None], mean.reshape(batch, heads, queries, width), 0)
+    return jnp.where(jnp.isfinite(jax.lax.stop_gradient(out)), out, 0)
 
 
 held_mean = bind(

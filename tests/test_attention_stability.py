@@ -1561,7 +1561,7 @@ def test_a_mean_of_an_infinite_value_stays_infinite_through_the_hold():
     """One fp16 query over one key at logit 0 whose value is inf, and over two keys whose values are inf and
     -inf: the reference's mean held at fp16's largest from finite sums (`attention.held_mean`) leaves the
     infinite mean inf and the opposite infinities' NaN, as their mean is, where the held value less the
-    unheld one took inf to NaN."""
+    unheld one took inf to NaN; its value JVP and VJP at an fp32 infinite mean stay zero."""
     query = jnp.zeros((1, 1, 1, 8), jnp.float16)
     one, two = template.spans(1, 1, 1), template.spans(1, 2, 1)
     inf = jnp.full((1, 1, 1, 8), jnp.inf, jnp.float16)
@@ -1569,6 +1569,12 @@ def test_a_mean_of_an_infinite_value_stays_infinite_through_the_hold():
     opposite = template.reference(query, jnp.zeros((1, 2, 1, 8), jnp.float16),
                                   jnp.concatenate([inf, -inf], axis=1), two)
     assert bool(jnp.all(alone == jnp.inf)) and bool(jnp.all(jnp.isnan(opposite)))
+    zeros = jnp.zeros((1, 1, 1, 8), jnp.float32)
+    infinite = jnp.full((1, 1, 1, 8), jnp.inf, jnp.float32)
+    primal, tangent = jax.jvp(lambda values: template.reference(zeros, zeros, values, one),
+                              (infinite,), (jnp.ones_like(infinite),))
+    grad = jax.grad(lambda values: jnp.sum(template.reference(zeros, zeros, values, one)))(infinite)
+    assert bool(jnp.all(primal == jnp.inf)) and bool(jnp.all(tangent == 0)) and bool(jnp.all(grad == 0))
 
 
 NARROWING_TIES = {
