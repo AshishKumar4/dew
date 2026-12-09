@@ -155,7 +155,8 @@ def _gathering(cotangent: jax.Array, ids: jax.Array,
         return None
     if explicit_spec(ids) is not None:
         return _whole
-    vocabulary = mesh_axes(logical_spec(("vocab", "embed"), table.shape)[0])
+    # The vocabulary's axes, none off a mesh, where its rule places it on none.
+    vocabulary = mesh_axes((*logical_spec(("vocab", "embed"), table.shape), None)[0])
     shards = math.prod(jax.sharding.get_abstract_mesh().shape[axis] for axis in vocabulary)
     return _whole if rows * shards < 2 * whole else _kept_apart(frozenset(vocabulary))
 
