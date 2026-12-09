@@ -165,3 +165,16 @@ def test_a_pullback_reading_its_batchs_size_under_a_name_the_mesh_shares_is_refu
         jax.grad(lambda x: local(x).sum())(jnp.ones((6, 4), jnp.float32))
 
 
+def test_a_linear_maps_tangent_in_its_residuals_and_operand_keeps_an_output_its_residuals_do_not_reach():
+    """`linear_map` of `x` with residual `r`, `(r x, 2 x)`, differentiated in both: its tangent the map of
+    `dx` beside its own derivative in `r` (`dr x`), whose second output no residual direction reaches, a
+    symbolic zero dropped beside the map's `2 dx`: `(r dx + dr x, 2 dx)`."""
+    def mapped(r, x):
+        return generation.linear_map(lambda held, x: (held * x, 2.0 * x),
+                                     lambda held, cotangent: held * cotangent[0] + 2.0 * cotangent[1], r, x)
+
+    r, x = jnp.asarray([3.0, -1.0], jnp.float32), jnp.asarray([2.0, 5.0], jnp.float32)
+    dr, dx = jnp.asarray([0.5, 4.0], jnp.float32), jnp.asarray([-1.0, 0.25], jnp.float32)
+    _, (first, second) = jax.jvp(mapped, (r, x), (dr, dx))
+    np.testing.assert_array_equal(np.asarray(first), np.asarray([-2.0, 19.75], np.float32))
+    np.testing.assert_array_equal(np.asarray(second), np.asarray(2.0 * dx))

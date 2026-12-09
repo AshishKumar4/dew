@@ -1729,7 +1729,12 @@ forward and reverse, is so one ratio, no tangent a float formed apart from its s
 that cancel are its value (masses along a common scaling of themselves under outputs `c +- s`, `s` 2^100: terms
 2^199 apart, the derivative 0; a zero total's derivative along its total through a second merge, -1/4), the
 anchor `M` reading no tangent (the mean is the same at any anchor). The ratio lowers through XLA as its value,
-batches along its axis, keeps its operands' weak type and sharding, and runs eagerly as one dispatch.
+batches along its axis, keeps its operands' weak type and sharding, and runs eagerly as one dispatch. Every
+ratio's equation is so, at every order. A site's first derivative whose form a plain evaluation holds (a
+contraction's one einsum, a decayed sum's plain order: `ratios._realized`), the training step's tangent and its
+transpose, is no ratio's equation: the program holds that evaluation's own operations, each under its own
+contract, its transpose's cotangents evaluated so, and every order above the first the forms' ratios
+(`ratios._plain_tangent`).
 
 **Independent moment directions.** Products in a mixed covariance derivative can hold independent
 directional sums. A single active sum combines each direction with all its signed coefficients before

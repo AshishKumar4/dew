@@ -40,14 +40,7 @@ from dew.batch import document_firsts
 from dew.mesh import mesh_axes
 from dew.nn import norms
 from dew.nn.derivative_kinds import KernelGlue
-from dew.nn.derivatives import (
-    Realization,
-    Statement,
-    bind,
-    contracted,
-    declared_tangent,
-    with_gradients_formed_at,
-)
+from dew.nn.derivatives import Realization, Statement, bind, with_gradients_formed_at
 from dew.nn.inputs import cu_seqlens
 from dew.nn.kernels import recurrence_coupled
 from dew.nn.nested import nested
@@ -551,16 +544,12 @@ def _normed(hooks: recurrence.Hooks, norm: norms.OutputNorm, kernel_of: Callable
         out, final = run(forward, *operands, *walked)
         return through(out, gate, weight), final
 
-    def trained(primals, tangents):
-        symbolic = jax.custom_derivatives.SymbolicZero
-        directions = jax.tree.leaves(tangents, is_leaf=lambda leaf: isinstance(leaf, symbolic))
-        keep = [not isinstance(direction, symbolic) for direction in directions]
-        moving, fill = holes(primals, keep)
-        return jax.jvp(lambda *values: apart(*fill(values)), moving,
-                       [direction for direction, kept in zip(directions, keep, strict=True) if kept])
-
-    return contracted("test_the_chunked_op_holds_every_order")(
-        declared_tangent(KernelGlue(), alone, trained, symbolic_zeros=True))(operands, walked, gate, weight)
+    # The fused launch bound to its meaning, the launches then the norm apart (`derivatives.bind`): every
+    # order, forward mode among them, differentiates `apart`, whose value a differentiated call takes too,
+    # so the recurrence runs once there (`Realization.differentiated_meaning`).
+    return bind(Statement("test_the_chunked_op_holds_every_order", meaning=apart),
+                Realization(alone, kind=KernelGlue(), differentiated_meaning=True))(operands, walked, gate,
+                                                                                    weight)
 
 
 def _transition(hooks: recurrence.Hooks, correction) -> tuple[bool, jax.Array | None]:

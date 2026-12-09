@@ -169,6 +169,40 @@ def computed(value) -> TypeGuard[jcore.Var]:
     return isinstance(value, jcore.Var) and not isinstance(value, jcore.Literal)
 
 
+def reached(jaxpr: jcore.Jaxpr, directions: int) -> list[bool]:
+    """Whether each output of a tangent's `jaxpr` reads one of its last `directions` inputs (its
+    directions) through its equations, each equation reached where any of its operands is: every output,
+    where the program anywhere has an effect (an ordered callback a rule saves a direction to and reads it
+    back from, operands and results arrays alone) or holds a value no array is (a Ref a rule writes a
+    direction into and later reads back by its binder, a token), which values alone do not carry. An output
+    it reaches none of is one its rules state a symbolic zero, which a traced `jax.jvp` hands back as an
+    array of zeros (`dew.nn.derivatives.held_tangent`, `generation.linear_map`'s tangent)."""
+    if jaxpr.effects or any(
+            equation.effects or any(computed(atom) and not isinstance(atom.aval, ShapedArray)
+                                    for atom in (*equation.invars, *equation.outvars))
+            for equation in equations(jaxpr)):
+        return [True] * len(jaxpr.outvars)
+    seen = set(jaxpr.invars[len(jaxpr.invars) - directions:])
+    for equation in jaxpr.eqns:
+        if any(computed(atom) and atom in seen for atom in equation.invars):
+            seen.update(equation.outvars)
+    return [computed(atom) and atom in seen for atom in jaxpr.outvars]
+
+
+def reached_tangent(tangent: Callable, primals: Sequence, directions: Iterable, zeros):
+    """`tangent(primals, directions)` traced once and run, each output no direction reaches through it
+    (`reached`) the leaf of `zeros` (a tree like its output) in its place: the caller's symbolic zero, which a
+    traced `jax.jvp` hands back as an array of zeros (`dew.nn.derivatives.held_tangent`,
+    `generation.linear_map`'s tangent)."""
+    given = (tuple(primals), tuple(directions))
+    closed, shape = jax.make_jaxpr(tangent, return_shape=True)(*given)
+    found = jcore.jaxpr_as_fun(closed)(*jax.tree.leaves(given))
+    structure = jax.tree.structure(shape)
+    held = reached(closed.jaxpr, len(jax.tree.leaves(given[1])))
+    return structure.unflatten([each if reaches else zero for each, reaches, zero
+                                in zip(found, held, structure.flatten_up_to(zeros), strict=True)])
+
+
 def shape_of(atom) -> tuple[int, ...]:
     """A program's value's shape, as its abstract value states it (an array's, a kernel's ref's); () where it
     states none (a token's)."""

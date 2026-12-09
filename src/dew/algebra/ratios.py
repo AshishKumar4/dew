@@ -15,6 +15,7 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 from jax._src.lax import lax as lax_internal
+from jax.custom_derivatives import SymbolicZero, zero_from_primal
 from jax.interpreters import ad, batching
 from jax.sharding import PartitionSpec, UnreducedKind
 
@@ -33,6 +34,8 @@ from dew.algebra.windows import (
     _without_axis,
     chunk_width,
 )
+from dew.nn.derivative_kinds import Protected
+from dew.nn.derivatives import contracted, declared_tangent
 from dew.nn.float_bits import raw_fields
 from dew.nn.precision import at_least_fp32
 
@@ -77,6 +80,10 @@ class Ratio:
     ieee_products: bool = False
     store_subnormal: bool = False
     """Pack subnormal binary32 values in their stored format even on an FTZ backend."""
+    order: int = 0
+    """The derivative this form is of its site's ratio (`_ratio_jvp` counts it, a transpose keeps it): its
+    first, a training step's forward tangent and its transpose, the one a plain evaluation's operations
+    compute where one holds it (`_realized`, `_plain_tangent`)."""
 
 
 @dataclasses.dataclass(frozen=True)
@@ -406,7 +413,9 @@ def _exceptional_products(operands, form: Ratio, rank: int):
 
 def _ratio_value(*operands, form: Ratio):
     """A ratio's value (`Ratio`): its sum (`_ratio_sum`) landed once (`_landed`), over its operands' whole
-    extent (`_ratio_abstract`'s), each of its sums broadcast to it."""
+    extent (`_ratio_abstract`'s), each of its sums broadcast to it, at every order (the law's `u^2` before its
+    one landing, docs/design/algebra.md §6): a first derivative a plain evaluation holds is no ratio's
+    equation but that evaluation's own operations (`_plain_tangent`)."""
     rank = max(operand.ndim for operand in operands)
     if form.ieee_products:
         finite = tuple(jnp.where(jnp.isfinite(operand), operand, 0.0) for operand in operands)
@@ -419,6 +428,136 @@ def _ratio_value(*operands, form: Ratio):
     whole = tuple(1 if place in (*form.over, *form.across) else size for place, size in enumerate(shape)
                   if not (form.reduced and place == form.axis))
     return jnp.broadcast_to(landed, whole)
+
+
+def _realized(operands, form: Ratio) -> jax.Array | None:
+    """A first derivative's value (`Ratio.order` 1: a training step's forward tangent and its transpose) as a
+    plain evaluation in its operands' format computes it, where one holds its form: a sum of products with no
+    denominator, unreduced, summed over its further axes (`Ratio.over`, and `Ratio.across`, whose quotients
+    of no denominator are its numerators: a transpose's sum over the axes its operand is broadcast along or
+    summed over, `_summed`), either
+    - of operands alone with IEEE products (a contraction's, `contraction.contracted_ratio`): one einsum with
+      its coefficient on its first operand before the products, terms of one structure laid side by side in
+      one einsum, their products summed once (`_contracted`); or
+    - of operands and one exponential (a decay's, `dew.algebra.scan`'s decayed sums): each term's product
+      with the decay formed as a scaled value's and the terms summed landed once (`scan._decayed_core`), one
+      product of a value and at most one factor in the plain formula's order, the decay applied first
+      (`scan._times_decayed_value`, a decayed value's first derivative's own; `_decayed`).
+    None elsewhere, every other order among them, and a coefficient the format holds as a subnormal (each a
+    ratio's then: unlanded factors, never a float out of range where the whole is in it: a decay or a scale
+    met before a direction past the range). Its operations are its own equations (`_plainly`), each held
+    to its own contract, never a ratio's."""
+    if (form.order != 1 or form.denominator or form.products or form.reduced or form.power != 1
+            or form.track_directions or form.store_subnormal or not form.numerator):
+        return None
+    rank = max(operand.ndim for operand in operands)
+    laid = [_laid_to(operand, rank) for operand in operands]
+    dtype = operands[0].dtype
+    tiny = float(jnp.finfo(dtype).tiny)
+    if any(0 < abs(coefficient) < tiny for coefficient, _ in form.numerator):
+        return None
+    kinds = {factor[0] for _, factors in form.numerator for factor in factors}
+    domain = np.broadcast_shapes(*(operand.shape for operand in laid))
+    summed = _summed(form)
+    if form.ieee_products and kinds == {"v"}:
+        found = _contracted(laid, form, domain)
+    elif not form.ieee_products and "e" in kinds and kinds <= {"v", "e", "s"} and form.units.scale == 1.0:
+        found = _decayed(laid, form)
+    else:
+        return None
+    if found is None:
+        return None
+    return jnp.broadcast_to(found.astype(dtype), tuple(1 if place in summed else size
+                                                         for place, size in enumerate(domain)))
+
+
+def _summed(form: Ratio) -> tuple[int, ...]:
+    """The axes a ratio of no denominator sums its products over (`_realized`'s): its further ones and
+    those its quotients are summed across, each quotient its numerator."""
+    return tuple(sorted({*form.over, *form.across}))
+
+
+def _contracted(laid: list, form: Ratio, domain: tuple[int, ...]) -> jax.Array | None:
+    """`_realized`'s contraction: its terms' operands each read along its axes of more than one entry, one
+    einsum to the axes they hold that are not summed, each term's coefficient on its first operand's values;
+    terms of one structure (their operands at each place of one layout and placement) laid side by side
+    along an axis of their own, so their products are summed in one contraction (summed apart, a replay's
+    read where both its reader and its state move cancelled past its recurrence's error, Mamba-3's chunked
+    forward mode); an axis summed over that no term's operand holds counts each term once (`Ratio.over`'s
+    account: an operand kept for the domain's extent alone multiplies nothing). None for terms of several
+    structures."""
+    from dew.nn.kernels.recurrence_algebra import portable_einsum
+    from dew.nn.sharding import explicit_placement
+
+    rank = len(domain)
+    letters = "abcdefghijklmnopqrstuvwxyz"
+    if rank >= len(letters):
+        return None
+    summed = _summed(form)
+    terms = [(coefficient, [index for _, index in factors]) for coefficient, factors in form.numerator]
+    kept = {index: tuple(place for place in range(rank) if laid[index].shape[place] != 1)
+            for _, indices in terms for index in indices}
+    structure = {tuple(kept[index] for index in indices) for _, indices in terms}
+    if len(structure) != 1:
+        return None
+    (axes,) = structure
+    held = sorted({place for each in axes for place in each})
+    output = [place for place in held if place not in summed]
+
+    def squeezed(index):
+        return laid[index].reshape(tuple(laid[index].shape[place] for place in kept[index]))
+
+    def weighed(coefficient, array):
+        return array if coefficient == 1.0 else array * np.asarray(coefficient, array.dtype)
+
+    def labels(places, extra=""):
+        return "".join(letters[place] for place in places) + extra
+
+    if len(terms) == 1:
+        coefficient, indices = terms[0]
+        parts = [squeezed(index) for index in indices]
+        parts[0] = weighed(coefficient, parts[0])
+        subscripts = ",".join(map(labels, axes))
+    else:
+        slots = [[squeezed(indices[place]) for _, indices in terms] for place in range(len(axes))]
+        slots[0] = [weighed(coefficient, part)
+                    for (coefficient, _), part in zip(terms, slots[0], strict=True)]
+        if any(len({explicit_placement(jax.typeof(part)) for part in slot}) > 1 for slot in slots):
+            return None
+        parts = [jnp.concatenate([part[..., None] for part in slot], axis=-1) for slot in slots]
+        subscripts = ",".join(labels(each, letters[-1]) for each in axes)
+    found = portable_einsum(subscripts + "->" + labels(output), *parts)
+    return found.reshape(tuple(domain[place] if place in output else 1 for place in range(rank)))
+
+
+def _decayed(laid: list, form: Ratio) -> jax.Array | None:
+    """`_realized`'s decayed sum: each term's operands' product times its one exponential's factor, the terms
+    summed landed once as scaled values (`scan._decayed_core`: no product past the format where the whole is
+    in it, a term with a zero operand zero), one term of at most two operands the decay applied first
+    (`scan._times_decayed_value`), each coefficient but one an operand of its own; None
+    where it is summed over an axis (each entry landed before the sum, the windowed engine's sum unlanded:
+    `2M - 2M + 2` landed apart is NaN where it is 2) or its terms read more than one exponential."""
+    from dew.algebra import scan
+
+    decays = {factor for _, factors in form.numerator for factor in factors if factor[0] == "e"}
+    if _summed(form) or len(decays) != 1 or any(sum(factor[0] == "e" for factor in factors) != 1
+                                                for _, factors in form.numerator):
+        return None
+    ((_, left, right),) = decays
+    exponent = laid[left] - laid[right]
+    values: list = []
+    terms = []
+    for coefficient, factors in form.numerator:
+        read = [laid[factor[1]] for factor in factors if factor[0] == "v"]
+        term = list(range(len(values), len(values) + len(read)))
+        values += read
+        if coefficient != 1.0 or not term:
+            term.append(len(values))
+            values.append(jnp.asarray(coefficient, exponent.dtype))
+        terms.append(tuple(term))
+    if len(terms) == 1 and len(values) <= 2:
+        return scan._times_decayed_value(exponent, *values)
+    return scan._decayed_core(tuple(terms), exponent, *values)
 
 
 def _ratio_abstract(*operands, form: Ratio):
@@ -553,6 +692,13 @@ def _ratio_jvp(primals, tangents, *, form: Ratio):
     (`_ratio_transpose`): closed at every order, forward and reverse, each sum's work its states' (no grid
     of them)."""
     value = ratio_p.bind(*primals, form=form)
+    tangent = _tangent(primals, tangents, form)
+    return value, ad.Zero(jax.typeof(value).to_tangent_aval()) if tangent is None else tangent
+
+
+def _tangent(primals, tangents, form: Ratio) -> jax.Array | None:
+    """`_ratio_jvp`'s tangent, None where its products cancel whole (its tangent zero): a ratio, or a first
+    derivative a plain evaluation holds as that evaluation's operations (`_plain_tangent`)."""
     operands = list(primals)
     tangent_of = {}
     for index, tangent in enumerate(tangents):
@@ -575,14 +721,84 @@ def _ratio_jvp(primals, tangents, *, form: Ratio):
     # sum's bits).
     products = _canonical(products)
     if not products:
-        return value, ad.Zero(jax.typeof(value).to_tangent_aval())
+        return None
     directions = (*form.directions, *tangent_of.values()) if form.track_directions else ()
     derived_form = _classic(dataclasses.replace(form, numerator=(), products=products,
-                                                power=form.power + bool(moved), directions=directions))
-    return value, ratio(operands, derived_form)
+                                                power=form.power + bool(moved), directions=directions,
+                                                order=form.order + 1))
+    if (aval := _plain_aval(operands, derived_form)) is not None:
+        return _plain_tangent(operands[:len(primals)], operands[len(primals):], derived_form, aval)
+    return ratio(operands, derived_form)
+
+
+def _plain_aval(operands, form: Ratio):
+    """The type of `form`'s plain evaluation at `operands` (`_realized`, traced once, its sharding included),
+    None where none holds it: every order but the first, read off the form before any trace."""
+    if form.order != 1:
+        return None
+    traced, shape = jax.make_jaxpr(lambda *values: _realized(values, form), return_shape=True)(*operands)
+    return None if shape is None else traced.out_avals[0]
+
+
+def _plainly(operands, form: Ratio, *, held: bool = False) -> jax.Array:
+    """`form`'s value at `operands` as its plain evaluation's own operations compute it where one holds it
+    (`_realized`; `held` where the caller read so, `_plain_aval`), its every derivative the form's
+    (`_ratio_jvp`: a ratio, the order above the first, and a direction none of its terms reads its symbolic
+    zero): the operations are their equations, each held to its own contract, and no order differentiates
+    them. A ratio (`ratio`) where none holds it: a transpose's sum of decayed terms over the axes its operand
+    is broadcast along, the windowed engine's."""
+    if not held and _plain_aval(operands, form) is None:
+        return ratio(operands, form)
+    operands, form = _compacted(list(operands), form)
+
+    def value(*values) -> jax.Array:
+        found = _realized(values, form)
+        if found is None:
+            raise TypeError("a plain evaluation holds no form it was not read to hold (`_plain_aval`)")
+        return found
+
+    def tangent(primals, tangents):
+        directions = [ad.Zero(jax.typeof(primal).to_tangent_aval()) if type(each) is SymbolicZero else each
+                      for primal, each in zip(primals, tangents, strict=True)]
+        made = value(*primals)
+        derived = _tangent(primals, directions, form)
+        return made, zero_from_primal(made, symbolic_zeros=True) if derived is None else derived
+
+    # Kept as written (the decay applied first), its derivatives the forms' at every order, as the chunked
+    # delta rule's contraction and decayed sums hold them (each a site whose first derivative is so).
+    plain = contracted("test_the_chunked_delta_rule_holds_every_order")(
+        declared_tangent(Protected(), value, tangent, symbolic_zeros=True))
+    return plain(*operands)
+
+
+def _plain_tangent(primals, moving, form: Ratio, aval) -> jax.Array:
+    """A first derivative a plain evaluation holds (`_realized`), linear in its tangents `moving`, as that
+    evaluation's operations: forward mode its value (`_plainly`), reverse mode its transpose's (each
+    operand's cotangent a ratio's form, `_transposed`, evaluated so), every order above the forms'
+    (`generation.linear_map`, its declared tangent traced: a ratio of the second order); `aval` its type
+    (`_plain_aval`'s)."""
+    from dew.nn.kernels.generation import linear_map
+
+    avals = [jax.typeof(tangent) for tangent in moving]
+
+    def apply(residuals, tangents):
+        return _plainly([*residuals, *tangents], form, held=True)
+
+    def pullback(residuals, cotangent):
+        undefined = [ad.UndefinedPrimal(typed) for typed in avals]
+        made = _transposed(cotangent, [*residuals, *undefined], form, _plainly)[len(residuals):]
+        return tuple(jnp.zeros(each.aval.shape, each.aval.dtype) if found is None else found
+                     for found, each in zip(made, undefined, strict=True))
+
+    return linear_map(apply, pullback, tuple(primals), tuple(moving), out_aval=aval, traced_tangent=True)
 
 
 def _ratio_transpose(cotangent, *operands, form: Ratio):
+    """`ratio_p`'s transpose (`_transposed`), each cotangent a ratio's equation."""
+    return _transposed(cotangent, operands, form, ratio)
+
+
+def _transposed(cotangent, operands, form: Ratio, evaluate: Callable) -> list:
     """A ratio linear in its undefined operands (`_ratio_jvp`'s), its numerator a sum of products of sums
     (`Ratio.products`; one sum alone the law's own forms, `_products`), each product holding them in one of
     its sums, each term of that sum one of them, the denominator none: each one's cotangent the ratio, a
@@ -593,7 +809,8 @@ def _ratio_transpose(cotangent, *operands, form: Ratio):
     holding the operand are one (`Summed.over`, a channel's terms summed over one denominator), else its
     quotients across it (`Ratio.across`: landed apart, opposite quotients past the format were NaN),
     landed once; one product of one sum is written as that
-    sum (`_classic`), its form the law's own."""
+    sum (`_classic`), its form the law's own. Each cotangent `evaluate(operands, form)`'s: a ratio's
+    (`ratio`), or a plain evaluation's operations (`_plainly`, a first derivative's, `_plain_tangent`)."""
     linear = [ad.is_undefined_primal(operand) for operand in operands]
 
     def holds(each):
@@ -624,8 +841,8 @@ def _ratio_transpose(cotangent, *operands, form: Ratio):
 # The transposed ratio's operands: the known ones, the cotangent (`held`) and a one (`unit`), which
     # takes an operand's place in a sum over the states whose cotangent is summed apart (`_cotangent_of`).
     full, held = [*known, laid, jnp.ones((), cotangent.dtype)], len(known)
-    return [_cotangent_of(index, operands[index].aval, form, full, held, rank, domain) if moving else None
-            for index, moving in enumerate(linear)]
+    return [_cotangent_of(index, operands[index].aval, form, full, held, rank, domain, evaluate) if moving
+            else None for index, moving in enumerate(linear)]
 
 
 def _extent(full: list, rank: int, form: Ratio, terms, summed: Summed | None = None) -> tuple[int, ...]:
@@ -641,10 +858,12 @@ def _extent(full: list, rank: int, form: Ratio, terms, summed: Summed | None = N
     return tuple(1 if place in along else size for place, size in enumerate(made))
 
 
-def _cotangent_of(index: int, aval, form: Ratio, full: list, held: int, rank: int, domain: tuple[int, ...]):
-    """`_ratio_transpose`'s cotangent of its operand `index` (of `aval`'s shape and dtype), `full` the
+def _cotangent_of(index: int, aval, form: Ratio, full: list, held: int, rank: int, domain: tuple[int, ...],
+                  evaluate: Callable):
+    """`_transposed`'s cotangent of its operand `index` (of `aval`'s shape and dtype), `full` the
     transposed ratio's operands (the known ones, the cotangent laid across the domain at `held`, a one after
-    it, then any laid to fresh axes), or None where no product holds it or its products cancel whole."""
+    it, then any laid to fresh axes), `evaluate(full, form)`'s, or None where no product holds it or its
+    products cancel whole."""
     unit = held + 1
     shape = aval.shape
     own = shape + (1,) * (rank - len(shape))
@@ -678,7 +897,10 @@ def _cotangent_of(index: int, aval, form: Ratio, full: list, held: int, rank: in
     for coefficient, sums, place in holding:
         folding = sums[place].reduced and not form.reduced
         put = ("v", unit if folding else cotangent_at)
-        replaced = tuple((term, tuple(put if factor == ("v", index) else factor for factor in factors))
+        # The operand's place taken last (a term's product is its factors' whatever their order): a plain
+        # evaluation weighs its first factor, as a transpose's did its remaining operand, never the cotangent
+        # (`_contracted`: a scale of 2^80 on a cotangent of 2^80 met before a state of 2^-100 was infinite).
+        replaced = tuple((term, (*(factor for factor in factors if factor != ("v", index)), put))
                          for term, factors in sums[place].terms if ("v", index) in factors)
         # Each other sum's axes, those taken apart at their fresh ones (never 0: past the ratio's rank).
         others = [dataclasses.replace(each, terms=outside(each.terms),
@@ -713,7 +935,7 @@ def _cotangent_of(index: int, aval, form: Ratio, full: list, held: int, rank: in
         across=(*(axis for axis in broadcast if axis not in within), *fresh.values()),
         directions=tuple(direction for i in form.directions if i != index
                          for direction in ((i, moved[i]) if i in moved else (i,)))))
-    made = ratio(full, transposed)
+    made = evaluate(full, transposed)
     # Laid to the ratio's rank: along a fresh axis (a sum's channels', `_apart_axes`, or the operand's sum's,
     # summed across) the value one or broadcast, so its first place is the whole.
     made = _laid_to(made, rank) if made.ndim < rank else made[(..., *(0,) * (made.ndim - rank))]

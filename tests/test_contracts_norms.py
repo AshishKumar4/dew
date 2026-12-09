@@ -278,55 +278,46 @@ def test_a_declared_derivative_holds_every_order(declare, edge):
                     without=() if declare.endswith("tangent") else REVERSE_ONLY)
 
 
-@pytest.mark.parametrize("realized", [False, True], ids=["its tangent JAX's", "its tangent realized"])
+@pytest.mark.parametrize("mode", ["alone", "reads", "differentiated"],
+                         ids=["its meaning alone", "its meaning reading its value", "its meaning's value"])
 @pytest.mark.parametrize("edge", EDGES)
-def test_a_bound_meaning_holds_every_order(edge, realized):
+def test_a_bound_meaning_holds_every_order(edge, mode):
     """`dew.nn.derivatives.bind` of a meaning realized otherwise: a cube's value rounded to bfloat16 (its
     realization, bit for bit), its every derivative JAX's of the float32 cube (its meaning), forward mode
     too, a static argument out of order reaching both in place; every order finite wherever float64 is a
     normal float32 and the cube is, and a second derivative the meaning's, never the rounding's (zero).
-    With its tangent realized (`Realization.tangent`, the cube's tangent grouped otherwise): its forward
-    mode's value the realization's, bit for bit, its reverse mode the meaning's transposed, never the
-    realization's, and every order above the first the meaning's."""
+    With its meaning reading the value (`Statement.reads_value`): told the realization's rounded cube held
+    still (its derivatives the cube's times one where the value is bfloat16's, zero where it is not, so a
+    meaning told its own float32 cube would read zero), every derivative the same. With a differentiated
+    call's value its meaning's (`Realization.differentiated_meaning`): under `jax.value_and_grad` the value
+    the float32 cube, the realization never run beside it (a fused launch's value beside its meaning's
+    tangent ran the recurrence twice), every derivative the same."""
     from dew.nn.derivatives import Realization, Statement, bind
 
+    realized = []
+
     def rounded_cube(scale, x, dtype):
+        realized.append(x)
         return (scale * x * x * x).astype(dtype).astype(x.dtype)
 
-    def regrouped_tangent(operands, live, directions):
-        scale, x, _ = operands
-        (direction,) = directions
-        assert live == (0,)
-        return 3.0 * scale * x * (x * direction)
+    def cubed(scale, x, dtype, value=None):
+        if value is None:
+            return scale * x * x * x
+        return scale * x * x * x * (value == value.astype(jnp.bfloat16).astype(value.dtype))
 
-    cube = bind(Statement("test_a_bound_meaning_holds_every_order",
-                          meaning=lambda scale, x, dtype: scale * x * x * x, nondiff_argnums=(2, 0)),
-                Realization(rounded_cube, tangent=regrouped_tangent if realized else None))
+    cube = bind(Statement("test_a_bound_meaning_holds_every_order", meaning=cubed, nondiff_argnums=(2, 0),
+                          reads_value=mode == "reads"),
+                Realization(rounded_cube, differentiated_meaning=mode == "differentiated"))
     (x,) = normal_draw(3281, (5,), scale=EDGES[edge] ** (1 / 3))
     (direction,) = normal_draw(3282, (5,), scale=EDGES[edge] ** (1 / 3))
     (cotangent,) = normal_draw(3283, (5,))
     np.testing.assert_array_equal(np.asarray(cube(2.0, x, jnp.bfloat16)),
                                   np.asarray(rounded_cube(2.0, x, jnp.bfloat16)))
-    if realized:
-        tangent = jax.jvp(lambda x: cube(2.0, x, jnp.bfloat16), (x,), (direction,))[1]
-        np.testing.assert_array_equal(np.asarray(tangent),
-                                      np.asarray(regrouped_tangent((2.0, x, None), (0,), (direction,))))
-        pulled = jax.vjp(lambda x: cube(2.0, x, jnp.bfloat16), x)[1](cotangent)
-        np.testing.assert_array_equal(np.asarray(pulled),
-                                      np.asarray(jax.vjp(lambda x: 2.0 * x * x * x, x)[1](cotangent)))
-
-        def held_pair(x):
-            return x, jnp.zeros_like(x)
-
-        def pair_tangent(operands, live, directions):
-            return held_pair(directions[0])
-
-        pair = bind(Statement("test_a_bound_meaning_holds_every_order", meaning=held_pair),
-                    Realization(held_pair, tangent=pair_tangent))
-        # Its second output the meaning's tangent reaches from no direction, its symbolic zero: a square root
-        # past it meets no zero direction times its infinite slope at its finite primal (0 * inf, NaN).
-        _, rooted = jax.jvp(lambda x: jnp.sqrt(pair(x)[1]), (x,), (direction,))
-        np.testing.assert_array_equal(np.asarray(rooted), np.zeros_like(np.asarray(x)))
+    if mode == "differentiated":
+        realized.clear()
+        value, _ = jax.value_and_grad(lambda x: cube(2.0, x, jnp.bfloat16).sum())(x)
+        assert not realized, "a differentiated call ran its realization beside its meaning"
+        np.testing.assert_array_equal(np.asarray(value), np.asarray((2.0 * x * x * x).sum()))
     second = jax.grad(lambda x: jax.grad(lambda x: cube(2.0, x, jnp.bfloat16).sum())(x).sum())(x)
     # Its second order JAX's of its meaning, the same program.
     np.testing.assert_array_equal(np.asarray(second), np.asarray(jax.grad(
