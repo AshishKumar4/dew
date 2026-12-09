@@ -216,8 +216,8 @@ def test_a_scaled_reads_second_order_keeps_a_reduced_states_placement():
     """A scaled read (`contraction.scaled_contract`, `i,ij->j`) of a state an Explicit mesh holds reduced
     over its axis, the reader replicated, differentiated in the reader and then in the state: its second
     order (the meaning's, its scale and operands one product's unlanded factors) traces to the type the read
-    as written does, the state's reduced axis kept through the product (`ratios._ratio_abstract`, where an
-    unpacked spec lost it and the pin refused it)."""
+    as written does, its einsum's: the product holds no reduced axis, as a dot_general holds none
+    (`ratios._ratio_abstract`, where an unpacked spec was refused by the pin and a kept one disagreed)."""
     from jax.sharding import AbstractMesh, AxisType, NamedSharding, PartitionSpec
 
     from dew.algebra import contraction
