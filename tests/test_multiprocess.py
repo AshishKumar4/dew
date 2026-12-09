@@ -1940,9 +1940,9 @@ def test_evaluation_coordinates_root_consumers_keys_and_host_failures(tmp_path):
 def test_a_rank_waiting_at_an_agreement_names_the_rank_it_waits_for(tmp_path):
     """A rank that waits at an agreement past a wait it warns at (`DEW_AGREEMENT_WARN_SECONDS`, here half a
     second) warns which ranks have not reached it, read off the coordination service beside its wait, and the
-    agreement then completes: a peer stalled elsewhere (inside a compile its peers never enter) is named while
-    they wait, where they waited silent up to the agreement's patience (row 16011). The rank that came last
-    waited for none."""
+    agreement then completes, its peer reaching it only once the warning was made: a peer stalled elsewhere
+    (inside a compile its peers never enter) is named while they wait, where they waited silent up to the
+    agreement's patience (row 16011). The rank that came last warned of none, its own included."""
     def start(mode, out, *, processes, process_id, coordinator):
         return spawn(mode, out, processes, process_id, coordinator, devices=1,
                      environment={"DEW_AGREEMENT_WARN_SECONDS": "0.5"})

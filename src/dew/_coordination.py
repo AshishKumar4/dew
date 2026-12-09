@@ -368,6 +368,7 @@ def watched_seconds() -> tuple[float, ...]:
                          f"not {stated!r}")
     return waits
 
+
 class _Wait(NamedTuple):
     """A thread's wait at an agreement (`_watched`): its directory, its phase, when it began, the waits still
     to warn at and the wait each warning after them is apart (the last stated)."""
@@ -383,6 +384,8 @@ _waiting: dict[int, _Wait] = {}
 """The agreements this process's threads wait at, by thread (`_watched`)."""
 _watching = threading.Condition()
 _watcher: list[threading.Thread] = []
+_stopped = threading.Event()
+"""Set as the program ends, before jax's clients close (`stop_at_exit`): the watcher reads no more."""
 
 
 @contextlib.contextmanager
@@ -392,15 +395,17 @@ def _watched(directory: str, phase: str) -> Iterator[None]:
     coordination service by one watcher thread beside the wait, so a rank stalled elsewhere (inside a compile
     its peers never enter, a hung read) is named while its peers wait for it, a few times a day, where they
     waited silent up to the agreement's patience (row 16011). A wait that ends before its first wait reads
-    nothing."""
+    nothing. The watcher ends with the program (`stop_at_exit`), and starts again in a child a fork left
+    without it."""
     with _watching:
         waits = watched_seconds()
-        began = time.monotonic()
-        _waiting[threading.get_ident()] = _Wait(directory, phase, began, list(waits), waits[-1])
-        if not (_watcher and _watcher[0].is_alive()):
-            # Started once a process, again in a child a fork left without it.
-            _watcher[:] = [threading.Thread(target=_watch, name="agreement watcher", daemon=True)]
-            _watcher[0].start()
+        _waiting[threading.get_ident()] = _Wait(directory, phase, time.monotonic(), list(waits), waits[-1])
+        if not (_watcher and _watcher[0].is_alive()) and not _stopped.is_set():
+            watcher = threading.Thread(target=_watch, name="agreement watcher", daemon=True)
+            _watcher[:] = [watcher]
+            watcher.start()
+            # Its reads are milliseconds where the service answers; the bound is for one that stopped.
+            stop_at_exit(watcher, _stop_watching, timeout=5.0)
         _watching.notify()
     try:
         yield
@@ -409,13 +414,24 @@ def _watched(directory: str, phase: str) -> Iterator[None]:
             del _waiting[threading.get_ident()]
 
 
+def _stop_watching() -> None:
+    """End the watcher (`_watch`) at its next turn."""
+    with _watching:
+        _stopped.set()
+        _watching.notify_all()
+
+
 def _watch() -> None:
-    """Warn of each wait past its next mark (`_watched`), sleeping until the soonest mark."""
+    """Warn of each wait past its next mark (`_watched`), sleeping until the soonest mark, until the program
+    ends (`_stopped`). A wait is warned of only where it still waits once its ranks are read, and only of the
+    ranks that stated nothing; a read that fails says nothing of its wait, and the watcher goes on."""
     while True:
         with _watching:
+            if _stopped.is_set():
+                return
             now = time.monotonic()
-            due = [wait for wait in _waiting.values() if now - wait.began >= wait.marks[0]]
-            for wait in due:
+            due = [(thread, wait) for thread, wait in _waiting.items() if now - wait.began >= wait.marks[0]]
+            for _, wait in due:
                 passed = wait.marks.pop(0)
                 if not wait.marks:
                     wait.marks.append(passed + wait.step)
@@ -423,11 +439,19 @@ def _watch() -> None:
             if not due:
                 _watching.wait(None if soonest is None else max(soonest - now, 0.0))
                 continue
-        for wait in due:
-            stated = {entry.rsplit("/", 1)[-1] for entry, _ in _client().key_value_dir_get(wait.directory)}
+        for thread, wait in due:
+            try:
+                listed = _client().key_value_dir_get(wait.directory)
+            except jax.errors.JaxRuntimeError:
+                continue
+            stated = {entry.rsplit("/", 1)[-1] for entry, _ in listed}
             silent = [rank for rank in range(jax.process_count()) if str(rank) not in stated]
-            _log.warning("rank %d has waited %.0f s at the agreement on %s for ranks %s", jax.process_index(),
-                         time.monotonic() - wait.began, wait.phase, silent)
+            with _watching:
+                # An agreement that completed while it was read (its directory then deleted) says nothing.
+                live = _waiting.get(thread) is wait and not _stopped.is_set()
+            if live and silent:
+                _log.warning("rank %d has waited %.0f s at the agreement on %s for ranks %s",
+                             jax.process_index(), time.monotonic() - wait.began, wait.phase, silent)
 
 
 def _distributed() -> State:

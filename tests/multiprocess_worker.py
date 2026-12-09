@@ -2401,22 +2401,26 @@ def mode_matrix(args) -> dict:
 
 
 def mode_watched_agreement(args) -> dict:
-    """An agreement rank 1 reaches a second and a half after rank 0, which says while it waits which rank it
-    waits for, every half second as the pool's environment states (`DEW_AGREEMENT_WARN_SECONDS`): what this
-    process warned of."""
+    """An agreement rank 1 reaches only once rank 0, waiting at it, has warned which rank it waits for
+    (every half second, as the pool's environment states, `DEW_AGREEMENT_WARN_SECONDS`): rank 0's warning
+    hands rank 1 on through the coordination service, within a minute, so the warning comes before the
+    agreement completes whatever either rank's speed. What this process warned of."""
     import logging
 
     from dew import _coordination
 
     warned: list[str] = []
+    client = _coordination._client()
 
     class Kept(logging.Handler):
         def emit(self, record: logging.LogRecord) -> None:
             warned.append(record.getMessage())
+            if len(warned) == 1:
+                client.key_value_set("dew/test/warned", "1")
 
     logging.getLogger(_coordination.__name__).addHandler(Kept(logging.WARNING))
     if args.process_id == 1:
-        time.sleep(1.5)
+        client.blocking_key_value_get("dew/test/warned", 60_000)
     _coordination.agree_process_phase(None, phase="a slow rank's agreement")
     return {"warned": warned}
 
