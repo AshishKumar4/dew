@@ -531,9 +531,8 @@ def _contracted(laid: list, form: Ratio, domain: tuple[int, ...]) -> jax.Array |
     read where both its reader and its state move cancelled past its recurrence's error, Mamba-3's chunked
     forward mode); an axis summed over that no term's operand holds counts each term once (`Ratio.over`'s
     account: an operand kept for the domain's extent alone multiplies nothing). None for terms of several
-    structures."""
+    structures, and for operands holding one axis placed apart (`_split_apart`)."""
     from dew.nn.kernels.recurrence_algebra import portable_einsum
-    from dew.nn.sharding import explicit_placement
 
     rank = len(domain)
     letters = "abcdefghijklmnopqrstuvwxyz"
@@ -548,6 +547,8 @@ def _contracted(laid: list, form: Ratio, domain: tuple[int, ...]) -> jax.Array |
         return None
     (axes,) = structure
     held = sorted({place for each in axes for place in each})
+    if _split_apart(laid, kept):
+        return None
     output = [place for place in held if place not in summed]
 
     def squeezed(index):
@@ -568,12 +569,29 @@ def _contracted(laid: list, form: Ratio, domain: tuple[int, ...]) -> jax.Array |
         slots = [[squeezed(indices[place]) for _, indices in terms] for place in range(len(axes))]
         slots[0] = [weighed(coefficient, part)
                     for (coefficient, _), part in zip(terms, slots[0], strict=True)]
-        if any(len({explicit_placement(jax.typeof(part)) for part in slot}) > 1 for slot in slots):
-            return None
         parts = [jnp.concatenate([part[..., None] for part in slot], axis=-1) for slot in slots]
         subscripts = ",".join(labels(each, letters[-1]) for each in axes)
     found = portable_einsum(subscripts + "->" + labels(output), *parts)
     return found.reshape(tuple(domain[place] if place in output else 1 for place in range(rank)))
+
+
+def _split_apart(laid: list, kept: dict) -> bool:
+    """Whether two of `laid`'s operands a contraction reads (`kept`, each's axes) hold one axis placed apart
+    on an Explicit mesh (one split along it, another not, or split otherwise): an einsum's product refuses
+    their batch axes placed apart, where the windowed engine's elementwise products take them as JAX's
+    multiply does (`_contracted`'s None)."""
+    from dew.nn.sharding import explicit_placement
+
+    found: dict[int, object] = {}
+    for index, places in kept.items():
+        placed = explicit_placement(jax.typeof(laid[index]))
+        if placed is None:
+            continue
+        for place in places:
+            entry = placed.spec[place] if place < len(placed.spec) else None
+            if found.setdefault(place, entry) != entry:
+                return True
+    return False
 
 
 def _decayed(laid: list, form: Ratio) -> jax.Array | None:

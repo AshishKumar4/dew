@@ -372,10 +372,11 @@ def test_an_owed_scales_first_derivatives_round_each_product_once_with_its_power
 
 
 def test_a_plain_first_derivatives_cotangent_is_placed_as_its_operand_on_an_explicit_mesh():
-    """Reverse mode through a ratio `x f` of IEEE products (`ratios.Ratio`, its first derivative one einsum)
-    on an Explicit two-device mesh, `x` replicated and `f` split over the devices (2 and 3): `x`'s gradient
-    is `f`, placed replicated as `x` is (`ratios._plain_tangent`'s pullback), not `f`'s split, which the
-    transpose's type check refuses."""
+    """Reverse mode through a ratio `x f` of IEEE products (`ratios.Ratio`) on an Explicit two-device mesh,
+    `x` replicated and `f` split over the devices (2 and 3): its first derivative takes the windowed
+    engine's elementwise products, which JAX's multiply places, where one einsum refuses its batch axis
+    placed apart (`ratios._split_apart`), and `x`'s gradient is `f`, placed replicated as `x` is
+    (`ratios._plain_tangent`'s pullback), not `f`'s split, which the transpose's type check refuses."""
     from jax.sharding import AxisType, NamedSharding, PartitionSpec
 
     from dew.algebra import ratios, windows
