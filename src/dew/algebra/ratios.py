@@ -16,7 +16,7 @@ import jax.numpy as jnp
 import numpy as np
 from jax._src.lax import lax as lax_internal
 from jax.interpreters import ad, batching
-from jax.sharding import PartitionSpec
+from jax.sharding import PartitionSpec, UnreducedKind
 
 from dew.algebra import bands, scaled, windows
 from dew.algebra.windows import (
@@ -433,15 +433,19 @@ def _ratio_abstract(*operands, form: Ratio):
         base = base.update(sharding=lax_internal.broadcasting_sharding_rule("algebra_ratio", *laid))
     typed = scaled.varying(base.update(weak_type=all(operand.weak_type for operand in operands)), *operands)
     summed = (*form.over, *form.across)
+    given = typed.sharding.spec
+    if (summed or form.reduced) and given.unreduced_kind not in (None, UnreducedKind.sum):
+        # A sum of partial maxima or minima is no partial of either: declined, never retyped a sum's.
+        raise TypeError(f"a ratio sums its terms: an operand unreduced as {given.unreduced_kind} is no "
+                        "partial sum")
     if summed:
         # The placement over the axes kept, read from the spec's partitions, never its whole unpacked (a state
         # reduced over a mesh axis, read): a sum over its operands' axes holds no reduced mesh axis, as the
         # contraction it stands for, a dot_general, holds none; an unreduced one stays its partial sums'.
-        given = typed.sharding.spec
         spec = (*given.partitions, *(None,) * (typed.ndim - len(given.partitions)))
         ones = tuple(1 if place in summed else size for place, size in enumerate(shape))
         held = PartitionSpec(*(None if place in summed else name for place, name in enumerate(spec)),
-                             unreduced=given.unreduced)
+                             unreduced=given.unreduced, unreduced_kind=given.unreduced_kind)
         typed = typed.update(shape=ones, sharding=typed.sharding.update(spec=held))
     return _without_axis(typed, form.axis) if form.reduced else typed
 

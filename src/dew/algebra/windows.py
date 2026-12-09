@@ -673,6 +673,7 @@ def _without_axis(operand, axis: int):
     kept (a spec's partitions read, never its whole unpacked)."""
     given = operand.sharding.spec
     spec = (*given.partitions, *(None,) * (operand.ndim - len(given.partitions)))
-    kept = PartitionSpec(*spec[:axis], *spec[axis + 1:], reduced=given.reduced, unreduced=given.unreduced)
+    kept = PartitionSpec(*spec[:axis], *spec[axis + 1:], reduced=given.reduced, unreduced=given.unreduced,
+                         unreduced_kind=given.unreduced_kind)
     return operand.update(shape=tuple(size for place, size in enumerate(operand.shape) if place != axis),
                           sharding=operand.sharding.update(spec=kept))
