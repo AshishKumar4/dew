@@ -397,7 +397,8 @@ _M = float(np.finfo(np.float32).max)
 
 @pytest.mark.parametrize(("terms", "operands", "directions", "expected"), [
     (((1.0, (("v", 0), ("v", 1))),), ([0.0], [_M, -_M, 1.0]), ([2.0], None), 2.0),
-    (((1.0, (("v", 0),)), (1.0, (("v", 1),))), ([0.0], [0.0, 0.0, 0.0]), ([1.0], [1.0, 1.0, 1.0]), 6.0),
+    (((1.0, (("v", 0),)), (1.0, (("v", 1),))), ([0.0], [0.0, 0.0, 0.0]),
+     ([1.0], [1.0, 1.0, 1.0]), 6.0),
 ], ids=["owed products summed past the format", "owed terms across a broadcast"])
 def test_a_plain_first_derivatives_sum_across_is_the_ratios(terms, operands, directions, expected):
     """An owed first derivative summed across an axis (`Ratio.across`: a quotient's sum over the domain, a term
