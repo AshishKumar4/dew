@@ -193,7 +193,7 @@ runs): the role's own share of what the program holds a role each (`Issuer.produ
 
 def per_role(index: int | jax.Array, roles: int, run: Callable[[int, int | jax.Array], None]) -> None:
     """`run(role, index)` for the role `index` names among `roles` (a static one alone), each built at its
-    static index (`ROLE`): Mosaic GPU slices swizzled tiles at static columns (traced, 20 bytes spilled)."""
+    static index (`ROLE`): Mosaic GPU slices swizzled tiles at static columns (a traced one spilled)."""
     def built(role):
         token = ROLE.set(role)
         try:
@@ -360,7 +360,7 @@ the second it is (2**23 + 2**22's exponent and mantissa: Family.converted's inte
 
 def _decoded_codes(loaded: jax.Array, dtype) -> jax.Array:
     """Decode quantized `loaded` codes of `dtype` to fp32: int8 via magic-number bias (avoids sm_90
-    sub.bf16x2, dd-q8), FP8 via hardware cvt on sm_89+ or `bits.decoded` on sm_80/sm_86 (rows 8549, 10143)."""
+    sub.bf16x2), FP8 via hardware cvt on sm_89+ or `bits.decoded` on sm_80/sm_86 (rows 8549, 10143)."""
     if jnp.issubdtype(dtype, jnp.integer):
         biased = loaded.astype(jnp.int32) + jnp.int32(MAGIC_INT)
         return lax.bitcast_convert_type(biased, jnp.float32) - jnp.float32(MAGIC_FLOAT)
@@ -877,8 +877,7 @@ class Issuer[Accumulator](abc.ABC):
     def row_registers(self, rows: int, dtype) -> int:
         """The registers a consumer thread holds for a vector of `rows` entries of `dtype` in the
         accumulator's row layout (`row`), broadcast over its columns: its share as JAX lays the vector out
-        (`resources.vector_registers`; the fast attention backward's dQ consumer's seven fp32 row vectors,
-        4 registers each at 128 rows on wgmma, DQROWPROOF64)."""
+        (`resources.vector_registers`; the fast attention backward's dQ consumer's fp32 row vectors)."""
         return resources.vector_registers(self.row, rows, dtype)
 
     def narrowest_columns(self, dtype) -> int:
@@ -1222,8 +1221,7 @@ class Issuer[Accumulator](abc.ABC):
     def side_bytes(self, dtype) -> int:
         """The bytes a register holds a value of an epilogue's `[rows, columns]` side tile of `dtype` in, as
         `side_tile` loads it: its own width in Mosaic GPU's fragmented arrays (a bf16 tile two values a
-        register: an H100's gated blockwise chain, its gate a bf16 side, compiled at 168 registers, row
-        12689)."""
+        register: an H100's gated blockwise chain's bf16 gate, row 12689)."""
         return jnp.dtype(dtype).itemsize
 
     def bounded(self, rows: jax.Array) -> Self:

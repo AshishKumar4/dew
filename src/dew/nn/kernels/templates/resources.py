@@ -115,9 +115,9 @@ class Residents(ByLaunch):
     one spilling with its producer's ladder run out (its derivation's step, the recurrence's
     `Mosaic._fewer`): every other launch's as many as its registers and shared memory hold (`plan`). A program
     fewer gives every role of the launch a larger share, where the assembler may hold what it spilled at more,
-    which no model of a launch's live values states (Mamba-2's query/key walk at 8 heads of 32 and a state of
-    32, row 6718: its consumers spilled two table reads at three programs' 136 registers at every rung of its
-    producer's ladder, its values 91 registers live at their peak, and held them at two programs' 232)."""
+    which no model of a launch's live values states (Mamba-2's query/key walk, row 6718: its consumers spilled
+    two table reads at three programs at every rung of its producer's ladder, its live values well under
+    their share, and held them at two programs)."""
 
     def fewer(self, planned: Mapping[str, int]) -> "Residents | None":
         """These, with each of `planned`'s launches held to a program fewer than the programs it plans now;
@@ -133,8 +133,7 @@ THREADS = 128
 COPIED_REGISTERS = 32
 """The registers a thread holds for one copy of an output's rows out through registers (no TMA store before
 Hopper: `templates.swizzling.copied`), which bounds its rows (`copied_rows`): a whole 128 x 128 fp32
-tile's 128 beside the next tile's accumulator spilled on sm86 and sm89 at some shapes and held at others
-(DECIDE3)."""
+tile's 128 beside the next tile's accumulator spilled on sm86 and sm89 at some shapes and held at others."""
 
 
 def copied_rows(columns: int, dtype) -> int:
@@ -751,8 +750,8 @@ class RegisterModel:
         gives a consumer thread there, its raise (`raised_registers`) where the compile honors raises and
         the program moves them (`moves`), its program's entry share otherwise (`entry_registers`, every
         warpgroup's alike), and without a producer its consumers' share. A cap of the multiprocessor's share
-        less the producer's passed a kernel past its launch's raise (144 against 136, one consumer at three
-        programs). On its own GPU (`target`)."""
+        less the producer's passed a kernel past its launch's raise (one consumer at three programs). On its
+        own GPU (`target`)."""
         with generation.as_target(self.target):
             if not self.producer:
                 return entry_registers(self.consumers + joined_warpgroups(self.joined), programs)
@@ -772,13 +771,9 @@ def stated_producer(registers: int | None, warpgroups: int, consumers: int, prog
     its stated `registers` a thread (a program of `warpgroups` warpgroups, `programs` of it a multiprocessor):
     the most of setmaxnreg's steps below the program's entry share that leaves the consumers that many
     (`consumer_registers`), the rest of the pool the producer's; None where none above the least does, or the
-    registers are unstated. A launch spilling at the least takes it before its top: the 4B gated delta net's
-    training forward's output walk on an H100, stated at 176 of a two-warpgroup program held two to a
-    multiprocessor, spilled its tile index with its consumers at 232 and 216 and held from 208 down to 176
-    (jsf-out4bcaps), and its reverse walk on a B200, stated at 149, spilled 40 bytes with its producer at the
-    least and none from 80 up (jsf-revcaps). Not before the least: a statement short of what ptxas holds
-    spills at its share where the least holds (a B200's recurrence_solved and recurrence_output, an H100's
-    recurrence_scores_back, jsf-theme-cells)."""
+    registers are unstated. A launch spilling at the least takes it before its top: a consumer may spill at a
+    higher step where a lower one holds, and a producer at the least where a higher step holds. Not before
+    the least: a statement short of what ptxas holds spills at its share where the least holds."""
     if registers is None:
         return None
     steps = facts().raises()
