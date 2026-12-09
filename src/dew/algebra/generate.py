@@ -389,11 +389,6 @@ def _free(qualified: str, form,
                          "arguments and tangent activity, needs a name of its own")
 
 
-BLOCK = parity.FEWEST_SEEDS
-"""The seeds a gate draws and computes at once (`admits`): check 1's fewest, the block its looks draw in
-(`dew.parity`)."""
-
-
 def admits(function: Callable, operands: tuple[jax.ShapeDtypeStruct, ...], cases: Cases,
            label: str, *, truth: Callable | None = None) -> Callable[[Callable, Callable], bool]:
     """The gate a candidate is admitted by (`error.choose`'s `admits`): whether it is as exact as a
@@ -405,12 +400,10 @@ def admits(function: Callable, operands: tuple[jax.ShapeDtypeStruct, ...], cases
     from dew import algebra
     from dew.nn.kernels import options
 
-    truth = function if truth is None else truth
-    # What no candidate changes at a block of draws: their values and their truth's, computed once whatever
-    # reference a candidate is held against, and each reference's values, once for every candidate held
-    # against it (`error.choose` asks of each in turn); each computed a block of seeds at once (`BLOCK`),
-    # its forms batched over the block (`jax.vmap`) and read back once, each seed a slice of it on the host,
-    # where one dispatch a seed took most of the gate.
+    truth = options.owned_program(function if truth is None else truth)
+    # What no candidate changes at a draw: its values and its truth's, computed once whatever reference a
+    # candidate is held against, and each reference's value, once for every candidate held against it
+    # (`error.choose` asks of each in turn).
     fixed: dict[tuple[str, int], tuple] = {}
     referenced: dict[tuple[Callable, str, int], object] = {}
     # Each form compiled once, however many forms it is held against or held as the reference of: under
@@ -419,7 +412,7 @@ def admits(function: Callable, operands: tuple[jax.ShapeDtypeStruct, ...], cases
 
     def program(form: Callable) -> Callable:
         if (held := compiled.get(form)) is None:
-            held = compiled[form] = options.owned_program(jax.vmap(form))
+            held = compiled[form] = options.owned_program(form)
         return held
 
     def admitted(candidate: Callable, reference: Callable) -> bool:
@@ -427,24 +420,18 @@ def admits(function: Callable, operands: tuple[jax.ShapeDtypeStruct, ...], cases
 
         # Each form computed as it is: the pass off, as the gate holds it for a reference and the truth.
         def judged(family: str, drawn: Draw) -> Callable[[int], tuple]:
-            mine: dict[int, object] = {}
-
             def draw(seed: int):
-                block = seed - seed % BLOCK
-                if (found := fixed.get((family, block))) is None:
-                    seeds = range(block, block + BLOCK)
-                    values = tuple(map(jnp.stack, zip(*(drawn(each, operands) for each in seeds),
-                                                      strict=True)))
+                if (found := fixed.get((family, seed))) is None:
+                    values = drawn(seed, operands)
                     with algebra.passes(on=False), jax.enable_x64(new_val=True):
-                        true = jax.device_get(program(truth)(*map(_widened, values)))
-                    found = fixed[family, block] = (values, true)
+                        true = truth(*map(_widened, values))
+                    found = fixed[family, seed] = (values, true)
                 values, true = found
                 with algebra.passes(on=False):
-                    if (other := referenced.get((reference, family, block))) is None:
-                        other = referenced[reference, family, block] = jax.device_get(theirs(*values))
-                    if block not in mine:
-                        mine[block] = jax.device_get(ours(*values))
-                return jax.tree.map(lambda leaf: leaf[seed - block], (mine[block], other, true))
+                    if (other := referenced.get((reference, family, seed))) is None:
+                        other = referenced[reference, family, seed] = theirs(*values)
+                    mine = ours(*values)
+                return mine, other, true
             return draw
 
         # On each family apart, as the gate judges a rule's (`rules.Drawn.adversarial`): one family's
