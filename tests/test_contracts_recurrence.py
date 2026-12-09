@@ -443,20 +443,27 @@ def test_the_short_conv_holds_every_order(edge):
         direction = tuple(along * (scale if at != 1 else 1.0) for at, along in enumerate(drawn))
         return primals, direction, normal_draw(2679 + 4096 * seed, x.shape)[0]
 
-    def kernel(x, taps, bias):
-        # Off a GPU the kernels interpreted at an H100's facts (`generation.assumed`'s `interpreted`).
-        with (generation.assumed("sm90" if INTERPRETED else None, interpreted=INTERPRETED),
-              generation.chosen(short_conv="mosaic_gpu")):
-            return causal_conv1d(x, taps, activation=True, bias=bias)
+    assert_drawn_contract(_short_conv_kernel, draw, EDGES[edge], f"the short conv {edge}",
+                          truth_fn=_short_conv_plain, plain_fn=_short_conv_plain, without=INTERPRETED_REMAT,
+                          seeds=SIZED_SEEDS)
 
-    def plain(x, taps, bias):
-        width = taps.shape[1]
-        padded = jnp.pad(x, ((0, 0), (width - 1, 0), (0, 0)))
-        summed = sum(padded[:, tap:tap + x.shape[1]] * taps[:, tap] for tap in range(width)) + bias
-        return jax.nn.silu(summed)
 
-    assert_drawn_contract(kernel, draw, EDGES[edge], f"the short conv {edge}", truth_fn=plain,
-                          plain_fn=plain, without=INTERPRETED_REMAT, seeds=SIZED_SEEDS)
+def _short_conv_kernel(x, taps, bias):
+    """The short conv on its kernels, interpreted off a GPU at an H100's facts (`generation.assumed`'s
+    `interpreted`): a module function, so the order programs `contract_support` makes once a function
+    (`_mesh_program`) serve every edge."""
+    with (generation.assumed("sm90" if INTERPRETED else None, interpreted=INTERPRETED),
+          generation.chosen(short_conv="mosaic_gpu")):
+        return causal_conv1d(x, taps, activation=True, bias=bias)
+
+
+def _short_conv_plain(x, taps, bias):
+    """The causal depthwise conv as its definition sums it, with its bias and silu (`_short_conv_kernel`'s
+    plain arm and truth)."""
+    width = taps.shape[1]
+    padded = jnp.pad(x, ((0, 0), (width - 1, 0), (0, 0)))
+    summed = sum(padded[:, tap:tap + x.shape[1]] * taps[:, tap] for tap in range(width)) + bias
+    return jax.nn.silu(summed)
 
 
 @pytest.mark.parametrize("taken", list(ORDER_SETS))
@@ -544,19 +551,27 @@ def assert_wkv4_contract(edge: str, taking: tuple[str, ...] | None = None, seeds
         direction = (*drawn[:3], drawn[3] * scale, drawn[4])
         return primals, direction, normal_draw(1457 + 4096 * seed, (2, 12, 128))[0]
 
-    def joined(out, final):
-        return jnp.concatenate([out, final.astype(out.dtype)], axis=1)
+    assert_drawn_contract(_wkv4_kernel, draw, EDGES[edge], f"the wkv4 scan {edge}", truth_fn=_wkv4_plain,
+                          plain_fn=_wkv4_plain, taking=taking, without=INTERPRETED_REMAT, seeds=seeds)
 
-    def kernel(*operands):
-        with (generation.assumed("sm90" if INTERPRETED else None, interpreted=INTERPRETED),
-              generation.chosen(wkv4="mosaic_gpu")):
-            return joined(*rwkv4.wkv4(*operands))
 
-    def plain(*operands):
-        return joined(*rwkv4.recurrent_wkv4(*operands))
+def _wkv4_joined(out, final):
+    """The wkv4 scan's outputs and final carry as one array, the carry its last tokens."""
+    return jnp.concatenate([out, final.astype(out.dtype)], axis=1)
 
-    assert_drawn_contract(kernel, draw, EDGES[edge], f"the wkv4 scan {edge}", truth_fn=plain,
-                          plain_fn=plain, taking=taking, without=INTERPRETED_REMAT, seeds=seeds)
+
+def _wkv4_kernel(*operands):
+    """RWKV4's WKV on the template's channel walk, interpreted off a GPU at an H100's facts: a module
+    function, so the order programs `contract_support` makes once a function (`_mesh_program`) serve every
+    edge and order set."""
+    with (generation.assumed("sm90" if INTERPRETED else None, interpreted=INTERPRETED),
+          generation.chosen(wkv4="mosaic_gpu")):
+        return _wkv4_joined(*rwkv4.wkv4(*operands))
+
+
+def _wkv4_plain(*operands):
+    """fla's recurrence a token at a time (`_wkv4_kernel`'s plain arm and truth)."""
+    return _wkv4_joined(*rwkv4.recurrent_wkv4(*operands))
 
 
 def _gated(h, q, k, v, g, beta):
@@ -642,14 +657,33 @@ def test_the_derived_delta_rules_chunk_adjoint_holds_its_orders(edge):
     """`dew.algebra.scan`'s chunk adjoint (`backward`, its token update replayed per chunk) walked back over
     three chunks of the gated delta rule: the queries' gradient, and every order of it, forward mode among
     them, finite wherever float64 is a normal float32 and the token-by-token scan's gradient is."""
-    tokens, chunk, keys_, values = 24, 8, 4, 6
+    tokens, _, keys_, values = DERIVED_ADJOINT_GEOMETRY
     draws = jax.random.split(jax.random.key(3312), 6)
     scale = EDGES[edge]
     q, k, v = (jax.random.normal(d, (tokens, n)) * scale for d, n in zip(draws[:3], (keys_, keys_, values),
                                                                          strict=True))
     g = -jax.nn.softplus(jax.random.normal(draws[3], (tokens,)))
     beta = jax.nn.sigmoid(jax.random.normal(draws[4], (tokens,)))
-    d_out = jax.random.normal(draws[5], (tokens, values))
+    gradient, tokenwise = _derived_adjoint_arms()
+    primals = (q, k, v, g, beta)
+    direction = tuple(jax.random.normal(draws[5], x.shape) for x in primals)
+    cotangent = jax.random.normal(draws[0], (tokens, keys_))
+    assert_contract(gradient, primals, direction, cotangent, f"the derived delta-rule adjoint {edge}",
+                    truth_fn=tokenwise, plain_fn=tokenwise)
+
+
+DERIVED_ADJOINT_GEOMETRY = (24, 8, 4, 6)
+"""The derived chunk adjoint's contract cells' tokens, chunk, keys and values."""
+
+
+@functools.cache
+def _derived_adjoint_arms() -> tuple:
+    """`test_the_derived_delta_rules_chunk_adjoint_holds_its_orders`' arms, `(gradient, tokenwise)`: the
+    queries' gradient through the chunk adjoint and through the token scan, at one output cotangent, made once
+    a process, so the order programs `contract_support` makes once a function (`_mesh_program`) serve every
+    edge."""
+    tokens, chunk, keys_, values = DERIVED_ADJOINT_GEOMETRY
+    d_out = jax.random.normal(jax.random.split(jax.random.key(3312), 6)[5], (tokens, values))
     axes = {"q": ("time", "key"), "k": ("time", "key"), "v": ("time", "value"), "g": ("time",),
             "beta": ("time",)}
     forms = scan.derive_scan(scan.Scan(_gated, _read, axes, walked="time",
@@ -679,11 +713,7 @@ def test_the_derived_delta_rules_chunk_adjoint_holds_its_orders(edge):
             return jnp.sum(outputs * d_out)
         return jax.grad(loss)(q)
 
-    primals = (q, k, v, g, beta)
-    direction = tuple(jax.random.normal(draws[5], x.shape) for x in primals)
-    cotangent = jax.random.normal(draws[0], (tokens, keys_))
-    assert_contract(gradient, primals, direction, cotangent, f"the derived delta-rule adjoint {edge}",
-                    truth_fn=tokenwise, plain_fn=tokenwise)
+    return gradient, tokenwise
 
 
 TURNED_STARTS = np.zeros((1, 40), bool)
@@ -1083,22 +1113,33 @@ def test_the_chunked_op_holds_every_order(edge):
         (skip_direction,) = normal_draw(draw_stream(2680, seed, 4, fixture=2668), (2,))
         return ((query, key, value, g, beta, skip), (*direction[:5], skip_direction),
                 normal_draw(draw_stream(2680, seed, 5, fixture=2669), value.shape)[0])
-    hooks = recurrence.Hooks(decay="scalar", skip=True, scale=8 ** -0.5)
+    plain = _chunked_op_precedent if edge == "near the largest" else _chunked_op_recurrent
+    assert_drawn_contract(_chunked_op, draw, EDGES[edge], f"the chunked op {edge}",
+                          truth_fn=_chunked_op_recurrent, plain_fn=plain, seeds=SIZED_SEEDS)
 
-    def chunked(query, key, value, g, beta, skip):
-        operands = recurrence_chunk.Chunk(query, key, value, log_decay=g, beta=beta, skip=skip)
-        return recurrence_chunk.chunk(hooks, operands, chunk_size=4)[0]
 
-    def recurrent(query, key, value, g, beta, skip):
-        out, _ = plain_delta_rule(query, key, value, g, beta, jnp.zeros((1, 2, 8, 8), query.dtype),
-                                  8 ** -0.5)
-        return out + skip[:, None] * value
+CHUNKED_OP_HOOKS = recurrence.Hooks(decay="scalar", skip=True, scale=8 ** -0.5)
+"""The chunked op's contract cells' rule: the gated delta rule with a decay a head, its queries scaled, and
+the skip."""
 
-    def precedent(query, key, value, g, beta, skip):
-        return precedent_chunked(query, key, value, g[..., None], beta, chunk_size=4) + skip[:, None] * value
 
-    assert_drawn_contract(chunked, draw, EDGES[edge], f"the chunked op {edge}", truth_fn=recurrent,
-                          plain_fn=precedent if edge == "near the largest" else recurrent, seeds=SIZED_SEEDS)
+def _chunked_op(query, key, value, g, beta, skip):
+    """The chunked op (`recurrence_chunk.chunk`) of `CHUNKED_OP_HOOKS` from a zero memory: a module function,
+    so the order programs `contract_support` makes once a function (`_mesh_program`) serve every edge."""
+    operands = recurrence_chunk.Chunk(query, key, value, log_decay=g, beta=beta, skip=skip)
+    return recurrence_chunk.chunk(CHUNKED_OP_HOOKS, operands, chunk_size=4)[0]
+
+
+def _chunked_op_recurrent(query, key, value, g, beta, skip):
+    """The rule a token at a time with its skip (`plain_delta_rule`), `_chunked_op`'s truth."""
+    out, _ = plain_delta_rule(query, key, value, g, beta, jnp.zeros((1, 2, 8, 8), query.dtype), 8 ** -0.5)
+    return out + skip[:, None] * value
+
+
+def _chunked_op_precedent(query, key, value, g, beta, skip):
+    """fla's own chunked form with the skip (`precedent_chunked`), `_chunked_op`'s plain arm near float32's
+    largest."""
+    return precedent_chunked(query, key, value, g[..., None], beta, chunk_size=4) + skip[:, None] * value
 
 
 @pytest.mark.parametrize("edge", EDGES_BEYOND)
