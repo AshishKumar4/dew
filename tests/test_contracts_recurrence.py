@@ -753,26 +753,31 @@ def _derived_delta_arms(per_key: bool) -> tuple:
     return jax.jit(derived), jax.jit(tokenwise)
 
 
-@pytest.mark.shards(units=3, per_task=1)
+DERIVED_ADJOINT_UNITS = tuple((edge, taken) for edge in EDGES for taken in ORDER_SETS)
+"""The derived chunk adjoint's contract cells, an edge (`EDGES`) and an order set (`ORDER_SETS`, every order
+among them) each: the units of `test_the_derived_delta_rules_chunk_adjoint_holds_its_orders`."""
+
+
+@pytest.mark.shards(units=24, per_task=2)
 def test_the_derived_delta_rules_chunk_adjoint_holds_its_orders():
-    """`assert_derived_adjoint_contract` at each edge (`EDGES`), an edge a unit, one a map task
-    (`map_judge.sharded`): cold, its derivations stored none, its three edges in one task took past its
-    deadline. Run whole, every edge in turn."""
-    edges = list(EDGES)
-    assert len(edges) == 3, "the shards mark counts each edge"
+    """`assert_derived_adjoint_contract` at each edge and order set (`DERIVED_ADJOINT_UNITS`), two a map task
+    (`map_judge.sharded`): cold, an edge's every order compiled in one task, each program a second order of
+    its three chunks' walks, took past a task's deadline. Run whole, every unit in turn."""
+    assert len(DERIVED_ADJOINT_UNITS) == 24, "the shards mark counts each unit"
 
     def held(start: int, stop: int) -> int:
-        for edge in edges[start:stop]:
-            assert_derived_adjoint_contract(edge)
+        for edge, taken in DERIVED_ADJOINT_UNITS[start:stop]:
+            assert_derived_adjoint_contract(edge, taken)
         return stop - start
 
-    sharded("the derived delta rule's chunk adjoint", held, len(edges))
+    sharded("the derived delta rule's chunk adjoint", held, len(DERIVED_ADJOINT_UNITS))
 
 
-def assert_derived_adjoint_contract(edge: str) -> None:
+def assert_derived_adjoint_contract(edge: str, taken: str) -> None:
     """`dew.algebra.scan`'s chunk adjoint (`backward`, its token update replayed per chunk) walked back over
-    three chunks of the gated delta rule: the queries' gradient, and every order of it, forward mode among
-    them, finite wherever float64 is a normal float32 and the token-by-token scan's gradient is, at `edge`."""
+    three chunks of the gated delta rule: the queries' gradient, and each order of `taken`'s set of it,
+    forward mode among them, finite wherever float64 is a normal float32 and the token-by-token scan's
+    gradient is, at `edge`."""
     tokens, _, keys_, values = DERIVED_ADJOINT_GEOMETRY
     draws = jax.random.split(jax.random.key(3312), 6)
     scale = EDGES[edge]
@@ -785,7 +790,7 @@ def assert_derived_adjoint_contract(edge: str) -> None:
     direction = tuple(jax.random.normal(draws[5], x.shape) for x in primals)
     cotangent = jax.random.normal(draws[0], (tokens, keys_))
     assert_contract(gradient, primals, direction, cotangent, f"the derived delta-rule adjoint {edge}",
-                    truth_fn=tokenwise, plain_fn=tokenwise)
+                    truth_fn=tokenwise, plain_fn=tokenwise, taking=ORDER_SETS[taken])
 
 
 DERIVED_ADJOINT_GEOMETRY = (24, 8, 4, 6)
