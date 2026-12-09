@@ -43,11 +43,12 @@ def code_of(name: str) -> bytes:
 def code_digest(data: bytes, name: str) -> bytes:
     """The hash of Python text `data` (file `name`'s, at any commit) as code: its syntax tree, with no
     comment, no docstring and no line number, so a change of what the harness says of itself re-keys no row
-    (row 2730: a docstring edit to a SHARED module ran the suite cold); its bytes' where it does not parse."""
-    try:
-        tree = ast.parse(data, name)
-    except SyntaxError:
-        return hashlib.sha256(data).digest()
+    (row 2730: a docstring edit to a SHARED module ran the suite cold); its bytes' where it does not
+    compile."""
+    built = compiled(data, name)
+    if isinstance(built, str):
+        return hashlib.sha256(b"uncompiled\0" + data).digest()
+    tree = built[0]
     # Standalone strings also document constants and branches, not only definitions. A string
     # assigned, passed, or returned remains a real input. Keep a placeholder in required suites.
     for node in ast.walk(tree):
@@ -136,10 +137,10 @@ def digested(source: bytes, path: str) -> dict[str, bytes] | None:
     outermost function's body left out but its docstring, what compiling a body makes of the code around it
     (`shapes`): whether a function is a generator or a coroutine, and the cells a class body makes for its
     methods (super())."""
-    code = compiled(source, path)
-    if isinstance(code, str):
+    built = compiled(source, path)
+    if isinstance(built, str):
         return None
-    tree = ast.parse(source)
+    tree, code = built
     found: dict[str, list[str]] = collections.defaultdict(list)
 
     class Hollow(ast.NodeTransformer):
@@ -168,12 +169,14 @@ def digested(source: bytes, path: str) -> dict[str, bytes] | None:
     return {**digests, followed.TOP: hashlib.sha256(top.encode()).digest()}
 
 
-def compiled(source: bytes, path: str) -> types.CodeType | str:
-    """Module text `source` compiled, or why it does not compile, as Python says."""
+def compiled(source: bytes, path: str) -> tuple[ast.Module, types.CodeType] | str:
+    """Parse module text `source` once and compile its unmodified AST, or why it does not compile."""
     try:
-        return compile(source, path, "exec", dont_inherit=True)
-    except SyntaxError as error:
+        tree = ast.parse(source, path)
+        code = compile(tree, path, "exec", dont_inherit=True)
+    except (SyntaxError, ValueError) as error:
         return str(error)
+    return tree, code
 
 
 def shapes(module: types.CodeType) -> list[list]:

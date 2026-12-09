@@ -352,3 +352,81 @@ def test_planner_hashes_an_exact_green_once_and_strict_cpu_classes_isolate_reuse
     stored[stored_key] = json.dumps(corrupt).encode()
     assert not ci.reusable("3.12", [("tests/test_a.py", "")], common, {})
     assert ci.reused("3.12", "tests/test_a.py", "", common, kept=(held_cls, held_key)) is None
+
+
+def test_compile_invalid_standalone_string_before_future_import_invalidates_cached_row(
+        ci, tmp_path, monkeypatch, cache_worker):
+    """A module whose edit parses cleanly (`ast.parse`) yet fails compilation (`compile`, such as a
+    standalone string before `from __future__ import annotations`) must never strip away the offending
+    string to collide with the green module's `code_digest`."""
+    verdict = cached_checkout(ci, tmp_path, monkeypatch, cache_worker)
+    valid = (
+        '"""Module docstring."""\n'
+        "from __future__ import annotations\n\n"
+        "def test_future():\n"
+        "    assert True\n"
+    )
+    written(tmp_path, {"test_future_key.py": valid})
+    file = "tests/test_future_key.py"
+    ci.task("3.12", [file], "", verdict, 120)
+    common = ci.shared("3.12")
+    assert ci.reused("3.12", file, "", common) is not None
+
+    broken = (
+        '"""Module docstring."""\n'
+        '"extra standalone string before future"\n'
+        "from __future__ import annotations\n\n"
+        "def test_future():\n"
+        "    assert True\n"
+    )
+    (tmp_path / file).write_text(broken)
+    assert ci.digests.code_digest(valid.encode(), file) != ci.digests.code_digest(broken.encode(), file)
+    assert ci.reused("3.12", file, "", common) is None
+    assert ci.task("3.12", [file], "", verdict, 120) != 0
+    row, = json.loads(verdict.read_text())["rows"]
+    assert row["exitCode"] != 0 and not row.get("cached")
+
+
+def test_site_classes_keeps_eager_cell_draw_cpu_classes_while_site_costs_excludes_them(
+        ci, tmp_path, monkeypatch):
+    """Eager cell-only map tasks write `.seconds.json` with a `cell` key; whole-site cost estimation
+    (`site_costs`) continues to exclude cell-only records, while CPU-class provenance (`site_classes`)
+    includes every cell-only host class and rejects partial provenance when a cell-only record lacks
+    `host`."""
+    file = "tests/test_site_prov.py"
+    (tmp_path / "tests").mkdir(parents=True, exist_ok=True)
+    written(tmp_path, {
+        "test_site_prov.py": (
+            "import pytest\n\n"
+            "@pytest.mark.check1_shards(seeds=16, per_task=8)\n"
+            "def test_site():\n"
+            "    assert True\n"
+        )
+    })
+    monkeypatch.chdir(tmp_path)
+    inputs = tmp_path / "inputs"
+    (inputs / "map-0").mkdir(parents=True)
+    (inputs / "map-cell").mkdir(parents=True)
+    site_id = f"3.12::{file}::test_site::kernel"
+    (inputs / "map-0" / "kernel.0-8.seconds.json").write_text(json.dumps({
+        "site": site_id, "task_start": 0, "task_stop": 8, "before": 2.0, "draws": 4.0,
+        "host": "GenuineIntel-6-143",
+    }))
+    cell_record = inputs / "map-cell" / "kernel.big.0-8.seconds.json"
+    cell_record.write_text(json.dumps({
+        "site": site_id, "cell": "big", "task_start": 0, "task_stop": 8, "before": 5.0, "draws": 80.0,
+        "host": "AuthenticAMD-25-17",
+    }))
+    monkeypatch.setenv("ARMADA_INPUTS", str(inputs))
+
+    task_row = ci.run_keys.site_task("3.12", file, "test_site")
+    costs = ci.planning.site_costs("3.12", file, "test_site")
+    assert costs[ci.costs.costed(task_row, "unit")] == 0.5
+    assert costs[ci.costs.costed(task_row, "setup")] == 2.0
+    assert all("AuthenticAMD-25-17" not in key for key in costs)
+    assert ci.planning.site_classes("3.12", file, "test_site") == ["AuthenticAMD-25-17", "GenuineIntel-6-143"]
+
+    cell_record.write_text(json.dumps({
+        "site": site_id, "cell": "big", "task_start": 0, "task_stop": 8, "before": 5.0, "draws": 80.0,
+    }))
+    assert ci.planning.site_classes("3.12", file, "test_site") == []

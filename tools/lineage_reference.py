@@ -36,6 +36,8 @@ recorded with the warning its load logs.
 
 import argparse
 import ast
+import atexit
+import base64
 import hashlib
 import importlib
 import inspect
@@ -45,6 +47,7 @@ import re
 import subprocess
 import sys
 import tempfile
+from importlib import util as importlib_util
 from pathlib import Path
 
 COHORTS = "transformers"
@@ -193,6 +196,134 @@ def verify(repo: str, entry: dict) -> dict:
     return {**evidence, "digest": hashlib.sha256(json.dumps(evidence, sort_keys=True).encode()).hexdigest()}
 
 
+_PYCACHE_DIR: tempfile.TemporaryDirectory[str] | None = None
+
+
+def _isolate_pycache() -> str:
+    """Redirect CPython's bytecode cache to a fresh empty directory so pre-existing `__pycache__/*.pyc`
+    files beside verified `.py` sources are never executed in this process or child `--verify` runs."""
+    global _PYCACHE_DIR
+    if _PYCACHE_DIR is None:
+        _PYCACHE_DIR = tempfile.TemporaryDirectory(prefix="dew-lineage-pycache-")
+        atexit.register(_PYCACHE_DIR.cleanup)
+    sys.dont_write_bytecode = True
+    sys.pycache_prefix = _PYCACHE_DIR.name
+    os.environ["PYTHONPYCACHEPREFIX"] = _PYCACHE_DIR.name
+    return _PYCACHE_DIR.name
+
+
+def _verify_record_files(matched, resolved: Path, pkg_root: Path) -> None:
+    """Confirm every `.py` under `pkg_root` is non-symlinked, listed once in `matched`'s PEP 376
+    `RECORD`, and matches its recorded size and cryptographic digest."""
+    files = matched.files
+    if not files:
+        raise SystemExit(f"installed transformers ({resolved}) has no RECORD file manifest")
+    recorded: dict[Path, object] = {}
+    for item in files:
+        target = Path(str(item.locate())).resolve()
+        if target != resolved and pkg_root not in target.parents:
+            continue
+        if target in recorded:
+            raise SystemExit(f"installed transformers RECORD lists {target} more than once")
+        recorded[target] = item
+    if resolved not in recorded:
+        raise SystemExit(f"installed transformers RECORD does not list {resolved}")
+    on_disk: set[Path] = set()
+    for path in pkg_root.rglob("*.py"):
+        if path.is_symlink():
+            raise SystemExit(f"installed transformers contains symlinked source file {path}")
+        if path.is_file():
+            on_disk.add(path.resolve())
+    recorded_py = {path for path in recorded if path.suffix == ".py"}
+    if on_disk != recorded_py:
+        raise SystemExit(
+            f"installed transformers Python files under {pkg_root} do not match RECORD "
+            f"(missing={len(recorded_py - on_disk)}, extra={len(on_disk - recorded_py)})"
+        )
+    for target in sorted(recorded_py):
+        item = recorded[target]
+        file_hash = getattr(item, "hash", None)
+        size = getattr(item, "size", None)
+        if file_hash is None or file_hash.mode not in ("sha256", "sha384", "sha512") or size is None:
+            raise SystemExit(f"installed transformers RECORD entry for {target} lacks hash or size")
+        raw = target.read_bytes()
+        digest = base64.urlsafe_b64encode(hashlib.new(file_hash.mode, raw).digest()).rstrip(b"=").decode()
+        if len(raw) != size or digest != file_hash.value:
+            raise SystemExit(f"installed transformers file {target} does not match its RECORD digest")
+
+
+def verified_transformers(expected: str) -> str:
+    """Verify the target `transformers` package BEFORE importing it against its installed distribution's
+    PEP 376 `RECORD` manifest and PEP 610 VCS `direct_url.json`, then isolate CPython's bytecode cache so
+    subsequent imports execute only verified on-disk source. Returns the verified 40-char git commit id or
+    exits on pre-imported, missing, incomplete, ambiguous, tampered, or mismatched metadata."""
+    import importlib.metadata
+
+    if _PYCACHE_DIR is None and any(
+        name == "transformers" or name.startswith("transformers.") for name in sys.modules
+    ):
+        raise SystemExit("transformers was imported before source verification and bytecode-cache isolation")
+    spec = importlib_util.find_spec("transformers")
+    if (spec is None or not spec.origin or not spec.origin.endswith(".py")
+            or spec.submodule_search_locations is None):
+        raise SystemExit("transformers has no verifiable source package; cannot verify installed revision")
+    origin = Path(spec.origin)
+    if origin.is_symlink():
+        raise SystemExit(f"installed transformers origin is a symlink: {origin}")
+    resolved = origin.resolve()
+    pkg_root = resolved.parent
+    pkg_paths = [Path(p).resolve() for p in spec.submodule_search_locations]
+    if pkg_paths != [pkg_root]:
+        raise SystemExit(f"transformers.__path__ {pkg_paths!r} does not match {pkg_root}")
+    install_root = pkg_root.parent
+
+    search_paths = list(dict.fromkeys(str(Path(entry or ".").resolve()) for entry in sys.path))
+    candidates: list[importlib.metadata.Distribution] = []
+    for dist in importlib.metadata.distributions(path=search_paths):
+        meta = dist.metadata
+        name = (meta.get("Name") if meta is not None else None) or ""
+        if name.lower().replace("_", "-") != "transformers":
+            continue
+        dist_root = Path(str(dist.locate_file(""))).resolve()
+        files = dist.files
+        claims_pkg = dist_root == install_root or (
+            files is not None and any(Path(str(item.locate())).resolve() == resolved for item in files)
+        )
+        if claims_pkg:
+            candidates.append(dist)
+    if len(candidates) != 1:
+        raise SystemExit(
+            f"imported transformers at {resolved} matched {len(candidates)} distributions "
+            "(expected exactly 1)"
+        )
+    matched = candidates[0]
+    _verify_record_files(matched, resolved, pkg_root)
+    direct = matched.read_text("direct_url.json")
+    if direct is None:
+        raise SystemExit(
+            f"installed transformers ({resolved}) has no VCS direct_url.json; "
+            f"install from git commit {expected}"
+        )
+    try:
+        info = json.loads(direct)
+    except ValueError as exc:
+        raise SystemExit(f"installed transformers direct_url.json is unreadable: {exc}") from exc
+    vcs = info.get("vcs_info") if isinstance(info, dict) else None
+    vcs_kind = vcs.get("vcs") if isinstance(vcs, dict) else None
+    commit = vcs.get("commit_id") if isinstance(vcs, dict) else None
+    if vcs_kind != "git" or not isinstance(commit, str) or not re.fullmatch(r"[0-9a-f]{40}", commit):
+        raise SystemExit(
+            f"installed transformers direct_url.json names no 40-char git commit_id: {info!r}"
+        )
+    wanted = expected.strip().lower()
+    if not re.fullmatch(r"[0-9a-f]{7,40}", wanted) or not commit.startswith(wanted):
+        raise SystemExit(
+            f"--transformers requested {expected!r}, but imported transformers ({resolved}) is at {commit}"
+        )
+    _isolate_pycache()
+    return commit
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__,
                                      formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -201,6 +332,7 @@ def main() -> None:
     parser.add_argument("--write", action="store_true", help="record each verified release in lineage.json")
     parser.add_argument("--verify", help=argparse.SUPPRESS)
     arguments = parser.parse_args()
+    transformers_commit = verified_transformers(arguments.transformers)
     if arguments.verify is not None:
         print(json.dumps(verify(arguments.repos[0], json.loads(arguments.verify))))
         return
@@ -214,7 +346,7 @@ def main() -> None:
         found = candidates(repo, config)
         for entry in found:
             # The release at one commit, its configs, which a load admits exactly (`_lineage.exact`).
-            entry = {**entry, "transformers": arguments.transformers, "structure": _lineage.structure(config),
+            entry = {**entry, "transformers": transformers_commit, "structure": _lineage.structure(config),
                      "text_structure": _lineage.structure(text) if isinstance(text, dict) else None,
                      "configs": sorted({_lineage.exact(config),
                                         *([_lineage.exact(text)] if isinstance(text, dict) else [])}),
@@ -222,10 +354,12 @@ def main() -> None:
             with tempfile.NamedTemporaryFile("w", suffix=".json", delete=False) as provisional:
                 # Every config of its types while it is verified: the probe's shrunken ones among them.
                 json.dump({"releases": [{**entry, "configs": [_lineage.ANY]}]}, provisional)
-            run = subprocess.run([sys.executable, __file__, repo, "--transformers", arguments.transformers,
-                                  "--verify", json.dumps(entry)],
-                                 env={**os.environ, _lineage.FILE: provisional.name}, capture_output=True,
-                                 text=True, check=False)
+            pycache = _isolate_pycache()
+            run = subprocess.run([sys.executable, "-B", __file__, repo, "--transformers",
+                                  transformers_commit, "--verify", json.dumps(entry)],
+                                 env={**os.environ, _lineage.FILE: provisional.name,
+                                      "PYTHONPYCACHEPREFIX": pycache},
+                                 capture_output=True, text=True, check=False)
             if run.returncode:
                 # Its traceback's last lines, each cut short: a refusal naming hundreds of tensors keeps its
                 # head; a process killed (a signal, its return code negative) states nothing more.
