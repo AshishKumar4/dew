@@ -629,12 +629,13 @@ def _normal(high, low, exponent):
     return moved.significand, power2(low, -moved.exponent, reach=_REACH), exponent + moved.exponent
 
 
-def _quotient(numerator, denominator):
+def _quotient(numerator, denominator, *, normal: bool = False):
     """A double float's quotient by another's (`_summed`'s): the high parts' correctly rounded quotient and
     its exact residual (`two_product`) giving the low part, `(high, low, exponent)`; zero over a zero
-    denominator (a row of no mass)."""
+    denominator (a row of no mass). The denominator taken as it is where `normal` (a power past the first,
+    `_raised`'s: its normal form itself)."""
     n_high, n_low, n_exponent = _normal(*numerator)
-    d_high, d_low, d_exponent = _normal(*denominator)
+    d_high, d_low, d_exponent = denominator if normal else _normal(*denominator)
     none = d_high == 0
     divisor = jnp.where(none, 1.0, d_high).astype(n_high.dtype)
     quotient = (correctly_rounded_divide(n_high, divisor) if n_high.dtype == jnp.float32
@@ -645,12 +646,13 @@ def _quotient(numerator, denominator):
             jnp.where(none, 0, n_exponent - d_exponent))
 
 
-def _times(a, b):
+def _times(a, b, *, normal: bool = False):
     """Two double floats at powers of two multiplied (`_products_summed`), `(high, low, exponent)`: their
     normal forms' high parts' product exact (`two_product`), the low parts' products carried beside it, the
     exponents summed, renormalized into [1, 2): within `2 u^2` of the real product, landing none, so a product
-    of sums past the format, or beneath it, keeps its value; zero where either is."""
-    a_high, a_low, a_exponent = _normal(*a)
+    of sums past the format, or beneath it, keeps its value; zero where either is. `a` taken as it is where
+    `normal` (a product of these, its high part in [1, 2) or zero already: its normal form itself)."""
+    a_high, a_low, a_exponent = a if normal else _normal(*a)
     b_high, b_low, b_exponent = _normal(*b)
     product, residual = two_product(a_high, b_high)
     high, low = two_sum(product, residual + a_high * b_low + a_low * b_high)

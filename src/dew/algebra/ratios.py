@@ -156,6 +156,8 @@ def _ratio_sums(operands, form: Ratio):
 
 
 def _product_of(coefficient, sums, values, dtype):
+    """`coefficient` times `sums`' values (`values[each]`) in turn (`_times`), each product after the first
+    taken as the normal form it is."""
     fraction, power = math.frexp(coefficient)
     if sums and abs(fraction) == 0.5:
         hi, lo, exponent = values[sums[0]]
@@ -163,10 +165,12 @@ def _product_of(coefficient, sums, values, dtype):
         if fraction < 0:
             hi, lo = -hi, -lo
         product = hi, lo, exponent if power == 1 else exponent + (power - 1)
+        normal = False
     else:
         product = (jnp.asarray(2 * fraction, dtype), jnp.zeros((), dtype), jnp.asarray(power - 1, jnp.int32))
+        normal = True
     for each in sums:
-        product = _times(product, values[each])
+        product, normal = _times(product, values[each], normal=normal), True
     return product
 
 
@@ -298,7 +302,10 @@ def _band_products(products, values, expanded, dtype):
             masks, factors = zip(*group, strict=True)
             operands = [tuple(stacked(arrays) for arrays in zip(*factor, strict=True))
                         for factor in zip(*factors, strict=True)]
-            hi, lo, exponent = functools.reduce(_times, operands)
+            hi, lo, exponent = operands[0]
+            for at, each in enumerate(operands[1:]):
+                # Each product after the first the normal form it is (`_times`).
+                hi, lo, exponent = _times((hi, lo, exponent), each, normal=at > 0)
             live = stacked(masks) & (hi != 0)
             found.append((jnp.where(live, hi, 0), jnp.where(live, lo, 0),
                           jnp.where(live, exponent, windows._NONE)))
@@ -379,7 +386,7 @@ def _ratio_sum(operands, form: Ratio):
             denominator = _raised(denominator, form.power)
         if not form.reduced:
             denominator = tuple(jnp.expand_dims(part, form.axis) for part in denominator)
-        summed = _quotient(numerator, denominator)
+        summed = _quotient(numerator, denominator, normal=form.power != 1)
     if not form.across:
         return summed
     # The axes as the quotients lie, a reduced form's without its states' axis.
