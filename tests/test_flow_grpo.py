@@ -305,8 +305,8 @@ def test_a_clip_reward_scores_each_sample_against_its_prompts_caption():
 def test_a_preview_of_every_row_draws_through_its_evaluations_sampler():
     """A preview that takes every row of its batch (`VALIDATION_SAMPLES`), its captions' tokens placed across
     four devices, draws them through the sampler its evaluation compiled: a slice of all the rows placed them
-    anew, and the sampler compiled a second time. Each compile JAX states as it makes it or reads it from its
-    cache."""
+    anew, and the sampler compiled a second time. Each program is counted as JAX states its lowering, whether
+    its compile is then made or read from the cache."""
     import logging
 
     from jax.sharding import Mesh
@@ -346,8 +346,8 @@ def test_a_preview_of_every_row_draws_through_its_evaluations_sampler():
     finally:
         for logger in loggers:
             logger.removeHandler(handler)
-    compiled = [message for message in stated if "_sample_impl" in message
-                and ("XLA compilation of" in message or "compilation cache hit" in message)]
+    # One lowering a program JAX makes, whether its compile is then made or read from the cache.
+    compiled = [message for message in stated if "MLIR module conversion jit(_sample_impl)" in message]
     assert len(compiled) == 1, [message for message in stated if "_sample_impl" in message]
 
 
