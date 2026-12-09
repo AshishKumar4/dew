@@ -191,3 +191,54 @@ def test_a_nan_key_reads_nan_through_a_decay_that_underflows(update_fn, operands
         forms = scan.derive_scan(declared, saturation=SATURATION)
         outputs = forms.mapped(forms.prepare(values), forms.init({}))
     assert np.isnan(np.asarray(outputs[2])).all()
+
+
+def test_a_scaled_reads_forward_over_reverse_scales_its_direction_before_its_products():
+    """A scaled read of a state (`contraction.scaled_contract`, `i,ij->j`, its scale 2^-80) differentiated
+    forward over reverse: the reader's gradient along the state's direction (2^80, a cotangent of 2^80) is
+    the scale times both, 2^80, finite, its products never formed before the scale meets them (2^160 past
+    float32's largest): every order above the first the meaning's, the scale and operands unlanded factors
+    of one product."""
+    from dew.algebra import contraction
+
+    read = contraction.scaled_contract("i,ij->j", np.float32(2.0 ** -80), np.dtype(np.float32))
+    reader, state = jnp.ones(1, jnp.float32), jnp.ones((1, 1), jnp.float32)
+    cotangent, direction = jnp.full(1, 2.0 ** 80, jnp.float32), jnp.full((1, 1), 2.0 ** 80, jnp.float32)
+
+    def readers_gradient(state):
+        return jax.vjp(lambda reader: read(reader, state), reader)[1](cotangent)[0]
+
+    _, tangent = jax.jvp(readers_gradient, (state,), (direction,))
+    np.testing.assert_array_equal(np.asarray(tangent), np.full(1, 2.0 ** 80, np.float32))
+
+
+def test_a_scaled_reads_second_order_keeps_a_reduced_states_placement():
+    """A scaled read (`contraction.scaled_contract`, `i,ij->j`) of a state an Explicit mesh holds reduced
+    over its axis, the reader replicated, differentiated in the reader and then in the state: its second
+    order (the meaning's, its scale and operands one product's unlanded factors) traces to the type the read
+    as written does, its einsum's: the product holds no reduced axis, as a dot_general holds none
+    (`ratios._ratio_abstract`, where an unpacked spec was refused by the pin and a kept one disagreed)."""
+    from jax.sharding import AbstractMesh, AxisType, NamedSharding, PartitionSpec
+
+    from dew.algebra import contraction
+
+    scale = np.float32(2.0 ** -80)
+    read = contraction.scaled_contract("i,ij->j", scale, np.dtype(np.float32))
+
+    def written(reader, state):
+        return jnp.einsum("i,ij->j", scale * reader, state)
+
+    def second(function):
+        def taken(reader, state, along_reader, along_state):
+            def in_reader(state):
+                return jax.jvp(lambda moving: function(moving, state), (reader,), (along_reader,))[1]
+            return jax.jvp(in_reader, (state,), (along_state,))[1]
+        return taken
+
+    mesh = AbstractMesh((2,), ("x",), axis_types=(AxisType.Explicit,))
+    with jax.sharding.use_abstract_mesh(mesh):
+        reader = jax.ShapeDtypeStruct((4,), jnp.float32, sharding=NamedSharding(mesh, PartitionSpec()))
+        state = jax.ShapeDtypeStruct((4, 8), jnp.float32,
+                                     sharding=NamedSharding(mesh, PartitionSpec(reduced={"x"})))
+        assert (jax.eval_shape(second(read), reader, state, reader, state)
+                == jax.eval_shape(second(written), reader, state, reader, state))

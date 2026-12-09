@@ -669,8 +669,11 @@ def _binade(summed, axis: int) -> jax.Array:
 def _without_axis(operand, axis: int):
     """`operand`'s type without its states' `axis` (its shape and its sharding's spec), its dtype, weak type,
     memory and manual axes (`shard_map`'s varying ones) its own: a merged result's (a spec kept whole
-    beside a shape without the axis is refused under an explicit mesh)."""
-    spec = (*operand.sharding.spec, *(None,) * (operand.ndim - len(operand.sharding.spec)))
-    kept = PartitionSpec(*spec[:axis], *spec[axis + 1:])
+    beside a shape without the axis is refused under an explicit mesh), its reduced and unreduced mesh axes
+    kept (a spec's partitions read, never its whole unpacked)."""
+    given = operand.sharding.spec
+    spec = (*given.partitions, *(None,) * (operand.ndim - len(given.partitions)))
+    kept = PartitionSpec(*spec[:axis], *spec[axis + 1:], reduced=given.reduced, unreduced=given.unreduced,
+                         unreduced_kind=given.unreduced_kind)
     return operand.update(shape=tuple(size for place, size in enumerate(operand.shape) if place != axis),
                           sharding=operand.sharding.update(spec=kept))
