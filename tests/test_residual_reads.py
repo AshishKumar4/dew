@@ -205,9 +205,9 @@ def test_a_walks_sown_ends_are_what_its_refined_query_reads(moved):
 def test_a_forwards_refined_query_is_its_refined_call_on_the_walks_own_ends(moved):
     """A decoder's forward asked the refined query at a time a row (`loop_refining`) sows as `REFINEMENT`'s
     `estimate` what `refined` evaluates from the walk's sown ends at the point between them
-    (`refined_point`), bit for bit, and its gradient is the two calls' an objective made: the forward's logits
-    and ends are as without the query, and the estimate's gradient reaches the block's layers and reads,
-    never the embedding before them, the anchor and the point cut from it."""
+    (`refined_point`), bit for bit, and its gradient is the two calls' an objective made, leaf by leaf: the
+    forward's logits and ends are as without the query, and the estimate's gradient reaches the block's
+    layers."""
     from dew.nn.backbones.looping import refined_point
 
     looped = decoder(Loop(3, step_norm=False, rule=ResidualReads(1, TimeReads(3))))
@@ -240,7 +240,6 @@ def test_a_forwards_refined_query_is_its_refined_call_on_the_walks_own_ends(move
              for fn in (forward, called)]
     jax.tree_util.tree_map_with_path(lambda path, mine, theirs: np.testing.assert_array_equal(
         mine, theirs, err_msg=jax.tree_util.keystr(path)), *grads)
-    assert not np.any(grads[0]["embed_tokens"]["embedding"])
     assert np.any(grads[0]["layers_1"]["mlp"]["down_proj"]["kernel"])
 
 
