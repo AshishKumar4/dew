@@ -455,6 +455,16 @@ def test_every_process_names_its_run_by_the_first_processs_clock(two_processes):
 
 
 @pytest.mark.distributed
+def test_a_sampling_grid_laid_across_processes_is_checked_whole_on_every_process(two_processes):
+    """A sampler's grid laid across every device of the pool, each process holding a part, is read whole by
+    each process's check of its endpoints (`dew.sampling.solvers.common.read_whole`): every process refuses
+    the sigma 0 its target reaches on the last process's part, where a read of its own part alone would miss
+    it on the first and a read of the whole on one process alone fails."""
+    for report in two_processes:
+        assert report["grid_refusal"] == "sigma=0 target has no finite update: the grid ends at sigma 0"
+
+
+@pytest.mark.distributed
 def test_four_processes_build_the_same_mesh_as_two(tmp_path):
     """Two devices per process, four processes, one mesh over all eight."""
     reports = run_pool("topology", tmp_path, 4, fsdp_size=2, start=zoned)

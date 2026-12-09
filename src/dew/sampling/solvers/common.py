@@ -11,6 +11,7 @@ import jax.numpy as jnp
 import numpy as np
 from flax import struct
 from jax import lax
+from jax.experimental import multihost_utils
 from typing_extensions import TypeVar
 
 from dew.diffusion.process import Process
@@ -107,11 +108,20 @@ def _check_endpoint_domain(process: Process, times: jax.Array, *,
     with on_host():
         # The rates as the device computes them, read on the host: compared with jax.numpy, each comparison
         # compiled a program of its own.
-        alpha, sigma = (np.asarray(rate) for rate in process.sampler_schedule.rates(times))
+        alpha, sigma = (read_whole(rate) for rate in process.sampler_schedule.rates(times))
         if source and (alpha[:-1] == 0).any():
             raise ValueError("alpha=0 source has no finite update: " + reason)
         if target and (sigma[1:] == 0).any():
             raise ValueError("sigma=0 target has no finite update: " + reason)
+
+
+def read_whole(array: jax.Array | np.ndarray) -> np.ndarray:
+    """`array`, a concrete grid or what a schedule computes from it, whole on the host: read where this
+    process holds it (whole on its devices, or a replica of it), gathered from the processes that each hold a
+    part where it is laid across them (`process_allgather`), as every process walks alike."""
+    if isinstance(array, jax.Array) and not (array.is_fully_addressable or array.is_fully_replicated):
+        return np.asarray(multihost_utils.process_allgather(array, tiled=True))
+    return np.asarray(array)
 
 
 def _grid_levels(process: Process, times: jax.Array) -> tuple[np.ndarray, np.ndarray]:
@@ -119,7 +129,7 @@ def _grid_levels(process: Process, times: jax.Array) -> tuple[np.ndarray, np.nda
     reads them in float32."""
     with on_host():
         alpha, sigma = process.sampler_schedule.rates(jnp.asarray(times))
-        return np.asarray(alpha), np.asarray(sigma)
+        return read_whole(alpha), read_whole(sigma)
 
 
 def _solved_levels(process: Process, times: jax.Array) -> tuple[np.ndarray, np.ndarray, np.ndarray]:

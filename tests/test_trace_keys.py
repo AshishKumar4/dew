@@ -343,10 +343,6 @@ def test_a_refit_by_an_optimizer_given_built_reads_its_step_and_keeps_none_of_it
 
     import optax
 
-    from dew.data.dataset import Loader
-    from dew.telemetry.compiles import Compiles
-    from dew.training import Trainer, _candidates
-
     class Owned:
         """What the transformation's `init` owns, which no trace names."""
 
@@ -359,31 +355,76 @@ def test_a_refit_by_an_optimizer_given_built_reads_its_step_and_keeps_none_of_it
         return jax.tree.map(lambda update: -1e-2 * update, updates), state
 
     optimizer = optax.GradientTransformation(init, update)
-    rows = {"text": np.random.default_rng(0).integers(0, 8, size=(8, 17)).astype(np.int32)}
-    traced, states = [], []
-    for _ in range(2):
-        trainer = Trainer(LMObjective(tiny(max_seq_len=16), 16), optimizer, key=jax.random.key(0))
-        data = Loader(train=lambda partition: iter([rows] * 4), val=None, records=None, batch=8)
-        with Compiles("step") as compiles:
-            states.append(trainer.fit(data, steps=1))
-        traced.append(sum(program.kind == "traced" for program in compiles.programs))
-        # Every step it kept let go of its lowering, as a search lets go of its losing rungs'.
-        _candidates.forget_unplanned(
-            [kept.candidate.lowered for kept in list(_candidates._CANDIDATES.values())], None)
-    assert traced[0] > 0 and traced[1] == 0, traced
-    jax.tree.map(np.testing.assert_array_equal, states[1].variables, states[0].variables)
+    (first, traced_first), (refit, traced_refit) = _stepped(optimizer), _stepped(optimizer)
+    assert traced_first > 0 and traced_refit == 0, (traced_first, traced_refit)
+    jax.tree.map(np.testing.assert_array_equal, refit.variables, first.variables)
     gone = weakref.ref(owned)
-    del trainer, optimizer, init, owned, states, data
+    del optimizer, init, owned, first, refit
     gc.collect()
     assert gone() is None
+
+
+@pytest.mark.mesh(devices=4)
+def test_two_transformations_of_an_optax_subclass_alike_but_for_a_setting_of_their_own_step_apart():
+    """Two transformations of a subclass of Optax's, over the same `init` and `update` but each holding a
+    rate of its own that its `update` reads: the second's fit steps by its own rate, as one of Optax's own
+    type over its rate's functions does, never by the first's kept step (`Held`: a key holds by its two
+    functions a transformation of Optax's own types alone, which they state whole)."""
+    import optax
+
+    def init(params):
+        return optax.EmptyState()
+
+    def unscaled(updates, state, params=None):
+        return updates, state
+
+    def scaled(rate: float):
+        def update(updates, state, params=None):
+            return jax.tree.map(lambda update: -rate * update, updates), state
+        return update
+
+    class Rated(optax.GradientTransformation):
+        """A transformation holding a rate beside its fields, which its `update` reads."""
+
+        rate: float
+
+        @property
+        def update(self):
+            return scaled(self.rate)
+
+    slow, fast = Rated(init, unscaled), Rated(init, unscaled)
+    slow.rate, fast.rate = 1e-2, 1e-1
+    _stepped(slow)
+    stepped, _ = _stepped(fast)
+    expected, _ = _stepped(optax.GradientTransformation(init, scaled(1e-1)))
+    jax.tree.map(np.testing.assert_array_equal, stepped.variables, expected.variables)
+
+
+def _stepped(optimizer):
+    """The state a tiny decoder's trainer given `optimizer` built steps to in one step, and how many of its
+    steps its fit traced; every step kept then lets go of its lowering, as a search lets go of its losing
+    rungs'."""
+    from dew.data.dataset import Loader
+    from dew.telemetry.compiles import Compiles
+    from dew.training import Trainer, _candidates
+
+    rows = {"text": np.random.default_rng(0).integers(0, 8, size=(8, 17)).astype(np.int32)}
+    trainer = Trainer(LMObjective(tiny(max_seq_len=16), 16), optimizer, key=jax.random.key(0))
+    data = Loader(train=lambda partition: iter([rows] * 4), val=None, records=None, batch=8)
+    with Compiles("step") as compiles:
+        state = trainer.fit(data, steps=1)
+    _candidates.forget_unplanned([kept.candidate.lowered for kept in list(_candidates._CANDIDATES.values())],
+                                 None)
+    return state, sum(program.kind == "traced" for program in compiles.programs)
 
 
 @pytest.mark.mesh(devices=4)
 def test_a_fresh_state_drawn_for_an_optimizer_it_holds_keeps_none_of_it():
     """A trainer's fresh state, drawn once for its step key (`drawn_once`), whose key holds an Optax
     transformation given built (a tuple), is kept in the trainer's own draws (`OwnedDraws`, row 16003):
-    once the trainer goes, nothing the transformation's functions own outlives it, where a draw kept for
-    every trainer of its key held them while kept."""
+    once the trainer goes, nothing the transformation's functions own outlives it, neither an object no
+    trace names nor the device array its `init` starts its state from, which the draw's trace captures,
+    where a draw kept for every trainer of its key held them while kept."""
     import gc
     import weakref
 
@@ -395,13 +436,14 @@ def test_a_fresh_state_drawn_for_an_optimizer_it_holds_keeps_none_of_it():
         """What the transformation's `init` owns, which no trace names."""
 
     class Init:
-        """An Optax `init` owning an object."""
+        """An Optax `init` owning an object and a device array (of a shape no other array of the process
+        takes, so the live arrays tell it apart) it starts its state from."""
 
         def __init__(self):
-            self.owned = Owned()
+            self.owned, self.captured = Owned(), jax.numpy.full((3, 7, 5), 0.5, np.float32)
 
         def __call__(self, params):
-            return optax.EmptyState()
+            return {"captured": self.captured}
 
     def update(updates, state, params=None):
         return updates, state
@@ -414,6 +456,7 @@ def test_a_fresh_state_drawn_for_an_optimizer_it_holds_keeps_none_of_it():
     del trainer, init
     gc.collect()
     assert gone() is None
+    assert not [array for array in jax.live_arrays() if array.shape == (3, 7, 5)]
 
 
 @pytest.mark.mesh(devices=4)
@@ -453,7 +496,7 @@ def test_a_trainer_its_optimizer_holds_goes_with_its_kept_draws():
 def _owned_key(index: int):
     """A draw's key owning what it holds (`owning`): a tuple of a value no weak reference takes, which its key
     holds strongly, and an index."""
-    from dew.objectives.base import Held
+    from dew.objectives.drawn import Held
 
     return (Held(_OWNED_TUPLE), index)
 

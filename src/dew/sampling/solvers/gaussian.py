@@ -13,7 +13,7 @@ from dew.diffusion.schedules.discrete import DiscreteNoiseScheduler
 from dew.nn.precision import divided, scaled
 from dew.nn.programs import on_host
 
-from .common import _check_endpoint_domain, _push, _unit_noise
+from .common import _check_endpoint_domain, _push, _unit_noise, read_whole
 
 
 def transition_variance(rates_t, rates_s):
@@ -154,7 +154,7 @@ class PNDM:
         # alpha 1 (variance exploding) its eps term vanishes and every step returns x unchanged.
         if times.shape[0] >= 2:
             with on_host():
-                alpha, sigma = (np.asarray(rate) for rate in process.sampler_schedule.rates(times))
+                alpha, sigma = (read_whole(rate) for rate in process.sampler_schedule.rates(times))
                 if not (np.abs(alpha ** 2 + sigma ** 2 - 1) < 1e-4).all():
                     raise ValueError("PNDM's transfer is DDIM's for a variance-preserving process, "
                                      f"not {type(process.sampler_schedule).__name__}'s rates")

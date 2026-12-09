@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import jax.numpy as jnp
-import numpy as np
 from flax import struct
 from jax import lax
 
@@ -15,7 +14,15 @@ from dew.nn.precision import divided, summed_once, two_sum
 from dew.nn.programs import on_host
 from dew.nn.sharding import summed_like
 
-from .common import _check_gaps, _grid_levels, _history_gaps, _push, _sigma_integrator, _unit_noise
+from .common import (
+    _check_gaps,
+    _grid_levels,
+    _history_gaps,
+    _push,
+    _sigma_integrator,
+    _unit_noise,
+    read_whole,
+)
 
 
 def _flowed_value(x, coefficient, denoised, dt, sigma_t):
@@ -195,7 +202,7 @@ class Heun:
         schedule = _sigma_integrator("Heun's churn", process)
         gamma = min(self.s_churn / (times.shape[0] - 1), 2 ** 0.5 - 1)
         with on_host():
-            sigmas = np.asarray(schedule.sigmas(jnp.asarray(times[:-1], jnp.float32)))
+            sigmas = read_whole(schedule.sigmas(jnp.asarray(times[:-1], jnp.float32)))
             churned = (sigmas >= self.s_tmin) & (sigmas <= self.s_tmax)
             top = schedule.sigma_range[1]
             if (churned & (sigmas * (1 + gamma) > top)).any():
