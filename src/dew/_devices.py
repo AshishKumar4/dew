@@ -843,23 +843,26 @@ def runtime_started(devices: Sequence["Device"],
     unmade: dict[int, frozenset[str]] = {}
     _MAKING.on = True
     try:
-        for device in gpus:
-            made = _MADE.setdefault(device.id, set())
-            for call in sorted(wanted - made):
-                # The program's own types first, then the probes' (a convolution's one probe its own).
-                types = [each for each in dict.fromkeys((*stated[call], *PROBED_TYPES))
-                         if each in _PROBE_DTYPES]
-                for element in types if call != "__cudnn$conv" else types[:1]:
-                    compiled, operands = probe(call, device, element)
-                    calling = set(program_calls(compiled)) == {call}
-                    if calling:
-                        jax.block_until_ready(compiled(*operands))
-                    probed(compiled)
-                    if calling:
-                        made.add(call)
-                        break
-            if missing := frozenset(wanted - made):
-                unmade[device.id] = missing
+        # Each probe is one GPU's program, never its caller's: a caller compiling under a mesh of its own
+        # (`jax.set_mesh`, a scoring server's) holds devices a program placed on one GPU does not match.
+        with jax.set_mesh(None):
+            for device in gpus:
+                made = _MADE.setdefault(device.id, set())
+                for call in sorted(wanted - made):
+                    # The program's own types first, then the probes' (a convolution's one probe its own).
+                    types = [each for each in dict.fromkeys((*stated[call], *PROBED_TYPES))
+                             if each in _PROBE_DTYPES]
+                    for element in types if call != "__cudnn$conv" else types[:1]:
+                        compiled, operands = probe(call, device, element)
+                        calling = set(program_calls(compiled)) == {call}
+                        if calling:
+                            jax.block_until_ready(compiled(*operands))
+                        probed(compiled)
+                        if calling:
+                            made.add(call)
+                            break
+                if missing := frozenset(wanted - made):
+                    unmade[device.id] = missing
     finally:
         _MAKING.on = False
     return unmade
