@@ -671,7 +671,8 @@ def test_a_declined_region_records_the_facts_its_probes_read_wherever_it_is_weig
                           (attended, tuple(rng.normal(size=(1, 256, 2, 64)).astype(jnp.bfloat16)
                                            for _ in range(3))))
     step = dew.jit(function)
-    with generation.assumed("sm90"), jax.enable_x64(True) if "x64" in case else contextlib.nullcontext():
+    widths = jax.enable_x64(new_val=True) if "x64" in case else contextlib.nullcontext()
+    with generation.assumed("sm90"), widths:
         with _facts.recording() as cold:
             step.trace(*operands)
         with _facts.recording() as outer, _facts.recording() as warm:
