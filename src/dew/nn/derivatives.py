@@ -1393,8 +1393,9 @@ def _tiled(meaning: Callable, tiling: Tiling, kind: TangentKind) -> Callable:
         return tiling.evaluate(meaning, *tiles)
 
     def tangent(primals, tangents):
-        return value(*primals), _tiled(_jvp_of(meaning, len(primals)), tiling.doubled(), kind)(
-            *primals, *tangents)[1]
+        # The tiled derivative's own primal beside its tangent: one stage forms both (a tanh's tangent reads
+        # its value), where a primal formed apart split them across two.
+        return _tiled(_jvp_of(meaning, len(primals)), tiling.doubled(), kind)(*primals, *tangents)
 
     return contracted("test_the_fused_norms_and_products_hold_every_order")(
         declared_tangent(kind, value, tangent))
