@@ -180,6 +180,14 @@ def tensor_routes(tensors: Mapping[str, tuple[str, ...]], collection: str = "par
     return tuple(Route(name, "/".join((collection, *path))) for name, path in tensors.items())
 
 
+def attention_maps(module: str = "self_attn", output: str = "out_proj"
+                   ) -> dict[tuple[str, str], tuple[str, str]]:
+    """A block's query, key, value and `output` maps under the source's `module` (HF's `q_proj`, `k_proj`,
+    `v_proj`), onto the block's self-attention, as `block_routes` reads its maps."""
+    return {**{(module, name): ("self_attn", name) for name in ("q_proj", "k_proj", "v_proj")},
+            (module, output): ("self_attn", "o_proj")}
+
+
 def block_routes(maps: Mapping[tuple[str, str], tuple[str, ...]], *, prefix: str = "blocks",
                  norm_bias: bool = True, block: str = "blocks",
                  norms: Mapping[str, str] = _BLOCK_NORMS) -> Table:

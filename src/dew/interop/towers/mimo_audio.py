@@ -14,7 +14,7 @@ from dew.interop.weights import Tree, checkpoint_dtype, insert, placed
 from dew.nn.mimo_audio import MiMoAudio, MiMoAudioTokenizer
 from dew.registry import Record
 
-from .common import TowerLayout
+from .common import TowerLayout, attention_maps
 
 
 def translate_mimo_audio_config(audio_config: Mapping[str, object],
@@ -89,11 +89,7 @@ def translate_mimo_audio_config(audio_config: Mapping[str, object],
 _TOKENIZER_NORMS = {"self_attn_layer_norm": "input_layernorm", "final_layer_norm": "post_attention_layernorm"}
 
 
-_TOKENIZER_MAPS = {("self_attn", "q_proj"): ("self_attn", "q_proj"),
-                   ("self_attn", "k_proj"): ("self_attn", "k_proj"),
-                   ("self_attn", "v_proj"): ("self_attn", "v_proj"),
-                   ("self_attn", "out_proj"): ("self_attn", "o_proj"), ("fc1",): ("mlp", "up_proj"),
-                   ("fc2",): ("mlp", "down_proj")}
+_TOKENIZER_MAPS = {**attention_maps(), ("fc1",): ("mlp", "up_proj"), ("fc2",): ("mlp", "down_proj")}
 
 
 def mimo_audio_tokenizer_path(name: str) -> tuple[str, ...]:

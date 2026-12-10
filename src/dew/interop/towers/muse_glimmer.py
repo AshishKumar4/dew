@@ -18,6 +18,7 @@ from .common import (
     _vision_section,
     activation_field,
     activation_name,
+    attention_maps,
     block_routes,
     integer_field,
     number_field,
@@ -33,9 +34,8 @@ _TENSORS = {
 }
 
 
-_BLOCK_MAPS = {("attn", "q_proj"): ("self_attn", "q_proj"), ("attn", "k_proj"): ("self_attn", "k_proj"),
-               ("attn", "v_proj"): ("self_attn", "v_proj"), ("attn", "proj"): ("self_attn", "o_proj"),
-               ("mlp", "fc1"): ("mlp", "up_proj"), ("mlp", "fc2"): ("mlp", "down_proj")}
+_BLOCK_MAPS = {**attention_maps("attn", "proj"), ("mlp", "fc1"): ("mlp", "up_proj"),
+               ("mlp", "fc2"): ("mlp", "down_proj")}
 
 
 _MUSE_ROUTES = Table(*tensor_routes(_TENSORS), block_routes(_BLOCK_MAPS, prefix="layers"))

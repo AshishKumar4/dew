@@ -21,6 +21,7 @@ from .common import (
     ProjectorLayout,
     TowerLayout,
     _vision_section,
+    attention_maps,
     axial_rope_part,
     block_routes,
     integer_field,
@@ -40,11 +41,8 @@ _CLASS_POSITION = "embeddings.cls_position_embedding"
 """The class token's own position, which the tower holds as its position table's first row (`ViTLayout`'s
 leading class token)."""
 
-_BLOCK_MAPS = {("self_attn", "q_proj"): ("self_attn", "q_proj"),
-               ("self_attn", "k_proj"): ("self_attn", "k_proj"),
-               ("self_attn", "v_proj"): ("self_attn", "v_proj"),
-               ("self_attn", "out_proj"): ("self_attn", "o_proj"),
-               ("mlp", "c_fc"): ("mlp", "up_proj"), ("mlp", "c_proj"): ("mlp", "down_proj")}
+_BLOCK_MAPS = {**attention_maps(), ("mlp", "c_fc"): ("mlp", "up_proj"),
+               ("mlp", "c_proj"): ("mlp", "down_proj")}
 
 _BLOCK_NORMS = {"ln_1": "input_layernorm", "ln_2": "post_attention_layernorm"}
 

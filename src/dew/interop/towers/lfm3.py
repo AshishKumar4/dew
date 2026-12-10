@@ -16,6 +16,7 @@ from .common import (
     TowerLayout,
     _vision_section,
     activation_name,
+    attention_maps,
     axial_rope_part,
     block_routes,
     tensor_routes,
@@ -27,11 +28,8 @@ _TENSORS = {
 }
 
 
-_BLOCK_MAPS = {("self_attn", "q_proj"): ("self_attn", "q_proj"),
-               ("self_attn", "k_proj"): ("self_attn", "k_proj"),
-               ("self_attn", "v_proj"): ("self_attn", "v_proj"),
-               ("self_attn", "out_proj"): ("self_attn", "o_proj"),
-               ("conv", "in_proj"): ("self_attn", "in_proj"), ("conv", "out_proj"): ("self_attn", "out_proj"),
+_BLOCK_MAPS = {**attention_maps(), ("conv", "in_proj"): ("self_attn", "in_proj"),
+               ("conv", "out_proj"): ("self_attn", "out_proj"),
                ("conv", "spatial_conv"): ("self_attn", "spatial_conv"),
                ("feed_forward", "w1"): ("mlp", "gate_proj"), ("feed_forward", "w3"): ("mlp", "up_proj"),
                ("feed_forward", "w2"): ("mlp", "down_proj")}
