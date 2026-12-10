@@ -220,8 +220,9 @@ def enable_compilation_cache(path: str, *, implicit: bool = False):
     first configuration that compiles, but would still take a stored pick
     over that one, so such a run names an empty directory.
 
-    A bucket's cache (gs://, `is_uri`) is JAX's to read and write; the picks and
-    lowerings, files of this host's, are kept where `_sidecars` says (row 15452).
+    A bucket's cache (gs://, `is_uri`) is JAX's to read and write; XLA's picks and
+    the lowerings, files of this host's, are kept where `_sidecars` says (row 15452),
+    Dew's kernels' picks and verdicts in the bucket (`records_root`).
     JAX's settings the caller made are theirs (`_asked`, row 15453): a kernel
     cache they asked JAX for takes the picks' place, and the thresholds that
     cache every program are the implicit cache's alone (`implicit`,
@@ -423,13 +424,27 @@ def _jaxlib() -> str:
 
 
 def records_root() -> str:
-    """Where Dew's own records of the executable cache this process compiles to are kept, files of this
-    host's as XLA's picks are (`autotune_dir` of where its sidecars go, `_sidecar_place`, whether or not
-    this process can write there): its kernels' measured picks (`kernel_picks_path`), certification's
-    verdicts and derived choices (`dew.nn.kernels.tuning`), each read and written where its reader states. A
-    bucket's URI is JAX's alone to read and write (row 15528: these were made under a `gs:` tree in the
-    working directory)."""
-    return autotune_dir(_sidecar_place(default_compilation_cache_dir()))
+    """Where Dew's own records of the executable cache this process compiles to are kept, beside its
+    executables (`autotune_dir`, whether or not this process can write there): its kernels' measured picks
+    (`kernel_picks_path`), certification's verdicts and derived choices (`dew.nn.kernels.tuning`), each read
+    and written where its reader states. A bucket's cache (gs://, `is_uri`) keeps them in the bucket, read
+    and written as objects (`tuning._contents`, `tuning._published`), so every node reading the cache reads
+    them too: kept on each host apart, a node of a pool new to the cache certified and measured every kernel
+    again (row 15528's were made under a `gs:` tree in the working directory instead). A bucket that takes
+    no conditional write (`_publishing`: a zonal GCS bucket's), or none known, keeps them on this host."""
+    cache = default_compilation_cache_dir()
+    return autotune_dir(cache if is_uri(cache) and _publishing(cache) else _sidecar_place(cache))
+
+
+@functools.cache
+def _publishing(root: str) -> bool:
+    """Whether the bucket at `root` is known to take the conditional writes Dew's records are made by
+    (`dew.data.storage.Store.publishes`), asked once a process: one whose layout its store could not read
+    (gcsfs's lookup refused or failed) keeps the process's records on its host, never asking each record's
+    lookup again."""
+    from dew.data.storage import Store
+
+    return bool(Store(root).publishes())
 
 
 def kernel_picks_path(device_kind: str) -> str:

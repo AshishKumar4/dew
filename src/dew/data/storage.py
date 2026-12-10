@@ -890,14 +890,31 @@ class Store:
                     return await body.read()
 
             return Versioned(sync(loop, read_body), response["ETag"])
-        if scheme in ("gs", "gcs"):
-            metadata = fs.info(path)
-            version = str(metadata["generation"])
-            return Versioned(fs.cat_file(path, generation=version, concurrency=1), version)
+        if is_filesystem(fs, "gs"):
+            # One media GET, its bytes and the generation they are in one response (`x-goog-generation`):
+            # a metadata read beside it may be answered from the filesystem's cached listing, from before
+            # another writer's object, and gcsfs's read of the bytes takes no generation.
+            headers, payload = fs.call("GET", fs.url(path))
+            return Versioned(payload, str(headers["x-goog-generation"]))
         if not is_filesystem(fs, "hf"):
             raise ValueError(f"conditional publication is unavailable for {self.url}")
         version, pinned = _hub_commit(fs, path)
         return Versioned(fs.cat_file(pinned), version)
+
+    def publishes(self) -> bool | None:
+        """Whether `put_if_absent` and `put_if_match` run here: on every store `_backend` names but a zonal
+        GCS bucket, which reads through the JSON API their uploads go by but writes over gRPC alone (Rapid
+        storage's supported tools), as gcsfs reads its bucket's layout (`_bucket_layout`, where its
+        filesystem reads zonal buckets); None where that lookup failed (gcsfs's UNKNOWN, which it asks
+        again later)."""
+        try:
+            fs, path, _ = self._backend()
+        except ValueError:
+            return False
+        if not is_filesystem(fs, "gs"):
+            return True
+        layout = _bucket_layout(fs, fs.split_path(path)[0])
+        return None if layout == "UNKNOWN" else layout != "ZONAL_HIERARCHICAL"
 
     def put_if_absent(self, payload: bytes) -> str:
         return self._put(payload, None)
@@ -995,6 +1012,14 @@ class Store:
                 raise PreconditionFailed(self.url) from error
             raise
         return outcome.oid
+
+
+def _bucket_layout(fs: AbstractFileSystem, bucket: str) -> str | None:
+    """The layout gcsfs reads of `bucket` (`ExtendedGcsFileSystem._lookup_bucket_type`'s name:
+    ZONAL_HIERARCHICAL, HIERARCHICAL, NON_HIERARCHICAL, or UNKNOWN where its lookup failed), the boundary to
+    that private lookup; None where `fs` reads no zonal bucket (gcsfs's extension off)."""
+    lookup = getattr(fs, "_sync_lookup_bucket_type", None)
+    return None if lookup is None else lookup(bucket).name
 
 
 def hub_repository(fs: HfFileSystem, path: str, refused: str

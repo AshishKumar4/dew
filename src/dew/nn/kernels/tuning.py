@@ -43,7 +43,7 @@ import time
 import types
 import weakref
 from collections.abc import Callable, Collection, Hashable, Iterable, Iterator, Mapping, Sequence
-from typing import ClassVar, NamedTuple
+from typing import TYPE_CHECKING, ClassVar, NamedTuple
 
 import filelock
 import jax
@@ -58,7 +58,7 @@ from tokamax._src import config as tokamax_config
 
 from dew import _cache, _coordination, _records
 from dew._facts import Held
-from dew._files import write_atomically, written_once
+from dew._files import is_uri, write_atomically, written_once
 from dew._records import JSON
 from dew.algebra.terms import opaque, parameter_key
 from dew.nn import programs
@@ -68,6 +68,9 @@ from dew.nn.kernels.options import UNGRAPHED_OPTIONS, owned_program
 from . import generation, targets, tuning_evidence
 from .templates import assembled, compiling, report
 from .templates.hooks import FieldHook
+
+if TYPE_CHECKING:
+    from dew.data.storage import Versioned
 
 _log = logging.getLogger(__name__)
 
@@ -1573,17 +1576,19 @@ def _read(path: str) -> tuple[Keyed, list]:
 def _looked_up(path: str) -> tuple[list[tuple[tuple, dict, tuple[tokamax.BoundArguments, Timings]]], list]:
     """`_partitioned` as a lookup reads it: none where this process cannot read the store; `_store` raises."""
     try:
-        return _partitioned(path)
+        return _partitioned(path, _contents(path))
     except OSError as unread:
         _log.warning("the kernel picks at %s cannot be read, so they are measured anew: %s", path, unread)
         return [], []
 
 
-def _partitioned(path: str) -> tuple[list[tuple[tuple, dict, tuple[tokamax.BoundArguments, Timings]]], list]:
-    """The entries of the store at `path` this checkout reads, each with its key (`_launch_key`), as written
-    and its launch and timings, and the entries it does not (`_read`), another checkout's."""
+def _partitioned(path: str, held: bytes | None
+                 ) -> tuple[list[tuple[tuple, dict, tuple[tokamax.BoundArguments, Timings]]], list]:
+    """The entries of the store at `path` holding `held` (`_contents`) this checkout reads, each with its key
+    (`_launch_key`), as written and its launch and timings, and the entries it does not (`_read`), another
+    checkout's."""
     ours, foreign = [], []
-    for entry in _stored(path):
+    for entry in _stored(path, held):
         if not isinstance(entry, dict):
             foreign.append(entry)
             continue
@@ -1597,13 +1602,68 @@ def _partitioned(path: str) -> tuple[list[tuple[tuple, dict, tuple[tokamax.Bound
     return ours, foreign
 
 
-def _stored(path: str) -> list:
-    """The entries of the store at `path`, as JSON; none where it is missing or no store."""
+def _contents(path: str) -> bytes | None:
+    """The bytes at `path`, read whole, None where none are: a file's, replaced whole (`write_atomically`) or
+    written once; a bucket's object (`dew._files.is_uri`, the cache's records there,
+    `dew._cache.records_root`) as one version of it (`_versioned`), never a part of a later writer's."""
+    if is_uri(path):
+        held = _versioned(path)
+        return None if held is None else held.data
+    with contextlib.suppress(FileNotFoundError), open(path, "rb") as file:
+        return file.read()
+    return None
+
+
+def _versioned(path: str) -> Versioned | None:
+    """The bucket's object at `path` and the version its store holds it at, read as one version
+    (`dew.data.storage.Store.get_versioned`: S3's and GCS's one GET, its bytes and their version in one
+    response); None where none is."""
+    from dew.data.storage import Store
+
+    with contextlib.suppress(FileNotFoundError), _bucket_failures(path):
+        return Store(path).get_versioned()
+    return None
+
+
+def _published(path: str, payload: bytes, version: str | None) -> bool:
+    """`payload` written as the bucket's object at `path` only while its store holds `version`, or, None,
+    none (`dew.data.storage.Store.put_if_match`, `put_if_absent`: GCS's if-generation-match, S3's If-Match
+    and If-None-Match); whether it was."""
+    from dew.data.storage import PreconditionFailed, Store
+
+    store = Store(path)
     try:
-        with open(path) as file:
-            return list(json.load(file)["data"])
-    except FileNotFoundError:
+        with _bucket_failures(path):
+            if version is None:
+                store.put_if_absent(payload)
+            else:
+                store.put_if_match(payload, version)
+    except PreconditionFailed:
+        return False
+    return True
+
+
+@contextlib.contextmanager
+def _bucket_failures(path: str) -> Iterator[None]:
+    """A bucket's store's failure, past its transport's own retries, raised as an OSError, the failure each
+    reader and writer of the records takes as a store it cannot read or write, as JAX takes any of its cache's
+    (`jax._src.compiler`): gcsfs's refused request (a 503 on its last retry), google-auth's, aiohttp's and
+    botocore's are none, and would end the compile that asked."""
+    try:
+        yield
+    except OSError:
+        raise
+    except Exception as failed:
+        raise OSError(f"the store at {path} failed: {failed!r}") from failed
+
+
+def _stored(path: str, held: bytes | None) -> list:
+    """The entries of the store at `path` holding `held` (`_contents`), as JSON; none where it is missing or
+    no store."""
+    if held is None:
         return []
+    try:
+        return list(json.loads(held)["data"])
     except (ValueError, KeyError, TypeError, RecursionError) as error:
         _log.warning("the kernel picks at %s are not a store, so they are measured anew: %s", path, error)
         return []
@@ -1629,18 +1689,33 @@ def _store(device_kind: str, fresh: Mapping[tuple[tokamax.Op, Hashable], tuple[d
     that measured a narrower space keeps what another stored since it read. Every other entry is kept as
     written: one this checkout does not read (`_read`), and one it reads, whose derived config is the one its
     timings were measured beside and whose hooks are their traced keys, which no derivation takes. The file
-    is replaced whole (`write_atomically`), so no reader on the shared filesystem sees a part of it."""
+    is replaced whole (`write_atomically`), so no reader on the shared filesystem sees a part of it. A
+    bucket, which holds no lock, keeps a merge only over the version it was read from (`_published`): one
+    another writer replaced since is read and merged again."""
     path = _cache.kernel_picks_path(device_kind)
+    if is_uri(path):
+        while True:
+            held = _versioned(path)
+            merged = _merged(device_kind, fresh, _partitioned(path, None if held is None else held.data))
+            if _published(path, merged.encode(), None if held is None else held.version):
+                return
     os.makedirs(os.path.dirname(path), exist_ok=True)
     with filelock.FileLock(path + '.lock'):
-        ours, foreign = _partitioned(path)
-        kept = {key: (entry, timings) for key, entry, (_, timings) in ours}
-        # Only what ran merges: a config that failed again never erases its stored timing.
-        merged = [{**described, "timings": _timings_json(Timings({**kept[key][1], **timings.prune_errors()})
-                                                         if key in kept else timings.prune_errors())}
-                  for key, (described, timings) in fresh.items()]
-        entries = [*(entry for key, (entry, _) in kept.items() if key not in fresh), *merged, *foreign]
-        write_atomically(path, _picks_json(device_kind, entries))
+        write_atomically(path, _merged(device_kind, fresh, _partitioned(path, _contents(path))))
+
+
+def _merged(device_kind: str, fresh: Mapping[tuple[tokamax.Op, Hashable], tuple[dict[str, JSON], Timings]],
+            stored: tuple[list[tuple[tuple, dict, tuple[tokamax.BoundArguments, Timings]]], list]) -> str:
+    """The picks store for `device_kind` of the `stored` entries (`_partitioned`) with the `fresh` launches
+    merged in (`_store`)."""
+    ours, foreign = stored
+    kept = {key: (entry, timings) for key, entry, (_, timings) in ours}
+    # Only what ran merges: a config that failed again never erases its stored timing.
+    merged = [{**described, "timings": _timings_json(Timings({**kept[key][1], **timings.prune_errors()})
+                                                     if key in kept else timings.prune_errors())}
+              for key, (described, timings) in fresh.items()]
+    entries = [*(entry for key, (entry, _) in kept.items() if key not in fresh), *merged, *foreign]
+    return _picks_json(device_kind, entries)
 
 
 _VERDICTS: dict[tuple[str, str], tuple[str, _records.JSON]] = {}
@@ -1695,12 +1770,11 @@ def _record_path(directory: str, kind: str, key: str) -> str:
 def _read_record(directory: str, kind: str, key: str, key_field: str, value_field: str) -> _records.JSON:
     """The payload the record of `kind` for `key` holds, None where none is written (a record is never
     removed, so one there is read); Unreadable where the record is not one of `key`'s."""
-    path = _record_path(directory, kind, key)
-    if not os.path.exists(path):
+    held = _contents(_record_path(directory, kind, key))
+    if held is None:
         return None
     try:
-        with open(path) as file:
-            entry = json.load(file)
+        entry = json.loads(held)
     except ValueError as error:
         raise Unreadable(f"the {kind} record of {key!r} is not JSON: {error}") from error
     if not isinstance(entry, dict) or entry.get(key_field) != key or value_field not in entry:
@@ -1711,10 +1785,14 @@ def _read_record(directory: str, kind: str, key: str, key_field: str, value_fiel
 def _write_record(directory: str, kind: str, key: str, key_field: str, value_field: str,
                   payload: _records.JSON) -> None:
     """`payload` written as the record of `kind` for `key`, where none is: a record is written once, the first
-    writer's kept (`dew._files.written_once`), none replaced."""
-    path = _record_path(directory, kind, key)
+    writer's kept (`dew._files.written_once`; a bucket's store makes its object only where none is,
+    `_published`), none replaced."""
+    path, record = _record_path(directory, kind, key), json.dumps({key_field: key, value_field: payload})
+    if is_uri(path):
+        _published(path, record.encode(), None)
+        return
     os.makedirs(os.path.dirname(path), exist_ok=True)
-    written_once(path, json.dumps({key_field: key, value_field: payload}))
+    written_once(path, record)
 
 
 def _verdict(directory: str, key: str) -> _records.JSON:

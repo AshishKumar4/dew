@@ -22,7 +22,6 @@ from __future__ import annotations
 
 import argparse
 import json
-from pathlib import Path
 
 import jax
 import jax.numpy as jnp
@@ -86,10 +85,10 @@ def main() -> None:
     if tuned.reached is None:
         raise SystemExit("this process's device runs no kernel the tuner times")
     launches = tuned.reached.launches
-    path = Path(_cache.kernel_picks_path(jax.devices()[0].device_kind))
     # A store exists once a launch has been measured on this GPU model: a step with no Pallas launch
-    # there (the dense 1.1B on an RTX PRO 6000 Blackwell) leaves none.
-    stored = [] if not path.is_file() else list(tuning._read(str(path))[0].values())
+    # there (the dense 1.1B on an RTX PRO 6000 Blackwell) leaves none, read as none (a bucket's too).
+    path = _cache.kernel_picks_path(jax.devices()[0].device_kind)
+    stored = list(tuning._read(path)[0].values())
     for ba, timings in stored:
         fastest = timings.prune()
         print(json.dumps({"kernel": type(ba.op).__name__, "key": str(dict(ba.autotuning_cache_key)),
@@ -98,7 +97,7 @@ def main() -> None:
                                     if isinstance(data, tokamax.BenchmarkData))}))
     # The step's launches beside the store's: a launch none of whose configs ran is in the first count
     # alone, and takes its heuristic config in every run.
-    print(json.dumps({"store": str(path), "launches": len(stored), "step_launches": len(launches)}))
+    print(json.dumps({"store": path, "launches": len(stored), "step_launches": len(launches)}))
     for gap in tuning.gaps(jax.devices()[0].device_kind):
         print(json.dumps({"gap": gap.kernel, "key": gap.key, "derived": str(gap.derived),
                           "picked": str(gap.picked), "derived_ms": gap.derived_ms, "picked_ms": gap.picked_ms,
