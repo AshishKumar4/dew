@@ -48,6 +48,7 @@ from dew.mesh import (
     mesh_axes,
     spec_axes,
 )
+from dew.nn import categorical
 from dew.nn.dense import Dense, amax_history, noted_amax, packed_matrix
 from dew.nn.derivative_kinds import KernelGlue, Protected
 from dew.nn.derivatives import Realization, Statement, bind, with_tangents_formed_at
@@ -69,7 +70,7 @@ from .blocks import normal_kernel
 from .flops import MissingFlopsCount, counted_flops, projection_flops
 from .gated_mlp import fuses_grouped, kept_gated_product, named_gated_product
 from .kernels import formats, gemm, generation, projections
-from .kernels.router import ROUTER, RouterCase, recentered, routed
+from .kernels.router import ROUTER, RouterCase, routed
 from .kernels.selection import select
 from .numerics import projection_role, recipe_role
 from .precision import (
@@ -217,7 +218,7 @@ def expert_softmax(logits: jax.Array) -> jax.Array:
     (`compensated_sum`) and divided by IEEE division (`divided`). A float32 sum of the exponentials in one
     running order left a softmax router's weights 1.74 times as far from float64 as torch's softmax, whose
     vectorized sum rounds less, over vLLM's grouped_topk; summed
-    so, 0.66 times. Differentiated as a softmax is (`router.recentered`), as PyTorch's softmax
+    so, 0.66 times. Differentiated as a softmax is (`categorical.probabilities`), as PyTorch's softmax
     backward takes it, never through its division, whose derivatives were most of a sparse decoder's
     programs (row 12805: 258k of the 376k operations its test's programs held)."""
     return _expert_softmax(logits)
@@ -229,16 +230,11 @@ def _expert_probabilities(logits: jax.Array) -> jax.Array:
     return divided(shifted, compensated_sum(shifted, (shifted.ndim - 1,))[..., None])
 
 
-def _probabilities_again(logits: jax.Array, *, value: jax.Array) -> jax.Array:
-    """`expert_softmax`'s meaning: its probabilities read again (`router.recentered`)."""
-    return recentered(logits, value)
-
-
-_expert_softmax = bind(Statement("test_an_expert_softmax_holds_every_order", meaning=_probabilities_again,
-                                 reads_value=True),
-                       Realization(_expert_probabilities, kind=Protected()))
-"""`expert_softmax`'s value differentiated in its logits as a softmax is, from its own probabilities
-(`router.recentered`), at every order."""
+_expert_softmax = bind(
+    Statement("test_an_expert_softmax_holds_every_order", meaning=categorical.probabilities),
+    Realization(_expert_probabilities, kind=Protected()))
+"""`expert_softmax`'s value differentiated in its logits as every softmax of Dew's is
+(`categorical.probabilities`), at every order."""
 
 
 def renormalized_softmax(logits: jax.Array, indices: jax.Array) -> jax.Array:
