@@ -191,13 +191,17 @@ assert int(jax.jit(lambda x: x + 1)(1)) == 2
 CACHED = """
 import concurrent.futures, json, sys, threading
 import fsspec, jax
-from dew._cache import enable_compilation_cache, kernel_picks_path
+from dew._cache import enable_compilation_cache, kernel_picks_path, records_root
 from dew.nn.kernels import tuning
 jax.config.update("jax_persistent_cache_min_compile_time_secs", 5.0)
 jax.config.update("jax_persistent_cache_enable_xla_caches", "all")
 enable_compilation_cache(sys.argv[1])
 print(jax.config.jax_compilation_cache_dir, jax.config.jax_persistent_cache_min_compile_time_secs,
       jax.config.jax_persistent_cache_min_entry_size_bytes, jax.config.jax_persistent_cache_enable_xla_caches)
+# The records kept on this host until the data layer, which registers the bucket's store, is imported.
+on_the_host = "://" not in records_root()
+import dew.data.storage
+print(on_the_host, records_root().startswith(sys.argv[1]))
 # Dew's own records of the cache: a derived choice, a certification verdict and a GPU's measured picks.
 tuning.store_choice("sm90", "a launch", (64, 128))
 tuning.store_verdict("sm90", "a launch", {})
@@ -224,7 +228,7 @@ print(kept in ("a" * 65536, "b" * 65536), all(read in (None, kept) for read in s
 picks, versioned = kernel_picks_path("NVIDIA H100"), tuning._versioned
 def outdated(path):
     found, tuning._versioned = versioned(path), versioned
-    tuning._published(path, json.dumps({"data": ["another's"]}).encode(), found.version)
+    tuning._published(path, json.dumps({"data": ["another's"]}).encode(), found[1])
     return found
 tuning._versioned = outdated
 tuning._store("NVIDIA H100", {})
@@ -261,7 +265,8 @@ def test_a_named_cache_keeps_the_settings_its_caller_made_and_a_buckets_is_jaxs_
     (row 15528). Two nodes keeping one record at once keep the first's whole, the store making an object
     only where none is, and every read sees it whole or none; a store of picks another node replaced since
     it was read is merged again. fsspec's in-memory filesystem stands for the bucket, as gcsfs stands for a
-    gs:// one."""
+    gs:// one. The records are kept on the host until the data layer, which registers the bucket's store
+    (`dew._files.publisher`), is imported: the modules below it import none of it."""
     import subprocess
     import sys
 
@@ -270,6 +275,6 @@ def test_a_named_cache_keeps_the_settings_its_caller_made_and_a_buckets_is_jaxs_
     ran = subprocess.run([sys.executable, "-c", CACHED, "memory://a-bucket/cache"], cwd=work,
                          env=_uncached_environment(tmp_path), capture_output=True, text=True, timeout=120)
     assert ran.returncode == 0, ran.stderr
-    assert ran.stdout.split() == ["memory://a-bucket/cache", "5.0", "0", "all", "True", "3", "True", "True",
-                                  "True", '["another\'s"]']
+    assert ran.stdout.split() == ["memory://a-bucket/cache", "5.0", "0", "all", "True", "True", "True", "3",
+                                  "True", "True", "True", '["another\'s"]']
     assert not any(work.iterdir())

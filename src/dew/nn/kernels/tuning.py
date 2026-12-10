@@ -43,7 +43,7 @@ import time
 import types
 import weakref
 from collections.abc import Callable, Collection, Hashable, Iterable, Iterator, Mapping, Sequence
-from typing import TYPE_CHECKING, ClassVar, NamedTuple
+from typing import ClassVar, NamedTuple
 
 import filelock
 import jax
@@ -58,7 +58,7 @@ from tokamax._src import config as tokamax_config
 
 from dew import _cache, _coordination, _records
 from dew._facts import Held
-from dew._files import is_uri, write_atomically, written_once
+from dew._files import Publisher, is_uri, publisher, write_atomically, written_once
 from dew._records import JSON
 from dew.algebra.terms import opaque, parameter_key
 from dew.nn import programs
@@ -68,9 +68,6 @@ from dew.nn.kernels.options import UNGRAPHED_OPTIONS, owned_program
 from . import generation, targets, tuning_evidence
 from .templates import assembled, compiling, report
 from .templates.hooks import FieldHook
-
-if TYPE_CHECKING:
-    from dew.data.storage import Versioned
 
 _log = logging.getLogger(__name__)
 
@@ -1608,39 +1605,33 @@ def _contents(path: str) -> bytes | None:
     `dew._cache.records_root`) as one version of it (`_versioned`), never a part of a later writer's."""
     if is_uri(path):
         held = _versioned(path)
-        return None if held is None else held.data
+        return None if held is None else held[0]
     with contextlib.suppress(FileNotFoundError), open(path, "rb") as file:
         return file.read()
     return None
 
 
-def _versioned(path: str) -> Versioned | None:
-    """The bucket's object at `path` and the version its store holds it at, read as one version
-    (`dew.data.storage.Store.get_versioned`: S3's and GCS's one GET, its bytes and their version in one
-    response); None where none is."""
-    from dew.data.storage import Store
-
-    with contextlib.suppress(FileNotFoundError), _bucket_failures(path):
-        return Store(path).get_versioned()
-    return None
+def _versioned(path: str) -> tuple[bytes, str] | None:
+    """The bucket's object at `path` and the version its store holds it at, read as one version (the data
+    layer's store, `dew._files.Publisher.versioned`); None where none is."""
+    with _bucket_failures(path):
+        return _publisher(path).versioned(path)
 
 
 def _published(path: str, payload: bytes, version: str | None) -> bool:
     """`payload` written as the bucket's object at `path` only while its store holds `version`, or, None,
-    none (`dew.data.storage.Store.put_if_match`, `put_if_absent`: GCS's if-generation-match, S3's If-Match
-    and If-None-Match); whether it was."""
-    from dew.data.storage import PreconditionFailed, Store
+    none (`dew._files.Publisher.published`: GCS's if-generation-match, S3's If-Match and If-None-Match);
+    whether it was."""
+    with _bucket_failures(path):
+        return _publisher(path).published(path, payload, version)
 
-    store = Store(path)
-    try:
-        with _bucket_failures(path):
-            if version is None:
-                store.put_if_absent(payload)
-            else:
-                store.put_if_match(payload, version)
-    except PreconditionFailed:
-        return False
-    return True
+
+def _publisher(path: str) -> Publisher:
+    """The data layer's store (`dew._files.publisher`); a bucket's records with none are a store this process
+    cannot read or write (`dew._cache.records_root` keeps them on the host where it registers none)."""
+    if (store := publisher()) is None:
+        raise OSError(f"no store reads the bucket at {path}: the data layer is not imported")
+    return store
 
 
 @contextlib.contextmanager
@@ -1696,8 +1687,8 @@ def _store(device_kind: str, fresh: Mapping[tuple[tokamax.Op, Hashable], tuple[d
     if is_uri(path):
         while True:
             held = _versioned(path)
-            merged = _merged(device_kind, fresh, _partitioned(path, None if held is None else held.data))
-            if _published(path, merged.encode(), None if held is None else held.version):
+            merged = _merged(device_kind, fresh, _partitioned(path, None if held is None else held[0]))
+            if _published(path, merged.encode(), None if held is None else held[1]):
                 return
     os.makedirs(os.path.dirname(path), exist_ok=True)
     with filelock.FileLock(path + '.lock'):

@@ -40,7 +40,7 @@ from typing_extensions import TypeIs
 
 from dew import _environment
 from dew._builds import dew_cache_dir
-from dew._files import inside, write_atomically
+from dew._files import inside, published_by, write_atomically
 from dew._records import JSON, json_value, record, text
 from dew.data.retention import LocalRetention, evictable, read_pin
 from dew.data.shared import SharedMapping
@@ -891,11 +891,16 @@ class Store:
 
             return Versioned(sync(loop, read_body), response["ETag"])
         if is_filesystem(fs, "gs"):
-            # One media GET, its bytes and the generation they are in one response (`x-goog-generation`):
-            # a metadata read beside it may be answered from the filesystem's cached listing, from before
-            # another writer's object, and gcsfs's read of the bytes takes no generation.
-            headers, payload = fs.call("GET", fs.url(path))
-            return Versioned(payload, str(headers["x-goog-generation"]))
+            bucket, key, _ = fs.split_path(path)
+            while True:
+                # The object's generation from its own metadata (`objects.get`, never the filesystem's
+                # cached listing, which may predate another writer's object), then its bytes at that
+                # generation (`alt=media&generation=`): one version, by the JSON API's documented reads.
+                # One replaced between them, gone from a bucket keeping no versions, is read again.
+                generation = str(fs.call("GET", "b/{}/o/{}", bucket, key, json_out=True)["generation"])
+                with contextlib.suppress(FileNotFoundError):
+                    _, payload = fs.call("GET", fs.url(path), generation=generation)
+                    return Versioned(payload, generation)
         if not is_filesystem(fs, "hf"):
             raise ValueError(f"conditional publication is unavailable for {self.url}")
         version, pinned = _hub_commit(fs, path)
@@ -1065,3 +1070,31 @@ def _registered() -> None:
             options = dict(values)
             base = options.pop("base")
             _profile(name, base, options)
+
+
+class _Published:
+    """The stores' conditional writes by object URL (`Store`'s `get_versioned`, `put_if_absent`,
+    `put_if_match`, `publishes`) as the modules below the data layer read them (`dew._files.Publisher`)."""
+
+    def versioned(self, url: str) -> tuple[bytes, str] | None:
+        with contextlib.suppress(FileNotFoundError):
+            held = Store(url).get_versioned()
+            return held.data, held.version
+        return None
+
+    def published(self, url: str, payload: bytes, version: str | None) -> bool:
+        store = Store(url)
+        try:
+            if version is None:
+                store.put_if_absent(payload)
+            else:
+                store.put_if_match(payload, version)
+        except PreconditionFailed:
+            return False
+        return True
+
+    def publishes(self, url: str) -> bool | None:
+        return Store(url).publishes()
+
+
+published_by(_Published())

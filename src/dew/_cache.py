@@ -29,7 +29,7 @@ from dew import _environment
 from dew._builds import dew_cache_dir
 from dew._devices import apply_xla_flags, cuda_builds, deterministic_ops_requested, xla_flag
 from dew._facts import Held, recording, replay, still
-from dew._files import is_uri, write_atomically, written_once
+from dew._files import is_uri, publisher, write_atomically, written_once
 from dew._records import JSON
 
 _log = logging.getLogger(__name__)
@@ -436,15 +436,22 @@ def records_root() -> str:
     return autotune_dir(cache if is_uri(cache) and _publishing(cache) else _sidecar_place(cache))
 
 
-@functools.cache
-def _publishing(root: str) -> bool:
-    """Whether the bucket at `root` is known to take the conditional writes Dew's records are made by
-    (`dew.data.storage.Store.publishes`), asked once a process: one whose layout its store could not read
-    (gcsfs's lookup refused or failed) keeps the process's records on its host, never asking each record's
-    lookup again."""
-    from dew.data.storage import Store
+_PUBLISHING: dict[str, bool] = {}
+"""Each bucket root's `_publishing`, once its store answered it."""
 
-    return bool(Store(root).publishes())
+
+def _publishing(root: str) -> bool:
+    """Whether the bucket at `root` is known to take the conditional writes Dew's records are made by (the
+    data layer's store, `dew._files.publisher`), asked once a process: one whose layout its store could not
+    read (gcsfs's lookup refused or failed) keeps the process's records on its host, never asking each
+    record's lookup again. None is known where no data layer is imported, which registers the store, and
+    asked again once it is."""
+    if (known := _PUBLISHING.get(root)) is None:
+        store = publisher()
+        if store is None:
+            return False
+        known = _PUBLISHING[root] = bool(store.publishes(root))
+    return known
 
 
 def kernel_picks_path(device_kind: str) -> str:
