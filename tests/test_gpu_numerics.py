@@ -17,7 +17,7 @@
   (test_float64_terms).
 - A multiply-add marked to round alone rounds each step, as precision's unbarriered transforms take it
   (test_no_contract).
-- APG's projection at its range's edges is Diffusers' float64 projection's, as on a CPU (test_guidance).
+- APG's projection is Diffusers' float64 projection's, as on a CPU (test_guidance).
 - min-SNR's weights are its authors' over drawn beta tables, from float64 (test_schedulers).
 - A fusion reading a value directly and through a reversed view computes its exact sum (test_view_buffers).
 """
@@ -72,8 +72,7 @@ def numerics_cells(tmp_path_factory) -> list[Cell]:
              precision_policy.divides_as_ieee_division_on_an_approximate_divider, fault=OWN),
         Cell("a power of two's scaling rounds a subnormal result once on a GPU",
              precision_policy.power2_rounds_a_subnormal_result_once, fault=OWN),
-        Cell("APG holds its projection at its range's edges on a GPU",
-             guidance_tests.apg_holds_its_projection_at_its_ranges_edges, fault=OWN),
+        Cell("APG holds its projection on a GPU", guidance_tests.apg_holds_its_projection, fault=OWN),
         *(Cell(f"min-SNR's weights are its authors' on a GPU: {case}, {table}",
                functools.partial(schedulers_tests.min_snr_weights_are_the_authors, case, table), fault=OWN)
           for case in schedulers_tests.MIN_SNR_CASES for table in TABLES),

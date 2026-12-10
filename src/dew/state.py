@@ -77,6 +77,12 @@ class Accumulation:
         building a tree, as a ramped run's runner does each step."""
         return _laid_alike(self.batches, None if other is None else other.batches)
 
+    def sums(self, other: Accumulation | None) -> bool:
+        """Whether this window's gradient sums are laid out as `other`'s, so a step compiled for `other` adds
+        to them: a looped block's matrices each its handed copy's stacked partial sum
+        (`dew.training.narrow.HandedCopies`) or each its own, as an earlier Dew saved it."""
+        return _laid_alike(self.gradient, None if other is None else other.gradient)
+
     def pools(self, other: Accumulation | None) -> bool:
         """Whether this window's pooled statistics are the leaves `other`'s are, so a step compiled for
         `other` continues its sums: an objective whose statistics gained a term (an indexer's KL beside its
@@ -196,8 +202,9 @@ def _laid_alike(held, compiled) -> bool:
 
 def kept_window(held: Accumulation | None, pending: Accumulation, read: bool) -> bool:
     """Whether a state's window (`held`) is the one a step compiled for `pending`'s shapes reads.
-    One that replays other shapes is replaced by an empty one where its `fill`, read only then (`read`,
-    not for a step's shapes alone), is 0 in every group, and refused while it holds any. One the step
+    One that replays other shapes, or sums its gradient laid out otherwise (`Accumulation.sums`), is replaced
+    by an empty one where its `fill`, read only then (`read`, not for a step's shapes alone), is 0 in every
+    group, and refused while it holds any. One the step
     cannot continue is refused whatever it holds, by its shapes alone: one pooling a shared mean where the
     step replays its batches, or the other way (`mass` held or not), or one replaying the step's batches
     but pooling other statistics (`Accumulation.pools`): a resumed one pooled by an earlier Dew (an
@@ -209,11 +216,13 @@ def kept_window(held: Accumulation | None, pending: Accumulation, read: bool) ->
         raise ValueError("the state's accumulation window pools other statistics than the step's, which it "
                          "cannot continue: resume from a step that closed its window, or with the Dew that "
                          "wrote it")
-    if replays:
+    if replays and held.sums(pending):
         return True
     if read and held.fill is not None and (count := occupied(held)):
-        raise ValueError(f"the state's part-filled accumulation window ({count} in) holds batches of "
-                         f"other shapes than the step's, which it cannot replay")
+        raise ValueError(f"the state's part-filled accumulation window ({count} in) " + (
+            "holds batches of other shapes than the step's, which it cannot replay" if not replays else
+            "sums its gradient laid out otherwise than the step's (a looped block's copies held across "
+            "the window or not), which it cannot continue: resume from a step that closed its window"))
     return False
 
 

@@ -812,6 +812,15 @@ def stacked_axes(mesh: jax.sharding.AbstractMesh | jax.sharding.Mesh, axes: Coll
     return tuple(name for name in mesh.axis_names if name in axes and mesh.shape[name] > 1)
 
 
+def splits_beside(mesh: jax.sharding.AbstractMesh | jax.sharding.Mesh, axes: Collection[str]
+                  ) -> tuple[str, ...]:
+    """The axes of `mesh` of more than one device beside those a copy handed whole on each device of `axes`
+    is stacked over (`stacked_axes`): where any is, it may split the matrix, and no copy is handed
+    (`handed_over`)."""
+    stacked = stacked_axes(mesh, axes)
+    return tuple(name for name in mesh.axis_names if name not in stacked and mesh.shape[name] > 1)
+
+
 def handed_over(copy: jax.Array, axes: Collection[str]) -> jax.Array:
     """A matrix's copy a caller hands whole on each device of `axes` (Explicit axes of the mesh in context),
     stacked `[n, *leaf]` with its axis 0 over them (`stacked_axes`, `n` their devices), read as
@@ -820,11 +829,11 @@ def handed_over(copy: jax.Array, axes: Collection[str]) -> jax.Array:
     several steps and reduces once (a reduce-scatter of axis 0's sum to where the parameter lies). It is
     read where `looping.handed_copy` places it, whose placement makes it so; its trace holds its shape
     alone, so a copy of another count than the axes' devices is refused, as is a mesh another axis of which
-    may split the matrix (a tensor or an expert axis), the copy being whole."""
+    may split the matrix (a tensor or an expert axis, `splits_beside`), the copy being whole."""
     mesh = jax.sharding.get_abstract_mesh()
     stacked = stacked_axes(mesh, axes)
     count = math.prod(mesh.shape[name] for name in stacked)
-    if split := [name for name in mesh.axis_names if name not in stacked and mesh.shape[name] > 1]:
+    if split := splits_beside(mesh, axes):
         raise ValueError(f"a copy handed whole on each device is read where no other axis splits the "
                          f"matrix, and this mesh splits {split}")
     if copy.ndim < 3 or copy.shape[0] != count:

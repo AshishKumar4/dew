@@ -42,6 +42,7 @@ from dew.nn.kernels.options import (
 )
 from dew.nn.kernels.targets import GpuTarget
 from dew.nn.kernels.templates import compiling
+from dew.nn.protocols import GATHERED_COPY
 from dew.nn.sharding import Link, Schedule
 from dew.objectives.base import Objective, head_tile_of
 from dew.state import Accumulation, TrainState, WindowCount, apart, occupied, together
@@ -82,7 +83,7 @@ from dew.training.memory import (
     step_options,
 )
 from dew.training.model_flops import batch_consumed, batch_tokens, model_batch, model_inputs
-from dew.training.narrow import holds_copies, narrowing
+from dew.training.narrow import handed_in, holds_copies, narrowing
 from dew.training.phase_passes import PhasePasses, SampledPasses
 from dew.training.planning import (
     Candidate,
@@ -175,17 +176,19 @@ def held_beside(stepping: Stepping, candidate: Candidate, current: TrainState, w
     # Each program plans its copies (`at_base_rung`), and a step reads the state with its own: a state
     # another program's step left holds that program's (a phase of other passes, row 5560), which are made
     # again from its variables, a pure function of them.
-    if not candidate.copies:
+    handed = handed_in(candidate.shardings.compute)
+    if not candidate.copies and handed is None:
         # Copies the step reads none of, let go with their buffers: the state the run holds would keep them
         # through the step's first call.
         released([current.compute])
         current = dataclasses.replace(current, compute=None)
-    elif not holds_copies(current.compute, candidate.copies):
+    elif not holds_copies(current.compute, candidate.copies,
+                          (candidate.prepared.compute or {}).get(GATHERED_COPY)):
         # The copies another program planned, which the step consumes with the state, are let go before its
         # own are made: the plan's fit counts its own alone (`_candidates`). A run handed a step compiled
         # ahead runs the program compiled with it: `fit` runs its steps within the hand (`Trainer._taking`).
         released([current.compute])
-        copies = narrowing(candidate.copies, candidate.shardings.compute)
+        copies = narrowing(candidate.copies, candidate.shardings.compute, handed)
         current = dataclasses.replace(current, compute=copies(current.variables))
     if stepping.builds_window(current, candidate, window):
         # The window, and with it the split, is the state's from here on, built over the one it replaces (a
@@ -231,7 +234,8 @@ class Building:
         """Whether `planned` fits the devices, its narrow copies built where it reads any, every program it
         runs, and each's headroom (`Planned.fits`)."""
         candidate, mesh, state = planned.candidate, self.stepping.settings.device_mesh, self.trials.state
-        if not candidate.copies:
+        handed = handed_in(candidate.shardings.compute)
+        if not candidate.copies and handed is None:
             self.charged = (candidate.held, candidate.built)
             return planned.fits(mesh, *self.charged)
         made: list = []
@@ -242,7 +246,8 @@ class Building:
             as made as soon as they are returned (a refusal while they are placed deletes them too)."""
             try:
                 with self.stepping.traced_on(mesh):
-                    made.append(narrowing(candidate.copies, candidate.shardings.compute)(state.variables))
+                    made.append(narrowing(candidate.copies, candidate.shardings.compute,
+                                          handed)(state.variables))
                 jax.block_until_ready(made[-1])
             except jax.errors.JaxRuntimeError as error:
                 if error.error_code_string != "RESOURCE_EXHAUSTED":

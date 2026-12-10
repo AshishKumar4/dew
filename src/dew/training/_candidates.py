@@ -29,6 +29,7 @@ from dew.data.pipeline import DeviceStep
 from dew.distributed.batches import PREFETCH_DEPTH, batch_shardings, prefetched_bytes
 from dew.distributed.placement import Placement, Validation, allocated_bytes, placed_bytes, placed_shapes
 from dew.held_updates import holds_back
+from dew.mesh import FSDP_AXIS
 from dew.nn.backbones.looping import planned_gathering
 from dew.nn.kernels import tuning
 from dew.nn.kernels.generation import Route, assumed, gpu_mesh
@@ -42,8 +43,9 @@ from dew.nn.kernels.options import (
 )
 from dew.nn.kernels.targets import GpuTarget
 from dew.nn.programs import calls_the_host
+from dew.nn.protocols import GATHERED_COPY, Looped
 from dew.nn.residuals import keeping_gathered
-from dew.nn.sharding import Link, Schedule, spread_axes, spread_over
+from dew.nn.sharding import Link, Schedule, splits_beside, spread_axes, spread_over, stacked_axes
 from dew.objectives.drawn import owning
 from dew.objectives.lm.chunked import head_products
 from dew.state import Accumulation, TrainState, apart, taken, together
@@ -54,7 +56,15 @@ from dew.training.diloco import group_of, windowed
 from dew.training.distributed import microbatch, microbatch_shapes
 from dew.training.memory import layer_gathers, resident_on, step_options, unlimited
 from dew.training.model_flops import batch_consumed, batch_tokens, model_inputs
-from dew.training.narrow import holds_copies, narrow_copies, narrowed, state_reads
+from dew.training.narrow import (
+    HandedCopies,
+    dict_keys,
+    forward_copies,
+    handed_in,
+    holds_copies,
+    narrow_copies,
+    state_reads,
+)
 from dew.training.planning import Candidate, splits
 from dew.training.stages import StageLocal
 from dew.training.transaction import COMMIT_FIELDS, outcome, pooled_by_mean
@@ -532,7 +542,9 @@ def _candidate[LossT, EffectsT](stepping: Stepping[LossT, EffectsT], state: Trai
     fresh = [] if prepared.window is None else taken(state.window, prepared.window)[0]
     # A step lowered for other devices is checked against none of this process's.
     # The copies the runner makes where the state holds another program's, or none (`holds_copies`).
-    made = [] if prepared.compute is None or holds_copies(state.compute, copies) else [prepared.compute]
+    made = ([] if prepared.compute is None or holds_copies(state.compute, copies,
+                                                           prepared.compute.get(GATHERED_COPY))
+            else [prepared.compute])
     # Their bytes among the step's arguments as XLA counts them (`placed_bytes`), and beside it as the
     # pools charge them, one allocation a shard (`allocated_bytes`).
     built = 0 if mesh is not None else placed_bytes([*made, *fresh])
@@ -613,16 +625,58 @@ def prepared_for[LossT, EffectsT](stepping: Stepping[LossT, EffectsT], state: Tr
             view, rows, window, split)
     if shapes is not None:
         stepping.staging.refuse_unpipelined(schedule, settings.objective)
-    prepared = windowed(lambda state, rows, *, shape_only: stepping.initialize_accumulation(
-        state, rows, shapes, window=window, split=split, shape_only=shape_only), state, batch)
     # A step the trainer composes narrows, from the loss it traced; a custom step's traces none (`traced`
     # None).
     narrows = narrow and copies_narrow(settings, state)
     reads = state_reads(state, traced) if traced is not None and narrows else None
     copies = reads.casts if reads is not None else {}
-    prepared = dataclasses.replace(prepared, compute=jax.eval_shape(
-        lambda variables: narrowed(variables, copies), prepared.variables) if copies else None)
+    handed = handed_of(stepping, state, window)
+    compute = jax.eval_shape(lambda variables: forward_copies(variables, copies, handed),
+                             state.variables) if copies or handed is not None else None
+    # Its window over its own copies, whose handed ones' stacked partial sums it pools (`empty_window`).
+    prepared = windowed(lambda state, rows, *, shape_only: stepping.initialize_accumulation(
+        state, rows, shapes, window=window, split=split, shape_only=shape_only),
+        dataclasses.replace(state, compute=compute), batch)
     return Prepared(shapes, copies, prepared, traced)
+
+
+def handed_of[LossT, EffectsT](stepping: Stepping[LossT, EffectsT], state: TrainState, window: int
+                               ) -> HandedCopies | None:
+    """The matrices of a looped block a step's window holds a whole copy of on each device of its gathered
+    axes, made once a window (`narrow.forward_copies`) where its passes read the block gathered
+    (`StepSettings.loop_gathered`) and its window pools more than one microbatch: each pass's gather of
+    them, and each one's reduce-scatter of their gradient, one a window, their partial sums pooled and
+    reduced at its commit (row 16021). None for a step of its own (a custom step, DiLoCo's, a host's), a
+    run whose sampled steps probe its modules' cotangents (`Inspection.watched`, `probed_loss`, which
+    differentiates the parameters and the probes alone), a decoder not the model's whole
+    (`Objective.looped`), passes that read the block where it lies (as
+    `looping.gathered_passes` decides: neither its loop nor its plan gathers, or it may not,
+    `looping.gatherable`), or a mesh whose gathered axes hold one device or another axis of which splits
+    the block (`sharding.splits_beside`: its passes gather it a microbatch, as before)."""
+    from dew.nn.backbones.looping import gatherable, gathered_axes, stream_axes
+
+    settings = stepping.settings
+    watched = None if settings.inspection is None else settings.inspection.watched
+    if (window < 2 or settings.step is not None or settings.diloco is not None or settings.host_master
+            or (watched is not None and watched.cotangents)):
+        return None
+    looped = settings.objective.looped(state.variables)
+    if looped is None or looped[1].get("params") is not state.variables.get("params"):
+        return None
+    decoder, variables = looped
+    mesh = settings.device_mesh
+    loop = decoder.loop if isinstance(decoder, Looped) else None
+    if (loop is None or loop.blocks is not None or not (loop.gathered or settings.loop_gathered)
+            or not gatherable(loop, variables, decoder.gathered_span(), mesh.shape.get(FSDP_AXIS, 1))):
+        return None
+    gathered = gathered_axes(stream_axes(settings.layout.axis_rules))
+    axes = stacked_axes(mesh, gathered)
+    if not axes or splits_beside(mesh, gathered):
+        return None
+    paths = tuple(keys for keys, leaf in ((dict_keys(path), leaf) for path, leaf in
+                                          jax.tree_util.tree_leaves_with_path(variables["params"]))
+                  if decoder.summed_reads(keys, leaf.ndim))
+    return HandedCopies(paths, axes, mesh) if paths else None
 
 
 def commits_apart[LossT, EffectsT](stepping: Stepping[LossT, EffectsT], shapes,
@@ -673,13 +727,16 @@ def step_program[LossT, EffectsT](stepping: Stepping[LossT, EffectsT], shapes, c
     # from its start.
     late = () if settings.step is not None else tuple(set(COMMIT_FIELDS) & set(settings.layout.host))
     resting = {field: getattr(shardings, field) for field in late}
+    handed = handed_in(shardings.compute)
     body = stepping.step_body(shapes, copies, split, resting, sampled, shardings.variables["params"],
-                              commits_apart(stepping, shapes, shardings, placement, split, sampled))
+                              commits_apart(stepping, shapes, shardings, placement, split, sampled),
+                              handed=handed)
     body = body if settings.diloco is None else settings.diloco.step(body, settings.device_mesh, split)
     moving, frozen = apart(shardings)
     scanned = scans_window(stepping, shapes, shardings, placement, split, sampled)
     # A window its step's alone commits at the scan's end; one of several steps apart (`_committed`).
-    commit = (stepping.commit_body(shapes, copies, split, resting, shardings.variables["params"])
+    params = shardings.variables["params"]
+    commit = (stepping.commit_body(shapes, copies, split, resting, params, handed=handed)
               if scanned and settings.accumulation == 1 and stepping.commit_body is not None else None)
 
     def step(current, held, batch, part):
@@ -748,7 +805,7 @@ def commit_program[LossT, EffectsT](stepping: Stepping[LossT, EffectsT], shapes,
     assert stepping.commit_body is not None
     late = tuple(set(COMMIT_FIELDS) & set(settings.layout.host))
     commit = stepping.commit_body(shapes, copies, split, {field: getattr(shardings, field) for field in late},
-                                  shardings.variables["params"])
+                                  shardings.variables["params"], handed=handed_in(shardings.compute))
     moving, frozen = apart(shardings)
 
     def committing(current, held, loss, finite):

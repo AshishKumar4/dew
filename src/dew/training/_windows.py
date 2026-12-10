@@ -16,8 +16,10 @@ from dew._cache import holding
 from dew.batch import Batch
 from dew.nn.kernels.options import owned_program
 from dew.nn.precision import at_least_fp32
+from dew.nn.protocols import GATHERED_COPY
 from dew.state import Accumulation, TrainState, kept_window, paired, taken
 from dew.training.model_flops import TOKENS
+from dew.training.narrow import dict_keys
 from dew.training.planning import released
 from dew.training.transaction import batch_statistics_shapes, compact_qk, largest_recorded, pooled_by_mean
 
@@ -70,7 +72,15 @@ def empty_window[LossT, EffectsT](windowing: Windowing, state: TrainState, batch
     def shape(leaf: jax.Array) -> jax.ShapeDtypeStruct:
         return jax.ShapeDtypeStruct(leaf.shape, leaf.dtype)
 
-    trainable = jax.tree.map(shape, state.variables["params"])
+    # A matrix whose looped block's copy the state holds (`GATHERED_COPY`) pools its copy's stacked partial
+    # sum, of the copy's shape, until the window's commit reduces it (`transaction.folded_partials`).
+    handed = {dict_keys(path): leaf for path, leaf in jax.tree_util.tree_leaves_with_path(
+        {} if state.compute is None else state.compute.get(GATHERED_COPY, {}))}
+
+    def held(path, leaf):
+        return shape(handed.get(dict_keys(path), leaf))
+
+    trainable = jax.tree_util.tree_map_with_path(held, state.variables["params"])
     records = jax.tree.map(shape, windowing.records(batch))
     mutable = (None if shared or aux.variables is None else
                jax.tree.map(shape, {name: state.variables[name] for name in aux.variables}))
