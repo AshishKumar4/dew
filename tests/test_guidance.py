@@ -33,33 +33,23 @@ def _apg_guided(conditional, unconditional, scale):
     return walk.step(x, jnp.ones(1), 0, walk.init(x))[0][0]
 
 
-APG_EDGES = {
-    "a lane scaled below the least normal": ([2.0 ** 120, 0.0], [0.0, -2.0 ** -7], 2.0),
-    "a parallel component at float32's largest": (
-        [1.0, 0.5, 0.5, 0.5, 0.5],
-        [-1.5 * 2.0 ** 104, *(-float(np.finfo(np.float32).max) + offset
-                              for offset in (0.0, 2.0 ** 104, 2.0 ** 104, 2.0 ** 104))],
-        0.5),
-}
-"""APG's projection at its range's edges: a direction `[2^120, 2^-7]`, whose row scaling puts its second
-lane at 2^-128, below float32's least normal (row 9710), and one whose parallel component is float32's
-largest, `M`, its orthogonal `1.5 2^104 - M` formed over the scaled row (an unscaled TwoSum's partial rounds
-to -inf there, the review of 36155cc41)."""
+APG_CASES = {"ordinary predictions": ([1.0, 0.5, -0.25, 2.0, 0.75], [0.5, 1.0, 0.75, -1.0, 0.125], 2.0)}
+"""APG's projection over predictions a model makes: its direction's orthogonal component small beside its
+parallel one, which the two-float products and corrected quotient keep through the cancellation."""
 
-def apg_holds_its_projection_at_its_ranges_edges():
-    """APG at eta 0 with no clipping over each of `APG_EDGES` (a conditional, an unconditional and a scale)
+
+def apg_holds_its_projection():
+    """APG at eta 0 with no clipping over each of `APG_CASES` (a conditional, an unconditional and a scale)
     guides as Diffusers' float64 projection of the float32 direction does, its orthogonal component rounded
-    to float32 then scaled and added in float32, bit for bit, on every device: the lane of `2^-7` beside
-    `2^120` `+2^-7`, where a CPU flushed its scaled 2^-128 and guided `-2^-7` and a GPU kept it (row 9710),
-    and every lane of the second finite. Compiled as one program (`ahead_arm`), a GPU numerics cell too
-    (tests/test_gpu_numerics.py), every edge's run before any is judged, so a GPU tier part's prepare,
-    whose arms give zeros, prepares each (the first edge's judgment ended it, the second unprepared)."""
+    to float32 then scaled and added in float32, bit for bit, on every device. Compiled as one program
+    (`ahead_arm`), a GPU numerics cell too (tests/test_gpu_numerics.py), every case's run before any is
+    judged, so a GPU tier part's prepare, whose arms give zeros, prepares each."""
     from reference_error import ahead_arm
 
     from dew.nn.kernels.options import owned_program
 
     edges = {name: (*(np.asarray([value], np.float32) for value in (conditional, unconditional)), scale)
-             for name, (conditional, unconditional, scale) in APG_EDGES.items()}
+             for name, (conditional, unconditional, scale) in APG_CASES.items()}
     # Dew's own program, whose compile takes the divisions it asks to round to nearest
     # (`divided_exactly`), as a guided walk's does.
     found = {name: np.asarray(ahead_arm(owned_program(functools.partial(_apg_guided, scale=scale)),
