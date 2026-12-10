@@ -447,18 +447,27 @@ def _paired_output(call: Call, slots, loaded: tuple, staged: Sequence, beta_ref,
         return (tuple(ref.at[pl.ds(place * pair, pair)] for ref in staged[0]) if looped
                 else staged[place])
 
+    def scored(r, b, behind: int, carry=None):
+        gate, low = rows_of(r)
+        gated = family.columns_of(beta_ref.at[h, pl.ds(first + b * pair, pair)]) if call.gated_keys else None
+        operands.staged(call, algebra.chunk_scores(
+            functools.partial(tile, "queries", call.given, r),
+            functools.partial(tile, "keys", call.given, b), columns, gate, low, held.dtype,
+            Issuer(call), laid=columns_of(b), column_scale=gated,
+            apart=call.apart, behind=behind, plain=call.plain_decays), pairs(r, b))
+        return carry
+
     @pl.when(index == 0)
     def _():
-        for r in range(blocks):
-            gate, low = rows_of(r)
-            for b in range(r + 1):
-                gated = (family.columns_of(beta_ref.at[h, pl.ds(first + b * pair, pair)]) if call.gated_keys
-                         else None)
-                operands.staged(call, algebra.chunk_scores(
-                    functools.partial(tile, "queries", call.given, r),
-                    functools.partial(tile, "keys", call.given, b), columns, gate, low, held.dtype,
-                    Issuer(call), laid=columns_of(b), column_scale=gated,
-                    apart=call.apart, behind=(r - b) * pair, plain=call.plain_decays), pairs(r, b))
+        if not looped:
+            for r in range(blocks):
+                for b in range(r + 1):
+                    scored(r, b, (r - b) * pair)
+            return
+        # The blocks of pairs a diagonal at a time, `d` blocks below it, each a loop over its column blocks:
+        # its rows' distance from its columns (`behind`) a constant of the scores' derived forms.
+        for d in range(blocks):
+            jax.lax.fori_loop(0, blocks - d, lambda b, carry, d=d: scored(b + d, b, d * pair, carry), None)
 
     issue = Issuer(call)
 
