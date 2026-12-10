@@ -51,7 +51,7 @@ import contextvars
 import dataclasses
 import math
 import weakref
-from collections.abc import Callable, Collection, Hashable, Iterator, Sequence
+from collections.abc import Callable, Collection, Hashable, Iterator, Mapping, Sequence
 from typing import TYPE_CHECKING, NamedTuple
 
 import jax
@@ -72,6 +72,8 @@ from dew.nn.programs import (
     bound,
     dtype_of,
     entrywise,
+    equations,
+    inlined,
     ragged_layout,
     shape_of,
     with_bodies,
@@ -128,8 +130,9 @@ def fused_program(jaxpr: jcore.Jaxpr, *, _base: tuple[Hashable, Hashable] | None
     # weighed nor recognized: its index is never built (row 15691: the pass visits every nested body).
     if not recognize.binds_any(jaxpr, (*PRODUCTS, *recognize.ANCHORS)):
         return jaxpr
-    index = Index(jaxpr)
     base = choice_context(_base)
+    jaxpr = _opened_where_fused(jaxpr, base)
+    index = Index(jaxpr)
     front = _front(index, base)
     held = {place for region in front for place in region.places}
     identities = {}
@@ -149,6 +152,84 @@ def fused_program(jaxpr: jcore.Jaxpr, *, _base: tuple[Hashable, Hashable] | None
                         _fusing(jaxpr, region, fused_gemm, _launch_of(index, region, base)),
                         ("product", identities[region])) for region in products]
     return _spliced(jaxpr, written, _base=base)
+
+
+def _opened_where_fused(jaxpr: jcore.Jaxpr, base: tuple[Hashable, Hashable]) -> jcore.Jaxpr:
+    """`jaxpr` with each launch of XLA's arithmetic its meaning states (`_launched_arithmetic`: a norm's
+    portable path, bound for its weight gradient's schedule) opened in place where a product region the
+    pass takes replays any of it, and as written elsewhere: its elementwise part then a product's prologue
+    and its row statistic outside it, as a plain norm's (`_prologue`), its derivatives JAX's of the meaning
+    it ran, which the launch's were; a launch no region takes keeps its own rule."""
+    if not any(product_form(equation) for equation in jaxpr.eqns):
+        return jaxpr
+    meanings = {place: meaning for place, equation in enumerate(jaxpr.eqns)
+                if (meaning := _launched_arithmetic(equation)) is not None}
+    if not meanings:
+        return jaxpr
+    trial, made = _opened(jaxpr, meanings)
+    index = Index(trial)
+    held = {place for region in _front(index, base) for place in region.places}
+    fused = {place for found in _outside(index, held)
+             if (selected := taken(index, found, _base=base)) is not None for place in selected.replayed}
+    kept = {place: meanings[place] for place, laid in made.items() if fused.intersection(laid)}
+    return _opened(jaxpr, kept)[0] if kept else jaxpr
+
+
+def _launched_arithmetic(equation: jcore.JaxprEqn) -> jcore.ClosedJaxpr | None:
+    """The meaning of a bound launch (`derivatives.bind`'s `Realization.launch`: a custom derivative whose
+    primal is one `KernelGlue` span declared with its statement) whose body runs XLA's arithmetic alone, no
+    kernel or host call at any depth (a norm's portable path, `norms.stream_rms_normalized`), traced over
+    the span's operands as the span calls its own (`KernelGlue.layout`): the arithmetic its derivatives are
+    JAX's of, run as written; None for any other equation."""
+    if equation.primitive is not jcore.primitives.custom_jvp_call_p:
+        return None
+    primal = equation.params["call_jaxpr"].jaxpr
+    if len(primal.eqns) != 1 or list(primal.outvars) != list(primal.eqns[0].outvars):
+        return None
+    (span,) = primal.eqns
+    kind = span.params.get("kind") if span.primitive is derivative_kinds.marked_call_p else None
+    if not (isinstance(kind, derivative_kinds.KernelGlue) and kind.declared is not None
+            and kind.declared.meaning is not None and kind.layout is not None):
+        return None
+    if any(word in str(inner.primitive) for inner in equations(span.params["call_jaxpr"])
+           for word in ("pallas", "mosaic", "callback", "custom_call")):
+        return None
+    meaning = kind.declared.meaning
+    traced = jax.make_jaxpr(lambda *arrays: jax.tree.leaves(kind.layout(meaning, *arrays)))(
+        *(forms.typed(var) for var in span.invars))
+    if [var.aval for var in traced.jaxpr.outvars] != [var.aval for var in span.outvars]:
+        return None
+    return traced
+
+
+def _opened(jaxpr: jcore.Jaxpr, meanings: Mapping[int, jcore.ClosedJaxpr]
+            ) -> tuple[jcore.Jaxpr, dict[int, range]]:
+    """`jaxpr` with each bound launch at a place of `meanings` run in place as its meaning's own equations
+    (`_launched_arithmetic`'s, `programs.inlined`) over the launch's operands, every later reader of its
+    results reading the meaning's; and each opened launch's places in the result."""
+    renamed: dict[jcore.Var, jcore.Var | jcore.Literal] = {}
+    written: list[jcore.JaxprEqn] = []
+    made: dict[int, range] = {}
+
+    def read(atom):
+        held = isinstance(atom, jcore.Var) and not isinstance(atom, jcore.Literal)
+        return renamed.get(atom, atom) if held else atom
+
+    for place, equation in enumerate(jaxpr.eqns):
+        equation = equation.replace(invars=[read(atom) for atom in equation.invars])
+        meaning = meanings.get(place)
+        if meaning is None:
+            written.append(equation)
+            continue
+        closed = equation.params["call_jaxpr"]
+        (span,), launched = inlined(closed.jaxpr, equation.invars, closed.consts)
+        inner, opened = inlined(meaning.jaxpr, span.invars, meaning.consts)
+        held = dict(zip(span.outvars, opened, strict=True))
+        made[place] = range(len(written), len(written) + len(inner))
+        written.extend(inner)
+        for out, atom in zip(equation.outvars, launched, strict=True):
+            renamed[out] = held.get(atom, atom) if isinstance(atom, jcore.Var) else atom
+    return with_equations(jaxpr, written, outvars=[read(atom) for atom in jaxpr.outvars]), made
 
 
 def _launch_of(index: Index, region: Region, base: tuple[Hashable, Hashable]):

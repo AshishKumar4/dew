@@ -324,13 +324,23 @@ def normed_twice(x, w):
     return rows @ w, rows @ w[:, ::-1]
 
 
-@pytest.mark.parametrize("layer", [normed, normed_twice], ids=lambda layer: layer.__name__)
+def module_normed(x, w):
+    """An RMSNorm's rows through a model's own norm on its XLA path (`norms.rms_normalized`: a launch of its
+    arithmetic, bound for its weight's gradient), projected."""
+    from dew.nn.norms import rms_normalized
+
+    return rms_normalized(x, w[:, 0], 1e-6, x.dtype, scale_offset=False, scale_after_cast=False,
+                          fp32_statistics=True, implementation="xla") @ w
+
+
+@pytest.mark.parametrize("layer", [normed, normed_twice, module_normed], ids=lambda layer: layer.__name__)
 @lowers("sm90")
 def test_a_norms_normalization_runs_in_its_projections_prologue(layer):
     """An RMSNorm's rows projected, under the pass on an H100 whose template a call names: each product's
     prologue is the normalization (the row statistic outside it), which the template runs on each loaded
     tile (its 'gemm_prologue' route the fused kernel's), each projection of one normalized row its own,
-    where the pass took the normalized row as a given operand; and the program computes as written,
+    where the pass took the normalized row as a given operand, a model's norm bound as a launch of its
+    arithmetic opened in place (`fusion._opened_where_fused`); and the program computes as written,
     gradients too (check 1)."""
     from contract_support import normal_drawn
     from reference_error import assert_as_exact, with_gradients
