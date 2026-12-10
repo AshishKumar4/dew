@@ -524,7 +524,7 @@ def unit_restored_grads(grads, kinds, rows: jax.Array) -> list[jax.Array]:
 
 def dq_finish(sums: DqSums, prior: jax.Array, state_total: jax.Array, peak0: jax.Array,
               shares: tuple[jax.Array, jax.Array], peak: jax.Array, anchor: jax.Array, delta: jax.Array, *,
-              accurate: bool):
+              accurate: bool, offset: jax.Array | None = None):
     """A dQ pass's results from its sums, each taken to the pass's own denominator, the initial state's
     `state_total` and its keys' weights, so the weights it differentiates sum to one over its own logits
     whichever pass gave D: the cotangents' sums from the prior by their ratio (one division, about 1),
@@ -537,11 +537,15 @@ def dq_finish(sums: DqSums, prior: jax.Array, state_total: jax.Array, peak0: jax
     refinement below the rounded D's ulp, which an initial state's maximum's gradient reads), the
     denominator, the keys' share of the weights, and the hook gradients; a row the forward read NaN for its
     lack of mass (its `prior` NaN, `algebra.nan_massless`) keeps its NaN denominator, which the dK/dV launch's
-    weights take."""
+    weights take. With `offset`, the
+    per-row amount a call's cotangent on its denominator took off D (`attention_route.attend`'s `stats`), the
+    refinement stays rounding's alone: the sums about `D - offset` refine back to it, not to D."""
     total, ratio = dq_denominator(prior, state_total, sums.mass)
     over = inverse(total)
     mass, residual = sums.mass * over, sums.residual * ratio
     refined, below = refinement(residual, mass, peak0, shares, peak, total, anchor, delta)
+    if offset is not None:
+        refined = refined - offset
     grads = tuple(grad * ratio - refined * (weighed * over)
                   for grad, weighed in zip(sums.grads, sums.weighed, strict=True))
     refined_delta, lost = two_sum(delta, refined)

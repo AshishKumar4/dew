@@ -664,7 +664,8 @@ def test_the_mosaic_mainloop_lowers_on_each_shards_own_rows_and_heads(axes, whol
 def test_the_route_takes_score_hooks_the_initial_state_and_an_output_hook():
     """`attend` runs a score hook and the initial state, and an output hook on its output, its backward
     differentiating through it: the hooked call on par with the hook of the unhooked one, its output and
-    every operand's gradient (check 1)."""
+    every operand's gradient (check 1); and returns its softmax's rows (`stats`), differentiated with its
+    maximum held, on par with the reference's."""
     query, key, value, sinks, _ = drawing(QUERIES, KEYS, jnp.float32, sinks=True)(0)
     assert sinks is not None
     spans = template.spans(QUERIES, KEYS, ROWS, causal=True)
@@ -687,6 +688,27 @@ def test_the_route_takes_score_hooks_the_initial_state_and_an_output_hook():
 
     assert_as_exact(jax.jit(with_gradients(hooked)), jax.jit(with_gradients(after)), draw,
                     "the route's output hook", seeds=FEWEST_SEEDS, truth_fn=with_gradients(truth))
+
+    # Its softmax's rows (`stats`): the output fp32, the maximum held and the denominator's derivative
+    # `exp(s - peak)` a key's, so a loss through `log(total) + peak` and the output is on par with the
+    # reference's rows under the held maximum, each gradient fed through the backward's D (`offset`).
+    def logged(out, peak, total):
+        return out + (jnp.log(total) + peak).swapaxes(1, 2)[..., None]
+
+    def stated(query, key, value):
+        return logged(*attention_route.attend(query, key, value, spans, template.Hooks(), stats=True))
+
+    def rows_of(query, key, value):
+        out, peak, total = template.reference(query, key, value, spans, template.Hooks(), residuals=True,
+                                              out_dtype=jnp.float32)
+        held = jax.lax.stop_gradient(peak)
+        return logged(out, held, total * jnp.exp(peak - held))
+
+    out, peak, total = attention_route.attend(query, key, value, spans, template.Hooks(), stats=True)
+    rows_shape = (ROWS, HEADS, QUERIES)
+    assert (out.dtype, peak.shape, total.shape) == (jnp.float32, rows_shape, rows_shape)
+    assert_as_exact(jax.jit(with_gradients(stated)), jax.jit(with_gradients(rows_of)), draw,
+                    "the route's softmax rows", seeds=FEWEST_SEEDS)
 
 
 def test_an_output_hook_reads_the_normalized_output_before_it_narrows():

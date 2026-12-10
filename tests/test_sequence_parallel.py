@@ -21,7 +21,7 @@ import functools
 
 import jax
 import jax.numpy as jnp
-from reference_error import FEWEST_SEEDS, assert_as_exact, with_gradients
+from reference_error import FEWEST_SEEDS, as_given, assert_as_exact, with_gradients
 
 from dew.nn.attention import attention_kernel, scaled_dot_product_attention
 from dew.nn.attention_parallel import exchanged_heads_attention, gathered_keys_attention
@@ -104,10 +104,17 @@ def cudnn_runs_inside_either_exchange(exchange, causal):
                                                             implementation=implementation)
 
     def split(q, k, v):
-        with jax.set_mesh(MeshSpec(sequence=2).build(jax.devices()[:2])):
-            return through(exchange, q, k, v, causal=causal, implementation="cudnn")
+        return through(exchange, q, k, v, causal=causal, implementation="cudnn")
 
-    assert_as_exact(jax.jit(with_gradients(split)), jax.jit(with_gradients(whole("cudnn"))), draw,
+    traced = jax.jit(with_gradients(split))
+
+    def on_the_pair(*arguments):
+        # The mesh set around the jitted call, never inside a trace (JAX's `set_mesh` refuses one): the arm
+        # runs as given (`as_given`), as `sharded`'s split arm does.
+        with jax.set_mesh(MeshSpec(sequence=2).build(jax.devices()[:2])):
+            return traced(*arguments)
+
+    assert_as_exact(as_given(on_the_pair), jax.jit(with_gradients(whole("cudnn"))), draw,
                     f"cudnn inside the {exchange}", seeds=FEWEST_SEEDS,
                     truth_fn=with_gradients(whole("reference")))
 

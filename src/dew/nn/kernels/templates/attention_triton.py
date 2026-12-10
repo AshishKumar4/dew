@@ -760,13 +760,14 @@ def _issued(a: jax.Array, b: jax.Array, *, interpret: bool, accurate: bool = Fal
 
 def _dq_kernel(bounds_ref, start_ref, end_ref, *refs, ids: bool, score_kinds: tuple[Kind, ...], score_mod,
                scale: float, prescale: float, grad_scale: float, how: algebra.Recompute, block_k: int,
-               split: bool, accurate: bool, interpret: bool):
+               split: bool, accurate: bool, interpret: bool, offset: bool = False):
     refs = list(refs)
     id_refs = [refs.pop(0), refs.pop(0)] if ids else []
     (query_ref, key_ref, value_ref, dout_ref, peak_ref, total_ref, initial_ref, maximum_ref, index_ref,
      anchor_value_ref, shift_ref) = (refs.pop(0) for _ in range(11))
     # The forward's split sums and denominator, where it gives them (`gradient.split_delta`).
     split_refs = [refs.pop(0) for _ in range(4 if split else 0)]
+    offset_ref = refs.pop(0) if offset else None
     score_refs = [refs.pop(0) for _ in score_kinds]
     (dq_ref, delta_ref, anchor_ref, peak_out_ref, total_out_ref, mass_ref, lost_ref, index_out_ref,
      *outputs) = refs
@@ -796,7 +797,8 @@ def _dq_kernel(bounds_ref, start_ref, end_ref, *refs, ids: bool, score_kinds: tu
     sums = tuple(ref[...] for ref in split_refs) if split else None
     found = program.dq_program(
         program.DqRows(query, dout, peak_ref[...], total_ref[...], initial_ref[...], maximum_ref[...],
-                       index_ref[...], shift_ref[...], anchor_value_ref[...], sums),
+                       index_ref[...], shift_ref[...], anchor_value_ref[...], sums,
+                       None if offset_ref is None else offset_ref[...]),
         bounds_ref[0], bounds_ref[1], formed, score_mod=score_mod, score_kinds=score_kinds,
         prescale=prescale, grad_scale=grad_scale, how=how, accurate=accurate,
         dot=functools.partial(_issued, interpret=interpret),
@@ -956,8 +958,8 @@ class TritonBackward(AttentionLaunch, Template[BackwardTiles]):
     prescale: float = 1.0
 
     def _fwd(self, query, key, value, dout, peak, total, initial_term, maximum, key_index, anchor_value,
-             shift, others, own, others_total, forward_total, start, end, query_ids, key_ids, score_params, *,
-             interpret: bool, config: BackwardTiles, return_residuals: bool = False):
+             shift, others, own, others_total, forward_total, offset, start, end, query_ids, key_ids,
+             score_params, *, interpret: bool, config: BackwardTiles, return_residuals: bool = False):
         shared = {"score_mod": self.score_mod, "score_kinds": self.score_kinds, "scale": self.scale,
                   "prescale": self.prescale, "grad_scale": self.scale * self.prescale, "how": self.how,
                   "block_q": config.block_q,
@@ -974,9 +976,11 @@ class TritonBackward(AttentionLaunch, Template[BackwardTiles]):
         unit = gradient.unit_exponents(dout, value, self.scale * self.prescale, accurate=self.accurate,
                                        keys=key.dtype, per_head=Kind.HEAD in self.score_kinds)
         queried = dout if unit is None else gradient.unit_scaled(dout, unit)
+        if offset is not None and unit is not None:
+            offset = gradient.unit_scaled(offset, jnp.swapaxes(unit, 1, 2))
         dq_out = _dq_launch(query, key, value, queried, peak, total, initial_term, maximum, key_index,
                             anchor_value, shift, sums, *spans, warps=config.dq_warps,
-                            stages=config.dq_stages, **shared)
+                            stages=config.dq_stages, offset=offset, **shared)
         if unit is not None:
             dq_out = _unit_restored(dq_out, unit, self.score_kinds)
         delta, anchor, peak, total = dq_out[1:5]
@@ -1127,7 +1131,7 @@ def _dq_launch(query, key, value, dout, peak, total, initial_term, maximum, key_
                sums, start, end, query_ids, key_ids, score_params, *, blocks, score_mod,
                score_kinds: tuple[Kind, ...], scale: float, prescale: float, grad_scale: float,
                how: algebra.Recompute, block_q: int, block_k: int, warps: int, stages: int, accurate: bool,
-               interpret: bool) -> tuple[jax.Array, ...]:
+               interpret: bool, offset: jax.Array | None = None) -> tuple[jax.Array, ...]:
     """The backward's dQ launch over padded operands (`backward` pads them): a program per query block
     and query head runs the dQ program (`attention_program.dq_program`) over the key blocks the block map
     gives it, from the forward's split `sums` or, where None, its own first pass. Returns dQ
@@ -1158,6 +1162,9 @@ def _dq_launch(query, key, value, dout, peak, total, initial_term, maximum, key_
         in_specs += [pl.BlockSpec((None, None, block_q, value_width), lambda i, b, h: (b, h, i, 0)),
                      per_head, per_head, per_head]
         arrays += list(sums)
+    if offset is not None:
+        in_specs.append(per_head)
+        arrays.append(offset)
     for param, kind in zip(score_params, score_kinds, strict=True):
         in_specs.append(_param_spec(kind, param, block_q, keys))
         arrays.append(param)
@@ -1180,7 +1187,8 @@ def _dq_launch(query, key, value, dout, peak, total, initial_term, maximum, key_
                                score_mod=score_mod, scale=scale, prescale=prescale, grad_scale=grad_scale,
                                how=how,
                                block_k=block_k,
-                               split=sums is not None, accurate=accurate, interpret=interpret)
+                               split=sums is not None, accurate=accurate, interpret=interpret,
+                               offset=offset is not None)
     out = launches.pallas_call(
         kernel, grid=(queries // block_q, batch, heads), in_specs=in_specs, out_specs=out_specs,
         out_shape=out_shape, interpret=interpret, name="attention_dq",
@@ -1287,7 +1295,8 @@ def backward_unfitted(query: jax.Array, key: jax.Array, value: jax.Array, spans:
 def backward(query: jax.Array, key: jax.Array, value: jax.Array, spans: KeySpans, hooks: Hooks | None,
              dout: jax.Array, *, residuals: tuple[jax.Array, jax.Array, jax.Array, Split] | None = None,
              split: bool = True, scale: float | None = None, natural: bool = NATURAL,
-             accurate: bool = ACCURATE, interpret: bool = False, rounded: bool = True) -> Gradients:
+             accurate: bool = ACCURATE, interpret: bool = False, rounded: bool = True,
+             offset: jax.Array | None = None) -> Gradients:
     """The template's backward on the Triton mainloop (`gradients`, `TritonBackward`), from the forward's
     `residuals`: its maxima, denominators, anchor keys and split sums (`forward`'s, which it takes again
     where None). With `split`, D comes from the split sums; without, the dQ launch takes its own first pass
@@ -1316,4 +1325,4 @@ def backward(query: jax.Array, key: jax.Array, value: jax.Array, spans: KeySpans
                             initial=initial)(*arrays, interpret=interpret)
 
     return gradients(launch, query, key, value, spans, hooks, dout, residuals, block=BLOCK, scale=scale,
-                     rounded=rounded)
+                     rounded=rounded, offset=offset)

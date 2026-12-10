@@ -283,7 +283,7 @@ def _seen(spans: tuple[jax.Array, jax.Array, jax.Array | None, jax.Array | None]
 def _dq_launch(query, key, value, dout, peak, total, initial_term, maximum, key_index, anchor_value, shift,
                sums, spans, score_params, *, score_mod, score_kinds: tuple[Kind, ...], scale: float,
                prescale: float, grad_scale: float, how: algebra.Recompute, block_q: int, block_k: int,
-               split: bool, accurate: bool, drop=None):
+               split: bool, accurate: bool, drop=None, offset=None):
     """The Triton mainloop's dQ launch (`attention_triton._dq_launch`), a query block and head at a time,
     each running the dQ program (`attention_program.dq_program`) from the forward's split `sums`, without
     `split` from its own first pass, and under dropout (`drop`) from its centred one."""
@@ -324,7 +324,8 @@ def _dq_launch(query, key, value, dout, peak, total, initial_term, maximum, key_
             peak[row, head, rows], total[row, head, rows], initial_term[row, head, rows],
             maximum[row, head, rows], key_index[row, head, rows], shift[row, head, rows],
             jax.lax.dynamic_slice_in_dim(anchor_value[row, :, head], i * block_q, block_q),
-            tuple(part[row, head, rows] for part in sums))
+            tuple(part[row, head, rows] for part in sums),
+            None if offset is None else offset[row, head, rows])
         found = attention_program.dq_program(
             found_rows, lo, hi, formed, score_mod=score_mod, score_kinds=score_kinds,
             prescale=prescale, grad_scale=grad_scale, how=how, accurate=accurate, dot=interpreted_dot,
@@ -523,7 +524,8 @@ def _fused_launch(query, key, value, dout, peak, total, anchor, delta, key_index
 
 
 def _launch(query, key, value, dout, peak, total, initial_term, maximum, key_index, anchor_value, shift,
-            others, own, others_total, forward_total, start, end, query_ids, key_ids, score_params, *,
+            others, own, others_total, forward_total, offset, start, end, query_ids, key_ids, score_params,
+            *,
             score_mod, score_kinds: tuple[Kind, ...], score_dtypes: tuple[str, ...], scale: float,
             prescale: float, block_q: int, block_k: int, split: bool, natural: bool, accurate: bool,
             initial: bool, drop=None):
@@ -549,6 +551,8 @@ def _launch(query, key, value, dout, peak, total, initial_term, maximum, key_ind
         anchor, delta, chosen = gradient.split_delta(others, own, others_total, forward_total, state_total,
                                                     values, jnp.swapaxes(dout, 1, 2).astype(jnp.float32),
                                                     key_index, shift, rows=interpreted_rows)
+        if offset is not None:
+            delta = delta - offset
         dq, dk, dv = _fused_launch(query, key, value, dout, maximum, forward_total, anchor, delta, chosen,
                                    spans, score_mod=score_mod, scale=scale, prescale=prescale,
                                    grad_scale=scale * prescale, how=how, block_q=block_q, block_k=block_k)
@@ -561,9 +565,11 @@ def _launch(query, key, value, dout, peak, total, initial_term, maximum, key_ind
                                    reach=1.0 if drop is None else drop.reach,
                                    per_head=Kind.HEAD in score_kinds)
     queried = dout if unit is None else gradient.unit_scaled(dout, unit)
+    if offset is not None and unit is not None:
+        offset = gradient.unit_scaled(offset, jnp.swapaxes(unit, 1, 2))
     dq, softmax, chosen, dq_grads = _dq_launch(by_power(query, prescale), key, value, queried, peak, total,
                                                initial_term, maximum, key_index, anchor_value, shift, sums,
-                                               spans, score_params, split=split, **shared)
+                                               spans, score_params, split=split, offset=offset, **shared)
     if unit is not None:
         rows = jnp.swapaxes(unit, 1, 2)
         delta, anchor, m, denominator, mass, lost = softmax
@@ -582,7 +588,7 @@ def backward(config: Tiles, query: jax.Array, key: jax.Array, value: jax.Array, 
              hooks: Hooks | None, dout: jax.Array, *,
              residuals: tuple[jax.Array, jax.Array, jax.Array, Split] | None = None, split: bool = True,
              scale: float | None = None, natural: bool = NATURAL, accurate: bool = ACCURATE,
-             rounded: bool = True) -> Gradients:
+             rounded: bool = True, offset: jax.Array | None = None) -> Gradients:
     """The template's backward on this mainloop (`gradients`) at `config`, from the forward's `residuals`
     (this mainloop's `xla_mainloop`'s where None); with `split`, D from the forward's split sums, as the
     Triton mainloop's `backward`, `natural` keeping the forward's logits natural and `accurate` taking the
@@ -604,4 +610,4 @@ def backward(config: Tiles, query: jax.Array, key: jax.Array, value: jax.Array, 
     launch = functools.partial(_launch, block_q=block_q, block_k=block_k, split=split, natural=natural,
                                accurate=accurate, initial=initial, drop=None if hooks is None else hooks.drop)
     return gradients(launch, query, key, value, spans, hooks, dout, residuals, block=pad, scale=scale,
-                     rounded=rounded)
+                     rounded=rounded, offset=offset)
