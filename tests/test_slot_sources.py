@@ -97,10 +97,12 @@ def test_a_block_slot_source_trains_checkpoints_exports_and_serves_its_updated_r
     rows = loaded.layout.rows(loaded.tokenizer, loaded.specials, request["state"], question)
     # Both loads hold one layout of the weights, the run's packed and the export's apart packed alike
     # (ledger 2299), so under the run's layout and widths, whose window and budget declare the pass's
-    # shape (`Decide.pass_shapes`), they run one program.
+    # shape (`Decide.pass_shapes`), and placed alike (the run's over its mesh's devices, whose windows a pass
+    # splits among them), they run one program.
     assert jax.tree.structure(loaded.variables) == jax.tree.structure(exported.variables)
-    np.testing.assert_array_equal(loaded.scored(rows),
-                                  replace(exported, layout=loaded.layout, budget=loaded.budget).scored(rows))
+    placed = jax.device_put(exported.variables, jax.tree.map(lambda leaf: leaf.sharding, loaded.variables))
+    alike = replace(exported, layout=loaded.layout, budget=loaded.budget, variables=placed)
+    np.testing.assert_array_equal(loaded.scored(rows), alike.scored(rows))
     server = ScoringServer.from_task(*exported.scoring())
     first, second = server.submit(request), server.submit(request)
     server.step()
