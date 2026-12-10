@@ -1316,25 +1316,32 @@ a derived form replaces a hand-written one only where it states the walk, passes
   fresh process with the store alone warm, the step faster to its first run, its program the same.
 - A declaration's tiles of one class of sizes take one derivation: the class's canonical sizes'
   (`derive._classed`). A class is its region's structure with each extent past one a symbol and what a
-  derivation reads of the sizes beside it (`derive._shape_of`): each extent's power of two (`rules.log2_of`),
-  the order of their values, each reduction's length's power and whether it counts exactly, each product's
-  contracted length's power and whether it is at most 256 (`engine.reduced`, `engine.contracted`, the facts'
-  own), and every other value as it is (an extent of none or one, a literal, a bound, a captured constant a
-  host holds) beside what every derivation reads (`setting.context`, 64-bit values and JAX's promotion modes
-  among it); every rule reads an extent only as that (equal to another, ordered, its power), so forms derived
-  at one size of a class compute the declaration at every other. A class is taken only under the source's rule
-  sets (`rules.sourced`: a set registered at run time states no such contract). Its canonical sizes are the
-  class's alone (`derive._canonical`: each extent the top of its power of two's range, distinct extents of one
-  power just below it in their order), traced once a class and held to the class's key and to those sizes (a
-  declaration's own test of a size, or a reshape of its sizes, derives that size at its own), derived and
-  stored as any sizes are, and the class's record held by its key (never by the canonical sizes alone, whose
-  trace may read what a shape does not) with the facts its canonical trace read, checked wherever it is taken
-  (`_cache.holding`): each size of the class is bound from it as a stored entry is, its appended parameters'
-  extents mapped (`derive.SIZED_PARAMETERS`), at its own trace's cost, and its forms are its class's whichever
-  size a process (or an earlier one, through the store) derived first. They are priced at the canonical sizes,
-  not at each size's own: each extent of a class lies within twice another's, a price over several extents
-  further apart. The oracle derives each classed size afresh beside it and holds the tables it appends to the
-  class's (`derive.Diverged`).
+  derivation reads of the sizes beside it (`derive._shape_of`): the power of two (`rules.log2_of`) of each
+  extent a reduction reduces or a product contracts (`derive._summed`, the only extents whose power a rule's
+  fact reads), the order of all their values, each reduction's length's power and whether it counts exactly,
+  each product's contracted length's power and whether it is at most 256 (`engine.reduced`,
+  `engine.contracted`, the facts' own), and every other value as it is (an extent of none or one, a literal, a
+  bound, a captured constant a host holds) beside what every derivation reads (`setting.context`, 64-bit
+  values and JAX's promotion modes among it); every rule reads an extent only as that (equal to another,
+  ordered, a summed one's power), so forms derived at one size of a class compute the declaration at every
+  other. A class is taken only under the source's rule sets (`rules.sourced`: a set registered at run time
+  states no such contract). Its canonical sizes are the class's alone (`derive._canonical`: each summed extent
+  the top of its power of two's range, distinct ones of one power just below it in their order; each other
+  extent the greatest power of two below the extent above it, or past the largest summed one the least above
+  the one below; none where the order holds at no such sizes, each size then derived at its own), traced once
+  a class and held to the class's key and to those sizes (a declaration's own test of a size, or a reshape of
+  its sizes, derives that size at its own), derived and stored as any sizes are, and the class's record held
+  by its key (never by the canonical sizes alone, whose trace may read what a shape does not) with the facts
+  its canonical trace read, checked wherever it is taken (`_cache.holding`): each size of the class is bound
+  from it as a stored entry is, its appended parameters' extents mapped (`derive.SIZED_PARAMETERS`), at its
+  own trace's cost, and its forms are its class's whichever size a process (or an earlier one, through the
+  store) derived first. They are priced at the canonical sizes, not at each size's own, the class's trade: a
+  summed extent lies within twice its canonical one, but an extent no sum reads only keeps its order among the
+  others, so a choice the extraction weighs by those extents' magnitudes rather than their order (a sum of
+  products of them) may be the canonical sizes' where a size's own would differ; every such choice computes
+  the declaration (the rules fired are the class's), and a declaration's tiles take one derivation a class
+  rather than one a tile. The oracle derives each classed size afresh beside it and holds the tables it
+  appends to the class's (`derive.Diverged`).
 - A released package ships the entries of the derivations its declared steps' templates request
   (`tools/derived_catalogue.py`, run by the release CI's derived job for the CUDA generations it configures
   and handed to the package's build, `tools/ci/package.sh`'s `DEW_DERIVED`, its output the package data under

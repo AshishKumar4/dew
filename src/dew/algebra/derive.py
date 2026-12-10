@@ -1224,6 +1224,9 @@ def _canonical(shaped: _Shape) -> tuple[int, ...] | None:
     ceiling = 1
     for size, summed in reversed(order[:top + 1]):
         if not summed:
+            if ceiling <= 2:
+                # No power of two past one under it: the class's order holds at no canonical sizes.
+                return None
             canonical[size] = 1 << ((ceiling - 1).bit_length() - 1)
         ceiling = canonical[size]
     floor = 1

@@ -153,12 +153,6 @@ def walked_whole(forms: Derived, stepped=None):
     return run
 
 
-def unscaled(q, k, v, rows, keys):
-    """A walked sum of local products that takes no rescale: each key's score times its value, summed."""
-    del rows, keys
-    return (q @ k.T) @ v
-
-
 def held(q, k, v, rows, keys):
     """Attention whose largest logit weighs exactly 1, its exponent held to 0 by a select (the accurate
     form's weights over scaled logits, against a compiler's contraction of the scale into the subtraction)."""
@@ -283,20 +277,6 @@ def test_a_quotient_divides_at_the_divisions_own_shape():
     found = walks.evaluator(region, [*closed.consts, total], {}, quotient=quotient)(region.outputs[0])
     assert seen == [(4, 1)], seen
     np.testing.assert_array_equal(np.asarray(found), np.asarray(reciprocal(total)))
-
-
-def unshifted(q, k, v, rows, keys):
-    """Softmax with no maximum: no walked reduction scales the sums, each an independent sum."""
-    del rows, keys
-    p = jnp.exp((q @ k.T) * WIDTH ** -0.5)
-    return (p @ v) / jnp.sum(p, axis=-1)[:, None]
-
-
-def peaks(q, k, v, rows, keys):
-    """Each query's largest logit over the keys it sees, -inf for a query that sees none."""
-    del v
-    seen = (keys[None, :] <= rows[:, None]) & (rows[:, None] > 0)
-    return jnp.max(jnp.where(seen, precision.float32_einsum("rw,kw->rk", q, k), -jnp.inf), axis=-1)
 
 
 def latest(q, k, v, rows, keys):
@@ -429,6 +409,15 @@ def test_the_oracle_reads_only_entries_a_derivation_it_held_wrote(tmp_path, monk
 
     _, limited = walked("held", "fifth", checked=True, oracle=(*ALGEBRA.value.oracle, ("time_limit", 1e6)))
     assert limited.get("miss", 0) >= 1 and not limited.get("hit", 0), limited
+
+    # A tile whose size class no canonical sizes hold (four extents under its one summed one, `_canonical`)
+    # derives at its own sizes.
+    deep = derive.Reduction(lambda values: jnp.sum(jnp.exp(values), axis=-1),
+                            {"values": ("a", "b", "c", "d", "keys")}, walked="keys", exponent="e")
+    values = jnp.asarray(np.random.default_rng(7).standard_normal((2, 3, 4, 5, 8)), jnp.float32)
+    forms = walks.derive(deep, accurate=False, saturation=SATURATION)
+    state = forms.step(forms.init({"values": (values.shape, values.dtype)}), {"values": values})
+    assert all(np.isfinite(np.asarray(leaf)).all() for leaf in jax.tree.leaves(state)), state
 
 
 def test_an_exact_walk_holds_no_solve_across_its_solvers_options(tmp_path, monkeypatch):
