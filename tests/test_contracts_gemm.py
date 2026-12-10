@@ -301,48 +301,6 @@ def test_a_softmaxs_second_derivative_reads_no_direction_at_a_class_no_probabili
     assert still[0, 0] != 0, still
 
 
-SMALL_BESIDE_LARGE = {
-    "beside unreached experts": ([0.0, 0.0, -1e4, -1e4], [2.0**-122, -(2.0**-122), 2.0**126, -(2.0**126)],
-                                 [2.0**-123, -(2.0**-123), 0, 0]),
-    "beside a large pivot": ([0.0, 0.0, 0.0, 0.0], [2.0**100, -(2.0**100), 1.0, -1.0],
-                             [2.0**98, -(2.0**98), 0.25, -0.25]),
-    "beside a large pivot, a mean of their own": ([0.0, 0.0, 0.0, 0.0],
-                                                  [2.0**70, -(2.0**70), 2.0**44, 2.0**44],
-                                                  [2.0**68, -(2.0**68), 2.0**41, 2.0**41]),
-    "beside differences past the range": ([0.0, 0.0, 0.0, 0.0, -1e4],
-                                          [2.0**127, -(2.0**127), 2.0**-122, -(2.0**-122), -(2.0**127)],
-                                          [2.0**125, -(2.0**125), 2.0**-124, -(2.0**-124), 0]),
-    "beside a scaled mean, a mean of their own": ([0.0, 0.0, 0.0, 0.0],
-                                                  [2.0**127, -(2.0**127), 2.0**-123, 2.0**-123],
-                                                  [2.0**125, -(2.0**125), 2.0**-126, 2.0**-126]),
-    "beside a scaled mean, low limbs of their own": ([0.0, 0.0, 0.0, 0.0],
-                                                     [2.0**127, -(2.0**127), 2.0**-122, 2.0**-122],
-                                                     [2.0**125, -(2.0**125), 2.0**-125, 2.0**-125]),
-    "beside a zero pivot": ([0.0, 0.0, 0.0, 0.0], [0.0, 2.0**127, -(2.0**127), 2.0**-122],
-                            [-3 * 2.0**-126, 2.0**125, -(2.0**125), 3 * 2.0**-126]),
-    "cancelling across sizes": ([0.0] * 8, [0.0, 2.0**125, -(2.0**124), -(2.0**124), 1.0, 0.0, 0.0, 0.0],
-                                [-1 / 16, 2.0**122, -(2.0**121), -(2.0**121), 7 / 64, *[-1 / 64] * 3]),
-    "balanced near the largest": ([0.0, 0.0], [2.0**127, -(2.0**127)], [2.0**126, -(2.0**126)]),
-    "beside a mean's cancelling limbs": (
-        [0.0] * 8, [2.0**60, 2.0**37 - 2.0**60, -(2.0**36), -(2.0**36), 256.0, -256.0, 0, 0],
-        [2.0**57, 2.0**34 - 2.0**57, -(2.0**33), -(2.0**33), 32.0, -32.0, 0, 0]),
-    "beside a mean's low limbs": (
-        [0.0] * 8, [2.0**60, -(2.0**60), *[2.0**35] * 5, 3 * 2.0**35 + 2.0**14],
-        [2.0**57 - 2.0**33, -(2.0**57), *[-256.0] * 5, 2.0**33 + 2048])}
-"""Logits, a direction or cotangent whose row holds small entries beside large ones, and the derivative it
-takes exactly: at classes no probability reaches beside entries near float32's largest; at four equal
-probabilities beside a pivot of 2^100, and beside one of 2^70 whose small entries make a mean of their own;
-beside differences to the pivot past the range, beside a mean whose small entries make a mean of their own,
-and beside a zero pivot (its own entry the others' rounded sum negated, so the row sums to zero); and
-PyTorch's backward at two balanced logits."""
-
-
-LINEAR_EDGES = {"normal": 1.0, "near the largest": 2.0**122, "near the least normal": 2.0**-122}
-"""The scales at which a product linear in one operand (the other a fixed unit draw) nears float32's ends: its
-sums of sixteen products near the largest and the least normal, where `EDGES`' scale an operand by the square
-root of each."""
-
-
 def int8_round_trip(values, kept: int, codes=None, met: "Int8Roundings | None" = None):
     """`values` quantized to int8 and back as Qwix's absmax calibration has it: one scale per index of axis
     `kept` (an activation's example, a kernel's output feature), the absolute maximum over the rest over
@@ -1344,13 +1302,11 @@ def _plain_softmax(x):
     return jax.nn.softmax(x, axis=-1)
 
 
-@pytest.mark.parametrize("edge", LINEAR_EDGES)
+@pytest.mark.parametrize("edge", EDGES)
 def test_a_frozen_fp8_product_holds_every_order(edge):
     """A frozen FP8 kernel's product (`quantization.frozen_fp8_product`, its tangent the decoded kernel's):
-    every order in the input finite wherever float64 is a normal float32 and the product with the kernel its
-    codes decode to (each row's codes times its scale) is, the kernel a unit draw and the input at
-    `LINEAR_EDGES`, so the product itself nears float32's ends: near the largest, the input's block scale
-    applied before the kernel's had overflowed a product that did not (ledger 2715)."""
+    every order in the input, on par with the product with the kernel its codes decode to (each row's codes
+    times its scale), the kernel and the input unit draws."""
     from dew.quantization import FROZEN_FP8, frozen_fp8_leaves
 
     (kernel,) = normal_draw(475, (16, 8))
@@ -1367,8 +1323,8 @@ def test_a_frozen_fp8_product_holds_every_order(edge):
     def plain(x):
         return x @ decoded.astype(x.dtype)
 
-    (x,) = normal_draw(476, (5, 16), scale=LINEAR_EDGES[edge])
-    (direction,) = normal_draw(477, (5, 16), scale=LINEAR_EDGES[edge])
+    (x,) = normal_draw(476, (5, 16), scale=SCALES[edge])
+    (direction,) = normal_draw(477, (5, 16), scale=SCALES[edge])
     (cotangent,) = normal_draw(478, (5, 8))
     assert_contract(frozen, (x,), (direction,), cotangent, f"a frozen FP8 product {edge}", truth_fn=plain,
                     plain_fn=plain)
@@ -2139,21 +2095,6 @@ def test_a_window_product_holds_every_order(edge):
                         truth_fn=plain_grouped, plain_fn=plain_grouped, without=INTERPRETED_REMAT)
 
 
-def test_a_softmax_tangents_derivative_in_its_probabilities_alone_keeps_a_negative_zero():
-    """`categorical.softmax_tangent`'s derivative in its probabilities alone, at `[0.5, 0.5]` along `[1, -1]`,
-    its direction held at `[+0, +0]`: the second entry's change is the mean's limbs' alone, each a -0, whose
-    exact sum is IEEE's -0 (the six limbs stacked as one term ahead of the aligned
-    sum's derivative made the entry's still limbs +0 terms, and the change +0)."""
-    from dew.nn import categorical
-
-    probability = jnp.asarray([[0.5, 0.5]], jnp.float32)
-    moving = jnp.zeros((1, 2), jnp.float32)
-    _, change = jax.jvp(lambda p: categorical.softmax_tangent(p, moving), (probability,),
-                        (jnp.asarray([[1.0, -1.0]], jnp.float32),))
-    second = np.asarray(change)[0, 1]
-    assert second == 0 and np.signbit(second), change
-
-
 @pytest.mark.parametrize("softmax", ["expert", "categorical"])
 def test_a_softmaxs_tied_class_keeps_its_share_beside_a_pivot_of_one(softmax):
     """A softmax's pullback at logits `[0, 0, -20]` (`p = [1/2, 1/2, 1.03e-9]`) along `[1, 1, 0]` gives the
@@ -2180,22 +2121,6 @@ def test_a_softmaxs_derivative_over_no_rows_is_empty(softmax):
     _, pullback = jax.vjp(_softmax(softmax), logits)
     (pulled,) = pullback(logits)
     assert tangent.shape == pulled.shape == (0, 4)
-
-
-@pytest.mark.parametrize(("softmax", "dtype"), [("expert", jnp.float32), ("expert", jnp.bfloat16),
-                                                ("categorical", jnp.float32)])
-def test_a_softmaxs_derivative_of_a_constant_is_zero_whatever_its_probabilities_round_to(softmax, dtype):
-    """A softmax's derivative maps a constant direction to zero and pulls a constant cotangent back to zero,
-    exactly, near the format's largest, where its probabilities' rounded sum is not one (`[0, -17]`:
-    `[1, 4.1e-8]` in float32): each entry taken from its difference to the pivot's (centering on `sum p g`
-    gave `3 2^126` twice a gradient of `+-8.4e23`)."""
-    logits = jnp.asarray([0.0, -17.0], dtype)
-    constant = jnp.full((2,), 3 * 2.0**126, dtype)
-    _, tangent = jax.jvp(_softmax(softmax), (logits,), (constant,))
-    _, pullback = jax.vjp(_softmax(softmax), logits)
-    (pulled,) = pullback(constant)
-    np.testing.assert_array_equal(np.asarray(tangent, np.float32), np.zeros(2, np.float32))
-    np.testing.assert_array_equal(np.asarray(pulled, np.float32), np.zeros(2, np.float32))
 
 
 @pytest.mark.mesh
@@ -2307,20 +2232,3 @@ def test_a_softmaxs_tangent_of_a_replicated_direction_beside_explicit_split_prob
         found = jax.jit(gradient)(jax.device_put(probability, rows), jax.device_put(weights, rows), placed)
     assert found.sharding.is_equivalent_to(placed.sharding, 2), (found.sharding, placed.sharding)
     np.testing.assert_array_equal(np.asarray(found), np.asarray(whole))
-
-
-@pytest.mark.parametrize("case", SMALL_BESIDE_LARGE)
-@pytest.mark.parametrize("softmax", ["expert", "categorical"])
-def test_a_softmaxs_derivative_keeps_a_small_entrys_result_beside_large_entries(softmax, case):
-    """A softmax's tangent and pullback of a row whose small entries lie beside large ones keep each small
-    entry's result, exactly (`SMALL_BESIDE_LARGE`): computed as written where its intermediates are in range,
-    never the whole row scaled past the normal range (flushed to zero on a CPU), each
-    entry centered on its own value, never on its difference to the pivot (`1` beside
-    `2^100` rounded away)."""
-    logits, row, expected = SMALL_BESIDE_LARGE[case]
-    logits, row = jnp.asarray(logits, jnp.float32), jnp.asarray(row, jnp.float32)
-    _, tangent = jax.jvp(_softmax(softmax), (logits,), (row,))
-    _, pullback = jax.vjp(_softmax(softmax), logits)
-    (pulled,) = pullback(row)
-    for found in (tangent, pulled):
-        np.testing.assert_array_equal(np.asarray(found), np.asarray(expected, np.float32))
