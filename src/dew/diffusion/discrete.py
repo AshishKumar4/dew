@@ -42,22 +42,18 @@ from dew.batch import (
     coordinates,
     laid_coordinates,
     real_slots,
-    token_id,
-    token_ids,
     token_layout,
     token_positions,
 )
-from dew.diffusion.block import CanvasGeneration, through_eos
+from dew.diffusion.block import CanvasGeneration, refuse_ill_formed, through_eos
 from dew.diffusion.process import Conditioning
 from dew.diffusion.schedules import common
-from dew.inputs.spec import Field
 from dew.interop.weights import decoding_storage
 from dew.nn import categorical
 from dew.nn.inputs import (
     ModelInputs,
     Request,
     continuation_keys,
-    local_ids,
     local_rows,
     mesh_of,
     numbered_blocks,
@@ -532,25 +528,13 @@ def _validate_request(model: nn.Module, process: DiscreteProcess, inputs: ModelI
     from dew.nn.protocols import Bounded, StatesVocabulary
 
     refuse_causal(model)
-    for name, value, minimum in (("max_new_tokens", budget, 0), ("steps", steps, 1), ("n", n, 1)):
-        if type(value) is not int or value < minimum:
-            raise ValueError(f"{name} must be an integer >= {minimum}")
-    # A model that declares no vocabulary or capacity is checked for neither, as text generation does.
-    bounded = isinstance(model, Bounded)
-    vocab = model.vocab_size if isinstance(model, StatesVocabulary) else None
-    # Ids by the one law every parser of them reads; the vocabulary bounds them here.
-    ids = {"mask_id": [token_id(process.mask_id, where="mask_id")],
-           "pad_token_id": [token_id(pad_id, where="pad_token_id")],
-           "eos_token_ids": token_ids(eos_ids, where="eos_token_ids") if eos_ids else []}
-    for name, held in ids.items():
-        if vocab is not None and any(token >= vocab for token in held):
-            raise ValueError(f"{name} holds an id outside the vocabulary")
-    if min(inputs.tokens.shape) < 1:
+    if inputs.tokens.shape[0] < 1:
         raise ValueError("masked generation needs nonempty token rows")
-    # A prompt's ids within the model's table, as every request's are (`check_inputs`): a slot its media
-    # fill reads its tower where the model says so (`TokenTable.media`).
-    Field.indexing("tokens", (), model).bounded(local_ids(inputs))
-    capacity = model.max_seq_len if bounded else None
+    # A model that declares no vocabulary or capacity is checked for neither, as text generation does.
+    refuse_ill_formed(model, inputs, model.vocab_size if isinstance(model, StatesVocabulary) else None,
+                      {"max_new_tokens": (budget, 0), "steps": (steps, 1), "n": (n, 1)},
+                      {"mask_id": process.mask_id, "pad_token_id": pad_id, "eos_token_ids": eos_ids})
+    capacity = model.max_seq_len if isinstance(model, Bounded) else None
     if capacity is not None and inputs.tokens.shape[1] + budget > capacity:
         raise ValueError("prompt plus max_new_tokens exceeds max_seq_len")
     unruled = unruled_fields(inputs.token_fields)

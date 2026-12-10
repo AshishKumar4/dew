@@ -11,7 +11,7 @@ from __future__ import annotations
 
 import functools
 import math
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, replace
 from typing import Generic
 
@@ -323,28 +323,36 @@ def through_eos(tokens: jax.Array, available: jax.typing.ArrayLike, eos_ids: tup
     return kept, lengths, jnp.any(is_eos, axis=-1)
 
 
+def refuse_ill_formed(model: nn.Module, inputs: ModelInputs, vocab: int | None,
+                      counts: Mapping[str, tuple[int, int]], ids: Mapping[str, object]) -> None:
+    """Refuse a generation's request for what a rank can get wrong before its compiled loop: each of
+    `counts` (its value and least) an integer from its least, each of `ids` an id by the one law every
+    parser of them reads (`token_id`, `token_ids`) within `vocab` where the model declares one, and the
+    prompt's ids within the model's table, as every request's are (`check_inputs`: a slot its media fill
+    reads its tower where the model says so, `TokenTable.media`). A block canvas's walk and a masked
+    walk's alike (`_validated`, `discrete._validate_request`)."""
+    for name, (value, least) in counts.items():
+        if type(value) is not int or value < least:
+            raise ValueError(f"{name} must be an integer >= {least}")
+    for name, given in ids.items():
+        held = (token_ids(given, where=name) if given else []) if isinstance(given, tuple | list) else [
+            token_id(given, where=name)]
+        if vocab is not None and any(token >= vocab for token in held):
+            raise ValueError(f"{name} holds an id outside the vocabulary")
+    if 0 in inputs.tokens.shape[1:]:
+        raise ValueError("a generation's prompt holds at least one token")
+    Field.indexing("tokens", (), model).bounded(local_ids(inputs))
+
+
 def _validated(model: nn.Module, process: BlockProcess, inputs: ModelInputs, max_new_tokens: int,
                eos_token_ids: tuple[int, ...], pad_token_id: int, n: int) -> None:
     """Raises for whatever a rank can get wrong before the compiled loop."""
     refuse_non_denoiser(model)
-    if type(max_new_tokens) is not int or max_new_tokens < 0:
-        raise ValueError("max_new_tokens must be a nonnegative integer")
-    if type(n) is not int or n < 1:
-        raise ValueError("n must be a positive integer number of continuations")
     if process.vocab_size != model.vocab_size or process.canvas_length != model.canvas_length:
         raise ValueError("BlockProcess geometry must match the loaded model")
-    # Ids by the one law every parser of them reads; the vocabulary bounds them here.
-    if token_id(pad_token_id, where="pad_token_id") >= process.vocab_size:
-        raise ValueError("pad_token_id is outside the vocabulary")
-    if any(token >= process.vocab_size for token in (token_ids(eos_token_ids, where="eos_token_ids")
-                                                       if eos_token_ids else ())):
-        raise ValueError("eos_token_ids contain an id outside the vocabulary")
     _, prompt_length = inputs.tokens.shape
-    if prompt_length == 0:
-        raise ValueError("a block-diffusion prompt must contain at least one token")
-    # A prompt's ids within the model's table, as every request's are (`check_inputs`): a slot its media
-    # fill reads its tower where the model says so (`TokenTable.media`).
-    Field.indexing("tokens", (), model).bounded(local_ids(inputs))
+    refuse_ill_formed(model, inputs, process.vocab_size, {"max_new_tokens": (max_new_tokens, 0), "n": (n, 1)},
+                      {"pad_token_id": pad_token_id, "eos_token_ids": eos_token_ids})
     blocks = (max_new_tokens + process.canvas_length - 1) // process.canvas_length
     if prompt_length + blocks * process.canvas_length > model.max_seq_len:
         raise ValueError("prompt plus rounded-up canvases exceeds max_seq_len")
