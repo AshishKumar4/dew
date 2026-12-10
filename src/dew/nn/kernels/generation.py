@@ -886,11 +886,16 @@ def bilinear_map(apply: Callable, pull_first: Callable, pull_second: Callable, f
         return functools.reduce(lambda left, right: jax.tree.map(jnp.add, left, right),
                                 [part for part in parts if part is not None])
 
-    def in_first(second, first):
-        def crossed(second, moved, first, _, first_moved):
-            return summed(in_second(first, held(moved, second)),
-                          None if first_moved is None else in_first(second, held(first_moved, first)))
+    def crossed_by(this, other):
+        # The residual tangent of `this` (the map in one operand, the other held): the other's own map
+        # where the held one moves, and this map's where its operand does.
+        def crossed(held_one, moved, operand, _, operand_moved):
+            return summed(other(operand, held(moved, held_one)),
+                          None if operand_moved is None else this(held_one, held(operand_moved, operand)))
 
+        return crossed
+
+    def in_first(second, first):
         def pulled(second, cotangent):
             # The first's cotangent a bilinear map of the second and the cotangent, its transposes the
             # second's pullback and the map itself (one adjoint relation of the three): every order of a
@@ -899,18 +904,14 @@ def bilinear_map(apply: Callable, pull_first: Callable, pull_second: Callable, f
                                 lambda second, made: apply(made, second), second, cotangent)
 
         return linear_map(lambda second, first: apply(first, second), pulled, second, first,
-                          residual_tangent=crossed)
+                          residual_tangent=crossed_by(in_first, in_second))
 
     def in_second(first, second):
-        def crossed(first, moved, second, _, second_moved):
-            return summed(in_first(second, held(moved, first)),
-                          None if second_moved is None else in_second(first, held(second_moved, second)))
-
         def pulled(first, cotangent):
             return bilinear_map(pull_second, lambda cotangent, made: pull_first(made, cotangent),
                                 lambda first, made: apply(first, made), first, cotangent)
 
-        return linear_map(apply, pulled, first, second, residual_tangent=crossed)
+        return linear_map(apply, pulled, first, second, residual_tangent=crossed_by(in_second, in_first))
 
     return in_first(second, first)
 

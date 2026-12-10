@@ -604,20 +604,25 @@ def _contracted(laid: list, form: Ratio, domain: tuple[int, ...]) -> jax.Array |
 
 def _guarded_einsum(plain: Callable, subscripts: str, *parts: jax.Array) -> jax.Array:
     """`plain`'s contraction of two operands whose zero factors annihilate their terms whatever the other
-    (`Ratio.guarded`): the finite parts' contraction, and where an operand holds a non-finite entry (formed
-    apart, where any does) each sum's surviving infinite terms counted by sign from the stored bits, `+inf`
-    where a positive one is, `-inf` where a negative one is, NaN where both are or a NaN meets a nonzero
-    factor; more than two operands each finite part's contraction alone."""
-    finite = plain(subscripts, *(jnp.where(jnp.isfinite(part), part, jnp.zeros((), part.dtype))
-                                 for part in parts))
-    if len(parts) != 2:
-        return finite
-    a, b = parts
+    (`Ratio.guarded`, `guarded_product`); more than two operands each finite part's contraction alone."""
+    if len(parts) == 2:
+        return guarded_product(functools.partial(plain, subscripts), *parts)
+    return plain(subscripts, *(jnp.where(jnp.isfinite(part), part, jnp.zeros((), part.dtype)) for part in parts))
+
+
+def guarded_product(plain: Callable[[jax.Array, jax.Array], jax.Array], a: jax.Array, b: jax.Array) -> jax.Array:
+    """`plain(a, b)`, a product of two operands, each term a zero factor annihilates whatever the other (a
+    derivative's: a cotangent's or a direction's zero against an infinite or NaN operand none): the product
+    of the finite parts, and where an operand holds a non-finite entry (formed apart, where any does: an
+    unmapped call's predicate; under `vmap` the predicate is batched and both branches are staged beside a
+    select) each sum's surviving infinite terms counted by sign from the stored bits (`_stored_signs`),
+    `+inf` where a positive one is, `-inf` where a negative one is, NaN where both are or a NaN meets a
+    nonzero factor."""
+    finite = plain(*(jnp.where(jnp.isfinite(x), x, jnp.zeros((), x.dtype)) for x in (a, b)))
 
     def nonfinite():
         def counted(*pairs):
-            return functools.reduce(jnp.add, [plain(subscripts, x.astype(a.dtype), y.astype(b.dtype))
-                                              for x, y in pairs])
+            return functools.reduce(jnp.add, [plain(x.astype(a.dtype), y.astype(b.dtype)) for x, y in pairs])
 
         (a_pos, a_neg, a_nan), (b_pos, b_neg, b_nan) = _stored_signs(a), _stored_signs(b)
         a_up, a_down = a_pos & jnp.isinf(a), a_neg & jnp.isinf(a)

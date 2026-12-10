@@ -187,7 +187,7 @@ def _opened_where_fused(jaxpr: jcore.Jaxpr, base: tuple[Hashable, Hashable]) -> 
 
 
 def _launched_arithmetic(equation: jcore.JaxprEqn
-                         ) -> tuple[jcore.ClosedJaxpr, list[jcore.Var | jcore.Literal]] | None:
+                         ) -> tuple[jax_core.ClosedJaxpr, list[jcore.Var | jcore.Literal]] | None:
     """The arithmetic of a bound launch (`derivatives.bind`'s `Realization.launch`: a custom derivative whose
     value is one `KernelGlue` span declared with its statement, `derivatives._launched`) whose body runs
     XLA's arithmetic alone, no kernel or host call at any depth (a norm's portable path,
@@ -207,7 +207,7 @@ def _launched_arithmetic(equation: jcore.JaxprEqn
     if body is None or body.constvars:
         return None
     program = with_equations(body, list(body.eqns), outvars=[body.outvars[index] for index in outputs])
-    return jcore.ClosedJaxpr(_unwrapped(program), []), operands
+    return jax_core.ClosedJaxpr(_unwrapped(program), []), operands
 
 
 _WRAPPING = frozenset({"pjit", "jit", "closed_call", "core_call", "remat2", "checkpoint"})
@@ -217,25 +217,12 @@ and a marked span keep their rules."""
 
 
 def _unwrapped(jaxpr: jcore.Jaxpr) -> jcore.Jaxpr:
-    """`jaxpr` with each call of `_WRAPPING` run in place as its body's equations, at any depth."""
-    if not any(str(equation.primitive) in _WRAPPING for equation in jaxpr.eqns):
-        return jaxpr
-    renamed: dict[int, jcore.Var | jcore.Literal] = {}
-    written: list[jcore.JaxprEqn] = []
-
-    def read(atom):
-        return atom if isinstance(atom, jcore.Literal) else renamed.get(id(atom), atom)
-
-    for equation in jaxpr.eqns:
-        equation = equation.replace(invars=[read(atom) for atom in equation.invars])
-        body = called(equation) if str(equation.primitive) in _WRAPPING else None
-        if body is None or body.constvars:
-            written.append(equation)
-            continue
-        inner, results = inlined(_unwrapped(body), equation.invars)
-        written.extend(inner)
-        renamed.update(zip(map(id, equation.outvars), results, strict=True))
-    return with_equations(jaxpr, written, outvars=[read(atom) for atom in jaxpr.outvars])
+    """`jaxpr` with each call of `_WRAPPING` run in place as its body's equations (`_opened`), at any depth."""
+    bodies = {place: (jax_core.ClosedJaxpr(_unwrapped(body), []), list(equation.invars))
+              for place, equation in enumerate(jaxpr.eqns)
+              if str(equation.primitive) in _WRAPPING and (body := called(equation)) is not None
+              and not body.constvars}
+    return _opened(jaxpr, bodies)[0] if bodies else jaxpr
 
 
 def _declared_launch(equation: jcore.JaxprEqn
@@ -269,7 +256,7 @@ def _declared_launch(equation: jcore.JaxprEqn
     return None
 
 
-def _opened(jaxpr: jcore.Jaxpr, meanings: Mapping[int, tuple[jcore.ClosedJaxpr, list]]
+def _opened(jaxpr: jcore.Jaxpr, meanings: Mapping[int, tuple[jax_core.ClosedJaxpr, list]]
             ) -> tuple[jcore.Jaxpr, dict[int, range]]:
     """`jaxpr` with each bound launch at a place of `meanings` run in place as its meaning's own equations
     (`_launched_arithmetic`'s, `programs.inlined`) over the launch's operands, every later reader of its
