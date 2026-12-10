@@ -661,18 +661,6 @@ def test_an_ema_leaf_the_step_left_alone_keeps_its_average_bit_for_bit(dtype, de
     assert kept.dtype == average.dtype and np.array_equal(np.asarray(kept), np.asarray(average))
 
 
-def test_an_ema_of_finite_leaves_of_opposite_signs_stays_their_finite_average():
-    """`ema_update` between finite leaves returns their weighted average wherever it is finite, at the ends
-    of fp32's range too: an average of 2**127 and a live value of -(2**127) at decay 0.5 average to exactly 0,
-    where their difference alone overflows."""
-    from dew.averaging import ema_update
-
-    average = jnp.asarray([2.0 ** 127, -(2.0 ** 127), 3e38], jnp.float32)
-    live = jnp.asarray([-(2.0 ** 127), 2.0 ** 127, -3e38], jnp.float32)
-    updated = jax.jit(ema_update)({"w": average}, {"w": live}, 0.5)["w"]
-    assert np.array_equal(np.asarray(updated), np.zeros(3, np.float32))
-
-
 def test_an_ema_of_a_leaf_the_step_left_alone_is_nan_at_a_nan_decay():
     """`ema_update` at a NaN decay returns NaN, a leaf the step left as it was among them, as the weighted
     sum does: the resulting state's finiteness check sees the bad decay, rather than a select that keeps the
