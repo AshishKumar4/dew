@@ -82,12 +82,10 @@ from dew.objectives.refinement import (
     Query,
     RefinementLoss,
     estimate,
-    mass_weighted,
     query_flops,
     query_rngs,
-    refinement_terms,
+    rows_refined,
     walks,
-    with_term,
 )
 from dew.sampling.guidance import CFG, Guidance
 from dew.sampling.solvers import DDIM, Consistency, Solver
@@ -915,14 +913,11 @@ class DiffusionObjective(Objective[Ratio]):
         metrics: dict[str, jax.Array | Pooled] = {}
         if refining:
             assert walked is not None and self.refinement is not None
-            terms = refinement_terms(self._query(self.model_variables(variables), conditions, t, step),
-                                     walks(walked), step, rows=count)
             # Each example its own document, weighed by its row's share of the denoising mean's mass: its
-            # elements, a filled row's none.
-            elements = math.prod(losses.shape[1:])
-            refined = mass_weighted(terms, self.row_weights(batch, count) * elements)
-            denoising = with_term(denoising, refined, self.refinement.weight)
-            metrics["refinement"] = refined
+            # elements.
+            denoising, metrics["refinement"] = rows_refined(
+                denoising, self._query(self.model_variables(variables), conditions, t, step), walks(walked),
+                step, self.row_weights(batch, count) * math.prod(losses.shape[1:]), self.refinement.weight)
         total, mass = denoising.total, denoising.mass
         if self.alignment is not None and aligned is not None:
             # REPA adds proj_coeff times its mean to the denoising mean; the

@@ -34,16 +34,7 @@ from dew.nn.precision import at_least_fp32
 from dew.nn.progress import progressed
 from dew.nn.protocols import REFINEMENT, Lacks
 from dew.objectives.base import Aux, Objective, Ratio, Source, Step, model_rngs
-from dew.objectives.refinement import (
-    RefinementLoss,
-    estimate,
-    mass_weighted,
-    query_flops,
-    query_rngs,
-    refinement_terms,
-    walks,
-    with_term,
-)
+from dew.objectives.refinement import RefinementLoss, estimate, query_flops, query_rngs, rows_refined, walks
 
 type Outputs = jax.Array | tuple[Outputs, ...] | list[Outputs] | Mapping[str, Outputs]
 """What a model returns: an array, or a tree of them."""
@@ -168,12 +159,10 @@ class Supervised(Objective[Ratio]):
                 return estimate(self.model.apply(variables, anchor, at, tau, batch[self.field],
                                                  rngs=query_rngs(step.key), method=asked), at)
 
-            terms = refinement_terms(query, walked, step, rows=rows)
-            # Each example weighed by its row's share of the mean's mass: its losses' count, a filled row's
-            # none.
-            refined = mass_weighted(terms, self.row_weights(batch, rows) * math.prod(losses.shape[1:]))
-            statistics = with_term(statistics, refined, self.refinement.weight)
-            metrics["refinement"] = refined
+            # Each example weighed by its row's share of the mean's mass: its losses' count.
+            statistics, metrics["refinement"] = rows_refined(
+                statistics, query, walked, step, self.row_weights(batch, rows) * math.prod(losses.shape[1:]),
+                self.refinement.weight)
         aux = Aux(metrics, variables=dict(updates) if held else None, qk_stats=qk, inspected=sown, amax=amax)
         return statistics, aux, losses
 
