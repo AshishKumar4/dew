@@ -1431,7 +1431,34 @@ def test_an_fp16_backward_over_packed_documents_under_its_hooks_is_on_par_interp
 def test_a_forward_kernel_built_for_its_facts_holds_no_calls_arrays_interpreted():
     """The forward's kernel, lowered once for every call of its static facts (`tuning.lowered_once`, rows
     2440, 2808), holds none of a call's arrays, its operands' nor its hooks' (an initial state's sums, which
-    its static hooks describe by shape and dtype): each is released once the call is."""
+    its static hooks describe by shape and dtype): each is released once the call is. A score hook the
+    algebra pass prepares (`tuning.prepared`: Gemma 2's softcap) is held as its source, so two layers'
+    forward and backward lower each kernel as one layer's do (row 16061: each launch was traced again at
+    each layer's call)."""
+    from dew.nn.kernels.lowered import kernel_calls
+
+    capped = template.Hooks(score=Hook(template.Capped(30.0)))
+    spans = template.spans(256, 256, 1, causal=True)
+    operand = jax.ShapeDtypeStruct((1, 256, 2, 64), jnp.bfloat16)
+
+    def kernels(layers: int) -> int:
+        def run(query, key, value, dout):
+            # Each layer's own queries, as each layer takes the one before's.
+            grads = []
+            for layer in range(layers):
+                scaled = query * (layer + 1)
+                kept = attention_mosaic.forward(scaled, key, value, spans, capped,
+                                                residuals=template.Kept.SPLIT)
+                grads.append(attention_mosaic.backward(scaled, key, value, spans, capped, dout,
+                                                       residuals=kept[1:]).query)
+            return grads
+
+        with generation.assumed("sm90"):
+            program = jax.jit(run).trace(*[operand] * 4).lower(lowering_platforms=("cuda",))
+        return len([call for call in kernel_calls(program, unrun=True) if call.kind == "mosaic_gpu"])
+
+    one = kernels(1)
+    assert one > 0 and kernels(2) == one
     shape = SHAPES["interpreted"]
     spans = template.spans(shape[1], shape[1], shape[0], causal=True)
     for gen in INTERPRETED_ON:

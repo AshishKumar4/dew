@@ -1201,7 +1201,8 @@ def holdable(value: Hashable | jax.Array) -> bool:
     may reach the array its call made), mutable container (a hashable static argument's default may hold
     one, which may change after it is held) or value holding itself, within a partial's arguments, a
     function's defaults (keyword-only too), a tuple's or frozenset's items, an unchangeable mapping's
-    (`targets.Frozen`) keys and values or a dataclass's fields alike."""
+    (`targets.Frozen`) keys and values, a dataclass's fields or a prepared hook's source (`Prepared`)
+    alike."""
     return _holdable(value, set())
 
 
@@ -1225,6 +1226,12 @@ def _holdable(value: Hashable | jax.Array, path: set[int]) -> bool:
         return False
     if isinstance(value, (tuple, frozenset)):
         return _held(value, value, path)
+    if isinstance(value, Prepared):
+        # Its run its source's rewritten program (`prepared`) or its source itself (`prepared_as`), which
+        # holds nothing its source does not: held as it is equal, as its source. Walked whole, the pass's
+        # closure left every launch of a prepared hook (a softcap's, a paired product's epilogue) traced
+        # again at each call.
+        return _held(value, (value.source,), path)
     if dataclasses.is_dataclass(value) and not isinstance(value, type):
         parts = [getattr(value, field.name, _UNSET) for field in dataclasses.fields(value)]
         # A field left unset (`init=False`, never assigned): no value a cache keys on, the hook run uncached.
