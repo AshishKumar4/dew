@@ -1877,7 +1877,7 @@ about it is an estimate.
   uint32 words (`encoded`: fp32 to e4m3, e5m2 or e2m1, round to nearest even, saturated finite, a NaN as
   its format's NaN code, and e2m1, which has none, as its largest finite code of the NaN's sign), proven
   exhaustively over every fp32 word against ml_dtypes' cast. Its form is found at
-  development time by `tools/superoptimize_bits.py` (Z3 its dependency, not Dew's): the reference's jaxpr
+  development time by a superoptimizer outside Dew (Z3 its dependency, not Dew's): the reference's jaxpr
   traced into the vocabulary (a shift by a value a logical one: an arithmetic one by a value is refused), then
   each window of up to three steps that only its last step leaves and that reads at most three values from
   outside it replaced by a cheaper program of one or two, its operations, operands, immediates and tables unknowns, by
