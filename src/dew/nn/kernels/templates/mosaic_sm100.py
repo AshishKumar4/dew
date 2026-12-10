@@ -32,6 +32,7 @@ from jax.experimental.pallas import mosaic_gpu as plgpu
 
 from dew.nn.kernels import generation, launches, targets
 from dew.nn.kernels.templates import (
+    bodies,
     handoffs,
     mosaic,
     mosaic_sm90,
@@ -841,6 +842,7 @@ class Tcgen05Rings(Tcgen05Issuer, ring_family.RingFamily[Accumulator]):
                                if (shared := ring.issued_by(index, count)) is not None}
                 loads = functools.partial(rings.loads, issued_here)
                 loaded, _ = persistent.tiled(tiles, schedule, loads, axis=axis)
+                bodies.released(interpret)
                 rings.drain(issued_here.values(), loaded)
 
             def issue_all(index):
