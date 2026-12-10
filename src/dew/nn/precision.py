@@ -1566,8 +1566,7 @@ def twice_scaled(product: jax.Array, first: jax.Array, second: jax.Array) -> jax
 def twice_scaled_operands(product: jax.Array, first: jax.Array,
                           second: jax.Array) -> tuple[jax.Array, jax.Array]:
     """`twice_scaled`'s last multiply's two operands, in its order: the product times the scale whose
-    intermediate is normal, and the other scale; a caller rounding that multiply itself takes them (the
-    int8-row ternary epilogue's one rounding past a flushing platform, `factored.lowered_product`)."""
+    intermediate is normal, and the other scale; a caller rounding that multiply itself takes them."""
     tiny = jnp.finfo(product.dtype).tiny
     once = product * first
     magnitude = jnp.abs(once)
