@@ -13,7 +13,7 @@ from generation_support import INTERPRETS
 from jax.sharding import Mesh
 
 from dew.nn.kernels import generation, grouped_launch
-from dew.nn.kernels.templates.gemm import mosaic_tgmm, tiling
+from dew.nn.kernels.templates.gemm import allocations, mosaic_tgmm, pricing, tiling
 
 pytestmark = pytest.mark.kernel
 
@@ -57,6 +57,79 @@ def test_a_dense_kernel_gradient_with_a_prologue_lowers_for_an_a100(rows):
     mesh = generation.gpu_mesh(Mesh(np.array(jax.devices()[:1]), ("data",)), "sm80")
     with generation.assumed("sm80"), jax.sharding.use_abstract_mesh(mesh):
         jax.jit(dw).trace(*operands).lower(lowering_platforms=("cuda",))
+
+
+@INTERPRETS
+def test_a_hopper_kernel_gradient_wider_than_its_swizzle_stages_its_cotangent_in_parts():
+    """A dense kernel gradient on an H100's bundle at 128 x 160 (a cotangent block's rows 320 bytes, no whole
+    number of the widest swizzle's 128) stages its cotangent's columns in parts
+    (`allocations.column_parts`: 128 at the widest swizzle, 32 at their own), a product and an
+    accumulator a part, each stored at its own columns: interpreted over small integers, its two column
+    tiles bitwise the product of the rows and the cotangent; and lowered for a GH200, its parts' products
+    and stores as its kernel issues them."""
+    draw = np.random.default_rng(15790)
+    x = jnp.asarray(draw.integers(-3, 4, (256, 128)), jnp.bfloat16)
+    dy = jnp.asarray(draw.integers(-3, 4, (256, 320)), jnp.bfloat16)
+    tiles = tiling.Tiles(128, 160, 64, 2, 1, warpgroups=2, family="wgmma", staging=(32, 2))
+    run = functools.partial(mosaic_tgmm.tgmm, group_sizes=jnp.asarray([256], jnp.int32), tiles=tiles,
+                            out_dtype=jnp.float32, multiprocessors=2, dense=True)
+    with generation.assumed("sm90"):
+        family = pricing.family_of(tiles, jnp.bfloat16)
+        assert allocations.column_parts(family, 160, jnp.bfloat16) == (128, 32)
+        dw = run(x, dy, interpret=grouped_launch.INTERPRETED)
+    np.testing.assert_array_equal(np.asarray(dw)[0], np.asarray(x, np.float32).T @ np.asarray(dy, np.float32))
+    bf16 = functools.partial(jax.ShapeDtypeStruct, dtype=jnp.bfloat16)
+    mesh = generation.gpu_mesh(Mesh(np.array(jax.devices()[:1]), ("data",)), "sm90")
+    with generation.assumed("sm90"), jax.sharding.use_abstract_mesh(mesh):
+        jax.jit(functools.partial(run, interpret=False)).trace(bf16((256, 128)), bf16((256, 320))).lower(
+            lowering_platforms=("cuda",))
+
+
+@INTERPRETS
+def test_a_hopper_dense_kernel_gradient_whose_waves_idle_runs_swapped():
+    """A GH200's Qwen3.5-4B key kernel gradient (12,288 rows, 2560 x 1024: unswapped 128 x 128 walks 160
+    tiles over 132 multiprocessors, its last wave short) derives its swapped tile (`MosaicTgmm._swapped`,
+    `(dy.T x).T`) at a width of its cotangent's parts (`allocations.parts_staged`: nvjet's 128 x 160 over
+    the 1024 x 2560 swapped, one wave), and past that tile refused on the call as bound (a compile's
+    refusal, recorded under it) another; a grouped call swaps none, its swapped pin refused, not raised; and
+    a swapped tile's launch on an H100's bundle, interpreted over small integers, is the plain kernel
+    gradient bitwise, and lowers for a GH200."""
+    from dew.nn.kernels import grouped_matmul
+    from dew.nn.kernels.templates import report
+
+    launch, groups = grouped_matmul.MosaicTgmm(), jax.ShapeDtypeStruct((1,), jnp.int32)
+    bf16 = functools.partial(jax.ShapeDtypeStruct, dtype=jnp.bfloat16)
+    target = generation.gpu_target("NVIDIA GH200 480GB")
+    with report.refusals(), generation.assumed(target):
+        key = launch.bind(bf16((12288, 2560)), bf16((12288, 1024)), groups, out_dtype="float32",
+                          interpret=False, dense=True)
+        tile = launch.derived(key, target)
+        assert tile is not None and tile.swapped, tile
+        unswapped = dataclasses.replace(tile, swapped=False)
+        family = pricing.family_of(unswapped, jnp.bfloat16, target)
+        assert allocations.parts_staged(family, unswapped, jnp.bfloat16, plain=True) is not None, tile
+        report.refuse_launch(launch, key, tile, {launch.KERNEL})
+        stepped = launch.derived(key, target)
+        assert stepped is not None and stepped != tile, stepped
+        four = jax.ShapeDtypeStruct((4,), jnp.int32)
+        grouped = launch.bind(bf16((12288, 2560)), bf16((12288, 1024)), four, out_dtype="float32",
+                              interpret=False)
+        default_staging = dataclasses.replace(tile, staging=None)
+        assert not launch.pinnable(grouped, launch.completed(grouped, default_staging))
+    draw = np.random.default_rng(15790)
+    x = jnp.asarray(draw.integers(-3, 4, (256, 320)), jnp.bfloat16)
+    dy = jnp.asarray(draw.integers(-3, 4, (256, 256)), jnp.bfloat16)
+    sizes = jnp.asarray([256], jnp.int32)
+    config = tiling.Tiles(128, 160, 64, 2, 1, warpgroups=2, family="wgmma", staging=(32, 2), swapped=True)
+    swapped = launch.replace(config=config)
+    with generation.assumed("sm90"):
+        dw = swapped(x, dy, sizes, out_dtype="float32", interpret=True, dense=True)
+    np.testing.assert_array_equal(np.asarray(dw)[0], np.asarray(x, np.float32).T @ np.asarray(dy, np.float32))
+    mesh = generation.gpu_mesh(Mesh(np.array(jax.devices()[:1]), ("data",)), "sm90")
+    options = {"out_dtype": "float32", "interpret": False, "dense": True}
+    with generation.assumed("sm90"), jax.sharding.use_abstract_mesh(mesh):
+        jax.jit(functools.partial(swapped, **options)).trace(
+            bf16((256, 320)), bf16((256, 256)), groups).lower(lowering_platforms=("cuda",))
 
 
 @INTERPRETS

@@ -402,6 +402,44 @@ def test_tritons_tile_counts_every_stage_where_its_mma_reads_shared_memory_async
         assert tile.stages * step <= targets.shared_budget(target)
 
 
+@INTERPRETS
+def test_a_hopper_forward_wider_than_its_swizzle_stages_its_matrix_in_parts():
+    """A dense forward on an H100's bundle at 128 x 160 (a matrix block's rows 320 bytes as it lies `[depth,
+    width]`, no whole number of the widest swizzle's 128) stages its matrix's columns in parts
+    (`allocations.parts_staged`: 128 at the widest swizzle, 32 at their own), a product and an accumulator
+    a part, each stored at its own columns: interpreted over small integers, its two column tiles bitwise
+    the plain product, and lowered for a GH200; and the launch completes a 160-wide pin of a GH200's
+    2560-wide forward to the staging its parts take, the pin legal."""
+    from dew.nn.kernels.templates.gemm import allocations, pricing
+
+    draw = np.random.default_rng(15790)
+    x = jnp.asarray(draw.integers(-3, 4, (256, 128)), jnp.bfloat16)
+    w = jnp.asarray(draw.integers(-3, 4, (1, 128, 320)), jnp.bfloat16)
+    tiles = tiling.Tiles(128, 160, 64, 2, 1, warpgroups=2, family="wgmma", staging=(32, 2))
+    run = functools.partial(mosaic_gpu.gmm, group_sizes=jnp.asarray([256], jnp.int32), tiles=tiles,
+                            transpose_rhs=False, out_dtype=jnp.float32, multiprocessors=4, dense=True)
+    with generation.assumed("sm90"):
+        family = pricing.family_of(tiles, jnp.bfloat16)
+        assert allocations.parts_staged(family, tiles, jnp.bfloat16, plain=True) == (128, 32)
+        y = run(x, w, interpret=grouped_launch.INTERPRETED)
+    np.testing.assert_array_equal(np.asarray(y), np.asarray(x, np.float32) @ np.asarray(w[0], np.float32))
+    bf16 = functools.partial(jax.ShapeDtypeStruct, dtype=jnp.bfloat16)
+    mesh = generation.gpu_mesh(Mesh(np.array(jax.devices()[:1]), ("data",)), "sm90")
+    with generation.assumed("sm90"), jax.sharding.use_abstract_mesh(mesh):
+        jax.jit(functools.partial(run, interpret=False)).trace(bf16((256, 128)), bf16((1, 128, 320))).lower(
+            lowering_platforms=("cuda",))
+    launch, target = grouped_matmul.MosaicGmm(), generation.gpu_target("NVIDIA GH200 480GB")
+    with generation.assumed(target):
+        down = launch.bind(bf16((12288, 9216)), bf16((1, 9216, 2560)), jax.ShapeDtypeStruct((1,), jnp.int32),
+                           out_dtype="bfloat16", trans_rhs=False, interpret=False, dense=True)
+        derived = launch.derived(down, target)
+        assert derived is not None
+        pinned = launch.completed(down, dataclasses.replace(derived, block_n=160, staging=None))
+        family = pricing.family_of(pinned, jnp.bfloat16, target)
+        assert allocations.parts_staged(family, pinned, jnp.bfloat16, plain=True) is not None, pinned
+        assert launch.legal(down, pinned, target), pinned
+
+
 def test_an_amperes_gpt_oss_forward_takes_a_half_swizzle_width_beside_its_odd_widths():
     """gpt-oss's expert forward on an A100 (32 experts, 2880 wide: every width the widest swizzle divides it
     by is an odd number of 64-column rows) derives a width of the half swizzle's beside them

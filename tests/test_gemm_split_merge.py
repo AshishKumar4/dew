@@ -8,8 +8,8 @@ import numpy as np
 import pytest
 from generation_support import INTERPRETS
 
-from dew.nn.kernels import grouped_launch
-from dew.nn.kernels.templates.gemm import mosaic_gpu, tiling
+from dew.nn.kernels import generation, grouped_launch
+from dew.nn.kernels.templates.gemm import allocations, mosaic_gpu, pricing, tiling
 
 STEP = 256
 """The pinned tile's step depth."""
@@ -51,6 +51,31 @@ def test_a_split_product_is_finite_where_its_serial_walk_is(family):
     expected = np.zeros((rows, width), np.float32)
     for column, (_, value) in SUMS.items():
         expected[:, column] = value
+    np.testing.assert_array_equal(split, expected)
+
+
+@INTERPRETS
+def test_a_split_product_in_parts_flags_a_tile_whose_first_part_overflows():
+    """Interpreted, a split product at a Hopper tile whose matrix takes parts (64 x 160 in 32-column chunks:
+    128 at the widest swizzle and 32, `allocations.parts_staged`), its first column tile `SUMS`' and its
+    second's column 0 `SUMS`' column 0, a run overflowing in that tile's first part alone: the tile's parts
+    flagged together, its entry the serial walk's, every other its runs' merged sum where finite."""
+    rows, width = 64, 320
+    x = np.zeros((rows, 6 * STEP), np.float32)
+    x[:, ::STEP] = 1.0
+    w = np.zeros((1, 6 * STEP, width), np.float32)
+    expected = np.zeros((rows, width), np.float32)
+    for column, (products, value) in {**SUMS, 160: SUMS[0]}.items():
+        w[0, ::STEP, column] = products
+        expected[:, column] = value
+    tiles = tiling.Tiles(64, 160, STEP, 2, 1, family="wgmma", splits=2, staging=(32, 2))
+    with generation.assumed("sm90"):
+        family = pricing.family_of(tiles, jnp.bfloat16)
+        assert allocations.parts_staged(family, tiles, jnp.bfloat16, plain=True) == (128, 32)
+        split = np.asarray(mosaic_gpu.gmm(jnp.asarray(x, jnp.bfloat16), jnp.asarray(w, jnp.bfloat16),
+                                          jnp.asarray([rows], jnp.int32), tiles=tiles, transpose_rhs=False,
+                                          out_dtype=jnp.float32, multiprocessors=4,
+                                          interpret=grouped_launch.INTERPRETED, dense=True))
     np.testing.assert_array_equal(split, expected)
 
 
