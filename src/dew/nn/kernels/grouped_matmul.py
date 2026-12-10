@@ -246,7 +246,7 @@ def _declared() -> dict[tuple[str | None, Kind], tuple[selection.Kernel[GroupedC
     for receipt in TOGETHER:
         for matrix in receipt.timed.matrices:
             cells[receipt.generation, Kind(dense=True, made=receipt.made, together=True, matrix=matrix,
-                                           span=receipt.timed.span)] = (
+                                           span=receipt.timed.span, groups=receipt.timed.groups)] = (
                 {MOSAIC.name: MOSAIC, APART.name: PRODUCTS_APART}[receipt.winner], receipt.evidence)
     for timing in timed:
         kind = cells.get((timing.generation, Kind(dense=timing.dense, made=timing.made)), (MOSAIC,))[0]
@@ -254,7 +254,8 @@ def _declared() -> dict[tuple[str | None, Kind], tuple[selection.Kernel[GroupedC
         if route is not kind:
             cells[timing.generation, Kind(dense=timing.dense, made=timing.made, matrix=timing.matrix,
                                           formed=timing.formed, epilogued=timing.epilogued,
-                                          span=timing.timed.span)] = (route, timing.evidence)
+                                          span=timing.timed.span, groups=timing.timed.groups)] = (
+                route, timing.evidence)
     return cells
 
 
@@ -307,6 +308,8 @@ def grouped_case(launches, arguments, options, *, product: Product, whole: bool)
     matrix = _matrix_of(launches, arguments)
     extents = _extents_of(launches, arguments, options)
     rows = extents[0]
+    # Its groups (`gmm_call`'s and `tgmm_call`'s group sizes, their third argument), a receipt's experts.
+    groups = arguments[2].shape[0]
     # A left operand a prologue forms (a norm's, fused by the algebra's recognition) is a cell of its own
     # where a receipt timed it formed, and an output an epilogue writes where one timed it so; elsewhere it
     # is its matrix's cell as any call's (the 4B's normed projections keep the template FOUR_B's receipts
@@ -323,7 +326,7 @@ def grouped_case(launches, arguments, options, *, product: Product, whole: bool)
         return None if matrix is None else next(
             (timed for timed in MEASURED.get((name, made, bool(options['dense']), prologue is not None,
                                               epilogue is not None), ())
-             if timed.holds(matrix, rows, arithmetic, stored, epilogue, prologue)), None)
+             if timed.holds(matrix, rows, arithmetic, stored, epilogue, prologue, groups)), None)
 
     hooks = options['hooks']
     # A left operand a prologue forms as a receipt timed it formed (`Timed.prologues`), as the prologue states
@@ -355,7 +358,8 @@ def grouped_case(launches, arguments, options, *, product: Product, whole: bool)
     kind = Kind(bool(options['dense']), made, fp8=fp8, gathered=gathered, scattered=scattered,
                 matrix=None if promoted else matrix_of, formed=formed_by is not None,
                 epilogued=epilogued_by is not None, together=together is not None,
-                span=None if found is None or promoted else found.span, promoted=promoted)
+                span=None if found is None or promoted else found.span, promoted=promoted,
+                groups=None if found is None or promoted else found.groups)
     cuda = targets.capability(call.target.generation)
     floor = cuda is not None and cuda[0] * 10 + cuda[1] >= generation.BF16_GPU
     placed = targets.tpu(call.target) or floor

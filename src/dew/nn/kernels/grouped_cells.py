@@ -65,6 +65,10 @@ class Kind(NamedTuple):
     """The fewest and most rows the receipt timing its `matrix` timed (`Timed.span`): one matrix's products
     over another receipt's rows are a cell of their own (the 4B's up input gradient: the template's at 24,576
     tokens, XLA's at 8,192), None where no receipt timed it."""
+    groups: int | None = None
+    """The groups the receipt timing its grouped `matrix` timed (`Timed.groups`): a call of as many experts'
+    matrices of that shape over its rows, another count's products a cell of their kind's (Mixtral's eight
+    experts' up, timed on an A100, no sixteen experts' of its shape and rows); None for any other."""
     promoted: bool = False
     """Whether its call asks each depth step's partial added apart (a promoted product's `exact_sums`: an
     fp32 output asked above the default precision): a cell no declaration holds, its route its precision's,
@@ -151,14 +155,19 @@ class Timed(NamedTuple):
     prologues: frozenset[Prologue] | None = None
     """The prologues forming its products' rows it holds for (`Prologue`); None where it timed the rows as
     given."""
+    groups: int | None = None
+    """The groups a grouped receipt's call held (its experts), which a call's own count is held to; None
+    where it states none (a dense product's, one group)."""
 
     def holds(self, matrix: tuple, rows: int, dtype: str = 'bfloat16', stored: str | None = None,
-              epilogue: tuple | None = None, prologue: tuple | None = None) -> bool:
-        """Whether a product of `matrix` over `rows` tokens of `dtype` operands, its rows formed by a prologue
-        stating `prologue`, stored in `stored` through an epilogue stating `epilogue` (`hooks.consumer_form`,
-        `hooks.prologue_form`, where these receipts timed one), is one these receipts timed."""
+              epilogue: tuple | None = None, prologue: tuple | None = None,
+              groups: int | None = None) -> bool:
+        """Whether a product of `matrix` over `rows` tokens of `dtype` operands in `groups` groups, its rows
+        formed by a prologue stating `prologue`, stored in `stored` through an epilogue stating `epilogue`
+        (`hooks.consumer_form`, `hooks.prologue_form`, where these receipts timed one), is one these receipts
+        timed."""
         return (matrix in self.matrices and self.fewest <= rows <= self.most and dtype == self.dtype
-                and self.stored in (None, stored)
+                and self.stored in (None, stored) and self.groups in (None, groups)
                 and (self.epilogue is None or self.epilogue.form == epilogue)
                 and (self.prologues is None or any(each.form == prologue for each in self.prologues)))
 
@@ -430,13 +439,13 @@ CUTLASS_A10 = ("an A10, XLA tuned on the GPU: the template behind CUTLASS's grou
 CUTLASS_FORWARD = {'sm80': CUTLASS_A100, 'sm86': CUTLASS_A10}
 """The generations whose grouped forward CUTLASS's launches hold, each with its receipt
 (`grouped_matmul._declared`)."""
-CUTLASS_A100_TIMED: dict[tuple[int, int], tuple[int, float]] = {
-    (4096, 14336): (16384, 0.795), (14336, 4096): (16384, 1.090), (2048, 768): (65536, 1.193),
-    (768, 2048): (65536, 1.090), (2880, 2880): (32768, 1.244)}
-"""`CUTLASS_A100`'s grouped forwards by each group's matrix `[in, out]`: the routed rows it timed and the
-template's median over CUTLASS's (Mixtral's up and down over 8 experts, Qwen3-30B-A3B's over 128,
-GPT-OSS-20B's up over 32), each a cell of those rows (`timings`): the template's where at parity, the kind's
-CUTLASS past it."""
+CUTLASS_A100_TIMED: dict[tuple[int, int], tuple[int, int, float]] = {
+    (4096, 14336): (16384, 8, 0.795), (14336, 4096): (16384, 8, 1.090), (2048, 768): (65536, 128, 1.193),
+    (768, 2048): (65536, 128, 1.090), (2880, 2880): (32768, 32, 1.244)}
+"""`CUTLASS_A100`'s grouped forwards by each group's matrix `[in, out]`: the routed rows and the experts it
+timed and the template's median over CUTLASS's (Mixtral's up and down over 8 experts, Qwen3-30B-A3B's over
+128, GPT-OSS-20B's up over 32), each a cell of those rows and experts (`timings`): the template's where at
+parity, the kind's CUTLASS past it."""
 
 FOUR_B_TIMED = Timed(frozenset(FOUR_B), 24576, 24576)
 """The rows the GH200's and the B200's receipts timed the 4B's projections at (`FOUR_B_CELLS`): 24,576
@@ -596,10 +605,10 @@ def timings() -> tuple[Timing, ...]:
                      FORMS_EVIDENCE, epilogued=True)
               for rows, epilogue, matrix in EPILOGUED_FORMS_GH200),
             *(Timing('sm80', Made.FORWARD, matrix,
-                     Timed(frozenset({matrix}), rows, rows, stored='bfloat16'),
+                     Timed(frozenset({matrix}), rows, rows, stored='bfloat16', groups=groups),
                      TEMPLATE if ratio <= generation.PARITY else REFERENCE,
                      f"{CUTLASS_A100}: the template {ratio:.3f}x CUTLASS's", ratio=ratio, dense=False)
-              for matrix, (rows, ratio) in CUTLASS_A100_TIMED.items()),
+              for matrix, (rows, groups, ratio) in CUTLASS_A100_TIMED.items()),
             *(timing for board in SCOREBOARDS for timing in board.timings()))
 
 

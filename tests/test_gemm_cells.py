@@ -118,12 +118,15 @@ def test_a_scoreboards_products_run_the_template_where_at_parity_and_its_kind_el
             route = _route(_dense_case(board.generation, made, grouped_cells.PROJECTIONS[name], board.rows))
             expected = "mosaic" if board.at_parity(made, name) else "xla"
             assert route == expected, (made, name)
-    # A grouped forward timed against CUTLASS's: the template's cell at parity, its kind's CUTLASS past it.
+    # A grouped forward timed against CUTLASS's at its experts: the template's cell at parity, its kind's
+    # CUTLASS past it and at twice the experts over the same matrix and rows.
     timed = grouped_cells.CUTLASS_A100_TIMED if board.generation == "sm80" else {}
-    for matrix, (rows, ratio) in timed.items():
-        case = _dense_case("sm80", grouped_cells.Made.FORWARD, matrix, rows, groups=8)
+    for matrix, (rows, groups, ratio) in timed.items():
+        case = _dense_case("sm80", grouped_cells.Made.FORWARD, matrix, rows, groups=groups)
         won = grouped_matmul.MOSAIC if ratio <= generation.PARITY else grouped_matmul.CUTLASS
         assert grouped_matmul.DECLARED[case.cell][0] is won, (matrix, case.cell)
+        more = _dense_case("sm80", grouped_cells.Made.FORWARD, matrix, rows, groups=2 * groups)
+        assert grouped_matmul.DECLARED[more.cell][0] is grouped_matmul.CUTLASS, (matrix, more.cell)
 
 
 def test_a_gh200s_dense_products_run_the_route_that_won_them_at_todays_cublas():
