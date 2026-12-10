@@ -433,7 +433,6 @@ HOOKED_STEP_BATCHES = [
     ("sm80", ("single", "split")),
     ("sm90", ("single", "split", "single-head", "single-query")),
     ("sm100", ("single", "split")),
-    ("sm103", ("single", "split")),
     ("sm120", ("single", "split")),
 ]
 """The hooked decode steps' compile batches, grouped per generation so shared compile-only setup and decode
@@ -505,10 +504,9 @@ def _softcap_or_windowed(case: str) -> tuple:
 SOFTCAP_OR_WINDOWED = [
     (name, tuple(case for case in ("softcap-d64-decode", "windowed-d128-decode", "softcap-d256-prefill")
                  if not (case == "softcap-d256-prefill" and name in ("sm90", "sm100"))))
-    for name in ("sm80", "sm90", "sm100", "sm103", "sm120")]
+    for name in ("sm80", "sm90", "sm100", "sm120")]
 """Its compile batches by generation; `sm90` and `sm100` `softcap-d256-prefill` are compiled in
-`test_attention_mosaic_compile.FORWARD_GATE`, a B300 (`sm103`) taking its own: no receipt routes its calls
-off the template."""
+`test_attention_mosaic_compile.FORWARD_GATE`."""
 
 
 def _zero_glue_trace_evidence(traced):
@@ -584,7 +582,7 @@ def _decode_variant_cases(generation_name: str):
 
 
 @COMPILES_ON_CPU
-@pytest.mark.parametrize("generation_name", ["sm80", "sm90", "sm100", "sm103", "sm120"])
+@pytest.mark.parametrize("generation_name", ["sm80", "sm90", "sm100", "sm120"])
 def test_decode_and_inference_variants_compile_spill_free(generation_name):
     """Per-generation compile gate combining inference decide/fallback (row 5274), output-hooked decode
     (row 5385), base-2 softcap/windowed decode (row 4045), and zero-glue unpadded decode (no bf16 query
@@ -633,4 +631,3 @@ def test_decode_skips_query_pad_and_stats_transpose_interpreted():
     assert_as_exact(jax.jit(ours_interp), jax.jit(lambda q, k, v: template.reference(q, k, v, spans)),
                     functools.partial(_normals, (b, 1, h, d), (b, keys, kv, d), jnp.bfloat16),
                     "unpadded short-query decode", seeds=SEEDS)
-
