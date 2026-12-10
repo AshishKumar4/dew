@@ -490,15 +490,20 @@ def _offset(state, opened) -> jax.Array:
 
 def _read_weights_at(reads: ResidualReads, tau, segments) -> jax.Array:
     """Time reads' weights over their knots at `tau`: a scalar's `[knots]`, a row's `[B]` as `[B, 1, knots]`,
-    or each packed example's `[B, slots]` gathered at its tokens' `segments` `[B, S]` (a token's slot its
-    document's number) as `[B, S, knots]`, so no read's parameters are formed a token before the read."""
-    weights = reads.row_weights(tau=tau)
-    if weights.ndim == 3:
+    or each packed example's `[B, slots]` at its tokens' `segments` `[B, S]` (a token's slot its document's
+    number) as `[B, S, knots]`, so no read's parameters are formed a token before the read. A token's time
+    is its slot's selected by a one-hot over the row's few slots, exact and local to its row: no gather,
+    which a partitioner lowers to an all-to-all where the times and the tokens are placed apart."""
+    tau = jnp.asarray(tau, jnp.float32)
+    if tau.ndim == 2:
         if segments is None:
             raise ValueError("a time a packed example reads at its tokens' documents, which this call "
                              "numbers none of (its coordinates' segments)")
-        return jax.vmap(lambda row, ids: row[ids])(weights, jnp.asarray(segments, jnp.int32))
-    return weights[:, None] if weights.ndim == 2 else weights
+        slots = jnp.arange(tau.shape[1], dtype=jnp.int32)
+        own = jnp.asarray(segments, jnp.int32)[..., None] == slots
+        tau = jnp.sum(jnp.where(own, tau[:, None, :], 0.0), -1)
+    weights = reads.row_weights(tau=tau)
+    return weights[:, None] if weights.ndim == 2 and tau.ndim == 1 else weights
 
 
 def token_times(tau, tokens: tuple[int, ...]) -> jax.Array:
@@ -988,10 +993,8 @@ def _gathered_params(variables: Mapping[str, Mapping], *, layout, mesh, scope: t
             return raw
         return gathered_over(raw, layout.leaf_spec(mesh, keys, raw), axes, reduced=summed)
 
-    # Named, as a profile and a program's collectives read the block's gather and its reductions.
-    with jax.named_scope("gathered_block"):
-        params = jax.tree_util.tree_map_with_path(leaf, variables.get('params', {}),
-                                                  is_leaf=lambda value: isinstance(value, meta.AxisMetadata))
+    params = jax.tree_util.tree_map_with_path(leaf, variables.get('params', {}),
+                                              is_leaf=lambda value: isinstance(value, meta.AxisMetadata))
     if unread := sorted(set(handed) - read):
         raise ValueError(f"a handed copy is a matrix's the gathered passes sum (`summed_reads`), not "
                          f"{'/'.join(unread[0])}'s")

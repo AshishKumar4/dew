@@ -864,15 +864,16 @@ def test_a_looped_fsdp_step_reduces_each_layers_gradients_once_where_its_passes_
         state, _, _ = trainer.place()
         trainer.compile(state, shard_batch(trainer.device_mesh, next(repeated_token_batch(VOCAB, 8, 17))))
         assert trainer.executable is not None
-        # The matrices reduced, and of the gathered block's, those reduce-scattered back to their shards and
-        # those all-reduced whole: none (`sharding.gathered_over`).
+        # The matrices reduced, and of the loop's, those reduce-scattered back to their shards and those
+        # all-reduced whole: none (`sharding.gathered_over`), the CPU's wide sums (`dew_float64_sum`) apart.
         reduced = [(instruction, sum(len(shape) == 2 for shape in instruction.shapes))
                    for instruction in hlo_instructions(trainer.executable).values()
                    if {"all-reduce", "reduce-scatter"} & {instruction.op, *instruction.fused}
                    and not (instruction.groups and all(len(group) == 1 for group in instruction.groups))]
         return sum(count for _, count in reduced), *(sum(
             count for instruction, count in reduced if kind in {instruction.op, *instruction.fused}
-            and any("gathered_block" in str(at.op_name) for at in instruction.traced))
+            and any("looped" in (name := str(at.op_name)) and "dew_float64_sum" not in name
+                    for at in instruction.traced))
             for kind in ("reduce-scatter", "all-reduce"))
 
     stated = {} if rule is None else {"step_norm": False, "rule": rule}
