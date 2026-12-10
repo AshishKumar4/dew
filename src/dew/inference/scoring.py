@@ -210,7 +210,8 @@ class ScoringServer[Request, Row, Payload, Output, Answer]:
         `ScoringServer.programs` holds), for an offline job compiling none while it serves. Built within
         `dew.training.ahead.kept`, with the file an earlier process of this task kept its programs in
         (`dew.training.ahead.keeping`), it loads each program the file holds for a pass in place of
-        compiling it, its trace and lowering proving it. The process's GPU pool is Dew's where JAX has not opened it (`ready_process`)."""
+        compiling it, its trace and lowering proving it. The process's GPU pool is Dew's where JAX has not
+        opened it (`ready_process`)."""
         from dew.training.runtime import ready_process
 
         ready_process()
