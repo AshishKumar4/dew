@@ -410,8 +410,9 @@ processes on one machine read nearly the same second."""
 
 
 def zoned(mode, out, *, process_id: int, **flags):
-    """`spawn`, the rank's wall clock in its own time zone (`ZONES`)."""
-    return spawn(mode, out, process_id=process_id, environment={"TZ": ZONES[process_id]}, **flags)
+    """`spawn`, the rank's wall clock in its own time zone (`ZONES`), the second's cache one it names."""
+    named = {"JAX_COMPILATION_CACHE_DIR": str(out / "named-cache")} if process_id else {}
+    return spawn(mode, out, process_id=process_id, environment={"TZ": ZONES[process_id], **named}, **flags)
 
 
 @pytest.fixture(scope="module")
@@ -426,15 +427,11 @@ def two_processes(tmp_path_factory):
 
 @pytest.mark.distributed
 def test_the_mesh_covers_every_process_in_the_pool(two_processes):
-    """A mesh that stopped at the local devices would train two models.
-
-    MeshSpec.build takes jax.devices(), which inside a pool is every device of
-    every process, so its axes have to multiply out to the global count and
-    its devices have to come from every process. Nothing in a simulated
-    single-process run can tell the two apart. Each process names the run by
-    process 0's clock (`run_timestamp`), and checks a grid laid across the pool
-    whole and one it holds alone with none entering (`solvers.common.holds`).
-    """
+    """A mesh that stopped at the local devices would train two models: MeshSpec.build takes jax.devices(),
+    every device of every process in a pool, which no simulated single-process run tells apart. Each process
+    names the run by process 0's clock (`run_timestamp`), in step though one names its own cache
+    (`persist_compilations`, row 15372), and checks a grid laid across the pool whole and one it holds alone
+    with none entering (`solvers.common.holds`)."""
     refused = "sigma=0 target has no finite update: the grid ends at sigma 0"
     first, second = two_processes
     assert first["own_clock"] != second["own_clock"]
