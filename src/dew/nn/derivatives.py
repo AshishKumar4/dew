@@ -604,7 +604,7 @@ def bind(statement: Statement, realization: Realization) -> Callable:
     if realization.tile is not None:
         if fixed or statement.meaning is None or realization.launch or realization.pulled is not None:
             raise ValueError(f"{statement.contract}: a tiled value is its meaning's of its operands alone")
-        return contracted(statement.contract)(_tiled(statement.meaning, realization.tile, kind))
+        return _tiled(statement.meaning, realization.tile, kind)
     if isinstance(law, Reverse):
         return contracted("test_a_declared_derivative_holds_every_order")(declared_derivative(
             kind, realization.value, law.forward, law.backward, nondiff_argnums=fixed,
@@ -1396,7 +1396,8 @@ def _tiled(meaning: Callable, tiling: Tiling, kind: TangentKind) -> Callable:
         return value(*primals), _tiled(_jvp_of(meaning, len(primals)), tiling.doubled(), kind)(
             *primals, *tangents)[1]
 
-    return declared_tangent(kind, value, tangent)
+    return contracted("test_the_fused_norms_and_products_hold_every_order")(
+        declared_tangent(kind, value, tangent))
 
 
 @functools.lru_cache(maxsize=256)
