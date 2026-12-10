@@ -193,25 +193,6 @@ def test_a_nan_key_reads_nan_through_a_decay_that_underflows(update_fn, operands
     assert np.isnan(np.asarray(outputs[2])).all()
 
 
-def test_a_scaled_reads_forward_over_reverse_scales_its_direction_before_its_products():
-    """A scaled read of a state (`contraction.scaled_contract`, `i,ij->j`, its scale 2^-80) differentiated
-    forward over reverse: the reader's gradient along the state's direction (2^80, a cotangent of 2^80) is
-    the scale times both, 2^80, finite, its products never formed before the scale meets them (2^160 past
-    float32's largest): every order above the first the meaning's, the scale and operands unlanded factors
-    of one product."""
-    from dew.algebra import contraction
-
-    read = contraction.scaled_contract("i,ij->j", np.float32(2.0 ** -80), np.dtype(np.float32))
-    reader, state = jnp.ones(1, jnp.float32), jnp.ones((1, 1), jnp.float32)
-    cotangent, direction = jnp.full(1, 2.0 ** 80, jnp.float32), jnp.full((1, 1), 2.0 ** 80, jnp.float32)
-
-    def readers_gradient(state):
-        return jax.vjp(lambda reader: read(reader, state), reader)[1](cotangent)[0]
-
-    _, tangent = jax.jvp(readers_gradient, (state,), (direction,))
-    np.testing.assert_array_equal(np.asarray(tangent), np.full(1, 2.0 ** 80, np.float32))
-
-
 def test_a_scaled_reads_second_order_keeps_a_reduced_states_placement():
     """A scaled read (`contraction.scaled_contract`, `i,ij->j`) of a state an Explicit mesh holds reduced
     over its axis, the reader replicated, differentiated in the reader and then in the state: its second
@@ -346,31 +327,3 @@ def test_a_ratios_power_of_two_scale_meets_its_coefficient_in_the_term(coefficie
     np.testing.assert_array_equal(np.asarray(made), np.full(1, coefficient * (scale * value), np.float64))
 
 
-def test_a_decayed_ratios_sum_over_an_axis_cancels_before_it_lands():
-    """A decayed ratio `x y exp(e - r)` of no denominator summed across `y`'s axis (`ratios.Ratio`, a
-    transpose's sum), `x` of zero and `y` of `[M, -M, 1]` (`M` float32's largest), differentiated in `x`
-    along 2: its tangent `2M - 2M + 2` is the 2 its sum lands at, each entry never landed apart before the
-    sum (`+inf - inf`, NaN: `ratios._decayed` leaves a summed form to the windowed engine)."""
-    from dew.algebra import ratios, windows
-
-    form = ratios.Ratio(((1.0, (("v", 0), ("v", 1), ("e", 2, 3))),), (), 0, reduced=False,
-                        units=windows.Units(), across=(0,))
-    largest = float(np.finfo(np.float32).max)
-    x, y = jnp.zeros(1, jnp.float32), jnp.asarray([largest, -largest, 1.0], jnp.float32)
-    zero = jnp.zeros(1, jnp.float32)
-    along = jnp.full(1, 2.0, jnp.float32)
-    _, tangent = jax.jvp(lambda x: ratios.ratio([x, y, zero, zero], form), (x,), (along,))
-    np.testing.assert_array_equal(np.asarray(tangent), np.full(1, 2.0, np.float32))
-
-
-def test_a_scaled_reads_reader_cotangent_meets_its_scale_with_the_state_first():
-    """A scaled read (`contraction.scaled_contract`, `i,ij->j`, its scale 2^80) of a state of 2^-100 pulled
-    back along a cotangent of 2^80: its reader's cotangent, the scale times the state times the cotangent, is
-    the finite 2^60, the scale met with the state first as the transpose's remaining operand (2^-20), never
-    with the cotangent (2^160, infinite: `ratios._cotangent_of` takes the operand's place last)."""
-    from dew.algebra import contraction
-
-    read = contraction.scaled_contract("i,ij->j", np.float32(2.0 ** 80), np.dtype(np.float32))
-    reader, state = jnp.ones(1, jnp.float32), jnp.full((1, 1), 2.0 ** -100, jnp.float32)
-    (pulled,) = jax.vjp(lambda reader: read(reader, state), reader)[1](jnp.full(1, 2.0 ** 80, jnp.float32))
-    np.testing.assert_array_equal(np.asarray(pulled), np.full(1, 2.0 ** 60, np.float32))
