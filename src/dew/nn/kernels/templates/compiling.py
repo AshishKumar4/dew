@@ -659,9 +659,12 @@ def settled_reads(compiled: jax.stages.Compiled) -> None:
     written = ({entry.parameter_number for entry in proto.input_output_alias.entries}
                | {entry.parameter_number for entry in proto.buffer_donor.entries})
 
-    roots = {computation.id: computation.root_id for computation in proto.computations}
-    # The entry computation by its name: an executable's module states it (its id field it may leave unset).
+    # The entry computation by its name, and each computation's root, its last instruction where no
+    # instruction holds its root's id: an executable's module may leave those id fields unset.
     (entry,) = (each.id for each in proto.computations if each.name == proto.entry_computation_name)
+    roots = {computation.id: next((each.id for each in computation.instructions
+                                   if each.id == computation.root_id), computation.instructions[-1].id)
+             for computation in proto.computations}
 
     def parameter(operand: int) -> int | None:
         # The entry parameter `operand` is, where XLA writes nothing between them; `index` the tuple element
@@ -686,8 +689,9 @@ def settled_reads(compiled: jax.stages.Compiled) -> None:
                 (call,) = calls
                 if call.opcode == "call":
                     operand = call.operand_ids[each.parameter_number]
-                elif call.opcode == "while" and within[operand] == call.called_computation_ids[-1] and index:
-                    # A loop's state element its body returns as it took it: the loop's operand's.
+                elif call.opcode == "while" and index:
+                    # A loop's state element its body returns as it took it (its body the computation holding
+                    # the read: no condition reads it): the loop's operand's.
                     root = instructions[roots[within[operand]]]
                     kept = root.opcode == "tuple" and instructions[root.operand_ids[index[0]]]
                     if not (kept and kept.opcode == "get-tuple-element" and kept.tuple_index == index[0]
