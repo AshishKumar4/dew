@@ -685,7 +685,7 @@ def _walked(drives: tuple[tuple[int, bool, bool], ...], coefficients: tuple, hel
         init0, init1, parts = moved
         return _lower_tri_walk_value(spec, m00, m10, m11, init0, init1, *_walk_terms(drives, kept, parts))
 
-    def pullback(residuals, cotangents):
+    def adjoint(residuals, cotangents):
         (m00, m10, m11), kept = residuals
         gx, gy = cotangents
         axis = m00.ndim - 1
@@ -698,6 +698,18 @@ def _walked(drives: tuple[tuple[int, bool, bool], ...], coefficients: tuple, hel
                                  *_walk_terms(drives, kept, placeholders))
         flat = [_match_like(part, aval) for part, aval in zip(raw, jax.tree.leaves(avals), strict=True)]
         return (flat[0], flat[1], tuple(flat[2:]))
+
+    def pullback(residuals, cotangents):
+        # The adjoint walk is itself a linear map of the cotangents, whose transpose is the walk (self-dual):
+        # a batched pullback reads the mesh only within it, as a shadowed vmap's lanes need
+        # (`lanes.batched_pullback`), and reverse over reverse is the walk again.
+        given = tuple(map(jax.typeof, cotangents))
+
+        def walked_back(saved, directions):
+            dx, dy = apply(saved, directions)
+            return _match_like(dx, given[0]), _match_like(dy, given[1])
+
+        return generation.linear_map(adjoint, walked_back, residuals, cotangents, traced_tangent=True)
 
     def driven(residuals, tangents, moved, output, moved_tangents):
         (m00, m10, m11), kept = residuals
