@@ -66,13 +66,7 @@ from jax.extend import core
 
 from dew.mesh import logical_spec
 from dew.nn.derivative_kinds import KernelGlue
-from dew.nn.derivatives import (
-    LogicalShape,
-    Realization,
-    Statement,
-    bind,
-    with_gradients_formed,
-)
+from dew.nn.derivatives import LogicalShape, Realization, Statement, bind, with_gradients_formed
 from dew.nn.kernels import launches
 
 from .. import programs

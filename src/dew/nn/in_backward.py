@@ -35,14 +35,7 @@ from jax.core import ShapedArray
 from dew import _cache
 from dew._records import scoped
 from dew.nn.derivative_kinds import Surrogate, marked_call_p
-from dew.nn.derivatives import (
-    Realization,
-    Reverse,
-    Statement,
-    bind,
-    unheld_while,
-    with_gradients_formed,
-)
+from dew.nn.derivatives import Realization, Reverse, Statement, bind, unheld_while, with_gradients_formed
 from dew.nn.finite import zeroed_unless
 from dew.nn.programs import called, computed, holes
 

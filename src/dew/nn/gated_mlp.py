@@ -29,13 +29,7 @@ from dew.nn.derivative_kinds import KernelGlue
 from dew.nn.derivatives import Realization, Statement, bind, contracted, declared_tangent, symbolic_tangent
 from dew.nn.joined import Projections, projection_requirements, projections_of
 from dew.nn.kernels import gemm, projections
-from dew.nn.kernels.generation import (
-    INHERENT,
-    Choice,
-    chosen,
-    device_generation,
-    gpu_target,
-)
+from dew.nn.kernels.generation import INHERENT, Choice, chosen, device_generation, gpu_target
 from dew.nn.kernels.selection import Kernel, Op, Requirement, forced, select
 from dew.nn.kernels.templates.gemm import launched_whole, wide
 from dew.nn.kernels.templates.gemm.hooks import hook_lowers
