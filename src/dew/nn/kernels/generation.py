@@ -906,9 +906,10 @@ def bilinear_map(apply: Callable, pull_first: Callable, pull_second: Callable, r
             # second's pullback and the map itself (one adjoint relation of the three): every order of a
             # reverse pass through it the engine's, never a supplied pullback's own derivative.
             fixed, held_second = residual
-            return bilinear_map(pull_first, lambda fixed, cotangent, made: pull_second(fixed, made, cotangent),
-                                lambda fixed, second, made: apply(fixed, made, second), fixed, held_second,
-                                cotangent)
+            return bilinear_map(pull_first,
+                                lambda fixed, cotangent, made: pull_second(fixed, made, cotangent),
+                                lambda fixed, second, made: apply(fixed, made, second),
+                                fixed, held_second, cotangent)
 
         return linear_map(lambda residual, first: apply(residual[0], first, residual[1]), pulled,
                           (still, second), first, residual_tangent=crossed_by(in_first, in_second))
@@ -916,9 +917,10 @@ def bilinear_map(apply: Callable, pull_first: Callable, pull_second: Callable, r
     def in_second(still, first, second):
         def pulled(residual, cotangent):
             fixed, held_first = residual
-            return bilinear_map(pull_second, lambda fixed, cotangent, made: pull_first(fixed, made, cotangent),
-                                lambda fixed, first, made: apply(fixed, first, made), fixed, held_first,
-                                cotangent)
+            return bilinear_map(pull_second,
+                                lambda fixed, cotangent, made: pull_first(fixed, made, cotangent),
+                                lambda fixed, first, made: apply(fixed, first, made),
+                                fixed, held_first, cotangent)
 
         return linear_map(lambda residual, second: apply(residual[0], residual[1], second), pulled,
                           (still, first), second,
