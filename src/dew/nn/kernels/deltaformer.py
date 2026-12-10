@@ -16,8 +16,7 @@ from jax.scipy.linalg import solve_triangular
 
 from dew.nn.derivatives import Realization, Statement, bind
 from dew.nn.documents import with_documents
-from dew.nn.kernels.templates import attention as template
-from dew.nn.kernels.templates import attention_route
+from dew.nn.kernels.templates import attention as template, attention_route
 from dew.nn.precision import at_least_fp32
 
 CHUNK = 64
