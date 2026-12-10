@@ -63,6 +63,9 @@ class Ends(NamedTuple):
     first: jax.Array
     last: jax.Array
     estimate: jax.Array | None = None
+    before: jax.Array | None = None
+    """The walk's estimate before its last (`[blocks, B, S, D]`, cut from the gradient), where the model sows
+    it (a fixed walk's), its last step's start (`refinement_metrics`' step); None elsewhere."""
 
 
 @runtime_checkable
@@ -111,7 +114,9 @@ def walks(sown: Variables) -> dict[str, Ends]:
             # Flax keeps a sown value in a tuple, one an application.
             found["/".join(path)] = Ends(*(jax.lax.stop_gradient(node[name][0])
                                            for name in ("anchor", "first", "last")),
-                                         estimate=node["estimate"][0] if "estimate" in node else None)
+                                         estimate=node["estimate"][0] if "estimate" in node else None,
+                                         before=jax.lax.stop_gradient(node["before"][0]) if "before" in node
+                                         else None)
             return
         for name, child in node.items():
             if isinstance(child, Mapping):
@@ -207,20 +212,53 @@ def with_term(prediction: Ratio, term: Ratio, weight: float) -> Ratio:
     return dataclasses.replace(prediction, total=total)
 
 
+class Sums(NamedTuple):
+    """A refinement term's sums over every site's walk (`refinement_sums`): each document's errors ‖G - Y‖²
+    and travel ‖Y - X‖² over its blocks and tokens (`document_sums`), and over the real tokens, the travel
+    (`moved`), the stream the loop leaves, ‖a + Σ_blocks Y‖² (`stream`), and the last step's ‖Y - before‖²
+    (`stepped`, where every site sows its walk's `before`)."""
+
+    errors: jax.Array
+    travels: jax.Array
+    moved: jax.Array
+    stream: jax.Array
+    stepped: jax.Array | None
+
+
 def refinement_terms(query: Query | None, ends: Mapping[str, Ends], step: Step, *, rows: int,
                      documents: jax.Array | None = None, segments: jax.Array | None = None,
                      real: jax.Array | None = None, query_times: jax.Array | None = None) -> jax.Array:
-    """Each document's term (`document_terms`) over every site's walk (`walks`), summed: a numbered pack's
-    `[rows * slots]`, a row's slot k - 1 its segment k (`documents` `[rows, slots, 2]`, `segments` `[rows, S]`
-    each token's, from 1, 0 at none), or one a row, `[rows]`, over the places the primary forward read as
-    real alone (`real`, `[rows, *tokens]`; every place where None), a padding place in none. One query a
-    site, at one time a document (`times`: drawn here, or `query_times` its caller drew before the forward
-    that asked its query at them, `query_at`), its point between the site's first and last offsets
+    """Each document's term (`terms_of` its `refinement_sums`): a numbered pack's `[rows * slots]`, a row's
+    slot k - 1 its segment k (`documents` `[rows, slots, 2]`, `segments` `[rows, S]` each token's, from 1, 0
+    at none), or one a row, `[rows]`, over the places the primary forward read as real alone (`real`,
+    `[rows, *tokens]`; every place where None)."""
+    return terms_of(refinement_sums(query, ends, step, rows=rows, documents=documents, segments=segments,
+                                    real=real, query_times=query_times))
+
+
+def terms_of(sums: Sums) -> jax.Array:
+    """Each document's term, its errors over its travel summed over every site's blocks and its tokens (a
+    ratio of sums, as a pooled `Ratio` reads it); a document that travelled nowhere adds nothing."""
+    return _ratios(sums.errors, sums.travels)
+
+
+def _ratios(errors: jax.Array, travels: jax.Array) -> jax.Array:
+    """Each document's errors over its travel, nothing where it travelled nowhere."""
+    moved = travels > 0
+    return jnp.where(moved, errors / jnp.where(moved, travels, 1), 0)
+
+
+def refinement_sums(query: Query | None, ends: Mapping[str, Ends], step: Step, *, rows: int,
+                    documents: jax.Array | None = None, segments: jax.Array | None = None,
+                    real: jax.Array | None = None, query_times: jax.Array | None = None) -> Sums:
+    """`Sums` over every site's walk (`walks`), a padding place in none (`refinement_terms`' places). One
+    query a site, at one time a document (`times`: drawn here, or `query_times` its caller drew before the
+    forward that asked its query at them, `query_at`), its point between the site's first and last offsets
     (`dew.nn.backbones.looping.refined_point`): the estimate its forward sowed (`Ends.estimate`), else
     `query`'s; a site with neither is refused."""
     query_times = times(step, rows, documents)[0] if query_times is None else query_times
     count = rows if documents is None else rows * documents.shape[1]
-    total = None
+    sums: list[Sums] = []
     for site, walk in ends.items():
         tokens = walk.anchor.shape[1:-1]
         at = query_at(query_times, rows, tokens, documents, segments)
@@ -240,10 +278,42 @@ def refinement_terms(query: Query | None, ends: Mapping[str, Ends], step: Step, 
         else:
             raise ValueError(f"a refinement term reads each site's query, and the forward asked none at "
                              f"{site or 'the model'}: ask it at the documents' times (`query_at`)")
-        terms = document_terms(estimate.reshape(flat), first, last, owned.reshape(rows, -1), count)
-        total = terms if total is None else total + terms
-    assert total is not None
-    return total
+        held = owned.reshape(rows, -1) >= 0
+        wide = at_least_fp32(last.dtype)
+
+        def over_real(values: jax.Array) -> jax.Array:
+            return jnp.sum(jnp.where(held, values, 0))
+
+        errors, travels = document_sums(estimate.reshape(flat), first, last, owned.reshape(rows, -1), count)
+        moved = over_real(jnp.sum(jnp.square(last.astype(wide) - first.astype(wide)), axis=(0, -1)))
+        stream = over_real(jnp.sum(jnp.square(walk.anchor.reshape(flat[1:]).astype(wide)
+                                              + jnp.sum(last.astype(wide), axis=0)), axis=-1))
+        stepped = None if walk.before is None else over_real(jnp.sum(jnp.square(
+            last.astype(wide) - walk.before.reshape(flat).astype(wide)), axis=(0, -1)))
+        sums.append(Sums(errors, travels, moved, stream, stepped))
+    assert sums, "a refinement term reads at least one site's walk"
+    steps = [each.stepped for each in sums]
+    fields = ("errors", "travels", "moved", "stream")
+    return Sums(*(sum(getattr(each, field) for each in sums) for field in fields),
+                None if any(stepped is None for stepped in steps) else sum(steps))
+
+
+def refinement_metrics(sums: Sums, terms: jax.Array, masses: jax.Array, drawn: jax.Array) -> dict[str, Ratio]:
+    """What a refinement term reports beside itself, each a `Ratio` its microbatches pool: the term over the
+    documents whose drawn time (`drawn`, each document's) falls in the low, middle and high third of [0, 1]
+    (`refinement/low`, `/mid`, `/high`); the travel over the stream the loop leaves (`/travel`); the share of
+    the real documents (a mass its task scores) that travelled nowhere (`/still`); and, where every site
+    sows its walk's `before`, the last step's length over the travel (`/step`)."""
+    real = jax.lax.stop_gradient(masses) > 0
+    bands = {"low": drawn < 1 / 3, "mid": (drawn >= 1 / 3) & (drawn < 2 / 3), "high": drawn >= 2 / 3}
+    report = {f"refinement/{name}": mass_weighted(terms, jnp.where(within, masses, 0))
+              for name, within in bands.items()}
+    report["refinement/travel"] = Ratio(sums.moved, sums.stream)
+    still = (sums.travels == 0) & real
+    report["refinement/still"] = Ratio(jnp.sum(still.astype(jnp.float32)), jnp.sum(real.astype(jnp.float32)))
+    if sums.stepped is not None:
+        report["refinement/step"] = Ratio(sums.stepped, sums.moved)
+    return report
 
 
 def estimate(applied: jax.Array | tuple, at: jax.Array) -> jax.Array:
@@ -265,22 +335,23 @@ def query_rngs(key: jax.Array) -> dict[str, jax.Array]:
 
 def document_terms(estimate: jax.Array, first: jax.Array, last: jax.Array, documents: jax.Array,
                    count: int) -> jax.Array:
-    """Each of `count` documents' term: over the blocks, ‖G - Y‖² over ‖Y - X‖², each over the document's own
-    tokens and features, of the query's `estimate` (G), the first offsets `first` (X) and the last `last` (Y),
-    each `[blocks, B, S, D]`; a block the document did not travel (‖Y - X‖² = 0) is left out, so it adds
-    nothing. `documents` (`[B, S]` int32) gives each token's document, from 0, and -1 a token of none (a
-    window's filler). The travel is cut from the gradient: only G trains. `[count]`, at least float32."""
+    """Each of `count` documents' term of one site's walk: its errors over its travel (`document_sums`), a
+    document that travelled nowhere adding nothing."""
+    return _ratios(*document_sums(estimate, first, last, documents, count))
+
+
+def document_sums(estimate: jax.Array, first: jax.Array, last: jax.Array, documents: jax.Array,
+                  count: int) -> tuple[jax.Array, jax.Array]:
+    """Each of `count` documents' errors ‖G - Y‖² and travel ‖Y - X‖², each summed over the blocks and the
+    document's own tokens and features, of the query's `estimate` (G), the first offsets `first` (X) and the
+    last `last` (Y), each `[blocks, B, S, D]`. `documents` (`[B, S]` int32) gives each token's document, from
+    0, and -1 a token of none (a window's filler). The travel is cut from the gradient: only G trains. Each
+    `[count]`, at least float32."""
     wide = at_least_fp32(estimate.dtype)
     teacher = jax.lax.stop_gradient(last).astype(wide)
-    error = jnp.sum(jnp.square(estimate.astype(wide) - teacher), axis=-1)
-    travel = jax.lax.stop_gradient(jnp.sum(jnp.square(teacher - first.astype(wide)), axis=-1))
-    # A token of no document is summed into a bucket past the documents', which no term reads.
+    error = jnp.sum(jnp.square(estimate.astype(wide) - teacher), axis=(0, -1))
+    travel = jax.lax.stop_gradient(jnp.sum(jnp.square(teacher - first.astype(wide)), axis=(0, -1)))
+    # A token of no document is summed into a bucket past the documents', which no sum reads.
     ids = jnp.where(documents >= 0, documents, count).reshape(-1)
-
-    def summed(values: jax.Array) -> jax.Array:
-        return jax.vmap(lambda block: jax.ops.segment_sum(block.reshape(-1), ids,
-                                                          num_segments=count + 1))(values)[:, :count]
-
-    errors, travels = summed(error), summed(travel)
-    moved = travels > 0
-    return jnp.sum(jnp.where(moved, errors / jnp.where(moved, travels, 1), 0), axis=0)
+    return tuple(jax.ops.segment_sum(values.reshape(-1), ids, num_segments=count + 1)[:count]
+                 for values in (error, travel))
