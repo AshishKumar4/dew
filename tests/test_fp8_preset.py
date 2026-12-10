@@ -404,7 +404,8 @@ def test_a_biased_layer_takes_the_recipes_product_and_rounds_once_after_its_bias
     """A biased bf16 `Dense` whose bias is stored fp32 (one rounding of its product and bias, as torch's
     addmm), under each recipe's numerics in a role the recipe takes: its output on par with the recipe
     written apart (`laid_projection`) over its bf16 kernel, the bias added to its fp32 sums and rounded
-    once, from it in float64 (check 1)."""
+    once, from it in float64 (check 1), so the recipe's product and not XLA's bf16 one, whose rounding
+    is the recipe's quantization away from it."""
     from dew.nn.dense import Dense
     from dew.nn.numerics import projection_role
 
@@ -433,20 +434,6 @@ def test_a_biased_layer_takes_the_recipes_product_and_rounds_once_after_its_bias
 
     assert_as_exact(jax.jit(biased), jax.jit(reference(jnp.float32)), draw, f"{recipe} biased layer",
                     seeds=SEEDS, truth_fn=_float64_truth(reference))
-
-
-def test_an_mxfp8_biased_layer_rounds_its_inputs_to_their_blocks():
-    """The biased layer's product is MXFP8's under the 'mxfp8' numerics, not XLA's: 128 inputs of 1.0625
-    (rounded to 1 by their E4M3 codes under a power-of-two scale) against unit weights give 128, where
-    XLA's bf16 product gives 136. Integers, every sum exact."""
-    from dew.nn.dense import Dense
-    from dew.nn.numerics import projection_role
-
-    rows = jnp.full((1, 128), 1.0625, jnp.bfloat16)
-    params = {"params": {"kernel": jnp.ones((128, 128), jnp.float32), "bias": jnp.zeros((128,), jnp.float32)}}
-    with generation.run_precision(RECIPE_NUMERICS["mxfp8"]), projection_role("mlp"):
-        out = jax.jit(Dense(128, dtype=jnp.bfloat16, use_bias=True).apply)(params, rows)
-    np.testing.assert_array_equal(np.asarray(out, np.float32), 128.0)
 
 
 @pytest.mark.parametrize("recipe", RECIPE_NUMERICS)
