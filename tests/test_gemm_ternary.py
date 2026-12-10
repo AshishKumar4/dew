@@ -21,7 +21,7 @@ from reference_error import assert_as_exact
 
 from dew.nn import precision
 from dew.nn.kernels import formats, gemm, generation, grouped_matmul
-from dew.nn.kernels.templates.gemm import factored, packed
+from dew.nn.kernels.templates.gemm import packed
 
 
 def test_ternary_weights_pack_decode_and_stage_match_bitwise():
