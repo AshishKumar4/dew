@@ -12,7 +12,7 @@ same; the update's fused arithmetic rounds otherwise (an fp32 multiply-add
 contracted or not), every accumulation still fp32.
 
 Which weights: the parameters whose one use in the loss is that cast
-(`narrowed_paths`). A weight used twice, as a tied embedding's table is,
+(`program_reads`' `casts`). A weight used twice, as a tied embedding's table is,
 sums its cotangents where it is used; read through a bf16 copy those sums
 would be bf16 where they are fp32 now, so such a weight keeps its fp32
 read. A call the loss passes the weight into unchanged (`pjit`, a
@@ -147,13 +147,6 @@ def _cast_once(var, jaxpr, weights: frozenset) -> jnp.dtype | None:
                       if isinstance(operand, core.Var) and operand in weights and _read_once(operand, jaxpr)
                       and (bound := _inner(eqn, position)) is not None)
     return _cast_once(callee[1], callee[0], inner)
-
-
-def narrowed_paths(loss, params: Variables, *rest) -> dict[tuple[str, ...], jnp.dtype]:
-    """The paths under `params` (relative to it) whose one use in
-    `loss(params, *rest)` is a cast to a narrower float dtype, with that
-    dtype. The arguments may be shapes alone."""
-    return program_reads(jax.make_jaxpr(loss)(params, *rest), params).casts
 
 
 class Reads(NamedTuple):

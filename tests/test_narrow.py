@@ -502,7 +502,7 @@ def test_a_weight_a_stack_ties_at_a_layer_boundary_keeps_its_narrow_copy():
     other kind still holds its weight to its own dtype, its cotangent its rule's."""
     from dew.nn.derivative_kinds import Ordered, Protected
     from dew.nn.derivatives import declared_tangent, formed_together
-    from dew.training.narrow import narrowed_paths
+    from dew.training.narrow import program_reads
 
     def tied(params, x):
         x, held = formed_together(x, params)
@@ -517,5 +517,8 @@ def test_a_weight_a_stack_ties_at_a_layer_boundary_keeps_its_narrow_copy():
     # The tie's kind is its own, never a protected span's of another kind, by equality or hash.
     assert Ordered() != Protected() and hash(Ordered()) != hash(Protected())
     params, x = {"kernel": jnp.ones((4, 4), jnp.float32)}, jnp.ones((2, 4), jnp.float32)
-    assert narrowed_paths(tied, params, x) == {("kernel",): jnp.dtype(jnp.bfloat16)}
-    assert narrowed_paths(other, params, x) == {}
+    def casts(loss) -> dict:
+        return program_reads(jax.make_jaxpr(loss)(params, x), params).casts
+
+    assert casts(tied) == {("kernel",): jnp.dtype(jnp.bfloat16)}
+    assert casts(other) == {}

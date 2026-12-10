@@ -35,7 +35,7 @@ def step_bytes(kind: str, layers: int, feature: str = "plain", copies: bool = Tr
     (`model_support.saved_past_arguments`: each block's input, the residual stream and any state a block
     passes the next), a device's share of its rows; and its gradients' bytes as the update reads them, each
     parameter's shard where the layout places it (`Layout.shardings`) in the dtype its gradient takes (its
-    narrow copy's, `narrowed_paths`, or its own), which a step whose update runs after its backward holds
+    narrow copy's, `program_reads`', or its own), which a step whose update runs after its backward holds
     until the update reads them. Its fields beyond the defaults are test_mixers' (`KIND_FIELDS`), but its
     heads' width the model's (`MIXER_HEAD`), a QSA indexer's turned by the layer's rotary."""
     from model_support import saved_past_arguments

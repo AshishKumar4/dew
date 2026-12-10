@@ -14,7 +14,7 @@ the copies narrow it and rounds its own arithmetic otherwise.
 The kernel under test is the step's `narrow_copies` choice, named `on` where the cells run it; nothing else
 of the step is a choice of its own (`CHOICES`). What the route serves is read from the trainer's own
 analysis: the case's decoder's first state with the copies named on, which holds a copy of every weight the
-loss reads once through its cast (`narrowed_paths`), none where no weight is read so.
+loss reads once through its cast (`narrow.program_reads`), none where no weight is read so.
 """
 
 import functools
@@ -83,7 +83,7 @@ def _trainer(case: dict[str, str], copies: bool, dtype: str | None = None):
 @functools.cache
 def _copied(dtype: str, form: str, window: str) -> frozenset[str]:
     """The weights the case's run reads through copies, by path under `params`: those its state holds a copy
-    of after one step, the copies named on (`narrowed_paths`)."""
+    of after one step, the copies named on (`narrow.program_reads`)."""
     case = {"dtype": dtype, "form": form, "window": window}
     trainer, state = _trainer(case, copies=True)
     batch = {TEXT_KEY: jnp.ones((ROWS, LENGTH), jnp.int32)}
