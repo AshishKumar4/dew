@@ -8,7 +8,7 @@ import jax.numpy as jnp
 
 from dew.nn.activations import logistic
 from dew.nn.derivative_kinds import Protected
-from dew.nn.derivatives import contracted, declared_tangent
+from dew.nn.derivatives import Realization, Statement, bind
 
 from .common import ContinuousNoiseScheduler, times
 
@@ -36,16 +36,16 @@ def _time_shift_value(shift: float, t: jax.Array) -> jax.Array:
     return shift / (shift + (1 / t - 1))
 
 
-def _time_shift_jvp(shift, primals, tangents):
-    (t,), (dt,) = primals, tangents
-    return time_shift(shift, t), shift / (shift * t + (1 - t)) ** 2 * dt
+def _time_shift_meaning(shift: float, t: jax.Array) -> jax.Array:
+    """The map in its regular form, shift t / (shift t + 1 - t), finite with every derivative at t = 0."""
+    return shift * t / (shift * t + (1 - t))
 
 
-time_shift = contracted("test_a_time_shift_holds_every_order")(
-    declared_tangent(Protected(), _time_shift_value, _time_shift_jvp, nondiff_argnums=(0,)))
+time_shift = bind(Statement("test_a_time_shift_holds_every_order", meaning=_time_shift_meaning,
+                            nondiff_argnums=(0,)), Realization(_time_shift_value, kind=Protected()))
 """shift / (shift + 1 / t - 1), Diffusers' `FlowMatchEulerDiscreteScheduler.time_shift` operation for
-operation. Its derivative is taken in the regular form shift / (shift t + 1 - t)^2: the reciprocal's would
-multiply zero by infinity at t = 0, where the map and its derivative are finite."""
+operation, differentiated as its regular form is (`_time_shift_meaning`): the reciprocal's derivative would
+multiply zero by infinity at t = 0, where the map and its derivatives are finite."""
 
 
 class RectifiedFlow:
