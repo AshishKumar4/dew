@@ -72,3 +72,10 @@ def test_the_decay_takes_the_same_tangent_forward_as_backward():
     expected[0, 1:4, 0] = np.asarray([2.0 ** -25, 2.0 ** -25 - 1.0, -1.0], np.float32)
     expected[1, :2, 0], expected[1, 2:, 0] = big, -big
     np.testing.assert_array_equal(np.stack([pull(each)[0] for each in (cancelling, overflowing)]), expected)
+    # Four tokens, the third's exponent moved alone, the pairs through tokens 2 and 3 from tokens 0 and 1
+    # given `M` and `-M`: each row's cancel before the rows sum (`M - M`), its cotangent 0, never NaN.
+    row = jnp.asarray([big, -big, 0.0, 0.0], jnp.float32)
+    _, pull = jax.vjp(lambda third: scan._decays_of(jnp.zeros((4, 1), jnp.float32).at[2, 0].set(third),
+                                                     base2=False).between, jnp.float32(0.0))
+    (third,) = pull(jnp.zeros((4, 4, 1), jnp.float32).at[2:4, :, 0].set(row))
+    np.testing.assert_array_equal(np.asarray(third), np.float32(0.0))
