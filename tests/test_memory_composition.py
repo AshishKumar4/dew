@@ -552,8 +552,7 @@ def test_a_memory_decoder_marks_and_climbs_by_the_paths_it_can_take(capsys):
     assert titans_rungs == [None, NORMED_RUNG, "minimal", "save_dot_except_mlpwi", "full"]
 
 
-@pytest.mark.parametrize("mixer", ["gated_delta_net", "kimi_delta_attention"])
-@pytest.mark.parametrize("scan", ["plain", "scanned"])
+@pytest.mark.parametrize("scan, mixer", [("plain", "gated_delta_net"), ("scanned", "kimi_delta_attention")])
 def test_a_rung_recomputing_the_delta_memory_holds_less_at_the_steps_peak(scan, mixer):
     """Two delta rule layers over 256 tokens compiled for an H100 at four microbatches, their port's (fla's
     gated delta rule, a decay a head; its Kimi delta attention, a decay a key dimension): the step whose

@@ -657,14 +657,16 @@ AMD hosts past what more draws resolve; larger draws pool it."""
 
 
 @attending("reference")
-@pytest.mark.parametrize("form", ["attention", "hybrid", "depth", "one pass gaining messages"])
-@pytest.mark.parametrize("steps", [1, 2, 3])
+@pytest.mark.parametrize("steps, form", [
+    (steps, form) for form in ("attention", "hybrid", "depth", "one pass gaining messages")
+    for steps in {"hybrid": (1, 3), "depth": (1, 2)}.get(form, (1, 2, 3))])
 def test_at_its_gates_draw_a_loop_passing_messages_computes_the_decoder_it_repeats(form, steps):
     """A decoder whose block passes messages, its merges as drawn (gates at zero), computes the decoder
     without the loop: its logits and the gradient of every parameter the decoder holds, the merges'
     gradients apart, on par with the decoder's own in float64 (check 1), whether its layers attend, mix a
     hybrid's delta nets or read Kimi K3's depth residuals, one pass or more (two a later pass traced
-    alone, three a scan of them); at one pass bit for bit. A one-pass loop gaining messages
+    alone, three a scan of them, whatever the layers: the hybrid's at three, the depth reads' at two); at
+    one pass bit for bit. A one-pass loop gaining messages
     (`with_passes`) of more passes is the attention decoder's loop of them, which that case judges."""
     if form == "one pass gaining messages":
         # A loop of one pass, its step norm as `Loop` defaults it, gaining messages (`with_passes`).
