@@ -47,6 +47,7 @@ import jax.numpy as jnp
 from flax.typing import PrecisionLike
 from jax._src import config as jax_config
 from jax._src.core import pvary_p, reduced_vary_cast_p
+from jax._src.interpreters import partial_eval
 from jax.experimental import pallas as pl
 from jax.experimental.pallas import fuser
 from jax.extend import core as jax_core
@@ -739,13 +740,19 @@ class ProducerTiles:
     axes: tuple
 
     def evaluate(self, function: Callable, *tiles):
-        rewritten = algebra.rewritten(function)
-        if not _on_tiles() and all(tile.shape == aval.shape for tile, aval in zip(tiles, self.types,
-                                                                                    strict=True)):
-            return rewritten(*tiles)
-        closed, shapes = jax.make_jaxpr(rewritten, return_shape=True)(*self.types)
-        made = [_prologue_tile(functools.partial(_output, closed.replace(jaxpr=closed.jaxpr.replace(
-            outvars=[out]))), self.types, self.axes, *tiles) for out in closed.jaxpr.outvars]
+        # Each output on its own program (`_alone`), rewritten apart: a derivative's value reads no tangent
+        # where the rewrite would join their arithmetic, so a linearization knows it from the primals alone.
+        closed, shapes = jax.make_jaxpr(function, return_shape=True)(*self.types)
+        whole = not _on_tiles() and all(tile.shape == aval.shape for tile, aval in zip(tiles, self.types,
+                                                                                         strict=True))
+        made = []
+        for index in range(len(closed.jaxpr.outvars)):
+            rewritten = algebra.rewritten(_alone(closed, index))
+            if whole:
+                made.append(rewritten(*tiles))
+            else:
+                staged = jax.make_jaxpr(rewritten)(*self.types)
+                made.append(_prologue_tile(functools.partial(_output, staged), self.types, self.axes, *tiles))
         return jax.tree.unflatten(jax.tree.structure(shapes), made)
 
     def doubled(self) -> "ProducerTiles":
@@ -768,6 +775,19 @@ class ProducerTiles:
 def _output(closed, *args):
     """`closed`'s one output evaluated over `args`, its calls run in it (`_inlined`)."""
     return _inlined(closed, *args)[0]
+
+
+def _alone(closed, index: int) -> Callable:
+    """`closed`'s output `index` as a function of every operand, the program cut to the work it reads
+    (`partial_eval.dce_jaxpr`)."""
+    jaxpr = partial_eval.convert_constvars_jaxpr(closed)
+    kept, _ = partial_eval.dce_jaxpr(jaxpr, [place == index for place in range(len(jaxpr.outvars))],
+                                     instantiate=True)
+    return functools.partial(_evaluated_alone, kept, tuple(closed.consts))
+
+
+def _evaluated_alone(kept, consts: tuple, *args):
+    return jax_core.jaxpr_as_fun(kept)(*consts, *args)[0]
 
 
 def _whole_value(flat, leaves: tuple, places: tuple, shapes: tuple, base, *sides):
