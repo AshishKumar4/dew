@@ -7,14 +7,16 @@ value row (`rows`), and these compose the algebra's steps over them (`attention_
 """
 
 from collections.abc import Callable
+from typing import NamedTuple
 
 import jax
 import jax.numpy as jnp
 
 from dew.algebra.forms import Accumulated
 from dew.nn.kernels.templates import attention_algebra as algebra, attention_gradient as gradient
-from dew.nn.kernels.templates.attention import Kind, by_power
+from dew.nn.kernels.templates.attention import DQ_GRADS, Kind, by_power
 from dew.nn.kernels.templates.attention_backward_algebra import derived_backward
+from dew.nn.precision import power2
 
 
 def plain_walk(spec: algebra.Forward, lo, hi, keys_at: Callable[[jax.Array], algebra.Keys],
@@ -176,6 +178,114 @@ def dq_sums(formed: Callable, q: jax.Array, do: jax.Array, m: jax.Array, anchor:
     empty = gradient.no_dq_sums(q.shape[0], q.shape[1], len(score_kinds))
     state, sums = algebra.tiles_walked(lo, hi, step, (forms.init(shapes), empty), most)
     return sums._replace(dq=forms.finish(state, shapes=shapes)[0])
+
+
+class DqRows(NamedTuple):
+    """A dQ program's per-query operands as its mainloop reads them for a block of queries: its query (`q`,
+    the logits' operand, taken by `prescale`) and cotangent `do`, the initial state's maximum `peak0`,
+    denominator `total0` and values' mean term `mean0`, the forward's maxima and anchor keys `chosen`, its
+    rows' shifts, each anchor key's value row `anchor_rows` and the forward's split sums `(others, own,
+    others_total, prior)` (None where the launch takes none, `TritonBackward.split`)."""
+
+    q: jax.Array
+    do: jax.Array
+    peak0: jax.Array
+    total0: jax.Array
+    mean0: jax.Array
+    maximum: jax.Array
+    chosen: jax.Array
+    shift: jax.Array
+    anchor_rows: jax.Array
+    sums: tuple[jax.Array, jax.Array, jax.Array, jax.Array] | None
+
+
+class DqFound(NamedTuple):
+    """A dQ program's results (`dq_program`): dQ, the refined `D - c`, `c` (`anchor`), the softmax's maximum
+    and denominator, the keys' share of the weights, what the refinement's rounding lost, each query's
+    anchor key and the dQ program's hook gradients."""
+
+    dq: jax.Array
+    delta: jax.Array
+    anchor: jax.Array
+    peak: jax.Array
+    total: jax.Array
+    mass: jax.Array
+    lost: jax.Array
+    chosen: jax.Array
+    grads: tuple[jax.Array, ...]
+
+
+def dq_program(rows: DqRows, lo, hi, formed: Callable, *, score_mod, score_kinds: tuple[Kind, ...],
+               prescale: float, grad_scale: float, how: algebra.Recompute, accurate: bool,
+               dot: Callable, row_products: Callable, keys: int, value_width: int, split: bool = True,
+               draw: Callable | None = None, most: int | None = None) -> DqFound:
+    """A query block's dQ program, as every mainloop that walks its key tiles in a loop runs it (the
+    Pallas-Triton one's kernel, the plain-JAX one's program): each query's denominator and `D - c` from the
+    forward's split sums (`gradient.split_delta`), or without them from a first pass at the forward's
+    maximum and its rows' shift (`gradient.off_anchor_delta`; with them but unsplit, for the rows whose
+    split sums are not normalized, shift >= 0, `algebra.normalized_rows`), or under dropout's draw from its
+    own centred first pass (`gradient.dropout_centre`); then dQ and its hook gradients by the derived forms
+    (`dq_sums`), `D` refined once from its own sums (`gradient.dq_finish`). `formed(index, slopes=)` is a key
+    tile's positions `[1, bk]`, mask, keys, values, logits as the forward formed them (at a scale of 1 for
+    raw products, `how`), and their hook's slopes where asked; `row_products` D's and the anchor's products with
+    dO, summed as `dot` sums dP."""
+    before, state_total = gradient.off_anchor_start(rows.peak0, rows.total0, rows.maximum, value_width,
+                                                    rows.shift)
+    maximum, chosen = rows.maximum, rows.chosen
+
+    def logits_of(index):
+        k_pos, _, _, values, logits, _ = formed(index)
+        return k_pos, logits, values
+
+    if draw is not None:
+        # Dropout's D: each dropped product centred about its query's heaviest key before any reduction,
+        # which split_delta's D from the forward's split sums cannot replace: those sums round before the
+        # subtraction, leaving identical keys' dQ nonzero and degrading a tiny kept anchor's product.
+        def terms(index):
+            k_pos, seen, _, values, logits, _ = formed(index)
+            products = gradient.dropped_products(dot(rows.do, values.T), draw(k_pos))
+            return gradient.below(logits, maximum, how), products, seen, k_pos
+
+        centre = gradient.dropped_products(row_products(rows.anchor_rows, rows.do)[:, None],
+                                           draw(chosen[:, None]))[:, 0]
+        prior = rows.sums[3]
+        anchor, delta, chosen = gradient.dropout_centre(lo, hi, terms, keys, centre, chosen, state_total,
+                                                       rows.mean0, most=most)
+    elif rows.sums is None:
+        walked = off_anchor_pass(lo, hi, logits_of, before, maximum, chosen, rows.shift, how, dot, most=most)
+        prior = power2(walked.total, rows.shift)
+        anchor, delta, chosen = gradient.off_anchor_delta(walked, rows.anchor_rows, rows.do, state_total,
+                                                         rows.mean0, chosen, rows.shift, rows=row_products)
+    else:
+        # The forward took the first pass (`algebra.training_step`).
+        others, own, others_total, prior = rows.sums
+        anchor, delta, chosen = gradient.split_delta(others, own, others_total, prior, state_total,
+                                                     rows.anchor_rows, rows.do, rows.chosen, rows.shift,
+                                                     rows=row_products)
+        if not split:
+            # D without the forward's split sums but for the rows whose sums are normalized (shift -1), which
+            # the first pass cannot recompute without the forward's denominator.
+            walked = off_anchor_pass(lo, hi, logits_of, before, maximum, chosen, rows.shift, how, dot,
+                                     most=most)
+            first = gradient.off_anchor_delta(walked, rows.anchor_rows, rows.do, state_total, rows.mean0,
+                                             rows.chosen, rows.shift, rows=row_products)
+            kept = rows.shift < 0
+            prior = jnp.where(kept, prior, power2(walked.total, rows.shift))
+            anchor, delta, chosen = (jnp.where(kept, ours, theirs)
+                                     for ours, theirs in zip((anchor, delta, chosen), first, strict=True))
+    summed = tuple(kind in DQ_GRADS for kind in score_kinds)
+
+    def weighed(index):
+        return formed(index, slopes=True)
+
+    found = dq_sums(weighed, rows.q, rows.do, maximum, anchor, delta, prior, lo, hi, chosen,
+                    None if draw is None else draw, hooked=score_mod is not None, score_kinds=score_kinds,
+                    summed=summed, prescale=prescale, grad_scale=grad_scale, how=how, accurate=accurate,
+                    dot=dot, most=most)
+    dq, delta, lost, total, mass, grads = gradient.dq_finish(found, prior, state_total, rows.peak0,
+                                                            (rows.total0, rows.mean0), maximum, anchor,
+                                                            delta, accurate=accurate)
+    return DqFound(dq, delta, anchor, maximum, total, mass, lost, chosen, grads)
 
 
 def fused_sums(formed: Callable, k_tile: jax.Array, v_tile: jax.Array, lo, hi, dq: jax.Array,
