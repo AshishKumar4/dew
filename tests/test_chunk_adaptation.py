@@ -17,7 +17,7 @@ import pytest
 from affine_run import Replaying
 from flax import linen as nn
 from model_support import attending
-from reference_error import assert_as_exact
+from reference_error import assert_as_exact, with_gradients
 
 from dew.batch import TEXT_KEY
 from dew.nn.activations import _SLOPES, HIDDEN_ACT
@@ -40,10 +40,9 @@ ADAPTATION_SEEDS = {(1, 0.5, 0.25): 8, (3, 0.5, 0.5): 128, (3, 0.5, 0.25): 8, (3
 scale, sized paired by `seeds_for` on armada, the most any layout took."""
 
 
-GRADIENT_SEEDS = {("documents", 0.1, 0.5): 16, ("packed", 0.1, 0.5): 256, ("padded", 0.1, 0.5): 32,
-                  ("documents", 0.5, 0.25): 16, ("packed", 0.5, 0.25): 32, ("padded", 0.5, 0.25): 16}
-"""Check 1's declared seeds for the outer gradient through the windows' steps over each layout and
-rate, sized paired by `seeds_for` on armada."""
+GRADIENT_SEEDS = {("padded", 3, 0.5, 0.25): 16}
+"""Check 1's declared seeds for the outer gradient through the windows' steps where a site compares it
+(`scan_as_equation_71`): padded rows at a stable rate, sized paired by `seeds_for` on armada."""
 
 
 def decoder(continuum: ContinuumLevel | None = LEVEL, **options) -> CausalTransformer:
@@ -281,6 +280,22 @@ def scan_as_equation_71(kind: str, window: int, rate: float, scale: float) -> No
     site(dew, reference, lambda seed: draw(seed, scale=scale),
          f"equation 71 over {kind} at a window of {window}, rate {rate}, scale {scale}",
          ADAPTATION_SEEDS[window, rate, scale])
+    if (seeds := GRADIENT_SEEDS.get((kind, window, rate, scale))) is not None:
+        # The outer gradient through the windows' steps, the meta-gradient a run trains by, against the
+        # literal loop's, over a stable rate's draws.
+        def summed(scored):
+            return lambda variables, hidden, targets, weights: jnp.sum(
+                weights * scored(variables, hidden, targets, weights))
+
+        def gradient(fn):
+            def taken(variables, hidden, targets, weights, cotangent):
+                return with_gradients(lambda variables, hidden: fn(variables, hidden, targets, weights))(
+                    variables, hidden, cotangent)
+            return taken
+
+        site(gradient(summed(dew)), lambda truth: gradient(summed(reference(truth))),
+             lambda seed: (*draw(seed, scale=scale), np.float32(1.0)),
+             f"the outer gradient over {kind} at a window of {window}, rate {rate}, scale {scale}", seeds)
 
 
 CHAIN = (ContinuumLevel(hidden=4), ContinuumLevel(hidden=6, activation="gelu_pytorch_tanh"))
