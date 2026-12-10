@@ -14,7 +14,8 @@ from dew.interop.layouts import source_layout
 def test_a_model_its_layout_cannot_hold_is_unwritable_with_its_reason():
     """A model no family's layout holds is `Unwritable`, falsy and naming why, before any file is written:
     a decoder with cross-attention, one whose family's config cannot state its computation (GPT-J's
-    layout under a gated MLP, `hf_ungated`), and a model of no decoder class. A bundle of it is refused
+    layout under a gated MLP, `hf_ungated`), a Qwen hybrid whose delta net takes several Householder
+    updates a token, and a model of no decoder class. A bundle of it is refused
     at once (`PretrainedDecoder.from_model` writes the layout `source_layout` answers), never built to be
     refused at its save."""
     from flax import linen as nn
@@ -27,7 +28,21 @@ def test_a_model_its_layout_cannot_hold_is_unwritable_with_its_reason():
     assert source_layout(decoder)
     gated_gptj = decoder.clone(parallel_residual=True, shared_parallel_norm=True, head_bias=True,
                                attention_bias=False, mlp="swiglu")
-    for model in (decoder.clone(cross_attention=CrossAttention((1,), 4)), gated_gptj, nn.Dense(4)):
+    import dataclasses
+    import json
+    from pathlib import Path
+
+    from dew.interop.hf_decoders import translate_config
+    from dew.nn.mixers.gated_delta_net import GatedDeltaNetMixer
+    from dew.registry import from_record
+
+    config = json.loads((Path(__file__).parent / "fixtures/hf/qwen3-next-tiny/config.json").read_text())
+    hybrid = from_record(CausalTransformer, translate_config(config))
+    assert source_layout(hybrid)
+    product = hybrid.clone(kinds={
+        name: dataclasses.replace(kind, mixer=dataclasses.replace(kind.mixer, num_householder=2))
+        if isinstance(kind.mixer, GatedDeltaNetMixer) else kind for name, kind in hybrid.kinds.items()})
+    for model in (decoder.clone(cross_attention=CrossAttention((1,), 4)), gated_gptj, nn.Dense(4), product):
         layout = source_layout(model)
         assert not layout and layout.reason
         with pytest.raises(ExportRefused):
