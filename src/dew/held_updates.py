@@ -57,22 +57,6 @@ def _passed_through() -> Mapping[type, str]:
             PowerProfilesState: "inner", PhasedState: "inner"}
 
 
-def _outermost(node) -> list:
-    """The states of the wrappers that hold the whole update back (`_holds`): the optimizer itself, the
-    last of a chain's transforms (`optax.chain`, `optax.named_chain`), or one under a wrapper whose update
-    is its inner optimizer's (`_passed_through`)."""
-    if isinstance(node, tuple(_holds())):
-        return [node]
-    passed = _passed_through()
-    if type(node) in passed:
-        return _outermost(getattr(node, passed[type(node)]))
-    if type(node) in (tuple, list) and node:
-        return _outermost(node[-1])
-    if isinstance(node, dict) and node:
-        return _outermost(list(node.values())[-1])
-    return []
-
-
 def holds_state(opt_state: optax.OptState, kind: type) -> bool:
     """Whether `opt_state` holds a state of `kind` (a transform's state type), however its optimizer
     composes the transform: a run reads what that transform asks of its step from it."""
@@ -163,18 +147,29 @@ def refuse_untold(opt_state: optax.OptState) -> None:
     over the whole update (`_outermost`): within another, under a mask, a partition or a condition,
     before a later transform in a chain, or within a wrapper the trainer does not know passes its update
     through."""
+    _outermost(opt_state, refuse=True)
+
+
+def _outermost(opt_state: optax.OptState, *, refuse: bool = False) -> list:
+    """The states of the wrappers in `opt_state` that hold the whole update back (`_holds`): the optimizer
+    itself, the last of a chain's transforms (`optax.chain`, `optax.named_chain`), or one under a wrapper
+    whose update is its inner optimizer's (`_passed_through`); where `refuse`, every other place one holds
+    updates back refused (`refuse_untold`). One walk of the state's composition for both."""
     holds, passed = _holds(), _passed_through()
+    whole: list = []
 
     def refused(composition: str, instead: str = _WHOLE) -> ValueError:
         return ValueError(f"the optimizer holds updates back where its state does not say which call "
                           f"applied one: {composition}; {instead}")
 
     def visit(node, where: str | None, routed: bool) -> None:
-        if isinstance(node, optax.ApplyIfFiniteState):
+        if not refuse and where is not None:
+            return
+        if isinstance(node, optax.ApplyIfFiniteState) and refuse:
             raise refused("optax.apply_if_finite", "drop non-finite steps with "
                           "TrainerAdvanced(dynamic_scale=...), which leaves a non-finite attempt uncounted "
                           "and draws its next one afresh")
-        if isinstance(node, optax.ConditionallyMaskState) and not routed:
+        if isinstance(node, optax.ConditionallyMaskState) and not routed and refuse:
             raise refused("optax.conditionally_mask", "alternate networks under dew.held_updates.phased, "
                           "which routes each update to one of them, or hold updates back with "
                           "optax.MultiSteps")
@@ -182,6 +177,7 @@ def refuse_untold(opt_state: optax.OptState) -> None:
             name = holds[type(node)].name
             if where is not None:
                 raise refused(f"{name} {where}")
+            whole.append(node)
             for field in node:
                 visit(field, f"within {name}", routed)
             return
@@ -211,3 +207,4 @@ def refuse_untold(opt_state: optax.OptState) -> None:
                 visit(field, unknown if where is None else where, routed)
 
     visit(opt_state, None, routed=False)
+    return whole

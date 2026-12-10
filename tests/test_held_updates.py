@@ -45,7 +45,8 @@ def test_an_optimizer_that_holds_updates_back_counts_its_clocks_by_the_updates_i
     """An optimizer that holds every other update back (row 1870) moves the run's clocks as the trainer's
     own window of two does: a held call moves no weight, no average and no update count, and the tokens
     it trains on wait for the update that applies them, so a budget of 30 tokens ends at the fourth step,
-    the second update, which commits 24 and then 56; and each call draws its examples afresh."""
+    the second update, which commits 24 and then 56; and each call draws its examples afresh. A hold
+    before a later transform in its chain is refused (`held_updates.refuse_untold`)."""
     tracker, window = RecordingTracker(), RecordingTracker()
     state = make_trainer(objective=Drawing(), optimizer=held_optimizer(held), tracker=tracker).fit(
         dataset(), tokens=30, log_every=1)
@@ -72,6 +73,10 @@ def test_an_optimizer_that_holds_updates_back_counts_its_clocks_by_the_updates_i
                                                                      jax.tree.leaves(after), strict=True)]
         applied = call % 2 == 1
         assert (any(moved), int(stepped.updates)) == (applied, (call + 1) // 2)
+    # The same hold before a later transform in its chain does not hold the whole update: refused.
+    refused = make_trainer(objective=Drawing(), optimizer=optax.chain(optax.apply_every(2), optax.sgd(0.1)))
+    with pytest.raises(ValueError):
+        refused.compile(refused.initial_state(), batch)
 
 
 def test_a_token_budget_ends_at_the_update_whose_held_tokens_reach_it():
