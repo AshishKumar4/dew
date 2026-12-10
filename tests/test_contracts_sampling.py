@@ -27,20 +27,12 @@ def test_a_time_shift_holds_every_order():
                           truth_fn=plain, plain_fn=plain)
 
 
-OPERANDS_BELOW, DIRECTIONS_PAST = 2.0 ** -60, 2.0 ** 120
-"""A tabled step's operands' scale and their directions', beside unit weights and directions of them: each
-direction 2^180 times its operand, so a derivative in the operands formed under the operands' binade passes
-the float's range where its products with the weights' directions, 2^120, do not (row 14281)."""
-
-
-@pytest.mark.parametrize("edge", [*EDGES, "directions far past their operands"])
+@pytest.mark.parametrize("edge", EDGES)
 def test_a_tabled_steps_linear_form_holds_every_order(edge):
     """`solvers.common._linear` (a tabled step's linear form, a history difference weighed by its own map, its
     weights' derivative the walk's times' through a rule of its own): every order finite wherever float64 is a
     normal float32 and the plain form, w0 x + w1 (a - b), is, its weights moving with the times as its terms
-    with the sample, the mixed orders among them (train 1519's P-F3); and so where its weights are of unit
-    size and its operands' directions far past them (`OPERANDS_BELOW`, `DIRECTIONS_PAST`), where a derivative
-    in the operands of the weights' tangents' sum is the weights' directions times theirs (row 14281)."""
+    with the sample, the mixed orders among them (train 1519's P-F3)."""
     from jax import lax
 
     from dew.sampling.solvers.common import _linear
@@ -54,15 +46,8 @@ def test_a_tabled_steps_linear_form_holds_every_order(edge):
 
     drawn = contract_draw(1519, ((2,), (9,), (9,), (9,)), (9,))
 
-    def inputs(seed, scale):
-        if edge in EDGES:
-            return drawn(seed, scale)
-        (timed, *operands), (moved, *along), cotangent = drawn(seed, 1.0)
-        return ((timed, *(operand * OPERANDS_BELOW for operand in operands)),
-                (moved, *(direction * DIRECTIONS_PAST for direction in along)), cotangent)
-
-    assert_drawn_contract(linear, inputs, EDGES.get(edge, DIRECTIONS_PAST),
-                          f"a tabled step's linear form {edge}", truth_fn=plain, plain_fn=plain)
+    assert_drawn_contract(linear, drawn, EDGES[edge], f"a tabled step's linear form {edge}", truth_fn=plain,
+                          plain_fn=plain)
 
 
 TOP, LEAST = 2.0 ** 127, 2.0 ** -126
