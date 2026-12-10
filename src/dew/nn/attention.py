@@ -27,15 +27,7 @@ from jax.typing import DTypeLike
 
 from dew import _cache
 from dew.nn.derivative_kinds import KernelGlue, Protected
-from dew.nn.derivatives import (
-    Realization,
-    Statement,
-    bind,
-    contracted,
-    declared_tangent,
-    linear_tangent,
-    with_tangents_formed_at,
-)
+from dew.nn.derivatives import Realization, Statement, bind, with_tangents_formed_at
 from dew.nn.kernels.templates.hooks import Hook, Side
 from dew.nn.programs import holes, own_preset
 from dew.nn.residuals import Residual
@@ -106,7 +98,7 @@ from .precision import (
     sums_in_float64,
 )
 from .precision_values import asks_default_precision
-from .sharding import SCORES, sequence_shards, varied_alike, varying_like
+from .sharding import SCORES, sequence_shards, varying_like
 from .visibility import window_sides
 
 if TYPE_CHECKING:
@@ -675,7 +667,6 @@ def weighted_values(equation, weights, value, *, precision=None) -> jax.Array:
         return jax.lax.platform_dependent(weights, value, cpu=blocked, default=whole)
 
 
-
 class Products(NamedTuple):
     """`reference_attention`'s two products apart, as a kernel's portable rule states each (Splash's,
     `_splash_portable`): the logits' precision (`scores`), their sums' dtype where it names one (`logits`:
@@ -712,13 +703,19 @@ def unscaled_scores(subscripts: str, query: jax.Array, key: jax.Array, *, precis
     its sums in the logits' dtype; under `scale_logits` jax.nn's fp32 sums at the dot algorithm it names for
     `dtype`'s 16-bit operands (`_jax_nn_algorithm`, read off `dtype`, never the widened operands': a bf16
     call's preset kept under wide logits too), never rounded to their dtype."""
+    keywords, plain = _scores_dot(precision, dtype, scale_logits)
+    return (jnp.einsum if plain else float32_einsum)(subscripts, query, key, **keywords)
+
+
+def _scores_dot(precision, dtype, scale_logits: bool) -> tuple[dict, bool]:
+    """`unscaled_scores`' dot: its einsum's precision and preferred type, and whether jax.nn's own einsum
+    takes them (a 16-bit call's named dot algorithm under `scale_logits`) rather than Dew's products."""
     products = precision if isinstance(precision, Products) else Products(precision, precision)
     formed = at_least_fp32(dtype) if scale_logits else products.logits
     algorithm = _jax_nn_algorithm(dtype, products.scores) if scale_logits else None
     if algorithm is None:
-        return float32_einsum(subscripts, query, key, precision=products.scores,
-                              preferred_element_type=formed)
-    return jnp.einsum(subscripts, query, key, precision=algorithm, preferred_element_type=formed)
+        return {"precision": products.scores, "preferred_element_type": formed}, False
+    return {"precision": algorithm, "preferred_element_type": formed}, True
 
 
 def scored(subscripts: str, query: jax.Array, key: jax.Array, *, precision, dtype, wide_logits: bool = False,
@@ -740,11 +737,12 @@ def scored(subscripts: str, query: jax.Array, key: jax.Array, *, precision, dtyp
         return product(query, key)
     if not safe:
         return product(query, key) * template.logit_scale(query.shape[-1], query_scale)
-    return range_safe(product, query, key, dtype, query_scale)
+    return range_safe(subscripts, product, query, key, dtype, query_scale,
+                      _scores_dot(precision, dtype, scale_logits)[0])
 
 
-def range_safe(product: Callable[[jax.Array, jax.Array], jax.Array], query: jax.Array, key: jax.Array, dtype,
-               query_scale: float | None) -> jax.Array:
+def range_safe(subscripts: str, product: Callable[[jax.Array, jax.Array], jax.Array], query: jax.Array,
+               key: jax.Array, dtype, query_scale: float | None, dot: dict) -> jax.Array:
     """`product(query, key)` taken by the call's scale after it, jax.nn's form, each logit
     jax.nn's own wherever that is finite (its arithmetic to the bit: a small bf16 query's low bits kept,
     whatever else its row holds); a logit whose raw product is not, where `dtype`'s `template.prescale` states
@@ -758,20 +756,10 @@ def range_safe(product: Callable[[jax.Array, jax.Array], jax.Array], query: jax.
     raw NaN or infinity the prescaled product keeps is its own (a NaN key's, an infinite one's). The prescaled
     products are formed only where some raw one is not finite (`lax.cond`).
 
-    Its tangent sums the raw bilinear terms before the scale wherever that sum is finite, matching jax.nn's
-    grouping bit for bit, and recovers any non-finite entry through the rule per term; that two-term sum is
-    itself a bilinear surrogate whose own tangent meets the rule again, so every forward order stays finite
-    (a zero query moving along `2^127` against a key of -4 forms -2^127, and a key's tangent of -4 against a
-    query of 2^125, moved along 2^127, forms -2^127). Its transpose the cotangent taken by the
-    whole scale before the raw product's pullback, each cotangent entry its own wherever that is finite (a
-    tiny query's bits kept in its key's cotangent beside a recovered logit); an entry it is not, the query
-    rows split: a row none of whose logits is raw (a query a narrowing dot makes infinite) through the
-    prescaled query, the power left after the key's product, every other row through the raw query, so a
-    narrowed row's key cotangent is finite (16384 where it read inf) and a raw row's keeps its bits beside
-    it (`-2^-12`, where quartering both rows read 0); an entry whose split sum still overflows, every row
-    through the prescaled query, its sums at the common power (`2^127`, where a raw row's `2 · 2^127`
-    overflowed before a recovered row's `-2^127` met it); every higher order differentiates that
-    transpose as written (`traced`, `derivatives.linear_tangent`)."""
+    Its derivatives at every order are the contraction's as one ratio of its operands with the scale its
+    coefficient (`dew.algebra.contraction.contracted_ratio`, at `subscripts` and its site's own `dot`):
+    IEEE products, finite wherever the scaled logit is, its first jax.nn's own grouping at a normal scale.
+    Its value is the range-safe form above."""
     from .kernels.templates import attention as template
 
     width = query.shape[-1]
@@ -796,111 +784,16 @@ def range_safe(product: Callable[[jax.Array, jax.Array], jax.Array], query: jax.
         return jax.lax.cond(jnp.all(finite), lambda: raw,
                             lambda: jnp.where(finite, raw, prescaled(query, key)))
 
-    def safe_sum(a, b, c, d):
-        raw = jax.jvp(product, (c, b), (a, d))[1] * scale
-        finite = jnp.isfinite(raw)
-        return jax.lax.cond(jnp.all(finite), lambda: raw,
-                            lambda: jnp.where(finite, raw, safe(a, b) + safe(c, d)))
+    from dew.algebra.contraction import contracted_ratio
 
-    def sum_tangent(primals, tangents):
-        return _bilinear_tangent(rule, summed, backward, primals, tangents, summed(*primals))
+    inputs, output = subscripts.split("->")
+    formed = jax.eval_shape(product, query, key).dtype
 
-    summed = contracted("test_jax_nns_range_safe_form_holds_every_order")(
-        declared_tangent(Protected(), safe_sum, sum_tangent, symbolic_zeros=True))
+    def meaning(query, key):
+        return contracted_ratio(inputs.split(","), output, (query, key), scale, formed, einsum=dot)
 
-    def tangent(primals, tangents):
-        return _bilinear_tangent(rule, summed, backward, primals, tangents, portable(*primals))
-
-    portable = contracted("test_jax_nns_range_safe_form_holds_every_order")(
-        declared_tangent(Protected(), safe, tangent, symbolic_zeros=True))
-
-    def forward(query, key):
-        # The declared rule's own value (`portable`), so a derivative taken of the output again, at any
-        # level, meets its declared tangent: `safe` as written prescaled a direction's low bits away.
-        return portable(query, key), ()
-
-    def backward(saved, operands, cotangent):
-        # The operands and cotangent varying alike over a checked map's axes (`varied_alike`), so each
-        # conditional's branches are each device's own partials, typed alike; each summed to its operand's
-        # type where the linear map's transpose accumulates it (`generation.linear_map`), as both of this
-        # rule's maps are.
-        query, key, cotangent = varied_alike((*operands, cotangent))
-        taken = cotangent * jnp.asarray(scale, cotangent.dtype)
-        return tuple(_range_safe_pullback(product, query, key, taken, power))
-
-    rule = contracted("test_jax_nns_range_safe_form_holds_every_order")(
-        linear_tangent(forward, backward, portable, kind=Protected(), primal=safe, traced=True))
-    return rule(query, key)
-
-
-def _bilinear_tangent(rule: Callable, summed: Callable, backward: Callable, primals: tuple, tangents: tuple,
-                      value: jax.Array) -> tuple[jax.Array, jax.Array]:
-    """`range_safe`'s and its two-term surrogate's JVP: pairs of live bilinear terms go through `summed`
-    (summing raw before scaling wherever finite), and a lone term through `rule`, behind one linear map whose
-    transpose is `backward` so reverse mode never transposes a conditional. Symbolic zeros are omitted."""
-    from jax.custom_derivatives import SymbolicZero
-
-    live = tuple(index for index, direction in enumerate(tangents) if not isinstance(direction, SymbolicZero))
-    if not live:
-        return value, jnp.zeros_like(value)
-
-    def apply(residuals, moving):
-        pairs = [((direction, residuals[index + 1]) if index % 2 == 0 else (residuals[index - 1], direction))
-                 for index, direction in zip(live, moving, strict=True)]
-        terms = [summed(*pairs[i], *pairs[i + 1]) if i + 1 < len(pairs) else rule(*pairs[i])
-                 for i in range(0, len(pairs), 2)]
-        return functools.reduce(jnp.add, terms)
-
-    def pullback(residuals, cotangent):
-        pulled: dict[int, jax.Array] = {}
-        for term in range(0, len(residuals), 2):
-            if term in live or term + 1 in live:
-                pulled[term], pulled[term + 1] = backward((), (residuals[term], residuals[term + 1]),
-                                                          cotangent)
-        return tuple(pulled[index] for index in live)
-
-    moving = tuple(tangents[index] for index in live)
-    return value, generation.linear_map(apply, pullback, primals, moving)
-
-
-def _range_safe_pullback(product: Callable, query: jax.Array, key: jax.Array, taken: jax.Array,
-                         power: float) -> tuple[jax.Array, jax.Array]:
-    """`range_safe`'s pullback of `taken` (the cotangent at the whole scale) through `product`: each
-    operand's partial, each device's own, the raw product's wherever finite. Where an entry is not, the
-    query rows split: a row with a raw logit through the raw query, one with none (a query a narrowing dot
-    makes infinite) through the prescaled query, its key cotangent's `power` left after the product, the
-    other arm's rows of the query and of the cotangent zeroed first, so no zero meets an infinity; an entry
-    whose split sum still overflows, every row through the prescaled query at the common power. Each later
-    stage is formed only where an entry needs it (`lax.cond`). A row's logits are found
-    by the product itself (`_rows_reached`), whatever its subscripts' layout."""
-    scaled = jnp.asarray(power, query.dtype)
-    raw = jax.vjp(product, query, key)[1](taken)
-
-    def recovered():
-        rows, held = _rows_reached(product, query, key, jnp.isfinite(product(query, key)))
-        raw_rows = jax.vjp(product, jnp.where(rows, query, 0), key)[1](jnp.where(held, taken, 0))
-        others = jax.vjp(product, jnp.where(rows, 0, query) * scaled, key)[1](jnp.where(held, 0, taken))
-        split = (raw_rows[0] + others[0], raw_rows[1] + others[1] / jnp.asarray(power, others[1].dtype))
-        settled = tuple(jnp.where(jnp.isfinite(entry), entry, part)
-                        for entry, part in zip(raw, split, strict=True))
-
-        def common():
-            # A raw row's `2 · 2^127` beside a recovered row's `-2^127`: every row at the common power.
-            # The split the forward takes (`_prescale_split`): an operand's cotangent the other's share left
-            # after its product.
-            def arm(on_query, on_key):
-                pulled = jax.vjp(product, query * on_query, key * on_key)[1](taken)
-                return (pulled[0] / on_key.astype(pulled[0].dtype),
-                        pulled[1] / on_query.astype(pulled[1].dtype))
-
-            splits = _prescale_splits(power, query, key)
-            last = _settled([functools.partial(arm, *shares) for shares in splits])
-            return tuple(jnp.where(jnp.isfinite(entry), entry, other)
-                         for entry, other in zip(settled, last, strict=True))
-
-        return jax.lax.cond(_finite(settled), lambda: settled, common)
-
-    return jax.lax.cond(_finite(raw), lambda: raw, recovered)
+    return bind(Statement("test_jax_nns_range_safe_form_holds_every_order", meaning=meaning),
+                Realization(safe, kind=Protected()))(query, key)
 
 
 def _prescale_splits(power: float, query: jax.Array, key: jax.Array
@@ -941,18 +834,6 @@ def _settled[T](candidates: list[Callable[[], T]]) -> T:
         value = jax.lax.cond(finite(value), lambda value=value: value,
                              lambda value=value, candidate=candidate: taken(value, candidate))
     return value
-
-
-def _rows_reached(product: Callable, query: jax.Array, key: jax.Array, finite: jax.Array
-                  ) -> tuple[jax.Array, jax.Array]:
-    """Which query entries' rows hold some finite logit (`finite`, the product's shape), and which logits'
-    rows do: read through the product's own pullback against keys of ones and its own forward, so the
-    query's layout is the product's whatever its subscripts (a contracted axis first, a nonleading ellipsis,
-    an implicit output, a broadcast row), each a count of 0/1 terms, positive where some term is."""
-    ones = jnp.ones_like(key)
-    formed, pull = jax.vjp(lambda query: product(query, ones), jnp.zeros_like(query))
-    rows = pull(finite.astype(formed.dtype))[0] > 0
-    return rows, product(rows.astype(query.dtype), ones) > 0
 
 
 def _finite(arrays: Sequence[jax.Array]) -> jax.Array:
