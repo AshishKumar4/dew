@@ -104,10 +104,16 @@ def cudnn_runs_inside_either_exchange(exchange, causal):
                                                             implementation=implementation)
 
     def split(q, k, v):
-        with jax.set_mesh(MeshSpec(sequence=2).build(jax.devices()[:2])):
-            return through(exchange, q, k, v, causal=causal, implementation="cudnn")
+        return through(exchange, q, k, v, causal=causal, implementation="cudnn")
 
-    assert_as_exact(jax.jit(with_gradients(split)), jax.jit(with_gradients(whole("cudnn"))), draw,
+    traced = jax.jit(with_gradients(split))
+
+    def on_the_pair(*arguments):
+        # The mesh set around the jitted call, never inside its trace (JAX's `set_mesh` refuses one).
+        with jax.set_mesh(MeshSpec(sequence=2).build(jax.devices()[:2])):
+            return traced(*arguments)
+
+    assert_as_exact(on_the_pair, jax.jit(with_gradients(whole("cudnn"))), draw,
                     f"cudnn inside the {exchange}", seeds=FEWEST_SEEDS,
                     truth_fn=with_gradients(whole("reference")))
 
