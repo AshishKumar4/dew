@@ -407,10 +407,10 @@ def _in_place(equation, dying: set, words: Callable, laid: Mapping) -> int:
     lowering: an element-wise output an operand's of its shape (fragmented arrays compute it a register at a
     time, each read before its own is written); an mma.sync product its accumulator's; a layout cast's where
     its operand already holds the layout (`laid`: `to_layout` returns its fragments; a relayout holds both);
-    a warpgroup accumulator's read its ref's own (`wgmma_accumulator_deref`: its products' fragments)."""
+    a warpgroup accumulator's read its ref's own (`wgmma_accumulator_deref`), a value stored into it its."""
     primitive = equation.primitive
     last = [atom for atom in equation.invars if isinstance(atom, jax_core.Var) and atom in dying]
-    if primitive is gpu.wgmma_accumulator_deref_p:
+    if primitive in (gpu.wgmma_accumulator_deref_p, gpu.wgmma_accumulator_store_p):
         return sum(map(words, last))
     if primitive is gpu.mma_p:
         # An mma.sync product's sum written over its accumulator (`D = A B + C`, its first operand), where
@@ -923,14 +923,17 @@ class _Counting:
         # live values in: its inputs (a loop trip's constants to the end) and constants it reads, each
         # equation's outputs from it to their last reader.
         last = {owner(atom): at for at, equation in enumerate(equations) if at not in merged
-                for atom in equation.invars if isinstance(atom, jax_core.Var)}
+                for atom in liveness.read(equation) if isinstance(atom, jax_core.Var)}
         last.update((owner(atom), len(equations)) for atom in returned if isinstance(atom, jax_core.Var))
         words = functools.cache(functools.partial(liveness.words, laid=self.scope, threads=self.threads,
                                                   indexed=self.shared.indexed))
         around, enclosing = self.around, self.scope
         # The values it holds itself (its own refs, its equations' outputs, the inputs its caller hands it,
-        # `owned`): its other inputs are its caller's, held there, which no reading of them here frees.
-        kept = {variable for variable in own if variable in last}
+        # `owned`): its other inputs are its caller's, held there, which no reading of them here frees. An
+        # accumulator its scope allocates holds registers from its first store (`liveness.first_stored`).
+        stored = liveness.first_stored(equations, set(own))
+        unwritten = {ref for refs in stored.values() for ref in refs}
+        kept = {variable for variable in own if variable in last and variable not in unwritten}
         holding = sum(map(words, kept))
         self.peak = max(self.peak, around + holding)
         products: set = set()
@@ -971,7 +974,7 @@ class _Counting:
                 self.around, self.handing, self.handed_constants = around, (), ()
             # Its outputs but aliases' and a store's old value no equation reads (a ref's `swap`), whose
             # load the lowering drops.
-            made = sum(words(variable) for variable in equation.outvars
+            made = sum(words(variable) for variable in (*equation.outvars, *stored.get(at, ()))
                        if not isinstance(variable, jax_core.DropVar) and variable not in root
                        and variable not in views
                        and (equation.primitive is not state.swap_p or variable in last))
@@ -980,7 +983,7 @@ class _Counting:
             self.peak = max(self.peak, around + holding + made - handed_words
                             - _in_place(equation, {atom for atom in operands if owner(atom) in freed}, words,
                                         self.scope))
-            made_here = {variable for variable in equation.outvars
+            made_here = {variable for variable in (*equation.outvars, *stored.get(at, ()))
                          if last.get(variable, -1) > at and variable not in root and variable not in views}
             made_here |= views.released(dying, last, at)
             holding += sum(map(words, made_here)) - sum(map(words, dying))

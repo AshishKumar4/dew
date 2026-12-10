@@ -774,8 +774,11 @@ def test_cp_async_shared_keys_requires_per_consumer_rows_to_divide_transposed_ro
 
 def test_liveness_words_caches_layout_word_counts_across_calls():
     """`liveness.words` computes identical 32-bit register counts across layouts and reuses its module-level
-    cache across repeated `emission.emitted_of` counts sharing `(shape, dtype, layout, threads)`."""
-    from dew.nn.kernels.templates import cost, emission, liveness
+    cache across repeated `emission.emitted_of` counts sharing `(shape, dtype, layout, threads)`. A width-128
+    forward's 64 x 128 tiles over two consumers fit the registers a consumer holds there by the emitted
+    count: its scope's accumulator held once, from its first store, and no integer scalar a register (as
+    ptxas fits them in 168 registers, where the count read 399, then 247)."""
+    from dew.nn.kernels.templates import cost, emission, liveness, resources
 
     query = jax.ShapeDtypeStruct((1, 128, 2, 64), jnp.bfloat16)
     spans = template.spans(128, 128, 1, causal=True)
@@ -795,6 +798,19 @@ def test_liveness_words_caches_layout_word_counts_across_calls():
     assert second == first
     after_second = liveness._shaped_words.cache_info()
     assert after_second.misses == after_first.misses and after_second.hits > after_first.hits
+
+    # The training forward's launch as a step takes it (its residuals split), counted as it traces.
+    wide = jax.ShapeDtypeStruct((1, 4096, 8, 128), jnp.bfloat16)
+    with generation.assumed("sm90"):
+        causal = template.spans(4096, 4096, 1, causal=True)
+        op, args = attention_mosaic._forward_call(wide, wide, wide, causal, None, scale=None,
+                                                  natural=attention_mosaic.NATURAL)
+        pinned = op.replace(config=attention_mosaic.Tiles(64, 128, 2, 2, family=WGMMA))
+        emission._LAUNCHED.clear()
+        jax.jit(lambda q, k, v: pinned(q, k, v, *args[3:], residuals=template.Kept.SPLIT,
+                                       interpret=False)).trace(*args[:3])
+    consumers = [max(launched.live[:2]) for launched in emission._LAUNCHED.values()]
+    assert consumers and 0 < max(consumers) <= resources.consumer_registers(2), consumers
 
 
 @COMPILES_ON_CPU
