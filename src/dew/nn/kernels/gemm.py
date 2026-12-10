@@ -40,6 +40,7 @@ import contextvars
 import dataclasses
 import functools
 import types
+import weakref
 from collections.abc import Callable, Hashable, Mapping, Sequence
 from typing import TYPE_CHECKING
 
@@ -1942,9 +1943,10 @@ def _prologue_pulled(prologue, lhs, arrays: tuple, d, matrix, group_sizes, prior
 
     dtype = jnp.dtype(compute)
     grouped = not options['dense']
+    meaning = _meaning_of(prologue)
 
     def formed(x, *sides):
-        return prologue(x.astype(dtype), *sides).astype(dtype)
+        return meaning(x.astype(dtype), *sides).astype(dtype)
 
     def pulled(acc, *tiles):
         if prior is not None:
@@ -2130,8 +2132,27 @@ def _prologued(prologue, prologue_meaning, prologue_tiling):
         return prologue
     derived = bind(Statement("test_a_gemm_prologue_holds_every_order", meaning=prologue_meaning),
                    Realization(prologue, kind=KernelGlue(), tile=prologue_tiling))
+    _PROLOGUE_MEANINGS[derived] = prologue_meaning
     given = given_hook(prologue)
     return StatedPrologue(derived, given.form) if isinstance(given, StatedPrologue) else derived
+
+
+_PROLOGUE_MEANINGS: weakref.WeakKeyDictionary = weakref.WeakKeyDictionary()
+"""Each bound prologue's meaning (`_prologued`), which an epilogue pulling an entrywise prologue back
+differentiates (`_prologue_pulled`): the binder's tiled tangent states no transpose a reverse pass traced
+within a kernel's cell takes (two tiles' accumulators met in its transpose), and an entrywise meaning is the
+same on any tile."""
+
+
+def _meaning_of(prologue: Callable) -> Callable:
+    """`prologue`'s meaning where it is a bound prologue (`_PROLOGUE_MEANINGS`) however a launch wraps it
+    (`tuning.Prepared`, `StatedPrologue`, `ColumnLocal`), else the function it wraps."""
+    from dew.nn.kernels.tuning import Prepared
+
+    while isinstance(prologue, Prepared | StatedPrologue | ColumnLocal):
+        prologue = (prologue.source if isinstance(prologue, Prepared)
+                    else prologue.fn if isinstance(prologue, StatedPrologue) else prologue.hook)
+    return _PROLOGUE_MEANINGS.get(prologue, prologue)
 
 
 def _prologue_cotangents(prologue, lhs, arrays, axes_of, group_sizes, d_operand, compute=None):
