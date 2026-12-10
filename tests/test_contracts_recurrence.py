@@ -1093,25 +1093,52 @@ def test_a_decayed_value_times_factors_holds_every_order(edge):
                     plain_fn=lambda exponent, value, a, b: value * jnp.exp(exponent) * a * b)
 
 
-@pytest.mark.parametrize("edge", sorted(EDGES))
-def test_a_guarded_product_holds_every_order(edge):
-    """`log_linear._product`, a product of two operands summed in fp32, its derivatives' terms each a zero
-    factor annihilates (`_product_value`'s guarded form), declared (each order a product again): every order
-    finite wherever float64 is a normal float32 and the plain product's is, at operands scaled to the edge,
-    the truth an unrestricted einsum's in float64."""
+@pytest.mark.mesh(devices=2)
+def test_a_guarded_product_holds_every_order():
+    """`log_linear._product`, a product of two operands summed in fp32 bound to its meaning, an annihilating
+    contraction (each order a product again), its first-order reverse stated (each operand's guarded dot of
+    the cotangent with the other, from its operands held): every order finite wherever float64 is a normal
+    float32 and the plain product's is, the truth an unrestricted einsum's in float64; each operand's
+    cotangent placed as the operand where an Explicit mesh splits a reader's key axis and a memory's value
+    axis, which each transpose contracts; a zero cotangent annihilates an infinite operand's term at the
+    seam, and a log-linear call's read overflowed above its level (a bf16 query of 2^70 against a write of
+    2^35 by 2^35 in the chunk before it, within the stated range) where no cotangent reaches it leaves every
+    gradient as it is without that query: its written key's and value's, which a selected reader's
+    cotangent reaches through the same memory, nonzero."""
     from dew.nn.kernels import log_linear
 
-    a, b, seeded, along_a, along_b = normal_draw(1466, (2, 3, 4), (2, 5, 4), (2, 3, 5), (2, 3, 4), (2, 5, 4),
-                                                 scale=SCALES[edge])
-
-    def product(a, b):
-        return log_linear._product('btk,bpk->btp', log_linear.PLAIN, None, a, b)
-
-    def einsum(a, b):
-        return jnp.einsum('btk,bpk->btp', a, b)
-
-    assert_contract(product, (a, b), (along_a, along_b), seeded, f"a guarded product {edge}", plain_fn=einsum,
+    a, b, seeded, along_a, along_b = normal_draw(1466, (2, 3, 4), (2, 5, 4), (2, 3, 5), (2, 3, 4), (2, 5, 4))
+    product = functools.partial(log_linear._product, 'btk,bpk->btp')
+    einsum = functools.partial(jnp.einsum, 'btk,bpk->btp')
+    assert_contract(product, (a, b), (along_a, along_b), seeded, "a guarded product", plain_fn=einsum,
                     truth_fn=einsum)
+    _, pulled = jax.vjp(product, jnp.asarray([[[np.inf], [2.0]]]), jnp.ones((1, 1, 1)))
+    assert float(pulled(jnp.asarray([[[0.0], [1.0]]]))[1][0, 0, 0]) == 2.0
+    explicit = (jax.sharding.AxisType.Explicit,)
+    mesh = jax.make_mesh((2,), ("x",), axis_types=explicit, devices=jax.devices()[:2])
+    placements = (jax.sharding.PartitionSpec(None, None, "x"), jax.sharding.PartitionSpec(None, "x", None))
+    with jax.set_mesh(mesh):
+        split = [jax.device_put(jnp.ones((1, 4, 4), jnp.bfloat16), jax.sharding.NamedSharding(mesh, spec))
+                 for spec in placements]
+        out, pull = jax.vjp(product, *split)
+        cotangents = pull(jnp.ones_like(out))
+    assert tuple(jax.typeof(c).sharding.spec for c in cotangents) == placements
+    assert all(np.all(np.asarray(c, np.float32) == 4) for c in cotangents)
+    q, w, ct = np.zeros((1, 128, 1, 16)), np.ones((1, 128, 1, 8)), np.zeros((1, 128, 1, 16))
+    k, v = np.random.default_rng(1466).standard_normal((2, 1, 128, 1, 16)) / 4
+    k[0, 10, 0, 0], v[0, 10, 0, 0], w[0, 100] = 2.0 ** 35, 2.0 ** 35, 2.0
+    q[0, 101, 0, 0], ct[0, 101] = 1.0, 1.0
+
+    def gradients(discarded):
+        reads = q.copy()
+        reads[0, 100, 0, 0] = discarded
+        _, pull = jax.vjp(lambda *x: log_linear.log_linear_attention(*x, jnp.zeros((1, 128, 1)), w),
+                          *(jnp.asarray(x, jnp.bfloat16) for x in (reads, k, v)))
+        return [np.asarray(d, np.float32) for d in pull(jnp.asarray(ct, jnp.bfloat16))]
+
+    overflowed, plain = gradients(2.0 ** 70), gradients(0.0)
+    assert all(np.array_equal(d, e) for d, e in zip(overflowed, plain, strict=True))
+    assert overflowed[1][0, 10, 0, 0] != 0 and overflowed[2][0, 10, 0, 0] != 0
 
 
 @pytest.mark.parametrize("edge", sorted(EDGES))
