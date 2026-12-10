@@ -1831,7 +1831,7 @@ def _turned_or_plain(launch, query, key, value, g, beta, state, skip, turn, *, s
                      scale: float, group: int):
     """`launch(context, query, key, value, g, beta, state, skip, entry, turning)`'s `(output, final
     memory)`, its call's arrays `context` `(starts, firsts, forked)` passed in, never closed over (a turned
-    call's rule a `generation.linear_tangent`, whose maps take no traced value but their operands): a
+    call's rule a `derivatives.linear_tangent`, whose maps take no traced value but their operands): a
     kernel's unturned chunked op, a forked call's entry write its documents' (`Forked.entry`); a turned
     call's (`turn` given, `Hooks.turns`) every kernel's alike, its keys and queries turned into its
     documents' frames, a value head's each (its turns'), a forked one's documents' entry keys too, and its

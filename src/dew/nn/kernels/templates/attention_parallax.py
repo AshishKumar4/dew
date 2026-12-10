@@ -819,7 +819,7 @@ def attend(query: jax.Array, second: jax.Array, key: jax.Array, second_key: jax.
     """Parallax attention `[B, Q, H, Dv]` (module docstring) of `query` `[B, Q, H, D]` by `key`
     `[B, K, Hk, D]` over `value` `[B, K, Hk, Dv]` within `spans`, its second products `second · second_keyᵀ`
     (`[B, Q, H, D2]`, `[B, K, Hk, D2]`), unscaled: its forward and first derivative a key tile at a time
-    (`walk`, `derivative`), every higher order through `reference` (`generation.linear_tangent`). `scale` is
+    (`walk`, `derivative`), every higher order through `reference` (`derivatives.linear_tangent`). `scale` is
     a Python float, `D ** -0.5` by default."""
     scale = logit_scale(query.shape[-1], scale)
 

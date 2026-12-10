@@ -1,4 +1,4 @@
-"""Which program each mode of differentiation runs through `generation.linear_tangent`: forward mode the
+"""Which program each mode of differentiation runs through `derivatives.linear_tangent`: forward mode the
 portable arithmetic's tangent, reverse mode the backward kernel, however a jit, a shard_map, a scan, a
 remat or a vmap stages the call."""
 
@@ -8,6 +8,7 @@ import numpy as np
 import pytest
 
 from dew.nn.derivative_kinds import KernelGlue
+from dew.nn.derivatives import linear_tangent
 from dew.nn.kernels import generation
 
 
@@ -16,7 +17,7 @@ def tripled(x, index):
     arithmetic's pullback, so a gradient says by its value which program ran: 4 the backward kernel, 3
     the portable arithmetic's. The forward kernel has no derivative of its own (a stop_gradient), so a
     tangent of 3 is the portable arithmetic's. `index`, an integer operand, takes float0's cotangent."""
-    return generation.linear_tangent(
+    return linear_tangent(
         lambda x, index: (jax.lax.stop_gradient(3 * x), ()),
         lambda saved, operands, cotangent: (4 * cotangent, np.zeros(operands[1].shape, jax.dtypes.float0)),
         lambda x, index: 3 * x, kind=KernelGlue())(x, index)
@@ -29,7 +30,7 @@ def summed(x, index):
 def squared(x):
     """`x` squared through a kernel whose derivative runs its forward held still (`nested` off): its forward
     `x^2` saving `x`, its backward twice the saved `x` times the cotangent, its portable arithmetic `x^2`."""
-    return generation.linear_tangent(
+    return linear_tangent(
         lambda x: (jax.lax.stop_gradient(x * x), jax.lax.stop_gradient(x)),
         lambda saved, operands, cotangent: (2 * saved * cotangent,),
         lambda x: x * x, kind=KernelGlue(), nested=False)(x)
@@ -102,7 +103,7 @@ def test_an_operand_held_still_takes_no_infinite_factor_into_the_curvature():
     side = jnp.zeros((4,), jnp.float32)
 
     def rooted(x):
-        return generation.linear_tangent(
+        return linear_tangent(
             lambda x, side: (jax.lax.stop_gradient(x * x + jnp.sqrt(side)), jax.lax.stop_gradient(x)),
             lambda saved, operands, cotangent: (2 * saved * cotangent, jnp.zeros_like(operands[1])),
             lambda x, side: x * x + jnp.sqrt(side), kind=KernelGlue(), nested=False)(x, side)
@@ -168,7 +169,9 @@ def test_a_pullback_reading_its_batchs_size_under_a_name_the_mesh_shares_is_refu
 def test_a_linear_maps_tangent_in_its_residuals_and_operand_keeps_an_output_its_residuals_do_not_reach():
     """`linear_map` of `x` with residual `r`, `(r x, 2 x)`, differentiated in both: its tangent the map of
     `dx` beside its own derivative in `r` (`dr x`), whose second output no residual direction reaches, a
-    symbolic zero dropped beside the map's `2 dx`: `(r dx + dr x, 2 dx)`."""
+    symbolic zero dropped beside the map's `2 dx`: `(r dx + dr x, 2 dx)`. A bilinear map whose `apply` holds
+    both operands still (`bilinear_map`: a kernel's, no derivative of its own) keeps its cross second order,
+    `2 dr dx`, through each map's tangent in its residual (`residual_tangent`), where `apply`'s is zero."""
     def mapped(r, x):
         return generation.linear_map(lambda held, x: (held * x, 2.0 * x),
                                      lambda held, cotangent: held * cotangent[0] + 2.0 * cotangent[1], r, x)
@@ -178,3 +181,11 @@ def test_a_linear_maps_tangent_in_its_residuals_and_operand_keeps_an_output_its_
     _, (first, second) = jax.jvp(mapped, (r, x), (dr, dx))
     np.testing.assert_array_equal(np.asarray(first), np.asarray([-2.0, 19.75], np.float32))
     np.testing.assert_array_equal(np.asarray(second), np.asarray(2.0 * dx))
+
+    def product(r, x):
+        return generation.bilinear_map(lambda r, x: jax.lax.stop_gradient(r) * jax.lax.stop_gradient(x),
+                                       lambda x, cotangent: x * cotangent, lambda r, cotangent: r * cotangent,
+                                       r, x)
+
+    crossed = jax.jvp(lambda r, x: jax.jvp(product, (r, x), (dr, dx))[1], (r, x), (dr, dx))[1]
+    np.testing.assert_array_equal(np.asarray(crossed), np.asarray(2.0 * dr * dx))

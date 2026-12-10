@@ -33,7 +33,7 @@ import json
 import logging
 import math
 from collections.abc import Callable, Collection, Hashable, Sequence
-from typing import TYPE_CHECKING, NamedTuple
+from typing import TYPE_CHECKING, NamedTuple, Protocol
 
 import jax
 import jax.numpy as jnp
@@ -68,10 +68,12 @@ _log = logging.getLogger(__name__)
 programs.register_call(marked_call_p)
 
 __all__ = [
+    "LogicalShape",
     "Realization",
     "Reverse",
     "Statement",
     "StraightThrough",
+    "Tiling",
     "bind",
     "bound_span",
     "contracted",
@@ -79,10 +81,12 @@ __all__ = [
     "declared_tangent",
     "formed_together",
     "held_together",
+    "linear_tangent",
     "live_tangent",
     "marked",
     "straight_through",
     "surrogate",
+    "symbolic_tangent",
     "with_gradients_formed",
     "with_gradients_formed_at",
     "with_tangents_formed",
@@ -214,7 +218,7 @@ def live_tangent(fn: Callable, operands, tangents, output, *, jvp: Callable = ja
     a tree (a call's arguments) and `tangents` its leaves' directions (a tree like it, or its leaves), whose
     `SymbolicZero` leaves hold their operands still (`held_tangent`); with none moving, `output`'s symbolic
     zeros. A bound meaning's tangent (`bind`'s) and a kernel's portable one
-    (`dew.nn.kernels.generation.symbolic_tangent`) alike (row 15819)."""
+    (`symbolic_tangent`) alike (row 15819)."""
     directions = _leaves(tangents)
     live = [not isinstance(direction, SymbolicZero) for direction in directions]
     moving = [direction for direction, moves in zip(directions, live, strict=True) if moves]
@@ -284,7 +288,7 @@ def _launched[Value](meaning: Callable[..., Value], realization: Realization, ki
                      ) -> Callable[..., Value]:
     """`realization`'s value, a launch of `meaning`, an XLA program whose last operand is a parameter, or a
     tree of them (a projection's kernel and its bias, a norm's weight, an attention's sinks), its every
-    derivative XLA's of `meaning` through `generation.linear_tangent`, under the launch's policy
+    derivative XLA's of `meaning` through `linear_tangent`, under the launch's policy
     (`Realization.unread`, `nested`, `primal`), its value's and primal's spans `kind` (the launch declared
     with its statement and its call's layout, `bound_kind`), the rule's own spans undeclared glue. Its
     reverse mode is the rule's: it reads its parameters only once its cotangent has arrived
@@ -302,8 +306,6 @@ def _launched[Value](meaning: Callable[..., Value], realization: Realization, ki
     templates) takes it in that backward's place, with its forward's saved values: its arrival, its
     gradients' formation, its precision and its operands' order its own (no parameter tree last).
     `bind`'s alone (`Realization.launch`)."""
-    from dew.nn.kernels.generation import linear_tangent
-
     def backward(saved, operands, cotangent, live):
         del saved
         count = len(jax.tree.leaves(operands))
@@ -441,7 +443,7 @@ class Realization:
     `unread` operands (positions no derivative reads), `nested` levels, `primal` value, `live_forward`
     (its forward told the live leaves, `forward(*operands, live=live)`: a leaf no derivative reaches runs its
     kernel statically) and `traced` orders (past the first, its forward and pullback differentiated as
-    written), all as `generation.linear_tangent` takes them; `placed` its parameters' placements, a
+    written), all as `linear_tangent` takes them; `placed` its parameters' placements, a
     PartitionSpec (or None) for each leaf of its last operand in its leaves' order, each gradient its
     backward forms constrained to its own (`dew.nn.sharding.constrained`), so the partitioner reduce-scatters
     it to the parameter's placement rather than summing it whole (row 15877), a launch stating its own
@@ -481,6 +483,11 @@ class Realization:
     forward: Callable | None = None
     zero_cotangents: bool = False
     differentiated_meaning: bool = False
+    tile: Tiling | None = None
+    """How it runs on tiles of its operands (a kernel's stage, an epilogue on a tile of a row's columns, a
+    product's prologue on its base's tile beside its sides'): its value the meaning traced at its operands'
+    logical types and evaluated on each tile (`Tiling.evaluate`), each value derived from a shape the
+    logical one's, and every order of it the meaning's derivative evaluated alike (`_tiled`)."""
 
     def __post_init__(self):
         policy = (self.unread, not self.nested, self.primal, self.live_forward, self.traced, self.placed)
@@ -594,6 +601,10 @@ def bind(statement: Statement, realization: Realization) -> Callable:
                          "of the realization's")
     if realization.launch and isinstance(law, Reverse):
         raise ValueError(f"{statement.contract}: a launch's reverse mode is its rule's, not a reverse law's")
+    if realization.tile is not None:
+        if fixed or statement.meaning is None or realization.launch or realization.pulled is not None:
+            raise ValueError(f"{statement.contract}: a tiled value is its meaning's of its operands alone")
+        return _tiled(statement.meaning, realization.tile, kind)
     if isinstance(law, Reverse):
         return contracted("test_a_declared_derivative_holds_every_order")(declared_derivative(
             kind, realization.value, law.forward, law.backward, nondiff_argnums=fixed,
@@ -678,11 +689,9 @@ def _stated[Value](meaning: Callable[..., Value], realization: Realization, pull
     """`realization`'s value with its own first-order reverse (`pulled`, `Realization.pulled`, reading what
     its `forward` saves, `pulled(saved, operands, cotangent, live)` the cotangents of the `live` leaves), its
     forward mode and every order above the first `meaning`'s, its spans `kind`, through
-    `generation.linear_tangent` without a launch's barriers (`bind`'s, a stated reverse). Where no
+    `linear_tangent` without a launch's barriers (`bind`'s, a stated reverse). Where no
     derivative is taken its value is the realization's own (`primal`), its forward's saving only a
     derivative's."""
-    from dew.nn.kernels.generation import linear_tangent
-
     def saving_nothing(*operands):
         return realization.value(*operands), ()
 
@@ -1112,12 +1121,9 @@ def _formed_value(value, parameters):
     return value, parameters
 
 
-def _formed_tangent(primals: tuple, tangents: tuple) -> tuple:
-    return tuple(primals), with_tangents_formed(*tangents)
-
-
-formed_together = contracted("test_a_module_reading_its_parameters_formed_together_holds_every_order")(
-    declared_tangent(Ordered(), _formed_value, _formed_tangent, symbolic_zeros=True))
+formed_together = bind(Statement("test_a_module_reading_its_parameters_formed_together_holds_every_order",
+                                 meaning=_formed_value),
+                       Realization(_formed_value, kind=Ordered(), schedule=with_tangents_formed))
 """`value` and `parameters` as they are, whose reverse mode returns `value`'s cotangent only with the
 `parameters`' cotangents formed (`with_tangents_formed`): identity forward, its reverse mode retaining no
 primal. What reads them computes in any way of its own; the layer below, reading `value`'s cotangent, waits
@@ -1160,3 +1166,245 @@ straight_through = bind(Statement("test_a_straight_through_rounding_holds_every_
 far from `x` (a quantizer's clamp in bf16, a compensated value beside its plain form,
 `dew.diffusion.schedules.karras`), and turn a -0 into +0. A quantizer's estimator is Dew's choice
 (`dew.nn.fake_quant`)."""
+
+
+def _held_still(forward: Callable, portable: Callable, kind: TangentKind) -> Callable:
+    """`linear_tangent`'s forward without `nested`: run on its operands held still (`stop_gradient`), its
+    output alone taking `portable`'s tangent where an outer order differentiates it, what it saves none:
+    held still whole, a second order lost its loss's curvature, `J^T H J` (row 8648)."""
+    def tangent(primals, tangents):
+        # The output's own tangent is zero: it is computed from operands held still. Its value the attached
+        # output again, so a third order takes its tangent too (8573's head review: 32 where 48). An operand
+        # no tangent reaches is held still (a symbolic zero, `symbolic_tangent`), as the nested forward's
+        # rule holds it: its zero direction never meets an infinite factor (a square root's at zero, of a
+        # side an attention's prologue reads).
+        output, *operands = primals
+        return attached(output, *operands), symbolic_tangent(portable, tuple(operands), tuple(tangents[1:]),
+                                                             output)
+
+    def holding(output, *operands):
+        del operands
+        return output
+
+    attached = contracted("test_an_embedding_lookup_holds_every_order")(
+        declared_tangent(kind, holding, tangent, symbolic_zeros=True))
+
+    def run(*operands, **options):
+        output, saved = forward(*jax.lax.stop_gradient(operands), **options)
+        return attached(output, *operands), saved
+
+    return run
+
+
+def symbolic_tangent(portable: Callable, operands, tangents, output):
+    """`portable(*operands)`'s tangent along `tangents`, for a custom JVP rule declared with symbolic zeros
+    (`live_tangent`: `operands` a tree, None leaves dropped as JAX flattens them, the
+    moving leaves alone perturbed, none moving `output`'s symbolic zeros). A kernel's portable tangent
+    (`linear_tangent`) and a group's exact sum's (`dew.algebra.scan._portable_pair_jvp`) alike."""
+    return live_tangent(portable, operands, tangents, output)
+
+
+def linear_tangent(forward: Callable, backward: Callable, portable: Callable, *, kind: TangentKind,
+                   live_cotangents: bool = False, zero_cotangents: bool = False,
+                   primal: Callable | None = None, nested: bool = True,
+                   unread: tuple[int, ...] = (), traced: bool = False, live_forward: bool = False,
+                   wide_orders: bool = False) -> Callable:
+    """A fused kernel as one function of its operands, differentiated at every order through
+    `portable`, the same arithmetic in XLA, while every level of it runs the kernels.
+    `forward(*operands)` gives the kernel's output and what its backward reads (`saved`, a tree of
+    arrays); `backward(saved, operands, cotangent)` gives the operands' cotangents, a tuple; and
+    `portable(*operands)` gives the output. The output's derivative is one custom JVP whose tangent is
+    `portable`'s, evaluated as a linear map that transposes to `backward` (`linear_map`): forward mode
+    (`jax.jvp`, `jax.linearize`) takes the portable tangent however a jit or a scan staged the call, and
+    reverse mode runs the backward kernel, through a vjp or through a jvp that a shard_map or a scan then
+    transposes. The forward and the backward are custom JVPs of their own whose tangents are
+    `portable`'s and its pullback's, so a higher order (`jax.jvp` of `jax.grad`, `jax.grad` of
+    `jax.jvp`) differentiates through XLA while each level's value comes from the kernels; what
+    `saved` holds is a function of the operands, whose tangents carry it. This composes with
+    `jax.vmap` of a gradient, the gradient of a `jax.vmap` and forward over reverse. Each is declared as
+    the caller's `kind` (`declared_tangent`), which the algebra pass reads: a kernel's
+    glue (`KernelGlue`), a rule its numerics need as written (`Protected`) or algebra's own (`Algebra`).
+
+    With `live_cotangents`, `backward(saved, operands, cotangent, live)` gives the cotangents of the operands
+    at the indices `live` alone, those a reverse pass differentiates, so a frozen operand's cotangent is never
+    formed; with `live_forward` (not `nested`) `forward(*operands, live=live)` is told that tuple, `saved` may
+    depend on it and `backward` reads it with it. With `zero_cotangents`, an output no reverse pass reaches
+    (its cotangent a symbolic zero) reaches `backward` as None, so a kernel forms nothing for it (an output
+    another product reads in place of its derivative, `gemm`'s `applied`); a higher order's pullback reads
+    zeros there. The operands at `unread` positions, which no derivative reads (`portable` and `backward`
+    alike: a value only the forward multiplies, `gemm`'s `applied`), are no residual of the derivative: it
+    holds each as an empty array of its dtype, so a remat policy that saves the other operands recomputes
+    nothing to form it. `primal(*operands)` gives the output where no derivative is taken (a kernel that saves
+    nothing), `forward`'s where None. Without `nested`, a derivative's level runs `forward` on its operands
+    held still (`_held_still`), not as a custom JVP of its own: a value it names (`checkpoint_name`) is a
+    residual a remat policy can keep, and no order differentiates the kernels' forward, whose custom VJP takes
+    none (what it saves reaches `pulled` alone, whose tangent reads the operands': a jvp of a gradient through
+    a named kernel reached Mosaic GPU's call, row 2655). With `traced`, orders past the first differentiate
+    `forward` and `backward` as written (row 8656: the turned rule's crossing form). With `wide_orders` (a
+    launch the binder binds, `dew.nn.derivatives._launched`, its cotangents live), the pullback whose tangent
+    a higher order takes sums its routes as the launch's first order does, wide where routes meet and typed
+    elsewhere (`widening.wide_pullback`, row 13588)."""
+    from jax.custom_derivatives import zero_from_primal
+
+    from dew.nn.kernels.generation import linear_map
+
+    def produced_jvp(primals, tangents):
+        output, saved = produced(*primals)
+        moved = symbolic_tangent(portable, primals, tangents, output)
+        # `saved` reaches only `pulled`, whose tangent reads the operands' instead.
+        return (output, saved), (moved, zero_from_primal(saved))
+
+    def producing(*operands):
+        return forward(*operands)
+
+    produced = contracted("test_an_embedding_lookup_holds_every_order")(
+        declared_tangent(kind, producing, produced_jvp, symbolic_zeros=True))
+
+    def pulled_by(saved, operands, cotangent, live):
+        arguments = (saved, operands, cotangent) if live is None else (saved, operands, cotangent, live)
+        return backward(*arguments)
+
+    def pulled_jvp(live, primals, tangents):
+        saved, operands, cotangent = primals
+        _, doperands, dcotangent = tangents
+        pullback = functools.partial(_portable_pullback, portable, live=live, wide=wide_orders,
+                                     zero_cotangents=zero_cotangents)
+        value = pulled(saved, operands, cotangent, live)
+        return value, symbolic_tangent(pullback, (operands, cotangent), (doperands, dcotangent), value)
+
+    pulled = pulled_by if traced else contracted("test_an_embedding_lookup_holds_every_order")(
+        declared_tangent(kind, pulled_by, pulled_jvp, nondiff_argnums=(3,), symbolic_zeros=True))
+    level = forward if traced else produced if nested else _held_still(forward, portable, kind)
+
+    def bounded_jvp(primals, tangents):
+        # Only the perturbed operands are the linear map's: its transpose takes no known zero.
+        directions = jax.tree.leaves(tangents, is_leaf=lambda leaf: isinstance(leaf, SymbolicZero))
+        live = [index for index, direction in enumerate(directions)
+                if not isinstance(direction, SymbolicZero)]
+        output, saved = (functools.partial(level, live=tuple(live)) if live_forward else level)(*primals)
+        if not live:
+            return output, zero_from_primal(output)
+
+        def tangent(residuals, moving):
+            return held_tangent(portable, residuals[0], [index in live for index in range(len(directions))],
+                                moving, None)
+
+        def transposed(residuals, cotangent):
+            operands, saved = residuals
+            pulled_back = jax.tree.leaves(pulled(saved, operands, cotangent, tuple(live) if live_cotangents
+                                                 else None))
+            # Each typed as its operand varies at the map's boundary (`linear_map`'s transpose).
+            return pulled_back if live_cotangents else [pulled_back[index] for index in live]
+
+        moving = [directions[index] for index in live]
+        # The tangent typed as the output it perturbs, its sharding included: traced from `portable`'s
+        # tangent, every reverse pass traced the portable math's forward mode for its type alone (a gated
+        # delta net layer's training step's trace on an H100's lowering, row 3142).
+        typed = jax.tree.map(lambda leaf: jax.typeof(leaf).to_tangent_aval(), output)
+        held = tuple(jnp.zeros((0,), operand.dtype) if index in unread and operand is not None else operand
+                     for index, operand in enumerate(primals))
+        return output, linear_map(tangent, transposed, (held, saved), moving, out_aval=typed,
+                                  zero_cotangents=zero_cotangents)
+
+    def bounding(*operands):
+        return forward(*operands)[0] if primal is None else primal(*operands)
+
+    return contracted("test_an_embedding_lookup_holds_every_order")(
+        declared_tangent(kind, bounding, bounded_jvp, symbolic_zeros=True))
+
+
+def _portable_pullback(portable: Callable, operands, cotangent, live: tuple[int, ...] | None, *, wide: bool,
+                       zero_cotangents: bool):
+    """`portable`'s pullback at `operands` of its outputs' `cotangent`, the function whose tangent
+    `linear_tangent`'s pulled rule takes (a higher order's): the cotangents of the operands' leaves at `live`
+    (as the reverse pass's `backward` takes them), every operand's where None; an output no reverse pass
+    reached (None, with `zero_cotangents`) pulled back as zeros of its type, from the outputs the pullback's
+    own vjp traced. The cotangent is read by those outputs' tree (`flatten_up_to`): a structural None output
+    (a meaning's `(x * x, None)`) holds no cotangent, an array output one, None where no pass reached it
+    (row 15871). `wide` (a bound launch's `wide_orders`, its cotangents live) sums its routes as the launch's
+    first order does (`widening.wide_pullback`), JAX's own VJP else."""
+    if not wide or live is None:
+        outputs, pull = jax.vjp(portable, *operands)
+        whole = pull(_unreached_zeros(cotangent, outputs) if zero_cotangents else cotangent)
+        return whole if live is None else tuple(jax.tree.leaves(whole)[index] for index in live)
+    count = len(jax.tree.leaves(operands))
+    moving, fill = programs.holes(operands, [index in live for index in range(count)])
+
+    def typed(*values):
+        return portable(*fill(values))
+
+    return tuple(widening.wide_pullback(typed, moving, cotangent))
+
+
+def _unreached_zeros(cotangent, outputs):
+    """`cotangent` with zeros where no reverse pass reached an output (None), each of its output's full type
+    (its sharding and manual axes, `zeros_like` of the output as the portable program traced it), read by the
+    outputs' tree (`flatten_up_to`: a structural None holds none)."""
+    flat, structure = jax.tree.flatten(outputs)
+    arrived = structure.flatten_up_to(cotangent)
+    return structure.unflatten([jnp.zeros_like(output) if each is None else each
+                                for each, output in zip(arrived, flat, strict=True)])
+
+
+class Tiling(Protocol):
+    """How a value runs on tiles of its operands (`Realization.tile`): `evaluate(function, *tiles)` runs a
+    function of whole operands (their logical types) on the tiles given, each value it derives from a
+    shape the logical one's; `doubled()` the tiling of those operands followed by their tangents, each
+    tangent tiled as its operand is (a meaning's derivative's operands). Hashable: a tiled meaning is
+    traced once a tiling."""
+
+    def evaluate(self, function: Callable, *tiles): ...
+
+    def doubled(self) -> Tiling: ...
+
+
+@dataclasses.dataclass(frozen=True)
+class LogicalShape:
+    """Operands that share one logical `shape`, each tile any shape (`programs.on_tile`: a parameter
+    stating the logical shape the tile's): a row kernel's epilogue on a tile of a row's columns. Traced at
+    fp32 operands of that shape, once a function and operand count."""
+
+    shape: tuple[int, ...]
+
+    def evaluate(self, function: Callable, *tiles):
+        program, shapes = _traced_at(function, self.shape, len(tiles))
+        made = programs.on_tile(program, program.consts, self.shape, tiles[0].shape, *tiles)
+        return jax.tree.unflatten(jax.tree.structure(shapes), made)
+
+    def doubled(self) -> LogicalShape:
+        return self
+
+
+@functools.lru_cache(maxsize=256)
+def _traced_at(function: Callable, shape: tuple[int, ...], count: int):
+    """`function`'s program and output types at `count` fp32 operands of `shape` (`LogicalShape`'s)."""
+    aval = jax.ShapeDtypeStruct(shape, jnp.float32)
+    return jax.make_jaxpr(function, return_shape=True)(*(aval,) * count)
+
+
+@functools.lru_cache(maxsize=256)
+def _tiled(meaning: Callable, tiling: Tiling, kind: TangentKind) -> Callable:
+    """`meaning` as a kernel's stage runs it on tiles of its operands (`Realization.tile`): evaluated on
+    the tiles by `tiling` at its operands' logical types; its tangent the meaning's forward derivative
+    evaluated alike over the operands and their tangents (`Tiling.doubled`), a tiled meaning again
+    (`_jvp_of`), so every order is the meaning's, each value derived from a shape the logical one's (a
+    row's width, not a padded tile's)."""
+    def value(*tiles):
+        return tiling.evaluate(meaning, *tiles)
+
+    def tangent(primals, tangents):
+        return value(*primals), _tiled(_jvp_of(meaning, len(primals)), tiling.doubled(), kind)(
+            *primals, *tangents)[1]
+
+    return contracted("test_the_fused_norms_and_products_hold_every_order")(
+        declared_tangent(kind, value, tangent))
+
+
+@functools.lru_cache(maxsize=256)
+def _jvp_of(meaning: Callable, count: int) -> Callable:
+    """`meaning`'s forward derivative as a function of its `count` operands and then their tangents, its
+    outputs `(value, tangent)`: one function a meaning and arity, so a tiled meaning's orders share it."""
+    def derived(*arrays):
+        return jax.jvp(meaning, arrays[:count], arrays[count:])
+
+    return derived

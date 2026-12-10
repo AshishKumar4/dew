@@ -36,7 +36,6 @@ from dew.nn.kernels.targets import (
 if TYPE_CHECKING:
     from jax.sharding import AbstractMesh, Mesh
 
-    from dew.nn.derivative_kinds import TangentKind
     from dew.nn.numerics import Numerics
 
     from .selection import Refusal
@@ -822,201 +821,9 @@ def published(found: Route) -> Route:
     return found
 
 
-def _held_still(forward: Callable, portable: Callable, kind: TangentKind) -> Callable:
-    """`linear_tangent`'s forward without `nested`: run on its operands held still (`stop_gradient`), its
-    output alone taking `portable`'s tangent where an outer order differentiates it, what it saves none:
-    held still whole, a second order lost its loss's curvature, `J^T H J` (row 8648)."""
-    import jax
-
-    from dew.nn.derivatives import contracted, declared_tangent
-
-    def tangent(primals, tangents):
-        # The output's own tangent is zero: it is computed from operands held still. Its value the attached
-        # output again, so a third order takes its tangent too (8573's head review: 32 where 48). An operand
-        # no tangent reaches is held still (a symbolic zero, `symbolic_tangent`), as the nested forward's
-        # rule holds it: its zero direction never meets an infinite factor (a square root's at zero, of a
-        # side an attention's prologue reads).
-        output, *operands = primals
-        return attached(output, *operands), symbolic_tangent(portable, tuple(operands), tuple(tangents[1:]),
-                                                             output)
-
-    def holding(output, *operands):
-        del operands
-        return output
-
-    attached = contracted("test_an_embedding_lookup_holds_every_order")(
-        declared_tangent(kind, holding, tangent, symbolic_zeros=True))
-
-    def run(*operands, **options):
-        output, saved = forward(*jax.lax.stop_gradient(operands), **options)
-        return attached(output, *operands), saved
-
-    return run
-
-
-def symbolic_tangent(portable: Callable, operands, tangents, output):
-    """`portable(*operands)`'s tangent along `tangents`, for a custom JVP rule declared with symbolic zeros
-    (`dew.nn.derivatives.live_tangent`: `operands` a tree, None leaves dropped as JAX flattens them, the
-    moving leaves alone perturbed, none moving `output`'s symbolic zeros). A kernel's portable tangent
-    (`linear_tangent`) and a group's exact sum's (`dew.algebra.scan._portable_pair_jvp`) alike."""
-    from dew.nn.derivatives import live_tangent
-
-    return live_tangent(portable, operands, tangents, output)
-
-
-def linear_tangent(forward: Callable, backward: Callable, portable: Callable, *, kind: TangentKind,
-                   live_cotangents: bool = False, zero_cotangents: bool = False,
-                   primal: Callable | None = None, nested: bool = True,
-                   unread: tuple[int, ...] = (), traced: bool = False, live_forward: bool = False,
-                   wide_orders: bool = False) -> Callable:
-    """A fused kernel as one function of its operands, differentiated at every order through
-    `portable`, the same arithmetic in XLA, while every level of it runs the kernels.
-    `forward(*operands)` gives the kernel's output and what its backward reads (`saved`, a tree of
-    arrays); `backward(saved, operands, cotangent)` gives the operands' cotangents, a tuple; and
-    `portable(*operands)` gives the output. The output's derivative is one custom JVP whose tangent is
-    `portable`'s, evaluated as a linear map that transposes to `backward` (`linear_map`): forward mode
-    (`jax.jvp`, `jax.linearize`) takes the portable tangent however a jit or a scan staged the call, and
-    reverse mode runs the backward kernel, through a vjp or through a jvp that a shard_map or a scan then
-    transposes. The forward and the backward are custom JVPs of their own whose tangents are
-    `portable`'s and its pullback's, so a higher order (`jax.jvp` of `jax.grad`, `jax.grad` of
-    `jax.jvp`) differentiates through XLA while each level's value comes from the kernels; what
-    `saved` holds is a function of the operands, whose tangents carry it. This composes with
-    `jax.vmap` of a gradient, the gradient of a `jax.vmap` and forward over reverse. Each is declared as
-    the caller's `kind` (`dew.nn.derivatives.declared_tangent`), which the algebra pass reads: a kernel's
-    glue (`KernelGlue`), a rule its numerics need as written (`Protected`) or algebra's own (`Algebra`).
-
-    With `live_cotangents`, `backward(saved, operands, cotangent, live)` gives the cotangents of the operands
-    at the indices `live` alone, those a reverse pass differentiates, so a frozen operand's cotangent is never
-    formed; with `live_forward` (not `nested`) `forward(*operands, live=live)` is told that tuple, `saved` may
-    depend on it and `backward` reads it with it. With `zero_cotangents`, an output no reverse pass reaches
-    (its cotangent a symbolic zero) reaches `backward` as None, so a kernel forms nothing for it (an output
-    another product reads in place of its derivative, `gemm`'s `applied`); a higher order's pullback reads
-    zeros there. The operands at `unread` positions, which no derivative reads (`portable` and `backward`
-    alike: a value only the forward multiplies, `gemm`'s `applied`), are no residual of the derivative: it
-    holds each as an empty array of its dtype, so a remat policy that saves the other operands recomputes
-    nothing to form it. `primal(*operands)` gives the output where no derivative is taken (a kernel that saves
-    nothing), `forward`'s where None. Without `nested`, a derivative's level runs `forward` on its operands
-    held still (`_held_still`), not as a custom JVP of its own: a value it names (`checkpoint_name`) is a
-    residual a remat policy can keep, and no order differentiates the kernels' forward, whose custom VJP takes
-    none (what it saves reaches `pulled` alone, whose tangent reads the operands': a jvp of a gradient through
-    a named kernel reached Mosaic GPU's call, row 2655). With `traced`, orders past the first differentiate
-    `forward` and `backward` as written (row 8656: the turned rule's crossing form). With `wide_orders` (a
-    launch the binder binds, `dew.nn.derivatives._launched`, its cotangents live), the pullback whose tangent
-    a higher order takes sums its routes as the launch's first order does, wide where routes meet and typed
-    elsewhere (`widening.wide_pullback`, row 13588)."""
-    import jax
-    import jax.numpy as jnp
-    from jax.custom_derivatives import SymbolicZero, zero_from_primal
-
-    from dew.nn.derivatives import contracted, declared_tangent, held_tangent
-
-    def produced_jvp(primals, tangents):
-        output, saved = produced(*primals)
-        moved = symbolic_tangent(portable, primals, tangents, output)
-        # `saved` reaches only `pulled`, whose tangent reads the operands' instead.
-        return (output, saved), (moved, zero_from_primal(saved))
-
-    def producing(*operands):
-        return forward(*operands)
-
-    produced = contracted("test_an_embedding_lookup_holds_every_order")(
-        declared_tangent(kind, producing, produced_jvp, symbolic_zeros=True))
-
-    def pulled_by(saved, operands, cotangent, live):
-        arguments = (saved, operands, cotangent) if live is None else (saved, operands, cotangent, live)
-        return backward(*arguments)
-
-    def pulled_jvp(live, primals, tangents):
-        saved, operands, cotangent = primals
-        _, doperands, dcotangent = tangents
-        pullback = functools.partial(_portable_pullback, portable, live=live, wide=wide_orders,
-                                     zero_cotangents=zero_cotangents)
-        value = pulled(saved, operands, cotangent, live)
-        return value, symbolic_tangent(pullback, (operands, cotangent), (doperands, dcotangent), value)
-
-    pulled = pulled_by if traced else contracted("test_an_embedding_lookup_holds_every_order")(
-        declared_tangent(kind, pulled_by, pulled_jvp, nondiff_argnums=(3,), symbolic_zeros=True))
-    level = forward if traced else produced if nested else _held_still(forward, portable, kind)
-
-    def bounded_jvp(primals, tangents):
-        # Only the perturbed operands are the linear map's: its transpose takes no known zero.
-        directions = jax.tree.leaves(tangents, is_leaf=lambda leaf: isinstance(leaf, SymbolicZero))
-        live = [index for index, direction in enumerate(directions)
-                if not isinstance(direction, SymbolicZero)]
-        output, saved = (functools.partial(level, live=tuple(live)) if live_forward else level)(*primals)
-        if not live:
-            return output, zero_from_primal(output)
-
-        def tangent(residuals, moving):
-            return held_tangent(portable, residuals[0], [index in live for index in range(len(directions))],
-                                moving, None)
-
-        def transposed(residuals, cotangent):
-            operands, saved = residuals
-            pulled_back = jax.tree.leaves(pulled(saved, operands, cotangent, tuple(live) if live_cotangents
-                                                 else None))
-            # Each typed as its operand varies at the map's boundary (`linear_map`'s transpose).
-            return pulled_back if live_cotangents else [pulled_back[index] for index in live]
-
-        moving = [directions[index] for index in live]
-        # The tangent typed as the output it perturbs, its sharding included: traced from `portable`'s
-        # tangent, every reverse pass traced the portable math's forward mode for its type alone (a gated
-        # delta net layer's training step's trace on an H100's lowering, row 3142).
-        typed = jax.tree.map(lambda leaf: jax.typeof(leaf).to_tangent_aval(), output)
-        held = tuple(jnp.zeros((0,), operand.dtype) if index in unread and operand is not None else operand
-                     for index, operand in enumerate(primals))
-        return output, linear_map(tangent, transposed, (held, saved), moving, out_aval=typed,
-                                  zero_cotangents=zero_cotangents)
-
-    def bounding(*operands):
-        return forward(*operands)[0] if primal is None else primal(*operands)
-
-    return contracted("test_an_embedding_lookup_holds_every_order")(
-        declared_tangent(kind, bounding, bounded_jvp, symbolic_zeros=True))
-
-
-def _portable_pullback(portable: Callable, operands, cotangent, live: tuple[int, ...] | None, *, wide: bool,
-                       zero_cotangents: bool):
-    """`portable`'s pullback at `operands` of its outputs' `cotangent`, the function whose tangent
-    `linear_tangent`'s pulled rule takes (a higher order's): the cotangents of the operands' leaves at `live`
-    (as the reverse pass's `backward` takes them), every operand's where None; an output no reverse pass
-    reached (None, with `zero_cotangents`) pulled back as zeros of its type, from the outputs the pullback's
-    own vjp traced. The cotangent is read by those outputs' tree (`flatten_up_to`): a structural None output
-    (a meaning's `(x * x, None)`) holds no cotangent, an array output one, None where no pass reached it
-    (row 15871). `wide` (a bound launch's `wide_orders`, its cotangents live) sums its routes as the launch's
-    first order does (`widening.wide_pullback`), JAX's own VJP else."""
-    import jax
-
-    from dew.nn import programs, widening
-
-    if not wide or live is None:
-        outputs, pull = jax.vjp(portable, *operands)
-        whole = pull(_unreached_zeros(cotangent, outputs) if zero_cotangents else cotangent)
-        return whole if live is None else tuple(jax.tree.leaves(whole)[index] for index in live)
-    count = len(jax.tree.leaves(operands))
-    moving, fill = programs.holes(operands, [index in live for index in range(count)])
-
-    def typed(*values):
-        return portable(*fill(values))
-
-    return tuple(widening.wide_pullback(typed, moving, cotangent))
-
-
-def _unreached_zeros(cotangent, outputs):
-    """`cotangent` with zeros where no reverse pass reached an output (None), each of its output's full type
-    (its sharding and manual axes, `zeros_like` of the output as the portable program traced it), read by the
-    outputs' tree (`flatten_up_to`: a structural None holds none)."""
-    import jax
-    import jax.numpy as jnp
-
-    flat, structure = jax.tree.flatten(outputs)
-    arrived = structure.flatten_up_to(cotangent)
-    return structure.unflatten([jnp.zeros_like(output) if each is None else each
-                                for each, output in zip(arrived, flat, strict=True)])
-
-
 def linear_map(apply: Callable, pullback: Callable, residuals, moving, *, out_aval=None,
-               zero_cotangents: bool = False, traced_tangent: bool = False, summed_first: bool = False):
+               zero_cotangents: bool = False, traced_tangent: bool = False, summed_first: bool = False,
+               residual_tangent: Callable | None = None):
     """`apply(residuals, moving)`, linear in `moving`, whose transpose is `pullback(residuals, cotangent)`
     (the cotangents of `moving`, a tree like it): one `jax.experimental.hijax.HiPrim`, so reverse mode
     runs `pullback` whether it reaches the map through a vjp or through a jvp that a shard_map, a scan
@@ -1037,7 +844,13 @@ def linear_map(apply: Callable, pullback: Callable, residuals, moving, *, out_av
     pullback that narrows (an exact widening's cast back), a batch that reaches the map through its cotangent
     alone pulls back the batch's cotangent summed in its own type, once: pulled back by element and summed
     after, each element rounded first, and two that cancel overflowed to NaN (base reviews 279405f7f F1 and
-    7fa8fe6c2 F1: a general pullback keeps map-then-reduce, its partial sums its own)."""
+    7fa8fe6c2 F1: a general pullback keeps map-then-reduce, its partial sums its own). With
+    `residual_tangent`, the map's tangent in its residuals is `residual_tangent(residuals, residual_tangents,
+    moving, output)` (None for a residual no direction reaches), a map again, where `apply`'s arithmetic has
+    no derivative of its own in them or JAX's of it would lose one (a kernel's, a double-float walk's error
+    terms, an exact sum's integer limbs): a walk's the same walk driven by each coefficient's tangent times
+    the state it multiplies, a bilinear map's itself with the residual's tangent moving (`bilinear_map`),
+    each order again such a map."""
     import jax
 
     # The output's type as `apply` traces it, its sharding included: a shape and dtype alone
@@ -1048,8 +861,101 @@ def linear_map(apply: Callable, pullback: Callable, residuals, moving, *, out_av
         out_aval = jax.tree.unflatten(jax.tree.structure(shapes), traced.out_avals)
     in_avals = jax.tree.map(jax.typeof, (residuals, moving))
     primitive = _linear_primitive()(apply, pullback, in_avals, out_aval, zero_cotangents, traced_tangent,
-                                    summed_first)
+                                    summed_first, residual_tangent)
     return primitive(residuals, moving)
+
+
+def bilinear_map(apply: Callable, pull_first: Callable, pull_second: Callable, first, second):
+    """`apply(first, second)`, linear in each operand apart (a product, an exact pair sum's pullback through
+    a matrix's), whose transposes are `pull_first(second, cotangent)` and `pull_second(first, cotangent)`:
+    one linear map in `first` (`linear_map`) whose tangent in `second` is the map in `second` again
+    (`residual_tangent`), and its in `first` this one, so every order is `apply` of two operands, each a
+    point's or a direction's, never JAX's derivative of `apply`'s arithmetic (an exact sum's integer
+    limbs), its transposes the stated ones."""
+    import jax
+    import jax.numpy as jnp
+
+    def held(moved, operand):
+        # A leaf no direction reaches (None) a zero of its operand's leaf, so `apply` reads arrays alone.
+        return jax.tree.map(lambda leaf, given: jnp.zeros_like(leaf) if given is None else given, operand,
+                            moved, is_leaf=lambda leaf: leaf is None)
+
+    def in_first(second, first):
+        def crossed(second, moved, first, _):
+            return in_second(first, held(moved, second))
+
+        return linear_map(lambda second, first: apply(first, second), pull_first, second, first,
+                          residual_tangent=crossed)
+
+    def in_second(first, second):
+        def crossed(first, moved, second, _):
+            return in_first(second, held(moved, first))
+
+        return linear_map(apply, pull_second, first, second, residual_tangent=crossed)
+
+    return in_first(second, first)
+
+
+def _zero(leaf) -> bool:
+    """Whether a tangent leaf is a symbolic zero (`hijax.Zero`)."""
+    from jax.experimental import hijax
+
+    return isinstance(leaf, hijax.Zero)
+
+
+def _all_zero(tangents) -> bool:
+    """Whether every leaf of `tangents` is a symbolic zero."""
+    import jax
+
+    return all(_zero(leaf) for leaf in jax.tree.leaves(tangents, is_leaf=_zero))
+
+
+def _instantiated(tangents):
+    """`tangents` with each symbolic zero an array of its tangent type: float0's for an integer leaf."""
+    import jax
+    from jax.experimental import hijax
+
+    return jax.tree.map(hijax.instantiate_zeros, tangents, is_leaf=_zero)
+
+
+def _nothing(out_aval):
+    """A tangent of `out_aval`'s type no direction reaches: its symbolic zeros."""
+    import jax
+    from jax.experimental import hijax
+
+    return jax.tree.map(lambda aval: hijax.Zero(aval.to_tangent_aval()), out_aval)
+
+
+def _held_jvp(apply, structure, primals, tangents, out_aval):
+    """`apply(*primals)`'s tangent in the leaves `tangents` reaches (by `structure`), the others held as
+    constants (`programs.holes`: a zero beside an infinite one was 0 inf, NaN, row 8757), an output none
+    reaches its symbolic zero (`programs.reached_tangent`)."""
+    import jax
+
+    from dew.nn import programs
+
+    directions = structure.flatten_up_to(tangents)
+    live = [direction is not None and not _zero(direction) for direction in directions]
+    moving, fill = programs.holes(primals, live)
+    if not moving:
+        return _nothing(out_aval)
+    return programs.reached_tangent(
+        lambda primals, directions: jax.jvp(lambda *moved: apply(*fill(moved)), primals, directions)[1],
+        moving, itertools.compress(directions, live), _nothing(out_aval))
+
+
+def _lanes_tangent(stated: Callable, residual_axes, moving_axes, mapped: dict) -> Callable:
+    """A batched linear map's tangent in its residuals (`linear_map`'s `residual_tangent`): each lane's,
+    a residual tangent none reaches (None) unmapped beside its lanes', the output batched at its front."""
+    import jax
+
+    def batched(residuals, tangents, moving, output):
+        axes = jax.tree.map(lambda axis, tangent: None if tangent is None else axis, residual_axes, tangents,
+                            is_leaf=lambda leaf: leaf is None)
+        return jax.vmap(stated, in_axes=(residual_axes, axes, moving_axes, 0), **mapped)(
+            residuals, tangents, moving, output)
+
+    return batched
 
 
 @functools.cache
@@ -1060,35 +966,7 @@ def _linear_primitive() -> type:
     from jax._src.core import unmapped_aval
     from jax.experimental import hijax
 
-    from dew.nn import programs
     from dew.nn.kernels import lanes
-
-    def zero(leaf) -> bool:
-        return isinstance(leaf, hijax.Zero)
-
-    def all_zero(tangents) -> bool:
-        return all(zero(leaf) for leaf in jax.tree.leaves(tangents, is_leaf=zero))
-
-    def instantiated(tangents):
-        """`tangents` with each symbolic zero an array of its tangent type: float0's for an integer leaf."""
-        return jax.tree.map(hijax.instantiate_zeros, tangents, is_leaf=zero)
-
-    def nothing(out_aval):
-        """A tangent of `out_aval`'s type no direction reaches: its symbolic zeros."""
-        return jax.tree.map(lambda aval: hijax.Zero(aval.to_tangent_aval()), out_aval)
-
-    def held_jvp(apply, structure, primals, tangents, out_aval):
-        """`apply(*primals)`'s tangent in the leaves `tangents` reaches (by `structure`), the others held as
-        constants (`programs.holes`: a zero beside an infinite one was 0 inf, NaN, row 8757), an output none
-        reaches its symbolic zero (`programs.reached_tangent`)."""
-        directions = structure.flatten_up_to(tangents)
-        live = [direction is not None and not zero(direction) for direction in directions]
-        moving, fill = programs.holes(primals, live)
-        if not moving:
-            return nothing(out_aval)
-        return programs.reached_tangent(
-            lambda primals, directions: jax.jvp(lambda *moved: apply(*fill(moved)), primals, directions)[1],
-            moving, itertools.compress(directions, live), nothing(out_aval))
 
     class Linear(hijax.HiPrim):
         apply: Callable
@@ -1096,14 +974,16 @@ def _linear_primitive() -> type:
         zero_cotangents: bool
         traced_tangent: bool
         summed_first: bool
-        """`linear_map`'s two functions and its flags (`zero_cotangents`, `traced_tangent`, `summed_first`),
-        `params` that `HiPrim` makes attributes."""
+        residual_tangent: Callable | None
+        """`linear_map`'s two functions, its flags (`zero_cotangents`, `traced_tangent`, `summed_first`) and
+        its tangent in its residuals (`residual_tangent`), `params` that `HiPrim` makes attributes."""
 
         def __init__(self, apply, pullback, in_avals, out_aval, zero_cotangents=False, traced_tangent=False,
-                     summed_first=False):
+                     summed_first=False, residual_tangent=None):
             self.in_avals, self.out_aval = in_avals, out_aval
             self.params = {"apply": apply, "pullback": pullback, "zero_cotangents": zero_cotangents,
-                           "traced_tangent": traced_tangent, "summed_first": summed_first}
+                           "traced_tangent": traced_tangent, "summed_first": summed_first,
+                           "residual_tangent": residual_tangent}
             super().__init__()
 
         def expand(self, *args):
@@ -1114,10 +994,10 @@ def _linear_primitive() -> type:
             from dew.nn.sharding import summed_to
 
             residuals, moving = maybe_accums
-            if all_zero(out_ct):
+            if _all_zero(out_ct):
                 return
-            held = (jax.tree.map(lambda leaf: None if zero(leaf) else leaf, out_ct, is_leaf=zero)
-                    if self.zero_cotangents else instantiated(out_ct))
+            held = (jax.tree.map(lambda leaf: None if _zero(leaf) else leaf, out_ct, is_leaf=_zero)
+                    if self.zero_cotangents else _instantiated(out_ct))
             pulled = self.pullback(residuals, held)
             accums = jax.tree.leaves(moving, is_leaf=lambda leaf: isinstance(leaf, hijax.GradAccum))
             # Each cotangent summed to its accumulator's type, which JAX's own check reads, once, here: a
@@ -1131,20 +1011,23 @@ def _linear_primitive() -> type:
             residuals, moving = primals
             d_residuals, d_moving = tangents
             if self.traced_tangent:
-                return self(residuals, moving), held_jvp(self.apply, self.in_tree, primals, tangents,
+                return self(residuals, moving), _held_jvp(self.apply, self.in_tree, primals, tangents,
                                                          self.out_aval)
-            terms = []
-            if not all_zero(d_moving):
-                terms.append(self(residuals, instantiated(d_moving)))
-            if not all_zero(d_residuals):
+            output, terms = self(residuals, moving), []
+            if not _all_zero(d_moving):
+                terms.append(self(residuals, _instantiated(d_moving)))
+            if self.residual_tangent is not None and not _all_zero(d_residuals):
+                given = jax.tree.map(lambda leaf: None if _zero(leaf) else leaf, d_residuals, is_leaf=_zero)
+                terms.append(self.residual_tangent(residuals, given, moving, output))
+            elif not _all_zero(d_residuals):
                 # The residuals' own, the moving leaves held still (base review 0c6ef9c11 F2).
                 held = (d_residuals, jax.tree.map(lambda _: None, moving))
-                terms.append(held_jvp(self.apply, self.in_tree, primals, held, self.out_aval))
+                terms.append(_held_jvp(self.apply, self.in_tree, primals, held, self.out_aval))
             if not terms:
-                return self(residuals, moving), nothing(self.out_aval)
+                return output, _nothing(self.out_aval)
             # A lone part kept, its sign (`0 + -0.0` is +0); a symbolic zero dropped beside any other part.
-            return self(residuals, moving), jax.tree.map(lambda *parts: functools.reduce(
-                jnp.add, [part for part in parts if not zero(part)] or parts[:1]), *terms, is_leaf=zero)
+            return output, jax.tree.map(lambda *parts: functools.reduce(
+                jnp.add, [part for part in parts if not _zero(part)] or parts[:1]), *terms, is_leaf=_zero)
 
         lin, linearized = hijax.linearize_from_jvp
         vjp_fwd, vjp_bwd_retval = hijax.vjp_from_jvp
@@ -1158,6 +1041,7 @@ def _linear_primitive() -> type:
             def applied(residuals, moving):
                 return jax.vmap(self.apply, in_axes=(residual_axes, moving_axes), **mapped)(residuals, moving)
 
+
             # The moving operands' types as the batch holds them, every lane together: a batch split over a
             # mesh axis (`spmd_axis_name`) types each lane without the axis (`in_avals`'), which its lanes
             # together vary over.
@@ -1168,7 +1052,9 @@ def _linear_primitive() -> type:
             size, mesh_axis = axis_data.size, axis_data.explicit_mesh_axis
             batched = jax.tree.map(lambda aval: unmapped_aval(size, 0, aval, mesh_axis), self.out_aval)
             return (linear_map(applied, pulled, *args, out_aval=batched, zero_cotangents=self.zero_cotangents,
-                               traced_tangent=self.traced_tangent, summed_first=self.summed_first),
+                               traced_tangent=self.traced_tangent, summed_first=self.summed_first,
+                               residual_tangent=None if self.residual_tangent is None else _lanes_tangent(
+                                   self.residual_tangent, residual_axes, moving_axes, mapped)),
                     jax.tree.map(lambda _: 0, self.out_aval))
 
     return Linear

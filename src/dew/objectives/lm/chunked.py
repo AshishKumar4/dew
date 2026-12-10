@@ -59,8 +59,7 @@ from dew.nn.categorical import (
     target_loss,
 )
 from dew.nn.derivative_kinds import Protected
-from dew.nn.derivatives import Realization, Statement, bind, contracted, with_gradients_formed
-from dew.nn.kernels.generation import linear_tangent
+from dew.nn.derivatives import Realization, Statement, bind, contracted, linear_tangent, with_gradients_formed
 from dew.nn.precision import (
     added_to,
     at_least_fp32,
