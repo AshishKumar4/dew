@@ -21,7 +21,7 @@ from tuned import each_config
 from dew.nn import programs
 from dew.nn.kernels import fused_gemm, gemm, generation, grouped_launch, grouped_matmul, tuning
 from dew.nn.kernels.templates import cost, mosaic_sm90, product, resources, tail
-from dew.nn.kernels.templates.gemm import mosaic_tgmm, pricing, tiling
+from dew.nn.kernels.templates.gemm import allocations, mosaic_tgmm, pricing, tiling
 from dew.nn.kernels.templates.hooks import Hook, Side
 
 pytestmark = pytest.mark.kernel
@@ -905,7 +905,8 @@ def test_a_hoppers_input_gradient_into_2560_columns_takes_two_64_by_160_accumula
     columns), its matrix lying depth-major, derives 256 x 160 by its walk (row 15790): each consumer two
     64 x 160 accumulators, a width its blocks stage whole though it is no whole swizzle
     (`derivation._derived_columns`'s `staged`), its walk pricing less than 128 x 256's; the forward of the
-    same shape, its matrix's blocks swizzled along their width, derives whole swizzles."""
+    same shape, its matrix's blocks swizzled along their width, derives whole swizzles or a width its blocks
+    stage in column parts (`allocations.column_parts`: 160 as 128 and 32, each its own stream)."""
     target = generation.gpu_target("NVIDIA GH200 480GB")
     spec = functools.partial(jax.ShapeDtypeStruct, dtype=jnp.bfloat16)
     launch, groups = grouped_matmul.MosaicGmm(), jax.ShapeDtypeStruct((1,), jnp.int32)
@@ -916,7 +917,8 @@ def test_a_hoppers_input_gradient_into_2560_columns_takes_two_64_by_160_accumula
                               out_dtype="bfloat16", trans_rhs=False, dense=True)
         derived, forwards = launch.derived(gradient, target), launch.derived(forward, target)
     assert (derived.block_m, derived.block_n) == (256, 160), derived
-    assert forwards.block_n % 64 == 0, forwards
+    assert forwards.block_n % 64 == 0 or allocations.column_parts(
+        pricing.family_of(forwards, jnp.bfloat16), forwards.block_n, jnp.bfloat16) is not None, forwards
 
 
 @pytest.mark.parametrize(("compute", "precision", "outputs", "promoted", "refused"), [
