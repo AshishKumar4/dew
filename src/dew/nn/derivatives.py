@@ -1362,12 +1362,12 @@ class Tiling(Protocol):
 class LogicalShape:
     """Operands that share one logical `shape`, each tile any shape (`programs.on_tile`: a parameter
     stating the logical shape the tile's): a row kernel's epilogue on a tile of a row's columns. Traced at
-    fp32 operands of that shape, once a function and operand count."""
+    operands of that shape in the tiles' dtypes, once a function and dtypes."""
 
     shape: tuple[int, ...]
 
     def evaluate(self, function: Callable, *tiles):
-        program, shapes = _traced_at(function, self.shape, len(tiles))
+        program, shapes = _traced_at(function, self.shape, tuple(jnp.dtype(tile.dtype) for tile in tiles))
         made = programs.on_tile(program, program.consts, self.shape, tiles[0].shape, *tiles)
         return jax.tree.unflatten(jax.tree.structure(shapes), made)
 
@@ -1376,10 +1376,10 @@ class LogicalShape:
 
 
 @functools.lru_cache(maxsize=256)
-def _traced_at(function: Callable, shape: tuple[int, ...], count: int):
-    """`function`'s program and output types at `count` fp32 operands of `shape` (`LogicalShape`'s)."""
-    aval = jax.ShapeDtypeStruct(shape, jnp.float32)
-    return jax.make_jaxpr(function, return_shape=True)(*(aval,) * count)
+def _traced_at(function: Callable, shape: tuple[int, ...], dtypes: tuple[np.dtype, ...]):
+    """`function`'s program and output types at operands of `shape` (`LogicalShape`'s) in `dtypes`."""
+    operands = (jax.ShapeDtypeStruct(shape, dtype) for dtype in dtypes)
+    return jax.make_jaxpr(function, return_shape=True)(*operands)
 
 
 @functools.lru_cache(maxsize=256)
