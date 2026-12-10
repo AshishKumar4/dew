@@ -843,7 +843,8 @@ class Trials:
                     count.read(current.accumulation)
                 for part in parts:
                     current, *stepped = planned.executable(current, held, self.batch, part)
-                    if planned.commit is not None and count is not None and count.filled():
+                    covered = planned.split if planned.candidate.scanned else 1
+                    if planned.commit is not None and count is not None and count.filled_by(covered):
                         loss, _, finite, *_ = stepped
                         current, *_ = planned.commit.executable(current, held, loss, finite)
                 if count is not None:

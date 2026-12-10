@@ -244,10 +244,10 @@ def _windowed(skip: bool, seed, *, split: int, steps: int, accumulation: int = 1
     assert isinstance(state, TrainState)
     step = train.compile(state, batches[0])
     conditionals = [i.op for i in hlo_instructions(train.executable.as_text()).values()].count("conditional")
-    scans, planned = not skip and split > 1 and accumulation == 1, train._compiled.planned
-    # A scanned step's one conditional is its commit's, at its end; a step pooling apart holds none.
-    assert conditionals > 0 if skip else conditionals == int(scans), (skip, scans, conditionals)
-    assert planned.candidate.scanned is scans and (planned.commit is None) is (skip or scans)
+    scans, planned = not skip and split > 1, train._compiled.planned
+    closes = scans and accumulation == 1  # a window its own commits at the scan's end: its one conditional
+    assert conditionals > 0 if skip else conditionals == int(closes), (skip, scans, conditionals)
+    assert planned.candidate.scanned is scans and (planned.commit is None) is (skip or closes)
     losses, updates, tokens = [], [], []
     for index, batch in enumerate(batches):
         if index == 1:

@@ -478,7 +478,7 @@ def _committed[LossT, EffectsT](stepping: Stepping[LossT, EffectsT], candidate: 
     `commits_apart`), lowered as the step lowers, over its state and the step's last microbatch's loss and
     finiteness, for the same platforms; none where the step commits in its own program."""
     if (not commits_apart(stepping, candidate.shapes, candidate.shardings, placement, split)
-            or candidate.scanned):
+            or (candidate.scanned and stepping.settings.accumulation == 1)):
         return None
     committing = commit_program(stepping, candidate.shapes, candidate.copies, candidate.shardings,
                                 replicated, split)
@@ -649,12 +649,13 @@ def commits_apart[LossT, EffectsT](stepping: Stepping[LossT, EffectsT], shapes,
 def scans_window[LossT, EffectsT](stepping: Stepping[LossT, EffectsT], shapes,
                                   shardings: Placement[TrainState], placement, split: int,
                                   sampled: bool = False) -> bool:
-    """Whether a step reading its batch in `split` microbatches scans them in its one program and commits
-    their window at its end, the host calling it once a step (row 15740: each microbatch's call paused the
-    device between calls, and a commit chosen by a conditional synced its predicate to the host): a window
-    its step's alone (no `accumulation` of several steps), committed apart where it is read a microbatch a
-    call (`commits_apart`), and no pass count sampled a microbatch, whose work each counts apart."""
-    return (split > 1 and stepping.settings.accumulation == 1 and LOOP_PASSES not in placement
+    """Whether a step reading its batch in `split` microbatches scans them in its one program, the host
+    calling it once a step (row 15740: each microbatch's call paused the device between calls, and a commit
+    chosen by a conditional synced its predicate to the host): a window committed apart where it is read a
+    microbatch a call (`commits_apart`), and no pass count sampled a microbatch, whose work each counts
+    apart. A window its step's alone (no `accumulation` of several steps) commits at the program's end; one
+    of several steps commits apart once a step's call fills it (`WindowCount.filled_by`)."""
+    return (split > 1 and LOOP_PASSES not in placement
             and commits_apart(stepping, shapes, shardings, placement, split, sampled))
 
 
@@ -677,19 +678,20 @@ def step_program[LossT, EffectsT](stepping: Stepping[LossT, EffectsT], shapes, c
     body = body if settings.diloco is None else settings.diloco.step(body, settings.device_mesh, split)
     moving, frozen = apart(shardings)
     scanned = scans_window(stepping, shapes, shardings, placement, split, sampled)
+    # A window its step's alone commits at the scan's end; one of several steps apart (`_committed`).
     commit = (stepping.commit_body(shapes, copies, split, resting, shardings.variables["params"])
-              if scanned and stepping.commit_body is not None else None)
+              if scanned and settings.accumulation == 1 and stepping.commit_body is not None else None)
 
     def step(current, held, batch, part):
         with (newton_schulz.released(settings.ns_group), keeping_gathered(settings.gathered),
               planned_gathering(settings.loop_gathered)):
-            return stepped(current, held, batch, part) if commit is None else window(current, held, batch)
+            return window(current, held, batch) if scanned else stepped(current, held, batch, part)
 
     def window(current, held, batch):
         # Every microbatch of the step in one loop (its body traced and compiled once), each pooling the
-        # window as a call of its own did, the window committed after the last, as the host committed it
-        # apart, and the step's outputs its microbatches' whole (`whole_step`): one call, no conditional.
-        assert commit is not None
+        # window as a call of its own did, a window its step's alone committed after the last, as the host
+        # committed it apart, and the step's outputs its microbatches' whole (`whole_step`): one call, no
+        # conditional.
         # The state carried strongly typed, as a scan's carry holds its types across its iterations.
         held_types = jax.tree.map(lambda leaf: jax.lax.convert_element_type(leaf, leaf.dtype), current)
 
@@ -700,13 +702,16 @@ def step_program[LossT, EffectsT](stepping: Stepping[LossT, EffectsT], shapes, c
 
         carried, outputs = jax.lax.scan(microbatch_step, held_types, jnp.arange(split, dtype=jnp.int32))
         parts = [jax.tree.map(lambda leaf, at=at: leaf[at], outputs) for at in range(split)]
+        objective = settings.objective
+        if commit is None:
+            return (carried, *whole_step(parts, reduce=objective.reduce_loss,
+                                         shown=frozenset(objective.shown)))
         loss, metrics, finite, accepted, last = parts[-1]
         state = together(carried, held)
         early = [field for field in settings.layout.host if field not in late]
         advanced, loss, finite, committed = commit(stepping.fetched(state, shardings, early), loss, finite)
         parts[-1] = (loss, metrics, finite, accepted, dataclasses.replace(
             committed, own=last.own, unfinite_layer=last.unfinite_layer))
-        objective = settings.objective
         return (apart(advanced)[0], *whole_step(parts, reduce=objective.reduce_loss,
                                                 shown=frozenset(objective.shown)))
 

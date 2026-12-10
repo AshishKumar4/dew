@@ -168,6 +168,16 @@ class WindowCount:
         self.count = 0
         return True
 
+    def filled_by(self, microbatches: int) -> bool:
+        """Count `microbatches` pooled by one call (a step scanning them, `Candidate.scanned`): whether its
+        last filled the window. Refused where an earlier one did, a window resumed at a split that does not
+        divide it, which no call commits inside."""
+        filled = [self.filled() for _ in range(microbatches)]
+        if any(filled[:-1]):
+            raise ValueError("a window resumed with a part of a step's microbatches pooled fills inside a "
+                             "call that scans them: resume at the split the window was written at")
+        return filled[-1]
+
     def returned(self, window: Accumulation | None) -> None:
         """Note `window` as the one returned, whose count this one is."""
         self.fence = None if window is None else window.fill

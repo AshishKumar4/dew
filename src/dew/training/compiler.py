@@ -1395,7 +1395,8 @@ class StepCompiler[L, E]:
                     # microbatch of a step that is (a window resumed at another split): that microbatch's
                     # loss and finiteness the step's after its commit, its telemetry the commit's beside its
                     # own statistics (`Committed.own`).
-                    if commit is None or count is None or not count.filled() or inspecting:
+                    covered = 1 if inspecting or not candidate.scanned else split
+                    if commit is None or count is None or not count.filled_by(covered) or inspecting:
                         continue
                     loss, metrics, finite, accepted, last = outputs[-1]
                     moving, loss, finite, committed = communicators.called(
