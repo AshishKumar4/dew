@@ -253,27 +253,38 @@ def translate_unet_weights(tensors: Mapping[str, Stored], model: UNet2DCondition
     owners: dict[tuple[str, ...], str] = {}
     for name, tensor in tensors.items():
         stored = held_stored(tensor)
-        path = _unet_path(name, stored.ndim)
+        path, transpose, heads = _unet_leaf(name, stored.shape, model)
         source_alias(tensors, owners, path, name)
         dtype = checkpoint_dtype(stored.dtype, param_dtype)
-        kernel = path[-1] == "kernel"
-        attention = "Attention1" in path or "Attention2" in path
+        kernel = transpose is not None
         if lazy and not (kernel and stored.ndim == 4) and valued(stored):
             value = SourceLeaf((stored,), dtype, transposed=kernel)
         else:
             value = stored.astype(dtype, copy=False)
             if kernel:
                 value = value.transpose(2, 3, 1, 0) if value.ndim == 4 else value.T
-        if kernel and attention:
-            stage = _unet_stage(model, path)
-            shape = ((value.shape[0], stage.heads, stage.features // stage.heads)
-                     if path[-2] in ("to_q", "to_k", "to_v")
-                     else (stage.heads, stage.features // stage.heads, stage.features))
-            value = value.reshape(shape)
+        if heads is not None:
+            value = value.reshape(heads)
         if owners[path] == name:
             insert(parameters, path, value, name)
     shapes = {name: held_stored(tensor).shape for name, tensor in tensors.items()}
     return parameters, unet_layouts(shapes, model)
+
+
+def _unet_leaf(name: str, shape: tuple[int, ...], model: UNet2DCondition
+               ) -> tuple[tuple[str, ...], tuple[int, ...] | None, tuple[int, ...] | None]:
+    """A UNet tensor's leaf (`_unet_path`), the transpose writing it back as stored (None where it is
+    stored as it is), and the per-head shape an attention kernel's `[in, out]` splits into (else None)."""
+    path = _unet_path(name, len(shape))
+    if path[-1] != "kernel":
+        return path, None, None
+    if "Attention1" not in path and "Attention2" not in path:
+        return path, (3, 2, 0, 1) if len(shape) == 4 else (1, 0), None
+    stage = _unet_stage(model, path)
+    width = stage.features // stage.heads
+    if path[-2] in ("to_q", "to_k", "to_v"):
+        return path, (1, 2, 0), (shape[1], stage.heads, width)
+    return path, (2, 0, 1), (stage.heads, width, stage.features)
 
 
 def _unet_stage(model: UNet2DCondition, path: tuple[str, ...]) -> UNetStage:
@@ -294,12 +305,7 @@ def unet_layouts(shapes: Mapping[str, tuple[int, ...]], model: UNet2DCondition) 
 
     layouts = []
     for name, shape in shapes.items():
-        path = _unet_path(name, len(shape))
-        transpose = None
-        if path[-1] == "kernel":
-            transpose = (3, 2, 0, 1) if len(shape) == 4 else (1, 0)
-            if "Attention1" in path or "Attention2" in path:
-                transpose = (1, 2, 0) if path[-2] in ("to_q", "to_k", "to_v") else (2, 0, 1)
+        path, transpose, _ = _unet_leaf(name, tuple(shape), model)
         layouts.append(WeightLayout("unet/" + name, (("params", *path),), tuple(shape), transpose))
     return tuple(layouts)
 
@@ -725,7 +731,7 @@ def translate_sd3_weights(tensors: Mapping[str, Stored], *, param_dtype: str = "
     optimizer and an EMA see only `params`, and export writes the stored
     array back unchanged.
     """
-    parameters, _ = weights.record_layouts(
+    parameters, layouts = weights.record_layouts(
         "transformer", tensors, _sd3_path, ("params",), param_dtype=param_dtype, lazy=lazy)
     position = tensors.get("pos_embed.pos_embed")
     if position is None:
@@ -738,9 +744,10 @@ def translate_sd3_weights(tensors: Mapping[str, Stored], *, param_dtype: str = "
         if valued(held_pos)
         else held_pos.astype(np.float32)
     )
-    return parameters, {"pos_embed": pos_buf}, sd3_layouts(
-        {name: held_stored(tensor).shape for name, tensor in tensors.items()}
-    )
+    # The parameters' layouts as bound, the position buffer's beside them.
+    buffer = sd3_layouts({"pos_embed.pos_embed": held_pos.shape})
+    return parameters, {"pos_embed": pos_buf}, (*layouts, *buffer)
+
 
 def sd3_layouts(shapes: Mapping[str, tuple[int, ...]]) -> tuple[WeightLayout, ...]:
     """The layouts `translate_sd3_weights` returns, from the stored tensors' shapes
