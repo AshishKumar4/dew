@@ -10,13 +10,11 @@ compiles on CPU in seconds.
 """
 
 import json
-from pathlib import Path
 
 import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
-from flax import linen as nn
 from tool_support import FIXTURES, REPO_ROOT, linted, load
 
 CLAIMS = json.loads((FIXTURES / "provenance.json").read_text())["references"]
@@ -935,8 +933,8 @@ def test_an_image_pipeline_receipt_names_its_dataset_and_none_of_its_hosts_direc
 
 
 def test_the_host_offload_receipt_names_none_of_its_hosts_directories(tmp_path):
-    """The host-offload benchmark records its config through tools/receipt_paths: an output outside the checkout
-    by name, never whole (row 4210: its receipt recorded resolved paths)."""
+    """The host-offload benchmark records its config through tools/receipt_paths: an output outside the
+    checkout by name, never whole (row 4210: its receipt recorded resolved paths)."""
     offload = load("benchmark_host_offload")
     written = tmp_path / "offload.json"
     offload.main(offload.OffloadConfig(depths=[], out=str(written)))

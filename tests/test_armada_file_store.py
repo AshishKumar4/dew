@@ -5,7 +5,6 @@ import errno
 import json
 import multiprocessing
 import os
-import time
 from pathlib import Path
 
 import pytest
