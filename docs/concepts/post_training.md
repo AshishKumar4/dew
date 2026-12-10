@@ -308,7 +308,7 @@ Generation prefills the padded batch once and packs the real tokens into each ro
 
 `old_log_probs` holds the raw policy likelihoods from the cached forward pass at sampling time, and `behavior_log_probs` the likelihoods after temperature and top-k. For greedy sampling, the chosen action has a behavior log-probability of zero. GRPO's PPO ratio compares the current raw policy with the old raw policy. A correction from behavior policy to proximal policy is a separate algorithm choice, applied only on request.
 
-`GRPOObjective(..., behavior_importance=2.0)` applies detached, token-level truncated importance weights from the recorded raw old policy to the recorded behavior policy; the default `None` keeps the uncorrected loss. On supported actions the weight is `min(exp(clip(old_raw - behavior, -20, 20)), cap)`. It multiplies the policy-surrogate terms before the usual reduction over token count. PPO clipping still compares the current policy with the raw old policy, and the KL term does not change. Missing or misaligned behavior likelihoods are refused. This follows verl's token TIS implementation at revision `d040717b21af2e23e8e789a3e354cff2394ae2de`, and `tools/parity_behavior.py` checks it against the installed reference. Truncation, token-level weighting and filtered action support mean this is not an unbiased estimator of the raw policy over full trajectories.
+`GRPOObjective(..., behavior_importance=2.0)` applies detached, token-level truncated importance weights from the recorded raw old policy to the recorded behavior policy; the default `None` keeps the uncorrected loss. On supported actions the weight is `min(exp(clip(old_raw - behavior, -20, 20)), cap)`. It multiplies the policy-surrogate terms before the usual reduction over token count. PPO clipping still compares the current policy with the raw old policy, and the KL term does not change. Missing or misaligned behavior likelihoods are refused. This follows verl's token TIS implementation at revision `d040717b21af2e23e8e789a3e354cff2394ae2de`, and [`tools/parity_behavior.py`](https://github.com/AshishKumar4/dew/blob/0bbb9fdd54430500517321ff787cb5cba6ae8423/tools/parity_behavior.py) checks it against the installed reference. Truncation, token-level weighting and filtered action support mean this is not an unbiased estimator of the raw policy over full trajectories.
 
 ## Tool episodes
 
@@ -352,7 +352,7 @@ A native row keeps its own `min_global_steps` and `max_global_steps`, and Dew wr
 
 Live, imported and journal-restored draws all go through the same validation (`Draw`): a nonempty context, nonnegative integer token ids (booleans excluded), aligned finite likelihoods, and a termination flag that agrees with the configured EOS. Tokens after EOS are refused. Checking the upper bound against the vocabulary is left to the caller, which knows the model.
 
-`tools/verl_interop_reference.py` records data from verl revision `12ebe0cb4d300c58449fb6c675379e8700015c51`; no current test imports and re-exports its parquet and `AgentLoopOutput` fixtures. `tests/test_chain_boundaries.py::test_prompt_encoding_passes_unread_catalog_fields_through` instead verifies synthetic ground truth, ability and retained unread catalog fields. This is not evidence for verl tensor packing or distributed execution.
+[`tools/verl_interop_reference.py`](https://github.com/AshishKumar4/dew/blob/0bbb9fdd54430500517321ff787cb5cba6ae8423/tools/verl_interop_reference.py) records data from verl revision `12ebe0cb4d300c58449fb6c675379e8700015c51`; no current test imports and re-exports its parquet and `AgentLoopOutput` fixtures. `tests/test_chain_boundaries.py::test_prompt_encoding_passes_unread_catalog_fields_through` instead verifies synthetic ground truth, ability and retained unread catalog fields. This is not evidence for verl tensor packing or distributed execution.
 
 ### Episode journal
 
@@ -635,7 +635,7 @@ Trained 2 steps in 0:00:02: first step after 1.61 s, then 23.8 step/s
 PPO updates: 2
 ```
 
-`tools/parity_ppo.py` records verl GAE, clipped policy/value losses and gradients at `d040717b21af2e23e8e789a3e354cff2394ae2de`. The tests comparing those tensors, the full objective and parameter gradients, and critic progress across two updates were cut; the recorder is not a current parity test.
+[`tools/parity_ppo.py`](https://github.com/AshishKumar4/dew/blob/0bbb9fdd54430500517321ff787cb5cba6ae8423/tools/parity_ppo.py) records verl GAE, clipped policy/value losses and gradients at `d040717b21af2e23e8e789a3e354cff2394ae2de`. The tests comparing those tensors, the full objective and parameter gradients, and critic progress across two updates were cut; the recorder is not a current parity test.
 
 ## Flow-GRPO
 

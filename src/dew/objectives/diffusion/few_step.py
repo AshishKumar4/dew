@@ -11,8 +11,7 @@ Shortcut models (Frans et al. 2025, "One Step Diffusion via Shortcut
 Models") train a velocity conditioned on its step size d. They train flow
 matching at the smallest step, and on a fraction of the batch they train
 self-consistency: one step of 2d equals two steps of d. The official code is
-kvfrans/shortcut-models' `get_targets`, in JAX, which
-`tools/shortcut_reference.py` runs.
+kvfrans/shortcut-models' `get_targets`, in JAX.
 """
 
 from __future__ import annotations

@@ -230,7 +230,7 @@ Each record's key comes from Grain's data seed and position. Changing reader thr
 
 ### Which augmentation helps, measured
 
-On fixed data each of `augment=True`'s three steps adds to a classifier's accuracy. [tools/benchmark_augmentation.py](https://github.com/AshishKumar4/dew/blob/main/tools/benchmark_augmentation.py) trains a small residual network (2.8M parameters) on Oxford Flowers 102's 1,020 training images at 64 pixels for 3,000 steps at batch 64, once per policy and seed, and scores it on the 6,149 test images, resized and never augmented. A seed draws the weights and the data's order and augmentation alike, the same for every policy, so policies are compared seed by seed. Measured on 2026-10-29 on one H100 (jax 0.12.0.1.post35), three seeds each, as the mean ± the sample standard deviation over the seeds (not a confidence interval):
+On fixed data each of `augment=True`'s three steps adds to a classifier's accuracy. [tools/benchmark_augmentation.py](https://github.com/AshishKumar4/dew/blob/0bbb9fdd54430500517321ff787cb5cba6ae8423/tools/benchmark_augmentation.py) trains a small residual network (2.8M parameters) on Oxford Flowers 102's 1,020 training images at 64 pixels for 3,000 steps at batch 64, once per policy and seed, and scores it on the 6,149 test images, resized and never augmented. A seed draws the weights and the data's order and augmentation alike, the same for every policy, so policies are compared seed by seed. Measured on 2026-10-29 on one H100 (jax 0.12.0.1.post35), three seeds each, as the mean ± the sample standard deviation over the seeds (not a confidence interval):
 
 | Policy (`images.DeviceAugment`) | Test top-1, mean ± SD (n = 3) |
 |---|---|
@@ -299,7 +299,7 @@ python tools/benchmark_image_pipeline.py \
     --out image-pipeline.json
 ```
 
-The [raw measurements](https://github.com/AshishKumar4/dew/blob/main/tools/measurements/data-rtx4080.json)
+The [raw measurements](https://github.com/AshishKumar4/dew/blob/0bbb9fdd54430500517321ff787cb5cba6ae8423/tools/measurements/data-rtx4080.json)
 include each timing interval, the image-byte SHA-256 and the example outputs.
 
 ## Position and multiple processes

@@ -95,9 +95,8 @@ def calls(scheduler, case: Case, x: torch.Tensor, model: Model = unguided, *, re
     (a variance-exploding oracle's E[eps | x], the class's input scaled as its pipeline scales it all the
     same), PNDM's time an integer as its pipeline hands it, each step given `drawing` (a library's
     generator) and `case`'s step options. The one walk the oracles' check (`walked`), the source and the
-    fixtures' recorders (tools/diffusers_source_reference.py, tools/diffusers_reference.py), the flow walk
-    (`flow_walk`) and the native edges' recorder (tools/native_diffusion_edges_reference.py) take, guided or
-    not."""
+    fixtures' recorders (tools/diffusers_source_reference.py, tools/diffusers_reference.py) and the flow
+    walk (`flow_walk`) take, guided or not."""
     for index, time in enumerate(scheduler.timesteps):
         scaled = x if case.scheduler in UNSCALED else scheduler.scale_model_input(x, time)
         model_input = x if reads_latent else scaled

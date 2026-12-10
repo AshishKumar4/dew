@@ -526,72 +526,6 @@ def check_grids(directory, case=None):
     return not any("failed" in error for error in errors.values())
 
 
-HANDOFF_SEEDS = 8
-"""The SDXL handoff's declared seeds for check 1, sized by `seeds_for` paired with Dew's walk on armada."""
-
-
-def handoff(directory, source, task, key):
-    """SDXL's base walks the steps at or above the cutoff and stops
-    (final_denoise=False, decode=False); the refiner continues from those
-    latents (`initial=`) below it, as Diffusers' denoising_end and
-    denoising_start split them: the base's latents, the refiner's and their
-    decoded images on par with Diffusers' own base and refiner pipelines
-    doing so (tools/diffusers_handoff_reference.py's `handed`, live) over
-    drawn noise (check 1)."""
-    from reference_error import as_given, assert_as_exact
-
-    from tools.diffusers_handoff_reference import handed
-
-    root = Path(directory).parent
-    refiner = bundle(root / "refiner")
-    steps = 4
-
-    def start(task, rows):
-        encoder = task.inputs.conditions["conditioning"].encoder
-        params = task.variables["encoders"]["conditioning"]
-        def encoded(row: dict[str, str | bool]) -> dict[str, DenoisingCondition | jax.Array]:
-            condition = encoder.encode(params, encoder.tokenize([row]))
-            if not isinstance(condition, (DenoisingCondition, jax.Array)):
-                raise TypeError(f"the base's encoder encodes a {type(condition).__name__}, no condition")
-            return {"conditioning": condition}
-
-        given, null = encoded({"text": "cat"}), encoded({"text": "dog", "negative": True})
-        process, times = task.prepared_process(steps)
-        # Diffusers' discrete cutoff for denoising_end = denoising_start = 0.5.
-        cutoff = round(len(source.schedule.betas) * 0.5)
-        model_times = np.asarray(process.sampler_schedule.model_time(jnp.asarray(times[:-1])))
-        split = int(np.flatnonzero(model_times < cutoff)[0])
-        return given, null, process, (times[:split + 1] if rows == "prefix" else times[split:])
-
-    # The base declares Flax classes; the reference runs their PyTorch
-    # twin, whose UNet computes the exact GELU and normalizes attention
-    # inputs at 1e-6 (tests/test_lora.py `torch_unet`).
-    twin = replace(task.model, approximate_gelu=False, attention_norm_epsilon=1e-6)
-    base_task = replace(task, model=twin, final_denoise=False)
-    base_given, base_null, process, prefix = start(base_task, "prefix")
-    refiner_task = replace(refiner.text_to_image(), final_denoise=False)
-    given, null, _, tail = start(refiner_task, "tail")
-
-    def dew(noise):
-        initial = jnp.asarray(noise) * process.sampler_schedule.prior_scale()
-        prepared = base_task.prepare(conditions=base_given, unconditional=base_null, key=key, steps=steps,
-                                     initial=initial, times=prefix)
-        latents = base_task(prepared, steps=steps, guidance=3.0, key=key, decode=False).host().latents
-        prepared = refiner_task.prepare(conditions=given, unconditional=null, key=key, steps=steps,
-                                        initial=latents, times=tail)
-        final = refiner_task(prepared, steps=steps, guidance=3.0, key=key, decode=False).host().latents
-        if refiner.autoencoder is None:
-            raise ValueError("the refiner holds no autoencoder to decode its latents")
-        images = refiner.autoencoder.decode(refiner.variables["autoencoder"], jnp.asarray(final))
-        return {"prefix": np.asarray(latents), "final": np.asarray(final), "images": np.asarray(images)}
-
-    def draw(seed):
-        return (np.random.default_rng([0x4A0, seed]).standard_normal((1, 8, 8, 4)).astype(np.float32),)
-
-    assert_as_exact(as_given(dew), as_given(lambda noise: handed(root, noise, wide=False)), draw, "handoff",
-                    seeds=HANDOFF_SEEDS, truth_fn=as_given(lambda noise: handed(root, noise, wide=True)))
-
-
 def mask_levels(directory, source, task, key):
     """Every byte level fills one latent cell's block of a mask, through the
     public `prepare` and through the inpainting pipeline's own mask
@@ -652,8 +586,6 @@ def regress(directory, case):
             (Path(saved) / "model_index.json").write_text(json.dumps(index))
             np.testing.assert_array_equal(generated(bundle(saved).text_to_image(), ["cat"]), expected)
         assert not np.array_equal(generated(task, ["cat"]), expected)
-    elif case == "handoff":
-        handoff(directory, source, task, key)
     elif case == "mask-levels":
         mask_levels(directory, source, task, key)
     elif case == "mask-dropout":

@@ -74,8 +74,7 @@ RELEASES: Mapping[str, Mapping[str, str]] = {
     "verl-agentic": {
         "verl": "git+https://github.com/volcengine/verl@12ebe0cb4d300c58449fb6c675379e8700015c51"},
     # The serving engines Dew's serving bench runs in-process (tools/serving_vllm_engine.py,
-    # tools/serving_sglang_engine.py), each in its own interpreter, as the fleet builds them
-    # (tools/gateway_capture.py's PACKAGES).
+    # tools/serving_sglang_engine.py), each in its own interpreter.
     "vllm": {"vllm": "0.30.0"},
     "sglang": {"sglang": "0.5.20"},
     # ModelOpt's NVFP4 codec checkpoints' reader (tools/modelopt_worker.py, tools/venv_reference.py's sites).

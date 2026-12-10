@@ -5,8 +5,8 @@ pinned commits the sampler and network fixtures use and executed as
 published: `EDMLoss` (training/loss.py) through `EDMPrecond`
 (training/networks.py) of NVlabs/edm, and `EDM2Loss` (training/training_loop.py)
 through `Precond` (training/networks_edm2.py) of NVlabs/edm2, logvar head
-included. Their `torch_utils` imports are stubbed as in
-tools/edm2_reference.py; their code is not vendored here (EDM is CC BY-NC-SA
+included. Their `torch_utils` imports are stubbed;
+their code is not vendored here (EDM is CC BY-NC-SA
 4.0, as EDM2 is).
 
 Three things are fixed so the losses can be replayed: the network the

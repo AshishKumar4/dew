@@ -11,7 +11,7 @@ student's few-step samples along the difference between a fake score,
 trained on those samples, and the teacher's score. rCM (Zheng et al. 2025,
 "Large Scale Diffusion Distillation via Score-Regularized Continuous-Time
 Consistency") combines the two. The official code is NVlabs/rcm's
-`T2VDistillModel_rCM`, which `tools/rcm_reference.py` runs.
+`T2VDistillModel_rCM`.
 
 Every network here is a rectified-flow velocity model on Dew's `Flow`
 process. `trig_prediction` reads one on TrigFlow the way rCM's

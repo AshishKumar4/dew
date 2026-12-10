@@ -19,6 +19,8 @@ matmuls, and they set the floor. Chunking removes the traffic around them.
 The full-vocabulary path held an 8,192 by 50,304 float32 logits tensor, 1.57 GiB, and its softmax gradient at the same time; the chunked path holds
 four 0.39 GiB tiles and one gradient tile.
 
+Measurement tools that have since left the tree are linked at [`0bbb9fdd54`](https://github.com/AshishKumar4/dew/tree/0bbb9fdd54430500517321ff787cb5cba6ae8423/tools), the last commit that holds them; a command below that runs one runs from a checkout of that commit.
+
 ## Fixed point
 
 The step table and the head table were measured at commit `cf569ef` of
@@ -34,8 +36,8 @@ Correction, 2026-09-22: the kernel in `src/dew/objectives/lm/chunked.py` does
 not keep the tiles. Its backward recomputes each `[token_tile,
 vocab_tile]` block of logits behind a custom VJP adapted from Tokamax
 (`src/dew/objectives/lm/chunked.py:9-20`), so none of the rows in this note
-measures the current kernel. `tools/benchmark_lm_head.py` times it as the
-`bounded` variant (`tools/benchmark_lm_head.py:6-21`). The default is still
+measures the current kernel. [`tools/benchmark_lm_head.py`](https://github.com/AshishKumar4/dew/blob/0bbb9fdd54430500517321ff787cb5cba6ae8423/tools/benchmark_lm_head.py) times it as the
+`bounded` variant ([`tools/benchmark_lm_head.py:6-21`](https://github.com/AshishKumar4/dew/blob/0bbb9fdd54430500517321ff787cb5cba6ae8423/tools/benchmark_lm_head.py)). The default is still
 four chunks (`head_chunks: int = 4`, `src/dew/objectives/lm/objective.py:438`).
 
 One NVIDIA GeForce RTX 4080, 16 GiB, driver 595.84. Python 3.12.13, JAX and
@@ -154,8 +156,8 @@ PYTHONPATH=$PWD/src $MAIN/.venv/bin/python tools/lm_step_parity.py \
   --steps 20 --precision highest --out /tmp/lm-head/losses-branch-fp32.json
 ```
 
-`tools/benchmark_lm_head.py` times one variant of the head per process and
-prints a JSON row; `tools/lm_step_parity.py` runs the small preset's language
+[`tools/benchmark_lm_head.py`](https://github.com/AshishKumar4/dew/blob/0bbb9fdd54430500517321ff787cb5cba6ae8423/tools/benchmark_lm_head.py) times one variant of the head per process and
+prints a JSON row; [`tools/lm_step_parity.py`](https://github.com/AshishKumar4/dew/blob/0bbb9fdd54430500517321ff787cb5cba6ae8423/tools/lm_step_parity.py) runs the small preset's language
 model for a fixed number of steps from seed 0 on the benchmark's fixed batch
 and writes every step's loss and token accuracy.
 

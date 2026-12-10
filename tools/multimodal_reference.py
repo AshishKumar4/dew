@@ -464,8 +464,8 @@ def write_gemma4_unified_native() -> None:
             layer.layer_scalar.fill_(0.8 + index * 0.125)
     model.save_pretrained(destination, safe_serialization=True)
     config.to_json_file(destination / "config.json", use_diff=False)
-    # The decoder alone, as the wrapper states it: the committed config its text family's kernel routes
-    # trace (tools/kernel_routes.py), which find a family's fixture by its top-level model_type.
+    # The decoder alone, as the wrapper states it: the committed config, found by its
+    # top-level model_type.
     stated = json.loads((destination / "config.json").read_text())
     text = ROOT / "gemma4-unified-text-tiny"
     text.mkdir(parents=True, exist_ok=True)

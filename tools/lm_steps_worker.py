@@ -2,8 +2,7 @@
 torch on drawn token rows, in float32 and float64: the reference arm of tools/venv_reference.py's
 `lm-steps` site (its protocol tools/reference_worker.py), on the CPU.
 
-The GPU reference runs (tools/reference_runs/torch_lm.py) compare whole fine-tunes on real weights; this is
-their loop at a size a CPU test replays. The committed qwen3-tiny checkpoint trains under transformers for
+A fine-tune's loop at a size a CPU test replays. The committed qwen3-tiny checkpoint trains under transformers for
 STEPS steps on a draw's token rows with the same loss (cross entropy over every shifted target),
 `clip_grad_norm_`, AdamW and optax's warmup-cosine schedule (reference_runs/common.py's `warmup_cosine`),
 twice: read and trained in float64 inside `_dew_torch.precision.float64`, the truth (its RMSNorm, softmax and

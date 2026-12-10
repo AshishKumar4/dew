@@ -19,8 +19,7 @@ at a chunk of 32 (three chunks, a ragged tail) and of 128 (one chunk, mostly
 padding), with and without document resets (`RESET_DECAY` in `A dt`, which the
 kernel's segment sums multiply by the 0/1 triangle where a -inf would make
 NaN); tails one short of and one over a chunk, whole chunks, ragged ones and
-the default chunk at a production width; and, compiled on a TPU, the geometry
-`tools/benchmark_ssd.py --parity` times.
+the default chunk at a production width.
 """
 
 from pathlib import Path
