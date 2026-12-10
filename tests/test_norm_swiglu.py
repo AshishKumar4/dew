@@ -320,10 +320,7 @@ GATED_NORM_CELLS = [(jnp.float32, (2, 3, 4, 31), "silu", "same"),
 or bf16 beside another) meets in some cell (a covering of their pairs)."""
 
 
-@pytest.mark.parametrize(("dtype", "shape", "activation", "gate_dtype"), GATED_NORM_CELLS,
-                         ids=[f"{jnp.dtype(dtype).name}-{'x'.join(map(str, shape))}-{activation}-"
-                              f"{gate if gate == 'same' else jnp.dtype(gate).name}"
-                              for dtype, shape, activation, gate in GATED_NORM_CELLS])
+@pytest.mark.parametrize(("dtype", "shape", "activation", "gate_dtype"), GATED_NORM_CELLS)
 def test_gated_norm_and_every_gradient_hold_the_float64_gate(activation, dtype, shape, gate_dtype):
     """Qwen3-Next's gated norm: the kernel's output and its input, gate and weight gradients on par
     with XLA's over the shape's seeds (check 1), its gate in the input's dtype or in bf16 beside an

@@ -69,24 +69,20 @@ def operands(sizes, dtype, seed=0, tail=0):
 
 
 EVERY_GROUPING = [0, 64, 64, 1, 70, 128, 129, 0, 3]
-"""One grouping holding each a launch meets (`SIZES`' between them): an empty group first and between, two
-groups a 64-row tile each aligned, a group of one row, groups starting inside a 128-row tile and ending past
-one, a short last group, and unrouted rows past them (`HOPPER_CELLS`' tail)."""
-
-HOPPER_CELLS = [("every grouping", jnp.bfloat16, 0), ("every grouping", jnp.float16, 1),
-                ("all-empty", jnp.bfloat16, 1)]
-"""The Hopper sums' cells: every grouping in each dtype, each tile in the other orientation (`turn`), so every
-pair of a dtype, a tile and an orientation meets; and no routed row."""
+"""`SIZES`' groupings in one: empty groups, two aligned to a 64-row tile, one of a row, groups starting inside
+a 128-row tile and ending past one, a short last one, and unrouted rows past them (the cells' tail)."""
 
 
 @INTERPRETS
-@pytest.mark.parametrize(("grouping", "dtype", "turn"), HOPPER_CELLS,
-                         ids=[f"{grouping}-{jnp.dtype(dtype).name}" for grouping, dtype, _ in HOPPER_CELLS])
+@pytest.mark.parametrize(("grouping", "dtype", "turn"), [("every grouping", jnp.bfloat16, 0),
+                                                         ("every grouping", jnp.float16, 1),
+                                                         ("all-empty", jnp.bfloat16, 1)])
 def test_the_hopper_grouped_matmuls_sum_each_groups_rows_as_exactly_as_xla(grouping, dtype, turn):
     """Both orientations of the forward, and the kernel gradient, interpreted on a CPU, at row blocks
     groups share and blocks of their own: every element a value its exact products admit summed in fp32
     and rounded once (check 2's native GEMM contract, per element, so one draw holds every element),
-    unrouted rows and empty groups exactly zero."""
+    unrouted rows and empty groups exactly zero. Each tile takes the other orientation in each dtype
+    (`turn`), so every pair of a dtype, a tile and an orientation meets."""
     sizes = EVERY_GROUPING if grouping == "every grouping" else SIZES[grouping]
     x, w, dy, group = operands(sizes, dtype, tail=21)
     fmt = FORMAT[dtype]
