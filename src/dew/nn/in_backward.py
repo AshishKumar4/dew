@@ -35,7 +35,14 @@ from jax.core import ShapedArray
 from dew import _cache
 from dew._records import scoped
 from dew.nn.derivative_kinds import Surrogate, marked_call_p
-from dew.nn.derivatives import contracted, declared_derivative, unheld_while, with_gradients_formed
+from dew.nn.derivatives import (
+    Realization,
+    Reverse,
+    Statement,
+    bind,
+    unheld_while,
+    with_gradients_formed,
+)
 from dew.nn.finite import zeroed_unless
 from dew.nn.programs import called, computed, holes
 
@@ -177,7 +184,7 @@ def _sourced(operands: Sequence[jcore.Var | jcore.Literal], held: Mapping[jcore.
 
 def runs_rule(equation: jcore.JaxprEqn) -> bool:
     """Whether `equation`, a custom derivative's call, is a run's own rule (`RUN_RULE`): its function a
-    marked call of that kind (`dew.nn.derivatives.declared_derivative`), no rule around it."""
+    marked call of that kind (a reverse law's, `dew.nn.derivatives.bind`), no rule around it."""
     return any(inner.primitive is marked_call_p and isinstance(inner.params["kind"], RunRule)
                for program in jcore.jaxprs_in_params(equation.params) for inner in program.eqns)
 
@@ -473,8 +480,8 @@ def scanned_run(path: tuple[str, ...], layer: Callable, weights: Tree, masters: 
     # A rule whose cotangents are the step's new state, Dew's choice, never the run's derivative
     # (`Surrogate`): the step reads them as its update (`InBackward`), its gate (`gated`) a value of the
     # step's own trace the backward reads where it runs.
-    updating = contracted("test_a_run_updating_in_its_backward_moves_as_its_step_would")(
-        declared_derivative(RUN_RULE, run, run_forward, run_backward))
+    updating = bind(Statement("test_a_run_updating_in_its_backward_moves_as_its_step_would",
+                              law=Reverse(run_forward, run_backward)), Realization(run, kind=RUN_RULE))
     called = (weights, masters, dict(moments), norms, x, per_layer, tuple(arrays))
     _registered(current, path, called)
     return updating(*called)

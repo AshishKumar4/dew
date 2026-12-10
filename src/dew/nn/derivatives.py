@@ -1112,12 +1112,9 @@ def _formed_value(value, parameters):
     return value, parameters
 
 
-def _formed_tangent(primals: tuple, tangents: tuple) -> tuple:
-    return tuple(primals), with_tangents_formed(*tangents)
-
-
-formed_together = contracted("test_a_module_reading_its_parameters_formed_together_holds_every_order")(
-    declared_tangent(Ordered(), _formed_value, _formed_tangent, symbolic_zeros=True))
+formed_together = bind(Statement("test_a_module_reading_its_parameters_formed_together_holds_every_order",
+                                 meaning=_formed_value),
+                       Realization(_formed_value, kind=Ordered(), schedule=with_tangents_formed))
 """`value` and `parameters` as they are, whose reverse mode returns `value`'s cotangent only with the
 `parameters`' cotangents formed (`with_tangents_formed`): identity forward, its reverse mode retaining no
 primal. What reads them computes in any way of its own; the layer below, reading `value`'s cotangent, waits
