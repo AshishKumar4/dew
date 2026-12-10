@@ -988,8 +988,10 @@ def _gathered_params(variables: Mapping[str, Mapping], *, layout, mesh, scope: t
             return raw
         return gathered_over(raw, layout.leaf_spec(mesh, keys, raw), axes, reduced=summed)
 
-    params = jax.tree_util.tree_map_with_path(leaf, variables.get('params', {}),
-                                              is_leaf=lambda value: isinstance(value, meta.AxisMetadata))
+    # Named, as a profile and a program's collectives read the block's gather and its reductions.
+    with jax.named_scope("gathered_block"):
+        params = jax.tree_util.tree_map_with_path(leaf, variables.get('params', {}),
+                                                  is_leaf=lambda value: isinstance(value, meta.AxisMetadata))
     if unread := sorted(set(handed) - read):
         raise ValueError(f"a handed copy is a matrix's the gathered passes sum (`summed_reads`), not "
                          f"{'/'.join(unread[0])}'s")

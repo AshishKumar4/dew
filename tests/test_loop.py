@@ -855,7 +855,7 @@ def test_a_looped_fsdp_step_reduces_each_layers_gradients_once_where_its_passes_
     from dew.telemetry.instrumentation import hlo_instructions
     from dew.training import Layout, MeshSpec, Trainer, TrainerAdvanced
 
-    def reductions(loop: Loop | None) -> tuple[int, int]:
+    def reductions(loop: Loop | None) -> tuple[int, ...]:
         mesh = MeshSpec(fsdp=4)
         advanced = TrainerAdvanced(layout=Layout(min_shard=1))
         trainer = Trainer(LMObjective(tiny(num_layers=4, loop=loop), 16), optax.adam(1e-3),
@@ -864,20 +864,22 @@ def test_a_looped_fsdp_step_reduces_each_layers_gradients_once_where_its_passes_
         state, _, _ = trainer.place()
         trainer.compile(state, shard_batch(trainer.device_mesh, next(repeated_token_batch(VOCAB, 8, 17))))
         assert trainer.executable is not None
-        # The matrices reduced, and those the loop itself all-reduces whole: none, its sums reduce-scattered
-        # back to their shards (`sharding.gathered_over`).
+        # The matrices reduced, and of the gathered block's, those reduce-scattered back to their shards and
+        # those all-reduced whole: none (`sharding.gathered_over`).
         reduced = [(instruction, sum(len(shape) == 2 for shape in instruction.shapes))
                    for instruction in hlo_instructions(trainer.executable).values()
                    if {"all-reduce", "reduce-scatter"} & {instruction.op, *instruction.fused}
                    and not (instruction.groups and all(len(group) == 1 for group in instruction.groups))]
-        return sum(count for _, count in reduced), sum(
-            count for instruction, count in reduced if "all-reduce" in {instruction.op, *instruction.fused}
-            and any("looped" in str(at.op_name) for at in instruction.traced))
+        return sum(count for _, count in reduced), *(sum(
+            count for instruction, count in reduced if kind in {instruction.op, *instruction.fused}
+            and any("gathered_block" in str(at.op_name) for at in instruction.traced))
+            for kind in ("reduce-scatter", "all-reduce"))
 
     stated = {} if rule is None else {"step_norm": False, "rule": rule}
     loop = functools.partial(Loop, 3, layers=(1, 3), **stated)
-    (once, _), (gathered, whole), (sharded, _) = map(reductions, (None, loop(gathered=True), loop()))
-    assert gathered <= once < sharded and not whole, (gathered, once, sharded, whole)
+    (once, *_), (gathered, scattered, whole), (sharded, *_) = map(reductions,
+                                                                  (None, loop(gathered=True), loop()))
+    assert gathered <= once < sharded and scattered and not whole, (gathered, once, sharded, scattered, whole)
 
 
 UNROLLED_SEEDS = 8
