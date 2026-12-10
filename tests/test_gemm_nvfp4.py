@@ -5,7 +5,6 @@ deferred factor applied to the fp32 accumulator before the one rounding."""
 import dataclasses
 import faulthandler
 import functools
-import itertools
 
 import jax
 import jax.numpy as jnp
@@ -14,7 +13,7 @@ import numpy as np
 import pytest
 from generation_support import COMPILES_ON_CPU, INTERPRETS, lowers
 from jax.sharding import Mesh
-from low_precision_support import nvfp4
+from low_precision_support import grouped_truth, nvfp4, routed
 from reference_error import assert_fp32_reduction_bound
 
 from dew.algebra import bits
@@ -22,15 +21,6 @@ from dew.nn import fake_quant
 from dew.nn.kernels import formats, gemm, generation, grouped_launch, grouped_quantized, tuning
 from dew.nn.kernels.templates.gemm import mosaic_gpu, quantized, tiling
 from dew.nn.kernels.templates.hooks import Hook, Side
-
-
-def _pulled(product, rows, cotangent):
-    """`product(rows)` and its rows' gradient under `cotangent`, as one compiled program: run op by op, an
-    interpreted launch's derivative traced its kernels and compiled their every operation apart."""
-    def run(rows, cotangent):
-        out, pull = jax.vjp(product, rows)
-        return out, pull(cotangent)[0]
-    return jax.jit(run)(rows, cotangent)
 
 
 def test_an_nvfp4_matrix_holds_its_codes_and_the_staged_order_reads_back():
@@ -192,24 +182,14 @@ def test_an_nvfp4_products_packed_kernel_is_its_decoded_product(generation_name)
     rows = jnp.asarray(np.random.default_rng(9).integers(-3, 4, size=(96, 512)), jnp.float32)
     cotangent = jnp.asarray(np.random.default_rng(10).integers(-2, 3, size=(96, 128)), jnp.float32)
 
-    def product(x, kernel):
-        with generation.chosen(nvfp4=kernel):
-            return gemm.nvfp4_product(x, matrix, out_dtype=jnp.float32, interpret_on_cpu=True)
+    def product(x):
+        return gemm.nvfp4_product(x, matrix, out_dtype=jnp.float32, interpret_on_cpu=True)
 
-    def pulled(x, cotangent, kernel):
-        # One program a route, its value and its rows' gradient: run op by op, the decoded product's own
-        # unpacking compiled each operation apart.
-        value, pull = jax.vjp(lambda x: product(x, kernel), x)
-        return value, pull(cotangent)[0]
-
-    with generation.assumed(generation_name):
-        with generation.routes() as routes:
-            got, d_got = jax.jit(functools.partial(pulled, kernel="packed"))(rows, cotangent)
-        assert {route.kernel for route in routes if route.choice == "nvfp4"} == {"packed"}, routes
-        want, d_want = jax.jit(functools.partial(pulled, kernel="xla"))(rows, cotangent)
-        np.testing.assert_array_equal(np.asarray(got), np.asarray(want))
-        np.testing.assert_array_equal(np.asarray(d_got), np.asarray(d_want))
-    np.testing.assert_array_equal(np.asarray(got, np.float64), np.asarray(rows, np.float64) @ values)
+    got, want = (routed(product, rows, cotangent, gpu=generation_name, choice="nvfp4", kernel=kernel)
+                 for kernel in ("packed", "xla"))
+    for got_leaf, want_leaf in zip(got, want, strict=True):
+        np.testing.assert_array_equal(np.asarray(got_leaf), np.asarray(want_leaf))
+    np.testing.assert_array_equal(np.asarray(got[0], np.float64), grouped_truth(rows, values))
 
 
 SPANS = ((5, 70), (130, 161))
@@ -230,10 +210,9 @@ def test_an_nvfp4_matrixs_columns_multiply_as_its_products_columns(kernel, colum
     rows = jnp.asarray(np.random.default_rng(32).integers(-3, 4, size=(40, 512)), jnp.float32)
 
     def product(matrix):
-        with generation.assumed("sm90"), generation.chosen(nvfp4=kernel), generation.routes() as routes:
-            got = gemm.nvfp4_product(rows, matrix, out_dtype=jnp.float32, interpret_on_cpu=True)
-        assert {route.kernel for route in routes if route.choice == "nvfp4"} == {kernel}, routes
-        return np.asarray(got)
+        return np.asarray(routed(lambda x: gemm.nvfp4_product(x, matrix, out_dtype=jnp.float32,
+                                                              interpret_on_cpu=True),
+                                 rows, gpu="sm90", choice="nvfp4", kernel=kernel)[0])
 
     kept = matrix.columns(SPANS)
     assert kept.shape == (512, 96) and kept.columned == columned
@@ -249,10 +228,9 @@ def test_an_nvfp4_products_packed_kernel_on_a_cpu_uninterpreted_is_its_decoded_p
     on CPU backend" (row 8492: a packed product's per-shard cell)."""
     matrix, values = nvfp4(8, 512, 128, scale=0.25)
     rows = jnp.asarray(np.random.default_rng(11).integers(-3, 4, size=(96, 512)), jnp.float32)
-    with generation.assumed("sm90"), generation.chosen(nvfp4="packed"), generation.routes() as routes:
-        got = jax.jit(lambda x: gemm.nvfp4_product(x, matrix, out_dtype=jnp.float32))(rows)
-    assert {route.kernel for route in routes if route.choice == "nvfp4"} == {"packed"}, routes
-    np.testing.assert_array_equal(np.asarray(got, np.float64), np.asarray(rows, np.float64) @ values)
+    got, _ = routed(lambda x: gemm.nvfp4_product(x, matrix, out_dtype=jnp.float32), rows, gpu="sm90",
+                    choice="nvfp4", kernel="packed")
+    np.testing.assert_array_equal(np.asarray(got, np.float64), grouped_truth(rows, values))
 
 
 @INTERPRETS
@@ -281,8 +259,7 @@ def test_a_decode_sized_nvfp4_product_swapped_is_its_decoded_product():
             got = product(rows, "packed")
         want = product(rows, "xla")
     np.testing.assert_array_equal(np.asarray(got), np.asarray(want))
-    np.testing.assert_array_equal(np.asarray(got, np.float64), np.asarray(rows, np.float64) @ values)
-    np.testing.assert_array_equal(np.asarray(got, np.float64), np.asarray(rows, np.float64) @ values)
+    np.testing.assert_array_equal(np.asarray(got, np.float64), grouped_truth(rows, values))
 
 
 def nvfp4_bank(seed: int, groups: int, depth: int, width: int) -> tuple[formats.NvFp4, np.ndarray]:
@@ -313,11 +290,7 @@ def a_gathered_packed_nvfp4_bank_is_its_values_product():
             return np.asarray(jax.jit(lambda x: gemm.gemm(x, bank, jnp.asarray(sizes, jnp.int32),
                                                           out_dtype=jnp.float32, gather=table))(tokens))
 
-    rows = np.asarray(tokens, np.float64)[np.asarray(table)]
-    starts = np.cumsum([0, *sizes])
-    truth = np.zeros((136, 128))
-    for group, (first, last) in enumerate(itertools.pairwise(starts)):
-        truth[first:last] = rows[first:last] @ values[group]
+    truth = grouped_truth(np.asarray(tokens)[np.asarray(table)], values, sizes)
     packed, decoded = product("packed"), product("xla")
     np.testing.assert_array_equal(decoded, truth.astype(np.float32))
     np.testing.assert_array_equal(packed, decoded)
@@ -344,16 +317,11 @@ def test_an_nvfp4_banks_grouped_product_is_its_values_product(generation_name, k
     sizes = np.asarray(sizes)
     count = 140 if sizes.sum() else 0
     rows = jnp.asarray(np.random.default_rng(12).integers(-3, 4, size=(count, 512)), jnp.float32)
-    with generation.assumed(generation_name), generation.chosen(nvfp4=kernel), generation.routes() as routes:
-        got = gemm.nvfp4_product(rows, bank, jnp.asarray(sizes, jnp.int32), out_dtype=jnp.float32,
-                                 interpret_on_cpu=True)
+    got, _ = routed(lambda x: gemm.nvfp4_product(x, bank, jnp.asarray(sizes, jnp.int32),
+                                                 out_dtype=jnp.float32, interpret_on_cpu=True),
+                    rows, gpu=generation_name, choice="nvfp4", kernel=kernel)
     faulthandler.cancel_dump_traceback_later()
-    assert {route.kernel for route in routes if route.choice == "nvfp4"} == {kernel}, routes
-    starts = np.cumsum([0, *sizes])
-    truth = np.zeros((count, 128))
-    for group, (first, last) in enumerate(itertools.pairwise(starts)):
-        truth[first:last] = np.asarray(rows[first:last], np.float64) @ values[group]
-    np.testing.assert_array_equal(np.asarray(got, np.float64), truth)
+    np.testing.assert_array_equal(np.asarray(got, np.float64), grouped_truth(rows, values, sizes))
 
 
 @pytest.mark.parametrize("grouped", [False, True], ids=["matrix", "bank"])
@@ -383,12 +351,11 @@ def test_nvfp4_members_side_by_side_are_their_products_apart(kernel, grouped):
     sizes = jnp.asarray(counts, jnp.int32) if grouped else None
     rows = jnp.asarray(np.random.default_rng(13743).integers(-3, 4, size=(96, 512)), jnp.float32)
     inner = {} if kernel == "packed" else {"grouped_matmul": "xla"}
-    with generation.assumed("sm90"), generation.chosen(nvfp4=kernel, **inner):
-        got = np.asarray(gemm.nvfp4_product(rows, fused, sizes, out_dtype=jnp.float32, interpret_on_cpu=True))
-    truth = np.zeros((96, 256))
-    for group, (first, last) in enumerate(itertools.pairwise(np.cumsum([0, *counts]))):
-        truth[first:last] = np.asarray(rows[first:last], np.float64) @ (values[group] if grouped else values)
-    np.testing.assert_array_equal(np.asarray(got, np.float64), truth)
+    got, _ = routed(lambda x: gemm.nvfp4_product(x, fused, sizes, out_dtype=jnp.float32,
+                                                 interpret_on_cpu=True),
+                    rows, gpu="sm90", choice="nvfp4", kernel=kernel, **inner)
+    np.testing.assert_array_equal(np.asarray(got, np.float64),
+                                  grouped_truth(rows, values, counts if grouped else None))
     with pytest.raises(ValueError):
         dataclasses.replace(fused, scale=jnp.ones((7,), jnp.float32)).checked()
 
@@ -463,16 +430,13 @@ def test_an_nvfp4_column_scale_of_2_122_keeps_its_product_and_gradient_finite(ke
     rows = jnp.asarray(rng.integers(-1, 2, size=(64, depth)), jnp.float32)
     cotangent = jnp.asarray(rng.integers(-1, 2, size=(64, width)), jnp.float32)
     inner = {} if kernel == "packed" else {"grouped_matmul": "xla"}
-    with generation.assumed("sm90"), generation.chosen(nvfp4=kernel, **inner):
-        out, grad = _pulled(lambda rows: gemm.nvfp4_product(rows, matrix, sizes, out_dtype=jnp.float32,
-                                                            interpret_on_cpu=True), rows, cotangent)
-    product, gradient = np.zeros((64, width)), np.zeros((64, depth))
-    magnitudes = np.zeros((64, depth))
-    for group, (first, last) in enumerate(itertools.pairwise(np.cumsum([0, *counts]))):
-        product[first:last] = np.asarray(rows[first:last], np.float64) @ values[group]
-        gradient[first:last] = np.asarray(cotangent[first:last], np.float64) @ values[group].T
-        magnitudes[first:last] = np.abs(np.asarray(cotangent[first:last], np.float64)) @ values[group].T
-    np.testing.assert_array_equal(np.asarray(out, np.float64), product)
+    out, grad = routed(lambda rows: gemm.nvfp4_product(rows, matrix, sizes, out_dtype=jnp.float32,
+                                                       interpret_on_cpu=True),
+                       rows, cotangent, gpu="sm90", choice="nvfp4", kernel=kernel, **inner)
+    transposed = np.swapaxes(values, -1, -2)
+    gradient = grouped_truth(cotangent, transposed, counts)
+    magnitudes = grouped_truth(np.abs(np.asarray(cotangent)), transposed, counts)
+    np.testing.assert_array_equal(np.asarray(out, np.float64), grouped_truth(rows, values, counts))
     assert np.all(np.isfinite(np.asarray(grad)))
     assert_fp32_reduction_bound(grad, gradient, magnitudes, width)
 
@@ -555,11 +519,8 @@ def test_gemm_takes_an_nvfp4_bank_as_its_matrix(kernel):
             gemm.gemm(tokens, bank, jnp.asarray(sizes, jnp.int32), out_dtype=jnp.float32,
                       prologue=Hook(lambda x: x))
     faulthandler.cancel_dump_traceback_later()
-    rows = np.asarray(tokens, np.float64)[np.asarray(table)]
-    starts = np.cumsum([0, *sizes])
-    truth = np.zeros((136, 128))
-    for group, (first, last) in enumerate(itertools.pairwise(starts)):
-        truth[first:last] = rows[first:last] @ values[group] + np.asarray(bias[group], np.float64)
+    truth = (grouped_truth(np.asarray(tokens)[np.asarray(table)], values, sizes)
+             + np.repeat(np.asarray(bias, np.float64), sizes, axis=0))
     placed = np.zeros_like(truth)
     placed[np.asarray(slots)] = truth
     np.testing.assert_array_equal(np.asarray(got, np.float64), placed)
@@ -572,10 +533,8 @@ def test_an_nvfp4_products_input_gradient_keeps_its_cotangents_precision():
     matrix = formats.NvFp4.quantized(jnp.ones((256, 128), jnp.float32))
     rows = jnp.zeros((8, 256), jnp.float32)
     cotangent = jnp.zeros((8, 128), jnp.float32).at[:, 0].set(1.0).at[:, 1].set(-511 / 512)
-    with generation.assumed("sm90"), generation.chosen(nvfp4="packed"), generation.routes() as routes:
-        _, d_rows = _pulled(lambda x: gemm.nvfp4_product(x, matrix, out_dtype=jnp.float32,
-                                                         interpret_on_cpu=True), rows, cotangent)
-    assert {route.kernel for route in routes if route.choice == "nvfp4"} == {"packed"}, routes
+    _, d_rows = routed(lambda x: gemm.nvfp4_product(x, matrix, out_dtype=jnp.float32, interpret_on_cpu=True),
+                       rows, cotangent, gpu="sm90", choice="nvfp4", kernel="packed")
     np.testing.assert_array_equal(np.asarray(d_rows), np.full((8, 256), 1 / 512, np.float32))
 
 
@@ -1194,11 +1153,8 @@ def test_a_column_split_nvfp4_banks_column_scales_run_on_an_explicit_mesh():
         whole = PartitionSpec()
         out, grad = pulled(jax.device_put(narrow, whole), placed, jax.device_put(sizes, whole),
                            jax.device_put(cotangent, split))
-    product, gradient = np.zeros((64, 128)), np.zeros((64, 512))
-    for group, (first, last) in enumerate(itertools.pairwise(np.cumsum([0, *counts]))):
-        product[first:last] = rows[first:last].astype(np.float64) @ values[group]
-        gradient[first:last] = cotangent[first:last].astype(np.float64) @ values[group].T
-    np.testing.assert_array_equal(np.asarray(out, np.float64), product)
+    gradient = grouped_truth(cotangent, np.swapaxes(values, -1, -2), counts)
+    np.testing.assert_array_equal(np.asarray(out, np.float64), grouped_truth(rows, values, counts))
     rounded = jnp.asarray(gradient, jnp.float32).astype(jnp.bfloat16)
     np.testing.assert_array_equal(np.asarray(grad, np.float32), np.asarray(rounded, np.float32))
 

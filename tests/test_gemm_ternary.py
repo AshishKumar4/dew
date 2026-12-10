@@ -15,8 +15,8 @@ import numpy as np
 import pytest
 from fla_gdn_support import KernelCase
 from generation_support import lowers
-from kernel_compile import compile_mosaic_kernels
-from low_precision_support import StageRef, decoded_weight_dot
+from kernel_compile import compile_mosaic_kernels, mosaic_failures
+from low_precision_support import StageRef, decoded_weight_dot, routed
 from reference_error import assert_as_exact
 
 from dew.nn import precision
@@ -103,15 +103,11 @@ def test_a_ternary_matrixs_columns_multiply_as_its_products_columns(interpret, c
     scale = np.exp2(np.arange(192) % 5 - 2.0).astype(np.float32) if columns else np.float32(0.5)
     weights = formats.TernaryWeights.of(values, scale=scale)
     rows = jnp.asarray(rng.integers(-3, 4, size=(40, 256)), jnp.bfloat16)
-    kernel = "mosaic" if interpret else "xla"
-
     def product(weights):
-        ctx = generation.chosen(grouped_matmul="mosaic") if interpret else contextlib.nullcontext()
-        with generation.assumed("sm90"), ctx, generation.routes() as routes:
-            got = gemm.ternary_weight_product(rows, weights, out_dtype=jnp.float32,
-                                              interpret_on_cpu=interpret)
-        assert any(route.kernel == kernel for route in routes), (kernel, routes)
-        return np.asarray(got)
+        return np.asarray(routed(lambda rows: gemm.ternary_weight_product(
+                                     rows, weights, out_dtype=jnp.float32, interpret_on_cpu=interpret),
+                                 rows, gpu="sm90", choice="grouped_matmul",
+                                 kernel="mosaic" if interpret else "xla")[0])
 
     kept = weights.columns(spans)
     assert kept.shape == (256, 96)
@@ -346,10 +342,7 @@ def test_a_ternary_weight_product_compiles_spill_free(gpu: str):
             records = compile_mosaic_kernels(
                 [KernelCase(f"ternary_weight_{gpu}",
                             lambda fn=compiled_ternary, x=x_s, w=w_spec: (fn, (x, w)))], gpu)
-        for rec in records:
-            assert not rec.get("error"), rec
-            assert rec["kernels"], rec
-            assert all(k.get("spilled") == 0 for k in rec["kernels"]), rec
+        assert not (failed := mosaic_failures(records)), "\n".join(failed)
 
 
 @pytest.mark.parametrize("gpu", [pytest.param("sm80", marks=lowers("sm80")),
@@ -431,10 +424,7 @@ def test_fp32_tf32_grouped_and_dense_gemm_derives_and_compiles_on_mosaic(gpu: st
                            lambda: (run_dw, (f32((256, 128)), f32((256, 128)), sizes))),
             ]
             records = compile_mosaic_kernels(cases, gpu)
-            for rec in records:
-                assert not rec.get("error"), rec
-                assert rec["kernels"], rec
-                assert all(k.get("spilled") == 0 for k in rec["kernels"]), rec
+            assert not (failed := mosaic_failures(records)), "\n".join(failed)
 
 
 @pytest.mark.mesh(devices=2)
@@ -571,10 +561,7 @@ def test_swapped_register_decode_holds_for_ternary_at_skinny_rows():
 
             records = compile_mosaic_kernels(
                 [KernelCase("swapped_ternary_sm90", lambda: (c_tern, (x_s, t_spec)))], "sm90")
-            for rec in records:
-                assert not rec.get("error"), rec
-                assert rec["kernels"], rec
-                assert all(k.get("spilled") == 0 for k in rec["kernels"]), rec
+            assert not (failed := mosaic_failures(records)), "\n".join(failed)
 
 
 @pytest.mark.mesh(devices=2)

@@ -11,7 +11,8 @@ import numpy as np
 import pytest
 from fla_gdn_support import KernelCase
 from generation_support import lowers
-from kernel_compile import compile_mosaic_kernels
+from kernel_compile import compile_mosaic_kernels, mosaic_failures
+from low_precision_support import routed
 
 from dew import quantization
 from dew.nn import programs
@@ -209,12 +210,9 @@ def test_a_windows_columns_multiply_as_its_products_columns(kernel):
     rows = jnp.asarray(np.eye(256, dtype=jnp.bfloat16))
 
     def product(window):
-        with (generation.assumed("sm90"), generation.chosen(grouped_matmul=kernel),
-              generation.routes() as seen):
-            got = jax.jit(lambda rows: gemm.window_product(rows, window, out_dtype=jnp.float32,
-                                                             interpret_on_cpu=True))(rows)
-        assert any(route.kernel == kernel for route in seen), (kernel, seen)
-        return np.asarray(got)
+        return np.asarray(routed(lambda rows: gemm.window_product(rows, window, out_dtype=jnp.float32,
+                                                                  interpret_on_cpu=True),
+                                 rows, gpu="sm90", choice="grouped_matmul", kernel=kernel)[0])
 
     kept = window.columns(spans)
     assert kept.shape == (256, 128) and takes_width(128) and not takes_width(96)
@@ -238,10 +236,8 @@ def test_a_windows_columns_below_its_launchs_tile_decode_and_multiply_as_its_own
     rows = jnp.asarray(np.eye(window.shape[0], dtype=jnp.bfloat16))
 
     def product(window):
-        with generation.assumed("sm90"), generation.chosen(grouped_matmul="xla"), generation.routes() as seen:
-            got = jax.jit(lambda rows: gemm.window_product(rows, window, out_dtype=jnp.float32))(rows)
-        assert any(route.kernel == "xla" for route in seen), seen
-        return np.asarray(got)
+        return np.asarray(routed(lambda rows: gemm.window_product(rows, window, out_dtype=jnp.float32),
+                                 rows, gpu="sm90", choice="grouped_matmul", kernel="xla")[0])
 
     whole = product(window)
     want = np.concatenate([whole[:, start:end] for start, end in spans], -1)
@@ -277,10 +273,7 @@ def test_a_window_product_compiles_spill_free(gpu: str, tokens: int):
         with generation.assumed(gpu), generation.chosen(grouped_matmul="mosaic"):
             records = compile_mosaic_kernels(
                 [KernelCase(f"window_{gpu}", lambda fn=compiled, x=rows, w=spec: (fn, (x, w)))], gpu)
-        for record in records:
-            assert not record.get("error"), record
-            assert record["kernels"], record
-            assert all(kernel.get("spilled") == 0 for kernel in record["kernels"]), record
+        assert not (failed := mosaic_failures(records)), "\n".join(failed)
 
 
 def test_a_float32_dense_served_its_window_computes_as_its_kernel():

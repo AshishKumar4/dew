@@ -771,7 +771,7 @@ def test_mma_sync_grouped_gemm_suppresses_ragged_rows_via_bounded():
     on dense), holding check 1 on `[64, 64]` and unaligned+zero-row `[48, 0, 35, 45]` groupings, and
     compiling spill-free on `sm80` (rows 5623, 7091)."""
     from fla_gdn_support import KernelCase
-    from kernel_compile import compile_mosaic_kernels
+    from kernel_compile import compile_mosaic_kernels, mosaic_failures
 
     tile_128 = tiling.Tiles(128, 128, 32, 3, 1, warpgroups=1, family="mma.sync")
     bf16 = functools.partial(jax.ShapeDtypeStruct, dtype=jnp.bfloat16)
@@ -877,10 +877,7 @@ def test_mma_sync_grouped_gemm_suppresses_ragged_rows_via_bounded():
             records = compile_mosaic_kernels(
                 [KernelCase("sm80_row_idle_grouped",
                             lambda: (compiled, (bf16((192, 64)), bf16((3, 64, 128)), s_spec)))], "sm80")
-        for rec in records:
-            assert not rec.get("error"), rec
-            assert rec["kernels"], rec
-            assert all(k.get("spilled") == 0 for k in rec["kernels"]), rec
+        assert not (failed := mosaic_failures(records)), "\n".join(failed)
 
 
 def test_an_amperes_transposed_walk_prefetches_where_its_panels_hold_in_l2():
