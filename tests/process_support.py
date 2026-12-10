@@ -137,10 +137,20 @@ def prepare_worker(args, *, multi_host: bool | None = False) -> None:
     prepare_process(multi_host=True if args.coordinator else multi_host)
 
 
+class _WorkerParser(argparse.ArgumentParser):
+    """A worker's command line, whose options a mode requires a shared pool's worker (`SERVE`) is started
+    without: each run it serves states its own (`serve_runs`)."""
+
+    def add_argument(self, *names: str, **options: object) -> argparse.Action:
+        if sys.argv[1:2] == [SERVE] and options.get("required"):
+            options = {**options, "required": False}
+        return super().add_argument(*names, **options)
+
+
 def worker_parser(modes: Mapping[str, Callable], doc: str | None) -> argparse.ArgumentParser:
     """A worker's command line: the `modes` it runs, the file its JSON result goes to, and its place in
     the pool (`prepare_worker`). A worker adds its modes' own options."""
-    parser = argparse.ArgumentParser(description=doc)
+    parser = _WorkerParser(description=doc)
     parser.add_argument("mode", choices=sorted({*modes, SERVE}))
     parser.add_argument("--out", type=Path, required=True)
     parser.add_argument("--coordinator", help="host:port of the jax.distributed service")
@@ -916,9 +926,10 @@ def shares(flags: Mapping[str, object]) -> bool:
             and flags.get("environment") is None)
 
 
-OWN_PROCESS = frozenset({"tuning_worker.py"})
+OWN_PROCESS = frozenset({"tuning_worker.py", "rollout_state_worker.py"})
 """The worker scripts a shared pool serves none of: each sets process-wide state its run reads (a tuning
-run its own compilation cache directory, which JAX takes once a process)."""
+run its own compilation cache directory, which JAX takes once a process; a rollout's trainer made before
+its process joins the pool, for the one mode it starts in)."""
 
 
 def shared_pool(script: Path, processes: int, devices: int) -> SharedPool:
