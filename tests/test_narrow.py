@@ -271,7 +271,7 @@ def test_a_fit_whose_state_fits_but_not_with_its_copies_trains_without_them(monk
     # Devices free, before the run places anything, between the step's needs with and without its copies,
     # as each plan measured them (the state among them): the state fits (`validate` checks it alone against
     # the limit), the step fits only without its copies. Both stated from the needs the cell measured, not
-    # the state's bytes, which a GPU step's temporaries dwarf (M-MC-22: a 349,744 B state, a 68 MB step).
+    # the state's bytes, which a GPU step's temporaries dwarf.
     # The plan made before the state is placed (`Trainer._planned_unplaced`), which reads those bytes as
     # holding the state too, holds none, and the step is planned once the state is placed.
     frees = without < with_copies
@@ -290,7 +290,7 @@ def test_a_fit_whose_state_fits_but_not_with_its_copies_trains_without_them(monk
     # recomputed for it; where it frees nothing, they come back and the ladder climbs past its own rung.
     assert (run.plan["narrow"], own) == ((False, True) if frees else (True, False)), run.plan
     # A pool grown to the state's size, half of it one free block, whose limit holds the state and the step
-    # with its copies in all, the step in what the pool can still take: a fresh GH200 4B run's (M-MC-3m).
+    # with its copies in all, the step in what the pool can still take: a fresh GPU run's.
     # The step is planned before the state is placed on the pool's bytes in all, not on its largest block,
     # which placing the state reshapes, and judged on the allocator once the state is on it: compiled once,
     # beside the start, not again once the state is placed. Its growth holds the step with its copies
@@ -322,7 +322,7 @@ def test_a_fresh_fit_whose_placed_pool_holds_its_step_in_two_microbatches_splits
     holds the state and the step whole, and whose largest block holds the step in two microbatches and not
     in one, takes the unplaced plan's one microbatch, refuses it once the state is placed, and plans afresh
     at the planner's own split, not the held plan's: two microbatches, where a run on the GH200 that
-    re-planned at the held plan's split was refused (M-MC-3n)."""
+    re-planned at the held plan's split was refused."""
     from token_support import repeated_token_batch
 
     from dew.data.dataset import Loader

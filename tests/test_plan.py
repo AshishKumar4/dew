@@ -1229,7 +1229,7 @@ def regression_rows(seed: int) -> tuple[np.ndarray]:
 
 GUIDED_SEEDS = 8
 """Check 1's declared draws of a step guided by its profile against the unguided step, sized on a GH200
-(`seeds_for`, measurement M-MC-29): a GPU tier's prepare compiles a declared site's truths, and refuses a
+(`seeds_for`): a GPU tier's prepare compiles a declared site's truths, and refuses a
 sizing at its run (rows 7988, 8293)."""
 
 
@@ -1362,7 +1362,7 @@ def a_step_under_its_room_without_recomputation_plans_a_step_that_fits_there(mon
     asked first, no compile asked twice, none skipped at its rung below it that fit), and steps. Which plan
     is the device's to derive: a CPU's XLA fits no finer split
     without recomputation, and plans four microbatches at 'all_but_delta_memory'; a GH200's fits a finer
-    one at none (M-MC-19, row 6720). The delta rule runs its port (`port_support.row_names_port`), whatever
+    one at none (row 6720). The delta rule runs its port (`port_support.row_names_port`), whatever
     the generation's row names: the rung recomputes the memory the port names (`checkpoint_name`), and the
     portable route, an A10's, names none. What a split or the rung computes is check 1's at their own sites
     (test_memory_composition's recomputed delta memory, test_algebra_carry's split sums)."""

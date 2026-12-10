@@ -847,6 +847,30 @@ def running(pid: int) -> bool:
     return status.rsplit(")", 1)[1].split()[0] != "Z"
 
 
+def grid_refusals(mesh) -> dict[str, str | None]:
+    """A sampler's endpoint check's refusals of a grid ending at sigma 0: one process 0 holds alone, checked
+    by it while no other enters (`alone`), then one laid across every device of `mesh`, by all (`laid`)."""
+    import jax
+    import numpy as np
+    from jax.sharding import NamedSharding, PartitionSpec as P
+
+    from dew.diffusion import DirectPredictionTransform, FlowMatchingScheduler, Process
+    from dew.sampling.solvers.common import _check_endpoint_domain
+
+    process, points, said = Process(FlowMatchingScheduler(), DirectPredictionTransform()), np.linspace(
+        0.9, 0.0, mesh.devices.size, dtype=np.float32), {}
+    laid = jax.make_array_from_callback(points.shape, NamedSharding(mesh, P(tuple(mesh.axis_names))),
+                                        lambda index: points[index])
+    alone = jax.numpy.asarray(points) if jax.process_index() == 0 else None
+    for name, grid in (("alone", alone), ("laid", laid)):
+        try:
+            if grid is not None:
+                _check_endpoint_domain(process, grid, target=True, reason="the grid ends at sigma 0")
+        except ValueError as refusal:
+            said[name] = str(refusal)
+    return {"alone": said.get("alone"), "laid": said.get("laid")}
+
+
 def refusal(error: BaseException) -> dict:
     """A pool's refusal as its type states it (`dew._coordination`): its type, the agreement it was made
     at, and the process it names (the rank that failed, the one that found otherwise, how many ran out)."""

@@ -1,18 +1,9 @@
-"""A tracker that keeps everything a run reports, for a test to read back, an observer that
-preempts the run it observes, and a run's state as arrays for a bit-for-bit comparison, whose numbers are
-finite first."""
-
-import dataclasses
-import os
-import signal
-from collections.abc import Callable
+"""A tracker that keeps everything a run reports, for a test to read back, and a run's state as arrays for a
+bit-for-bit comparison, whose numbers are finite first."""
 
 import jax
 import jax.numpy as jnp
 import numpy as np
-
-from dew.state import TrainState
-from dew.training.observe import Observe
 
 
 class RecordingTracker:
@@ -27,29 +18,6 @@ class RecordingTracker:
 
     def artifact(self, value, step):
         self.artifacts.append((step, value))
-
-
-@dataclasses.dataclass
-class Preempting(Observe):
-    """An observer that sends this process the scheduler's SIGTERM, once, after step `at`, as the loop
-    observes it (`Observe.at`), and observes as `Observe` does at its own cadence (`every`, `call`;
-    unset, never). The loop reads a notice as the next step ends, so it stops the run after step
-    `at` + 1, at the same step every run, as a tracker's log, written off the loop, would not."""
-
-    every: int = 10 ** 9
-    call: Callable[[TrainState], object] = lambda state: None
-    at_step: int | None = None
-
-    def at(self, step, state):
-        if step == self.at_step:
-            self.at_step = None
-            os.kill(os.getpid(), signal.SIGTERM)
-        super().at(step, state)
-
-
-def preempting(at: int, **observed) -> Preempting:
-    """`Preempting` after step `at`."""
-    return Preempting(at_step=at, **observed)
 
 
 def finite(tree) -> bool:

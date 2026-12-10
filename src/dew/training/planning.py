@@ -13,7 +13,6 @@ import contextlib
 import dataclasses
 import functools
 import gc
-import itertools
 import json
 import logging
 import math
@@ -70,6 +69,8 @@ from dew.training.memory import (
     code_bytes,
     compile_limit,
     compiled_if_it_fits,
+    extent,
+    gathered_rise,
     limit_exited,
     local_devices,
     offloads,
@@ -1740,12 +1741,14 @@ class FitSearch[LossT, EffectsT]:
         try:
             if self.ruled_out(1):
                 raise _NoneFits
-            return self.climbed(candidates, start, resumed, named)
+            split = self.climbed(candidates, start, resumed, named)
         except _NoneFits:
             # The whole batch's arguments alone past the devices' room (`ruled_out`): no rung or split fits,
             # and the search ends, every rung it asked recorded.
             self.said(named)
             return None
+        # The rung the climb fit at asks its looped block read gathered as a fitting start's does (row 16021).
+        return None if split is None else self.gathered_beside(self.rung_now(), split)
 
     def climbed(self, candidates: Sequence[int], start: Rung, resumed: tuple[int, int] | None,
                 named: list[str]) -> int | None:
@@ -1964,16 +1967,15 @@ class FitSearch[LossT, EffectsT]:
             return fit
         return fits
 
-    def gathered_copy(self, candidate: Candidate) -> int | None:
+    def gathered_copy(self, candidate: Candidate, profile: LiveProfile | None = None) -> int | None:
         """The bytes a device of this process holds more where the step reads its looped decoder's block
-        gathered once (`planned_gathering`: one reduce-scatter of its gradient a layer where each pass reduced
-        its own, row 15418): each parameter of the decoder as the step runs it (`Objective.looped`) that its
-        passes read gathered (`LoopGathering.gathered_reads`), held whole over FSDP and the axes the layout
-        may split the step's tokens over (`token_axes`, at most) as its placement holds it over every other
-        axis, in the dtype the step reads (its narrow copy's where it holds one), and a matrix's gradient's
-        partial sum in its own dtype, past the shard each holds. None where the search may not read it
-        gathered: the run states its gathering, the state holds stacked runs (`staged`), the decoder loops no
-        one block twice or more, or its passes may not gather (`looping.gatherable`)."""
+        gathered once (`planned_gathering`, row 15418): each parameter its passes read gathered
+        (`LoopGathering.gathered_reads`) whole over FSDP and the axes the step's tokens may split over
+        (`token_axes`), in the dtype the step reads, and the partial sum of each one they sum
+        (`summed_reads`), past the shard each holds: what they raise `profile`'s peak by (`gathered_rise`, a
+        bound below, for an ask; whole without one, as a jump prices it). None where the search may not read
+        it gathered: the run states its gathering, the state holds stacked runs (`staged`), the decoder loops
+        no block twice, or its passes may not gather (`looping.gatherable`)."""
         from dew.nn.backbones.looping import gatherable, gathered_axes
 
         prepared = candidate.prepared
@@ -1991,7 +1993,8 @@ class FitSearch[LossT, EffectsT]:
         read = None if prepared.compute is None else self.objective.looped(prepared.compute)
         reads = {} if read is None else read[1].get("params", {})
         dropped = gathered_axes(tuple(axis for axis in self.token_axes if self.mesh.shape.get(axis, 1) > 1))
-        held = 0
+        copied = summed = 0
+        gathered: set[tuple[int, ...]] = set()
         # The trained parameters and the frozen ones an adapter's store holds apart (its base), which its view
         # thaws into the parameters the passes read and gather alike (`dew.batch.thaw`): each gathered copy
         # counted once, a gradient's partial sum only for what trains (row 15766).
@@ -2002,18 +2005,19 @@ class FitSearch[LossT, EffectsT]:
             if not decoder.gathered_reads(keys):
                 continue
             spec = leaf.sharding.spec if isinstance(leaf.sharding, NamedSharding) else P()
-            shard = whole = 1
-            for size, entry in itertools.zip_longest(leaf.shape, spec):
-                axes = () if entry is None else (entry,) if isinstance(entry, str) else tuple(entry)
-                shard *= size // math.prod(self.mesh.shape[axis] for axis in axes)
-                kept = (axis for axis in axes if axis not in dropped)
-                whole *= size // math.prod(self.mesh.shape[axis] for axis in kept)
+            kept = P(*(tuple(axis for axis in ((entry,) if isinstance(entry, str) else entry or ())
+                             if axis not in dropped) for entry in spec))
+            held = NamedSharding(self.mesh, kept).shard_shape(leaf.shape)
+            gathered.add(extent(held))
             copy = at_path(reads, keys)
-            extra = whole - shard
+            extra = math.prod(held) - math.prod(NamedSharding(self.mesh, spec).shard_shape(leaf.shape))
             source = copy if isinstance(copy, jax.Array | jax.ShapeDtypeStruct) else leaf
-            held += extra * source.dtype.itemsize
-            held += extra * leaf.dtype.itemsize if trained and leaf.ndim >= 2 else 0
-        return held or None
+            copied += extra * source.dtype.itemsize
+            summed += extra * leaf.dtype.itemsize if trained and decoder.summed_reads(keys, leaf.ndim) else 0
+        if not copied + summed:
+            return None
+        return copied + summed if profile is None else gathered_rise(
+            profile, decoder.gathered_span(), copied, summed, frozenset(gathered))
 
     def sharded(self, start: Rung) -> Rung:
         """`start`, a rung its plan read gathered (a checkpoint's, a saved plan's) that misses here, with its
@@ -2024,25 +2028,32 @@ class FitSearch[LossT, EffectsT]:
         return place
 
     def gathered_beside(self, start: Rung, split: int) -> int:
-        """`split`, where the start's rung fits there at its one compile: its looped block read gathered
-        (`gathered_copy`) asked beside it, the search's second compile, where every process's headroom holds
-        the copy, and taken where it fits; the start's own, compiled, where it misses or is not asked (the
-        search's two compiles, row 15418). A start that is a checkpoint's rung asks none: its run trained
-        so."""
-        fitted = self.probes[-1]
-        if len(self.probes) != 1 or not fitted.fits or self.resumed is not None:
+        """`split`, where `start`, the rung the search fit at (its start's, or its climb's), fits there at its
+        last compile: its looped block read gathered (`gathered_copy`) asked beside it, one compile more,
+        where every process's headroom holds the copy, and taken where it fits (row 15418). A checkpoint's
+        rung asks none, its run trained so; nor a rung read gathered already, or asked."""
+        fit, rung = self.fits_at.get(self.rung()), self.current()
+        gathered = dataclasses.replace(start, loop_gathered=True)
+        if (fit is None or fit[0] != split or self.resumed is not None or start.loop_gathered
+                or gathered in self.asked):
             return split
-        copy = self.gathered_copy(self.lowered[(split, self.rung())])
-        # Each process's own headroom against its own copy, the copy and partial sum the step's temporaries,
-        # which its allocator holds `factor` times; asked where every process holds it.
-        holds = copy is not None and fitted.headroom is not None and fitted.headroom >= copy * self.factor
+        (candidate, executable, _), sampled = fit[1], fit[2]
+        headroom = next((probe.headroom for probe in reversed(self.probes)
+                         if probe.fits and probe.split == split and probe.rung == rung), None)
+        copy = self.gathered_copy(candidate)
+        if copy is not None and headroom is not None and 0 <= headroom < copy * self.factor:
+            # Past its whole charge, priced where it lives in the schedule its headroom was measured on.
+            judged = executable if sampled is None else sampled.executable
+            live = LiveSet.of(judged, batch_rows(candidate), profiled=True)
+            copy = copy if live is None else self.gathered_copy(candidate, live.profile)
+        # Each process's headroom against its copy, temporaries its allocator holds `factor` times.
+        holds = copy is not None and headroom is not None and headroom >= copy * self.factor
         if not all(self.gather(holds)):
             return split
-        gathered = dataclasses.replace(start, loop_gathered=True)
         self.at(gathered)
         self.asked.append(gathered)
         _log.info("the step fits with %.2f GiB to spare; compiling it again reading its looped block "
-                  "gathered, %.2f GiB more", (fitted.headroom or 0) / 2 ** 30, (copy or 0) / 2 ** 30)
+                  "gathered, %.2f GiB more", (headroom or 0) / 2 ** 30, (copy or 0) / 2 ** 30)
         if not self.fits_here(split):
             self.at(start)
         return split
@@ -2347,9 +2358,8 @@ class FitSearch[LossT, EffectsT]:
         jump = places[at]
         self.at(jump)
         frees, priced_at, short = quotes[(at, index)]
-        # Its looped block read gathered where what the place clears the shortfall by holds the copy on every
-        # process, each its own quote against its own copy (`gathered_copy`, temporaries, the shortfall's
-        # units), the copy's room taken from the quote.
+        # Its looped block read gathered where what the place clears the shortfall by holds the copy whole
+        # (`gathered_copy`) on every process, the copy's room taken from the quote.
         copy = (None if (candidate := self.lowered.get((priced_at, begun))) is None
                 else self.gathered_copy(candidate))
         if all(self.gather(copy is not None and frees - short >= copy)):

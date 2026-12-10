@@ -42,8 +42,8 @@ from dew.mesh import STAGE_AXIS, LayoutRefused, batch_axes, bound_rules
 from dew.nn.kernels.options import Compiling, OuterProgram, Placements, compiling, owned_program
 from dew.nn.numerics import Numerics
 from dew.nn.sharding import microbatched
-from dew.objectives.base import Held, Initializer
-from dew.objectives.drawn import Parts, drawing, drawn_rest, reassembled
+from dew.objectives.base import Initializer
+from dew.objectives.drawn import Held, Parts, drawing, drawn_rest, reassembled
 from dew.state import TrainState, apart, together
 from dew.telemetry.benchmark import samples
 

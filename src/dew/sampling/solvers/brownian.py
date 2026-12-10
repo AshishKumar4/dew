@@ -14,7 +14,7 @@ from dew.diffusion.schedules.common import ancestral_step
 from dew.nn.precision import rounding_alone
 from dew.nn.programs import on_host
 
-from .common import _sigma_integrator, given
+from .common import _sigma_integrator, given, holds
 
 
 class _Brownian(NamedTuple):
@@ -247,7 +247,7 @@ class DPMSolverSDE:
         schedule = _sigma_integrator("DPMSolverSDE", process)
         with on_host():
             sigmas = schedule.sigmas(jnp.asarray(times, jnp.float32))
-            if times.shape[0] > 1 and bool(jnp.any(sigmas[:-1] <= 0)):
+            if times.shape[0] > 1 and holds(lambda xp, sigmas: (sigmas[:-1] <= 0).any(), sigmas):
                 raise ValueError("sigma=0 source has no finite update: DPMSolverSDE "
                                  "steps down from the interval's own sigma")
         low, high = schedule.sigma_range

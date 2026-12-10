@@ -450,10 +450,10 @@ def tpu_ops(directory: str | Path, devices: Iterable[int], module: str, *, annot
     capture under `directory` holds them (`dew.telemetry.trace.device_events`): its one run on each device
     (an `XLA Modules` event of its name, `jit_run` or `jit_run(7)`, a TPU's run naming its program so), the
     one the host enqueued within the call's `annotation` (`trace.enqueued`: its run id, which no identity of
-    an executable JAX states gives, M-FS-102, and a same-named executable's run does not carry), and
+    an executable JAX states gives, and a same-named executable's run does not carry), and
     every op within that run's span on the device's `XLA Ops` line, each its device milliseconds. A TPU core
     runs one program at a time, so the ops inside a run's span are its own: a v5e's XProf names a run's
-    program in its name alone and its ops state none (M-FS-90); a run stating its program by stat takes the
+    program in its name alone and its ops state none; a run stating its program by stat takes the
     ops stating it, no host transfer. Either way, each op inside the run is read as the instruction of the
     call's module it names (`instructions`, each instruction's opcode by name as it runs, `_opcodes`: a
     generic async op's its wrapped op's; an op's name the instruction's, or its HLO text, `%name = ...`,
