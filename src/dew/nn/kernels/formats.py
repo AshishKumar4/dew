@@ -136,10 +136,6 @@ class NvFp4(_Packed):
     them, so a checkpoint's words carry the encoder that packed them (`checked`, `stored`)."""
     FORM_OF: ClassVar[bytes] = FORM
     FACTORY: ClassVar[str] = "NvFp4.of"
-    LEAST: ClassVar[float] = (float(jnp.finfo(jnp.float4_e2m1fn).smallest_subnormal)
-                              * float(jnp.finfo(jnp.float8_e4m3fn).smallest_subnormal) / bits.NVFP4_OWED)
-    """The least magnitude of a nonzero value its decode forms (`decoded`, owing `bits.NVFP4_OWED`): an E2M1
-    code's least times an E4M3 block scale's least, over the owed 2^8 (2**-18)."""
 
     def checked(self) -> "NvFp4":
         """Itself, its form this Dew's (`_Packed.checked`) and its tensor scale one a matrix or one a column
@@ -710,51 +706,15 @@ class TernaryWeights(_Packed):
         return decoded.reshape(*batches, depth, width).astype(dtype)
 
     def decoded(self, dtype=jnp.bfloat16) -> jax.Array:
-        """Decode the packed values in `dtype`, including a representable subnormal stored scale."""
+        """Decode the packed values in `dtype`: each code times its scale."""
         scale_checked(jnp.shape(self.scale), self.shape)
         dtype = jax.dtypes.canonicalize_dtype(dtype)
-        codes, scale = self.unscaled(jnp.float32), jnp.asarray(self.scale)
-        if scale.dtype == jnp.float32 and dtype in (jnp.float16, jnp.bfloat16, jnp.float32, jnp.float64):
-            return _decode_ternary(dtype, codes, scale)
-        return _ternary_arithmetic(dtype, codes, scale)
+        return _ternary_arithmetic(dtype, self.unscaled(jnp.float32), jnp.asarray(self.scale))
 
 
 def _ternary_arithmetic(dtype, codes, scale):
     wide = jnp.promote_types(dtype, jnp.float32)
     return (codes.astype(wide) * scale.astype(wide)).astype(dtype)
-
-
-def _ternary_decoded(dtype, codes, scale):
-    ordinary = _ternary_arithmetic(dtype, codes, scale)
-    _, sign, biased, fraction = raw_fields(scale)
-    power = jnp.full(fraction.shape, -149, jnp.int32)
-    if dtype == jnp.float64:
-        widened = fraction.astype(dtype) * exact_power2(power, dtype)
-    else:
-        widened = rounded_binary(jnp.zeros_like(sign), fraction, power, dtype)
-    width = jnp.finfo(dtype).bits
-    word = jnp.dtype(f"uint{width}")
-    bits = jax.lax.bitcast_convert_type(widened, word)
-    # Stored zero codes have positive sign; multiplying by a negative scale gives them negative zero.
-    negative = ((sign != 0) ^ (codes < 0)).astype(word) << word.type(width - 1)
-    magnitude = jnp.where(codes != 0, bits, word.type(0))
-    exact = jax.lax.bitcast_convert_type(magnitude | negative, dtype)
-    return jnp.where((biased == 0) & (fraction != 0), exact, ordinary)
-
-
-def _decode_ternary(dtype, codes, scale):
-    """The codes decoded at their scale (`_ternary_decoded`), linear in the scale (`generation.linear_map`):
-    its tangent the same exact decode at the scale's direction, its transpose the floating arithmetic's,
-    reducing broadcasts in the scale's own layout, at every order."""
-    def applied(held, direction):
-        return _ternary_decoded(dtype, held[0], direction)
-
-    def pulled(held, cotangent):
-        codes, scale = held
-        _, pull = jax.vjp(lambda weights: _ternary_arithmetic(dtype, codes, weights), scale)
-        return pull(cotangent)[0]
-
-    return generation.linear_map(applied, pulled, (codes, scale), scale)
 
 
 def window_byte_rows(depth: int, layout: packed.WindowLayout = packed.WINDOW) -> np.ndarray:

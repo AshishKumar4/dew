@@ -92,7 +92,7 @@ from dew.nn.kernels.templates.gemm import (
     scattered,
     sides as hook_sides,
 )
-from dew.nn.kernels.templates.gemm.factored import factored, owed_exactly, owed_native, per_row
+from dew.nn.kernels.templates.gemm.factored import factored, owed_product, per_row
 from dew.nn.kernels.templates.gemm.hooks import (
     NO_HOOKS,
     ColumnLocal,
@@ -691,11 +691,6 @@ def decoded_matrix(matrix) -> jax.Array:
     return matrix.unscaled(jnp.bfloat16) if isinstance(matrix, TernaryWeights) else matrix.decoded()
 
 
-def decoded_operands(matrix, group_sizes: jax.Array | None) -> tuple:
-    """`factored`'s `prepared`: a packed matrix decoded (`decoded_matrix`) beside its group sizes."""
-    return decoded_matrix(matrix), group_sizes
-
-
 def decoded_product(rows: jax.Array, matrix, group_sizes: jax.Array | None,
                     gather: jax.Array | None = None, *, interpret_on_cpu: bool) -> jax.Array:
     """A packed matrix's portable product: bf16 `rows` (`gather`'s where given, read where they lie) times
@@ -705,13 +700,6 @@ def decoded_product(rows: jax.Array, matrix, group_sizes: jax.Array | None,
                   precision=jax.lax.Precision.DEFAULT, interpret_on_cpu=interpret_on_cpu, gather=gather)
     assert isinstance(summed, jax.Array), "an unpaired product has one output"
     return summed
-
-
-def interpreted_wide(interpret_on_cpu: bool) -> Callable:
-    """`wide_transpose` as `factored`'s `wide`, interpreted where `interpret_on_cpu` asks, as the product's
-    own pullback is (`_interpreted`), wherever the rescue traces it."""
-    wide = functools.partial(wide_transpose, interpret_on_cpu=interpret_on_cpu)
-    return functools.partial(_interpreted, wide, interpret_on_cpu)
 
 
 def _interpreted(product: Callable, interpret_on_cpu: bool, *operands) -> jax.Array:
@@ -1076,17 +1064,15 @@ def nvfp4_product(lhs: jax.Array, matrix: NvFp4, group_sizes: jax.Array | None =
         product = functools.partial(decoded_product, interpret_on_cpu=interpret_on_cpu)
         operands = (bank, group_sizes, gather)
     # The frozen tensor scale (a matrix's, its columns', a group's: each row its group's, in `factored`) and
-    # the owed 2^8 apart, in one rounding (no scale past 2^120 overflowing them).
+    # the owed 2^8.
     scale = jax.lax.stop_gradient(jnp.asarray(bank.scale, jnp.float32))
-    return factored(product, operands, scale, lhs, gather=gather,
-                    groups=None if group_sizes is None else sizes, owed=bits.NVFP4_OWED, least=NvFp4.LEAST,
-                    wide=interpreted_wide(interpret_on_cpu), finished=finished,
-                    wide_operands=(bank, group_sizes), prepared=decoded_operands).astype(out_dtype)
+    return factored(product, operands, scale, lhs, groups=None if group_sizes is None else sizes,
+                    owed=bits.NVFP4_OWED, finished=finished).astype(out_dtype)
 
 
 def _packed_finish(launch, bound, bank: NvFp4, count: int, *, dense: bool, interpret_on_cpu: bool):
     """A bank's packed product finished in its launch's epilogue (row 13743): its experts' column scales and
-    the owed 2^8 (`factored.owed_native`, CUDA's alone), the measured case, whose finish after the launch
+    the owed 2^8 (`factored.owed_product`), the measured case, whose finish after the launch
     gathers each row's expert's columns slower. None elsewhere: a matrix's scale (XLA's
     output conversion takes it free; the epilogue slowed it), a bank's scalar scales (their
     gather unmeasured), a decode's rows, interpreted, a TPU's or a placed scale."""
@@ -1094,9 +1080,8 @@ def _packed_finish(launch, bound, bank: NvFp4, count: int, *, dense: bool, inter
             or xla_products.interpreted(interpret_on_cpu) or targets.tpu(generation.gpu_target())
             or count <= NVFP4_DECODE_ROWS or not launched_whole(bank.scale)):
         return None
-    raised = round(np.log2(bits.NVFP4_OWED))
     # Its side the experts' column scales as they lie, each tile reading its group's columns.
-    hooks = Hooks(epilogue=functools.partial(owed_native, raised=raised),
+    hooks = Hooks(epilogue=functools.partial(owed_product, owed=bits.NVFP4_OWED),
                   epilogue_axes=((GROUPS, 'columns'),))
     finishing = {name: value for name, value in bound.arguments.items() if name not in ('hooks', 'interpret')}
     finishing['epilogue_operands'] = (jax.eval_shape(jnp.asarray, bank.scale),)
@@ -1108,7 +1093,7 @@ def _packed_finish(launch, bound, bank: NvFp4, count: int, *, dense: bool, inter
 
     def finish(rows, words, scales, sizes, gather, first, factor, groups):
         def owed(product):
-            return owed_exactly(product, per_row(factor, groups, product.shape[0]), raised)
+            return owed_product(product, per_row(factor, groups, product.shape[0]), bits.NVFP4_OWED)
 
         def kernel(*operands, interpret: bool):  # interpreted on the CPU: the plain launch, the exact finish
             if not interpret:

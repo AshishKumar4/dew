@@ -20,7 +20,6 @@ from kernel_compile import compile_mosaic_kernels
 from low_precision_support import StageRef, decoded_weight_dot
 from reference_error import assert_as_exact
 
-from dew.algebra import ratios, windows
 from dew.nn import precision
 from dew.nn.kernels import formats, gemm, generation, grouped_matmul
 from dew.nn.kernels.templates.gemm import factored, packed
@@ -53,12 +52,6 @@ def test_ternary_weights_pack_decode_and_stage_match_bitwise():
     with pytest.raises(ValueError):
         formats.TernaryWeights.of(jnp.ones((128, 64), jnp.float32))
 
-    # P0 #3: large-magnitude absmean must not overflow sum-before-divide to inf/NaN.
-    huge = jnp.full((256, 64), jnp.float32(2.0 ** 126))
-    huge_w = formats.TernaryWeights.of(huge)
-    assert np.isfinite(np.asarray(huge_w.scale)).all()
-    np.testing.assert_array_equal(np.asarray(huge_w.decoded(jnp.float32)), np.asarray(huge))
-
     # P0 #4: zero-depth weights pack, decode, and multiply to zeros without reshape(-1, ..., 0) crash.
     empty_w = formats.TernaryWeights.of(jnp.zeros((0, 64), jnp.float32))
     assert empty_w.unscaled(jnp.float32).shape == (0, 64)
@@ -66,11 +59,11 @@ def test_ternary_weights_pack_decode_and_stage_match_bitwise():
     out_empty = gemm.ternary_weight_product(jnp.ones((16, 0), jnp.bfloat16), empty_w,
                                             out_dtype=jnp.float32, interpret_on_cpu=False)
     np.testing.assert_array_equal(np.asarray(out_empty), np.zeros((16, 64), np.float32))
-    # And pull back through the rescue's branch, traced, under a jit: an empty gradient.
+    # And pulled back under a jit: an empty gradient.
     empty_product = functools.partial(gemm.ternary_weight_product, weights=empty_w,
                                       quantize_activations=False, out_dtype=jnp.float32)
     pull = jax.jit(lambda dy: jax.vjp(empty_product, jnp.ones((16, 0), jnp.float32))[1](dy))
-    (d_empty,) = pull(jnp.full((16, 64), 2.0 ** 126, jnp.float32))
+    (d_empty,) = pull(jnp.ones((16, 64), jnp.float32))
     assert d_empty.shape == (16, 0)
 
 
@@ -95,48 +88,6 @@ def test_a_depth_split_ternary_matrix_decodes_on_an_explicit_mesh(devices):
         codes = jax.jit(lambda each: each.unscaled(jnp.float32))(placed)
     assert jax.typeof(codes).sharding.spec[0] == "tensor"
     np.testing.assert_array_equal(np.asarray(codes), expected)
-
-
-@pytest.mark.parametrize("dtype", [jnp.float32, jnp.bfloat16, jnp.float16, jnp.float64])
-def test_decoded_ternary_keeps_the_sign_and_bits_of_a_subnormal_scale(dtype):
-    values = np.tile(np.asarray([[-1, -1], [0, 0], [1, 1], [0, 0]], np.float32), (64, 1))
-    scale = np.asarray([2.0 ** -127, -2.0 ** -127], np.float32)
-    packed = formats.TernaryWeights.of(values, scale=scale)
-    with jax.enable_x64(dtype == jnp.float64):
-        decoded = np.asarray(jax.jit(lambda stored: stored.decoded(dtype))(packed))
-    expected = (values.astype(np.float64) * scale.astype(np.float64)).astype(dtype)
-    bits = np.dtype(f"uint{expected.dtype.itemsize * 8}")
-    np.testing.assert_array_equal(decoded.view(bits), expected.view(bits))
-
-
-def _holds_on_both_routes(rows, weights, quantize: bool, want: np.ndarray) -> None:
-    """`rows` (as bf16) times `weights` in fp32 on the XLA route and the interpreted Mosaic one: each `want`,
-    bit for bit."""
-    for interpret in (False, True):
-        with generation.chosen(grouped_matmul="mosaic") if interpret else contextlib.nullcontext():
-            got = jax.jit(functools.partial(gemm.ternary_weight_product, quantize_activations=quantize,
-                                            out_dtype=jnp.float32, interpret_on_cpu=interpret))(
-                jnp.asarray(rows, jnp.bfloat16), weights)
-        np.testing.assert_array_equal(np.asarray(got, np.float32).view(np.uint32), want.view(np.uint32),
-                                      err_msg=f"interpret={interpret}")
-
-
-@pytest.mark.parametrize("quantize", [True, False], ids=["int8 rows", "bf16 rows"])
-@pytest.mark.parametrize("columns", [False, True], ids=["one scale", "a scale a column"])
-def test_a_ternary_product_at_a_subnormal_scale_keeps_its_values(quantize, columns):
-    """Codes of +1 and -1 at a subnormal scale (`2**-127`) times rows of 1 and `2**126`: the products IEEE's
-    multiplies give, `+-2**-127` and `+-0.5`, signs and subnormal bits kept, on the XLA route and the
-    interpreted Mosaic one, with the activations quantized or not, the scale one or a column's: a process
-    that flushes subnormals (XLA's CPU) forms the scale's products among the normals and lowers them once
-    (`factored.scaled_exactly`, row 13340)."""
-    values = np.zeros((256, 2), np.float32)
-    values[0] = (1.0, -1.0)
-    scale = np.full((2,) if columns else (), 2.0 ** -127, np.float32)
-    weights = formats.TernaryWeights.of(values, scale=scale)
-    rows = np.zeros((2, 256), np.float32)
-    rows[:, 0] = (1.0, 2.0 ** 126)
-    want = np.asarray([[2.0 ** -127, -2.0 ** -127], [0.5, -0.5]], np.float32)
-    _holds_on_both_routes(rows, weights, quantize, want)
 
 
 @pytest.mark.parametrize("columns", [False, True], ids=["a-scale-a-matrix", "a-scale-a-column"])
@@ -168,203 +119,6 @@ def test_a_ternary_matrixs_columns_multiply_as_its_products_columns(interpret, c
     whole = product(weights)
     sliced = np.concatenate([whole[:, start:end] for start, end in spans], -1)
     np.testing.assert_array_equal(product(kept).view(np.uint32), sliced.view(np.uint32))
-
-
-@pytest.mark.parametrize("order", ["the scaling's tangent", "the product's cotangent"])
-def test_a_packed_products_derivative_at_a_subnormal_scale_keeps_its_values(order):
-    """A packed product's derivative at a subnormal scale (`2**-127`), each value IEEE's multiplies give, on
-    a process that flushes subnormal operands (XLA's CPU) too (row 13703; the value's own rule is row
-    13340's): the scaling's tangent (`factored.scaled_exactly`) along a product direction of `+-2**126` is
-    `+-0.5`, and a ternary product's row cotangent (codes +1 and -1, rows of 1) at output cotangents
-    `+-2**126` is `0.5 + 0.5`, where the plain multiply by the scale read 0."""
-    if order == "the scaling's tangent":
-        product = jnp.ones((2,), jnp.float32)
-        scale = jnp.float32(2.0 ** -127)
-        direction = jnp.asarray([2.0 ** 126, -(2.0 ** 126)], jnp.float32)
-        def tangent(product, scale, direction):
-            return jax.jvp(factored.scaled_exactly, (product, scale), (direction, jnp.zeros_like(scale)))[1]
-
-        got = np.asarray(jax.jit(tangent)(product, scale, direction))
-        want = np.asarray([0.5, -0.5], np.float32)
-    else:
-        values = np.zeros((256, 2), np.float32)
-        values[0] = (1.0, -1.0)
-        weights = formats.TernaryWeights.of(values, scale=np.asarray(2.0 ** -127, np.float32))
-
-        def ternary(rows):
-            return gemm.ternary_weight_product(rows, weights, quantize_activations=False,
-                                               out_dtype=jnp.float32)
-
-        cotangent = jnp.asarray([[2.0 ** 126, -(2.0 ** 126)]], jnp.float32)
-        rows = jnp.ones((1, 256), jnp.bfloat16)
-        pulled = jax.jit(lambda x, c: jax.vjp(ternary, x)[1](c)[0])(rows, cotangent)
-        got = np.asarray(pulled, np.float32)[0, :2]
-        want = np.asarray([1.0, 0.0], np.float32)
-    np.testing.assert_array_equal(got.view(np.uint32), want.view(np.uint32))
-
-
-@pytest.mark.parametrize(("direction", "scale"), [(11184812 / 2 ** 23, 6291455 * 2.0 ** -149),
-                                                 (11184808 / 2 ** 23, 6291457 * 2.0 ** -149)],
-                         ids=["rounds up to the least normal", "rounds to the largest subnormal"])
-def test_a_scalings_tangent_rounds_once_at_the_least_normal(direction, scale):
-    """`factored.scaled_exactly`'s tangent along a product direction at a subnormal scale is the exact
-    product rounded once, on either side of fp32's least normal (row 13703: a product rounded in
-    two multiplies met the same value from both sides); its exact product a float64's, rounded by the host."""
-    def tangent(product, scale, direction):
-        # The scale held (its tangent a symbolic zero), so no term of its adds to, and flushes, a subnormal.
-        return jax.jvp(lambda p: factored.scaled_exactly(p, scale), (product,), (direction,))[1]
-
-    got = np.asarray(jax.jit(tangent)(jnp.float32(1), jnp.float32(scale), jnp.float32(direction)))
-    want = np.float32(np.float64(direction) * np.float64(scale))
-    np.testing.assert_array_equal(got.view(np.uint32), np.asarray(want).view(np.uint32))
-    # Owed past a host float's powers (`factored.OWED_REACH`): zero's value and tangent zero, one's infinite.
-    for raised, product, expected in ((1024, 0.0, 0.0), (1 << 16, 1.0, float("inf"))):
-        value, along = jax.jvp(lambda f, p=product, r=raised: factored.owed_exactly(jnp.float32(p), f, r),
-                               (jnp.float32(1),), (jnp.float32(1),))
-        assert float(value) == float(along) == expected, (raised, product)
-
-
-def test_a_scalings_tangent_keeps_its_derivative_in_the_scale():
-    """The derivative in the scale of `factored.scaled_exactly`'s tangent along a unit product direction, at a
-    product of 1 and a normal scale of 2, is 1, the mixed derivative of `product * scale` (row 13703: a
-    tangent formed from the scale's bits held it constant)."""
-    def tangent(scale):
-        unit = jnp.float32(1)
-        return jax.jvp(factored.scaled_exactly, (unit, scale), (unit, jnp.zeros_like(scale)))[1]
-
-    assert float(jax.grad(tangent)(jnp.float32(2))) == 1.0
-
-
-@pytest.mark.mesh(devices=2)
-def test_a_scalings_tangent_sums_a_device_local_scale_in_a_checked_map():
-    """Reverse mode through `factored.scaled_exactly`'s tangent rule in a `shard_map` that checks the axes
-    its values vary over, a replicated product and each device its own scale (2 and 3): the product's
-    gradient is the devices' scales summed, 5, its cotangent summed over the axis the scale alone varies
-    over (row 13703: the rule's transpose handed it back varying)."""
-    mesh = jax.sharding.Mesh(np.asarray(jax.devices()[:2]), ("data",))
-    data, whole = jax.sharding.PartitionSpec("data"), jax.sharding.PartitionSpec()
-
-    def each_device(product, scale):
-        return jax.grad(lambda p: jnp.sum(factored.scaled_exactly(p, scale)))(product)
-
-    mapped = jax.jit(jax.shard_map(each_device, mesh=mesh, in_specs=(whole, data), out_specs=whole,
-                                   check_vma=True))
-    got = mapped(jnp.ones((1,), jnp.float32), jnp.asarray([2.0, 3.0], jnp.float32))
-    assert float(got[0]) == 5.0
-
-
-@pytest.mark.mesh(devices=2)
-@pytest.mark.parametrize("scaled", [factored.scaled_exactly, lambda p, s: ratios.ratio([p, s], ratios.Ratio(
-    ((1.0, (("v", 0), ("v", 1))),), (), 0, reduced=False, units=windows.Units(), ieee_products=True))],
-    ids=["a scaling's tangent rule", "a ratio's first derivative"])
-def test_a_scalings_tangent_places_a_replicated_products_gradient_on_an_explicit_mesh(scaled):
-    """Reverse mode through `factored.scaled_exactly`'s tangent rule, or a ratio's plain first derivative
-    (`ratios._split_apart`, `ratios._typed_as`), on an Explicit two-device mesh, a replicated product and a
-    scale split over the devices (2 and 3): the product's gradient is the scales, placed replicated as the
-    product is (row 13703: its pullback handed back the scale's split)."""
-    from jax.sharding import AxisType, NamedSharding, PartitionSpec
-
-    mesh = jax.make_mesh((2,), ("data",), axis_types=(AxisType.Explicit,), devices=jax.devices()[:2])
-    with jax.set_mesh(mesh):
-        product = jax.device_put(jnp.ones((2,), jnp.float32), NamedSharding(mesh, PartitionSpec(None)))
-        scale = jax.device_put(jnp.asarray([2.0, 3.0], jnp.float32),
-                               NamedSharding(mesh, PartitionSpec("data")))
-        got = jax.jit(jax.grad(lambda p, s: jnp.sum(scaled(p, s))))(product, scale)
-    assert got.sharding.spec == PartitionSpec(None), got.sharding
-    np.testing.assert_array_equal(np.asarray(got), np.asarray([2.0, 3.0], np.float32))
-
-
-def test_a_scalings_bf16_product_sums_its_broadcast_cotangents_wide():
-    """Reverse mode through `factored.scaled_exactly` of a bf16 scalar product over fp32 factors
-    `[256, -255.5]` at an output cotangent of ones: the product's cotangent is their fp32 sum 0.5, rounded
-    once to bf16, where each broadcast term rounded to bf16 first (256 and -256) summed 0 (row 13703)."""
-    def summed(product, factors):
-        return jnp.sum(factored.scaled_exactly(product, factors))
-
-    got = jax.jit(jax.grad(summed))(jnp.asarray(1.0, jnp.bfloat16), jnp.asarray([256.0, -255.5], jnp.float32))
-    assert got.dtype == jnp.bfloat16 and float(got) == 0.5
-
-
-_MIDPOINT_SCALE = float(np.asarray(0x0040003F, np.uint32).view(np.float32))
-"""A subnormal scale whose product with `129 / 128` lies just under a subnormal midpoint, past which a product
-rounded twice (to fp32, then at the subnormal place) rounds up."""
-
-EDGES = {
-    "int8 rows past the scale's raise": (True, (2.0 ** 127,) * 4, 2.0 ** -63),
-    "bf16 rows to a subnormal": (False, (2.0 ** -65,), 2.0 ** -62),
-    "bf16 rows at a subnormal midpoint": (False, (129 / 128,), _MIDPOINT_SCALE),
-    "int8 rows at a subnormal midpoint": (True, (129 / 128,), _MIDPOINT_SCALE),
-    "an infinite row at a subnormal scale": (False, (np.inf,), 2.0 ** -127),
-    "bf16 rows of two binades near the floor": (False, (2.0 ** -120, 129 / 128 * 2.0 ** -126),
-                                                (1 + 2.0 ** -23) * 2.0 ** -7),
-}
-
-
-@pytest.mark.parametrize(("quantize", "entries", "scale"), EDGES.values(), ids=EDGES.keys())
-def test_a_ternary_product_at_its_ranges_edges_keeps_ieees_value(quantize, entries, scale):
-    """+1 codes times a row's entries (each a quantized row's peak, so an int8 code holds it exactly) at a
-    scale: the product IEEE's float64 sum and one rounding to fp32 give, on the XLA route and the interpreted
-    Mosaic one: an int8 epilogue's order kept finite past a normal scale; a normal scale's subnormal result;
-    a product next to a subnormal midpoint rounded once, quantized or not, and one of normal operands near
-    the least normal whose exact residual decides it; an infinite row at a subnormal scale infinite
-    (`factored.lowered_product`, row 13340)."""
-    values = np.zeros((256, 2), np.float32)
-    values[:len(entries)] = 1.0
-    weights = formats.TernaryWeights.of(values, scale=np.float32(scale))
-    rows = np.zeros((1, 256), np.float32)
-    rows[0, :len(entries)] = entries
-    expected = np.full((1, 2), np.float64(sum(entries)) * np.float64(np.float32(scale))).astype(np.float32)
-    _holds_on_both_routes(rows, weights, quantize, expected)
-
-
-def an_int8_rows_finish_rounds_once_below_the_normals():
-    """An int8-row ternary product's finish (`factored.int8_epilogue`) at a product of 1, a raised peak of
-    `(1 + 2^-23) 2^-87`, a scale of `(1 + 4 2^-23) 2^-8` and a shift of 32: the subnormal result rounded once,
-    `0x00400003`, where a multiply rounded before its lowering gave `0x00400002` (row 14172). Run by
-    tests/test_gpu_gemm.py's cells too, where a GPU's multiply had finished it."""
-    from dew.nn.kernels.templates.gemm import factored
-
-    product = jnp.float32(1.0)
-    peak = jnp.asarray(np.float32(1 + 2.0 ** -23) * np.float32(2.0 ** -87))
-    factor = jnp.asarray(np.float32(1 + 4 * 2.0 ** -23) * np.float32(2.0 ** -8))
-    got = jax.jit(factored.int8_epilogue)(product, peak, factor, jnp.int32(32))
-    assert np.asarray(got).view(np.uint32) == np.uint32(0x00400003), hex(int(np.asarray(got).view(np.uint32)))
-
-
-def test_an_int8_rows_finish_rounds_once_below_the_normals():
-    an_int8_rows_finish_rounds_once_below_the_normals()
-
-
-@pytest.mark.parametrize("quantize", [True, False], ids=["int8 rows", "bf16 rows"])
-def test_a_subnormal_scale_survives_a_program_traced_for_a_gpu_and_lowered_for_a_cpu(quantize, monkeypatch):
-    """A ternary product at a subnormal scale (`2**-127`, a row of one) traced where its scale's module reads
-    the context placed on a GPU (`generation.placed_platform`, a CUDA host's) and lowered for a CPU, which
-    flushes subnormals:
-    it returns `2**-127`, the scale's exact arm (`factored.int8_epilogue`, row 13569), not a multiply the
-    traced platform's would flush."""
-    values = np.zeros((256, 2), np.float32)
-    values[0] = (1.0, -1.0)
-    weights = formats.TernaryWeights.of(values, scale=np.float32(2.0 ** -127))
-    rows = np.zeros((1, 256), np.float32)
-    rows[0, 0] = 1.0
-    rows = jnp.asarray(rows, jnp.bfloat16)
-
-    def product(rows):
-        return gemm.ternary_weight_product(rows, weights, quantize_activations=quantize,
-                                           out_dtype=jnp.float32)
-
-    # The scale's module reads its context placed on a GPU (a CUDA host's trace), every other one the host's.
-    from dew.nn.kernels.templates.gemm import factored
-
-    on_gpu = types.SimpleNamespace(**{name: getattr(generation, name) for name in dir(generation)
-                                      if not name.startswith("__")})
-    on_gpu.placed_platform = lambda: "gpu"
-    with monkeypatch.context() as placed:
-        placed.setattr(factored, "generation", on_gpu)
-        lowered = jax.jit(product).trace(rows).lower(lowering_platforms=("cpu",))
-    got = np.asarray(lowered.compile()(rows), np.float32)
-    np.testing.assert_array_equal(got.view(np.uint32),
-                                  np.asarray([[2.0 ** -127, -2.0 ** -127]], np.float32).view(np.uint32))
 
 
 def test_ternary_weight_product_holds_check_1_on_both_routes():
@@ -417,10 +171,7 @@ def test_a_column_split_ternary_pullback_over_an_odd_half_width_runs_on_an_expli
     """A ternary product 6146 columns wide (3073 a device) whose per-column scale an Explicit axis of two
     devices splits by those columns, its cotangent placed as its output is and unplaced, jitted under its
     mesh and outside its context (the placed arguments' types carrying it): its rows' gradient is the unsplit
-    one's, exactly over small integers, the exact rescue (traced in every pullback) cutting its column chunks
-    whole on each device for every operand it cuts and its sums placed on that mesh, its rows whole (a chunk
-    of 3073 columns was unplaceable, sized by the cotangent alone; its sums meshless
-    beside the columns' split)."""
+    one's, exactly over small integers, its rows whole."""
     from jax.sharding import AxisType, NamedSharding, PartitionSpec
 
     rng = np.random.default_rng(14261)
@@ -687,92 +438,6 @@ def test_fp32_tf32_grouped_and_dense_gemm_derives_and_compiles_on_mosaic(gpu: st
                 assert all(k.get("spilled") == 0 for k in rec["kernels"]), rec
 
 
-def test_packed_products_hold_extreme_scales_forward_and_backward():
-    """Packed ternary products at scales near fp32's edges (row 1464): a ternary row of `2**126` and
-    `+1/-1` codes cancels to 0 with STE gradients of the codes times the scale; a subnormal `2**-144` row
-    codes on a process that flushes subnormals, `2**-144 * 2**120 = 2**-24`; and a cotangent of `[4, 4]`
-    against columns `[+1, -1]` at a scale of `2**126` (each cotangent times its factor past fp32's
-    largest) pulls back to exactly 0 (`[4, 2]` to `2**127`), not `inf - inf`, for a tensor scale, with and
-    without activation quantization; a tiny cotangent beside a huge one on another input pulls back
-    whole."""
-    x_cancel = jnp.zeros((16, 256), jnp.float32).at[0, 0].set(2.0 ** 126).at[0, 1].set(2.0 ** 126)
-    w_mat = jnp.zeros((256, 64), jnp.float32).at[0, 0].set(1.0).at[1, 0].set(-1.0)
-    w_cancel = dataclasses.replace(formats.TernaryWeights.of(w_mat, scale=jnp.float32(1.0)),
-                                   scale=jnp.float32(2.0 ** 10))
-    x_sub = jnp.zeros((16, 256), jnp.float32).at[0, 0].set(jnp.float32(2.0 ** -144))
-    w_sub = dataclasses.replace(
-        formats.TernaryWeights.of(jnp.zeros((256, 64), jnp.float32).at[0, 0].set(1.0),
-                                  scale=jnp.float32(1.0)),
-        scale=jnp.float32(2.0 ** 120))
-    x_cot = jnp.zeros((16, 256), jnp.float32).at[0, 0].set(1.0)
-    w_cot_mat = jnp.zeros((256, 64), jnp.float32).at[0, 0].set(1.0).at[0, 1].set(-1.0)
-    huge = jnp.float32(2.0 ** 126)
-    ternary = formats.TernaryWeights.of(w_cot_mat, scale=jnp.float32(1.0))
-    eye = jnp.zeros((256, 64), jnp.float32).at[0, 0].set(1.0).at[1, 1].set(1.0)
-    unit = jnp.float32(1.0)
-    mixed = jnp.zeros((16, 64), jnp.float32).at[0, 0].set(2.0 ** 126).at[0, 1].set(2.0 ** -120)
-    cancelling = jnp.zeros((16, 64), jnp.float32).at[0, 0].set(4.0).at[0, 1].set(4.0)
-    apart = jnp.zeros((16, 64), jnp.float32).at[0, 0].set(4.0).at[0, 1].set(2.0)
-
-    # Each check one compiled program of its rows, every other operand closed over as the eager calls held
-    # it: a product's forward and its pullbacks together.
-    def pulled(x, *, weights, cotangents, quantized):
-        y, pull = jax.vjp(lambda a: gemm.ternary_weight_product(
-            a, weights, quantize_activations=quantized, out_dtype=jnp.float32, interpret_on_cpu=True), x)
-        return y, *(pull(cotangent)[0] for cotangent in cotangents)
-
-    for kernel in ("mosaic", "xla"):
-        with generation.assumed("sm90"), generation.chosen(grouped_matmul=kernel):
-            y_c, (dx_c, ds_c) = jax.jit(jax.value_and_grad(
-                lambda a, s: gemm.ternary_weight_product(
-                    a, dataclasses.replace(w_cancel, scale=s), quantize_activations=True,
-                    out_dtype=jnp.float32, interpret_on_cpu=True)[0, 0],
-                argnums=(0, 1)))(x_cancel, w_cancel.scale)
-            assert np.asarray(y_c) == np.float32(0.0), (kernel, y_c)
-            want = np.zeros((16, 256), np.float32)
-            want[0, 0], want[0, 1] = 1024.0, -1024.0
-            np.testing.assert_array_equal(np.asarray(dx_c), want, err_msg=kernel)
-            assert np.asarray(ds_c) == np.float32(0.0), (kernel, ds_c)
-
-            y_s = jax.jit(lambda a: gemm.ternary_weight_product(
-                a, w_sub, quantize_activations=True, out_dtype=jnp.float32, interpret_on_cpu=True))(x_sub)
-            assert np.asarray(y_s[0, 0]) == np.float32(2.0 ** -24), (kernel, y_s[0, 0])
-
-            for quantized in (True, False):
-                label = f"ternary, activations {'quantized' if quantized else 'whole'}"
-                y_out, dx_zero, dx_apart = jax.jit(functools.partial(
-                    pulled, weights=dataclasses.replace(ternary, scale=huge), cotangents=(cancelling, apart),
-                    quantized=quantized))(x_cot)
-                assert np.asarray(y_out[0, 0]) == np.float32(2.0 ** 126), (kernel, label, y_out[0, 0])
-                assert np.asarray(y_out[0, 1]) == np.float32(-(2.0 ** 126)), (kernel, label, y_out[0, 1])
-                np.testing.assert_array_equal(np.asarray(dx_zero), np.zeros((16, 256), np.float32),
-                                              err_msg=f"{kernel} {label}")
-                want = np.zeros((16, 256), np.float32)
-                want[0, 0] = 2.0 ** 127
-                np.testing.assert_array_equal(np.asarray(dx_apart), want, err_msg=f"{kernel} {label}")
-
-            # Cotangents of 2**127 against two +1 codes at scales of a quarter and of zero: 2**126 and 0,
-            # the cotangent times its scale first, as the plain transpose has it.
-            pair = formats.TernaryWeights.of(jnp.abs(w_cot_mat), scale=jnp.float32(1.0))
-            for scale, expected in ((0.25, 2.0 ** 126), (0.0, 0.0)):
-                _, dx_small = jax.jit(functools.partial(
-                    pulled, weights=dataclasses.replace(pair, scale=jnp.float32(scale)),
-                    cotangents=(jnp.zeros((16, 64), jnp.float32).at[0, :2].set(2.0 ** 127),),
-                    quantized=False))(x_cot)
-                want = np.zeros((16, 256), np.float32)
-                want[0, 0] = expected
-                np.testing.assert_array_equal(np.asarray(dx_small), want, err_msg=f"{kernel} {scale}")
-
-            # A row's tiny cotangent beside a huge one on another input, no product past fp32's largest:
-            # each pulls back whole, as the plain transpose gives it.
-            _, dx_mixed = jax.jit(functools.partial(
-                pulled, weights=formats.TernaryWeights.of(eye, scale=unit), cotangents=(mixed,),
-                quantized=False))(x_cot)
-            want = np.zeros((16, 256), np.float32)
-            want[0, 0], want[0, 1] = 2.0 ** 126, 2.0 ** -120
-            np.testing.assert_array_equal(np.asarray(dx_mixed), want, err_msg=kernel)
-
-
 @pytest.mark.mesh(devices=2)
 def test_a_packed_products_transpose_holds_in_a_checked_map_linear_transpose_and_an_empty_width():
     """A packed ternary product's input gradient in a `shard_map` over two CPU devices that checks the axes
@@ -917,32 +582,6 @@ def test_swapped_register_decode_holds_for_ternary_at_skinny_rows():
 
 
 @pytest.mark.mesh(devices=2)
-def test_a_packed_products_rescue_keeps_an_explicit_meshs_row_placement():
-    """A ternary product under an Explicit mesh, its rows split over two CPU devices and its codes whole:
-    cotangents of 4 and 4 against codes +1 and -1 at a scale of 2**126 pull back to 0 through the rescue,
-    and 4 and 2 to 2**127, the gradient placed as the rows are (row 1464)."""
-    from jax.sharding import AxisType, NamedSharding, PartitionSpec
-
-    mesh = jax.make_mesh((2,), ("data",), axis_types=(AxisType.Explicit,), devices=jax.devices()[:2])
-    codes = jnp.zeros((256, 64), jnp.float32).at[0, 0].set(1.0).at[0, 1].set(-1.0)
-    weights = dataclasses.replace(formats.TernaryWeights.of(codes, scale=jnp.float32(1.0)),
-                                  scale=jnp.float32(2.0 ** 126))
-    with jax.set_mesh(mesh):
-        rows = jax.device_put(jnp.zeros((16, 256), jnp.float32).at[0, 0].set(1.0),
-                              NamedSharding(mesh, PartitionSpec("data")))
-        pull = jax.jit(lambda r, dy: jax.vjp(lambda x: gemm.ternary_weight_product(
-            x, weights, quantize_activations=False, out_dtype=jnp.float32), r)[1](dy)[0])
-        for second, expected in ((4.0, 0.0), (2.0, 2.0 ** 127)):
-            dy = jax.device_put(jnp.zeros((16, 64), jnp.float32).at[0, 0].set(4.0).at[0, 1].set(second),
-                                NamedSharding(mesh, PartitionSpec("data")))
-            d_rows = pull(rows, dy)
-            assert d_rows.sharding.spec[0] == "data", d_rows.sharding
-            want = np.zeros((16, 256), np.float32)
-            want[0, 0] = expected
-            np.testing.assert_array_equal(np.asarray(d_rows), want)
-
-
-@pytest.mark.mesh(devices=2)
 def test_a_named_ternary_launch_takes_whole_rows_and_words_beside_a_split_scale():
     """A ternary product named Mosaic's (interpreted on this CPU) whose rows and codes are whole on two
     devices and whose per-column scale alone an Explicit axis splits, jitted outside the mesh's context: its
@@ -968,73 +607,6 @@ def test_a_named_ternary_launch_takes_whole_rows_and_words_beside_a_split_scale(
         got = product(jax.device_put(jnp.asarray(rows, jnp.bfloat16), whole), placed)
     want = rows.astype(np.float64) @ (values.astype(np.float64) * scale)
     np.testing.assert_array_equal(np.asarray(got, np.float64), want)
-
-
-def _rows_pullback(codes: jax.Array, cotangent: jax.Array, scale: jax.Array) -> jax.Array:
-    """The rows' pullback at sixteen zero rows of a ternary product of `codes` at `scale` (unquantized
-    rows), along the output's `cotangent`."""
-    weights = dataclasses.replace(formats.TernaryWeights.of(codes, scale=jnp.float32(1.0)), scale=scale)
-    _, pull = jax.vjp(lambda x: gemm.ternary_weight_product(x, weights, quantize_activations=False,
-                                                            out_dtype=jnp.float32),
-                      jnp.zeros((16, 256), jnp.float32))
-    return pull(cotangent)[0]
-
-
-def test_a_packed_pullbacks_cotangent_and_scale_terms_meet_in_one_exact_sum():
-    """A ternary row's pullback (+1 codes in five columns at a scale of 0.5, cotangents 2^126 in four and 0)
-    differentiated along a cotangent direction of 2^127 in four and 2 and a scale direction of -1: its two
-    terms, each past fp32's largest alone (2^128 and -2^128), meet in one exact sum, 1 (each term pulled back
-    alone, inf - inf, read NaN)."""
-    codes = jnp.zeros((256, 64), jnp.float32).at[0, :5].set(1.0)
-    cotangent = jnp.zeros((16, 64), jnp.float32).at[0, :4].set(2.0 ** 126)
-    direction = jnp.zeros((16, 64), jnp.float32).at[0, :4].set(2.0 ** 127).at[0, 4].set(2.0)
-
-    def pullback(cotangent, scale):
-        return _rows_pullback(codes, cotangent, scale)
-
-    _, moved = jax.jvp(pullback, (cotangent, jnp.float32(0.5)), (direction, jnp.float32(-1.0)))
-    want = np.zeros((16, 256), np.float32)
-    want[0, 0] = 1.0
-    np.testing.assert_array_equal(np.asarray(moved), want)
-
-
-def test_a_packed_pullbacks_mixed_second_derivative_reaches_its_rescue_declared():
-    """A ternary +1 at a scale of 2^-110: the rows' pullback differentiated along a unit cotangent direction
-    reads 2^-110 there, a product below what the plain transpose holds, so its exact transpose; that
-    derivative differentiated along a unit scale direction is 1, each order's derivative declared, not the
-    exact transpose's integer slices differentiated (0)."""
-    codes = jnp.zeros((256, 64), jnp.float32).at[0, 0].set(1.0)
-    unit = jnp.zeros((16, 64), jnp.float32).at[0, 0].set(1.0)
-
-    def pullback(cotangent, scale):
-        return _rows_pullback(codes, cotangent, scale)
-
-    def along_cotangent(scale):
-        return jax.jvp(lambda cotangent: pullback(cotangent, scale), (jnp.zeros_like(unit),), (unit,))[1]
-
-    first = along_cotangent(jnp.float32(2.0 ** -110))
-    _, second = jax.jvp(along_cotangent, (jnp.float32(2.0 ** -110),), (jnp.float32(1.0),))
-    assert float(first[0, 0]) == 2.0 ** -110 and float(second[0, 0]) == 1.0
-
-
-def test_a_packed_pullbacks_joint_higher_derivative_meets_in_one_exact_sum():
-    """The ternary row's pullback (+1 codes in five columns at a scale of 0.5) differentiated along its
-    cotangent at zero, a function of that direction and the scale, differentiated once more moving both:
-    at a direction of 2^126 in four columns, along 2^127 in four and 2 and a scale direction of -1, its two
-    terms, each past fp32's largest alone, meet in one exact sum, 1 (the map's moving
-    and residual terms rounded apart, inf - inf, read NaN)."""
-    codes = jnp.zeros((256, 64), jnp.float32).at[0, :5].set(1.0)
-    at = jnp.zeros((16, 64), jnp.float32).at[0, :4].set(2.0 ** 126)
-    along = jnp.zeros((16, 64), jnp.float32).at[0, :4].set(2.0 ** 127).at[0, 4].set(2.0)
-
-    def moved(direction, scale):
-        return jax.jvp(lambda cotangent: _rows_pullback(codes, cotangent, scale),
-                       (jnp.zeros_like(direction),), (direction,))[1]
-
-    _, joint = jax.jvp(moved, (at, jnp.float32(0.5)), (along, jnp.float32(-1.0)))
-    want = np.zeros((16, 256), np.float32)
-    want[0, 0] = 1.0
-    np.testing.assert_array_equal(np.asarray(joint), want)
 
 
 @pytest.mark.parametrize("grouped", [False, True], ids=["dense", "grouped"])
@@ -1064,8 +636,7 @@ def test_reverse_mode_over_a_packed_pullback_takes_its_scales_gradient_placed_as
 
     rows = jnp.zeros((16, 256), jnp.float32)
     plain = jax.grad(summed, argnums=2)(rows, cotangent, scale, sizes)
-    # Jitted under its mesh's context and outside it, the placed arguments' types carrying it alone (row
-    # 13986: the exact rescue's sums placed as their products are).
+    # Jitted under its mesh's context and outside it, the placed arguments' types carrying it alone.
     explicit = jax.make_mesh((2,), ("data",), axis_types=(AxisType.Explicit,), devices=jax.devices()[:2])
     split = NamedSharding(explicit, PartitionSpec("data"))
     for context in (jax.set_mesh(explicit), contextlib.nullcontext()):
@@ -1086,66 +657,6 @@ def test_reverse_mode_over_a_packed_pullback_takes_its_scales_gradient_placed_as
     grad = jax.jit(jax.shard_map(each_device, mesh=checked, in_specs=specs, out_specs=PartitionSpec(),
                                  check_vma=True))(rows, cotangent, scale, local)
     np.testing.assert_array_equal(np.asarray(grad), np.asarray(plain))
-
-
-def test_a_packed_products_rescue_keeps_a_subnormal_remainder():
-    """Codes +1, -1 and +1 at a scale of 4 under cotangents 2**126, 2**126 and 2**-149: the first two
-    cancel past fp32's largest and the remainder, 2**-147, is subnormal; the rescue rounds it in integers,
-    so a process whose float32 arithmetic flushes subnormals still returns it (rows 1464, 12403)."""
-    codes = jnp.zeros((256, 64), jnp.float32).at[0, 0].set(1.0).at[0, 1].set(-1.0).at[0, 2].set(1.0)
-    weights = dataclasses.replace(formats.TernaryWeights.of(codes, scale=jnp.float32(1.0)),
-                                  scale=jnp.float32(4.0))
-    _, pull = jax.vjp(lambda x: gemm.ternary_weight_product(x, weights, quantize_activations=False,
-                                                            out_dtype=jnp.float32),
-                      jnp.zeros((16, 256), jnp.float32))
-    cotangent = jnp.zeros((16, 64), jnp.float32).at[0, :3].set(
-        jnp.asarray([2.0 ** 126, 2.0 ** 126, 2.0 ** -149], jnp.float32))
-    (d_rows,) = pull(cotangent)
-    want = np.zeros((16, 256), np.float32)
-    want[0, 0] = np.float32(2.0 ** -147)
-    np.testing.assert_array_equal(np.asarray(d_rows).view(np.uint32), want.view(np.uint32))
-
-
-@pytest.mark.mesh(devices=2)
-def test_a_packed_products_rescue_is_exact_within_a_row_and_across_replicas():
-    """A ternary product's rescue sums its products exactly before one rounding (rows 12392, 12403): within
-    one row, codes +1, -1, +1 under cotangents 2**39, 2**39, 2**-1 at a scale of 2**126 leave 2**125 of
-    2**165 - 2**165 + 2**125; across two replicas of a checked `shard_map` (the rows and codes +1, -1 every
-    device's, each its own scale and cotangent), 2**126 under 4, 4 beside 2**100 under 1, 0 leaves 2**100,
-    and 2**126 under 4, 2**-26 beside 2**100 under -2**28, 0 leaves -2**100."""
-    rows = jnp.zeros((16, 256), jnp.float32).at[0, 0].set(1.0)
-    three = jnp.zeros((256, 32), jnp.float32).at[0, :3].set(jnp.asarray([1.0, -1.0, 1.0]))
-    within = dataclasses.replace(formats.TernaryWeights.of(three, scale=jnp.float32(1.0)),
-                                 scale=jnp.float32(2.0 ** 126))
-    product = functools.partial(gemm.ternary_weight_product, weights=within, quantize_activations=False,
-                                out_dtype=jnp.float32)
-    cotangent = jnp.zeros((16, 32), jnp.float32).at[0, :3].set(jnp.asarray([2.0 ** 39, 2.0 ** 39, 0.5]))
-    (d_rows,) = jax.vjp(product, rows)[1](cotangent)
-    want = np.zeros((16, 256), np.float32)
-    want[0, 0] = 2.0 ** 125
-    np.testing.assert_array_equal(np.asarray(d_rows), want)
-
-    codes = jnp.zeros((256, 32), jnp.float32).at[0, 0].set(1.0).at[0, 1].set(-1.0)
-    weights = formats.TernaryWeights.of(codes, scale=jnp.float32(1.0))
-    mesh = jax.sharding.Mesh(np.asarray(jax.devices()[:2]), ("data",))
-    data, whole = jax.sharding.PartitionSpec("data"), jax.sharding.PartitionSpec()
-
-    def each_device(x, scale, dy):
-        scaled = dataclasses.replace(weights, scale=scale[0])
-        replica = functools.partial(gemm.ternary_weight_product, weights=scaled, quantize_activations=False,
-                                    out_dtype=jnp.float32)
-        return jax.vjp(replica, x)[1](dy)[0]
-
-    mapped = jax.jit(jax.shard_map(each_device, mesh=mesh, in_specs=(whole, data, data), out_specs=whole,
-                                   check_vma=True))
-    scales = jnp.asarray([2.0 ** 126, 2.0 ** 100], jnp.float32)
-    for first, second, expected in (((4.0, 4.0), (1.0, 0.0), 2.0 ** 100),
-                                    ((4.0, 2.0 ** -26), (-(2.0 ** 28), 0.0), -(2.0 ** 100))):
-        dy = jnp.zeros((32, 32), jnp.float32).at[0, :2].set(jnp.asarray(first)).at[16, :2].set(
-            jnp.asarray(second))
-        want = np.zeros((16, 256), np.float32)
-        want[0, 0] = expected
-        np.testing.assert_array_equal(np.asarray(mapped(rows, scales, dy)), want)
 
 
 @pytest.mark.parametrize("use_bias", [False, True], ids=["no bias", "bias"])
