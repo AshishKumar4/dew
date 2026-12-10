@@ -656,8 +656,8 @@ def _split(producer, values):
     precision, its custom derivatives kept, and none twice: the producer itself as the prologue's meaning
     (`_whole_value`, `gemm.gemm`'s `prologue_meaning`), which the binder differentiates at every order,
     where only whole arrays meet it; where a launch's derivative takes the prologue's on its tiles too (a
-    producer of custom derivatives), its JVP traced on whole arrays and evaluated on each tile
-    (`_tile_jvp`, `prologue_jvp`); none where JAX's derivative of the stage is the producer's."""
+    producer of custom derivatives), each order's derivative the meaning's on its tiles (`ProducerTiles`,
+    `prologue_tiling`); none where JAX's derivative of the stage is the producer's."""
     leaves, treedef = jax.tree.flatten(values)
 
     def flat(*leaves):
@@ -714,10 +714,10 @@ def _split(producer, values):
     if computed or any(not jnp.issubdtype(array.dtype, jnp.inexact) for array in arrays):
         derivative = {'prologue_meaning': produced()}
     elif any(programs.own_derivative(eq.primitive) for eq in programs.equations(source.jaxpr)):
-        jvp = _tile_jvp(functools.partial(_whole_jvp, produced()), arrays, types, axes)
-        if isinstance(jvp, Refusal):
-            return jvp
-        derivative = {'prologue_jvp': jvp}
+        tiles = ProducerTiles(types, axes)
+        if isinstance(refused := tiles.refusal(produced(), arrays), Refusal):
+            return refused
+        derivative = {'prologue_meaning': produced(), 'prologue_tiling': tiles}
     else:
         derivative = {}
     formed = Formed(staged, closed.replace(jaxpr=jaxpr.replace(outvars=list(sides))) if computed else None,
@@ -725,30 +725,46 @@ def _split(producer, values):
     return arrays[0], function, squeezed, named, derivative, formed
 
 
-def _tile_jvp(whole_jvp, arrays: list, types: tuple, axes: tuple):
-    """Prove the producer's own JVP uses the offered primal and tangent tiles. Keep the original
-    derivative on whole arrays, where higher orders must read its nested custom rules."""
-    count = len(arrays)
+@dataclasses.dataclass(frozen=True)
+class ProducerTiles:
+    """A fused producer's tiling (`derivatives.Tiling`, `gemm.gemm`'s `prologue_tiling`): its base's and side
+    arrays' types and the launch axes each side follows (`_prologue_axes`). A function of whole operands runs
+    on whole arrays as given outside a launch's body, else traced at those types with its calls opened
+    (`_inlined`, its custom derivatives' bodies the producer's) and each output pulled to the kernel's tile
+    (`_prologue_tile`); doubled, the operands then their tangents, each tangent tiled as its operand is."""
 
-    def push(*values):
-        return whole_jvp(*values[:count])(*values[count:])
+    types: tuple
+    axes: tuple
 
-    tangent = functools.partial(_inlined, jax.make_jaxpr(push)(*arrays, *arrays))
-    offered = (*axes, PROLOGUE_AXES, *axes)
-    taken = _prologue_axes(tangent, [*arrays, *arrays], arrays[0].shape)
-    if isinstance(taken, Refusal):
-        return taken
-    if offered != taken:
-        return Refusal("derivative_tiles", "the producer's derivative needs different tiles than its value")
-    return functools.partial(_jvp_on_tile, whole_jvp, tangent, (*types, *types), offered)
+    def evaluate(self, function: Callable, *tiles):
+        if not _on_tiles() and all(tile.shape == aval.shape for tile, aval in zip(tiles, self.types,
+                                                                                    strict=True)):
+            return function(*tiles)
+        closed, shapes = jax.make_jaxpr(function, return_shape=True)(*self.types)
+        made = [_prologue_tile(functools.partial(_output, closed.replace(jaxpr=closed.jaxpr.replace(
+            outvars=[out]))), self.types, self.axes, *tiles) for out in closed.jaxpr.outvars]
+        return jax.tree.unflatten(jax.tree.structure(shapes), made)
+
+    def doubled(self) -> "ProducerTiles":
+        return ProducerTiles((*self.types, *self.types), (*self.axes, PROLOGUE_AXES, *self.axes))
+
+    def refusal(self, meaning: Callable, arrays: list) -> Refusal | None:
+        """The refusal where the meaning's forward derivative reads other tiles of the operands and their
+        tangents than the value does (`_prologue_axes`: a transpose, a whole row read in depth)."""
+        def pushed(*values):
+            return jax.jvp(meaning, values[:len(arrays)], values[len(arrays):])[1]
+
+        tangent = functools.partial(_inlined, jax.make_jaxpr(pushed)(*arrays, *arrays))
+        taken = _prologue_axes(tangent, [*arrays, *arrays], arrays[0].shape)
+        if isinstance(taken, Refusal):
+            return taken
+        return None if taken == self.doubled().axes else Refusal(
+            "derivative_tiles", "the producer's derivative needs different tiles than its value")
 
 
-def _jvp_on_tile(whole_jvp, derivative, types, axes, base, *sides):
-    # Mosaic can stage a proposal on small synthetic tiles before entering a launch context.
-    whole = all(array.shape == aval.shape for array, aval in zip((base, *sides), types, strict=False))
-    if whole and not _on_tiles():
-        return whole_jvp(base, *sides)
-    return functools.partial(_prologue_tile, derivative, types, axes, base, *sides)
+def _output(closed, *args):
+    """`closed`'s one output evaluated over `args`, its calls run in it (`_inlined`)."""
+    return _inlined(closed, *args)[0]
 
 
 def _whole_value(flat, leaves: tuple, places: tuple, shapes: tuple, base, *sides):
@@ -761,15 +777,6 @@ def _whole_value(flat, leaves: tuple, places: tuple, shapes: tuple, base, *sides
         if place is not None:
             inputs[place] = array.reshape(shape)
     return flat(*inputs)
-
-
-def _whole_jvp(produced, base, *sides):
-    """The producer's own JVP at whole arrays (`_tile_jvp`'s): a function of the base's and each side
-    array's tangent giving the operand's, JAX's of the producer's value (`_whole_value`)."""
-    def pushed(*tangents):
-        return jax.jvp(produced, (base, *sides), tangents)[1]
-
-    return pushed
 
 
 def _inlined(closed, *args):
