@@ -2263,13 +2263,9 @@ def _spans_value(held, live):
 def _spans_adjoint(held, cotangents):
     """`_spans`' transpose: each token's cotangent the sum of the spans' cotangents whose spans cover it,
     every sum compensated, never a difference of two: the prefixes' from the token on, the suffixes' before
-    it, the pairs' `j < s <= i` over their rectangle, and the whole's, added in that order, so a prefix's and
-    a suffix's opposite largest terms meet before a pair's (`(M - M) + M`, where `(M + M) - M` overflowed).
-    The rectangle cancels within each row before it sums across rows: each row's columns before the token
-    in one compensated scan (`_scanned`, exclusive), then the rows from the token on in one compensated
-    reduction (`compensated_sum`), so a row's opposite largest terms meet before another row's (`M - M`
-    each row, where across rows first `M + M` overflowed and its compensation made NaN); no second scan,
-    of which a token reads one entry."""
+    it, the pairs' `j < s <= i` over their rectangle, and the whole's. The rectangle is one compensated
+    scan of the pairs' rows from each on (`_scanned`), each token's row of it summed over the columns before
+    the token in one compensated reduction (`compensated_sum`)."""
     _, joined = held
     pairs, prefix, suffix, total = cotangents
     pairs = jnp.where(joined, pairs, 0.0)
@@ -2279,10 +2275,8 @@ def _spans_adjoint(held, cotangents):
         # slower (row 1966); a head's, its pairs a key's alone, is no slower fused.
         pairs = lax.optimization_barrier(pairs)
     count = pairs.shape[0]
-    # `[s, i]`: row `i`'s pairs over the columns before token `s`; then summed over the rows from `s` on.
-    within = _earlier(_scanned(jnp.swapaxes(pairs, 0, 1)))
-    from_token = (jnp.arange(count)[None, :] >= jnp.arange(count)[:, None])[:, :, None]
-    spanning = compensated_sum(jnp.where(from_token, within, 0.0), (1,))
+    before = (jnp.arange(count)[None, :] < jnp.arange(count)[:, None])[:, :, None]
+    spanning = compensated_sum(jnp.where(before, _scanned(pairs, reverse=True), 0.0), (1,))
     return _scanned(prefix, reverse=True) + _earlier(_scanned(suffix)) + spanning + total[None]
 
 
