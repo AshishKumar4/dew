@@ -85,7 +85,7 @@ class Ratio:
     first, a training step's forward tangent and its transpose, the one a plain evaluation's operations
     compute where one holds it (`_realized`, `_plain_tangent`)."""
     transposed: bool = False
-    """A transpose's form (`_cotangent_of`): its terms' last factor the cotangent, which a contraction's
+    """A transpose's form (`_cotangent_of`): its terms' last factor the cotangent, which a site's dot's
     coefficient other than a power of two weighs before the products, as JAX's transpose of a scaled
     product takes it (`_contracted`)."""
     guarded: bool = False
@@ -604,12 +604,12 @@ def _contracted(laid: list, form: Ratio, domain: tuple[int, ...]) -> jax.Array |
     if len(terms) == 1:
         coefficient, indices = terms[0]
         parts = [squeezed(index) for index in indices]
-        # As JAX's derivatives of a scaled product take its scale: a transpose's on its cotangent (its last
-        # factor) before the products, a coefficient whose rounding it moves (no power of two: one of a
-        # power of two rounds alike wherever it is met in range, met where its range holds); a first
+        # As JAX's derivatives of a site's scaled dot take its scale: a transpose's on its cotangent (its
+        # last factor) before the products, a coefficient whose rounding it moves (no power of two: one of
+        # a power of two rounds alike wherever it is met in range, met where its range holds); a first
         # derivative's on its first operand (the plain formula's scaled operand); above it, after the
         # products (a scale of 2^-80 never met with a direction of 2^-80 alone).
-        rounds = math.frexp(abs(coefficient))[0] != 0.5
+        rounds = bool(form.einsum) and math.frexp(abs(coefficient))[0] != 0.5
         after = form.order != 1 and not (form.transposed and rounds)
         if form.transposed and rounds:
             parts[-1] = weighed(coefficient, parts[-1])
@@ -935,11 +935,13 @@ def _tangent(primals, tangents, form: Ratio) -> jax.Array | None:
 
 
 def _contraction(form: Ratio) -> bool:
-    """Whether `form` is a contraction's (`contraction.contracted_ratio`: operands alone, IEEE or guarded
-    products), whose every order a plain evaluation holds (`_realized`): its derivatives contractions again,
-    each the one einsum JAX's derivative of its value is (a second order's two cross terms summed in one,
-    rounded once, as a wide sum's derivative sums them)."""
-    return bool((form.ieee_products or form.guarded) and form.numerator and not form.products
+    """Whether `form` is a site's own dot's (`contraction.contracted_ratio` with its `einsum`: operands
+    alone, IEEE or guarded products), whose every order a plain evaluation holds (`_realized`): its
+    derivatives contractions again, each the one einsum JAX's derivative of the site's dot is (a second
+    order's two cross terms summed in one, rounded once, as a wide sum's derivative sums them). A state's
+    contraction (no `einsum`) keeps its orders above the first the ratio's, whose range no product's
+    passes."""
+    return bool(form.einsum and (form.ieee_products or form.guarded) and form.numerator and not form.products
                 and not form.owed and all(factor[0] == "v" for _, factors in form.numerator
                                           for factor in factors))
 
