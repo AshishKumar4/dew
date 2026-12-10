@@ -13,12 +13,11 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 from jax.core import Tracer
-from jax.custom_derivatives import SymbolicZero
 
 from dew.algebra import ratios, windows
 from dew.nn import float_bits, precision
 from dew.nn.derivative_kinds import Protected
-from dew.nn.derivatives import Realization, Statement, bind, contracted, declared_tangent
+from dew.nn.derivatives import Realization, Statement, bind
 from dew.nn.kernels import generation
 from dew.nn.kernels.templates import axes as side_axes
 from dew.nn.sharding import (
@@ -228,18 +227,32 @@ class _Transpose:
     raised: int
     least: int
 
-    @functools.cached_property
-    def paired(self) -> Callable:
-        """`paired(ran, routed, cotangents, scales)`: the transpose of the sum of the pairs' products
-        (`combined`), its derivative each perturbed operand's term a pair of the same exact sum
-        (`_paired_tangent`): a numerics body (`Protected`), its rescue's exact sum integer limbs of its
-        products' bits (`moved`), which no derivative of a program reaches."""
-        return contracted("test_a_ternary_weight_product_holds_every_order")(
-            declared_tangent(Protected(), self._paired_value, self._paired_tangent, nondiff_argnums=(0, 1),
-                             symbolic_zeros=True))
+    def paired(self, ran, routed, cotangents: tuple, scales: tuple) -> jax.Array:
+        """The transpose of the sum of the pairs' products (`combined`), bilinear in the cotangents and the
+        scales (`generation.bilinear_map`): every order's derivative the same exact sum at the perturbed
+        operands' directions (terms that cancel keep their remainder: 2**126 and 2**125 at scales 4 and 8
+        and 1 at scale 1), never a program's derivative of its rescue's integer limbs (`moved`); each
+        transpose the rows' product times the other operand (`_adjoint`)."""
+        cotangent_types, scale_types = tuple(map(jax.typeof, cotangents)), tuple(map(jax.typeof, scales))
 
-    def _paired_value(self, ran, routed, cotangents, scales):
-        return self.combined(tuple(zip(cotangents, scales, strict=True)), ran, routed)
+        def apply(cotangents, scales):
+            return self.combined(tuple(zip(cotangents, scales, strict=True)), ran, routed)
+
+        def pull_cotangents(scales, rows):
+            return self._adjoint(ran, rows, scales, cotangent_types)
+
+        def pull_scales(cotangents, rows):
+            return self._adjoint(ran, rows, cotangents, scale_types)
+
+        return generation.bilinear_map(apply, pull_cotangents, pull_scales, tuple(cotangents), tuple(scales))
+
+    def _adjoint(self, ran, rows, held: tuple, types: tuple) -> tuple:
+        """The pair sum's transpose in one operand (`paired`): the rows' product (`run`) times each pair's
+        `held` other operand, summed to the moved operand's type (`types`) and placed as it is."""
+        product = self.run(rows.astype(jnp.bfloat16), *ran).astype(jnp.float32)
+        return tuple(_placed(summed_to(unbroadcast(owed_exactly(product, other, self.raised), like.shape),
+                                       like), like.sharding)
+                     for other, like in zip(held, types, strict=True))
 
     def operand_axes(self, ran) -> frozenset:
         """The manual axes the product's own operands, its rows and its matrix's, vary over."""
@@ -517,48 +530,6 @@ class _Transpose:
                                                     for v in (cotangent, factor, coefficients)])
         return jax.lax.cond(special, counted, lambda classes: classes, classes)
 
-    def _paired_tangent(self, ran, routed, primals, tangents):
-        """The pair sum's derivative: bilinear in each pair's cotangent and scale, each perturbed operand's
-        term (a held one's none: an infinite scale meets no cotangent of its own) a pair of one exact sum
-        (`paired` again, so terms that cancel keep their remainder and every order's derivative is
-        declared: 2**126 and 2**125 at scales 4 and 8 and 1 at scale 1 read NaN; a
-        cotangent's and a scale's terms each infinite read NaN), as a linear map of the moving tangents
-        whose residuals carry every array it reads and whose transpose is the product's own (`adjoint`),
-        so reverse mode over it takes no branch of the moving tangents'."""
-        cotangents, scales = primals
-        value = self.paired(ran, routed, cotangents, scales)
-        # Each live tangent's slot: a pair whose cotangent moves (its scale held), or whose scale does.
-        slots = [(moves_cotangent, index)
-                 for index, pair in enumerate(zip(*tangents, strict=True))
-                 for moves_cotangent, tangent in zip((True, False), pair, strict=True)
-                 if not isinstance(tangent, SymbolicZero)]
-        if not slots:
-            return value, jnp.zeros_like(value)
-        moving = tuple(tangents[0 if cotangent else 1][index] for cotangent, index in slots)
-
-        def apply(residuals, moving):
-            ran, routed, cotangents, scales = residuals
-            pairs = [(each, scales[index]) if cotangent else (cotangents[index], each)
-                     for (cotangent, index), each in zip(slots, moving, strict=True)]
-            return self.paired(ran, routed, *map(tuple, zip(*pairs, strict=True)))
-
-        def adjoint(residuals, rows):
-            # The rows' map's transpose: their product (`factored`'s apply) times the held operand of each
-            # slot's pair, summed to the moving one's shape and typed and placed as it is.
-            ran, _, cotangents, scales = residuals
-            product = self.run(rows.astype(jnp.bfloat16), *ran).astype(jnp.float32)
-            terms = []
-            for cotangent, index in slots:
-                held, like = (scales[index], cotangents[index]) if cotangent else (cotangents[index],
-                                                                                    scales[index])
-                terms.append(_placed_like(unbroadcast(owed_exactly(product, held, self.raised),
-                                                      jnp.shape(like)), like))
-            return tuple(terms)
-
-        # Its joint derivative in the moving tangents and the residuals the declared pair sum's own
-        # (`traced_tangent`: terms that cancel across them meet in one sum), its type the primal's.
-        return value, generation.linear_map(apply, adjoint, (ran, routed, cotangents, scales), moving,
-                                            out_aval=jax.typeof(value).to_tangent_aval(), traced_tangent=True)
 
 
 def _placed_like(value: jax.Array, like: jax.Array) -> jax.Array:
