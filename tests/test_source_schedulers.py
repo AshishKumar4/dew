@@ -13,12 +13,13 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
-from diffusion_support import SourceOracle, ZeroEndpoint, relative_gap, source_final, source_walked, walk
+from diffusion_support import SourceOracle, ZeroEndpoint, source_final, source_walked, walk
 from reference_error import (
     as_given,
     assert_as_exact,
     assert_as_exact_over_orders,
     assert_computes_the_oracle,
+    assert_rows_near,
     declared_seeds,
     distance,
     indexed_recording,
@@ -124,7 +125,7 @@ def test_source_config_rebuilds_its_scheduler_trajectory_and_gradient(name):
         # first two steps) walks its whole grid as well, from the recorded start (train 1419).
         expected = SOURCE_ARRAYS[f"{name}.latents"]
         latents = walk(schedule.solver, process, SourceOracle(), x_T, times)
-        assert latents.shape == expected.shape and relative_gap(latents, expected) < 1e-4
+        assert_rows_near(latents, expected, f"{name}'s whole walk", scaled=1e-4)
     walked, grid = schedule.sampling(seeded_steps)
     arm = source_walked(schedule, walked, grid, rescale, SOURCE["label"], SOURCE["guidance_scale"],
                         gradient=name != "cfg.epsilon")

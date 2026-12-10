@@ -156,15 +156,6 @@ def karras_raw(x_scaled, sigma, sigma_data):
     return (DATA_STD**2 / (DATA_STD**2 + sigma**2) * x - c_skip * x) / c_out
 
 
-def relative_gap(actual, expected) -> float:
-    """The largest over the leading index of each row's largest float64 error scaled by max(1, its
-    reference's magnitude), so a small row is held to its own: the one-draw parity of a walk check 1 cannot
-    hold over seeds, its entries within rounding of a clip bound whatever the draw (DDIM's thresholding
-    past its seeded steps, tools/diffusers_source_reference.py's `SEEDED_STEPS`)."""
-    rows = zip(np.asarray(actual, np.float64), np.asarray(expected, np.float64), strict=True)
-    return max(float(np.abs(row - held).max() / max(1.0, float(np.abs(held).max()))) for row, held in rows)
-
-
 SCHEDULE_JITTER = 64
 """The uniform draws in [-1, 1] a Diffusers solver walk's seed moves its schedule by (`seeded_schedule`), at
 least one a grid point."""
