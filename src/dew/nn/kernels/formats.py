@@ -14,12 +14,9 @@ from typing import ClassVar
 import jax
 import jax.numpy as jnp
 import numpy as np
-from jax.custom_derivatives import SymbolicZero
 from jax.typing import DTypeLike
 
 from dew.algebra import bits
-from dew.nn.derivative_kinds import Protected
-from dew.nn.derivatives import contracted, declared_tangent
 from dew.nn.float_bits import exact_power2, largest_magnitude, quiet_nan, raw_fields, rounded_binary
 from dew.nn.kernels import generation
 from dew.nn.kernels.templates import product as formats_of
@@ -441,29 +438,21 @@ def _mxfp8_decoded(dtype, codes, exponents, invalid):
     return jnp.where(special | invalid, quiet_nan(negative, landed.dtype), landed).astype(dtype)
 
 
-def _mxfp8_decode_tangent(dtype, primals, tangents):
-    codes, exponents, invalid = primals
-    moved, _, _ = tangents
-    value = _decode_mxfp8(dtype, *primals)
-    if isinstance(moved, SymbolicZero) or not jnp.issubdtype(dtype, jnp.inexact):
-        return value, SymbolicZero(jax.typeof(value).to_tangent_aval())
+def _decode_mxfp8(dtype, codes, exponents, invalid):
+    """The codes decoded at their blocks' scales (`_mxfp8_decoded`), linear in the codes
+    (`generation.linear_map`): its tangent the same exact decode at the codes' direction, its transpose the
+    floating arithmetic narrowed only to the stored code type, at every order."""
+    if not jnp.issubdtype(dtype, jnp.inexact):
+        return _mxfp8_decoded(dtype, codes, exponents, invalid)
 
     def applied(scales, direction):
-        return _decode_mxfp8(dtype, direction, *scales)
+        return _mxfp8_decoded(dtype, direction, *scales)
 
     def pulled(scales, cotangent):
-        # Keep the established floating transpose, narrowing only to the stored code type.
         wide = jnp.promote_types(dtype, jnp.float32)
         return _mxfp8_scale_arithmetic(wide, cotangent, *scales).astype(codes.dtype)
 
-    direction = generation.linear_map(applied, pulled, (exponents, invalid), moved,
-                                      out_aval=jax.typeof(value))
-    return value, direction
-
-
-_decode_mxfp8 = contracted("test_a_decoded_mxfp8_operand_preserves_its_linear_rule")(
-    declared_tangent(Protected(), _mxfp8_decoded, _mxfp8_decode_tangent,
-                     nondiff_argnums=(0,), symbolic_zeros=True))
+    return generation.linear_map(applied, pulled, (exponents, invalid), codes)
 
 
 def mxfp8_scale_bytes(largest: jax.Array) -> tuple[jax.Array, jax.Array]:
@@ -753,29 +742,19 @@ def _ternary_decoded(dtype, codes, scale):
     return jnp.where((biased == 0) & (fraction != 0), exact, ordinary)
 
 
-def _ternary_decode_tangent(dtype, primals, tangents):
-    codes, scale = primals
-    _, moving = tangents
-    value = _decode_ternary(dtype, codes, scale)
-    if isinstance(moving, SymbolicZero):
-        return value, SymbolicZero(jax.typeof(value).to_tangent_aval())
-
+def _decode_ternary(dtype, codes, scale):
+    """The codes decoded at their scale (`_ternary_decoded`), linear in the scale (`generation.linear_map`):
+    its tangent the same exact decode at the scale's direction, its transpose the floating arithmetic's,
+    reducing broadcasts in the scale's own layout, at every order."""
     def applied(held, direction):
-        return _decode_ternary(dtype, held[0], direction)
+        return _ternary_decoded(dtype, held[0], direction)
 
     def pulled(held, cotangent):
-        # Let the floating linear rule reduce broadcasts in the scale's original layout.
         codes, scale = held
         _, pull = jax.vjp(lambda weights: _ternary_arithmetic(dtype, codes, weights), scale)
         return pull(cotangent)[0]
 
-    direction = generation.linear_map(applied, pulled, primals, moving, out_aval=jax.typeof(value))
-    return value, direction
-
-
-_decode_ternary = contracted("test_decoded_ternary_preserves_its_linear_scale_rule")(
-    declared_tangent(Protected(), _ternary_decoded, _ternary_decode_tangent,
-                     nondiff_argnums=(0,), symbolic_zeros=True))
+    return generation.linear_map(applied, pulled, (codes, scale), scale)
 
 
 def window_byte_rows(depth: int, layout: packed.WindowLayout = packed.WINDOW) -> np.ndarray:
