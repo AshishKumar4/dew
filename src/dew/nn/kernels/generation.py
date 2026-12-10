@@ -905,20 +905,23 @@ def bilinear_map(apply: Callable, pull_first: Callable, pull_second: Callable, r
             # The first's cotangent a bilinear map of the second and the cotangent, its transposes the
             # second's pullback and the map itself (one adjoint relation of the three): every order of a
             # reverse pass through it the engine's, never a supplied pullback's own derivative.
-            return bilinear_map(pull_first,
-                                lambda still, cotangent, made: pull_second(still, made, cotangent),
-                                lambda still, second, made: apply(still, made, second), *residual, cotangent)
+            fixed, held_second = residual
+            return bilinear_map(pull_first, lambda fixed, cotangent, made: pull_second(fixed, made, cotangent),
+                                lambda fixed, second, made: apply(fixed, made, second), fixed, held_second,
+                                cotangent)
 
         return linear_map(lambda residual, first: apply(residual[0], first, residual[1]), pulled,
                           (still, second), first, residual_tangent=crossed_by(in_first, in_second))
 
     def in_second(still, first, second):
         def pulled(residual, cotangent):
-            return bilinear_map(pull_second,
-                                lambda still, cotangent, made: pull_first(still, made, cotangent),
-                                lambda still, first, made: apply(still, first, made), *residual, cotangent)
+            fixed, held_first = residual
+            return bilinear_map(pull_second, lambda fixed, cotangent, made: pull_first(fixed, made, cotangent),
+                                lambda fixed, first, made: apply(fixed, first, made), fixed, held_first,
+                                cotangent)
 
-        return linear_map(lambda residual, second: apply(*residual, second), pulled, (still, first), second,
+        return linear_map(lambda residual, second: apply(residual[0], residual[1], second), pulled,
+                          (still, first), second,
                           residual_tangent=crossed_by(in_second, in_first))
 
     return in_first(jax.tree.map(jax.lax.stop_gradient, residuals), second, first)
