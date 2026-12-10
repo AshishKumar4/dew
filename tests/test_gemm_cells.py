@@ -215,18 +215,6 @@ def test_a_fused_products_prologue_states_a_norms_apply_only_where_its_producer_
     assert forms and all((form in applies) == normed for form in forms), forms
 
 
-def test_a_cell_timed_against_another_build_than_the_running_one_is_flagged():
-    """`stale` flags each GPU receipt whose reference ran another build than the one given, or recorded
-    none, and none timed against it: at the GH200's re-timed build every sm90 cell no build stamped and none
-    of `GH200_DENSE`'s; at a later cuBLAS, those too."""
-    build = grouped_cells.GH200_BUILD
-    rebuilt = [timing for timing in grouped_cells.timings() if timing.reference == build]
-    flagged = grouped_cells.stale(build)
-    assert rebuilt and not set(rebuilt) & set(flagged)
-    assert any(timing.reference is None and timing.generation == "sm90" for timing in flagged)
-    assert set(rebuilt) <= set(grouped_cells.stale(build._replace(cublas=build.cublas + 1)))
-
-
 @pytest.mark.parametrize("raised", [RuntimeError, SystemError])
 def test_the_stale_cell_report_is_untested_where_no_cublas_version_reads(raised, monkeypatch):
     """tools/stale_cells.py on a host whose JAX enumerates a GPU but whose CUDA plugin's cuBLAS version

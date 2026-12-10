@@ -214,20 +214,10 @@ class Reference(NamedTuple):
     """The build a receipt timed its reference route against: Dew's jaxlib and the cuBLAS JAX's CUDA plugin
     loaded (`dew._devices.cublas_version`, 12.9.2 as 120902). A receipt outlives its reference: a faster
     cuBLAS turns a template's win into a loss (GH200 cells an older build gave the template lost at
-    0.12.2.post9's, `GH200_DENSE`), so each cell states the build it holds for (`stale`)."""
+    0.12.2.post9's, `GH200_DENSE`), so each cell states the build it holds for."""
 
     jaxlib: str
     cublas: int | None
-
-
-def installed() -> Reference:
-    """The build this process runs (`Reference`): its jaxlib, and the cuBLAS its CUDA plugin loads (None
-    where it has none)."""
-    from importlib.metadata import version
-
-    from dew._devices import cublas_version
-
-    return Reference(version("jaxlib"), cublas_version())
 
 
 class Timing(NamedTuple):
@@ -710,7 +700,7 @@ FOUR_B_CELLS: dict[tuple[str, Made, tuple[int, int]], tuple[str, str]] = {
 """The 4B's projections (`FOUR_B`) at 24,576 tokens: (generation, what the product makes, its
 matrix) to its winner's route and the receipt, each a cell where its winner is not its kind's route
 (`grouped_matmul.DECLARED`). The GH200's up and down at 24,576, re-timed at today's cuBLAS, are
-`GH200_DENSE`'s; its others here were timed at an older build (`stale`)."""
+`GH200_DENSE`'s; its others here were timed at an older build."""
 
 GH200_BUILD = Reference("0.12.2.post9", 120902)
 """The build `GH200_DENSE`'s receipts ran: jaxlib 0.12.2.post9, its CUDA plugin's cuBLAS 12.9.2."""
@@ -776,28 +766,6 @@ MEASURED = _measured()
 and whether a prologue forms its rows: one of them is a cell of its own (`Kind.matrix` over `Kind.span`) where
 its winner is not its kind's route (`grouped_matmul.DECLARED`), its kind's otherwise
 (`grouped_matmul.GroupedCase.cell`); every other product its kind's."""
-
-
-def stale(build: Reference) -> tuple[Timing | Together, ...]:
-    """Each GPU receipt whose reference ran another build than `build` (`installed`), or recorded none: the
-    cells to re-time before a release on `build` publishes. Flagged, not dropped: each keeps routing as it
-    does until a re-timed receipt replaces it, as `grouped_matmul._declared` derives its kinds' routes from
-    these receipts and a kind left unmeasured would take the template whole."""
-    return tuple(receipt for receipt in (*timings(), *TOGETHER)
-                 if receipt.generation.startswith("sm") and receipt.reference != build)
-
-
-def unstamped() -> tuple[tuple[str, str, str], ...]:
-    """The GPU cells the other GEMM products' receipts declare, none stamped with the build it ran, so stale
-    at every build as `stale`'s unrecorded ones are: each `(generation, product, cell)`, an NVFP4 product's
-    (`NVFP4_CELLS`), a blockwise FP8 one's (`BLOCKWISE_CELLS`), a block-scaled one's (`MX_CELLS`,
-    `NVFP4_BLOCK_CELLS`) and a grouped forward on CUTLASS (`CUTLASS_FORWARD`)."""
-    return (*((generation, "nvfp4", rows.value) for generation, rows in NVFP4_CELLS),
-            *((generation, "blockwise fp8", repr(product)) for generation, product in BLOCKWISE_CELLS),
-            *((generation, name, repr(product)) for name, cells in (("mxfp8", MX_CELLS),
-                                                                    ("nvfp4 block", NVFP4_BLOCK_CELLS))
-              for generation, product in cells),
-            *((generation, "grouped forward", "on CUTLASS") for generation in CUTLASS_FORWARD))
 
 
 class PackedRows(enum.Enum):
