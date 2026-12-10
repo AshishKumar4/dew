@@ -90,11 +90,12 @@ def chunk_of(ba: tokamax.BoundArguments, family: mosaic.Family, target: targets.
     launch reading its chunk's operands once. Its memory's traffic shrinks with it, `2 Dk Dv` held words a
     chunk (the states launch's store, the output launch's read), in `LIMBS` limbs where its boundaries take
     them (`mainloop.limbed`). Without blocks and limbs the least price is the closed form's optimum,
-    `sqrt((traffic / memory rate) / (work / tensor rate))`, rounded in log2. A family whose products read
-    their operands from registers (mma.sync's, `Family.operands_in_registers`) walks no paired chunk past
-    its role's rows in `training`, where its scores' backward and query/key launch spill past their stated
-    counts; a forward alone, which runs neither, takes the model's chunk (an SSD's at its role's rows walked
-    four times the states and steps of mamba_ssm's 256-token chunks)."""
+    `sqrt((traffic / memory rate) / (work / tensor rate))`, rounded in log2. A forward alone (not
+    `training`) prices its boundaries at one limb. A family whose products read their operands from
+    registers (mma.sync's, `Family.operands_in_registers`) walks a paired chunk's blocks in loops
+    (`mainloop.Call.loops_pairs`), each launch holding a block's registers whatever the chunk: unrolled, its
+    scores' backward and query/key launch spilled past a role's rows, and its SSD walked four times the
+    states and steps of mamba_ssm's 256-token chunks."""
     rows = family.role_rows
     key_width, value_width, dtype = _widths(ba, family)
     tensor, memory = cost.rates(target, device=True).tensor, target.memory_rate
@@ -107,8 +108,6 @@ def chunk_of(ba: tokamax.BoundArguments, family: mosaic.Family, target: targets.
     held_parts = mainloop._parts(dtype, family, rounded) if delta or rounded else 3
     gated = mainloop.keys_gated(delta, held_parts, arguments.get("values_gated", False))
     blocked = mainloop.paired(gated, arguments["g"].ndim == 4, arguments.get("apart", 0))
-    if blocked and family.operands_in_registers and training:
-        return rows
     work = 2 * (3 * key_width + 2 * value_width) + 4 * rows * (math.log2(rows) - 1)
     words = 2 * key_width * value_width * dtype.itemsize
 
