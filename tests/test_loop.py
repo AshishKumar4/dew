@@ -835,9 +835,11 @@ def test_a_looped_decoder_states_what_its_gathered_passes_read():
                       model.gathered_span(), fsdp=2)
 
 
-@pytest.mark.parametrize("rule", [None, ResidualReads(1, TimeReads(3))],
-                         ids=["by state", "by residual reads"])
-def test_a_looped_fsdp_step_reduces_each_layers_gradients_once_where_its_passes_read_it_gathered(rule):
+@pytest.mark.parametrize(("rule", "refined"), [(None, False), (ResidualReads(1, TimeReads(3)), False),
+                                               (ResidualReads(1, TimeReads(3)), True)],
+                         ids=["by state", "by residual reads", "by residual reads, refined"])
+def test_a_looped_fsdp_step_reduces_each_layers_gradients_once_where_its_passes_read_it_gathered(rule,
+                                                                                                refined):
     """A looped training step under FSDP (four CPU devices) whose passes read their block gathered
     (`Loop.gathered`) reduces no more of its layers' matrix gradients than the same decoder run once: each
     layer's once, its passes' partial sums summed before. Reading it sharded, its passes reduce their own
@@ -848,18 +850,22 @@ def test_a_looped_fsdp_step_reduces_each_layers_gradients_once_where_its_passes_
     reduced each pass either way, and an activation's cotangent is of rank three. A loop of residual reads
     gathers alike, its reads' parameters held replicated (`looping.summed_reads`): a product of them and a
     pass's weights alone, which a reduced copy failed to type, each pass reducing its rank-one gradient. No
-    read exchanges tokens all-to-all."""
+    read exchanges tokens all-to-all. A refinement query's times (`RefinementLoss`) enter the gathered region
+    through a reshard, which ends a fused product's region (`fusion._one_mesh`)."""
     import optax
     from token_support import repeated_token_batch
 
     from dew.distributed.batches import shard_batch
+    from dew.objectives.refinement import RefinementLoss
     from dew.telemetry.instrumentation import hlo_instructions
     from dew.training import Layout, MeshSpec, Trainer, TrainerAdvanced
 
     def reductions(loop: Loop | None) -> tuple[int, ...]:
         mesh = MeshSpec(fsdp=4)
         advanced = TrainerAdvanced(layout=Layout(min_shard=1))
-        trainer = Trainer(LMObjective(tiny(num_layers=4, loop=loop), 16), optax.adam(1e-3),
+        refinement = RefinementLoss(0.5) if refined and loop is not None else None
+        objective = LMObjective(tiny(num_layers=4, loop=loop), 16, refinement=refinement)
+        trainer = Trainer(objective, optax.adam(1e-3),
                           key=jax.random.key(0), mesh=mesh, advanced=advanced, checkpoints=None, tracker=None)
         trainer.device_mesh = mesh.build(jax.devices()[:4])
         state, _, _ = trainer.place()
@@ -886,7 +892,9 @@ def test_a_looped_fsdp_step_reduces_each_layers_gradients_once_where_its_passes_
     loop = functools.partial(Loop, 3, layers=(1, 3), **stated)
     found = list(map(reductions, (None, loop(gathered=True), loop())))
     (_, once, *_), (_, gathered, scattered, whole), (_, sharded, *_) = found
-    assert gathered <= once < sharded and scattered and not whole and not any(row[0] for row in found), found
+    # A refinement query's parameters reduce beside the layers', which the step run once has none of.
+    assert (refined or gathered <= once) and gathered < sharded and scattered and not whole and not any(
+        row[0] for row in found), found
 
 
 UNROLLED_SEEDS = 8
