@@ -48,14 +48,18 @@ def words(variable, laid: Mapping, threads: int, indexed: frozenset = frozenset(
     """The 32-bit registers a thread of `threads` holds `variable` in: a warpgroup accumulator's fp32 share;
     an array its threads' places and constants alone decide (`indexed`) one, each register's value a
     constant beside its lane's term; a predicate array a bit an element; an array's vector registers at its
-    layout (`laid`), each its vector's words, else its elements spread over the threads; a scalar's its
-    words; a ref in memory, a barrier or a token none."""
+    layout (`laid`), each its vector's words, else its elements spread over the threads; a floating scalar's
+    its words; an integer or predicate scalar (a walk's index, a carry, a slot's parity) none, as the
+    register model states none for them (`mosaic.Family.scalar_registers`: addresses alone, row 7095); a
+    ref in memory, a barrier or a token none."""
     aval = variable.aval
     if variable in indexed:
         return 1
     if isinstance(aval, gpu_core.WGMMAAbstractAccumulatorRef):
         return _shaped_words(tuple(aval.shape), aval.dtype, None, threads)
     if not isinstance(aval, jax_core.ShapedArray):
+        return 0
+    if not aval.shape and not jnp.issubdtype(aval.dtype, jnp.floating):
         return 0
     raw = laid.get(variable)
     # A layout its shape does not take (a 16-row decode tile read as WGMMA's 64-row one) is not the one its
