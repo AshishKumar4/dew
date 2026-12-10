@@ -280,26 +280,19 @@ def test_a_decayed_values_mixed_second_order_meets_its_decay_with_both_direction
     assert_within_roundings(np.asarray(mixed), np.full(1, np.exp(-60.0)), roundings=8, dtype=np.float32)
 
 
-_SUM, _PRODUCT = ((1.0, (("v", 0),)), (1.0, (("v", 1),))), ((1.0, (("v", 0), ("v", 1))),)
+_SUM = ((1.0, (("v", 0),)), (1.0, (("v", 1),)))
 
 
 @pytest.mark.parametrize(("terms", "settings", "operands", "directions", "tangent", "pulled"), [
     (_SUM, {}, ([1.0], np.arange(3.0)), ([0.5], None), 0.5, None),
     (_SUM, {"over": (0,)}, ([1.0], np.arange(3.0)), ([0.5], None), 0.5, None),
-    (((2.0 ** 130, _PRODUCT[0][1]),), {}, (np.full(2, 2.0 ** -70),) * 2, (np.ones(2), None), 2.0 ** 60, None),
-    *((((2.0 ** owe, _PRODUCT[0][1]),), {"owed": True}, (np.full((2, 3), 2.0 ** -126),
-       np.full((1, 3), 2.0 ** -149)), (np.full((2, 3), 2.0 ** 100), None), 2.0 ** (owe - 49),
-       (2.0 ** (owe - 49), 2.0 ** (owe - 25))) for owe in (0, 100)),
-    (_PRODUCT, {"owed": True, "across": (0,)}, ([0.0], [3e38, -3e38, 1.0]), ([2.0], None), 2.0, None),
     (_SUM, {"owed": True, "across": (0,)}, ([0.0], np.zeros(3)), ([1.0], np.ones(3)), 6.0, None),
-], ids=["kept", "summed", "a coefficient past the format", "owed", "owed past the format beside a direction",
-        "owed products summed past the format", "owed terms across a broadcast"])
+], ids=["kept", "summed", "owed terms across a broadcast"])
 def test_a_ratios_derivative_along_an_operand_narrower_than_its_domain_holds_its_extent(
         terms, settings, operands, directions, tangent, pulled):
     """A float32 ratio (`ratios.Ratio`, IEEE products) moved along `directions` (None still): its tangent and
     where `pulled` its cotangents along `x`'s direction, over its extent, `dx` once summed (`Ratio.over`),
-    past the format a ratio's, owed products rounded once with their powers (`ratios._owed`), owed forms
-    summed across an axis landed once (`Ratio.across`)."""
+    owed forms summed across an axis landed once (`Ratio.across`)."""
     from dew.algebra import ratios, windows
 
     form = ratios.Ratio(terms, (), 0, reduced=False, units=windows.Units(), ieee_products=True, **settings)

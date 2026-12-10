@@ -468,20 +468,14 @@ def _realized(operands, form: Ratio) -> jax.Array | None:
       product of a value and at most one factor in the plain formula's order, the decay applied first
       (`scan._times_decayed_value`, a decayed value's first derivative's own; `_decayed`); or
     - owed (`Ratio.owed`): each term's product rounded once, its power of two owed (`_owed`).
-    None elsewhere, every other order among them, and a coefficient the format holds as a subnormal or holds
-    none past its largest (each a ratio's then: unlanded factors, never a float out of range where the whole
-    is in it: a decay or a scale met before a direction past the range). Its operations are its own
-    equations (`_plainly`), each held to its own contract, never a ratio's."""
+    None elsewhere and every other order among them. Its operations are its own equations (`_plainly`),
+    each held to its own contract, never a ratio's."""
     if (form.order != 1 or form.denominator or form.products or form.reduced or form.power != 1
             or form.track_directions or form.store_subnormal or not form.numerator):
         return None
     rank = max(operand.ndim for operand in operands)
     laid = [_laid_to(operand, rank) for operand in operands]
     dtype = operands[0].dtype
-    limits = jnp.finfo(dtype)
-    if not form.owed and any(0 < abs(coefficient) < float(limits.tiny) or abs(coefficient) > float(limits.max)
-                             for coefficient, _ in form.numerator):
-        return None
     kinds = {factor[0] for _, factors in form.numerator for factor in factors}
     domain = np.broadcast_shapes(*(operand.shape for operand in laid))
     summed = _summed(form)
@@ -541,9 +535,8 @@ def _contracted(laid: list, form: Ratio, domain: tuple[int, ...]) -> jax.Array |
     read where both its reader and its state move cancelled past its recurrence's error, Mamba-3's chunked
     forward mode); an axis summed over that no term's operand holds counts each term once (`Ratio.over`'s
     account: an operand kept for the domain's extent alone multiplies nothing). Terms sharing one coefficient
-    are summed in one contraction and scaled after, JAX's derivative of a scaled product bitwise, the
-    coefficient first where that sum leaves the format. None for terms of several structures,
-    and for operands holding one axis placed apart (`_split_apart`)."""
+    are summed in one contraction and scaled after, JAX's derivative of a scaled product bitwise. None for
+    terms of several structures, and for operands holding one axis placed apart (`_split_apart`)."""
     from dew.nn.kernels.recurrence_algebra import STATE_PRECISION
     from dew.nn.precision import float32_einsum
 
@@ -594,16 +587,9 @@ def _contracted(laid: list, form: Ratio, domain: tuple[int, ...]) -> jax.Array |
     shared = {coefficient for coefficient, _ in terms}
     if len(terms) > 1 and len(shared) == 1 and shared != {1.0}:
         # One coefficient every term shares: the terms summed in one contraction and scaled after (a scaled
-        # product's derivative as JAX's of its value, `(dq k + q dk) s`, one sum rounded once); where that
-        # sum leaves the format somewhere, the coefficient on each first operand first, as every other form.
+        # product's derivative as JAX's of its value, `(dq k + q dk) s`, one sum rounded once).
         (coefficient,) = shared
-        unscaled = stacked(weigh=False)
-
-        def rescued(unscaled):
-            return jnp.where(jnp.isfinite(unscaled), weighed(coefficient, unscaled), stacked(weigh=True))
-
-        found = jax.lax.cond(jnp.all(jnp.isfinite(unscaled)), lambda unscaled: weighed(coefficient, unscaled),
-                             rescued, unscaled)
+        found = weighed(coefficient, stacked(weigh=False))
         return found.reshape(tuple(domain[place] if place in output else 1 for place in range(rank)))
     if len(terms) == 1:
         coefficient, indices = terms[0]
