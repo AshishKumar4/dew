@@ -114,12 +114,16 @@ trace is held (`tuning.lowered_once`), and a held `_Pending` would pin its launc
 _NAMING: contextvars.ContextVar[list | None] = _cache.untraced(
     contextvars.ContextVar("kernel_naming", default=None))
 """The kernels named within a `naming` block, in order, as `named` was asked and answered."""
+_BODY: contextvars.ContextVar[str | None] = contextvars.ContextVar("held_body", default=None)
+"""The body a held trace traces (`held_body`), which a kernel whose call carries its launch is named by."""
+_READ: contextvars.ContextVar[list | None] = contextvars.ContextVar("launch_read", default=None)
+"""Each read of the launch tracing within a `reading_launch` block but its carried kernels' names, calls."""
 
 
 @contextlib.contextmanager
-def naming() -> Iterator[list[tuple[str | None, "RegisterModel | None", str | None]]]:
-    """Each kernel named within the block (`named`): the name and model it was asked with and the name it
-    took, which a held trace names again as it is bound for another launch (`renamed`)."""
+def naming() -> Iterator[list[tuple[str | None, "RegisterModel | None", bool, str | None]]]:
+    """Each kernel named within the block (`named`): the name, model and carriage it was asked with and the
+    name it took, which a held trace names again as it is bound for another launch (`renamed`)."""
     names: list = []
     token = _NAMING.set(names)
     try:
@@ -129,12 +133,49 @@ def naming() -> Iterator[list[tuple[str | None, "RegisterModel | None", str | No
 
 
 @contextlib.contextmanager
+def held_body(body: str) -> Iterator[None]:
+    """Within the block, a kernel whose call carries its launch (`named`'s `carried`: a Mosaic GPU call's
+    metadata, `launch_metadata`) is named by `body` and the capacities of the target it is for, in place of
+    its launch's identity: what a held trace's kernels read (`tuning.lowered_once`'s function and operand
+    types), so launches whose kernels read alike name them alike and share one held trace, each call carrying
+    its own launch (`recalled`) and each binary read back to it (`Binary.launched`). A launch tracing within
+    it names its own kernels (`launching`)."""
+    token = _BODY.set(f"{_hardware(generation.gpu_target())!r}|{body}")
+    try:
+        yield
+    finally:
+        _BODY.reset(token)
+
+
+@contextlib.contextmanager
+def reading_launch() -> Iterator[list]:
+    """Each read of the launch tracing within the block but its carried kernels' names and their calls'
+    metadata (`held_body`): a kernel named for the launch (a Triton kernel's, whose call carries none) or its
+    digest asked (`launch_digest`), which a trace holding it is that launch's alone."""
+    read: list = []
+    token = _READ.set(read)
+    try:
+        yield read
+    finally:
+        _READ.reset(token)
+
+
+def read_launch() -> None:
+    """A read of the launch tracing, recorded where a `reading_launch` block records them: a held trace's
+    nested launch run itself or holding its own launch's trace (`tuning.lowered_once`), which the trace
+    holding it reads too."""
+    if (read := _READ.get()) is not None:
+        read.append(True)
+
+
+@contextlib.contextmanager
 def replayed() -> Iterator[None]:
     """Within the block, no launch traces and none is judged: the state a held trace is kept under
     (`tuning.lowered_once`), which reads the launch tracing it only as it names its kernels and carries the
-    launch on their calls: its key holds the launch (`launch_identity`), so a held trace is the launch's own,
-    its names replayed as it is bound (`renamed`). A judge (`judging`) steps a launch's derivation, whose
-    config the held trace's key holds already: a case judged anew takes the traces its earlier runs held."""
+    launch on their calls: its key holds the launch (`launch_identity`) where the trace reads it past its
+    carried kernels (`reading_launch`), so a held trace is the launch's own, its names replayed as it is bound
+    (`renamed`). A judge (`judging`) steps a launch's derivation, whose config the held trace's key holds
+    already: a case judged anew takes the traces its earlier runs held."""
     tracing, form, naming = _TRACING.set(None), _FORM.set(((), None)), _NAMING.set(None)
     try:
         with _cache.KERNEL_JUDGED(None):
@@ -145,13 +186,13 @@ def replayed() -> Iterator[None]:
         _TRACING.reset(tracing)
 
 
-def renamed(names: Sequence[tuple[str | None, "RegisterModel | None", str | None]]) -> tuple | None:
+def renamed(names: Sequence[tuple[str | None, "RegisterModel | None", bool, str | None]]) -> tuple | None:
     """The kernels a held trace named (`naming`) named again for the launch tracing now, each registered on
     it as `named` registers a kernel traced afresh; None where each takes the name it took, else their names
     now: a kernel taking another reads what the trace's key leaves out (a nested launch's part of its config,
     `tuning.lowered_once`), so the trace is no body of this launch's."""
-    now = tuple(named(name, model=model) for name, model, _ in names)
-    return None if now == tuple(took for _, _, took in names) else now
+    now = tuple(named(name, model=model, carried=carried) for name, model, carried, _ in names)
+    return None if now == tuple(took for *_, took in names) else now
 
 
 _FORM: contextvars.ContextVar[tuple[Hashable, Hashable]] = contextvars.ContextVar("kernel_form",
@@ -323,13 +364,18 @@ def _identity(op, arguments: "tokamax.BoundArguments", target: "targets.GpuTarge
             return op.identified(name, value)
         return jax.tree.map(lambda leaf: (tuple(leaf.shape), str(leaf.dtype)) if hasattr(leaf, "dtype")
                             and hasattr(leaf, "shape") else leaf, value)
-    hardware = ((generation.device_generation(),) if target is None else
-                (target.generation, target.multiprocessors, target.shared_limit))
     # The tuner imports this module: read at a call.
     from dew.nn.kernels import tuning
 
     operands = tuple((name, described(name, value)) for name, value in sorted(arguments.arguments.items()))
-    return repr((hardware, tuning._identity(op), operands))
+    return repr((_hardware(target), tuning._identity(op), operands))
+
+
+def _hardware(target: "targets.GpuTarget | None") -> tuple:
+    """The capacities of `target` that size a launch's generated program (`_identity`, `held_body`): its
+    generation, multiprocessors and shared memory; the device's generation for no GPU's."""
+    return ((generation.device_generation(),) if target is None else
+            (target.generation, target.multiprocessors, target.shared_limit))
 
 
 def _digest(text: str) -> str:
@@ -345,9 +391,12 @@ def launching(op, arguments: "tokamax.BoundArguments", config: Hashable) -> Iter
                                   lambda: op.padded(arguments, config), op.emitted,
                                   reverse=_reversed(op),
                                   provenance=lambda: op_provenance(op, arguments.arguments)))
+    body, read = _BODY.set(None), _READ.set(None)
     try:
         yield
     finally:
+        _READ.reset(read)
+        _BODY.reset(body)
         _TRACING.reset(token)
 
 
@@ -364,35 +413,40 @@ def relaunched(digest: str | None) -> Iterator[None]:
     assert launch.emitted is not None
     token = _TRACING.set(_Pending(lambda: launch.identity, launch.op, launch.config, lambda: launch.padded,
                                   launch.emitted, digest, launch.reverse, lambda: launch.provenance))
+    body, read = _BODY.set(None), _READ.set(None)
     try:
         yield
     finally:
+        _READ.reset(read)
+        _BODY.reset(body)
         _TRACING.reset(token)
 
 
 @overload
-def named(name: str, *, model: "RegisterModel | None" = None) -> str: ...
+def named(name: str, *, model: "RegisterModel | None" = None, carried: bool = False) -> str: ...
 
 
 @overload
-def named(name: None, *, model: "RegisterModel | None" = None) -> str | None: ...
+def named(name: None, *, model: "RegisterModel | None" = None, carried: bool = False) -> str | None: ...
 
 
-def named(name: str | None, *, model: "RegisterModel | None" = None) -> str | None:
+def named(name: str | None, *, model: "RegisterModel | None" = None, carried: bool = False) -> str | None:
     """A kernel's name carrying its identity within the launch tracing it (`launching`; `kernel` for an
     unnamed one), as is where none is: the digest of the launch's identity, the config its emission reads
     (`tuning.KernelOp.emitted`) and its form (`forming`), so a kernel a launch change leaves alone keeps its
-    name, module and compiles. A Mosaic GPU call carries the launch as metadata (`launch_metadata`); a kernel
-    whose call carries none is read back to its launch by name alone, the launch's digest wherever it reads
-    the whole config in no form. A given register `model` is recorded on that launch (`Launch.kernels`)."""
-    took = _named(name, model)
+    name, module and compiles. A Mosaic GPU call carries the launch as metadata (`launch_metadata`,
+    `carried`): within a held trace (`held_body`) its kernel is named by the trace's body in place of its
+    launch's identity, launches alike sharing it; a kernel whose call carries none is read back to its launch
+    by name alone, the launch's digest wherever it reads the whole config in no form. A given register `model`
+    is recorded on that launch (`Launch.kernels`)."""
+    took = _named(name, model, carried)
     if (names := _NAMING.get()) is not None:
-        names.append((name, model, took))
+        names.append((name, model, carried, took))
     return took
 
 
-def _named(name: str | None, model: "RegisterModel | None") -> str | None:
-    digest = launch_digest()
+def _named(name: str | None, model: "RegisterModel | None", carried: bool) -> str | None:
+    digest = _tracing_digest()
     if digest is None:
         return name
     kernel = name or "kernel"
@@ -404,10 +458,14 @@ def _named(name: str | None, model: "RegisterModel | None") -> str | None:
             launch.kernels[kernel] = model
         form, at = _FORM.get()
         part = pending.emitted(pending.config if at is None else at, kernel)
-        own = _digest(f"{launch.identity}|{part!r}|{form!r}")
+        body = _BODY.get() if carried else None
+        if not carried:
+            read_launch()
+        own = _digest(f"{launch.identity if body is None else body}|{part!r}|{form!r}")
         # The kernel's identity names its launch too (`traced`), for a reader holding its name alone, in the
-        # mode it traced in.
-        _LAUNCHES.setdefault(own, dataclasses.replace(launch, reverse=pending.reverse))
+        # mode it traced in; a body's name its body (`held_body`), one identity whichever launch named it.
+        _LAUNCHES.setdefault(own, dataclasses.replace(launch, reverse=pending.reverse,
+                                                      identity=launch.identity if body is None else body))
     return launch_name(kernel, own)
 
 
@@ -475,7 +533,7 @@ def launch_metadata() -> bytes:
     digest as a Mosaic GPU call's caller metadata (`plgpu.CompilerParams.metadata`), kept in its compiled
     call's serialization (`Binary.caller`), not its module's, so no lowering or compile of the kernel reads
     it; none where no launch traces."""
-    digest = launch_digest()
+    digest = _tracing_digest()
     return b"" if digest is None else digest.encode()
 
 
@@ -506,7 +564,15 @@ def launch_digest() -> str | None:
     gradient's product or a call's own), which its calls carry beside their kernels' names
     (`launch_metadata`), or None where none is. The mode is the launch's alone: a kernel's name reads its
     launch's identity and config (`named`), the body both modes share, so a kernel whose call carries no
-    caller names its launch's forward."""
+    caller names its launch's forward. Asked within a held trace, the trace reads its launch
+    (`reading_launch`)."""
+    read_launch()
+    return _tracing_digest()
+
+
+def _tracing_digest() -> str | None:
+    """`launch_digest`, asked by this module's naming of a kernel and carriage of its call, which a held trace
+    binds for each launch taking it (`held_body`, `recalled`)."""
     pending = _TRACING.get()
     if pending is None:
         return None
@@ -1978,9 +2044,9 @@ def _stepped_alone(relower: Callable[[], jax.stages.Lowered], options: jax.stage
         if alone is None or any(each.error is not None for each in alone.values()):
             return program, missed
         held = _registry().refused
-        found = [(refusal, report, launch)
-                 for refusal, report, launch in _misses_of([binary for each in alone.values()
-                                                            for binary in each.binaries if binary.refused])
+        refused = _shared(program, [binary for each in alone.values() for binary in each.binaries
+                                    if binary.refused])
+        found = [(refusal, report, launch) for refusal, report, launch in _misses_of(refused)
                  if refusal is not None and report.kernel not in names(held.get(refusal, ()))]
         if not found:
             return program, missed
@@ -2050,6 +2116,30 @@ def _untaken(program: jax.stages.Lowered, refusals: list[tuple[tuple[str, Hashab
 
 
 
+
+
+def _shared(program: jax.stages.Lowered, refused: list["Binary"]) -> list["Binary"]:
+    """`refused`, each kernel read back to every call of `program` running it: a body launches share
+    (`held_body`), compiled alone once by its name (`lowered.compiled_alone`), refuses each launch calling it,
+    as the program's compile of each call would (an executable carries each call's binary). A call runs it
+    where it names it and compiles the same module (`KernelCall.config`, its kernel's hash) as the call it was
+    compiled from, its caller's: a body's name omits what its trace read beside its operands."""
+    from dew.nn.kernels.lowered import kernel_calls
+
+    if not refused:
+        return refused
+    calls = [call for call in kernel_calls(program, unrun=True)
+             if call.kind == "mosaic_gpu" and call.caller is not None]
+    found: list[Binary] = []
+    for binary in refused:
+        name = launch_name(binary.kernel, binary.launch)
+        modules = {call.config for call in calls
+                   if call.caller == binary.caller and launch_name(call.name, call.launch) == name}
+        calling = sorted({call.caller for call in calls if call.caller is not None and call.config in modules
+                          and launch_name(call.name, call.launch) == name})
+        found += [binary if caller == binary.caller else dataclasses.replace(binary, caller=caller)
+                  for caller in calling] or [binary]
+    return found
 
 
 def _misses_of(refused: list["Binary"]

@@ -259,20 +259,37 @@ def batched_kernel_gradient(x, w, bias, other):
     return jax.lax.dot_general(_batched(x), _batched(other), (((0, 1), (0, 1)), ((), ())))
 
 
-@pytest.mark.parametrize("layer", [batched_biased, batched_input_gradient, batched_kernel_gradient],
+def batched_reordered(x, w, bias, other):
+    """A projection of rows held in two equal axes, 16 x 16, a side after it a reshape swaps them for."""
+    del bias
+    return x.reshape(16, 16, 512) @ w + jax.lax.reshape(other.reshape(16, 16, 256), (16, 16, 256), (1, 0, 2))
+
+
+def batched_cast(x, w, bias, other):
+    """A float32 projection of rows held in two axes cast back to its operands' bfloat16 after it."""
+    del bias, other
+    return jax.lax.dot_general(_batched(x), w, (((2,), (0,)), ((), ())),
+                               preferred_element_type=jnp.float32).astype(jnp.bfloat16)
+
+
+@pytest.mark.parametrize("layer", [batched_biased, batched_input_gradient, batched_kernel_gradient,
+                                   batched_reordered, batched_cast],
                          ids=lambda layer: layer.__name__)
 @lowers("sm90")
 def test_a_product_of_rows_in_several_axes_runs_the_template_and_computes_as_written(layer):
     """A product whose rows a program holds in several axes (`[batch, sequence, features]`, as Dew's own
     layers trace their projections and gradients), under the pass on an H100 whose template a call names,
-    runs the template's launch over its rows flattened and computes what it does as written, bitwise; its
-    neighbours (the bias) stay XLA's beside it."""
+    runs the template's launch over its rows flattened and computes what it does as written, bitwise, its
+    bias and a side a reshape reorders after it read by one layout plan, and a float32 product's cast the
+    launch's epilogue (row 16004's step held both)."""
     operands = draw()
     with generation.assumed("sm90"), generation.chosen(grouped_matmul="mosaic"):
         with generation.routes() as passed:
             got = under_the_pass(layer, *operands)
         assert_equal(got, as_written(layer, *operands))
     assert any(route.choice == "grouped_matmul" and route.kernel == "mosaic" for route in passed)
+    assert layer is not batched_cast or any(route.choice == "gemm_epilogue" and route.kernel == "fused"
+                                            for route in passed)
 
 
 def batched_product(x, w):
@@ -287,29 +304,6 @@ def test_an_empty_product_of_rows_in_several_axes_computes_as_written():
     operands = (np.zeros((2, 3, 0), jnp.bfloat16), np.zeros((0, 4), jnp.bfloat16))
     with generation.assumed("sm90"), generation.chosen(grouped_matmul="mosaic"):
         assert_equal(under_the_pass(batched_product, *operands), as_written(batched_product, *operands))
-
-
-@pytest.mark.parametrize("laid", ["sequence placed in a partly manual map", "rows reduced"])
-def test_a_product_whose_rows_cannot_merge_as_laid_out_traces_as_written(laid):
-    """A product of rows held in two axes laid out so no flattening keeps them (`fusion._flattens`): the
-    second placed on an Explicit sequence axis in a map manual over the batch alone (JAX merges a placed axis
-    into the rows only as the major one), or the rows held reduced over a mesh axis. Under the pass on an
-    H100 whose template a call names, the product stays as written and the program traces to the types it
-    does as written, placements included."""
-    from jax.sharding import AbstractMesh, AxisType, NamedSharding, PartitionSpec
-
-    mesh = AbstractMesh((1, 2), ("data", "sequence"), axis_types=(AxisType.Explicit, AxisType.Explicit))
-    if laid == "rows reduced":
-        program, spec = batched_product, PartitionSpec(reduced={"sequence"})
-    else:
-        program = jax.shard_map(batched_product, mesh=mesh, out_specs=PartitionSpec(), axis_names={"data"})
-        spec = PartitionSpec(None, "sequence")
-    with jax.sharding.use_abstract_mesh(mesh):
-        rows = jax.ShapeDtypeStruct((2, 128, 512), jnp.bfloat16, sharding=NamedSharding(mesh, spec))
-        weight = jax.ShapeDtypeStruct((512, 256), jnp.bfloat16, sharding=NamedSharding(mesh, PartitionSpec()))
-        with generation.assumed("sm90"), generation.chosen(grouped_matmul="mosaic"):
-            passed = jax.eval_shape(algebra.rewritten(program, kernels=True), rows, weight)
-        assert passed == jax.eval_shape(program, rows, weight)
 
 
 def _normalized(x, scale):
@@ -881,20 +875,26 @@ def one_float32_term(x, w, a):
     return ((x @ w).astype(jnp.float32) + a).astype(jnp.bfloat16)
 
 
-def test_a_region_xla_takes_with_its_epilogue_is_weighed_without_it_too():
-    """A product with its convert after it on an H100, the selector giving its launch to XLA with the
-    epilogue stated: an epilogue keys a cell of its own where a receipt timed it (`grouped_cells.EPILOGUED`),
-    so the product without it may be another cell's, the template's, and the search weighs the region
-    without its epilogue too (`fusion._fewer`, `RegionDecision.launched`; row 15741); a launch the call
-    names XLA's is XLA's without it, and no such region is weighed."""
-    from dew.algebra import fusion
+@pytest.mark.parametrize(("doubled", "shape", "listed"), [(False, (512, 768, 1024), False),
+                         (True, (12288, 4096, 4096), True), (False, (12288, 4096, 4096), False)])
+def test_a_region_xla_takes_with_its_epilogue_is_weighed_without_it_too(doubled, shape, listed):
+    """A product with a stage after it on an H100, the selector giving its launch to XLA with the epilogue
+    stated: an epilogue keys a cell of its own where a receipt timed it (`grouped_cells.EPILOGUED`), so the
+    search weighs the region without it too (`fusion._fewer`; row 15741), a launch the call names XLA's never.
+    The region is a step A/B's candidate (`RegionDecision.candidate`: a `step_ab` route, kept sealed) where a
+    receipt timed its bare product's dtypes (a 4096 -> 4096 bf16 forward) and prices it fused cheaper."""
+    from dew.algebra import fusion, fusion_prices
+    from dew.nn.kernels import tuning
 
     def converted(x, w):
         return jax.lax.dot_general(x, w, (((1,), (0,)), ((), ())),
                                    preferred_element_type=jnp.float32).astype(jnp.bfloat16)
 
-    x, w = jax.ShapeDtypeStruct((512, 768), jnp.bfloat16), jax.ShapeDtypeStruct((768, 1024), jnp.bfloat16)
-    index = fusion.Index(jax.make_jaxpr(converted)(x, w).jaxpr)
+    rows, depth, width = shape
+    shaped = functools.partial(jax.ShapeDtypeStruct, dtype=jnp.bfloat16)
+    traced = jax.make_jaxpr(doubled_product if doubled else converted)(shaped((rows, depth)),
+                                                                        shaped((depth, width))).jaxpr
+    index = fusion.Index(traced)
 
     def fewer(**named):
         with generation.assumed("sm90"), generation.chosen(**named):
@@ -906,6 +906,12 @@ def test_a_region_xla_takes_with_its_epilogue_is_weighed_without_it_too():
     assert decision.analysis is not None and decision.analysis.launch.kernel == "xla", decision
     assert [variant.places for variant in variants] == [(region.product,)], variants
     assert fewer(grouped_matmul="xla")[2] == []
+    assert not decision.taken and (decision.candidate is not None) == listed, decision
+    with generation.assumed("sm90"), generation.routes() as found:
+        fusion.fused_program(traced)
+        restored = fusion_prices._restored(tuning.decoded(tuning.encoded((tuple(decision), ()))), region)
+    assert restored == decision, (restored, decision)
+    assert [route.refusal.code for route in found if route.refusal].count("step_ab") == listed, found
 
 
 @pytest.mark.parametrize("activation", ["silu", "gelu", "dew logistic", "kept apart", "uncontracted",

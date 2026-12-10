@@ -69,11 +69,11 @@ from dew.nn.kernels.templates import (
     tail as tail_of,
 )
 from dew.nn.kernels.templates.gemm import (
-    no_depth,
     packed as packing,
     quantized,
     row_tiles,
     rows_extended,
+    scattered,
     sides_extended,
     step_scales as scales_of,
 )
@@ -216,8 +216,8 @@ def gmm(lhs: jax.Array, rhs: jax.Array, group_sizes: jax.Array, *, tiles: Tiles,
     k, rows = k if linked is None else linked.depth, rows if gather is None else gather.shape[0]
     dtypes, forms = quantized.typed_outputs(out_dtypes or (out_dtype,), out_forms, tiles, dense=dense)
     if 0 in (k, rows):
-        return no_depth.outputs(side_by_side, (rows, n), group_sizes, paired, scatter, dtypes, out_dtypes,
-                                (epilogue, epilogue_operands, epilogue_axes), forms)
+        return _no_depth_outputs(side_by_side, (rows, n), group_sizes, paired, scatter, dtypes, out_dtypes,
+                                 (epilogue, epilogue_operands, epilogue_axes), forms)
     _gmm_forms_refused(tiles, family_of(tiles, dtype), k, n, mx_scales, step_scales,
                        parts=(prologue, epilogue, paired, scales), transpose_rhs=transpose_rhs,
                        transpose_lhs=transpose_lhs, exact_sums=exact_sums)
@@ -250,6 +250,28 @@ def gmm(lhs: jax.Array, rhs: jax.Array, group_sizes: jax.Array, *, tiles: Tiles,
                             launched(fam, multiprocessors, walked * linked.narrowed))
     return _gmm_outputs(walk, outs, (tiles, launched(fam, multiprocessors, walked // tiles.splits)), dtypes,
                         rows, forms, several=bool(out_dtypes or beside))
+
+
+def _no_depth_outputs(beside: Beside | None, shape: tuple, group_sizes, paired, scatter, dtypes: tuple,
+                      out_dtypes, epilogue: tuple, forms: tuple = ()):
+    """`gmm`'s outputs of a call of no depth, which sums nothing, or of no rows, which has no tile, with no
+    launch (a walk of no steps has no block of the matrix to view: JAX 0.12 refuses a zero-extent slice; a
+    block of no rows none to tile: the interpreter's padding divided by it): each matrix side by side's
+    zeros, or its epilogue's value on zero accumulators on whole arrays (its hooks are a tile's elementwise
+    arithmetic), its side operands by group read at each row as XLA's program reads them (`axes.at_rows`,
+    row 4489), a scattered product's rows where its table says, as its stores put them."""
+    rows, n = shape
+    if beside is not None:
+        return tuple(jnp.zeros((rows, width), dtypes[0]) for width in beside.widths)
+    hook, operands, axes_of = epilogue
+    zeros = (jnp.zeros((rows, n), jnp.float32),) * (1 if paired is None else 2)
+    by_row = tuple(axes.at_rows(side, side_axes, group_sizes, rows) if axes.GROUPS in side_axes else side
+                   for side, side_axes in zip(operands, axes_of, strict=True))
+    values = zeros if hook is None else hook(*zeros, *by_row)
+    values = values if isinstance(values, tuple) else (values,)
+    values = tuple(value.astype(dtype) for value, dtype in zip(values, dtypes, strict=True))
+    outs = quantized.stored_all(scattered(values, scatter), forms)
+    return outs if out_dtypes else outs[0]
 
 
 def _gmm_outputs(walk: Callable, outs: tuple, split: tuple, dtypes: tuple, rows: int, forms: tuple, *,

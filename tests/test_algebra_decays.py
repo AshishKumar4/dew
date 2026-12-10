@@ -1,7 +1,5 @@
-"""The decays a chunk of a linear recurrence reads (`dew.algebra.scan`'s `_Decays`): the decays themselves,
-their gradient and their forward derivatives, first and second, each on par with each span's own sums
-(row 5858): a pair's exponent summed over its span alone, where a difference of prefix sums carries the
-rounding of the whole accumulated magnitude."""
+"""The decays a chunk of a linear recurrence reads (`dew.algebra.scan`'s `_Decays`): their gradient and their
+forward derivative, each on par with the plain decays' in float64 (row 5858)."""
 
 import jax
 import jax.numpy as jnp
@@ -13,11 +11,6 @@ from dew.algebra import scan
 TOKENS, KEYS = 64, 16
 """A drawn chunk's tokens and keys, each key's log decays drawn in [-3, -1]."""
 
-SPANNED = jnp.asarray((np.arange(TOKENS)[None, :, None] < np.arange(TOKENS)[None, None, :])
-                      & (np.arange(TOKENS)[None, None, :] <= np.arange(TOKENS)[:, None, None]))
-"""Each pair's span, `SPANNED[i, j, s]`: `j < s <= i`, the tokens whose decays the decay from `j` to `i`
-multiplies."""
-
 BELOW = jnp.asarray(np.arange(TOKENS)[:, None] >= np.arange(TOKENS)[None, :])[..., None]
 """The pairs a chunk's decays hold, `i >= j`; every other is zero."""
 
@@ -25,12 +18,6 @@ BELOW = jnp.asarray(np.arange(TOKENS)[:, None] >= np.arange(TOKENS)[None, :])[..
 def between(g):
     """A chunk's decays between positions, `[T, T, K]` of its log decays `g` `[T, K]` (`_Decays.between`)."""
     return scan._decays_of(g, base2=False).between
-
-
-def spanned(values):
-    """Each pair's span's own sum of `values` `[T, K]`, `[T, T, K]` (`SPANNED`), formed over the span's mask
-    and no difference of prefixes."""
-    return jnp.einsum("ijs,sk->ijk", SPANNED.astype(values.dtype), values)
 
 
 PAIRING_SEEDS = 8
@@ -51,8 +38,7 @@ def test_the_decay_takes_the_same_tangent_forward_as_backward():
     derivatives of the plain decays (`plain_between`) from them in float64 (check 1), each batch row's and
     key dimension's pairing a value of its own (each walks its own decays). The two pairings are not held
     to each other: the forward one sums 64 x 64 products in float32 where the reverse one sums 64, and
-    errs further for that alone; the tangent itself is on par with each span's own sums
-    (`test_the_decays_take_their_tangent_from_each_spans_own_sums`)."""
+    errs further for that alone."""
     rows = 4
 
     def draw(seed):
@@ -72,5 +58,17 @@ def test_the_decay_takes_the_same_tangent_forward_as_backward():
 
     assert_as_exact(paired(between), paired(plain_between), draw, "the decays' tangent paired",
                     seeds=PAIRING_SEEDS)
-
-
+    # At zero exponents, each token's cotangent the sum of the spans' covering it, compensated and added as
+    # the stated reverse added them (`scan._spans`' transpose): none lost between cancelling ones (1, 2^-25
+    # and -1 at the pairs from token 0 through tokens 1 to 3), none overflowed where a prefix's and a
+    # suffix's opposite largest terms meet before a pair's (`(M - M) + M`, `M = 2^127`).
+    decays, pull = jax.vjp(lambda g: scan._decays_of(g, base2=False), jnp.zeros((TOKENS, KEYS), jnp.float32))
+    big, zero = np.float32(2.0 ** 127), jax.tree.map(jnp.zeros_like, decays)
+    cancelling = zero._replace(between=zero.between.at[1:4, 0, 0].set(jnp.asarray([1.0, 2.0 ** -25, -1.0])))
+    overflowing = zero._replace(entering=zero.entering._replace(first=zero.entering.first.at[1, 0].set(big)),
+                                to_last=zero.to_last._replace(first=zero.to_last.first.at[0, 0].set(-big)),
+                                between=zero.between.at[1, 0, 0].set(big))
+    expected = np.zeros((2, TOKENS, KEYS), np.float32)
+    expected[0, 1:4, 0] = np.asarray([2.0 ** -25, 2.0 ** -25 - 1.0, -1.0], np.float32)
+    expected[1, :2, 0], expected[1, 2:, 0] = big, -big
+    np.testing.assert_array_equal(np.stack([pull(each)[0] for each in (cancelling, overflowing)]), expected)

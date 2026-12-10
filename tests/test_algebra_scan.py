@@ -280,21 +280,40 @@ def test_a_decayed_values_mixed_second_order_meets_its_decay_with_both_direction
     assert_within_roundings(np.asarray(mixed), np.full(1, np.exp(-60.0)), roundings=8, dtype=np.float32)
 
 
-@pytest.mark.parametrize("summed", [False, True], ids=["kept", "summed"])
-def test_a_ratios_derivative_along_an_operand_narrower_than_its_domain_holds_its_extent(summed):
-    """A ratio `x + y` of IEEE products (`ratios.Ratio`), `x` of one entry and `y` of three, differentiated in
-    `x` alone: its tangent `dx` over the three entries `y` gives the domain (its derivative reading `dx`
-    alone, `y` kept for the extent), and summed over that axis `dx` once (`Ratio.over`'s account: a term of
-    no extent along an axis summed over counted once, as the value it differentiates counts `x`), as the
-    windowed engine computes it."""
+_SUM, _PRODUCT = ((1.0, (("v", 0),)), (1.0, (("v", 1),))), ((1.0, (("v", 0), ("v", 1))),)
+
+
+@pytest.mark.parametrize(("terms", "settings", "operands", "directions", "tangent", "pulled"), [
+    (_SUM, {}, ([1.0], np.arange(3.0)), ([0.5], None), 0.5, None),
+    (_SUM, {"over": (0,)}, ([1.0], np.arange(3.0)), ([0.5], None), 0.5, None),
+    (((2.0 ** 130, _PRODUCT[0][1]),), {}, (np.full(2, 2.0 ** -70),) * 2, (np.ones(2), None), 2.0 ** 60, None),
+    *((((2.0 ** owe, _PRODUCT[0][1]),), {"owed": True}, (np.full((2, 3), 2.0 ** -126),
+       np.full((1, 3), 2.0 ** -149)), (np.full((2, 3), 2.0 ** 100), None), 2.0 ** (owe - 49),
+       (2.0 ** (owe - 49), 2.0 ** (owe - 25))) for owe in (0, 100)),
+    (_PRODUCT, {"owed": True, "across": (0,)}, ([0.0], [3e38, -3e38, 1.0]), ([2.0], None), 2.0, None),
+    (_SUM, {"owed": True, "across": (0,)}, ([0.0], np.zeros(3)), ([1.0], np.ones(3)), 6.0, None),
+], ids=["kept", "summed", "a coefficient past the format", "owed", "owed past the format beside a direction",
+        "owed products summed past the format", "owed terms across a broadcast"])
+def test_a_ratios_derivative_along_an_operand_narrower_than_its_domain_holds_its_extent(
+        terms, settings, operands, directions, tangent, pulled):
+    """A float32 ratio (`ratios.Ratio`, IEEE products) moved along `directions` (None still): its tangent and
+    where `pulled` its cotangents along `x`'s direction, over its extent, `dx` once summed (`Ratio.over`),
+    past the format a ratio's, owed products rounded once with their powers (`ratios._owed`), owed forms
+    summed across an axis landed once (`Ratio.across`)."""
     from dew.algebra import ratios, windows
 
-    terms = ((1.0, (("v", 0),)), (1.0, (("v", 1),)))
-    form = ratios.Ratio(terms, (), 0, reduced=False, units=windows.Units(), over=(0,) if summed else (),
-                        ieee_products=True)
-    x, y, dx = jnp.ones(1, jnp.float32), jnp.arange(3.0, dtype=jnp.float32), jnp.full(1, 0.5, jnp.float32)
-    _, tangent = jax.jvp(lambda x: ratios.ratio([x, y], form), (x,), (dx,))
-    np.testing.assert_array_equal(np.asarray(tangent), np.full(1 if summed else 3, 0.5, np.float32))
+    form = ratios.Ratio(terms, (), 0, reduced=False, units=windows.Units(), ieee_products=True, **settings)
+    x, y = (jnp.asarray(each, jnp.float32) for each in operands)
+    along = tuple(jnp.zeros_like(value) if each is None else jnp.asarray(each, jnp.float32)
+                  for each, value in zip(directions, (x, y), strict=True))
+
+    def ratio(x, y):
+        return ratios.ratio([x, y], form)
+
+    _, made = jax.jvp(ratio, (x, y), along)
+    np.testing.assert_array_equal(np.asarray(made), np.full(made.shape, tangent, np.float32))
+    for got, expected in zip(jax.vjp(ratio, x, y)[1](along[0]) if pulled else (), pulled or (), strict=True):
+        np.testing.assert_array_equal(np.asarray(got), np.full(got.shape, expected, np.float32))
 
 
 def test_a_plain_first_derivative_keeps_the_zero_of_a_direction_it_does_not_read():
