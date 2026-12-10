@@ -15,6 +15,7 @@ import pytest
 from generation_support import COMPILES_ON_CPU, INTERPRETS, lowers
 from jax.sharding import Mesh
 from low_precision_support import nvfp4
+from reference_error import assert_fp32_reduction_bound
 
 from dew.algebra import bits
 from dew.nn import fake_quant
@@ -466,13 +467,14 @@ def test_an_nvfp4_column_scale_of_2_122_keeps_its_product_and_gradient_finite(ke
         out, grad = _pulled(lambda rows: gemm.nvfp4_product(rows, matrix, sizes, out_dtype=jnp.float32,
                                                             interpret_on_cpu=True), rows, cotangent)
     product, gradient = np.zeros((64, width)), np.zeros((64, depth))
+    magnitudes = np.zeros((64, depth))
     for group, (first, last) in enumerate(itertools.pairwise(np.cumsum([0, *counts]))):
         product[first:last] = np.asarray(rows[first:last], np.float64) @ values[group]
         gradient[first:last] = np.asarray(cotangent[first:last], np.float64) @ values[group].T
+        magnitudes[first:last] = np.abs(np.asarray(cotangent[first:last], np.float64)) @ values[group].T
     np.testing.assert_array_equal(np.asarray(out, np.float64), product)
     assert np.all(np.isfinite(np.asarray(grad)))
-    np.testing.assert_allclose(np.asarray(grad, np.float64), gradient, rtol=0,
-                               atol=2.0 ** -20 * np.abs(gradient).max())
+    assert_fp32_reduction_bound(grad, gradient, magnitudes, width)
 
 
 @pytest.mark.parametrize("gathered", [False, True], ids=["rows", "gathered-rows"])
