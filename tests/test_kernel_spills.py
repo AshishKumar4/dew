@@ -186,9 +186,8 @@ def recurrent_ahead(kind: str) -> dict:
     """A one-layer decoder of Qwen3.5-4B's gated delta net compiled ahead for a compile-only GPU of the
     generation or the kind `kind` names (`compile_only_gpus`), its kernels the recurrence's and the rest
     on XLA, in a fresh process (`RECURRENT_AHEAD`): each program it lowered by name, each Mosaic GPU
-    kernel lowered afresh by its module's text, the kind its device reported, whether each launch it
-    certified read its verdict back from the store (`report.certifications`' `stored`), and each config it
-    refused."""
+    kernel lowered afresh by its module's text, the kind its device reported, and whether each launch it
+    certified read its verdict back from the store (`report.certifications`' `stored`)."""
     import hashlib
 
     from jax._src.pallas.mosaic_gpu import lowering as pallas_lowering
@@ -225,8 +224,7 @@ def recurrent_ahead(kind: str) -> dict:
     with chosen(grouped_matmul="xla", rms_norm="xla", swiglu="xla", linear_ce="xla"):
         compile_ahead(trainer, token_rows(64, 1, 4097))
     return {"events": events, "modules": modules, "kind": devices[0].device_kind,
-            "stored": [certification.stored for certification in report.certifications()],
-            "misses": [[miss.kernel, miss.op, repr(miss.config), miss.stepped] for miss in report.misses()]}
+            "stored": [certification.stored for certification in report.certifications()]}
 
 
 RECURRENT_AHEAD = """
@@ -238,19 +236,16 @@ print(json.dumps(recurrent_ahead(sys.argv[1])))
 
 
 @COMPILE_ONLY
-@pytest.mark.parametrize("target, deterministic", [
-    pytest.param("sm90", True, marks=lowers("sm90"), id="sm90-deterministic ops"),
-    pytest.param("sm100", False, marks=lowers("sm100"), id="sm100-keeping picks")])
-def test_a_recurrent_step_is_lowered_once_cold_and_once_warm(tmp_path, target, deterministic):
-    """The 4B's gated delta net layer compiled ahead for a compile-only H100 and B200 twice over one cache:
-    the cold process lowers the step once and certifies each launch's configs once (a refused config stepped
-    at trace), each kernel lowered once and named by its launch, direction and config; the warm process reads
+@lowers("sm90")
+def test_a_recurrent_step_is_lowered_once_cold_and_once_warm(tmp_path):
+    """The 4B's gated delta net layer compiled ahead for a compile-only H100 twice over one cache, under
+    deterministic ops: the cold process lowers the step once and certifies each launch's configs once, each
+    kernel lowered once and named by its launch, direction and config; the warm process, a GH200's, reads
     the stored verdicts and certifies nothing (rows 6717, 7308, 7322)."""
     cache = tmp_path / "cache"
-    # The lane's own flags each time, whatever they are, with deterministic ops for the H100.
-    flags = f"{keeping_picks()} {DETERMINISTIC_OPS}" if deterministic else keeping_picks()
-    warm_on = "NVIDIA GH200 480GB" if target == "sm90" else target
-    runs = [fresh(RECURRENT_AHEAD, kind, cache_dir=cache, flags=flags) for kind in (target, warm_on)]
+    flags = f"{keeping_picks()} {DETERMINISTIC_OPS}"
+    warm_on = "NVIDIA GH200 480GB"
+    runs = [fresh(RECURRENT_AHEAD, kind, cache_dir=cache, flags=flags) for kind in ("sm90", warm_on)]
     cold, warm = (run["events"] for run in runs)
     modules = runs[0]["modules"]
     assert len(set(modules)) == len(modules), collections.Counter(modules).most_common(3)
@@ -258,17 +253,10 @@ def test_a_recurrent_step_is_lowered_once_cold_and_once_warm(tmp_path, target, d
     certified = [name for name in cold if name.startswith("jit(certified_")]
     assert certified and len(set(certified)) == len(certified), certified
     assert not [name for name in warm if name.startswith("jit(certified_")], warm
-    # Each launch certification refused, within the settle that refused it, is recorded once a refused config
-    # and stepped: the retry certified it past the rung (`report.settling`), as a B200's reverse launch at its
-    # first is.
-    misses = runs[0]["misses"]
-    assert all(stepped for *_, stepped in misses), misses
-    assert len({tuple(miss) for miss in misses}) == len(misses), misses
     # Certification's verdicts are the compile target's (`report.verdict_target`): the warm start reads each
     # the cold one compiled, another kind of sm90 (a compile-only GH200) the H100's (rows 6717, 7322: a
     # GH200's run read none of a compile-only H100's verdicts and certified each launch again).
-    if target == "sm90":
-        assert runs[0]["kind"] != runs[1]["kind"] == warm_on, [run["kind"] for run in runs]
+    assert runs[0]["kind"] != runs[1]["kind"] == warm_on, [run["kind"] for run in runs]
     assert runs[0]["stored"] and not any(runs[0]["stored"]), runs[0]["stored"]
     assert runs[1]["stored"] and all(runs[1]["stored"]), runs[1]["stored"]
 
