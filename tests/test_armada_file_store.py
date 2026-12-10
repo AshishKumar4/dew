@@ -10,7 +10,7 @@ from pathlib import Path
 
 import pytest
 
-from tools.armada import r2, trim_file_store as janitor
+from tools.armada import r2
 from tools.armada.r2 import FileStore
 
 
@@ -146,39 +146,6 @@ def test_long_keys_and_literal_path_components_round_trip_without_aliasing(tmp_p
     assert sorted(store.keys("a/")) == sorted(k[2:] for k in keys if k.startswith("a/"))
     for key in keys:
         assert store.get(key) == key.encode()
-
-
-def test_trim_waits_for_every_reader_to_finish_after_supersession(tmp_path):
-    store = FileStore(tmp_path)
-    store.put("row/k", b"first full value")
-    first = store.current("row/k")[1]
-    reader_began = time.time()
-    with first.open("rb") as reader:
-        for value in (b"second", b"third", b"current"):
-            store.put("row/k", value)
-        later = time.time() + janitor.THREE_HOURS + 10
-        janitor.trim(tmp_path, later, reader_began)
-        assert reader.read() == b"first full value" and first.exists()
-    janitor.trim(tmp_path, later, later)
-    assert not first.exists() and store.get("row/k") == b"current"
-    store.delete("row/k")
-    janitor.trim(tmp_path, later, later)
-    with store.request("PUT", "row/k", headers={"If-None-Match": "*"}, body=b"recreated"):
-        pass
-    assert store.current("row/k")[0] == 6
-
-
-def test_shared_gpu_prefixes_are_outside_the_automatic_trim(tmp_path):
-    store = FileStore(tmp_path)
-    for prefix in ("node-xla", "digested", "testcache", "tools-types"):
-        store.put(prefix + "/k", b"previous")
-        store.put(prefix + "/k", b"current")
-    later = time.time() + janitor.THREE_HOURS + 1
-    for prefix in janitor.CI_ONLY:
-        janitor.trim(tmp_path / prefix, later, later)
-    for prefix in ("node-xla", "digested", "testcache"):
-        assert len([p for p in store.versions(prefix + "/k").iterdir() if p.name.isdigit()]) == 2
-    assert len([p for p in store.versions("tools-types/k").iterdir() if p.name.isdigit()]) == 1
 
 
 def test_an_old_etag_never_matches_after_delete_and_recreate(tmp_path):

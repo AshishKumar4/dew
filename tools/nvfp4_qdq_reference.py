@@ -20,21 +20,25 @@ transformers 5.16.1, compressed-tensors 0.17.1, diffusers 0.34.0. Run:
     PYTHONPATH=src ~/.cache/dew/reference-venvs/nvfp4-storage/bin/python tools/nvfp4_qdq_reference.py
 """
 
+import itertools
 from pathlib import Path
 from unittest.mock import patch
 
 import numpy as np
 import torch
+from compressed_tensors.compressors.nvfp4.helpers import FLOAT_TO_E2M1
 from compressed_tensors.quantization import QuantizationArgs, QuantizationScheme, QuantizationStatus
 from compressed_tensors.quantization.lifecycle.forward import forward_quantize
 from compressed_tensors.quantization.quant_args import DynamicType
 from compressed_tensors.quantization.utils.helpers import generate_gparam
-from compressed_tensors_mxfp4_reference import TIES
 from nvfp4_storage_reference import ARGS, compress, set_state
 from safetensors.torch import save_file
 from transformers import AutoModelForCausalLM, Qwen3Config, Qwen3ForCausalLM
 
 from _dew_torch.precision import float64, float64_twin, native
+
+TIES = [(lower + upper) / 2 for lower, upper in itertools.pairwise(FLOAT_TO_E2M1)]
+"""Halfway between neighbouring E2M1 magnitudes, the library's own table's; each rounds to the even code."""
 
 ROOT = Path(__file__).resolve().parents[1] / "tests" / "fixtures" / "codecs" / "nvfp4_qdq"
 

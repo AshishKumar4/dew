@@ -80,8 +80,6 @@ RELEASES: Mapping[str, Mapping[str, str]] = {
     "sglang": {"sglang": "0.5.20"},
     # ModelOpt's NVFP4 codec checkpoints' reader (tools/modelopt_worker.py, tools/venv_reference.py's sites).
     "modelopt": MODELOPT,
-    # MiMo Audio's mel reference (tools/torchaudio_mel_worker.py, tools/venv_reference.py's mimo-mel site).
-    "torchaudio": {"torchaudio": "2.11.0"},
     # The reference environments each tool's own notes install (row 7933: each type-checked in its own,
     # tools/check_tool_types.py). A release that is a repository at a commit (`git+...@<sha>`) is the
     # checkout its site runs, which no published release holds; `require` reads none of these.
@@ -89,9 +87,6 @@ RELEASES: Mapping[str, Mapping[str, str]] = {
     "gemma-diffusion": {
         "gemma": "git+https://github.com/google-deepmind/gemma@bf0b49901a428d13e9c2b2629f0eb9c153d3cbd3",
         "hackable-diffusion": "1.0.1", "kauldron": "1.4.4"},
-    "dreamerv3": {
-        "dreamerv3": "git+https://github.com/danijar/dreamerv3@e01491fad6434b2245a3b8ca201dd7faedcc458c",
-        "jax": "0.4.33", "ninjax": "3.5.1", "elements": "3.19.1"},
     "flaxdiff": {
         "flaxdiff": "git+https://github.com/AshishKumar4/FlaxDiff@3e3497e924fe58ade3fbb4e3e67c5a33d5f6623a",
         "jax": "0.5.3", "flax": "0.10.6"},

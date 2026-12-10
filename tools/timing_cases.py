@@ -1,4 +1,4 @@
-"""Builders of the timing harness's cases (tools/timing.py): each `builder(cell, implementation)` returns
+"""Builders of timing cases: each `builder(cell, implementation)` returns
 `(call, draw)`, a compiled call and a draw of its arguments by index.
 
 `dense`: the dense cells of real model projections at a training step's tokens, each product a consumer
