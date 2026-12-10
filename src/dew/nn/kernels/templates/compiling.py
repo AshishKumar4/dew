@@ -660,6 +660,8 @@ def settled_reads(compiled: jax.stages.Compiled) -> None:
                | {entry.parameter_number for entry in proto.buffer_donor.entries})
 
     roots = {computation.id: computation.root_id for computation in proto.computations}
+    # The entry computation by its name: an executable's module states it (its id field it may leave unset).
+    (entry,) = (each.id for each in proto.computations if each.name == proto.entry_computation_name)
 
     def parameter(operand: int) -> int | None:
         # The entry parameter `operand` is, where XLA writes nothing between them; `index` the tuple element
@@ -675,7 +677,7 @@ def settled_reads(compiled: jax.stages.Compiled) -> None:
                 operand, index = each.operand_ids[index[0]], index[1:]
             elif each.opcode != "parameter":
                 return None
-            elif within[operand] == proto.entry_computation_id:
+            elif within[operand] == entry:
                 return None if index else each.parameter_number
             else:
                 calls = callers.get(within[operand], [])
