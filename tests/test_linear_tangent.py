@@ -169,9 +169,11 @@ def test_a_pullback_reading_its_batchs_size_under_a_name_the_mesh_shares_is_refu
 def test_a_linear_maps_tangent_in_its_residuals_and_operand_keeps_an_output_its_residuals_do_not_reach():
     """`linear_map` of `x` with residual `r`, `(r x, 2 x)`, differentiated in both: its tangent the map of
     `dx` beside its own derivative in `r` (`dr x`), whose second output no residual direction reaches, a
-    symbolic zero dropped beside the map's `2 dx`: `(r dx + dr x, 2 dx)`. A bilinear map whose `apply` holds
-    both operands still (`bilinear_map`: a kernel's, no derivative of its own) keeps its cross second order,
-    `2 dr dx`, through each map's tangent in its residual (`residual_tangent`), where `apply`'s is zero."""
+    symbolic zero dropped beside the map's `2 dx`: `(r dx + dr x, 2 dx)`. A bilinear map whose `apply` and
+    transposes hold both operands still (`bilinear_map`: a kernel's, no derivative of their own) keeps its
+    cross second order, `2 dr dx`, through each map's tangent in its residual (`residual_tangent`), and its
+    reverse over reverse, `d/dx grad_r (r x) = 1`, through its transposes' own adjoint relation, where the
+    supplied functions' derivatives are zero."""
     def mapped(r, x):
         return generation.linear_map(lambda held, x: (held * x, 2.0 * x),
                                      lambda held, cotangent: held * cotangent[0] + 2.0 * cotangent[1], r, x)
@@ -182,10 +184,13 @@ def test_a_linear_maps_tangent_in_its_residuals_and_operand_keeps_an_output_its_
     np.testing.assert_array_equal(np.asarray(first), np.asarray([-2.0, 19.75], np.float32))
     np.testing.assert_array_equal(np.asarray(second), np.asarray(2.0 * dx))
 
+    def held(left, right):
+        return jax.lax.stop_gradient(left) * jax.lax.stop_gradient(right)
+
     def product(r, x):
-        return generation.bilinear_map(lambda r, x: jax.lax.stop_gradient(r) * jax.lax.stop_gradient(x),
-                                       lambda x, cotangent: x * cotangent, lambda r, cotangent: r * cotangent,
-                                       r, x)
+        return generation.bilinear_map(held, held, held, r, x)
 
     crossed = jax.jvp(lambda r, x: jax.jvp(product, (r, x), (dr, dx))[1], (r, x), (dr, dx))[1]
     np.testing.assert_array_equal(np.asarray(crossed), np.asarray(2.0 * dr * dx))
+    curved = jax.grad(lambda x: jnp.sum(jax.grad(lambda r: jnp.sum(product(r, x)))(r)))(x)
+    np.testing.assert_array_equal(np.asarray(curved), np.ones_like(x))
