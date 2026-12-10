@@ -402,15 +402,21 @@ def _bytes(aval) -> int:
     return elements_of(aval) * jnp.dtype(aval.dtype).itemsize
 
 
+def _read(equation) -> list:
+    """`equation`'s operands whose registers it reads: not a warpgroup accumulator its store writes over (a
+    value read out of it, `wgmma_accumulator_deref`, holds its registers, its last read)."""
+    return equation.invars[1:] if equation.primitive is gpu.wgmma_accumulator_store_p else equation.invars
+
+
 def _in_place(equation, dying: set, words: Callable, laid: Mapping) -> int:
     """The registers `equation`'s outputs take of operands it last reads (`dying`), written in place by its
     lowering: an element-wise output an operand's of its shape (fragmented arrays compute it a register at a
     time, each read before its own is written); an mma.sync product its accumulator's; a layout cast's where
     its operand already holds the layout (`laid`: `to_layout` returns its fragments; a relayout holds both);
-    a warpgroup accumulator's read its ref's own (`wgmma_accumulator_deref`: its products' fragments)."""
+    a warpgroup accumulator's read its ref's own (`wgmma_accumulator_deref`), a value stored into it its."""
     primitive = equation.primitive
     last = [atom for atom in equation.invars if isinstance(atom, jax_core.Var) and atom in dying]
-    if primitive is gpu.wgmma_accumulator_deref_p:
+    if primitive in (gpu.wgmma_accumulator_deref_p, gpu.wgmma_accumulator_store_p):
         return sum(map(words, last))
     if primitive is gpu.mma_p:
         # An mma.sync product's sum written over its accumulator (`D = A B + C`, its first operand), where
@@ -923,7 +929,7 @@ class _Counting:
         # live values in: its inputs (a loop trip's constants to the end) and constants it reads, each
         # equation's outputs from it to their last reader.
         last = {owner(atom): at for at, equation in enumerate(equations) if at not in merged
-                for atom in equation.invars if isinstance(atom, jax_core.Var)}
+                for atom in _read(equation) if isinstance(atom, jax_core.Var)}
         last.update((owner(atom), len(equations)) for atom in returned if isinstance(atom, jax_core.Var))
         words = functools.cache(functools.partial(liveness.words, laid=self.scope, threads=self.threads,
                                                   indexed=self.shared.indexed))
