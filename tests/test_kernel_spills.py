@@ -162,17 +162,10 @@ argv[3] `refused`, another from the refusals that one carries."""
 @COMPILE_ONLY
 @lowers("sm90")
 def test_a_step_whose_launch_spills_is_compiled_ahead_at_its_next_config(tmp_path, nonce):
-    """A step compiled ahead for a compile-only H100 on this CPU, its launch's derived tile spilling at
-    ptxas, is refused that tile and lowered again at the next until one spills nothing, the miss recorded
-    (`report.misses`) and its plan holding the spill and the refusal, as its telemetry reports them; the
-    step it saves
-    carries the refusal (`AheadOfTime.refusals`), and another process that starts from it derives past the
-    refused tile, which it never compiles, its plan recording its own refusals alone.
-    The saved plan read back holds every field of each miss (row 6518: a serialization-only refusal's codes
-    were dropped). A process handed the step, whatever launches it refused before, lowers it within the
-    launch configs the step's compiles refused alone (`dew.training.ahead.handed`): one it refused of
-    another program is no refusal there, and is the process's own again after (ledger 2453, where a refusal
-    shared through a cache led a handed run to derive another program)."""
+    """A step compiled ahead for a compile-only H100 whose derived tile spills is refused that tile and
+    lowered at the next, the miss recorded in its plan and carried by the saved step (`AheadOfTime.refusals`,
+    every field read back, row 6518); a process handed the step derives within those refusals alone (ledger
+    2453)."""
     step = str(tmp_path / "step.dew-aot")
     first = spilled(tmp_path, PRELUDE + AHEAD, str(nonce), step, "fresh")
     scoped = spilled(tmp_path, SCOPED, step)
@@ -249,23 +242,10 @@ print(json.dumps(recurrent_ahead(sys.argv[1])))
     pytest.param("sm90", True, marks=lowers("sm90"), id="sm90-deterministic ops"),
     pytest.param("sm100", False, marks=lowers("sm100"), id="sm100-keeping picks")])
 def test_a_recurrent_step_is_lowered_once_cold_and_once_warm(tmp_path, target, deterministic):
-    """A one-layer decoder of the 4B's gated delta net, its step compiled ahead for a compile-only H100 and a
-    compile-only B200 (`RECURRENT_AHEAD`), twice over one cache: each process lowers the step once, the cold
-    one certifies each launch's configs once each (whatever its walk takes: a config refused steps the
-    launch's producer down at trace, each rung compiled alone with its outputs live, as a step reads them),
-    and the warm one reads the verdicts stored, certifying nothing; the H100's warm start is a GH200's,
-    whose verdicts are the compile target's (rows 6717, 7322). Certification that dropped the outputs
-    never compiled the output launch, and the program's compile stepped it down a whole-step relowering a
-    rung, again in every process. Each
-    certification's program is named by its launch, direction and config
-    (`certified_<op>_l<launch>_c<config>[_reverse]`), so a start's events tell each apart. Each kernel is
-    lowered afresh once in the cold process: the step's kernels certification lowered are the lowerings it
-    made (a launch's trace held, `tuning.lowered_once`, bound into the step as certification traced it,
-    under the step's own mesh), where the step lowered its kernels again, each a cache miss. The H100's
-    starts are under deterministic ops, which keep no picks but keep the verdicts (row 7308: every warm start
-    under --xla_gpu_deterministic_ops certified every launch again), the B200's under the lane's flags.
-    The recurrence's launches alone (its other kernels on XLA) resolve each: an H100's reverse launch is
-    certified, a B200's refused at its first config and stepped."""
+    """The 4B's gated delta net layer compiled ahead for a compile-only H100 and B200 twice over one cache:
+    the cold process lowers the step once and certifies each launch's configs once (a refused config stepped
+    at trace), each kernel lowered once and named by its launch, direction and config; the warm process reads
+    the stored verdicts and certifies nothing (rows 6717, 7308, 7322)."""
     cache = tmp_path / "cache"
     # The lane's own flags each time, whatever they are, with deterministic ops for the H100.
     flags = f"{keeping_picks()} {DETERMINISTIC_OPS}" if deterministic else keeping_picks()
@@ -372,15 +352,9 @@ def pickle_load(path):
 @lowers("sm90")
 def test_a_run_handed_a_step_compiled_ahead_for_the_canonical_h100_takes_it_on_one_of_its_multiprocessors(
         tmp_path, nonce):
-    """A run in a fresh process handed a step compiled ahead for the canonical H100, whose launch's first
-    tile spilled, on this host's H100 lowers the saved program where this H100 counts its 132
-    multiprocessors: it derives its launches for the target the step was compiled for
-    (`AheadOfTime.target`), within the step's refusals, and trains from it, its plan's first compile the
-    step compiled ahead (ledger 2453). Where it counts others (an H100 PCIe's 114) the run is refused, as a
-    balanced tail's grid derived past a GPU's residency waits on a program that never starts (row 3606). The
-    step is compiled ahead against the memory this host's GPU states at the run's share: a GH200 shared at a
-    GPU tier's share states less than an H100's 80 GiB there, and a run is refused a plan of more memory than
-    its GPU holds (row 12193)."""
+    """A fresh run handed a step compiled ahead for the canonical H100 trains from it where this H100 counts
+    132 multiprocessors, deriving within the step's refusals (ledger 2453); one counting others is refused
+    (row 3606), as is a plan of more memory than its GPU holds (row 12193)."""
     from dew._devices import allocator_limit, pool_share
 
     step = str(tmp_path / "step.dew-aot")
@@ -675,15 +649,9 @@ def _drawn_objective(kind: str):
 
 @attending("template")
 def test_an_objectives_draw_of_its_variables_selects_no_kernel():
-    """An objective's draw of its variables (`Objective.initializer`, its `init` within `drawing`), an LM's, a
-    decision model's, PPO's and a distillation's in turn, runs forwards over one-row batches no step runs, for
-    the variables its modules make, none of their values drawn: within it every selector takes its op's
-    generic program and reports no route (`generation.drawing`), so no launch is derived, traced or certified
-    at the draw's shapes (row 11803), the parts a decision model's tree lacks among them (row 12029), and an
-    objective's own `init` whole, a PPO critic's and a distillation's feature probe, and the draw its
-    parameters' axes read (`Objective.parameter_axes`, row 12090), where its decoder's forward over the drawn
-    variables selects and reports its kernels (row 12093). The four in one test, their decoders alike, so
-    their kernels' choices are made once."""
+    """An objective's draw of its variables (an LM's, a decision model's, PPO's, a distillation's) selects no
+    kernel and reports no route (`generation.drawing`, rows 11803, 12029, 12090), where its decoder's forward
+    over the drawn variables selects its kernels (row 12093)."""
     from dew.nn.kernels.generation import routes
 
     for kind in ("lm", "decision", "ppo", "distillation"):
@@ -1017,14 +985,9 @@ class UncountedOwned(Uncounted):
 @lowers("sm90")
 @pytest.mark.parametrize("launch", [Reoffered(), UncountedOwned()], ids=["offered-again", "stepping"])
 def test_a_launch_whose_derivation_offers_its_refused_tile_again_traces_its_program_once(launch, caplog):
-    """A program through a launch whose first tile spills, compiled for a compile-only H100 through Dew's
-    compile point (`options.owned_program`), its launch certified aside as it traces. Where its derivation
-    offers that tile again past its refusal (`Reoffered`), the refusal is kept (`report.keep_refusal`): its
-    function is traced once, never afresh by the settle, the relowering or the compile, and its spill is the
-    kept program's one miss, not stepped, no refusal named as not taken (row 5556: a 4B step's SwiGLU
-    backward traced and lowered its step afresh repeatedly each compile, a large share of a cold start).
-    Where its derivation steps past it (`Uncounted`), its trace afresh takes the next tile, its miss
-    stepped."""
+    """Where a spilling launch's derivation offers its refused tile again (`Reoffered`), the refusal is kept
+    and its function traced once, its spill the program's one miss (row 5556); where it steps past it
+    (`Uncounted`), its fresh trace takes the next tile."""
     import logging
 
     from dew.nn.kernels import tuning
@@ -1062,14 +1025,9 @@ class UncountedStepped(Uncounted):
 @lowers("sm90")
 @pytest.mark.parametrize("given", [False, True], ids=["derived", "given-then-derived"])
 def test_a_trace_stepping_past_its_own_launchs_refusal_is_traced_once_unless_it_launched_it(given):
-    """A program through a launch whose first tile spills, compiled for a compile-only H100 through Dew's
-    compile point (`options.owned_program`), then traced again within a refusals scope of its own: the
-    second trace reads the first's verdict as its launch takes the tile (`report.certified`), refuses it and
-    steps past it in place, so the program it made is the one its refusals make, and its function is traced
-    once (`report.refusals_held`); taken for another thread's refusal as it traced, it was traced again (a
-    dense step's prepare traced its step twice for one launch's verdict), a Pallas call beside it of no
-    launch read as naming none. A program that launched the tile before, given it as its config, launches
-    the refused tile: it is traced again, where the call given the tile now refuses it (`Unpinnable`)."""
+    """A program traced again within its own refusals scope reads the first trace's verdict, steps past the
+    refused tile in place and is traced once (`report.refusals_held`); a program given the refused tile as its
+    config is traced again, where the call now refuses it (`Unpinnable`)."""
     from jax.experimental import pallas as pl
     from jax.experimental.pallas import triton as pltriton
 

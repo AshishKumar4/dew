@@ -857,15 +857,9 @@ def test_a_pingpong_tile_holds_check_1_with_its_gradients(case, forward):
 
 def test_a_step_is_priced_at_the_longer_of_its_products_and_its_shared_traffic():
     """A step's price (`pricing.step_seconds`) is the longer of its products at the tensor rate and its
-    operands' bytes through shared memory (`step_shared_bytes`), read as each issuer reads them
-    (`Issuer.shared_reads`):
-    - warpgroup MMA reads the matrix's block once an m64 instruction, so one consumer of 128 rows passes as
-      many bytes a step as two consumers of 64 rows each (the cooperative tile);
-    - on a B200 one CTA's 128 x 128 x 64 tcgen05 step is shared memory's, so a FLOP of it costs more than a
-      FLOP of a pair's step, each CTA staging half the pair's columns;
-    - on an H100 the cooperative 128 x 256 wgmma step's shared traffic stays within its products' time;
-    - a pair's walk covers the product's output once: its output tiles, each a CTA's rows by the pair's
-      columns, tile the product exactly."""
+    operands' shared-memory bytes as each issuer reads them: wgmma's cooperative tile and one consumer pass
+    alike; a B200's single-CTA tcgen05 step is shared memory's where a pair's is not; a pair's output tiles
+    cover the product once."""
     b200, h100 = generation.gpu_target("sm100"), generation.gpu_target("sm90")
     wgmma = pricing.family_of(COOPERATIVE, jnp.bfloat16)
     alone = dataclasses.replace(COOPERATIVE, warpgroups=1)

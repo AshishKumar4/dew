@@ -24,14 +24,10 @@ def consumed(tile, *sides):
 def _dense_case(generation_name: str, made: grouped_cells.Made, matrix: tuple[int, int], rows: int,
                 dtype=jnp.bfloat16, stored=None, precision=jax.lax.Precision.DEFAULT,
                 epilogue=None, prologue: str | None = None, groups: int = 1) -> grouped_matmul.GroupedCase:
-    """The `GroupedCase` of a dense product of `dtype` operands on `generation_name` making `made` of `matrix`
-    `[in, out]` over `rows` tokens into `stored` (the receipts' own output dtype, `grouped_cells.STORED`,
-    where None), its product declared at `precision` (the default, whatever the suite configures, where not
-    given), its call asking each step's sums apart where that product is promoted (as `gemm._gemm_call`
-    passes it), a forward's or an input gradient's output written through a receipt's `epilogue`
-    (`grouped_cells.Epilogue`: `CONVERTED`, `ADDED`), stating what it computes, each fp32 side it adds the
-    product's own extents, where given; its rows formed in its prologue by `prologue` where given
-    (`_formed`); a grouped product's of `groups` matrices where more than one."""
+    """The `GroupedCase` of a product of `dtype` operands on `generation_name` making `made` of `matrix` `[in,
+    out]` over `rows` into `stored` (`grouped_cells.STORED` where None), declared at `precision`; its output
+    written through a receipt's `epilogue` or its rows formed by `prologue` where given; grouped over `groups`
+    matrices where more than one."""
     from dew.nn.kernels.templates.product import declared
 
     width_in, width_out = matrix

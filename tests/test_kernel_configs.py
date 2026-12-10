@@ -179,14 +179,9 @@ def test_the_cooperative_grouped_matmul_compiles_for_hopper_within_its_resources
 @COMPILES_ON_CPU
 @lowers("sm80")
 def test_a_kernel_gradients_planner_sizes_the_ring_its_kernel_allocates():
-    """The GEMM template's dense kernel gradient of 128 rows called with an empty pair of gather tables, two
-    steps of a 64-row tile at three stages, compiled by Mosaic for a compile-only A100 on this CPU through
-    ptxas: no table, so its kernel states its two steps (its cp.async ring two slots deep, not three,
-    `mosaic_sm80._depth`) and reads its stage as loaded. The launch takes the call on an A100, whose bundle
-    gathers no rows beside a matrix's loads, and its planner sizes its shared memory as its kernel asks for it
-    (`mosaic_failures`: the planner's model against the kernel's binary), its ring by its kernel's own rule
-    and walk (row 15607: its planner read the empty pair as a gather: no A100 bundle took the call, and its
-    ring was whole and its stage rewritten)."""
+    """An A100 dense kernel gradient called with an empty pair of gather tables states its two steps and reads
+    its stage as loaded, and its planner sizes shared memory as its kernel allocates it (row 15607: the empty
+    pair was read as a gather)."""
     from kernel_compile import compile_mosaic_kernels, mosaic_failures
 
     bf16 = functools.partial(jax.ShapeDtypeStruct, dtype=jnp.bfloat16)
@@ -485,14 +480,9 @@ def test_an_h100s_one_consumer_gated_kernel_gradient_model_holds_its_whole_step(
 
 def _gemm_mainloop_cases(generation_name: str, shape: str, *, every_consumer_count: bool = False,
                          form: str | None = None, settled: bool = False) -> list[GemmCase]:
-    """Each GEMM Mosaic launch form a `generation_name` GPU runs at the projection `shape`
-    (`GEMM_SHAPES`, `_gemm_forms`), at the one tile its launch derives from the generation's facts
-    (`Template.derived`), or with `settled` the one it settles on as a call (`KernelOp.lowering` at None:
-    the launch's certification, where the gate's compile certifies, refusing a tile whose kernels spill and
-    its derivation taking the next); each a family's mainloop only where it takes the call
-    (`Template.eligible`). With `every_consumer_count`, each form at one consumer and at the family's most
-    (`Family.consumers`) where that tile is legal instead, each case named with its count (`x1`, `x2`).
-    With `form`, that form's alone. Each a record (`GemmCase`)."""
+    """Each GEMM Mosaic launch form a generation runs at `shape`, at its derived tile or, `settled`, the one
+    it settles on as a call; with `every_consumer_count`, at one consumer and the family's most; with `form`,
+    that form alone (`GemmCase` records)."""
     calls = [call for call in _gemm_forms(*GEMM_SHAPES[shape]) if form is None or call[0] == form]
     cases = []
     with generation.assumed(generation_name):
@@ -581,15 +571,9 @@ def _model(launch, ba, config) -> resources.RegisterModel:
 
 
 def _emitted_forms(family) -> set[str]:
-    """The forms a family's GEMM launches emit (`PLAIN_FORMS`, `EXACT_FORMS`, `HOOKED_FORMS`, `FP8_FORMS`):
-    none without a bundle, the exactly summed ones (every family's model counts a running sum), the hooked
-    ones (a prologue over a side tile where its kernels lower one, `Family.takes_prologue_tiles`), the
-    paired ones where its launches take a pair whole (`Family.takes_pairs`), the FP8 ones where its products
-    take FP8 (`Family.fp8_formats`); where its consumers do not issue their products, none whose step prepares
-    them (`Family.issues_in_consumers`: a kernel gradient's consumer zeroes its stage's neighbouring rows
-    first, an exactly summed step takes its product apart) but a product's prologue its family's own role
-    rewrites the stage by (`mosaic_gpu.prologue_rewritten`, tcgen05's); at every projection, its widths
-    padded to whole tiles where they are not (`grouped_matmul._Mosaic._aligned`)."""
+    """The forms a family's GEMM launches emit: plain, exactly summed, hooked where its kernels lower prologue
+    tiles, paired where they take a pair, FP8 where its products take FP8, none whose step prepares them where
+    its consumers do not issue their products; at every projection, its widths padded to whole tiles."""
     if family is None:
         return set()
     tiled = () if family.takes_prologue_tiles else PROLOGUE_TILED_FORMS
@@ -757,17 +741,10 @@ def _gated(names: tuple[str, ...]) -> list:
 @COMPILES_ON_CPU
 @pytest.mark.parametrize(("generation_name", "forms"), _gated(gate_generations(stated=True)))
 def test_each_gemm_mainloop_compiles_at_its_picks_within_each_gpus_resources(generation_name, forms):
-    """Every distinct GEMM Mosaic GPU kernel of each of `forms` a generation runs at a real projection
-    (`_gate_cases`), a generation's forms a test (`_gated`), at the tile its launch settles on as a
-    call (its certification refusing a derived tile whose kernels spill, its derivation taking the next),
-    compiled by Mosaic for a compile-only device of the generation on this CPU through ptxas, with the JAX
-    this checkout pins. Required launches must spill nothing under every CUDA build the gate judges and state
-    the model its shared bytes are checked by; compiler errors and missing reports fail any, each failure
-    named by its form. A tile another build's certification would settle on before or past the gate build's
-    goes unqualified here, as a tile a build stepped down to did when the gate compiled the derived tile (row
-    10766). Beside them, each launch form of the form's family contract (`_contract_cases`: each consumer
-    count) lowers within the block spilling nothing, before any consumer adopts a Family head; no version
-    guard skips it."""
+    """Every distinct GEMM Mosaic GPU kernel of each form a generation runs at a real projection, at the tile
+    its launch settles on as a call, compiled through ptxas for a compile-only device: required launches spill
+    nothing under every CUDA build the gate judges and state their shared-memory model; each launch form of
+    the family contract lowers at each consumer count."""
     from kernel_compile import compile_mosaic_kernels, mosaic_failures
 
     failed = []
@@ -975,14 +952,9 @@ and `hit` as they are, `ptxas` with the ptxas version every key reads changed, `
 @lowers("sm90")
 def test_a_kept_compile_record_serves_the_compile_its_toolchain_makes_and_another_misses(tmp_path,
                                                                                        monkeypatch):
-    """A case's certification compiles and its program's compile kept by what decides them
-    (`compile_records`): a process reading them back compiles nothing and holds the record the compiles made,
-    its binaries, thunks, certifications' verdicts and each kernel's registers, spilled bytes and cap; a
-    process whose ptxas states another version, or whose XLA flags differ, reads none and compiles each again
-    (a gate compiled every unchanged launch again each train). A launch's compile alone that printed
-    none of its kernels' PTX (Mosaic GPU compiles a module once a process, so after one outside the gate it
-    prints none) is kept by no run that prints it, and no such record serves one (row 15492), nor one whose
-    PTX the gate's binder cannot bind (row 15662)."""
+    """A kept compile record (`compile_records`) serves a process of the same ptxas and XLA flags, which
+    compiles nothing; another toolchain reads none; a record that printed no PTX or whose PTX the binder
+    cannot bind serves none (rows 15492, 15662)."""
     import compile_records
 
     store = tmp_path / "store.json"
@@ -1164,16 +1136,9 @@ Each call's build, how many times it traced the case, whether it took its pair's
 @lowers("sm90")
 @pytest.mark.parametrize("mode", ["plain", "planted", "first spills"])
 def test_a_build_compiled_alone_takes_its_pairs_program_while_every_call_before_held(mode):
-    """A gate's calls of the second CUDA build alone (`each_build`), each paired with the first build's call
-    of its order (`kernel_compile._paired`): each holding every verdict its pair held takes its pair's
-    program untraced, its record the one tracing makes (its program, certifications and each kernel's
-    registers, spilled bytes and cap). Where the second build's first call refuses a kernel its pair held,
-    that call traces and steps, and every call after it traces too, though its verdicts would hold: a
-    gate's refusals after a call that did not hold are no longer its pair's. Where the first build's first
-    call spills a kernel the second build's program does not (its verdicts held), the second build takes
-    that call's program but traces every call after it: its gate steps that build by another outcome than
-    its pair's (the recurrence template's gates stepped each build apart, tracing every case once
-    a build)."""
+    """A gate's second-build calls each take their first-build pair's program untraced while every verdict
+    before held; once a call's verdicts differ from its pair's (a refusal its pair held, or a spill the second
+    build's program lacks), that call and every one after it traces."""
     run = subprocess.run([sys.executable, "-c", PAIRED_BUILDS, mode], capture_output=True, text=True,
                          env={**os.environ, "PYTHONPATH": os.pathsep.join(sys.path)}, timeout=1500)
     assert run.returncode == 0, run.stderr[-3000:]
@@ -2342,14 +2307,9 @@ def test_an_mma_sync_output_tile_stages_where_its_accumulators_stores_pass_the_b
 
 
 def test_a_walk_ranks_the_qkv_input_gradients_as_a_gh200_ran_them():
-    """Each arm of a decoder's q/k/v step on a GH200 (each projection apart on the template, their
-    kernels joined, or side by side, `beside`, its input gradient three products chained through their fp32
-    output), priced as the walk prices each launch (`pricing.Walk.priced`, its output's store at its outputs'
-    and read operands' bytes an element) at the template's 128 x 256 tile, the joined arm's copies at the
-    memory's rate: side by side cheaper than joined where it ran faster (1 x 2048 rows of the 4B's and 8B's
-    widths), dearer where it ran slower (4 x 3072 of the 8B's), as measured. Priced at its walks alone, the
-    8B's side by side priced under joined: its chain's fp32 hand-offs, written and read back, were no part of
-    it."""
+    """A decoder's q/k/v input gradient arms on a GH200 (apart, joined, side by side chained through fp32),
+    priced as the walk prices each launch with its stores' bytes: side by side cheaper than joined where it
+    ran faster and dearer where it ran slower, as measured."""
     target = generation.gpu_target("NVIDIA GH200 480GB")
     tile = tiling.Tiles(128, 256, 64, 4, 8, warpgroups=2, cluster=2, family="wgmma")
     step = pricing.step_seconds(tile, target, (2, 2), issued=jnp.bfloat16)

@@ -314,17 +314,10 @@ def _no_groups_derivatives(how, rows, bank, sizes):
 
 @pytest.mark.mesh(devices=2)
 def test_an_eager_product_of_no_groups_lands_where_a_product_of_its_operands_would():
-    """A ragged product of no groups called or transformed eagerly outside any mesh context
-    (`xla_products.placed_ragged_dot`) makes its zeros, +0, where JAX places a product of its operands:
-    over a bank two Explicit devices split by its width, the rows holding a NaN and the infinities, called
-    and through a JVP (jitted or not) and a batch, on those devices with its columns split as the bank's
-    (where zeros allocated at the abstract mesh were refused and an
-    eager JVP made its zero tangent there, on no device), over weakly typed operands weak as JAX types the
-    product, and jitted over its rows with the bank and sizes a closure's, in the mesh's
-    context (where a mesh entered while JAX traced was refused); over a mesh of two Auto
-    devices on both (not on the default device alone, `sharding.placed_zeros`); and over operands
-    committed to the second device, the first the default, committed there, called and transformed (row
-    14112: not on the default device, uncommitted)."""
+    """A ragged product of no groups called or transformed eagerly outside any mesh context makes its +0 zeros
+    where JAX places a product of its operands: on a width-split Explicit bank, through JVP and batch, over
+    weak operands, jitted in the mesh's context, over two Auto devices, and committed to a non-default device
+    (row 14112)."""
     from jax.sharding import AxisType, NamedSharding, PartitionSpec
 
     from dew.nn.kernels import xla_products

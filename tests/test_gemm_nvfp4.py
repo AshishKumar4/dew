@@ -430,15 +430,9 @@ def _cancelling_columns(depth: int, width: int) -> formats.NvFp4:
 
 @pytest.mark.parametrize("kernel", ["packed", "xla"])
 def test_an_nvfp4_banks_gathered_rows_gradient_cancels_across_column_scales(kernel):
-    """Codes +1, -1, +1 at one depth of three columns whose tensor scales are 4, 8 and 1 (`NvFp4.columned`),
-    unit block scales, and the output's cotangents 2^126, 2^125 and 1 there, through `kernel` on an H100
-    (interpreted; the decoded arm's inner product XLA's), as a bank of one expert read by duplicate gather
-    routes: the rows' gradient at that depth is 2^128 - 2^128 + 1 = 1 a route, a token's its routes' sum,
-    each product scaled apart overflowing (row 13743: the column factor's transpose
-    bypassed `factored`'s range-safe one; its dense case is `RESCUED`'s). And a token's two routes through
-    one +1 code at a tensor scale of 2^-8 (2^-8 decoded), cotangents 256 and -255.5: they sum to 2^-9 before
-    the token's gradient rounds, where each route rounded to bf16 first (1 and -1) sums to 0 (row 1464's
-    transpose, `factored`; row 15672: the routes above, 1 each, read alike either way)."""
+    """A gathered NVFP4 bank's rows' gradient at one depth across columns of tensor scales 4, 8 and 1 under
+    cotangents 2^126, 2^125 and 1 is 2^128 - 2^128 + 1 = 1 a route, no product scaled apart overflowing (row
+    13743); a token's two routes sum before its gradient rounds (rows 1464, 15672)."""
     depth, width = 256, 128
     matrix = jax.tree.map(lambda leaf: leaf[None], _cancelling_columns(depth, width))
     routes, tokens = 8, 3
@@ -1576,14 +1570,9 @@ def test_an_nvfp4_products_gathered_rescue_holds_each_case_at_its_own_token():
                          ids=["whole groups a device", "groups cut by the devices"])
 @pytest.mark.mesh(devices=4)
 def test_a_depth_split_nvfp4_projection_decodes_and_pulls_back_on_an_explicit_mesh(depth, devices):
-    """A dense NVFP4 matrix whose depth an Explicit 'tensor' axis splits (its words' and scales' last axis:
-    768 deep three ways, whole 128-deep groups a device; 256 deep four ways, each device half a group),
-    jitted: its decode is the codes' values placed by the same depth, its values (`packed_values`) the
-    unsplit matrix's, and its projection of rows split by that depth, forward and the rows' gradient, the
-    product written plainly over its values, exactly over small integers. Each group's staged order is
-    undone where it lies, the devices that cut a group gathered off its words while it is (row 14097: a
-    gather across the split depth had no placement; the four-way split met a reshape
-    of two groups, which JAX refused)."""
+    """A dense NVFP4 matrix whose depth an Explicit axis splits (whole groups a device, and half a group): its
+    decode, values and projection's forward and rows' gradient are the unsplit matrix's, exactly over small
+    integers (row 14097)."""
     from jax.sharding import AxisType, PartitionSpec
 
     from dew.nn.kernels.templates import product
