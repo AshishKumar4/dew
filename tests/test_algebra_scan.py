@@ -247,6 +247,7 @@ def test_a_scaled_reads_mixed_second_order_meets_its_scale_with_both_directions(
     # A normal draw's second order the plain product's to the bit: its cross terms summed once, then scaled
     # (`ratios._contraction`), as JAX's derivative of `einsum * s` is.
     from contract_support import normal_draw
+
     from dew.nn.precision import float32_einsum
 
     def contracted(q, k):
