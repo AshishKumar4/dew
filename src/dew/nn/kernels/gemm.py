@@ -2138,10 +2138,11 @@ def _prologued(prologue, prologue_meaning, prologue_tiling):
 
 
 _PROLOGUE_MEANINGS: weakref.WeakKeyDictionary = weakref.WeakKeyDictionary()
-"""Each bound prologue's meaning (`_prologued`), which an epilogue pulling an entrywise prologue back
-differentiates (`_prologue_pulled`): the binder's tiled tangent states no transpose a reverse pass traced
-within a kernel's cell takes (two tiles' accumulators met in its transpose), and an entrywise meaning is the
-same on any tile."""
+"""Each bound prologue's meaning (`_prologued`), which the product's reverse pass differentiates where it
+pulls the prologue back (`_prologue_cotangents` whole, `_prologue_pulled` on an entrywise prologue's
+tiles): the binder's tiled tangent states no transpose a reverse pass traced within the product's own takes
+(two tiles' accumulators met in its transpose), and a meaning is the prologue's derivative whole, an
+entrywise one's on any tile."""
 
 
 def _meaning_of(prologue: Callable) -> Callable:
@@ -2162,6 +2163,8 @@ def _prologue_cotangents(prologue, lhs, arrays, axes_of, group_sizes, d_operand,
     row-independent VJP may substitute the first active row for an unused row whose derivative is
     undefined (for example a normalization at zero)."""
     from .templates.gemm.locality import independent_pullback
+    # A bound prologue pulled back through its meaning, whole (`_PROLOGUE_MEANINGS`).
+    prologue = _meaning_of(prologue)
     dtype = jnp.dtype(lhs.dtype if compute is None else compute)
     routed = _routed(group_sizes, lhs.shape[0])
     nonempty = jnp.sum(group_sizes) > 0
