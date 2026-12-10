@@ -1101,26 +1101,19 @@ def local_gradient(keys: TileLoad, columns: int, gate, low, pairs: Sequence[tupl
     block's rows of the output's gradient `out_grads(j, r)` ('local_dv'), several blocks' products summed in
     one accumulator; `apart` as `chunk_scores`'. The pairs' decays come before the products, as
     `chunk_scores`'."""
-    scores = [local_scores(keys, columns, gate, low, queries, laid, ahead, scale, dtype, summed, apart=apart)
-              for queries, laid, ahead in pairs]
+    scores = []
+    for queries, laid, ahead in pairs:
+        column_gate, column_low = laid()
+        decay = decayed(-gate, -low, -column_gate, -column_low)
+        product = summed([("local_t", keys(c), queries(c).T) for c in range(columns)]) * decay
+        lag = _lags(product.shape) - ahead
+        kept = _later_groups(product.shape, apart, columns_later=True) if apart else lag <= 0
+        scores.append(jnp.where(kept, product * scale, 0.0).astype(dtype))
     for j in range(blocks):
         # One block's product as its issue takes it (an operand of three parts apart, each its own sum,
         # `Issuer.__call__`); a paired call's blocks, one part each, into one accumulator.
         emit(j, issue("local_dv", scores[0], out_grads(j, 0)) if len(scores) == 1
              else summed([("local_dv", tile, out_grads(j, r)) for r, tile in enumerate(scores)]))
-
-
-def local_scores(keys: TileLoad, columns: int, gate, low, queries: TileLoad, laid: Callable[[], tuple], ahead,
-                 scale: float, dtype, summed: Callable[[list], jax.Array], *, apart: int = 0) -> jax.Array:
-    """`local_gradient`'s scores of a block of query rows against the key rows (`k q^T`, 'local_t', the key
-    blocks' sum in one accumulator), decayed, masked and scaled, in `dtype`: its `queries`, their prefix
-    halves as a column's vectors (`laid()`) and how many rows they lie `ahead` of the keys."""
-    column_gate, column_low = laid()
-    decay = decayed(-gate, -low, -column_gate, -column_low)
-    product = summed([("local_t", keys(c), queries(c).T) for c in range(columns)]) * decay
-    lag = _lags(product.shape) - ahead
-    kept = _later_groups(product.shape, apart, columns_later=True) if apart else lag <= 0
-    return jnp.where(kept, product * scale, 0.0).astype(dtype)
 
 
 def reverse_carried(grad: list, keys: Callable[[int, int], Tile] | None, weights: TileLoad | None,
@@ -1448,7 +1441,8 @@ def key_diagonal_pairs_back(strips: list, own: list, behind: Callable[[jax.Array
 
 def scores_gradient(queries: TileLoad, keys: TileLoad, columns: int, values: TileLoad, out_grads: TileLoad,
                     blocks: int, gate, low, scale: float, dtype, summed: Callable[[list], jax.Array], *,
-                    laid: tuple | None = None, column_scale=None,
+                    laid: tuple | Callable[[], tuple] | None = None,
+                    column_scale: jax.Array | Callable[[], jax.Array] | None = None,
                     value_issue: Callable[..., jax.Array] | None = None,
                     apart: int = 0, behind: int = 0,
                     paired: bool = True) -> tuple[jax.Array, jax.Array | None]:
@@ -1467,7 +1461,8 @@ def scores_gradient(queries: TileLoad, keys: TileLoad, columns: int, values: Til
     pairs of later tokens alone, as `chunk_scores`' (the pairs' terms of a token's own are zero either way:
     within a token no decay). A block of the chunk's pairs (`mainloop.Call.pair`) takes its rows `behind`
     rows past its columns' first, as `chunk_scores`'. Without `paired` no pair terms (a call taking no
-    decay gradient, `mainloop.Call.decayed`): no scores' product, None in their place."""
+    decay gradient, `mainloop.Call.decayed`): no scores' product, None in their place. `laid` and
+    `column_scale` may be their reads (callables), read once the products are summed."""
     scores = summed([Blocks("local_t", queries, lambda c: keys(c).T, columns)]) if paired else None
     # Where `value_issue` is given (a call's operands in fp32's bf16 parts), the value blocks' products as it
     # sums them, compensated across the blocks: in one accumulator, a later block's products accumulated onto
@@ -1475,9 +1470,11 @@ def scores_gradient(queries: TileLoad, keys: TileLoad, columns: int, values: Til
     # blocks' cancelling products stays where float64 has none (row 15314).
     ds = (summed([Blocks("values_ds", out_grads, lambda j: values(j).T, blocks)]) if value_issue is None
           else value_issue("values_ds", [(out_grads(j), values(j).T) for j in range(blocks)]))
+    # The columns' vectors read once the products are summed where a caller gives their reads (callables), so
+    # none is live through them.
     if column_scale is not None:
-        ds = ds * column_scale[None, :]
-    column_gate, column_low = (gate, low) if laid is None else laid
+        ds = ds * (column_scale() if callable(column_scale) else column_scale)[None, :]
+    column_gate, column_low = (gate, low) if laid is None else laid() if callable(laid) else laid
     lag = _lags(ds.shape) + behind
     kept = _later_groups(ds.shape, apart) if apart else lag >= 0
     ds = jnp.where(kept, ds * decayed(gate, low, column_gate, column_low), 0.0) * scale
@@ -1793,12 +1790,11 @@ def summed_pairs(pairs, issue: Issue = portable, columns: Callable[[jax.Array], 
     given). A block of a chunk's rows' terms against a block of its columns (`mainloop.Call.pair`) takes each
     row's terms before the block's first column (`before` `[R]`, the earlier column blocks' row sums; none at
     the first), and keeps its rows at or past each column (`diagonal`) or every row (a block of rows past its
-    columns'); a traced `diagonal` (a looped walk's, `mainloop.Call.loops_pairs`) selects between them."""
+    columns')."""
     lag = _lags(pairs.shape)
     terms = issue("summed", pairs, Exact(jnp.where(lag < 0, 1.0, 0.0)))
     if before is not None:
         terms = terms + before[:, None]
-    if diagonal is not False:
-        kept = (lag >= 0) if diagonal is True else (lag >= 0) | jnp.logical_not(diagonal)
-        terms = jnp.where(kept, terms, 0.0)
+    if diagonal:
+        terms = jnp.where(lag >= 0, terms, 0.0)
     return jnp.sum(terms, axis=0) if columns is None else columns(terms)
