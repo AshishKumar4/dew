@@ -893,8 +893,8 @@ def test_a_looped_fsdp_step_reduces_each_layers_gradients_once_where_its_passes_
     found = list(map(reductions, (None, loop(gathered=True), loop())))
     (_, once, *_), (_, gathered, scattered, whole), (_, sharded, *_) = found
     # A refinement query's parameters reduce beside the layers', which the step run once has none of.
-    assert (refined or gathered <= once) and gathered < sharded and scattered and not whole and not any(
-        row[0] for row in found), found
+    assert gathered < sharded if refined else gathered <= once < sharded, found
+    assert scattered and not whole and not any(row[0] for row in found), found
 
 
 UNROLLED_SEEDS = 8

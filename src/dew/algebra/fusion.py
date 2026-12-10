@@ -764,7 +764,7 @@ def _regions(index: Index) -> list[Region]:
     found: list[Region] = []
     claimed: set[int] = set()
     for start, equation in enumerate(jaxpr.eqns):
-        if (form := product_form(equation)) is None or start in claimed:
+        if (form := product_form(equation)) is None or start in claimed or not _one_mesh(equation):
             continue
         rows, alone = None, None
         if not form.grouped and len(shape_of(equation.invars[0])) > 2:
