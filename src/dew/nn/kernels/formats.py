@@ -471,8 +471,7 @@ def mxfp8_scale_bytes(largest: jax.Array) -> tuple[jax.Array, jax.Array]:
 
 def e8m0_exponents(scales: jax.Array) -> tuple[jax.Array, jax.Array]:
     """E8M0 `scales` as their powers' exponents (int32: a byte less 127, `0x00`'s -127 too) and the mask of
-    the NaN byte `0xFF`: a block-scaled product's scales as they meet in a sum of exponents
-    (`xla_products.exponent_scaled`), no power decoded alone."""
+    the NaN byte `0xFF`, as `MxFp8.decoded` applies them."""
     held = jax.lax.bitcast_convert_type(scales, jnp.uint8).astype(jnp.int32)
     return held - 127, held == 0xFF
 

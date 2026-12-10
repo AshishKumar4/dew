@@ -105,9 +105,8 @@ def _truth(format_: str, groups: int):
 
 
 def _reference(case: tuple[str, ...]):
-    """A case's reference arm: MXFP8's the decoded operands' whole product at its output dtype (its portable
-    branch sums block by block, `xla_products.exponent_scaled`, which the native kernel's error is not judged
-    against); NVFP4's its own XLA route's."""
+    """A case's reference arm: MXFP8's the decoded operands' whole product at its output dtype; NVFP4's its
+    own XLA route's."""
     combination = dict(zip(AXES["mxfp8"], case, strict=True))
     format_, groups, out_dtype = combination["format"], int(combination["groups"]), combination["out_dtype"]
     if format_ != "mxfp8":
