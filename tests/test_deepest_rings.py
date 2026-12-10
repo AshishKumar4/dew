@@ -75,12 +75,13 @@ def _recurrence(name: str, dtype):
     return recurrence.MOSAIC, ba, recurrence.MOSAIC.derived(ba, recurrence.Mosaic.launched())
 
 
-ATTENTION = gate_generations(scoped=True, tpu=True,
+ATTENTION = gate_generations(scoped=True, tpu=True, by_facts=True,
                              needs=lambda family, architecture: attention_mosaic_program.qualified(family))
-ATTENTION_BACKWARD = gate_generations(tpu=True, needs=lambda family, architecture: (
+ATTENTION_BACKWARD = gate_generations(tpu=True, by_facts=True, needs=lambda family, architecture: (
     attention_mosaic_program.runs_backward(family)))
 """The GPUs the attention forward and backward run on, each as the compile gate takes them (its `GATED` and
-`BACKWARD_GATED`: the backward on the bundles its launches take, `runs_backward`)."""
+`BACKWARD_GATED`, one of each family's facts: the backward on the bundles its launches take,
+`runs_backward`)."""
 def _named(architecture) -> str:
     """The earliest generation Dew names of `architecture`, the one `gate_generations` takes for it."""
     return min((name for name in targets.TARGETS if capability(name) is not None
