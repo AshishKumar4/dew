@@ -1678,11 +1678,12 @@ def test_wide_fp32_and_hooked_forwards_derive_whole_width_and_rare_epilogue_spil
 
 
 @COMPILES_ON_CPU
-def test_a_gated_d256_forward_takes_its_whole_width_on_a_b200_spill_free():
+@pytest.mark.parametrize("generation_name", ["sm100", "sm103"])
+def test_a_gated_d256_forward_takes_its_whole_width_on_a_b200_spill_free(generation_name):
     """Row 15423: a gated 256-wide causal attention call (16 query heads over 4, bf16, sigmoid output hook,
-    both `Kept.NONE` and `Kept.OUTPUT`) derives its whole width on a B200's tcgen05 chunks with its gate in
-    the epilogue (one primary launch instead of column launches), and every compiled kernel compiles
-    spill-free."""
+    both `Kept.NONE` and `Kept.OUTPUT`, a training call's) derives its whole width on a B200's and a B300's
+    tcgen05 chunks with its gate in the epilogue (one primary launch instead of column launches), and every
+    compiled kernel compiles spill-free."""
     from fla_gdn_support import KernelCase
     from kernel_compile import compile_mosaic_kernels, mosaic_failures, runs
 
@@ -1698,7 +1699,7 @@ def test_a_gated_d256_forward_takes_its_whole_width_on_a_b200_spill_free():
                                           (Side(gate, template.Kind.OUTPUT),)))
 
     cases = []
-    with generation.assumed("sm100"):
+    with generation.assumed(generation_name):
         target = generation.gpu_target()
         for residuals in (template.Kept.NONE, template.Kept.OUTPUT):
             op, args = attention_mosaic._forward_call(q, k, k, spans, hooks(q), scale=None,
@@ -1718,9 +1719,9 @@ def test_a_gated_d256_forward_takes_its_whole_width_on_a_b200_spill_free():
             def forward(query, key, value, gate, *, residuals=residuals):
                 return attention_mosaic.forward(query, key, value, spans, hooks(gate), residuals=residuals)
 
-            cases.append(KernelCase(f"sm100-d256-gated-{residuals.name.lower()}",
+            cases.append(KernelCase(f"{generation_name}-d256-gated-{residuals.name.lower()}",
                                     lambda forward=forward: (forward, (q, k, k, q))))
-        found = compile_mosaic_kernels(cases, "sm100")
+        found = compile_mosaic_kernels(cases, generation_name)
     assert not mosaic_failures(found), "\n".join(mosaic_failures(found))
     for run in runs(found):
         binaries = run.get("binaries", ())
