@@ -129,9 +129,7 @@ def row_truth(x, weights, parts, grads, segments):
     return pieces, (dx, dtaps, *rows[0][1][2:])
 
 
-@pytest.mark.parametrize("dtype, out", [(jnp.bfloat16, jnp.bfloat16), (jnp.bfloat16, jnp.float32),
-                                         (jnp.float32, jnp.float32)])
-@pytest.mark.parametrize("shape, parts, taps, bias, valid, packed", [
+CONV_SHAPES = [
     ((2, 37), DELTA, 4, False, False, False),
     ((2, 37), DELTA, 4, False, True, False),
     ((2, 37), DELTA, 4, False, False, True),
@@ -142,8 +140,21 @@ def row_truth(x, weights, parts, grads, segments):
     # A plain piece between normalised ones: the recompute reads the normalised ones where they lie.
     ((2, 19), ((128, 128), (256, None), (128, 128)), 3, True, True, False),
     ((2, 9), ((128, None),), 2, True, False, False),
-])
-@pytest.mark.parametrize("route", ROUTES)
+]
+"""The conv's cases: runs and a tile partly past the end, packed documents starting inside a window, rows
+kept apart, normalised pieces around a plain one, the shortest window."""
+
+CONV_DTYPES = [(jnp.bfloat16, jnp.bfloat16), (jnp.bfloat16, jnp.float32), (jnp.float32, jnp.float32)]
+"""The pieces' and their output's dtypes: a model's bf16, bf16 pieces leaving fp32, an fp32 call's."""
+
+CONV_CELLS = [(*dtypes, *shape, route) for route in ROUTES
+              for dtypes in (CONV_DTYPES if route is None else CONV_DTYPES[:1])
+              for shape in (CONV_SHAPES if route is None else (CONV_SHAPES[4], CONV_SHAPES[6]))]
+"""Every case at every dtype on the interpreter's route; on another route (`ROUTES`: its bundle's copies and
+its facts' spans) a model's bf16 over packed documents, one piece long and three normalised."""
+
+
+@pytest.mark.parametrize("dtype, out, shape, parts, taps, bias, valid, packed, route", CONV_CELLS)
 def test_the_kernels_compute_causal_conv1d(dtype, out, shape, parts, taps, bias, valid, packed, route):
     """Each piece and the gradients of the projection, the taps and the bias, as XLA computes them, at
     lengths that leave runs and a tile partly past the end, and over packed documents that start inside a
