@@ -193,34 +193,36 @@ def test_a_nan_key_reads_nan_through_a_decay_that_underflows(update_fn, operands
     assert np.isnan(np.asarray(outputs[2])).all()
 
 
-def test_a_scaled_reads_second_order_keeps_a_reduced_states_placement():
-    """A scaled read (`contraction.scaled_contract`, `i,ij->j`) of a state an Explicit mesh holds reduced
-    over its axis, the reader replicated, differentiated in the reader and then in the state: its second
-    order (the meaning's, its scale and operands one product's unlanded factors) traces to the type the read
-    as written does, its einsum's: the product holds no reduced axis, as a dot_general holds none
-    (`ratios._ratio_abstract`, where an unpacked spec was refused by the pin and a kept one disagreed)."""
+@pytest.mark.parametrize("placed", ["reduced state", "split apart"])
+def test_a_scaled_reads_second_order_keeps_a_reduced_states_placement(placed):
+    """A scaled read (`contraction.scaled_contract`) on an Explicit mesh, differentiated in the reader and
+    then in the state, traces to its einsum's types: a state held reduced holds no reduced axis in the
+    product (`ratios._ratio_abstract`); a reader split along its summed axis beside a state split along its
+    kept one is read whole (`ratios._placed_alike`: their broadcast split two axes along one mesh axis)."""
     from jax.sharding import AbstractMesh, AxisType, NamedSharding, PartitionSpec
 
     from dew.algebra import contraction
 
     scale = np.float32(2.0 ** -80)
-    read = contraction.scaled_contract("i,ij->j", scale, np.dtype(np.float32))
+    subscripts, shapes, specs = {
+        "reduced state": ("i,ij->j", ((4,), (4, 8)), (PartitionSpec(), PartitionSpec(reduced={"x"}))),
+        "split apart": ("btk,bpk->btp", ((2, 4, 8), (2, 6, 8)),
+                        (PartitionSpec(None, None, "x"), PartitionSpec(None, "x", None)))}[placed]
+    read = contraction.scaled_contract(subscripts, scale, np.dtype(np.float32))
 
     def written(reader, state):
-        return jnp.einsum("i,ij->j", scale * reader, state)
+        return jnp.einsum(subscripts, scale * reader, state)
 
     def second(function):
         def taken(reader, state, along_reader, along_state):
-            def in_reader(state):
-                return jax.jvp(lambda moving: function(moving, state), (reader,), (along_reader,))[1]
-            return jax.jvp(in_reader, (state,), (along_state,))[1]
+            return jax.jvp(lambda state: jax.jvp(lambda moving: function(moving, state), (reader,),
+                                                 (along_reader,))[1], (state,), (along_state,))[1]
         return taken
 
     mesh = AbstractMesh((2,), ("x",), axis_types=(AxisType.Explicit,))
     with jax.sharding.use_abstract_mesh(mesh):
-        reader = jax.ShapeDtypeStruct((4,), jnp.float32, sharding=NamedSharding(mesh, PartitionSpec()))
-        state = jax.ShapeDtypeStruct((4, 8), jnp.float32,
-                                     sharding=NamedSharding(mesh, PartitionSpec(reduced={"x"})))
+        reader, state = (jax.ShapeDtypeStruct(shape, jnp.float32, sharding=NamedSharding(mesh, spec))
+                         for shape, spec in zip(shapes, specs, strict=True))
         assert (jax.eval_shape(second(read), reader, state, reader, state)
                 == jax.eval_shape(second(written), reader, state, reader, state))
 
