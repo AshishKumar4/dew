@@ -441,9 +441,9 @@ def test_an_nvfp4_column_scale_of_2_122_keeps_its_product_and_gradient_finite(ke
     """Columns whose tensor scales are 2^122 beside columns of 2^100 (`NvFp4.columned`, row 13743), every
     code 0.5 under block scales of 0.25, so each value is 2^119 or 2^97 (`quantization.packed_values`),
     through `kernel` on an H100 (interpreted; the decoded arm's inner product XLA's), as one matrix and as
-    a bank of two experts whose large columns differ: the product of small integer rows and their gradient
-    under a small integer cotangent are the float64 ones exactly, finite, where the decode's owed 2^8 folded
-    into the scale (2^130) was infinite."""
+    a bank of two experts whose large columns differ: the product of small integer rows is the float64 one
+    exactly, and their gradient under a small integer cotangent is finite and the float64 one within fp32's
+    sum of terms 2^22 apart, where the decode's owed 2^8 folded into the scale (2^130) was infinite."""
     from dew.quantization import packed_values
 
     experts, depth, width = (2 if grouped else 1), 256, 64
@@ -470,8 +470,9 @@ def test_an_nvfp4_column_scale_of_2_122_keeps_its_product_and_gradient_finite(ke
         product[first:last] = np.asarray(rows[first:last], np.float64) @ values[group]
         gradient[first:last] = np.asarray(cotangent[first:last], np.float64) @ values[group].T
     np.testing.assert_array_equal(np.asarray(out, np.float64), product)
-    np.testing.assert_array_equal(np.asarray(grad), gradient.astype(np.float32))
-    assert np.all(np.isfinite(product)) and np.all(np.isfinite(gradient.astype(np.float32)))
+    assert np.all(np.isfinite(np.asarray(grad)))
+    np.testing.assert_allclose(np.asarray(grad, np.float64), gradient, rtol=0,
+                               atol=2.0 ** -20 * np.abs(gradient).max())
 
 
 @pytest.mark.parametrize("gathered", [False, True], ids=["rows", "gathered-rows"])
