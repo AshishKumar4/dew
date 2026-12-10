@@ -21,8 +21,8 @@ from __future__ import annotations
 
 import collections
 import contextlib
-import functools
 import contextvars
+import functools
 import itertools
 import threading
 import time
