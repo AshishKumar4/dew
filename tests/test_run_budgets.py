@@ -237,23 +237,36 @@ def test_a_window_the_previous_format_saved_restores_the_occupancy_its_contents_
     """The previous checkpoint format saved a window with no occupancy of its own (`Accumulation.fill`),
     and saved it whole wherever the clock was off a window's boundary, an emptied one too: restored, its
     occupancy is its clock's place in its window where it holds a microbatch (three of four after three
-    steps), and none where a shortened commit emptied it, at five accepted microbatches all the same."""
+    steps), and none where a shortened commit emptied it, at five accepted microbatches all the same. A
+    window an earlier Dew saved summing each parameter's own gradient, where the step's sums a looped
+    block's handed copies' stacked partials (`Accumulation.sums`), is laid out anew where empty and refused
+    where part-filled (`state.kept_window`)."""
     import jax
     import optax
 
     from dew.checkpoints import _held_occupancy
+    from dew.state import kept_window
 
     x = np.random.default_rng(0).normal(size=(9 * BATCH, FEATURES)).astype(np.float32)
 
-    def unsaved(**fit):
-        state = Trainer(Pulled(), optax.sgd(0.1), key=0, accumulation=4).fit(
+    def fitted(**fit):
+        return Trainer(Pulled(), optax.sgd(0.1), key=0, accumulation=4).fit(
             Pipeline(Memory({"x": x})).read("streamed").batch(BATCH), log_every=1, **fit)
+
+    def unsaved(state):
         return state.with_window(dataclasses.replace(state.window, fill=None))
 
+    def stacked(window):
+        return dataclasses.replace(window, gradient=jax.tree.map(
+            lambda leaf: jax.ShapeDtypeStruct((2, *leaf.shape), leaf.dtype), window.gradient))
+
     placed = jax.ShapeDtypeStruct((), np.int32)
-    assert int(_held_occupancy(unsaved(steps=3), placed)) == 3
-    shortened = unsaved(examples=5 * BATCH)
-    assert int(shortened.microstep) == 5 and int(_held_occupancy(shortened, placed)) == 0
+    three, shortened = fitted(steps=3), fitted(examples=5 * BATCH)
+    assert int(_held_occupancy(unsaved(three), placed)) == 3
+    assert int(shortened.microstep) == 5 and int(_held_occupancy(unsaved(shortened), placed)) == 0
+    assert not kept_window(shortened.window, stacked(shortened.window), read=True)
+    with pytest.raises(ValueError):
+        kept_window(three.window, stacked(three.window), read=True)
 
 
 class Placed(Pulled):

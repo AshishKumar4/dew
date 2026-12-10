@@ -1954,7 +1954,7 @@ def started[LossT, EffectsT](trainer: Trainer[LossT, EffectsT], start: Start, pl
     reports as every compile is, with the bytes of the run's state among its arguments, which the run holds
     while it runs (`_step_programs`): None for the fresh state's build, run before any state is placed."""
     from dew.training.distributed import start_compiled
-    from dew.training.narrow import narrowing
+    from dew.training.narrow import handed_in, narrowing
 
     candidate = planned.candidate
     programs: Started = {}
@@ -1963,13 +1963,14 @@ def started[LossT, EffectsT](trainer: Trainer[LossT, EffectsT], start: Start, pl
             start_compiled(start.placing, start.initializer,
                            shapes_of(start.key), start.abstract,
                            start.shardings, trainer.device_mesh)
-    if candidate.copies:
+    handed = handed_in(candidate.shardings.compute)
+    if candidate.copies or handed is not None:
         # The variables as the run's first step holds them, placed as its start placed them.
         variables = jax.tree.map(lambda leaf, sharding: jax.ShapeDtypeStruct(leaf.shape, leaf.dtype,
                                                                              sharding=sharding),
                                  start.abstract.variables, start.shardings.variables)
         with _collected(programs, _arguments):
-            narrowing(candidate.copies, candidate.shardings.compute).compiled(variables)
+            narrowing(candidate.copies, candidate.shardings.compute, handed).compiled(variables)
     _results_programs(trainer, start, planned, plan, programs)
     return programs
 
@@ -2054,7 +2055,10 @@ def _results_programs[LossT, EffectsT](trainer: Trainer[LossT, EffectsT], start:
         # those it takes over from a donor aliasing its buffers (row 8710's review: charged twice).
         fresh = allocated_bytes(taken(placed.window, candidate.prepared.window)[0])
         with _collected(programs, lambda executable: _arguments(executable) + fresh):
-            trainer._window_of(dataclasses.replace(placed, compute=None), candidate, window)
+            # Its copies' shapes alone, as the run's first step holds them: a window pools a handed copy's
+            # stacked partial sum (`_windows.empty_window`).
+            trainer._window_of(dataclasses.replace(placed, compute=candidate.prepared.compute), candidate,
+                               window)
     with _collected(programs, lambda executable: 0):
         for step in steps:
             moving, loss, aux, finite, accepted, committed = shapes_of(step.out_info)

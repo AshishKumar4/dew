@@ -54,7 +54,7 @@ from dew.nn.moe import fixed_routers
 from dew.nn.numerics import Numerics
 from dew.nn.precision import at_least_fp32
 from dew.nn.programs import called, computed
-from dew.nn.protocols import UPDATE_SCOPE
+from dew.nn.protocols import GATHERED_COPY, UPDATE_SCOPE
 from dew.nn.sharding import constrained, rows_spec
 from dew.objectives.base import (
     EXAMPLE_STREAM,
@@ -73,7 +73,7 @@ from dew.state import Accumulation, TokenCount, TrainState, apart, occupancy, to
 from dew.training.distributed import microbatch
 from dew.training.inspection import Inspection, Summaries, stacked, summaries
 from dew.training.model_flops import step_counts
-from dew.training.narrow import forward_variables, narrowed
+from dew.training.narrow import HandedCopies, dict_keys, forward_copies, forward_variables
 from dew.training.staging import fetched, in_device, staged
 
 Loss = TypeVar("Loss", default=Ratio | jax.Array | float)
@@ -271,6 +271,74 @@ def outcome_of(step: jax.Array, clock: jax.Array | None, microstep: jax.Array, a
     finite = jnp.isfinite(loss) if committed is None or committed.finite is None else committed.finite
     return (step + stepped, clock, loss, metrics, finite, advanced > microstep,
             dataclasses.replace(committed, finite=None) if committed is not None else None)
+
+
+def _splits(spec: jax.sharding.PartitionSpec) -> list[tuple[int, tuple[str, ...]]]:
+    """Each dimension a placement's `spec` splits, by the axes it splits it over, in their order."""
+    return [(dim, (entry,) if isinstance(entry, str) else tuple(entry or ()))
+            for dim, entry in enumerate(spec)]
+
+
+def _replicas(handed: HandedCopies, splits: list[tuple[int, tuple[str, ...]]]) -> tuple[str, ...]:
+    """The axes a handed copy's stack lies over that split none of its parameter's dimensions (`_splits`)."""
+    split = {axis for _, axes in splits for axis in axes}
+    return tuple(axis for axis in handed.axes if axis not in split)
+
+
+def with_partials(gradient: Variables, partials: Variables, handed: HandedCopies, placed: Variables
+                  ) -> Variables:
+    """`gradient`, the parameters', with each handed copy's stacked partial sum (`partials`, a tree of the
+    copies' paths under the decoder's parameters, `GATHERED_COPY`'s) at its matrix's path, the matrix's own
+    gradient (a read of it beside the passes', a tied embedding's, a term on it) added in: each device's
+    shard of it (as `placed` places it) at its place in the device's own slot of the stack, once over the
+    stack's replicas, so the stack sums to both. What the window pools until its commit reduces it
+    (`folded_partials`); every split axis is the stack's (`sharding.splits_beside`)."""
+    stacked = {dict_keys(path): leaf for path, leaf in jax.tree_util.tree_leaves_with_path(partials)}
+
+    def joined(path, own: jax.Array, sharding: jax.sharding.NamedSharding) -> jax.Array:
+        stack = stacked.get(dict_keys(path))
+        if stack is None:
+            return own
+        splits = _splits(sharding.spec)
+        replicas = _replicas(handed, splits)
+
+        def added(local: jax.Array, shard: jax.Array) -> jax.Array:
+            starts = [jax.lax.axis_index(axes) * size if axes else 0
+                      for (_, axes), size in zip(splits, shard.shape, strict=False)]
+            starts += [0] * (shard.ndim - len(starts))
+            once = jnp.zeros(local.shape[1:], local.dtype)
+            once = jax.lax.dynamic_update_slice(once, shard.astype(local.dtype), starts)
+            first = jax.lax.axis_index(replicas) == 0 if replicas else True
+            return local + jnp.where(first, once, jnp.zeros_like(once))[None]
+        return jax.shard_map(added, mesh=handed.mesh, in_specs=(jax.sharding.PartitionSpec(handed.axes),
+                                                                sharding.spec),
+                             out_specs=jax.sharding.PartitionSpec(handed.axes))(stack, own)
+    return jax.tree_util.tree_map_with_path(joined, gradient, placed)
+
+
+def folded_partials(gradient: Variables, handed: HandedCopies, placed: Variables) -> Variables:
+    """`gradient` with each of `handed`'s stacked partial sums (`with_partials`) reduced once to its
+    parameter's placement (`placed`'s), in one explicit program over the stack's axes: each that splits a
+    dimension of the parameter, in the order the placement splits it, reduce-scatters each device's partial
+    onto its shard, and those that split none (the replicas') sum what is left."""
+    paths = frozenset(handed.paths)
+
+    def folded(path, grad: jax.Array, sharding: jax.sharding.NamedSharding) -> jax.Array:
+        if dict_keys(path) not in paths:
+            return grad
+        splits = _splits(sharding.spec)
+        replicas = _replicas(handed, splits)
+
+        def reduced(local: jax.Array) -> jax.Array:
+            whole = local[0]
+            for dim, axes in splits:
+                for axis in axes:
+                    if axis in handed.axes:
+                        whole = jax.lax.psum_scatter(whole, axis, scatter_dimension=dim, tiled=True)
+            return jax.lax.psum(whole, replicas) if replicas else whole
+        return jax.shard_map(reduced, mesh=handed.mesh, in_specs=jax.sharding.PartitionSpec(handed.axes),
+                             out_specs=sharding.spec)(grad)
+    return jax.tree_util.tree_map_with_path(folded, gradient, placed)
 
 
 def probed_loss(objective: Objective, variables: Variables, batch: Batch, step: Step):
@@ -989,7 +1057,8 @@ class Transaction:
     def __init__(self, objective, optimizer, accumulation: int, shapes, copies=None, split: int = 1,
                  record: bool = False, resting: Mapping[str, object] | None = None,
                  inspection: Inspection | None = None, examples: int | None = None, placed=None,
-                 skip: bool = False, calls: bool = False, apart: bool = False):
+                 skip: bool = False, calls: bool = False, apart: bool = False,
+                 handed: HandedCopies | None = None):
         """Hold the objective, the optimizer and the shapes a step traces for.
 
         `accumulation` is the microbatches a window pools, and `split` the
@@ -1019,7 +1088,9 @@ class Transaction:
         microbatch closing the window, so no conditional of the device's chooses the commit, whose predicate
         a GPU reads back to the host on every call, holding the host's dispatch of the next one behind the
         device (row 15740). A window of one step's microbatches alone, pooled by a shared mean, with no loss
-        scale, no held updates and no skipped steps (`commits_apart`).
+        scale, no held updates and no skipped steps (`commits_apart`). `handed` is the looped block's copies
+        the state holds a window (`narrow.HandedCopies`), each one's gradient a stacked partial sum its
+        commit reduces once (`folded_partials`) and the copies made again from the updated parameters.
         """
         if apart and not (accumulation > 1 and pooled_by_mean(shapes[0]) and not skip and inspection is None
                           and examples is None):
@@ -1030,6 +1101,7 @@ class Transaction:
         self.calls = calls
         self.resting = dict(resting or {})
         self.placed = placed
+        self.handed = handed
         # Whether a step with no loss scale whose loss or gradient is not finite is skipped (the run's opt-in,
         # `TrainerAdvanced(skip_nonfinite=True)`): else it is taken as it is formed and the run stops at its
         # next log, naming it (training.md, a step that is not finite).
@@ -1063,6 +1135,22 @@ class Transaction:
         other one, and `step` takes either.
         """
         watched = step_info.watched
+        if (watched is None or not watched.cotangents) and self.handed is not None:
+            # A looped block's copies the window holds (`narrow.HandedCopies`): their gradients, each device's
+            # stacked partial sum, stand at their matrices' paths, which the passes read none of, until the
+            # window's commit reduces them (`folded_partials`).
+            def handed(trainable, copies):
+                return self.objective._loss({**variables, "params": trainable, GATHERED_COPY: copies}, batch,
+                                            step_info)
+            stats, back, aux = jax.vjp(handed, variables["params"], variables[GATHERED_COPY], has_aux=True)
+            # A window holding handed copies is placed (`_candidates.step_program`).
+            assert self.placed is not None
+            placed, copies = self.placed, self.handed
+
+            def pulled(cotangent):
+                gradient, partials = back(cotangent)
+                return with_partials(gradient, partials, copies, placed)
+            return Realization(stats, aux, pulled)
         if watched is None or not watched.cotangents:
             def loss(trainable):
                 return self.objective._loss({**variables, "params": trainable}, batch, step_info)
@@ -1317,6 +1405,17 @@ class Transaction:
                              "a run bounded in examples that no plan counts ahead keeps")
         return jnp.asarray(current.consumed, jnp.float32) / self.bound
 
+    def _placed_gradient(self, gradient: Variables) -> Variables:
+        """The window's gradient where the parameters are placed (`placed`), its handed copies' partial sums
+        reduced onto them once first (`folded_partials`): left where the backward made it, a stage-local
+        leaf's update came out split over the tensor axis its pipeline's read took, and the commit gathered
+        every parameter and moment back each step (row 3697)."""
+        if self.placed is None:
+            return gradient
+        if self.handed is not None:
+            gradient = folded_partials(gradient, self.handed, self.placed)
+        return placed_as(gradient, self.placed)
+
     def _refuse_unheld(self, current) -> None:
         """Refuse, as the step is traced and before any runs, a commit whose clocks could not count the
         updates its optimizer applies (`update_applied`): one whose state does not say which it holds back,
@@ -1347,11 +1446,7 @@ class Transaction:
         parameters and optimizer state as well.
         """
         self._refuse_unheld(current)
-        # The gradient where the parameters are placed (`placed`): left where the backward made it, a
-        # stage-local leaf's update came out split over the tensor axis its pipeline's read took, and the
-        # commit gathered every parameter and moment back each step (row 3697).
-        gradient = gradient if self.placed is None else placed_as(gradient, self.placed)
-        native = jax.tree.map(_descending, gradient, current.variables["params"])
+        native = jax.tree.map(_descending, self._placed_gradient(gradient), current.variables["params"])
         # The gradient's global norm, which the run logs and a clip reads, and its finiteness by it: a value
         # not finite anywhere makes the norm so, with no pass of its own.
         norm = optax.global_norm(native)
@@ -1590,7 +1685,8 @@ class Transaction:
             current, resting = operand
             kept, committed, *outputs = commit(current, resting)
             if committed.compute is not None:
-                committed = dataclasses.replace(committed, compute=narrowed(committed.variables, self.copies))
+                committed = dataclasses.replace(committed, compute=forward_copies(
+                    committed.variables, self.copies, self.handed))
             return (committed, kept), *outputs
 
         return commit, recopied
@@ -1724,7 +1820,8 @@ class Transaction:
             # they are cast after the choice. Choosing between the new and the
             # old copies reads the old ones, two bytes a parameter that the
             # update's fused pass otherwise never reads.
-            advanced = dataclasses.replace(advanced, compute=narrowed(advanced.variables, self.copies))
+            advanced = dataclasses.replace(advanced, compute=forward_copies(
+                advanced.variables, self.copies, self.handed))
         if scale is not None:
             advanced = dataclasses.replace(advanced, scale=_advance_scale(scale, finite))
         # An update the optimizer holds back commits nothing yet: its tokens wait in the state
@@ -1819,8 +1916,10 @@ class Transaction:
         state the window leaves as on the one it commits."""
         if self.size > 1:
             # A step that inspects what its layers made reads their scan's own collections, which a layer
-            # applied on its own opens none of: it pools no run in its backward.
-            return self._planned_accumulation(state) if self.inspection is None else None
+            # applied on its own opens none of: it pools no run in its backward; nor one whose window holds a
+            # looped block's copies, whose gradients are their partial sums (`realize`).
+            pools = self.inspection is None and self.handed is None
+            return self._planned_accumulation(state) if pools else None
         if self.split != 1 or self.inspection is not None:
             return None
         if self.aux_shape.effects is not None or FROZEN in state.variables:
