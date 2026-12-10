@@ -762,62 +762,25 @@ def _scaled_ratio_value(power: int, root: jax.Array, *factors: jax.Array) -> jax
     return power2(prod_m, total_exp, reach=two_factor_reach(dtype))
 
 
-def _scaled_ratio_tangent(power: int, primals: tuple, tangents: tuple) -> tuple:
-    """Exact tangent and range-safe transpose of `_scaled_ratio` at every derivative order."""
-    from jax.custom_derivatives import SymbolicZero
+def _scaled_ratio_meaning(power: int, root, *factors):
+    """`(prod factors) / root^power` as a ratio (`ratios.Ratio`): each operand laid over one more leading
+    axis of extent one, the quotient's sums over it (`reduced`), its derivatives the ratio engine's at every
+    order (the same quotient at `power + 1`), a broadcast factor's cotangent summed over the axes it is
+    broadcast along before it lands."""
+    from dew.algebra import ratios, windows
 
-    value = _scaled_ratio(power, *primals)
-    live = tuple(i for i, t in enumerate(tangents) if not isinstance(t, SymbolicZero))
-    if not live:
-        return value, jnp.zeros_like(value)
-    primal_avals = tuple(jax.typeof(p) for p in primals)
-    val_aval = jax.typeof(value)
-
-    def applied(saved, dirs):
-        r, *fs = saved
-        dm = dict(zip(live, dirs, strict=True))
-        terms = []
-        if 0 in dm:
-            terms.append(_scaled_ratio(power + 1, r, jnp.asarray(-power, r.dtype), *fs, dm[0]))
-        for slot in live:
-            if slot > 0:
-                pos = slot - 1
-                terms.append(_scaled_ratio(power, r, *fs[:pos], dm[slot], *fs[pos + 1:]))
-        out = functools.reduce(jnp.add, terms)
-        return sharding.placed_like(out, val_aval)
-
-    def pulled(saved, cotangent):
-        r, *fs = saved
-        ct_aval = jax.typeof(cotangent)
-        found = []
-        for slot in live:
-            negate = slot == 0
-            others = tuple(fs) if negate else (*fs[:slot - 1], *fs[slot:])
-            exp = power + (1 if negate else 0)
-
-            def ratio_apply(operands, scale_ct, *, exp=exp, negate=negate):
-                root_r, *rest = operands
-                args = (jnp.asarray(-power, root_r.dtype), scale_ct, *rest) if negate else (scale_ct, *rest)
-                return _scaled_ratio(exp, root_r, *args)
-
-            def ratio_pull(operands, direction, *, exp=exp, negate=negate):
-                root_r, *rest = operands
-                args = (jnp.asarray(-power, root_r.dtype), direction, *rest) if negate else (direction, *rest)
-                return _match_like(_scaled_ratio(exp, root_r, *args), ct_aval)
-
-            raw = generation.linear_map(ratio_apply, ratio_pull, (r, *others), cotangent,
-                                        traced_tangent=True)
-            found.append(_match_like(raw, primal_avals[slot]))
-        return found
-
-    tangent = generation.linear_map(applied, pulled, primals, [tangents[i] for i in live],
-                                    out_aval=val_aval.to_tangent_aval(), traced_tangent=True)
-    return value, tangent
+    dtype = jnp.result_type(jnp.float32, root, *factors)
+    operands = (root, *factors)
+    rank = max(jnp.ndim(x) for x in operands)
+    laid = [jnp.asarray(x, dtype).reshape((1,) * (rank + 1 - jnp.ndim(x)) + jnp.shape(x)) for x in operands]
+    form = ratios.Ratio(((1.0, tuple(("v", i) for i in range(1, len(laid)))),), ((1.0, (("v", 0),)),), 0,
+                        reduced=True, units=windows.Units(), power=power)
+    return ratios.ratio(laid, form)
 
 
-_scaled_ratio = contracted("test_a_mini_batched_memorys_prefixes_and_norm_hold_every_order")(
-    declared_tangent(Protected(), _scaled_ratio_value, _scaled_ratio_tangent,
-                     nondiff_argnums=(0,), symbolic_zeros=True))
+_scaled_ratio = bind(Statement("test_a_mini_batched_memorys_prefixes_and_norm_hold_every_order",
+                               meaning=_scaled_ratio_meaning, nondiff_argnums=(0,)),
+                     Realization(_scaled_ratio_value))
 
 
 def layer_normed(x, weight, bias, eps: float, live=None):

@@ -28,7 +28,7 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 
-from dew.nn import derivative_kinds, derivatives
+from dew.nn import derivatives
 from dew.nn.float_bits import TWO_FACTOR_REACH, exact_power2
 from dew.nn.kernels.generation import linear_map
 from dew.nn.kernels.options import program
@@ -307,14 +307,24 @@ def first_decays(dg, entered, d_entered, first, memory, takes, live, passed=None
     return dg.at[index].set(value.astype(dg.dtype), mode="drop")
 
 
-def _remembered(decayed, entered, issue: Issue = portable, name: str = "memory"):
+@derivatives.contracted("test_the_chunked_delta_rule_holds_every_order")
+def remembered(decayed, entered, issue: Issue = portable, name: str = "memory"):
     """A chunk's tokens reading through their decays, `decayed @ entered` (the product `name`): the memory the
     chunk entered read through its decayed queries ('memory'), or its corrected values through its scores
-    ('local'). The gradient in `entered` sums the chunk's tokens from its last (`_remembered_transpose`):
-    `decayed` falls along the chunk with its decay, so the smallest terms add first, as the recurrence a token
-    at a time adds them; summed from the first, the memory's and the values' gradients lose the token
-    recurrence's precision (tests/test_recurrence_stability.py)."""
-    return issue(name, decayed, entered)
+    ('local'). Bilinear: a linear map of `entered` (its transpose `_remembered_transpose`) inside a linear map
+    of `decayed` (its transpose `_remembered_left`), so its tangent is the two maps of their tangents and
+    each operand's cotangent its own transpose's, at every order. The gradient in `entered` sums the chunk's
+    tokens from its last: `decayed` falls along the chunk with its decay, so the smallest terms add first, as
+    the recurrence a token at a time adds them; summed from the first, the memory's and the values'
+    gradients lose the token recurrence's precision (tests/test_recurrence_stability.py)."""
+    def read(decayed, entered):
+        return linear_map(lambda decayed, entered: issue(name, decayed, entered),
+                          functools.partial(_remembered_transpose, issue=issue, name=name), decayed, entered)
+
+    return linear_map(lambda entered, decayed: read(decayed, entered),
+                      functools.partial(_remembered_left, issue=issue, name=name, shape=decayed.shape),
+                      entered, decayed)
+
 
 def _remembered_transpose(decayed, cotangent, issue: Issue, name: str):
     """`decayed^T @ cotangent`, the chunk's tokens summed from its last."""
@@ -337,24 +347,6 @@ def _remembered_left(entered, cotangent, issue: Issue, name: str, shape: tuple[i
               for start in range(0, width, LEFT_CHUNK)]
     left = pieces[0] if len(pieces) == 1 else compensated_sum(jnp.stack(pieces), (0,))
     return left if left.shape == shape else unbroadcast(left, shape)
-
-
-def _remembered_tangent(issue, name, primals, tangents):
-    """The product's tangent, linear in each side: its `entered` side with the transpose
-    `_remembered_transpose`, its decayed side with `_remembered_left`, in forward and reverse mode alike."""
-    decayed, entered = primals
-    d_decayed, d_entered = tangents
-    read = linear_map(lambda decayed, entered: issue(name, decayed, entered),
-                      functools.partial(_remembered_transpose, issue=issue, name=name), decayed, d_entered)
-    moved = linear_map(lambda entered, decayed: issue(name, decayed, entered),
-                       functools.partial(_remembered_left, issue=issue, name=name, shape=d_decayed.shape),
-                       entered, d_decayed)
-    return remembered(decayed, entered, issue, name), moved + read
-
-
-remembered = derivatives.contracted("test_the_chunked_delta_rule_holds_every_order")(
-    derivatives.declared_tangent(derivative_kinds.Protected(), _remembered, _remembered_tangent,
-                                 nondiff_argnums=(2, 3)))
 
 
 class Span(NamedTuple):
