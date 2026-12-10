@@ -81,9 +81,24 @@ the accurate products), which a run's numerics name for every template call in t
 
 
 @tuning.one_call
+@overload
 def attend(query: jax.Array, key: jax.Array, value: jax.Array, spans: KeySpans, hooks: Hooks | None = None,
            *, scale: float | None = None, natural: bool | None = None, accurate: bool | None = None,
-           operand_dtypes: tuple | None = None, in_key: bool = False) -> jax.Array:
+           operand_dtypes: tuple | None = None, in_key: bool = False,
+           stats: Literal[False] = False) -> jax.Array: ...
+
+
+@overload
+def attend(query: jax.Array, key: jax.Array, value: jax.Array, spans: KeySpans, hooks: Hooks | None = None,
+           *, scale: float | None = None, natural: bool | None = None, accurate: bool | None = None,
+           operand_dtypes: tuple | None = None, in_key: bool = False,
+           stats: Literal[True]) -> tuple[jax.Array, jax.Array, jax.Array]: ...
+
+
+def attend(query: jax.Array, key: jax.Array, value: jax.Array, spans: KeySpans, hooks: Hooks | None = None,
+           *, scale: float | None = None, natural: bool | None = None, accurate: bool | None = None,
+           operand_dtypes: tuple | None = None, in_key: bool = False, stats: bool = False
+           ) -> jax.Array | tuple[jax.Array, jax.Array, jax.Array]:
     """Attention of `query` `[B, Q, H, D]` over `key` and `value` `[B, K, Hk, D]` and `[B, K, Hk, Dv]`.
 
     Each query reads the keys its `spans` leave it, under the score hooks and initial state of `hooks`. The
@@ -102,6 +117,11 @@ def attend(query: jax.Array, key: jax.Array, value: jax.Array, spans: KeySpans, 
     rounds once. The query is taken as it comes.
     `in_key` states `value` the key's leading columns (`key[..., :Dv]`, an absorbed latent attention's),
     which the Mosaic forward reads from the key's slot, the keys loaded once (`_Config.in_key`).
+    With `stats`, also each query's softmax maximum `peak` and denominator `total` `[B, H, Q]` fp32 (natural
+    units; a query of no key total 0 and peak -inf), its output fp32 (`_Config.out_dtype`) and no output
+    hook taken: `peak` held (no derivative) and `total`'s derivative at it, `exp(s - peak)` a key's, so
+    `log(total) + peak` differentiates as the log-normalizer does; every mainloop's backward takes a cotangent
+    on `total` off D (`gradients`' `offset`).
     """
     hooks = Hooks() if hooks is None else hooks
     walked_initial(hooks.initial)
@@ -110,12 +130,14 @@ def attend(query: jax.Array, key: jax.Array, value: jax.Array, spans: KeySpans, 
         key_dtype, value_dtype = operand_dtypes
         narrowed = (jnp.dtype(key_dtype).name, jnp.dtype(value_dtype).name)
     output = hooks.output
-    wide = None if output.fn is None else jnp.promote_types(query.dtype, jnp.float32).name
+    if stats and output.fn is not None:
+        raise ValueError("a call returning its softmax's rows takes no output hook: its output is the rows'")
+    wide = None if output.fn is None and not stats else jnp.promote_types(query.dtype, jnp.float32).name
     config = _Config(scale, *run_forms(natural, accurate), narrowed, in_key,
                      _facts.matmul_precision(), wide,
-                     not REMATTED.value or Residual.ATTENTION_KEPT in RETAINED.value)
+                     not REMATTED.value or Residual.ATTENTION_KEPT in RETAINED.value, stats)
     out = _attend(config, query, key, value, spans, dataclasses.replace(hooks, output=NO_HOOK))
-    if output.fn is None:
+    if isinstance(out, tuple) or output.fn is None:
         return out
     return output_hooked_rows(out, output.fn, output.sides).astype(query.dtype)
 
@@ -217,6 +239,8 @@ class _Config:
     `RETAINED`, False when a block checkpoint replays attention in backward so deferred `output_split` keeps
     recomputed attention below MLP backward's working set, row 15878); part of `_Config` so `_route`'s cache
     never reuses one remat rung's residuals under another."""
+    stats: bool = False
+    """Whether the call returns its softmax's rows beside its output (`attend`'s `stats`)."""
 
     def narrowed(self, query: jax.Array, key: jax.Array,
                  value: jax.Array) -> tuple[jax.Array, jax.Array, jax.Array]:
@@ -468,13 +492,22 @@ def _attend_backward(config: _Config, saved: Residuals | OutputResiduals, operan
     query, key, value, spans, hooks = operands
     narrow_query, narrow_key, narrow_value = config.narrowed(query, key, value)
     query_only = live == (0,)
+    offset = None
+    if config.stats:
+        # A cotangent on the denominator takes `total` times it off D (`gradients`' `offset`); the held
+        # maximum's takes nothing.
+        dout, _, dtotal = dout
+        total = saved.total if isinstance(saved, OutputResiduals) else saved[1]
+        offset = dtotal.astype(jnp.float32) * total.astype(jnp.float32)
 
     def backward(cotangent):
         return _backward(narrow_query, narrow_key, narrow_value, spans, hooks, cotangent, residuals=saved,
                          scale=config.scale, natural=config.natural, accurate=config.accurate,
-                         rounded=config.operand_dtypes is None, query_only=query_only, interpret=False)
+                         rounded=config.operand_dtypes is None, query_only=query_only, interpret=False,
+                         offset=offset)
 
-    grads = backward(dout) if config.out_dtype is None else _by_range(backward, dout, narrow_query.dtype)
+    split = config.out_dtype is not None and not config.stats
+    grads = _by_range(backward, dout, narrow_query.dtype) if split else backward(dout)
     if query_only:
         dq = grads.query if isinstance(grads, Gradients) else grads
         # Only q is live: no parameter gradient (including key prologue or initial state) may depend
@@ -569,13 +602,19 @@ def _route(config: _Config) -> Callable:
     """A template call for `config`, differentiated at every order through `reference` while primal and
     first-order reverse mode run the template's mainloops (`dew.nn.derivatives.bind`); its forward level
     is not nested so the residuals it names reach an enclosing remat policy."""
-    def primal(query, key, value, spans, hooks):
-        with configured_precision(config.precision):
-            return _forward(*config.narrowed(query, key, value), spans, hooks, config, residuals=False)
-
     def forward(query, key, value, spans, hooks):
         with configured_precision(config.precision):
-            return _attend_forward(config, query, key, value, spans, hooks)
+            out, saved = _attend_forward(config, query, key, value, spans, hooks)
+        if not config.stats:
+            return out, saved
+        peak, total = (saved.peak, saved.total) if isinstance(saved, OutputResiduals) else saved[:2]
+        return (out, jax.lax.stop_gradient(peak), total), saved
+
+    def primal(query, key, value, spans, hooks):
+        if config.stats:
+            return forward(query, key, value, spans, hooks)[0]
+        with configured_precision(config.precision):
+            return _forward(*config.narrowed(query, key, value), spans, hooks, config, residuals=False)
 
     def backward_rule(saved, operands, dout, live):
         with configured_precision(config.precision):
@@ -593,8 +632,15 @@ def _route(config: _Config) -> Callable:
                 for p in hooks.score.sides)
             widened_hooks = dataclasses.replace(hooks, score=dataclasses.replace(hooks.score, sides=widened))
             rounded_to = None if config.operand_dtypes is None else config.operand_dtypes[1]
-            return reference(nq, nk, nv, spans, widened_hooks, scale=scale, rounded_to=rounded_to,
-                             out_dtype=config.out_dtype)
+            if not config.stats:
+                return reference(nq, nk, nv, spans, widened_hooks, scale=scale, rounded_to=rounded_to,
+                                 out_dtype=config.out_dtype)
+            out, peak, total = reference(nq, nk, nv, spans, widened_hooks, scale=scale, rounded_to=rounded_to,
+                                         out_dtype=config.out_dtype, residuals=True)
+            # The denominator's derivative at its maximum held: `exp(s - peak)` a key's.
+            held = jax.lax.stop_gradient(peak)
+            moved = jnp.where(total > 0, total * jnp.exp(peak - held), 0.0)
+            return out, held, moved
 
     return bind(Statement("test_a_fused_attention_kernel_holds_every_order", meaning=portable),
                 Realization(primal, launch=True, forward=forward, pulled=backward_rule, primal=primal,
@@ -602,7 +648,7 @@ def _route(config: _Config) -> Callable:
 
 
 def _attend(config: _Config, query: jax.Array, key: jax.Array, value: jax.Array, spans: KeySpans,
-            hooks: Hooks) -> jax.Array:
+            hooks: Hooks) -> jax.Array | tuple[jax.Array, jax.Array, jax.Array]:
     """A template call, differentiated at every order (`_route`)."""
     return _route(config)(query, key, value, spans, hooks)
 
@@ -623,7 +669,7 @@ def backward(query: jax.Array, key: jax.Array, value: jax.Array, spans: KeySpans
 
 
 def _backward(query, key, value, spans, hooks, dout, *, residuals, scale, natural, accurate, rounded,
-              interpret, query_only):
+              interpret, query_only, offset=None):
     walked_initial(hooks.initial)
     call = (query, key, value, spans, hooks, dout)
     form = {"scale": scale, "natural": natural, "accurate": accurate}
@@ -634,7 +680,7 @@ def _backward(query, key, value, spans, hooks, dout, *, residuals, scale, natura
 
         target = generation.gpu_target()
         full, bound = attention_mosaic.bind_backward(*call, residuals=residuals, rounded=rounded,
-                                                    interpret=interpret, **form)
+                                                    interpret=interpret, offset=offset, **form)
         if query_only and full.pinned(bound) is None:
             op, ba = attention_mosaic.query_backward(full, bound)
             if op.declined(ba, target) is None and op.uncertified(ba, target) is None:
@@ -661,9 +707,9 @@ def _backward(query, key, value, spans, hooks, dout, *, residuals, scale, natura
         from dew.nn.kernels.templates import attention_triton
 
         return attention_triton.backward(*call, residuals=expanded(), rounded=rounded, interpret=interpret,
-                                         **form)
+                                         offset=offset, **form)
     portable, plain = _plain()
-    return portable.backward(plain, *call, residuals=expanded(), rounded=rounded, **form)
+    return portable.backward(plain, *call, residuals=expanded(), rounded=rounded, offset=offset, **form)
 
 
 def _hooks_cotangent(hooks: Hooks, grads: Gradients, query_params: tuple = (), key_params: tuple = ()

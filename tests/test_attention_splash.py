@@ -5,8 +5,7 @@ Splash is a TPU kernel that pallas also runs under its Mosaic interpreter,
 forward and backward: off a TPU `tpu_attention` asks for the interpreter, and
 the CPU runs this file's functional cases there. The TPU tier runs the same
 file compiled, forward and backward, including its 2048-token training shapes
-and its VMEM-sensitive cases (the `on_tpu` ones); `tools/qualify_splash.py`
-times the TPU path besides.
+and its VMEM-sensitive cases (the `on_tpu` ones).
 
 Parity is check 1: each case's output and gradients against the 'reference'
 attention kernel (the einsum and softmax path) from a float64 truth.
@@ -155,8 +154,7 @@ def test_splash_is_on_par_on_a_tpu(case, dtype):
     weights transposed by the output cotangent, which XLA:CPU sums 2.6 times less exactly than the
     reference's contraction of the same operands over their leading axes, so the CPU sites above hold
     the function and this one the numerics, over every one of their cases (`oracle_layout`). The float64
-    truth takes the host's CPU backend beside the TPU (JAX_PLATFORMS=tpu,cpu, as the TPU tier and
-    tools/qualify_splash.py start it)."""
+    truth takes the host's CPU backend beside the TPU (JAX_PLATFORMS=tpu,cpu, as the TPU tier starts it)."""
     q_shape, kv_shape, structure, sunk = oracle_layout(case)
     _on_par_on_a_tpu(q_shape, kv_shape, dtype, structure, f"splash on a tpu, {case}", sunk=sunk)
 

@@ -197,6 +197,8 @@ class DqRows(NamedTuple):
     shift: jax.Array
     anchor_rows: jax.Array
     sums: tuple[jax.Array, jax.Array, jax.Array, jax.Array] | None
+    offset: jax.Array | None = None
+    """What a call's cotangent on its denominator takes off each query's D (`dq_finish`'s `offset`)."""
 
 
 class DqFound(NamedTuple):
@@ -274,6 +276,8 @@ def dq_program(rows: DqRows, lo, hi, formed: Callable, *, score_mod, score_kinds
             prior = jnp.where(kept, prior, power2(walked.total, rows.shift))
             anchor, delta, chosen = (jnp.where(kept, ours, theirs)
                                      for ours, theirs in zip((anchor, delta, chosen), first, strict=True))
+    if rows.offset is not None:
+        delta = delta - rows.offset
     summed = tuple(kind in DQ_GRADS for kind in score_kinds)
 
     def weighed(index):
@@ -285,7 +289,7 @@ def dq_program(rows: DqRows, lo, hi, formed: Callable, *, score_mod, score_kinds
                     dot=dot, most=most)
     dq, delta, lost, total, mass, grads = gradient.dq_finish(found, prior, state_total, rows.peak0,
                                                             (rows.total0, rows.mean0), maximum, anchor,
-                                                            delta, accurate=accurate)
+                                                            delta, accurate=accurate, offset=rows.offset)
     return DqFound(dq, delta, anchor, maximum, total, mass, lost, chosen, grads)
 
 

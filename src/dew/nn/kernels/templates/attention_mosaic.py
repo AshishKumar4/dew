@@ -1706,16 +1706,17 @@ class MosaicBackward(_Mainloop[BackwardTiles]):
     them off the hook (`_backward_call`): a keyed launch's hook is its fingerprint, which keeps no trace of
     them, and its registers hold each it reads (`backward_registers`' `hooked`)."""
     def _fwd(self, query, key, value, dout, start, end, query_ids, key_ids, score_params, initial, residuals,
-             drop=None, *, interpret: bool, config: BackwardTiles, return_residuals: bool = False):
+             drop=None, offset=None, *, interpret: bool, config: BackwardTiles,
+             return_residuals: bool = False):
         finish = query_gradient if self.query_only else functools.partial(gradients, rounded=self.rounded)
         cotangents = self._gradient_call(finish, query, key, value, dout, start, end, query_ids, key_ids,
-                                         score_params, initial, residuals, drop,
+                                         score_params, initial, residuals, drop, offset,
                                          interpret=interpret, config=config)
         return cotangents, None
 
     def _gradient_call[Result](self, finish: Callable[..., Result], query, key, value, dout, start, end,
-                               query_ids, key_ids, score_params, initial, residuals, drop=None, *,
-                               interpret, config, certify=False) -> Result:
+                               query_ids, key_ids, score_params, initial, residuals, drop=None, offset=None,
+                               *, interpret, config, certify=False) -> Result:
         spans = self.spans(start, end, query_ids, key_ids)
         hooks = Hooks(score=Hook(self.score_mod, tuple(map(Side, score_params, self.score_kinds))),
                       initial=initial, drop=drop)
@@ -1724,8 +1725,8 @@ class MosaicBackward(_Mainloop[BackwardTiles]):
         registered = self.registered(query, value, score_params, drop, config)
         return launch_gradients(finish, query, key, value, dout, spans, hooks, residuals, interpret=interpret,
                                 config=config, spec=spec, registered=registered, accurate=self.accurate,
-                                rounded=self.rounded,
-                                query_only=self.query_only, certify=certify)
+                                rounded=self.rounded, query_only=self.query_only, certify=certify,
+                                offset=offset)
 
     def _spec(self, queries: int, keys: int, *, ids: bool, initial: bool,
               config: BackwardTiles) -> algebra.Forward:
@@ -2396,7 +2397,7 @@ class CertifiedBackward(MosaicBackward):
 
 def _backward_call(query: jax.Array, key: jax.Array, value: jax.Array, spans: KeySpans, hooks: Hooks | None,
                    dout: jax.Array, residuals: tuple, *, scale: float | None, natural: bool,
-                   accurate: bool, rounded: bool = True, certify: bool = False
+                   accurate: bool, rounded: bool = True, certify: bool = False, offset=None
                    ) -> tuple[MosaicBackward, tuple]:
     """`backward`'s op and its arguments, a dropping call's draw among them (`_forward_call`), its spans an
     interval a query (`KeySpans.per_query`); its certify form's (`CertifiedBackward`) where `certify`."""
@@ -2410,7 +2411,8 @@ def _backward_call(query: jax.Array, key: jax.Array, value: jax.Array, spans: Ke
                         accurate=accurate, rounded=rounded, score_reads=score_places(hooks),
                         score_slopes=(varying_slopes(hooks, DQ_GRADS), varying_slopes(hooks, DKV_GRADS)))
     return op, (query, key, value, dout, spans.start, spans.end, spans.query_ids, spans.key_ids,
-                tuple(param.value for param in hooks.score.sides), hooks.initial, residuals, hooks.drop)
+                tuple(param.value for param in hooks.score.sides), hooks.initial, residuals, hooks.drop,
+                offset)
 
 
 def certified(query: jax.Array, key: jax.Array, value: jax.Array, spans: KeySpans, hooks: Hooks | None = None,
