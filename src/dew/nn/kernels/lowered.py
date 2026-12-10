@@ -919,5 +919,5 @@ def compiled_alone(lowered: jax.stages.Lowered, options: jax.stages.CompilerOpti
         except jax.errors.JaxRuntimeError as error:
             compiled[name] = Alone(error=error)
             continue
-        compiled[name] = Alone(tuple(assembled.carried(executable.serialize())))
+        compiled[name] = Alone(tuple(assembled.carried(executable)))
     return compiled
