@@ -24,7 +24,6 @@ from typing import (
     NotRequired,
     Protocol,
     TypedDict,
-    get_type_hints,
 )
 
 import jax
@@ -160,12 +159,11 @@ def hf_ungated(mlp: GatedActivation | None, family: str, tanh: str = 'gelu_new')
 GEMMA3_MODEL_TYPE = 'gemma3_text'
 QWEN35 = 'qwen3_5_text'
 
-LINEAR_FIELDS = tuple(field.name for field in dataclasses.fields(GatedDeltaNetMixer)
-                      if field.name.startswith('linear_')
-                      and get_type_hints(GatedDeltaNetMixer)[field.name] is int)
-"""The gated delta net's own geometry, the config's names and the mixer kind's: the mixer's integer
-`linear_*` fields, in its order (a DeltaProduct's `num_householder`, which no Qwen config states, its
-default's)."""
+LINEAR_FIELDS = ('linear_num_key_heads', 'linear_num_value_heads', 'linear_key_head_dim',
+                 'linear_value_head_dim', 'linear_conv_kernel_dim')
+"""The gated delta net's geometry a Qwen hybrid's config states, each key the mixer's field of its name,
+every one required: the mixer's other fields (a DeltaProduct's `num_householder`) no Qwen config states,
+which a written config therefore cannot hold (`refuse_lossy_export`)."""
 
 # These fields have no effect on an eval-time forward pass: metadata, token
 # ids, or runtime knobs of the reference implementation (Gemma 3 ships
