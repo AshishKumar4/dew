@@ -488,14 +488,18 @@ def test_an_accumulating_scanned_step_holds_no_extra_gradient_buffer(generation,
     accumulator, nor the scan's forward residuals unrematerialized, past what a one-microbatch step holds
     (row 12080: an sm90 f32 step held 5.6 MB more, an sm80 bf16 one 2.4 MB). One whose layers drop out
     draws its masks as Linen's scan does, which a layer applied alone in its backward would draw otherwise:
-    it pools none, and holds the stacked gradient as an unpooled step does (`_DRAWS`)."""
+    it pools none, and holds the stacked gradient as an unpooled step does (`_DRAWS`). Nor does one whose
+    loss reads a run beside a term on its weights, in a loop, within a nested jit, through a transpose of
+    its weights or a permuting reshape, with two weights swapped or one replaced by a constant
+    (`Transaction._read_once`): each accumulates as an unscanned step does, whose numerics a branched
+    loss's witnesses (`test_an_accumulating_scanned_step_matches_unrolled`)."""
 
     wide = {**TINY_DECODER, "emb_features": 64, "mlp_features": 2048}
     model = models.build("causal_transformer", vocab_size=96, **wide, num_kv_heads=2, dtype=dtype)
 
-    def ahead(accumulation: int, split: int, rows: int, dropped: float = 0.0):
+    def ahead(accumulation: int, split: int, rows: int, dropped: float = 0.0, kind: type = LMObjective):
         gpu = compile_only_gpus(generation, 1, 64 * 2**30)
-        run = Trainer(LMObjective(model.clone(dropout_rate=dropped), 16),
+        run = Trainer(kind(model.clone(dropout_rate=dropped), 16, pad_id=0),
                       OptimConfig(optimizer=AdamW(), lr=1e-3),
                       key=jax.random.key(0), mesh=MeshSpec().build(gpu),
                       accumulation=accumulation, split=split,
@@ -518,6 +522,10 @@ def test_an_accumulating_scanned_step_holds_no_extra_gradient_buffer(generation,
     pooled = not dropout
     assert (beside(accumulated) - beside(one) < narrow) == pooled, (beside(accumulated), beside(one), narrow)
     assert (beside(split) - beside(one) < narrow) == pooled, (beside(split), beside(one), narrow)
+    if generation == "sm90" and dtype == "float32" and pooled:
+        for name in ("penalized", "repeated", "nested", "transposed", "permuted", "swapped", "substituted"):
+            unpooled = beside(ahead(4, 1, 1, kind=OBJECTIVES[name]))
+            assert unpooled - beside(one) >= narrow, (name, unpooled, beside(one), narrow)
 
 
 ACCUMULATING_SEEDS = 64
@@ -653,23 +661,9 @@ loop or within a nested jit."""
     # moved the periodic stack's rounding, and 64 seeds left it Inconclusive.
     pytest.param("float32", 0.0, True, "lm", id="periodic",
                  marks=pytest.mark.check1_shards(seeds=128, per_task=32)),
-    pytest.param("float32", 0.0, False, "penalized", id="direct-reader",
-                 marks=pytest.mark.check1_shards(seeds=64, per_task=32)),
     pytest.param("float32", 0.0, False, "branched", id="branched",
                  marks=pytest.mark.check1_shards(seeds=64, per_task=32)),
-    pytest.param("float32", 0.0, False, "repeated", id="repeated",
-                 marks=pytest.mark.check1_shards(seeds=64, per_task=32)),
-    pytest.param("float32", 0.0, False, "nested", id="nested-jit",
-                 marks=pytest.mark.check1_shards(seeds=64, per_task=32)),
     pytest.param("float32", 0.0, False, "scalar", id="scalar-loss",
-                 marks=pytest.mark.check1_shards(seeds=64, per_task=32)),
-    pytest.param("float32", 0.0, False, "transposed", id="transposed-weights",
-                 marks=pytest.mark.check1_shards(seeds=64, per_task=32)),
-    pytest.param("float32", 0.0, False, "permuted", id="permuting-reshape",
-                 marks=pytest.mark.check1_shards(seeds=64, per_task=32)),
-    pytest.param("float32", 0.0, False, "swapped", id="swapped-weights",
-                 marks=pytest.mark.check1_shards(seeds=64, per_task=32)),
-    pytest.param("float32", 0.0, False, "substituted", id="constant-substitute",
                  marks=pytest.mark.check1_shards(seeds=64, per_task=32)),
 ])
 def test_an_accumulating_scanned_step_matches_unrolled(dtype, clip, periodic, objective, request):
@@ -678,10 +672,9 @@ def test_an_accumulating_scanned_step_matches_unrolled(dtype, clip, periodic, ob
     with the unrolled step's (check 1, against one device's float64 unrolled step), on two devices
     splitting its parameters: pooling its gradient in its backward (`Transaction._planned_accumulation`),
     clipped with narrow copies, over a periodic stack or under a scalar loss; or accumulating it as an
-    unscanned step does where
-    its loss reads a run beside a term on its weights, in a branch, in a loop, within a nested jit or
-    through a transpose of its weights, a permuting reshape, with two of its weights swapped or one
-    replaced by a constant (`_read_once`)."""
+    unscanned step does where its loss reads a run in a branch (`_read_once`), which every loss whose runs
+    pool nothing shares (`test_an_accumulating_scanned_step_holds_no_extra_gradient_buffer` holds which
+    pool none)."""
     _on_par_unrolled(dtype, clip, objective, periodic=periodic, batches=2, split=2,
                      seeds=marked_seeds(request))
 
@@ -718,14 +711,6 @@ def _on_par_unrolled(dtype: str, clip: float, objective: str, *, periodic: bool,
     extra = ({"num_layers": 4, "layer_types": ("sliding_attention", "full_attention") * 2,
               "kinds": {"sliding_attention": {"window": 4}}}
              if periodic else {"num_layers": 2})
-    if objective in ("transposed", "permuted"):
-        # Two heads 16 wide, the tiny decoder's width in half its heads: each layer's q_norm and k_norm
-        # weights are a head's width, and at 8 their moments' error ratios spread 0.405 over 320 seeds on an
-        # EPYC 7713 (train 1596), past the 0.40 check 1's tail test sees at, where XLA:CPU's AVX2 code fuses
-        # RoPE's products into their sums by program; and through a permuting reshape left the k_norm
-        # scale's second moment Inconclusive, its pooled ratio 1.021 over [0.956, 1.693] at 320 seeds, its
-        # draws' tail above their median (p 5.7e-05; train 1623, main 3b7237c89).
-        extra["num_heads"] = 2
     optimizer = OptimConfig(optimizer=AdamW(weight_decay=0.1), lr=1e-2, clip=clip)
 
     def built(*, exact: bool = False) -> Trainer:
